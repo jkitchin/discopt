@@ -2984,7 +2984,7 @@ def _post_pass(
             cert_tol=cert_tol,
             time_limit=time_limit,
             engine=iis_engine,
-            deadline=deadline,
+            deadline=min(deadline, time.perf_counter() + _PARTIAL_POLISH_S),
         )
         if _post_key(got) < _post_key(out):
             out = replace(got, members=res.members, alternatives=res.alternatives)
@@ -4304,6 +4304,16 @@ def _anytime_floor(res: MilpIIS) -> int:
     return len(res.constraints) + sum(1 for j, _ in res.bounds if j not in ints)
 
 
+#: ``collect_partials``: the anytime post-pass of one collected partial answer
+#: gets at most this many seconds (and never past the overall deadline). The
+#: partials that pay off are the ones already near the answer: on MIPcc27
+#: neos-3426909-dingo (3600 s) the two 1867-element partials finished in 11.7 s
+#: each. Uncapped, enlight11 (3600 s) spent ~800 s on a 293-element partial
+#: against a 96-element answer, and the worker then died (exit -9) with nothing:
+#: same answer, 865 s instead of 64 s.
+_PARTIAL_POLISH_S = 60.0
+
+
 def _partials_to_polish(res: MilpIIS) -> list[MilpIIS]:
     """The incomplete member answers whose anytime post-pass could end smaller
     than ``res`` (the portfolio's complete answer, before its own post-pass,
@@ -4349,8 +4359,9 @@ def _polish_answers_parallel(
     alts = list(res.alternatives or [])
     answers = [res] + alts + list(partials)
     betas: list[Optional[int]] = [None] + [_iis_size(res)] * len(alts) + [None] * len(partials)
+    caps: list[Optional[float]] = [None] * (1 + len(alts)) + [_PARTIAL_POLISH_S] * len(partials)
     got = _polish_parallel(
-        arrays, answers, betas, n_workers, deadline, kwargs, highs_threads=highs_threads
+        arrays, answers, betas, n_workers, deadline, kwargs, highs_threads=highs_threads, caps=caps
     )
     best = got[0] if got[0] is not None else replace(res, alternatives=None)
     for g in got[1:]:
@@ -4368,6 +4379,7 @@ def _polish_parallel(
     deadline: float,
     kwargs: dict,
     highs_threads: int = 1,
+    caps: Optional[Sequence[Optional[float]]] = None,
 ) -> list[Optional[MilpIIS]]:
     """Run :func:`_polish` on each of ``answers`` (with ``beat=betas[k]``) in
     portfolio member processes, at most ``n_workers`` at a time, all against the
@@ -4376,7 +4388,10 @@ def _polish_parallel(
     ``None`` for a post-pass that did not return by the deadline (it is killed)
     or was never started (too little time left), and for one that died (killed
     from outside, or a ``MemoryError``; a :class:`RuntimeWarning` names it). Any
-    other error in a post-pass is re-raised, as for a portfolio member."""
+    other error in a post-pass is re-raised, as for a portfolio member.
+    ``caps[k]``, when given and not ``None``, bounds post-pass ``k`` to that many
+    seconds from its start (its own deadline; killed, as ``None``, if it has not
+    returned :data:`_COLLECT_WAIT_S` later)."""
     import pickle
     import subprocess
     import sys
@@ -4393,6 +4408,7 @@ def _polish_parallel(
     out: list[Optional[MilpIIS]] = [None] * len(answers)
     todo = list(range(len(answers)))
     running: dict[int, tuple[Any, str, Any]] = {}
+    kill_at: dict[int, float] = {}  # capped post-passes: when the parent gives up
     with tempfile.TemporaryDirectory(prefix="discopt_iis_polish_") as tmp:
         try:
             while todo or running:
@@ -4411,12 +4427,17 @@ def _polish_parallel(
                         stderr=err,
                     )
                     assert proc.stdin is not None
+                    job_deadline = wall_deadline - margin
+                    cap = None if caps is None else caps[k]
+                    if cap is not None:
+                        job_deadline = min(job_deadline, time.time() + cap)
+                        kill_at[k] = job_deadline + _COLLECT_WAIT_S
                     job = dict(
                         arrays=arrays,
                         polish=replace(answers[k], alternatives=None, members=None, fallbacks=None),
                         kwargs=dict(kwargs, beat=betas[k]),
                         order=None,
-                        deadline_wall=wall_deadline - margin,
+                        deadline_wall=job_deadline,
                         result_path=result_path,
                         discopt_dir=_DISCOPT_DIR,
                         highs_threads=highs_threads,
@@ -4430,6 +4451,13 @@ def _polish_parallel(
                 if not finished:
                     if time.time() >= wall_deadline:
                         break  # the rest are killed below
+                    for k in [k for k in running if time.time() >= kill_at.get(k, math.inf)]:
+                        proc, _, err = running.pop(k)  # over its cap: its input stands
+                        proc.kill()
+                        proc.wait()
+                        assert proc.stdin is not None
+                        proc.stdin.close()
+                        err.close()
                     time.sleep(0.02)
                     continue
                 for k in finished:

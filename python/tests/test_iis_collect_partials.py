@@ -200,3 +200,71 @@ def test_entry_collects_partials(tmp_path, monkeypatch):
     monkeypatch.setenv("MIPCC_COLLECT_PARTIALS", "0")
     assert mipcc.main([str(mps), str(tmp_path / "b.json")]) == 0
     assert seen == [True, False]
+
+
+# A post-pass worker that ignores its deadline on the 2-row partial (as a HiGHS
+# solve in flight or a stuck worker would) and is normal otherwise.
+_STUCK = """
+import time, discopt._iis_milp as M
+real = M._polish
+def polish(arrays, res, **kw):
+    if sorted(res.constraints) == [0, 1]:
+        time.sleep(600.0)
+    return real(arrays, res, **kw)
+M._polish = polish
+M._portfolio_child()
+"""
+
+
+def test_parallel_partial_post_pass_is_capped(monkeypatch):
+    """enlight11 (3600 s): an uncapped partial's post-pass ran ~800 s for nothing."""
+    import discopt._iis_milp as M
+
+    real = subprocess.Popen
+
+    def popen(args, *a, **kw):
+        if list(args[:2]) == [sys.executable, "-c"]:
+            prefix = args[2].split("from discopt._iis_milp import")[0]
+            args = [sys.executable, "-c", prefix + "\n" + _STUCK]
+        return real(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(M, "_PARTIAL_POLISH_S", 1.0)
+    monkeypatch.setattr(M, "_COLLECT_WAIT_S", 1.0)
+    partial = MilpIIS(
+        constraints=[0, 1], bounds=[], integrality=[], complete=False, proven_irreducible=False
+    )
+    res = MilpIIS(constraints=[2, 3, 4], bounds=[], integrality=[], fallbacks=[partial])
+    t0 = time.perf_counter()
+    out = M._polish_answers_parallel(
+        _two_cores(),
+        res,
+        2,
+        time.perf_counter() + 120.0,
+        dict(cert_tol=1e-6, time_limit=30.0, engine="highs"),
+        partials=[partial],
+    )
+    assert time.perf_counter() - t0 < 30.0, "the stuck partial post-pass was not cut at its cap"
+    assert sorted(out.constraints) == [2, 3, 4]
+
+
+def test_sequential_partial_post_pass_gets_the_cap(monkeypatch):
+    import discopt._iis_milp as M
+
+    seen = []
+    real = M._polish
+
+    def polish(arrays, r, **kw):
+        if not r.complete:
+            seen.append(kw["deadline"] - time.perf_counter())
+        return real(arrays, r, **kw)
+
+    monkeypatch.setattr(M, "_polish", polish)
+    partial = MilpIIS(
+        constraints=[0, 1], bounds=[], integrality=[], complete=False, proven_irreducible=False
+    )
+    res = MilpIIS(constraints=[2, 3, 4], bounds=[], integrality=[], fallbacks=[partial])
+    M._post_pass(
+        _two_cores(), res, None, 1, None, time.perf_counter() + 600.0, 1e-6, 30.0, "highs", True
+    )
+    assert len(seen) == 1 and seen[0] <= M._PARTIAL_POLISH_S + 1e-6, seen
