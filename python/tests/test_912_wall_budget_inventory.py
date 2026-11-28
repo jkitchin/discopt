@@ -568,6 +568,20 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "deadline=time.perf_counter() + max(0.0, deadline_wall - time.time()),",
         "contract",
     ),
+    # ``collect_partials``: the sequential post-pass of one collected partial
+    # answer is capped at ``_PARTIAL_POLISH_S`` (the parallel path caps it the
+    # same way, on the parent's wall clock, ``time.time() + cap``). A genuine
+    # component-local budget: it decides whether a partial's post-pass result
+    # exists (one cut short is discarded whole and the answer it started from
+    # stands), never which elements a result keeps. Not converted: the post-pass
+    # is HiGHS solves with no natural work metric across them. Measured on
+    # MIPcc27 (3600 s): uncapped, enlight11 spent ~800 s on a 293-element partial
+    # for nothing (865 s vs 64 s); the useful dingo partials took 11.7 s.
+    (
+        "_iis_milp.py",
+        "deadline=min(deadline, time.perf_counter() + _PARTIAL_POLISH_S),",
+        "residual",
+    ),
     # The exact-reduction second route (``_Engine._reduced``) runs inside a
     # confirmation and takes the confirmation's own ``stop_at``; without one it
     # gets one probe's limit, exactly as a presolve-free solve would. The clock
@@ -1016,8 +1030,13 @@ def test_residual_count_is_visible():
     # it was ``t_start + sat_budget``, which the scanner could not see. #2318
     # quantized it (a cut refinement is abandoned, not kept half-built) but the
     # clock still picks which complete result the stage yields; see its KNOWN entry.
-    assert len(residual) == 24, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 24). "
+    # 24 -> 25: the cap on one collected partial's post-pass (``_PARTIAL_POLISH_S``,
+    # #2385). A new gate, recorded rather than converted: the post-pass is HiGHS
+    # solves with no work metric that spans them, and the cap only decides whether
+    # a partial's result exists (one cut short is discarded whole). Uncapped, it
+    # cost enlight11 ~800 s for nothing; see its KNOWN entry.
+    assert len(residual) == 25, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 25). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
