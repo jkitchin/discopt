@@ -6628,27 +6628,34 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
-    vars_entry = list(model._variables)
-    _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
-    _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
-    box_token = _SOLVE_ENTRY_BOXES.set(
-        {
-            **_SOLVE_ENTRY_BOXES.get(),
-            id(model): (
-                np.concatenate(_lbs) if _lbs else np.zeros(0),
-                np.concatenate(_ubs) if _ubs else np.zeros(0),
-            ),
-        }
-    )
-    cons_entry = list(model._constraints)
-    objective_entry = model._objective
-    names_entry = set(model._names)
-    blocks_entry = list(model._builder_linear_blocks)
+    # #2383: the protected block starts right after the ownership claim. An
+    # exception or KeyboardInterrupt while the entry state is read (or while
+    # ``saved_bounds`` snapshots) must still release the claim; otherwise every
+    # later solve of this model sees itself as nested, snapshots nothing and
+    # leaks its FBBT tightenings into the caller's model (the #1610 defect).
+    box_token = None
     try:
-        with model.saved_bounds(vars_entry):
-            yield True
-    finally:
+        vars_entry = list(model._variables)
+        _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
+        _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
+        box_token = _SOLVE_ENTRY_BOXES.set(
+            {
+                **_SOLVE_ENTRY_BOXES.get(),
+                id(model): (
+                    np.concatenate(_lbs) if _lbs else np.zeros(0),
+                    np.concatenate(_ubs) if _ubs else np.zeros(0),
+                ),
+            }
+        )
+        cons_entry = list(model._constraints)
+        objective_entry = model._objective
+        names_entry = set(model._names)
+        blocks_entry = list(model._builder_linear_blocks)
+        # Restore only once the snapshot above is complete.
         try:
+            with model.saved_bounds(vars_entry):
+                yield True
+        finally:
             grew = len(model._variables) != len(vars_entry) or any(
                 a is not b for a, b in zip(model._variables, vars_entry)
             )
@@ -6667,9 +6674,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
                 # The Rust builder cannot drop a column or a row; rebuild it from
                 # the restored Python-side records (the path ``clone`` uses).
                 model._replay_builder()
-        finally:
+    finally:
+        if box_token is not None:
             _SOLVE_ENTRY_BOXES.reset(box_token)
-            _SOLVE_OWNED_MODELS.reset(token)
+        _SOLVE_OWNED_MODELS.reset(token)
 
 
 def _solve_leaves_model_unchanged(fn):
