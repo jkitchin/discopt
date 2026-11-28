@@ -560,6 +560,7 @@ class TestDifferentiableSolvePaths:
         return m, p
 
     def test_ipopt_backend_active_constraint_gradient(self):
+        pytest.importorskip("cyipopt")  # #2384
         # min x s.t. x >= p: obj*(p) = p, so d(obj*)/dp = 1 exactly.
         m = Model("ip")
         p = m.parameter("p", value=1.5)
