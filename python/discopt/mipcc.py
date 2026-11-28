@@ -56,6 +56,15 @@ _T_LAUNCH = time.perf_counter()  # earliest point this process can see
 # trades size for time.
 PORTFOLIO_WAIT = "evidence"
 
+# At the portfolio's cut-off the members still running are told to stop and hand
+# back their last confirmed subsystem (instead of being killed), and the
+# incomplete ones that could still end smaller get the anytime post-pass
+# (_iis_milp._partials_to_polish). Measured on MIPcc27 neos-3426909-dingo (3600
+# s): 1891 (CIB-l, the only complete member) -> 1867, the Gurobi reference size,
+# checker-passed with every element certified; CIB's partial was already 1867
+# when the other members were killed. MIPCC_COLLECT_PARTIALS=0 is the opt-out.
+COLLECT_PARTIALS = True
+
 # Competition tolerance (SOLUTION_FORMAT.md, "Certificates"). Judging uses it.
 CHECK_TOL = 1e-5
 # Cap on the checker-settings re-solve of the final answer (it runs after the
@@ -688,6 +697,10 @@ def _run(
             grace_window=PORTFOLIO_WAITS[wait][1],
             grace_floor=PORTFOLIO_WAITS[wait][2],
             grace_floor_exit=PORTFOLIO_FLOOR_EXITS[wait],
+            collect_partials=os.environ.get(
+                "MIPCC_COLLECT_PARTIALS", "1" if COLLECT_PARTIALS else "0"
+            )
+            != "0",
         )
     except TimeoutError as exc:
         # No subsystem was confirmed in the budget: the whole model (already

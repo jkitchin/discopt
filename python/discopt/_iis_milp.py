@@ -2790,6 +2790,7 @@ def milp_iis_arrays(
     threads: Optional[int] = None,
     grace_floor: float = 0.0,
     grace_floor_exit: Optional[tuple[float, float]] = None,
+    collect_partials: bool = False,
 ) -> MilpIIS:
     """:func:`milp_iis` on a model already in matrix form, for callers that have
     no :class:`Model` (``discopt.mipcc`` reads an MPS file straight into arrays).
@@ -2850,6 +2851,7 @@ def milp_iis_arrays(
             threads=threads,
             grace_floor=grace_floor,
             grace_floor_exit=grace_floor_exit,
+            collect_partials=collect_partials,
         )
     else:
         if (
@@ -2857,9 +2859,11 @@ def milp_iis_arrays(
             or grace_window is not None
             or grace_floor != 0.0
             or grace_floor_exit is not None
+            or collect_partials
         ):
             raise ValueError(
-                "grace= / grace_window= / grace_floor= / grace_floor_exit= need portfolio="
+                "grace= / grace_window= / grace_floor= / grace_floor_exit= / "
+                "collect_partials= need portfolio="
             )
         if threads is not None:
             raise ValueError("threads= needs portfolio=; a single order runs in-process")
@@ -2882,6 +2886,7 @@ def milp_iis_arrays(
                 cert_tol,
                 time_limit,
                 iis_engine,
+                collect_partials,
             ),
             res,
             t_start,
@@ -2897,6 +2902,7 @@ def milp_iis_arrays(
         cert_tol,
         time_limit,
         iis_engine,
+        collect_partials,
     )
 
 
@@ -2927,14 +2933,22 @@ def _post_pass(
     cert_tol: float,
     time_limit: float,
     iis_engine: str,
+    collect_partials: bool = False,
 ) -> MilpIIS:
     """The post-passes of :func:`milp_iis_arrays` on the filter's answer ``res``,
-    against ``milp_iis_arrays``'s ``deadline``."""
+    against ``milp_iis_arrays``'s ``deadline``. With ``collect_partials`` the
+    incomplete member answers that could still end smaller
+    (:func:`_partials_to_polish`) get the anytime post-pass too, and the
+    smallest result by :func:`_post_key` wins."""
     alts = res.alternatives or []
-    n_par = min(1 + len(alts), (os.cpu_count() or 1) if workers is None else int(workers))
+    partials = _partials_to_polish(res) if collect_partials and deadline is not None else []
+    n_par = min(
+        1 + len(alts) + len(partials),
+        (os.cpu_count() or 1) if workers is None else int(workers),
+    )
     if (
         portfolio is not None
-        and alts
+        and (alts or partials)
         and deadline is not None
         and n_par > 1
         and res.complete
@@ -2949,6 +2963,7 @@ def _post_pass(
             deadline,
             dict(cert_tol=cert_tol, time_limit=time_limit, engine=iis_engine),
             highs_threads=max(1, budget_threads // n_par),
+            partials=partials,
         )
     swept: set = set()  # the sets the add-one move ran from, across the post-passes
     out = _polish(
@@ -2960,6 +2975,19 @@ def _post_pass(
         deadline=deadline,
         swept=swept,
     )
+    for part in partials:  # one at a time: no spare worker (or parallel is off)
+        if deadline is None or deadline - time.perf_counter() < 4 * _MIN_SOLVE_S:
+            break
+        got = _polish(
+            arrays,
+            part,
+            cert_tol=cert_tol,
+            time_limit=time_limit,
+            engine=iis_engine,
+            deadline=deadline,
+        )
+        if _post_key(got) < _post_key(out):
+            out = replace(got, members=res.members, alternatives=res.alternatives)
     return _polish_alternatives(
         arrays,
         res,
@@ -4150,6 +4178,12 @@ def _normalize_portfolio(portfolio: Any) -> Optional[tuple[str, ...]]:
 #: Wall time held back from the members' budget for process start-up and for
 #: returning their results, capped at this fraction of the budget.
 _PORTFOLIO_MARGIN_S = 2.0
+#: ``collect_partials``: how long a member told to stop (SIGUSR1) gets to hand
+#: back its last confirmed subsystem before it is killed. It stops at its next
+#: clock check, i.e. when the solve in flight returns: on MIPcc27 dingo (3600 s)
+#: five members cut at 2398.4 s all returned by 2398.7 s; bf2670-001's ICB-n in
+#: under 1 s.
+_COLLECT_WAIT_S = 30.0
 _PORTFOLIO_MARGIN_FRACTION = 0.05
 
 
@@ -4205,6 +4239,8 @@ def _portfolio_child() -> None:
     pin_highs_threads(int(job["highs_threads"]))
     deadline_wall = job["deadline_wall"]
     total = None if deadline_wall is None else max(0.0, deadline_wall - time.time())
+    if job.get("collect_partials") and deadline_wall is not None:
+        _arm_cut_signal(deadline_wall)
     try:
         if job.get("polish") is not None:
             # A post-pass job (_polish_parallel): the answer to polish and its
@@ -4229,6 +4265,59 @@ def _portfolio_child() -> None:
         pickle.dump(out, f)
 
 
+def _arm_cut_signal(deadline_wall: float) -> None:
+    """In a portfolio member: make SIGUSR1 mean "your deadline is now". The
+    handler moves this process's ``time.perf_counter`` to just past the member's
+    deadline, so the filter stops at its next clock check exactly as it does at
+    its own deadline: it returns its last confirmed subsystem (``complete=False``)
+    or raises :class:`TimeoutError` when it has none. Every deadline in the
+    engine is on that clock, so one shift reaches them all; the process is the
+    member's own, so nothing else sees it. Python runs the handler between
+    bytecodes, so a HiGHS solve in flight finishes first (the parent bounds the
+    wait, :data:`_COLLECT_WAIT_S`)."""
+    import signal
+
+    real = time.perf_counter
+    shift = [0.0]
+
+    def clock() -> float:
+        return real() + shift[0]
+
+    def cut(signum: int, frame: Any) -> None:
+        shift[0] = max(0.0, deadline_wall - time.time()) + 1.0
+
+    time.perf_counter = clock
+    signal.signal(signal.SIGUSR1, cut)
+
+
+def _anytime_floor(res: MilpIIS) -> int:
+    """A lower bound on the size of ``res`` after the anytime post-pass
+    (:func:`_polish` on an incomplete answer): that pass changes the set only
+    through :func:`_relax_integrality`, which keeps every row and every bound of
+    a column not held integer, and at most removes an integer column's
+    integrality and its bounds."""
+    ints = set(res.integrality)
+    return len(res.constraints) + sum(1 for j, _ in res.bounds if j not in ints)
+
+
+def _partials_to_polish(res: MilpIIS) -> list[MilpIIS]:
+    """The incomplete member answers whose anytime post-pass could end smaller
+    than ``res`` (the portfolio's complete answer, before its own post-pass,
+    which only shrinks it), smallest floor first. Measured on MIPcc27 dingo
+    (3600 s): the three 3750-element partials took ~320 s each and stayed 3750
+    against 1891; the two 1867-element ones took 12 s and won."""
+    if not res.complete:
+        return []
+    beat = _iis_size(res)
+    seen = {_answer_key(res)}
+    out = []
+    for r in res.fallbacks or []:
+        if not r.complete and _answer_key(r) not in seen and _anytime_floor(r) < beat:
+            seen.add(_answer_key(r))
+            out.append(r)
+    return sorted(out, key=lambda r: (_anytime_floor(r), _iis_size(r)))
+
+
 def _polish_answers_parallel(
     arrays: tuple,
     res: MilpIIS,
@@ -4236,6 +4325,7 @@ def _polish_answers_parallel(
     deadline: float,
     kwargs: dict,
     highs_threads: int = 1,
+    partials: Sequence[MilpIIS] = (),
 ) -> MilpIIS:
     """The post-pass on the portfolio's answer and on each of its alternatives
     (see :func:`_polish_alternatives`) at once, in member processes: the
@@ -4248,10 +4338,13 @@ def _polish_answers_parallel(
     smaller than neither. Returns the smallest result (ties: the portfolio
     answer, then portfolio order); a post-pass that did not return in time
     counts as its unpolished answer, which its member confirmed.
-    ``DISCOPT_IIS_POLISH_PARALLEL=0`` runs them one after another instead."""
+    ``DISCOPT_IIS_POLISH_PARALLEL=0`` runs them one after another instead.
+    ``partials`` (:func:`_partials_to_polish`) get the anytime post-pass
+    alongside, with no ``beat`` (it prunes only after the re-hold move, which
+    an incomplete answer does not get)."""
     alts = list(res.alternatives or [])
-    answers = [res] + alts
-    betas: list[Optional[int]] = [None] + [_iis_size(res)] * len(alts)
+    answers = [res] + alts + list(partials)
+    betas: list[Optional[int]] = [None] + [_iis_size(res)] * len(alts) + [None] * len(partials)
     got = _polish_parallel(
         arrays, answers, betas, n_workers, deadline, kwargs, highs_threads=highs_threads
     )
@@ -4424,6 +4517,7 @@ def _portfolio_iis(
     threads: Optional[int] = None,
     grace_floor: float = 0.0,
     grace_floor_exit: Optional[tuple[float, float]] = None,
+    collect_partials: bool = False,
 ) -> MilpIIS:
     """Run one deletion filter per order in ``portfolio``, each in its own process,
     against one shared budget, and return the smallest complete result.
@@ -4461,6 +4555,10 @@ def _portfolio_iis(
     at ``_GRACE_FLOOR_CAP_S``) after the start, so an early completion does not
     stop members that finish well inside a large budget (see
     :data:`PORTFOLIO_WAITS`). ``0`` disables it.
+    ``collect_partials``: at the cut-off the members still running are sent
+    SIGUSR1 (:func:`_arm_cut_signal`) and get :data:`_COLLECT_WAIT_S` to return
+    their last confirmed subsystem, recorded with outcome ``"cut"``; the rest are
+    then abandoned. Their answers go to ``fallbacks`` like any incomplete one.
     ``grace_floor_exit=(k, c)`` ends the floor at ``t + max(k * t, c)`` once a
     member completes at ``t`` (see :data:`PORTFOLIO_FLOOR_EXITS`).
     """
@@ -4530,6 +4628,7 @@ def _portfolio_iis(
     ]
     cutoff = hard_end
     deaths: list[str] = []
+    graced = cut_sent = False  # a complete answer set the cut-off / members were told to stop
     with tempfile.TemporaryDirectory(prefix="discopt_iis_portfolio_") as tmp:
         try:
             while todo or running:
@@ -4553,6 +4652,7 @@ def _portfolio_iis(
                         result_path=result_path,
                         discopt_dir=_DISCOPT_DIR,
                         highs_threads=member_threads,
+                        collect_partials=collect_partials,
                     )
                     pickle.dump(job, proc.stdin)
                     # Kept open: the member exits on EOF, so it cannot outlive us.
@@ -4563,6 +4663,20 @@ def _portfolio_iis(
                 finished = [i for i, r in running.items() if r[0].poll() is not None]
                 if not finished:
                     if cutoff is not None and time.time() >= cutoff:
+                        if collect_partials and graced and not cut_sent:
+                            # Tell the rest to stop and hand back what they have
+                            # confirmed (see _arm_cut_signal); kill them after a
+                            # bounded wait, never past the budget.
+                            import signal
+
+                            for k, (p, *_) in running.items():
+                                p.send_signal(signal.SIGUSR1)
+                                members[k]["cut_s"] = round(time.time() - wall0, 3)
+                            cut_sent = True
+                            cutoff = time.time() + _COLLECT_WAIT_S
+                            if hard_end is not None:
+                                cutoff = min(cutoff, hard_end)
+                            continue
                         break  # the rest are abandoned below
                     time.sleep(0.02)
                     continue
@@ -4605,9 +4719,12 @@ def _portfolio_iis(
                         continue
                     results[i] = payload
                     members[i].update(
-                        outcome="ok", size=_iis_size(payload), complete=payload.complete
+                        outcome="cut" if "cut_s" in members[i] else "ok",
+                        size=_iis_size(payload),
+                        complete=payload.complete,
                     )
-                    if payload.complete and math.isfinite(grace):
+                    if payload.complete and math.isfinite(grace) and not cut_sent:
+                        graced = True
                         t_done = time.time() - wall0
                         grace_end = wall0 + _grace_cutoff(
                             t_done,
