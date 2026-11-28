@@ -37728,6 +37728,14 @@ _NLP_NOT_STARTED_STATUS = -4
 
 _POUNCE_PARALLEL_EVAL_ENV = "POUNCE_NL_PARALLEL_EVAL"
 
+#: Waves currently inside :func:`_serial_tape_eval_in_wave` that rely on the
+#: serial setting (#2382). Guarded by ``_SERIAL_EVAL_LOCK``.
+_SERIAL_EVAL_WAVES = 0
+#: The variable holds the ``"0"`` these waves set (not a user value). Stays
+#: ``True`` after a failed removal so the next wave reclaims the leftover.
+_SERIAL_EVAL_SET = False
+_SERIAL_EVAL_LOCK = threading.Lock()
+
 
 @contextlib.contextmanager
 def _serial_tape_eval_in_wave():
@@ -37749,21 +37757,51 @@ def _serial_tape_eval_in_wave():
     busy with whole instances -- and pounce documents the serial and parallel
     walks as bit-identical (``nl_reader.rs``, ``hess_flat_parallel``), so this
     changes no number, only which thread computes it. pounce reads the variable
-    per evaluation; it is set only for the wave, while no other discopt thread
-    is evaluating, and restored afterwards. A value the user already set is
-    left alone: it is pounce's own measurement lever.
+    per evaluation; it is set while at least one wave runs and removed when the
+    last one exits. A value the user already set is left alone: it is pounce's
+    own measurement lever.
+
+    Overlapping waves (two threads solving at once) share the setting through a
+    reference count under ``_SERIAL_EVAL_LOCK`` (#2382): the first wave decides
+    whether the variable is the user's and sets it if not, later waves join, and
+    the last to exit removes it -- so one wave's exit never drops the setting
+    under another still running. The variable stays process-wide (not a
+    per-problem option) so another thread evaluating a tape during a batch is
+    protected too. A wave is counted only after its write succeeded (an
+    ``OSError`` from ``putenv`` leaves no count and no setting), and
+    ``_SERIAL_EVAL_SET`` survives a failed removal so the next wave recognises
+    the leftover ``"0"`` as its own; that claim is dropped if, with no wave
+    running, the variable no longer reads ``"0"`` (the caller replaced or
+    cleared it).
 
     The real fix is upstream (pounce should not hold the GIL and a borrow across
     a nested ``par_iter``); this keeps discopt's waves off that path meanwhile.
     """
-    if _POUNCE_PARALLEL_EVAL_ENV in os.environ:
+    global _SERIAL_EVAL_WAVES, _SERIAL_EVAL_SET
+    with _SERIAL_EVAL_LOCK:
+        if (
+            _SERIAL_EVAL_WAVES == 0
+            and _SERIAL_EVAL_SET
+            and os.environ.get(_POUNCE_PARALLEL_EVAL_ENV) != "0"
+        ):
+            _SERIAL_EVAL_SET = False  # the caller changed the leftover value
+        joined = _SERIAL_EVAL_SET or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
+        if joined:
+            if not _SERIAL_EVAL_SET:
+                os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"  # may raise: nothing counted yet
+                _SERIAL_EVAL_SET = True
+            _SERIAL_EVAL_WAVES += 1
+    if not joined:
         yield
         return
-    os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
     try:
         yield
     finally:
-        os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
+        with _SERIAL_EVAL_LOCK:
+            _SERIAL_EVAL_WAVES -= 1
+            if _SERIAL_EVAL_WAVES == 0:
+                os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
+                _SERIAL_EVAL_SET = False
 
 
 def _solve_nlp_batch_by_deadline(
