@@ -50,6 +50,7 @@ def slow(arrays, **kw):
     return M.MilpIIS(constraints=[0, 1, 2], bounds=[(0, "lower"), (0, "upper")],
                      integrality=[0], complete=False, proven_irreducible=False)
 M._milp_iis_arrays = slow
+time.sleep(3.0)  # slow to start: the cut-off comes before the handler is armed
 M._portfolio_child()
 """
 

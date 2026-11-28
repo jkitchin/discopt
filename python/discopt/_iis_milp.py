@@ -4241,6 +4241,10 @@ def _portfolio_child() -> None:
     total = None if deadline_wall is None else max(0.0, deadline_wall - time.time())
     if job.get("collect_partials") and deadline_wall is not None:
         _arm_cut_signal(deadline_wall)
+        # Only now may the parent signal us: SIGUSR1's default action ends the
+        # process, so a cut sent while we were still importing would kill the
+        # member it means to collect from (seen in CI: a member "died").
+        open(job["result_path"] + ".armed", "wb").close()
     try:
         if job.get("polish") is not None:
             # A post-pass job (_polish_parallel): the answer to polish and its
@@ -4633,7 +4637,12 @@ def _portfolio_iis(
         try:
             while todo or running:
                 now = time.time()
-                while todo and len(running) < n_workers and (cutoff is None or now < cutoff):
+                while (
+                    todo
+                    and len(running) < n_workers
+                    and (cutoff is None or now < cutoff)
+                    and not cut_sent
+                ):
                     i = todo.pop(0)
                     result_path = os.path.join(tmp, f"member{i}.pkl")
                     err = open(os.path.join(tmp, f"member{i}.err"), "w+b")
@@ -4662,21 +4671,31 @@ def _portfolio_iis(
                     break
                 finished = [i for i, r in running.items() if r[0].poll() is not None]
                 if not finished:
-                    if cutoff is not None and time.time() >= cutoff:
-                        if collect_partials and graced and not cut_sent:
-                            # Tell the rest to stop and hand back what they have
-                            # confirmed (see _arm_cut_signal); kill them after a
-                            # bounded wait, never past the budget.
-                            import signal
+                    now = time.time()
+                    if (
+                        collect_partials
+                        and graced
+                        and not cut_sent
+                        and cutoff is not None
+                        and now >= cutoff
+                    ):
+                        # Tell the rest to stop and hand back what they have
+                        # confirmed (see _arm_cut_signal); kill them after a
+                        # bounded wait, never past the budget.
+                        cut_sent = True
+                        cutoff = now + _COLLECT_WAIT_S
+                        if hard_end is not None:
+                            cutoff = min(cutoff, hard_end)
+                    if cut_sent:
+                        import signal
 
-                            for k, (p, *_) in running.items():
+                        # Only members that have armed the handler; one still
+                        # starting up is signalled once it has.
+                        for k, (p, _, rpath, _) in running.items():
+                            if "cut_s" not in members[k] and os.path.exists(rpath + ".armed"):
                                 p.send_signal(signal.SIGUSR1)
                                 members[k]["cut_s"] = round(time.time() - wall0, 3)
-                            cut_sent = True
-                            cutoff = time.time() + _COLLECT_WAIT_S
-                            if hard_end is not None:
-                                cutoff = min(cutoff, hard_end)
-                            continue
+                    if cutoff is not None and time.time() >= cutoff:
                         break  # the rest are abandoned below
                     time.sleep(0.02)
                     continue
