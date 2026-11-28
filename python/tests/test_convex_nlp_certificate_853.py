@@ -72,6 +72,8 @@ def test_neglog_interior_stall_not_false_optimal(solver):
     """The exact #853 reproduction: ub=1e12 must NOT be certified optimal at the
     interior stall point. Before the fix: status=optimal, gap_certified=True,
     obj~-18.99, bound~-18.99 (crossing the true opt -27.63)."""
+    if solver == "ipopt":
+        pytest.importorskip("cyipopt")  # #2384
     r = _neglog(1e12).solve(nlp_solver=solver)
     _assert_sound("ub=1e12", r, -math.log(1e12))
     _assert_no_certificate("ub=1e12", r, -math.log(1e12))
@@ -160,6 +162,8 @@ def _assert_no_certificate(name: str, r, opt: float) -> None:
 def test_neglog_default_box_not_false_optimal(solver):
     """``min -log(x), x >= 1`` with NO declared ub (default box 9.999e19). Before the
     fix: optimal, gap_certified=True, obj=bound=-18.97 vs box optimum -46.05."""
+    if solver == "ipopt":
+        pytest.importorskip("cyipopt")  # #2384
     m = dm.Model("neg_log_default")
     x = m.continuous("x", lb=1.0)
     m.minimize(-dm.log(x))
