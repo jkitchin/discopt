@@ -106,6 +106,20 @@ def _repair_inputs(m, s, lam):
     return (f_s, c_s, gf, jac, lam_r, s, lo, hi, cl, cu, g, err, s_mag, 2 * mm + 2)
 
 
+def _probe_for(m):
+    ev = S._make_evaluator(m)
+
+    def probe(p):
+        return (
+            float(ev.evaluate_objective(p)),
+            np.asarray(ev.evaluate_constraints(p), dtype=np.float64),
+            np.asarray(ev.evaluate_gradient(p), dtype=np.float64),
+            S._cert_jacobian(ev, p, ev.n_constraints, ev.n_variables),
+        )
+
+    return probe
+
+
 def test_plain_tangent_bound_is_minus_inf_on_the_family():
     """The probe fires: on the family's KKT point the unrepaired tangent bound is
     ``-inf`` (so the finite bound above comes from the repair)."""
@@ -205,3 +219,70 @@ def test_retry_drops_a_pivot_that_would_flip_sign(caplog):
     bound = S._exact_free_repair_bound(*_repair_inputs(m, [to, uo, wo], lam))
     assert np.isfinite(bound), [r.getMessage() for r in caplog.records]
     assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)
+
+
+def _curved(a: float, b: float, c: float, p: float, k: int = 1):
+    """``min -t + (u - a)^2 + (w - b)^2`` s.t. ``c t - u - w <= 0``, ``u + w <= p``:
+    three free columns, two rows. ``u - w`` is held by curvature alone, so no
+    multiplier zeroes its slope; a curvature support must."""
+    assert p < a + b + 1.0 / c
+    m = dm.Model("curved2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf, shape=(k,))
+    u = m.continuous("u", lb=-np.inf, ub=np.inf, shape=(k,))
+    w = m.continuous("w", lb=-np.inf, ub=np.inf, shape=(k,))
+    for i in range(k):
+        m.subject_to(c * t[i] - u[i] - w[i] <= 0)
+        m.subject_to(u[i] + w[i] <= p)
+    m.minimize(sum(-t[i] + (u[i] - a) ** 2 + (w[i] - b) ** 2 for i in range(k)))
+    uo, wo = (p + a - b) / 2.0, (p - a + b) / 2.0
+    opt = -p / c + (uo - a) ** 2 + (wo - b) ** 2
+    lam = np.array([1.0 / c, 1.0 / c - 2.0 * (uo - a)])
+    return m, k * opt, np.array([p / c, uo, wo]), lam
+
+
+def test_curvature_support_certifies_a_curvature_held_direction():
+    """Rows alone leave ``u - w`` with a rounding-size slope toward an infinite
+    side; with the evaluator's probe the support weights zero it exactly."""
+    m, opt, x, lam = _curved(0.7, 0.1, 0.1, 0.3)
+    # Rounding-size noise on the point, as an IPM leaves it.
+    x = x + np.array([0.0, 3e-13, -2e-13])
+    args = _repair_inputs(m, x, lam)
+    assert S._exact_free_repair_bound(*args) == -np.inf  # rows alone cannot
+    bound = S._exact_free_repair_bound(*args, _probe_for(m))
+    assert np.isfinite(bound)
+    assert opt - 1e-9 * (1 + abs(opt)) <= bound <= opt + 1e-12 * (1 + abs(opt)), (bound, opt)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_curvature_supports_never_exceed_the_optimum(seed):
+    """Soundness of the support combination on the class: random support points
+    and multipliers, near KKT and far from it."""
+    rng = np.random.default_rng(1000 + seed)
+    a = rng.uniform(0.5, 2.0)
+    b = rng.uniform(-1.0, 0.4)
+    c = float(rng.choice([0.1, 0.3, 1.0 / 3.0, 0.7, 1.3]))
+    p = rng.uniform(-1.0, a + b)
+    m, opt, x, lam = _curved(a, b, c, p)
+    scale = float(rng.choice([0.0, 1e-12, 1e-6, 1e-2, 1.0]))
+    s = x + scale * rng.standard_normal(3)
+    lam_p = np.abs(lam * (1.0 + scale * rng.standard_normal(2))) + 1e-3 * scale
+    bound = S._exact_free_repair_bound(*_repair_inputs(m, s, lam_p), _probe_for(m))
+    if scale <= 1e-12:
+        assert np.isfinite(bound), (seed, bound)
+    assert bound <= opt + 1e-12 * (1.0 + abs(opt)), (seed, bound, opt)
+    if scale <= 1e-12:
+        assert bound >= opt - 1e-8 * (1.0 + abs(opt)), (seed, bound, opt)
+
+
+def test_curvature_end_to_end(monkeypatch):
+    """The whole convex route on the curvature-held family: off withholds,
+    on certifies at the closed-form optimum."""
+    m, opt, _, _ = _curved(0.7, 0.1, 0.1, 0.3, k=3)
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "0")
+    off = m.solve(time_limit=60)
+    assert off.bound is None or off.bound <= opt + 1e-9
+    m, opt, _, _ = _curved(0.7, 0.1, 0.1, 0.3, k=3)
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "1")
+    r = m.solve(time_limit=60)
+    assert r.bound is not None and r.bound <= opt + 1e-9, (r.status, r.bound, opt)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.objective)
