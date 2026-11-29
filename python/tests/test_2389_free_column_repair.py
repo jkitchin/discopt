@@ -183,3 +183,25 @@ def test_end_to_end_certifies_with_the_flag(monkeypatch):
     assert r.bound is not None and r.bound <= opt + 1e-9, (r.status, r.bound, opt)
     assert r.objective >= opt - 1e-9
     assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.objective)
+
+
+def test_retry_drops_a_pivot_that_would_flip_sign(caplog):
+    """An IPM leaves ~1e-12 on inactive rows, which makes them adjustable pivots;
+    the exact solve can then need a negative multiplier on a ``<=`` row (measured
+    on arki0011). The repair must drop that row and re-choose, not give up."""
+    a, b, c, p, q = ARGS
+    m = dm.Model("retry2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf)
+    u = m.continuous("u", lb=-np.inf, ub=np.inf)
+    w = m.continuous("w", lb=-np.inf, ub=np.inf)
+    m.subject_to(u + w <= 50.0)  # inactive; first, so the core picks it
+    m.subject_to(c * t - u - w <= 0)
+    m.subject_to(u + w <= p)
+    m.subject_to(u - w <= q)
+    m.minimize(-t + (u - a) ** 2 + (w - b) ** 2)
+    _, opt, (to, uo, wo) = _family(*ARGS)
+    lam = np.concatenate([[1e-12], _kkt(a, b, c, uo, wo)])
+    caplog.set_level("DEBUG", logger="discopt.solver")
+    bound = S._exact_free_repair_bound(*_repair_inputs(m, [to, uo, wo], lam))
+    assert np.isfinite(bound), [r.getMessage() for r in caplog.records]
+    assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)

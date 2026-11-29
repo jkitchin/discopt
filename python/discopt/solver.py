@@ -27228,6 +27228,7 @@ def _free_repair_enabled() -> bool:
 
 
 _FREE_REPAIR_CORE_MAX = 200  # largest cycle core solved by dense exact elimination
+_FREE_REPAIR_RETRIES = 20  # pivot re-choices after a forbidden-sign multiplier
 
 
 def _solve_core(core_cols, core_rows, exact_slope, csc, delta) -> set:
@@ -27397,67 +27398,7 @@ def _exact_free_repair_bound(
     _INF = 1e19
     lo_fin = np.asarray(cl, dtype=np.float64) > -_INF
     hi_fin = np.asarray(cu, dtype=np.float64) < _INF
-    adjustable = (lo_fin & hi_fin) | (lam_r != 0.0)
 
-    # --- pivot assignment by singleton peeling ---
-    col_rows: dict[int, set[int]] = {}
-    row_cols: dict[int, set[int]] = {}
-    for j in F.tolist():
-        rows = csc.indices[csc.indptr[j] : csc.indptr[j + 1]]
-        rows = rows[adjustable[rows]].tolist()
-        col_rows[j] = set(rows)
-        for r in rows:
-            row_cols.setdefault(r, set()).add(j)
-    remaining = set(col_rows)
-    col_q = deque(j for j in remaining if len(col_rows[j]) == 1)
-    row_q = deque(r for r, cs in row_cols.items() if len(cs) == 1)
-
-    def _drop_col(j: int) -> None:
-        remaining.discard(j)
-        for r in col_rows.pop(j, set()):
-            rc = row_cols.get(r)
-            if rc is not None:
-                rc.discard(j)
-                if len(rc) == 1:
-                    row_q.append(r)
-
-    def _drop_row(r: int) -> None:
-        for j in row_cols.pop(r, set()):
-            cr = col_rows.get(j)
-            if cr is not None:
-                cr.discard(r)
-                if len(cr) == 1:
-                    col_q.append(j)
-
-    forward: list[tuple[int, int]] = []
-    backward: list[tuple[int, int]] = []
-    while col_q or row_q:
-        if col_q:
-            j = col_q.popleft()
-            if j not in remaining or len(col_rows[j]) != 1:
-                continue
-            r = next(iter(col_rows[j]))
-            forward.append((j, r))
-            _drop_col(j)
-            _drop_row(r)
-        else:
-            r = row_q.popleft()
-            rc = row_cols.get(r)
-            if rc is None or len(rc) != 1:
-                continue
-            j = next(iter(rc))
-            backward.append((j, r))
-            _drop_row(r)
-            _drop_col(j)
-    core_cols = sorted(j for j in remaining if col_rows.get(j))
-    core_rows = sorted({r for j in core_cols for r in col_rows[j]})
-    if len(core_cols) > _FREE_REPAIR_CORE_MAX:
-        core_cols, core_rows = [], []
-    if not (forward or backward or core_cols):
-        _free_repair_declined("no pivot found", far=int(F.size))
-        return float(-np.inf)
-
-    # --- exact solve ---
     delta: dict[int, Fraction] = {}
 
     def _exact_slope(j: int, piv: int = -1) -> tuple[Fraction, Fraction]:
@@ -27477,24 +27418,114 @@ def _exact_free_repair_bound(
                     q += coef * a
         return q, a_piv
 
-    def _solve_pair(j: int, r: int) -> None:
-        delta[r] = Fraction(0)
-        res, a_piv = _exact_slope(j, r)
-        if a_piv == 0:
-            raise RuntimeError(f"#2389 repair: pivot row {r} has no entry in column {j}")
-        delta[r] = -res / a_piv
+    def _attempt(adjustable: np.ndarray):
+        """Assign pivots among the ``adjustable`` rows and solve exactly. Returns
+        ``(delta, repaired columns, pivot rows whose lam' has a forbidden sign)``,
+        or ``(None, ..)`` when no pivot exists."""
+        # --- pivot assignment by singleton peeling ---
+        col_rows: dict[int, set[int]] = {}
+        row_cols: dict[int, set[int]] = {}
+        for j in F.tolist():
+            rows = csc.indices[csc.indptr[j] : csc.indptr[j + 1]]
+            rows = rows[adjustable[rows]].tolist()
+            col_rows[j] = set(rows)
+            for r in rows:
+                row_cols.setdefault(r, set()).add(j)
+        remaining = set(col_rows)
+        col_q = deque(j for j in remaining if len(col_rows[j]) == 1)
+        row_q = deque(r for r, cs in row_cols.items() if len(cs) == 1)
 
-    # Forward pairs, then the core (whose columns touch no backward row), then the
-    # backward pairs in reverse peel order; see the docstring for why each equation
-    # only involves rows already solved or its own pivot.
-    for j, r in forward:
-        _solve_pair(j, r)
-    repaired = {j for j, _r in forward} | {j for j, _r in backward}
-    if core_cols:
-        repaired |= _solve_core(core_cols, core_rows, _exact_slope, csc, delta)
-    for j, r in backward[::-1]:
-        _solve_pair(j, r)
+        def _drop_col(j: int) -> None:
+            remaining.discard(j)
+            for r in col_rows.pop(j, set()):
+                rc = row_cols.get(r)
+                if rc is not None:
+                    rc.discard(j)
+                    if len(rc) == 1:
+                        row_q.append(r)
 
+        def _drop_row(r: int) -> None:
+            for j in row_cols.pop(r, set()):
+                cr = col_rows.get(j)
+                if cr is not None:
+                    cr.discard(r)
+                    if len(cr) == 1:
+                        col_q.append(j)
+
+        forward: list[tuple[int, int]] = []
+        backward: list[tuple[int, int]] = []
+        while col_q or row_q:
+            if col_q:
+                j = col_q.popleft()
+                if j not in remaining or len(col_rows[j]) != 1:
+                    continue
+                r = next(iter(col_rows[j]))
+                forward.append((j, r))
+                _drop_col(j)
+                _drop_row(r)
+            else:
+                r = row_q.popleft()
+                rc = row_cols.get(r)
+                if rc is None or len(rc) != 1:
+                    continue
+                j = next(iter(rc))
+                backward.append((j, r))
+                _drop_row(r)
+                _drop_col(j)
+        core_cols = sorted(j for j in remaining if col_rows.get(j))
+        core_rows = sorted({r for j in core_cols for r in col_rows[j]})
+        if len(core_cols) > _FREE_REPAIR_CORE_MAX:
+            core_cols, core_rows = [], []
+        if not (forward or backward or core_cols):
+            return None, set(), set()
+
+        # --- exact solve ---
+        delta.clear()
+
+        def _solve_pair(j: int, r: int) -> None:
+            delta[r] = Fraction(0)
+            res, a_piv = _exact_slope(j, r)
+            if a_piv == 0:
+                raise RuntimeError(f"#2389 repair: pivot row {r} has no entry in column {j}")
+            delta[r] = -res / a_piv
+
+        # Forward pairs, then the core (whose columns touch no backward row), then the
+        # backward pairs in reverse peel order; see the docstring for why each equation
+        # only involves rows already solved or its own pivot.
+        for j, r in forward:
+            _solve_pair(j, r)
+        repaired = {j for j, _r in forward} | {j for j, _r in backward}
+        if core_cols:
+            repaired |= _solve_core(core_cols, core_rows, _exact_slope, csc, delta)
+        for j, r in backward[::-1]:
+            _solve_pair(j, r)
+
+        bad = set()
+        for r, d in delta.items():
+            lp = Fraction(float(lam_r[r])) + d
+            if (lp > 0 and not hi_fin[r]) or (lp < 0 and not lo_fin[r]):
+                bad.add(r)  # this pivot would need a dual-infeasible sign
+        return delta, repaired, bad
+
+    # A pivot whose exact multiplier would need the sign its row forbids (an IPM's
+    # 1e-10 residue on an inactive one-sided row, pushed past zero; measured on
+    # arki0011) is taken out of the adjustable set and the pivots re-chosen. Each
+    # retry removes at least one row, so this terminates; it is capped for cost.
+    adjustable = (lo_fin & hi_fin) | (lam_r != 0.0)
+    for _attempt_no in range(_FREE_REPAIR_RETRIES):
+        delta_a, repaired, bad = _attempt(adjustable)
+        if delta_a is None:
+            _free_repair_declined("no pivot found", far=int(F.size), attempt=_attempt_no)
+            return float(-np.inf)
+        if not bad:
+            break
+        adjustable = adjustable.copy()
+        adjustable[list(bad)] = False
+    else:
+        _free_repair_declined(
+            "dual-infeasible sign needed", rows=len(bad), attempts=_FREE_REPAIR_RETRIES
+        )
+        return float(-np.inf)
     lam_p: dict[int, Fraction] = {}
     for r in np.flatnonzero(lam_r != 0.0).tolist():
         lam_p[r] = Fraction(float(lam_r[r]))
@@ -27502,8 +27533,7 @@ def _exact_free_repair_bound(
         lam_p[r] = lam_p.get(r, Fraction(0)) + d
     for r, lp in lam_p.items():
         if (lp > 0 and not hi_fin[r]) or (lp < 0 and not lo_fin[r]):
-            _free_repair_declined("dual-infeasible sign needed", row=r, lam=float(lp))
-            return float(-np.inf)  # the repair would need a dual-infeasible sign
+            raise RuntimeError(f"#2389 repair: row {r} kept a dual-infeasible lam {float(lp)}")
 
     # --- exact bound over the touched columns ---
     touched: set[int] = set(F.tolist())
