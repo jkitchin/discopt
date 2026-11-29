@@ -27474,6 +27474,15 @@ def _exact_free_repair_bound(
                 _drop_col(j)
         core_cols = sorted(j for j in remaining if col_rows.get(j))
         core_rows = sorted({r for j in core_cols for r in col_rows[j]})
+        logger.debug(
+            "#2389 repair peel: far=%d forward=%d backward=%d core=%dx%d unpivotable=%d",
+            F.size,
+            len(forward),
+            len(backward),
+            len(core_cols),
+            len(core_rows),
+            len(remaining) - len(core_cols),
+        )
         if len(core_cols) > _FREE_REPAIR_CORE_MAX:
             core_cols, core_rows = [], []
         if not (forward or backward or core_cols):
