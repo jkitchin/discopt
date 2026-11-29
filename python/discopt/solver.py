@@ -27227,49 +27227,107 @@ def _free_repair_enabled() -> bool:
     )
 
 
-_FREE_REPAIR_CORE_MAX = 200  # largest cycle core solved by dense exact elimination
+_FREE_REPAIR_CORE_MAX = 5000  # largest core block solved by exact sparse elimination
 _FREE_REPAIR_RETRIES = 20  # pivot re-choices after a forbidden-sign unknown
 _FREE_REPAIR_MAX_SUPPORTS = 5000  # curvature supports per repair (one probe each)
 
 
+def _core_blocks(core_cols, col_u) -> list:
+    """Connected components of the core's column/unknown incidence (#2389), as
+    ``(sorted columns, sorted unknowns)`` pairs, largest last."""
+    parent: dict = {}
+
+    def find(a):
+        while parent.setdefault(a, a) != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for j in core_cols:
+        for u in col_u[j]:
+            ra, rb = find(("c", j)), find(("u", u))
+            if ra != rb:
+                parent[ra] = rb
+    groups: dict = {}
+    for j in core_cols:
+        cols, unks = groups.setdefault(find(("c", j)), (set(), set()))
+        cols.add(j)
+        unks.update(col_u[j])
+    out = [(sorted(c), sorted(u)) for c, u in groups.values()]
+    out.sort(key=lambda b: len(b[0]))
+    return out
+
+
 def _solve_core(core_cols, core_unks, slope_fn, coef_fn, vals) -> set:
-    """Exact Gauss-Jordan on the cycle core left by singleton peeling (#2389).
+    """Exact sparse elimination on one block of the core left by peeling (#2389).
 
     Unknowns are ``vals[u]`` for ``u`` in ``core_unks`` (absent from ``vals`` on
     entry); equations ``slope_j + sum_u vals_u coef(u, j) = 0`` for ``j`` in
-    ``core_cols``. Underdetermined unknowns are set to 0. An equation the system
-    cannot satisfy is left unsolved: its column keeps a non-zero exact slope, which
-    the caller then evaluates (``-inf`` if it faces an infinite side). Returns the
+    ``core_cols``, held as sparse ``Fraction`` rows. Pivots: the equation with the
+    fewest entries, and in it, among the entries within a factor 10 of its largest
+    magnitude, the unknown in the fewest other equations (Markowitz with threshold
+    pivoting; any non-zero pivot is exact, but a tiny one makes the multiplier huge,
+    and a huge change flips signs the certificate needs: arki0011, -8.2).
+    Unknowns never pivoted are 0. An equation left with no entries and a non-zero
+    right-hand side is unsolved: its column keeps a non-zero exact slope, which the
+    caller then evaluates (``-inf`` if it faces an infinite side). Returns the
     columns whose equations hold exactly. Writes the solved ``vals`` entries.
     """
-    nu = len(core_unks)
-    eqs: list[list] = []
-    for j in core_cols:
+    in_block = set(core_unks)
+    rows: list[dict] = []
+    rhs: list = []
+    where: dict = {}
+    for e, j in enumerate(core_cols):
         res, _ = slope_fn(j)
-        row = [coef_fn(u, j) for u in core_unks] + [-res]
-        eqs.append(row)
-    pivots: list[tuple[int, int]] = []  # (equation, unknown)
-    used = [False] * len(eqs)
-    for k in range(nu):
-        p = next((i for i in range(len(eqs)) if not used[i] and eqs[i][k] != 0), None)
-        if p is None:
+        row = {}
+        for u in in_block:
+            c = coef_fn(u, j)
+            if c:
+                row[u] = c
+                where.setdefault(u, set()).add(e)
+        rows.append(row)
+        rhs.append(-res)
+    active = set(range(len(rows)))
+    pivots: list[tuple[int, int]] = []
+    ok_eq: set[int] = set()
+    while active:
+        e = min(active, key=lambda i: len(rows[i]))
+        active.discard(e)
+        row = rows[e]
+        if not row:
+            if rhs[e] == 0:
+                ok_eq.add(e)
             continue
-        used[p] = True
-        piv = eqs[p][k]
-        eqs[p] = [v / piv for v in eqs[p]]
-        for i in range(len(eqs)):
-            if i != p and eqs[i][k] != 0:
-                fac = eqs[i][k]
-                eqs[i] = [a - fac * b for a, b in zip(eqs[i], eqs[p])]
-        pivots.append((p, k))
-    for p, k in pivots:
-        # Reduced row: x_k + sum(free unknowns, all 0) = rhs.
-        vals[core_unks[k]] = eqs[p][nu]
-    ok = set()
-    for i, j in enumerate(core_cols):
-        if used[i] or eqs[i][nu] == 0:
-            ok.add(j)
-    return ok
+        big = max(abs(float(c)) for c in row.values())
+        cands = [u for u, c in row.items() if abs(float(c)) >= 0.1 * big]
+        u = min(cands, key=lambda v: len(where.get(v, ())))
+        a = row[u]
+        for f in list(where.get(u, ())):
+            if f == e or f not in active:
+                continue
+            fac = rows[f][u] / a
+            rf = rows[f]
+            for v, c in row.items():
+                nv = rf.get(v, 0) - fac * c
+                if nv:
+                    if v not in rf:
+                        where.setdefault(v, set()).add(f)
+                    rf[v] = nv
+                elif v in rf:
+                    del rf[v]
+                    where[v].discard(f)
+            rhs[f] -= fac * rhs[e]
+        for v in row:
+            where[v].discard(e)
+        pivots.append((e, u))
+        ok_eq.add(e)
+    for e, u in reversed(pivots):
+        acc = rhs[e]
+        for v, c in rows[e].items():
+            if v != u:
+                acc -= c * vals.get(v, 0)
+        vals[u] = acc / rows[e][u]
+    return {core_cols[e] for e in ok_eq}
 
 
 def _free_repair_declined(reason: str, **info) -> None:
@@ -27491,8 +27549,8 @@ def _exact_free_repair_bound(
                 if q:
                     coefs[i] = q
             cj = coefs.get(j, Fraction(0))
-            if cj == 0 or (need_sign != 0 and (cj > 0) != (need_sign > 0)):
-                continue  # no curvature here, or the weight would have to be negative
+            if cj == 0:
+                continue  # no curvature in this column's own direction here
             uid = m + len(supports)
             val = Fraction(float(f_k))
             vmag = abs(float(f_k))
@@ -27506,7 +27564,9 @@ def _exact_free_repair_bound(
             emag = float(np.abs(s_k) @ kmag)
             supports.append({"j": j, "value": val, "mag": vmag + emag})
             _register(uid, coefs)
-            return
+            # Both signs are registered: the weight must be >= 0, and which side
+            # cancels the slope is known only after the others are solved. A
+            # wrong-signed one is dropped by the retry, leaving its mirror.
 
     vals: dict[int, Fraction] = {}
 
@@ -27591,10 +27651,19 @@ def _exact_free_repair_bound(
             len(core_unks),
             len(remaining) - len(core_cols),
         )
-        if len(core_cols) > _FREE_REPAIR_CORE_MAX:
-            core_cols, core_unks = [], []
+        # The core splits into independent blocks (no shared unknown, so no shared
+        # equation term); each is solved on its own, and only a block above the cap
+        # is skipped (its columns stay unsolved and are evaluated as they are).
+        blocks = _core_blocks(core_cols, col_u)
+        blocks = [b for b in blocks if len(b[0]) <= _FREE_REPAIR_CORE_MAX]
+        if blocks:
+            logger.debug(
+                "#2389 repair core blocks: %d, largest %d columns",
+                len(blocks),
+                max(len(b[0]) for b in blocks),
+            )
         vals.clear()
-        if not (forward or backward or core_cols):
+        if not (forward or backward or blocks):
             return False, set(), set()
 
         def _solve_pair(j: int, u: int) -> None:
@@ -27610,8 +27679,8 @@ def _exact_free_repair_bound(
         for j, u in forward:
             _solve_pair(j, u)
         solved = {j for j, _u in forward} | {j for j, _u in backward}
-        if core_cols:
-            solved |= _solve_core(core_cols, core_unks, _slope, _coef, vals)
+        for b_cols, b_unks in blocks:
+            solved |= _solve_core(b_cols, b_unks, _slope, _coef, vals)
         for j, u in backward[::-1]:
             _solve_pair(j, u)
         bad = set()
@@ -27626,24 +27695,30 @@ def _exact_free_repair_bound(
                 bad.add(u)
         return True, solved, bad
 
-    def _solve(allowed: set) -> tuple[bool, set]:
-        for attempt in range(_FREE_REPAIR_RETRIES):
+    def _solve(allowed: set, retries: int = _FREE_REPAIR_RETRIES) -> tuple[bool, set]:
+        for attempt in range(retries):
             any_piv, solved, bad = _attempt(allowed)
             if not any_piv:
                 return False, set()
             if not bad:
                 return True, solved
             allowed = allowed - bad
-        _free_repair_declined("forbidden sign persists", attempts=_FREE_REPAIR_RETRIES)
+        _free_repair_declined("forbidden sign persists", attempts=retries)
         return False, set()
 
-    ok, solved = _solve(set(unk_coef))
+    # Rows alone, once: when they fall short (rank: arki0011's rows span 2,640 of
+    # its 2,896 far columns) re-choosing pivots cannot help, so the sign retries
+    # are spent on the system with curvature supports instead.
+    ok, solved = _solve(set(unk_coef), retries=1 if probe is not None else _FREE_REPAIR_RETRIES)
     if not ok:
         vals.clear()
     supported: set[int] = set()
     for _round in range(3):
         left = [j for j in F_list if j not in solved and _slope(j)[0] != 0]
-        new_cols = [j for j in left if j not in supported]
+        # Once rows alone fail, every far column gets supports at once: a column
+        # zero now can need one after the others move (measured on arki0011: three
+        # growing rounds of leftover-only supports still left 2,212 columns).
+        new_cols = [j for j in (F_list if left else []) if j not in supported]
         if not new_cols or probe is None:
             break
         # Columns the unknowns so far cannot zero: add a curvature support for each,
