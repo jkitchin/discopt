@@ -502,7 +502,7 @@ def test_proof_box_memo_sees_an_in_place_row_swap(monkeypatch):
     m.subject_to(t <= 10.0)
     m.subject_to(x - t <= 0.0)
     first = proof_box(m, {})
-    assert first[1][1] <= 10.0 + 1e-3
+    assert first[1][1] <= 10.0 + 2e-3  # 1e-4 relative row slack plus the widening
     from discopt.modeling.core import Constraint
 
     old = m._constraints[0]
@@ -539,6 +539,51 @@ def test_certificate_refuses_a_point_outside_the_proof_box(monkeypatch):
     plain = _chem()
     classify_model(plain, use_certificate=True)
     assert certificate_region(plain, n) is None
+
+
+def _rowtol_model():
+    m = dm.Model("rowtol")
+    x = [m.continuous(f"x{i}", lb=0.0) for i in range(4)]
+    m.subject_to(1e-3 * x[0] <= 1e-3)  # x0 <= 1, coefficient 1e-3
+    m.subject_to(x[1] - 1e-3 * x[0] <= 0.0)  # chain: x1 <= x0 / 1000
+    m.subject_to(1e3 * x[2] + x[3] == 2.0)  # equality with a large coefficient
+    return m
+
+
+def _rowtol_points(rng, eps, n):
+    """Points violating each row by up to ``eps`` and the bounds by at most 1e-9."""
+    for _ in range(n):
+        x0 = (1e-3 + eps * rng.random()) / 1e-3
+        x1 = 1e-3 * x0 + eps * rng.random()
+        x2 = rng.uniform(0.0, (2.0 + eps) / 1e3)
+        x3 = 2.0 - 1e3 * x2 + eps * rng.uniform(-1, 1)
+        yield np.array([x0, x1, x2, max(x3, -1e-9)])
+
+
+def test_proof_box_contains_points_that_violate_rows_slightly(monkeypatch):
+    """PR #2390 review: a point violating ``a.x <= b`` by ``eps`` can sit
+    ``eps / |a_j|`` past an FBBT bound, more after a chain of rows. With
+    ``eps = 1e-7`` and ``|a_j| = 1e-3`` on a bound of 1 that is 1e-4, a hundred
+    times the 1e-6 variable-space widening. The rows are propagated with
+    ``ROW_SLACK``, so every such point is inside the box; with the slack set to 0
+    some fall outside, which shows the probe can fail."""
+    import discopt._relax.convexity.termwise as T
+
+    monkeypatch.setenv(FLAG, "1")
+    eps = 1e-7
+    lo, hi = proof_box(_rowtol_model(), {})
+    inside = 0
+    for pt in _rowtol_points(np.random.default_rng(3), eps, 4000):
+        assert np.all(pt >= lo) and np.all(pt <= hi), (pt, lo, hi)
+        inside += 1
+    assert inside == 4000
+    monkeypatch.setattr(T, "ROW_SLACK", 0.0)
+    lo0, hi0 = proof_box(_rowtol_model(), {})
+    outside = sum(
+        not (np.all(pt >= lo0) and np.all(pt <= hi0))
+        for pt in _rowtol_points(np.random.default_rng(3), eps, 4000)
+    )
+    assert outside > 0
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -63,12 +63,15 @@ tolerance or subdivision, and the answer is "proved" or "no answer". The premise
 (``R > 0``, ``q > 0``, ``b != 0``, ``p > 0``, ``q_j > 0``) are decided by exact
 endpoint tests over the box. The box is the declared box tightened by exact FBBT
 over the model's *linear* rows (outward-rounded to floats), then widened outward
-by :data:`PROOF_BOX_WIDEN`. Linear rows only, so the box contains every point that
-satisfies the linear rows, which every LP relaxation point does: the relaxation's
+by :data:`PROOF_BOX_WIDEN`. Linear rows only, each relaxed by :data:`ROW_SLACK` in
+row space, so the box contains every point that satisfies the linear rows to that
+tolerance, which every LP relaxation and OA master point does: the relaxation's
 tangent separation (``uniform_relax``'s DCP arm) may then take a tangent at such
-a point. The widening covers a point that satisfies the rows only to tolerance,
-such as the one a local NLP returns (the convex-NLP certificate's tangent bound,
-``solver._certificate_box``, is taken there). Widening only enlarges the set the proof covers.
+a point. The widening covers a point that meets its variable bounds only to
+tolerance, and the row slack one that meets its rows only to tolerance, such as
+the one a local NLP returns; the convex-NLP certificate additionally refuses a
+point outside the box (``solver._termwise_certificate_region``). Both only
+enlarge the set the proof covers.
 
 Gate
 ----
@@ -101,9 +104,20 @@ from discopt.modeling.core import (
 from .lattice import Curvature, Sign
 
 #: Relative/absolute outward widening of every proof-box bound: a bound ``v``
-#: becomes ``v -/+ PROOF_BOX_WIDEN * max(1, |v|)``. Sized as the solver's default
-#: primal feasibility tolerance, so a point feasible to tolerance is inside.
+#: becomes ``v -/+ PROOF_BOX_WIDEN * max(1, |v|)``. It covers a point that meets
+#: its *variable bounds* only to tolerance (an LP enforces bounds to ~1e-9).
 PROOF_BOX_WIDEN = 1e-6
+
+#: Row-space slack of the proof-box FBBT: each linear row ``a.x <= b`` is
+#: propagated as ``a.x <= b + ROW_SLACK * max(1, |b|)`` (both sides of an
+#: equality). The variable-space widening alone does not cover a point that
+#: violates a *row* by ``eps``: that point can sit ``eps / |a_j|`` past an FBBT
+#: bound, more after a chain of rows (PR #2390 review: ``eps = 1e-7`` with
+#: ``|a_j| = 1e-3`` is 1e-4, a hundred times the widening). FBBT is sound for
+#: the system it propagates, so on the relaxed rows the box contains, exactly,
+#: every point within this row tolerance. Sized as Ipopt's default
+#: ``constr_viol_tol`` (1e-4), far above LP and MILP feasibility tolerances.
+ROW_SLACK = 1e-4
 
 #: Extraction limits: a polynomial with more terms, or a node of higher degree,
 #: is not one of the blocks this module certifies, so it abstains early.
@@ -465,8 +479,9 @@ def _fbbt(
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Exact FBBT over the model's *linear* rows only, or ``None``.
 
-    Linear rows only, so the box contains every point that satisfies the linear
-    rows and the declared bounds -- not only the feasible set. That is what makes
+    Linear rows only, each relaxed by :data:`ROW_SLACK` in row space, so the box
+    contains every point that satisfies the linear rows to that tolerance and the
+    declared bounds -- not only the feasible set. That is what makes
     a proof on it usable by the relaxation: a relaxation point satisfies the
     linear rows (to tolerance, covered by :data:`PROOF_BOX_WIDEN`) but not the
     nonlinear ones, so a box tightened through a nonlinear row could exclude the
@@ -498,8 +513,9 @@ def _fbbt(
             rhs = _exact_scalar(c.rhs) - const
         except _Abstain:
             continue
-        lo_r = rhs if c.sense in (">=", "==") else None
-        hi_r = rhs if c.sense in ("<=", "==") else None
+        slack = Fraction(ROW_SLACK) * max(Fraction(1), abs(rhs))
+        lo_r = rhs - slack if c.sense in (">=", "==") else None
+        hi_r = rhs + slack if c.sense in ("<=", "==") else None
         rows.append((list(terms.items()), lo_r, hi_r))
         nnz += len(terms)
         if nnz > _FBBT_MAX_NNZ:
@@ -1116,6 +1132,7 @@ def ces_concave(expr: Expression, model: Model, info_of: Any) -> bool:
 
 __all__ = [
     "PROOF_BOX_WIDEN",
+    "ROW_SLACK",
     "certificate_region",
     "record_proof_use",
     "log_product_concave",
