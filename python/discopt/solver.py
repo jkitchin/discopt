@@ -27208,6 +27208,352 @@ def _lagrangian_slope(
     return g, err, mag
 
 
+_FREE_REPAIR_FAR = 1e19  # a box side this far from the anchor counts as unbounded
+
+
+def _free_repair_enabled() -> bool:
+    """``DISCOPT_CERT_FREE_REPAIR`` (#2389): exact multiplier repair on the columns
+    of the convex certificate's tangent bound that face an unbounded side.
+
+    Default-OFF pending the CLAUDE.md §5 corpus panel (it changes the certificate's
+    bound: it publishes a finite bound where the tangent bound was ``-inf``). Its
+    row is in ``docs/dev/flag-retirement-audit.md``. Set ``=1`` to enable.
+    """
+    return os.environ.get("DISCOPT_CERT_FREE_REPAIR", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+_FREE_REPAIR_CORE_MAX = 200  # largest cycle core solved by dense exact elimination
+
+
+def _solve_core(core_cols, core_rows, exact_slope, csc, delta) -> set:
+    """Exact Gauss-Jordan on the cycle core left by singleton peeling (#2389).
+
+    Unknowns are ``delta_r`` for ``r`` in ``core_rows`` (absent from ``delta`` on
+    entry); equations ``slope_j + sum_r delta_r J_rj = 0`` for ``j`` in
+    ``core_cols``. Underdetermined unknowns are set to 0. An equation the system
+    cannot satisfy is left unsolved: its column keeps a non-zero exact slope, which
+    the caller then evaluates (``-inf`` if it faces an infinite side). Returns the
+    columns whose equations hold exactly. Writes the solved ``delta`` entries.
+    """
+    from fractions import Fraction
+
+    ridx = {r: k for k, r in enumerate(core_rows)}
+    nr = len(core_rows)
+    eqs: list[list] = []
+    for j in core_cols:
+        res, _ = exact_slope(j)
+        row = [Fraction(0)] * (nr + 1)
+        for idx in range(csc.indptr[j], csc.indptr[j + 1]):
+            k = ridx.get(int(csc.indices[idx]))
+            if k is not None:
+                row[k] = Fraction(float(csc.data[idx]))
+        row[nr] = -res
+        eqs.append(row)
+    pivots: list[tuple[int, int]] = []  # (equation, unknown)
+    used = [False] * len(eqs)
+    for k in range(nr):
+        p = next((i for i in range(len(eqs)) if not used[i] and eqs[i][k] != 0), None)
+        if p is None:
+            continue
+        used[p] = True
+        piv = eqs[p][k]
+        eqs[p] = [v / piv for v in eqs[p]]
+        for i in range(len(eqs)):
+            if i != p and eqs[i][k] != 0:
+                fac = eqs[i][k]
+                eqs[i] = [a - fac * b for a, b in zip(eqs[i], eqs[p])]
+        pivots.append((p, k))
+    for p, k in pivots:
+        # Reduced row: x_k + sum(free unknowns, all 0) = rhs.
+        delta[core_rows[k]] = eqs[p][nr]
+    ok = set()
+    for i, j in enumerate(core_cols):
+        if used[i] or eqs[i][nr] == 0:
+            ok.add(j)
+    return ok
+
+
+def _fraction_floor(q) -> float:
+    """The largest float ``<= q`` for a ``Fraction`` ``q`` (``-inf`` below range)."""
+    try:
+        f = float(q)
+    except OverflowError:
+        return float(-np.inf) if q < 0 else float(np.finfo(np.float64).max)
+    if not math.isfinite(f):
+        return float(-np.inf) if q < 0 else float(np.finfo(np.float64).max)
+    from fractions import Fraction
+
+    if Fraction(f) > q:
+        f = math.nextafter(f, -math.inf)
+    return f
+
+
+def _exact_free_repair_bound(
+    f_s: float,
+    c_s: np.ndarray,
+    grad_f: np.ndarray,
+    jac,
+    lam_r: np.ndarray,
+    s: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    g: np.ndarray,
+    err: np.ndarray,
+    s_mag: np.ndarray,
+    n_val: int,
+) -> float:
+    """A rigorous tangent bound of ``L_r`` at ``s`` with the slope made EXACTLY zero
+    on the columns that face an unbounded side (#2389), or ``-inf``.
+
+    :func:`_outward_tangent_bound` is ``-inf`` as soon as one slope component
+    ``g_j = df/dx_j + sum_r lam_r J_rj`` is non-zero toward an infinite (or
+    default-box, ``>= 1e19`` away) side. At a converged KKT point those components
+    are rounding residue (1e-12 on arki0011's 2,896 free columns), and no float
+    correction of ``lam`` removes them: the least-squares repair
+    (:func:`_repaired_multipliers`) leaves a residual of the same size. The fix is
+    to change ``lam`` in EXACT rational arithmetic.
+
+    Any multiplier ``lam'`` whose signs select a finite side of each row is a valid
+    multiplier for the bound (the premise the whole certificate rests on: in a model
+    certified convex, a row with one finite side has the matching convex/concave
+    body and a row with two finite sides is affine). The *far* columns are every
+    column with an unbounded side, whatever its current slope (a pivot row may touch
+    a column whose slope is 0 now). For each far column ``j`` a *pivot* row
+    ``r(j)`` with ``J_{r(j) j} != 0`` is chosen and
+
+        delta_{r(j)} = -(exact slope of column j) / J_{r(j) j},
+
+    computed as a ``Fraction`` from the float data, so the slope of column ``j``
+    under ``lam' = lam + delta`` is exactly 0. The pivots are assigned by peeling
+    column singletons (forward) and row singletons (backward) of the far-column
+    pattern, which makes the system triangular, so each ``delta`` is solved once
+    and a later one never disturbs an earlier column; a cycle core left by the
+    peeling (two columns sharing two rows) is solved by exact elimination
+    (:func:`_solve_core`, at most ``_FREE_REPAIR_CORE_MAX`` columns). A pivot row is a row that
+    allows either sign (two finite sides) or that already carries a multiplier;
+    after the solve every ``lam'_r`` must still select a finite side, else ``-inf``.
+
+    The bound is then evaluated exactly: ``L_r'(s)`` and the slope of every column a
+    pivot row touches are ``Fraction`` sums of the float data, each minimized over
+    its box side (``-inf`` if a non-zero exact slope still faces an infinite side,
+    e.g. an unpivoted column of a cycle); the untouched columns go through
+    :func:`_outward_tangent_bound` unchanged. Arithmetic is exact, so the only
+    charge on the exact part is the backward-error model of the evaluations that
+    :func:`_outward_tangent_bound` applies (the same ``2 (N + 4) eps`` multiple of
+    the value and evaluation magnitudes). The sum is rounded down.
+
+    This never loosens anything: the caller takes the max with the bound it had.
+    """
+    from collections import deque
+    from fractions import Fraction
+
+    import scipy.sparse as _sps
+
+    m = c_s.size
+    if m == 0 or not (np.isfinite(f_s) and np.all(np.isfinite(c_s))):
+        return float(-np.inf)
+    s = np.asarray(s, dtype=np.float64).ravel()
+    lo = np.asarray(lo, dtype=np.float64).ravel()
+    hi = np.asarray(hi, dtype=np.float64).ravel()
+    g = np.asarray(g, dtype=np.float64).ravel()
+    err = np.asarray(err, dtype=np.float64).ravel()
+    gf = np.asarray(grad_f, dtype=np.float64).ravel()
+    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(gf)) and np.all(np.isfinite(g))):
+        return float(-np.inf)
+    with np.errstate(invalid="ignore"):
+        far_lo = ~((s - lo) < _FREE_REPAIR_FAR)
+        far_hi = ~((hi - s) < _FREE_REPAIR_FAR)
+    # Every column with an unbounded side is an equation, including one whose slope
+    # is 0 now: a pivot row that also touches it would otherwise give it a slope
+    # toward that side (measured: ``w`` in the family of test_2389).
+    far = far_lo | far_hi
+    sure = np.abs(g) > err
+    facing = np.where(sure, np.where(g > 0.0, far_lo, far_hi), far & ((g != 0.0) | (err > 0.0)))
+    if not np.any(facing):
+        return float(-np.inf)  # the plain tangent bound already sees no unbounded slope
+    F = np.flatnonzero(far)
+
+    csc = _sps.csc_matrix(jac, dtype=np.float64, copy=True)
+    csc.eliminate_zeros()
+    csc.sort_indices()
+    if not np.all(np.isfinite(csc.data)):
+        return float(-np.inf)
+    csr = csc.tocsr()
+    _INF = 1e19
+    lo_fin = np.asarray(cl, dtype=np.float64) > -_INF
+    hi_fin = np.asarray(cu, dtype=np.float64) < _INF
+    adjustable = (lo_fin & hi_fin) | (lam_r != 0.0)
+
+    # --- pivot assignment by singleton peeling ---
+    col_rows: dict[int, set[int]] = {}
+    row_cols: dict[int, set[int]] = {}
+    for j in F.tolist():
+        rows = csc.indices[csc.indptr[j] : csc.indptr[j + 1]]
+        rows = rows[adjustable[rows]].tolist()
+        col_rows[j] = set(rows)
+        for r in rows:
+            row_cols.setdefault(r, set()).add(j)
+    remaining = set(col_rows)
+    col_q = deque(j for j in remaining if len(col_rows[j]) == 1)
+    row_q = deque(r for r, cs in row_cols.items() if len(cs) == 1)
+
+    def _drop_col(j: int) -> None:
+        remaining.discard(j)
+        for r in col_rows.pop(j, set()):
+            rc = row_cols.get(r)
+            if rc is not None:
+                rc.discard(j)
+                if len(rc) == 1:
+                    row_q.append(r)
+
+    def _drop_row(r: int) -> None:
+        for j in row_cols.pop(r, set()):
+            cr = col_rows.get(j)
+            if cr is not None:
+                cr.discard(r)
+                if len(cr) == 1:
+                    col_q.append(j)
+
+    forward: list[tuple[int, int]] = []
+    backward: list[tuple[int, int]] = []
+    while col_q or row_q:
+        if col_q:
+            j = col_q.popleft()
+            if j not in remaining or len(col_rows[j]) != 1:
+                continue
+            r = next(iter(col_rows[j]))
+            forward.append((j, r))
+            _drop_col(j)
+            _drop_row(r)
+        else:
+            r = row_q.popleft()
+            rc = row_cols.get(r)
+            if rc is None or len(rc) != 1:
+                continue
+            j = next(iter(rc))
+            backward.append((j, r))
+            _drop_row(r)
+            _drop_col(j)
+    core_cols = sorted(j for j in remaining if col_rows.get(j))
+    core_rows = sorted({r for j in core_cols for r in col_rows[j]})
+    if len(core_cols) > _FREE_REPAIR_CORE_MAX:
+        core_cols, core_rows = [], []
+    if not (forward or backward or core_cols):
+        return float(-np.inf)
+
+    # --- exact solve ---
+    delta: dict[int, Fraction] = {}
+
+    def _exact_slope(j: int, piv: int = -1) -> tuple[Fraction, Fraction]:
+        """(exact slope of column j under lam + delta, J[piv, j])."""
+        q = Fraction(float(gf[j]))
+        a_piv = Fraction(0)
+        for idx in range(csc.indptr[j], csc.indptr[j + 1]):
+            r = int(csc.indices[idx])
+            a = Fraction(float(csc.data[idx]))
+            if r == piv:
+                a_piv = a
+            lr = float(lam_r[r])
+            d = delta.get(r)
+            if lr != 0.0 or d is not None:
+                coef = Fraction(lr) + (d if d is not None else 0)
+                if coef:
+                    q += coef * a
+        return q, a_piv
+
+    def _solve_pair(j: int, r: int) -> None:
+        delta[r] = Fraction(0)
+        res, a_piv = _exact_slope(j, r)
+        if a_piv == 0:
+            raise RuntimeError(f"#2389 repair: pivot row {r} has no entry in column {j}")
+        delta[r] = -res / a_piv
+
+    # Forward pairs, then the core (whose columns touch no backward row), then the
+    # backward pairs in reverse peel order; see the docstring for why each equation
+    # only involves rows already solved or its own pivot.
+    for j, r in forward:
+        _solve_pair(j, r)
+    repaired = {j for j, _r in forward} | {j for j, _r in backward}
+    if core_cols:
+        repaired |= _solve_core(core_cols, core_rows, _exact_slope, csc, delta)
+    for j, r in backward[::-1]:
+        _solve_pair(j, r)
+
+    lam_p: dict[int, Fraction] = {}
+    for r in np.flatnonzero(lam_r != 0.0).tolist():
+        lam_p[r] = Fraction(float(lam_r[r]))
+    for r, d in delta.items():
+        lam_p[r] = lam_p.get(r, Fraction(0)) + d
+    for r, lp in lam_p.items():
+        if (lp > 0 and not hi_fin[r]) or (lp < 0 and not lo_fin[r]):
+            return float(-np.inf)  # the repair would need a dual-infeasible sign
+
+    # --- exact bound over the touched columns ---
+    touched: set[int] = set(F.tolist())
+    for r in delta:
+        touched.update(csr.indices[csr.indptr[r] : csr.indptr[r + 1]].tolist())
+    total = Fraction(float(f_s))
+    value_mag = abs(float(f_s))
+    for r, lp in lam_p.items():
+        if lp == 0:
+            continue
+        b = float(cu[r]) if lp > 0 else float(cl[r])
+        total += lp * (Fraction(float(c_s[r])) - Fraction(b))
+        lpf = abs(float(lp))
+        value_mag += lpf * (abs(float(c_s[r])) + abs(b))
+    e_mag_t = 0.0
+    abs_lam = np.zeros(m)
+    for r, lp in lam_p.items():
+        abs_lam[r] = abs(float(lp)) * (1.0 + 4.0 * np.finfo(np.float64).eps)
+    for j in touched:
+        q, _ = _exact_slope(j)
+        if j in repaired and q != 0:
+            raise RuntimeError(f"#2389 repair: repaired column {j} kept slope {float(q)}")
+        sl = slice(csc.indptr[j], csc.indptr[j + 1])
+        e_mag_t += abs(float(s[j])) * (
+            abs(float(gf[j])) + float(np.abs(csc.data[sl]) @ abs_lam[csc.indices[sl]])
+        )
+        if q == 0:
+            continue
+        target = float(lo[j]) if q > 0 else float(hi[j])
+        if not math.isfinite(target):
+            return float(-np.inf)
+        total += q * (Fraction(target) - Fraction(float(s[j])))
+    if not (math.isfinite(value_mag) and math.isfinite(e_mag_t)):
+        return float(-np.inf)
+    k = int(n_val) + len(touched) + 4
+    charge = 2.0 * k * np.finfo(np.float64).eps * (value_mag + e_mag_t) * (1.0 + 1e-12)
+
+    # --- untouched columns: the float tangent bound, unchanged ---
+    untouched = np.ones(s.size, dtype=bool)
+    untouched[list(touched)] = False
+    part_u = 0.0
+    if np.any(untouched):
+        sm = np.asarray(s_mag, dtype=np.float64).ravel()
+        e_mag_u = float(np.abs(s[untouched]) @ sm[untouched])
+        part_u = _outward_tangent_bound(
+            0.0,
+            0.0,
+            0,
+            g[untouched],
+            s[untouched],
+            lo[untouched],
+            hi[untouched],
+            e_mag_u,
+            err[untouched],
+        )
+        if not math.isfinite(part_u):
+            return float(-np.inf)
+    return _fraction_floor(total - Fraction(float(charge)) + Fraction(float(part_u)))
+
+
 def _certificate_box(
     x: np.ndarray,
     lb: np.ndarray,
@@ -27952,15 +28298,27 @@ def _rigorous_bound_parts(
             j_s = _cert_jacobian(evaluator, s, m, n)
             val = f_s + float(lam_r @ c_s) - shift
             mag = abs(f_s) + float(np.abs(lam_r) @ np.abs(c_s)) + shift_mag
+            gf_s = g_s
             g_s, s_err, s_mag = _lagrangian_slope(g_s, j_s, lam_r)
         else:
             c_s = None
             val = f_s
             mag = abs(f_s)
+            gf_s, j_s = g_s, None
             g_s, s_err, s_mag = _lagrangian_slope(g_s, None, None)
         e_mag = float(np.abs(s).ravel() @ s_mag)
         b_s = _outward_tangent_bound(val, mag, n_val, g_s, s, lo, hi, e_mag, s_err)
+        b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
         return b_s, f_s, c_s
+
+    def _with_free_repair(b, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag) -> float:
+        """``max(b, exact free-column repair bound)`` under the #2389 flag."""
+        if j_s is None or c_s is None or not _free_repair_enabled():
+            return b
+        b_rep = _exact_free_repair_bound(
+            f_s, c_s, gf_s, j_s, lam_r, s, lo, hi, cl, cu, g_s, s_err, s_mag, n_val
+        )
+        return max(b, b_rep)
 
     if m > 0:
         val_x = f_x + float(lam_r @ cons) - shift
@@ -27972,6 +28330,8 @@ def _rigorous_bound_parts(
         g_x, s_err_x, s_mag_x = _lagrangian_slope(grad, None, None)
     e_mag_x = float(np.abs(np.asarray(x, dtype=np.float64)).ravel() @ s_mag_x)
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
+    if m > 0:
+        bound = _with_free_repair(bound, f_x, cons, grad, jac_x, x, g_x, s_err_x, s_mag_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
     region = _CERT_PROOF_REGION.get()

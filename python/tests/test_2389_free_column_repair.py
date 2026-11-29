@@ -1,0 +1,185 @@
+"""#2389: the convex certificate's tangent bound on free columns.
+
+At a converged KKT point of a convex model with unbounded variables, the slope of
+the Lagrangian ``g_j = df/dx_j + sum_r lam_r J_rj`` is rounding residue on every
+column, and the tangent bound ``min_box L(s) + g . (y - s)`` is ``-inf`` as soon as
+one non-zero component faces an infinite side. No float multiplier removes it:
+``0.1 * 10.0`` is ``1 + 5.6e-17`` exactly, so the slope of ``t`` in ``-t`` with the
+row ``0.1 t - u - w <= 0`` is ``-5.6e-17`` at ``lam = 10``, and ``1 / fl(0.1)`` is
+not a float. ``DISCOPT_CERT_FREE_REPAIR=1`` repairs the multipliers in exact
+rational arithmetic on those columns (:func:`discopt.solver._exact_free_repair_bound`).
+
+The family here is ``min -t + (u - a)^2 + (w - b)^2`` subject to
+``c t - u - w <= 0``, ``u + w <= p`` and ``u - w <= q`` with ``t, u, w`` free: every
+column is unbounded, the three rows are active, and the optimum is closed-form.
+"""
+
+from __future__ import annotations
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import solver as S
+
+
+@pytest.fixture(autouse=True)
+def _no_recentre(monkeypatch):
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+
+
+def _family(a: float, b: float, c: float, p: float, q: float, k: int = 1):
+    """The model, its exact optimum, and the optimal (t, u, w) of one block."""
+    assert q < a - b and p < a + b + 1.0 / c, "rows must be active"
+    m = dm.Model("free2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf, shape=(k,))
+    u = m.continuous("u", lb=-np.inf, ub=np.inf, shape=(k,))
+    w = m.continuous("w", lb=-np.inf, ub=np.inf, shape=(k,))
+    for i in range(k):
+        m.subject_to(c * t[i] - u[i] - w[i] <= 0)
+        m.subject_to(u[i] + w[i] <= p)
+        m.subject_to(u[i] - w[i] <= q)
+    m.minimize(sum(-t[i] + (u[i] - a) ** 2 + (w[i] - b) ** 2 for i in range(k)))
+    uo, wo = (p + q) / 2.0, (p - q) / 2.0
+    opt_block = -p / c + (uo - a) ** 2 + (wo - b) ** 2
+    return m, k * opt_block, (p / c, uo, wo)
+
+
+def _kkt(a, b, c, uo, wo):
+    """Float multipliers of the three rows at the optimum (as an IPM returns)."""
+    l0 = 1.0 / c
+    # u: 2(u - a) - l0 + l1 + l2 = 0 ; w: 2(w - b) - l0 + l1 - l2 = 0
+    gu, gw = 2.0 * (uo - a), 2.0 * (wo - b)
+    l1 = l0 - (gu + gw) / 2.0
+    l2 = (gw - gu) / 2.0
+    return np.array([l0, l1, l2])
+
+
+def _cert(m, x, lam):
+    ev = S._make_evaluator(m)
+    cl, cu = S._infer_constraint_bounds(m, ev)
+    n = ev.n_variables
+    return S._convex_nlp_certificate(
+        ev,
+        np.asarray(x, dtype=np.float64),
+        np.asarray(lam, dtype=np.float64),
+        np.full(n, -np.inf),
+        np.full(n, np.inf),
+        np.asarray(cl, dtype=np.float64),
+        np.asarray(cu, dtype=np.float64),
+        float(ev.evaluate_objective(np.asarray(x, dtype=np.float64))),
+        gap_tolerance=1e-6,
+    )
+
+
+ARGS = (0.7, 0.1, 0.1, 0.3, 0.05)
+
+
+def test_flag_off_withholds_and_flag_on_certifies(monkeypatch):
+    """The issue's failure, reduced: before the repair the bound is ``-inf`` and the
+    certificate is withheld; with it the bound is finite, valid and tight."""
+    m, opt, (to, uo, wo) = _family(*ARGS)
+    x = np.array([to, uo, wo])
+    lam = _kkt(ARGS[0], ARGS[1], ARGS[2], uo, wo)
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "0")
+    off = _cert(m, x, lam)
+    assert off is None or off.bound is None, off
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "1")
+    on = _cert(m, x, lam)
+    assert on is not None and on.bound is not None, on
+    assert on.bound <= opt + 1e-12, (on.bound, opt)
+    assert on.bound >= opt - 1e-9 * (1.0 + abs(opt)), (on.bound, opt)
+
+
+def _repair_inputs(m, s, lam):
+    """The arguments :func:`_rigorous_bound_parts` hands the repair at ``s``."""
+    ev = S._make_evaluator(m)
+    cl, cu = (np.asarray(v, dtype=np.float64) for v in S._infer_constraint_bounds(m, ev))
+    n, mm = ev.n_variables, ev.n_constraints
+    s = np.asarray(s, dtype=np.float64)
+    gf = np.asarray(ev.evaluate_gradient(s), dtype=np.float64)
+    jac = S._cert_jacobian(ev, s, mm, n)
+    lam_r = np.asarray(lam, dtype=np.float64)
+    g, err, s_mag = S._lagrangian_slope(gf, jac, lam_r)
+    lo, hi = np.full(n, -np.inf), np.full(n, np.inf)
+    f_s = float(ev.evaluate_objective(s))
+    c_s = np.asarray(ev.evaluate_constraints(s), dtype=np.float64)
+    return (f_s, c_s, gf, jac, lam_r, s, lo, hi, cl, cu, g, err, s_mag, 2 * mm + 2)
+
+
+def test_plain_tangent_bound_is_minus_inf_on_the_family():
+    """The probe fires: on the family's KKT point the unrepaired tangent bound is
+    ``-inf`` (so the finite bound above comes from the repair)."""
+    m, _opt, (to, uo, wo) = _family(*ARGS)
+    args = _repair_inputs(m, [to, uo, wo], _kkt(ARGS[0], ARGS[1], ARGS[2], uo, wo))
+    f_s, c_s, gf, jac, lam_r, s, lo, hi, cl, cu, g, err, s_mag, n_val = args
+    assert np.any(g != 0.0)
+    b = S._outward_tangent_bound(f_s, abs(f_s), n_val, g, s, lo, hi, 0.0, err)
+    assert b == -np.inf
+    assert np.isfinite(S._exact_free_repair_bound(*args))
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_repaired_bound_never_exceeds_the_optimum(seed):
+    """Soundness on the class: at ANY support point and ANY positive multipliers
+    (far from KKT included), the repaired tangent bound is a valid lower bound --
+    it is the tangent of a convex Lagrangian, exact up to the outward charge."""
+    rng = np.random.default_rng(seed)
+    a = rng.uniform(0.5, 2.0)
+    b = rng.uniform(-1.0, 0.4)
+    c = float(rng.choice([0.1, 0.3, 1.0 / 3.0, 0.7, 1.3]))
+    p = rng.uniform(-1.0, a + b)
+    q = rng.uniform(-1.0, a - b - 0.05)
+    m, opt, (to, uo, wo) = _family(a, b, c, p, q)
+    lam = _kkt(a, b, c, uo, wo)
+    scale = float(rng.choice([0.0, 1e-12, 1e-6, 1e-2, 1.0]))
+    s = np.array([to, uo, wo]) + scale * rng.standard_normal(3)
+    lam_p = np.abs(lam * (1.0 + scale * rng.standard_normal(3))) + 1e-3 * scale
+    bound = S._exact_free_repair_bound(*_repair_inputs(m, s, lam_p))
+    # Far from KKT the exact multipliers may need a dual-infeasible sign; the
+    # repair then declines (-inf), which is honest. Near KKT it must not decline.
+    if scale <= 1e-6:
+        assert np.isfinite(bound), (seed, bound)
+    assert bound <= opt + 1e-12 * (1.0 + abs(opt)), (seed, bound, opt)
+    if scale <= 1e-12:
+        assert bound >= opt - 1e-8 * (1.0 + abs(opt)), (seed, bound, opt)
+
+
+def test_repair_refuses_a_sign_flip():
+    """``min t`` with only ``0.1 t - u - w <= 0`` is unbounded below; cancelling
+    ``t``'s slope needs ``lam = -10`` on a ``<=`` row, which is dual-infeasible, so
+    the repair must return ``-inf``, never a bound."""
+    m = dm.Model("unbounded2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf)
+    u = m.continuous("u", lb=-np.inf, ub=np.inf)
+    w = m.continuous("w", lb=-np.inf, ub=np.inf)
+    m.subject_to(0.1 * t - u - w <= 0)
+    m.subject_to(u + w <= 0.3)
+    m.minimize(t + (u - w) ** 2)
+    args = _repair_inputs(m, [0.0, 0.1, 0.1], [1.0, 1.0])
+    assert S._exact_free_repair_bound(*args) == -np.inf
+
+
+def test_repair_is_exact_on_a_chain():
+    """Many blocks (75 free columns, 75 rows: peeled ``t`` columns and 2x2 cores):
+    the bound is tight. The repair itself raises if a repaired column keeps a
+    non-zero exact slope, so a tight bound here also means that check ran."""
+    m, opt, (to, uo, wo) = _family(*ARGS, k=25)
+    x = np.concatenate([np.full(25, to), np.full(25, uo), np.full(25, wo)])
+    lam1 = _kkt(ARGS[0], ARGS[1], ARGS[2], uo, wo)
+    ev = S._make_evaluator(m)
+    lam = np.zeros(ev.n_constraints)
+    lam[0::3], lam[1::3], lam[2::3] = lam1
+    bound = S._exact_free_repair_bound(*_repair_inputs(m, x, lam))
+    assert bound <= opt + 1e-12 * abs(opt) and bound >= opt - 1e-9 * abs(opt), (bound, opt)
+
+
+def test_end_to_end_certifies_with_the_flag(monkeypatch):
+    """The whole convex route: without the repair the solve withholds the
+    certificate (``bound=None``); with it the solve is certified optimal at the
+    closed-form optimum, and the bound is on the right side of it."""
+    m, opt, _ = _family(*ARGS, k=3)
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "1")
+    r = m.solve(time_limit=60)
+    assert r.bound is not None and r.bound <= opt + 1e-9, (r.status, r.bound, opt)
+    assert r.objective >= opt - 1e-9
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.objective)
