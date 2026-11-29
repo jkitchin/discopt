@@ -369,5 +369,153 @@ def test_flag_defaults_on_with_opt_out(monkeypatch):
         assert not termwise_enabled()
 
 
+# ──────────────────────────────────────────────────────────────────────
+# arki0011-0014 rules: log of a product, CES aggregators, separable quadratics
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _sampled_eigs(f, rng, lo, hi, n_dim, n=12):
+    out = []
+    for _ in range(n):
+        z = rng.uniform(lo, hi, size=n_dim)
+        ev = np.linalg.eigvalsh(_num_hessian(f, z, h=1e-4 * float(np.mean(z))))
+        out.append((ev.min(), ev.max(), np.abs(ev).max()))
+    return out
+
+
+def test_log_of_product_rule(monkeypatch):
+    """``log(c * prod f_i^{p_i})`` with ``c > 0`` and concave positive ``f_i``:
+    CONCAVE with the flag, UNKNOWN without; sampled Hessians are NSD."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("logprod")
+    x = m.continuous("x", lb=0.5, ub=np.inf)
+    y = m.continuous("y", lb=0.9, ub=np.inf)
+    z = m.continuous("z", lb=0.1, ub=np.inf)
+    cases = [
+        (dm.log(x * y), lambda v: np.log(v[0] * v[1])),
+        (dm.log(2.0 * x * (y + z)), lambda v: np.log(2.0 * v[0] * (v[1] + v[2]))),
+        (dm.log((x**0.5) * y), lambda v: np.log(v[0] ** 0.5 * v[1])),
+        (dm.log(dm.sqrt(x) * (y + 2 * z)), lambda v: np.log(np.sqrt(v[0]) * (v[1] + 2 * v[2]))),
+    ]
+    rng = np.random.default_rng(11)
+    checked = 0
+    for expr, f in cases:
+        assert classify_expr(expr, m) == Curvature.CONCAVE, expr
+        for lo_ev, hi_ev, mag in _sampled_eigs(f, rng, 1.0, 5.0, 3):
+            assert hi_ev <= 1e-4 * (1 + mag)
+            checked += 1
+    monkeypatch.setenv(FLAG, "0")
+    assert classify_expr(dm.log(x * y), m) == Curvature.UNKNOWN
+    assert checked == 4 * 12
+
+
+def test_log_of_product_refuses_unsigned_or_negative_factor(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("logprod_bad")
+    x = m.continuous("x", lb=0.5, ub=2.0)
+    w = m.continuous("w", lb=-1.0, ub=2.0)
+    assert classify_expr(dm.log(x * w), m) == Curvature.UNKNOWN
+    assert classify_expr(dm.log(-1.0 * x * x), m) == Curvature.UNKNOWN
+    # exp(x) is convex, not concave: log(exp(x) * w2) is outside the rule
+    w2 = m.continuous("w2", lb=1.0, ub=2.0)
+    assert classify_expr(dm.log((x * x + 1.0) * w2), m) == Curvature.UNKNOWN
+
+
+def _ces(xs, a, exps, q):
+    """``(sum_i a_i prod_j x_j^{e_ij})^{-q}`` as an expression and a function."""
+    s_expr = None
+    for ai, ei in zip(a, exps):
+        t = ai
+        for j, e in ei:
+            t = t * (xs[j] ** e)
+        s_expr = t if s_expr is None else s_expr + t
+
+    def f(v):
+        s = 0.0
+        for ai, ei in zip(a, exps):
+            t = ai
+            for j, e in ei:
+                t *= v[j] ** e
+            s += t
+        return s ** (-q)
+
+    return s_expr ** (-q), f
+
+
+def test_ces_rule_matches_sampled_hessian(monkeypatch):
+    """Dyadic exponents (exact in binary64) satisfying ``q * sum(-e) <= 1``:
+    CONCAVE, and every sampled Hessian NSD. Violating it by a real margin:
+    refused, and sampled Hessians show positive curvature."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("ces")
+    xs = [m.continuous(f"x{i}", lb=0.5, ub=np.inf) for i in range(3)]
+    rng = np.random.default_rng(5)
+    accepted = refused_witnessed = 0
+    good = [
+        ([0.3, 0.05], [[(0, -0.25)], [(1, -0.5), (2, -0.5)]], 1.0),
+        ([1.0, 2.0], [[(0, -1.5)], [(1, -0.75), (2, -0.75)]], 0.5),
+        ([0.7, 0.2, 1.0], [[(0, -0.5)], [(1, -0.25), (2, -0.75)], [(2, -1.0)]], 1.0),
+    ]
+    for a, exps, q in good:
+        expr, f = _ces(xs, a, exps, q)
+        assert classify_expr(expr, m) == Curvature.CONCAVE
+        for lo_ev, hi_ev, mag in _sampled_eigs(f, rng, 0.6, 20.0, 3):
+            assert hi_ev <= 1e-4 * (1 + mag), (a, exps, q, hi_ev)
+        accepted += 1
+    bad = [
+        # homogeneous of degree 2, so convex along rays: not concave
+        ([1.0, 1.0], [[(0, -1.0), (1, -1.0)], [(2, -2.0)]], 1.0),
+        ([1.0, 1.0], [[(0, -2.0)], [(1, -2.0)]], 1.0),
+    ]
+    for a, exps, q in bad:
+        expr, f = _ces(xs, a, exps, q)
+        assert classify_expr(expr, m) == Curvature.UNKNOWN
+        eigs = _sampled_eigs(f, rng, 0.6, 20.0, 3, n=40)
+        refused_witnessed += any(hi_ev > 1e-6 * (1 + mag) for _, hi_ev, mag in eigs)
+    assert accepted == len(good) and refused_witnessed == len(bad)
+
+
+def test_ces_rule_refuses_binary64_overshoot(monkeypatch):
+    """arki0011's ``0.45 + 0.55`` is ``1 + 5.6e-17`` exactly: refused. The
+    function as written is not concave, so no exact rule may say it is."""
+    monkeypatch.setenv(FLAG, "1")
+    assert Fraction(0.45) + Fraction(0.55) > 1
+    m = dm.Model("ces_arki")
+    x0 = m.continuous("x0", lb=1.626096, ub=np.inf)
+    x1 = m.continuous("x1", lb=0.336, ub=np.inf)
+    x2 = m.continuous("x2", lb=5.9, ub=np.inf)
+    expr = (0.290697 * x0**-0.24 + 0.0491363 * x1**-0.45 * x2**-0.55) ** -1
+    assert classify_expr(expr, m) == Curvature.UNKNOWN
+    # the same row with an exponent pair that sums to exactly 1 is proved
+    ok = (0.290697 * x0**-0.24 + 0.0491363 * x1**-0.25 * x2**-0.75) ** -1
+    assert classify_expr(ok, m) == Curvature.CONCAVE
+
+
+def test_quadratic_rows_on_a_wide_model(monkeypatch):
+    """The support-restricted quadratic test no longer refuses a model merely for
+    having more than ~5,800 variables (``(n, n)`` float64 over the 256 MB cap):
+    arki0011's quadratic rows touch 4 of 19,314 variables. The flag-off arm keeps
+    the old refusal."""
+    from discopt._relax.problem_classifier import _QP_DENSE_Q_MAX_BYTES
+
+    n = 6000
+    assert n * n * 8 > _QP_DENSE_Q_MAX_BYTES
+    m = dm.Model("wide")
+    x = m.continuous("x", shape=(n,), lb=-5.0, ub=5.0)
+    tail = sum(0.01 * (i + 1) * x[i] for i in range(3, 60))
+    row = -0.001 * (0.5 * ((2000 * x[0]) * x[0] + (4761.9 * x[1]) * x[1]) + 0.0004 * x[2] * x[2])
+    # positive definite with a cross term, written expanded (the quadratic
+    # extractor does not expand a product of two sums)
+    nonsep = x[0] * x[0] + x[0] * x[1] + x[1] * x[1] + tail
+    indefinite = (3 * x[0]) * x[0] - (2 * x[1]) * x[1] + tail
+    monkeypatch.setenv(FLAG, "1")
+    assert classify_expr(row + tail, m) == Curvature.CONCAVE
+    assert classify_expr(nonsep, m) == Curvature.CONVEX
+    assert classify_expr(indefinite, m) == Curvature.UNKNOWN
+    monkeypatch.setenv(FLAG, "0")
+    assert classify_expr(row + tail, m) == Curvature.UNKNOWN
+    assert classify_expr(nonsep, m) == Curvature.UNKNOWN
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v", "-s"])

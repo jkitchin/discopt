@@ -554,13 +554,22 @@ def _classify_node(
 
 
 def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInfo) -> ExprInfo:
-    """Prove an UNKNOWN rational-log or entropy block exactly (#2388).
+    """Prove an UNKNOWN block with the exact termwise rules (#2388).
 
-    Behind ``DISCOPT_TERMWISE_CONVEXITY`` (default ON, ``=0`` opts out). Only ever upgrades an
-    UNKNOWN verdict, so the existing rules' verdicts are untouched; the sum rule
-    above this node then combines the block with the other terms.
+    Rational-log and entropy blocks, ``log`` of a product of concave positives,
+    and CES aggregators ``(sum_i h_i)^{-q}`` (see :mod:`.termwise`). Behind
+    ``DISCOPT_TERMWISE_CONVEXITY`` (default ON, ``=0`` opts out). Only ever
+    upgrades an UNKNOWN verdict, so the existing rules' verdicts are untouched; the
+    sum rule above this node then combines the block with the other terms.
     """
-    from .termwise import entropy_block_curvature, proof_box, rational_log_concave, termwise_enabled
+    from .termwise import (
+        ces_concave,
+        entropy_block_curvature,
+        log_product_concave,
+        proof_box,
+        rational_log_concave,
+        termwise_enabled,
+    )
 
     if not termwise_enabled():
         return info
@@ -568,13 +577,26 @@ def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInf
     def box_fn():
         return proof_box(model, cache)
 
+    def info_of(e: Expression) -> ExprInfo:
+        # The classifier's verdict for a sub-expression, with an affine one's
+        # sign refined the way the domain rules refine it (box, then linear rows).
+        sub = classify_expr_info(e, model, cache)
+        if sub.curvature == Curvature.AFFINE and not is_strict(sub.sign):
+            return ExprInfo(sub.curvature, _refine_sign(e, model, cache, sub.sign))
+        return sub
+
     if isinstance(expr, FunctionCall) and expr.func_name == "log" and len(expr.args) == 1:
         if rational_log_concave(expr.args[0], model, box_fn):
+            return ExprInfo(Curvature.CONCAVE, info.sign)
+        if log_product_concave(expr.args[0], model, info_of):
             return ExprInfo(Curvature.CONCAVE, info.sign)
     elif isinstance(expr, BinaryOp) and expr.op == "*":
         curv = entropy_block_curvature(expr, model, box_fn)
         if curv is not None:
             return ExprInfo(curv, info.sign)
+    elif isinstance(expr, BinaryOp) and expr.op in ("**", "/"):
+        if ces_concave(expr, model, info_of):
+            return ExprInfo(Curvature.CONCAVE, Sign.POS)
     return info
 
 

@@ -342,7 +342,11 @@ terms) and entropy blocks `p (c + sum rho_j log(kappa_j p / q_j))` over affine `
 (`chem`), with no finite upper bound needed (the `centropy` matcher above needs one). The
 proof box is the declared box tightened by exact FBBT over the *linear* rows only, widened
 by 1e-6, so it contains every LP relaxation point: the verdict flows into the DCP tangent
-separation of `uniform_relax` as well as into `classify_model`.
+separation of `uniform_relax` as well as into `classify_model`. Two further exact rules share the flag: `log` of a product of concave
+positives, and CES aggregators `(sum_i a_i prod_j b_j^{e_j})^{-q}` (`q > 0`), concave
+when `q * sum_j(-e_j) <= 1` for every term, decided on the dyadic exponents; and the
+support-restricted quadratic sign test no longer refuses a model for its width (the
+dense cap now applies to the support).
 
 ---
 

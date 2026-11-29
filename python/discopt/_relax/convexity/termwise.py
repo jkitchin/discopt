@@ -116,6 +116,7 @@ _MAX_NODES = 4096
 _FBBT_ROUNDS = 3
 _FBBT_MAX_NNZ = 50_000
 
+
 #: Cache keys in the classifier's per-model cache dict.
 _BOX_KEY = "__termwise_proof_box__"
 
@@ -278,6 +279,10 @@ def to_rational(expr: Expression, model: Model) -> Rat:
     change after the proof -- raises :class:`_Abstain`. Iterative, so a deep
     ``.nl`` chain cannot exhaust the recursion limit.
     """
+    return _to_rational(expr, model, _MAX_NODES)
+
+
+def _to_rational(expr: Expression, model: Model, max_nodes: int) -> Rat:
     memo: dict[int, Rat] = {}
     stack: list[tuple[Expression, bool]] = [(expr, False)]
     visits = 0
@@ -286,7 +291,7 @@ def to_rational(expr: Expression, model: Model) -> Rat:
         if id(node) in memo:
             continue
         visits += 1
-        if visits > _MAX_NODES:
+        if visits > max_nodes:
             raise _Abstain("expression too large")
         if not expanded:
             stack.append((node, True))
@@ -886,8 +891,190 @@ def _entropy_block(
     return None
 
 
+# ──────────────────────────────────────────────────────────────────────
+# Log of a product and CES aggregators (arki0011-0014)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _flatten_mul(expr: Expression) -> list[Expression]:
+    out: list[Expression] = []
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, BinaryOp) and node.op == "*":
+            stack.append(node.left)
+            stack.append(node.right)
+        else:
+            out.append(node)
+    return out
+
+
+def _const_value(expr: Expression) -> Optional[float]:
+    if isinstance(expr, Constant):
+        arr = np.asarray(expr.value)
+        if arr.size == 1:
+            v = float(arr.reshape(-1)[0])
+            if math.isfinite(v):
+                return v
+    return None
+
+
+def log_product_concave(arg: Expression, model: Model, info_of: Any) -> bool:
+    """Whether ``log(arg)`` is concave because ``arg`` is a product of positives.
+
+    ``log(c * prod_i f_i^{p_i}) = log c + sum_i p_i log f_i`` for ``c > 0`` and every
+    ``f_i > 0``. Each ``p_i log f_i`` with ``p_i > 0`` is concave when ``f_i`` is
+    concave (``log`` is concave and nondecreasing), so the sum is. ``info_of(e)``
+    returns the classifier's :class:`ExprInfo` for ``e``; the strict sign of each
+    factor is the classifier's own (box- and linear-row-refined) sign. Covers
+    arki0011's ``log(x * y)``, which the walker leaves UNKNOWN because ``x * y`` is
+    bilinear.
+    """
+    from .lattice import is_pos
+
+    factors = _flatten_mul(arg)
+    if len(factors) < 2:
+        return False
+    nonconst = 0
+    for f in factors:
+        c = _const_value(f)
+        if c is not None:
+            if c <= 0:
+                return False
+            continue
+        base, p = f, 1.0
+        if isinstance(f, BinaryOp) and f.op == "**":
+            pv = _const_value(f.right)
+            if pv is None:
+                return False
+            base, p = f.left, pv
+        if p <= 0:
+            return False
+        info = info_of(base)
+        if not is_pos(info.sign):
+            return False
+        if info.curvature not in (Curvature.CONCAVE, Curvature.AFFINE):
+            return False
+        nonconst += 1
+    return nonconst >= 1
+
+
+def _sum_terms(expr: Expression) -> Optional[list[Expression]]:
+    """``expr`` as a list of ``+``-terms, or ``None`` when a ``-`` or negation
+    appears (a subtracted term would break the positivity the rule needs)."""
+    out: list[Expression] = []
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, BinaryOp) and node.op == "+":
+            stack.append(node.left)
+            stack.append(node.right)
+        elif isinstance(node, UnaryOp) or (isinstance(node, BinaryOp) and node.op == "-"):
+            return None
+        else:
+            out.append(node)
+    return out
+
+
+def ces_parts(expr: Expression) -> Optional[tuple[Fraction, list[Expression]]]:
+    """``(q, [h_i])`` when ``expr`` is ``(sum_i h_i) ** (-q)`` with ``q > 0``, or
+    ``k / sum_i h_i`` (``q = 1``, ``k > 0``, folded into the terms' scale by the
+    caller); else ``None``. ``q`` is the exact dyadic value of the exponent."""
+    if isinstance(expr, BinaryOp) and expr.op == "**":
+        e = _const_value(expr.right)
+        if e is None or e >= 0:
+            return None
+        terms = _sum_terms(expr.left)
+        q = -Fraction(e)
+    elif isinstance(expr, BinaryOp) and expr.op == "/":
+        k = _const_value(expr.left)
+        if k is None or k <= 0:
+            return None
+        terms = _sum_terms(expr.right)
+        q = Fraction(1)
+    else:
+        return None
+    if not terms or len(terms) < 2:
+        return None
+    return q, terms
+
+
+def ces_term_powers(
+    term: Expression, info_of: Any
+) -> Optional[tuple[float, list[tuple[Expression, Fraction]]]]:
+    """``(a, [(b_j, e_j)])`` for ``term = a * prod_j b_j ** e_j`` with ``a > 0``,
+    every ``e_j < 0`` and every base affine and strictly positive; ``(a, [])`` for
+    a positive constant; else ``None``."""
+    from .lattice import is_pos
+
+    a = 1.0
+    powers: list[tuple[Expression, Fraction]] = []
+    for f in _flatten_mul(term):
+        cv = _const_value(f)
+        if cv is not None:
+            if cv <= 0:
+                return None
+            a *= cv
+            continue
+        if not (isinstance(f, BinaryOp) and f.op == "**"):
+            return None
+        p = _const_value(f.right)
+        if p is None or p >= 0:
+            return None
+        info = info_of(f.left)
+        if info.curvature != Curvature.AFFINE or not is_pos(info.sign):
+            return None
+        powers.append((f.left, Fraction(p)))
+    return a, powers
+
+
+def ces_concave(expr: Expression, model: Model, info_of: Any) -> bool:
+    """Whether ``expr = (sum_i h_i) ** (-q)`` (``q > 0``) is concave, exactly.
+
+    Write ``rho = 1/q`` and ``h_i = a_i * prod_j b_j^{e_j}`` (``a_i > 0``,
+    ``e_j < 0``, ``b_j`` affine and positive). Then ``h_i = a_i g_i^{-rho}`` with
+    ``g_i = prod_j b_j^{-e_j q}``, and ``expr = (sum_i a_i g_i^{-rho})^{-1/rho}``
+    is the CES aggregator of the ``g_i``, concave and nondecreasing in each
+    ``g_i > 0`` for ``rho > 0`` (it is positively homogeneous of degree one and
+    quasi-concave; for ``rho = 1`` it is the parallel sum, ``1/n`` times the
+    harmonic mean; Boyd & Vandenberghe §3.1.5, exercise 3.18). Each ``g_i`` is a
+    weighted geometric mean of affine positives, concave iff its exponents
+    ``-e_j q`` sum to at most 1. That sum is decided in exact arithmetic on the
+    dyadic exponents, so a model whose float exponents overshoot (arki0011's
+    ``0.45 + 0.55`` is ``1 + 5.6e-17`` in binary64) is refused here; the
+    equality-relaxation route (``eq_relax``) handles it by over-estimation. A
+    ``k / g`` term with ``g`` concave positive is accepted for ``q = 1`` (its
+    ``g_i`` is ``g/k``). Covers arki0011-0014's CES rows.
+    """
+    from .lattice import is_pos
+
+    parts = ces_parts(expr)
+    if parts is None:
+        return False
+    q, terms = parts
+    for t in terms:
+        if q == 1 and isinstance(t, BinaryOp) and t.op == "/":
+            k = _const_value(t.left)
+            if k is None or k <= 0:
+                return False
+            info = info_of(t.right)
+            if not (is_pos(info.sign) and info.curvature in (Curvature.CONCAVE, Curvature.AFFINE)):
+                return False
+            continue
+        tp = ces_term_powers(t, info_of)
+        if tp is None:
+            return False
+        if q * sum(-e for _, e in tp[1]) > 1:
+            return False
+    return True
+
+
 __all__ = [
     "PROOF_BOX_WIDEN",
+    "log_product_concave",
+    "ces_concave",
+    "ces_parts",
+    "ces_term_powers",
     "entropy_block_curvature",
     "proof_box",
     "rational_log_concave",
