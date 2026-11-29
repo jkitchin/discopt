@@ -10936,6 +10936,12 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     # model (3 nodes against the route's 241 on the issue's repro); an explicit
     # solver="mip-nlp" warns and proceeds, as with every other entry.
     ("abs_gap_tolerance", lambda v: v is not None),
+    # A native GDP method (``gdp_method="loa"``, ...) names an engine, like
+    # ``nlp_bb=``. The family refuses it outright (solve-routing §4 rule 1), so
+    # auto-routing such a call raised a conflict the caller never created: every
+    # convexity-certified model with ``gdp_method="loa"`` and no ``solver=`` was
+    # rejected. Listed here, the route declines and the native engine runs.
+    ("gdp_method", lambda v: v in NATIVE_GDP_METHODS),
 )
 
 
@@ -16609,6 +16615,7 @@ def solve_model(
         "root_cut_rounds": root_cut_rounds,
         "root_cut_max": root_cut_max,
         "abs_gap_tolerance": abs_gap_tolerance,
+        "gdp_method": gdp_method,
     }
 
     # --- Solver-family dispatch ---
@@ -16921,9 +16928,24 @@ def solve_model(
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
     _soc_caller_model = model
     _soc_rows: list = []
+    # #2387: the generic quadratic-cone detector rewrites rows only a convex
+    # route needs in norm form (the convex-NLP certificate, the convex-MINLP
+    # auto-route, the spatial tree's OA cuts). An engine that reads the rows as
+    # written -- ``"gp"``, ``"amp"``, ``"sgo"`` and the rest -- gets them as
+    # written, and so does a model the auto GP fast path below solves exactly in
+    # log space (``x * y >= 1`` is a posynomial row there, a cone here). The
+    # detector is itself a convexity proof, so ``skip_convex_check=True`` (treat
+    # the model as nonconvex) keeps it off too.
+    _soc_generic = _solver in (None, "bb", "mip-nlp") and not skip_convex_check
+    if _soc_generic and _solver is None:
+        from discopt.gp import classify_gp as _classify_gp_for_soc
+
+        _soc_generic = _classify_gp_for_soc(model) is None
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
-            model, deadline=_presolve_deadline.abandon_hook("squared_soc")
+            model,
+            deadline=_presolve_deadline.abandon_hook("squared_soc"),
+            generic=_soc_generic,
         )
     if _soc_rows:
         record_squared_soc_rows(_soc_caller_model, _soc_rows)

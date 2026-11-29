@@ -102,10 +102,17 @@ def test_lazy_constraints_on_spatial_batch_loop():
     assert res.x["b"] == pytest.approx(1.0, abs=1e-5)
 
 
-def test_incumbent_callback_veto_on_spatial_batch_loop():
+def test_incumbent_callback_veto_on_spatial_batch_loop(monkeypatch):
     # Regression probe for #740 (fixed on main): a vetoed incumbent must never
     # be returned, whatever path found it.
     # Vetoing every b=0 incumbent forces the accepted optimum to b=1.
+    # The premise is the nonconvex spatial loop, which keeps branching past a
+    # vetoed point. Since #2387 ``x * y >= 1`` on this nonnegative box is a proven
+    # rotated cone; certified convex, the root's integral point is vetoed and,
+    # by the documented bare-veto contract (``_invoke_pre_import_callbacks``),
+    # fathomed non-rigorously, so the solve reports ``unknown``. Keep the
+    # written form so the spatial loop is what is tested.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     m, x, y, b = _bilinear_binary_model()
     vetoed = []
 

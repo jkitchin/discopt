@@ -327,6 +327,11 @@ def test_the_race_runs_on_an_adopted_instance(monkeypatch):
     """§6: the guard test above must not pass because the race never runs at all."""
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
+    # #2387: prob02/prob03 have rotated-cone rows; with the generic cone
+    # detector on they certify convex and are routed to the MIP-NLP family
+    # (measured: both optimal and certified, prob02 0.020 s vs 0.115 s), so the
+    # race never runs. The race is what is tested: keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     calls = _spy_race(monkeypatch)
     r = _nl("prob03").solve(time_limit=60.0)
     assert r.status == "optimal" and r.gap_certified
@@ -391,6 +396,11 @@ def test_bound_neutral_where_the_lift_certifies_in_its_slice(name, premise_requi
     Where it did not hold, the race ran on into its other arms and only the
     certificate is owed, not the legacy tree.
     """
+    # #2387: prob02/prob03 have rotated-cone rows; with the generic cone
+    # detector on they certify convex and are routed to the MIP-NLP family
+    # (measured: both optimal and certified, prob02 0.020 s vs 0.115 s), so the
+    # race never runs. The race is what is tested: keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.setenv("DISCOPT_IPX_RACE", "0")
     legacy = _nl(name).solve(time_limit=60.0)

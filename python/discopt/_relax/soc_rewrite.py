@@ -110,6 +110,7 @@ _LOG = logging.getLogger(__name__)
 #: variables) spends 1.7e5. Until #2387 each extraction was dense and charged
 #: ``n_total``, so the pass cost rows x variables and stopped squfl010-080persp
 #: after 617 of its 800 cone rows.
+_QUAD_CONE_WORK_BUDGET = 50_000_000
 _SOC_SCAN_WORK_BUDGET = 5_000_000
 
 
@@ -238,6 +239,10 @@ class SquaredSocRow:
     t_val: np.ndarray
     t_const: float
     form: str = "squared"
+    #: Found by the generic detector (:mod:`.quadratic_cone`), or a row its dual
+    #: reduction turned into an equality: kept only when the rewritten model is
+    #: proven convex (:func:`_keep_generic_rows_only_if_convex`).
+    generic: bool = False
 
 
 #: A sparse scalar affine form ``val @ x_flat[idx] + const``.
@@ -393,9 +398,13 @@ def _term_count(body: Expression) -> int:
 
 
 def rewrite_squared_soc_rows(
-    model: Model, deadline: Optional[Callable[[], bool]] = None
+    model: Model, deadline: Optional[Callable[[], bool]] = None, *, generic: bool = True
 ) -> tuple[Model, list[SquaredSocRow]]:
     """Rewrite squared-form second-order cone rows to their norm form.
+
+    ``generic=False`` keeps the generic detector (:mod:`.quadratic_cone`) off for
+    this call whatever ``DISCOPT_QUAD_CONE_DETECT`` says; the solver passes it
+    when the model is bound for an engine that reads the rows as written.
 
     Returns ``(model, rows)``. When no row matches (see the module docstring), the
     caller's model is returned unchanged with ``rows == []``. Otherwise a shallow
@@ -414,15 +423,113 @@ def rewrite_squared_soc_rows(
     size-scaled recursion headroom as :func:`~discopt._relax.convexity.classify_model`.
     """
     from .convexity.rules import _recursion_headroom_need, _run_with_deep_recursion
+    from .factorable_reform import _max_expr_node_count
 
-    return _run_with_deep_recursion(
-        lambda: _rewrite_squared_soc_rows_inner(model, deadline),
-        depth_need=_recursion_headroom_need(model),
+    # #2387: the model-size estimate misses a small model with one deep row: the
+    # cone detector's ``distribute_products`` recursed past the default limit on
+    # hadamard_6, autocorr_bern* and edgecross10-* when this ran outside a solve
+    # (a solve already raises the limit by the deepest body, ``solver.py``). Size
+    # by that body too; the count is memoised by body identity.
+    deepest = _max_expr_node_count(model)
+    by_depth = min(4000 + 8 * deepest, 1_000_000) if deepest > 100 else 0
+    new_model, rows = _run_with_deep_recursion(
+        lambda: _rewrite_squared_soc_rows_inner(model, deadline, generic),
+        depth_need=max(_recursion_headroom_need(model), by_depth),
     )
+    return _keep_generic_rows_only_if_convex(model, new_model, rows)
+
+
+def _generic_can_make_model_convex(model: Model, qc: Any) -> Optional[list[bool]]:
+    """Pre-gate for the generic detector: every row the classifier leaves
+    unproven must at least be a cone candidate (:func:`.quadratic_cone.cone_candidate`).
+
+    The rows are kept only if the rewritten model is convex
+    (:func:`_keep_generic_rows_only_if_convex`), and a nonconvex row that is no
+    cone candidate makes that impossible -- so the per-row certificate LPs would
+    be spent for nothing. Measured (#2387): nd_netgen-3000-1-1-b-b-ns_7 spent 78 s
+    in the detector, radar-2000-10-a-6_lat_7 36 s, both then reverted. A model
+    that is already convex needs no generic row either. The verdict is the
+    solve's memoized classifier on the caller's model.
+
+    Returns the classifier's constraint mask when the detector should run, else
+    ``None``. The scan uses the mask to stop early: once an unproven row is left
+    as it was (neither pass rewrote it), the model cannot become convex. Being a
+    candidate is necessary, not sufficient -- on nd_netgen-3000-1-1-b-b-ns_7 every
+    unproven row is one, and the 1,665 sheet LPs cost 71 s before the cutoff.
+    """
+    from discopt.solver import _classify_model_convexity
+
+    # Classification is not free (an LP solve must never pay it, #1712), and with
+    # no cone candidate at all the detector can rewrite nothing: decide that from
+    # the LP-free candidate test first.
+    candidates: dict[int, bool] = {}
+
+    def _is_candidate(i: int, c: Any) -> bool:
+        if i not in candidates:
+            candidates[i] = isinstance(c, Constraint) and qc.cone_candidate(c, model) is not None
+        return candidates[i]
+
+    if not any(_is_candidate(i, c) for i, c in enumerate(model._constraints)):
+        return None
+    known, is_convex, mask = _classify_model_convexity(
+        model, failure_label="generic cone pre-gate convexity check failed"
+    )
+    if not known or is_convex or mask is None:
+        return None
+    for i, (ok, c) in enumerate(zip(mask, model._constraints, strict=True)):
+        if ok:
+            continue
+        if not _is_candidate(i, c):
+            return None
+    return list(mask)
+
+
+def _keep_generic_rows_only_if_convex(
+    model: Model, new_model: Model, rows: list[SquaredSocRow]
+) -> tuple[Model, list[SquaredSocRow]]:
+    """Undo the generic detector's rows unless they make the whole model convex.
+
+    The generic rewrite is exact, but it only pays when a consumer exploits the
+    convexity it exposes: the convex-MINLP route and the convex NLP path, both
+    gated on the *model* being proven convex. In a model that stays nonconvex the
+    spatial tree relaxes ``sqrt(quad) <= t`` factorably, through a concave
+    ``sqrt``, where the row as written (``6.4 <= x0 x11`` on batch_nc) gets a
+    McCormick relaxation that tightens with branching. Measured (#2387, 54
+    instances where the detector fires, 60 s, ON vs OFF): every certificate gained
+    (ndcc12persp, sssd08-04/12-05/15-04/18-06/20-04/25-04persp) is on a model the
+    rewrite makes convex; the one lost (batch_nc) and the looser bound
+    (pooling_epa1) are on models that stay nonconvex. The verdict is the solve's
+    own memoized classifier, so the router reuses it. Structural rows (#1933) are
+    kept either way: they are the shipped default and are not what was measured.
+    """
+    if not any(r.generic for r in rows):
+        return new_model, rows
+    from discopt.solver import _classify_model_convexity
+
+    known, is_convex, _ = _classify_model_convexity(
+        new_model, failure_label="generic cone rewrite convexity check failed"
+    )
+    if known and is_convex:
+        return new_model, rows
+    kept = [r for r in rows if not r.generic]
+    _LOG.debug(
+        "generic cone rewrite: %d row(s) undone, the rewritten model is not proven convex",
+        len(rows) - len(kept),
+    )
+    if not kept:
+        return model, []
+    constraints = list(new_model._constraints)
+    for r in rows:
+        if r.generic:
+            constraints[r.index] = model._constraints[r.index]
+    out = _copy.copy(new_model)
+    out._constraints = constraints
+    setattr(out, "_convexity_classification_cache", None)
+    return out, kept
 
 
 def _rewrite_squared_soc_rows_inner(
-    model: Model, deadline: Optional[Callable[[], bool]]
+    model: Model, deadline: Optional[Callable[[], bool]], allow_generic: bool = True
 ) -> tuple[Model, list[SquaredSocRow]]:
     from .convexity import classify_constraint
     from .objective_epigraph import WorkCounter
@@ -431,7 +538,44 @@ def _rewrite_squared_soc_rows_inner(
     rows: list[SquaredSocRow] = []
     cache: dict = {}
     work = WorkCounter(_SOC_SCAN_WORK_BUDGET)
+    # The generic detector (#2387, :mod:`.quadratic_cone`) has its own budget:
+    # its LP certificates must not starve the structural pass.
+    from . import quadratic_cone as _qc
+
+    proven = _generic_can_make_model_convex(model, _qc) if allow_generic and _qc.enabled() else None
+    generic = proven is not None
+    qc_work = WorkCounter(_QUAD_CONE_WORK_BUDGET)
+    qc_state: dict[str, Any] = {}
+
+    def _get_ls() -> Any:
+        if "ls" not in qc_state:
+            ls = _qc.build_linear_system(model, qc_work)
+            ls.reducible = _qc.find_reducible_rows(model, ls, qc_work)
+            qc_state["ls"] = ls
+        return qc_state["ls"]
+
+    def _get_expr() -> Any:
+        # Built once: ``setdefault(k, f())`` evaluates ``f()`` on every call, and
+        # this table walks every variable (gams05: 5,707 rows x 7,093 columns,
+        # 19.7 s of a 33 s pass).
+        if "expr" not in qc_state:
+            qc_state["expr"] = _qc.flat_scalar_expr(model)
+        return qc_state["expr"]
+
+    def _left_unproven(j: int) -> bool:
+        # Row ``j`` was unproven and is still the caller's row: the rewritten model
+        # cannot classify convex, so ``_keep_generic_rows_only_if_convex`` would
+        # undo every generic row. Stop paying for their certificates.
+        assert proven is not None
+        if proven[j]:
+            return False
+        return new_constraints is None or new_constraints[j] is model._constraints[j]
+
+    reduced: set[int] = set()
     for i, c in enumerate(model._constraints):
+        if generic and i > 0 and _left_unproven(i - 1):
+            _LOG.debug("generic cone scan stopped at row %d: row %d stays unproven", i, i - 1)
+            generic = False
         if deadline is not None and deadline():
             return model, []  # time limit spent: abandon wholesale
         if not isinstance(c, Constraint):
@@ -439,6 +583,37 @@ def _rewrite_squared_soc_rows_inner(
         try:
             found = _squared_soc_row(c, model, work)
             if found is None:
+                if generic:
+                    try:
+                        cone = _qc.detect_quadratic_cone(
+                            c,
+                            model,
+                            _get_ls,
+                            qc_work,
+                            _get_expr(),
+                        )
+                    except _ScanExhausted:
+                        _LOG.debug("generic cone scan stopped at row %d: budget spent", i)
+                        generic = False
+                        cone = None
+                    if cone is not None and classify_constraint(cone.row, model, cache):
+                        if new_constraints is None:
+                            new_constraints = list(model._constraints)
+                        new_constraints[i] = cone.row
+                        reduced.update(cone.reduced_rows)
+                        rows.append(
+                            SquaredSocRow(
+                                index=i,
+                                key=c.name if c.name else f"c{i}",
+                                sign=cone.sign,
+                                dual_scale=2.0 * math.sqrt(cone.k),
+                                t_idx=cone.t_idx,
+                                t_val=cone.t_val,
+                                t_const=0.0,
+                                form="squared",
+                                generic=True,
+                            )
+                        )
                 continue
             new, sign, dual_scale, t, form, factors = found
             # The classification walk.
@@ -476,6 +651,25 @@ def _rewrite_squared_soc_rows_inner(
         )
     if new_constraints is None:
         return model, []
+    for ci in sorted(reduced):
+        # The dual reduction (:mod:`.quadratic_cone` docstring): a down-locked
+        # variable's one linear row is tight at an optimum, so it may be an
+        # equality; a cone's sheet certificate above relied on that.
+        old_row = new_constraints[ci]
+        new_constraints[ci] = Constraint(body=old_row.body, sense="==", rhs=0.0, name=old_row.name)
+        rows.append(
+            SquaredSocRow(
+                index=ci,
+                key=old_row.name if old_row.name else f"c{ci}",
+                sign=0.0,
+                dual_scale=0.0,
+                t_idx=np.zeros(0, dtype=np.int64),
+                t_val=np.zeros(0),
+                t_const=0.0,
+                form="reduced",
+                generic=True,
+            )
+        )
     new_model = _copy.copy(model)
     new_model._constraints = new_constraints
     # A memoized verdict belongs to the rows it was computed on.
@@ -535,6 +729,15 @@ def convert_squared_soc_duals(result: Any, model: Model, rows: list[SquaredSocRo
     """
     duals = getattr(result, "constraint_duals", None)
     if not duals or not rows:
+        return
+    if any(row.form == "reduced" for row in rows):
+        # A row made an equality by the dual reduction (#2387) has a multiplier
+        # of either sign, which the caller's inequality cannot carry.
+        _LOG.warning(
+            "Duals withheld (#2387): presolve tightened a linear row to an equality "
+            "by a dual reduction; its multiplier is not the row you wrote."
+        )
+        result.constraint_duals = None
         return
     x = getattr(result, "x", None)
     if not x:

@@ -139,11 +139,32 @@ def _no_square_on_the_left():
         _two_negative_terms,
         _constant_factor,
         _trilinear,
-        _no_square_on_the_left,
     ],
 )
 def test_non_rotated_cones_are_left_alone(build):
     assert _rows(build()) == []
+
+
+def test_hyperbolic_row_is_left_to_the_generic_detector(monkeypatch):
+    """``0.5 <= s*b`` has no square on the left, so the rotated recogniser declines
+    it. With ``s, b >= 0`` it is the hyperbolic set ``sqrt((s - b)^2 + 2) <= s + b``,
+    which the generic detector (``DISCOPT_QUAD_CONE_DETECT``) proves from the box."""
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
+    assert _rows(_no_square_on_the_left()) == []
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "1")
+    from discopt._point_eval import evaluate_at
+
+    m, rows = rewrite_squared_soc_rows(_no_square_on_the_left())
+    assert len(rows) == 1 and rows[0].form == "squared"
+    body = m._constraints[rows[0].index].body
+    checked = 0
+    for s_ in np.linspace(0.0, 3.0, 13):
+        for b_ in (0.0, 1.0):
+            x = np.array([0.0, 0.0, s_, b_])
+            new = float(np.ravel(evaluate_at(body, m, x))[0])
+            assert (new <= 1e-12) == (s_ * b_ >= 0.5 - 1e-12), (s_, b_, new)
+            checked += 1
+    assert checked == 26
 
 
 def test_factor_that_may_be_negative_is_not_proven_convex():

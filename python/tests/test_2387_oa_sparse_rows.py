@@ -90,3 +90,67 @@ def test_reader_needs_the_exactness_declaration():
     x = np.linspace(-1, 2, 6)
     row = jacobian_row_reader(_SparseNotDeclaredExact(ev), x)
     np.testing.assert_array_equal(row(0), np.asarray(ev.evaluate_jacobian(x))[0])
+
+
+# --- stored cut rows and provenance are sparse (#2387) -------------------------
+#
+# Every OA cut used to be stored as a full-width row in ``oa_A_rows`` and again as
+# two full-width tuples of Python floats in its provenance record. On
+# squfl030-100persp (6400 columns, ~7400 support cuts of 3-4 nonzeros) that is
+# ~95 M float objects. Both now keep the nonzeros only; the dense views and the
+# dedup semantics are unchanged.
+
+from discopt.solvers.oa import (  # noqa: E402
+    MIPNLPCutProvenance,
+    MIPNLPCutRecord,
+    _append_master_cut,
+    _SparseRow,
+)
+
+
+def test_record_stores_nonzeros_and_keeps_the_dense_views():
+    coeffs = np.zeros(1000)
+    coeffs[[3, 17, 999]] = [1.5, -2.0, 0.25]
+    point = np.linspace(0.0, 1.0, 1000)
+    rec = MIPNLPCutRecord.from_row("oa", coeffs, 4.0, global_valid=True, supporting_point=point)
+    assert rec.coef_idx.tolist() == [3, 17, 999]
+    assert rec.coef_val.tolist() == [1.5, -2.0, 0.25]
+    assert rec.width == 1000
+    assert isinstance(rec.point, np.ndarray)
+    assert rec.coefficients == tuple(float(v) for v in coeffs)
+    assert rec.supporting_point == tuple(float(v) for v in point)
+    assert rec.violation == max(0.0, float(np.dot(coeffs, point)) - 4.0)
+    np.testing.assert_array_equal(rec.row().toarray(), coeffs)
+
+
+def test_dedup_key_equality_matches_the_dense_key():
+    rng = np.random.default_rng(7)
+    rows = []
+    for _ in range(40):
+        r = np.zeros(12)
+        r[rng.choice(12, size=3, replace=False)] = rng.integers(-2, 3, size=3)
+        rows.append(r)
+    rows.append(np.zeros(12))
+    neg_zero = np.zeros(12)
+    neg_zero[4] = -0.0
+    rows.append(neg_zero)  # -0.0 is a zero in the dense tuple key too
+    rows.append(np.zeros(13))  # same nonzeros, different width
+    for a in rows:
+        for b in rows:
+            for ra, rb in [(1.0, 1.0), (1.0, 2.0)]:
+                dense_eq = (tuple(map(float, a)), ra) == (tuple(map(float, b)), rb)
+                ka = MIPNLPCutRecord.from_row("oa", a, ra, global_valid=True).dedup_key
+                kb = MIPNLPCutRecord.from_row("oa", b, rb, global_valid=True).dedup_key
+                assert (ka == kb) == dense_eq
+
+
+def test_appended_master_cut_is_stored_sparse_with_the_dense_values():
+    A, b = [], []
+    prov = MIPNLPCutProvenance()
+    coeffs = np.zeros(50)
+    coeffs[[1, 40]] = [2.0, -1.0]
+    _append_master_cut(A, b, coeffs, 3.0, cut_provenance=prov, source="oa", global_valid=True)
+    assert isinstance(A[0], _SparseRow)
+    assert len(A[0]) == 50
+    np.testing.assert_array_equal(np.asarray(A[0]), coeffs)
+    assert prov.records[-1].coefficients == tuple(map(float, coeffs))

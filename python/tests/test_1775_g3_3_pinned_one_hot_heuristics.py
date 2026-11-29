@@ -78,6 +78,11 @@ def test_one_hot_search_has_nothing_to_flip(pin):
 
 @pytest.mark.parametrize("pin", ["row", "bound"])
 def test_a_pinned_model_costs_few_sub_nlps(pin, monkeypatch):
+    # The premise is a nonconvex model on the spatial tree, where the sub-NLP
+    # heuristics run. Since #2387 ``x * y >= 3`` on this nonnegative box is a
+    # proven rotated cone: the model certifies convex and is routed to the
+    # MIP-NLP family, which runs no sub-NLP heuristic. Keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     calls = []
     real = ph.subnlp
     monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1) or real(*a, **k))
