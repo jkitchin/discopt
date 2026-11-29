@@ -333,6 +333,17 @@ region-wise) and `sign` (discontinuous). `min, max, prod, norm` are n-ary, not u
 `norm` is convex and could be added to the DCP *composition* rules (`rules.py`) as a future
 enhancement.
 
+**Termwise blocks (#2388, default OFF, `DISCOPT_TERMWISE_CONVEXITY`).**
+`convexity/termwise.py` proves two block classes the composition rules cannot, exactly
+(rational arithmetic on the dyadic coefficients, no interval Hessian):
+`log((alpha(x) + beta(x) t)/(d0 + d1 x))` with `alpha`, `beta` affine (jointly concave iff
+`N >= 0` at both `t` endpoints, a quadratic minimum in `x`; the arki0019-21 saturation
+terms) and entropy blocks `p (c + sum rho_j log(kappa_j p / q_j))` over affine `p, q_j > 0`
+(`chem`), with no finite upper bound needed (the `centropy` matcher above needs one). The
+proof box is the declared box tightened by exact FBBT over the *linear* rows only, widened
+by 1e-6, so it contains every LP relaxation point: the verdict flows into the DCP tangent
+separation of `uniform_relax` as well as into `classify_model`.
+
 ---
 
 ## 7. Distance to SOTA — status

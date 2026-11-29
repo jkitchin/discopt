@@ -152,6 +152,18 @@ def _refine_sign(
     """
     if is_strict(current_sign):
         return current_sign
+    if model is not None:
+        from .termwise import affine_sign_on_proof_box, termwise_enabled
+
+        if termwise_enabled():
+            # #2388: an exact sign over the FBBT proof box, which contains the
+            # feasible set, so a strict sign there is a valid premise. It is
+            # consulted before the LP pair, which on arki0019 was 1432 POUNCE
+            # solves and 14 of the 16.5 s classification (the solve's budget is
+            # 15 s, past which the model is classified unknown).
+            box_sign = affine_sign_on_proof_box(expr, model, cache)
+            if box_sign is not None and is_strict(box_sign):
+                return box_sign
     ctx = _get_linear_context(cache)
     if ctx is None or model is None:
         return current_sign
@@ -532,9 +544,37 @@ def _classify_node(
         if qc is not None and qc != Curvature.UNKNOWN:
             info = ExprInfo(qc, info.sign)
 
+    if info.curvature == Curvature.UNKNOWN and model is not None:
+        info = _termwise_upgrade(expr, model, cache, info)
+
     cache[id(expr)] = info
     hash_cache = cache[_STRUCT_HASH_KEY]
     cache[_STRUCT_CACHE_KEY].setdefault(_struct_hash(expr, hash_cache), []).append((expr, info))
+    return info
+
+
+def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInfo) -> ExprInfo:
+    """Prove an UNKNOWN rational-log or entropy block exactly (#2388).
+
+    Behind ``DISCOPT_TERMWISE_CONVEXITY`` (default OFF). Only ever upgrades an
+    UNKNOWN verdict, so the existing rules' verdicts are untouched; the sum rule
+    above this node then combines the block with the other terms.
+    """
+    from .termwise import entropy_block_curvature, proof_box, rational_log_concave, termwise_enabled
+
+    if not termwise_enabled():
+        return info
+
+    def box_fn():
+        return proof_box(model, cache)
+
+    if isinstance(expr, FunctionCall) and expr.func_name == "log" and len(expr.args) == 1:
+        if rational_log_concave(expr.args[0], model, box_fn):
+            return ExprInfo(Curvature.CONCAVE, info.sign)
+    elif isinstance(expr, BinaryOp) and expr.op == "*":
+        curv = entropy_block_curvature(expr, model, box_fn)
+        if curv is not None:
+            return ExprInfo(curv, info.sign)
     return info
 
 
