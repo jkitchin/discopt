@@ -153,7 +153,7 @@ def _refine_sign(
     if is_strict(current_sign):
         return current_sign
     if model is not None:
-        from .termwise import affine_sign_on_proof_box, termwise_enabled
+        from .termwise import affine_sign_on_proof_box, record_proof_use, termwise_enabled
 
         if termwise_enabled():
             # #2388: an exact sign over the FBBT proof box, which contains the
@@ -163,6 +163,7 @@ def _refine_sign(
             # 15 s, past which the model is classified unknown).
             box_sign = affine_sign_on_proof_box(expr, model, cache)
             if box_sign is not None and is_strict(box_sign):
+                record_proof_use(model)
                 return box_sign
     ctx = _get_linear_context(cache)
     if ctx is None or model is None:
@@ -562,14 +563,7 @@ def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInf
     upgrades an UNKNOWN verdict, so the existing rules' verdicts are untouched; the
     sum rule above this node then combines the block with the other terms.
     """
-    from .termwise import (
-        ces_concave,
-        entropy_block_curvature,
-        log_product_concave,
-        proof_box,
-        rational_log_concave,
-        termwise_enabled,
-    )
+    from .termwise import proof_box, record_proof_use, termwise_enabled
 
     if not termwise_enabled():
         return info
@@ -584,6 +578,23 @@ def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInf
         if sub.curvature == Curvature.AFFINE and not is_strict(sub.sign):
             return ExprInfo(sub.curvature, _refine_sign(e, model, cache, sub.sign))
         return sub
+
+    upgraded = _termwise_rules(expr, model, info, box_fn, info_of)
+    if upgraded is not info:
+        record_proof_use(model)
+    return upgraded
+
+
+def _termwise_rules(
+    expr: Expression, model: Model, info: ExprInfo, box_fn: Callable, info_of: Callable
+) -> ExprInfo:
+    """The rule dispatch behind :func:`_termwise_upgrade`; ``info`` when none applies."""
+    from .termwise import (
+        ces_concave,
+        entropy_block_curvature,
+        log_product_concave,
+        rational_log_concave,
+    )
 
     if isinstance(expr, FunctionCall) and expr.func_name == "log" and len(expr.args) == 1:
         if rational_log_concave(expr.args[0], model, box_fn):

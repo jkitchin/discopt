@@ -657,9 +657,7 @@ def _quadratic_sign_form(expr: Expression, model: Model):
       which for a symmetric matrix is the same index set as
       ``_support_restricted``'s column test, and is emitted in ascending global
       index order exactly as ``np.ix_`` does.
-    * The wide-model refusal is preserved (lifted since #2388 under
-      ``DISCOPT_TERMWISE_CONVEXITY``, with a cap on the support instead; see the
-      code).  ``_quadratic_data`` returns ``None``
+    * The wide-model refusal is preserved.  ``_quadratic_data`` returns ``None``
       once ``(n, n)`` float64 exceeds ``_QP_DENSE_Q_MAX_BYTES`` because its
       consumers were dense (#863).  This consumer no longer is, so the refusal
       could now be lifted — that would recognise structure on wide models that is
@@ -673,15 +671,8 @@ def _quadratic_sign_form(expr: Expression, model: Model):
         _extract_quadratic_terms,
     )
 
-    from .termwise import termwise_enabled
-
     n = _total_scalar_variables(model)
-    # The wide-model refusal is lifted under DISCOPT_TERMWISE_CONVEXITY (#2388):
-    # this consumer never builds the (n, n) matrix, so the size that matters is
-    # the support's, capped below. It declined every quadratic row of arki0011-14
-    # (19,314 variables; each row touches 4) although the support test proves them.
-    lift_wide = termwise_enabled()
-    if (n * n * 8) > _QP_DENSE_Q_MAX_BYTES and not lift_wide:
+    if (n * n * 8) > _QP_DENSE_Q_MAX_BYTES:
         return None
     # #1520: narrowed to the extractor's documented declines (see ``_quadratic_data``).
     try:
@@ -706,8 +697,6 @@ def _quadratic_sign_form(expr: Expression, model: Model):
         # ``_support_restricted`` returns 0x0 for an all-zero Q; callers decide
         # what an empty spectrum means.
         return np.zeros((0, 0), dtype=np.float64), np.asarray(c, dtype=np.float64), float(const)
-    if len(support) ** 2 * 8 > _QP_DENSE_Q_MAX_BYTES:
-        return None  # the dense support submatrix itself is too large
     pos = {g: k for k, g in enumerate(support)}
     sub = np.zeros((len(support), len(support)), dtype=np.float64)
     for (i, j), v in sym.items():

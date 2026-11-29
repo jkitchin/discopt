@@ -344,9 +344,9 @@ proof box is the declared box tightened by exact FBBT over the *linear* rows onl
 by 1e-6, so it contains every LP relaxation point: the verdict flows into the DCP tangent
 separation of `uniform_relax` as well as into `classify_model`. Two further exact rules share the flag: `log` of a product of concave
 positives, and CES aggregators `(sum_i a_i prod_j b_j^{e_j})^{-q}` (`q > 0`), concave
-when `q * sum_j(-e_j) <= 1` for every term, decided on the dyadic exponents; and the
-support-restricted quadratic sign test no longer refuses a model for its width (the
-dense cap now applies to the support).
+when `q * sum_j(-e_j) <= 1` for every term, decided on the dyadic exponents. Once a
+termwise proof is used, the convex-NLP certificate anchors its tangents only inside
+the proof box and refuses a point outside it (`solver._termwise_certificate_region`).
 
 ---
 

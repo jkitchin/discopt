@@ -491,30 +491,54 @@ def test_ces_rule_refuses_binary64_overshoot(monkeypatch):
     assert classify_expr(ok, m) == Curvature.CONCAVE
 
 
-def test_quadratic_rows_on_a_wide_model(monkeypatch):
-    """The support-restricted quadratic test no longer refuses a model merely for
-    having more than ~5,800 variables (``(n, n)`` float64 over the 256 MB cap):
-    arki0011's quadratic rows touch 4 of 19,314 variables. The flag-off arm keeps
-    the old refusal."""
-    from discopt._relax.problem_classifier import _QP_DENSE_Q_MAX_BYTES
-
-    n = 6000
-    assert n * n * 8 > _QP_DENSE_Q_MAX_BYTES
-    m = dm.Model("wide")
-    x = m.continuous("x", shape=(n,), lb=-5.0, ub=5.0)
-    tail = sum(0.01 * (i + 1) * x[i] for i in range(3, 60))
-    row = -0.001 * (0.5 * ((2000 * x[0]) * x[0] + (4761.9 * x[1]) * x[1]) + 0.0004 * x[2] * x[2])
-    # positive definite with a cross term, written expanded (the quadratic
-    # extractor does not expand a product of two sums)
-    nonsep = x[0] * x[0] + x[0] * x[1] + x[1] * x[1] + tail
-    indefinite = (3 * x[0]) * x[0] - (2 * x[1]) * x[1] + tail
+def test_proof_box_memo_sees_an_in_place_row_swap(monkeypatch):
+    """PR #2390 review: a presolve pass can replace a linear row in place, same
+    count, by a different one. The memo keys on the row objects, so the box is
+    recomputed rather than reused stale."""
     monkeypatch.setenv(FLAG, "1")
-    assert classify_expr(row + tail, m) == Curvature.CONCAVE
-    assert classify_expr(nonsep, m) == Curvature.CONVEX
-    assert classify_expr(indefinite, m) == Curvature.UNKNOWN
+    m = dm.Model("swap")
+    t = m.continuous("t")
+    x = m.continuous("x", lb=0.0)
+    m.subject_to(t <= 10.0)
+    m.subject_to(x - t <= 0.0)
+    first = proof_box(m, {})
+    assert first[1][1] <= 10.0 + 1e-3
+    from discopt.modeling.core import Constraint
+
+    old = m._constraints[0]
+    m._constraints[0] = Constraint(body=old.body - 5.0, sense="<=", rhs=0.0)  # t <= 15
+    second = proof_box(m, {})
+    assert second[1][0] >= 15.0 and second[1][1] >= 15.0, second
+
+
+def test_certificate_refuses_a_point_outside_the_proof_box(monkeypatch):
+    """PR #2390 review: once a termwise proof is used, the convex certificate
+    takes tangents only inside the box the proof covers, and refuses a point
+    outside it."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.convexity.termwise import certificate_region
+    from discopt._relax.nlp_evaluator import NLPEvaluator
+    from discopt.solver import _convex_nlp_certificate, _termwise_certificate_region
+
+    monkeypatch.setenv(FLAG, "1")
+    m = _chem()
+    assert classify_model(m, use_certificate=True)[0]
+    ev = NLPEvaluator(m)
+    n = ev.n_variables
+    refuse, box = _termwise_certificate_region(m, n)
+    assert not refuse and box is not None
+    x = np.full(n, 0.1)
+    x[0] = box[0][0] / 2.0  # below the proved region (x1 >= 0.001, widened by 1e-6)
+    zeros = np.zeros(ev.n_constraints)
+    lb = np.array([float(v.lb) for v in m._variables])
+    ub = np.full(n, np.inf)
+    cert = _convex_nlp_certificate(ev, x, zeros, lb, ub, zeros, zeros, None, convexity_box=box)
+    assert cert is None
+    # a model on which no termwise proof was used has no region
     monkeypatch.setenv(FLAG, "0")
-    assert classify_expr(row + tail, m) == Curvature.UNKNOWN
-    assert classify_expr(nonsep, m) == Curvature.UNKNOWN
+    plain = _chem()
+    classify_model(plain, use_certificate=True)
+    assert certificate_region(plain, n) is None
 
 
 if __name__ == "__main__":  # pragma: no cover

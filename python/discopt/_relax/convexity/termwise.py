@@ -383,11 +383,22 @@ def proof_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
     # Memoized on the model too, keyed on its current declared box and row count,
     # since many callers classify with a fresh cache dict. A changed bound or an
     # added row changes the key, so a stale box is never reused.
-    key = (n, len(model._constraints), lb.tobytes(), ub.tobytes())
+    # The key holds the constraint objects themselves and compares them by
+    # identity: a presolve pass can replace a row in place with the same count
+    # (``solvers/_root_presolve.py`` swaps in a coefficient-tightened row that is
+    # valid only for integer points), and a box memoized across that swap would
+    # be stale. Holding the objects keeps their identities from being reused.
+    key = (n, lb.tobytes(), ub.tobytes())
+    rows = tuple(model._constraints)
     memo = getattr(model, "_termwise_proof_box_memo", None)
-    if memo is not None and memo[0] == key:
-        cache[_BOX_KEY] = memo[1]
-        return memo[1]  # type: ignore[no-any-return]
+    if (
+        memo is not None
+        and memo[0] == key
+        and len(memo[1]) == len(rows)
+        and all(a is b for a, b in zip(memo[1], rows))
+    ):
+        cache[_BOX_KEY] = memo[2]
+        return memo[2]  # type: ignore[no-any-return]
     # The solver's 9.999e19 "default bound" is infinity, not a finite endpoint.
     lb = np.where(lb <= -1e19, -np.inf, lb)
     ub = np.where(ub >= 1e19, np.inf, ub)
@@ -410,9 +421,42 @@ def proof_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
     )
     cache[_BOX_KEY] = box
     try:
-        setattr(model, "_termwise_proof_box_memo", (key, box))
+        setattr(model, "_termwise_proof_box_memo", (key, rows, box))
     except AttributeError:
         pass  # a model that cannot carry the memo recomputes the box
+    return box
+
+
+#: Set on a model once a termwise rule (or the proof-box sign shortcut) has
+#: contributed to one of its verdicts; read by :func:`certificate_region`.
+_USED_ATTR = "_termwise_proof_used"
+
+
+def record_proof_use(model: Model) -> None:
+    """Mark ``model``: a verdict now rests on the termwise proof box."""
+    try:
+        setattr(model, _USED_ATTR, True)
+    except AttributeError:
+        pass  # a model that cannot carry the mark is never handed a proof here
+
+
+def certificate_region(model: Model, n: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """The box a convexity certificate's tangent anchors must stay in, or ``None``.
+
+    ``None`` when no termwise proof was used on ``model``: nothing changes for it.
+    Otherwise the current :func:`proof_box` (recomputed if the model changed).
+    The convex-NLP certificate intersects its box with this one and refuses a
+    point outside it, so every tangent it takes is anchored where convexity was
+    proved (PR #2390 review: the box is widened by 1e-6 in variable space, while a
+    local NLP point is feasible only to a row-space tolerance, so ``x*`` can sit
+    outside it). ``n`` is the certificate's variable count; a mismatch with the
+    model raises :class:`ValueError`, which the caller treats as "not certified".
+    """
+    if not getattr(model, _USED_ATTR, False):
+        return None
+    box = proof_box(model, {})
+    if box[0].size != n:
+        raise ValueError(f"proof box has {box[0].size} entries, certificate has {n}")
     return box
 
 
@@ -978,8 +1022,9 @@ def _sum_terms(expr: Expression) -> Optional[list[Expression]]:
 
 def ces_parts(expr: Expression) -> Optional[tuple[Fraction, list[Expression]]]:
     """``(q, [h_i])`` when ``expr`` is ``(sum_i h_i) ** (-q)`` with ``q > 0``, or
-    ``k / sum_i h_i`` (``q = 1``, ``k > 0``, folded into the terms' scale by the
-    caller); else ``None``. ``q`` is the exact dyadic value of the exponent."""
+    ``k / sum_i h_i`` (``q = 1``, ``k > 0``; a positive scale preserves
+    concavity, so ``k`` plays no part in the test); else ``None``. ``q`` is the
+    exact dyadic value of the exponent."""
     if isinstance(expr, BinaryOp) and expr.op == "**":
         e = _const_value(expr.right)
         if e is None or e >= 0:
@@ -1071,6 +1116,8 @@ def ces_concave(expr: Expression, model: Model, info_of: Any) -> bool:
 
 __all__ = [
     "PROOF_BOX_WIDEN",
+    "certificate_region",
+    "record_proof_use",
     "log_product_concave",
     "ces_concave",
     "ces_parts",

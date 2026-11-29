@@ -27200,6 +27200,25 @@ def _intersect_implied_boxes(
     return lb, ub
 
 
+def _termwise_certificate_region(
+    model: Model, n: int
+) -> tuple[bool, Optional[tuple[np.ndarray, np.ndarray]]]:
+    """``(refuse, box)`` for :func:`_convex_nlp_certificate`'s ``convexity_box``.
+
+    ``box`` is ``None`` when no termwise proof was used on ``model``. ``refuse`` is
+    ``True`` when one was used but its box does not describe the certificate's
+    variables (a transformed model): the certificate is then withheld, since it
+    cannot check where its tangents are anchored.
+    """
+    from discopt._relax.convexity.termwise import certificate_region
+
+    try:
+        return False, certificate_region(model, n)
+    except ValueError as exc:
+        logger.info("Convex certificate refused: %s (termwise proof, #2388)", exc)
+        return True, None
+
+
 def _convex_nlp_certificate(
     evaluator: "NLPEvaluator",
     x: np.ndarray,
@@ -27211,6 +27230,7 @@ def _convex_nlp_certificate(
     obj_internal: Optional[float],
     gap_tolerance: float = 1e-6,
     implied_box: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    convexity_box: Optional[tuple[np.ndarray, np.ndarray]] = None,
 ) -> Optional[_ConvexNLPCertificate]:
     """Recompute the *unscaled* KKT optimality residuals of a convex single-NLP.
 
@@ -27285,9 +27305,31 @@ def _convex_nlp_certificate(
     caller's FBBT box); the rigorous bound is minimized over its intersection with
     ``[lb, ub]`` (:func:`_certificate_box`). The witness searches and the residuals
     still use ``[lb, ub]``.
+
+    ``convexity_box`` (#2388, PR #2390 review), when given, is the box the
+    model's convexity was proved on (``termwise.certificate_region``). Every
+    tangent is anchored inside the minimization box, so the box is intersected
+    with it, and a point ``x`` outside it is refused (``None``): a local NLP point
+    is feasible only to a row-space tolerance and can sit outside a box widened
+    in variable space, where the proof says nothing.
     """
     m = evaluator.n_constraints
     n = evaluator.n_variables
+    if convexity_box is not None:
+        c_lo = np.asarray(convexity_box[0], dtype=np.float64).ravel()
+        c_hi = np.asarray(convexity_box[1], dtype=np.float64).ravel()
+        x_c = np.asarray(x, dtype=np.float64).ravel()
+        if c_lo.shape != x_c.shape or c_hi.shape != x_c.shape:
+            raise _CertificateShapeError(
+                f"convexity box shapes {c_lo.shape}/{c_hi.shape} != point {x_c.shape}"
+            )
+        if np.any(x_c < c_lo) or np.any(x_c > c_hi):
+            logger.info(
+                "Convex certificate refused: the point lies outside the box its "
+                "convexity was proved on (termwise proof, #2388)"
+            )
+            return None
+        implied_box = _intersect_implied_boxes(implied_box, (c_lo, c_hi))
     if m > 0 and multipliers is None:
         # Cannot reconstruct complementarity without constraint multipliers; the
         # caller withholds the certificate rather than trust an unverifiable one.
@@ -28904,17 +28946,25 @@ def _solve_continuous(
     if certify_convex and status == "optimal" and nlp_result.x is not None:
         try:
             _cl_g, _cu_g = _infer_constraint_bounds(model, evaluator)
-            _cert = _convex_nlp_certificate(
-                evaluator,
-                np.asarray(nlp_result.x, dtype=np.float64),
-                nlp_result.multipliers,
-                np.asarray(lb, dtype=np.float64),
-                np.asarray(ub, dtype=np.float64),
-                np.asarray(_cl_g, dtype=np.float64),
-                np.asarray(_cu_g, dtype=np.float64),
-                nlp_result.objective,
-                gap_tolerance=gap_tolerance,
-                implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
+            _refuse_region, _cvx_box = _termwise_certificate_region(
+                model, int(evaluator.n_variables)
+            )
+            _cert = (
+                None
+                if _refuse_region
+                else _convex_nlp_certificate(
+                    evaluator,
+                    np.asarray(nlp_result.x, dtype=np.float64),
+                    nlp_result.multipliers,
+                    np.asarray(lb, dtype=np.float64),
+                    np.asarray(ub, dtype=np.float64),
+                    np.asarray(_cl_g, dtype=np.float64),
+                    np.asarray(_cu_g, dtype=np.float64),
+                    nlp_result.objective,
+                    gap_tolerance=gap_tolerance,
+                    implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
+                    convexity_box=_cvx_box,
+                )
             )
         except _CertificateShapeError:
             raise  # a defect in the certificate's inputs, not an uncertifiable point
@@ -36069,6 +36119,9 @@ def _qp_convex_certificate(
         )
     # Duck-typed: the certificate uses only the evaluator protocol it implements.
     evaluator: Any = _QPCertEvaluator(obj_fn, grad_fn, A, n, Q=Qd)
+    refuse_region, cvx_box = _termwise_certificate_region(model, n)
+    if refuse_region:
+        return None
     cert = _convex_nlp_certificate(
         evaluator,
         xs,
@@ -36082,6 +36135,7 @@ def _qp_convex_certificate(
         implied_box=_intersect_implied_boxes(
             _fbbt_implied_box(model, n), _singleton_row_box(A, cl, cu, n)
         ),
+        convexity_box=cvx_box,
     )
     # No ``stationarity_rel`` gate here, unlike the NLP route. This route's
     # stationarity guard is the backend KKT-residual test in ``_solve_qp_matrix``
