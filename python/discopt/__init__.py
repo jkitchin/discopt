@@ -410,3 +410,22 @@ def _eager_import_solve_path() -> None:
 
 if _os.environ.get("DISCOPT_EAGER_IMPORTS", "0") == "1":
     _eager_import_solve_path()
+
+
+# scipy-style array API (``discopt.optimize``) and the numpy namespace that can
+# build expressions (``discopt.np``). Resolved on first access, so a bare
+# ``import discopt`` does not pay for ``scipy.optimize`` (~0.4 s measured).
+_OPTIMIZE_EXPORTS = frozenset({"linprog", "milp", "qp", "minimize"})
+_LAZY_SUBMODULES = frozenset({"optimize", "np"})
+
+
+def __getattr__(name: str):
+    if name in _OPTIMIZE_EXPORTS:
+        from discopt import optimize as _optimize
+
+        return getattr(_optimize, name)
+    if name in _LAZY_SUBMODULES:
+        import importlib
+
+        return importlib.import_module(f"discopt.{name}")
+    raise AttributeError(f"module 'discopt' has no attribute {name!r}")
