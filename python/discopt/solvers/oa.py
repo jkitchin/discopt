@@ -3818,8 +3818,14 @@ def _add_oa_cuts(
     cut_provenance: Optional[MIPNLPCutProvenance] = None,
     constraint_source: str = "oa",
     objective_source: str = "objective",
+    rows=None,
 ):
     """Generate OA cuts at x_star and append to cut lists.
+
+    ``rows`` restricts the constraint rows considered (see
+    :func:`~discopt._relax.cutting_planes.generate_oa_cuts_from_evaluator_report`);
+    a caller that masks all but one row passes it so the call costs O(1) rows, not
+    O(m) (#2387).
 
     Constraint cuts have length n_vars.
     Objective cuts (when nonlinear) have length n_vars+1, with the last
@@ -3848,6 +3854,7 @@ def _add_oa_cuts(
             x_star,
             constraint_senses=constraint_senses,
             convex_mask=constraint_convex_mask,
+            rows=rows,
         )
         emitted = [(k, cut, x_star) for k, cut in zip(report.rows, report.cuts, strict=True)]
         # #1491: a CONVEX row with no tangent at x_star (infinite slope) gets the
@@ -3870,6 +3877,7 @@ def _add_oa_cuts(
                     p,
                     constraint_senses=constraint_senses,
                     convex_mask=constraint_convex_mask,
+                    rows=sorted(refused),
                 )
                 emitted.extend(
                     (k, cut, p) for k, cut in zip(fan.rows, fan.cuts, strict=True) if k in refused
@@ -6658,6 +6666,8 @@ def _support_points_for_rows(
     """
     from scipy.optimize import minimize
 
+    from discopt._relax.cutting_planes import jacobian_row_reader
+
     t0 = time.perf_counter()
     rep = report if report is not None else _SupportPointReport()
     n = int(evaluator.n_variables)
@@ -6692,7 +6702,7 @@ def _support_points_for_rows(
         for zz in points:
             work.charge(_SUPPORT_EVAL, 2)
             g_p = float(evaluator.evaluate_constraints(zz)[k])
-            grad_p = np.asarray(evaluator.evaluate_jacobian(zz), dtype=np.float64)[k, cols]
+            grad_p = jacobian_row_reader(evaluator, zz)(k)[cols]
             if _tangent_refutes_convexity(g_p, grad_p, zz[cols], qs, g_qs):
                 return True
         return False
@@ -6736,7 +6746,7 @@ def _support_points_for_rows(
             zz = _z.copy()
             zz[_cols] = xs
             work.charge(_SUPPORT_EVAL)
-            gr = np.asarray(evaluator.evaluate_jacobian(zz), dtype=np.float64)[_k, _cols]
+            gr = jacobian_row_reader(evaluator, zz)(_k)[_cols]
             return np.where(np.isfinite(gr), gr, 0.0)
 
         x0 = np.clip(z[cols], lo, hi)
@@ -7484,6 +7494,7 @@ def solve_lp_nlp_bb(
                 oa_cut_relaxable=oa_cut_relaxable,
                 cut_provenance=cut_provenance,
                 constraint_source="support",
+                rows=(row_index,),
             )
         support_rows_added = len(oa_A_rows) - cuts_before_support
         if support_report.rows_refuted:
