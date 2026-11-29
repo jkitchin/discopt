@@ -358,5 +358,16 @@ def test_chem_flag_off_is_not_convex_route(monkeypatch):
     assert not is_convex
 
 
+def test_flag_defaults_on_with_opt_out(monkeypatch):
+    """Graduated on the #2388 panel: unset is ON, ``=0`` opts out."""
+    from discopt._relax.convexity.termwise import termwise_enabled
+
+    monkeypatch.delenv(FLAG, raising=False)
+    assert termwise_enabled()
+    for off in ("0", "false", "no", "off"):
+        monkeypatch.setenv(FLAG, off)
+        assert not termwise_enabled()
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v", "-s"])

@@ -72,9 +72,9 @@ such as the one a local NLP returns (the convex-NLP certificate's tangent bound,
 
 Gate
 ----
-**Default OFF** behind ``DISCOPT_TERMWISE_CONVEXITY`` (a bound-changing change per
-CLAUDE.md §5: a proof sends a model down the convex route). Row in
-``docs/dev/flag-retirement-audit.md``.
+``DISCOPT_TERMWISE_CONVEXITY``, **default ON** (graduated on #2388's §5 panel; see
+:func:`termwise_enabled`), ``=0`` opts out. Bound-changing: a proof sends a model
+down the convex route and adds DCP tangents in the relaxation.
 """
 
 from __future__ import annotations
@@ -114,23 +114,30 @@ _MAX_NODES = 4096
 #: Linear FBBT limits: rounds over the rows, and the total nonzeros beyond which
 #: the declared box is used alone (a superset, so still sound).
 _FBBT_ROUNDS = 3
-_FBBT_MAX_NNZ = 200_000
+_FBBT_MAX_NNZ = 50_000
 
 #: Cache keys in the classifier's per-model cache dict.
 _BOX_KEY = "__termwise_proof_box__"
 
 
 def termwise_enabled() -> bool:
-    """Whether ``DISCOPT_TERMWISE_CONVEXITY`` enables the termwise certificates.
+    """Whether the termwise certificates are active (``DISCOPT_TERMWISE_CONVEXITY``).
 
-    **Default OFF** (bound-changing; CLAUDE.md §5). ``1``/``true``/``yes``/``on``
-    enables it.
+    **Default ON** since #2388's §5 panel; ``0``/``false``/``no``/``off`` opts
+    out and restores the composition rules alone. The panel (74 vendored ``.nl`` +
+    chem, arki0011-14, arki0019-21; 20 s; ON vs OFF, then 2 interleaved reps of
+    the rows that differed): 0 bounds past an oracle over 32 checks; certified
+    57 -> 61 (chem, arki0019-21, incumbents feasibility-verified at 1e-6); the
+    certificate fires on none of the 74 vendored instances, whose 4 differing
+    rows (cvxnonsep_nsig30/psig30, nvs05, tspn08; 0 upgrades) vary as much
+    between OFF repetitions; wall over the 78 untouched rows 545.8 -> 541.7 s.
+    Recorded in ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
@@ -148,6 +155,10 @@ Rat = tuple[Poly, Poly]
 
 class _Abstain(Exception):
     """The expression is outside the certified class; the certificate abstains."""
+
+
+class _DeadlinePassed(Exception):
+    """The classifier's deadline passed during the proof-box FBBT."""
 
 
 def _p_const(c: Fraction) -> Poly:
@@ -375,7 +386,17 @@ def proof_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
     # The solver's 9.999e19 "default bound" is infinity, not a finite endpoint.
     lb = np.where(lb <= -1e19, -np.inf, lb)
     ub = np.where(ub >= 1e19, np.inf, ub)
-    fb = _fbbt(model, n, lb, ub)
+    from .rules import _DEADLINE_KEY
+
+    try:
+        fb = _fbbt(model, n, lb, ub, cache.get(_DEADLINE_KEY))
+    except _DeadlinePassed:
+        # Declared box, and not memoized: a later classification with time left
+        # computes the tight box instead of reusing this looser one.
+        return (
+            np.array([_widen_down(float(v)) for v in lb], dtype=np.float64),
+            np.array([_widen_up(float(v)) for v in ub], dtype=np.float64),
+        )
     if fb is not None:
         lb, ub = fb
     box = (
@@ -391,7 +412,7 @@ def proof_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _fbbt(
-    model: Model, n: int, lb: np.ndarray, ub: np.ndarray
+    model: Model, n: int, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Exact FBBT over the model's *linear* rows only, or ``None``.
 
@@ -403,8 +424,14 @@ def _fbbt(
     very point a tangent is taken at. Each row's activity bounds are computed in
     exact rational arithmetic and every new bound is rounded outward to a float.
     ``None`` when the rows exceed :data:`_FBBT_MAX_NNZ` or a row proves the box
-    empty (no proof is drawn from a contradiction).
+    empty (no proof is drawn from a contradiction). When the classifier's
+    ``deadline`` (a ``time.perf_counter()`` stamp) passes mid-sweep, it raises
+    :class:`_DeadlinePassed` and :func:`proof_box` uses the declared box, a
+    superset, so the proof is only looser. Measured: 1.1 s on
+    ``arki0011`` (19,314 variables, 17,430 rows), 0.12 s on ``arki0021``.
     """
+    import time
+
     from discopt.modeling.core import Constraint
 
     rows: list[tuple[list[tuple[int, Fraction]], Optional[Fraction], Optional[Fraction]]] = []
@@ -435,6 +462,8 @@ def _fbbt(
     for _ in range(_FBBT_ROUNDS):
         changed = False
         for row_terms, lo_r, hi_r in rows:
+            if deadline is not None and time.perf_counter() > deadline:
+                raise _DeadlinePassed
             # min/max activity: finite part + count of infinite contributions.
             amin, amax = Fraction(0), Fraction(0)
             ninf_min = ninf_max = 0

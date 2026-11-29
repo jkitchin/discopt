@@ -556,7 +556,7 @@ def _classify_node(
 def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInfo) -> ExprInfo:
     """Prove an UNKNOWN rational-log or entropy block exactly (#2388).
 
-    Behind ``DISCOPT_TERMWISE_CONVEXITY`` (default OFF). Only ever upgrades an
+    Behind ``DISCOPT_TERMWISE_CONVEXITY`` (default ON, ``=0`` opts out). Only ever upgrades an
     UNKNOWN verdict, so the existing rules' verdicts are untouched; the sum rule
     above this node then combines the block with the other terms.
     """

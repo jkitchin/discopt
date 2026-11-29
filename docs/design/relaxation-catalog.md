@@ -333,7 +333,7 @@ region-wise) and `sign` (discontinuous). `min, max, prod, norm` are n-ary, not u
 `norm` is convex and could be added to the DCP *composition* rules (`rules.py`) as a future
 enhancement.
 
-**Termwise blocks (#2388, default OFF, `DISCOPT_TERMWISE_CONVEXITY`).**
+**Termwise blocks (#2388, default ON, `DISCOPT_TERMWISE_CONVEXITY=0` opts out).**
 `convexity/termwise.py` proves two block classes the composition rules cannot, exactly
 (rational arithmetic on the dyadic coefficients, no interval Hessian):
 `log((alpha(x) + beta(x) t)/(d0 + d1 x))` with `alpha`, `beta` affine (jointly concave iff
