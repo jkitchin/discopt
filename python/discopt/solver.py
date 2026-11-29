@@ -27278,6 +27278,11 @@ def _solve_core(core_cols, core_rows, exact_slope, csc, delta) -> set:
     return ok
 
 
+def _free_repair_declined(reason: str, **info) -> None:
+    """Debug-log why :func:`_exact_free_repair_bound` returned ``-inf`` (#2389)."""
+    logger.debug("#2389 free-column repair declined: %s %s", reason, info or "")
+
+
 def _fraction_floor(q) -> float:
     """The largest float ``<= q`` for a ``Fraction`` ``q`` (``-inf`` below range)."""
     try:
@@ -27358,6 +27363,7 @@ def _exact_free_repair_bound(
 
     m = c_s.size
     if m == 0 or not (np.isfinite(f_s) and np.all(np.isfinite(c_s))):
+        _free_repair_declined("non-finite point or rows")
         return float(-np.inf)
     s = np.asarray(s, dtype=np.float64).ravel()
     lo = np.asarray(lo, dtype=np.float64).ravel()
@@ -27366,6 +27372,7 @@ def _exact_free_repair_bound(
     err = np.asarray(err, dtype=np.float64).ravel()
     gf = np.asarray(grad_f, dtype=np.float64).ravel()
     if not (np.all(np.isfinite(s)) and np.all(np.isfinite(gf)) and np.all(np.isfinite(g))):
+        _free_repair_declined("non-finite slope data")
         return float(-np.inf)
     with np.errstate(invalid="ignore"):
         far_lo = ~((s - lo) < _FREE_REPAIR_FAR)
@@ -27384,6 +27391,7 @@ def _exact_free_repair_bound(
     csc.eliminate_zeros()
     csc.sort_indices()
     if not np.all(np.isfinite(csc.data)):
+        _free_repair_declined("non-finite Jacobian")
         return float(-np.inf)
     csr = csc.tocsr()
     _INF = 1e19
@@ -27446,6 +27454,7 @@ def _exact_free_repair_bound(
     if len(core_cols) > _FREE_REPAIR_CORE_MAX:
         core_cols, core_rows = [], []
     if not (forward or backward or core_cols):
+        _free_repair_declined("no pivot found", far=int(F.size))
         return float(-np.inf)
 
     # --- exact solve ---
@@ -27493,6 +27502,7 @@ def _exact_free_repair_bound(
         lam_p[r] = lam_p.get(r, Fraction(0)) + d
     for r, lp in lam_p.items():
         if (lp > 0 and not hi_fin[r]) or (lp < 0 and not lo_fin[r]):
+            _free_repair_declined("dual-infeasible sign needed", row=r, lam=float(lp))
             return float(-np.inf)  # the repair would need a dual-infeasible sign
 
     # --- exact bound over the touched columns ---
@@ -27524,9 +27534,17 @@ def _exact_free_repair_bound(
             continue
         target = float(lo[j]) if q > 0 else float(hi[j])
         if not math.isfinite(target):
+            _free_repair_declined(
+                "non-zero exact slope faces an infinite side",
+                j=j,
+                slope=float(q),
+                far=int(F.size),
+                pivots=len(delta),
+            )
             return float(-np.inf)
         total += q * (Fraction(target) - Fraction(float(s[j])))
     if not (math.isfinite(value_mag) and math.isfinite(e_mag_t)):
+        _free_repair_declined("non-finite charge")
         return float(-np.inf)
     k = int(n_val) + len(touched) + 4
     charge = 2.0 * k * np.finfo(np.float64).eps * (value_mag + e_mag_t) * (1.0 + 1e-12)
@@ -27550,6 +27568,7 @@ def _exact_free_repair_bound(
             err[untouched],
         )
         if not math.isfinite(part_u):
+            _free_repair_declined("untouched column faces an unbounded side")
             return float(-np.inf)
     return _fraction_floor(total - Fraction(float(charge)) + Fraction(float(part_u)))
 
