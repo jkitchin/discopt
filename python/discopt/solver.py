@@ -10767,7 +10767,8 @@ def _convexity_rewrites(
     * ``"entropy"`` -- ``x*log(x)`` -> ``entropy(x)`` and ``x*log(x/y)`` ->
       ``centropy(x, y)`` (:func:`~discopt._relax.factorable_reform.canonicalize_entropy`).
     * ``"squared_soc"`` -- ``sum w_i a_i**2 + c <= k t**2`` with ``t >= 0`` on the
-      box rewritten to its norm form ``sqrt(sum w_i a_i**2 + c) <= sqrt(k) t``
+      box rewritten to its norm form ``sqrt(sum w_i a_i**2 + c) <= sqrt(k) t``, and the
+      rotated ``... <= k y z`` with ``y, z >= 0`` likewise (#2387)
       (:func:`~discopt._relax.soc_rewrite.rewrite_squared_soc`, #1933).
     * ``"objective_epigraph"`` -- ``min z`` with ``z == g(x)`` relaxed to
       ``z >= g(x)`` (:func:`~discopt._relax.objective_epigraph.relax_objective_defining_equality`).

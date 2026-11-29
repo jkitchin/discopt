@@ -14,12 +14,27 @@ This pass rewrites the row to
 
     sqrt(sum_i w_i * a_i(x)**2 + c)  <=  sqrt(k) * t(x)
 
+Rotated cones (#2387)
+---------------------
+The *rotated* Lorentz cone ``sum_i w_i a_i(x)**2 + c <= k * y(x) * z(x)``, with
+``y`` and ``z`` affine and both nonnegative on the box, is the form perspective
+reformulations produce: MINLPLib's ``squfl*persp`` rows are ``x**2 <= s * b``
+with ``b`` binary. Since ``4 y z = (y + z)**2 - (y - z)**2``, the row is the same
+set as
+
+    sqrt((4/k) * (sum_i w_i a_i(x)**2 + c) + (y - z)**2)  <=  y + z
+
+(square both sides, using ``y + z >= 0``). The premises are the same structural
+proofs as for the squared form, applied to both factors, and the rewritten row is
+again kept only when the walker proves it convex. ``y == z`` is the squared form
+and is read as that.
+
 Exactness
 ---------
 Write ``q = sum_i w_i a_i**2 + c``. Every summand is nonnegative by construction
 (a positive weight times a square, or a nonnegative constant), so ``q >= 0``
 everywhere, and ``t >= 0`` on the declared box (an outward bound on the affine
-form, :func:`~discopt._relax.convexity.patterns._affine_lower_bound`). For
+form over the box, :func:`_affine_box_lower_bound`). For
 ``u, v >= 0``, ``u <= v  <=>  sqrt(u) <= sqrt(v)``; with ``u = q`` and
 ``v = k t**2`` that is ``q <= k t**2  <=>  sqrt(q) <= sqrt(k) * t``. The feasible
 set is therefore unchanged on the box, which the solve enforces as constraints.
@@ -76,7 +91,7 @@ from discopt.modeling.core import (
 )
 
 from .convexity.patterns import (
-    _affine_lower_bound,
+    _box_bounds,
     _expr_struct_eq,
     _summed_vector_square_base,
     _total_scalar_variables,
@@ -86,12 +101,15 @@ _LOG = logging.getLogger(__name__)
 
 #: Deterministic work allowance for one pass over a model (#1456: this runs
 #: before branch and bound arms ``time_limit``). Units: one per expression node
-#: the scan visits, plus, for a candidate cone, ``n_total`` per dense affine
-#: extraction (its ``t``) and the row's term count per curvature unit charged to
-#: its classification. Exhausting it stops the scan; the rows already rewritten
-#: are kept, which stays exact because each row's rewrite is independent of the
-#: others. A 5000-term cone over 5001 variables spends 6.0e4 units (measured), so the cap
-#: leaves the scan of models orders of magnitude larger than any in-repo instance.
+#: the scan visits, plus, for a candidate cone, one per term of each sparse affine
+#: extraction (its ``t``, or its rotated ``y`` and ``z``) and the row's term count
+#: per curvature unit charged to its classification. Exhausting it stops the scan;
+#: the rows already rewritten are kept, which stays exact because each row's
+#: rewrite is independent of the others. Measured: a 5000-term cone over 5001
+#: variables spends 5.0e4 units; squfl040-080persp (3200 rotated cones over 6440
+#: variables) spends 1.7e5. Until #2387 each extraction was dense and charged
+#: ``n_total``, so the pass cost rows x variables and stopped squfl010-080persp
+#: after 617 of its 800 cone rows.
 _SOC_SCAN_WORK_BUDGET = 5_000_000
 
 
@@ -202,23 +220,79 @@ def _contains_parameter(expr: Expression) -> bool:
 class SquaredSocRow:
     """One rewritten row, with what :func:`convert_squared_soc_duals` needs.
 
-    ``t(x) = t_coeffs @ x_flat + t_const`` over the model's variables in
-    declaration order; ``sign`` is ``+1`` for a ``q - k t**2 <= 0`` row and ``-1``
-    for ``k t**2 - q >= 0``.
+    ``t(x) = t_val @ x_flat[t_idx] + t_const`` over the model's variables in
+    declaration order (sparse: a dense row per cone costs rows x variables);
+    ``sign`` is ``+1`` for a ``q - k t**2 <= 0`` row and ``-1``
+    for ``k t**2 - q >= 0``. At an active row the caller's multiplier is
+    ``sign * lambda_norm / (dual_scale * t(x))``. For the squared form
+    ``dual_scale = 2 sqrt(k)`` and ``t`` is the cone's ``t``. For the rotated form
+    (#2387) ``dual_scale = k / 2`` and ``t = y + z``, the right-hand side of the
+    norm row.
     """
 
     index: int
     key: str
     sign: float
-    sqrt_k: float
-    t_coeffs: np.ndarray
+    dual_scale: float
+    t_idx: np.ndarray
+    t_val: np.ndarray
     t_const: float
+    form: str = "squared"
+
+
+#: A sparse scalar affine form ``val @ x_flat[idx] + const``.
+_Affine = tuple[np.ndarray, np.ndarray, float]
+
+
+def _sparse_affine(expr: Expression, model: Model, work: Any) -> Optional[_Affine]:
+    """``expr`` as a sparse affine form, or ``None`` when it is not affine."""
+    from .convexity.linear_context import _affine_terms
+
+    terms = _affine_terms(expr, model, _total_scalar_variables(model))
+    if terms is None:
+        return None
+    coeffs, const = terms
+    _charge(work, len(coeffs) + 1)
+    idx = np.fromiter(coeffs.keys(), dtype=np.int64, count=len(coeffs))
+    val = np.fromiter(coeffs.values(), dtype=np.float64, count=len(coeffs))
+    keep = val != 0.0
+    return idx[keep], val[keep], float(const)
+
+
+def _affine_box_lower_bound(aff: _Affine, model: Model) -> Optional[float]:
+    """Rigorous lower bound of a sparse affine form over the declared box, or
+    ``None`` when a contributing variable is unbounded in the needed direction."""
+    idx, val, const = aff
+    lo_box, hi_box = _box_bounds(model)
+    ends = np.where(val > 0.0, lo_box[idx], hi_box[idx])
+    if not np.all(np.isfinite(ends)):
+        return None
+    lb = float(val @ ends) + const
+    return lb if math.isfinite(lb) else None
+
+
+def _nonneg_scalar_affine(expr: Expression, model: Model, work: Any) -> Optional[_Affine]:
+    """``expr``'s sparse affine form when it is a scalar, parameter-free affine
+    form that is ``>= 0`` on the box; otherwise ``None``."""
+    if getattr(expr, "shape", None) != () or _contains_parameter(expr):
+        return None
+    aff = _sparse_affine(expr, model, work)
+    if aff is None:
+        return None
+    lb = _affine_box_lower_bound(aff, model)
+    return aff if lb is not None and lb >= 0.0 else None
 
 
 def _squared_soc_row(
     c: Constraint, model: Model, work: Any = None
-) -> Optional[tuple[Constraint, float, float, Expression]]:
-    """``(row, sign, sqrt_k, t)`` for the norm form of ``c``, or ``None``."""
+) -> Optional[tuple[Constraint, float, float, _Affine, str, tuple[_Affine, ...]]]:
+    """``(row, sign, dual_scale, t, form, factors)`` for the norm form of ``c``, or ``None``.
+
+    ``form`` is ``"squared"`` (``q <= k t**2``) or ``"rotated"`` (``q <= k y z``,
+    #2387). ``factors`` holds the sparse affine forms on the right-hand side,
+    ``(t,)`` or ``(y, z)``, and ``t`` is the norm row's right-hand side (``t`` or
+    ``y + z``). See :class:`SquaredSocRow` for ``dual_scale``.
+    """
     if c.sense == "<=":
         sign = 1.0
     elif c.sense == ">=":
@@ -232,46 +306,75 @@ def _squared_soc_row(
         return None
     positive: list[tuple[float, Expression]] = []
     const = 0.0
-    neg: Optional[tuple[float, Expression]] = None
+    # The cone's single negative term: ``(k, (t,))`` for ``-k t**2`` or
+    # ``(k, (y, z))`` for the rotated ``-k y z`` (#2387).
+    neg: Optional[tuple[float, tuple[Expression, ...]]] = None
     for scale, term in _sum_terms(c.body, sign, work):
         k, core = _split_const_factors(term)
         w = scale * k
         if core is None:
             const += w
             continue
+        if w == 0.0 or not math.isfinite(w):
+            return None
         base = _square_base(core)
-        if base is None or w == 0.0 or not math.isfinite(w):
-            return None  # a linear or otherwise non-square term: not this form
-        if w > 0.0:
+        if base is not None and w > 0.0:
             positive.append((w, core))
             continue
-        # A negatively weighted square: the cone's ``-k t**2``. Exactly one, and
-        # its base must be a scalar affine form that is nonnegative on the box,
-        # with no parameter whose later value could make it negative.
-        if neg is not None or isinstance(core, SumExpression):
+        # A negative term: the cone's ``-k t**2`` or its rotated ``-k y z``.
+        # Exactly one, and every factor must be a scalar affine form that is
+        # nonnegative on the box, with no parameter whose later value could make
+        # it negative. Anything else (a linear term, a positive product) is not
+        # this form.
+        if w > 0.0 or neg is not None or isinstance(core, SumExpression):
             return None
-        if getattr(base, "shape", None) != () or _contains_parameter(base):
+        if base is not None:
+            factors: tuple[Expression, ...] = (base,)
+        elif isinstance(core, BinaryOp) and core.op == "*":
+            factors = (core.left, core.right)
+        else:
             return None
-        _charge(work, _total_scalar_variables(model))  # dense affine extraction
-        lb = _affine_lower_bound(base, model)
-        if lb is None or lb < 0.0:
-            return None
-        neg = (-w, base)
-    # The cone needs its ``-k t**2`` and at least one square on the other side
+        affs = []
+        for f in factors:
+            aff = _nonneg_scalar_affine(f, model, work)
+            if aff is None:
+                return None
+            affs.append(aff)
+        neg = (-w, factors)
+        neg_affs = tuple(affs)
+    # The cone needs its negative term and at least one square on the other side
     # (``c <= k t**2`` alone is the linear ``sqrt(c) <= sqrt(k) t``, not a cone).
     if neg is None or not positive or not math.isfinite(const) or const < 0.0:
         return None
+    k, factors = neg
 
-    q: Expression = positive[0][1] if positive[0][0] == 1.0 else positive[0][0] * positive[0][1]
-    for w, core in positive[1:]:
-        q = q + (core if w == 1.0 else w * core)
-    if const > 0.0:
-        q = q + const
-    k, t = neg
-    sqrt_k = math.sqrt(k)
-    rhs: Expression = t if k == 1.0 else sqrt_k * t
-    row = Constraint(body=FunctionCall("sqrt", q) - rhs, sense="<=", rhs=0.0, name=c.name)
-    return row, sign, sqrt_k, t
+    def _weighted_q(mult: float) -> Expression:
+        terms = [(mult * w, core) for w, core in positive]
+        q: Expression = terms[0][1] if terms[0][0] == 1.0 else terms[0][0] * terms[0][1]
+        for w, core in terms[1:]:
+            q = q + (core if w == 1.0 else w * core)
+        if const > 0.0:
+            q = q + mult * const
+        return q
+
+    if len(factors) == 1:
+        (t,) = factors
+        sqrt_k = math.sqrt(k)
+        rhs: Expression = t if k == 1.0 else sqrt_k * t
+        row = Constraint(
+            body=FunctionCall("sqrt", _weighted_q(1.0)) - rhs, sense="<=", rhs=0.0, name=c.name
+        )
+        return row, sign, 2.0 * sqrt_k, neg_affs[0], "squared", neg_affs
+    # Rotated: q <= k y z with y, z >= 0. Since 4 y z = (y + z)**2 - (y - z)**2,
+    # q <= k y z  <=>  (4/k) q + (y - z)**2 <= (y + z)**2  <=>  (y + z >= 0)
+    # sqrt((4/k) q + (y - z)**2) <= y + z.
+    y, z = factors
+    q = _weighted_q(4.0 / k) + (y - z) ** 2
+    t = y + z
+    row = Constraint(body=FunctionCall("sqrt", q) - t, sense="<=", rhs=0.0, name=c.name)
+    (iy, vy, cy), (iz, vz, cz) = neg_affs
+    t_aff = (np.concatenate([iy, iz]), np.concatenate([vy, vz]), cy + cz)
+    return row, sign, k / 2.0, t_aff, "rotated", neg_affs
 
 
 def _term_count(body: Expression) -> int:
@@ -323,12 +426,10 @@ def _rewrite_squared_soc_rows_inner(
 ) -> tuple[Model, list[SquaredSocRow]]:
     from .convexity import classify_constraint
     from .objective_epigraph import WorkCounter
-    from .problem_classifier import _extract_linear_coefficients
 
     new_constraints: Optional[list] = None
     rows: list[SquaredSocRow] = []
     cache: dict = {}
-    n_total = _total_scalar_variables(model)
     work = WorkCounter(_SOC_SCAN_WORK_BUDGET)
     for i, c in enumerate(model._constraints):
         if deadline is not None and deadline():
@@ -339,9 +440,8 @@ def _rewrite_squared_soc_rows_inner(
             found = _squared_soc_row(c, model, work)
             if found is None:
                 continue
-            new, sign, sqrt_k, t = found
-            # The ``t`` extraction below, then the classification walk.
-            _charge(work, n_total)
+            new, sign, dual_scale, t, form, factors = found
+            # The classification walk.
             _charge(work, 8 * _term_count(new.body))
         except _ScanExhausted:
             _LOG.debug(
@@ -350,13 +450,12 @@ def _rewrite_squared_soc_rows_inner(
                 len(model._constraints),
             )
             break
-        # ``t`` passed ``_affine_lower_bound``, which ran this same extraction.
-        coeffs, t_const = _extract_linear_coefficients(t, model, n_total)
-        if not np.any(np.asarray(coeffs) != 0.0):
-            # A constant ``t``: ``q <= k c**2`` is a convex quadratic row as
-            # written (a ball), better left to the quadratic routes. This is the
-            # structural stand-in for classifying the original row, which costs
-            # an eigendecomposition on the support (9 s on a 5000-term cone).
+        if any(f[0].size == 0 for f in factors):
+            # A constant factor: ``q <= k c**2`` (a ball) or ``q <= k c z`` is a
+            # convex quadratic row as written, better left to the quadratic
+            # routes. This is the structural stand-in for classifying the
+            # original row, which costs an eigendecomposition on the support
+            # (9 s on a 5000-term cone).
             continue
         if not classify_constraint(new, model, cache):
             continue
@@ -368,9 +467,11 @@ def _rewrite_squared_soc_rows_inner(
                 index=i,
                 key=c.name if c.name else f"c{i}",
                 sign=sign,
-                sqrt_k=sqrt_k,
-                t_coeffs=np.asarray(coeffs, dtype=np.float64).ravel(),
-                t_const=float(t_const),
+                dual_scale=dual_scale,
+                t_idx=t[0],
+                t_val=t[1],
+                t_const=t[2],
+                form=form,
             )
         )
     if new_constraints is None:
@@ -421,8 +522,13 @@ def convert_squared_soc_duals(result: Any, model: Model, rows: list[SquaredSocRo
     With ``g = sign * (q - k t**2)`` the caller's body and ``h = sqrt(q) - sqrt(k) t``
     the solved one, ``q - k t**2 = h * (sqrt(q) + sqrt(k) t)``, so where ``h = 0``
     ``grad g = sign * 2 sqrt(k) t * grad h`` and the multiplier that gives the same
-    stationarity term is ``lambda_g = sign * lambda_h / (2 sqrt(k) t)``. An inactive
-    row has a zero multiplier in both forms. At the cone's apex (``t = 0``) the
+    stationarity term is ``lambda_g = sign * lambda_h / (2 sqrt(k) t)``. For the
+    rotated form (#2387), ``g = sign * (q - k y z)`` and
+    ``h = sqrt(q' + (y - z)**2) - (y + z)`` with ``q' = 4 q / k``, so
+    ``g = sign * (k/4) * h * (sqrt(q' + (y - z)**2) + y + z)`` and where ``h = 0``
+    ``lambda_g = sign * lambda_h / ((k/2) (y + z))``. Both cases are
+    ``sign * lambda_h / (dual_scale * t)`` with the row's ``dual_scale`` and ``t``.
+    An inactive row has a zero multiplier in both forms. At the cone's apex (``t = 0``) the
     caller's row has ``grad g = 0`` and no finite multiplier: a nonzero ``lambda_h``
     there cannot be translated, so the constraint duals are withheld (set to
     ``None``) rather than reported against the wrong row.
@@ -444,7 +550,7 @@ def convert_squared_soc_duals(result: Any, model: Model, rows: list[SquaredSocRo
         lam_f = float(np.asarray(lam, dtype=np.float64).reshape(()))
         if lam_f == 0.0:
             continue
-        t_val = float(row.t_coeffs @ x_flat) + row.t_const
+        t_val = float(row.t_val @ x_flat[row.t_idx]) + row.t_const
         if not t_val > 0.0:
             _LOG.warning(
                 "Duals withheld (#1933): row %r was solved in its norm form and is "
@@ -455,7 +561,7 @@ def convert_squared_soc_duals(result: Any, model: Model, rows: list[SquaredSocRo
             )
             result.constraint_duals = None
             return
-        duals[row.key] = np.asarray(row.sign * lam_f / (2.0 * row.sqrt_k * t_val)).reshape(
+        duals[row.key] = np.asarray(row.sign * lam_f / (row.dual_scale * t_val)).reshape(
             np.shape(lam)
         )
 
