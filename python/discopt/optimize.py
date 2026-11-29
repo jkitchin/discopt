@@ -652,7 +652,9 @@ def linprog(
     use_x0: bool = False,
     **solve_kwargs: Any,
 ) -> OptimizeResult:
-    """Minimize ``c @ x`` subject to linear rows and bounds, as ``scipy.optimize.linprog``::
+    """Minimize ``c @ x`` subject to linear rows and bounds, as ``scipy.optimize.linprog``.
+
+    The problem is::
 
         min  c @ x
         s.t. A_ub @ x <= b_ub
@@ -756,7 +758,9 @@ def milp(
     options: Optional[dict] = None,
     **solve_kwargs: Any,
 ) -> OptimizeResult:
-    """Mixed-integer linear program, as ``scipy.optimize.milp``::
+    """Mixed-integer linear program, as ``scipy.optimize.milp``.
+
+    The problem is::
 
         min  c @ x
         s.t. b_l <= A @ x <= b_u     (constraints)
@@ -838,7 +842,9 @@ def qp(
     use_x0: bool = False,
     **solve_kwargs: Any,
 ) -> OptimizeResult:
-    """Quadratic program, convex or not, optionally with integers and quadratic rows::
+    """Quadratic program, convex or not, optionally with integers and quadratic rows.
+
+    The problem is::
 
         min  0.5 x'Px + q'x + constant
         s.t. A_ub @ x <= b_ub
@@ -1072,7 +1078,9 @@ def minimize(
     blackbox: bool = False,
     **solve_kwargs: Any,
 ) -> OptimizeResult:
-    """Minimize ``fun(x, *args)``, as ``scipy.optimize.minimize``, but globally::
+    """Minimize ``fun(x, *args)``, as ``scipy.optimize.minimize``, but globally.
+
+    The problem is::
 
         min  fun(x)
         s.t. constraints            (dicts, NonlinearConstraint, LinearConstraint)
