@@ -19876,6 +19876,11 @@ def solve_model(
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
+        polished = _convex_polish_resolve(
+            model, result, time_limit, ipopt_options, t_start, nlp_solver, gap_tolerance
+        )
+        if polished is not None:
+            return polished
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
 
@@ -29738,6 +29743,57 @@ def _pounce_midpath_continuation(
     second.wall_time += first.wall_time
     tol = float(opts.get("tol", 1e-8))
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
+
+
+def _convex_polish_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    ipopt_options: Optional[dict],
+    t_start: float,
+    nlp_solver: str,
+    gap_tolerance: float,
+) -> Optional[SolveResult]:
+    """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
+
+    The free-column repair (:func:`_exact_free_repair_bound`) certifies a point
+    whose slopes toward unbounded sides are rounding residue, but not one where
+    they are real: arki0012's pounce point stopped at stationarity 1.2e-9, with
+    slopes up to 2.4e-8 facing ``+inf``, and no sign-feasible multiplier exists
+    there (a deletion filter on the repair LP leaves a 74-row conflict, infeasible
+    by 1.7e-10). A warm-started re-solve at the endgame polish's tolerances
+    (``_ENDGAME_POLISH_NLP_OPTIONS``, #1869) moved it to slopes of 3.2e-15, where
+    the repair certifies with a gap of 1.2e-10. The re-solve runs the same
+    certificate, so it only ever replaces the result with a certified one; any
+    other outcome returns ``None`` and the caller continues as before. Under the
+    repair's flag, with the remaining time.
+    """
+    if not _free_repair_enabled() or result.x is None:
+        return None
+    if result.status not in ("iteration_limit", "feasible"):
+        return None
+    if time_limit - (time.perf_counter() - t_start) <= _ENDGAME_POLISH_MAX_S:
+        return None
+    from discopt.warm_start import primal_point_from_result
+
+    x0 = primal_point_from_result(model, result)
+    opts = dict(ipopt_options or {})
+    opts.update(_ENDGAME_POLISH_NLP_OPTIONS)
+    logger.info("Convex NLP certificate withheld; one polish re-solve at tol 1e-12 (#2389)")
+    polished = _solve_continuous(
+        model,
+        time_limit,
+        opts,
+        t_start,
+        nlp_solver,
+        initial_point=x0,
+        gap_tolerance=gap_tolerance,
+        certify_convex=True,
+    )
+    if polished.status != "optimal":
+        return None
+    polished.convex_fast_path = True
+    return polished
 
 
 def _solve_continuous(
