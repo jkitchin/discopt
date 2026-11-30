@@ -126,3 +126,134 @@ def test_solve_is_unchanged_and_reports_the_skip(monkeypatch, flag):
     rep = r.mip_nlp_trace["summary"]["support_cuts"]
     assert rep["rows_skipped_no_integer_slice"] == (1 if flag == "1" else 0)
     assert rep["rows_probed"] == (1 if flag == "1" else 2)
+
+
+# --- refutation exemption for rows convex by their syntax ---------------------
+#
+# A slice-skipped row is still sampled for the #2021 refutation (the #1673 B4
+# false-certificate guard), except a row whose syntax alone makes it convex:
+# ``sqrt(sum w_i a_i**2 + c0) - t <= r`` with affine ``a_i``, ``t``. Measured at
+# 60 s: the refutation sampling cost squfl040-080persp its certificate (30.1 s
+# certified -> uncertified) and squfl030-100persp 10 s; with the exemption both
+# match the slice rule's first version (30.1 s / 24.1 s, same nodes).
+
+
+def _norm_rows():
+    from discopt.solvers.oa import _is_norm_of_affine_row
+
+    m = dm.Model("norm_rows")
+    x = m.continuous("x", lb=-2.0, ub=2.0)
+    y = m.continuous("y", lb=-2.0, ub=2.0)
+    t = m.continuous("t", lb=0.0, ub=5.0)
+    ok = {
+        "squares": dm.sqrt(x**2 + (x - y) ** 2) - t <= 0,
+        "weights_and_constant": dm.sqrt(3.0 * x**2 + 0.5 * ((y + 1) * (y + 1)) + 2.0) - 2 * t <= 1,
+    }
+    bad = {
+        "negative_weight": dm.sqrt(x**2 - 1.0 * y**2) - t <= 0,
+        "negative_constant": dm.sqrt(x**2 + y**2 + (-1.0)) - t <= 0,
+        "nonaffine_base": dm.sqrt((x * y) ** 2 + y**2) - t <= 0,
+        "nonaffine_t": dm.sqrt(x**2 + y**2) - t**2 <= 0,
+        "wrong_sense": dm.sqrt(x**2 + y**2) - t >= 0,
+        "plus_not_minus": dm.sqrt(x**2 + y**2) + t <= 3,
+        "not_sqrt": dm.exp(x**2 + y**2) - t <= 0,
+        "unequal_factors": dm.sqrt(x * y + y**2) - t <= 0,
+        "no_square": dm.sqrt(x + 4.0) - t <= 0,
+    }
+    return _is_norm_of_affine_row, ok, bad
+
+
+def test_norm_of_affine_recogniser_accepts_only_the_norm_form():
+    recognise, ok, bad = _norm_rows()
+    checked = 0
+    for name, c in ok.items():
+        assert recognise(c), name
+        checked += 1
+    for name, c in bad.items():
+        assert not recognise(c), name
+        checked += 1
+    assert checked == len(ok) + len(bad) == 11  # probe fired (CLAUDE.md section 6)
+
+
+def test_both_cone_rewrites_emit_the_recognised_form():
+    """The exemption is worth only what the rewrites emit: the squared form and the
+    rotated (perspective) form both come out as recognised norm rows."""
+    from discopt._relax.soc_rewrite import rewrite_squared_soc_rows
+    from discopt.solvers.oa import _is_norm_of_affine_row
+
+    m = dm.Model("cones")
+    x = m.continuous("x", lb=-3.0, ub=3.0)
+    s = m.continuous("s", lb=0.0, ub=10.0)
+    t = m.continuous("t", lb=0.0, ub=10.0)
+    b = m.binary("b")
+    m.subject_to(x**2 <= s * b)  # rotated (squfl*persp)
+    m.subject_to(x**2 + (x - s) ** 2 <= 4.0 * t**2)  # squared
+    m.minimize(s + t - x)
+    new, rows = rewrite_squared_soc_rows(m)
+    assert sorted(r.form for r in rows) == ["rotated", "squared"]
+    for r in rows:
+        assert _is_norm_of_affine_row(new._constraints[r.index]), r.form
+
+
+def _persp_model():
+    """A perspective row ``x**2 <= s*b`` (binary inside the curve: slice-skipped),
+    rewritten to its norm form, and the non-norm ``w**2 + (w - z)**2 <= 2``."""
+    from discopt._relax.soc_rewrite import rewrite_squared_soc_rows
+
+    m = dm.Model("persp_mix")
+    x = m.continuous("x", lb=-3.0, ub=3.0)
+    s = m.continuous("s", lb=0.0, ub=10.0)
+    b = m.binary("b")
+    w = m.continuous("w", lb=-5.0, ub=5.0)
+    z = m.binary("z")
+    m.subject_to(x**2 <= s * b)
+    m.subject_to(w**2 + (w - z) ** 2 <= 2.0)
+    m.minimize(s - x - w + z)
+    new, rows = rewrite_squared_soc_rows(m)
+    assert [r.form for r in rows] == ["rotated"]
+    return new
+
+
+def test_a_norm_row_is_exempt_and_a_curved_row_is_still_sampled():
+    from discopt.solvers.oa import _norm_of_affine_row_mask
+
+    model = _persp_model()
+    decomp = _decompose_model(model)
+    ints = np.isin(np.arange(decomp.n_vars), decomp.int_indices)
+    exempt = _norm_of_affine_row_mask(decomp.evaluator, decomp.n_cons)
+    assert exempt is not None and int(exempt.sum()) == 1
+
+    def run(structural):
+        rep = _SupportPointReport()
+        pts = _support_points_for_rows(
+            decomp.evaluator,
+            decomp.lb,
+            decomp.ub,
+            decomp.constraint_senses,
+            decomp.oa_cut_mask,
+            np.full(decomp.n_vars, 0.5),
+            work=WorkBudget({_SUPPORT_EVAL: _OA_SUPPORT_MAX_EVALUATIONS}),
+            report=rep,
+            integer_slice_mask=ints,
+            structurally_convex_rows=structural,
+        )
+        return rep, pts
+
+    rep_all, pts_all = run(None)
+    rep, pts = run(exempt)
+    # Both rows are slice-skipped and add no support rows either way.
+    assert rep_all.rows_skipped_no_integer_slice == rep.rows_skipped_no_integer_slice == 2
+    assert pts_all == [] and pts == []
+    assert rep_all.rows_refutation_exempt == 0 and rep.rows_refutation_exempt == 1
+    # The curved row is still sampled for the refutation: the exempt run spends
+    # evaluations, fewer than sampling both rows.
+    assert 2 < rep.evaluations < rep_all.evaluations
+
+
+def test_the_solve_reports_the_exemption():
+    model = _persp_model()
+    r = solve_lp_nlp_bb(model, time_limit=30, milp_solver="highs")
+    assert r.status == "optimal"
+    stats = r.solver_stats or {}
+    assert stats.get("oa/support_skipped_no_integer_slice") == 2.0
+    assert stats.get("oa/support_refutation_exempt") == 1.0

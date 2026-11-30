@@ -6652,6 +6652,17 @@ def _oa_support_integer_slice_enabled() -> bool:
     because the probe now takes 10 s of its budget. Against ``=0`` on this
     commit, the rule still helps through fewer master rows: squfl015-080persp
     11.0 vs 13.1 s, 14 vs 18 nodes; squfl010-040persp 1.31 vs 1.47 s.
+
+    **Exemption.** The refutation guards against a false *certificate*. A row that
+    is ``sqrt(sum w_i a_i**2 + c0) - t <= r`` with affine ``a_i`` and ``t`` is convex
+    by its syntax, with no certificate involved (:func:`_is_norm_of_affine_row`).
+    Such a skipped row is therefore not sampled (``oa/support_refutation_exempt``).
+    Both #2387 cone rewrites emit that form: 458 of 458 rewritten rows on
+    sssd08-04persp, ndcc12persp and squfl010-040persp are recognised. Their 46
+    ``reduced`` rows are not in that form and are still sampled. At 60 s with the
+    exemption: squfl015-080persp 8.7 s; squfl030-100persp certified, 24.1 s;
+    squfl040-080persp certified, 30.1 s. Nodes and objectives match the first
+    version, and the #1673 B4 refutation still fires.
     """
     return os.environ.get("DISCOPT_OA_SUPPORT_INTEGER_SLICE", "1").strip().lower() in (
         "1",
@@ -6687,6 +6698,9 @@ class _SupportPointReport:
     #: Rows left unprobed because no integer column enters them linearly
     #: (:func:`_oa_support_integer_slice_enabled`, #2387).
     rows_skipped_no_integer_slice: int = 0
+    #: Of those, rows not sampled for the refutation either, because
+    #: :func:`_is_norm_of_affine_row` proves them convex from their syntax.
+    rows_refutation_exempt: int = 0
     #: Rows whose tightest slice (linear columns at their binding bounds) has no
     #: feasible point: the one tangent at the slice minimiser is an implied bound
     #: on those linear columns.
@@ -6729,6 +6743,114 @@ def _tangent_refutes_convexity(
     return bool(np.any(excess > _SUPPORT_REFUTE_RTOL * scale))
 
 
+def _is_norm_of_affine_row(c) -> bool:
+    """Whether ``c`` is, *syntactically*, ``sqrt(sum_i w_i a_i(x)**2 + c0) - t(x) <= r``
+    with every ``w_i > 0``, ``c0 >= 0`` and ``a_i``, ``t`` of polynomial degree <= 1.
+
+    Such a row is ``||(sqrt(w_i) a_i, sqrt(c0))||_2 <= t + r``: a Euclidean norm of an
+    affine map minus an affine form, convex by construction. This decides it from the
+    expression alone, with no curvature certificate: the polynomial degree
+    (:func:`discopt.modeling.core._expression_degree`), structural equality of a
+    product's factors, and the signs of literal constants. That is what lets the
+    support probe exempt such a row from its false-certificate refutation (#2021):
+    the refutation guards against a wrong *certificate*, and this verdict does not
+    use one. It is the form both #2387 cone rewrites emit
+    (``soc_rewrite._norm_form_row``, ``quadratic_cone``). Anything else, including
+    an equivalent row written differently, returns ``False`` and stays checked.
+    """
+    from discopt._relax.convexity.patterns import _expr_struct_eq
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        FunctionCall,
+        _expression_degree,
+    )
+
+    def scalar(e) -> bool:
+        return getattr(e, "shape", ()) in ((), (1,))
+
+    def literal(e) -> Optional[float]:
+        if isinstance(e, Constant):
+            v = np.asarray(e.value)
+            if v.size == 1:
+                f = float(v.reshape(-1)[0])
+                return f if math.isfinite(f) else None
+        return None
+
+    def affine(e) -> bool:
+        return scalar(e) and _expression_degree(e) <= 1
+
+    def weighted_square(e) -> bool:
+        w = 1.0
+        while isinstance(e, BinaryOp) and e.op == "*":
+            k = literal(e.left)
+            if k is None:
+                break
+            w *= k
+            e = e.right
+        if not (w > 0.0 and math.isfinite(w)) or not isinstance(e, BinaryOp):
+            return False
+        if e.op == "**":
+            p = literal(e.right)
+            return p == 2.0 and affine(e.left)
+        if e.op == "*":
+            return _expr_struct_eq(e.left, e.right) and affine(e.left)
+        return False
+
+    if getattr(c, "sense", None) != "<=" or not scalar(c.body):
+        return False
+    body = c.body
+    # ``lhs <= rhs`` is stored as ``lhs - rhs``: peel literal constants off the
+    # right (a constant shifts ``r`` and keeps the row's curvature).
+    while isinstance(body, BinaryOp) and body.op in ("+", "-") and literal(body.right) is not None:
+        body = body.left
+    if not (isinstance(body, BinaryOp) and body.op == "-"):
+        return False
+    root, t = body.left, body.right
+    if not (isinstance(root, FunctionCall) and root.func_name == "sqrt" and len(root.args) == 1):
+        return False
+    if not affine(t):
+        return False
+    stack = [root.args[0]]
+    n_squares = 0
+    while stack:
+        e = stack.pop()
+        if isinstance(e, BinaryOp) and e.op == "+":
+            stack.extend((e.left, e.right))
+            continue
+        v = literal(e)
+        if v is not None:
+            if v < 0.0:
+                return False
+            continue
+        if not weighted_square(e):
+            return False
+        n_squares += 1
+    return n_squares > 0
+
+
+def _norm_of_affine_row_mask(evaluator, n_rows: int) -> Optional[np.ndarray]:
+    """Per evaluator row, :func:`_is_norm_of_affine_row` of its source constraint.
+
+    Read through the evaluator's own row map (#1297: a vector constraint is several
+    rows); only a one-row constraint can be marked. ``None`` when the evaluator has
+    no row map or its rows do not add up to ``n_rows``: then no row is exempt.
+    A row-equilibrating wrapper scales rows by positive factors, which keeps a
+    convex row convex, so its forwarded map is still the right one.
+    """
+    row_map = getattr(evaluator, "constraint_row_map", None)
+    if row_map is None:
+        return None
+    entries = row_map()
+    if not entries or entries[-1][1] != n_rows:
+        return None
+    mask = np.zeros(n_rows, dtype=bool)
+    for start, stop, con in entries:
+        if stop - start == 1 and _is_norm_of_affine_row(con):
+            mask[start] = True
+    return mask
+
+
 def _support_points_for_rows(
     evaluator,
     lb: np.ndarray,
@@ -6741,6 +6863,7 @@ def _support_points_for_rows(
     max_nonlinear_vars: int = _OA_SUPPORT_MAX_NONLINEAR_VARS,
     report: Optional[_SupportPointReport] = None,
     integer_slice_mask: Optional[np.ndarray] = None,
+    structurally_convex_rows: Optional[np.ndarray] = None,
 ) -> list[tuple[int, np.ndarray]]:
     """Boundary points of each eligible ``<=`` row at the extremes of its nonlinear
     variables, for :func:`_add_oa_cuts` to take tangents at.
@@ -6784,6 +6907,10 @@ def _support_points_for_rows(
     skipped this way are counted in ``report.rows_skipped_no_integer_slice`` and
     add no points, but are still sampled for step 5: the refutation is the route's
     guard against a false certificate, so the skip saves master rows, not the check.
+    The one exception is a skipped row marked in ``structurally_convex_rows``
+    (:func:`_is_norm_of_affine_row`: convex by its syntax, with no certificate for
+    the refutation to catch). It is not sampled at all and is counted in
+    ``report.rows_refutation_exempt``.
     """
     from scipy.optimize import minimize
 
@@ -6861,6 +6988,9 @@ def _support_points_for_rows(
             ]
             if not slice_cols:
                 rep.rows_skipped_no_integer_slice += 1
+                if structurally_convex_rows is not None and bool(structurally_convex_rows[k]):
+                    rep.rows_refutation_exempt += 1
+                    continue
                 refute_only = True
         if not refute_only:
             rep.rows_probed += 1
@@ -7625,6 +7755,7 @@ def solve_lp_nlp_bb(
                 if _oa_support_integer_slice_enabled()
                 else None
             ),
+            structurally_convex_rows=_norm_of_affine_row_mask(evaluator, n_cons),
         )
         for row_index, point in support_points:
             row_only = [False] * n_cons
@@ -8464,6 +8595,7 @@ def solve_lp_nlp_bb(
         route_stats["oa/support_skipped_no_integer_slice"] = float(
             support_report.rows_skipped_no_integer_slice
         )
+        route_stats["oa/support_refutation_exempt"] = float(support_report.rows_refutation_exempt)
     if support_report is not None and support_report.rows_refuted:
         route_stats["oa/convexity_refuted"] = float(len(support_report.rows_refuted))
     row_state = getattr(decomp.evaluator, "_perspective_row_terms", None)
