@@ -281,6 +281,16 @@ class _Linalg:
             )
         x = _as_operand(x)
         if isinstance(x, _Expression):
+            if len(getattr(x, "shape", ())) >= 2:
+                # numpy's default for a matrix is Frobenius, not dm.norm(X, 2)'s
+                # spectral norm (5.4772 vs 5.4650 on [[1, 2], [3, 4]]): spell it out.
+                if ord in (None, "fro"):
+                    return _dm.sqrt(_dm.sum(x**2))
+                raise NotImplementedError(
+                    "discopt.np.linalg.norm of a matrix expression supports the "
+                    f"Frobenius norm (ord=None or 'fro') only, got ord={ord!r}; use "
+                    "discopt.modeling.norm for other matrix norms"
+                )
             return _dm.norm(x, 2 if ord is None else ord)
         # An object array of scalar expressions: the same vector norms, spelled out.
         terms = _flat_terms(x)

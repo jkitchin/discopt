@@ -528,3 +528,77 @@ def test_minimize_blackbox_constraint_uses_its_jac():
             constraints=so.NonlinearConstraint(lambda x: x[0], 0, 1),
             blackbox=True,
         )
+
+
+# ─────────────────────────────── review fixes (PR 2392) ───────────────
+
+
+@pytest.mark.unit
+def test_np_norm_of_matrix_is_frobenius_like_numpy():
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    X = m.continuous("X", (2, 2), lb=-5, ub=5)
+    expr = dnp.linalg.norm(X)
+    assert "norm2" not in repr(expr)  # not the spectral-norm atom
+    m.subject_to(X == numpy.array([[1.0, 2.0], [3.0, 4.0]]))
+    m.minimize(expr)
+    r = m.solve()
+    frob = numpy.linalg.norm(numpy.array([[1.0, 2.0], [3.0, 4.0]]))
+    assert r.objective == pytest.approx(frob, abs=1e-6)  # 5.4772, spectral is 5.4650
+    with pytest.raises(NotImplementedError, match="Frobenius"):
+        dnp.linalg.norm(X, 2)
+
+
+@pytest.mark.smoke
+def test_local_method_starts_from_x0_like_scipy():
+    def f(v):
+        return (v[0] ** 2 - 1) ** 2 + 0.1 * v[0]
+
+    r = minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP")
+    s = so.minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP")
+    assert s.x[0] > 0  # scipy stays in the basin it starts in
+    # the stationary point of that basin: the root of f' = 4v^3 - 4v + 0.1 near 1
+    # (scipy's SLSQP stops ~2e-4 short of it at its default tolerance)
+    v_star = max(r_.real for r_ in numpy.roots([4.0, 0.0, -4.0, 0.1]) if abs(r_.imag) < 1e-12)
+    assert r.x[0] == pytest.approx(v_star, abs=1e-6)
+    assert s.x[0] == pytest.approx(v_star, abs=1e-3)
+    assert r.discopt_status == "local_optimal" and not r.gap_certified
+
+
+@pytest.mark.smoke
+def test_local_method_refuses_tree_options_and_maps_maxiter():
+    f = lambda v: (v[0] ** 2 - 1) ** 2 + 0.1 * v[0]  # noqa: E731
+    for opt in ({"node_limit": 5}, {"mip_rel_gap": 1e-6}):
+        with pytest.raises(ValueError, match="not supported"):
+            minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP", options=opt)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # nothing may be silently ignored
+        r = minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP", options={"maxiter": 1})
+    assert r.discopt_status != "local_optimal"  # one iteration cannot converge
+    assert r.solve_result.solver_stats.get("pounce/iterations", 1) <= 1
+
+
+@pytest.mark.smoke
+def test_qp_single_constraint_tuple_is_unwrapped():
+    A = numpy.array([[1.0, 1.0], [1.0, -1.0], [-1.0, 2.0]])
+    r = qp(numpy.eye(2), [-4.0, -4.0], constraints=(A, -numpy.inf, [2.0, 1.0, 3.0]))
+    s = qp(numpy.eye(2), [-4.0, -4.0], constraints=[so.LinearConstraint(A, -numpy.inf, [2, 1, 3])])
+    assert r.fun == pytest.approx(s.fun, abs=1e-7)
+    assert (A @ r.x <= [2 + 1e-7, 1 + 1e-7, 3 + 1e-7]).all()
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("bounds", [[(0, 5)], numpy.array([0.0, 5.0]), [[0, 5]]])
+def test_linprog_broadcasts_a_single_pair_like_scipy(bounds):
+    r = linprog([1.0, -1.0, 1.0], bounds=bounds)
+    s = so.linprog([1.0, -1.0, 1.0], bounds=bounds)
+    assert r.fun == pytest.approx(s.fun) == pytest.approx(-5.0)
+
+
+@pytest.mark.smoke
+def test_math_module_call_gets_a_tracing_hint():
+    import math
+
+    with pytest.raises(TracingError, match="math"):
+        minimize(lambda x: math.exp(x[0]), x0=[0.0], bounds=[(-1, 1)])

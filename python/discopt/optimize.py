@@ -200,14 +200,17 @@ def _parse_bounds(
         lb = _side(bounds.lb, n, -_INF, "Bounds.lb")
         ub = _side(bounds.ub, n, _INF, "Bounds.ub")
     else:
+        seq = bounds.tolist() if isinstance(bounds, np.ndarray) else bounds
         if (
-            isinstance(bounds, (tuple, list))
-            and len(bounds) == 2
-            and all(_is_scalar_bound(b) for b in bounds)
+            isinstance(seq, (tuple, list))
+            and len(seq) == 2
+            and all(_is_scalar_bound(b) for b in seq)
         ):
-            pairs = [tuple(bounds)] * n
+            pairs = [tuple(seq)] * n  # one (min, max) pair for every variable
         else:
-            pairs = list(bounds) if not isinstance(bounds, np.ndarray) else bounds.tolist()
+            pairs = list(seq)
+            if len(pairs) == 1 and n != 1:
+                pairs = pairs * n  # scipy: a single pair in a sequence applies to all
             if len(pairs) != n:
                 raise ValueError(
                     f"bounds has {len(pairs)} entries for {n} variables; pass one "
@@ -289,18 +292,25 @@ def _rhs(b: Any, m: int, what: str) -> np.ndarray:
     return arr
 
 
+def _is_abc_tuple(constraints: Any) -> bool:
+    """A single ``(A, lb, ub)`` constraint, as opposed to a sequence of constraints."""
+    return (
+        isinstance(constraints, tuple)
+        and len(constraints) == 3
+        and (sp.issparse(constraints[0]) or np.ndim(constraints[0]) >= 1)
+        and not isinstance(
+            constraints[0], (_sopt.LinearConstraint, QuadraticConstraint, tuple, dict)
+        )
+    )
+
+
 def _linear_constraints(constraints: Any, n: int) -> list[tuple]:
     """scipy.optimize.milp's ``constraints`` as ``[(A, lb, ub), ...]``."""
     if constraints is None:
         return []
     if isinstance(constraints, _sopt.LinearConstraint):
         constraints = [constraints]
-    elif (
-        isinstance(constraints, tuple)
-        and len(constraints) == 3
-        and (sp.issparse(constraints[0]) or np.ndim(constraints[0]) >= 1)
-        and not isinstance(constraints[0], (_sopt.LinearConstraint, tuple))
-    ):
+    elif _is_abc_tuple(constraints):
         constraints = [constraints]
     out = []
     for k, con in enumerate(constraints):
@@ -888,7 +898,9 @@ def qp(
         if M.shape[0]:
             cols.add_rows(M, b, b, "eq")
 
-    if isinstance(constraints, (QuadraticConstraint, _sopt.LinearConstraint)):
+    if isinstance(constraints, (QuadraticConstraint, _sopt.LinearConstraint)) or _is_abc_tuple(
+        constraints
+    ):
         constraints = [constraints]
     linear = []
     for k, con in enumerate(constraints or ()):
@@ -954,6 +966,12 @@ _UFUNC_HINT = (
     "`import numpy as np` (the same code then works on arrays and on expressions), "
     "or call the discopt.modeling function directly (dm.exp, dm.sin, dm.norm, ...)."
 )
+_MATH_HINT = (
+    "It applies a `math` module function (math.exp, math.sin, ...) to the decision "
+    "vector; those accept only plain numbers. Use the same name from `discopt.np` "
+    "(`import discopt.np as np`, then np.exp, np.sin, ...) or from discopt.modeling "
+    "(dm.exp, dm.sin, ...)."
+)
 _VALUE_HINT = (
     "It uses the *value* of x (a comparison in `if`/`while`, `float(x[i])`, "
     "`max(x)`, `int(...)`), which does not exist until the problem is solved. "
@@ -971,6 +989,8 @@ def _trace(fn: Callable, x, args: tuple, what: str):
         text = str(err)
         if "does not support ufuncs" in text or "__array_ufunc__" in text:
             hint = _UFUNC_HINT
+        elif "must be real number" in text:  # math.exp(x[0]) and friends
+            hint = _MATH_HINT
         elif (
             "not supported between instances" in text
             or "argument must be a string or a real number" in text
@@ -1093,15 +1113,17 @@ def minimize(
 
     Parameters, scipy's
         ``x0`` gives the problem size; it may be omitted when ``bounds`` or
-        ``n=`` gives the size. A global solve needs no starting point, so ``x0`` is
-        *not* used as one unless ``use_x0=True``. ``args`` are passed to ``fun`` and to
+        ``n=`` gives the size. A global solve needs no starting point, so there
+        ``x0`` is *not* used as one unless ``use_x0=True``; a local ``method``
+        starts from ``x0``, as scipy's does. ``args`` are passed to ``fun`` and to
         dict constraints' functions (with their own ``"args"``). ``constraints`` is
         a dict ``{"type": "eq"|"ineq", "fun": f, "args": ()}`` (``f(x) == 0`` /
         ``f(x) >= 0``), a ``NonlinearConstraint(f, lb, ub)``, a
         ``LinearConstraint(A, lb, ub)``, or a sequence of them; a constraint
         function may return a vector. ``bounds`` is a ``Bounds`` or ``(min, max)``
         pairs. ``options`` takes ``time_limit``, ``mip_rel_gap``, ``node_limit``,
-        ``disp``, ``maxiter`` (= node limit).
+        ``disp`` and ``maxiter`` (the node limit of the global search; the
+        iteration limit of a local method, which refuses the tree options).
 
         ``method=None`` (the default, or ``"global"``) is a certified global solve.
         A scipy local method name (``"SLSQP"``, ``"trust-constr"``, ``"L-BFGS-B"``,
@@ -1147,15 +1169,31 @@ def minimize(
     size = _problem_size(x0, bounds, n)
     lb, ub = _parse_bounds(bounds, size, (-_INF, _INF))
     is_int = _parse_integrality(integrality, size)
-    allowed = {**_SOLVE_OPTIONS, "maxiter": "max_nodes"}
-    kw = {**_options(options, allowed, "minimize"), **solve_kwargs}
     if local:
         if is_int.any():
             raise ValueError(
                 f"minimize: method={method!r} is a local continuous solve and cannot "
                 "handle integer variables; use method=None for the global MINLP solve"
             )
+        # One interior-point solve: the tree options mean nothing here, and the
+        # POUNCE route would drop them with only a warning, so refuse them. maxiter
+        # is the solver's own iteration limit.
+        allowed = {
+            k: v
+            for k, v in _SOLVE_OPTIONS.items()
+            if k not in ("mip_rel_gap", "gap_tolerance", "node_limit", "max_nodes")
+        }
+        allowed["maxiter"] = "_maxiter"
+    else:
+        allowed = {**_SOLVE_OPTIONS, "maxiter": "max_nodes"}
+    kw = {**_options(options, allowed, f"minimize(method={method!r})"), **solve_kwargs}
+    if local:
         kw.setdefault("solver", "pounce")
+        if "_maxiter" in kw:
+            kw["pounce_options"] = {
+                **(kw.get("pounce_options") or {}),
+                "max_iter": int(kw.pop("_maxiter")),
+            }
 
     model = _model("minimize")
     cols = _Columns(model, lb, ub, is_int)
@@ -1189,7 +1227,9 @@ def minimize(
 
     if x0 is not None:
         start = cols.initial(x0)  # validates the size either way
-        if use_x0:
+        # A local method is defined by its start point (scipy starts it at x0), so
+        # x0 is used there by default; use_x0 governs only the global search.
+        if use_x0 or local:
             kw.setdefault("initial_solution", start)
     sr = _solve(model, kw)
     res = _result(sr, cols, model)
