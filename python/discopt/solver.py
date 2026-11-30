@@ -16992,9 +16992,9 @@ def solve_model(
     # the model as nonconvex) keeps it off too.
     _soc_generic = _solver in (None, "bb", "mip-nlp") and not skip_convex_check
     if _soc_generic and _solver is None:
-        from discopt.gp import classify_gp as _classify_gp_for_soc
+        from discopt.gp import classify_gp
 
-        _soc_generic = _classify_gp_for_soc(model) is None
+        _soc_generic = classify_gp(model) is None
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
             model,

@@ -6637,6 +6637,21 @@ def _oa_support_integer_slice_enabled() -> bool:
     squfl040-080persp; nodes over the both-certified instances 92,068 -> 91,690;
     total wall 558.9 -> 494.7 s; p_ball unchanged (the rule never fires there).
     ``=0`` restores probing every row.
+
+    **Correction (same day, PR #2391 CI).** The rule as first written skipped a
+    row *before* sampling it, so a skipped row also missed step 5's refutation,
+    the route's guard against a false convexity certificate (#2021). On the
+    #1673 B4 model under a forced false certificate, that turned the default
+    route's answer into a false ``infeasible``. The panel above did not catch
+    this: no in-repo certificate is false. A skipped row is now still sampled
+    for the refutation and only its support rows are dropped. The panel's wall
+    figures included the saved probe time and are therefore retracted. Re-measured
+    at 60 s on this commit (skip-and-refute vs the first version):
+    squfl015-080persp 11.0 vs 8.6 s; squfl030-100persp 33.9 vs 23.9 s, still
+    certified; squfl040-080persp *uncertified* at 60 s vs certified in 30.1 s,
+    because the probe now takes 10 s of its budget. Against ``=0`` on this
+    commit, the rule still helps through fewer master rows: squfl015-080persp
+    11.0 vs 13.1 s, 14 vs 18 nodes; squfl010-040persp 1.31 vs 1.47 s.
     """
     return os.environ.get("DISCOPT_OA_SUPPORT_INTEGER_SLICE", "1").strip().lower() in (
         "1",
@@ -6766,7 +6781,9 @@ def _support_points_for_rows(
     marked and has a finite bound on its tightening side: the step 2 slice is then
     the fixed-integer slice the master propagates. Rows with no marked nonlinear
     column are probed as before (:func:`_oa_support_integer_slice_enabled`). Rows
-    skipped this way are counted in ``report.rows_skipped_no_integer_slice``.
+    skipped this way are counted in ``report.rows_skipped_no_integer_slice`` and
+    add no points, but are still sampled for step 5: the refutation is the route's
+    guard against a false certificate, so the skip saves master rows, not the check.
     """
     from scipy.optimize import minimize
 
@@ -6830,6 +6847,11 @@ def _support_points_for_rows(
         # A row whose nonlinear part holds no integer column (m6's ``14/x0 <= x6``)
         # is always probed: its tangents outer-approximate a continuous curve the
         # master has no other row for (m6: 2232 -> 6090 nodes when skipped).
+        # A row the slice rule skips adds no support rows, but it is still probed
+        # for step 5: the refutation is the route's guard against a false
+        # convexity certificate (#2021), and skipping it let the #1673 B4 model's
+        # false certificate turn into a false ``infeasible`` (PR #2391 CI).
+        refute_only = False
         if integer_slice_mask is not None and bool(np.any(integer_slice_mask[cols])):
             linear_cols = np.flatnonzero((~nonlinear_k) & (jac1_k != 0.0))
             slice_cols = [
@@ -6839,8 +6861,9 @@ def _support_points_for_rows(
             ]
             if not slice_cols:
                 rep.rows_skipped_no_integer_slice += 1
-                continue
-        rep.rows_probed += 1
+                refute_only = True
+        if not refute_only:
+            rep.rows_probed += 1
         #: Every finite value of row ``k`` the probe evaluates, in its ``cols``
         #: subspace -- the evidence step 5 checks the tangents against.
         samples: list[tuple[np.ndarray, float]] = []
@@ -6885,8 +6908,9 @@ def _support_points_for_rows(
             if refuted(k, cols, [zz]):
                 rep.rows_refuted.append(k)
                 continue
-            rep.rows_infeasible_slice += 1
-            out.append((k, zz))
+            if not refute_only:
+                rep.rows_infeasible_slice += 1
+                out.append((k, zz))
             continue
         row_points: list[np.ndarray] = []
         for i in range(cols.size):
@@ -6914,6 +6938,8 @@ def _support_points_for_rows(
                 row_points.append(zz)
         if refuted(k, cols, row_points):
             rep.rows_refuted.append(k)
+            continue
+        if refute_only:
             continue
         out.extend((k, zz) for zz in row_points)
         rep.boundary_points += len(row_points)

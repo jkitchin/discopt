@@ -489,7 +489,35 @@ def _generic_can_make_model_convex(model: Model, qc: Any) -> Optional[list[bool]
             continue
         if not _is_candidate(i, c):
             return None
+    # The rewrite touches rows only, so a model whose objective is not convex (in
+    # the optimization sense) cannot become convex either, and the post-gate would
+    # revert every row. Decide that before the sheet LPs: the same verdict
+    # ``classify_model`` reaches on the objective, with the same linear context
+    # for its sign premises. (With every row proven, ``is_convex`` False already
+    # meant a nonconvex objective, and the loop above returned.)
+    if not _objective_can_be_convex(model):
+        return None
     return list(mask)
+
+
+def _objective_can_be_convex(model: Model) -> bool:
+    """The classifier's objective verdict (``_objective_is_convex``, certificate
+    and exact-QP routes on), bounded by the solve deadline. Past the deadline the
+    exact-QP route abstains, which reads as "not convex" and skips the detector."""
+    from .convexity.linear_context import build_linear_context
+    from .convexity.rules import _LINEAR_CONTEXT_KEY, _objective_is_convex
+
+    cache: dict = {}
+    ctx = build_linear_context(model)
+    if ctx is not None:
+        cache[_LINEAR_CONTEXT_KEY] = ctx
+    return _objective_is_convex(
+        model,
+        cache,
+        use_certificate=True,
+        exact_qp=True,
+        deadline=getattr(model, "_solve_deadline", None),
+    )
 
 
 def _keep_generic_rows_only_if_convex(
