@@ -27657,7 +27657,7 @@ def _exact_free_repair_bound(
     def _coef(u: int, j: int) -> Fraction:
         return unk_coef[u].get(j, Fraction(0))
 
-    def _row_total(r: int, delta_r, mu) -> Fraction:
+    def _row_total(r: int, delta_r: Fraction, mu: Fraction) -> Fraction:
         """The multiplier whose sign must select a finite side of row ``r``.
 
         The base tangent carries ``mu0 lam_r + delta_r`` and each support
@@ -27871,7 +27871,10 @@ def _exact_free_repair_bound(
             eq_j += idx
             eq_v += dat
             b_eq.append(-base_f[j] / scale)
-        ub_i, ub_j, ub_v, b_ub = [], [], [], []
+        ub_i: list[int] = []
+        ub_j: list[int] = []
+        ub_v: list[float] = []
+        b_ub: list[float] = []
         ub_kind: list = []
 
         def _ub(idx, dat, rhs, kind):
@@ -27941,7 +27944,9 @@ def _exact_free_repair_bound(
                 lp_val[u] = z[pos[u]] * scale
         basis = set(lp_val)
         # tight conditions become exact equations over the basis
-        slack = np.asarray(b_ub) - (a_ub @ z if a_ub is not None else 0.0) if b_ub else []
+        slack: np.ndarray = (
+            np.asarray(b_ub) - (a_ub @ z if a_ub is not None else 0.0) if b_ub else np.zeros(0)
+        )
         eq_cols = list(E)
         eq_rows: list[int] = []
         for k, kind in enumerate(ub_kind):
@@ -27959,14 +27964,14 @@ def _exact_free_repair_bound(
             eqs.append(row)
             rhs.append(-_base(j))
         for r in eq_rows:
-            lr = lam_fr.get(r, Fraction(0))
+            lr_q = lam_fr.get(r, Fraction(0))
             row = {r: Fraction(1)}
-            if not aff[r] and lr:
+            if not aff[r] and lr_q:
                 for u in basis:
                     if u >= m:
-                        row[u] = -lr
+                        row[u] = -lr_q
             eqs.append(row)
-            rhs.append(-lr)
+            rhs.append(-lr_q)
         vals.clear()
         defaults = {u: Fraction(v) for u, v in lp_val.items()}
         # Two-sided columns and tight multiplier signs are required; a tight
@@ -28974,10 +28979,10 @@ def _rigorous_bound_parts(
             _cert_jacobian(evaluator, p, m, n),
         )
 
-    def _with_free_repair(b, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag) -> float:
+    def _with_free_repair(b: float, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag) -> float:
         """``max(b, exact free-column repair bound)`` under the #2389 flag."""
         if j_s is None or c_s is None or not _free_repair_enabled():
-            return b
+            return float(b)
         b_rep = _exact_free_repair_bound(
             f_s,
             c_s,
@@ -28996,7 +29001,7 @@ def _rigorous_bound_parts(
             _probe,
             _cached_structural_linear_mask(evaluator, m) if hasattr(evaluator, "_model") else None,
         )
-        return max(b, b_rep)
+        return float(max(b, b_rep))
 
     if m > 0:
         val_x = f_x + float(lam_r @ cons) - shift
