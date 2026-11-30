@@ -621,5 +621,42 @@ def test_lp_sign_premise_covers_points_within_row_tolerance():
     assert classify_expr(dm.log(x2 - y2), m2) == Curvature.UNKNOWN
 
 
+def test_oa_cuts_are_dropped_at_an_anchor_outside_the_proof_region(monkeypatch):
+    """PR #2390 review: an OA anchor beyond the row slack (a failed or
+    feasibility-subproblem NLP point used anyway) gets no tangent once a termwise
+    proof is in use; inside the region, and on a model with no termwise proof,
+    the cuts are unchanged."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.cutting_planes import (
+        ANCHOR_OUTSIDE_PROOF_REGION,
+        generate_oa_cuts_from_evaluator_report,
+        separate_oa_cuts_report,
+    )
+    from discopt._relax.nlp_evaluator import NLPEvaluator
+
+    monkeypatch.setenv(FLAG, "1")
+    m = _chem()
+    assert classify_model(m, use_certificate=True)[0]
+    ev = NLPEvaluator(m)
+    n = ev.n_variables
+    inside = np.full(n, 0.2)
+    outside = inside.copy()
+    outside[0] = -1.0  # below x1 >= 0.001
+    senses = ["=="] * ev.n_constraints
+    r_in = generate_oa_cuts_from_evaluator_report(ev, inside, constraint_senses=senses)
+    r_out = generate_oa_cuts_from_evaluator_report(ev, outside, constraint_senses=senses)
+    assert r_in.cuts and not r_out.cuts
+    assert {s.reason for s in r_out.skipped} == {ANCHOR_OUTSIDE_PROOF_REGION}
+    s_out = separate_oa_cuts_report(ev, outside, constraint_senses=senses)
+    assert not s_out.cuts
+    assert {s.reason for s in s_out.skipped} == {ANCHOR_OUTSIDE_PROOF_REGION}
+    # no termwise proof on the model: the same outside anchor keeps its cuts
+    monkeypatch.setenv(FLAG, "0")
+    plain = _chem()
+    classify_model(plain, use_certificate=True)
+    ev0 = NLPEvaluator(plain)
+    assert generate_oa_cuts_from_evaluator_report(ev0, outside, constraint_senses=senses).cuts
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v", "-s"])

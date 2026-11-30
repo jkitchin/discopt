@@ -483,7 +483,7 @@ def _fbbt(
     contains every point that satisfies the linear rows to that tolerance and the
     declared bounds -- not only the feasible set. That is what makes
     a proof on it usable by the relaxation: a relaxation point satisfies the
-    linear rows (to tolerance, covered by :data:`PROOF_BOX_WIDEN`) but not the
+    linear rows (to tolerance, covered by :data:`ROW_SLACK`) but not the
     nonlinear ones, so a box tightened through a nonlinear row could exclude the
     very point a tangent is taken at. Each row's activity bounds are computed in
     exact rational arithmetic and every new bound is rounded outward to a float.
