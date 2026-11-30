@@ -286,3 +286,27 @@ def test_curvature_end_to_end(monkeypatch):
     r = m.solve(time_limit=60)
     assert r.bound is not None and r.bound <= opt + 1e-9, (r.status, r.bound, opt)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.objective)
+
+
+def test_one_sided_column_toward_its_finite_side_is_not_forced_to_zero():
+    """``z >= 0`` with slope +1 at ``z = 0`` is optimal as it is (its multiplier is
+    the bound's); requiring its slope to be ZERO would need a real correction of the
+    row multipliers and certify nothing (arki0011: support weights of 8e4). It must
+    keep its sign only."""
+    a, b, c, p, q = ARGS
+    m = dm.Model("onesided2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf)
+    u = m.continuous("u", lb=-np.inf, ub=np.inf)
+    w = m.continuous("w", lb=-np.inf, ub=np.inf)
+    z = m.continuous("z", lb=0.0, ub=np.inf)
+    m.subject_to(c * t - u - w <= 0)
+    m.subject_to(u + w + z <= p)
+    m.subject_to(u - w <= q)
+    m.minimize(-t + (u - a) ** 2 + (w - b) ** 2 + 100.0 * z)
+    _, opt, (to, uo, wo) = _family(*ARGS)
+    lam = _kkt(a, b, c, uo, wo)
+    args = list(_repair_inputs(m, [to, uo, wo, 0.0], lam))
+    args[6] = np.array([-np.inf, -np.inf, -np.inf, 0.0])  # lo: z >= 0
+    bound = S._exact_free_repair_bound(*args)
+    assert np.isfinite(bound), bound
+    assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)

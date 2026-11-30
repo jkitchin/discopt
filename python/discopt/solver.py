@@ -27400,8 +27400,10 @@ def _exact_free_repair_bound(
     ``mu_k`` is positive; ``h`` only decides where to look, never validity.
 
     The *far* columns are every column with an unbounded side, whatever its current
-    slope (an unknown may touch a column whose slope is 0 now). Each far column is
-    an equation ``slope_j = 0``. Unknowns are assigned by peeling column singletons
+    slope (an unknown may touch a column whose slope is 0 now), except a one-sided
+    column whose slope clearly points at its finite side, which only has to keep
+    its sign (checked exactly at the end). Each far column is an equation
+    ``slope_j = 0``. Unknowns are assigned by peeling column singletons
     (forward) and unknown singletons (backward), which makes the system triangular;
     a cycle core left by the peeling is solved by exact elimination
     (:func:`_solve_core`, at most ``_FREE_REPAIR_CORE_MAX`` columns). An unknown
@@ -27450,7 +27452,18 @@ def _exact_free_repair_bound(
     facing = np.where(sure, np.where(g > 0.0, far_lo, far_hi), far & ((g != 0.0) | (err > 0.0)))
     if not np.any(facing):
         return float(-np.inf)  # the plain tangent bound already sees no unbounded slope
-    F = np.flatnonzero(far)
+    # A one-sided column whose slope clearly points at its FINITE side needs only to
+    # keep that sign, not to reach zero: it is not an equation (forcing it to zero
+    # cost a support weight of 6e5 on arki0011, where such slopes reach 4.5). The
+    # exact evaluation below still rejects it if the solve flips it.
+    sm_ = np.asarray(s_mag, dtype=np.float64).ravel()
+    keeps_sign = (
+        sure
+        & ~(far_lo & far_hi)
+        & np.where(g > 0.0, ~far_lo, ~far_hi)
+        & (np.abs(g) > 1e-12 * (1.0 + sm_))
+    )
+    F = np.flatnonzero(far & ~keeps_sign)
     F_list = F.tolist()
 
     def _csc(a):
