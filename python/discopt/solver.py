@@ -27445,6 +27445,23 @@ def _exact_free_repair_bound(
     if not (np.all(np.isfinite(s)) and np.all(np.isfinite(gf)) and np.all(np.isfinite(g))):
         _free_repair_declined("non-finite slope data")
         return float(-np.inf)
+    # An IPM leaves ~1e-11 on rows that are far from active. On a column whose only
+    # row is such a row (arki0012: slack 135, lam 4e-11) cancelling its slope needs
+    # that multiplier at exactly 0, which the support tangents (they keep ``lam``)
+    # turn into a forbidden negative value at the base point. Zero is a valid
+    # multiplier for any row, so drop the residue first, as
+    # :func:`_active_row_multipliers` does, and recompute the slope for it.
+    lam_r = np.asarray(lam_r, dtype=np.float64)
+    carried = lam_r != 0.0  # rows that may move: a zeroed residue row stays one
+    lam_a = _active_row_multipliers(lam_r, np.asarray(c_s, dtype=np.float64), cl, cu)
+    if lam_a is not None:
+        lam_r = lam_a
+        g, err, s_mag = _lagrangian_slope(gf, jac, lam_r)
+        g = np.asarray(g, dtype=np.float64).ravel()
+        err = np.asarray(err, dtype=np.float64).ravel()
+        if not np.all(np.isfinite(g)):
+            _free_repair_declined("non-finite slope data")
+            return float(-np.inf)
     with np.errstate(invalid="ignore"):
         far_lo = ~((s - lo) < _FREE_REPAIR_FAR)
         far_hi = ~((hi - s) < _FREE_REPAIR_FAR)
@@ -27522,7 +27539,7 @@ def _exact_free_repair_bound(
         for j in coefs:
             col_unk[j].append(uid)
 
-    row_ok = (lo_fin & hi_fin) | (lam_r != 0.0)
+    row_ok = (lo_fin & hi_fin) | carried
     f_rows = {int(r) for j in F_list for r in csc.indices[csc.indptr[j] : csc.indptr[j + 1]]}
     for r in sorted(f_rows):
         if not row_ok[r]:
