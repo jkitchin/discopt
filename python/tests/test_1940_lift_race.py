@@ -338,6 +338,17 @@ def test_the_race_runs_on_an_adopted_instance(monkeypatch):
     assert calls == [1]
 
 
+@pytest.mark.parametrize("name,opt", [("prob02", 112235.0), ("prob03", 10.0)])
+def test_the_cone_rows_certify_on_the_default_path(name, opt, monkeypatch):
+    """The default-path companion of the pinned tests (#2387 review): with the
+    generic cone detector on, prob02/prob03 leave the race for the convex route,
+    and must still certify their known optima (minlplib.solu)."""
+    monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)
+    r = _nl(name).solve(time_limit=60.0)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(opt, rel=1e-6)
+
+
 # --------------------------------------------------------------------------
 # Real solves.
 # --------------------------------------------------------------------------

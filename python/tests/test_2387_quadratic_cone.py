@@ -222,6 +222,15 @@ def test_reduction_premises():
     assert _reducible(_ndcc(extra_F_row=True)) == {}
 
 
+def test_reduction_abstains_on_a_row_it_does_not_read():
+    # #2387 review: lock counting reads plain ``Constraint`` rows only. ``F``'s
+    # only other row here is an indicator row (``b => F <= 9``), which the count
+    # cannot see, so a reduction based on it would be unsound: abstain.
+    m = _ndcc()
+    m.if_then(m._variables[-1], [m._variables[1] <= 9], name="Fcap_if")
+    assert _reducible(m) == {}
+
+
 def test_reduction_premise_monotone_only():
     # d(s F)/dF = s changes sign on the box: lowering F may violate s F <= 3.
     m = dm.Model()

@@ -7715,6 +7715,8 @@ def _invoke_pre_import_callbacks(
     tree_bound_valid=True,
     requeue_mask=None,
     exclusion_mask=None,
+    node_boxes=None,
+    veto_branches=None,
 ):
     """Check lazy constraints and incumbent callbacks before importing results.
 
@@ -7735,6 +7737,17 @@ def _invoke_pre_import_callbacks(
        stays a non-rigorous fathom. The caller decertifies and floors the
        reported bound at the node's pop-time bound (#1964), so the solve
        certifies only if the accepted incumbent is within tolerance of it.
+       With ``node_boxes = (lb, ub)`` and a ``veto_branches`` list, a vetoed
+       node whose box still has an unfixed integer column is kept OPEN instead
+       (#2387): the column's entry in ``result_sols`` is moved half a unit off
+       the vetoed value and ``(i, j)`` is appended to ``veto_branches`` for the
+       caller to pass to ``tree.set_branch_hints``, so the tree splits it as
+       ``x_j <= v`` / ``x_j >= v + 1`` (the #2163 hint arm, which never fathoms
+       an off-integer hinted column). The node's relaxation bound is unchanged
+       and still proved for its whole box, so nothing is pruned and nothing is
+       decertified; only a node with every integer fixed falls back to the
+       non-rigorous fathom. Before this, a convex model whose integral root
+       point was vetoed fathomed the whole tree and reported ``unknown``.
 
     Returns the number of nodes rejected (by a lazy cut or an incumbent-callback
     ``False``). A rejection sentinels a node whose relaxation is genuinely
@@ -7862,6 +7875,25 @@ def _invoke_pre_import_callbacks(
                 _record_callback_failure("incumbent_callback", e)
                 accept = None
             if accept is False:
+                split = (
+                    _veto_split_column(
+                        result_sols[i], node_boxes[0][i], node_boxes[1][i], int_offsets, int_sizes
+                    )
+                    if node_boxes is not None and veto_branches is not None
+                    else None
+                )
+                if split is not None:
+                    j, moved = split
+                    result_sols[i, j] = moved
+                    result_feas[i] = False
+                    veto_branches.append((i, j))
+                    logger.info(
+                        "Incumbent callback rejected solution at node %d; branching on "
+                        "integer column %d instead of fathoming",
+                        int(result_ids[i]),
+                        j,
+                    )
+                    continue
                 result_lbs[i] = _INFEASIBILITY_SENTINEL
                 if exclusion_mask is not None:
                     exclusion_mask[i] = True
@@ -7872,6 +7904,28 @@ def _invoke_pre_import_callbacks(
                 )
 
     return n_rejected
+
+
+def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
+    """The integer column to split a vetoed node on, and the off-integer value to hint.
+
+    Returns ``(j, v +- 0.5)`` for the first integer column ``j`` whose node box is
+    not fixed (``ub - lb >= 1``), with ``v`` the column's rounded value clipped
+    into the box; ``v + 0.5`` when ``v + 1`` is still in the box, else
+    ``v - 0.5``. The tree's hint arm then splits ``x_j <= floor`` /
+    ``x_j >= floor + 1``, two children that cover the box (#2387). ``None``
+    when every integer column is fixed, so nothing is left to branch.
+    """
+    for off, sz in zip(int_offsets, int_sizes):
+        for j in range(off, off + sz):
+            lo, hi = float(lb[j]), float(ub[j])
+            lo_i = math.ceil(lo - 1e-9) if math.isfinite(lo) else -math.inf
+            hi_i = math.floor(hi + 1e-9) if math.isfinite(hi) else math.inf
+            if not hi_i - lo_i >= 1:
+                continue
+            v = float(min(max(round(float(sol[j])), lo_i), hi_i))
+            return j, (v + 0.5 if v + 1 <= hi_i else v - 0.5)
+    return None
 
 
 def _screen_heuristic_incumbent(
@@ -25270,6 +25324,7 @@ def solve_model(
             # past it the node falls back to the pre-#1365 sentinel.
             _requeue_mask = np.zeros(n_batch, dtype=bool)
             _excl_before_cb = _exclusion_mask.copy()
+            _veto_branches: list[tuple[int, int]] = []
             _n_cb_rejected = _invoke_pre_import_callbacks(
                 model=model,
                 tree=tree,
@@ -25288,7 +25343,14 @@ def solve_model(
                 tree_bound_valid=_gap_certified,
                 requeue_mask=_requeue_mask,
                 exclusion_mask=_exclusion_mask,
+                node_boxes=(batch_lb, batch_ub),
+                veto_branches=_veto_branches,
             )
+            if _veto_branches:
+                tree.set_branch_hints(
+                    np.array([int(result_ids[i]) for i, _ in _veto_branches], dtype=np.int64),
+                    np.array([j for _, j in _veto_branches], dtype=np.int64),
+                )
             # #1954: hand the stored lazy rows to the node McCormick LP. Before
             # this they reached only the node NLP, so the LP kept returning the
             # point a row cuts off and a correct separator requeued the node to

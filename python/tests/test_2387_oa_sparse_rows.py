@@ -154,3 +154,26 @@ def test_appended_master_cut_is_stored_sparse_with_the_dense_values():
     assert len(A[0]) == 50
     np.testing.assert_array_equal(np.asarray(A[0]), coeffs)
     assert prov.records[-1].coefficients == tuple(map(float, coeffs))
+
+
+def test_row_transforming_wrappers_read_their_own_rows():
+    """#2387 review: the row-equilibrating and row-subset wrappers forward unknown
+    attributes, so the sparse Jacobian (and ``sparse_jacobian_is_exact``) came from
+    the inner evaluator: unscaled rows, in the full row space. Each must give the
+    rows of its own ``evaluate_jacobian``."""
+    from discopt._relax.primal_heuristics import _RowSubsetEvaluator
+    from discopt.solvers.oa import _RowEquilibratedEvaluator
+
+    ev = cached_tape_evaluator(_model())
+    x = np.linspace(-1, 2, 6)
+    lb, ub = ev.variable_bounds
+    scaled = _RowEquilibratedEvaluator(ev, np.array([2.0, 3.0, 5.0, 7.0]))
+    subset = _RowSubsetEvaluator(ev, np.array([1, 3]), lb, ub)
+    checked = 0
+    for wrapped in (scaled, subset):
+        dense = np.asarray(wrapped.evaluate_jacobian(x), dtype=np.float64)
+        row = jacobian_row_reader(wrapped, x)
+        for k in range(dense.shape[0]):
+            np.testing.assert_array_equal(row(k), dense[k])
+            checked += 1
+    assert checked == 6

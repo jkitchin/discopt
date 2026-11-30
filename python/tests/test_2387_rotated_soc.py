@@ -337,3 +337,29 @@ def test_many_rotated_cones_over_many_variables_are_all_rewritten():
         m.subject_to(x[i] * x[i] - s[i] * b[i] <= 0)
     assert len(_rows(m)) == n
     assert m.convexity().is_convex is True
+
+
+def test_factor_sign_is_proved_exactly_not_in_float():
+    """#2387 review: a factor's box minimum was a float dot product. For
+    ``y = 0.1 x1 + 0.2 x2 - c`` with ``c = 0.1 + 0.2`` (the float,
+    ``0.30000000000000004``) on ``x in [1, 2]^2``, the float minimum is exactly
+    ``0.0``, so ``y >= 0`` was "proved"; the exact minimum is ``-2.8e-17``: ``y`` is
+    negative at ``x = (1, 1)`` and the rotated rewrite would not be equivalent."""
+    from fractions import Fraction
+
+    from discopt._relax.soc_rewrite import _affine_box_lower_bound, _nonneg_scalar_affine
+
+    m = dm.Model()
+    x = m.continuous("x", shape=(2,), lb=1, ub=2)
+    m.minimize(x.sum())
+    c = 0.1 + 0.2
+    assert 0.1 * 1.0 + 0.2 * 1.0 - c == 0.0  # the float test passes
+    aff = (np.array([0, 1]), np.array([0.1, 0.2]), -c)
+    got = _affine_box_lower_bound(aff, m)
+    assert got == Fraction(0.1) + Fraction(0.2) - Fraction(c) < 0
+    assert _nonneg_scalar_affine(0.1 * x[0] + 0.2 * x[1] - c, m, None) is None
+    # An unbounded contributing end (the 1e20 sentinel) is refused.
+    m2 = dm.Model()
+    z = m2.continuous("z", shape=(2,), lb=-1e20, ub=2)
+    m2.minimize(z.sum())
+    assert _affine_box_lower_bound(aff, m2) is None

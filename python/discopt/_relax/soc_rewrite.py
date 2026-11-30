@@ -72,6 +72,7 @@ import copy as _copy
 import logging
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
@@ -264,16 +265,23 @@ def _sparse_affine(expr: Expression, model: Model, work: Any) -> Optional[_Affin
     return idx[keep], val[keep], float(const)
 
 
-def _affine_box_lower_bound(aff: _Affine, model: Model) -> Optional[float]:
-    """Rigorous lower bound of a sparse affine form over the declared box, or
-    ``None`` when a contributing variable is unbounded in the needed direction."""
+def _affine_box_lower_bound(aff: _Affine, model: Model) -> Optional[Fraction]:
+    """Exact minimum of a sparse affine form over the declared box, or ``None``
+    when a contributing variable is unbounded in the needed direction (an
+    infinite bound or the ``1e20`` sentinel).
+
+    Exact (``Fraction``) rather than a float dot product, which can round a
+    minimum a few ulps below zero up to ``>= 0`` and so admit a factor that is
+    negative somewhere on the box (#2387 review).
+    """
+    from .quadratic_cone import _box_min_exact, _frac
+
     idx, val, const = aff
     lo_box, hi_box = _box_bounds(model)
-    ends = np.where(val > 0.0, lo_box[idx], hi_box[idx])
-    if not np.all(np.isfinite(ends)):
+    mn = _box_min_exact(np.asarray(idx, dtype=np.int64), [_frac(v) for v in val], lo_box, hi_box)
+    if mn is None or not math.isfinite(const):
         return None
-    lb = float(val @ ends) + const
-    return lb if math.isfinite(lb) else None
+    return mn + Fraction(float(const))
 
 
 def _nonneg_scalar_affine(expr: Expression, model: Model, work: Any) -> Optional[_Affine]:

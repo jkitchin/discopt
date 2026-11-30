@@ -1980,6 +1980,19 @@ class _RowEquilibratedEvaluator:
             return J.multiply(self._s[:, None]).tocsr()
         return self._s[:, None] * np.asarray(J, dtype=np.float64)
 
+    def evaluate_sparse_jacobian(self, x):
+        # Defined here, not forwarded (#2387 review): ``__getattr__`` would hand out
+        # the inner evaluator's UNSCALED rows, and ``sparse_jacobian_is_exact`` with
+        # them, so a reader pairing them with :meth:`evaluate_constraints` mixes
+        # scaled values with unscaled gradients. Same per-entry product as
+        # :meth:`evaluate_jacobian`, so the declaration still holds.
+        import scipy.sparse as sp
+
+        J = self._ev.evaluate_sparse_jacobian(x)
+        if not sp.issparse(J):
+            return self._s[:, None] * np.asarray(J, dtype=np.float64)
+        return sp.csr_matrix(J).multiply(self._s[:, None]).tocsr()
+
     def evaluate_jacobian_values(self, x):
         if self._jac_rows is None:
             self._jac_rows = np.asarray(self._ev.jacobian_structure()[0], dtype=np.int64)

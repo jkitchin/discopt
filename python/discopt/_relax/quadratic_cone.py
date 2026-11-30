@@ -535,6 +535,12 @@ def find_reducible_rows(model: Model, ls: LinearSystem, work: Any) -> dict[int, 
     from .soc_rewrite import _charge
     from .sparsity import _collect_variable_indices
 
+    # A dual reduction is sound only when every row that mentions a reduced
+    # variable is counted. Rows that are not a plain ``Constraint`` (indicator,
+    # disjunctive, ...) are not read below, so abstain on any such model here
+    # rather than rely on the soc_rewrite pre-gate refusing it (#2387 review).
+    if any(not isinstance(c, Constraint) for c in model._constraints):
+        return {}
     n = ls.n
     lin_rows = set(ls.ub_rows) | set(ls.eq_rows)
     ub_pos = {ci: r for r, ci in enumerate(ls.ub_rows)}
@@ -548,7 +554,7 @@ def find_reducible_rows(model: Model, ls: LinearSystem, work: Any) -> dict[int, 
     occ_nl: dict[int, list[int]] = {}
     opaque: set[int] = set()
     for i, c in enumerate(model._constraints):
-        if i in lin_rows or not isinstance(c, Constraint):
+        if i in lin_rows:
             continue
         _charge(work, 1)
         ext = extract_quadratic_support(c.body, model)
