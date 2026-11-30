@@ -27558,7 +27558,12 @@ def _exact_free_repair_bound(
         for j in coefs:
             col_unk[j].append(uid)
 
-    row_ok = (lo_fin & hi_fin) | (lam_r != 0.0)
+    # Any row with a finite side may carry a multiplier of that side's sign: it is
+    # a valid multiplier, and on an inactive row it costs only lam * slack in the
+    # bound. Restricting the unknowns to rows the IPM gave a multiplier left
+    # arki0012's sign-keeping chain infeasible by 2e-10 (a deletion filter on the
+    # LP found 34 column and 36 residue-row conditions, no equation).
+    row_ok = lo_fin | hi_fin
     f_rows = {int(r) for j in F_list for r in csc.indices[csc.indptr[j] : csc.indptr[j + 1]]}
     for r in sorted(f_rows):
         if not row_ok[r]:
