@@ -586,5 +586,40 @@ def test_proof_box_contains_points_that_violate_rows_slightly(monkeypatch):
     assert outside > 0
 
 
+def test_lp_sign_premise_covers_points_within_row_tolerance():
+    """PR #2390 review (the ``_refine_sign`` sibling): a sign proved by the LP
+    over the *exact* linear rows does not hold at a point that meets a row only
+    to tolerance. With ``x - y >= 1e-6`` the exact LP proves ``x - y > 0``, so
+    ``log(x - y)`` was called concave, yet a point 1e-5 inside the solver's
+    tolerance has ``x - y < 0``. The rows are relaxed by ``ROW_SLACK``, so that
+    premise is refused; with a margin the slack cannot erase it is still proved."""
+    from discopt._relax.convexity.linear_context import build_linear_context
+    from discopt._relax.convexity.termwise import ROW_SLACK
+
+    def model(rhs):
+        m = dm.Model("lpsign")
+        x = m.continuous("x", lb=0.0, ub=10.0)
+        y = m.continuous("y", lb=0.0, ub=10.0)
+        m.subject_to(x - y >= rhs)
+        return m, x, y
+
+    from discopt._relax.convexity.rules import _LINEAR_CONTEXT_KEY
+
+    # The LP premise is consulted only with the model's linear context in the
+    # cache, as classify_model stashes it; without one these asserts are vacuous.
+    m, x, y = model(1e-6)
+    ctx = build_linear_context(m)
+    lo, _ = ctx.affine_range(np.array([1.0, -1.0]), 0.0)
+    assert lo <= 1e-6 - 1e-5  # a point violating the row by 1e-5 is covered
+    assert classify_expr(dm.log(x - y), m, {_LINEAR_CONTEXT_KEY: ctx}) == Curvature.UNKNOWN
+    m2, x2, y2 = model(1.0)
+    ctx2 = build_linear_context(m2)
+    lo2, _ = ctx2.affine_range(np.array([1.0, -1.0]), 0.0)
+    assert lo2 <= 1.0 - ROW_SLACK + 1e-9 and lo2 > 0
+    assert classify_expr(dm.log(x2 - y2), m2, {_LINEAR_CONTEXT_KEY: ctx2}) == Curvature.CONCAVE
+    # ...and without the context the rule has no premise at all
+    assert classify_expr(dm.log(x2 - y2), m2) == Curvature.UNKNOWN
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v", "-s"])
