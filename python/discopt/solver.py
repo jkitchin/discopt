@@ -27351,7 +27351,7 @@ def _fraction_floor(q) -> float:
     return f
 
 
-def _exact_free_repair_bound(
+def _exact_free_repair_bound_once(
     f_s: float,
     c_s: np.ndarray,
     grad_f: np.ndarray,
@@ -27369,6 +27369,8 @@ def _exact_free_repair_bound(
     probe=None,
     _force: frozenset = frozenset(),
     _depth: int = 0,
+    _drop_residue: bool = False,
+    _carried: Optional[np.ndarray] = None,
 ) -> float:
     """A rigorous lower bound on ``min_box L_r`` from tangents whose combined slope
     is EXACTLY zero on the columns that face an unbounded side (#2389), or ``-inf``.
@@ -27449,12 +27451,16 @@ def _exact_free_repair_bound(
     # row is such a row (arki0012: slack 135, lam 4e-11) cancelling its slope needs
     # that multiplier at exactly 0, which the support tangents (they keep ``lam``)
     # turn into a forbidden negative value at the base point. Zero is a valid
-    # multiplier for any row, so drop the residue first, as
-    # :func:`_active_row_multipliers` does, and recompute the slope for it.
+    # multiplier for any row, so when the repair with ``lam`` fails it is tried
+    # once more with that residue dropped (:func:`_active_row_multipliers`) and the
+    # slope recomputed for it. Not first: dropping it up front changes which
+    # columns are equations and lost arki0011/14's certificate (441 -> 1,702).
     lam_r = np.asarray(lam_r, dtype=np.float64)
-    carried = lam_r != 0.0  # rows that may move: a zeroed residue row stays one
-    lam_a = _active_row_multipliers(lam_r, np.asarray(c_s, dtype=np.float64), cl, cu)
-    if lam_a is not None:
+    carried = lam_r != 0.0 if _carried is None else _carried  # zeroed rows may move
+    if _drop_residue:
+        lam_a = _active_row_multipliers(lam_r, np.asarray(c_s, dtype=np.float64), cl, cu)
+        if lam_a is None:
+            return float(-np.inf)
         lam_r = lam_a
         g, err, s_mag = _lagrangian_slope(gf, jac, lam_r)
         g = np.asarray(g, dtype=np.float64).ravel()
@@ -27850,7 +27856,7 @@ def _exact_free_repair_bound(
             _free_repair_declined("flipped columns persist", flipped=len(flipped))
             return float(-np.inf)
         logger.debug("#2389 repair: %d sign-keeping columns flipped; re-solving", len(flipped))
-        return _exact_free_repair_bound(
+        return _exact_free_repair_bound_once(
             f_s,
             c_s,
             grad_f,
@@ -27868,6 +27874,8 @@ def _exact_free_repair_bound(
             probe,
             _force | frozenset(flipped),
             _depth + 1,
+            _drop_residue,
+            carried,
         )
     if not (math.isfinite(value_mag) and math.isfinite(e_mag_t) and math.isfinite(sup_charge)):
         _free_repair_declined("non-finite charge")
@@ -27898,6 +27906,33 @@ def _exact_free_repair_bound(
             _free_repair_declined("untouched column faces an unbounded side")
             return float(-np.inf)
     return _fraction_floor(total - Fraction(float(charge)) + Fraction(float(part_u)))
+
+
+def _exact_free_repair_bound(
+    f_s: float,
+    c_s: np.ndarray,
+    grad_f: np.ndarray,
+    jac,
+    lam_r: np.ndarray,
+    s: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    g: np.ndarray,
+    err: np.ndarray,
+    s_mag: np.ndarray,
+    n_val: int,
+    probe=None,
+) -> float:
+    """:func:`_exact_free_repair_bound_once` with ``lam``, then (if that declines)
+    with the inactive-row multiplier residue dropped (#2389)."""
+    args = (f_s, c_s, grad_f, jac, lam_r, s, lo, hi, cl, cu, g, err, s_mag, n_val, probe)
+    b = _exact_free_repair_bound_once(*args)
+    if np.isfinite(b):
+        return b
+    logger.debug("#2389 repair: retrying with inactive-row multipliers dropped")
+    return _exact_free_repair_bound_once(*args, _drop_residue=True)
 
 
 def _certificate_box(
