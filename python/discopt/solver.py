@@ -27217,18 +27217,22 @@ _FREE_REPAIR_FAR = 1e19  # a box side this far from the anchor counts as unbound
 
 
 def _free_repair_enabled() -> bool:
-    """``DISCOPT_CERT_FREE_REPAIR`` (#2389): exact multiplier repair on the columns
-    of the convex certificate's tangent bound that face an unbounded side.
+    """``DISCOPT_CERT_FREE_REPAIR`` (#2389): exact repair of the convex certificate's
+    tangent bound on columns that face an unbounded side, and one polish re-solve
+    when the certificate is still withheld.
 
-    Default-OFF pending the CLAUDE.md §5 corpus panel (it changes the certificate's
-    bound: it publishes a finite bound where the tangent bound was ``-inf``). Its
-    row is in ``docs/dev/flag-retirement-audit.md``. Set ``=1`` to enable.
+    Default-ON since 2026-11-30 (CLAUDE.md §5). The corpus panel was cert-clean
+    (74 rows, 0 problems, certified 57 -> 57) and not harmful (wall ratio 1.005,
+    and neither path runs on the 3 rows whose node counts moved). It was neutral
+    on that corpus, which has no convex model with free columns, and graduates
+    under bar 2(b): it is the stated prerequisite of #2388 for arki0011-0014,
+    all four certified with it. ``=0`` restores the unrepaired tangent bound.
     """
-    return os.environ.get("DISCOPT_CERT_FREE_REPAIR", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_CERT_FREE_REPAIR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
