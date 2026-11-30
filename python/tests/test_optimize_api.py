@@ -547,7 +547,20 @@ def test_np_norm_of_matrix_is_frobenius_like_numpy():
     frob = numpy.linalg.norm(numpy.array([[1.0, 2.0], [3.0, 4.0]]))
     assert r.objective == pytest.approx(frob, abs=1e-6)  # 5.4772, spectral is 5.4650
     with pytest.raises(NotImplementedError, match="Frobenius"):
-        dnp.linalg.norm(X, 2)
+        dnp.linalg.norm(X, 1)
+
+
+@pytest.mark.smoke
+def test_np_norm_of_matrix_ord2_is_spectral_like_numpy():
+    import discopt.modeling as dm
+
+    A = numpy.array([[1.0, 2.0], [3.0, 4.0]])
+    m = dm.Model()
+    X = m.continuous("X", (2, 2), lb=-5, ub=5)
+    m.subject_to(X == A)
+    m.minimize(dnp.linalg.norm(X, 2))
+    r = m.solve()
+    assert r.objective == pytest.approx(numpy.linalg.norm(A, 2), abs=1e-6)  # 5.4650
 
 
 @pytest.mark.smoke
@@ -572,11 +585,19 @@ def test_local_method_refuses_tree_options_and_maps_maxiter():
     for opt in ({"node_limit": 5}, {"mip_rel_gap": 1e-6}):
         with pytest.raises(ValueError, match="not supported"):
             minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP", options=opt)
+    runs = {}
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)  # nothing may be silently ignored
-        r = minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP", options={"maxiter": 1})
-    assert r.discopt_status != "local_optimal"  # one iteration cannot converge
-    assert r.solve_result.solver_stats.get("pounce/iterations", 1) <= 1
+        for cap in (1, 3, None):
+            opts = {} if cap is None else {"maxiter": cap}
+            runs[cap] = minimize(f, x0=[0.9], bounds=[(-2, 2)], method="SLSQP", options=opts)
+    # the cap reaches the solver: capped runs stop on a limit, at different points,
+    # and the uncapped run converges
+    assert runs[1].discopt_status == runs[3].discopt_status == "local_limit"
+    assert runs[None].discopt_status == "local_optimal"
+    assert abs(runs[1].x[0] - runs[3].x[0]) > 1e-4
+    # the POUNCE NLP arm records no iteration count: nit is None, not a fake 0
+    assert all(r.nit is None for r in runs.values())
 
 
 @pytest.mark.smoke

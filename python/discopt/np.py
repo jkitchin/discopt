@@ -286,9 +286,11 @@ class _Linalg:
                 # spectral norm (5.4772 vs 5.4650 on [[1, 2], [3, 4]]): spell it out.
                 if ord in (None, "fro"):
                     return _dm.sqrt(_dm.sum(x**2))
+                if ord == 2:
+                    return _dm.norm(x, 2)  # spectral, as numpy's matrix ord=2
                 raise NotImplementedError(
-                    "discopt.np.linalg.norm of a matrix expression supports the "
-                    f"Frobenius norm (ord=None or 'fro') only, got ord={ord!r}; use "
+                    "discopt.np.linalg.norm of a matrix expression supports ord=None / "
+                    f"'fro' (Frobenius) and ord=2 (spectral), got ord={ord!r}; use "
                     "discopt.modeling.norm for other matrix norms"
                 )
             return _dm.norm(x, 2 if ord is None else ord)

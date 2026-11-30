@@ -127,6 +127,19 @@ _MESSAGE = {
 }
 
 
+def _iterations(sr) -> Optional[int]:
+    """scipy's ``nit``: the branch-and-bound node count of a tree search, the
+    interior-point iteration count of a single local solve where the route records
+    it, and ``None`` where it does not (the POUNCE NLP arm records none), rather
+    than a ``0`` that would read as "no iterations"."""
+    stats = sr.solver_stats or {}
+    if "pounce/iterations" in stats:
+        return int(stats["pounce/iterations"])
+    if str(sr.algorithm_route or "").startswith("pounce:"):
+        return None
+    return int(sr.node_count or 0)
+
+
 def _result(sr, cols: "_Columns", model, extra: Optional[dict] = None) -> OptimizeResult:
     status = str(sr.status)
     code, success = _STATUS.get(status, (4, False))
@@ -152,7 +165,7 @@ def _result(sr, cols: "_Columns", model, extra: Optional[dict] = None) -> Optimi
         gap=None if sr.gap is None else float(sr.gap),
         gap_certified=bool(sr.gap_certified),
         discopt_status=status,
-        nit=int(sr.node_count or 0),
+        nit=_iterations(sr),
         model=model,
         solve_result=sr,
     )
