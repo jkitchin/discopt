@@ -27230,6 +27230,7 @@ def _free_repair_enabled() -> bool:
 _FREE_REPAIR_CORE_MAX = 5000  # largest core block solved by exact sparse elimination
 _FREE_REPAIR_RETRIES = 20  # pivot re-choices after a forbidden-sign unknown
 _FREE_REPAIR_MAX_SUPPORTS = 5000  # curvature supports per repair (one probe each)
+_FREE_REPAIR_MAX_FORCE_ROUNDS = 5  # re-solves after sign-keeping columns flip
 
 
 def _core_blocks(core_cols, col_u) -> list:
@@ -27366,6 +27367,8 @@ def _exact_free_repair_bound(
     s_mag: np.ndarray,
     n_val: int,
     probe=None,
+    _force: frozenset = frozenset(),
+    _depth: int = 0,
 ) -> float:
     """A rigorous lower bound on ``min_box L_r`` from tangents whose combined slope
     is EXACTLY zero on the columns that face an unbounded side (#2389), or ``-inf``.
@@ -27402,8 +27405,9 @@ def _exact_free_repair_bound(
     The *far* columns are every column with an unbounded side, whatever its current
     slope (an unknown may touch a column whose slope is 0 now), except a one-sided
     column whose slope clearly points at its finite side, which only has to keep
-    its sign (checked exactly at the end). Each far column is an equation
-    ``slope_j = 0``. Unknowns are assigned by peeling column singletons
+    its sign (checked exactly at the end; one the solve flips becomes an equation
+    and the solve is redone, at most ``_FREE_REPAIR_MAX_FORCE_ROUNDS`` times). Each
+    far column is an equation ``slope_j = 0``. Unknowns are assigned by peeling column singletons
     (forward) and unknown singletons (backward), which makes the system triangular;
     a cycle core left by the peeling is solved by exact elimination
     (:func:`_solve_core`, at most ``_FREE_REPAIR_CORE_MAX`` columns). An unknown
@@ -27463,8 +27467,12 @@ def _exact_free_repair_bound(
         & np.where(g > 0.0, ~far_lo, ~far_hi)
         & (np.abs(g) > 1e-12 * (1.0 + sm_))
     )
-    F = np.flatnonzero(far & ~keeps_sign)
+    eq_mask = far & ~keeps_sign
+    if _force:
+        eq_mask[list(_force)] = True
+    F = np.flatnonzero(eq_mask)
     F_list = F.tolist()
+    F_set = set(F_list)
 
     def _csc(a):
         out = _sps.csc_matrix(a, dtype=np.float64, copy=True)
@@ -27792,6 +27800,7 @@ def _exact_free_repair_bound(
         if v:
             touched.update(unk_coef[u])
     e_mag_t = 0.0
+    flipped: set[int] = set()
     for j in touched:
         q, _ = _slope(j)
         if j in solved and q != 0:
@@ -27803,6 +27812,11 @@ def _exact_free_repair_bound(
         if q == 0:
             continue
         target = float(lo[j]) if q > 0 else float(hi[j])
+        if not math.isfinite(target) and j not in F_set:
+            # A sign-keeping column the solve flipped toward its unbounded side:
+            # make it an equation and solve again (below, after the pass).
+            flipped.add(j)
+            continue
         if not math.isfinite(target):
             _free_repair_declined(
                 "non-zero exact slope faces an infinite side",
@@ -27814,6 +27828,30 @@ def _exact_free_repair_bound(
             )
             return float(-np.inf)
         total += q * (Fraction(target) - Fraction(float(s[j])))
+    if flipped:
+        if _depth >= _FREE_REPAIR_MAX_FORCE_ROUNDS:
+            _free_repair_declined("flipped columns persist", flipped=len(flipped))
+            return float(-np.inf)
+        logger.debug("#2389 repair: %d sign-keeping columns flipped; re-solving", len(flipped))
+        return _exact_free_repair_bound(
+            f_s,
+            c_s,
+            grad_f,
+            jac,
+            lam_r,
+            s,
+            lo,
+            hi,
+            cl,
+            cu,
+            g,
+            err,
+            s_mag,
+            n_val,
+            probe,
+            _force | frozenset(flipped),
+            _depth + 1,
+        )
     if not (math.isfinite(value_mag) and math.isfinite(e_mag_t) and math.isfinite(sup_charge)):
         _free_repair_declined("non-finite charge")
         return float(-np.inf)

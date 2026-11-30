@@ -310,3 +310,37 @@ def test_one_sided_column_toward_its_finite_side_is_not_forced_to_zero():
     bound = S._exact_free_repair_bound(*args)
     assert np.isfinite(bound), bound
     assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)
+
+
+def test_flipped_sign_keeping_column_is_re_solved(caplog):
+    """A one-sided ``z >= 0`` whose slope +2.5e-11 points at its finite side is left
+    out of the equations, but the correction of a perturbed row multiplier turns it
+    to -2.5e-11, toward ``+inf`` (arki0012/13: -6e-12 and -5e-10). The repair must
+    then make it an equation and solve again (here with a curvature support on
+    ``z``), not decline."""
+    a, b, c, p, q = ARGS
+    _, opt_family, (to, uo, wo) = _family(*ARGS)
+    lam = _kkt(a, b, c, uo, wo)
+    k = 0.5
+    cz = -lam[1] - 2 * k - 2.5e-11  # exact slope of z at z = 0 under lam: -2.5e-11
+    m = dm.Model("flip2389")
+    t = m.continuous("t", lb=-np.inf, ub=np.inf)
+    u = m.continuous("u", lb=-np.inf, ub=np.inf)
+    w = m.continuous("w", lb=-np.inf, ub=np.inf)
+    z = m.continuous("z", lb=0.0, ub=np.inf)
+    m.subject_to(c * t - u - w <= 0)
+    m.subject_to(u + w + z <= p)
+    m.subject_to(u - w <= q)
+    m.minimize(-t + (u - a) ** 2 + (w - b) ** 2 + k * (z + 1) ** 2 + cz * z)
+    opt = opt_family + k  # z = 0 stays optimal: its slope there is -2.5e-11 ~ 0
+    lam_p = lam.copy()
+    lam_p[1] += 5e-11
+    args = list(_repair_inputs(m, [to, uo, wo, 0.0], lam_p))
+    args[6] = np.array([-np.inf, -np.inf, -np.inf, 0.0])
+    caplog.set_level("DEBUG", logger="discopt.solver")
+    bound = S._exact_free_repair_bound(*args, _probe_for(m))
+    assert any("flipped; re-solving" in r.getMessage() for r in caplog.records)
+    assert np.isfinite(bound), bound
+    # z's true optimum is a hair inside z > 0 (slope -2.5e-11, curvature 1): the
+    # optimum is below the z = 0 value by at most 3.2e-22, far under this slack.
+    assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)
