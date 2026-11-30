@@ -29795,8 +29795,9 @@ def _convex_polish_resolve(
             break
     if not far:
         return None
-    if time_limit - (time.perf_counter() - t_start) <= _ENDGAME_POLISH_MAX_S:
-        return None
+    # No wall-clock gate here (#912: a clock may decide when to stop, not how much
+    # work to do): the re-solve runs on the caller's own ``time_limit``, and
+    # ``_solve_continuous`` caps it at what is left of that deadline.
     from discopt.warm_start import primal_point_from_result
 
     x0 = primal_point_from_result(model, result)
