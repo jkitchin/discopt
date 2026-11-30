@@ -27966,10 +27966,39 @@ def _exact_free_repair_bound(
         # sign is re-checked exactly by the evaluation.
         n_eq_cols = len(eq_cols)
         prio = [0 if (e < n_required or e >= n_eq_cols) else 1 for e in range(len(eqs))]
+        eqs0 = [dict(r) for r in eqs]
+        rhs0 = list(rhs)
         ok_eq = _exact_sparse_solve(eqs, rhs, vals, defaults, basis, prio)
-        for u in basis:
-            vals.setdefault(u, defaults[u])
         missed = [e for e in range(len(eqs)) if prio[e] == 0 and e not in ok_eq]
+        for _grow in range(3):
+            if not missed:
+                break
+            # A required equation the LP's basis cannot meet exactly (its vertex
+            # had them only to tolerance: arki0012, 20 of 292): admit the other
+            # unknowns of those columns, starting from 0, and solve again. The
+            # sign checks below still decide.
+            extra = {
+                u
+                for e in missed
+                if e < n_eq_cols
+                for u in col_unk.get(eq_cols[e], ())
+                if u in unks and u not in basis
+            }
+            if not extra:
+                break
+            basis |= extra
+            for e in range(n_eq_cols):
+                j = eq_cols[e]
+                for u in col_unk.get(j, ()):
+                    if u in extra:
+                        eqs0[e][u] = unk_coef[u][j]
+            eqs = [dict(r) for r in eqs0]
+            rhs = list(rhs0)
+            vals.clear()
+            ok_eq = _exact_sparse_solve(eqs, rhs, vals, defaults, basis, prio)
+            missed = [e for e in range(len(eqs)) if prio[e] == 0 and e not in ok_eq]
+        for u in basis:
+            vals.setdefault(u, defaults.get(u, Fraction(0)))
         if missed:
             logger.debug(
                 "#2389 repair LP basis: %d of %d required equations inconsistent",
