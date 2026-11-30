@@ -1,0 +1,320 @@
+"""``import discopt.np as np``: numpy, but able to build discopt expressions.
+
+discopt expressions refuse numpy ufuncs (``Expression.__array_ufunc__ = None``), so
+``numpy.exp(x)`` on a decision variable raises ``TypeError``. That is deliberate in
+the modeling layer, but it means a function written for ``scipy.optimize.minimize``
+cannot be handed to :func:`discopt.optimize.minimize` unchanged. This module closes
+that gap with a one-line change at the top of the user's file::
+
+    import discopt.np as np          # instead of: import numpy as np
+
+    def f(x):
+        return np.sum(np.exp(x) - x) + np.linalg.norm(x - 1.0)
+
+Each function here dispatches on its arguments: when any argument is a discopt
+expression (or an object array / list holding one) it builds the expression with
+the matching :mod:`discopt.modeling` function; otherwise it calls numpy itself, so
+the same ``f`` still evaluates on a plain ``ndarray``. Every name not defined here
+(``array``, ``zeros``, ``pi``, ``inf``, ``random``, ...) is numpy's own, unchanged.
+
+The functions are exact: each maps to an algebraic expression with the same value
+(``expm1(x)`` is ``exp(x) - 1``, ``hypot(a, b)`` is ``sqrt(a**2 + b**2)``). A numpy
+function with no exact expression form is not wrapped and raises numpy's own
+``TypeError`` on an expression, rather than being approximated.
+"""
+
+from __future__ import annotations
+
+import builtins
+import functools
+from typing import Any, Callable
+
+import numpy as _np
+
+import discopt.modeling as _dm
+from discopt.modeling.core import Expression as _Expression
+
+__all__ = ["is_symbolic", "linalg"]
+
+
+def is_symbolic(a: Any) -> bool:
+    """True when *a* is a discopt expression, or an object array / list / tuple
+    holding at least one."""
+    if isinstance(a, _Expression):
+        return True
+    if isinstance(a, _np.ndarray):
+        return a.dtype == object and builtins.any(isinstance(v, _Expression) for v in a.flat)
+    if isinstance(a, (list, tuple)):
+        return builtins.any(is_symbolic(v) for v in a)
+    return False
+
+
+def _as_operand(a: Any) -> Any:
+    """A list/tuple of expressions becomes an object array, so ``exp([x0, x1])``
+    acts elementwise as numpy would."""
+    if isinstance(a, (list, tuple)):
+        return _np.array(a, dtype=object)
+    return a
+
+
+def _elementwise(fn: Callable, *args: Any) -> Any:
+    """Apply *fn* elementwise when an argument is an object array of scalar
+    expressions (``dm`` functions take a shaped expression, not such an array)."""
+    args = tuple(_as_operand(a) for a in args)
+    if builtins.any(isinstance(a, _np.ndarray) and a.dtype == object for a in args):
+        return _np.frompyfunc(fn, len(args), 1)(*args)
+    return fn(*args)
+
+
+def _dispatch(np_name: str, sym: Callable, nargs: int = 1) -> Callable:
+    np_fn = getattr(_np, np_name)
+
+    @functools.wraps(np_fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if builtins.any(is_symbolic(a) for a in args[:nargs]):
+            if kwargs:
+                raise TypeError(
+                    f"discopt.np.{np_name} on an expression takes no keyword "
+                    f"arguments (got {sorted(kwargs)})"
+                )
+            return _elementwise(sym, *args)
+        return np_fn(*args, **kwargs)
+
+    wrapper.__doc__ = f"numpy.{np_name}, or its discopt expression when an argument is symbolic."
+    return wrapper
+
+
+_DEG = _np.pi / 180.0
+
+_UNARY: dict[str, Callable] = {
+    "exp": _dm.exp,
+    "log": _dm.log,
+    "log10": _dm.log10,
+    "log2": _dm.log2,
+    "log1p": _dm.log1p,
+    "sqrt": _dm.sqrt,
+    "sin": _dm.sin,
+    "cos": _dm.cos,
+    "tan": _dm.tan,
+    "arcsin": _dm.asin,
+    "arccos": _dm.acos,
+    "arctan": _dm.atan,
+    "sinh": _dm.sinh,
+    "cosh": _dm.cosh,
+    "tanh": _dm.tanh,
+    "arcsinh": _dm.asinh,
+    "arccosh": _dm.acosh,
+    "arctanh": _dm.atanh,
+    "abs": _dm.abs,
+    "absolute": _dm.abs,
+    "fabs": _dm.abs,
+    "sign": _dm.sign,
+    "floor": _dm.floor,
+    "ceil": _dm.ceil,
+    "trunc": _dm.trunc,
+    "square": lambda a: a**2,
+    "negative": lambda a: -a,
+    "positive": lambda a: a,
+    "reciprocal": lambda a: 1.0 / a,
+    "expm1": lambda a: _dm.exp(a) - 1.0,
+    "exp2": lambda a: 2.0**a,
+    "deg2rad": lambda a: a * _DEG,
+    "radians": lambda a: a * _DEG,
+    "rad2deg": lambda a: a / _DEG,
+    "degrees": lambda a: a / _DEG,
+}
+
+_BINARY: dict[str, Callable] = {
+    "add": lambda a, b: a + b,
+    "subtract": lambda a, b: a - b,
+    "multiply": lambda a, b: a * b,
+    "divide": lambda a, b: a / b,
+    "true_divide": lambda a, b: a / b,
+    "power": lambda a, b: a**b,
+    "float_power": lambda a, b: a**b,
+    "maximum": _dm.maximum,
+    "minimum": _dm.minimum,
+    "fmax": _dm.maximum,
+    "fmin": _dm.minimum,
+    "arctan2": _dm.atan2,
+    "hypot": lambda a, b: _dm.sqrt(a**2 + b**2),
+}
+
+for _name, _fn in _UNARY.items():
+    globals()[_name] = _dispatch(_name, _fn, 1)
+for _name, _fn in _BINARY.items():
+    globals()[_name] = _dispatch(_name, _fn, 2)
+if hasattr(_np, "pow"):  # numpy >= 2 alias
+    globals()["pow"] = _dispatch("pow", _BINARY["power"], 2)
+__all__ += [*_UNARY, *_BINARY]
+
+
+def _flat_terms(a: Any) -> list:
+    """The scalar entries of a symbolic operand, flat, for a reduction."""
+    a = _as_operand(a)
+    if isinstance(a, _Expression):
+        shape = getattr(a, "shape", ())
+        if shape == ():
+            return [a]
+        idx = _np.ndindex(*shape)
+        return [a[i] for i in idx]
+    return list(_np.asarray(a, dtype=object).flat)
+
+
+def _no_axis(name: str, axis: Any, kwargs: dict) -> None:
+    if axis is not None or kwargs:
+        raise NotImplementedError(
+            f"discopt.np.{name} on an expression supports only a full reduction "
+            f"(no axis= or other keywords); got axis={axis!r}, {sorted(kwargs)}"
+        )
+
+
+def sum(a: Any, axis: Any = None, **kwargs: Any) -> Any:  # noqa: A001
+    """numpy.sum, or the expression ``dm.sum`` when *a* is symbolic."""
+    if not is_symbolic(a):
+        return _np.sum(a, axis=axis, **kwargs)
+    if kwargs:
+        _no_axis("sum", None, kwargs)
+    a = _as_operand(a)
+    if isinstance(a, _Expression):
+        return _dm.sum(a, axis=axis)
+    if axis is not None:
+        return _np.sum(a, axis=axis)  # object array: numpy adds the expressions
+    return _dm.sum(_flat_terms(a))
+
+
+def prod(a: Any, axis: Any = None, **kwargs: Any) -> Any:
+    """numpy.prod, or the expression ``dm.prod`` when *a* is symbolic."""
+    if not is_symbolic(a):
+        return _np.prod(a, axis=axis, **kwargs)
+    _no_axis("prod", axis, kwargs)
+    a = _as_operand(a)
+    return _dm.prod(a if isinstance(a, _Expression) else _flat_terms(a))
+
+
+def mean(a: Any, axis: Any = None, **kwargs: Any) -> Any:
+    """numpy.mean, or ``sum(a) / a.size`` when *a* is symbolic."""
+    if not is_symbolic(a):
+        return _np.mean(a, axis=axis, **kwargs)
+    _no_axis("mean", axis, kwargs)
+    terms = _flat_terms(a)
+    return _dm.sum(terms) / len(terms)
+
+
+def _reduce_max(name: str, sym: Callable, np_fn: Callable) -> Callable:
+    def reducer(a: Any, axis: Any = None, **kwargs: Any) -> Any:
+        if not is_symbolic(a):
+            return np_fn(a, axis=axis, **kwargs)
+        _no_axis(name, axis, kwargs)
+        terms = _flat_terms(a)
+        return terms[0] if len(terms) == 1 else sym(*terms)
+
+    reducer.__name__ = name
+    reducer.__doc__ = f"numpy.{name}, or the expression ``dm.{sym.__name__}`` of the entries."
+    return reducer
+
+
+max = _reduce_max("max", _dm.maximum, _np.max)  # noqa: A001
+min = _reduce_max("min", _dm.minimum, _np.min)  # noqa: A001
+amax = _reduce_max("amax", _dm.maximum, _np.max)
+amin = _reduce_max("amin", _dm.minimum, _np.min)
+
+
+def dot(a: Any, b: Any) -> Any:
+    """numpy.dot, or ``a @ b`` when an operand is symbolic."""
+    if is_symbolic(a) or is_symbolic(b):
+        a, b = _as_operand(a), _as_operand(b)
+        if _np.ndim(a) == 0 or _np.ndim(b) == 0:
+            return a * b
+        return a @ b
+    return _np.dot(a, b)
+
+
+def matmul(a: Any, b: Any) -> Any:
+    """numpy.matmul, or ``a @ b`` when an operand is symbolic."""
+    if is_symbolic(a) or is_symbolic(b):
+        return _as_operand(a) @ _as_operand(b)
+    return _np.matmul(a, b)
+
+
+def inner(a: Any, b: Any) -> Any:
+    """numpy.inner for 1-D operands, or ``a @ b`` when an operand is symbolic."""
+    if is_symbolic(a) or is_symbolic(b):
+        return dot(a, b)
+    return _np.inner(a, b)
+
+
+vdot = inner
+concatenate = functools.wraps(_np.concatenate)(
+    lambda arrays, axis=0, **kw: (
+        _dm.concatenate(arrays, axis=axis)
+        if is_symbolic(list(arrays)) and not kw
+        else _np.concatenate(arrays, axis=axis, **kw)
+    )
+)
+stack = functools.wraps(_np.stack)(
+    lambda arrays, axis=0, **kw: (
+        _dm.stack(arrays, axis=axis)
+        if is_symbolic(list(arrays)) and not kw
+        else _np.stack(arrays, axis=axis, **kw)
+    )
+)
+__all__ += ["sum", "prod", "mean", "max", "min", "amax", "amin", "dot", "matmul", "inner"]
+__all__ += ["vdot", "concatenate", "stack"]
+
+
+class _Linalg:
+    """``discopt.np.linalg``: numpy.linalg with a symbolic ``norm``."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_np.linalg, name)
+
+    @staticmethod
+    def norm(x: Any, ord: Any = None, axis: Any = None, keepdims: bool = False) -> Any:
+        """numpy.linalg.norm, or ``dm.norm`` of a symbolic vector."""
+        if not is_symbolic(x):
+            return _np.linalg.norm(x, ord=ord, axis=axis, keepdims=keepdims)
+        if axis is not None or keepdims:
+            raise NotImplementedError(
+                "discopt.np.linalg.norm on an expression supports a full vector "
+                "norm only (no axis= / keepdims=)"
+            )
+        x = _as_operand(x)
+        if isinstance(x, _Expression):
+            if len(getattr(x, "shape", ())) >= 2:
+                # numpy's default for a matrix is Frobenius, not dm.norm(X, 2)'s
+                # spectral norm (5.4772 vs 5.4650 on [[1, 2], [3, 4]]): spell it out.
+                if ord in (None, "fro"):
+                    return _dm.sqrt(_dm.sum(x**2))
+                if ord == 2:
+                    return _dm.norm(x, 2)  # spectral, as numpy's matrix ord=2
+                raise NotImplementedError(
+                    "discopt.np.linalg.norm of a matrix expression supports ord=None / "
+                    f"'fro' (Frobenius) and ord=2 (spectral), got ord={ord!r}; use "
+                    "discopt.modeling.norm for other matrix norms"
+                )
+            return _dm.norm(x, 2 if ord is None else ord)
+        # An object array of scalar expressions: the same vector norms, spelled out.
+        terms = _flat_terms(x)
+        if ord in (None, 2, "fro"):
+            return _dm.sqrt(_dm.sum([t**2 for t in terms]))
+        if ord == 1:
+            return _dm.sum([_dm.abs(t) for t in terms])
+        if ord in (_np.inf, "inf"):
+            absd = [_dm.abs(t) for t in terms]
+            return absd[0] if len(absd) == 1 else _dm.maximum(*absd)
+        raise NotImplementedError(
+            f"discopt.np.linalg.norm of an expression array supports ord None/2/1/inf, got {ord!r}"
+        )
+
+
+linalg = _Linalg()
+
+
+def __getattr__(name: str) -> Any:
+    """Every other name is numpy's own."""
+    return getattr(_np, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(dir(_np)) | set(__all__))
