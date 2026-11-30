@@ -29770,11 +29770,25 @@ def _convex_polish_resolve(
     the repair certifies with a gap of 1.2e-10. The re-solve runs the same
     certificate, so it only ever replaces the result with a certified one; any
     other outcome returns ``None`` and the caller continues as before. Under the
-    repair's flag, with the remaining time.
+    repair's flag, with the remaining time, and only on a model with an unbounded
+    variable side (the repair's class).
     """
     if not _free_repair_enabled() or result.x is None:
         return None
     if result.status not in ("iteration_limit", "feasible"):
+        return None
+    # Only the class the repair is for: a model with an unbounded (or default-box)
+    # variable side. Elsewhere a withheld certificate is a deliberate refusal this
+    # re-solve must not second-guess: ``(x-3)^2 <= 0`` on a finite box has a
+    # single feasible point, #849's guard withholds it, and test_945 pins that.
+    far = False
+    for v in model._variables:
+        lo_v = np.asarray(v.lb, dtype=np.float64)
+        hi_v = np.asarray(v.ub, dtype=np.float64)
+        if np.any(~(lo_v > -_FREE_REPAIR_FAR)) or np.any(~(hi_v < _FREE_REPAIR_FAR)):
+            far = True
+            break
+    if not far:
         return None
     if time_limit - (time.perf_counter() - t_start) <= _ENDGAME_POLISH_MAX_S:
         return None
