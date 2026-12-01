@@ -457,6 +457,9 @@ pub struct FeralLU {
     /// The `HFactor` route's Markowitz pivot threshold, raised on numerical trouble and
     /// kept across this solver's builds (`None`: HiGHS's default 0.1).
     hfactor_threshold: Option<f64>,
+    /// Keep this solver on feral whatever `DISCOPT_LU_ENGINE` selects (tests of feral's
+    /// own behaviour: its condition estimate, growth record, in-place refactor).
+    feral_only: bool,
 }
 
 /// Credit LU work to the running solve's [`crate::work`] total. The count is the
@@ -498,7 +501,17 @@ impl FeralLU {
     /// selected and the solver is not in a mode that needs feral (numeric focus,
     /// singular perturbation).
     fn hfactor_route(&self) -> bool {
-        hfactor_engine_enabled() && !self.refine_enabled() && self.singular_perturb.is_none()
+        hfactor_engine_enabled()
+            && !self.feral_only
+            && !self.refine_enabled()
+            && self.singular_perturb.is_none()
+    }
+
+    /// This solver on feral whatever `DISCOPT_LU_ENGINE` selects (see `feral_only`).
+    #[cfg(test)]
+    pub(crate) fn feral_only(mut self) -> Self {
+        self.feral_only = true;
+        self
     }
 
     /// Build the `HFactor` route's factor of the slot columns `cols`.
@@ -1349,11 +1362,11 @@ mod tests {
         let mut checked = 0usize;
         reset();
         set_enabled(true);
-        let mut held = FeralLU::new();
+        let mut held = FeralLU::new().feral_only();
         for (m, bump) in [(512usize, 0.25), (512, 0.4), (300, 0.3), (700, 0.2)] {
             let cols = tridiagonal_basis(m, bump);
             held.factorize_sparse(m, &cols).unwrap();
-            let mut fresh = FeralLU::new();
+            let mut fresh = FeralLU::new().feral_only();
             fresh.factorize_sparse(m, &cols).unwrap();
             assert!(matches!(held.lu, Some(Factored::Sparse(_))), "m = {m}");
             for seed in 0..3usize {
@@ -1422,8 +1435,8 @@ mod tests {
             .collect();
         let mut checked = 0usize;
         let mut compare = |sp: &SparseCols, lists: &[Vec<(usize, f64)>]| {
-            let mut a = FeralLU::new();
-            let mut b = FeralLU::new();
+            let mut a = FeralLU::new().feral_only();
+            let mut b = FeralLU::new().feral_only();
             a.factorize_basis(m, sp, &basis).unwrap();
             b.factorize_sparse(m, lists).unwrap();
             assert!(matches!(a.lu, Some(Factored::Sparse(_))));
@@ -1470,7 +1483,7 @@ mod tests {
         let mut checked = 0usize;
         for (m, want_sparse) in [(512usize, true), (6, false)] {
             let cols = tridiagonal_basis(m, 0.25);
-            let mut lu = FeralLU::new();
+            let mut lu = FeralLU::new().feral_only();
             lu.factorize_sparse(m, &cols).unwrap();
             assert_eq!(
                 matches!(lu.lu, Some(Factored::Sparse(_))),
@@ -1583,7 +1596,7 @@ mod tests {
         let before = crate::profile::counter(crate::profile::Ctr::LuSparseFactorizations);
         let before_basis = crate::profile::counter(crate::profile::Ctr::LuBasisNnz);
         let before_factor = crate::profile::counter(crate::profile::Ctr::LuFactorNnz);
-        let mut lu = FeralLU::new();
+        let mut lu = FeralLU::new().feral_only();
         for k in 0..N {
             let cols = tridiagonal_basis(m, k as f64 * 0.25);
             checked += factor_and_check_unit_solve(&mut lu, m, &cols);
@@ -1929,7 +1942,7 @@ mod tests {
     fn condition_estimate_sparse_works_without_numeric_focus() {
         // diag(1, 1e-10) as sparse columns.
         let cols: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0)], vec![(1, 1e-10)]];
-        let mut lu = node_feral_lu();
+        let mut lu = node_feral_lu().feral_only();
         lu.factorize_sparse(2, &cols).unwrap();
 
         // The old form is blind here — not because the basis is fine, but because
@@ -1947,7 +1960,7 @@ mod tests {
         // And it agrees with the numeric-focus route on the same matrix, so the
         // cheap form is not a different (weaker) number.
         let dense = vec![vec![1.0, 0.0], vec![0.0, 1e-10]];
-        let mut nf = FeralLU::new().with_numeric_focus();
+        let mut nf = FeralLU::new().feral_only().with_numeric_focus();
         nf.factorize(2, &dense).unwrap();
         let k_nf = nf.condition_estimate().expect("numeric-focus + factorized");
         let ratio = k / k_nf;
@@ -1962,7 +1975,7 @@ mod tests {
     #[test]
     fn condition_estimate_sparse_is_quiet_on_a_benign_basis() {
         let cols: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0)], vec![(1, 1.0)]];
-        let mut lu = node_feral_lu();
+        let mut lu = node_feral_lu().feral_only();
         lu.factorize_sparse(2, &cols).unwrap();
         let k = lu.condition_estimate_sparse(2, &cols).expect("factorized");
         assert!((k - 1.0).abs() < 1e-6, "κ₁(I) ≈ 1, got {k}");
@@ -1981,11 +1994,11 @@ mod tests {
         // kappa_1 > 1e10 -- the worst at growth exactly 1.000 with kappa_1 ~ 7e18.
         let ill = vec![vec![1.0, 0.0], vec![0.0, 1e-10]];
 
-        let mut plain = FeralLU::new();
+        let mut plain = FeralLU::new().feral_only();
         plain.factorize(2, &ill).unwrap();
         let g = plain.growth().expect("factorized");
 
-        let mut nf = FeralLU::new().with_numeric_focus();
+        let mut nf = FeralLU::new().feral_only().with_numeric_focus();
         nf.factorize(2, &ill).unwrap();
         let k = nf.condition_estimate().expect("numeric-focus + factorized");
 
@@ -2001,7 +2014,7 @@ mod tests {
     #[test]
     fn growth_signal_available_after_factorize() {
         let cols = vec![vec![2.0, 1.0], vec![1.0, 2.0]];
-        let mut fl = FeralLU::new();
+        let mut fl = FeralLU::new().feral_only();
         assert!(fl.growth().is_none(), "unfactorized → no growth");
         fl.factorize(2, &cols).unwrap();
         let g = fl.growth().expect("factorized");
