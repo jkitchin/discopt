@@ -1833,17 +1833,6 @@ def subnlp(
                 outcome["refuted"] = "reduced"
                 return None
 
-        # #2143 (``DISCOPT_SUBNLP_REDUCED``, default OFF): pose the NLP with the
-        # columns that FBBT pins fixed and the rows over fixed columns only checked
-        # here and dropped. Under hull those are an off disjunct's copies and its
-        # eps-perspective rows at ``yhat ~ eps``. Verification below stays on the
-        # full ``evaluator``.
-        reduced = None
-        if implied is not None and _subnlp_reduced_enabled():
-            reduced = _reduce_subnlp(evaluator, implied, x0, feas_tol)
-            if isinstance(reduced, str):  # _REDUCED_REFUTED
-                return None
-
         opts = _heuristic_nlp_options(nlp_options)
         if time_budget is not None and time_budget > 0.0:
             opts.setdefault("max_wall_time", float(time_budget))
@@ -3348,21 +3337,46 @@ def one_hot_config_subnlp(
     n_vars = int(int_mask.size)
     x_relax = np.asarray(x_relax, dtype=np.float64)
 
-    groups, decided = _prune_decided_groups(
-        _scan_one_hot_rows(model, int_mask, n_vars), *_pinned_bounds(model, lb, ub)
-    )
+    # #2396: ``sum(binaries) <= 1`` rows are selection groups too (the SOS1
+    # lowering of a complementarity pair emits one per pair), whose choices are a
+    # member or none. Only rows over 0/1 columns qualify: "none" means all zero.
+    scanned = [
+        (g, is_packing)
+        for g, is_packing in _scan_selection_rows(model, int_mask, n_vars, packing=True)
+        if not is_packing or bool(np.all(lb[g] >= -1e-9) and np.all(ub[g] <= 1.0 + 1e-9))
+    ]
+    groups, decided = _prune_decided_groups([g for g, _ in scanned], *_pinned_bounds(model, lb, ub))
     if not groups:
         return []
+    # Scanned groups are disjoint and a pruned group keeps a subset of its
+    # members, so one member identifies where it came from.
+    packing_members = {j for g, is_packing in scanned if is_packing for j in g}
+    packing_of = [g[0] in packing_members for g in groups]
 
     # Per group: the relaxation's preference order, and how strongly it prefers.
+    # A packing group's "none" choice is the sentinel ``-1``, ranked LAST
+    # whatever the relaxation says. In the SOS1 lowering (``_reformulate_sos``) a
+    # selector only *permits* its member to be nonzero (``x_k <= ub_k z_k``), so
+    # "none" admits a subset of what every member choice admits and cannot
+    # succeed where they fail. Measured on the SOS1 arm of the Gate-1 flash at
+    # 350 K: ranked by the relaxation's slack, "none" displaced the liquid pair's
+    # needed member to rank 2, which a rank-1 demotion never reaches, and no
+    # plan in the budget tried the oracle's selection. Ranked last, "none" is
+    # reached only where it is a group's second choice: a packing group left
+    # with one live member, where "member or none" is the whole choice.
     ranked: list[list[int]] = []
     margins: list[float] = []
-    for g in groups:
+    for g, is_packing in zip(groups, packing_of):
         order = sorted(g, key=lambda j: -float(x_relax[j]))
-        ranked.append(order)
         top = float(x_relax[order[0]])
-        second = float(x_relax[order[1]]) if len(order) > 1 else 0.0
+        if len(order) > 1:
+            second = float(x_relax[order[1]])
+        elif is_packing:
+            second = 1.0 - top  # the relaxation's weight on "none"
+        else:
+            second = 0.0
         margins.append(top - second)
+        ranked.append(order + ([_NO_PICK] if is_packing else []))
 
     # Least-confident groups first: those are the flips most likely to matter.
     flip_order = sorted(range(len(groups)), key=lambda gi: margins[gi])
@@ -3410,6 +3424,7 @@ def one_hot_config_subnlp(
     cont = ~int_mask
     zero_start = x_relax.copy()
     zero_start[cont] = np.clip(0.0, lb, ub)[cont]
+    interior = _interior_continuous_start(zero_start, int_mask, lb, ub)
 
     # Interleave the two searches DIAGONALLY, so neither can starve the other.
     # Concatenating them (all residual variants, then all group demotions) does not
@@ -3474,6 +3489,7 @@ def one_hot_config_subnlp(
     from discopt.solver import _role1_deadline
 
     wave_deadline = _role1_deadline() if _st.current().deterministic else deadline
+    singular_starts = 0
     for ci, ri in wave_plans:
         if wave_deadline is not None and _now() >= wave_deadline:
             stop = "deadline"
@@ -3484,7 +3500,8 @@ def one_hot_config_subnlp(
             pick = ranked[gi][choice.get(gi, 0)]
             for j in g:
                 seed[j] = 0.0
-            seed[pick] = 1.0
+            if pick != _NO_PICK:
+                seed[pick] = 1.0
         for j, v in zip(residual, residual_assigns[ri]):
             seed[j] = v
         # The caller's deadline is a stopping contract, so the per-solve budget is
@@ -3496,6 +3513,21 @@ def one_hot_config_subnlp(
             stop = "deadline"
             break
         attempted += 1
+        mid_seed = seed.copy()
+        mid_seed[cont] = interior[cont]
+        if _start_is_singular(
+            evaluator if evaluator is not None else cached_evaluator(model),
+            _subnlp_start(seed, int_mask, lb, ub),
+            _subnlp_start(mid_seed, int_mask, lb, ub),
+        ):
+            # #2396: the zero start puts every continuous variable at its lower
+            # bound, the singularity of ``log(x)`` / ``log(z - b)`` on a model
+            # bounded just above it. Such a candidate's one solve starts from the
+            # box midpoint instead -- still one start per candidate (#1004); a
+            # non-singular zero start, which #1004 measured detecting 192 of 193
+            # feasible GDPlib configurations, is untouched.
+            seed = mid_seed
+            singular_starts += 1
         found = subnlp(
             model,
             seed,
@@ -3513,12 +3545,13 @@ def one_hot_config_subnlp(
     # after the fact; without it "found nothing" is unfalsifiable (CLAUDE.md §6).
     logger.debug(
         "one_hot_config_subnlp: %d group(s), %d residual binaries, %d/%d sub-NLP(s) "
-        "attempted (%s), %d feasible",
+        "attempted (%s), %d from the interior start, %d feasible",
         len(groups),
         len(residual),
         attempted,
         len(plans[:max_configs]),
         stop,
+        singular_starts,
         len(results),
     )
     if stats is not None:
@@ -4633,8 +4666,96 @@ def _prune_decided_groups(
     return open_groups, decided
 
 
+#: The "none of them" choice of a packing (``sum(binaries) <= 1``) group (#2396).
+_NO_PICK = -1
+
+
+def _interior_continuous_start(
+    x: np.ndarray, int_mask: np.ndarray, lb: np.ndarray, ub: np.ndarray
+) -> np.ndarray:
+    """``x`` with every continuous variable of finite box at its box midpoint.
+
+    The start of a fixed-integer sub-NLP whose zero start is singular (#2396). A
+    variable with an infinite (or sentinel) bound keeps its value in ``x``.
+    """
+    out = np.asarray(x, dtype=np.float64).copy()
+    finite = (~int_mask) & (np.abs(lb) < 1e19) & (np.abs(ub) < 1e19)
+    out[finite] = 0.5 * (lb[finite] + ub[finite])
+    return out
+
+
+#: A slope (objective-gradient or constraint-Jacobian entry) above this, and
+#: :data:`_SINGULAR_START_RATIO` times the same entry at the box midpoint, marks a
+#: start on a domain singularity: ``log(x)`` at ``x = 1e-12`` has slope 1e12
+#: (#2396). The gate only decides which start a candidate's one solve uses.
+_SINGULAR_START_SLOPE = 1.0e8
+_SINGULAR_START_RATIO = 1.0e3
+
+
+def _start_slopes(evaluator: Any, x: np.ndarray) -> Optional[np.ndarray]:
+    """Gradient and Jacobian values at ``x``, or ``None`` if any value is non-finite.
+
+    Function values are checked too (a ``log`` of a nonpositive argument is
+    non-finite there). Floating-point warnings are silenced; nothing is caught.
+    """
+    with np.errstate(all="ignore"):
+        values = [np.atleast_1d(np.asarray(evaluator.evaluate_objective(x), dtype=np.float64))]
+        slopes = [np.asarray(evaluator.evaluate_gradient(x), dtype=np.float64).ravel()]
+        if getattr(evaluator, "n_constraints", 0):
+            values.append(np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64))
+            if hasattr(evaluator, "evaluate_jacobian_values"):
+                jac = evaluator.evaluate_jacobian_values(x)
+            else:
+                jac = evaluator.evaluate_jacobian(x)
+            slopes.append(np.asarray(jac, dtype=np.float64).ravel())
+    out = np.concatenate(slopes)
+    if not (all(np.all(np.isfinite(v)) for v in values) and np.all(np.isfinite(out))):
+        return None
+    return out
+
+
+def _start_is_singular(evaluator: Any, x: np.ndarray, reference: np.ndarray) -> bool:
+    """Whether ``x`` sits on a singularity that ``reference`` (same integers) avoids.
+
+    Singular: a non-finite value at ``x`` where ``reference`` has none, or a slope
+    above :data:`_SINGULAR_START_SLOPE` that is :data:`_SINGULAR_START_RATIO`
+    times the same entry at ``reference``. The comparison is what keeps a model
+    whose coefficients are simply large (a big-M of 1e9 has that slope at every
+    point) from reading as singular.
+    """
+    at_x = _start_slopes(evaluator, x)
+    at_ref = _start_slopes(evaluator, reference)
+    if at_ref is None:
+        return False  # the reference start is no better
+    if at_x is None:
+        return True
+    big = np.abs(at_x) > _SINGULAR_START_SLOPE
+    return bool(np.any(big & (np.abs(at_x) > _SINGULAR_START_RATIO * np.abs(at_ref))))
+
+
 def _scan_one_hot_rows(model: Model, binary_mask: np.ndarray, n_vars: int) -> list[list[int]]:
     """Scan for disjoint ``sum(binaries) == 1`` rows, of any sizes.
+
+    The equality-only view of :func:`_scan_selection_rows`; see there.
+    """
+    return [g for g, packing in _scan_selection_rows(model, binary_mask, n_vars) if not packing]
+
+
+def _scan_selection_rows(
+    model: Model,
+    binary_mask: np.ndarray,
+    n_vars: int,
+    *,
+    packing: bool = False,
+) -> list[tuple[list[int], bool]]:
+    """Scan for disjoint ``sum(binaries) == 1`` (and, with *packing*, ``<= 1``) rows.
+
+    Returns ``(group, is_packing)`` pairs. A packing row ``sum(binaries) <= 1``
+    (#2396) is a selection group whose choices are its members *or none of them*:
+    the SOS1 lowering of a complementarity pair (``_reformulate_sos``) emits
+    exactly that row, so without it the SOS1 arm of an MPEC has no groups and its
+    selectors are only nearest-rounded. Only :func:`one_hot_config_subnlp` asks
+    for packing rows; the other consumers below require ``== 1``.
 
     This is the raw structural scan shared by two consumers with *different*
     requirements:
@@ -4652,11 +4773,15 @@ def _scan_one_hot_rows(model: Model, binary_mask: np.ndarray, n_vars: int) -> li
     """
     from discopt._relax.milp_relaxation import _linearize_affine_expr_sparse
 
-    groups: list[list[int]] = []
+    groups: list[tuple[list[int], bool]] = []
     seen: set[int] = set()
-    for c in model._constraints:
-        if getattr(c, "sense", None) != "==":
-            continue
+    # Equality rows first, so a packing row overlapping a one-hot row never
+    # displaces it (the scan keeps the first of two overlapping groups).
+    rows = [c for c in model._constraints if getattr(c, "sense", None) == "=="]
+    if packing:
+        rows += [c for c in model._constraints if getattr(c, "sense", None) == "<="]
+    for c in rows:
+        sense = c.sense
         try:
             # Sparse: this scan touches EVERY constraint, and the dense
             # linearization costs O(n_vars) per row to allocate and zero — the
@@ -4681,7 +4806,7 @@ def _scan_one_hot_rows(model: Model, binary_mask: np.ndarray, n_vars: int) -> li
         if seen.intersection(g):
             continue  # overlapping groups: not a clean partition
         seen.update(g)
-        groups.append(sorted(g))
+        groups.append((sorted(g), sense == "<="))
     return groups
 
 
