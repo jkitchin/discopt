@@ -200,3 +200,114 @@ def test_builder_shares_read_only_original_box():
     b.col_ub[1] = 1.5
     lo3, hi3 = b._orig_box_arrays((0, 1))
     assert hi3 is not hi1 and hi3[1] == 1.5
+
+
+# -- curvature proofs that can only abstain (#2394) ----------------------------
+#
+# After the fixes above, the same build took 117 s, ~90 s of it proving (and
+# failing to prove) curvature for the split's 33,209 rows ``w - x*y``. Such a sum
+# has a constant, zero-diagonal, nonzero Hessian: indefinite on every box. Excluding
+# it from the lift brought the build to 12 s with identical output; over the in-repo
+# corpus the old path declined all 479 nodes the rule excludes.
+
+
+def _proofs_in_build(m, box=None):
+    import discopt._relax.milp_relaxation as MR
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    calls = [0]
+    real = MR._multivar_box_curvature
+
+    def counting(*a, **k):
+        calls[0] += 1
+        return real(*a, **k)
+
+    with patch.object(MR, "_multivar_box_curvature", counting):
+        build_uniform_relaxation(m, box=box or _box(m))
+    return calls[0]
+
+
+def _bilinear_row_model(x_lb=-1.0, x_ub=2.0, coef=-1.0):
+    m = dm.Model("row")
+    x = m.continuous("x", lb=x_lb, ub=x_ub)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    w = m.continuous("w", lb=-10.0, ub=10.0)
+    m.subject_to(w + coef * (x * y) == 0.0)
+    m.minimize(w + x - y)
+    return m
+
+
+def test_bilinear_row_is_not_sent_to_the_curvature_proof():
+    import discopt._relax.uniform_relax as U
+
+    m = _bilinear_row_model()
+    assert _proofs_in_build(m) == 0
+    # The old path (rule off) did send it, and the proof abstained.
+    with patch.object(U._Builder, "_constant_indefinite_bilinear_sum", lambda self, n: False):
+        assert _proofs_in_build(m) == 1
+
+
+def test_bilinear_rule_keeps_the_cases_it_cannot_decide():
+    import discopt._relax.uniform_relax as U
+
+    seen: list[bool] = []
+    real = U._Builder._constant_indefinite_bilinear_sum
+
+    def spy(self, node):
+        out = real(self, node)
+        seen.append(out)
+        return out
+
+    def verdicts(m, box=None):
+        seen.clear()
+        with patch.object(U._Builder, "_constant_indefinite_bilinear_sum", spy):
+            _proofs_in_build(m, box)
+        return list(seen)
+
+    assert verdicts(_bilinear_row_model()) == [True]
+    # A coefficient within the certificate's tolerance: Gershgorin can pass.
+    assert verdicts(_bilinear_row_model(coef=1e-12)) == [False]
+    # A factor of zero width in the box: the product is affine there.
+    m = _bilinear_row_model()
+    lb, ub = _box(m)
+    lb[0] = ub[0] = 1.0
+    assert verdicts(m, (lb, ub)) == [False]
+    # A square is on the diagonal; another nonlinear term is not affine.
+    m = dm.Model("sq")
+    x = m.continuous("x", lb=-1.0, ub=2.0)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    m.subject_to(x * x + x * y <= 3.0)
+    m.subject_to(dm.exp(x) + x * y <= 9.0)
+    m.minimize(x + y)
+    assert True not in verdicts(m)
+
+
+def test_indefinite_probe_skips_refinement_with_the_same_verdict():
+    from discopt._relax.convexity import interval_ad as IAD
+    from discopt._relax.milp_relaxation import _build_convexity_box, _multivar_box_curvature
+
+    m = dm.Model("indef")
+    x = m.continuous("x", lb=0.5, ub=2.0)
+    y = m.continuous("y", lb=0.5, ub=2.0)
+    lb, ub = _box(m)
+    cbox = _build_convexity_box(m, lb, ub)
+    indefinite = dm.exp(x) * y - x * y * y  # not quadratic, indefinite on the box
+    convex = x**2 + y**2 + 0.5 * x * y
+
+    def run(expr, probe):
+        calls = [0]
+        real = IAD.interval_hessian
+
+        def counting(*a, **k):
+            calls[0] += 1
+            return real(*a, **k)
+
+        with patch.object(IAD, "interval_hessian", counting):
+            v = _multivar_box_curvature(expr, m, [0, 1], lb, ub, cbox, indefinite_probe=probe)
+        return v, calls[0]
+
+    v_off, n_off = run(indefinite, False)
+    v_on, n_on = run(indefinite, True)
+    assert v_off is None and v_on is None
+    assert n_on < n_off, (n_on, n_off)
+    assert run(convex, True) == run(convex, False) == ("convex", 1)

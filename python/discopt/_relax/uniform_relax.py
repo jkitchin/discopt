@@ -818,8 +818,8 @@ _BOX_BYTES_CAP = 256
 # Cap on the per-node proven/abstained curvature-box lists (drop-oldest).
 _CERT_LIST_CAP = 8
 # Indefinite-point witnesses short-circuit curvature proofs that must abstain
-# (bound-neutral; ``_curvature_cert``). ``DISCOPT_CURV_WITNESS=0`` restores the
-# always-prove path for A/B.
+# (bound-neutral; ``_curvature_cert``, and inside the proof's refinement loop since
+# #2394). ``DISCOPT_CURV_WITNESS=0`` restores the always-prove path for A/B.
 _DISCOPT_CURV_WITNESS = os.environ.get("DISCOPT_CURV_WITNESS", "1") != "0"
 # #248: magnitude past which the objective's box-interval floor is treated as
 # garbage — the factorable-reform signature where a wide-boxed monomial-lift
@@ -1740,6 +1740,7 @@ class _Builder:
                     flat_ub,
                     cbox,
                     abort_deadline=self._abort_deadline,
+                    indefinite_probe=_DISCOPT_CURV_WITNESS,
                 ),
             )
         if verdict == "convex" or verdict == "concave":
@@ -1914,7 +1915,7 @@ class _Builder:
             return False  # univariate composites are a separate class/stage
         kind = node.kind
         if kind == "sum":
-            return not is_affine(node)
+            return not is_affine(node) and not self._constant_indefinite_bilinear_sum(node)
         if kind == "callN":
             return True
         if kind == "call":
@@ -1948,6 +1949,48 @@ class _Builder:
                 return False
             return True
         return False  # prod (bilinear) / opaque
+
+    def _constant_indefinite_bilinear_sum(self, node: CNode) -> bool:
+        """Whether ``node`` is a sum whose curvature proof can only abstain: affine
+        terms plus products ``x_i * x_j`` of two distinct variables (#2394).
+
+        Its Hessian is the constant symmetric matrix ``C`` of the products' combined
+        coefficients, with a zero diagonal. When some ``|C_ij|`` exceeds twice the
+        certificate tolerance, ``C`` is nonzero with trace 0, so it is indefinite on
+        every box; DCP cannot call a product of two free columns convex or concave,
+        and the interval-Hessian proof abstains on every sub-box (the Gershgorin
+        bound of row ``i`` is ``0 ∓ Σ_j |C_ij|``). This is the bare-bilinear
+        exclusion below (#1662), extended to the multilinear split's defining rows
+        ``w - x*y`` and to objectives that sum such products. On autocorr_bern55-41's
+        split every one of the 33,209 curvature proofs of a build was such a row.
+
+        Kept on the proving path, unchanged: a product with a factor of zero width in
+        the box (it is affine there), and coefficients that cancel or sit within the
+        tolerance, where the Gershgorin bound can pass.
+        """
+        from discopt._relax.milp_relaxation import _COMPOSITE_CURV_TOL
+
+        coeffs = node.payload[0]
+        pairs: dict[tuple[int, int], float] = {}
+        for child, coef in zip(node.children, coeffs):
+            if child.kind == "prod":
+                if (
+                    len(child.children) != 2
+                    or tuple(child.payload[0]) != (1, 1)
+                    or not all(c.kind == "var" for c in child.children)
+                ):
+                    return False
+                i, j = (int(c.payload) for c in child.children)
+                if i == j:
+                    return False
+                for col in (i, j):
+                    if not (0 <= col < self.n_orig) or not (self.col_ub[col] > self.col_lb[col]):
+                        return False
+                key = (i, j) if i < j else (j, i)
+                pairs[key] = pairs.get(key, 0.0) + float(coef)
+            elif not is_affine(child):
+                return False
+        return any(abs(c) > 2.0 * _COMPOSITE_CURV_TOL for c in pairs.values())
 
     def _try_convex_lift(self, node: CNode) -> Optional[LinForm]:
         """Lift ``node`` to an aux and register a composite convex/concave spec if

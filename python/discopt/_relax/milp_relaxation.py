@@ -2305,8 +2305,16 @@ def _multivar_box_curvature(
     flat_ub: np.ndarray,
     box: dict,
     abort_deadline: Optional[float] = None,
+    indefinite_probe: bool = False,
 ) -> Optional[str]:
     """Sound box-restricted ``"convex"``/``"concave"`` certificate for a node.
+
+    ``indefinite_probe`` (#2394): when the first, single-box level is inconclusive,
+    test the box midpoint with :func:`_certified_indefinite_at` before refining. A
+    certified indefinite point lies in some sub-box of every refinement, so the
+    refinement must abstain; returning ``None`` there is the verdict it would reach,
+    without its up to :data:`_MULTIVAR_MAX_SUBBOXES` interval Hessians. A node
+    conclusive at the first level never pays for the probe.
 
     ``abort_deadline`` (#1924, absolute ``perf_counter`` time) is the enclosing
     build's abort deadline, polled before each sub-box's interval Hessian: one
@@ -2466,6 +2474,12 @@ def _multivar_box_curvature(
             next_k = k * 2
             if next_k ** len(non_pinned) > _MULTIVAR_MAX_SUBBOXES:
                 return None
+            if indefinite_probe and k == 1:
+                # Measured on autocorr_bern55-41's multilinear split: all 33,209
+                # proofs of one cold build abstained (81 s), and the midpoint test
+                # certified every one of them indefinite (23 s).
+                if _certified_indefinite_at(expr, model, dep, 0.5 * los + 0.5 * his, box):
+                    return None
             k = next_k
     finally:
         for v in affected_vars:
