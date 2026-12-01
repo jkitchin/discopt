@@ -13,12 +13,16 @@ point, explicit Boolean identities, and source residuals.
 The exact GDP/SOS1 arms are warm-started from the POUNCE point (after
 ``accept_local_incumbent`` rechecks it).  With a zero objective the incumbent
 meets the bound at the root, so a one-node certificate is a feasibility and
-regime check *of POUNCE's point*, not an independent exact solve.
+regime check *of POUNCE's point*, not an independent exact solve.  The cold arm
+(``solve_flash_temperature(..., warm_start=False)``, #2395) is that independent
+solve; it is recorded beside the v2 artifact by :func:`cold_arm_artifact`.  It
+relies on the per-root compressibility boxes from :func:`root_enclosures`.
 """
 
 from __future__ import annotations
 
 import copy
+import functools
 import importlib.metadata
 import json
 import math
@@ -193,6 +197,333 @@ def _numeric_eos(
     return (float(c2), float(c1), float(c0)), float(discriminant), real
 
 
+# ---------------------------------------------------------------------------
+# Per-root compressibility boxes (#2395)
+# ---------------------------------------------------------------------------
+#
+# The root variables ``one_root_z`` and ``three_root_z`` are defined only inside
+# their root-count disjuncts, whose rows are lowered behind big-M (GDP) or SOS1
+# selectors, so bound propagation never tightens them from the shared
+# ``[1e-4, 1.5]`` box.  Their true ranges are narrow and known at build time:
+# the cubic's coefficients depend on the phase composition only through ``w[0]``
+# (``w[1] = 1 - w[0]`` on the simplex), and ``T`` and ``P`` are model constants.
+#
+# ``root_enclosures`` computes those ranges with *interval arithmetic*, not a
+# point scan:
+#
+# 1. ``[0, 1]`` (a superset of the model's ``w[0]`` domain) is cut into
+#    ``ROOT_BOX_W_CELLS`` subintervals ``W``.  On each, outward-rounded interval
+#    enclosures of ``A``, ``B`` and the cubic coefficients ``c2, c1, c0`` hold
+#    for every ``w[0]`` in ``W``.
+# 2. ``z`` is bisected over ``[-R, R]`` with ``R`` one past the Cauchy root
+#    bound, so every real root lies strictly inside.  A cell whose interval
+#    cubic excludes 0 has one sign for every ``(w, z)`` in ``W x cell``; the
+#    others are kept down to width ``ROOT_BOX_Z_TOL``.  Maximal runs of
+#    undecided cells are clusters; every real root of every ``w`` in ``W``
+#    lies in a cluster.
+# 3. The cubic is negative left of ``-R`` and positive right of ``R``; a run
+#    of decided cells has one sign (adjacent decided cells share an endpoint).
+#    So a cluster whose two neighbours differ in sign holds an odd number of
+#    roots (with multiplicity) for every ``w`` in ``W``, and an even number
+#    otherwise.  A cluster on which the interval ``p'`` (``p''``) excludes 0
+#    holds at most one (two).
+# 4. Every count assignment consistent with those parities and caps and with
+#    the total (3 when the interval discriminant admits ``<= 0``, 1 when it
+#    admits ``> 0``) is enumerated; the k-th sorted root of a three-root ``w``
+#    lies in whichever cluster an assignment puts it, and the one real root of
+#    a one-root ``w`` in the cluster holding count 1.  The box of each root is
+#    the hull over all ``W`` and assignments.
+#
+# The only feasible points the boxes remove are on the discriminant boundary
+# itself: at ``discriminant == 0`` the closed ``one_real_root`` disjunct also
+# admits the *repeated* root as ``one_root_z``, and the one-root box encloses
+# only the simple root (the limit from the one-root side).  That boundary is
+# already outside the benchmark's identity claim (``DISCRIMINANT_GUARD``).
+# Everywhere else the boxes contain every value the active disjunct can take,
+# and a box only ever *removes* points: anything the bounded model accepts is
+# feasible in the unbounded one.  Each box is then widened by
+# ``ROOT_BOX_PADDING`` of its width (and ``ROOT_BOX_ABS_PADDING``) so a point
+# accepted at a solver's feasibility tolerance is not cut, and intersected with
+# the original ``[1e-4, 1.5]``.
+
+ROOT_LB = 1.0e-4
+ROOT_UB = 1.5
+ROOT_BOX_W_CELLS = 2000
+ROOT_BOX_Z_TOL = 1.0e-5
+ROOT_BOX_PADDING = 0.01
+ROOT_BOX_ABS_PADDING = 1.0e-6
+
+
+@dataclass(frozen=True)
+class RootBoxes:
+    """Bounds on the Peng--Robinson root variables at one temperature.
+
+    ``three_root`` holds the sorted-root boxes ``(r0, r1, r2)`` over the
+    three-root region and ``one_root`` the simple-root box over the one-root
+    region (``None`` when the region is empty on ``[0, 1]``).  ``enclosure``
+    keeps the unpadded interval enclosures, which tests check against sampled
+    roots.  ``liquid``/``vapor`` bound ``compressibility[0]``/``[1]``.
+    """
+
+    temperature_k: float
+    three_root: Optional[tuple[tuple[float, float], ...]]
+    one_root: Optional[tuple[float, float]]
+    liquid: tuple[float, float]
+    vapor: tuple[float, float]
+    enclosure: Mapping[str, Optional[tuple[float, float]]]
+
+
+def _down(value: np.ndarray) -> np.ndarray:
+    return np.asarray(np.nextafter(value, -np.inf))
+
+
+def _up(value: np.ndarray) -> np.ndarray:
+    return np.asarray(np.nextafter(value, np.inf))
+
+
+def _iadd(a: tuple, b: tuple) -> tuple:
+    return _down(a[0] + b[0]), _up(a[1] + b[1])
+
+
+def _iscale(a: tuple, s: float) -> tuple:
+    lo, hi = (a[0] * s, a[1] * s) if s >= 0.0 else (a[1] * s, a[0] * s)
+    return _down(lo), _up(hi)
+
+
+def _ishift(a: tuple, s: float) -> tuple:
+    return _down(a[0] + s), _up(a[1] + s)
+
+
+def _imul(a: tuple, b: tuple) -> tuple:
+    p = np.stack([a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]])
+    return _down(p.min(axis=0)), _up(p.max(axis=0))
+
+
+def _isq(a: tuple) -> tuple:
+    lo2, hi2 = a[0] * a[0], a[1] * a[1]
+    straddles = (a[0] <= 0.0) & (a[1] >= 0.0)
+    lo = np.where(straddles, 0.0, np.minimum(lo2, hi2))
+    return _down(lo), _up(np.maximum(lo2, hi2))
+
+
+def _icube(a: tuple) -> tuple:  # z -> z**3 is monotone
+    return _down(a[0] ** 3), _up(a[1] ** 3)
+
+
+def _quadratic_range(lo: np.ndarray, hi: np.ndarray, c: tuple[float, float, float]) -> tuple:
+    """Exact range (outward-rounded) of ``c0 + c1 w + c2 w**2`` on ``[lo, hi]``."""
+    c0, c1, c2 = c
+
+    def f(w: np.ndarray) -> np.ndarray:
+        return np.asarray(c0 + c1 * w + c2 * w * w)
+
+    values = [f(lo), f(hi)]
+    if c2 != 0.0:
+        vertex = np.clip(-c1 / (2.0 * c2), lo, hi)
+        values.append(f(vertex))
+    stack = np.stack(values)
+    # Three float operations per evaluation: widen by a few ulps of the largest term.
+    slack = 8.0 * np.finfo(float).eps * (abs(c0) + abs(c1) + abs(c2))
+    return stack.min(axis=0) - slack, stack.max(axis=0) + slack
+
+
+def _interval_cubic(c2: tuple, c1: tuple, c0: tuple, z: tuple) -> tuple:
+    return _iadd(_iadd(_icube(z), _imul(c2, _isq(z))), _iadd(_imul(c1, z), c0))
+
+
+def _interval_coefficients(temperature_k: float, lo: np.ndarray, hi: np.ndarray) -> tuple:
+    """Interval ``(A, B, c2, c1, c0, discriminant)`` for ``w[0]`` in ``[lo, hi]``."""
+    t = float(temperature_k)
+    bi, aij = _component_constants(t)
+    # amix = w aij w with w = (w0, 1 - w0); bmix = w . bi.
+    amix = _quadratic_range(
+        lo,
+        hi,
+        (
+            float(aij[1, 1]),
+            float(2.0 * (aij[0, 1] - aij[1, 1])),
+            float(aij[0, 0] - 2.0 * aij[0, 1] + aij[1, 1]),
+        ),
+    )
+    bmix = _quadratic_range(lo, hi, (float(bi[1]), float(bi[0] - bi[1]), 0.0))
+    aa = _iscale(amix, PRESSURE_PA / (GAS_CONSTANT * t) ** 2)
+    bb = _iscale(bmix, PRESSURE_PA / (GAS_CONSTANT * t))
+    c2 = _ishift(bb, -1.0)
+    bb2 = _isq(bb)
+    c1 = _iadd(_iadd(aa, _iscale(bb, -2.0)), _iscale(bb2, -3.0))
+    c0 = _iadd(_iadd(_iscale(_imul(aa, bb), -1.0), bb2), _imul(bb2, bb))
+    c2sq = _isq(c2)
+    depressed_p = _iadd(c1, _iscale(c2sq, -1.0 / 3.0))
+    depressed_q = _iadd(
+        _iadd(_iscale(_imul(c2sq, c2), 2.0 / 27.0), _iscale(_imul(c2, c1), -1.0 / 3.0)), c0
+    )
+    half_q = _iscale(depressed_q, 0.5)
+    third_p = _iscale(depressed_p, 1.0 / 3.0)
+    discriminant = _iadd(_isq(half_q), _imul(_isq(third_p), third_p))
+    return aa, bb, c2, c1, c0, discriminant
+
+
+def _hull(a: Optional[tuple[float, float]], lo: float, hi: float) -> tuple[float, float]:
+    return (lo, hi) if a is None else (min(a[0], lo), max(a[1], hi))
+
+
+def _count_assignments(parities: list[int], caps: list[int], total: int) -> list[tuple[int, ...]]:
+    options = [
+        [n for n in range(0, cap + 1) if n % 2 == parity] for parity, cap in zip(parities, caps)
+    ]
+    out: list[tuple[int, ...]] = []
+
+    def walk(index: int, prefix: tuple[int, ...], used: int) -> None:
+        if used > total:
+            return
+        if index == len(options):
+            if used == total:
+                out.append(prefix)
+            return
+        for n in options[index]:
+            walk(index + 1, prefix + (n,), used + n)
+
+    walk(0, (), 0)
+    return out
+
+
+def _root_enclosure_raw(temperature_k: float) -> dict[str, Optional[tuple[float, float]]]:
+    edges = np.linspace(0.0, 1.0, ROOT_BOX_W_CELLS + 1)
+    wlo, whi = edges[:-1], edges[1:]
+    _, _, c2, c1, c0, disc = _interval_coefficients(temperature_k, wlo, whi)
+    bound = 1.0 + max(float(np.max(np.maximum(np.abs(c[0]), np.abs(c[1])))) for c in (c2, c1, c0))
+    radius = bound + 1.0
+
+    # Level-synchronous bisection over every (W, z-cell) pair at once.
+    widx = np.arange(ROOT_BOX_W_CELLS)
+    zlo = np.full(ROOT_BOX_W_CELLS, -radius)
+    zhi = np.full(ROOT_BOX_W_CELLS, radius)
+    final_w, final_lo, final_hi, final_sign = [], [], [], []
+    while widx.size:
+        cell = (zlo, zhi)
+        coeff = tuple((c[0][widx], c[1][widx]) for c in (c2, c1, c0))
+        plo, phi = _interval_cubic(coeff[0], coeff[1], coeff[2], cell)
+        sign = np.where(plo > 0.0, 1, np.where(phi < 0.0, -1, 0))
+        settled = (sign != 0) | (zhi - zlo <= ROOT_BOX_Z_TOL)
+        final_w.append(widx[settled])
+        final_lo.append(zlo[settled])
+        final_hi.append(zhi[settled])
+        final_sign.append(sign[settled])
+        keep = ~settled
+        widx, zlo, zhi = widx[keep], zlo[keep], zhi[keep]
+        mid = 0.5 * (zlo + zhi)
+        widx = np.concatenate([widx, widx])
+        zlo, zhi = np.concatenate([zlo, mid]), np.concatenate([mid, zhi])
+
+    all_w = np.concatenate(final_w)
+    all_lo = np.concatenate(final_lo)
+    all_hi = np.concatenate(final_hi)
+    all_sign = np.concatenate(final_sign)
+    order = np.lexsort((all_lo, all_w))
+    all_w, all_lo, all_hi, all_sign = all_w[order], all_lo[order], all_hi[order], all_sign[order]
+    starts = np.searchsorted(all_w, np.arange(ROOT_BOX_W_CELLS), side="left")
+    stops = np.searchsorted(all_w, np.arange(ROOT_BOX_W_CELLS), side="right")
+
+    boxes: dict[str, Optional[tuple[float, float]]] = {
+        "r0": None,
+        "r1": None,
+        "r2": None,
+        "one": None,
+    }
+    for w in range(ROOT_BOX_W_CELLS):
+        lo_w, hi_w = all_lo[starts[w] : stops[w]], all_hi[starts[w] : stops[w]]
+        sign_w = all_sign[starts[w] : stops[w]]
+        if lo_w[0] != -radius or hi_w[-1] != radius or np.any(lo_w[1:] != hi_w[:-1]):
+            raise AssertionError("root-enclosure bisection did not tile [-R, R]")
+        clusters: list[list[float]] = []  # [lo, hi, left_sign, right_sign]
+        previous = -1  # p < 0 left of the Cauchy bound
+        for lo, hi, s in zip(lo_w, hi_w, sign_w):
+            if s == 0:
+                if clusters and clusters[-1][3] == 0:
+                    clusters[-1][1] = hi
+                else:
+                    clusters.append([lo, hi, previous, 0])
+            else:
+                if clusters and clusters[-1][3] == 0:
+                    clusters[-1][3] = int(s)
+                previous = int(s)
+        if clusters and clusters[-1][3] == 0:
+            clusters[-1][3] = 1  # p > 0 right of the Cauchy bound
+        parities, caps = [], []
+        coeff_w = tuple((float(c[0][w]), float(c[1][w])) for c in (c2, c1, c0))
+        for lo, hi, left, right in clusters:
+            parities.append(int(left != right))
+            z = (np.array([lo]), np.array([hi]))
+            # p'(z) = 3 z^2 + 2 c2 z + c1; p''(z) = 6 z + 2 c2.
+            c2w = (np.array([coeff_w[0][0]]), np.array([coeff_w[0][1]]))
+            c1w = (np.array([coeff_w[1][0]]), np.array([coeff_w[1][1]]))
+            d1 = _iadd(_iadd(_iscale(_isq(z), 3.0), _iscale(_imul(c2w, z), 2.0)), c1w)
+            d2 = _iadd(_iscale(z, 6.0), _iscale(c2w, 2.0))
+            if d1[0][0] > 0.0 or d1[1][0] < 0.0:
+                caps.append(1)
+            elif d2[0][0] > 0.0 or d2[1][0] < 0.0:
+                caps.append(2)
+            else:
+                caps.append(3)
+        totals = []
+        if disc[0][w] <= 0.0:
+            totals.append(3)
+        if disc[1][w] > 0.0:
+            totals.append(1)
+        feasible_any = False
+        for total in totals:
+            for counts in _count_assignments(parities, caps, total):
+                feasible_any = True
+                index = 0
+                for (lo, hi, _, _), n in zip(clusters, counts):
+                    for _ in range(n):
+                        key = f"r{index}" if total == 3 else "one"
+                        boxes[key] = _hull(boxes[key], float(lo), float(hi))
+                        index += 1
+        if not feasible_any:
+            raise AssertionError(
+                f"no root-count assignment is consistent on w0 in [{wlo[w]:g}, {whi[w]:g}] "
+                f"at {temperature_k:g} K; the enclosure is inconsistent"
+            )
+    return boxes
+
+
+def _pad(box: Optional[tuple[float, float]]) -> Optional[tuple[float, float]]:
+    if box is None:
+        return None
+    lo, hi = box
+    widen = ROOT_BOX_PADDING * (hi - lo) + ROOT_BOX_ABS_PADDING
+    lo, hi = max(ROOT_LB, lo - widen), min(ROOT_UB, hi + widen)
+    if lo > hi:  # no root of this kind inside the original box: keep the original
+        return (ROOT_LB, ROOT_UB)
+    return (lo, hi)
+
+
+@functools.lru_cache(maxsize=64)
+def root_enclosures(temperature_k: float) -> RootBoxes:
+    """Interval-certified bounds on every Peng--Robinson root variable at ``T``.
+
+    See the block comment above ``ROOT_LB`` for the method and the one boundary
+    case it deliberately excludes.
+    """
+    raw = _root_enclosure_raw(float(temperature_k))
+    has_three = raw["r0"] is not None
+    if has_three != (raw["r1"] is not None) or has_three != (raw["r2"] is not None):
+        raise AssertionError("three-root enclosure assigned only some sorted roots")
+    three: Optional[tuple[tuple[float, float], ...]] = None
+    if has_three:
+        padded = [_pad(raw[k]) for k in ("r0", "r1", "r2")]
+        three = tuple(box for box in padded if box is not None)
+    one = _pad(raw["one"])
+    liquid_sources = [b for b in (three[0] if three else None, one) if b is not None]
+    vapor_sources = [b for b in (three[2] if three else None, one) if b is not None]
+    if not liquid_sources or not vapor_sources:
+        raise AssertionError("neither root-count region is present on [0, 1]")
+    liquid = (min(b[0] for b in liquid_sources), max(b[1] for b in liquid_sources))
+    vapor = (min(b[0] for b in vapor_sources), max(b[1] for b in vapor_sources))
+    return RootBoxes(float(temperature_k), three, one, liquid, vapor, dict(raw))
+
+
 def _branch_for(composition: np.ndarray, temperature_k: float) -> tuple[str, float, np.ndarray]:
     _, discriminant, roots = _numeric_eos(composition, temperature_k)
     if abs(discriminant) <= DISCRIMINANT_GUARD:
@@ -229,6 +560,11 @@ def build_pounce_flash(
     root-count and nontriviality branches as ordinary smooth rows for the local
     Scholtes comparison; this avoids asking an NLP solve to decide Boolean root
     identities while preserving the same active algebraic equations.
+
+    Both encodings bound the root variables by :func:`root_enclosures` (#2395):
+    each sorted root of the three-root branch, the one-root branch's root, and
+    each phase's selected compressibility get the interval-certified range they
+    can take at this ``T`` and ``P`` instead of the shared ``[1e-4, 1.5]``.
     """
     if root_encoding not in ("disjunctive", "fixed"):
         raise ValueError("root_encoding must be 'disjunctive' or 'fixed'")
@@ -247,9 +583,22 @@ def build_pounce_flash(
     sy = model.continuous("sum_y", lb=2.0 * MOLE_FLOOR, ub=1.0)
     wl = model.continuous("w_liquid", shape=2, lb=MOLE_FLOOR, ub=1.0)
     wv = model.continuous("w_vapor", shape=2, lb=MOLE_FLOOR, ub=1.0)
-    selected = model.continuous("compressibility", shape=2, lb=1.0e-4, ub=1.5)
-    single = model.continuous("one_root_z", shape=2, lb=1.0e-4, ub=1.5)
-    three = model.continuous("three_root_z", shape=(2, 3), lb=1.0e-4, ub=1.5)
+    boxes = root_enclosures(t)
+    selected = model.continuous(
+        "compressibility",
+        shape=2,
+        lb=np.array([boxes.liquid[0], boxes.vapor[0]]),
+        ub=np.array([boxes.liquid[1], boxes.vapor[1]]),
+    )
+    one_box = boxes.one_root or (ROOT_LB, ROOT_UB)
+    three_box = np.asarray(boxes.three_root or ((ROOT_LB, ROOT_UB),) * 3)
+    single = model.continuous("one_root_z", shape=2, lb=one_box[0], ub=one_box[1])
+    three = model.continuous(
+        "three_root_z",
+        shape=(2, 3),
+        lb=np.tile(three_box[:, 0], (2, 1)),
+        ub=np.tile(three_box[:, 1], (2, 1)),
+    )
     model.minimize(0.0 * beta)
 
     for i in range(2):
@@ -397,9 +746,12 @@ def build_pounce_flash(
         if one_indicator is not None and three_indicator is not None:
             initial[one_indicator] = float(branch == "one_real_root")
             initial[three_indicator] = float(branch == "three_real_roots")
+    # Inactive-disjunct root variables are free inside their boxes; clip their
+    # placeholder starts into the per-root boxes (#2395).  Active values are
+    # the seed's own roots, which the boxes enclose.
     initial[selected] = np.asarray(selected0)
-    initial[single] = np.asarray(single0)
-    initial[three] = np.asarray(three0)
+    initial[single] = np.clip(np.asarray(single0), one_box[0], one_box[1])
+    initial[three] = np.clip(np.asarray(three0), three_box[:, 0], three_box[:, 1])
     for index, indicator in enumerate(nontrivial_indicators):
         initial[indicator] = float(index == nontrivial_index)
 
@@ -945,8 +1297,15 @@ def solve_flash_temperature(
     *,
     seed: Optional[FlashPoint] = None,
     time_limit: float = 30.0,
+    warm_start: bool = True,
 ) -> FlashSolve:
-    """Run one method and return its schema-ready comparison record."""
+    """Run one method and return its schema-ready comparison record.
+
+    ``warm_start=False`` runs an exact arm *cold* (#2395): no incumbent hint,
+    so a certificate is an independent exact solve rather than a feasibility
+    and regime check of POUNCE's point.  It has no effect on Scholtes, which
+    is a local method and always starts from the seed.
+    """
     if method not in ("gdp", "sos1", "scholtes"):
         raise ValueError("method must be 'gdp', 'sos1', or 'scholtes'")
     encoding: RootEncoding = "fixed" if method == "scholtes" else "disjunctive"
@@ -969,7 +1328,7 @@ def solve_flash_temperature(
                 nlp_options={"tol": 1.0e-9, "max_iter": 500, "print_level": 0},
             )
         else:
-            warm = accepted_exact_warm_start(problem)
+            warm = accepted_exact_warm_start(problem) if warm_start else None
             warm_start_accepted = warm is not None
             result = solve_mpec(
                 problem.model,
@@ -1042,6 +1401,92 @@ def augment_pounce_artifact(
     return artifact
 
 
+COLD_ARM_SCHEMA = "discopt-flash-cold-arm/1"
+
+
+def cold_arm_artifact(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    discopt_commit: str,
+    time_limit: float,
+    hardware: Mapping[str, Any],
+    pounce_artifact: Optional[Mapping[str, Any]] = None,
+    discopt_version: Optional[str] = None,
+) -> dict[str, Any]:
+    """The unseeded exact arm (#2395), kept beside the seeded v2 artifact.
+
+    POUNCE's ``pounce-flash-results/2`` schema closes ``comparison`` and every
+    record (``additionalProperties: false``), so the cold arm cannot sit inside
+    it without a POUNCE schema change.  This companion carries the same
+    ``comparisonRecord`` cells (validated against that definition by
+    :func:`validate_cold_arm_artifact`) for the GDP and SOS1 methods, each solved
+    with no incumbent hint, together with the budget and hardware the claim is
+    stated for.
+    """
+    if len(discopt_commit) < 7:
+        raise ValueError("discopt_commit must identify the exact repository revision")
+    rows = [copy.deepcopy(dict(row)) for row in records]
+    methods = ("gdp", "sos1")
+    temperatures = sorted({float(row["temperature_k"]) for row in rows})
+    expected = {(temperature, method) for temperature in temperatures for method in methods}
+    actual = {(float(row["temperature_k"]), str(row["method"])) for row in rows}
+    if actual != expected or len(rows) != len(expected):
+        raise ValueError("cold-arm records must contain each GDP/SOS1 cell exactly once")
+    pounce_commit = None
+    if pounce_artifact is not None:
+        pounce_commit = pounce_artifact["stamp"]["repositories"]["pounce"].get("commit")
+    return {
+        "schema": COLD_ARM_SCHEMA,
+        "discopt_issue": "jkitchin/discopt#2395",
+        "seeded": False,
+        "discopt": {
+            "version": discopt_version or importlib.metadata.version("discopt"),
+            "commit": discopt_commit,
+        },
+        "pounce_commit": pounce_commit,
+        "time_limit_s": float(time_limit),
+        "hardware": dict(hardware),
+        "temperatures_k": temperatures,
+        "methods": list(methods),
+        "records": rows,
+    }
+
+
+def validate_cold_arm_artifact(
+    artifact: Mapping[str, Any], schema_path: Optional[str | Path] = None
+) -> None:
+    """Validate a cold arm: its envelope, and each record against POUNCE's v2 cell."""
+    try:
+        import jsonschema
+    except ImportError as exc:  # pragma: no cover - benchmark environment concern
+        raise RuntimeError(
+            "artifact validation requires the optional 'jsonschema' package"
+        ) from exc
+    if artifact.get("schema") != COLD_ARM_SCHEMA or artifact.get("seeded") is not False:
+        raise ValueError(f"not an unseeded {COLD_ARM_SCHEMA} artifact")
+    schema = _load_v2_schema(schema_path)
+    cell = {"$ref": "#/definitions/comparisonRecord", "definitions": schema["definitions"]}
+    validator = jsonschema.Draft7Validator(cell)
+    for row in artifact["records"]:
+        validator.validate(dict(row))
+
+
+def _load_v2_schema(schema_path: Optional[str | Path]) -> dict[str, Any]:
+    if schema_path is None:
+        candidate = resources.files("pounce.examples").joinpath("flash_results_v2.schema.json")
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                "POUNCE does not ship flash_results_v2.schema.json; install a release "
+                "containing jkitchin/pounce#972 or pass schema_path explicitly"
+            )
+        with candidate.open("r", encoding="utf-8") as handle:
+            loaded: dict[str, Any] = json.load(handle)
+        return loaded
+    with Path(schema_path).open("r", encoding="utf-8") as handle:
+        explicit: dict[str, Any] = json.load(handle)
+    return explicit
+
+
 def validate_comparison_artifact(
     artifact: Mapping[str, Any], schema_path: Optional[str | Path] = None
 ) -> None:
@@ -1052,22 +1497,12 @@ def validate_comparison_artifact(
         raise RuntimeError(
             "artifact validation requires the optional 'jsonschema' package"
         ) from exc
-    if schema_path is None:
-        candidate = resources.files("pounce.examples").joinpath("flash_results_v2.schema.json")
-        if not candidate.is_file():
-            raise FileNotFoundError(
-                "POUNCE does not ship flash_results_v2.schema.json; install a release "
-                "containing jkitchin/pounce#972 or pass schema_path explicitly"
-            )
-        with candidate.open("r", encoding="utf-8") as handle:
-            schema = json.load(handle)
-    else:
-        with Path(schema_path).open("r", encoding="utf-8") as handle:
-            schema = json.load(handle)
+    schema = _load_v2_schema(schema_path)
     jsonschema.Draft7Validator(schema).validate(dict(artifact))
 
 
 __all__ = [
+    "COLD_ARM_SCHEMA",
     "COMPARISON_TOLERANCE",
     "DISCRIMINANT_GUARD",
     "FULL_TEMPERATURES",
@@ -1077,12 +1512,16 @@ __all__ = [
     "SMOKE_TEMPERATURES",
     "accepted_exact_warm_start",
     "augment_pounce_artifact",
+    "RootBoxes",
     "build_pounce_flash",
+    "cold_arm_artifact",
     "comparison_record_failures",
     "oracle_point",
     "pounce_seed",
+    "root_enclosures",
     "solve_flash_temperature",
     "source_residuals",
+    "validate_cold_arm_artifact",
     "validate_comparison_artifact",
     "validate_oracle_equivalence",
 ]

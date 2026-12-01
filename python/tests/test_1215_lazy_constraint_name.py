@@ -115,6 +115,7 @@ def test_dataclass_protocol_is_intact():
         "sense",
         "rhs",
         "name",
+        "origin",
     ]
     # replace() reads `name` back through the getter, so the copy is named
     assert dataclasses.replace(row).name == "cap[2]"

@@ -74,6 +74,25 @@ from discopt._nl_expr_compiler import (
     compile_to_nl_expr,
 )
 
+
+def pounce_structure(problem: Any, kind: str) -> tuple[Any, Any]:
+    """``problem.<kind>_structure()`` across POUNCE's two spellings.
+
+    POUNCE ``main`` renamed ``NlProblem.jacobian_structure`` to the cyipopt
+    spelling ``jacobianstructure`` (between ``06b014f5`` and ``2ba3a606``, CI on
+    jkitchin/discopt#2397), while the 0.19.0 release still has the underscore.
+    The same rename is accepted for ``hessian_structure``. Neither spelling
+    present is a defect and raises ``AttributeError`` naming both.
+    """
+    for name in (f"{kind}_structure", f"{kind}structure"):
+        method = getattr(problem, name, None)
+        if method is not None:
+            return cast("tuple[Any, Any]", method())
+    raise AttributeError(
+        f"{type(problem).__name__} has neither {kind}_structure() nor {kind}structure()"
+    )
+
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from discopt._tape_holes import Hole
     from discopt.modeling.core import Constraint, Model
@@ -827,7 +846,7 @@ class TapeNLPEvaluator:
         if self._jac_struct is None and self._holes:
             self._jac_struct = self._hole_jacobian_structure()
         if self._jac_struct is None:
-            r, c = self._problem.jacobian_structure()
+            r, c = pounce_structure(self._problem, "jacobian")
             self._jac_struct = (
                 np.asarray(r, dtype=np.int64),
                 np.asarray(c, dtype=np.int64),
@@ -840,7 +859,7 @@ class TapeNLPEvaluator:
         if self._hess_struct is None and self._holes:
             self._hess_struct = self._hole_hessian_structure()
         if self._hess_struct is None:
-            r, c = self._problem.hessian_structure()
+            r, c = pounce_structure(self._problem, "hessian")
             rows = np.asarray(r, dtype=np.int64)
             cols = np.asarray(c, dtype=np.int64)
             # Two things downstream ASSUME this triangle and would fail silently
@@ -881,7 +900,7 @@ class TapeNLPEvaluator:
         base = list(zip(rows.tolist(), cols.tolist()))
         pattern = set(base)
 
-        jr, jc = self._residual_problem.jacobian_structure()
+        jr, jc = pounce_structure(self._residual_problem, "jacobian")
         cols_by_residual: dict[int, list[int]] = {}
         for i, j in zip(np.asarray(jr).tolist(), np.asarray(jc).tolist()):
             cols_by_residual.setdefault(i, []).append(j)
@@ -904,7 +923,7 @@ class TapeNLPEvaluator:
     def _gauss_newton_obj_hessian(self, x: np.ndarray) -> np.ndarray:
         """Dense ``(n, n)`` GN objective Hessian ``2 JᵀJ``, ``J = ∂r/∂x``."""
         prob = self._residual_problem
-        rows, cols = prob.jacobian_structure()
+        rows, cols = pounce_structure(prob, "jacobian")
         vals = np.asarray(prob.jacobian(self._x(x)), dtype=np.float64)
         assert self._residual_exprs is not None  # guarded by every caller
         jac = np.zeros((len(self._residual_exprs), self._n_variables), dtype=np.float64)
@@ -1130,7 +1149,7 @@ class TapeNLPEvaluator:
     def _z_jacobian_structure(self) -> tuple[np.ndarray, np.ndarray]:
         cached = getattr(self, "_jz_struct", None)
         if cached is None or cached[0] != self._generation:
-            r, c = self._problem.jacobian_structure()
+            r, c = pounce_structure(self._problem, "jacobian")
             cached = (
                 self._generation,
                 np.asarray(r, dtype=np.int64),
@@ -1144,7 +1163,7 @@ class TapeNLPEvaluator:
         import scipy.sparse as sp
 
         n = self._n_variables
-        ar, ac = self._args_problem.jacobian_structure()
+        ar, ac = pounce_structure(self._args_problem, "jacobian")
         n_args = len(self._hole_args)
         ja = sp.coo_matrix(
             (np.ones(len(ar)), (np.asarray(ar), np.asarray(ac))), shape=(n_args, n)
@@ -1176,7 +1195,7 @@ class TapeNLPEvaluator:
         import scipy.sparse as sp
 
         n, nt = self._n_variables, self._n_tape
-        hr, hc = self._problem.hessian_structure()
+        hr, hc = pounce_structure(self._problem, "hessian")
         hz = sp.coo_matrix(
             (np.ones(len(hr)), (np.asarray(hr), np.asarray(hc))), shape=(nt, nt)
         ).tocsr()
@@ -1189,7 +1208,7 @@ class TapeNLPEvaluator:
             sub = ja[offset : offset + h.n_in]
             total = total + abs(sub.T @ sp.csr_matrix(np.ones((h.n_in, h.n_in))) @ sub)
             offset += h.n_in
-        ar, ac = self._args_problem.hessian_structure()
+        ar, ac = pounce_structure(self._args_problem, "hessian")
         if len(ar):
             arg_h = sp.coo_matrix(
                 (np.ones(len(ar)), (np.asarray(ar), np.asarray(ac))), shape=(n, n)
@@ -1206,7 +1225,7 @@ class TapeNLPEvaluator:
 
         n, nt = self._n_variables, self._n_tape
         ch = self._hole_chain(x)
-        hr, hc = self._problem.hessian_structure()
+        hr, hc = pounce_structure(self._problem, "hessian")
         hv = np.asarray(
             self._problem.hessian(ch.z, lam=lam, obj_factor=obj_factor), dtype=np.float64
         )
@@ -1234,7 +1253,7 @@ class TapeNLPEvaluator:
             offset_t += h.n_out
             offset_a += h.n_in
         if np.any(lam_args != 0.0):
-            ar, ac = self._args_problem.hessian_structure()
+            ar, ac = pounce_structure(self._args_problem, "hessian")
             av = np.asarray(
                 self._args_problem.hessian(ch.xv, lam=lam_args, obj_factor=0.0),
                 dtype=np.float64,
@@ -1254,7 +1273,7 @@ class TapeNLPEvaluator:
         """
         n, nt = self._n_variables, self._n_tape
         ch = self._hole_chain(x)
-        hr, hc = self._problem.hessian_structure()
+        hr, hc = pounce_structure(self._problem, "hessian")
         hv = np.asarray(
             self._problem.hessian(ch.z, lam=lam, obj_factor=obj_factor), dtype=np.float64
         )
@@ -1282,7 +1301,7 @@ class TapeNLPEvaluator:
             offset_t += h.n_out
             offset_a += h.n_in
         if np.any(lam_args != 0.0):
-            ar, ac = self._args_problem.hessian_structure()
+            ar, ac = pounce_structure(self._args_problem, "hessian")
             av = np.asarray(
                 self._args_problem.hessian(ch.xv, lam=lam_args, obj_factor=0.0),
                 dtype=np.float64,
@@ -1341,7 +1360,7 @@ class _HoleChain:
             ev = self._ev
             n = ev._n_variables
             args = ev._args_problem
-            ar, ac = args.jacobian_structure()
+            ar, ac = pounce_structure(args, "jacobian")
             av = np.asarray(args.jacobian(self.xv), dtype=np.float64)
             if ev._hole_dense:
                 jad = np.zeros((len(ev._hole_args), n))

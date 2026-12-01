@@ -38,6 +38,7 @@ from discopt._nl_expr_compiler import (
     compile_to_nl_expr,
     try_compile,
 )
+from discopt._tape_nlp_evaluator import pounce_structure
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
@@ -620,7 +621,7 @@ def _dense_hessian(tape, n, pt):
     import pounce
 
     prob = pounce.build_nl_problem(n, tape, constraints=None)
-    rows, cols = prob.hessian_structure()
+    rows, cols = pounce_structure(prob, "hessian")
     vals = np.asarray(prob.hessian(list(pt)), dtype=float)
     lower = np.zeros((n, n), dtype=float)
     np.add.at(lower, (np.asarray(rows), np.asarray(cols)), vals)

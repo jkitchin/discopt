@@ -4408,12 +4408,19 @@ class Constraint:
         Optional name for debugging and explanation. Read and written as an
         ordinary attribute; a row built by :meth:`Model.constraint` computes it
         lazily on first read (see ``_constraint_name_get``).
+    origin : str or None
+        Which internal lowering emitted the row, for consumers that may rely
+        on its structure; ``None`` for a user row. ``"sos1_selector"`` marks
+        the ``sum(z) <= 1`` row of an SOS1 set's binary lowering
+        (``_reformulate_sos``, #2396). A declared field, so it survives
+        ``dataclasses.replace`` (which ``subject_to`` uses to name rows).
     """
 
     body: Expression
     sense: str
     rhs: float = 0.0
     name: Optional[str] = None
+    origin: Optional[str] = None
 
     def __repr__(self):
         return f"{self.body} {self.sense} {self.rhs}"
@@ -4485,6 +4492,25 @@ def _constraint_name_set(self, value: Optional[str]) -> None:
 
 
 Constraint.name = property(_constraint_name_get, _constraint_name_set)  # type: ignore[assignment]
+
+
+# ``origin`` (#2396) follows the same pattern as ``name``: a declared field, so
+# ``dataclasses.replace`` and ``fields()`` carry it, backed by a property whose
+# setter stores nothing for the default ``None``. A user row's instance dict
+# therefore gains no entry (a plain field would cost +8 B per row, measured).
+Constraint._origin = None
+
+
+def _constraint_origin_get(self) -> Optional[str]:
+    return cast(Optional[str], self._origin)
+
+
+def _constraint_origin_set(self, value: Optional[str]) -> None:
+    if value is not None or self._origin is not None:
+        self._origin = value
+
+
+Constraint.origin = property(_constraint_origin_get, _constraint_origin_set)  # type: ignore[assignment]
 
 
 def _builder_row_constraint(row) -> "Constraint":

@@ -33,6 +33,7 @@ import tempfile
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._tape_nlp_evaluator import pounce_structure
 from discopt.export import to_nl
 
 pytestmark = pytest.mark.smoke
@@ -345,7 +346,7 @@ def test_lp_rows_match_the_model_jacobian(name):
     # `jacobian` returns the SPARSE values; `jacobian_structure` gives their
     # (row, col) positions. Reshaping the values directly silently mis-assigns
     # coefficients as soon as a row has a structural zero -- which `matmul` does.
-    jrows, jcols = (np.asarray(a) for a in prob.jacobian_structure())
+    jrows, jcols = (np.asarray(a) for a in pounce_structure(prob, "jacobian"))
     jvals = np.asarray(prob.jacobian(np.zeros(n)))
     jac = np.zeros((len(bodies), n))
     jac[jrows, jcols] = jvals
