@@ -20292,6 +20292,9 @@ def solve_model(
             )
             if _split is not None:
                 _ks_model, _ks_lb, _ks_ub = _split
+                # #2394: the kernel's root-bound fallback builds relaxations on this
+                # model and reads its deadline from it.
+                _carry_solve_clocks(model, _ks_model)
                 _ks_n = int(_ks_lb.shape[0])
                 # Points are verified on the split model AND on the problem posed:
                 # the pre-reform model when the factorable lift fired, else ``model``.

@@ -44,7 +44,11 @@ def _structure_builds(model, **kw) -> int:
     return fb.call_count
 
 
-def test_split_carries_solve_clocks():
+def test_split_model_takes_the_solve_clocks():
+    # ``solve_model`` carries the clocks onto the split with ``_carry_solve_clocks``,
+    # the helper every reformulation that returns a new model uses.
+    from discopt.solver import _carry_solve_clocks
+
     m = _trilinear()
     m._solve_deadline = time.perf_counter() - 1.0
     m._convexity_time_budget = 3.5
@@ -52,6 +56,7 @@ def test_split_carries_solve_clocks():
     assert out is not None
     sm = out[0]
     assert sm is not m
+    _carry_solve_clocks(m, sm)
     assert sm._solve_deadline == m._solve_deadline
     assert sm._convexity_time_budget == 3.5
     # The deadline has passed: the relaxer on the split model builds nothing.
@@ -311,3 +316,53 @@ def test_indefinite_probe_skips_refinement_with_the_same_verdict():
     assert v_off is None and v_on is None
     assert n_on < n_off, (n_on, n_off)
     assert run(convex, True) == run(convex, False) == ("convex", 1)
+
+
+# -- a long sum no longer exhausts the recursion limit (#2394) -----------------
+#
+# Building the relaxation of autocorr_bern25-06's multilinear split raised
+# ``RecursionError`` in ``canonical_expr``: a sum written term by term is a
+# left-folded chain of ``+`` nodes and canonicalization recursed about three frames
+# per term. The spine is now walked with a loop; on the in-repo corpus and on
+# autocorr_bern55-41 the relaxation is bit-identical to before.
+
+
+def test_long_left_folded_sum_canonicalizes():
+    from discopt._relax.canonical_expr import canonicalize
+
+    m = dm.Model("long_sum")
+    xs = [m.continuous(f"x{i}", lb=0.5, ub=2.0) for i in range(60)]
+    terms = [xs[i] * xs[j] for i in range(60) for j in range(i + 1, 60) if (i + j) % 2 == 0]
+    assert len(terms) >= 800
+    obj = terms[0]
+    for k, t in enumerate(terms[1:], 1):
+        obj = obj - 0.5 * t if k % 3 == 0 else obj + t  # mixed + / -, scaled terms
+    m.minimize(obj)
+    dag = canonicalize(m)  # RecursionError before #2394
+    root = dag.objective
+    assert root.kind == "sum" and len(root.children) == len(terms)
+    # The same terms as one flat sum canonicalize to the same node.
+    flat = dm.Model("flat")
+    ys = [flat.continuous(f"x{i}", lb=0.5, ub=2.0) for i in range(60)]
+    fterms = [ys[i] * ys[j] for i in range(60) for j in range(i + 1, 60) if (i + j) % 2 == 0]
+    coefs = [1.0] + [(-0.5 if k % 3 == 0 else 1.0) for k in range(1, len(fterms))]
+    flat.minimize(dm.sum([c * t for c, t in zip(coefs, fterms)]))
+    assert canonicalize(flat).objective.key == root.key
+
+
+def test_additive_chain_memoizes_every_partial_sum():
+    from discopt._relax.canonical_expr import _Canonicalizer
+
+    m = dm.Model("chain")
+    a, b, c, d = (m.continuous(n, lb=1.0, ub=2.0) for n in "abcd")
+    ab = a * b
+    s1 = ab + c
+    s2 = s1 - d
+    s3 = s2 + a * d
+    canon = _Canonicalizer(m)
+    top = canon.canon(s3)
+    for e in (s1, s2, s3):
+        assert id(e) in canon._memo  # each partial sum, as the recursion memoized it
+    # A partial sum reused later is a memo hit with the node a fresh walk builds.
+    assert canon.canon(s2).key == _Canonicalizer(m).canon(s2).key
+    assert top.kind == "sum"
