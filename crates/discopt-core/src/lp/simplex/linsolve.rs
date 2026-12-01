@@ -163,6 +163,54 @@ const M_TINY: usize = 16;
 /// ~0). Truly-dense small bases and `m ≤ M_TINY` still route dense (the density
 /// gate keeps them there), so the ~440 µs/iter sparse-symbolic overhead the
 /// dense cutoff was built to avoid is not paid on the bases that need dense.
+/// Instrumentation (`DISCOPT_LU_DUMP_DIR`, off when unset): write every
+/// `DISCOPT_LU_DUMP_EVERY`-th (default 100) basis handed to the sparse factor to
+/// `<dir>/basis_<pid>_<k>.txt`, so a factorization benchmark can replay the exact
+/// bases a solve factors (the LU-speed work against HiGHS's `HFactor`). Format:
+/// a line `m`, then one line per basis slot: the column's entry count followed by
+/// `row value` pairs, values in Rust's shortest round-trip form. A write error
+/// panics: an instrument that silently fails to record is worse than none
+/// (CLAUDE.md section 7).
+fn maybe_dump_basis(m: usize, cols: &[Vec<(usize, f64)>]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<(String, usize)>> = OnceLock::new();
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let Some((dir, every)) = DIR
+        .get_or_init(|| {
+            let dir = std::env::var("DISCOPT_LU_DUMP_DIR").ok()?;
+            let every = std::env::var("DISCOPT_LU_DUMP_EVERY")
+                .ok()
+                .map(|v| {
+                    v.parse::<usize>()
+                        .expect("DISCOPT_LU_DUMP_EVERY must be a count")
+                })
+                .unwrap_or(100)
+                .max(1);
+            Some((dir, every))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let k = SEEN.fetch_add(1, Ordering::Relaxed);
+    if k % every != 0 {
+        return;
+    }
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(out, "{m}").unwrap();
+    for col in cols {
+        write!(out, "{}", col.len()).unwrap();
+        for &(r, v) in col {
+            write!(out, " {r} {v:?}").unwrap();
+        }
+        out.push('\n');
+    }
+    let path = format!("{dir}/basis_{}_{k:06}.txt", std::process::id());
+    std::fs::write(&path, out).unwrap_or_else(|e| panic!("DISCOPT_LU_DUMP_DIR: {path}: {e}"));
+}
+
 fn want_dense_route(m: usize, nnz: usize, params: &LuParams) -> bool {
     route_dense_decision(m, nnz, params, density_route_enabled())
 }
@@ -963,6 +1011,7 @@ impl LinearSolver for FeralLU {
         // nnz is the sum of column lengths — O(m), not the O(m²) dense scan the
         // `Vec<Vec<f64>>` path pays.
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
+        maybe_dump_basis(m, cols);
         // Densify only for the dense LU branch. Numeric-focus retention keeps the
         // sparse columns (#2153): densifying for it was `O(m²)` on every refined
         // recovery, the long mode of the #2153 overrun.
