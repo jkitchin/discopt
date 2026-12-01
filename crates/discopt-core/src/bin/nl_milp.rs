@@ -382,6 +382,7 @@ fn run() -> Result<(), String> {
             dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
             perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
             dual_dse: SimplexOptions::default().dual_dse,
+            dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
             dual_stall_patience: SimplexOptions::default().dual_stall_patience,
             dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
             dual_noise_rows: SimplexOptions::default().dual_noise_rows,

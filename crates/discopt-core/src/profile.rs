@@ -640,6 +640,10 @@ counters!(
     DualDseSolves,
     // DSE rows re-chosen because their updated weight was < 1/4 of the exact one.
     DualDseWeightRejects,
+    // `DISCOPT_LP_DUAL_DSE=choose`: DSE loops switched to Devex on cost (DSE FTRAN far
+    // denser than the loop's other solves) or on weight accuracy (`dse_switch.rs`).
+    DualDseDevexSwitchCost,
+    DualDseDevexSwitchAccuracy,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.
