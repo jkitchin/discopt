@@ -156,6 +156,30 @@ def test_packing_group_tries_its_members_not_none(monkeypatch):
     assert picks == [(1, 0), (0, 1)], picks
 
 
+def test_general_packing_rows_are_not_groups():
+    """Only SOS1 selector rows are packing groups (review of #2397).
+
+    "None last" is justified only where a selector merely *permits* its member;
+    in a general ``z0 + z1 <= 1`` row "none" may be the best or only choice, so
+    such a row stays in the residual search exactly as before.
+    """
+    m = dm.Model("general_packing")
+    y = m.binary("y", 2)
+    z = m.binary("z", 2)
+    x = m.continuous("x", lb=0.0, ub=1.0)
+    m.subject_to(y[0] + y[1] == 1)
+    m.subject_to(z[0] + z[1] <= 1)
+    m.subject_to(z[0] + z[1] <= x)
+    m.minimize((x - 0.5) ** 2 + y[0] + 5 * (z[0] + z[1]))
+    mask = ph._get_integer_mask(m)
+    groups = ph._scan_selection_rows(m, mask, mask.size, packing=True)
+    assert groups == [([0, 1], False)], groups
+    # ... while the SOS1 lowering marks its own selector row.
+    lowered = _sos1_pair_model()
+    marked = [c for c in lowered._constraints if getattr(c, "_sos1_selector_row", False)]
+    assert len(marked) == 1 and marked[0].sense == "<="
+
+
 def test_packing_rows_over_general_integers_are_not_groups(monkeypatch):
     m = dm.Model("general_int_packing")
     k = m.integer("k", shape=2, lb=-3, ub=3)

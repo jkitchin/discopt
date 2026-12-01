@@ -639,7 +639,9 @@ def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb,
                 x_l=np.asarray(lb, dtype=np.float64),
                 x_u=np.asarray(ub, dtype=np.float64),
             )
-            r, c = prob.jacobian_structure()
+            from discopt._tape_nlp_evaluator import pounce_structure
+
+            r, c = pounce_structure(prob, "jacobian")
             vals = np.asarray(prob.jacobian(x), dtype=np.float64)
             jac = sp.coo_matrix(
                 (vals, (np.asarray(r, dtype=np.int64), np.asarray(c, dtype=np.int64))),

@@ -3337,8 +3337,8 @@ def one_hot_config_subnlp(
     n_vars = int(int_mask.size)
     x_relax = np.asarray(x_relax, dtype=np.float64)
 
-    # #2396: ``sum(binaries) <= 1`` rows are selection groups too (the SOS1
-    # lowering of a complementarity pair emits one per pair), whose choices are a
+    # #2396: the SOS1 lowering's ``sum(binaries) <= 1`` selector rows are
+    # selection groups too (one per complementarity pair), whose choices are a
     # member or none. Only rows over 0/1 columns qualify: "none" means all zero.
     scanned = [
         (g, is_packing)
@@ -3355,8 +3355,9 @@ def one_hot_config_subnlp(
 
     # Per group: the relaxation's preference order, and how strongly it prefers.
     # A packing group's "none" choice is the sentinel ``-1``, ranked LAST
-    # whatever the relaxation says. In the SOS1 lowering (``_reformulate_sos``) a
-    # selector only *permits* its member to be nonzero (``x_k <= ub_k z_k``), so
+    # whatever the relaxation says. Packing groups come only from the SOS1
+    # lowering (``_reformulate_sos``), where a selector only *permits* its member
+    # to be nonzero (``x_k <= ub_k z_k``), so
     # "none" admits a subset of what every member choice admits and cannot
     # succeed where they fail. Measured on the SOS1 arm of the Gate-1 flash at
     # 350 K: ranked by the relaxation's slack, "none" displaced the liquid pair's
@@ -4703,10 +4704,7 @@ def _start_slopes(evaluator: Any, x: np.ndarray) -> Optional[np.ndarray]:
         slopes = [np.asarray(evaluator.evaluate_gradient(x), dtype=np.float64).ravel()]
         if getattr(evaluator, "n_constraints", 0):
             values.append(np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64))
-            if hasattr(evaluator, "evaluate_jacobian_values"):
-                jac = evaluator.evaluate_jacobian_values(x)
-            else:
-                jac = evaluator.evaluate_jacobian(x)
+            jac = evaluator.evaluate_jacobian_values(x)
             slopes.append(np.asarray(jac, dtype=np.float64).ravel())
     out = np.concatenate(slopes)
     if not (all(np.all(np.isfinite(v)) for v in values) and np.all(np.isfinite(out))):
@@ -4723,6 +4721,12 @@ def _start_is_singular(evaluator: Any, x: np.ndarray, reference: np.ndarray) -> 
     whose coefficients are simply large (a big-M of 1e9 has that slope at every
     point) from reading as singular.
     """
+    if getattr(evaluator, "n_constraints", 0) and not hasattr(
+        evaluator, "evaluate_jacobian_values"
+    ):
+        # Only a dense Jacobian is available: O(m*n) twice per candidate is not
+        # worth it for a gate that only chooses a start. Keep the zero start.
+        return False
     at_x = _start_slopes(evaluator, x)
     at_ref = _start_slopes(evaluator, reference)
     if at_ref is None:
@@ -4751,11 +4755,15 @@ def _scan_selection_rows(
     """Scan for disjoint ``sum(binaries) == 1`` (and, with *packing*, ``<= 1``) rows.
 
     Returns ``(group, is_packing)`` pairs. A packing row ``sum(binaries) <= 1``
-    (#2396) is a selection group whose choices are its members *or none of them*:
-    the SOS1 lowering of a complementarity pair (``_reformulate_sos``) emits
-    exactly that row, so without it the SOS1 arm of an MPEC has no groups and its
-    selectors are only nearest-rounded. Only :func:`one_hot_config_subnlp` asks
-    for packing rows; the other consumers below require ``== 1``.
+    (#2396) is a selection group whose choices are its members *or none of them*.
+    Only rows the SOS1 lowering (``_reformulate_sos``) marks
+    ``_sos1_selector_row`` qualify: there a selector only *permits* its member to
+    be nonzero, which is what justifies ranking "none" last. A general
+    ``sum(z) <= 1`` row (a pick with a fixed cost, say) carries no such
+    guarantee and stays in the residual search, as before. Without the SOS1 rows
+    the SOS1 arm of an MPEC has no groups and its selectors are only
+    nearest-rounded. Only :func:`one_hot_config_subnlp` asks for packing rows; the
+    other consumers below require ``== 1``.
 
     This is the raw structural scan shared by two consumers with *different*
     requirements:
@@ -4779,7 +4787,11 @@ def _scan_selection_rows(
     # displaces it (the scan keeps the first of two overlapping groups).
     rows = [c for c in model._constraints if getattr(c, "sense", None) == "=="]
     if packing:
-        rows += [c for c in model._constraints if getattr(c, "sense", None) == "<="]
+        rows += [
+            c
+            for c in model._constraints
+            if getattr(c, "sense", None) == "<=" and getattr(c, "_sos1_selector_row", False)
+        ]
     for c in rows:
         sense = c.sense
         try:
