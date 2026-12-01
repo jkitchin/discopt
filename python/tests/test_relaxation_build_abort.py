@@ -179,10 +179,21 @@ def test_dcp_expiry_is_the_build_abort(monkeypatch):
 
     orig = C.classify_expr
     monkeypatch.setattr(C, "classify_expr", expiring)
-    U.build_uniform_relaxation(_dense_qp())
+
+    def model():
+        # #2394: a sum of only distinct-variable products is no longer sent to the
+        # DCP check at all (constant indefinite Hessian), so ``_dense_qp``'s
+        # objective alone never reaches it. One square keeps the objective on the
+        # DCP path this test probes.
+        m = _dense_qp()
+        x0 = m._variables[0]
+        m.minimize(m._objective.expression + x0 * x0)
+        return m
+
+    U.build_uniform_relaxation(model())
     assert seen and all(d is None for d in seen)  # §6: the DCP check ran, unarmed
     seen.clear()
     dl = time.perf_counter() + 3600.0
     with pytest.raises(U.RelaxationBuildAborted, match="DCP check"):
-        U.build_uniform_relaxation(_dense_qp(), abort_deadline=dl)
+        U.build_uniform_relaxation(model(), abort_deadline=dl)
     assert seen == [dl]

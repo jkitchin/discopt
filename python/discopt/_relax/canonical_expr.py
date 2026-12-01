@@ -512,11 +512,8 @@ class _Canonicalizer:
         return self._sum(terms, ca * cb)
 
     # -- the recursive walk ------------------------------------------------- #
-    def canon(self, expr: Expression) -> CNode:
-        cached = self._memo.get(id(expr))
-        if cached is not None:
-            assert cached[0] is expr, "canonical memo id() collision (#1283)"
-            return cached[1]
+    def _poll_abort(self) -> None:
+        """Count one expression toward the abort poll; raise past the deadline."""
         if self._abort_deadline is not None:
             self._abort_polls += 1
             if (
@@ -527,6 +524,13 @@ class _Canonicalizer:
                     f"canonicalization passed its abort deadline after "
                     f"{self._abort_polls} expressions"
                 )
+
+    def canon(self, expr: Expression) -> CNode:
+        cached = self._memo.get(id(expr))
+        if cached is not None:
+            assert cached[0] is expr, "canonical memo id() collision (#1283)"
+            return cached[1]
+        self._poll_abort()
         try:
             node = self._canon_dispatch(expr)
         except UnsupportedCanonicalization:
@@ -628,12 +632,47 @@ class _Canonicalizer:
 
         raise UnsupportedCanonicalization(type(expr).__name__)
 
+    def _canon_additive_chain(self, expr: BinaryOp) -> CNode:
+        """``expr``'s ``+``/``-`` left spine, walked without recursing down it.
+
+        A sum written term by term (``t1 + t2 + ... + tn``) is a left-folded chain of
+        binary nodes, and the plain recursion spent about three frames per term: on
+        ``autocorr_bern25-06``'s multilinear split the objective exhausted Python's
+        default 1000-frame limit and the relaxation build raised ``RecursionError``
+        (#2394). This walks down the spine with a loop, then builds each level's
+        ``_sum`` bottom-up in the same order the recursion did (left operand before
+        right, innermost first), memoizing and polling each level as ``canon`` would,
+        so the DAG, its interning order and its keys are unchanged.
+
+        The walk stops at a node already memoized or one that is a registered
+        operator's lowering (``atom_of``); ``canon`` handles that node as before.
+        """
+        from discopt.operators import atom_of
+
+        spine = [expr]
+        cur = expr.left
+        while (
+            isinstance(cur, BinaryOp)
+            and cur.op in ("+", "-")
+            and id(cur) not in self._memo
+            and atom_of(cur) is None
+        ):
+            spine.append(cur)
+            cur = cur.left
+        node = self.canon(cur)
+        for e in reversed(spine):
+            if e is not expr:
+                self._poll_abort()  # ``canon(e)`` would have counted it
+            sign = 1.0 if e.op == "+" else -1.0
+            node = self._sum([(1.0, node), (sign, self.canon(e.right))], 0.0)
+            if e is not expr:  # ``canon`` memoizes ``expr`` itself on return
+                self._memo[id(e)] = (e, node)
+        return node
+
     def _canon_binary(self, expr: BinaryOp) -> CNode:
         op = expr.op
-        if op == "+":
-            return self._sum([(1.0, self.canon(expr.left)), (1.0, self.canon(expr.right))], 0.0)
-        if op == "-":
-            return self._sum([(1.0, self.canon(expr.left)), (-1.0, self.canon(expr.right))], 0.0)
+        if op in ("+", "-"):
+            return self._canon_additive_chain(expr)
         if op == "*":
             left, right = expr.left, expr.right
             if isinstance(left, Constant) and left.value.ndim == 0:

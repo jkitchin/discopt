@@ -238,6 +238,8 @@ def split_multilinear_products(
     carry_complementarities(model, new_model, pass_name="multilinear split")
     carry_validation_guards(model, new_model)
     carry_builder_objective(model, new_model)  # fast-API objective; after the last aux column
+    # The solve's clocks are carried by the caller (``solver._carry_solve_clocks``,
+    # #2394), so "the solve's clocks" has one definition.
     return (
         new_model,
         np.concatenate([lb, np.asarray(sp.aux_lb, dtype=np.float64)]),

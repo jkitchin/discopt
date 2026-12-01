@@ -667,8 +667,18 @@ class MccormickLPRelaxer:
         rlt_cuts: bool = False,
         rlt_level1: bool = False,
         build_incremental: bool = True,
+        deadline: Optional[float] = None,
     ) -> None:
+        """``deadline`` (absolute ``perf_counter`` time) bounds the incremental
+        structure's construction builds; ``None`` reads the model's
+        ``_solve_deadline`` (#654). A caller with its own grant passes it so the
+        bound does not depend on the model carrying the attribute (#2394)."""
         self._model = model
+        # The solve-level deadline the construction builds and the composite-lift
+        # probe honour (#2394); ``None`` when there is none (outside a solve).
+        self._solve_deadline: Optional[float] = (
+            deadline if deadline is not None else getattr(model, "_solve_deadline", None)
+        )
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
@@ -935,7 +945,7 @@ class MccormickLPRelaxer:
             # and passes it. Handing this call site a guessed box would be worse
             # than the default — the boxes must be reachable, and only the caller
             # knows what it tightened.
-            _inc = IncrementalMcCormickLP(model, self._terms)
+            _inc = IncrementalMcCormickLP(model, self._terms, deadline=self._solve_deadline)
             if _inc.ok:
                 self._inc = _inc
 
@@ -972,20 +982,36 @@ class MccormickLPRelaxer:
                     return False
         return True
 
-    def _model_has_composite_lift(self) -> bool:
+    def _model_has_composite_lift(self, abort_deadline: Optional[float] = None) -> bool:
         """Whether the model carries a composite convex/concave OA lift whose
         Kelley tightening the incremental fast path would drop. Computed once and
         cached; only ever called from the fast-path bound-neutrality guard, so its
-        one probe build stays off every other relaxer's hot path."""
+        one probe build stays off every other relaxer's hot path.
+
+        ``abort_deadline`` (absolute ``perf_counter`` time) bounds the probe build
+        (#2394: it is a full relaxation build and ran with no deadline). The caller
+        passes the solve-level deadline, not a node's, so a probe that would finish
+        is never cut short and retried node after node. A probe that does not
+        finish answers ``True``, uncached: the guard then declines the fast path's
+        result in favour of the cold build, which is the full-strength relaxation,
+        so no bound is weakened."""
         if self._has_composite_lift_cache is None:
-            self._has_composite_lift_cache = False
-            # #1520: no except. ``build_uniform_relaxation`` is the same builder every node uses
-            # and has no documented decline; a raise is a defect, not "no composite lift".
+            # #1520: no except around the build. ``build_uniform_relaxation`` is the same
+            # builder every node uses; a raise other than the abort is a defect, not
+            # "no composite lift".
             from discopt._relax.model_utils import flat_variable_bounds
-            from discopt._relax.uniform_relax import build_uniform_relaxation
+            from discopt._relax.uniform_relax import (
+                RelaxationBuildAborted,
+                build_uniform_relaxation,
+            )
 
             _flb, _fub = flat_variable_bounds(self._model)
-            _probe = build_uniform_relaxation(self._model, box=(_flb, _fub))
+            try:
+                _probe = build_uniform_relaxation(
+                    self._model, box=(_flb, _fub), abort_deadline=abort_deadline
+                )
+            except RelaxationBuildAborted:
+                return True
             self._has_composite_lift_cache = bool(_probe.composite_multivar_specs)
         return self._has_composite_lift_cache
 
@@ -1832,7 +1858,7 @@ class MccormickLPRelaxer:
             separate
             and self._inc is not None
             and not inherited_cuts
-            and self._model_has_composite_lift()
+            and self._model_has_composite_lift(abort_deadline=self._solve_deadline)
         )
         if out_cuts is None and not self._rlt_strip_active:
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``

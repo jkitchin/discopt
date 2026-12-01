@@ -25,6 +25,7 @@ import itertools
 import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Callable, Optional, Union
@@ -2207,7 +2208,11 @@ def _build_convexity_box(model: Model, flat_lb: np.ndarray, flat_ub: np.ndarray)
 
 
 def _extract_positive_product(
-    expr: Expression, model: Model, n_orig: int, flat_lb: np.ndarray, flat_ub: np.ndarray
+    expr: Expression,
+    model: Model,
+    n_orig: int,
+    flat_lb: np.ndarray | Sequence[float],
+    flat_ub: np.ndarray | Sequence[float],
 ) -> Optional[tuple[float, dict[int, float]]]:
     """Return ``(coef, {orig_var_idx: exponent})`` if ``expr`` is a product/power of
     strictly-positive original variables, else ``None``.
@@ -2300,8 +2305,16 @@ def _multivar_box_curvature(
     flat_ub: np.ndarray,
     box: dict,
     abort_deadline: Optional[float] = None,
+    indefinite_probe: bool = False,
 ) -> Optional[str]:
     """Sound box-restricted ``"convex"``/``"concave"`` certificate for a node.
+
+    ``indefinite_probe`` (#2394): when the first, single-box level is inconclusive,
+    test the box midpoint with :func:`_certified_indefinite_at` before refining. A
+    certified indefinite point lies in some sub-box of every refinement, so the
+    refinement must abstain; returning ``None`` there is the verdict it would reach,
+    without its up to :data:`_MULTIVAR_MAX_SUBBOXES` interval Hessians. A node
+    conclusive at the first level never pays for the probe.
 
     ``abort_deadline`` (#1924, absolute ``perf_counter`` time) is the enclosing
     build's abort deadline, polled before each sub-box's interval Hessian: one
@@ -2352,11 +2365,12 @@ def _multivar_box_curvature(
     # the dependent indices are resolved (#1924): a map over every flat column was
     # an O(n_vars) rebuild per certificate, a visible share of a 2,000-variable
     # model's cold build.
-    starts = []
-    offset = 0
-    for v in model._variables:
-        starts.append(offset)
-        offset += v.size
+    # #2394: the prefix sums are cached on the model; this loop was rebuilt per
+    # certificate, 52 s of a 404 s build on a 33,265-column model.
+    from discopt._relax.convexity.interval_ad import _flat_size, _offset_map
+
+    starts = _offset_map(model)
+    offset = _flat_size(model)
     loc: dict[int, tuple[Variable, int]] = {}
     for j in dep:
         if not 0 <= j < offset:
@@ -2460,6 +2474,12 @@ def _multivar_box_curvature(
             next_k = k * 2
             if next_k ** len(non_pinned) > _MULTIVAR_MAX_SUBBOXES:
                 return None
+            if indefinite_probe and k == 1:
+                # Measured on autocorr_bern55-41's multilinear split: all 33,209
+                # proofs of one cold build abstained (81 s), and the midpoint test
+                # certified every one of them indefinite (23 s).
+                if _certified_indefinite_at(expr, model, dep, 0.5 * los + 0.5 * his, box):
+                    return None
             k = next_k
     finally:
         for v in affected_vars:
@@ -2503,17 +2523,14 @@ def _certified_indefinite_at(
     returns ``False``, which means "no witness".
     """
     from discopt._relax.convexity.interval import Interval
-    from discopt._relax.convexity.interval_ad import interval_hessian
+    from discopt._relax.convexity.interval_ad import _flat_size, _offset_map, interval_hessian
 
     dep = [int(j) for j in idxs]
     d = len(dep)
     if d == 0 or point.shape != (d,) or not np.all(np.isfinite(point)):
         return False
-    starts = []
-    offset = 0
-    for v in model._variables:
-        starts.append(offset)
-        offset += v.size
+    starts = _offset_map(model)  # cached prefix sums (#2394)
+    offset = _flat_size(model)
     saved: dict = {}
     lo_arr: dict = {}
     hi_arr: dict = {}

@@ -818,8 +818,8 @@ _BOX_BYTES_CAP = 256
 # Cap on the per-node proven/abstained curvature-box lists (drop-oldest).
 _CERT_LIST_CAP = 8
 # Indefinite-point witnesses short-circuit curvature proofs that must abstain
-# (bound-neutral; ``_curvature_cert``). ``DISCOPT_CURV_WITNESS=0`` restores the
-# always-prove path for A/B.
+# (bound-neutral; ``_curvature_cert``, and inside the proof's refinement loop since
+# #2394). ``DISCOPT_CURV_WITNESS=0`` restores the always-prove path for A/B.
 _DISCOPT_CURV_WITNESS = os.environ.get("DISCOPT_CURV_WITNESS", "1") != "0"
 # #248: magnitude past which the objective's box-interval floor is treated as
 # garbage — the factorable-reform signature where a wide-boxed monomial-lift
@@ -1040,6 +1040,9 @@ class _Builder:
         # of 2,000-variable models). ``(lb, ub, box)``; the certificate restores
         # every entry it narrows, so the box can be shared.
         self._cbox_cache: Optional[tuple[np.ndarray, np.ndarray, dict]] = None
+        # #2394: read-only arrays of the original columns' bounds, see
+        # ``_orig_box_arrays``. ``None`` until first asked for.
+        self._orig_box_cache: Optional[tuple[np.ndarray, np.ndarray]] = None
         # Skip the composite convex/concave OA lift (#640 Bucket 3): it lifts the
         # whole convex node to a box-dependent epigraph aux the incremental McCormick
         # patch cannot regenerate. Skipping it keeps the objective as the plain sum
@@ -1737,6 +1740,7 @@ class _Builder:
                     flat_ub,
                     cbox,
                     abort_deadline=self._abort_deadline,
+                    indefinite_probe=_DISCOPT_CURV_WITNESS,
                 ),
             )
         if verdict == "convex" or verdict == "concave":
@@ -1847,6 +1851,29 @@ class _Builder:
         self._bounds[id(node)] = (nlo, nhi)
         return nlo, nhi
 
+    def _orig_box_arrays(self, idxs) -> tuple[np.ndarray, np.ndarray]:
+        """``(lb, ub)`` over the original columns, as read-only arrays.
+
+        #2394: callers used to copy ``col_lb[:n_orig]``/``col_ub[:n_orig]`` into fresh
+        arrays per node, O(n_orig) per term and quadratic over a build: 58 s of a
+        404 s build on ``autocorr_bern55-41``'s 33,265-column multilinear split.
+        The builder only ever tightens aux columns, so the arrays are built once and
+        shared. They are rebuilt whenever an entry the caller reads (``idxs``, its
+        node's support) differs from the live lists, so a future write to an
+        original column costs a rebuild, never a stale bound.
+        """
+        c = self._orig_box_cache
+        if c is not None and all(
+            c[0][j] == self.col_lb[j] and c[1][j] == self.col_ub[j] for j in idxs
+        ):
+            return c
+        lb = np.asarray(self.col_lb[: self.n_orig], dtype=np.float64)
+        ub = np.asarray(self.col_ub[: self.n_orig], dtype=np.float64)
+        lb.flags.writeable = False
+        ub.flags.writeable = False
+        self._orig_box_cache = (lb, ub)
+        return lb, ub
+
     # -- the recursive representation walk (bottom-up) ---------------------- #
     def rep(self, node: CNode) -> LinForm:
         cached = self._rep.get(id(node))
@@ -1888,7 +1915,7 @@ class _Builder:
             return False  # univariate composites are a separate class/stage
         kind = node.kind
         if kind == "sum":
-            return not is_affine(node)
+            return not is_affine(node) and not self._constant_indefinite_bilinear_sum(node)
         if kind == "callN":
             return True
         if kind == "call":
@@ -1923,6 +1950,48 @@ class _Builder:
             return True
         return False  # prod (bilinear) / opaque
 
+    def _constant_indefinite_bilinear_sum(self, node: CNode) -> bool:
+        """Whether ``node`` is a sum whose curvature proof can only abstain: affine
+        terms plus products ``x_i * x_j`` of two distinct variables (#2394).
+
+        Its Hessian is the constant symmetric matrix ``C`` of the products' combined
+        coefficients, with a zero diagonal. When some ``|C_ij|`` exceeds twice the
+        certificate tolerance, ``C`` is nonzero with trace 0, so it is indefinite on
+        every box; DCP cannot call a product of two free columns convex or concave,
+        and the interval-Hessian proof abstains on every sub-box (the Gershgorin
+        bound of row ``i`` is ``0 ∓ Σ_j |C_ij|``). This is the bare-bilinear
+        exclusion below (#1662), extended to the multilinear split's defining rows
+        ``w - x*y`` and to objectives that sum such products. On autocorr_bern55-41's
+        split every one of the 33,209 curvature proofs of a build was such a row.
+
+        Kept on the proving path, unchanged: a product with a factor of zero width in
+        the box (it is affine there), and coefficients that cancel or sit within the
+        tolerance, where the Gershgorin bound can pass.
+        """
+        from discopt._relax.milp_relaxation import _COMPOSITE_CURV_TOL
+
+        coeffs = node.payload[0]
+        pairs: dict[tuple[int, int], float] = {}
+        for child, coef in zip(node.children, coeffs):
+            if child.kind == "prod":
+                if (
+                    len(child.children) != 2
+                    or tuple(child.payload[0]) != (1, 1)
+                    or not all(c.kind == "var" for c in child.children)
+                ):
+                    return False
+                i, j = (int(c.payload) for c in child.children)
+                if i == j:
+                    return False
+                for col in (i, j):
+                    if not (0 <= col < self.n_orig) or not (self.col_ub[col] > self.col_lb[col]):
+                        return False
+                key = (i, j) if i < j else (j, i)
+                pairs[key] = pairs.get(key, 0.0) + float(coef)
+            elif not is_affine(child):
+                return False
+        return any(abs(c) > 2.0 * _COMPOSITE_CURV_TOL for c in pairs.values())
+
     def _try_convex_lift(self, node: CNode) -> Optional[LinForm]:
         """Lift ``node`` to an aux and register a composite convex/concave spec if
         its curvature is CERTIFIED over the box; else return ``None``.
@@ -1949,23 +2018,23 @@ class _Builder:
         idxs = sorted(int(j) for j in var_support(node))
         if len(idxs) < 2 or any(j >= self.n_orig for j in idxs):
             return None
-        flat_lb = np.asarray(self.col_lb[: self.n_orig], dtype=np.float64)
-        flat_ub = np.asarray(self.col_ub[: self.n_orig], dtype=np.float64)
+        flat_lb, flat_ub = self._orig_box_arrays(idxs)
         lo = flat_lb[idxs]
         hi = flat_ub[idxs]
         if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))) or np.any(hi < lo):
             return None
 
+        # The shared arrays are read-only and replaced, never mutated, so identity
+        # means equality and the O(n_orig) comparison is needed only after a rebuild.
         cached = self._cbox_cache
-        if (
-            cached is not None
-            and np.array_equal(cached[0], flat_lb)
-            and np.array_equal(cached[1], flat_ub)
+        if cached is not None and (
+            (cached[0] is flat_lb and cached[1] is flat_ub)
+            or (np.array_equal(cached[0], flat_lb) and np.array_equal(cached[1], flat_ub))
         ):
             cbox = cached[2]
         else:
             cbox = _build_convexity_box(self.model, flat_lb, flat_ub)
-            self._cbox_cache = (flat_lb.copy(), flat_ub.copy(), cbox)
+            self._cbox_cache = (flat_lb, flat_ub, cbox)
         # Certify curvature: global DCP first (box-independent, cached), else the
         # sound box-restricted interval-Hessian PSD/NSD certificate (monotone-inherited
         # across sub-boxes, cached; abstains -> None).
@@ -3313,8 +3382,7 @@ def _try_finite_domain_trig_square_table(
     var_idx, arg_coeff = arg_items[0]
     if not (0 <= var_idx < ctx.n_orig):
         return False
-    flat_lb = np.asarray(ctx.col_lb[: ctx.n_orig], dtype=np.float64)
-    flat_ub = np.asarray(ctx.col_ub[: ctx.n_orig], dtype=np.float64)
+    flat_lb, flat_ub = ctx._orig_box_arrays((var_idx,))
     domain = _integer_domain_values(var_idx, _flat_variable_types(ctx.model), flat_lb, flat_ub)
     if domain is None:
         return False
@@ -3924,10 +3992,11 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     from discopt._relax.milp_relaxation import _extract_positive_product
 
     n_orig = ctx.n_orig
-    flat_lb = np.asarray(ctx.col_lb[:n_orig], dtype=np.float64)
-    flat_ub = np.asarray(ctx.col_ub[:n_orig], dtype=np.float64)
     expr = ctx._expr(node)
-    pp = _extract_positive_product(expr, ctx.model, n_orig, flat_lb, flat_ub)
+    # #2394: the builder's own column-bound lists, not ``n_orig``-long array copies.
+    # The extractor only indexes columns below ``n_orig``; the copies cost
+    # O(n_orig) per product, 42 s of a 49 s build on a 33k-column split model.
+    pp = _extract_positive_product(expr, ctx.model, n_orig, ctx.col_lb, ctx.col_ub)
     if pp is None:
         return False
     coef, factors = pp
