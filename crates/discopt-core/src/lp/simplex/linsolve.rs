@@ -131,6 +131,26 @@ enum Factored {
     // boxes, so only the construction sites add `Box::new`.
     Sparse(Box<SparseLu>),
     Dense(Box<DenseLu>),
+    /// discopt's port of HiGHS's `HFactor` (`DISCOPT_LU_ENGINE=hfactor`).
+    HFactor(Box<super::hfactor_lu::HFactorLu>),
+}
+
+/// `DISCOPT_LU_ENGINE`: which factorization the simplex's `FeralLU` builds. Unset,
+/// empty or `feral` (the default): feral's sparse/dense LU. `hfactor`: discopt's port of
+/// HiGHS 1.15.1's `HFactor` (`crate::lp::hfactor`, bit-exact against HiGHS on its
+/// replays), for every factorization that is not in numeric-focus or singular-perturb
+/// mode (those stay on feral). Default OFF until its panel: the route changes every
+/// simplex solve's rounding trajectory. Garbage is refused.
+pub(crate) fn hfactor_engine_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_LU_ENGINE") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "feral" => false,
+            "hfactor" => true,
+            other => panic!("DISCOPT_LU_ENGINE={other:?} is not recognized (feral|hfactor)"),
+        },
+    })
 }
 
 /// Force-dense cutoff: at or below this `m`, a dense LU is always at least as
@@ -449,6 +469,7 @@ impl FeralLU {
         self.solve_cost = match &self.lu {
             Some(Factored::Sparse(lu)) => (lu.factor_nnz() + lu.eta_ops()) as u64,
             Some(Factored::Dense(lu)) => (lu.dim() * lu.dim()) as u64,
+            Some(Factored::HFactor(lu)) => lu.factor_nnz() as u64,
             None => 0,
         };
     }
@@ -468,6 +489,32 @@ impl FeralLU {
     /// output entry costs about one average factor column.
     fn credit_sparse_solve(&self, m: usize, nin: usize, nout: usize) {
         lu_work((nin + nout) as u64 * (1 + self.solve_cost / m.max(1) as u64));
+    }
+
+    /// Whether this factorization goes through the `HFactor` port: the engine is
+    /// selected and the solver is not in a mode that needs feral (numeric focus,
+    /// singular perturbation).
+    fn hfactor_route(&self) -> bool {
+        hfactor_engine_enabled() && !self.refine_enabled() && self.singular_perturb.is_none()
+    }
+
+    /// Build the `HFactor` route's factor of the slot columns `cols`.
+    fn factor_hfactor<I, C>(&mut self, m: usize, cols: I) -> Result<(), LinError>
+    where
+        I: Iterator<Item = C>,
+        C: Iterator<Item = (usize, f64)>,
+    {
+        let lists: Vec<Vec<(usize, f64)>> = cols.map(|c| c.collect()).collect();
+        let nnz: usize = lists.iter().map(|c| c.len()).sum();
+        let lu = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::LuNumeric);
+            super::hfactor_lu::HFactorLu::factor(m, &lists)?
+        };
+        crate::profile::incr(crate::profile::Ctr::LuHFactorFactorizations);
+        self.lu = Some(Factored::HFactor(Box::new(lu)));
+        self.retained = None;
+        self.credit_factor(nnz);
+        Ok(())
     }
 
     /// A new, unfactorized solver.
@@ -604,6 +651,8 @@ impl FeralLU {
             Factored::Dense(_) => GeneralMatrix::from_columns(rb.m, &rb.dense_columns())
                 .map(BasisMat::Dense)
                 .map_err(feral_err),
+            // Numeric focus never builds an `HFactor` (it stays on feral).
+            Factored::HFactor(_) => return None,
         })
     }
 
@@ -693,6 +742,8 @@ impl FeralLU {
                 let b = GeneralMatrix::from_columns(m, &dense).ok()?;
                 lu.condition_estimate_1(&b).ok()
             }
+            // No condition estimator on the `HFactor` route: "no signal".
+            Factored::HFactor(_) => None,
         }
     }
 
@@ -704,6 +755,8 @@ impl FeralLU {
         match &self.lu {
             Some(Factored::Sparse(lu)) => Some(lu.growth()),
             Some(Factored::Dense(lu)) => Some(lu.growth()),
+            // `HFactor` keeps no growth record: "no signal", as unfactorized.
+            Some(Factored::HFactor(_)) => None,
             None => None,
         }
     }
@@ -717,6 +770,7 @@ impl FeralLU {
         match &self.lu {
             Some(Factored::Sparse(lu)) => lu.last_refactor(),
             Some(Factored::Dense(lu)) => lu.last_refactor(),
+            Some(Factored::HFactor(_)) => None,
             None => None,
         }
     }
@@ -739,6 +793,7 @@ impl FeralLU {
     pub fn factor_nnz(&self) -> usize {
         match &self.lu {
             Some(Factored::Sparse(lu)) => lu.factor_nnz(),
+            Some(Factored::HFactor(lu)) => lu.factor_nnz(),
             _ => 0,
         }
     }
@@ -810,6 +865,11 @@ impl FeralLU {
                 self.credit_sparse_solve(m, rhs.len(), out.len());
                 Ok(())
             }
+            Factored::HFactor(lu) => {
+                lu.ftran_sparse(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
             Factored::Dense(lu) => {
                 let mut v = vec![0.0; m];
                 for &(i, x) in rhs {
@@ -836,6 +896,11 @@ impl FeralLU {
                 self.credit_sparse_solve(m, rhs.len(), out.len());
                 Ok(())
             }
+            Factored::HFactor(lu) => {
+                lu.btran_sparse(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
             Factored::Dense(lu) => {
                 let mut v = vec![0.0; m];
                 for &(i, x) in rhs {
@@ -855,6 +920,7 @@ impl FeralLU {
         match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.ftran(rhs).map_err(feral_err),
             Factored::Dense(lu) => lu.ftran(rhs).map_err(feral_err),
+            Factored::HFactor(lu) => lu.ftran(rhs),
         }
     }
 
@@ -864,6 +930,7 @@ impl FeralLU {
         match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.btran(rhs).map_err(feral_err),
             Factored::Dense(lu) => lu.btran(rhs).map_err(feral_err),
+            Factored::HFactor(lu) => lu.btran(rhs),
         }
     }
 }
@@ -935,6 +1002,15 @@ impl FeralLU {
         if self.refine_enabled() || basis.len() != m {
             return fallback(self);
         }
+        if self.hfactor_route() {
+            return self.factor_hfactor(
+                m,
+                basis.iter().map(|&j| {
+                    let (rows, vals) = sp.col(j);
+                    rows.iter().copied().zip(vals.iter().copied())
+                }),
+            );
+        }
         let params = self.params();
         // Raw entry count, explicit zeros included: what `factorize_sparse`
         // routes on (the sum of its list lengths).
@@ -982,6 +1058,17 @@ impl FeralLU {
 impl LinearSolver for FeralLU {
     fn factorize(&mut self, m: usize, cols: &[Vec<f64>]) -> Result<(), LinError> {
         debug_assert_eq!(cols.len(), m);
+        if self.hfactor_route() {
+            return self.factor_hfactor(
+                m,
+                cols.iter().map(|c| {
+                    c.iter()
+                        .enumerate()
+                        .filter(|(_, v)| **v != 0.0)
+                        .map(|(i, &v)| (i, v))
+                }),
+            );
+        }
         let params = self.params();
         let nnz: usize = cols
             .iter()
@@ -1012,6 +1099,9 @@ impl LinearSolver for FeralLU {
         // `Vec<Vec<f64>>` path pays.
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
         maybe_dump_basis(m, cols);
+        if self.hfactor_route() {
+            return self.factor_hfactor(m, cols.iter().map(|c| c.iter().copied()));
+        }
         // Densify only for the dense LU branch. Numeric-focus retention keeps the
         // sparse columns (#2153): densifying for it was `O(m²)` on every refined
         // recovery, the long mode of the #2153 overrun.
@@ -1073,6 +1163,7 @@ impl LinearSolver for FeralLU {
         let res = match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
             Factored::Dense(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
+            Factored::HFactor(lu) => lu.update(leaving_slot, entering_col),
         };
         // Keep the retained basis in lock-step with the factor: only on a
         // successful update (a failed one rolls the factor back and the caller

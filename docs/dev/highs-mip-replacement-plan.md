@@ -1245,7 +1245,19 @@ exercised, a changed relocation size fails it) and
 `updated_factor_inverts_the_updated_basis` (FTRAN of every current basis column is its
 unit vector after every fifth update, 553k entries).
 
-**Next steps.** (4) a `LinearSolver` backend over
-it in the dual simplex behind a flag -- where `buildFinish`'s permutation of
-`basic_index` meets the loop's slot-ordered basis -- bound-neutral checks, then a panel.
+**Step 4, the backend: in, default OFF (`DISCOPT_LU_ENGINE=hfactor`).** A third
+`Factored` arm in `FeralLU` (`lp/simplex/hfactor_lu.rs`): the slot columns are the
+structural matrix, slot `s` lives at pivot row `permute[s]` (FTRAN output gathered and
+BTRAN input scattered through it), and an update recomputes the two packed solves
+`updateFT` needs (two extra solves per update, to remove). Entry on piperout-d27's root
+(two interleaved runs per engine): 122.4 / 122.5 s (time limit, bound 7525) with feral
+against 60.0 / 59.8 s (root finished, bound 8092, optimum 8124) with `hfactor`; per dual
+pivot 1.26 ms against 0.27 ms (refactor 21 against 3.6 ms per call, FTRAN 0.32 against
+0.041 ms). Under `=hfactor` the crate suite passes 1266 of 1277 (the failures are
+listed on the flag's audit row: feral internals, two pinned trajectories, and one
+ill-conditioned cold solve that returns `Numerical` where feral returns `Optimal`).
+
+**Next steps.** Panels (MINLP corpus, MIPLIB population); HiGHS's pivot-threshold
+escalation on numerical trouble (the `bchoco06` gap); the update without recomputed
+solves.
 

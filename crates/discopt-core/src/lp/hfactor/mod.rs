@@ -393,7 +393,13 @@ impl HFactor {
             self.refactor_info.clear();
         }
         let nr = self.num_row as usize;
-        self.invert_num_el = self.l_start[nr] + self.u_last_p[nr - 1] + self.num_row;
+        // HiGHS reads `u_last_p[num_row - 1]` unguarded, out of bounds for an empty
+        // basis (undefined behaviour in C++); an empty basis has no entries.
+        self.invert_num_el = if nr == 0 {
+            0
+        } else {
+            self.l_start[nr] + self.u_last_p[nr - 1] + self.num_row
+        };
         self.kernel_dim -= self.rank_deficiency;
         self.rank_deficiency
     }

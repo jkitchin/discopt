@@ -649,6 +649,8 @@ counters!(
     // `DISCOPT_LP_DUAL_DSE_EXACT_START`: non-logical DSE starts priced by exact
     // weights, and those left to Devex as near optimal.
     DualDseExactWeightStarts,
+    // `DISCOPT_LU_ENGINE=hfactor`: factorizations built by the `HFactor` port.
+    LuHFactorFactorizations,
     DualDseNearOptimalDevex,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,

@@ -20,6 +20,7 @@ pub mod batch;
 pub(crate) mod dse_switch;
 pub mod dual;
 pub(crate) mod farkas_exact;
+pub(crate) mod hfactor_lu;
 pub mod linsolve;
 pub mod presolve;
 pub mod primal;
