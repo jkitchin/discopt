@@ -3427,6 +3427,31 @@ impl<'a> PreparedDual<'a> {
                 crate::profile::incr(crate::profile::Ctr::DualUnstablePivotBails);
                 return None; // unstable (near-zero) pivot → robust cold fallback
             }
+            // HiGHS `HEkkDual::updateVerify`, before the pivot is taken, on the `HFactor`
+            // route (`FeralLU::pivot_in_trouble`): the pivot from the column (`piv`)
+            // against the one from the row (`alpha_r[q]`, PRICE). On disagreement,
+            // refactorize the current basis and choose again, as the unstable-pivot
+            // recovery above does (the bound flips already applied are realized by the
+            // exact recompute).
+            if updates > 0
+                && lu.wants_pivot_verify()
+                && lu.pivot_in_trouble(piv, alpha_r[q], updates)
+            {
+                crate::profile::incr(crate::profile::Ctr::DualPivotTroubleRefactors);
+                crate::profile::incr(crate::profile::Ctr::DualRefactorizations);
+                if lu.factorize_basis(m, sp, &basis).is_err() {
+                    crate::profile::incr(crate::profile::Ctr::DualExitRefacFail);
+                    return None;
+                }
+                xb = tagged(
+                    recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
+                    crate::profile::Ctr::DualExitXbSolveFail,
+                )?;
+                dvec = refresh_rc!();
+                updates = 0;
+                since_refresh = 0;
+                continue;
+            }
             if use_dse {
                 // Forrest-Goldfarb dual steepest edge, as HiGHS's
                 // `updateWeightDualSteepestEdge`: with `ρ` the pivot row (current basis),

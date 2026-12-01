@@ -3630,6 +3630,40 @@ impl<'a> Simplex<'a> {
                     }
                 }
             }
+            // HiGHS `HEkkPrimal` numerical-trouble check, before the pivot is taken, on
+            // the `HFactor` route (`FeralLU::pivot_in_trouble`): the pivot from the
+            // column (`alpha[slot]`) against the pivot row of `B⁻¹` times the entering
+            // column. On disagreement the current basis is refactorized and the
+            // iteration repeated, so a pivot that only drift made nonzero is never
+            // taken (it would leave a singular basis to refactorize).
+            if let Some(slot) = leave_slot {
+                if updates > 0 && self.lu.wants_pivot_verify() {
+                    let mut rho = vec![0.0; m];
+                    rho[slot] = 1.0;
+                    if self.lu.btran(&mut rho).is_ok() {
+                        let arq = self.col_dot(q, &rho, art_sign);
+                        if self.lu.pivot_in_trouble(alpha[slot], arq, updates) {
+                            crate::profile::incr(crate::profile::Ctr::PrimalPivotTroubleRefactors);
+                            crate::profile::incr(crate::profile::Ctr::Refactorizations);
+                            if self.refactorize(art_sign).is_err() {
+                                crate::profile::incr(crate::profile::Ctr::PrimalExitRefacFail);
+                                return Err(LpStatus::Numerical);
+                            }
+                            xb = self.basic_values(art_sign).map_err(|_| {
+                                crate::profile::incr(
+                                    crate::profile::Ctr::PrimalExitXbAfterRefacFail,
+                                );
+                                LpStatus::Numerical
+                            })?;
+                            dvec = None;
+                            updates = 0;
+                            since_xb_refresh = 0;
+                            refac_work_budget = self.lu.factor_nnz();
+                            continue;
+                        }
+                    }
+                }
+            }
             if t_max <= self.tol {
                 stall += 1;
                 crate::profile::incr(crate::profile::Ctr::DegeneratePivots);

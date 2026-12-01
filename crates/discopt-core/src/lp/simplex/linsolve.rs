@@ -454,6 +454,9 @@ pub struct FeralLU {
     /// Entries a full solve through the current factor touches (`L`, `U` and the
     /// update etas; `m²` for the dense backend), for the [`crate::work`] count.
     solve_cost: u64,
+    /// The `HFactor` route's Markowitz pivot threshold, raised on numerical trouble and
+    /// kept across this solver's builds (`None`: HiGHS's default 0.1).
+    hfactor_threshold: Option<f64>,
 }
 
 /// Credit LU work to the running solve's [`crate::work`] total. The count is the
@@ -508,13 +511,44 @@ impl FeralLU {
         let nnz: usize = lists.iter().map(|c| c.len()).sum();
         let lu = {
             let _t = crate::profile::Timer::new(crate::profile::Phase::LuNumeric);
-            super::hfactor_lu::HFactorLu::factor(m, &lists)?
+            super::hfactor_lu::HFactorLu::factor(
+                m,
+                &lists,
+                self.hfactor_threshold
+                    .unwrap_or(crate::lp::hfactor::DEFAULT_PIVOT_THRESHOLD),
+            )?
         };
         crate::profile::incr(crate::profile::Ctr::LuHFactorFactorizations);
         self.lu = Some(Factored::HFactor(Box::new(lu)));
         self.retained = None;
         self.credit_factor(nnz);
         Ok(())
+    }
+
+    /// Whether the simplex should verify each pivot before committing it (HiGHS's
+    /// `updateVerify`): on the `HFactor` route, which has no update-growth monitoring of
+    /// its own (feral's reports trouble through a failed `update`).
+    pub fn wants_pivot_verify(&self) -> bool {
+        matches!(self.lu, Some(Factored::HFactor(_)))
+    }
+
+    /// HiGHS's numerical-trouble test on a pivot about to be taken: `alpha_col` from the
+    /// FTRAN of the entering column, `alpha_row` from the pivot row of `B⁻¹` times that
+    /// column, `updates` since the last factorization. `true`: do not take the pivot;
+    /// refactorize the current basis and iterate again (the pivot threshold of the next
+    /// builds has been raised as HiGHS raises it). Always `false` off the `HFactor`
+    /// route.
+    pub fn pivot_in_trouble(&mut self, alpha_col: f64, alpha_row: f64, updates: usize) -> bool {
+        if !self.wants_pivot_verify() {
+            return false;
+        }
+        let mut t = self
+            .hfactor_threshold
+            .unwrap_or(crate::lp::hfactor::DEFAULT_PIVOT_THRESHOLD);
+        let trouble =
+            super::hfactor_lu::reinvert_on_numerical_trouble(&mut t, alpha_col, alpha_row, updates);
+        self.hfactor_threshold = Some(t);
+        trouble
     }
 
     /// A new, unfactorized solver.
@@ -1163,7 +1197,11 @@ impl LinearSolver for FeralLU {
         let res = match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
             Factored::Dense(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
-            Factored::HFactor(lu) => lu.update(leaving_slot, entering_col),
+            Factored::HFactor(lu) => {
+                let r = lu.update(leaving_slot, entering_col);
+                self.hfactor_threshold = Some(lu.pivot_threshold());
+                r
+            }
         };
         // Keep the retained basis in lock-step with the factor: only on a
         // successful update (a failed one rolls the factor back and the caller

@@ -19,8 +19,22 @@
 //! `HFactor::update_ft` needs the entering column's FTRAN and the pivot row's BTRAN with
 //! their partially transformed values packed (`HVector::pack`, captured inside the
 //! solves). The simplex's `update(leaving_slot, entering_col)` hands over only the
-//! column, so this first version recomputes both solves with `pack_flag` set: two
-//! extra solves per update, the cost to remove once the route is measured.
+//! column, but it has just solved both: the pivot row `ρ = e_rᵀB⁻¹` with a unit
+//! `btran_sparse` and the entering column with `ftran_sparse`. Those solves keep their
+//! packed parts here (the last unit BTRAN, keyed by its row; the last
+//! `FTRAN_CACHE` FTRANs, keyed by their right-hand side), and `update` uses them when
+//! they match; otherwise it re-solves (`LuHFactorUpdateResolves`).
+//!
+//! # Numerical trouble
+//!
+//! As HiGHS (`HEkk::reinvertOnNumericalTrouble`, called from `HEkkDual::updateVerify`
+//! and `HEkkPrimal`): the pivot computed column-wise (`aq` at the pivot row) and
+//! row-wise (the pivot row of `B⁻¹` times the entering column) must agree to a
+//! relative `1e-7`. When they do not and the factor has been updated since its build,
+//! the update is refused, so the caller refactorizes, and the Markowitz pivot threshold
+//! of the next builds is raised: from below the default `0.1` by 5x up to `0.1`; from
+//! `0.1` by 5x up to `0.5` when fewer than 10 updates were made. `FeralLU` carries the
+//! threshold across builds of one solver.
 //!
 //! # What is not supported
 //!
@@ -38,6 +52,91 @@ const RUNNING_AVERAGE_MULTIPLIER: f64 = 0.05;
 /// An update whose pivot `|aq[row]|` is at or below this is refused (`Singular`), so the
 /// caller refactorizes instead of building a factor around a near-zero pivot.
 const MIN_UPDATE_PIVOT: f64 = 1e-10;
+/// HiGHS `kNumericalTroubleTolerance`.
+const NUMERICAL_TROUBLE_TOLERANCE: f64 = 1e-7;
+/// HiGHS `kPivotThresholdChangeFactor` / `kMaxPivotThreshold`.
+const PIVOT_THRESHOLD_CHANGE_FACTOR: f64 = 5.0;
+const MAX_PIVOT_THRESHOLD: f64 = crate::lp::hfactor::MAX_PIVOT_THRESHOLD;
+/// Recent FTRANs kept for the update (the entering column's, then possibly a DSE or
+/// bound-flip solve after it).
+const FTRAN_CACHE: usize = 3;
+
+/// HiGHS `HEkk::reinvertOnNumericalTrouble`: whether the pivot computed column-wise
+/// (`alpha_col`) and row-wise (`alpha_row`) disagree beyond a relative `1e-7` with the
+/// factor updated since its build (`updates > 0`); when they do, `threshold` (the
+/// Markowitz pivot threshold of the next builds) is raised as HiGHS raises it. A NaN or
+/// zero comparison counts as disagreement.
+pub(crate) fn reinvert_on_numerical_trouble(
+    threshold: &mut f64,
+    alpha_col: f64,
+    alpha_row: f64,
+    updates: usize,
+) -> bool {
+    let (abs_col, abs_row) = (alpha_col.abs(), alpha_row.abs());
+    let measure = (abs_col - abs_row).abs() / abs_col.min(abs_row);
+    let trouble = measure.is_nan() || measure > NUMERICAL_TROUBLE_TOLERANCE;
+    if !(trouble && updates > 0) {
+        return false;
+    }
+    crate::profile::incr(crate::profile::Ctr::LuHFactorNumericalTrouble);
+    let t = *threshold;
+    let raised = if t < DEFAULT_PIVOT_THRESHOLD {
+        (t * PIVOT_THRESHOLD_CHANGE_FACTOR).min(DEFAULT_PIVOT_THRESHOLD)
+    } else if t < MAX_PIVOT_THRESHOLD && updates < 10 {
+        (t * PIVOT_THRESHOLD_CHANGE_FACTOR).min(MAX_PIVOT_THRESHOLD)
+    } else {
+        t
+    };
+    if raised != t {
+        crate::profile::incr(crate::profile::Ctr::LuHFactorThresholdRaised);
+        *threshold = raised;
+    }
+    true
+}
+
+/// A solve's packed partial result (what `update_ft` reads) and its final nonzeros by
+/// row, with the right-hand side that produced it.
+#[derive(Clone, Debug, Default)]
+struct PackedSolve {
+    /// The right-hand side, `(row or pivot row, value)` ascending.
+    key: Vec<(i32, f64)>,
+    pack_index: Vec<i32>,
+    pack_value: Vec<f64>,
+    /// Final nonzeros, `(row, value)`, in the solve's index order.
+    result: Vec<(i32, f64)>,
+}
+
+impl PackedSolve {
+    fn capture(v: &HVector, key: Vec<(i32, f64)>) -> Self {
+        let n = v.pack_count.max(0) as usize;
+        let mut result = Vec::new();
+        if v.count >= 0 {
+            for k in 0..v.count as usize {
+                let i = v.index[k];
+                let x = v.array[i as usize];
+                if x != 0.0 {
+                    result.push((i, x));
+                }
+            }
+        } else {
+            for (i, &x) in v.array.iter().enumerate() {
+                if x != 0.0 {
+                    result.push((i as i32, x));
+                }
+            }
+        }
+        PackedSolve {
+            key,
+            pack_index: v.pack_index[..n].to_vec(),
+            pack_value: v.pack_value[..n].to_vec(),
+            result,
+        }
+    }
+
+    fn value_at(&self, row: i32) -> f64 {
+        self.result.iter().find(|e| e.0 == row).map_or(0.0, |e| e.1)
+    }
+}
 
 /// A built `HFactor` of the slot basis, with its solve buffers.
 #[derive(Clone, Debug)]
@@ -52,6 +151,13 @@ pub(crate) struct HFactorLu {
     v: HVector,
     aq: HVector,
     ep: HVector,
+    /// The Markowitz pivot threshold this factor was built with.
+    pivot_threshold: f64,
+    /// Updates since the build.
+    updates: usize,
+    /// Packed solves the next update can use (see the module docs).
+    ftran_cache: Vec<PackedSolve>,
+    btran_cache: Option<(i32, PackedSolve)>,
     /// Running result densities of FTRAN and BTRAN (HiGHS's `col_aq_density` /
     /// `row_ep_density`), the expected density handed to the next solve.
     ftran_density: f64,
@@ -60,7 +166,11 @@ pub(crate) struct HFactorLu {
 
 impl HFactorLu {
     /// Factor the basis whose slot columns are `cols[slot]` (`(row, value)` lists).
-    pub(crate) fn factor(m: usize, cols: &[Vec<(usize, f64)>]) -> Result<Self, LinError> {
+    pub(crate) fn factor(
+        m: usize,
+        cols: &[Vec<(usize, f64)>],
+        pivot_threshold: f64,
+    ) -> Result<Self, LinError> {
         let mut start = Vec::with_capacity(m + 1);
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
         let mut index = Vec::with_capacity(nnz);
@@ -87,12 +197,7 @@ impl HFactorLu {
             index,
             value,
         };
-        let mut f = HFactor::setup(
-            &a,
-            m as i32,
-            DEFAULT_PIVOT_THRESHOLD,
-            DEFAULT_PIVOT_TOLERANCE,
-        );
+        let mut f = HFactor::setup(&a, m as i32, pivot_threshold, DEFAULT_PIVOT_TOLERANCE);
         let mut basic: Vec<i32> = (0..m as i32).collect();
         if f.build(&a, &mut basic) != 0 {
             return Err(LinError::Singular);
@@ -112,6 +217,10 @@ impl HFactorLu {
             ep: HVector::new(m as i32),
             ftran_density: 0.0,
             btran_density: 0.0,
+            pivot_threshold,
+            updates: 0,
+            ftran_cache: Vec::with_capacity(FTRAN_CACHE),
+            btran_cache: None,
         })
     }
 
@@ -139,8 +248,20 @@ impl HFactorLu {
         v.clear();
         v.array[..m].copy_from_slice(&rhs[..m]);
         v.count = -1;
+        // Keep the packed parts for an update of this column (see the module docs).
+        let key: Vec<(i32, f64)> = rhs[..m]
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x != 0.0)
+            .map(|(i, &x)| (i as i32, x))
+            .collect();
+        v.pack_flag = true;
         self.f.ftran_call(v, 1.0);
         Self::note(&mut self.ftran_density, v.count, m);
+        if self.ftran_cache.len() == FTRAN_CACHE {
+            self.ftran_cache.remove(0);
+        }
+        self.ftran_cache.push(PackedSolve::capture(v, key));
         for (s, x) in rhs.iter_mut().enumerate().take(m) {
             *x = v.array[self.permute[s] as usize];
         }
@@ -156,12 +277,24 @@ impl HFactorLu {
         let v = &mut self.v;
         v.count = -1;
         v.clear();
+        let mut nz = 0usize;
+        let mut unit_row = None;
         for (s, &x) in rhs.iter().enumerate().take(m) {
+            if x != 0.0 {
+                nz += 1;
+                unit_row = (x == 1.0).then(|| self.permute[s]);
+            }
             v.array[self.permute[s] as usize] = x;
         }
+        // A unit right-hand side is a pivot row `e_rᵀB⁻¹`: keep its packed parts.
+        let unit_row = if nz == 1 { unit_row } else { None };
         v.count = -1;
+        v.pack_flag = unit_row.is_some();
         self.f.btran_call(v, 1.0);
         Self::note(&mut self.btran_density, v.count, m);
+        if let Some(row) = unit_row {
+            self.btran_cache = Some((row, PackedSolve::capture(v, vec![(row, 1.0)])));
+        }
         rhs[..m].copy_from_slice(&v.array[..m]);
         v.count = -1;
         v.clear();
@@ -215,7 +348,17 @@ impl HFactorLu {
         v.count = -1;
         v.clear();
         Self::load(v, rhs.iter().copied());
+        let mut key: Vec<(i32, f64)> = (0..v.count as usize)
+            .map(|k| (v.index[k], v.array[v.index[k] as usize]))
+            .filter(|e| e.1 != 0.0)
+            .collect();
+        key.sort_unstable_by_key(|e| e.0);
+        v.pack_flag = true;
         self.f.ftran_call(v, self.ftran_density);
+        if self.ftran_cache.len() == FTRAN_CACHE {
+            self.ftran_cache.remove(0);
+        }
+        self.ftran_cache.push(PackedSolve::capture(v, key));
         Self::note(&mut self.ftran_density, v.count, m);
         out.clear();
         // Row -> slot through the inverse of `permute`, then ascending by slot.
@@ -240,7 +383,13 @@ impl HFactorLu {
         v.count = -1;
         v.clear();
         Self::load(v, rhs.iter().map(|&(s, x)| (permute[s] as usize, x)));
+        // A unit right-hand side is the pivot row `ρ = e_rᵀB⁻¹`: keep its packed parts.
+        let unit_row = (rhs.len() == 1 && rhs[0].1 == 1.0).then(|| permute[rhs[0].0]);
+        v.pack_flag = unit_row.is_some();
         self.f.btran_call(v, self.btran_density);
+        if let Some(row) = unit_row {
+            self.btran_cache = Some((row, PackedSolve::capture(v, vec![(row, 1.0)])));
+        }
         Self::note(&mut self.btran_density, v.count, m);
         out.clear();
         gather(v, m, |row| row, out);
@@ -250,36 +399,54 @@ impl HFactorLu {
         Ok(())
     }
 
-    /// The basis change at `leaving_slot` to the column `entering_col` (dense, by
-    /// constraint row): a Forrest-Tomlin update.
-    pub(crate) fn update(
-        &mut self,
-        leaving_slot: usize,
-        entering_col: &[f64],
-    ) -> Result<(), LinError> {
+    /// The Markowitz pivot threshold the next build should use: this factor's, raised
+    /// when an update met numerical trouble.
+    pub(crate) fn pivot_threshold(&self) -> f64 {
+        self.pivot_threshold
+    }
+
+    /// The packed FTRAN of `entering_col` (dense, by constraint row): from the cache
+    /// when one of the recent FTRANs had exactly this right-hand side, else solved now.
+    fn packed_ftran(&mut self, entering_col: &[f64]) -> PackedSolve {
         let m = self.m;
-        let row = self.permute[leaving_slot];
+        let nnz = entering_col[..m].iter().filter(|x| **x != 0.0).count();
+        if let Some(k) = self.ftran_cache.iter().rposition(|c| {
+            c.key.len() == nnz && c.key.iter().all(|&(i, x)| entering_col[i as usize] == x)
+        }) {
+            return self.ftran_cache.swap_remove(k);
+        }
+        crate::profile::incr(crate::profile::Ctr::LuHFactorUpdateResolves);
         let aq = &mut self.aq;
         aq.count = -1;
         aq.clear();
         Self::load(
             aq,
-            entering_col
+            entering_col[..m]
                 .iter()
                 .enumerate()
-                .take(m)
                 .filter(|(_, x)| **x != 0.0)
                 .map(|(i, &x)| (i, x)),
         );
+        let key = (0..aq.count as usize)
+            .map(|k| (aq.index[k], aq.array[aq.index[k] as usize]))
+            .collect();
         aq.pack_flag = true;
         self.f.ftran_call(aq, self.ftran_density);
-        let alpha = aq.array[row as usize];
-        // A NaN pivot is refused too (`is_nan`), as a tiny one.
-        if alpha.is_nan() || alpha.abs() <= MIN_UPDATE_PIVOT {
-            aq.count = -1;
-            aq.clear();
-            return Err(LinError::Singular);
+        let out = PackedSolve::capture(aq, key);
+        aq.count = -1;
+        aq.clear();
+        out
+    }
+
+    /// The packed BTRAN of `e_row`: from the cache when the last unit BTRAN was this
+    /// row's, else solved now.
+    fn packed_btran(&mut self, row: i32) -> PackedSolve {
+        if let Some((r, c)) = self.btran_cache.take() {
+            if r == row {
+                return c;
+            }
         }
+        crate::profile::incr(crate::profile::Ctr::LuHFactorUpdateResolves);
         let ep = &mut self.ep;
         ep.count = -1;
         ep.clear();
@@ -288,11 +455,58 @@ impl HFactorLu {
         ep.count = 1;
         ep.pack_flag = true;
         self.f.btran_call(ep, self.btran_density);
-        self.f.update_ft(&self.aq, &self.ep, row);
-        self.aq.count = -1;
-        self.aq.clear();
-        self.ep.count = -1;
-        self.ep.clear();
+        let out = PackedSolve::capture(ep, vec![(row, 1.0)]);
+        ep.count = -1;
+        ep.clear();
+        out
+    }
+
+    /// The basis change at `leaving_slot` to the column `entering_col` (dense, by
+    /// constraint row): a Forrest-Tomlin update, refused (so the caller refactorizes)
+    /// on a near-zero pivot or on numerical trouble (see the module docs).
+    pub(crate) fn update(
+        &mut self,
+        leaving_slot: usize,
+        entering_col: &[f64],
+    ) -> Result<(), LinError> {
+        let row = self.permute[leaving_slot];
+        let aq = self.packed_ftran(entering_col);
+        let ep = self.packed_btran(row);
+        self.ftran_cache.clear();
+        self.btran_cache = None;
+        let alpha_col = aq.value_at(row);
+        // A NaN pivot is refused too (`is_nan`), as a tiny one.
+        if alpha_col.is_nan() || alpha_col.abs() <= MIN_UPDATE_PIVOT {
+            return Err(LinError::Singular);
+        }
+        // HiGHS `reinvertOnNumericalTrouble`: the pivot from the column vs from the row.
+        let alpha_row: f64 = ep
+            .result
+            .iter()
+            .map(|&(i, y)| y * entering_col[i as usize])
+            .sum();
+        // A backstop: the simplex loops check the same before committing the pivot
+        // (`FeralLU::pivot_in_trouble`), as HiGHS does; this catches a caller that did
+        // not.
+        if reinvert_on_numerical_trouble(
+            &mut self.pivot_threshold,
+            alpha_col,
+            alpha_row,
+            self.updates,
+        ) {
+            return Err(LinError::Backend(format!(
+                "hfactor: numerical trouble (alpha col {alpha_col:e}, row {alpha_row:e})"
+            )));
+        }
+        self.f.update_ft_packed(
+            &aq.pack_index,
+            &aq.pack_value,
+            alpha_col,
+            &ep.pack_index,
+            &ep.pack_value,
+            row,
+        );
+        self.updates += 1;
         Ok(())
     }
 }
@@ -364,7 +578,7 @@ mod tests {
     #[test]
     fn slot_interface_matches_feral_through_updates() {
         let (m, mut cols) = fixture_cols();
-        let mut h = HFactorLu::factor(m, &cols).expect("hfactor");
+        let mut h = HFactorLu::factor(m, &cols, 0.1).expect("hfactor");
         let mut seed = 0xfac7_u64;
         let mut compared = 0usize;
         let mut updates = 0usize;
@@ -460,7 +674,7 @@ mod tests {
         let (m, mut cols) = fixture_cols();
         cols[5] = cols[7].clone();
         assert!(matches!(
-            HFactorLu::factor(m, &cols),
+            HFactorLu::factor(m, &cols, 0.1),
             Err(super::super::linsolve::LinError::Singular)
         ));
     }

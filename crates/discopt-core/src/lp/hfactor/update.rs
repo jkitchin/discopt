@@ -19,11 +19,35 @@ impl HFactor {
     /// HiGHS `HFactor::updateFT`: the basis change at `i_row` with `aq` the FTRAN of the
     /// entering column and `ep` the BTRAN of `e_{i_row}`, both solved with `pack_flag` set.
     pub fn update_ft(&mut self, aq: &HVector, ep: &HVector, i_row: i32) {
+        let n_aq = aq.pack_count as usize;
+        let n_ep = ep.pack_count as usize;
+        self.update_ft_packed(
+            &aq.pack_index[..n_aq],
+            &aq.pack_value[..n_aq],
+            aq.array[i_row as usize],
+            &ep.pack_index[..n_ep],
+            &ep.pack_value[..n_ep],
+            i_row,
+        );
+    }
+
+    /// [`Self::update_ft`] from the packed parts it reads: the entering column's packed
+    /// partial FTRAN, its final value at `i_row` (`alpha`), and the pivot row's packed
+    /// partial BTRAN. Lets a caller that kept those from its own solves update without
+    /// re-solving.
+    pub fn update_ft_packed(
+        &mut self,
+        aq_pack_index: &[i32],
+        aq_pack_value: &[f64],
+        alpha: f64,
+        ep_pack_index: &[i32],
+        ep_pack_value: &[f64],
+        i_row: i32,
+    ) {
         let ir = i_row as usize;
         // Store the pivot.
         let p_logic = self.u_pivot_lookup[ir] as usize;
         let pivot = self.u_pivot_value[p_logic];
-        let alpha = aq.array[ir];
         self.u_pivot_index[p_logic] = -1;
 
         // Delete the pivotal row from U.
@@ -61,10 +85,10 @@ impl HFactor {
 
         // Store the column to U.
         self.u_start.push(self.u_index.len() as i32);
-        for i in 0..aq.pack_count as usize {
-            if aq.pack_index[i] != i_row {
-                self.u_index.push(aq.pack_index[i]);
-                self.u_value.push(aq.pack_value[i]);
+        for (&i, &v) in aq_pack_index.iter().zip(aq_pack_value) {
+            if i != i_row {
+                self.u_index.push(i);
+                self.u_value.push(v);
             }
         }
         self.u_last_p.push(self.u_index.len() as i32);
@@ -120,10 +144,10 @@ impl HFactor {
         self.u_pivot_value.push(pivot * alpha);
 
         // Store row_ep as the R matrix.
-        for i in 0..ep.pack_count as usize {
-            if ep.pack_index[i] != i_row {
-                self.pf_index.push(ep.pack_index[i]);
-                self.pf_value.push(-ep.pack_value[i] * pivot);
+        for (&i, &v) in ep_pack_index.iter().zip(ep_pack_value) {
+            if i != i_row {
+                self.pf_index.push(i);
+                self.pf_value.push(-v * pivot);
             }
         }
         self.u_total_x += self.pf_index.len() as i32 - *self.pf_start.last().unwrap();

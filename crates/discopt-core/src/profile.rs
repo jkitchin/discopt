@@ -651,6 +651,14 @@ counters!(
     DualDseExactWeightStarts,
     // `DISCOPT_LU_ENGINE=hfactor`: factorizations built by the `HFactor` port.
     LuHFactorFactorizations,
+    // Updates that had to re-solve (no matching cached solve), updates refused for
+    // numerical trouble, and pivot-threshold raises on the `HFactor` route.
+    LuHFactorUpdateResolves,
+    LuHFactorNumericalTrouble,
+    LuHFactorThresholdRaised,
+    // Pivots refused before being taken for numerical trouble (`HFactor` route).
+    PrimalPivotTroubleRefactors,
+    DualPivotTroubleRefactors,
     DualDseNearOptimalDevex,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
