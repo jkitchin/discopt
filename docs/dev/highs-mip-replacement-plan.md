@@ -1257,7 +1257,13 @@ pivot 1.26 ms against 0.27 ms (refactor 21 against 3.6 ms per call, FTRAN 0.32 a
 listed on the flag's audit row: feral internals, two pinned trajectories, and one
 ill-conditioned cold solve that returns `Numerical` where feral returns `Optimal`).
 
-**Next steps.** Panels (MINLP corpus, MIPLIB population); HiGHS's pivot-threshold
-escalation on numerical trouble (the `bchoco06` gap); the update without recomputed
-solves.
+**Panels (2026-12-01; numbers on the flag's audit row).** Cert-clean on both: MINLP
+corpus 0 problems / 296 solves, certified 114 = 114, wall 0.94x; MIPLIB population 0
+violations / 224 solves, certified 15 -> 16, bounds 98 = 98, incumbents 89 -> 86, nodes
++19% on uncertified rows. The per-pivot gain is large where the factor dominates
+(piperout-d27) and absent where it does not (trento1, 0.39 vs 0.40 ms per pivot).
+
+**Next steps.** HiGHS's numerical-trouble handling (pivot-threshold escalation; the
+alpha-column/alpha-row check after an update), which the `bchoco06` cold solve and the
+trento1 drift exit point to; the update without recomputed solves; then a re-panel.
 
