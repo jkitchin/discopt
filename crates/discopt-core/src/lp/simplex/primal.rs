@@ -113,13 +113,32 @@ fn dense_retry(failed: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
 /// and unscales the returned `x` itself.
 pub fn solve_lp_scaled(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
     crate::profile::incr(crate::profile::Ctr::EntryDense);
-    with_entry(PrimalEntry::Dense, || {
+    let armed = wide_cleanup_armed();
+    BOUNDS_REFUSAL.set(false);
+    let sol = with_entry(PrimalEntry::Dense, || {
         let sol = Simplex::new(lp, b, opts).run();
         if dense_retry_wanted(&sol) {
+            BOUNDS_REFUSAL.set(false);
             return dense_retry(sol, || Simplex::new(lp, b, opts).run());
         }
         sol
-    })
+    });
+    let refused = BOUNDS_REFUSAL.replace(false);
+    if !armed {
+        return sol;
+    }
+    cleanup_if_refused(
+        sol,
+        refused,
+        || Some(SparseCols::from_dense(lp.a, lp.m, lp.n)),
+        lp.m,
+        lp.n,
+        lp.c,
+        lp.l,
+        lp.u,
+        b,
+        opts,
+    )
 }
 
 /// Cold primal solve from an owned CSC matrix (already scaled by the caller, if at
@@ -266,6 +285,69 @@ pub(crate) fn without_primal_dual_cleanup<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The parse table behind [`primal_dual_cleanup_enabled`]; garbage is refused.
+/// `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` (default OFF until its panel; `=1` opts in;
+/// read once; garbage is refused): run the #2236 dual clean-up after a bounds-audit
+/// refusal on the **dense** (`solve_lp_scaled`) and **warm** (`solve_lp_cols_warm`)
+/// primal entries too, not only behind `solve_lp_cols`. Same clean-up, same
+/// acceptance (an `Optimal` warm dual whose point passes the audit and whose value is
+/// certified on the solve's own data); it needs `DISCOPT_LP_PRIMAL_DUAL_CLEANUP` on.
+///
+/// Why: HiGHS finishes every primal solve whose bound shifts leave primal
+/// infeasibilities with the dual simplex (`HEkkPrimal::cleanup`, then the dual from the
+/// same basis), whichever way the primal was entered. Measured on `e99d7bd` (census,
+/// in-repo corpus and the MIPLIB population, 8 s, `DISCOPT_PROFILE`): 4stufen 34
+/// bounds refusals against 1 clean-up attempt, bchoco06 36 against 6; the per-entry
+/// split (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`) says where the others come from.
+pub(crate) fn primal_dual_cleanup_wide_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE")
+            .unwrap_or_default()
+            .trim()
+        {
+            "" | "0" | "false" | "off" => false,
+            "1" | "true" | "on" => true,
+            other => panic!(
+                "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE={other:?} is not a recognized value; \
+                 use 1/on or 0/off"
+            ),
+        }
+    })
+}
+
+/// Whether a primal entry other than `solve_lp_cols` should run the #2236 clean-up.
+fn wide_cleanup_armed() -> bool {
+    primal_dual_cleanup_wide_enabled()
+        && primal_dual_cleanup_enabled()
+        && !IN_PRIMAL_DUAL_CLEANUP.get()
+}
+
+/// The #2236 clean-up for a solve that `refused` on a bound and ended `Numerical`,
+/// given the matrix it solved (built on demand: the dense entry has only a row-major
+/// view). Anything else is returned unchanged.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_if_refused(
+    sol: LpSolve,
+    refused: bool,
+    cols: impl FnOnce() -> Option<SparseCols>,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> LpSolve {
+    if !(refused && sol.status == LpStatus::Numerical) {
+        return sol;
+    }
+    match cols() {
+        Some(cc) => super::dual::bounds_refusal_dual_cleanup(sol, &cc, m, n, c, l, u, b, opts),
+        None => sol,
+    }
+}
+
 fn parse_primal_dual_cleanup(raw: &str) -> bool {
     match raw.trim() {
         "0" | "false" | "off" => false,
@@ -427,6 +509,10 @@ pub fn solve_lp_cols_warm(
     crate::profile::incr(crate::profile::Ctr::EntryColsWarm);
     // #85: cloned up front for a possible dense retry (see solve_lp_cols).
     let retry_cols = super::linsolve::density_route_retry_available().then(|| cols.clone());
+    // `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE`: the clean-up needs the matrix after the
+    // solve consumed it (O(nnz), only with the flag on).
+    let cleanup_cols = wide_cleanup_armed().then(|| cols.clone());
+    BOUNDS_REFUSAL.set(false);
     let s = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
     let sol = with_entry(PrimalEntry::ColsWarm, || match s.run_warm(start) {
         Ok(sol) => sol,
@@ -434,16 +520,22 @@ pub fn solve_lp_cols_warm(
         // matrix (handed back so no clone / no stale state is reused).
         Err(cols_back) => Simplex::new_from_cols(cols_back, m, n, c, l, u, b, opts).run(),
     });
+    let mut sol = sol;
+    let mut refused = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
         if dense_retry_wanted(&sol) {
             // Cold, never warm from `start`-derived state: after a numerical
             // failure the warm trajectory is exactly what is in doubt.
-            return dense_retry(sol, || {
+            sol = dense_retry(sol, || {
                 Simplex::new_from_cols(cols2, m, n, c, l, u, b, opts).run()
             });
+            refused = BOUNDS_REFUSAL.replace(false);
         }
     }
-    sol
+    match cleanup_cols {
+        Some(cc) => cleanup_if_refused(sol, refused, || Some(cc), m, n, c, l, u, b, opts),
+        None => sol,
+    }
 }
 
 /// [`solve_lp_cols_warm`] without its cold fallback: `None` when `start` is not a
