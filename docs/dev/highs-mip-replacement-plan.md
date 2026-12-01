@@ -1234,8 +1234,18 @@ cases on two fixtures; forcing hyper-sparse FTRAN-L fails it) and
 `solves_invert_the_basis` (FTRAN of every basic column gives its unit vector, BTRAN rows
 of `B⁻¹` reproduce the identity against the columns: 76k entries, independent of HiGHS).
 
-**Next steps.** (3) the Forrest-Tomlin update (`updateFT`,
-`ftranFT`/`btranFT`), replayed over update sequences; (4) a `LinearSolver` backend over
+**Step 3, the Forrest-Tomlin update: done, bit-exact.** `updateFT` (`lp/hfactor/update.rs`;
+`updateCFT`, HiGHS's multi-update for its parallel dual, is not ported). Replayed with
+`hfactor_update_replay`: 60 updates on each of the 96 bases (random sparse entering
+columns, pivot row from a seeded rule over the rows with |aq_i| >= 0.1 max), then 12
+check solves after every update and the U / UR / row-eta arrays at the end: **5,760
+updates, 69,120 check solves, 6,010,726 array values, 0 differing**. Committed:
+`updates_are_bit_identical_to_highs` (40 updates; the UR-row relocation path is
+exercised, a changed relocation size fails it) and
+`updated_factor_inverts_the_updated_basis` (FTRAN of every current basis column is its
+unit vector after every fifth update, 553k entries).
+
+**Next steps.** (4) a `LinearSolver` backend over
 it in the dual simplex behind a flag -- where `buildFinish`'s permutation of
 `basic_index` meets the loop's slot-ordered basis -- bound-neutral checks, then a panel.
 

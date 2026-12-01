@@ -20,3 +20,10 @@ sides (unit vectors on both solve paths, basis columns, random sparse ones with 
 without an index list; seeded from the file name) and HiGHS's
 results from `HFactor::ftranCall` / `btranCall` after one build (`replay.rs`
 documents both formats).
+
+`csched008_root.uspec` / `.updates`: 40 Forrest-Tomlin updates (random sparse entering
+columns; pivot row chosen by a seeded rule among rows with |aq_i| >= 0.1 max), with
+HiGHS's pivot rows and its U / UR / row-eta arrays after the last update. The harness
+also writes 12 check solves per update; they are stripped here for size (they are dense
+after updates) and checked over the full corpus by `hfactor_update_replay`
+(`replay.rs`: `run_update_spec`, `parse_update_output`).

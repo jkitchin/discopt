@@ -325,3 +325,206 @@ pub fn parse_solve_output(text: &str) -> Vec<SolveResult> {
     }
     out
 }
+
+/// One step of an update replay: the entering column, the expected density of its
+/// solves, and the seed of the pivot-row choice.
+#[derive(Clone, Debug)]
+pub struct UpdateStep {
+    /// Expected result density handed to the step's solves.
+    pub density: f64,
+    /// Picks the pivot row among the acceptable ones.
+    pub seed: u64,
+    /// The entering column's entries.
+    pub column: Vec<(i32, f64)>,
+}
+
+/// Parse an update spec (first token: the number of steps).
+pub fn parse_update_spec(text: &str) -> Vec<UpdateStep> {
+    let mut tok = text.split_ascii_whitespace();
+    let mut next = || tok.next().expect("update spec ended early");
+    let k: usize = next().parse().expect("step count");
+    (0..k)
+        .map(|_| {
+            let density: f64 = next().parse().expect("density");
+            let seed: u64 = next().parse().expect("seed");
+            let nnz: usize = next().parse().expect("nnz");
+            let column = (0..nnz)
+                .map(|_| {
+                    let i: i32 = next().parse().expect("index");
+                    let v: f64 = next().parse().expect("value");
+                    (i, v)
+                })
+                .collect();
+            UpdateStep {
+                density,
+                seed,
+                column,
+            }
+        })
+        .collect()
+}
+
+/// The pivot rows chosen and the check-solve results of an update replay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateRun {
+    /// The row each step pivoted on.
+    pub rows: Vec<i32>,
+    /// The 12 check solves after each step, in order.
+    pub checks: Vec<SolveResult>,
+}
+
+fn solve_result(v: &super::solve::HVector) -> SolveResult {
+    let index = if v.count >= 0 {
+        v.index[..v.count as usize].to_vec()
+    } else {
+        Vec::new()
+    };
+    SolveResult {
+        count: v.count,
+        index,
+        nonzeros: v
+            .array
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x != 0.0)
+            .map(|(i, x)| (i as i32, x.to_bits()))
+            .collect(),
+        tick: v.synthetic_tick.to_bits(),
+    }
+}
+
+/// Run an update spec on `f` as the C++ harness does (see its header in the LU-speed
+/// work's harness, mirrored here): per step FTRAN the column with `pack_flag`, choose the
+/// row, BTRAN `e_r` with `pack_flag`, `update_ft`, then the 12 check solves.
+pub fn run_update_spec(f: &mut HFactor, steps: &[UpdateStep]) -> UpdateRun {
+    use super::solve::HVector;
+    let m = f.num_row;
+    let (mut aq, mut ep, mut v) = (HVector::new(m), HVector::new(m), HVector::new(m));
+    let mut run = UpdateRun {
+        rows: Vec::new(),
+        checks: Vec::new(),
+    };
+    for (step, s) in steps.iter().enumerate() {
+        aq.clear();
+        for (k, &(i, x)) in s.column.iter().enumerate() {
+            aq.array[i as usize] = x;
+            aq.index[k] = i;
+        }
+        aq.count = s.column.len() as i32;
+        aq.pack_flag = true;
+        f.ftran_call(&mut aq, s.density);
+        let mx = aq.array.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+        let cand: Vec<i32> = (0..m)
+            .filter(|&i| mx > 0.0 && aq.array[i as usize].abs() >= 0.1 * mx)
+            .collect();
+        assert!(
+            !cand.is_empty(),
+            "step {step}: the entering column solved to zero"
+        );
+        let r = cand[(s.seed % cand.len() as u64) as usize];
+        ep.clear();
+        ep.array[r as usize] = 1.0;
+        ep.index[0] = r;
+        ep.count = 1;
+        ep.pack_flag = true;
+        f.btran_call(&mut ep, s.density);
+        f.update_ft(&aq, &ep, r);
+        run.rows.push(r);
+        let checks = [r, (r + 1) % m, ((7919i64 * step as i64) % m as i64) as i32];
+        for &c in &checks {
+            for ftran in [true, false] {
+                for d in [0.0, 1.0] {
+                    v.clear();
+                    v.array[c as usize] = 1.0;
+                    v.index[0] = c;
+                    v.count = 1;
+                    if ftran {
+                        f.ftran_call(&mut v, d);
+                    } else {
+                        f.btran_call(&mut v, d);
+                    }
+                    run.checks.push(solve_result(&v));
+                    v.count = -1;
+                    v.clear();
+                }
+            }
+        }
+    }
+    run
+}
+
+/// Parse the C++ update harness's output: the run, and the arrays dumped at the end.
+pub fn parse_update_output(text: &str) -> (UpdateRun, HashMap<String, Vec<String>>) {
+    let mut run = UpdateRun {
+        rows: Vec::new(),
+        checks: Vec::new(),
+    };
+    let mut lines = text.lines().peekable();
+    while let Some(l) = lines.peek() {
+        if !l.starts_with("step ") {
+            break;
+        }
+        let l = lines.next().unwrap();
+        let t: Vec<&str> = l.split_ascii_whitespace().collect();
+        run.rows.push(t[3].parse().unwrap());
+        // Check blocks may be stripped (the committed fixture keeps only the rows and
+        // the final arrays); read whatever follows.
+        while lines.peek().is_some_and(|l| l.starts_with("count ")) {
+            let h: Vec<&str> = lines.next().unwrap().split_ascii_whitespace().collect();
+            let count: i32 = h[1].parse().unwrap();
+            let tick: f64 = h[3].parse().unwrap();
+            let index = (0..count.max(0))
+                .map(|_| lines.next().unwrap().trim().parse::<i32>().unwrap())
+                .collect();
+            let nzl: Vec<&str> = lines.next().unwrap().split_ascii_whitespace().collect();
+            let nz: usize = nzl[1].parse().unwrap();
+            let nonzeros = (0..nz)
+                .map(|_| {
+                    let p: Vec<&str> = lines.next().unwrap().split_ascii_whitespace().collect();
+                    (
+                        p[0].parse::<i32>().unwrap(),
+                        p[1].parse::<f64>().unwrap().to_bits(),
+                    )
+                })
+                .collect();
+            run.checks.push(SolveResult {
+                count,
+                index,
+                nonzeros,
+                tick: tick.to_bits(),
+            });
+        }
+    }
+    let rest: Vec<&str> = lines.collect();
+    (run, parse_dump(&rest.join("\n")))
+}
+
+/// Compare the U, UR and row-eta arrays after an update replay with HiGHS's.
+pub fn compare_after_updates(f: &HFactor, dump: &HashMap<String, Vec<String>>) -> Comparison {
+    let mut c = Comparison::default();
+    c.ints(dump, "u_total_x", &[f.u_total_x as i64]);
+    c.ints(dump, "u_pivot_index", &i64s(&f.u_pivot_index));
+    c.reals(dump, "u_pivot_value", &f.u_pivot_value);
+    c.ints(dump, "u_pivot_lookup", &i64s(&f.u_pivot_lookup));
+    c.ints(dump, "u_start", &i64s(&f.u_start));
+    c.ints(dump, "u_last_p", &i64s(&f.u_last_p));
+    c.ints(dump, "u_index", &i64s(&f.u_index));
+    c.reals(dump, "u_value", &f.u_value);
+    c.ints(dump, "ur_start", &i64s(&f.ur_start));
+    c.ints(dump, "ur_lastp", &i64s(&f.ur_lastp));
+    c.ints(dump, "ur_space", &i64s(&f.ur_space));
+    let (mut ui, mut uv) = (Vec::new(), Vec::new());
+    for i in 0..f.ur_start.len() {
+        for k in f.ur_start[i]..f.ur_lastp[i] {
+            ui.push(f.ur_index[k as usize] as i64);
+            uv.push(f.ur_value[k as usize]);
+        }
+    }
+    c.ints(dump, "ur_index_used", &ui);
+    c.reals(dump, "ur_value_used", &uv);
+    c.ints(dump, "pf_pivot_index", &i64s(&f.pf_pivot_index));
+    c.ints(dump, "pf_start", &i64s(&f.pf_start));
+    c.ints(dump, "pf_index", &i64s(&f.pf_index));
+    c.reals(dump, "pf_value", &f.pf_value);
+    c
+}

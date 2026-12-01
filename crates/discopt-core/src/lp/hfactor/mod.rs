@@ -34,6 +34,7 @@ pub mod replay;
 pub mod solve;
 #[cfg(test)]
 mod tests;
+pub mod update;
 
 /// HiGHS `HFactorConst.h` / `HConst.h` constants used by the build.
 /// HiGHS `kMinPivotThreshold`.

@@ -155,3 +155,118 @@ fn solves_invert_the_basis() {
     }
     assert!(checked > 70_000, "only {checked} entries checked");
 }
+
+/// 40 Forrest-Tomlin updates equal HiGHS's: the pivot rows (each chosen from the FTRAN
+/// of the entering column through the factor as updated so far) and the U / UR /
+/// row-eta arrays after the last. The fixture drops HiGHS's check solves to stay small
+/// (they are dense after updates); the solves after updates are checked by
+/// `updated_factor_inverts_the_updated_basis` here and bit for bit by
+/// `hfactor_update_replay` over the full corpus.
+#[test]
+fn updates_are_bit_identical_to_highs() {
+    use super::replay::{
+        compare_after_updates, parse_update_output, parse_update_spec, run_update_spec,
+    };
+    let a = parse_basis(&fixture("csched008_root", "txt"));
+    let (mut f, _, def) = factor(&a);
+    assert_eq!(def, 0);
+    let spec = parse_update_spec(&fixture("csched008_root", "uspec"));
+    let (theirs, dump) = parse_update_output(&fixture("csched008_root", "updates"));
+    let ours = run_update_spec(&mut f, &spec);
+    assert_eq!(ours.rows.len(), 40);
+    assert_eq!(ours.rows, theirs.rows);
+    assert!(
+        theirs.checks.is_empty(),
+        "the fixture is expected without check solves"
+    );
+    let c = compare_after_updates(&f, &dump);
+    assert!(c.mismatches.is_empty(), "{:?}", c.mismatches);
+    assert!(
+        c.compared > 5_000,
+        "only {} array values compared",
+        c.compared
+    );
+}
+
+/// After every update, FTRAN of each row's current basis column (the entering column
+/// where a basis change put one) is that row's unit vector: the updated factor is the
+/// inverse of the updated basis, independently of HiGHS.
+#[test]
+fn updated_factor_inverts_the_updated_basis() {
+    use super::replay::parse_update_spec;
+    use super::solve::HVector;
+    let a = parse_basis(&fixture("csched008_root", "txt"));
+    let (mut f, basic, def) = factor(&a);
+    assert_eq!(def, 0);
+    let m = a.num_row as usize;
+    // Column of the basis at each row, as (row, value) entries.
+    let mut cols: Vec<Vec<(i32, f64)>> = basic
+        .iter()
+        .map(|&j| {
+            let (s, e) = (
+                a.start[j as usize] as usize,
+                a.start[j as usize + 1] as usize,
+            );
+            (s..e).map(|k| (a.index[k], a.value[k])).collect()
+        })
+        .collect();
+    let steps = parse_update_spec(&fixture("csched008_root", "uspec"));
+    let (mut aq, mut ep, mut v) = (
+        HVector::new(m as i32),
+        HVector::new(m as i32),
+        HVector::new(m as i32),
+    );
+    let mut checked = 0usize;
+    for (step, s) in steps.iter().enumerate() {
+        aq.clear();
+        for (k, &(i, x)) in s.column.iter().enumerate() {
+            aq.array[i as usize] = x;
+            aq.index[k] = i;
+        }
+        aq.count = s.column.len() as i32;
+        aq.pack_flag = true;
+        f.ftran_call(&mut aq, s.density);
+        let (r, _) = aq
+            .array
+            .iter()
+            .enumerate()
+            .fold((0usize, 0.0f64), |b, (i, x)| {
+                if x.abs() > b.1 {
+                    (i, x.abs())
+                } else {
+                    b
+                }
+            });
+        ep.clear();
+        ep.array[r] = 1.0;
+        ep.index[0] = r as i32;
+        ep.count = 1;
+        ep.pack_flag = true;
+        f.btran_call(&mut ep, s.density);
+        f.update_ft(&aq, &ep, r as i32);
+        cols[r] = s.column.clone();
+        if step % 5 != 4 {
+            continue;
+        }
+        for (row, col) in cols.iter().enumerate() {
+            v.count = -1;
+            v.clear();
+            for (k, &(i, x)) in col.iter().enumerate() {
+                v.array[i as usize] = x;
+                v.index[k] = i;
+            }
+            v.count = col.len() as i32;
+            f.ftran_call(&mut v, 0.0);
+            for i in 0..m {
+                let want = if i == row { 1.0 } else { 0.0 };
+                assert!(
+                    (v.array[i] - want).abs() < 1e-8,
+                    "step {step}: row {row}, x[{i}] = {}",
+                    v.array[i]
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 500_000, "only {checked} entries checked");
+}
