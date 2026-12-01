@@ -1263,7 +1263,25 @@ violations / 224 solves, certified 15 -> 16, bounds 98 = 98, incumbents 89 -> 86
 +19% on uncertified rows. The per-pivot gain is large where the factor dominates
 (piperout-d27) and absent where it does not (trento1, 0.39 vs 0.40 ms per pivot).
 
-**Next steps.** HiGHS's numerical-trouble handling (pivot-threshold escalation; the
-alpha-column/alpha-row check after an update), which the `bchoco06` cold solve and the
-trento1 drift exit point to; the update without recomputed solves; then a re-panel.
+**Numerical trouble and cached updates (`d0c427e`).** Diagnosed on the `bchoco06` root
+LP: the update after 15 had alpha_col 2.3e-7 against alpha_row exactly 0, and because our
+loops change the basis before calling `update`, the refused update left an exactly
+singular basis (rank deficiency 1 with every tolerance zeroed). Raising the pivot
+threshold, shrinking the pivot tolerance and disabling the 1e-14 drops were each tried
+and changed nothing. HiGHS checks before committing the pivot, so both loops now do on
+the `hfactor` route (`FeralLU::pivot_in_trouble`), refactorizing the current basis and
+iterating again. The update now uses the packed parts of the loop's own solves. Re-panel:
+population certified 15 = 15, incumbents 88 -> 89, uncertified rows dual 34/17 and primal
+29/15 better/worse, 0 violations; MINLP corpus 114 = 114, wall 0.99x, 0 problems.
+
+**Retraction.** The 60 s / bound 8092 piperout-d27 result above is one sample of a
+chaotic trajectory: the same root with the cached updates (bit-identical on 12,592 of
+12,595 updates) took 129k pivots and hit the 120 s limit at 7525, and with the cache
+forced off reproduced 31,467 pivots. The per-pivot cost (0.25-0.27 ms against 1.26 ms)
+is the stable measure.
+
+**Next steps.** The default flip: the `bchoco06` regression on the route (it sits at a
+rounding-level edge, Optimal or Numerical depending on the update's solve path), the
+engine-specific crate tests, and the Python smoke and adversarial suites under
+`=hfactor`.
 
