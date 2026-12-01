@@ -14061,8 +14061,18 @@ def _root_relaxation_lower_bound(
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
         # no separated candidate, reported once per solve. Only the constructor
         # is guarded; a defect inside ``solve_at_node`` still propagates.
+        # #2394: the constructor's incremental-structure builds (one structure and
+        # up to six validation builds) are bounded by the fallback's own grant, not
+        # by whatever ``_solve_deadline`` the model happens to carry: a model a
+        # reformulation returned without the attribute ran them all unbounded,
+        # minutes past ``time_limit``. A declined structure is not a lost bound;
+        # ``solve_at_node`` then takes the trusted cold build.
+        _model_deadline = getattr(model, "_solve_deadline", None)
+        _sep_struct_deadline = (
+            _fb_deadline if _model_deadline is None else min(_fb_deadline, float(_model_deadline))
+        )
         try:
-            _sep_relaxer = MccormickLPRelaxer(model)
+            _sep_relaxer = MccormickLPRelaxer(model, deadline=_sep_struct_deadline)
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"

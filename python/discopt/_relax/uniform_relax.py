@@ -3924,10 +3924,11 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     from discopt._relax.milp_relaxation import _extract_positive_product
 
     n_orig = ctx.n_orig
-    flat_lb = np.asarray(ctx.col_lb[:n_orig], dtype=np.float64)
-    flat_ub = np.asarray(ctx.col_ub[:n_orig], dtype=np.float64)
     expr = ctx._expr(node)
-    pp = _extract_positive_product(expr, ctx.model, n_orig, flat_lb, flat_ub)
+    # #2394: the builder's own column-bound lists, not ``n_orig``-long array copies.
+    # The extractor only indexes columns below ``n_orig``; the copies cost
+    # O(n_orig) per product, 42 s of a 49 s build on a 33k-column split model.
+    pp = _extract_positive_product(expr, ctx.model, n_orig, ctx.col_lb, ctx.col_ub)
     if pp is None:
         return False
     coef, factors = pp

@@ -238,6 +238,13 @@ def split_multilinear_products(
     carry_complementarities(model, new_model, pass_name="multilinear split")
     carry_validation_guards(model, new_model)
     carry_builder_objective(model, new_model)  # fast-API objective; after the last aux column
+    # #2394: the solve's clocks. ``solve_model`` stamps them on the model it was
+    # given and the kernel's root-bound fallback reads them from the model it holds,
+    # which is this one; without them its relaxation builds ran with no deadline.
+    for attr in ("_solve_deadline", "_convexity_time_budget"):
+        value = getattr(model, attr, None)
+        if value is not None:
+            setattr(new_model, attr, value)
     return (
         new_model,
         np.concatenate([lb, np.asarray(sp.aux_lb, dtype=np.float64)]),

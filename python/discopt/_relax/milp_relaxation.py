@@ -25,6 +25,7 @@ import itertools
 import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Callable, Optional, Union
@@ -2207,7 +2208,11 @@ def _build_convexity_box(model: Model, flat_lb: np.ndarray, flat_ub: np.ndarray)
 
 
 def _extract_positive_product(
-    expr: Expression, model: Model, n_orig: int, flat_lb: np.ndarray, flat_ub: np.ndarray
+    expr: Expression,
+    model: Model,
+    n_orig: int,
+    flat_lb: np.ndarray | Sequence[float],
+    flat_ub: np.ndarray | Sequence[float],
 ) -> Optional[tuple[float, dict[int, float]]]:
     """Return ``(coef, {orig_var_idx: exponent})`` if ``expr`` is a product/power of
     strictly-positive original variables, else ``None``.
