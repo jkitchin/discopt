@@ -124,3 +124,79 @@ def test_composite_lift_probe_honours_relaxer_deadline():
     # With time, the probe completes and caches the real answer.
     assert relaxer._model_has_composite_lift() is False
     assert relaxer._has_composite_lift_cache is False
+
+
+# -- per-term O(n_vars) work in the relaxation build (#2394) -------------------
+#
+# On the 33,265-column split of autocorr_bern55-41 one relaxation build took 402 s
+# (two runs), 257 s of it in work linear in the column count repeated for every
+# term: ``_flat_size`` summed every variable's size per ``interval_hessian`` call,
+# ``_multivar_box_curvature`` rebuilt every variable's offset per certificate, and
+# ``_try_convex_lift`` copied both full bound lists per node. With those cached the
+# build is 116 s (two runs), with identical output.
+
+
+def _wide_model(n_extra: int = 400):
+    m = dm.Model("wide")
+    x = m.continuous("x", lb=0.5, ub=2.0)
+    y = m.continuous("y", lb=0.5, ub=2.0)
+    pad = [m.continuous(f"p{i}", lb=0.0, ub=1.0) for i in range(n_extra)]
+    m.subject_to(dm.exp(x + y) + x * y <= 30.0)
+    m.minimize(x + y + sum(pad))
+    return m, x, y
+
+
+def _count_size_reads(fn):
+    from discopt.modeling.core import Variable
+
+    real = Variable.size
+    count = [0]
+
+    def fget(self):
+        count[0] += 1
+        return real.fget(self)
+
+    with patch.object(Variable, "size", property(fget)):
+        fn()
+    return count[0]
+
+
+def test_interval_hessian_does_not_walk_every_variable():
+    from discopt._relax.convexity.interval_ad import interval_hessian
+
+    m, x, y = _wide_model()
+    expr = dm.exp(x + y) + x * y
+    interval_hessian(expr, m, compact=True)  # warm the model's offset cache
+    reads = _count_size_reads(lambda: interval_hessian(expr, m, compact=True))
+    assert reads < 50, f"{reads} Variable.size reads for a 2-variable expression"
+
+
+def test_box_curvature_does_not_walk_every_variable():
+    from discopt._relax.milp_relaxation import _build_convexity_box, _multivar_box_curvature
+
+    m, x, y = _wide_model()
+    lb, ub = _box(m)
+    cbox = _build_convexity_box(m, lb, ub)
+    expr = x**2 + y**2 + 0.5 * x * y  # Hessian [[2, .5], [.5, 2]]: strictly diagonally dominant
+    idxs = [0, 1]
+    assert _multivar_box_curvature(expr, m, idxs, lb, ub, cbox) == "convex"
+    reads = _count_size_reads(lambda: _multivar_box_curvature(expr, m, idxs, lb, ub, cbox))
+    assert reads < 50, f"{reads} Variable.size reads for a 2-variable certificate"
+
+
+def test_builder_shares_read_only_original_box():
+    from discopt._relax.uniform_relax import _Builder, _get_analysis_cache
+
+    m, _x, _y = _wide_model(n_extra=3)
+    lb, ub = _box(m)
+    b = _Builder(m, lb, ub, analysis=_get_analysis_cache(m))
+    lo1, hi1 = b._orig_box_arrays((0, 1))
+    lo2, hi2 = b._orig_box_arrays((0, 1))
+    assert lo1 is lo2 and hi1 is hi2  # built once, shared
+    assert not lo1.flags.writeable and not hi1.flags.writeable
+    np.testing.assert_array_equal(lo1, lb)
+    np.testing.assert_array_equal(hi1, ub)
+    # A changed entry the caller reads forces a rebuild, so it is never stale.
+    b.col_ub[1] = 1.5
+    lo3, hi3 = b._orig_box_arrays((0, 1))
+    assert hi3 is not hi1 and hi3[1] == 1.5

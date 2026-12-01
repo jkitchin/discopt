@@ -2357,11 +2357,12 @@ def _multivar_box_curvature(
     # the dependent indices are resolved (#1924): a map over every flat column was
     # an O(n_vars) rebuild per certificate, a visible share of a 2,000-variable
     # model's cold build.
-    starts = []
-    offset = 0
-    for v in model._variables:
-        starts.append(offset)
-        offset += v.size
+    # #2394: the prefix sums are cached on the model; this loop was rebuilt per
+    # certificate, 52 s of a 404 s build on a 33,265-column model.
+    from discopt._relax.convexity.interval_ad import _flat_size, _offset_map
+
+    starts = _offset_map(model)
+    offset = _flat_size(model)
     loc: dict[int, tuple[Variable, int]] = {}
     for j in dep:
         if not 0 <= j < offset:
@@ -2508,17 +2509,14 @@ def _certified_indefinite_at(
     returns ``False``, which means "no witness".
     """
     from discopt._relax.convexity.interval import Interval
-    from discopt._relax.convexity.interval_ad import interval_hessian
+    from discopt._relax.convexity.interval_ad import _flat_size, _offset_map, interval_hessian
 
     dep = [int(j) for j in idxs]
     d = len(dep)
     if d == 0 or point.shape != (d,) or not np.all(np.isfinite(point)):
         return False
-    starts = []
-    offset = 0
-    for v in model._variables:
-        starts.append(offset)
-        offset += v.size
+    starts = _offset_map(model)  # cached prefix sums (#2394)
+    offset = _flat_size(model)
     saved: dict = {}
     lo_arr: dict = {}
     hi_arr: dict = {}

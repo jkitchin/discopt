@@ -294,7 +294,16 @@ def _var_offset(var: Variable, model: Model) -> int:
 
 
 def _flat_size(model: Model) -> int:
-    return sum(v.size for v in model._variables)
+    """Total flat column count, from the cached prefix sums (#2394).
+
+    The plain ``sum(v.size for v in model._variables)`` ran once per
+    ``interval_hessian`` call, O(n_vars) each: 147 s of a 404 s relaxation build
+    on a 33,265-column model.
+    """
+    variables = model._variables
+    if not variables:
+        return 0
+    return _offset_map(model)[-1] + int(variables[-1].size)
 
 
 # ──────────────────────────────────────────────────────────────────────

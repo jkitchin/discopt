@@ -1040,6 +1040,9 @@ class _Builder:
         # of 2,000-variable models). ``(lb, ub, box)``; the certificate restores
         # every entry it narrows, so the box can be shared.
         self._cbox_cache: Optional[tuple[np.ndarray, np.ndarray, dict]] = None
+        # #2394: read-only arrays of the original columns' bounds, see
+        # ``_orig_box_arrays``. ``None`` until first asked for.
+        self._orig_box_cache: Optional[tuple[np.ndarray, np.ndarray]] = None
         # Skip the composite convex/concave OA lift (#640 Bucket 3): it lifts the
         # whole convex node to a box-dependent epigraph aux the incremental McCormick
         # patch cannot regenerate. Skipping it keeps the objective as the plain sum
@@ -1847,6 +1850,29 @@ class _Builder:
         self._bounds[id(node)] = (nlo, nhi)
         return nlo, nhi
 
+    def _orig_box_arrays(self, idxs) -> tuple[np.ndarray, np.ndarray]:
+        """``(lb, ub)`` over the original columns, as read-only arrays.
+
+        #2394: callers used to copy ``col_lb[:n_orig]``/``col_ub[:n_orig]`` into fresh
+        arrays per node, O(n_orig) per term and quadratic over a build: 58 s of a
+        404 s build on ``autocorr_bern55-41``'s 33,265-column multilinear split.
+        The builder only ever tightens aux columns, so the arrays are built once and
+        shared. They are rebuilt whenever an entry the caller reads (``idxs``, its
+        node's support) differs from the live lists, so a future write to an
+        original column costs a rebuild, never a stale bound.
+        """
+        c = self._orig_box_cache
+        if c is not None and all(
+            c[0][j] == self.col_lb[j] and c[1][j] == self.col_ub[j] for j in idxs
+        ):
+            return c
+        lb = np.asarray(self.col_lb[: self.n_orig], dtype=np.float64)
+        ub = np.asarray(self.col_ub[: self.n_orig], dtype=np.float64)
+        lb.flags.writeable = False
+        ub.flags.writeable = False
+        self._orig_box_cache = (lb, ub)
+        return lb, ub
+
     # -- the recursive representation walk (bottom-up) ---------------------- #
     def rep(self, node: CNode) -> LinForm:
         cached = self._rep.get(id(node))
@@ -1949,23 +1975,23 @@ class _Builder:
         idxs = sorted(int(j) for j in var_support(node))
         if len(idxs) < 2 or any(j >= self.n_orig for j in idxs):
             return None
-        flat_lb = np.asarray(self.col_lb[: self.n_orig], dtype=np.float64)
-        flat_ub = np.asarray(self.col_ub[: self.n_orig], dtype=np.float64)
+        flat_lb, flat_ub = self._orig_box_arrays(idxs)
         lo = flat_lb[idxs]
         hi = flat_ub[idxs]
         if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))) or np.any(hi < lo):
             return None
 
+        # The shared arrays are read-only and replaced, never mutated, so identity
+        # means equality and the O(n_orig) comparison is needed only after a rebuild.
         cached = self._cbox_cache
-        if (
-            cached is not None
-            and np.array_equal(cached[0], flat_lb)
-            and np.array_equal(cached[1], flat_ub)
+        if cached is not None and (
+            (cached[0] is flat_lb and cached[1] is flat_ub)
+            or (np.array_equal(cached[0], flat_lb) and np.array_equal(cached[1], flat_ub))
         ):
             cbox = cached[2]
         else:
             cbox = _build_convexity_box(self.model, flat_lb, flat_ub)
-            self._cbox_cache = (flat_lb.copy(), flat_ub.copy(), cbox)
+            self._cbox_cache = (flat_lb, flat_ub, cbox)
         # Certify curvature: global DCP first (box-independent, cached), else the
         # sound box-restricted interval-Hessian PSD/NSD certificate (monotone-inherited
         # across sub-boxes, cached; abstains -> None).
@@ -3313,8 +3339,7 @@ def _try_finite_domain_trig_square_table(
     var_idx, arg_coeff = arg_items[0]
     if not (0 <= var_idx < ctx.n_orig):
         return False
-    flat_lb = np.asarray(ctx.col_lb[: ctx.n_orig], dtype=np.float64)
-    flat_ub = np.asarray(ctx.col_ub[: ctx.n_orig], dtype=np.float64)
+    flat_lb, flat_ub = ctx._orig_box_arrays((var_idx,))
     domain = _integer_domain_values(var_idx, _flat_variable_types(ctx.model), flat_lb, flat_ub)
     if domain is None:
         return False
