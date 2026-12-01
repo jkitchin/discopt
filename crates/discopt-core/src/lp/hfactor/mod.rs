@@ -31,6 +31,7 @@
 //! unchanged.
 
 pub mod replay;
+pub mod solve;
 #[cfg(test)]
 mod tests;
 

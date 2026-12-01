@@ -1222,8 +1222,19 @@ fails. Build time on the 85 real bases (15 reps, medians): port 24.9 ms total, H
 22.3 ms, feral refactor 93.8 ms; geomean port/HiGHS 1.09 (port repeat/port 1.16, the
 spread), feral/port 3.42 (4.19 on the 14 bases with m >= 5000).
 
-**Next steps.** (2) `ftranL`/`ftranU`/`btranL`/`btranU` with HiGHS's hyper-sparse paths
-and `HVector`, replayed bit-exact; (3) the Forrest-Tomlin update (`updateFT`,
+**Step 2, the solves: done, bit-exact.** `ftranCall`/`btranCall` with `ftranL`/`ftranU`/
+`btranL`/`btranU`, the hyper-sparse `solveHyper`, `ftranFT`/`btranFT` (no-ops until
+updates exist, but on the path with `HVector::tight`/`pack`) and `HVector`
+(`lp/hfactor/solve.rs`). Replayed with `hfactor_solve_replay` against HiGHS's
+`ftranCall`/`btranCall` on 96 nonsingular bases x 48 right-hand sides (unit vectors on
+both solve paths, basis columns, random sparse vectors with and without an index list,
+random 30%-dense ones): **4,608 cases, 0 differing** in count, index-list order, every
+value's bits or synthetic tick. Committed: `solves_are_bit_identical_to_highs` (88
+cases on two fixtures; forcing hyper-sparse FTRAN-L fails it) and
+`solves_invert_the_basis` (FTRAN of every basic column gives its unit vector, BTRAN rows
+of `B⁻¹` reproduce the identity against the columns: 76k entries, independent of HiGHS).
+
+**Next steps.** (3) the Forrest-Tomlin update (`updateFT`,
 `ftranFT`/`btranFT`), replayed over update sequences; (4) a `LinearSolver` backend over
 it in the dual simplex behind a flag -- where `buildFinish`'s permutation of
 `basic_index` meets the loop's slot-ordered basis -- bound-neutral checks, then a panel.

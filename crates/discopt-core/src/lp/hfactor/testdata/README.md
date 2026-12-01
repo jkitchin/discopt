@@ -14,3 +14,9 @@ written by a C++ harness that links `libhighs.a`: one fresh `HFactor`, `setup(m,
   row's entries removed from every column; `csched008_tiny`: one column scaled by
   1e-14. HiGHS reports rank deficiency 1 on each, so they cover
   `buildHandleRankDeficiency` / `buildMarkSingC`.
+
+`<name>.spec` / `<name>.solves` (the two `_root` bases): 44 FTRAN/BTRAN right-hand
+sides (unit vectors on both solve paths, basis columns, random sparse ones with and
+without an index list; seeded from the file name) and HiGHS's
+results from `HFactor::ftranCall` / `btranCall` after one build (`replay.rs`
+documents both formats).

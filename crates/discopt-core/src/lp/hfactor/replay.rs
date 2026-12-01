@@ -193,3 +193,135 @@ pub fn compare(
     c.ints(dump, "pivot_type", &codes);
     c
 }
+
+/// One solve case of a replay spec: `op density mode nnz (idx val)*` with `op` `F`
+/// (FTRAN) or `B` (BTRAN) and `mode` `I` (the index list is given) or `N` (`count = -1`).
+#[derive(Clone, Debug)]
+pub struct SolveCase {
+    /// `true` for FTRAN, `false` for BTRAN.
+    pub ftran: bool,
+    /// The expected result density handed to the solve.
+    pub density: f64,
+    /// Whether the right-hand side carries its index list.
+    pub indexed: bool,
+    /// The right-hand side's entries.
+    pub entries: Vec<(i32, f64)>,
+}
+
+/// Parse a solve spec (first token: the number of cases).
+pub fn parse_spec(text: &str) -> Vec<SolveCase> {
+    let mut tok = text.split_ascii_whitespace();
+    let mut next = || tok.next().expect("spec ended early");
+    let n: usize = next().parse().expect("case count");
+    (0..n)
+        .map(|_| {
+            let ftran = next() == "F";
+            let density: f64 = next().parse().expect("density");
+            let indexed = next() == "I";
+            let nnz: usize = next().parse().expect("nnz");
+            let entries = (0..nnz)
+                .map(|_| {
+                    let i: i32 = next().parse().expect("index");
+                    let v: f64 = next().parse().expect("value");
+                    (i, v)
+                })
+                .collect();
+            SolveCase {
+                ftran,
+                density,
+                indexed,
+                entries,
+            }
+        })
+        .collect()
+}
+
+/// A solve's result as the harness writes it: the count, the index list, the nonzeros
+/// of the array in index order, and the synthetic tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolveResult {
+    /// `HVector::count` after the solve.
+    pub count: i32,
+    /// The index list (`count` entries when `count >= 0`).
+    pub index: Vec<i32>,
+    /// Every nonzero of the array, as `(index, value bits)`.
+    pub nonzeros: Vec<(i32, u64)>,
+    /// The synthetic tick, as bits.
+    pub tick: u64,
+}
+
+/// Run every case of `spec` on the factor, the way the C++ harness does (one vector,
+/// cleared between cases).
+pub fn run_spec(f: &HFactor, spec: &[SolveCase]) -> Vec<SolveResult> {
+    let mut v = super::solve::HVector::new(f.num_row);
+    let mut out = Vec::with_capacity(spec.len());
+    for case in spec {
+        v.clear();
+        for (k, &(i, x)) in case.entries.iter().enumerate() {
+            v.array[i as usize] = x;
+            v.index[k] = i;
+        }
+        v.count = if case.indexed {
+            case.entries.len() as i32
+        } else {
+            -1
+        };
+        if case.ftran {
+            f.ftran_call(&mut v, case.density);
+        } else {
+            f.btran_call(&mut v, case.density);
+        }
+        let index = if v.count >= 0 {
+            v.index[..v.count as usize].to_vec()
+        } else {
+            Vec::new()
+        };
+        let nonzeros = v
+            .array
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x != 0.0)
+            .map(|(i, x)| (i as i32, x.to_bits()))
+            .collect();
+        out.push(SolveResult {
+            count: v.count,
+            index,
+            nonzeros,
+            tick: v.synthetic_tick.to_bits(),
+        });
+        v.count = -1;
+        v.clear();
+    }
+    out
+}
+
+/// Parse the C++ harness's solve output.
+pub fn parse_solve_output(text: &str) -> Vec<SolveResult> {
+    let mut tok = text.split_ascii_whitespace().peekable();
+    let mut out = Vec::new();
+    while tok.peek().is_some() {
+        assert_eq!(tok.next(), Some("count"));
+        let count: i32 = tok.next().unwrap().parse().unwrap();
+        assert_eq!(tok.next(), Some("tick"));
+        let tick: f64 = tok.next().unwrap().parse().unwrap();
+        let index = (0..count.max(0))
+            .map(|_| tok.next().unwrap().parse::<i32>().unwrap())
+            .collect();
+        assert_eq!(tok.next(), Some("nz"));
+        let nz: usize = tok.next().unwrap().parse().unwrap();
+        let nonzeros = (0..nz)
+            .map(|_| {
+                let i: i32 = tok.next().unwrap().parse().unwrap();
+                let x: f64 = tok.next().unwrap().parse().unwrap();
+                (i, x.to_bits())
+            })
+            .collect();
+        out.push(SolveResult {
+            count,
+            index,
+            nonzeros,
+            tick: tick.to_bits(),
+        });
+    }
+    out
+}

@@ -69,3 +69,89 @@ fn rebuilding_on_one_object_matches_a_fresh_build() {
     }
     assert_eq!(checked, 2);
 }
+
+/// FTRAN and BTRAN after a build equal HiGHS's on every case: the result count, the
+/// order of the index list, every nonzero's bits and the synthetic tick. The cases
+/// cover both the full-pass and the hyper-sparse solves, with and without an index list.
+#[test]
+fn solves_are_bit_identical_to_highs() {
+    use super::replay::{parse_solve_output, parse_spec, run_spec};
+    let mut cases = 0usize;
+    for name in ["csched008_root", "swath1_root"] {
+        let a = parse_basis(&fixture(name, "txt"));
+        let (f, _, def) = factor(&a);
+        assert_eq!(def, 0);
+        let spec = parse_spec(&fixture(name, "spec"));
+        let theirs = parse_solve_output(&fixture(name, "solves"));
+        let ours = run_spec(&f, &spec);
+        assert_eq!(ours.len(), theirs.len());
+        for (k, (o, h)) in ours.iter().zip(&theirs).enumerate() {
+            assert_eq!(o, h, "{name} case {k}");
+            cases += 1;
+        }
+    }
+    assert!(cases >= 80, "only {cases} solve cases compared");
+}
+
+/// FTRAN of each basis column gives the unit vector of the row it was pivoted on, and
+/// BTRAN of a unit vector gives a row of `B⁻¹` that reproduces it against the basis
+/// columns: the solves are the inverse of the built basis, independently of HiGHS.
+#[test]
+fn solves_invert_the_basis() {
+    use super::solve::HVector;
+    let a = parse_basis(&fixture("csched008_root", "txt"));
+    let (f, basic, def) = factor(&a);
+    assert_eq!(def, 0);
+    let m = a.num_row as usize;
+    let mut checked = 0usize;
+    let mut v = HVector::new(a.num_row);
+    for (row, &var) in basic.iter().enumerate() {
+        // FTRAN of the column of the variable pivoted on `row` is e_row.
+        v.clear();
+        let (s, e) = (
+            a.start[var as usize] as usize,
+            a.start[var as usize + 1] as usize,
+        );
+        for (k, idx) in (s..e).enumerate() {
+            v.array[a.index[idx] as usize] = a.value[idx];
+            v.index[k] = a.index[idx];
+        }
+        v.count = (e - s) as i32;
+        f.ftran_call(&mut v, 0.0);
+        for i in 0..m {
+            let want = if i == row { 1.0 } else { 0.0 };
+            assert!(
+                (v.array[i] - want).abs() < 1e-9,
+                "ftran col {var}: x[{i}] = {}",
+                v.array[i]
+            );
+            checked += 1;
+        }
+        v.count = -1;
+    }
+    // BTRAN of e_r gives y with y . B[:, basic[c]] = [c == r] for every position c.
+    for r in (0..m).step_by(7) {
+        v.clear();
+        v.array[r] = 1.0;
+        v.index[0] = r as i32;
+        v.count = 1;
+        f.btran_call(&mut v, 0.0);
+        for (c, &var) in basic.iter().enumerate() {
+            let (s, e) = (
+                a.start[var as usize] as usize,
+                a.start[var as usize + 1] as usize,
+            );
+            let dot: f64 = (s..e)
+                .map(|k| v.array[a.index[k] as usize] * a.value[k])
+                .sum();
+            let want = if c == r { 1.0 } else { 0.0 };
+            assert!(
+                (dot - want).abs() < 1e-9,
+                "btran e_{r} . col at {c} = {dot}"
+            );
+            checked += 1;
+        }
+        v.count = -1;
+    }
+    assert!(checked > 70_000, "only {checked} entries checked");
+}
