@@ -113,11 +113,13 @@ fn dense_retry(failed: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
 /// and unscales the returned `x` itself.
 pub fn solve_lp_scaled(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
     crate::profile::incr(crate::profile::Ctr::EntryDense);
-    let sol = Simplex::new(lp, b, opts).run();
-    if dense_retry_wanted(&sol) {
-        return dense_retry(sol, || Simplex::new(lp, b, opts).run());
-    }
-    sol
+    with_entry(PrimalEntry::Dense, || {
+        let sol = Simplex::new(lp, b, opts).run();
+        if dense_retry_wanted(&sol) {
+            return dense_retry(sol, || Simplex::new(lp, b, opts).run());
+        }
+        sol
+    })
 }
 
 /// Cold primal solve from an owned CSC matrix (already scaled by the caller, if at
@@ -147,7 +149,7 @@ pub fn solve_lp_cols(
     let mut sx0 = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
     sx0.no_expand = expand_suppressed_globally();
     BOUNDS_REFUSAL.set(false);
-    let mut sol = sx0.run();
+    let mut sol = with_entry(PrimalEntry::Cols, || sx0.run());
     let mut refused_on_bounds = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
         if dense_retry_wanted(&sol) {
@@ -172,7 +174,29 @@ pub fn solve_lp_cols(
     sol
 }
 
+/// Which primal entry point a solve came through, for the per-entry split of the
+/// bounds-audit refusals (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`). Instrumentation
+/// only: read by [`Simplex::assemble`] when it refuses on a bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimalEntry {
+    Other,
+    Dense,
+    Cols,
+    ColsWarm,
+}
+
+/// Run `f` with the primal entry tag set to `entry`, restoring the outer tag (a nested
+/// solve, e.g. a clean-up's fallback, keeps its own).
+fn with_entry<T>(entry: PrimalEntry, f: impl FnOnce() -> T) -> T {
+    let outer = PRIMAL_ENTRY.replace(entry);
+    let out = f();
+    PRIMAL_ENTRY.set(outer);
+    out
+}
+
 thread_local! {
+    static PRIMAL_ENTRY: std::cell::Cell<PrimalEntry> =
+        const { std::cell::Cell::new(PrimalEntry::Other) };
     /// Set by [`Simplex::assemble`] when its final audit downgrades an `Optimal` to
     /// `Numerical` because a column sits outside its box (#2236). Cleared and read
     /// by [`solve_lp_cols`] around its own `run`, so a nested solve cannot leak in.
@@ -404,12 +428,12 @@ pub fn solve_lp_cols_warm(
     // #85: cloned up front for a possible dense retry (see solve_lp_cols).
     let retry_cols = super::linsolve::density_route_retry_available().then(|| cols.clone());
     let s = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
-    let sol = match s.run_warm(start) {
+    let sol = with_entry(PrimalEntry::ColsWarm, || match s.run_warm(start) {
         Ok(sol) => sol,
         // Unusable warm basis → the genuine cold two-phase solve on the same
         // matrix (handed back so no clone / no stale state is reused).
         Err(cols_back) => Simplex::new_from_cols(cols_back, m, n, c, l, u, b, opts).run(),
-    };
+    });
     if let Some(cols2) = retry_cols {
         if dense_retry_wanted(&sol) {
             // Cold, never warm from `start`-derived state: after a numerical
@@ -3970,6 +3994,12 @@ impl<'a> Simplex<'a> {
                 // Bound excursion: refinement can't help — downgrade directly.
                 Feasibility::Bounds => {
                     crate::profile::incr(crate::profile::Ctr::LpAuditBoundsFail);
+                    crate::profile::incr(match PRIMAL_ENTRY.get() {
+                        PrimalEntry::Dense => crate::profile::Ctr::LpAuditBoundsFailDense,
+                        PrimalEntry::Cols => crate::profile::Ctr::LpAuditBoundsFailCols,
+                        PrimalEntry::ColsWarm => crate::profile::Ctr::LpAuditBoundsFailColsWarm,
+                        PrimalEntry::Other => crate::profile::Ctr::LpAuditBoundsFailOther,
+                    });
                     BOUNDS_REFUSAL.set(true);
                     // #956 T2' diagnostic (profiling-gated, so production pays
                     // nothing): re-test `assemble`'s standing claim that a bounds

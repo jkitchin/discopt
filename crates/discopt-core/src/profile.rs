@@ -1028,6 +1028,13 @@ counters!(
     EntryDense,
     EntryCols,
     EntryColsWarm,
+    // Bounds-audit refusals (`LpAuditBoundsFail`) split by the primal entry point
+    // the solve came through (`solve_lp_scaled`, `solve_lp_cols`,
+    // `solve_lp_cols_warm`, anything else).
+    LpAuditBoundsFailDense,
+    LpAuditBoundsFailCols,
+    LpAuditBoundsFailColsWarm,
+    LpAuditBoundsFailOther,
     // Root cut-loop accounting: rounds executed, and how many of them re-optimized
     // from the previous round's optimal basis instead of cold-solving the augmented
     // LP. Every round after the first must be warm; a gap between the two means the
