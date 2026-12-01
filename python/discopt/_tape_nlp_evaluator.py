@@ -1360,7 +1360,7 @@ class _HoleChain:
             ev = self._ev
             n = ev._n_variables
             args = ev._args_problem
-            ar, ac = args.jacobian_structure()
+            ar, ac = pounce_structure(args, "jacobian")
             av = np.asarray(args.jacobian(self.xv), dtype=np.float64)
             if ev._hole_dense:
                 jad = np.zeros((len(ev._hole_args), n))

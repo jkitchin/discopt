@@ -4757,7 +4757,7 @@ def _scan_selection_rows(
     Returns ``(group, is_packing)`` pairs. A packing row ``sum(binaries) <= 1``
     (#2396) is a selection group whose choices are its members *or none of them*.
     Only rows the SOS1 lowering (``_reformulate_sos``) marks
-    ``_sos1_selector_row`` qualify: there a selector only *permits* its member to
+    ``origin="sos1_selector"`` qualify: there a selector only *permits* its member to
     be nonzero, which is what justifies ranking "none" last. A general
     ``sum(z) <= 1`` row (a pick with a fixed cost, say) carries no such
     guarantee and stays in the residual search, as before. Without the SOS1 rows
@@ -4790,7 +4790,7 @@ def _scan_selection_rows(
         rows += [
             c
             for c in model._constraints
-            if getattr(c, "sense", None) == "<=" and getattr(c, "_sos1_selector_row", False)
+            if getattr(c, "sense", None) == "<=" and getattr(c, "origin", None) == "sos1_selector"
         ]
     for c in rows:
         sense = c.sense

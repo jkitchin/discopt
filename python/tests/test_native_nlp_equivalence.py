@@ -34,6 +34,7 @@ import pytest  # noqa: E402
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
 from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
+from discopt._tape_nlp_evaluator import pounce_structure  # noqa: E402
 from discopt.solvers import nlp_native as N  # noqa: E402
 
 # `slow`, not `unit`: these build a POUNCE native base directly, which creates a
@@ -63,7 +64,7 @@ def _instance_path(name: str) -> str:
 
 
 def _densify_jac(base, x):
-    r, c = base.jacobian_structure()
+    r, c = pounce_structure(base, "jacobian")
     v = base.jacobian(x)
     J = np.zeros((base.m, base.n))
     for rr, cc, vv in zip(r, c, v):
@@ -72,7 +73,7 @@ def _densify_jac(base, x):
 
 
 def _densify_hess(base, x, lam, of):
-    r, c = base.hessian_structure()
+    r, c = pounce_structure(base, "hessian")
     v = base.hessian(x, lam, of)
     H = np.zeros((base.n, base.n))
     for rr, cc, vv in zip(r, c, v):

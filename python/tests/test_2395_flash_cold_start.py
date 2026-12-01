@@ -176,8 +176,12 @@ def test_general_packing_rows_are_not_groups():
     assert groups == [([0, 1], False)], groups
     # ... while the SOS1 lowering marks its own selector row.
     lowered = _sos1_pair_model()
-    marked = [c for c in lowered._constraints if getattr(c, "_sos1_selector_row", False)]
+    marked = [c for c in lowered._constraints if c.origin == "sos1_selector"]
     assert len(marked) == 1 and marked[0].sense == "<="
+    # A declared field survives the copy path ``subject_to`` uses to name rows.
+    import dataclasses
+
+    assert dataclasses.replace(marked[0], name="renamed").origin == "sos1_selector"
 
 
 def test_packing_rows_over_general_integers_are_not_groups(monkeypatch):

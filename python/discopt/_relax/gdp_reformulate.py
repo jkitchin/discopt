@@ -4708,18 +4708,19 @@ def _reformulate_sos(
             sum_z = indicators[0]
             for i in range(1, n):
                 sum_z = sum_z + indicators[i]
-        selector_row = Constraint(
-            body=sum_z - _wrap(1.0),
-            sense="<=",
-            rhs=0.0,
-            name=f"_sos1_{sc.name}_sum" if sc.name else None,
+        # #2396: ``origin`` marks the row as an SOS1 selector row. A selector
+        # here only *permits* its member to be nonzero, which is what lets the
+        # one-hot configuration search treat the row as a selection group and
+        # rank "none" last; a general ``sum(z) <= 1`` row has no such guarantee.
+        new_cons.append(
+            Constraint(
+                body=sum_z - _wrap(1.0),
+                sense="<=",
+                rhs=0.0,
+                name=f"_sos1_{sc.name}_sum" if sc.name else None,
+                origin="sos1_selector",
+            )
         )
-        # #2396: mark the row as an SOS1 selector row. A selector here only
-        # *permits* its member to be nonzero, which is what lets the one-hot
-        # configuration search treat the row as a selection group and rank
-        # "none" last; a general ``sum(z) <= 1`` row carries no such guarantee.
-        selector_row._sos1_selector_row = True  # type: ignore[attr-defined]
-        new_cons.append(selector_row)
 
     elif sc.sos_type == 2:
         # sum(z_i) <= 2
