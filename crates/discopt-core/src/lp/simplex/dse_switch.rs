@@ -131,6 +131,12 @@ impl DseSwitch {
         update_density(row_dse, &mut self.row_dse_density);
     }
 
+    /// One row_ep result density outside an iteration (the initial exact-weight
+    /// BTRANs, `HEkk::computeDualSteepestEdgeWeight`).
+    pub(crate) fn record_row_ep_density(&mut self, row_ep: f64) {
+        update_density(row_ep, &mut self.row_ep_density);
+    }
+
     /// `HEkk::switchToDevex`, after `iterations` completed iterations of this solve on a
     /// problem with `num_tot` columns (structurals plus row slacks).
     pub(crate) fn switch_to_devex(

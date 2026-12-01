@@ -189,6 +189,8 @@ timed_phases!(
     // and the exact x_B / d refreshes (periodic and after each refactor).
     DualChuzr,
     DualBtran,
+    // `DISCOPT_LP_DUAL_DSE_EXACT_START`: the initial exact DSE weights (m BTRANs).
+    DualDseExactWeights,
     DualPrice,
     DualRatio,
     // #2225: the exact open-column Farkas check (`farkas_exact::farkas_exact_open`).
@@ -644,6 +646,10 @@ counters!(
     // denser than the loop's other solves) or on weight accuracy (`dse_switch.rs`).
     DualDseDevexSwitchCost,
     DualDseDevexSwitchAccuracy,
+    // `DISCOPT_LP_DUAL_DSE_EXACT_START`: non-logical DSE starts priced by exact
+    // weights, and those left to Devex as near optimal.
+    DualDseExactWeightStarts,
+    DualDseNearOptimalDevex,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.
