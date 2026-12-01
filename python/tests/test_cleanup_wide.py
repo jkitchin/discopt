@@ -4,7 +4,8 @@ The #2236 clean-up (``DISCOPT_LP_PRIMAL_DUAL_CLEANUP``, default ON) re-optimizes
 primal solve that the final audit refused on a bounds excursion with the dual simplex
 from the refused basis, and keeps the answer only when it is ``Optimal``, its point
 passes the audit and its value is certified. It ran only behind the cold
-``solve_lp_cols``. ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE`` (default OFF) runs it after the
+``solve_lp_cols``. ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE`` (default ON since its §5 panel,
+2026-12-01; ``=0`` opts out) runs it after the
 dense (``solve_lp_scaled``) and warm (``solve_lp_cols_warm``) entries too.
 
 Measured (census, in-repo corpus + MIPLIB population, 8 s, feral): the warm entry is

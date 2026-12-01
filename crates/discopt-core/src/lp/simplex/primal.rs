@@ -285,8 +285,8 @@ pub(crate) fn without_primal_dual_cleanup<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The parse table behind [`primal_dual_cleanup_enabled`]; garbage is refused.
-/// `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` (default OFF until its panel; `=1` opts in;
-/// read once; garbage is refused): run the #2236 dual clean-up after a bounds-audit
+/// `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` (**default ON** since its §5 panel, 2026-12-01;
+/// `=0` opts out; read once; garbage is refused): run the #2236 dual clean-up after a bounds-audit
 /// refusal on the **dense** (`solve_lp_scaled`) and **warm** (`solve_lp_cols_warm`)
 /// primal entries too, not only behind `solve_lp_cols`. Same clean-up, same
 /// acceptance (an `Optimal` warm dual whose point passes the audit and whose value is
@@ -297,7 +297,16 @@ pub(crate) fn without_primal_dual_cleanup<T>(f: impl FnOnce() -> T) -> T {
 /// same basis), whichever way the primal was entered. Measured on `e99d7bd` (census,
 /// in-repo corpus and the MIPLIB population, 8 s, `DISCOPT_PROFILE`): 4stufen 34
 /// bounds refusals against 1 clean-up attempt, bchoco06 36 against 6; the per-entry
-/// split (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`) says where the others come from.
+/// split (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`) says where the others come from:
+/// the warm entry 180 of 580, the dense one 0, the rest `solve_lp_cols_warm_only`
+/// (the primal clean-up behind the cost-perturbed dual, which falls back to its own
+/// route on a refusal and is left alone). With the flag the clean-up rescued 117
+/// solves instead of 51 (`Optimal` verdicts 8,267 -> 8,335).
+///
+/// **Graduated 2026-12-01** (§5, feral, 20 s): MIPLIB population 0 violations / 224
+/// solves, certified 14 = 14, bounds 97 -> 98, wall 2121 -> 2119 s; MINLP corpus (74 x
+/// 2) 0 problems / 296 solves, certified 114 = 114, uncertified bounds better/worse
+/// 4/0, geomean wall 1.003x. Row in `docs/dev/flag-retirement-audit.md`.
 pub(crate) fn primal_dual_cleanup_wide_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -306,8 +315,8 @@ pub(crate) fn primal_dual_cleanup_wide_enabled() -> bool {
             .unwrap_or_default()
             .trim()
         {
-            "" | "0" | "false" | "off" => false,
-            "1" | "true" | "on" => true,
+            "0" | "false" | "off" => false,
+            "" | "1" | "true" | "on" => true,
             other => panic!(
                 "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE={other:?} is not a recognized value; \
                  use 1/on or 0/off"
