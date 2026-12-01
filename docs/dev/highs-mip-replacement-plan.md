@@ -1188,3 +1188,43 @@ instances (lo10 s1, s2, s5, s6) still have no incumbent at 5,000 nodes. HiGHS fi
 of the 6 `enlight_hard` copies and proves all four Lights-Out optima (4,184-13,137 nodes); on
 generated Lights-Out its first incumbent came from the feasibility pump on 5 of 16, the one
 unported HiGHS primal component this measurement points to.
+
+### 8.17 The basis factorization: HiGHS's `HFactor`, ported (2026-12-01)
+
+**Where the root LP's time is now** (piperout-d27, root only, 120 s, Rust engine,
+`DISCOPT_PROFILE`): the root ran 114 s, 74,745 dual pivots at ~1.2 ms each. Of the
+dual loop's 90.8 s: refactorization 32.4 s (1,556 calls, 20.8 ms each), FTRAN 23.2 s,
+updates 12.9 s, CHUZR 6.0 s, BTRAN 4.8 s, LU update 3.7 s. Factor, solves and update are
+feral's, about two thirds of the loop.
+
+**Same basis, three factorizations.** `DISCOPT_LU_DUMP_DIR` (`linsolve.rs`,
+`maybe_dump_basis`) writes every Nth basis the simplex factors; `lu_bench` replays them
+through feral, and a C++ harness through HiGHS 1.15.1's `HFactor::build` (Release,
+`-O3`, in the session scratchpad: no run data in the repo). On 5 piperout-d27 bases (m =
+13.3-13.5k, 95% singleton-peelable, kernel 64-748): feral's in-place refactor
+1.91-5.36 ms against HiGHS 0.55-1.27 ms, 3.1-5.2x. Callgrind on one: 49% in feral's
+`markowitz_factor` (every singleton pivot runs through the general elimination step),
+~20% memset/malloc/memcpy, 6.7% `from_sparse_columns`.
+
+**Decision (owner, 2026-12-01): port `HFactor` into discopt** rather than restructure
+feral, so factor, solves and update come from one design (`lp/hfactor/`).
+
+**Step 1, the build: done, bit-exact.** `HFactor::setup` / `build` / `buildSimple` /
+`buildKernel` / rank-deficiency handling / `buildFinish`, translated statement by
+statement with `i32` indices. Checked with `hfactor_replay` against every array HiGHS
+produces (L, U, their row-wise copies, pivot order and record, permuted `basic_index`,
+statistics): **120 bases, 11,589,898 values, 0 mismatches** -- 85 real bases from 17
+MIPLIB instances' roots and 35 derived singular variants (24 rank-deficient). One
+mismatch class was found and fixed on the way: the port added the kernel's synthetic
+ticks on the singular return, which HiGHS does not. Committed regression:
+`lp::hfactor::tests` on 7 fixtures (`testdata/`, 268 KB), which a mutated search limit
+fails. Build time on the 85 real bases (15 reps, medians): port 24.9 ms total, HiGHS
+22.3 ms, feral refactor 93.8 ms; geomean port/HiGHS 1.09 (port repeat/port 1.16, the
+spread), feral/port 3.42 (4.19 on the 14 bases with m >= 5000).
+
+**Next steps.** (2) `ftranL`/`ftranU`/`btranL`/`btranU` with HiGHS's hyper-sparse paths
+and `HVector`, replayed bit-exact; (3) the Forrest-Tomlin update (`updateFT`,
+`ftranFT`/`btranFT`), replayed over update sequences; (4) a `LinearSolver` backend over
+it in the dual simplex behind a flag -- where `buildFinish`'s permutation of
+`basic_index` meets the loop's slot-ordered basis -- bound-neutral checks, then a panel.
+
