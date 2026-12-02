@@ -9078,21 +9078,30 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
 
     Returns ``(width, "")``; ``(None, reason)`` when the question does not
     apply (no objective, a variable the point carries no value for or a value of
-    the wrong shape); or ``(math.inf, reason)`` when the point is one the
-    objective's error cannot be bounded at: a non-finite coordinate, or an
-    enclosure that is unbounded. Callers treat ``None`` as "not measured", never
-    as "measured 0", and ``inf`` as "measured unbounded", never as "not
-    applicable". Anything else -- including a failure of the walk itself --
-    RAISES; the caller decides what a failed measurement means.
+    the wrong shape, an objective holding an atom the interval evaluator has no
+    rule for); or ``(math.inf, reason)`` when the point is one the objective's
+    error cannot be bounded at: a non-finite coordinate, or an enclosure that is
+    unbounded although every atom has a rule. Callers treat ``None`` as "not
+    measured", never as "measured 0", and ``inf`` as "measured unbounded", never
+    as "not applicable". Anything else -- including a failure of the walk
+    itself -- RAISES; the caller decides what a failed measurement means.
 
-    An unbounded enclosure at a point is not an evaluator limitation to be
-    excused (#2402). At a degenerate box every atom the evaluator supports has a
-    finite enclosure on its domain, so an unbounded one means an atom's argument
-    could not be shown to lie in that domain: the incumbent sits just past a
-    domain edge (``xlogx(1 - y)`` at ``y = 1 + 4.8e-13``), or cancellation in the
-    argument leaves its sign undecided (``log(1 + ((A + x*y)/q - A/q))`` at
-    ``A = 2**54``). Either way the objective at the incumbent is not resolved to
-    any tolerance, which is the condition the guard exists to detect.
+    The evaluator returns ``[-inf, inf]`` for two reasons, and they mean
+    different things (#2402). An atom it has NO RULE for (an opaque
+    ``dm.custom`` callable, a variable exponent) says nothing about the point:
+    the check does not apply, as before. An atom that HAS a rule is enclosed
+    finitely at a point inside its domain, so an unbounded enclosure with no
+    no-rule atom means some argument could not be shown to lie in its domain:
+    the incumbent sits just past a domain edge (``xlogx(1 - y)`` at
+    ``y = 1 + 4.8e-13``), or cancellation leaves the argument's sign undecided
+    (``log(1 + ((A + x*y)/q - A/q))`` at ``A = 2**54``). Either way the objective
+    at the incumbent is not resolved to any tolerance, which is what the guard
+    exists to detect. Until #2402 both were reported as "not applicable", and a
+    certificate 0.4375 above a feasible point was kept.
+
+    When an objective holds a no-rule atom AND an argument outside its domain,
+    the no-rule answer wins and the certificate is kept; the guard can only
+    measure what the evaluator can enclose.
 
     The walk recurses once per DAG level, so an objective accumulated in a Python
     loop (``f = f + term``) is as deep as it has terms. It runs on the large-stack
@@ -9105,7 +9114,7 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
         return None, "no objective"
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_ad import _expr_node_count_capped, _stack_depth
-    from discopt._relax.convexity.interval_eval import evaluate_interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
     from discopt._relax.convexity.rules import _run_with_deep_recursion
 
     box: dict = {}
@@ -9120,12 +9129,16 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
         box[v] = Interval.point(val.reshape(v.shape))
     expr = model._objective_expression()  # builder objectives too (#1609)
     n_nodes = _expr_node_count_capped(expr, 10**7)
-    enc = _run_with_deep_recursion(
-        lambda: evaluate_interval(expr, model, box),
+    enc, no_rule = _run_with_deep_recursion(
+        lambda: evaluate_interval_traced(expr, model, box),
         depth_need=_stack_depth() + _EVAL_ERROR_FRAMES_PER_NODE * n_nodes + 200,
     )
     width = float(np.max(np.asarray(enc.hi, dtype=np.float64) - enc.lo))
     if not np.isfinite(width):
+        if no_rule:
+            return None, (
+                f"the interval evaluator has no rule for an atom of the objective ({no_rule[0]})"
+            )
         return math.inf, (
             "the interval enclosure of the objective at the point is unbounded (an "
             "atom's argument is not provably inside its domain there)"

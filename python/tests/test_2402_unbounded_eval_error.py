@@ -6,7 +6,9 @@ enclosure was unbounded it returned ``None`` ("not applicable"), and
 ``_withhold_unresolved_objective_certificate`` kept the certificate. An unbounded
 enclosure at a point means an atom's argument could not be shown to lie in its
 domain there, so the objective is not resolved to any tolerance: the guard now
-withdraws the certificate.
+withdraws the certificate. An unbounded enclosure that comes from an atom the
+evaluator has NO RULE for (an opaque ``dm.custom`` callable, a variable exponent)
+says nothing about the point and still keeps the certificate, as before.
 
 Measured on ``main`` at 595e5fc (the issue's first reproducer): ``optimal``,
 ``gap_certified=True``, ``bound = -15.75`` while the feasible point
@@ -130,3 +132,39 @@ def test_closed_domain_edge_keeps_its_certificate():
     r = _certified(EXACT_AT_FEASIBLE, EXACT_AT_FEASIBLE, pt)
     _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
     assert r.gap_certified and r.bound == EXACT_AT_FEASIBLE
+
+
+def test_no_rule_atom_is_not_applicable_and_keeps_the_certificate():
+    """An atom the evaluator has no rule for says nothing about the point: the
+    check does not apply, and says so (the #1551 behaviour, kept)."""
+    m = dm.Model("customcall")
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    m.minimize(dm.custom(lambda v: v * v, name="sq")(x))
+    pt = {"x": np.array(0.0)}
+    err, reason = _objective_evaluation_error(m, pt)
+    assert err is None and "no rule" in reason
+    r = _certified(0.0, 0.0, pt)
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert r.gap_certified and r.bound == 0.0
+    assert "no rule" in r.solver_stats["certificate/objective_eval_error_skipped"]
+
+
+def test_variable_exponent_is_a_no_rule_atom():
+    m = dm.Model("pow")
+    y = m.continuous("y", lb=-8.0, ub=-1.0)
+    m.minimize(dm.log10(10.0**y))
+    err, reason = _objective_evaluation_error(m, {"y": np.array(-4.0)})
+    assert err is None and "variable exponent" in reason
+
+
+def test_trace_separates_no_rule_from_domain():
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
+
+    m = dm.Model("t")
+    y = m.continuous("y", lb=-8.0, ub=-1.0)
+    box = {y: Interval.point(np.array(-4.0))}
+    enc, trace = evaluate_interval_traced(dm.log(y), m, box)  # domain: log(-4)
+    assert not np.isfinite(float(enc.lo)) and trace == []
+    enc, trace = evaluate_interval_traced(10.0**y, m, box)  # no rule
+    assert not np.isfinite(float(enc.lo)) and trace == ["power with a variable exponent"]

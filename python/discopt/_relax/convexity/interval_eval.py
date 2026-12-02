@@ -20,6 +20,7 @@ Neumaier (1990), *Interval Methods for Systems of Equations*.
 
 from __future__ import annotations
 
+import contextvars
 import math
 from typing import Optional, Sequence, Union
 
@@ -85,6 +86,44 @@ def evaluate_interval(
     if _cache is None:
         _cache = {}
     return _eval(expr, model, box or {}, _cache)
+
+
+#: The list :func:`_no_rule` appends to while :func:`evaluate_interval_traced` runs.
+_NO_RULE_TRACE: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_NO_RULE_TRACE", default=None
+)
+
+
+def evaluate_interval_traced(
+    expr: Expression, model: Optional[Model], box: Optional[dict] = None
+) -> tuple[Interval, list[str]]:
+    """:func:`evaluate_interval`, plus the atoms it had NO RULE for (#2402).
+
+    ``[-inf, inf]`` is returned for two different reasons: an atom this
+    evaluator has no enclosure rule for (an opaque callable, a matrix product of
+    an unsupported form), and an atom whose argument is not provably inside its
+    domain (``log`` of an interval reaching 0, ``xlogx`` of one dipping below 0).
+    The first is a limitation of the evaluator; the second is a fact about the
+    box. The #1551 guard must tell them apart: at a degenerate box only the
+    second says the expression is unresolved there. The returned list names
+    every node that took a no-rule fallback; it is empty when every
+    unboundedness came from a domain.
+    """
+    trace: list[str] = []
+    token = _NO_RULE_TRACE.set(trace)
+    try:
+        enc = evaluate_interval(expr, model, box)
+    finally:
+        _NO_RULE_TRACE.reset(token)
+    return enc, trace
+
+
+def _no_rule(shape, what: str) -> Interval:
+    """``[-inf, inf]`` because this evaluator has no rule for ``what`` (#2402)."""
+    trace = _NO_RULE_TRACE.get()
+    if trace is not None:
+        trace.append(what)
+    return _unbounded(shape)
 
 
 def param_box_key(name: str) -> tuple[str, str]:
@@ -241,7 +280,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
             return -child
         if expr.op == "abs":
             return iv.absolute(child)
-        return _unbounded(child.lo.shape)
+        return _no_rule(child.lo.shape, f"unary {expr.op!r}")
 
     # --- Binary ops -------------------------------------------------
     if isinstance(expr, BinaryOp):
@@ -257,7 +296,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
             return left / right
         if expr.op == "**":
             return _eval_power(expr, left, right)
-        return _unbounded(_broadcast_shape(left.lo.shape, right.lo.shape))
+        return _no_rule(_broadcast_shape(left.lo.shape, right.lo.shape), f"binary {expr.op!r}")
 
     # --- Function calls --------------------------------------------
     if isinstance(expr, FunctionCall):
@@ -318,7 +357,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
     if isinstance(expr, MatMulExpression):
         return _eval_matmul(expr, model, box, cache)
 
-    return _unbounded(())
+    return _no_rule((), type(expr).__name__)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -657,10 +696,11 @@ def _unbounded(shape) -> Interval:
 
 def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     """Handle ``base ** exponent`` — constant exponent only for v1."""
-    # Require a concrete scalar exponent so we know whether integer or
-    # fractional rules apply.
     if not isinstance(expr.right, (Constant, Parameter)):
-        return _unbounded(_broadcast_shape(left.lo.shape, right.lo.shape))
+        # A variable exponent has no rule (constant exponents only for v1).
+        return _no_rule(
+            _broadcast_shape(left.lo.shape, right.lo.shape), "power with a variable exponent"
+        )
     if isinstance(expr.right, Parameter) and not np.array_equal(right.lo, right.hi):
         # A Parameter ranged by the box (:func:`param_box_key`): the exponent is
         # the interval ``right``, not ``expr.right.value``. Reading the value
@@ -674,7 +714,7 @@ def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     # or a ranged one whose box interval is degenerate.
     raw = np.asarray(right.lo if isinstance(expr.right, Parameter) else expr.right.value)
     if raw.ndim != 0:
-        return _unbounded(_broadcast_shape(left.lo.shape, raw.shape))
+        return _no_rule(_broadcast_shape(left.lo.shape, raw.shape), "power with an array exponent")
     n = float(raw)
     n_int = int(n)
     # Exact only (#2191): ``x**2.0000001`` is not ``x**2``; a near-integer
@@ -694,7 +734,7 @@ def _eval_function_call(
     expr: FunctionCall, model: Optional[Model], box: dict, cache: dict
 ) -> Interval:
     if not expr.args:
-        return _unbounded(())
+        return _no_rule((), f"function {expr.func_name!r} with no arguments")
     args = [_eval(a, model, box, cache) for a in expr.args]
 
     if expr.func_name == "max" and len(args) >= 2:
@@ -739,7 +779,9 @@ def _eval_function_call(
         return _matrix_norm_interval("norm2", Interval(lo_m, hi_m))
 
     if len(args) != 1:
-        return _unbounded(_broadcast_shape(*(a.lo.shape for a in args)))
+        return _no_rule(
+            _broadcast_shape(*(a.lo.shape for a in args)), f"function {expr.func_name!r}"
+        )
 
     arg = args[0]
     name = expr.func_name
@@ -812,7 +854,7 @@ def _eval_function_call(
     # Unsupported atoms return an unbounded enclosure; the certificate
     # will refuse to prove convexity for expressions that hit this
     # path, preserving soundness.
-    return _unbounded(arg.lo.shape)
+    return _no_rule(arg.lo.shape, f"function {name!r}")
 
 
 def _prod_interval(arg: Interval) -> Interval:
@@ -1086,7 +1128,7 @@ def _eval_matmul(
     # ``(c @ M)[0]`` raised ``IndexError: array is 0-dimensional`` in the root
     # relaxation build. Unbounded in either shape is the same enclosure, so this
     # part is bound-neutral and is not behind the flag.
-    return _unbounded(out_shape)
+    return _no_rule(out_shape, "matrix product of this form")
 
 
 def _matmul_enclosure_enabled() -> bool:
