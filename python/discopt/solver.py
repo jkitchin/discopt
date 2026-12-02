@@ -27422,7 +27422,9 @@ def _exact_free_repair_bound(
     body and a row with two finite sides is affine). A row is an unknown ``delta_r``
     when it allows either sign or already carries a multiplier.
 
-    *Curvature supports* (needs ``probe``). A column held stationary by curvature
+    *Curvature supports* (needs ``probe``; a probe returns ``None`` for a point
+    outside the #2388 proof region, and that support is not used). A column held
+    stationary by curvature
     rather than by a row (``-log x`` in the objective) has no row to cancel its
     slope; arki0011 has 585 such columns sharing 459 rows, and 130 with no
     adjustable row at all. ``L_r`` is convex, so with tangents ``T_k`` of ``L_r``
@@ -27598,7 +27600,11 @@ def _exact_free_repair_bound(
                     break
                 s_k = s.copy()
                 s_k[j] = sj
-                f_k, c_k, gf_k, jac_k = probe(s_k)
+                probed = probe(s_k)
+                if probed is None:
+                    h *= 0.125  # outside the proof region: retry closer to s
+                    continue
+                f_k, c_k, gf_k, jac_k = probed
                 gf_k = np.asarray(gf_k, dtype=np.float64).ravel()
                 c_k = np.asarray(c_k, dtype=np.float64).ravel()
                 if np.isfinite(f_k) and np.all(np.isfinite(c_k)) and np.all(np.isfinite(gf_k)):
@@ -28971,7 +28977,13 @@ def _rigorous_bound_parts(
         return b_s, f_s, c_s
 
     def _probe(p: np.ndarray):
-        """(f, c, grad f, Jacobian) at ``p``: a curvature support for the repair."""
+        """(f, c, grad f, Jacobian) at ``p``: a curvature support for the repair, or
+        ``None`` when ``p`` lies outside the region the convexity proof covers
+        (#2388): a tangent anchored there is not a valid underestimator, so the
+        repair must not use it, exactly as the support loop below skips one."""
+        region_p = _CERT_PROOF_REGION.get()
+        if region_p is not None and not region_p.contains(np.asarray(p, dtype=np.float64)):
+            return None
         return (
             float(evaluator.evaluate_objective(p)),
             np.asarray(evaluator.evaluate_constraints(p), dtype=np.float64),

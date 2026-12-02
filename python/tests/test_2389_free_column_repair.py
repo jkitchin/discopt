@@ -393,3 +393,41 @@ def test_polish_resolve_plumbing(monkeypatch):
     seen["reply"] = _Certified()
     out = S._convex_polish_resolve(m, withheld, 60.0, None, t0, "pounce", 1e-6)
     assert out is seen["reply"] and out.convex_fast_path is True
+
+
+def test_curvature_supports_respect_the_termwise_proof_region():
+    """#2388 records the region a convexity proof holds on, and a tangent anchored
+    outside it is not a valid underestimator. The repair's curvature supports are
+    anchors too: with a region that contains the base point and nothing else, the
+    curvature-held family must not use a single support (so it declines), while
+    with no region it certifies."""
+    m, opt, x, lam = _curved(0.7, 0.1, 0.1, 0.3)
+    x = x + np.array([0.0, 3e-13, -2e-13])
+    ev = S._make_evaluator(m)
+    cl, cu = (np.asarray(v, dtype=np.float64) for v in S._infer_constraint_bounds(m, ev))
+    n = ev.n_variables
+    cons = np.asarray(ev.evaluate_constraints(x), dtype=np.float64)
+    grad = np.asarray(ev.evaluate_gradient(x), dtype=np.float64)
+    box = (np.full(n, -np.inf), np.full(n, np.inf))
+    f_x = float(ev.evaluate_objective(x))
+
+    class _OnlyBase:
+        lo, hi = box
+
+        def __init__(self):
+            self.asked = 0
+
+        def contains(self, p):
+            self.asked += 1
+            return bool(np.array_equal(np.asarray(p, dtype=np.float64), x))
+
+    free, _, _ = S._rigorous_bound_parts(ev, x, lam, cons, grad, *box, cl, cu, f_x, [])
+    assert np.isfinite(free) and free <= opt + 1e-12, (free, opt)
+    region = _OnlyBase()
+    token = S._CERT_PROOF_REGION.set(region)
+    try:
+        held, _, _ = S._rigorous_bound_parts(ev, x, lam, cons, grad, *box, cl, cu, f_x, [])
+    finally:
+        S._CERT_PROOF_REGION.reset(token)
+    assert region.asked > 0  # the probe consulted the region
+    assert held == -np.inf, held
