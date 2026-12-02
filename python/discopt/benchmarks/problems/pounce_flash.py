@@ -1355,9 +1355,97 @@ def solve_flash_temperature(
             error = f"{type(exc).__name__}: {exc}"
 
         result = Failed()
-    return FlashSolve(
-        problem, result, _comparison_record(problem, method, result), warm_start_accepted
-    )
+    record = _comparison_record(problem, method, result)
+    record["start"] = _record_start(seed, method, warm_start_accepted)
+    return FlashSolve(problem, result, record, warm_start_accepted)
+
+
+PounceStart = Optional[Literal["pounce", "oracle"]]
+
+
+def _record_start(
+    seed: Optional[FlashPoint], method: Method, warm_start_accepted: bool
+) -> PounceStart:
+    """Which point a solve started from: ``"pounce"``, ``"oracle"`` or ``None``.
+
+    ``pounce-flash-results/3`` (jkitchin/pounce#1282) requires every comparison
+    record to say whether it was started from POUNCE's point.  Scholtes always
+    starts from the problem's seed; an exact method starts from it only when
+    :func:`accepted_exact_warm_start` accepted it.  ``"oracle"`` marks a solve
+    seeded from the oracle because no POUNCE point was given: v3 has no value for
+    that, so :func:`augment_pounce_artifact` refuses such a record rather than
+    mislabel it.
+    """
+    if method != "scholtes" and not warm_start_accepted:
+        return None
+    return "pounce" if seed is not None else "oracle"
+
+
+FLASH_RESULTS_SCHEMA = "pounce-flash-results/3"
+_INPUT_SCHEMAS = ("pounce-flash-results/1", "pounce-flash-results/2", FLASH_RESULTS_SCHEMA)
+_HARDWARE_FIELDS = ("cpu_count", "machine", "system", "python")
+
+
+def _cells(rows: list[dict[str, Any]], methods: tuple[str, ...], label: str) -> list[float]:
+    temperatures = sorted({float(row["temperature_k"]) for row in rows})
+    expected = {(temperature, method) for temperature in temperatures for method in methods}
+    actual = {(float(row["temperature_k"]), str(row["method"])) for row in rows}
+    if actual != expected or len(rows) != len(expected):
+        raise ValueError(f"{label} records must contain each {'/'.join(methods)} cell exactly once")
+    return temperatures
+
+
+def cold_arm(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    time_limit: float,
+    hardware: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The unseeded exact arm (#2395) as a v3 ``comparison.cold`` block.
+
+    Each record is a GDP or SOS1 cell solved with ``warm_start=False``.  Every
+    cell is kept: a timeout is a ``failed`` cell, never dropped.  The block states
+    the time limit and hardware the result is claimed for, as v3 requires of a
+    complete arm.  Pass it to :func:`augment_pounce_artifact`.
+    """
+    if not math.isfinite(time_limit) or time_limit <= 0.0:
+        raise ValueError("time_limit must be finite and positive")
+    missing = [name for name in _HARDWARE_FIELDS if hardware.get(name) in (None, "")]
+    if missing:
+        raise ValueError(f"hardware is missing {', '.join(missing)}")
+    rows = [copy.deepcopy(dict(row)) for row in records]
+    temperatures = _cells(rows, ("gdp", "sos1"), "cold-arm")
+    for row in rows:
+        cell = f"T={row['temperature_k']:g} {row['method']}"
+        if row.get("start", "missing") is not None:
+            raise ValueError(
+                f"cold cell {cell} was started from a point (start={row.get('start')!r})"
+            )
+        if row.get("state") not in ("certified", "failed"):
+            raise ValueError(f"cold cell {cell} has state {row.get('state')!r}")
+    return {
+        "state": "complete",
+        "discopt_issue": "jkitchin/discopt#2395",
+        "time_limit_s": float(time_limit),
+        "hardware": dict(hardware),
+        "temperatures_k": temperatures,
+        "methods": ["gdp", "sos1"],
+        "records": rows,
+        "reason": None,
+    }
+
+
+def _cold_not_run(reason: str) -> dict[str, Any]:
+    return {
+        "state": "not_run",
+        "discopt_issue": "jkitchin/discopt#2395",
+        "time_limit_s": None,
+        "hardware": None,
+        "temperatures_k": [],
+        "methods": ["gdp", "sos1"],
+        "records": [],
+        "reason": reason,
+    }
 
 
 def augment_pounce_artifact(
@@ -1366,22 +1454,41 @@ def augment_pounce_artifact(
     *,
     discopt_commit: str,
     discopt_version: Optional[str] = None,
+    cold: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Add or replace DiscOpt comparison records in a real POUNCE artifact."""
-    if pounce_artifact.get("schema") not in ("pounce-flash-results/1", "pounce-flash-results/2"):
-        raise ValueError("input must be a real pounce-flash-results/1 or /2 artifact")
+    """Add or replace DiscOpt comparison records in a real POUNCE artifact.
+
+    The output is ``pounce-flash-results/3``.  ``records`` is the seeded arm
+    (GDP, SOS1 and Scholtes at each temperature), each carrying ``start``.
+    ``cold`` is the unseeded exact arm from :func:`cold_arm`; without it the
+    artifact records the cold arm as ``not_run`` with a reason.  This function
+    enforces the producer obligations v3 states but Draft 7 cannot express: one
+    cell per (temperature, method) in each arm, and cold temperatures drawn from
+    the seeded arm's.
+    """
+    if pounce_artifact.get("schema") not in _INPUT_SCHEMAS:
+        raise ValueError("input must be a real pounce-flash-results/1, /2 or /3 artifact")
     if len(discopt_commit) < 7:
         raise ValueError("discopt_commit must identify the exact repository revision")
     rows = [copy.deepcopy(dict(row)) for row in records]
     methods = ("gdp", "sos1", "scholtes")
-    temperatures = sorted({float(row["temperature_k"]) for row in rows})
-    expected = {(temperature, method) for temperature in temperatures for method in methods}
-    actual = {(float(row["temperature_k"]), str(row["method"])) for row in rows}
-    if actual != expected or len(rows) != len(expected):
-        raise ValueError("comparison records must contain each GDP/SOS1/Scholtes cell exactly once")
+    temperatures = _cells(rows, methods, "comparison")
+    for row in rows:
+        if "start" not in row or row["start"] not in ("pounce", None):
+            raise ValueError(
+                f"comparison cell T={row['temperature_k']:g} {row['method']} has "
+                f"start={row.get('start', '<missing>')!r}; v3 admits only 'pounce' or null"
+            )
+    if cold is None:
+        cold_block = _cold_not_run("the unseeded exact arm was not run (runner --cold)")
+    else:
+        cold_block = copy.deepcopy(dict(cold))
+        outside = sorted(set(cold_block["temperatures_k"]) - set(temperatures))
+        if outside:
+            raise ValueError(f"cold temperatures {outside} are not in the seeded comparison")
 
     artifact = copy.deepcopy(dict(pounce_artifact))
-    artifact["schema"] = "pounce-flash-results/2"
+    artifact["schema"] = FLASH_RESULTS_SCHEMA
     repository = artifact["stamp"]["repositories"]["discopt"]
     repository.update(
         present=True,
@@ -1397,87 +1504,24 @@ def augment_pounce_artifact(
         "methods": list(methods),
         "records": rows,
         "reason": None,
+        "cold": cold_block,
     }
     return artifact
 
 
-COLD_ARM_SCHEMA = "discopt-flash-cold-arm/1"
+def _packaged_schema() -> Any:
+    return resources.files("pounce.examples").joinpath("flash_results_v3.schema.json")
 
 
-def cold_arm_artifact(
-    records: Iterable[Mapping[str, Any]],
-    *,
-    discopt_commit: str,
-    time_limit: float,
-    hardware: Mapping[str, Any],
-    pounce_artifact: Optional[Mapping[str, Any]] = None,
-    discopt_version: Optional[str] = None,
-) -> dict[str, Any]:
-    """The unseeded exact arm (#2395), kept beside the seeded v2 artifact.
-
-    POUNCE's ``pounce-flash-results/2`` schema closes ``comparison`` and every
-    record (``additionalProperties: false``), so the cold arm cannot sit inside
-    it without a POUNCE schema change.  This companion carries the same
-    ``comparisonRecord`` cells (validated against that definition by
-    :func:`validate_cold_arm_artifact`) for the GDP and SOS1 methods, each solved
-    with no incumbent hint, together with the budget and hardware the claim is
-    stated for.
-    """
-    if len(discopt_commit) < 7:
-        raise ValueError("discopt_commit must identify the exact repository revision")
-    rows = [copy.deepcopy(dict(row)) for row in records]
-    methods = ("gdp", "sos1")
-    temperatures = sorted({float(row["temperature_k"]) for row in rows})
-    expected = {(temperature, method) for temperature in temperatures for method in methods}
-    actual = {(float(row["temperature_k"]), str(row["method"])) for row in rows}
-    if actual != expected or len(rows) != len(expected):
-        raise ValueError("cold-arm records must contain each GDP/SOS1 cell exactly once")
-    pounce_commit = None
-    if pounce_artifact is not None:
-        pounce_commit = pounce_artifact["stamp"]["repositories"]["pounce"].get("commit")
-    return {
-        "schema": COLD_ARM_SCHEMA,
-        "discopt_issue": "jkitchin/discopt#2395",
-        "seeded": False,
-        "discopt": {
-            "version": discopt_version or importlib.metadata.version("discopt"),
-            "commit": discopt_commit,
-        },
-        "pounce_commit": pounce_commit,
-        "time_limit_s": float(time_limit),
-        "hardware": dict(hardware),
-        "temperatures_k": temperatures,
-        "methods": list(methods),
-        "records": rows,
-    }
-
-
-def validate_cold_arm_artifact(
-    artifact: Mapping[str, Any], schema_path: Optional[str | Path] = None
-) -> None:
-    """Validate a cold arm: its envelope, and each record against POUNCE's v2 cell."""
-    try:
-        import jsonschema
-    except ImportError as exc:  # pragma: no cover - benchmark environment concern
-        raise RuntimeError(
-            "artifact validation requires the optional 'jsonschema' package"
-        ) from exc
-    if artifact.get("schema") != COLD_ARM_SCHEMA or artifact.get("seeded") is not False:
-        raise ValueError(f"not an unseeded {COLD_ARM_SCHEMA} artifact")
-    schema = _load_v2_schema(schema_path)
-    cell = {"$ref": "#/definitions/comparisonRecord", "definitions": schema["definitions"]}
-    validator = jsonschema.Draft7Validator(cell)
-    for row in artifact["records"]:
-        validator.validate(dict(row))
-
-
-def _load_v2_schema(schema_path: Optional[str | Path]) -> dict[str, Any]:
+def _load_schema(schema_path: Optional[str | Path]) -> dict[str, Any]:
     if schema_path is None:
-        candidate = resources.files("pounce.examples").joinpath("flash_results_v2.schema.json")
+        candidate = _packaged_schema()
         if not candidate.is_file():
+            # POUNCE 0.19.0 and earlier ship only v1/v2.  Refuse rather than fall
+            # back: a v2 artifact cannot say which records were seeded (#2395).
             raise FileNotFoundError(
-                "POUNCE does not ship flash_results_v2.schema.json; install a release "
-                "containing jkitchin/pounce#972 or pass schema_path explicitly"
+                "POUNCE does not ship flash_results_v3.schema.json; install a POUNCE "
+                "containing jkitchin/pounce#1282 or pass schema_path explicitly"
             )
         with candidate.open("r", encoding="utf-8") as handle:
             loaded: dict[str, Any] = json.load(handle)
@@ -1490,21 +1534,21 @@ def _load_v2_schema(schema_path: Optional[str | Path]) -> dict[str, Any]:
 def validate_comparison_artifact(
     artifact: Mapping[str, Any], schema_path: Optional[str | Path] = None
 ) -> None:
-    """Validate against POUNCE's packaged version-2 JSON Schema."""
+    """Validate against POUNCE's packaged version-3 JSON Schema."""
     try:
         import jsonschema
     except ImportError as exc:  # pragma: no cover - benchmark environment concern
         raise RuntimeError(
             "artifact validation requires the optional 'jsonschema' package"
         ) from exc
-    schema = _load_v2_schema(schema_path)
+    schema = _load_schema(schema_path)
     jsonschema.Draft7Validator(schema).validate(dict(artifact))
 
 
 __all__ = [
-    "COLD_ARM_SCHEMA",
     "COMPARISON_TOLERANCE",
     "DISCRIMINANT_GUARD",
+    "FLASH_RESULTS_SCHEMA",
     "FULL_TEMPERATURES",
     "FlashPoint",
     "FlashProblem",
@@ -1514,14 +1558,13 @@ __all__ = [
     "augment_pounce_artifact",
     "RootBoxes",
     "build_pounce_flash",
-    "cold_arm_artifact",
+    "cold_arm",
     "comparison_record_failures",
     "oracle_point",
     "pounce_seed",
     "root_enclosures",
     "solve_flash_temperature",
     "source_residuals",
-    "validate_cold_arm_artifact",
     "validate_comparison_artifact",
     "validate_oracle_equivalence",
 ]

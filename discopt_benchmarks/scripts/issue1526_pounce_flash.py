@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build the shared POUNCE/DiscOpt Gate-1 flash comparison artifact.
 
-The input is a real ``pounce-flash-results/1`` or ``/2`` file emitted by POUNCE's
-full harness.  This script preserves that evidence, replaces the reduced DiscOpt
-comparison, validates the result against POUNCE's packaged version-2 schema,
-and writes one ``pounce-flash-results/2`` file.
+The input is a real ``pounce-flash-results/1``, ``/2`` or ``/3`` file emitted by
+POUNCE's full harness.  This script preserves that evidence, replaces the reduced
+DiscOpt comparison, validates the result against POUNCE's packaged version-3
+schema (jkitchin/pounce#1282), and writes one ``pounce-flash-results/3`` file.
 
-With ``--cold OUT`` it also runs the exact GDP/SOS1 arms *unseeded* (#2395) and
-writes them to ``OUT`` as a companion ``discopt-flash-cold-arm/1`` file: POUNCE's v2
-schema closes its records, so the cold arm cannot be stored inside the v2 file.
+Every seeded record says it started from POUNCE's point (``start``).  With
+``--cold`` the exact GDP/SOS1 arms are also run *unseeded* (#2395) and stored in
+the same file as ``comparison.cold``, stamped with the time limit and hardware;
+without it the cold arm is recorded as ``not_run``.
 """
 
 from __future__ import annotations
@@ -24,11 +25,10 @@ from discopt.benchmarks.problems.pounce_flash import (
     FULL_TEMPERATURES,
     SMOKE_TEMPERATURES,
     augment_pounce_artifact,
-    cold_arm_artifact,
+    cold_arm,
     comparison_record_failures,
     pounce_seed,
     solve_flash_temperature,
-    validate_cold_arm_artifact,
     validate_comparison_artifact,
 )
 
@@ -57,13 +57,12 @@ def main() -> int:
         "--schema",
         type=Path,
         default=None,
-        help="explicit POUNCE v2 schema (default: packaged resource)",
+        help="explicit POUNCE v3 schema (default: packaged resource)",
     )
     parser.add_argument(
         "--cold",
-        type=Path,
-        default=None,
-        help="also run GDP/SOS1 unseeded and write the cold arm here (#2395)",
+        action="store_true",
+        help="also run GDP/SOS1 unseeded and record them as comparison.cold (#2395)",
     )
     parser.add_argument(
         "--cold-time-limit", type=float, default=60.0, help="seconds per cold exact solve"
@@ -97,19 +96,8 @@ def main() -> int:
             for failure in comparison_record_failures(solved.record):
                 failures.append(f"T={temperature:g} {method}: {failure}")
 
-    artifact = augment_pounce_artifact(
-        pounce_artifact,
-        records,
-        discopt_commit=_git_revision(),
-    )
-    validate_comparison_artifact(artifact, args.schema)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as handle:
-        json.dump(artifact, handle, indent=1, allow_nan=False)
-        handle.write("\n")
-    print(f"wrote schema-valid {args.output}")
-
-    if args.cold is not None:
+    cold = None
+    if args.cold:
         cold_records = []
         for temperature in temperatures:
             seed = pounce_seed(pounce_artifact, temperature)
@@ -132,9 +120,8 @@ def main() -> int:
                 )
                 for failure in comparison_record_failures(solved.record):
                     failures.append(f"T={temperature:g} {method} cold: {failure}")
-        cold = cold_arm_artifact(
+        cold = cold_arm(
             cold_records,
-            discopt_commit=_git_revision(),
             time_limit=args.cold_time_limit,
             hardware={
                 "cpu_count": os.cpu_count(),
@@ -143,14 +130,20 @@ def main() -> int:
                 "system": platform.system(),
                 "python": platform.python_version(),
             },
-            pounce_artifact=pounce_artifact,
         )
-        validate_cold_arm_artifact(cold, args.schema)
-        args.cold.parent.mkdir(parents=True, exist_ok=True)
-        with args.cold.open("w", encoding="utf-8") as handle:
-            json.dump(cold, handle, indent=1, allow_nan=False)
-            handle.write("\n")
-        print(f"wrote cold arm {args.cold}")
+
+    artifact = augment_pounce_artifact(
+        pounce_artifact,
+        records,
+        discopt_commit=_git_revision(),
+        cold=cold,
+    )
+    validate_comparison_artifact(artifact, args.schema)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8") as handle:
+        json.dump(artifact, handle, indent=1, allow_nan=False)
+        handle.write("\n")
+    print(f"wrote schema-valid {args.output}")
     if failures:
         print("comparison completed with explicit failures:")
         for failure in failures:
