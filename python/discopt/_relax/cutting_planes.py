@@ -98,11 +98,12 @@ def _evaluator_model(evaluator: Any) -> Any:
 
 
 def anchor_outside_proof_region(evaluator: Any, x: np.ndarray) -> bool:
-    """Whether a tangent at ``x`` would leave the region a termwise proof covers.
+    """Whether a tangent at ``x`` would leave the region a convexity proof covers.
 
-    ``False`` when no termwise proof was used on the evaluator's model (nothing
-    changes for it). ``True`` when one was used and ``x`` lies outside its box,
-    or the box cannot be matched to ``x`` (a lifted or transformed evaluator): the
+    ``False`` when no verdict on the evaluator's model rests on more than its
+    declared box (nothing changes for it). ``True`` when one does and ``x`` lies
+    outside the recorded region (``termwise.ProofRegion``: a box and the relaxed
+    linear rows), or the region cannot be matched to ``x`` (a lifted or transformed evaluator): the
     caller then drops the cuts anchored at ``x``. That is sound unconditionally,
     since it only removes cuts, and it makes "every tangent is anchored where
     convexity was proved" a checked invariant rather than a tolerance argument:
@@ -121,7 +122,9 @@ def anchor_outside_proof_region(evaluator: Any, x: np.ndarray) -> bool:
         return True
     if region is None:
         return False
-    return bool(np.any(x_a < region[0]) or np.any(x_a > region[1]))
+    # The box and the relaxed linear rows: a sign premise proved by the LP pair
+    # holds on the polyhedron, not on the box (PR #2390 review).
+    return not region.contains(x_a)
 
 
 class NonFiniteLinearizationError(ValueError):
@@ -866,10 +869,15 @@ def generate_objective_oa_cut(
 
     Returns:
         A LinearCut for the objective linearization, or ``None`` when the
-        objective's value or gradient at ``x_sol`` is not finite (#1491). An
+        objective's value or gradient at ``x_sol`` is not finite (#1491), or
+        ``x_sol`` lies outside the region its convexity proof covers (#2388). An
         infinite slope (``sqrt`` at 0) has no supporting hyperplane, so the caller
         must add no cut there rather than any finite stand-in for one.
     """
+    if anchor_outside_proof_region(evaluator, x_sol):
+        # #2388 (PR #2390 review): the objective's convexity proof covers only the
+        # recorded region; a tangent anchored outside it can cut off feasible points.
+        return None
     obj_val = evaluator.evaluate_objective(x_sol)
     grad = evaluator.evaluate_gradient(x_sol)
     if not linearization_is_finite(grad, obj_val, x_sol):

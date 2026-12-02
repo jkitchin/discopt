@@ -639,9 +639,20 @@ def test_oa_cuts_are_dropped_at_an_anchor_outside_the_proof_region(monkeypatch):
     assert classify_model(m, use_certificate=True)[0]
     ev = NLPEvaluator(m)
     n = ev.n_variables
-    inside = np.full(n, 0.2)
+    # Inside the region means inside the box AND on chem's linear rows (to the
+    # row slack): take a solved point. A box-only point such as all-0.2 is not.
+    sol = _chem().solve(time_limit=30)
+    inside = np.concatenate([np.atleast_1d(sol.x[v.name]) for v in m._variables]).astype(float)
     outside = inside.copy()
     outside[0] = -1.0  # below x1 >= 0.001
+    assert (
+        generate_oa_cuts_from_evaluator_report(
+            ev, np.full(n, 0.2), constraint_senses=["=="] * ev.n_constraints
+        )
+        .skipped[0]
+        .reason
+        == ANCHOR_OUTSIDE_PROOF_REGION
+    )  # off the rows
     senses = ["=="] * ev.n_constraints
     r_in = generate_oa_cuts_from_evaluator_report(ev, inside, constraint_senses=senses)
     r_out = generate_oa_cuts_from_evaluator_report(ev, outside, constraint_senses=senses)
@@ -656,6 +667,149 @@ def test_oa_cuts_are_dropped_at_an_anchor_outside_the_proof_region(monkeypatch):
     classify_model(plain, use_certificate=True)
     ev0 = NLPEvaluator(plain)
     assert generate_oa_cuts_from_evaluator_report(ev0, outside, constraint_senses=senses).cuts
+
+
+# ──────────────────────────────────────────────────────────────────────
+# PR #2390 review (sergey-gusev94): serialization, objective cuts, box-only
+# bare classification, row-aware regions, and three smaller defects
+# ──────────────────────────────────────────────────────────────────────
+
+
+def test_a_solved_model_still_serializes(monkeypatch):
+    """The proof-box memo and the recorded region are per-solve records, not
+    model state: ``serialize.dumps`` refused the model before."""
+    import discopt
+
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("ser")
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    m.subject_to(x + y >= 1)
+    m.minimize(-dm.log(x + y) + x)
+    m.solve()
+    assert discopt.serialize.dumps(m)
+
+
+def test_objective_oa_cut_is_refused_outside_the_proof_region(monkeypatch):
+    """``generate_objective_oa_cut`` at an anchor outside the region the
+    objective's convexity was proved on would cut off ``(2, 2)``; it now
+    returns no cut there, and the usual cut at an anchor inside."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.cutting_planes import generate_objective_oa_cut
+    from discopt._relax.nlp_evaluator import NLPEvaluator
+
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("objcut")
+    x = m.continuous("x", lb=0, ub=3)
+    y = m.continuous("y", lb=0, ub=3)
+    m.subject_to(x >= 2)
+    m.subject_to(y >= 2)
+    m.minimize(-dm.log(1 + x * y))
+    assert classify_model(m)[0]
+    ev = NLPEvaluator(m)
+    assert generate_objective_oa_cut(ev, np.zeros(2), 3, z_index=2) is None
+    cut = generate_objective_oa_cut(ev, np.array([2.5, 2.5]), 3, z_index=2)
+    assert cut is not None
+    # the tangent at an in-region point keeps the feasible point (2, 2, f(2, 2))
+    assert float(np.dot(cut.coeffs, [2.0, 2.0, -np.log(5.0)])) <= cut.rhs + 1e-9
+
+
+def test_bare_classification_stays_box_only_for_the_relaxation(monkeypatch):
+    """A bare ``classify_expr(expr, model)`` (no LinearContext) must not use the
+    linear rows: ``uniform_relax`` evaluates its verdict on any node box. The
+    relaxer on the declared box gave an upper bound of 10 for a maximization
+    whose optimum is 20; ``main`` and this fix give 20."""
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("bare")
+    t = m.continuous("t", lb=-1, ub=1)
+    s = m.continuous("s", lb=-0.5, ub=1.2)
+    r = m.continuous("r", lb=-0.5, ub=1.2)
+    z = m.continuous("z", lb=0, ub=1)
+    m.subject_to(t - z >= 0.6)
+    m.maximize(1 / (t + s) + 1 / (t + r))
+    assert classify_expr(1 / (t + s), m) == Curvature.UNKNOWN
+    res = MccormickLPRelaxer(m).solve_at_node(
+        np.array([-1, -0.5, -0.5, 0.0]), np.array([1, 1.2, 1.2, 1.0])
+    )
+    assert res.status == "optimal"
+    assert -res.lower_bound >= 20.0 - 1e-6  # an upper bound on the maximum, 20
+
+
+def test_the_anchor_guard_checks_the_relaxed_rows_not_only_the_box(monkeypatch):
+    """``x, y in [0, 4]``, ``x - y >= 1``: ``-log((x - y)**2)`` is concave-of-...
+    proved through the row. ``(1.25, 2)`` is inside every box but violates the
+    row; a tangent there excluded the feasible ``(2.5, 1)``. Now refused."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.convexity.termwise import certificate_region
+    from discopt._relax.cutting_planes import (
+        ANCHOR_OUTSIDE_PROOF_REGION,
+        generate_oa_cuts_from_evaluator_report,
+    )
+    from discopt._relax.nlp_evaluator import NLPEvaluator
+
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("rows")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.continuous("y", lb=0, ub=4)
+    m.subject_to(x - y >= 1)
+    m.subject_to(-dm.log((x - y) * (x - y)) <= 0)
+    m.minimize(x + y)
+    _, mask = classify_model(m)
+    assert mask[1]
+    region = certificate_region(m, 2)
+    assert region is not None
+    anchor = np.array([1.25, 2.0])
+    assert np.all(anchor >= region.lo) and np.all(anchor <= region.hi)  # inside the box
+    assert not region.contains(anchor)  # ...but not the region
+    ev = NLPEvaluator(m)
+    rep = generate_oa_cuts_from_evaluator_report(ev, anchor, constraint_senses=["<=", "<="])
+    assert not rep.cuts and {s.reason for s in rep.skipped} == {ANCHOR_OUTSIDE_PROOF_REGION}
+    assert region.contains(np.array([2.5, 1.0]))
+
+
+def test_a_sign_the_declared_box_settles_records_no_region(monkeypatch):
+    """``-log(x - 1)`` with ``x in [2, 9]`` rests on the declared box alone, so
+    no region is recorded and the anchor guard stays off for the model."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.convexity.termwise import certificate_region
+
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("declared")
+    x = m.continuous("x", lb=2, ub=9)
+    m.minimize(-dm.log(x - 1))
+    assert classify_model(m)[0]
+    assert certificate_region(m, 1) is None
+
+
+def test_proof_box_survives_rows_beyond_the_float_range(monkeypatch):
+    """``1e-200 * x <= 1e200`` bounds ``x`` by 1e400, past the float range; the
+    outward rounding raised ``OverflowError``. Now the bound is infinite."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("overflow")
+    x = m.continuous("x")
+    y = m.continuous("y", lb=-1, ub=1)
+    m.subject_to(1e-200 * x <= 1e200)
+    m.subject_to(x + y >= -5)
+    lo, hi = proof_box(m, {})
+    assert np.all(np.isfinite(lo) | np.isneginf(lo)) and hi[0] == np.inf
+
+
+def test_entropy_block_checks_the_domain_of_every_log(monkeypatch):
+    """``p * (log(p / q) + log((-p) / p))``: the second log is of the constant -1
+    and undefined, so the block is refused (it was called CONVEX). A zero-weight
+    log term must still have a positive argument."""
+    m = dm.Model("entdom")
+    p = m.continuous("p", lb=1.0, ub=2.0)
+    q = m.continuous("q", lb=1.0, ub=2.0)
+    w = m.continuous("w", lb=-1.0, ub=1.0)
+    box = (np.array([1.0, 1.0, -1.0]), np.array([2.0, 2.0, 1.0]))
+    assert entropy_block_curvature(p * dm.log(p / q), m, lambda: box) == Curvature.CONVEX
+    bad = p * (dm.log(p / q) + dm.log((-1.0 * p) / p))
+    assert entropy_block_curvature(bad, m, lambda: box) is None
+    zero_w = p * (dm.log(p / q) + 0.0 * dm.log(w))
+    assert entropy_block_curvature(zero_w, m, lambda: box) is None
 
 
 if __name__ == "__main__":  # pragma: no cover

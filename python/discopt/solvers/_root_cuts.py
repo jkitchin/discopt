@@ -442,6 +442,12 @@ class _RootLP:
         self.ub_sep = ub
 
     def oa_tangent(self, row_idx, x):
+        from discopt._relax.cutting_planes import anchor_outside_proof_region
+
+        if anchor_outside_proof_region(self.ev, x):
+            # #2388 (PR #2390 review): no tangent outside the region the row's
+            # convexity was proved on.
+            return None
         g = self.ev.evaluate_constraints(x)[row_idx]
         jrow = self.ev.evaluate_jacobian(x)[row_idx]
         if not (np.isfinite(g) and np.all(np.isfinite(jrow))):

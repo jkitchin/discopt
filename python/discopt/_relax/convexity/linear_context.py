@@ -262,6 +262,11 @@ class LinearContext:
             self._relaxed = (A, b)
         return self._relaxed
 
+    def box_range(self, coeffs: np.ndarray, const: float) -> tuple[float, float]:
+        """The declared-box enclosure of ``coeffs . x + const``, without the rows."""
+        lo, hi = _box_range(coeffs, self.lb, self.ub)
+        return lo + const, hi + const
+
     def affine_range(self, coeffs: np.ndarray, const: float) -> tuple[float, float]:
         """Sound enclosure of ``coeffs · x + const`` over the relaxation.
 

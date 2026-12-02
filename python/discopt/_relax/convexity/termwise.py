@@ -85,7 +85,7 @@ from __future__ import annotations
 import math
 import os
 from fractions import Fraction
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
@@ -443,35 +443,115 @@ def proof_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
 
 #: Set on a model once a termwise rule (or the proof-box sign shortcut) has
 #: contributed to one of its verdicts; read by :func:`certificate_region`.
-_USED_ATTR = "_termwise_proof_used"
+#: Attribute on a model holding the :class:`ProofRegion` its convexity verdicts
+#: rest on, recorded when the proof is made; read by :func:`certificate_region`.
+_REGION_ATTR = "_termwise_proof_region"
+
+_DECLARED_KEY = "__termwise_declared_box__"
 
 
-def record_proof_use(model: Model) -> None:
-    """Mark ``model``: a verdict now rests on the termwise proof box."""
-    try:
-        setattr(model, _USED_ATTR, True)
-    except AttributeError:
-        pass  # a model that cannot carry the mark is never handed a proof here
+class ProofRegion(NamedTuple):
+    """The set a model-level convexity verdict holds on (PR #2390 review).
 
-
-def certificate_region(model: Model, n: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
-    """The box a convexity certificate's tangent anchors must stay in, or ``None``.
-
-    ``None`` when no termwise proof was used on ``model``: nothing changes for it.
-    Otherwise the current :func:`proof_box` (recomputed if the model changed).
-    The convex-NLP certificate intersects its box with this one and refuses a
-    point outside it, so every tangent it takes is anchored where convexity was
-    proved (PR #2390 review: the box is widened by 1e-6 in variable space, while a
-    local NLP point is feasible only to a row-space tolerance, so ``x*`` can sit
-    outside it). ``n`` is the certificate's variable count; a mismatch with the
-    model raises :class:`ValueError`, which the caller treats as "not certified".
+    ``lo <= x <= hi`` (the declared box widened by :data:`PROOF_BOX_WIDEN`,
+    intersected with :func:`proof_box` when that was used) and ``A x <= b`` (the
+    linear rows relaxed by :data:`ROW_SLACK`, equalities as two inequalities,
+    from ``LinearContext.relaxed_rows``). Sign premises proved by the LP pair hold
+    on the polyhedron, not on the box, so a tangent anchor is checked against both.
     """
-    if not getattr(model, _USED_ATTR, False):
-        return None
-    box = proof_box(model, {})
-    if box[0].size != n:
-        raise ValueError(f"proof box has {box[0].size} entries, certificate has {n}")
+
+    lo: np.ndarray
+    hi: np.ndarray
+    A: Any
+    b: np.ndarray
+
+    def contains(self, x: np.ndarray) -> bool:
+        x = np.asarray(x, dtype=np.float64).ravel()
+        if x.shape != self.lo.shape:
+            return False
+        if np.any(x < self.lo) or np.any(x > self.hi):
+            return False
+        if self.A.shape[0] == 0:
+            return True
+        return bool(np.all(self.A @ x <= self.b))
+
+
+def declared_box(model: Model, cache: dict) -> tuple[np.ndarray, np.ndarray]:
+    """The declared bounds widened by :data:`PROOF_BOX_WIDEN`, memoized in ``cache``.
+
+    The box the termwise rules use when no ``LinearContext`` is in the cache: a
+    bare ``classify_expr(expr, model)`` stays box-only, so its verdict holds on
+    every sub-box of the declared one (``uniform_relax._dcp`` evaluates it on node
+    boxes; PR #2390 review).
+    """
+    cached = cache.get(_DECLARED_KEY)
+    if cached is not None:
+        return cached  # type: ignore[no-any-return]
+    n = sum(v.size for v in model._variables)
+    lb = np.empty(n, dtype=np.float64)
+    ub = np.empty(n, dtype=np.float64)
+    off = 0
+    for v in model._variables:
+        lb[off : off + v.size] = np.asarray(v.lb, dtype=np.float64).reshape(-1)
+        ub[off : off + v.size] = np.asarray(v.ub, dtype=np.float64).reshape(-1)
+        off += v.size
+    lb = np.where(lb <= -1e19, -np.inf, lb)
+    ub = np.where(ub >= 1e19, np.inf, ub)
+    box = (
+        np.array([_widen_down(float(v)) for v in lb], dtype=np.float64),
+        np.array([_widen_up(float(v)) for v in ub], dtype=np.float64),
+    )
+    cache[_DECLARED_KEY] = box
     return box
+
+
+def record_proof_use(model: Model, cache: dict) -> None:
+    """Record on ``model`` the :class:`ProofRegion` a verdict now rests on.
+
+    Called when a model-level classification (a ``LinearContext`` in ``cache``)
+    proves something the declared box alone does not: a termwise rule, a sign on
+    the proof box, or a strict sign from the LP pair over the relaxed rows. The
+    region is the widened declared box, intersected with the proof box when this
+    classification computed one, and the relaxed linear rows. A no-op without a
+    ``LinearContext`` (a box-only verdict needs no region).
+    """
+    from .rules import _LINEAR_CONTEXT_KEY
+
+    ctx = cache.get(_LINEAR_CONTEXT_KEY)
+    if ctx is None:
+        return
+    lo, hi = declared_box(model, cache)
+    pb = cache.get(_BOX_KEY)
+    if pb is not None:
+        lo, hi = np.maximum(lo, pb[0]), np.minimum(hi, pb[1])
+    A, b = ctx.relaxed_rows()
+    try:
+        setattr(model, _REGION_ATTR, ProofRegion(lo, hi, A, b))
+    except AttributeError:
+        pass  # a model that cannot carry the record is never handed a proof here
+
+
+def clear_proof_use(model: Model) -> None:
+    """Forget the recorded region (a model-level classification starts afresh)."""
+    model.__dict__.pop(_REGION_ATTR, None)
+
+
+def certificate_region(model: Model, n: int) -> Optional[ProofRegion]:
+    """The :class:`ProofRegion` a tangent anchor must lie in, or ``None``.
+
+    ``None`` when no verdict on ``model`` rests on more than its declared box:
+    nothing changes for it. Otherwise the region recorded when the proof was made
+    (not recomputed, so it cannot drift if the model changes later). The convex
+    certificate, the OA cut generators and the per-node convex bound refuse or
+    drop a tangent anchored outside it. ``n`` is the caller's variable count; a
+    mismatch raises :class:`ValueError`, which the callers treat as "refuse".
+    """
+    region = getattr(model, _REGION_ATTR, None)
+    if region is None:
+        return None
+    if region.lo.size != n:
+        raise ValueError(f"proof region has {region.lo.size} entries, caller has {n}")
+    return region  # type: ignore[no-any-return]
 
 
 def _fbbt(
@@ -595,14 +675,22 @@ def _fbbt(
 
 
 def _round_down(v: Fraction) -> float:
-    f = float(v)
+    """The largest float ``<= v`` (``-inf`` below the float range)."""
+    try:
+        f = float(v)
+    except OverflowError:  # |v| beyond the float range (PR #2390 review)
+        return float(np.finfo(np.float64).max) if v > 0 else -math.inf
     if Fraction(f) > v:
         f = float(np.nextafter(f, -np.inf))
     return f
 
 
 def _round_up(v: Fraction) -> float:
-    f = float(v)
+    """The smallest float ``>= v`` (``+inf`` above the float range)."""
+    try:
+        f = float(v)
+    except OverflowError:
+        return math.inf if v > 0 else -float(np.finfo(np.float64).max)
     if Fraction(f) < v:
         f = float(np.nextafter(f, np.inf))
     return f
@@ -701,8 +789,10 @@ def _affine_strictly_positive(p: Poly, box: tuple[np.ndarray, np.ndarray]) -> bo
     return lo > 0
 
 
-def affine_sign_on_proof_box(expr: Expression, model: Model, cache: dict) -> Optional[Sign]:
-    """The exact sign of an affine ``expr`` over :func:`proof_box`, else ``None``.
+def affine_sign_on_box(
+    expr: Expression, model: Model, box: tuple[np.ndarray, np.ndarray]
+) -> Optional[Sign]:
+    """The exact sign of an affine ``expr`` over ``box``, else ``None``.
 
     ``None`` when ``expr`` is not affine. ``Sign.UNKNOWN`` when the box does not
     decide it. Only a strict sign is meant to be used as a premise.
@@ -715,7 +805,7 @@ def affine_sign_on_proof_box(expr: Expression, model: Model, cache: dict) -> Opt
         return None
     if not _p_slots(num):
         return None
-    lo, hi = _affine_min_max(num, proof_box(model, cache))
+    lo, hi = _affine_min_max(num, box)
     if lo > 0:
         return Sign.POS
     if hi < 0:
@@ -919,7 +1009,7 @@ def _entropy_block(
         return None
     signs: set[int] = set()
     for w, arg in terms:
-        if arg is None or w == 0:
+        if arg is None:
             continue
         w = flip * w
         n, d = to_rational(arg, model)
@@ -928,7 +1018,23 @@ def _entropy_block(
         kn = _proportional(n, p)
         kd = _proportional(d, p)
         if kn is not None and kd is not None:
-            continue  # log of a constant: affine contribution
+            # log of the constant kn / kd: affine contribution, defined only when
+            # kn / kd > 0 (PR #2390 review: ``log((-p) / p)`` was accepted).
+            if kn * kd <= 0:
+                return None
+            continue
+        if w == 0:
+            # A zero weight contributes nothing, but the log must still be
+            # defined on the box (PR #2390 review): its argument n / d > 0.
+            if not (
+                (_affine_strictly_positive(n, box) and _affine_strictly_positive(d, box))
+                or (
+                    _affine_strictly_positive(_p_scale(n, Fraction(-1)), box)
+                    and _affine_strictly_positive(_p_scale(d, Fraction(-1)), box)
+                )
+            ):
+                return None
+            continue
         if kn is not None:
             # log(kn p / d) = log(p / (d/kn)) [+ 0]: w * p log(p / q), q = d/kn
             q = _p_scale(d, 1 / kn)
@@ -1133,7 +1239,10 @@ def ces_concave(expr: Expression, model: Model, info_of: Any) -> bool:
 __all__ = [
     "PROOF_BOX_WIDEN",
     "ROW_SLACK",
+    "ProofRegion",
     "certificate_region",
+    "clear_proof_use",
+    "declared_box",
     "record_proof_use",
     "log_product_concave",
     "ces_concave",
