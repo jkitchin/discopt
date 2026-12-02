@@ -68,8 +68,9 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use super::fbbt::{forward_propagate, Interval};
+use super::leaf_occurrence::{CandidateQueue, LeafOccurrences};
 use super::polynomial::try_polynomial;
-use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
+use crate::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Per-pass statistics from factorable-expression variable elimination.
 #[derive(Debug, Clone, Default)]
@@ -113,55 +114,57 @@ pub fn factorable_eliminate_until(
     let mut out = model.clone();
     let mut stats = FactorableElimStats::default();
 
-    // Iterate to a fixed point — dropping a constraint may expose
-    // another newly-singleton variable.
-    loop {
+    // Static for the whole pass: it only drops constraints, never touching the
+    // arena, the objective, a variable's type or any bound.
+    let leaves = scalar_continuous_var_leaves(&out);
+    let bodies: Vec<ExprId> = out.constraints.iter().map(|c| c.body).collect();
+    let mut occ = LeafOccurrences::build(&out.arena, &bodies, &leaves);
+    // The objective is static too: one walk, not one per candidate.
+    let in_objective = LeafOccurrences::build(&out.arena, &[out.objective], &leaves);
+    let mut queue = CandidateQueue::new(leaves.len());
+    let mut var_bounds: Vec<Interval> = (0..out.variables.len())
+        .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
+        .collect();
+
+    // Iterate to a fixed point — dropping a constraint may expose another
+    // newly-singleton variable. Each outer iteration takes the FIRST acceptable
+    // leaf in arena order, as the literal rescan did (see `leaf_occurrence`).
+    // Equivalence precondition: a leaf's verdict depends only on its live count,
+    // the objective, its one constraint's body and the bounds, and this pass
+    // changes none of the last three.
+    'outer: loop {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 break;
             }
         }
-        let removed_before = stats.constraints_removed;
-        let leaves = scalar_continuous_var_leaves(&out);
         stats.candidates_examined += leaves.len();
 
         let mut victim_ci: Option<usize> = None;
-
-        'cands: for (vblock, leaf) in &leaves {
-            // A single re-scan over all candidates can itself be slow on a large
-            // model (per candidate it walks every constraint body); poll the
-            // deadline here too so one outer iteration cannot overrun unbounded.
+        while let Some(p) = queue.pop_first() {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
-                    break 'cands;
+                    break 'outer;
                 }
             }
+            let (vblock, leaf) = leaves[p];
             // Skip variables already pinned (lb == ub).
-            let lb = out.variables[*vblock].lb[0];
-            let ub = out.variables[*vblock].ub[0];
+            let lb = out.variables[vblock].lb[0];
+            let ub = out.variables[vblock].ub[0];
             if lb == ub {
                 continue;
             }
 
             // Variable must not appear in the objective.
-            if expr_contains_leaf(&out.arena, out.objective, *leaf) {
+            if in_objective.occurs_in(p, 0) {
                 continue;
             }
 
             // Variable must appear in exactly one constraint body.
-            let mut containing: Vec<usize> = Vec::new();
-            for (ci, c) in out.constraints.iter().enumerate() {
-                if expr_contains_leaf(&out.arena, c.body, *leaf) {
-                    containing.push(ci);
-                    if containing.len() > 1 {
-                        continue 'cands;
-                    }
-                }
-            }
-            if containing.len() != 1 {
+            if occ.live_count(p) != 1 {
                 continue;
             }
-            let ci = containing[0];
+            let ci = occ.sole_constraint(p);
             if out.constraints[ci].sense != ConstraintSense::Eq {
                 continue;
             }
@@ -178,7 +181,7 @@ pub fn factorable_eliminate_until(
             let mut leaf_count = 0usize;
             let mut bad_leaf_term = false;
             for m in &poly.monomials {
-                let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == *leaf);
+                let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == leaf);
                 if touches_leaf {
                     if m.factors.len() == 1 && m.factors[0].1 == 1 {
                         coeff += m.coeff;
@@ -203,13 +206,10 @@ pub fn factorable_eliminate_until(
             // the entire body with v's bounds set to [0, 0]. The result
             // is the interval of g(others) + const, since v contributes
             // 0 when its interval is [0,0].
-            let mut var_bounds: Vec<Interval> = (0..out.variables.len())
-                .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
-                .collect();
-            let saved = var_bounds[*vblock];
-            var_bounds[*vblock] = Interval::point(0.0);
+            let saved = var_bounds[vblock];
+            var_bounds[vblock] = Interval::point(0.0);
             let node_bounds = forward_propagate(&out.arena, body, &var_bounds);
-            var_bounds[*vblock] = saved;
+            var_bounds[vblock] = saved;
             let g_iv = node_bounds[body.0];
             if !g_iv.lo.is_finite() || !g_iv.hi.is_finite() {
                 continue;
@@ -232,19 +232,26 @@ pub fn factorable_eliminate_until(
 
         match victim_ci {
             Some(ci) => {
-                stats.removed_constraint_indices.push(ci);
-                out.constraints.remove(ci);
+                // Recorded as the literal pass did: the row's position among the
+                // rows still present at the moment it is dropped.
+                let shifted = (0..ci).filter(|&k| !occ.is_removed(k)).count();
+                stats.removed_constraint_indices.push(shifted);
+                occ.remove(ci, &mut queue);
                 stats.constraints_removed += 1;
                 stats.variables_freed += 1;
             }
             None => break,
         }
-
-        if stats.constraints_removed == removed_before {
-            break;
-        }
     }
 
+    if stats.constraints_removed > 0 {
+        let mut ci = 0usize;
+        out.constraints.retain(|_| {
+            let keep = !occ.is_removed(ci);
+            ci += 1;
+            keep
+        });
+    }
     (out, stats)
 }
 
@@ -272,38 +279,6 @@ fn scalar_continuous_var_leaves(model: &ModelRepr) -> Vec<(usize, ExprId)> {
         }
     }
     out
-}
-
-fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<ExprId> = vec![root];
-    while let Some(id) = stack.pop() {
-        if id == target {
-            return true;
-        }
-        if !visited.insert(id.0) {
-            continue;
-        }
-        match arena.get(id) {
-            ExprNode::Constant(_)
-            | ExprNode::ConstantArray(_, _)
-            | ExprNode::Parameter { .. }
-            | ExprNode::Variable { .. } => {}
-            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
-                stack.push(*operand);
-            }
-            ExprNode::FunctionCall { args, .. } => {
-                stack.extend(args.iter().copied());
-            }
-            ExprNode::Index { base, .. } => stack.push(*base),
-            ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -694,5 +669,232 @@ mod tests {
         } else {
             assert_eq!(out.constraints.len(), 1);
         }
+    }
+}
+
+/// Differential test against the literal restart-from-the-top scan this pass
+/// used before the occurrence index (#2387): same model, same stats, on random
+/// models built to exercise chains of singletons.
+#[cfg(test)]
+mod literal_scan_equivalence {
+    use super::*;
+    use crate::expr::ExprArena;
+    use crate::presolve::leaf_occurrence::testgen::{fingerprint, random_model, Lcg};
+
+    /// Verbatim copy of the pass as of main d778c821f.
+    fn literal_reference(
+        model: &ModelRepr,
+        deadline: Option<Instant>,
+    ) -> (ModelRepr, FactorableElimStats) {
+        let mut out = model.clone();
+        let mut stats = FactorableElimStats::default();
+
+        // Iterate to a fixed point — dropping a constraint may expose
+        // another newly-singleton variable.
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    break;
+                }
+            }
+            let removed_before = stats.constraints_removed;
+            let leaves = scalar_continuous_var_leaves(&out);
+            stats.candidates_examined += leaves.len();
+
+            let mut victim_ci: Option<usize> = None;
+
+            'cands: for (vblock, leaf) in &leaves {
+                // A single re-scan over all candidates can itself be slow on a large
+                // model (per candidate it walks every constraint body); poll the
+                // deadline here too so one outer iteration cannot overrun unbounded.
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        break 'cands;
+                    }
+                }
+                // Skip variables already pinned (lb == ub).
+                let lb = out.variables[*vblock].lb[0];
+                let ub = out.variables[*vblock].ub[0];
+                if lb == ub {
+                    continue;
+                }
+
+                // Variable must not appear in the objective.
+                if expr_contains_leaf(&out.arena, out.objective, *leaf) {
+                    continue;
+                }
+
+                // Variable must appear in exactly one constraint body.
+                let mut containing: Vec<usize> = Vec::new();
+                for (ci, c) in out.constraints.iter().enumerate() {
+                    if expr_contains_leaf(&out.arena, c.body, *leaf) {
+                        containing.push(ci);
+                        if containing.len() > 1 {
+                            continue 'cands;
+                        }
+                    }
+                }
+                if containing.len() != 1 {
+                    continue;
+                }
+                let ci = containing[0];
+                if out.constraints[ci].sense != ConstraintSense::Eq {
+                    continue;
+                }
+
+                // The body must be polynomial. v must appear as exactly
+                // one linear monomial.
+                let body = out.constraints[ci].body;
+                let poly = match try_polynomial(&out.arena, body) {
+                    Some(p) => p,
+                    None => continue,
+                };
+
+                let mut coeff = 0.0;
+                let mut leaf_count = 0usize;
+                let mut bad_leaf_term = false;
+                for m in &poly.monomials {
+                    let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == *leaf);
+                    if touches_leaf {
+                        if m.factors.len() == 1 && m.factors[0].1 == 1 {
+                            coeff += m.coeff;
+                            leaf_count += 1;
+                        } else {
+                            bad_leaf_term = true;
+                            break;
+                        }
+                    }
+                }
+                // The range test below divides by `coeff`; a noise coefficient makes
+                // its round-off the verdict (#2362 sweep).
+                if bad_leaf_term || leaf_count == 0 || coeff.abs() <= SMALL_MATRIX_VALUE {
+                    continue;
+                }
+
+                // Interval safety check: the derived range of v under the
+                // current bounds of the *other* variables must fit inside
+                // [v.lb, v.ub].
+                //
+                // Compute interval of (body - coeff·v) by interval-evaluating
+                // the entire body with v's bounds set to [0, 0]. The result
+                // is the interval of g(others) + const, since v contributes
+                // 0 when its interval is [0,0].
+                let mut var_bounds: Vec<Interval> = (0..out.variables.len())
+                    .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
+                    .collect();
+                let saved = var_bounds[*vblock];
+                var_bounds[*vblock] = Interval::point(0.0);
+                let node_bounds = forward_propagate(&out.arena, body, &var_bounds);
+                var_bounds[*vblock] = saved;
+                let g_iv = node_bounds[body.0];
+                if !g_iv.lo.is_finite() || !g_iv.hi.is_finite() {
+                    continue;
+                }
+                let rhs = out.constraints[ci].rhs;
+                let (dlo, dhi) = if coeff > 0.0 {
+                    ((rhs - g_iv.hi) / coeff, (rhs - g_iv.lo) / coeff)
+                } else {
+                    ((rhs - g_iv.lo) / coeff, (rhs - g_iv.hi) / coeff)
+                };
+                // Require derived range to lie inside v's box (with tol).
+                let tol = 1e-9_f64.max(1e-9 * (1.0 + ub.abs() + lb.abs()));
+                if dlo + tol < lb || dhi - tol > ub {
+                    continue;
+                }
+
+                victim_ci = Some(ci);
+                break;
+            }
+
+            match victim_ci {
+                Some(ci) => {
+                    stats.removed_constraint_indices.push(ci);
+                    out.constraints.remove(ci);
+                    stats.constraints_removed += 1;
+                    stats.variables_freed += 1;
+                }
+                None => break,
+            }
+
+            if stats.constraints_removed == removed_before {
+                break;
+            }
+        }
+
+        (out, stats)
+    }
+
+    fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<ExprId> = vec![root];
+        while let Some(id) = stack.pop() {
+            if id == target {
+                return true;
+            }
+            if !visited.insert(id.0) {
+                continue;
+            }
+            match arena.get(id) {
+                ExprNode::Constant(_)
+                | ExprNode::ConstantArray(_, _)
+                | ExprNode::Parameter { .. }
+                | ExprNode::Variable { .. } => {}
+                ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+                ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
+                    stack.push(*operand);
+                }
+                ExprNode::FunctionCall { args, .. } => {
+                    stack.extend(args.iter().copied());
+                }
+                ExprNode::Index { base, .. } => stack.push(*base),
+                ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn matches_the_literal_scan_on_random_models() {
+        let mut compared = 0usize;
+        let mut acted = 0usize;
+        for seed in 0..2000u64 {
+            let mut rng = Lcg::new(seed);
+            let n = 2 + (seed as usize % 14);
+            let m = 1 + (seed as usize * 7 % 18);
+            let model = random_model(&mut rng, n, m);
+            let (want, want_s) = literal_reference(&model, None);
+            let (got, got_s) = factorable_eliminate_until(&model, None);
+            assert_eq!(fingerprint(&got), fingerprint(&want), "seed {seed}: model");
+            assert_eq!(
+                got_s.constraints_removed, want_s.constraints_removed,
+                "seed {seed}"
+            );
+            assert_eq!(
+                got_s.constraints_removed, want_s.constraints_removed,
+                "seed {seed}"
+            );
+            assert_eq!(
+                got_s.candidates_examined, want_s.candidates_examined,
+                "seed {seed}"
+            );
+            assert_eq!(
+                got_s.removed_constraint_indices, want_s.removed_constraint_indices,
+                "seed {seed}: removed indices"
+            );
+            assert_eq!(got_s.variables_freed, want_s.variables_freed, "seed {seed}");
+            compared += 1;
+            if want_s.constraints_removed > 1 {
+                acted += 1;
+            }
+        }
+        assert_eq!(compared, 2000);
+        // The comparison must cover multi-step chains, not just no-ops.
+        assert!(
+            acted >= 30,
+            "only {acted} models had a chain of >1 removals"
+        );
     }
 }

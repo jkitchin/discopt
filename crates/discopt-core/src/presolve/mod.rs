@@ -34,6 +34,7 @@ pub mod factorable_elim;
 pub mod fbbt;
 pub mod fbbt_fp;
 pub mod implied_bounds;
+mod leaf_occurrence;
 pub mod obbt;
 pub mod orchestrator;
 pub mod pass;
