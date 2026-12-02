@@ -1454,6 +1454,47 @@ def _gdp_config_first_enabled() -> bool:
     )
 
 
+def _gdp_config_preroot_enabled() -> bool:
+    """Whether the disjunct-configuration wave also runs BEFORE the root node
+    (#2399; ``DISCOPT_GDP_CONFIG_PREROOT``).
+
+    The constructor (:func:`_gdp_config_primal_enabled`) is the primal that works
+    on GDPs, and :func:`_gdp_config_first_enabled` already runs it first among the
+    root heuristics. But it seeds from the root relaxation point, so it waits for
+    the root node, and the root node's work is not bounded by the time limit: its
+    relaxation builds, root NLP multistart and LP/MILP solves run first. Measured
+    on the #2399 Pyomo.DAE lyophilization GDP (S=4, ``convert_pyomo_gdp``, 174
+    columns): the root work before the constructor takes ~27 s, so at a 30 s limit
+    the constructor gets 0.7 s and returns nothing, though its first plan from the
+    box midpoint is feasible in 0.14 s (24537.24, the fixed-schedule optimum).
+    On the n_z=5, nfe=4, ncp=3 mesh (662 columns) the root takes > 120 s and the
+    constructor never runs.
+
+    ON, the wave alone (no dive) runs once just before the search loop, while no
+    incumbent exists, from the user's start (``initial_solution``) or else the box
+    midpoint, on the constructor's usual share of what is left
+    (:func:`_gdp_config_deadline`). Plans that break an integer-only row cost no
+    solve (``subnlp`` refutes them). The post-root constructor still runs when the
+    only incumbent is the pre-root one, so the relaxation-seeded wave and the dive
+    see every model they saw before. Heuristic-schedule only: points are
+    ``subnlp``-verified and injected only if they improve; no bound changes.
+
+    **Graduated 2026-12-02** on its §5 panel (``gdp_parity`` 24 x {big-m, hull} at
+    120 s plus the 74 in-repo ``.nl`` at 60 s, OFF/ON interleaved): cert-clean (0
+    incorrect, 0 bound crossings, nothing solved or certified lost, incumbents
+    re-checked), wall neutral (GDP SGM 28.61 -> 28.98 s, corpus 0.978), and the
+    three GDP cells whose incumbent moved all improved. The row in
+    ``docs/dev/flag-retirement-audit.md`` has the numbers. ``0``/``false``/``no``/
+    ``off`` opt out; empty is not an off-value.
+    """
+    return os.environ.get("DISCOPT_GDP_CONFIG_PREROOT", "").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _root_warm_start_first_enabled() -> bool:
     """Whether the root poses its warm-start sub-NLP first (#2143).
 
@@ -22457,6 +22498,63 @@ def solve_model(
     _rr_reserve_yield = False
     # #1869: the incumbent value the endgame polish last ran on (one try per value).
     _endgame_polished_obj: Optional[float] = None
+
+    # --- #2399: the disjunct-configuration wave, before the root node ---
+    # See ``_gdp_config_preroot_enabled``. ``_gdp_preroot_obj`` is the objective of
+    # the incumbent it injected; while the incumbent is still that one, the
+    # post-root constructor runs as if none existed.
+    _gdp_preroot_obj: Optional[float] = None
+    if (
+        _gdp_config_preroot_enabled()
+        and _gdp_config_primal_enabled()
+        and _subnlp_backend_fn is not None
+        and tree.incumbent() is None
+        and _root_heur_nlp_entry_ok(evaluator)
+    ):
+        from discopt._relax.primal_heuristics import one_hot_config_subnlp
+
+        if initial_point is not None and np.size(initial_point) == np.size(lb):
+            _pr_seed = np.clip(np.asarray(initial_point, dtype=np.float64), lb, ub)
+        else:
+            _pr_seed = 0.5 * np.add(*_clip_start_box(lb, ub))
+        _pr_stats: dict = {}
+        _pr_t0 = time.perf_counter()
+        try:
+            _pr_results = one_hot_config_subnlp(
+                model,
+                _pr_seed,
+                backend=_subnlp_backend_fn,
+                nlp_options=subnlp_options,
+                evaluator=evaluator,
+                deadline=_gdp_config_deadline(_deadline, _pr_t0),
+                stats=_pr_stats,
+                dive=False,
+            )
+        except Exception:
+            _warn_gdp_config_raised("spatial pre-root")
+            _pr_results = []
+        _subnlp_calls += int(_pr_stats.get("attempted", 0))
+        logger.info(
+            "GDP config subNLP (pre-root): %d plan(s), %d feasible point(s), %.2f s",
+            int(_pr_stats.get("attempted", 0)),
+            len(_pr_results),
+            time.perf_counter() - _pr_t0,
+        )
+        for _x_pr, _obj_pr in _pr_results:
+            _subnlp_feasible += 1
+            if np.isfinite(_obj_pr) and _obj_pr < _SENTINEL_THRESHOLD:
+                if _inject_incumbent(np.asarray(_x_pr).copy(), float(_obj_pr)):
+                    _subnlp_incumbent_updates += 1
+                    logger.info("GDP config subNLP incumbent (pre-root): obj=%.6g", _obj_pr)
+        _pr_inc = tree.incumbent()
+        if _pr_inc is not None:
+            _gdp_preroot_obj = float(_pr_inc[1])
+
+    def _no_incumbent_but_preroot() -> bool:
+        """No incumbent, or only the one the #2399 pre-root wave injected."""
+        _inc = tree.incumbent()
+        return _inc is None or (_gdp_preroot_obj is not None and float(_inc[1]) == _gdp_preroot_obj)
+
     while True:
         elapsed = time.perf_counter() - t_start
         if not _rr_reserve_released and elapsed >= time_limit - _rr_reserve_s:
@@ -24106,7 +24204,7 @@ def solve_model(
                 and not _gdp_cfg_ran
                 and _gdp_config_primal_enabled()
                 and _subnlp_backend_fn is not None
-                and tree.incumbent() is None
+                and _no_incumbent_but_preroot()
                 and not _root_optimum_proven()
                 and _root_heur_nlp_entry_ok(evaluator)
             ):
@@ -24178,7 +24276,7 @@ def solve_model(
             if (
                 not _cfg_results
                 and _gdp_lowered
-                and tree.incumbent() is None
+                and _no_incumbent_but_preroot()
                 and _gdp_loa_proposer_enabled()
                 and not _IN_GDP_LOA_PROPOSER.get()
             ):
@@ -24510,7 +24608,7 @@ def solve_model(
                 # strict improvement, so the dual bound / gap are untouched.
                 if (
                     best_root_idx is not None
-                    and tree.incumbent() is None
+                    and _no_incumbent_but_preroot()
                     and _root_heur_nlp_entry_ok(evaluator)
                 ):
                     try:
