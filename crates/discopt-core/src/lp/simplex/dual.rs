@@ -521,8 +521,11 @@ pub(super) struct DseCarry;
 /// Entries kept per thread (most recent first); each holds `m` weights.
 const DSE_CARRY_CAP: usize = 8;
 
+/// One carried weight set: the basis-matrix key and `(column, weight)` sorted by column.
+type DseCarryEntry = (u64, Vec<(usize, f64)>);
+
 thread_local! {
-    static DSE_CARRY: std::cell::RefCell<std::collections::VecDeque<(u64, Vec<(usize, f64)>)>> =
+    static DSE_CARRY: std::cell::RefCell<std::collections::VecDeque<DseCarryEntry>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
@@ -2865,9 +2868,9 @@ impl<'a> PreparedDual<'a> {
         // (`HEkk::computeDualSteepestEdgeWeights`). Without it, Devex as before.
         // `DISCOPT_LP_DUAL_DSE_CARRY`: the weights an earlier solve ended on, when this
         // start's basis matrix is the one it ended on (HiGHS keeps its weights then).
-        let carry_key = (opts.dual_dse && !logical_start && opts.dual_dse_exact_start
-            && opts.dual_dse_carry)
-            .then(|| DseCarry::key(sp, &basis));
+        let carry_key =
+            (opts.dual_dse && !logical_start && opts.dual_dse_exact_start && opts.dual_dse_carry)
+                .then(|| DseCarry::key(sp, &basis));
         let carried = match carry_key {
             Some(k) if DseCarry::load(k, &basis, &mut gamma) => {
                 crate::profile::incr(crate::profile::Ctr::DualDseCarryHits);
@@ -7668,7 +7671,10 @@ mod tests {
             hits += counter(Ctr::DualDseCarryHits);
             exact += counter(Ctr::DualDseExactWeightStarts);
             set_enabled(false);
-            assert_eq!(a.status, d.status, "carried DSE weights changed the verdict");
+            assert_eq!(
+                a.status, d.status,
+                "carried DSE weights changed the verdict"
+            );
             if a.status == LpStatus::Optimal {
                 assert!(
                     (a.obj - d.obj).abs() <= 1e-7 * (1.0 + a.obj.abs()),
@@ -7682,8 +7688,14 @@ mod tests {
         }
         DseCarry::clear();
         assert!(compared >= 20, "only {compared} warm starts compared");
-        assert!(optimal >= 10, "only {optimal} optimal warm re-solves compared");
-        assert!(hits >= compared as u64 / 2, "carry hit {hits} of {compared} warm starts");
+        assert!(
+            optimal >= 10,
+            "only {optimal} optimal warm re-solves compared"
+        );
+        assert!(
+            hits >= compared as u64 / 2,
+            "carry hit {hits} of {compared} warm starts"
+        );
         assert_eq!(exact, 0, "a carried start also paid for exact weights");
     }
 
@@ -7705,7 +7717,11 @@ mod tests {
         let mut g = [0.0; 2];
         assert!(DseCarry::load(DseCarry::key(&sp, &[1, 0]), &[1, 0], &mut g));
         assert_eq!(g, [5.0, 2.0]);
-        assert!(!DseCarry::load(DseCarry::key(&sp2, &[0, 1]), &[0, 1], &mut g));
+        assert!(!DseCarry::load(
+            DseCarry::key(&sp2, &[0, 1]),
+            &[0, 1],
+            &mut g
+        ));
         DseCarry::clear();
     }
 
