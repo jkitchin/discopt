@@ -62,6 +62,37 @@ pub fn solve_lp(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
     }
 }
 
+/// Failure-triggered retry of an `HFactor`-route solve on feral
+/// (the `DISCOPT_LU_ENGINE` default). When a primal entry's solve, after its own retries
+/// and the #2236 clean-up, still ends `Numerical` or `IterLimit`, the same entry is run
+/// again with every factorization on feral, and its answer replaces the failure only
+/// when it is decided. The retry goes through the same audits and certificates as any
+/// solve, so it can turn a refusal into a verified verdict and cannot change a verdict
+/// the first solve reached. Costs nothing unless a solve fails.
+///
+/// Why: the two factorizations take different pivot paths, and a few ill-conditioned
+/// LPs end in a sound refusal on one path and decide on the other. Measured: the
+/// bchoco06 root LP (`bchoco06_illcond_scaled_path_recovers_bound_649`) is `Optimal`
+/// on feral and refused on the `HFactor` route, where the #2236 clean-up reaches the
+/// optimum but its duals cannot be certified (free columns plus a basic column in a
+/// [-1e7, 1e7] box; the certificate that would prove it, a verified full-basis dual
+/// after a free-column crash, is recorded as follow-up on the `DISCOPT_LU_ENGINE` row of
+/// `docs/dev/flag-retirement-audit.md`).
+fn engine_retry(sol: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
+    if !(super::linsolve::hfactor_active()
+        && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit))
+    {
+        return sol;
+    }
+    crate::profile::incr(crate::profile::Ctr::LuHFactorFeralRetries);
+    let retry = super::linsolve::with_hfactor_suppressed(re_solve);
+    if matches!(retry.status, LpStatus::Numerical | LpStatus::IterLimit) {
+        return sol;
+    }
+    crate::profile::incr(crate::profile::Ctr::LuHFactorFeralRescues);
+    retry
+}
+
 /// #85 failure-triggered dense retry (with the #557 density-aware LU route): is
 /// this solve a *failure* that may be sparse-route-specific?
 ///
@@ -113,11 +144,34 @@ fn dense_retry(failed: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
 /// and unscales the returned `x` itself.
 pub fn solve_lp_scaled(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
     crate::profile::incr(crate::profile::Ctr::EntryDense);
-    let sol = Simplex::new(lp, b, opts).run();
-    if dense_retry_wanted(&sol) {
-        return dense_retry(sol, || Simplex::new(lp, b, opts).run());
-    }
-    sol
+    let armed = wide_cleanup_armed();
+    BOUNDS_REFUSAL.set(false);
+    let sol = with_entry(PrimalEntry::Dense, || {
+        let sol = Simplex::new(lp, b, opts).run();
+        if dense_retry_wanted(&sol) {
+            BOUNDS_REFUSAL.set(false);
+            return dense_retry(sol, || Simplex::new(lp, b, opts).run());
+        }
+        sol
+    });
+    let refused = BOUNDS_REFUSAL.replace(false);
+    let sol = if armed {
+        cleanup_if_refused(
+            sol,
+            refused,
+            || Some(SparseCols::from_dense(lp.a, lp.m, lp.n)),
+            lp.m,
+            lp.n,
+            lp.c,
+            lp.l,
+            lp.u,
+            b,
+            opts,
+        )
+    } else {
+        sol
+    };
+    engine_retry(sol, || solve_lp_scaled(lp, b, opts))
 }
 
 /// Cold primal solve from an owned CSC matrix (already scaled by the caller, if at
@@ -141,13 +195,14 @@ pub fn solve_lp_cols(
     let retry_cols = super::linsolve::density_route_retry_available().then(|| cols.clone());
     // #2236: the dual clean-up needs the matrix after `run` has consumed it. O(nnz),
     // paid unless the flag is `=0`, and never inside the clean-up's own solves.
-    let cleanup_cols =
-        (primal_dual_cleanup_enabled() && !IN_PRIMAL_DUAL_CLEANUP.get()).then(|| cols.clone());
+    let cleanup_wanted = primal_dual_cleanup_enabled() && !IN_PRIMAL_DUAL_CLEANUP.get();
+    // One copy serves the clean-up and the feral retry (`engine_retry`).
+    let saved_cols = (cleanup_wanted || super::linsolve::hfactor_active()).then(|| cols.clone());
     crate::profile::incr(crate::profile::Ctr::EntryCols);
     let mut sx0 = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
     sx0.no_expand = expand_suppressed_globally();
     BOUNDS_REFUSAL.set(false);
-    let mut sol = sx0.run();
+    let mut sol = with_entry(PrimalEntry::Cols, || sx0.run());
     let mut refused_on_bounds = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
         if dense_retry_wanted(&sol) {
@@ -160,10 +215,13 @@ pub fn solve_lp_cols(
             refused_on_bounds = BOUNDS_REFUSAL.replace(false);
         }
     }
-    if let Some(cc) = cleanup_cols {
+    if let Some(cc) = saved_cols.as_ref().filter(|_| cleanup_wanted) {
         if refused_on_bounds && sol.status == LpStatus::Numerical {
-            sol = super::dual::bounds_refusal_dual_cleanup(sol, &cc, m, n, c, l, u, b, opts);
+            sol = super::dual::bounds_refusal_dual_cleanup(sol, cc, m, n, c, l, u, b, opts);
         }
+    }
+    if let Some(cc) = saved_cols {
+        sol = engine_retry(sol, || solve_lp_cols(cc, m, n, c, l, u, b, opts));
     }
     // #956 T2' had an EXPAND-free re-solve here (`DISCOPT_PRIMAL_EXPAND_RESET`),
     // retired by #2211 on its §5 panel: 230 rescues on 14 corpus instances, 0
@@ -172,7 +230,29 @@ pub fn solve_lp_cols(
     sol
 }
 
+/// Which primal entry point a solve came through, for the per-entry split of the
+/// bounds-audit refusals (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`). Instrumentation
+/// only: read by [`Simplex::assemble`] when it refuses on a bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimalEntry {
+    Other,
+    Dense,
+    Cols,
+    ColsWarm,
+}
+
+/// Run `f` with the primal entry tag set to `entry`, restoring the outer tag (a nested
+/// solve, e.g. a clean-up's fallback, keeps its own).
+fn with_entry<T>(entry: PrimalEntry, f: impl FnOnce() -> T) -> T {
+    let outer = PRIMAL_ENTRY.replace(entry);
+    let out = f();
+    PRIMAL_ENTRY.set(outer);
+    out
+}
+
 thread_local! {
+    static PRIMAL_ENTRY: std::cell::Cell<PrimalEntry> =
+        const { std::cell::Cell::new(PrimalEntry::Other) };
     /// Set by [`Simplex::assemble`] when its final audit downgrades an `Optimal` to
     /// `Numerical` because a column sits outside its box (#2236). Cleared and read
     /// by [`solve_lp_cols`] around its own `run`, so a nested solve cannot leak in.
@@ -242,6 +322,80 @@ pub(crate) fn without_primal_dual_cleanup<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The parse table behind [`primal_dual_cleanup_enabled`]; garbage is refused.
+/// `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` (**default ON** since its §5 panel, 2026-12-01;
+/// `=0` opts out; read once; garbage is refused): run the #2236 dual clean-up after a bounds-audit
+/// refusal on the **dense** (`solve_lp_scaled`) and **warm** (`solve_lp_cols_warm`)
+/// primal entries too, not only behind `solve_lp_cols`. Same clean-up, same
+/// acceptance (an `Optimal` warm dual whose point passes the audit and whose value is
+/// certified on the solve's own data); it needs `DISCOPT_LP_PRIMAL_DUAL_CLEANUP` on.
+///
+/// Why: HiGHS finishes every primal solve whose bound shifts leave primal
+/// infeasibilities with the dual simplex (`HEkkPrimal::cleanup`, then the dual from the
+/// same basis), whichever way the primal was entered. Measured on `e99d7bd` (census,
+/// in-repo corpus and the MIPLIB population, 8 s, `DISCOPT_PROFILE`): 4stufen 34
+/// bounds refusals against 1 clean-up attempt, bchoco06 36 against 6; the per-entry
+/// split (`LpAuditBoundsFail{Dense,Cols,ColsWarm}`) says where the others come from:
+/// the warm entry 180 of 580, the dense one 0, the rest `solve_lp_cols_warm_only`
+/// (the primal clean-up behind the cost-perturbed dual, which falls back to its own
+/// route on a refusal and is left alone). With the flag the clean-up rescued 117
+/// solves instead of 51 (`Optimal` verdicts 8,267 -> 8,335).
+///
+/// **Graduated 2026-12-01** (§5, feral, 20 s): MIPLIB population 0 violations / 224
+/// solves, certified 14 = 14, bounds 97 -> 98, wall 2121 -> 2119 s; MINLP corpus (74 x
+/// 2) 0 problems / 296 solves, certified 114 = 114, uncertified bounds better/worse
+/// 4/0, geomean wall 1.003x. Row in `docs/dev/flag-retirement-audit.md`.
+pub(crate) fn primal_dual_cleanup_wide_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE").unwrap_or_default();
+        parse_primal_dual_cleanup_wide(&raw)
+    })
+}
+
+fn parse_primal_dual_cleanup_wide(raw: &str) -> bool {
+    match raw.trim() {
+        "0" | "false" | "off" => false,
+        "" | "1" | "true" | "on" => true,
+        other => panic!(
+            "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE={other:?} is not a recognized value; \
+             use 1/on or 0/off"
+        ),
+    }
+}
+
+/// Whether a primal entry other than `solve_lp_cols` should run the #2236 clean-up.
+fn wide_cleanup_armed() -> bool {
+    primal_dual_cleanup_wide_enabled()
+        && primal_dual_cleanup_enabled()
+        && !IN_PRIMAL_DUAL_CLEANUP.get()
+}
+
+/// The #2236 clean-up for a solve that `refused` on a bound and ended `Numerical`,
+/// given the matrix it solved (built on demand: the dense entry has only a row-major
+/// view). Anything else is returned unchanged.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_if_refused(
+    sol: LpSolve,
+    refused: bool,
+    cols: impl FnOnce() -> Option<SparseCols>,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> LpSolve {
+    if !(refused && sol.status == LpStatus::Numerical) {
+        return sol;
+    }
+    match cols() {
+        Some(cc) => super::dual::bounds_refusal_dual_cleanup(sol, &cc, m, n, c, l, u, b, opts),
+        None => sol,
+    }
+}
+
 fn parse_primal_dual_cleanup(raw: &str) -> bool {
     match raw.trim() {
         "0" | "false" | "off" => false,
@@ -403,23 +557,41 @@ pub fn solve_lp_cols_warm(
     crate::profile::incr(crate::profile::Ctr::EntryColsWarm);
     // #85: cloned up front for a possible dense retry (see solve_lp_cols).
     let retry_cols = super::linsolve::density_route_retry_available().then(|| cols.clone());
+    // `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE`: the clean-up needs the matrix after the
+    // solve consumed it (O(nnz), only with the flag on).
+    let wide = wide_cleanup_armed();
+    // One copy serves the clean-up and the feral retry (`engine_retry`).
+    let saved_cols = (wide || super::linsolve::hfactor_active()).then(|| cols.clone());
+    BOUNDS_REFUSAL.set(false);
     let s = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
-    let sol = match s.run_warm(start) {
+    let sol = with_entry(PrimalEntry::ColsWarm, || match s.run_warm(start) {
         Ok(sol) => sol,
         // Unusable warm basis → the genuine cold two-phase solve on the same
         // matrix (handed back so no clone / no stale state is reused).
         Err(cols_back) => Simplex::new_from_cols(cols_back, m, n, c, l, u, b, opts).run(),
-    };
+    });
+    let mut sol = sol;
+    let mut refused = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
         if dense_retry_wanted(&sol) {
             // Cold, never warm from `start`-derived state: after a numerical
             // failure the warm trajectory is exactly what is in doubt.
-            return dense_retry(sol, || {
+            sol = dense_retry(sol, || {
                 Simplex::new_from_cols(cols2, m, n, c, l, u, b, opts).run()
             });
+            refused = BOUNDS_REFUSAL.replace(false);
         }
     }
-    sol
+    let sol = match saved_cols.as_ref().filter(|_| wide) {
+        Some(cc) => cleanup_if_refused(sol, refused, || Some(cc.clone()), m, n, c, l, u, b, opts),
+        None => sol,
+    };
+    match saved_cols {
+        Some(cc) => engine_retry(sol, || {
+            solve_lp_cols_warm(cc, m, n, c, l, u, b, start, opts)
+        }),
+        None => sol,
+    }
 }
 
 /// [`solve_lp_cols_warm`] without its cold fallback: `None` when `start` is not a
@@ -3630,6 +3802,40 @@ impl<'a> Simplex<'a> {
                     }
                 }
             }
+            // HiGHS `HEkkPrimal` numerical-trouble check, before the pivot is taken, on
+            // the `HFactor` route (`FeralLU::pivot_in_trouble`): the pivot from the
+            // column (`alpha[slot]`) against the pivot row of `B⁻¹` times the entering
+            // column. On disagreement the current basis is refactorized and the
+            // iteration repeated, so a pivot that only drift made nonzero is never
+            // taken (it would leave a singular basis to refactorize).
+            if let Some(slot) = leave_slot {
+                if updates > 0 && self.lu.wants_pivot_verify() {
+                    let mut rho = vec![0.0; m];
+                    rho[slot] = 1.0;
+                    if self.lu.btran(&mut rho).is_ok() {
+                        let arq = self.col_dot(q, &rho, art_sign);
+                        if self.lu.pivot_in_trouble(alpha[slot], arq, updates) {
+                            crate::profile::incr(crate::profile::Ctr::PrimalPivotTroubleRefactors);
+                            crate::profile::incr(crate::profile::Ctr::Refactorizations);
+                            if self.refactorize(art_sign).is_err() {
+                                crate::profile::incr(crate::profile::Ctr::PrimalExitRefacFail);
+                                return Err(LpStatus::Numerical);
+                            }
+                            xb = self.basic_values(art_sign).map_err(|_| {
+                                crate::profile::incr(
+                                    crate::profile::Ctr::PrimalExitXbAfterRefacFail,
+                                );
+                                LpStatus::Numerical
+                            })?;
+                            dvec = None;
+                            updates = 0;
+                            since_xb_refresh = 0;
+                            refac_work_budget = self.lu.factor_nnz();
+                            continue;
+                        }
+                    }
+                }
+            }
             if t_max <= self.tol {
                 stall += 1;
                 crate::profile::incr(crate::profile::Ctr::DegeneratePivots);
@@ -3936,6 +4142,12 @@ impl<'a> Simplex<'a> {
                 // Bound excursion: refinement can't help — downgrade directly.
                 Feasibility::Bounds => {
                     crate::profile::incr(crate::profile::Ctr::LpAuditBoundsFail);
+                    crate::profile::incr(match PRIMAL_ENTRY.get() {
+                        PrimalEntry::Dense => crate::profile::Ctr::LpAuditBoundsFailDense,
+                        PrimalEntry::Cols => crate::profile::Ctr::LpAuditBoundsFailCols,
+                        PrimalEntry::ColsWarm => crate::profile::Ctr::LpAuditBoundsFailColsWarm,
+                        PrimalEntry::Other => crate::profile::Ctr::LpAuditBoundsFailOther,
+                    });
                     BOUNDS_REFUSAL.set(true);
                     // #956 T2' diagnostic (profiling-gated, so production pays
                     // nothing): re-test `assemble`'s standing claim that a bounds

@@ -131,6 +131,63 @@ enum Factored {
     // boxes, so only the construction sites add `Box::new`.
     Sparse(Box<SparseLu>),
     Dense(Box<DenseLu>),
+    /// discopt's port of HiGHS's `HFactor` (`DISCOPT_LU_ENGINE=hfactor`).
+    HFactor(Box<super::hfactor_lu::HFactorLu>),
+}
+
+thread_local! {
+    /// Set while a failure-triggered feral retry runs (`with_hfactor_suppressed`).
+    static HFACTOR_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether factorizations on this thread go through the `HFactor` port now: the engine
+/// is selected and no feral retry is running.
+pub(crate) fn hfactor_active() -> bool {
+    hfactor_engine_enabled() && !HFACTOR_SUPPRESSED.get()
+}
+
+/// Keep this thread's factorizations on feral from now on (tests whose measured
+/// trajectory or counts belong to feral; each test runs on its own thread).
+#[cfg(test)]
+pub(crate) fn pin_feral_for_this_thread() {
+    HFACTOR_SUPPRESSED.set(true);
+}
+
+/// Run `f` with every factorization on this thread on feral (restoring the outer
+/// state): the failure-triggered retry of an `HFactor`-route solve
+/// (`primal::engine_retry`).
+pub(crate) fn with_hfactor_suppressed<T>(f: impl FnOnce() -> T) -> T {
+    let outer = HFACTOR_SUPPRESSED.replace(true);
+    let out = f();
+    HFACTOR_SUPPRESSED.set(outer);
+    out
+}
+
+/// `DISCOPT_LU_ENGINE`: which factorization the simplex's `FeralLU` builds. Unset, empty
+/// or `hfactor` (the default since 2026-12-02): discopt's port of HiGHS 1.15.1's `HFactor`
+/// (`crate::lp::hfactor`, bit-exact against HiGHS on its replays), for every
+/// factorization that is not in numeric-focus or singular-perturb mode (those stay on
+/// feral), with HiGHS's numerical-trouble check before each pivot and a
+/// failure-triggered retry on feral (`primal::engine_retry`). `feral`: feral's
+/// sparse/dense LU everywhere, the opt-out (kept so the default can be A/B'd).
+/// Garbage is refused.
+///
+/// Graduated on the §5 panels (cert-clean on the MIPLIB population and the MINLP
+/// corpus, positive on MILP). The last blocker, `test_sign_envelope[equality_at_jump]`
+/// (feasible set the single point `x = 0`, which the `HFactor` route's split points
+/// missed by rounding), was a candidate-generation gap closed by trying the simplest
+/// point of a tight box (`solver._simplest_in_box`). Measurements on the
+/// `DISCOPT_LU_ENGINE` row of `docs/dev/flag-retirement-audit.md`.
+pub(crate) fn hfactor_engine_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_LU_ENGINE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "hfactor" => true,
+            "feral" => false,
+            other => panic!("DISCOPT_LU_ENGINE={other:?} is not recognized (feral|hfactor)"),
+        },
+    })
 }
 
 /// Force-dense cutoff: at or below this `m`, a dense LU is always at least as
@@ -163,6 +220,54 @@ const M_TINY: usize = 16;
 /// ~0). Truly-dense small bases and `m ≤ M_TINY` still route dense (the density
 /// gate keeps them there), so the ~440 µs/iter sparse-symbolic overhead the
 /// dense cutoff was built to avoid is not paid on the bases that need dense.
+/// Instrumentation (`DISCOPT_LU_DUMP_DIR`, off when unset): write every
+/// `DISCOPT_LU_DUMP_EVERY`-th (default 100) basis handed to the sparse factor to
+/// `<dir>/basis_<pid>_<k>.txt`, so a factorization benchmark can replay the exact
+/// bases a solve factors (the LU-speed work against HiGHS's `HFactor`). Format:
+/// a line `m`, then one line per basis slot: the column's entry count followed by
+/// `row value` pairs, values in Rust's shortest round-trip form. A write error
+/// panics: an instrument that silently fails to record is worse than none
+/// (CLAUDE.md section 7).
+fn maybe_dump_basis(m: usize, cols: &[Vec<(usize, f64)>]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<(String, usize)>> = OnceLock::new();
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let Some((dir, every)) = DIR
+        .get_or_init(|| {
+            let dir = std::env::var("DISCOPT_LU_DUMP_DIR").ok()?;
+            let every = std::env::var("DISCOPT_LU_DUMP_EVERY")
+                .ok()
+                .map(|v| {
+                    v.parse::<usize>()
+                        .expect("DISCOPT_LU_DUMP_EVERY must be a count")
+                })
+                .unwrap_or(100)
+                .max(1);
+            Some((dir, every))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let k = SEEN.fetch_add(1, Ordering::Relaxed);
+    if k % every != 0 {
+        return;
+    }
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(out, "{m}").unwrap();
+    for col in cols {
+        write!(out, "{}", col.len()).unwrap();
+        for &(r, v) in col {
+            write!(out, " {r} {v:?}").unwrap();
+        }
+        out.push('\n');
+    }
+    let path = format!("{dir}/basis_{}_{k:06}.txt", std::process::id());
+    std::fs::write(&path, out).unwrap_or_else(|e| panic!("DISCOPT_LU_DUMP_DIR: {path}: {e}"));
+}
+
 fn want_dense_route(m: usize, nnz: usize, params: &LuParams) -> bool {
     route_dense_decision(m, nnz, params, density_route_enabled())
 }
@@ -386,6 +491,12 @@ pub struct FeralLU {
     /// Entries a full solve through the current factor touches (`L`, `U` and the
     /// update etas; `m²` for the dense backend), for the [`crate::work`] count.
     solve_cost: u64,
+    /// The `HFactor` route's Markowitz pivot threshold, raised on numerical trouble and
+    /// kept across this solver's builds (`None`: HiGHS's default 0.1).
+    hfactor_threshold: Option<f64>,
+    /// Keep this solver on feral whatever `DISCOPT_LU_ENGINE` selects (tests of feral's
+    /// own behaviour: its condition estimate, growth record, in-place refactor).
+    feral_only: bool,
 }
 
 /// Credit LU work to the running solve's [`crate::work`] total. The count is the
@@ -401,6 +512,7 @@ impl FeralLU {
         self.solve_cost = match &self.lu {
             Some(Factored::Sparse(lu)) => (lu.factor_nnz() + lu.eta_ops()) as u64,
             Some(Factored::Dense(lu)) => (lu.dim() * lu.dim()) as u64,
+            Some(Factored::HFactor(lu)) => lu.factor_nnz() as u64,
             None => 0,
         };
     }
@@ -420,6 +532,73 @@ impl FeralLU {
     /// output entry costs about one average factor column.
     fn credit_sparse_solve(&self, m: usize, nin: usize, nout: usize) {
         lu_work((nin + nout) as u64 * (1 + self.solve_cost / m.max(1) as u64));
+    }
+
+    /// Whether this factorization goes through the `HFactor` port: the engine is
+    /// selected and the solver is not in a mode that needs feral (numeric focus,
+    /// singular perturbation).
+    fn hfactor_route(&self) -> bool {
+        hfactor_active()
+            && !self.feral_only
+            && !self.refine_enabled()
+            && self.singular_perturb.is_none()
+    }
+
+    /// This solver on feral whatever `DISCOPT_LU_ENGINE` selects (see `feral_only`).
+    #[cfg(test)]
+    pub(crate) fn feral_only(mut self) -> Self {
+        self.feral_only = true;
+        self
+    }
+
+    /// Build the `HFactor` route's factor of the slot columns `cols`.
+    fn factor_hfactor<I, C>(&mut self, m: usize, cols: I) -> Result<(), LinError>
+    where
+        I: Iterator<Item = C>,
+        C: Iterator<Item = (usize, f64)>,
+    {
+        let lists: Vec<Vec<(usize, f64)>> = cols.map(|c| c.collect()).collect();
+        let nnz: usize = lists.iter().map(|c| c.len()).sum();
+        let lu = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::LuNumeric);
+            super::hfactor_lu::HFactorLu::factor(
+                m,
+                &lists,
+                self.hfactor_threshold
+                    .unwrap_or(crate::lp::hfactor::DEFAULT_PIVOT_THRESHOLD),
+            )?
+        };
+        crate::profile::incr(crate::profile::Ctr::LuHFactorFactorizations);
+        self.lu = Some(Factored::HFactor(Box::new(lu)));
+        self.retained = None;
+        self.credit_factor(nnz);
+        Ok(())
+    }
+
+    /// Whether the simplex should verify each pivot before committing it (HiGHS's
+    /// `updateVerify`): on the `HFactor` route, which has no update-growth monitoring of
+    /// its own (feral's reports trouble through a failed `update`).
+    pub fn wants_pivot_verify(&self) -> bool {
+        matches!(self.lu, Some(Factored::HFactor(_)))
+    }
+
+    /// HiGHS's numerical-trouble test on a pivot about to be taken: `alpha_col` from the
+    /// FTRAN of the entering column, `alpha_row` from the pivot row of `B⁻¹` times that
+    /// column, `updates` since the last factorization. `true`: do not take the pivot;
+    /// refactorize the current basis and iterate again (the pivot threshold of the next
+    /// builds has been raised as HiGHS raises it). Always `false` off the `HFactor`
+    /// route.
+    pub fn pivot_in_trouble(&mut self, alpha_col: f64, alpha_row: f64, updates: usize) -> bool {
+        if !self.wants_pivot_verify() {
+            return false;
+        }
+        let mut t = self
+            .hfactor_threshold
+            .unwrap_or(crate::lp::hfactor::DEFAULT_PIVOT_THRESHOLD);
+        let trouble =
+            super::hfactor_lu::reinvert_on_numerical_trouble(&mut t, alpha_col, alpha_row, updates);
+        self.hfactor_threshold = Some(t);
+        trouble
     }
 
     /// A new, unfactorized solver.
@@ -556,6 +735,8 @@ impl FeralLU {
             Factored::Dense(_) => GeneralMatrix::from_columns(rb.m, &rb.dense_columns())
                 .map(BasisMat::Dense)
                 .map_err(feral_err),
+            // Numeric focus never builds an `HFactor` (it stays on feral).
+            Factored::HFactor(_) => return None,
         })
     }
 
@@ -645,6 +826,8 @@ impl FeralLU {
                 let b = GeneralMatrix::from_columns(m, &dense).ok()?;
                 lu.condition_estimate_1(&b).ok()
             }
+            // No condition estimator on the `HFactor` route: "no signal".
+            Factored::HFactor(_) => None,
         }
     }
 
@@ -656,6 +839,8 @@ impl FeralLU {
         match &self.lu {
             Some(Factored::Sparse(lu)) => Some(lu.growth()),
             Some(Factored::Dense(lu)) => Some(lu.growth()),
+            // `HFactor` keeps no growth record: "no signal", as unfactorized.
+            Some(Factored::HFactor(_)) => None,
             None => None,
         }
     }
@@ -669,6 +854,7 @@ impl FeralLU {
         match &self.lu {
             Some(Factored::Sparse(lu)) => lu.last_refactor(),
             Some(Factored::Dense(lu)) => lu.last_refactor(),
+            Some(Factored::HFactor(_)) => None,
             None => None,
         }
     }
@@ -691,6 +877,7 @@ impl FeralLU {
     pub fn factor_nnz(&self) -> usize {
         match &self.lu {
             Some(Factored::Sparse(lu)) => lu.factor_nnz(),
+            Some(Factored::HFactor(lu)) => lu.factor_nnz(),
             _ => 0,
         }
     }
@@ -762,6 +949,11 @@ impl FeralLU {
                 self.credit_sparse_solve(m, rhs.len(), out.len());
                 Ok(())
             }
+            Factored::HFactor(lu) => {
+                lu.ftran_sparse(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
             Factored::Dense(lu) => {
                 let mut v = vec![0.0; m];
                 for &(i, x) in rhs {
@@ -788,6 +980,11 @@ impl FeralLU {
                 self.credit_sparse_solve(m, rhs.len(), out.len());
                 Ok(())
             }
+            Factored::HFactor(lu) => {
+                lu.btran_sparse(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
             Factored::Dense(lu) => {
                 let mut v = vec![0.0; m];
                 for &(i, x) in rhs {
@@ -807,6 +1004,7 @@ impl FeralLU {
         match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.ftran(rhs).map_err(feral_err),
             Factored::Dense(lu) => lu.ftran(rhs).map_err(feral_err),
+            Factored::HFactor(lu) => lu.ftran(rhs),
         }
     }
 
@@ -816,6 +1014,7 @@ impl FeralLU {
         match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.btran(rhs).map_err(feral_err),
             Factored::Dense(lu) => lu.btran(rhs).map_err(feral_err),
+            Factored::HFactor(lu) => lu.btran(rhs),
         }
     }
 }
@@ -887,6 +1086,15 @@ impl FeralLU {
         if self.refine_enabled() || basis.len() != m {
             return fallback(self);
         }
+        if self.hfactor_route() {
+            return self.factor_hfactor(
+                m,
+                basis.iter().map(|&j| {
+                    let (rows, vals) = sp.col(j);
+                    rows.iter().copied().zip(vals.iter().copied())
+                }),
+            );
+        }
         let params = self.params();
         // Raw entry count, explicit zeros included: what `factorize_sparse`
         // routes on (the sum of its list lengths).
@@ -934,6 +1142,17 @@ impl FeralLU {
 impl LinearSolver for FeralLU {
     fn factorize(&mut self, m: usize, cols: &[Vec<f64>]) -> Result<(), LinError> {
         debug_assert_eq!(cols.len(), m);
+        if self.hfactor_route() {
+            return self.factor_hfactor(
+                m,
+                cols.iter().map(|c| {
+                    c.iter()
+                        .enumerate()
+                        .filter(|(_, v)| **v != 0.0)
+                        .map(|(i, &v)| (i, v))
+                }),
+            );
+        }
         let params = self.params();
         let nnz: usize = cols
             .iter()
@@ -963,6 +1182,10 @@ impl LinearSolver for FeralLU {
         // nnz is the sum of column lengths — O(m), not the O(m²) dense scan the
         // `Vec<Vec<f64>>` path pays.
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
+        maybe_dump_basis(m, cols);
+        if self.hfactor_route() {
+            return self.factor_hfactor(m, cols.iter().map(|c| c.iter().copied()));
+        }
         // Densify only for the dense LU branch. Numeric-focus retention keeps the
         // sparse columns (#2153): densifying for it was `O(m²)` on every refined
         // recovery, the long mode of the #2153 overrun.
@@ -1024,6 +1247,11 @@ impl LinearSolver for FeralLU {
         let res = match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
             Factored::Sparse(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
             Factored::Dense(lu) => lu.update(leaving_slot, entering_col).map_err(feral_err),
+            Factored::HFactor(lu) => {
+                let r = lu.update(leaving_slot, entering_col);
+                self.hfactor_threshold = Some(lu.pivot_threshold());
+                r
+            }
         };
         // Keep the retained basis in lock-step with the factor: only on a
         // successful update (a failed one rolls the factor back and the caller
@@ -1171,11 +1399,11 @@ mod tests {
         let mut checked = 0usize;
         reset();
         set_enabled(true);
-        let mut held = FeralLU::new();
+        let mut held = FeralLU::new().feral_only();
         for (m, bump) in [(512usize, 0.25), (512, 0.4), (300, 0.3), (700, 0.2)] {
             let cols = tridiagonal_basis(m, bump);
             held.factorize_sparse(m, &cols).unwrap();
-            let mut fresh = FeralLU::new();
+            let mut fresh = FeralLU::new().feral_only();
             fresh.factorize_sparse(m, &cols).unwrap();
             assert!(matches!(held.lu, Some(Factored::Sparse(_))), "m = {m}");
             for seed in 0..3usize {
@@ -1244,8 +1472,8 @@ mod tests {
             .collect();
         let mut checked = 0usize;
         let mut compare = |sp: &SparseCols, lists: &[Vec<(usize, f64)>]| {
-            let mut a = FeralLU::new();
-            let mut b = FeralLU::new();
+            let mut a = FeralLU::new().feral_only();
+            let mut b = FeralLU::new().feral_only();
             a.factorize_basis(m, sp, &basis).unwrap();
             b.factorize_sparse(m, lists).unwrap();
             assert!(matches!(a.lu, Some(Factored::Sparse(_))));
@@ -1292,7 +1520,7 @@ mod tests {
         let mut checked = 0usize;
         for (m, want_sparse) in [(512usize, true), (6, false)] {
             let cols = tridiagonal_basis(m, 0.25);
-            let mut lu = FeralLU::new();
+            let mut lu = FeralLU::new().feral_only();
             lu.factorize_sparse(m, &cols).unwrap();
             assert_eq!(
                 matches!(lu.lu, Some(Factored::Sparse(_))),
@@ -1405,7 +1633,7 @@ mod tests {
         let before = crate::profile::counter(crate::profile::Ctr::LuSparseFactorizations);
         let before_basis = crate::profile::counter(crate::profile::Ctr::LuBasisNnz);
         let before_factor = crate::profile::counter(crate::profile::Ctr::LuFactorNnz);
-        let mut lu = FeralLU::new();
+        let mut lu = FeralLU::new().feral_only();
         for k in 0..N {
             let cols = tridiagonal_basis(m, k as f64 * 0.25);
             checked += factor_and_check_unit_solve(&mut lu, m, &cols);
@@ -1751,7 +1979,7 @@ mod tests {
     fn condition_estimate_sparse_works_without_numeric_focus() {
         // diag(1, 1e-10) as sparse columns.
         let cols: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0)], vec![(1, 1e-10)]];
-        let mut lu = node_feral_lu();
+        let mut lu = node_feral_lu().feral_only();
         lu.factorize_sparse(2, &cols).unwrap();
 
         // The old form is blind here — not because the basis is fine, but because
@@ -1769,7 +1997,7 @@ mod tests {
         // And it agrees with the numeric-focus route on the same matrix, so the
         // cheap form is not a different (weaker) number.
         let dense = vec![vec![1.0, 0.0], vec![0.0, 1e-10]];
-        let mut nf = FeralLU::new().with_numeric_focus();
+        let mut nf = FeralLU::new().feral_only().with_numeric_focus();
         nf.factorize(2, &dense).unwrap();
         let k_nf = nf.condition_estimate().expect("numeric-focus + factorized");
         let ratio = k / k_nf;
@@ -1784,7 +2012,7 @@ mod tests {
     #[test]
     fn condition_estimate_sparse_is_quiet_on_a_benign_basis() {
         let cols: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0)], vec![(1, 1.0)]];
-        let mut lu = node_feral_lu();
+        let mut lu = node_feral_lu().feral_only();
         lu.factorize_sparse(2, &cols).unwrap();
         let k = lu.condition_estimate_sparse(2, &cols).expect("factorized");
         assert!((k - 1.0).abs() < 1e-6, "κ₁(I) ≈ 1, got {k}");
@@ -1803,11 +2031,11 @@ mod tests {
         // kappa_1 > 1e10 -- the worst at growth exactly 1.000 with kappa_1 ~ 7e18.
         let ill = vec![vec![1.0, 0.0], vec![0.0, 1e-10]];
 
-        let mut plain = FeralLU::new();
+        let mut plain = FeralLU::new().feral_only();
         plain.factorize(2, &ill).unwrap();
         let g = plain.growth().expect("factorized");
 
-        let mut nf = FeralLU::new().with_numeric_focus();
+        let mut nf = FeralLU::new().feral_only().with_numeric_focus();
         nf.factorize(2, &ill).unwrap();
         let k = nf.condition_estimate().expect("numeric-focus + factorized");
 
@@ -1823,7 +2051,7 @@ mod tests {
     #[test]
     fn growth_signal_available_after_factorize() {
         let cols = vec![vec![2.0, 1.0], vec![1.0, 2.0]];
-        let mut fl = FeralLU::new();
+        let mut fl = FeralLU::new().feral_only();
         assert!(fl.growth().is_none(), "unfactorized → no growth");
         fl.factorize(2, &cols).unwrap();
         let g = fl.growth().expect("factorized");

@@ -454,9 +454,54 @@ def forwarded_budget():
     return _expected
 
 
-def rerun_with_lp_rescue_off(request) -> bool:
+def rerun_with_env(request, env: dict) -> bool:
+    """Run this test in a fresh interpreter with ``env`` applied, unless it already is.
+
+    For flags that are Rust ``OnceLock``s, read once per process. Returns True when this
+    call delegated (the caller returns at once); False inside the delegated run.
+    """
+    import os
+    import subprocess
+    import sys
+
+    if all(os.environ.get(k) == v for k, v in env.items()):
+        return False
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "",
+         request.node.nodeid],
+        env={**os.environ, **env},
+        cwd=str(request.config.rootpath),
+        capture_output=True,
+        text=True,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
+    return True
+
+
+#: The opt-out basis factorization (``DISCOPT_LU_ENGINE``, default ``hfactor``).
+LU_FERAL = {"DISCOPT_LU_ENGINE": "feral"}
+
+#: The engine's own LP rescues off (see ``rerun_with_lp_rescue_off``).
+LP_RESCUE_OFF = {"DISCOPT_LP_LOGICAL_DUAL_RESCUE": "0", "DISCOPT_LP_PRIMAL_DUAL_CLEANUP": "0"}
+
+
+def rerun_on_feral(request) -> bool:
+    """Run this test with ``DISCOPT_LU_ENGINE=feral``.
+
+    For tests whose premise is a path the feral factorization takes and the default
+    ``hfactor`` one does not: an LP breakdown that a retry rescues, an instance that
+    reaches the search, a node-count relation measured on feral's pivot trajectory. The
+    two factorizations take different pivot paths, so such a premise is a property of
+    one of them. A test that pins one says what ``hfactor`` measures on the same
+    subject, and the default's own behaviour there is pinned by a test of its own.
+    """
+    return rerun_with_env(request, LU_FERAL)
+
+
+def rerun_with_lp_rescue_off(request, *, lu_feral: bool = False) -> bool:
     """Run this test in a subprocess with the engine's own LP rescues off:
-    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0`` and ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0``.
+    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0`` and ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0``
+    (and, with ``lu_feral``, on the feral factorization; see ``rerun_on_feral``).
 
     #2212 made the LP engine decide, by itself, node LPs that two caller-side retries
     (the spatial kernel's #1995 pre-propagation re-solve and #2202 slack retry) were
@@ -467,20 +512,4 @@ def rerun_with_lp_rescue_off(request) -> bool:
     interpreter. Returns True when this call delegated (the caller returns at once);
     False inside the delegated run.
     """
-    import os
-    import subprocess
-    import sys
-
-    off = {"DISCOPT_LP_LOGICAL_DUAL_RESCUE": "0", "DISCOPT_LP_PRIMAL_DUAL_CLEANUP": "0"}
-    if all(os.environ.get(k) == v for k, v in off.items()):
-        return False
-    r = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "",
-         request.node.nodeid],
-        env={**os.environ, **off},
-        cwd=str(request.config.rootpath),
-        capture_output=True,
-        text=True,
-    )  # fmt: skip
-    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
-    return True
+    return rerun_with_env(request, {**LP_RESCUE_OFF, **(LU_FERAL if lu_feral else {})})

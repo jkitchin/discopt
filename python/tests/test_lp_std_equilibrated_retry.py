@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import rerun_on_feral, rerun_with_env
 
 H = pytest.importorskip("discopt.solvers.lp_milp_highs")
 E = pytest.importorskip("discopt.solvers.lp_std_engine")
@@ -48,7 +49,12 @@ def _fixture_stdform():
     )
 
 
-def test_badly_scaled_relaxation_lp_is_certified(monkeypatch):
+def test_badly_scaled_relaxation_lp_is_certified(monkeypatch, request):
+    # The cold-solve breakdown is feral's: on the default ``hfactor`` factorization the
+    # unscaled solve already certifies 0 (pinned by the next test), so the retry has
+    # nothing to rescue there.
+    if rerun_on_feral(request):
+        return
     monkeypatch.delenv("DISCOPT_LP_STD_EQUIL_RETRY", raising=False)
     out = H.solve_lp_std(_fixture_stdform(), engine="rust")
     assert out.status == "optimal" and out.gap_certified, out.message
@@ -57,8 +63,25 @@ def test_badly_scaled_relaxation_lp_is_certified(monkeypatch):
     assert out.highs_status.endswith("+equilibrated")
 
 
-def test_opt_out_restores_the_previous_error(monkeypatch):
+def test_default_factorization_certifies_without_the_retry(monkeypatch, request):
+    """On the ``hfactor`` factorization (the ``DISCOPT_LU_ENGINE`` default) the cold
+    unscaled solve of this LP does not break down: measured optimal 0, certified bound
+    -1e-12, with and without the retry. Feral's breaks down (the tests around this)."""
+    if rerun_with_env(request, {"DISCOPT_LU_ENGINE": "hfactor"}):
+        return
+    for retry in ("1", "0"):
+        monkeypatch.setenv("DISCOPT_LP_STD_EQUIL_RETRY", retry)
+        out = H.solve_lp_std(_fixture_stdform(), engine="rust")
+        assert out.status == "optimal" and out.gap_certified, (retry, out.message)
+        assert out.bound is not None and -1e-5 <= out.bound <= 1e-9, retry
+        assert not out.highs_status.endswith("+equilibrated"), (retry, out.highs_status)
+
+
+def test_opt_out_restores_the_previous_error(monkeypatch, request):
     # The pre-fix behaviour, so the test above is known to fail without the retry.
+    # Feral's breakdown (see ``test_badly_scaled_relaxation_lp_is_certified``).
+    if rerun_on_feral(request):
+        return
     monkeypatch.setenv("DISCOPT_LP_STD_EQUIL_RETRY", "0")
     out = H.solve_lp_std(_fixture_stdform(), engine="rust")
     assert out.status == "error"

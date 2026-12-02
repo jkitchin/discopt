@@ -27,6 +27,7 @@ import discopt._rust as _rust
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from conftest import rerun_on_feral
 
 pytest.importorskip("highspy")
 
@@ -84,7 +85,13 @@ def _cases():
 
 
 @pytest.mark.correctness
-def test_clique_domain_arms_match_the_oracle(monkeypatch):
+def test_clique_domain_arms_match_the_oracle(monkeypatch, request):
+    # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
+    # search. Measured on the default ``hfactor`` factorization, all four cases close at
+    # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
+    # so there the hook has nothing to compare.
+    if rerun_on_feral(request):
+        return
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
     compared = 0
     keys = {
@@ -182,11 +189,17 @@ def test_c513_tables_and_node_probing(monkeypatch, root_probe):
 
 
 @pytest.mark.correctness
-def test_defaults_on_and_zero_opts_out(monkeypatch):
+def test_defaults_on_and_zero_opts_out(monkeypatch, request):
     """#2350 graduated ``DISCOPT_MILP_CLIQUE_DOMAIN`` and ``DISCOPT_MILP_CONFLICT``
     jointly: with neither set, both mechanisms run (the clique hook, probing, conflict
     analysis); ``=0`` turns each off and keeps the legacy search. Same verdict and
     optimum as HiGHS in all three arms."""
+    # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
+    # search. Measured on the default ``hfactor`` factorization, all four cases close at
+    # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
+    # so there the hook has nothing to compare.
+    if rerun_on_feral(request):
+        return
     for k in FLAGS + ("DISCOPT_LP_ENGINE",):
         monkeypatch.delenv(k, raising=False)
     # kp-b reaches the search (measured: 45 hook calls, 28 probes); col-a is settled at

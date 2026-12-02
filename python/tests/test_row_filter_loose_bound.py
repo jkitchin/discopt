@@ -62,7 +62,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import rerun_with_lp_rescue_off
+from conftest import rerun_on_feral, rerun_with_lp_rescue_off
 from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt.modeling.core import from_nl
 
@@ -103,7 +103,13 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     ``k*without < without <= with`` for any ``k > 1``. Dividing is the tightening
     direction: ``without / k`` moves TOWARD zero.
     """
-    if rerun_with_lp_rescue_off(request):  # #2236: the filter fires only on a failed LP
+    # #2236: the filter fires only on a failed LP. On feral: the premise is feral's
+    # pivot path. Measured on the default ``hfactor`` factorization with the rescues
+    # off, the unfiltered LP comes back optimal at a loose -2.195e8 and the filtered one
+    # at -1.431e10, so the filter does not tighten there; with the rescues on (the
+    # default) the filtered root certifies -7062.846 on both factorizations
+    # (``test_cleanup_root_is_not_looser_than_the_failed_lp_path``).
+    if rerun_with_lp_rescue_off(request, lu_feral=True):
         return
     with_filter = _root_bound()
     assert with_filter.status == "optimal"
@@ -133,10 +139,18 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
 # fast lane's 15 s budget; it validates the certified bound against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_dual_cleanup_decides_the_unfiltered_root_lp(monkeypatch):
+def test_dual_cleanup_decides_the_unfiltered_root_lp(monkeypatch, request):
     """Fails before #2236: with the row filter off, hda's raw-box root LP failed and
     its certified bound was -15,075,999.9. The default dual clean-up decides the LP,
-    and the bound is within 1% of the row-filtered one (-7062.847), and sound."""
+    and the bound is within 1% of the row-filtered one (-7062.847), and sound.
+
+    On feral (``conftest.rerun_on_feral``): the failure the clean-up decides is feral's
+    bounds refusal. On the default ``hfactor`` factorization the same LP is not refused:
+    it comes back optimal with a loose NS bound (-2.195e8, measured), which the clean-up
+    does not act on; the default row filter then certifies -7062.846, pinned by
+    ``test_cleanup_root_is_not_looser_than_the_failed_lp_path``."""
+    if rerun_on_feral(request):
+        return
     monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None

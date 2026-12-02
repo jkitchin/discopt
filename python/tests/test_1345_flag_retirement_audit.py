@@ -101,6 +101,11 @@ NOT_A_GATE = {
         "an engine selector for `solve_lp_std` (`rust` default since highs-parity P6.4, "
         "`highs` opt-out); unset defers to HiGHS only when the user passed highs_options"
     ),
+    "DISCOPT_LP_DUAL_DSE": (
+        "a dual-pricing mode selector (`0` Devex default / `1` DSE / `choose`, HiGHS's "
+        "DSE-to-Devex switch); its modes are judged on its own audit row"
+    ),
+    "DISCOPT_LU_DUMP_DIR": "a directory each factorized basis is dumped to (lu_bench input)",
     "DISCOPT_LLM_MODEL": "a litellm model identifier",
     "DISCOPT_LLM_TIMEOUT": "a request timeout in seconds; 0 would be a duration, not an off-switch",
     "DISCOPT_PROVENANCE_AUTHOR": "an author name stamped into a provenance block",

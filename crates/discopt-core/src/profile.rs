@@ -189,6 +189,8 @@ timed_phases!(
     // and the exact x_B / d refreshes (periodic and after each refactor).
     DualChuzr,
     DualBtran,
+    // `DISCOPT_LP_DUAL_DSE_EXACT_START`: the initial exact DSE weights (m BTRANs).
+    DualDseExactWeights,
     DualPrice,
     DualRatio,
     // #2225: the exact open-column Farkas check (`farkas_exact::farkas_exact_open`).
@@ -640,6 +642,28 @@ counters!(
     DualDseSolves,
     // DSE rows re-chosen because their updated weight was < 1/4 of the exact one.
     DualDseWeightRejects,
+    // `DISCOPT_LP_DUAL_DSE=choose`: DSE loops switched to Devex on cost (DSE FTRAN far
+    // denser than the loop's other solves) or on weight accuracy (`dse_switch.rs`).
+    DualDseDevexSwitchCost,
+    DualDseDevexSwitchAccuracy,
+    // `DISCOPT_LP_DUAL_DSE_EXACT_START`: non-logical DSE starts priced by exact
+    // weights, and those left to Devex as near optimal.
+    DualDseExactWeightStarts,
+    // `DISCOPT_LU_ENGINE` (default `hfactor`): factorizations built by the `HFactor` port.
+    LuHFactorFactorizations,
+    // `HFactor`-route solves that failed and were re-solved on feral, and those the
+    // retry decided (`primal::engine_retry`).
+    LuHFactorFeralRetries,
+    LuHFactorFeralRescues,
+    // Updates that had to re-solve (no matching cached solve), updates refused for
+    // numerical trouble, and pivot-threshold raises on the `HFactor` route.
+    LuHFactorUpdateResolves,
+    LuHFactorNumericalTrouble,
+    LuHFactorThresholdRaised,
+    // Pivots refused before being taken for numerical trouble (`HFactor` route).
+    PrimalPivotTroubleRefactors,
+    DualPivotTroubleRefactors,
+    DualDseNearOptimalDevex,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.
@@ -1008,6 +1032,13 @@ counters!(
     EntryDense,
     EntryCols,
     EntryColsWarm,
+    // Bounds-audit refusals (`LpAuditBoundsFail`) split by the primal entry point
+    // the solve came through (`solve_lp_scaled`, `solve_lp_cols`,
+    // `solve_lp_cols_warm`, anything else).
+    LpAuditBoundsFailDense,
+    LpAuditBoundsFailCols,
+    LpAuditBoundsFailColsWarm,
+    LpAuditBoundsFailOther,
     // Root cut-loop accounting: rounds executed, and how many of them re-optimized
     // from the previous round's optimal basis instead of cold-solving the augmented
     // LP. Every round after the first must be warm; a gap between the two means the

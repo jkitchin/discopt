@@ -5650,6 +5650,48 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
 
 
+def _simplest_in_box(lo: np.ndarray, hi: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Per coordinate, the "simplest" number in ``[lo, hi]``, nearest ``x``.
+
+    0 if the interval holds it; else the multiple of the coarsest power of two
+    ``2**k`` the interval holds (an integer whenever it holds one), nearest ``x``.
+    Non-finite or inverted intervals keep ``x``.
+
+    A candidate generator for tight boxes, not a bound: discontinuities and kinks
+    in a model (``sign``, ``abs``, a piecewise breakpoint) sit at such values, while a
+    split point computed from an LP value can land rounding noise away from them
+    (``test_sign_envelope[equality_at_jump]``: under the HFactor LU the node boxes
+    are ``[-1.1e-15, 9.5e-7]``, so neither the relaxation point nor a box vertex is
+    the model's only feasible point ``x = 0``). The point is accepted only through
+    the caller's strict feasibility checks.
+    """
+    lo = np.asarray(lo, dtype=np.float64)
+    hi = np.asarray(hi, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64)
+    out = x.copy()
+    for j in range(x.size):
+        a, b, xj = float(lo.flat[j]), float(hi.flat[j]), float(x.flat[j])
+        if not (np.isfinite(a) and np.isfinite(b)) or a > b:
+            continue
+        if a <= 0.0 <= b:
+            out.flat[j] = 0.0
+            continue
+        k = int(np.floor(np.log2(max(abs(a), abs(b)))))
+        # Coarsest step first; stop at the first step with a multiple in [a, b].
+        while True:
+            step = 2.0**k
+            c = np.round(min(max(xj, a), b) / step) * step
+            if not a <= c <= b:
+                c = np.ceil(a / step) * step
+            if a <= c <= b:
+                out.flat[j] = c
+                break
+            if step <= (b - a) or k < -1074:
+                break
+            k -= 1
+    return out
+
+
 def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
     """Return True if x satisfies all constraints within tolerance.
 
@@ -25498,6 +25540,11 @@ def solve_model(
                         _xv = np.where(_g > 0.0, _vlo, np.where(_g < 0.0, _vhi, _xc))
                         _xv = np.where(_nbb_int_mask | ~np.isfinite(_xv), _xc, _xv)
                         _cands.append(_xv)
+                    # The simplest point of the box (continuous columns only):
+                    # discontinuities sit at round values, split points need not.
+                    _xs = np.where(_nbb_int_mask, _xc, _simplest_in_box(_vlo, _vhi, _xc))
+                    if not np.array_equal(_xs, _xc):
+                        _cands.append(_xs)
                 for _xk in _cands:
                     # #1659: these are RELAXATION points (or a box vertex), not NLP
                     # solutions, so nothing has driven their rows to convergence: one

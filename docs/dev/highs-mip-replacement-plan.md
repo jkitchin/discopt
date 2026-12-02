@@ -1188,3 +1188,120 @@ instances (lo10 s1, s2, s5, s6) still have no incumbent at 5,000 nodes. HiGHS fi
 of the 6 `enlight_hard` copies and proves all four Lights-Out optima (4,184-13,137 nodes); on
 generated Lights-Out its first incumbent came from the feasibility pump on 5 of 16, the one
 unported HiGHS primal component this measurement points to.
+
+### 8.17 The basis factorization: HiGHS's `HFactor`, ported (2026-12-01)
+
+**Where the root LP's time is now** (piperout-d27, root only, 120 s, Rust engine,
+`DISCOPT_PROFILE`): the root ran 114 s, 74,745 dual pivots at ~1.2 ms each. Of the
+dual loop's 90.8 s: refactorization 32.4 s (1,556 calls, 20.8 ms each), FTRAN 23.2 s,
+updates 12.9 s, CHUZR 6.0 s, BTRAN 4.8 s, LU update 3.7 s. Factor, solves and update are
+feral's, about two thirds of the loop.
+
+**Same basis, three factorizations.** `DISCOPT_LU_DUMP_DIR` (`linsolve.rs`,
+`maybe_dump_basis`) writes every Nth basis the simplex factors; `lu_bench` replays them
+through feral, and a C++ harness through HiGHS 1.15.1's `HFactor::build` (Release,
+`-O3`, in the session scratchpad: no run data in the repo). On 5 piperout-d27 bases (m =
+13.3-13.5k, 95% singleton-peelable, kernel 64-748): feral's in-place refactor
+1.91-5.36 ms against HiGHS 0.55-1.27 ms, 3.1-5.2x. Callgrind on one: 49% in feral's
+`markowitz_factor` (every singleton pivot runs through the general elimination step),
+~20% memset/malloc/memcpy, 6.7% `from_sparse_columns`.
+
+**Decision (owner, 2026-12-01): port `HFactor` into discopt** rather than restructure
+feral, so factor, solves and update come from one design (`lp/hfactor/`).
+
+**Step 1, the build: done, bit-exact.** `HFactor::setup` / `build` / `buildSimple` /
+`buildKernel` / rank-deficiency handling / `buildFinish`, translated statement by
+statement with `i32` indices. Checked with `hfactor_replay` against every array HiGHS
+produces (L, U, their row-wise copies, pivot order and record, permuted `basic_index`,
+statistics): **120 bases, 11,589,898 values, 0 mismatches** -- 85 real bases from 17
+MIPLIB instances' roots and 35 derived singular variants (24 rank-deficient). One
+mismatch class was found and fixed on the way: the port added the kernel's synthetic
+ticks on the singular return, which HiGHS does not. Committed regression:
+`lp::hfactor::tests` on 7 fixtures (`testdata/`, 268 KB), which a mutated search limit
+fails. Build time on the 85 real bases (15 reps, medians): port 24.9 ms total, HiGHS
+22.3 ms, feral refactor 93.8 ms; geomean port/HiGHS 1.09 (port repeat/port 1.16, the
+spread), feral/port 3.42 (4.19 on the 14 bases with m >= 5000).
+
+**Step 2, the solves: done, bit-exact.** `ftranCall`/`btranCall` with `ftranL`/`ftranU`/
+`btranL`/`btranU`, the hyper-sparse `solveHyper`, `ftranFT`/`btranFT` (no-ops until
+updates exist, but on the path with `HVector::tight`/`pack`) and `HVector`
+(`lp/hfactor/solve.rs`). Replayed with `hfactor_solve_replay` against HiGHS's
+`ftranCall`/`btranCall` on 96 nonsingular bases x 48 right-hand sides (unit vectors on
+both solve paths, basis columns, random sparse vectors with and without an index list,
+random 30%-dense ones): **4,608 cases, 0 differing** in count, index-list order, every
+value's bits or synthetic tick. Committed: `solves_are_bit_identical_to_highs` (88
+cases on two fixtures; forcing hyper-sparse FTRAN-L fails it) and
+`solves_invert_the_basis` (FTRAN of every basic column gives its unit vector, BTRAN rows
+of `B⁻¹` reproduce the identity against the columns: 76k entries, independent of HiGHS).
+
+**Step 3, the Forrest-Tomlin update: done, bit-exact.** `updateFT` (`lp/hfactor/update.rs`;
+`updateCFT`, HiGHS's multi-update for its parallel dual, is not ported). Replayed with
+`hfactor_update_replay`: 60 updates on each of the 96 bases (random sparse entering
+columns, pivot row from a seeded rule over the rows with |aq_i| >= 0.1 max), then 12
+check solves after every update and the U / UR / row-eta arrays at the end: **5,760
+updates, 69,120 check solves, 6,010,726 array values, 0 differing**. Committed:
+`updates_are_bit_identical_to_highs` (40 updates; the UR-row relocation path is
+exercised, a changed relocation size fails it) and
+`updated_factor_inverts_the_updated_basis` (FTRAN of every current basis column is its
+unit vector after every fifth update, 553k entries).
+
+**Step 4, the backend: in, default OFF (`DISCOPT_LU_ENGINE=hfactor`).** A third
+`Factored` arm in `FeralLU` (`lp/simplex/hfactor_lu.rs`): the slot columns are the
+structural matrix, slot `s` lives at pivot row `permute[s]` (FTRAN output gathered and
+BTRAN input scattered through it), and an update recomputes the two packed solves
+`updateFT` needs (two extra solves per update, to remove). Entry on piperout-d27's root
+(two interleaved runs per engine): 122.4 / 122.5 s (time limit, bound 7525) with feral
+against 60.0 / 59.8 s (root finished, bound 8092, optimum 8124) with `hfactor`; per dual
+pivot 1.26 ms against 0.27 ms (refactor 21 against 3.6 ms per call, FTRAN 0.32 against
+0.041 ms). Under `=hfactor` the crate suite passes 1266 of 1277 (the failures are
+listed on the flag's audit row: feral internals, two pinned trajectories, and one
+ill-conditioned cold solve that returns `Numerical` where feral returns `Optimal`).
+
+**Panels (2026-12-01; numbers on the flag's audit row).** Cert-clean on both: MINLP
+corpus 0 problems / 296 solves, certified 114 = 114, wall 0.94x; MIPLIB population 0
+violations / 224 solves, certified 15 -> 16, bounds 98 = 98, incumbents 89 -> 86, nodes
++19% on uncertified rows. The per-pivot gain is large where the factor dominates
+(piperout-d27) and absent where it does not (trento1, 0.39 vs 0.40 ms per pivot).
+
+**Numerical trouble and cached updates (`d0c427e`).** Diagnosed on the `bchoco06` root
+LP: the update after 15 had alpha_col 2.3e-7 against alpha_row exactly 0, and because our
+loops change the basis before calling `update`, the refused update left an exactly
+singular basis (rank deficiency 1 with every tolerance zeroed). Raising the pivot
+threshold, shrinking the pivot tolerance and disabling the 1e-14 drops were each tried
+and changed nothing. HiGHS checks before committing the pivot, so both loops now do on
+the `hfactor` route (`FeralLU::pivot_in_trouble`), refactorizing the current basis and
+iterating again. The update now uses the packed parts of the loop's own solves. Re-panel:
+population certified 15 = 15, incumbents 88 -> 89, uncertified rows dual 34/17 and primal
+29/15 better/worse, 0 violations; MINLP corpus 114 = 114, wall 0.99x, 0 problems.
+
+**Retraction.** The 60 s / bound 8092 piperout-d27 result above is one sample of a
+chaotic trajectory: the same root with the cached updates (bit-identical on 12,592 of
+12,595 updates) took 129k pivots and hit the 120 s limit at 7525, and with the cache
+forced off reproduced 31,467 pivots. The per-pivot cost (0.25-0.27 ms against 1.26 ms)
+is the stable measure.
+
+**Next steps.** The default flip: the `bchoco06` regression on the route (it sits at a
+rounding-level edge, Optimal or Numerical depending on the update's solve path), the
+engine-specific crate tests, and the Python smoke and adversarial suites under
+`=hfactor`.
+
+
+**The default flip (2026-12-02).** `bchoco06` is handled by the failure-triggered feral
+retry (`primal::engine_retry`); tests whose recorded trajectory belongs to feral pin it
+per thread. The last blocker was `test_sign_envelope[equality_at_jump]` (`sign(x) == 0`
+on `[-2, 2]`, feasible set `{0}`): under `hfactor` the Python tree's split points land at
+-1.1e-15 instead of 0, so its tight boxes are `[-1.1e-15, 9.5e-7]` and neither the
+relaxation point nor the descent vertex is 0. It is a candidate-generation gap, closed
+there: a tight node box also tries its simplest point (`solver._simplest_in_box`: 0 if
+the box holds it, else the multiple of the coarsest power of two it holds), accepted only
+through the same strict feasibility checks, so it can add an incumbent and cannot move a
+bound. The model then certifies on both engines (41 nodes `hfactor`, 79 `feral`).
+`DISCOPT_LU_ENGINE` now defaults to `hfactor`; `=feral` is the opt-out.
+
+Graduation panel on the flipped tree (`c8d0334`, `feral` vs `hfactor` set explicitly,
+20 s, two solves in parallel). MIPLIB population: 0 violations over 224 solves;
+certified 13 -> 15 (+neos-498623, +app1-1, none lost); incumbents 87 -> 88; bounds 98 = 98;
+on uncertified rows the dual bound is better/worse on 36/13 and the incumbent on 27/16;
+total wall 2121 -> 2092 s. MINLP corpus (2 reps): 0 problems, certified 114 = 114, 261
+incumbent feasibility checks executed. Against HiGHS on the same population the count is
+15 vs 26 (§8.3).

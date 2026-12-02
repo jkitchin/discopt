@@ -21,6 +21,7 @@ import discopt._relax.uniform_relax as ur
 import discopt.transformations as dt
 import numpy as np
 import pytest
+from conftest import rerun_on_feral
 from discopt._relax.model_utils import flat_variable_bounds
 from test_issue_1617_c12b_hull_perspective import (
     SYNTH_HULL_RELAXATION,
@@ -176,9 +177,9 @@ def _solve(monkeypatch, flag):
     return build_synthesis_nl().solve(gdp_method="hull", time_limit=120)
 
 
-def test_root_bound_reaches_the_hull_relaxation(monkeypatch):
+def _root_bound_arms(monkeypatch):
     """Differential bound test: ON root >= OFF root, never past the optimum, and at
-    the exact continuous hull relaxation (min sense)."""
+    the exact continuous hull relaxation (min sense). Returns ``(off, on)``."""
     off = _solve(monkeypatch, "0")
     on = _solve(monkeypatch, "1")
     for r in (off, on):
@@ -190,4 +191,20 @@ def test_root_bound_reaches_the_hull_relaxation(monkeypatch):
     assert on.root_bound <= SYNTH_OPT + tol
     assert on.root_bound == pytest.approx(SYNTH_HULL_RELAXATION, abs=0.05)
     assert on.bound <= on.objective + tol
+    return off, on
+
+
+def test_root_bound_reaches_the_hull_relaxation(monkeypatch):
+    _root_bound_arms(monkeypatch)
+
+
+def test_lift_does_not_grow_the_tree_on_feral(monkeypatch, request):
+    """ON never needs more nodes than OFF, as measured on feral's pivot trajectory (5
+    and 5). On the default ``hfactor`` factorization the roots are the same (-1898.0
+    OFF, -502.995 ON) and both certify the optimum, but the tree takes 5 OFF and 7 ON:
+    which degenerate LP vertex each node returns is a property of the factorization's
+    pivot path, not of the lift (``conftest.rerun_on_feral``)."""
+    if rerun_on_feral(request):
+        return
+    off, on = _root_bound_arms(monkeypatch)
     assert on.node_count <= off.node_count

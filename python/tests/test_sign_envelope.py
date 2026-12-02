@@ -220,3 +220,23 @@ def test_sign_models_certify_and_the_bound_never_crosses_the_optimum(name):
     assert r.objective >= true_opt - 1e-6 * max(1.0, abs(true_opt)), (name, r.objective)
     assert r.gap_certified, (name, r.status, r.bound, r.objective)
     assert r.objective == pytest.approx(true_opt, abs=1e-4, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    "lo, hi, x, want",
+    [
+        (-1.1e-15, 9.5e-7, 4.7e-7, 0.0),  # straddles 0 by rounding noise
+        (0.3, 0.7, 0.6, 0.5),
+        (1.2, 3.5, 1.3, 2.0),
+        (-5.0, -4.5, -4.7, -5.0),
+        (2.0, 2.0, 2.0, 2.0),
+        (0.30001, 0.30002, 0.300015, 0.300018310546875),
+        (-np.inf, 1.0, 0.25, 0.25),  # unbounded side keeps the point
+    ],
+)
+def test_simplest_in_box(lo, hi, x, want):
+    from discopt.solver import _simplest_in_box
+
+    got = _simplest_in_box(np.array([lo]), np.array([hi]), np.array([x]))[0]
+    assert got == want
+    assert lo <= got <= hi

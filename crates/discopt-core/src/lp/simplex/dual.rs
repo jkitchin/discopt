@@ -458,13 +458,53 @@ pub(super) fn noise_rows_default() -> bool {
 /// root bound: our Devex root LPs take 1.5-5.4x HiGHS's iterations (neos-799711
 /// 78,939 vs 14,614, reblock420 21,504 vs 5,134). Changes the pivot path only.
 /// Default OFF until its panel; garbage is refused.
+///
+/// `DISCOPT_LP_DUAL_DSE=choose` is HiGHS's default strategy
+/// (`simplex_dual_edge_weight_strategy = choose`): DSE as above, plus the switch to Devex
+/// for the rest of the solve when DSE stops paying for itself (`dse_switch.rs`). `=1`
+/// is HiGHS's `steepest edge` strategy, DSE with no switch.
 pub(super) fn dual_dse_enabled() -> bool {
+    dual_dse_mode() != DseMode::Off
+}
+
+/// `DISCOPT_LP_DUAL_DSE_EXACT_START`: with DSE on, a start that is not all-logical
+/// gets HiGHS's treatment (`HEkkDual::solve`) instead of Devex: exact weights, one
+/// BTRAN per row, unless the start is near optimal (then Devex, as HiGHS). Default
+/// OFF until its panel; garbage is refused. Without carried weights this pays the
+/// BTRANs on every warm re-solve, where HiGHS keeps its weights across bound changes
+/// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after new rows.
+pub(super) fn dual_dse_exact_start_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE") {
+    *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_EXACT_START") {
         Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_LP_DUAL_DSE_EXACT_START={other:?} is not recognized"),
+        },
+    })
+}
+
+/// Whether the DSE-to-Devex switch is armed (`DISCOPT_LP_DUAL_DSE=choose`).
+pub(super) fn dual_dse_switch_enabled() -> bool {
+    dual_dse_mode() == DseMode::Choose
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DseMode {
+    Off,
+    On,
+    Choose,
+}
+
+fn dual_dse_mode() -> DseMode {
+    static F: std::sync::OnceLock<DseMode> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE") {
+        Err(_) => DseMode::Off,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => DseMode::On,
+            "choose" => DseMode::Choose,
+            "0" | "false" | "no" | "off" | "" => DseMode::Off,
             other => panic!("DISCOPT_LP_DUAL_DSE={other:?} is not recognized"),
         },
     })
@@ -2698,7 +2738,8 @@ impl<'a> PreparedDual<'a> {
         // slack basis of a cold root solve), so `B⁻¹` is a scaled permutation and
         // `w_i = 1/d_i²`. Any other start keeps Devex: exact weights would cost `m`
         // btrans and unit ones are wrong (performance-plan §79a).
-        let use_dse = opts.dual_dse && {
+        let mut dse_switch = super::dse_switch::DseSwitch::new();
+        let logical_start = opts.dual_dse && {
             let mut ok = true;
             let mut seen = vec![false; m];
             for (slot, &j) in basis.iter().enumerate() {
@@ -2715,9 +2756,40 @@ impl<'a> PreparedDual<'a> {
             }
             ok
         };
+        let mut use_dse = logical_start;
+        // Any other start (`DISCOPT_LP_DUAL_DSE_EXACT_START`): HiGHS's rule in
+        // `HEkkDual::solve` -- a near-optimal start (dual feasible on the true costs,
+        // fewer than 1000 primal infeasibilities, the largest below 1e-3) prices by
+        // Devex; otherwise the exact weights are computed, one BTRAN per row
+        // (`HEkk::computeDualSteepestEdgeWeights`). Without it, Devex as before.
+        if opts.dual_dse && !logical_start && opts.dual_dse_exact_start {
+            if dse_start_near_optimal(&mut lu, sp, self.clean_c, n, &basis, &stat, &xb, l, u, tol) {
+                crate::profile::incr(crate::profile::Ctr::DualDseNearOptimalDevex);
+            } else {
+                let _t = crate::profile::Timer::new(crate::profile::Phase::DualDseExactWeights);
+                if exact_dse_weights(
+                    &mut lu,
+                    m,
+                    opts.dual_sparse_solves,
+                    &mut gamma,
+                    &mut dse_switch,
+                ) {
+                    use_dse = true;
+                    crate::profile::incr(crate::profile::Ctr::DualDseExactWeightStarts);
+                } else {
+                    // A failed solve leaves Devex in charge: unit weights again.
+                    gamma.iter_mut().for_each(|g| *g = 1.0);
+                }
+            }
+        }
         if use_dse {
             crate::profile::incr(crate::profile::Ctr::DualDseSolves);
         }
+        // HiGHS's `choose` strategy (`dse_switch.rs`): DSE until it stops paying for
+        // itself, then Devex for the rest of this solve. Fresh state per solve, as
+        // `HEkk::initialiseControl` at the start of `HEkk::solve`.
+        let dse_switch_armed = use_dse && opts.dual_dse_devex_switch;
+        let mut dse_iterations = 0usize;
         let mut tau = if use_dse { vec![0.0f64; m] } else { Vec::new() };
         let mut tau_nz: Vec<usize> = Vec::new();
         // The basic variables' bounds by slot (`select_leaving_slots`); `basis`
@@ -3062,6 +3134,9 @@ impl<'a> PreparedDual<'a> {
                     rho.iter().map(|v| v * v).sum()
                 };
                 let updated = gamma[r];
+                if dse_switch_armed {
+                    dse_switch.assess_weight_error(wr, updated);
+                }
                 gamma[r] = wr.max(1e-4);
                 if updated < 0.25 * wr {
                     crate::profile::incr(crate::profile::Ctr::DualDseWeightRejects);
@@ -3352,6 +3427,31 @@ impl<'a> PreparedDual<'a> {
                 crate::profile::incr(crate::profile::Ctr::DualUnstablePivotBails);
                 return None; // unstable (near-zero) pivot → robust cold fallback
             }
+            // HiGHS `HEkkDual::updateVerify`, before the pivot is taken, on the `HFactor`
+            // route (`FeralLU::pivot_in_trouble`): the pivot from the column (`piv`)
+            // against the one from the row (`alpha_r[q]`, PRICE). On disagreement,
+            // refactorize the current basis and choose again, as the unstable-pivot
+            // recovery above does (the bound flips already applied are realized by the
+            // exact recompute).
+            if updates > 0
+                && lu.wants_pivot_verify()
+                && lu.pivot_in_trouble(piv, alpha_r[q], updates)
+            {
+                crate::profile::incr(crate::profile::Ctr::DualPivotTroubleRefactors);
+                crate::profile::incr(crate::profile::Ctr::DualRefactorizations);
+                if lu.factorize_basis(m, sp, &basis).is_err() {
+                    crate::profile::incr(crate::profile::Ctr::DualExitRefacFail);
+                    return None;
+                }
+                xb = tagged(
+                    recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
+                    crate::profile::Ctr::DualExitXbSolveFail,
+                )?;
+                dvec = refresh_rc!();
+                updates = 0;
+                since_refresh = 0;
+                continue;
+            }
             if use_dse {
                 // Forrest-Goldfarb dual steepest edge, as HiGHS's
                 // `updateWeightDualSteepestEdge`: with `ρ` the pivot row (current basis),
@@ -3401,6 +3501,50 @@ impl<'a> PreparedDual<'a> {
                     (0..m).for_each(dse);
                 }
                 gamma[r] = (wr / (piv * piv)).max(MIN_W);
+                if dse_switch_armed {
+                    // The iteration's result densities, as HiGHS records them in
+                    // `chooseRow` (row_ep), `updateFtran` (col_aq), `tableauRowPrice`
+                    // (row_ap) and `updateFtranDSE` (row_DSE); then
+                    // `iterationAnalysis`'s switch test. Counting nonzeros is O(m) /
+                    // O(n) only on the dense-solve route, which is O(m) / O(n) per
+                    // pivot already.
+                    let nz = |v: &[f64]| v.iter().filter(|x| **x != 0.0).count();
+                    let mf = m as f64;
+                    let col_aq = if sparse_solves {
+                        alpha_nz.len()
+                    } else {
+                        nz(&alpha)
+                    };
+                    let row_dse = if sparse_solves {
+                        tau_nz.len()
+                    } else {
+                        nz(&tau)
+                    };
+                    let row_ap = match touched.as_ref() {
+                        Some(t) => t.len(),
+                        None => nz(&alpha_r),
+                    };
+                    dse_switch.record_densities(
+                        rho_nz.len() as f64 / mf,
+                        col_aq as f64 / mf,
+                        row_ap as f64 / n.max(1) as f64,
+                        row_dse as f64 / mf,
+                    );
+                    dse_iterations += 1;
+                    if let Some(reason) = dse_switch.switch_to_devex(dse_iterations, n) {
+                        // `HEkkDual::initialiseDevexFramework`: every weight 1.
+                        use_dse = false;
+                        gamma.fill(1.0);
+                        crate::profile::incr(match reason {
+                            super::dse_switch::SwitchReason::Cost => {
+                                crate::profile::Ctr::DualDseDevexSwitchCost
+                            }
+                            super::dse_switch::SwitchReason::Accuracy => {
+                                crate::profile::Ctr::DualDseDevexSwitchAccuracy
+                            }
+                        });
+                    }
+                }
             } else {
                 // Goldfarb–Reid dual Devex update (uses the still-current basis).
                 let gamma_r = gamma[r];
@@ -3880,6 +4024,86 @@ fn refined_basic_values(
 /// of the computation for free; #928 banks it as the deadline floor candidate).
 /// Basic columns get ≈0. Used to seed and periodically refresh the maintained
 /// `dvec`, and to verify dual feasibility before `Optimal` is returned.
+/// HiGHS's `near_optimal` test for a dual start (`HEkkDual::solve`): dual feasible
+/// on the true costs, and at most 999 basic variables primal infeasible, none by
+/// 1e-3 or more. `clean_c` is the true cost vector when the loop's `c` is perturbed;
+/// otherwise the loop's own precondition (verified at `prepare`) is dual feasibility
+/// on `c`. HiGHS counts infeasibilities at its primal feasibility tolerance; this
+/// uses the loop's `tol`, the one its leaving-row choice uses. The primal test runs
+/// first: it is O(m) and decides most starts, the dual one needs a BTRAN.
+#[allow(clippy::too_many_arguments)]
+fn dse_start_near_optimal(
+    lu: &mut FeralLU,
+    sp: &SparseCols,
+    clean_c: Option<&[f64]>,
+    n: usize,
+    basis: &[usize],
+    stat: &[i8],
+    xb: &[f64],
+    l: &[f64],
+    u: &[f64],
+    tol: f64,
+) -> bool {
+    let (mut num, mut max) = (0usize, 0.0f64);
+    for (slot, &j) in basis.iter().enumerate() {
+        let v = xb[slot];
+        let infeas = (l[j] - v).max(v - u[j]);
+        if infeas > tol {
+            num += 1;
+            max = max.max(infeas);
+        }
+    }
+    if num >= 1000 || max >= 1e-3 {
+        return false;
+    }
+    match clean_c {
+        None => true,
+        Some(cc) => match recompute_reduced_costs(lu, sp, cc, n, basis) {
+            Some((d, _)) => dual_feasible(n, stat, l, u, &d, tol),
+            None => false,
+        },
+    }
+}
+
+/// HiGHS `HEkk::computeDualSteepestEdgeWeights`: the exact dual steepest-edge weight
+/// `||e_iᵀB⁻¹||²` of every basic slot, one BTRAN of a unit vector each, floored at
+/// the loop's `1e-4` (HiGHS's `kMinDualSteepestEdgeWeight`). Each solve's result
+/// density feeds the DSE-to-Devex switch's row_ep running average, as HiGHS's
+/// `computeDualSteepestEdgeWeight` does. `false` (weights unusable) if a solve fails.
+fn exact_dse_weights(
+    lu: &mut FeralLU,
+    m: usize,
+    sparse: bool,
+    gamma: &mut [f64],
+    switch: &mut super::dse_switch::DseSwitch,
+) -> bool {
+    let mf = m as f64;
+    if sparse {
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        for (i, g) in gamma.iter_mut().enumerate().take(m) {
+            if lu.btran_sparse(m, &[(i, 1.0)], &mut out).is_err() {
+                return false;
+            }
+            *g = out.iter().map(|&(_, v)| v * v).sum::<f64>().max(1e-4);
+            let nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+            switch.record_row_ep_density(nz as f64 / mf);
+        }
+    } else {
+        let mut v = vec![0.0f64; m];
+        for (i, g) in gamma.iter_mut().enumerate().take(m) {
+            v.fill(0.0);
+            v[i] = 1.0;
+            if lu.btran(&mut v).is_err() {
+                return false;
+            }
+            *g = v.iter().map(|x| x * x).sum::<f64>().max(1e-4);
+            let nz = v.iter().filter(|x| **x != 0.0).count();
+            switch.record_row_ep_density(nz as f64 / mf);
+        }
+    }
+    true
+}
+
 fn recompute_reduced_costs(
     lu: &mut FeralLU,
     sp: &SparseCols,
@@ -6224,6 +6448,8 @@ mod tests {
     // pinning something this fixture does not show.
     #[test]
     fn unstable_pivot_recovery_is_not_gated_on_a_deadline() {
+        // Measured on feral's pivot path: exactly one near-zero pivot to recover.
+        super::super::linsolve::pin_feral_for_this_thread();
         let _guard = crate::profile::test_guard();
         use crate::profile::{counter, reset, set_enabled, Ctr};
 
@@ -6961,15 +7187,22 @@ mod tests {
         assert!(sparse_pivots > 0, "the sparse route never ran");
     }
 
-    /// `DISCOPT_LP_DUAL_DSE`: steepest-edge pricing from a slack basis reaches the same
-    /// verdict and optimum as Devex on random bounded LPs (`A x + s = b`, slacks basic,
-    /// `c >= 0` on structurals at their lower bound so the start is dual feasible, and
-    /// mostly negative `b` so it is primal infeasible and the dual loop runs), with the
-    /// DSE counter proving the steepest-edge loop ran.
-    #[test]
-    fn dual_steepest_edge_matches_devex_from_a_slack_basis() {
-        let _guard = crate::profile::test_guard();
-        use crate::profile::{counter, reset, set_enabled, Ctr};
+    /// One random bounded LP with a slack starting basis, for the DSE tests.
+    struct SlackBasisLp {
+        sp: SparseCols,
+        m: usize,
+        n: usize,
+        c: Vec<f64>,
+        l: Vec<f64>,
+        u: Vec<f64>,
+        b: Vec<f64>,
+        start: Basis,
+    }
+
+    /// `count` random bounded LPs `A x + s = b` with the slacks basic, `c >= 0` on the
+    /// structurals at their lower bound (so the start is dual feasible) and mostly negative
+    /// `b` (so it is primal infeasible and the dual loop runs). Deterministic.
+    fn slack_basis_lps(count: usize) -> Vec<SlackBasisLp> {
         let mut seed = 0x5eed_u64;
         let mut next = || {
             seed = seed
@@ -6977,8 +7210,8 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             ((seed >> 33) as f64) / ((1u64 << 31) as f64)
         };
-        let (mut compared, mut optimal, mut dse_loops) = (0usize, 0usize, 0u64);
-        for _ in 0..60 {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
             let (m, k) = (6 + (next() * 10.0) as usize, 8 + (next() * 12.0) as usize);
             let n = k + m;
             let mut cols: Vec<Vec<(usize, f64)>> = Vec::new();
@@ -7008,11 +7241,10 @@ mod tests {
             let c: Vec<f64> = (0..n)
                 .map(|j| if j < k { (next() * 10.0).round() } else { 0.0 })
                 .collect();
-            let mut l = vec![0.0; n];
+            let l = vec![0.0; n];
             let mut u: Vec<f64> = (0..n).map(|_| (1.0 + next() * 5.0).round()).collect();
-            for j in k..n {
-                l[j] = 0.0;
-                u[j] = INF;
+            for uj in u.iter_mut().skip(k) {
+                *uj = INF;
             }
             let b: Vec<f64> = (0..m).map(|_| (next() * 14.0 - 6.0).round()).collect();
             let start = Basis {
@@ -7021,21 +7253,62 @@ mod tests {
                     .map(|j| if j < k { AT_LOWER } else { BASIC })
                     .collect(),
             };
-            let base = SimplexOptions {
-                dual_perturb_first: false,
-                dual_cost_perturb: 0.0,
-                ..SimplexOptions::default()
-            };
-            let mut devex = base.clone();
+            out.push(SlackBasisLp {
+                sp,
+                m,
+                n,
+                c,
+                l,
+                u,
+                b,
+                start,
+            });
+        }
+        out
+    }
+
+    fn dse_test_base() -> SimplexOptions {
+        SimplexOptions {
+            dual_perturb_first: false,
+            dual_cost_perturb: 0.0,
+            ..SimplexOptions::default()
+        }
+    }
+
+    fn solve_slack_lp(p: &SlackBasisLp, opts: &SimplexOptions) -> LpSolve {
+        solve_lp_warm_csc(
+            p.sp.clone(),
+            p.m,
+            p.n,
+            &p.c,
+            &p.l,
+            &p.u,
+            &p.b,
+            Some(&p.start),
+            opts,
+        )
+    }
+
+    /// `DISCOPT_LP_DUAL_DSE`: steepest-edge pricing from a slack basis reaches the same
+    /// verdict and optimum as Devex on random bounded LPs (`slack_basis_lps`), with the
+    /// DSE counter proving the steepest-edge loop ran.
+    #[test]
+    fn dual_steepest_edge_matches_devex_from_a_slack_basis() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let (mut compared, mut optimal, mut dse_loops) = (0usize, 0usize, 0u64);
+        for p in slack_basis_lps(60) {
+            let mut devex = dse_test_base();
             devex.dual_dse = false;
-            let mut dse = base;
+            let mut dse = dse_test_base();
             dse.dual_dse = true;
+            dse.dual_dse_devex_switch = false;
             reset();
             set_enabled(true);
-            let a = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &devex);
+            let a = solve_slack_lp(&p, &devex);
             assert_eq!(counter(Ctr::DualDseSolves), 0);
             reset();
-            let d = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &dse);
+            let d = solve_slack_lp(&p, &dse);
             dse_loops += counter(Ctr::DualDseSolves);
             set_enabled(false);
             assert_eq!(a.status, d.status, "DSE changed the verdict");
@@ -7053,6 +7326,233 @@ mod tests {
         assert_eq!(compared, 60);
         assert!(optimal >= 20, "only {optimal} optimal LPs compared");
         assert!(dse_loops > 0, "the steepest-edge loop never ran");
+    }
+
+    /// `exact_dse_weights` computes `||e_iᵀB⁻¹||²` for every slot: checked against the
+    /// weights from an independent dense solve `Bᵀ y = e_i` (Gaussian elimination with
+    /// partial pivoting on the explicit basis matrix), on non-logical bases of the
+    /// random LPs, by both the sparse and the dense solve routes.
+    #[test]
+    fn exact_dse_weights_match_an_independent_inverse() {
+        let mut checked = 0usize;
+        for p in slack_basis_lps(20) {
+            let (m, k) = (p.m, p.n - p.m);
+            // A non-logical basis: swap structural columns in for slacks wherever the
+            // resulting matrix stays nonsingular (checked by the dense elimination).
+            let mut basis: Vec<usize> = (k..p.n).collect();
+            for j in 0..k.min(m) {
+                let mut trial = basis.clone();
+                trial[j] = j;
+                if dense_solve_t(&p.sp, &trial, m, 0).is_some() {
+                    basis = trial;
+                }
+            }
+            assert!(basis.iter().any(|&j| j < k), "the basis stayed logical");
+            for sparse in [true, false] {
+                let mut lu = node_feral_lu();
+                lu.factorize_basis(m, &p.sp, &basis).expect("factorize");
+                let mut gamma = vec![0.0; m];
+                let mut sw = super::super::dse_switch::DseSwitch::new();
+                assert!(exact_dse_weights(&mut lu, m, sparse, &mut gamma, &mut sw));
+                for (i, &g) in gamma.iter().enumerate() {
+                    let y = dense_solve_t(&p.sp, &basis, m, i).expect("nonsingular");
+                    let want = y.iter().map(|v| v * v).sum::<f64>().max(1e-4);
+                    assert!(
+                        (g - want).abs() <= 1e-9 * (1.0 + want),
+                        "slot {i}: weight {g} vs {want}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 300, "only {checked} weights checked");
+    }
+
+    /// Solve `Bᵀ y = e_r` densely by Gaussian elimination with partial pivoting, `B`
+    /// the columns `basis` of `sp`; `None` when singular.
+    fn dense_solve_t(sp: &SparseCols, basis: &[usize], m: usize, r: usize) -> Option<Vec<f64>> {
+        // Row i of Bᵀ is column basis[i] of A.
+        let mut a = vec![vec![0.0f64; m + 1]; m];
+        for (i, &j) in basis.iter().enumerate() {
+            let (rows, vals) = sp.col(j);
+            for (t, &row) in rows.iter().enumerate() {
+                a[i][row] = vals[t];
+            }
+            a[i][m] = if i == r { 1.0 } else { 0.0 };
+        }
+        for col in 0..m {
+            let piv = (col..m).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))?;
+            if a[piv][col].abs() < 1e-9 {
+                return None;
+            }
+            a.swap(col, piv);
+            for row in 0..m {
+                if row != col {
+                    let f = a[row][col] / a[col][col];
+                    if f != 0.0 {
+                        for t in col..=m {
+                            a[row][t] -= f * a[col][t];
+                        }
+                    }
+                }
+            }
+        }
+        Some((0..m).map(|i| a[i][m] / a[i][i]).collect())
+    }
+
+    /// `DISCOPT_LP_DUAL_DSE_EXACT_START` on warm starts made the way branching makes
+    /// them: solve each random LP, then move a basic structural's bound past its
+    /// optimal value (by at least 0.5, so the start is not near optimal) and re-solve
+    /// from the optimal basis. DSE with exact start weights reaches Devex's verdict and
+    /// optimum; the counters prove the exact-weight start ran, and the unmodified
+    /// optimal basis (0 primal infeasibilities) is left to Devex as near optimal.
+    #[test]
+    fn exact_start_weights_match_devex_on_branching_warm_starts() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let (mut compared, mut optimal, mut exact_starts, mut near_opt) = (0, 0, 0u64, 0u64);
+        for p in slack_basis_lps(60) {
+            let base = dse_test_base();
+            let first = solve_slack_lp(&p, &base);
+            if first.status != LpStatus::Optimal {
+                continue;
+            }
+            let k = p.n - p.m;
+            let Some(&j) = first
+                .basis
+                .basic_vars
+                .iter()
+                .find(|&&j| j < k && first.x[j] - p.l[j] >= 0.5)
+            else {
+                continue;
+            };
+            let u_orig = p.u.clone();
+            let mut u2 = p.u.clone();
+            u2[j] = (first.x[j] - 0.5).floor().max(p.l[j]);
+            let warm = SlackBasisLp {
+                u: u2,
+                start: first.basis.clone(),
+                sp: p.sp.clone(),
+                c: p.c.clone(),
+                l: p.l.clone(),
+                b: p.b.clone(),
+                ..p
+            };
+            let mut devex = dse_test_base();
+            devex.dual_dse = false;
+            let mut exact = dse_test_base();
+            exact.dual_dse = true;
+            exact.dual_dse_devex_switch = false;
+            exact.dual_dse_exact_start = true;
+            let a = solve_slack_lp(&warm, &devex);
+            reset();
+            set_enabled(true);
+            let d = solve_slack_lp(&warm, &exact);
+            exact_starts += counter(Ctr::DualDseExactWeightStarts);
+            set_enabled(false);
+            assert_eq!(a.status, d.status, "exact DSE starts changed the verdict");
+            if a.status == LpStatus::Optimal {
+                assert!(
+                    (a.obj - d.obj).abs() <= 1e-7 * (1.0 + a.obj.abs()),
+                    "obj {} (Devex) vs {} (DSE, exact start)",
+                    a.obj,
+                    d.obj
+                );
+                optimal += 1;
+            }
+            compared += 1;
+            // The optimal basis itself: primal feasible, dual feasible -> near optimal.
+            let again = SlackBasisLp {
+                sp: warm.sp.clone(),
+                m: warm.m,
+                n: warm.n,
+                c: warm.c.clone(),
+                l: warm.l.clone(),
+                u: u_orig,
+                b: warm.b.clone(),
+                start: first.basis.clone(),
+            };
+            reset();
+            set_enabled(true);
+            let e = solve_slack_lp(&again, &exact);
+            near_opt += counter(Ctr::DualDseNearOptimalDevex);
+            set_enabled(false);
+            assert_eq!(e.status, LpStatus::Optimal);
+            assert!((e.obj - first.obj).abs() <= 1e-7 * (1.0 + first.obj.abs()));
+        }
+        assert!(compared >= 20, "only {compared} warm starts compared");
+        assert!(
+            optimal >= 10,
+            "only {optimal} optimal warm re-solves compared"
+        );
+        assert!(exact_starts > 0, "the exact-weight start never ran");
+        assert!(near_opt > 0, "no start was classified near optimal");
+    }
+
+    /// `DISCOPT_LP_DUAL_DSE=choose` (HiGHS's `choose` strategy, `dse_switch.rs`):
+    ///
+    /// - with HiGHS's thresholds, none of these small LPs (m <= 15) can switch (the cost
+    ///   measure is at most m² < 1000; exact-start weights never drift by e^10), so the
+    ///   armed switch must be **bit-identical** to plain DSE: status, objective bits and
+    ///   pivot count;
+    /// - with the accuracy threshold forced below zero, every DSE loop switches to Devex
+    ///   after its first completed iteration, and the verdict and optimum still match
+    ///   Devex (the switch only changes pricing), with the switch counter proving it fired.
+    #[test]
+    fn dse_devex_switch_is_inert_when_untriggered_and_sound_when_forced() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let (mut identical, mut forced_switches, mut optimal) = (0usize, 0u64, 0usize);
+        for p in slack_basis_lps(60) {
+            let mut devex = dse_test_base();
+            devex.dual_dse = false;
+            let mut dse = dse_test_base();
+            dse.dual_dse = true;
+            dse.dual_dse_devex_switch = false;
+            let mut choose = dse.clone();
+            choose.dual_dse_devex_switch = true;
+
+            let a = solve_slack_lp(&p, &devex);
+            let d = solve_slack_lp(&p, &dse);
+            reset();
+            set_enabled(true);
+            let ch = solve_slack_lp(&p, &choose);
+            assert_eq!(counter(Ctr::DualDseDevexSwitchCost), 0);
+            assert_eq!(counter(Ctr::DualDseDevexSwitchAccuracy), 0);
+            set_enabled(false);
+            assert_eq!(d.status, ch.status);
+            assert_eq!(
+                d.obj.to_bits(),
+                ch.obj.to_bits(),
+                "armed switch moved the optimum"
+            );
+            assert_eq!(d.iters, ch.iters, "armed switch moved the pivot path");
+            identical += 1;
+
+            reset();
+            set_enabled(true);
+            let forced = super::super::dse_switch::with_log_error_threshold(-1.0, || {
+                solve_slack_lp(&p, &choose)
+            });
+            forced_switches += counter(Ctr::DualDseDevexSwitchAccuracy);
+            set_enabled(false);
+            assert_eq!(
+                a.status, forced.status,
+                "the forced switch changed the verdict"
+            );
+            if a.status == LpStatus::Optimal {
+                assert!(
+                    (a.obj - forced.obj).abs() <= 1e-7 * (1.0 + a.obj.abs()),
+                    "obj {} (Devex) vs {} (DSE switched to Devex)",
+                    a.obj,
+                    forced.obj
+                );
+                optimal += 1;
+            }
+        }
+        assert_eq!(identical, 60);
+        assert!(optimal >= 20, "only {optimal} optimal LPs compared");
+        assert!(forced_switches > 0, "the forced switch never fired");
     }
 
     /// `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`: cleaning a perturbed optimum up with the
