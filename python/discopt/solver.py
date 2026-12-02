@@ -4490,7 +4490,14 @@ def _rlt_root_gain(model: "Model") -> Optional[float]:
 
         def _root(rlt: bool) -> Optional[float]:
             r = MccormickLPRelaxer(model, rlt_cuts=rlt, rlt_level1=rlt, psd_cuts=False)
-            res = r.solve_at_node(lb, ub, time_limit=_RLT_ROOT_PROBE_TIME_S, separate=True)
+            # #2407: never past the live solve's own end (``None`` outside a solve).
+            res = r.solve_at_node(
+                lb,
+                ub,
+                time_limit=_RLT_ROOT_PROBE_TIME_S,
+                separate=True,
+                solve_deadline=_role1_deadline(),
+            )
             if res is None or res.status != "optimal" or res.lower_bound is None:
                 return None
             b = float(res.lower_bound)
@@ -14281,6 +14288,13 @@ def _root_relaxation_lower_bound(
                 time_limit=_role2_budget(_sep_budget),
                 build_deadline=_build_deadline,
                 rigorous_only=True,
+                # #2407: ``time_limit`` is re-anchored after the cold build, so
+                # optional tightening (rule 2: a candidate is in hand) whose build
+                # ate the grant got a fresh one past it; under ``deterministic`` that
+                # grant is the whole role-1 remainder. Cap it at the fallback's own
+                # end. The sole bound producer (rule 1) keeps its full slice, as the
+                # ``_sep_budget`` above already does.
+                solve_deadline=_fb_deadline if _have else None,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
                 sep_bound = float(node_res.lower_bound)
@@ -21546,6 +21560,14 @@ def solve_model(
                             # bound finite.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: ``time_limit`` is re-anchored AFTER the cold
+                            # build, and under ``deterministic`` it is the whole
+                            # role-1 remainder at entry, so a build that outlived
+                            # the solve handed the LPs a fresh grant past
+                            # ``time_limit`` (measured: entered at 30.08 s of a
+                            # 30 s solve with 13.6 s). Cap them at the solve's end,
+                            # as the node loops do (#1989).
+                            solve_deadline=t_start + time_limit,
                         )
                         # #930: bank the probe's proved bound WITH the box it was
                         # proved over. This solve costs real time (3.4 s on hda)
@@ -21639,6 +21661,8 @@ def solve_model(
                             # separated cuts only loosens per-node bounds.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: see the root probe above.
+                            solve_deadline=t_start + time_limit,
                         )
                         if _pool_chunks and _pool_chunks[0] is not None:
                             # solve_at_node captures each separated chunk as a
@@ -21743,6 +21767,8 @@ def solve_model(
                             # pool above) — fewer cuts only loosens, never falsifies.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: see the root probe above.
+                            solve_deadline=t_start + time_limit,
                         )
                         _pool_solve_wall = time.perf_counter() - _pool_solve_t0
                         _sep_after = getattr(_mc_lp_relaxer, "_sep_timers", {})
@@ -26012,6 +26038,8 @@ def solve_model(
                             np.asarray(ub, dtype=np.float64),
                             time_limit=max(_remaining_budget(), _DEADLINE_NODE_FLOOR_S),
                             out_cuts=_rf_chunks,
+                            # #2407: the grant is restarted after the cold build.
+                            solve_deadline=t_start + time_limit,
                         )
                         if _rf_chunks and _rf_chunks[0] is not None:
                             _A_rf, _b_rf, _idents_rf = _rf_chunks[0]

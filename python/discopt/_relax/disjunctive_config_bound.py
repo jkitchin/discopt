@@ -282,9 +282,18 @@ def compute_disjunctive_config_bound(
             return None
         leaf.lb, leaf.ub = ob.lb.copy(), ob.ub.copy()
         _tl = None
+        _lp_end = None
         if deadline is not None:
-            _tl = max(deadline - time.perf_counter(), 1.0)
-        node = relaxer.solve_at_node(leaf.lb.copy(), leaf.ub.copy(), time_limit=_tl)
+            _now = time.perf_counter()
+            _tl = max(deadline - _now, 1.0)
+            # #2407: ``time_limit`` is re-anchored after the cold build, so a build
+            # that outlived ``deadline`` restarted the grant past it. Cap the LPs at
+            # the end ``_tl`` was computed for: ``deadline``, or the 1 s floor's end.
+            # The absolute form of the same grant, not a new budget.
+            _lp_end = max(float(deadline), _now + 1.0)
+        node = relaxer.solve_at_node(
+            leaf.lb.copy(), leaf.ub.copy(), time_limit=_tl, solve_deadline=_lp_end
+        )
         if node.status == "infeasible":
             res.n_pruned_infeasible += 1
             return None
