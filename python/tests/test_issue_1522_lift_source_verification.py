@@ -239,9 +239,13 @@ def test_primal_step_certifies_the_unseeded_kernel(monkeypatch):
 
 def test_scored_branching_closes_the_unseeded_kernel_alone(monkeypatch):
     """#1970: with the scored spatial branching rule the kernel finds a
-    McCormick-tight point at the optimum on its own (measured: certified in 1,133
-    of 2,000 nodes, no primal-hook call), where the legacy rule ends 8.1e-4 above it."""
-    r = _unseeded_solve(monkeypatch, "0", 2000, spatial="1")
+    McCormick-tight point at the optimum on its own (measured at #1970: certified in
+    1,133 nodes, no primal-hook call), where the legacy rule ends 8.1e-4 above it.
+
+    The node budget is a cap, not the claim: which LP vertex the kernel lands on
+    decides when that point appears. Measured 2026-12-02: 1,977 nodes on Devex dual
+    pricing, 2,330 on DSE (the default since then), so the cap is 4,000."""
+    r = _unseeded_solve(monkeypatch, "0", 4000, spatial="1")
     st = r.solver_stats or {}
     assert st.get("tree/primal_hook_calls", 0.0) == 0.0
     assert r.status == "optimal" and r.gap_certified

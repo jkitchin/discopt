@@ -89,8 +89,10 @@ def test_clique_domain_arms_match_the_oracle(monkeypatch, request):
     # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
     # search. Measured on the default ``hfactor`` factorization, all four cases close at
     # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
-    # so there the hook has nothing to compare.
-    if rerun_on_feral(request):
+    # so there the hook has nothing to compare. On Devex pricing too: measured under
+    # DSE (the default since 2026-12-02) on feral, kp-b makes 0 hook calls too, so
+    # the premise is the pivot path of feral and Devex together.
+    if rerun_on_feral(request, devex=True):
         return
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
     compared = 0
@@ -197,8 +199,10 @@ def test_defaults_on_and_zero_opts_out(monkeypatch, request):
     # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
     # search. Measured on the default ``hfactor`` factorization, all four cases close at
     # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
-    # so there the hook has nothing to compare.
-    if rerun_on_feral(request):
+    # so there the hook has nothing to compare. On Devex pricing too: measured under
+    # DSE (the default since 2026-12-02) on feral, kp-b makes 0 hook calls too, so
+    # the premise is the pivot path of feral and Devex together.
+    if rerun_on_feral(request, devex=True):
         return
     for k in FLAGS + ("DISCOPT_LP_ENGINE",):
         monkeypatch.delenv(k, raising=False)
