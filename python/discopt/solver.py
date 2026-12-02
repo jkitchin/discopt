@@ -1478,7 +1478,14 @@ def _gdp_config_preroot_enabled() -> bool:
     only incumbent is the pre-root one, so the relaxation-seeded wave and the dive
     see every model they saw before. Heuristic-schedule only: points are
     ``subnlp``-verified and injected only if they improve; no bound changes.
-    ``0``/``false``/``no``/``off`` opt out; empty is not an off-value.
+
+    **Graduated 2026-12-02** on its §5 panel (``gdp_parity`` 24 x {big-m, hull} at
+    120 s plus the 74 in-repo ``.nl`` at 60 s, OFF/ON interleaved): cert-clean (0
+    incorrect, 0 bound crossings, nothing solved or certified lost, incumbents
+    re-checked), wall neutral (GDP SGM 28.61 -> 28.98 s, corpus 0.978), and the
+    three GDP cells whose incumbent moved all improved. The row in
+    ``docs/dev/flag-retirement-audit.md`` has the numbers. ``0``/``false``/``no``/
+    ``off`` opt out; empty is not an off-value.
     """
     return os.environ.get("DISCOPT_GDP_CONFIG_PREROOT", "").strip().lower() not in (
         "0",
