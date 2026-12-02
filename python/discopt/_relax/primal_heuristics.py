@@ -3236,6 +3236,7 @@ def one_hot_config_subnlp(
     integer_tol: float = 1e-5,
     deadline: Optional[float] = None,
     stats: Optional[dict] = None,
+    dive: bool = True,
 ) -> list[tuple[np.ndarray, float]]:
     """Root primal *constructor* for disjunctive (GDP) models: pick one disjunct
     per disjunction, then solve the fixed-integer sub-NLP.
@@ -3322,6 +3323,11 @@ def one_hot_config_subnlp(
             points: counting those as sub-NLP calls reports 0 on exactly the
             models where the heuristic worked hardest and found nothing, which
             is the vacuous instrument #1062 is named after (CLAUDE.md 6).
+        dive: Hand what the wave leaves of ``deadline`` to
+            :func:`one_hot_config_dive` (the default). ``False`` runs the wave
+            alone: the solver's pre-root call (#2399) does, because the dive
+            re-solves relaxations between choices and the solver's own post-root
+            call, which still runs, is where that search belongs.
 
     Returns:
         Every feasible ``(x, obj)`` found (possibly empty). The caller injects
@@ -3557,7 +3563,7 @@ def one_hot_config_subnlp(
     )
     if stats is not None:
         stats["attempted"] = attempted
-    if not groups:
+    if not groups or not dive:
         return results
     # Spend what is left of the budget on the dive, which re-solves between choices
     # and can therefore reach configurations no wave around a single point can (see

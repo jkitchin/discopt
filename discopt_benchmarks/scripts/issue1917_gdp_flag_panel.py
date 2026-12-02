@@ -177,6 +177,9 @@ FLAG_METHODS: dict[str, tuple[str, ...]] = {
     # docs/dev/data/2182-root-ski/prereg.md. GRADUATED by that panel (default ON; the
     # OFF arm is now ``=0``).
     "DISCOPT_GDP_CONFIG_ROOT_SKI": ("big-m", "hull"),
+    # #2399: the disjunct-configuration wave also runs before the root node; acts at
+    # solve time (lowering identical): solve ``--all``.
+    "DISCOPT_GDP_CONFIG_PREROOT": ("big-m", "hull"),
 }
 #: Methods with no lowering to fingerprint: the flag acts inside the algorithm,
 #: so the fire phase cannot rule an instance out and every instance is solved.
