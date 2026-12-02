@@ -106,6 +106,22 @@ def test_cancellation_inside_a_log_argument_withdraws():
     assert not r.gap_certified and r.bound is None
 
 
+def test_cancellation_reproducer_publishes_no_false_certificate():
+    """The issue's second reproducer, end to end. It certifies only once exact
+    rational simplification proves the log term convex (#2390, merged): on that
+    base without this fix it returned ``optimal``, ``bound = -7.0986`` while the
+    feasible point ``(3, 3)`` has exact objective ``-6 - log(13/4) = -7.1787``."""
+    m = dm.Model("cancel_ratlog")
+    x = m.continuous("x", lb=2.75, ub=3.0)
+    y = m.continuous("y", lb=2.75, ub=3.0)
+    q = 1 + x
+    m.minimize(-dm.log(1 + ((A + x * y) / q - A / q)) - x - y)
+    r = m.solve(time_limit=10.0)
+    exact_at_feasible = -6.0 - math.log(13.0 / 4.0)
+    assert not (r.gap_certified and r.bound is not None and r.bound > exact_at_feasible)
+    assert "certificate/objective_eval_error_skipped" not in (r.solver_stats or {})
+
+
 def test_non_finite_point_value_withdraws():
     """A non-finite coordinate is a point the error cannot be bounded at, not a
     model the check does not apply to."""
