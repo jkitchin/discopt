@@ -31689,6 +31689,14 @@ def _solve_nlp_bb(
                 t_jax_start = time.perf_counter()
                 _rc_ev = _make_evaluator(model)  # pre-cut evaluator (cached)
                 _rc_budget = max(2.0, min(10.0, 0.2 * float(time_limit)))
+                # #2387: never past the caller's deadline. ``t_start`` is the whole
+                # solve's clock, so a convex-route fallback entering with 3 s left
+                # used to spend the full 10 s here (squfl030-150persp at 60 s
+                # returned at 71.7 s). A shorter stage only drops valid cuts.
+                _rc_budget = min(
+                    _rc_budget,
+                    max(0.0, float(time_limit) - (time.perf_counter() - t_start)),
+                )
                 _rc = generate_root_cuts(
                     model,
                     _rc_ev,
