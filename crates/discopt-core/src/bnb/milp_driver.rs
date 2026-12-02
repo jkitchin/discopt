@@ -3663,6 +3663,9 @@ fn fix_and_complete(
     opts: &MilpOptions,
     deadline: Option<std::time::Instant>,
 ) -> Result<(Vec<f64>, f64), FixFail> {
+    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
+    // weights it stores must not reach the solves after it (`DseCarryScope`).
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let nnz = base.csc.raw().2.len().max(1);
     let stride = (ints.len() * nnz).div_ceil(RAND_ROUND_WORK).max(1);
     let (mut sl, mut su) = (base.l.clone(), base.u.clone());
@@ -4109,6 +4112,9 @@ fn try_rens_highs(
     deadline: Option<std::time::Instant>,
     parent_nodes: usize,
 ) -> Option<(Vec<f64>, f64)> {
+    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
+    // weights it stores must not reach the solves after it (`DseCarryScope`).
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     if node_x.len() < ns || inc.is_some_and(|(ix, _)| ix.len() < ns) {
         return None;
     }
@@ -5032,6 +5038,8 @@ pub fn solve_milp_node_hooked(
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
 ) -> MilpResult {
+    // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     // The caller's wall-time budgets run from here: entry preparation and MILP presolve
     // spend them too (`clock_from`).
     let t0 = std::time::Instant::now();
@@ -10605,6 +10613,8 @@ fn solve_node(
     dive_slot: bool,
     gmi_slot: bool,
 ) -> NodeOutput {
+    // The node may run on any rayon worker: it sees only the DSE weights it carries.
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     // Deadline guard BEFORE the expensive LP solve. The loop-top check only stops
     // *dispatching* new batches; a single batch of N nodes whose per-node LP costs
     // ~seconds (e.g. a dense lifted McCormick relaxation) would otherwise run the
@@ -13040,6 +13050,9 @@ fn try_dive_repair(
     improve: bool,
     pivots: &mut usize,
 ) -> Option<(Vec<f64>, f64)> {
+    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
+    // weights it stores must not reach the solves after it (`DseCarryScope`).
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let ns = ctx.ns;
     // Improve mode (`DISCOPT_MILP_IMPROVE_DIVE`): the dive can only matter if it ends
     // below the incumbent, and its LP objective never decreases as columns are fixed,

@@ -459,12 +459,10 @@ pub(super) fn noise_rows_default() -> bool {
 /// 78,939 vs 14,614, reblock420 21,504 vs 5,134). Changes the pivot path only.
 /// Unset or empty: `choose` (the default). `=0` restores Devex; garbage is refused.
 ///
-/// **Graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE_EXACT_START` and
-/// `DISCOPT_LP_DUAL_DSE_CARRY`** (owner's call under bar 2's clause for a faithful
-/// reference-solver component): together they are HiGHS's default dual pricing. Bundle
-/// panel vs Devex, 20 s: MIPLIB population 0 violations, certified 15 -> 14 (a row that
-/// flips in every panel), bounds 97 -> 101; MINLP corpus 0 problems, certified 114 = 114,
-/// wall geomean 1.04. Rows in `docs/dev/flag-retirement-audit.md`.
+/// **Graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE_EXACT_START`** (owner's call under
+/// bar 2's clause for a faithful reference-solver component): HiGHS's default dual
+/// pricing, less the weight carry (`DISCOPT_LP_DUAL_DSE_CARRY`, default off, see there).
+/// Rows and panels in `docs/dev/flag-retirement-audit.md`.
 ///
 /// `DISCOPT_LP_DUAL_DSE=choose` is HiGHS's default strategy
 /// (`simplex_dual_edge_weight_strategy = choose`): DSE as above, plus the switch to Devex
@@ -498,15 +496,25 @@ pub(super) fn dual_dse_exact_start_enabled() -> bool {
 /// that solve's final weights instead of computing them (one BTRAN per row). This is
 /// HiGHS's cost model in the tree: it keeps its weights across bound changes
 /// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after the matrix changes.
-/// Default ON (graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE`; see there); `=0` opts
-/// out, garbage is refused. See `DseCarry`.
+/// Default OFF; `=1` opts in, garbage is refused. See `DseCarry`.
+///
+/// **Not graduated: it makes solves nondeterministic.** The carried weights live in a
+/// thread-local cache, so a solve's pivot path depends on the history of LP solves on
+/// its thread, and that history follows the scheduler (node batches on rayon) and the
+/// clock (deadline-bounded heuristics). `DseCarryScope` at every task boundary and
+/// heuristic removes the first and not the second. Measured 2026-12-02 on `test_1940`'s
+/// ex1264 lift race, 6 runs in parallel: the tree differed from the legacy one in 20 of
+/// 30 runs with the carry on (2962 or 3117 nodes vs 3177), 0 of 20 with it off, 0 of 10
+/// on Devex. What would graduate it: carrying the weights on the warm-start `Basis`
+/// itself (parent to child, as HiGHS's weights follow its basis), so a hit depends on
+/// the tree alone, then the bundle panels again.
 pub(super) fn dual_dse_carry_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
             other => panic!("DISCOPT_LP_DUAL_DSE_CARRY={other:?} is not recognized"),
         },
     })
@@ -536,6 +544,37 @@ type DseCarryEntry = (u64, Vec<(usize, f64)>);
 thread_local! {
     static DSE_CARRY: std::cell::RefCell<std::collections::VecDeque<DseCarryEntry>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// A unit of work that sees only the DSE weights it carries itself
+/// (`DISCOPT_LP_DUAL_DSE_CARRY`). Entering takes this thread's carried weights and
+/// starts empty; dropping restores them.
+///
+/// The cache is thread-local, and a solve fans node evaluations and batched LPs out
+/// over rayon's pool, so without a scope whether a solve finds carried weights would
+/// depend on which worker ran what before it: a hit starts from the carried weights, a
+/// miss from freshly computed ones, which differ in rounding, so the pivot path and the
+/// tree would follow the scheduler. Measured on ex1264 (`test_1940`'s lift race, four
+/// concurrent runs): 3 of 4 trees differed from the legacy one by 1-2 nodes with the
+/// unscoped cache, 0 of 4 with the carry off. Every task boundary and every top-level
+/// solve enters one, so a solve's result depends on its own inputs only.
+pub struct DseCarryScope {
+    saved: std::collections::VecDeque<DseCarryEntry>,
+}
+
+impl DseCarryScope {
+    /// Set this thread's carried weights aside until the returned scope drops.
+    pub fn enter() -> Self {
+        let saved = DSE_CARRY.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        Self { saved }
+    }
+}
+
+impl Drop for DseCarryScope {
+    fn drop(&mut self) {
+        let saved = std::mem::take(&mut self.saved);
+        DSE_CARRY.with(|c| *c.borrow_mut() = saved);
+    }
 }
 
 impl DseCarry {
@@ -7747,6 +7786,49 @@ mod tests {
             &[0, 1],
             &mut g
         ));
+        DseCarry::clear();
+    }
+
+    /// A `DseCarryScope` starts empty, keeps what is stored inside it to itself, and
+    /// gives the enclosing carry back untouched when it drops: a task sees only the
+    /// weights it carries, on whichever thread it runs.
+    #[test]
+    fn dse_carry_scope_isolates_and_restores() {
+        let a = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0];
+        let sp = SparseCols::from_dense(&a, 2, 3);
+        let (k01, k02) = (DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[0, 2]));
+        let mut g = [0.0; 2];
+        DseCarry::clear();
+        DseCarry::store(k01, &[0, 1], &[2.0, 5.0]);
+        {
+            let _outer = DseCarryScope::enter();
+            assert!(
+                !DseCarry::load(k01, &[0, 1], &mut g),
+                "a scope must start empty"
+            );
+            DseCarry::store(k02, &[0, 2], &[7.0, 9.0]);
+            {
+                let _inner = DseCarryScope::enter();
+                assert!(
+                    !DseCarry::load(k02, &[0, 2], &mut g),
+                    "nested scopes isolate too"
+                );
+            }
+            assert!(
+                DseCarry::load(k02, &[0, 2], &mut g),
+                "the inner drop restores"
+            );
+            assert_eq!(g, [7.0, 9.0]);
+        }
+        assert!(
+            DseCarry::load(k01, &[0, 1], &mut g),
+            "the outer drop restores"
+        );
+        assert_eq!(g, [2.0, 5.0]);
+        assert!(
+            !DseCarry::load(k02, &[0, 2], &mut g),
+            "the scope's entries do not leak"
+        );
         DseCarry::clear();
     }
 

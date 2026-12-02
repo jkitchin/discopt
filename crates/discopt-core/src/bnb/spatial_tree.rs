@@ -952,6 +952,8 @@ pub fn solve_spatial_tree_observed(
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
 ) -> SpatialTreeResult {
+    // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
     // #1990: the hook's integral-point schedule (`hook_integral_points_enabled`).

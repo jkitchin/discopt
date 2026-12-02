@@ -1907,7 +1907,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // then propagated. The domain carries the cut on every node propagation left
         // consistent, but on one it proved infeasible the domain stopped at the
         // conflict and can miss it (#2043 lineage; measured on the market-split case,
-        // under DSE pricing: an `x8 <= 0` child reported `x8` in [1, 1] on both nodes whose
+        // under DSE pricing with the weight carry: an `x8 <= 0` child reported `x8` in [1, 1] on both nodes whose
         // domain was infeasible, and on no other). Applying the
         // record keeps the reported box what it claims to be; an infeasible node's box
         // then comes out empty, which it is.

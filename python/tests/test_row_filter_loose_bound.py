@@ -109,9 +109,9 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # at -1.431e10, so the filter does not tighten there; with the rescues on (the
     # default) the filtered root certifies -7062.846 on both factorizations
     # (``test_cleanup_root_is_not_looser_than_the_failed_lp_path``). On Devex pricing
-    # too: under DSE (the default since 2026-12-02) on feral with the rescues off, the
-    # unfiltered LP does not fail -- it certifies -7062.951, and the filtered one
-    # -7062.847 -- so the filter has nothing to tighten there either.
+    # too: under DSE with exact starts (the default since 2026-12-02) on feral with the
+    # rescues off, the unfiltered LP does not fail -- it certifies -7062.951, and the
+    # filtered one -7062.847 -- so the filter has nothing to tighten there either.
     if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
         return
     with_filter = _root_bound()
