@@ -19903,6 +19903,7 @@ def solve_model(
         _declare_route(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
+        _withheld: list = []
         result = _solve_continuous(
             model,
             time_limit,
@@ -19913,10 +19914,23 @@ def solve_model(
             warm_start=warm_start,
             gap_tolerance=gap_tolerance,
             certify_convex=True,
+            withheld_out=_withheld,
         )
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
+        polished = _convex_polish_resolve(
+            model,
+            result,
+            time_limit,
+            ipopt_options,
+            t_start,
+            nlp_solver,
+            gap_tolerance,
+            withheld_reason=_withheld[-1] if _withheld else None,
+        )
+        if polished is not None:
+            return polished
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
 
@@ -27306,6 +27320,1032 @@ def _lagrangian_slope(
     return g, err, mag
 
 
+_FREE_REPAIR_FAR = 1e19  # a box side this far from the anchor counts as unbounded
+
+
+def _free_repair_enabled() -> bool:
+    """``DISCOPT_CERT_FREE_REPAIR`` (#2389): exact repair of the convex certificate's
+    tangent bound on columns that face an unbounded side, and one polish re-solve
+    when the certificate is still withheld.
+
+    Default-ON since 2026-11-30 (CLAUDE.md §5). The corpus panel was cert-clean
+    (74 rows, 0 problems, certified 57 -> 57) and not harmful (wall ratio 1.005,
+    and neither path runs on the 3 rows whose node counts moved). It was neutral
+    on that corpus, which has no convex model with free columns, and graduates
+    under bar 2(b): it is the stated prerequisite of #2388 for arki0011-0014,
+    all four certified with it. ``=0`` restores the unrepaired tangent bound.
+    """
+    return os.environ.get("DISCOPT_CERT_FREE_REPAIR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_FREE_REPAIR_CORE_MAX = 5000  # largest core block solved by exact sparse elimination
+_FREE_REPAIR_RETRIES = 20  # pivot re-choices after a forbidden-sign unknown
+_FREE_REPAIR_MAX_SUPPORTS = 5000  # curvature supports per repair (one probe each)
+_FREE_REPAIR_MAX_FORCE_ROUNDS = 5  # re-solves after sign-keeping columns flip
+# Choose the repair's basis with a float LP first (the peeling search is the
+# fallback). A module constant so the tests can exercise the fallback alone.
+_FREE_REPAIR_USE_LP = True
+
+
+def _core_blocks(core_cols, col_u) -> list:
+    """Connected components of the core's column/unknown incidence (#2389), as
+    ``(sorted columns, sorted unknowns)`` pairs, largest last."""
+    parent: dict = {}
+
+    def find(a):
+        while parent.setdefault(a, a) != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for j in core_cols:
+        for u in col_u[j]:
+            ra, rb = find(("c", j)), find(("u", u))
+            if ra != rb:
+                parent[ra] = rb
+    groups: dict = {}
+    for j in core_cols:
+        cols, unks = groups.setdefault(find(("c", j)), (set(), set()))
+        cols.add(j)
+        unks.update(col_u[j])
+    out = [(sorted(c), sorted(u)) for c, u in groups.values()]
+    out.sort(key=lambda b: len(b[0]))
+    return out
+
+
+def _exact_sparse_solve(
+    rows: list, rhs: list, vals: dict, defaults=None, unknowns=None, priority=None
+) -> set:
+    """Exact sparse elimination for ``sum_u rows[e][u] vals_u = rhs[e]`` (#2389).
+
+    ``rows`` are ``{unknown: Fraction}`` dicts (modified in place). Pivots: the
+    equation with the fewest entries, and in it, among the entries within a factor
+    10 of its largest magnitude, the unknown in the fewest other equations
+    (Markowitz with threshold pivoting; any non-zero pivot is exact, but a tiny one
+    makes the multiplier huge, and a huge change flips signs the certificate needs:
+    arki0011, -8.2); equations with a lower ``priority`` are eliminated first. An
+    unknown never pivoted takes ``defaults[u]`` (0 if absent).
+    An equation left with no entries and a non-zero right-hand side is unsatisfied.
+    Writes the pivoted ``vals`` entries; returns the indices of the equations that
+    hold exactly.
+    """
+    defaults = defaults or {}
+    where: dict = {}
+    for e, row in enumerate(rows):
+        for u in row:
+            where.setdefault(u, set()).add(e)
+    active = set(range(len(rows)))
+    pivots: list[tuple[int, int]] = []
+    ok_eq: set[int] = set()
+    prio = priority if priority is not None else [0] * len(rows)
+    while active:
+        # Lower ``priority`` first, so a best-effort equation can never take a pivot
+        # that a required one needs.
+        e = min(active, key=lambda i: (prio[i], len(rows[i])))
+        active.discard(e)
+        row = rows[e]
+        if not row:
+            if rhs[e] == 0:
+                ok_eq.add(e)
+            continue
+        big = max(abs(float(c)) for c in row.values())
+        cands = [u for u, c in row.items() if abs(float(c)) >= 0.1 * big]
+        u = min(cands, key=lambda v: len(where.get(v, ())))
+        a = row[u]
+        for f in list(where.get(u, ())):
+            if f == e or f not in active:
+                continue
+            fac = rows[f][u] / a
+            rf = rows[f]
+            for v, c in row.items():
+                nv = rf.get(v, 0) - fac * c
+                if nv:
+                    if v not in rf:
+                        where.setdefault(v, set()).add(f)
+                    rf[v] = nv
+                elif v in rf:
+                    del rf[v]
+                    where[v].discard(f)
+            rhs[f] -= fac * rhs[e]
+        for v in row:
+            where[v].discard(e)
+        pivots.append((e, u))
+        ok_eq.add(e)
+    pivoted = {u for _e, u in pivots}
+    for e, u in reversed(pivots):
+        acc = rhs[e]
+        for v, c in rows[e].items():
+            if v != u:
+                acc -= c * (vals[v] if v in pivoted else defaults.get(v, 0))
+        vals[u] = acc / rows[e][u]
+    for v in where:
+        if v not in pivoted and v in defaults:
+            vals[v] = defaults[v]
+    return ok_eq
+
+
+def _solve_core(core_cols, core_unks, slope_fn, coef_fn, vals) -> set:
+    """Exact sparse elimination on one block of the core left by peeling (#2389):
+    equations ``slope_j + sum_u vals_u coef(u, j) = 0`` for ``j`` in ``core_cols``
+    over ``core_unks`` (absent from ``vals`` on entry; never-pivoted ones are 0),
+    by :func:`_exact_sparse_solve`. Returns the columns whose equations hold
+    exactly; a column left unsatisfied keeps a non-zero exact slope, which the
+    caller then evaluates (``-inf`` if it faces an infinite side)."""
+    in_block = set(core_unks)
+    rows: list[dict] = []
+    rhs: list = []
+    for j in core_cols:
+        res, _ = slope_fn(j)
+        row = {}
+        for u in in_block:
+            c = coef_fn(u, j)
+            if c:
+                row[u] = c
+        rows.append(row)
+        rhs.append(-res)
+    ok_eq = _exact_sparse_solve(rows, rhs, vals)
+    return {core_cols[e] for e in ok_eq}
+
+
+def _free_repair_declined(reason: str, **info) -> None:
+    """Debug-log why :func:`_exact_free_repair_bound` returned ``-inf`` (#2389)."""
+    logger.debug("#2389 free-column repair declined: %s %s", reason, info or "")
+
+
+def _fraction_floor(q) -> float:
+    """The largest float ``<= q`` for a ``Fraction`` ``q`` (``-inf`` below range)."""
+    try:
+        f = float(q)
+    except OverflowError:
+        return float(-np.inf) if q < 0 else float(np.finfo(np.float64).max)
+    if not math.isfinite(f):
+        return float(-np.inf) if q < 0 else float(np.finfo(np.float64).max)
+    from fractions import Fraction
+
+    if Fraction(f) > q:
+        f = math.nextafter(f, -math.inf)
+    return f
+
+
+def _exact_free_repair_bound(
+    f_s: float,
+    c_s: np.ndarray,
+    grad_f: np.ndarray,
+    jac,
+    lam_r: np.ndarray,
+    s: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    g: np.ndarray,
+    err: np.ndarray,
+    s_mag: np.ndarray,
+    n_val: int,
+    probe=None,
+    affine: Optional[np.ndarray] = None,
+    _force: frozenset = frozenset(),
+    _depth: int = 0,
+) -> float:
+    """A rigorous lower bound on ``min_box L_r`` from tangents whose combined slope
+    is EXACTLY zero on the columns that face an unbounded side (#2389), or ``-inf``.
+
+    :func:`_outward_tangent_bound` is ``-inf`` as soon as one slope component
+    ``g_j = df/dx_j + sum_r lam_r J_rj`` is non-zero toward an infinite (or
+    default-box, ``>= 1e19`` away) side. At a converged KKT point those components
+    are rounding residue (1e-12 on arki0011's 2,896 free columns), and no float
+    correction removes them: the least-squares repair (:func:`_repaired_multipliers`)
+    leaves a residual of the same size. This makes them zero in EXACT rational
+    arithmetic, with two kinds of unknowns.
+
+    *Row multipliers.* Any ``lam'`` whose signs select a finite side of each row is
+    a valid multiplier (the premise the whole certificate rests on: in a model
+    certified convex, a row with one finite side has the matching convex/concave
+    body and a row with two finite sides is affine). A row is an unknown ``delta_r``
+    when it allows either sign or already carries a multiplier.
+
+    *Curvature supports* (needs ``probe``; a probe returns ``None`` for a point
+    outside the #2388 proof region, and that support is not used). A column held
+    stationary by curvature
+    rather than by a row (``-log x`` in the objective) has no row to cancel its
+    slope; arki0011 has 585 such columns sharing 459 rows, and 130 with no
+    adjustable row at all. ``L_r`` is convex, so with tangents ``T_k`` of ``L_r``
+    at points ``s_k`` and weights ``mu_k >= 0`` summing to 1, and the base tangent
+    taken with ``lam + delta / mu_0``,
+
+        f*  >=  L_r(y*)  >=  sum_k mu_k T_k(y*)  >=  min_box sum_k mu_k T_k,
+
+    a valid bound for any such weights. A support ``s_k = s + h e_j`` per leftover
+    column ``j`` adds the unknown ``mu_k``, whose coefficient in column ``i`` is the
+    exact ``g_i(s_k) - g_i(s)``: on a strictly convex direction ``H_jj h``, which
+    lets the solve zero column ``j`` exactly. Its sign is chosen so the needed
+    ``mu_k`` is positive; ``h`` only decides where to look, never validity.
+
+    The *far* columns are every column with an unbounded side, whatever its current
+    slope (an unknown may touch a column whose slope is 0 now), except a one-sided
+    column whose slope clearly points at its finite side, which only has to keep
+    its sign (checked exactly at the end; one the solve flips becomes an equation
+    and the solve is redone, at most ``_FREE_REPAIR_MAX_FORCE_ROUNDS`` times). Each
+    far column is an equation ``slope_j = 0``. Unknowns are assigned by peeling column singletons
+    (forward) and unknown singletons (backward), which makes the system triangular;
+    a cycle core left by the peeling is solved by exact elimination
+    (:func:`_solve_core`, at most ``_FREE_REPAIR_CORE_MAX`` columns). An unknown
+    whose value has a forbidden sign (``lam'_r`` on the infinite side, ``mu_k <
+    0``) is dropped and the solve redone, at most ``_FREE_REPAIR_RETRIES`` times.
+    Supports are added only for the far columns the rows alone leave non-zero.
+
+    The bound is evaluated exactly: every value and the combined slope of every
+    column an unknown touches are ``Fraction`` sums of the float data, each slope
+    minimized over its box side (``-inf`` if a non-zero exact slope still faces an
+    infinite side); the untouched columns go through :func:`_outward_tangent_bound`
+    unchanged. Arithmetic is exact, so the only charge is the backward-error model
+    of the evaluations that :func:`_outward_tangent_bound` applies (the same
+    ``2 (N + 4) eps`` multiple of the value and evaluation magnitudes), once for the
+    base point and once per support, weighted by ``mu_k``. The sum is rounded down.
+
+    *Rigor.* "Exactly zero" is exact for the float data. That the true slope is
+    then zero (and the far side harmless) rests on the backward-error model of the
+    evaluations that the whole certificate already uses: the computed value and
+    gradient are exact at a point within a relative ``O(eps)`` of ``s``, charged
+    above. The repair produces that case on unbounded nonlinear columns, where the
+    model, not interval arithmetic, is what makes a far side harmless.
+
+    This never loosens anything: the caller takes the max with the bound it had.
+    """
+    from collections import defaultdict, deque
+    from fractions import Fraction
+
+    import scipy.sparse as _sps
+
+    m = c_s.size
+    if m == 0 or not (np.isfinite(f_s) and np.all(np.isfinite(c_s))):
+        _free_repair_declined("non-finite point or rows")
+        return float(-np.inf)
+    s = np.asarray(s, dtype=np.float64).ravel()
+    n = s.size
+    lo = np.asarray(lo, dtype=np.float64).ravel()
+    hi = np.asarray(hi, dtype=np.float64).ravel()
+    g = np.asarray(g, dtype=np.float64).ravel()
+    err = np.asarray(err, dtype=np.float64).ravel()
+    gf = np.asarray(grad_f, dtype=np.float64).ravel()
+    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(gf)) and np.all(np.isfinite(g))):
+        _free_repair_declined("non-finite slope data")
+        return float(-np.inf)
+    lam_r = np.asarray(lam_r, dtype=np.float64)
+    aff = np.zeros(m, dtype=bool) if affine is None else np.asarray(affine, dtype=bool).ravel()
+    if aff.size != m:
+        raise _CertificateShapeError(f"affine row mask has {aff.size} entries, {m} rows")
+    with np.errstate(invalid="ignore"):
+        far_lo = ~((s - lo) < _FREE_REPAIR_FAR)
+        far_hi = ~((hi - s) < _FREE_REPAIR_FAR)
+    # Every column with an unbounded side is an equation, including one whose slope
+    # is 0 now: an unknown that also touches it would otherwise give it a slope
+    # toward that side (measured: ``w`` in the family of test_2389).
+    far = far_lo | far_hi
+    sure = np.abs(g) > err
+    facing = np.where(sure, np.where(g > 0.0, far_lo, far_hi), far & ((g != 0.0) | (err > 0.0)))
+    if not np.any(facing):
+        return float(-np.inf)  # the plain tangent bound already sees no unbounded slope
+    facing_log = _FREE_REPAIR_FACING.get()
+    if facing_log is not None and _depth == 0:
+        facing_log.append(int(np.count_nonzero(facing)))
+    # A one-sided column whose slope clearly points at its FINITE side needs only to
+    # keep that sign, not to reach zero: it is not an equation (forcing it to zero
+    # cost a support weight of 6e5 on arki0011, where such slopes reach 4.5). The
+    # exact evaluation below still rejects it if the solve flips it.
+    sm_ = np.asarray(s_mag, dtype=np.float64).ravel()
+    keeps_sign = (
+        sure
+        & ~(far_lo & far_hi)
+        & np.where(g > 0.0, ~far_lo, ~far_hi)
+        & (np.abs(g) > 1e-12 * (1.0 + sm_))
+    )
+    eq_mask = far & ~keeps_sign
+    if _force:
+        eq_mask[list(_force)] = True
+    F = np.flatnonzero(eq_mask)
+    F_list = F.tolist()
+
+    def _csc(a):
+        out = _sps.csc_matrix(a, dtype=np.float64, copy=True)
+        out.sort_indices()
+        return out
+
+    csc = _csc(jac)
+    if not np.all(np.isfinite(csc.data)):
+        _free_repair_declined("non-finite Jacobian")
+        return float(-np.inf)
+    csr = csc.tocsr()
+    _INF = 1e19
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    lo_fin = cl > -_INF
+    hi_fin = cu < _INF
+    eps = float(np.finfo(np.float64).eps)
+    lam_nz = np.flatnonzero(lam_r != 0.0)
+    lam_fr = {int(r): Fraction(float(lam_r[r])) for r in lam_nz}
+    side = np.where(lam_r > 0.0, cu, np.where(lam_r < 0.0, cl, 0.0))
+
+    def _lagr_slope(gf_v, M, j: int) -> Fraction:
+        """Exact ``gf_v[j] + sum_r lam_r M[r, j]`` (``M`` CSC, sorted)."""
+        q = Fraction(float(gf_v[j]))
+        for idx in range(M.indptr[j], M.indptr[j + 1]):
+            lr = lam_fr.get(int(M.indices[idx]))
+            if lr is not None:
+                a = float(M.data[idx])
+                if a != 0.0:
+                    q += lr * Fraction(a)
+        return q
+
+    base_cache: dict[int, Fraction] = {}
+
+    def _base(j: int) -> Fraction:
+        q = base_cache.get(j)
+        if q is None:
+            q = base_cache[j] = _lagr_slope(gf, csc, j)
+        return q
+
+    # --- unknowns: row multipliers (uid = r) and support weights (uid = m + k) ---
+    unk_coef: dict[int, dict[int, Fraction]] = {}
+    col_unk: dict[int, list[int]] = defaultdict(list)
+
+    def _register(uid: int, coefs: dict[int, Fraction]) -> None:
+        unk_coef[uid] = coefs
+        for j in coefs:
+            col_unk[j].append(uid)
+
+    # Any row with a finite side may carry a multiplier of that side's sign: it is
+    # a valid multiplier, and on an inactive row it costs only lam * slack in the
+    # bound. Restricting the unknowns to rows the IPM gave a multiplier left
+    # arki0012's sign-keeping chain infeasible by 2e-10 (a deletion filter on the
+    # LP found 34 column and 36 residue-row conditions, no equation).
+    # A row with two finite sides takes either sign only when it is structurally
+    # affine (``aff``; all False when the mask is unknown). That is what convexity
+    # certification implies for such a row, but the repair, unlike the IPM, chooses
+    # the sign freely, so the premise is checked here rather than assumed (PR #2393
+    # review): a two-sided row not known to be affine keeps the IPM's sign, and is
+    # not an unknown at all if the IPM left it at zero.
+    two_sided_nl = lo_fin & hi_fin & ~aff
+    row_ok = (lo_fin | hi_fin) & ~(two_sided_nl & (lam_r == 0.0))
+
+    def _sign_bad(r: int, total) -> bool:
+        """``total`` is a forbidden multiplier for row ``r``."""
+        if (total > 0 and not hi_fin[r]) or (total < 0 and not lo_fin[r]):
+            return True
+        if two_sided_nl[r]:
+            lr = lam_r[r]
+            return bool((total > 0 and not lr > 0.0) or (total < 0 and not lr < 0.0))
+        return False
+
+    f_rows = {int(r) for j in F_list for r in csc.indices[csc.indptr[j] : csc.indptr[j + 1]]}
+    for r in sorted(f_rows):
+        if not row_ok[r]:
+            continue
+        sl = slice(csr.indptr[r], csr.indptr[r + 1])
+        coefs = {int(j): Fraction(float(a)) for j, a in zip(csr.indices[sl], csr.data[sl]) if a}
+        if coefs:
+            _register(r, coefs)
+
+    supports: list[dict] = []  # per support: j, h, s_k, value, magnitudes
+
+    def _add_support(j: int, need_sign: int) -> None:
+        """Probe ``s + h e_j`` and register its weight as an unknown, if it shows
+        curvature in column ``j`` of the needed sign."""
+        step = 1e-4 * max(1.0, abs(float(s[j])))
+        first = 1.0 if need_sign >= 0 else -1.0  # convex: g_j grows with x_j
+        for sgn in (first, -first):
+            h = sgn * step
+            got = None
+            for _ in range(4):
+                sj = float(np.clip(s[j] + h, lo[j], hi[j]))
+                if sj == float(s[j]):
+                    break
+                s_k = s.copy()
+                s_k[j] = sj
+                probed = probe(s_k)
+                if probed is None:
+                    h *= 0.125  # outside the proof region: retry closer to s
+                    continue
+                f_k, c_k, gf_k, jac_k = probed
+                gf_k = np.asarray(gf_k, dtype=np.float64).ravel()
+                c_k = np.asarray(c_k, dtype=np.float64).ravel()
+                if np.isfinite(f_k) and np.all(np.isfinite(c_k)) and np.all(np.isfinite(gf_k)):
+                    jk = _csc(jac_k)
+                    if np.all(np.isfinite(jk.data)):
+                        got = (sj, s_k, f_k, c_k, gf_k, jk)
+                        break
+                h *= 0.125  # leave a domain edge (log near 0) and retry closer
+            if got is None:
+                continue
+            sj, s_k, f_k, c_k, gf_k, jk = got
+            d = (jk - csc).tocsc()
+            d.eliminate_zeros()
+            cols = set(np.flatnonzero(np.diff(d.indptr)).tolist())
+            cols |= set(np.flatnonzero(gf_k != gf).tolist())
+            coefs = {}
+            for i in cols:
+                q = _lagr_slope(gf_k, jk, i) - _base(i)
+                if q:
+                    coefs[i] = q
+            cj = coefs.get(j, Fraction(0))
+            if cj == 0:
+                continue  # no curvature in this column's own direction here
+            uid = m + len(supports)
+            val = Fraction(float(f_k))
+            vmag = abs(float(f_k))
+            for r in lam_nz:
+                b = float(side[r])
+                val += lam_fr[int(r)] * (Fraction(float(c_k[r])) - Fraction(b))
+                vmag += abs(float(lam_r[r])) * (abs(float(c_k[r])) + abs(b))
+            # T_k(y) = L(s_k) + g_k . (y - s0) + g_k . (s0 - s_k), and s0 - s_k = -h e_j
+            val -= (Fraction(sj) - Fraction(float(s[j]))) * (_base(j) + cj)
+            kmag = np.abs(gf_k) + np.asarray(abs(jk).T @ np.abs(lam_r), dtype=np.float64).ravel()
+            emag = float(np.abs(s_k) @ kmag)
+            supports.append({"j": j, "value": val, "mag": vmag + emag})
+            _register(uid, coefs)
+            # Both signs are registered: the weight must be >= 0, and which side
+            # cancels the slope is known only after the others are solved. A
+            # wrong-signed one is dropped by the retry, leaving its mirror.
+
+    vals: dict[int, Fraction] = {}
+
+    def _slope(j: int, piv: int = -1) -> tuple[Fraction, Fraction]:
+        """(exact combined slope of column j under ``vals``, coef of ``piv``)."""
+        q = _base(j)
+        a_piv = Fraction(0)
+        for u in col_unk.get(j, ()):
+            c = unk_coef[u][j]
+            if u == piv:
+                a_piv = c
+            v = vals.get(u)
+            if v:
+                q += v * c
+        return q, a_piv
+
+    def _coef(u: int, j: int) -> Fraction:
+        return unk_coef[u].get(j, Fraction(0))
+
+    def _row_total(r: int, delta_r: Fraction, mu: Fraction) -> Fraction:
+        """The multiplier whose sign must select a finite side of row ``r``.
+
+        The base tangent carries ``mu0 lam_r + delta_r`` and each support
+        ``mu_k lam_r``. On a structurally affine row every tangent's term is the
+        same affine function, so only their sum ``lam_r + delta_r`` must be
+        sign-feasible (this is what lets a column whose only row is an inactive
+        affine row with IPM residue be cancelled, arki0012's 17371). On any other
+        row each tangent must be a valid Lagrangian on its own: ``mu0 lam_r +
+        delta_r`` (the supports' ``lam_r`` already is)."""
+        lr = lam_fr.get(r, Fraction(0))
+        return lr + delta_r if aff[r] else (1 - mu) * lr + delta_r
+
+    def _attempt(allowed: set) -> tuple[bool, set, set]:
+        """Peel and solve over the ``allowed`` unknowns. Returns ``(any pivot,
+        columns solved exactly, unknowns whose value has a forbidden sign)``."""
+        col_u: dict[int, set[int]] = {}
+        u_cols: dict[int, set[int]] = {}
+        for j in F_list:
+            us = {u for u in col_unk.get(j, ()) if u in allowed}
+            col_u[j] = us
+            for u in us:
+                u_cols.setdefault(u, set()).add(j)
+        remaining = set(col_u)
+        col_q = deque(j for j in remaining if len(col_u[j]) == 1)
+        u_q = deque(u for u, cs in u_cols.items() if len(cs) == 1)
+
+        def _drop_col(j: int) -> None:
+            remaining.discard(j)
+            for u in col_u.pop(j, set()):
+                uc = u_cols.get(u)
+                if uc is not None:
+                    uc.discard(j)
+                    if len(uc) == 1:
+                        u_q.append(u)
+
+        def _drop_u(u: int) -> None:
+            for j in u_cols.pop(u, set()):
+                cu_ = col_u.get(j)
+                if cu_ is not None:
+                    cu_.discard(u)
+                    if len(cu_) == 1:
+                        col_q.append(j)
+
+        forward: list[tuple[int, int]] = []
+        backward: list[tuple[int, int]] = []
+        while col_q or u_q:
+            if col_q:
+                j = col_q.popleft()
+                if j not in remaining or len(col_u[j]) != 1:
+                    continue
+                u = next(iter(col_u[j]))
+                forward.append((j, u))
+                _drop_col(j)
+                _drop_u(u)
+            else:
+                u = u_q.popleft()
+                uc = u_cols.get(u)
+                if uc is None or len(uc) != 1:
+                    continue
+                j = next(iter(uc))
+                backward.append((j, u))
+                _drop_u(u)
+                _drop_col(j)
+        core_cols = sorted(j for j in remaining if col_u.get(j))
+        core_unks = sorted({u for j in core_cols for u in col_u[j]})
+        logger.debug(
+            "#2389 repair peel: far=%d unknowns=%d (supports %d) forward=%d backward=%d "
+            "core=%dx%d unpivotable=%d",
+            F.size,
+            len(allowed),
+            sum(1 for u in allowed if u >= m),
+            len(forward),
+            len(backward),
+            len(core_cols),
+            len(core_unks),
+            len(remaining) - len(core_cols),
+        )
+        # The core splits into independent blocks (no shared unknown, so no shared
+        # equation term); each is solved on its own, and only a block above the cap
+        # is skipped (its columns stay unsolved and are evaluated as they are).
+        blocks = _core_blocks(core_cols, col_u)
+        blocks = [b for b in blocks if len(b[0]) <= _FREE_REPAIR_CORE_MAX]
+        if blocks:
+            logger.debug(
+                "#2389 repair core blocks: %d, largest %d columns",
+                len(blocks),
+                max(len(b[0]) for b in blocks),
+            )
+        vals.clear()
+        if not (forward or backward or blocks):
+            return False, set(), set()
+
+        def _solve_pair(j: int, u: int) -> None:
+            vals[u] = Fraction(0)
+            res, a_piv = _slope(j, u)
+            if a_piv == 0:
+                raise RuntimeError(f"#2389 repair: unknown {u} has no entry in column {j}")
+            vals[u] = -res / a_piv
+
+        # Forward pairs, then the core (whose columns touch no backward unknown), then
+        # the backward pairs in reverse peel order: each equation then involves only
+        # unknowns already solved or its own pivot.
+        for j, u in forward:
+            _solve_pair(j, u)
+        solved = {j for j, _u in forward} | {j for j, _u in backward}
+        for b_cols, b_unks in blocks:
+            solved |= _solve_core(b_cols, b_unks, _slope, _coef, vals)
+        for j, u in backward[::-1]:
+            _solve_pair(j, u)
+        bad = set()
+        mu = sum((v for u, v in vals.items() if u >= m), Fraction(0))
+        if mu >= 1:
+            # No valid base weight: drop the heaviest support only. Testing row signs
+            # against ``(1 - mu) lam`` here would condemn every carried row (one
+            # arki0012 attempt had mu = 4455 and dropped 376 rows for it).
+            bad.add(max((u for u in vals if u >= m), key=lambda u: vals[u]))
+            return True, solved, bad
+        for u, v in vals.items():
+            if u >= m:
+                if v < 0:
+                    bad.add(u)
+                continue
+            lp = _row_total(u, v, mu)
+            if _sign_bad(u, lp):
+                bad.add(u)
+        return True, solved, bad
+
+    def _solve(allowed: set, retries: int = _FREE_REPAIR_RETRIES) -> tuple[bool, set]:
+        for attempt in range(retries):
+            any_piv, solved, bad = _attempt(allowed)
+            if not any_piv:
+                return False, set()
+            if not bad:
+                return True, solved
+            allowed = allowed - bad
+        _free_repair_declined("forbidden sign persists", attempts=retries)
+        return False, set()
+
+    def _lp_path(unks: set) -> tuple[bool, set]:
+        """Choose the basis numerically, then solve it exactly (#2389).
+
+        A float LP over the unknowns states every condition directly: a column
+        unbounded on both sides (or forced) has slope 0; a one-sided column keeps
+        the sign of its finite side; each row's multiplier stays sign-feasible
+        (:func:`_row_total`, linear in the unknowns); weights are ``>= 0`` and sum
+        to at most 1/2. The LP only chooses WHICH unknowns carry the repair and
+        which conditions are tight; the exact rational solve on that set gives the
+        values, and the exact evaluation below re-checks everything, so a float
+        tolerance here can cost a certificate, never validity. Peeling picked
+        pivots by sparsity alone and thrashed on arki0012 (two forced re-solves,
+        185 flipped columns); this is the replacement for that search.
+        """
+        import scipy.sparse as _spsl
+        from scipy.optimize import linprog
+
+        ulist = sorted(unks)
+        if not ulist:
+            return False, set()
+        cols: set[int] = set(F_list)
+        for u in ulist:
+            cols.update(unk_coef[u])
+        E = sorted(j for j in cols if (far_lo[j] and far_hi[j]) or j in _force)
+        I_ = sorted(j for j in cols if (far_lo[j] != far_hi[j]) and j not in _force)
+        base_f = {j: float(_base(j)) for j in E + I_}
+        # Normalise by the slopes that must be CANCELLED (two-sided columns, and
+        # one-sided ones facing their unbounded side), not by all slopes: a
+        # sign-keeping slope of 4.5 left arki0012's equations at 5e-9, under
+        # HiGHS's 1e-7 feasibility tolerance, and presolve called the LP infeasible.
+        need = [abs(base_f[j]) for j in E]
+        need += [
+            abs(base_f[j])
+            for j in I_
+            if (base_f[j] < 0.0 and far_hi[j]) or (base_f[j] > 0.0 and far_lo[j])
+        ]
+        scale = max(need, default=0.0)
+        if scale == 0.0:
+            scale = max((abs(v) for v in base_f.values()), default=0.0)
+        if scale == 0.0:
+            vals.clear()
+            return True, set(E)
+        rows_u = [u for u in ulist if u < m]
+        sups_u = [u for u in ulist if u >= m]
+        # variables: p_u, q_u >= 0 per row (delta = scale (p - q)); mu' >= 0 per
+        # support (mu = scale mu')
+        pos: dict[int, int] = {}
+        for i, u in enumerate(rows_u):
+            pos[u] = 2 * i
+        off = 2 * len(rows_u)
+        for i, u in enumerate(sups_u):
+            pos[u] = off + i
+        nv = off + len(sups_u)
+
+        def _col_row(j: int):
+            idx, dat = [], []
+            for u in col_unk.get(j, ()):
+                if u not in pos:
+                    continue
+                c = float(unk_coef[u][j])
+                if u < m:
+                    idx += [pos[u], pos[u] + 1]
+                    dat += [c, -c]
+                else:
+                    idx.append(pos[u])
+                    dat.append(c)
+            return idx, dat
+
+        eq_i, eq_j, eq_v, b_eq = [], [], [], []
+        for r_, j in enumerate(E):
+            idx, dat = _col_row(j)
+            eq_i += [r_] * len(idx)
+            eq_j += idx
+            eq_v += dat
+            b_eq.append(-base_f[j] / scale)
+        ub_i: list[int] = []
+        ub_j: list[int] = []
+        ub_v: list[float] = []
+        b_ub: list[float] = []
+        ub_kind: list = []
+
+        def _ub(idx, dat, rhs, kind):
+            r_ = len(b_ub)
+            ub_i.extend([r_] * len(idx))
+            ub_j.extend(idx)
+            ub_v.extend(dat)
+            b_ub.append(rhs)
+            ub_kind.append(kind)
+
+        for j in I_:
+            idx, dat = _col_row(j)
+            if far_hi[j]:  # hi infinite: slope >= 0  ->  -sum <= base
+                _ub(idx, [-d for d in dat], base_f[j] / scale, ("col", j))
+            else:  # lo infinite: slope <= 0
+                _ub(idx, dat, -base_f[j] / scale, ("col", j))
+        sup_idx = [pos[u] for u in sups_u]
+        for u in rows_u:
+            lr = float(lam_r[u])
+            # total/scale = lr/scale + (p - q) - (0 if affine else lr * sum mu')
+            idx = [pos[u], pos[u] + 1]
+            dat = [1.0, -1.0]
+            if not aff[u] and lr != 0.0:
+                idx = idx + sup_idx
+                dat = dat + [-lr] * len(sup_idx)
+            if not hi_fin[u] or (two_sided_nl[u] and lr < 0.0):  # total <= 0
+                _ub(idx, dat, -lr / scale, ("row", u))
+            if not lo_fin[u] or (two_sided_nl[u] and lr > 0.0):  # total >= 0
+                _ub(idx, [-d for d in dat], lr / scale, ("row", u))
+        if sup_idx:
+            _ub(sup_idx, [1.0] * len(sup_idx), 0.5 / scale, ("mu", None))
+        c_obj = np.ones(nv)
+        a_eq = _spsl.csr_matrix((eq_v, (eq_i, eq_j)), shape=(len(E), nv)) if E else None
+        a_ub = _spsl.csr_matrix((ub_v, (ub_i, ub_j)), shape=(len(b_ub), nv)) if b_ub else None
+        res = linprog(
+            c_obj,
+            A_ub=a_ub,
+            b_ub=np.asarray(b_ub) if b_ub else None,
+            A_eq=a_eq,
+            b_eq=np.asarray(b_eq) if E else None,
+            bounds=(0, None),
+            method="highs",
+            # Presolve's tolerance-based reductions declared feasible scaled LPs
+            # infeasible (arki0012); the LP is small, and solving it as given is
+            # what it is for. Its answer only chooses a basis.
+            options={"presolve": False},
+        )
+        logger.debug(
+            "#2389 repair LP: status %s, %d unknowns (%d supports), %d eq, %d ineq",
+            res.status,
+            len(ulist),
+            len(sups_u),
+            len(E),
+            len(b_ub),
+        )
+        if res.status != 0:
+            return False, set()
+        z = np.asarray(res.x, dtype=np.float64)
+        tol = 1e-9
+        lp_val: dict[int, float] = {}
+        for u in rows_u:
+            v = z[pos[u]] - z[pos[u] + 1]
+            if abs(v) > tol:
+                lp_val[u] = v * scale
+        for u in sups_u:
+            if z[pos[u]] > tol:
+                lp_val[u] = z[pos[u]] * scale
+        basis = set(lp_val)
+        # tight conditions become exact equations over the basis
+        slack: np.ndarray = (
+            np.asarray(b_ub) - (a_ub @ z if a_ub is not None else 0.0) if b_ub else np.zeros(0)
+        )
+        eq_cols = list(E)
+        eq_rows: list[int] = []
+        for k, kind in enumerate(ub_kind):
+            if slack[k] > tol:
+                continue
+            if kind[0] == "col":
+                eq_cols.append(kind[1])
+            elif kind[0] == "row" and kind[1] in basis:
+                eq_rows.append(kind[1])
+        eqs: list[dict] = []
+        rhs: list = []
+        n_required = len(E)
+        for j in eq_cols:
+            row = {u: unk_coef[u][j] for u in col_unk.get(j, ()) if u in basis}
+            eqs.append(row)
+            rhs.append(-_base(j))
+        for r in eq_rows:
+            lr_q = lam_fr.get(r, Fraction(0))
+            row = {r: Fraction(1)}
+            if not aff[r] and lr_q:
+                for u in basis:
+                    if u >= m:
+                        row[u] = -lr_q
+            eqs.append(row)
+            rhs.append(-lr_q)
+        vals.clear()
+        defaults = {u: Fraction(v) for u, v in lp_val.items()}
+        # Two-sided columns and tight multiplier signs are required; a tight
+        # one-sided column is best effort (a degenerate vertex has more tight
+        # conditions than basis unknowns: 49-64 of 450 on arki0011/14), and its
+        # sign is re-checked exactly by the evaluation.
+        n_eq_cols = len(eq_cols)
+        prio = [0 if (e < n_required or e >= n_eq_cols) else 1 for e in range(len(eqs))]
+        eqs0 = [dict(r) for r in eqs]
+        rhs0 = list(rhs)
+        ok_eq = _exact_sparse_solve(eqs, rhs, vals, defaults, basis, prio)
+        missed = [e for e in range(len(eqs)) if prio[e] == 0 and e not in ok_eq]
+        for _grow in range(3):
+            if not missed:
+                break
+            # A required equation the LP's basis cannot meet exactly (its vertex
+            # had them only to tolerance: arki0012, 20 of 292): admit the other
+            # unknowns of those columns, starting from 0, and solve again. The
+            # sign checks below still decide.
+            extra = {
+                u
+                for e in missed
+                if e < n_eq_cols
+                for u in col_unk.get(eq_cols[e], ())
+                if u in unks and u not in basis
+            }
+            if not extra:
+                break
+            basis |= extra
+            for e in range(n_eq_cols):
+                j = eq_cols[e]
+                for u in col_unk.get(j, ()):
+                    if u in extra:
+                        eqs0[e][u] = unk_coef[u][j]
+            eqs = [dict(r) for r in eqs0]
+            rhs = list(rhs0)
+            vals.clear()
+            ok_eq = _exact_sparse_solve(eqs, rhs, vals, defaults, basis, prio)
+            missed = [e for e in range(len(eqs)) if prio[e] == 0 and e not in ok_eq]
+        for u in basis:
+            vals.setdefault(u, defaults.get(u, Fraction(0)))
+        if missed:
+            logger.debug(
+                "#2389 repair LP basis: %d of %d required equations inconsistent",
+                len(missed),
+                sum(1 for q in prio if q == 0),
+            )
+            vals.clear()
+            return False, set()
+        mu_ = sum((v for u, v in vals.items() if u >= m), Fraction(0))
+        if mu_ >= 1 or any(v < 0 for u, v in vals.items() if u >= m):
+            vals.clear()
+            return False, set()
+        for u, v in vals.items():
+            if u < m:
+                lp_ = _row_total(u, v, mu_)
+                if _sign_bad(u, lp_):
+                    vals.clear()
+                    return False, set()
+        return True, {eq_cols[e] for e in ok_eq if e < n_eq_cols}
+
+    ok, solved = _lp_path(set(unk_coef)) if _FREE_REPAIR_USE_LP else (False, set())
+    supported: set[int] = set()
+    if not ok and probe is not None and _FREE_REPAIR_USE_LP:
+        for j in F_list[:_FREE_REPAIR_MAX_SUPPORTS]:
+            supported.add(j)
+            _add_support(j, 0)
+        logger.debug("#2389 repair: LP with %d supports", len(supports))
+        ok, solved = _lp_path(set(unk_coef))
+    lp_ok = ok
+    if ok:
+        logger.debug("#2389 repair: LP basis solved exactly")
+    else:
+        supported.clear()
+        # Fallback: the peeling search below. Rows alone, once: when they fall
+        # short (rank: arki0011's rows span 2,640 of its 2,896 far columns)
+        # re-choosing pivots cannot help, so the sign retries are spent on the
+        # system with curvature supports instead.
+        ok, solved = _solve(set(unk_coef), retries=1 if probe is not None else _FREE_REPAIR_RETRIES)
+        if not ok:
+            vals.clear()
+    for _round in range(0 if lp_ok else 3):
+        left = [j for j in F_list if j not in solved and _slope(j)[0] != 0]
+        # Once rows alone fail, every far column gets supports at once: a column
+        # zero now can need one after the others move (measured on arki0011: three
+        # growing rounds of leftover-only supports still left 2,212 columns).
+        new_cols = [j for j in (F_list if left else []) if j not in supported]
+        if not new_cols or probe is None:
+            break
+        # Columns the unknowns so far cannot zero: add a curvature support for each,
+        # with the sign that lets a positive weight cancel its current slope.
+        n_before = len(supports)
+        for j in new_cols[: max(0, _FREE_REPAIR_MAX_SUPPORTS - len(supported))]:
+            supported.add(j)
+            q = _slope(j)[0]
+            _add_support(j, -1 if q > 0 else (1 if q < 0 else 0))
+        logger.debug(
+            "#2389 repair round %d: %d leftover columns, %d new supports",
+            _round,
+            len(left),
+            len(supports) - n_before,
+        )
+        if len(supports) == n_before:
+            break
+        ok, solved = _solve(set(unk_coef))
+        if not ok:
+            vals.clear()
+    if not ok:
+        _free_repair_declined("no pivot found", far=int(F.size))
+        return float(-np.inf)
+
+    mu = sum((v for u, v in vals.items() if u >= m), Fraction(0))
+    mu0 = 1 - mu
+    if mu0 <= 0:
+        _free_repair_declined("support weights exceed 1", mu=float(mu))
+        return float(-np.inf)
+    lam_p: dict[int, Fraction] = {r: mu0 * q for r, q in lam_fr.items()}
+    for u, v in vals.items():
+        if u < m:
+            lam_p[u] = lam_p.get(u, Fraction(0)) + v
+    for r, lp in lam_p.items():
+        tot = lp + mu * lam_fr.get(r, Fraction(0)) if aff[r] else lp
+        if _sign_bad(r, tot):
+            raise RuntimeError(f"#2389 repair: row {r} kept a dual-infeasible lam {float(tot)}")
+
+    # --- exact bound: base point (weight mu0, multipliers lam_p / mu0) + supports ---
+    total = mu0 * Fraction(float(f_s))
+    value_mag = abs(float(f_s))
+    abs_lam = np.zeros(m)
+    for r, lp in lam_p.items():
+        if lp == 0:
+            continue
+        # The side the base term is measured from. On an affine row it is the side
+        # of the row's TOTAL multiplier (the supports measure from the side of
+        # ``lam_r``; if the base sign differs from both, the total has the sign of
+        # ``lam_r``, the sides agree and the terms combine into one valid term).
+        sgn = lp + mu * lam_fr.get(r, Fraction(0)) if aff[r] else lp
+        if sgn == 0:
+            sgn = lam_fr.get(r, lp)
+        b = float(cu[r]) if sgn > 0 else float(cl[r])
+        if not math.isfinite(b) or abs(b) >= _INF:
+            raise RuntimeError(f"#2389 repair: row {r} measured from an infinite side")
+        total += lp * (Fraction(float(c_s[r])) - Fraction(b))
+        lpf = abs(float(lp)) * (1.0 + 4.0 * eps)
+        abs_lam[r] = lpf
+        value_mag += lpf * (abs(float(c_s[r])) + abs(b))
+    sup_charge = 0.0
+    for k, sup in enumerate(supports):
+        w = vals.get(m + k)
+        if w:
+            total += w * sup["value"]
+            sup_charge += abs(float(w)) * (1.0 + 4.0 * eps) * sup["mag"]
+    touched: set[int] = set(F_list)
+    for u, v in vals.items():
+        if v:
+            touched.update(unk_coef[u])
+    e_mag_t = 0.0
+    flipped: set[int] = set()
+    for j in touched:
+        q, _ = _slope(j)
+        if j in solved and q != 0:
+            raise RuntimeError(f"#2389 repair: solved column {j} kept slope {float(q)}")
+        sl = slice(csc.indptr[j], csc.indptr[j + 1])
+        e_mag_t += abs(float(s[j])) * (
+            abs(float(gf[j])) + float(np.abs(csc.data[sl]) @ abs_lam[csc.indices[sl]])
+        )
+        if q == 0:
+            continue
+        target = float(lo[j]) if q > 0 else float(hi[j])
+        if not math.isfinite(target) and j not in solved:
+            # A sign-keeping column the solve flipped toward its unbounded side:
+            # make it an equation and solve again (below, after the pass).
+            flipped.add(j)
+            continue
+        if not math.isfinite(target):
+            _free_repair_declined(
+                "non-zero exact slope faces an infinite side",
+                j=j,
+                slope=float(q),
+                far=int(F.size),
+                unknowns=len(vals),
+                supports=len(supports),
+            )
+            return float(-np.inf)
+        total += q * (Fraction(target) - Fraction(float(s[j])))
+    if flipped:
+        if _depth >= _FREE_REPAIR_MAX_FORCE_ROUNDS or flipped <= _force:
+            _free_repair_declined("flipped columns persist", flipped=len(flipped))
+            return float(-np.inf)
+        logger.debug("#2389 repair: %d sign-keeping columns flipped; re-solving", len(flipped))
+        return _exact_free_repair_bound(
+            f_s,
+            c_s,
+            grad_f,
+            jac,
+            lam_r,
+            s,
+            lo,
+            hi,
+            cl,
+            cu,
+            g,
+            err,
+            s_mag,
+            n_val,
+            probe,
+            affine,
+            _force | frozenset(flipped),
+            _depth + 1,
+        )
+    if not (math.isfinite(value_mag) and math.isfinite(e_mag_t) and math.isfinite(sup_charge)):
+        _free_repair_declined("non-finite charge")
+        return float(-np.inf)
+    k_base = int(n_val) + len(touched) + 4
+    k_sup = int(n_val) + n + 4
+    charge = 2.0 * eps * (k_base * (value_mag + e_mag_t) + k_sup * sup_charge) * (1.0 + 1e-12)
+
+    # --- untouched columns: the float tangent bound at the base point, unchanged ---
+    untouched = np.ones(n, dtype=bool)
+    untouched[list(touched)] = False
+    part_u = 0.0
+    if np.any(untouched):
+        sm = np.asarray(s_mag, dtype=np.float64).ravel()
+        e_mag_u = float(np.abs(s[untouched]) @ sm[untouched])
+        part_u = _outward_tangent_bound(
+            0.0,
+            0.0,
+            0,
+            g[untouched],
+            s[untouched],
+            lo[untouched],
+            hi[untouched],
+            e_mag_u,
+            err[untouched],
+        )
+        if not math.isfinite(part_u):
+            _free_repair_declined("untouched column faces an unbounded side")
+            return float(-np.inf)
+    return _fraction_floor(total - Fraction(float(charge)) + Fraction(float(part_u)))
+
+
 def _certificate_box(
     x: np.ndarray,
     lb: np.ndarray,
@@ -27453,6 +28493,15 @@ def _termwise_certificate_region(model: Model, n: int) -> tuple[bool, Any]:
 #: anchor outside it. ``None`` outside a certificate or when no region applies.
 _CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "_CERT_PROOF_REGION", default=None
+)
+
+#: #2389: a list the certificate in progress appends to each time the free-column
+#: repair met a slope facing an unbounded side, i.e. the tangent bound needed the
+#: repair. ``_solve_continuous`` reads it to say why a certificate was withheld, and
+#: only that reason earns the polish re-solve (PR #2393 review: a refusal by #849's
+#: residual gate must not be re-solved until it passes). ``None`` outside one.
+_FREE_REPAIR_FACING: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_FREE_REPAIR_FACING", default=None
 )
 
 
@@ -28050,15 +29099,57 @@ def _rigorous_bound_parts(
             j_s = _cert_jacobian(evaluator, s, m, n)
             val = f_s + float(lam_r @ c_s) - shift
             mag = abs(f_s) + float(np.abs(lam_r) @ np.abs(c_s)) + shift_mag
+            gf_s = g_s
             g_s, s_err, s_mag = _lagrangian_slope(g_s, j_s, lam_r)
         else:
             c_s = None
             val = f_s
             mag = abs(f_s)
+            gf_s, j_s = g_s, None
             g_s, s_err, s_mag = _lagrangian_slope(g_s, None, None)
         e_mag = float(np.abs(s).ravel() @ s_mag)
         b_s = _outward_tangent_bound(val, mag, n_val, g_s, s, lo, hi, e_mag, s_err)
+        b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
         return b_s, f_s, c_s
+
+    def _probe(p: np.ndarray):
+        """(f, c, grad f, Jacobian) at ``p``: a curvature support for the repair, or
+        ``None`` when ``p`` lies outside the region the convexity proof covers
+        (#2388): a tangent anchored there is not a valid underestimator, so the
+        repair must not use it, exactly as the support loop below skips one."""
+        region_p = _CERT_PROOF_REGION.get()
+        if region_p is not None and not region_p.contains(np.asarray(p, dtype=np.float64)):
+            return None
+        return (
+            float(evaluator.evaluate_objective(p)),
+            np.asarray(evaluator.evaluate_constraints(p), dtype=np.float64),
+            np.asarray(evaluator.evaluate_gradient(p), dtype=np.float64),
+            _cert_jacobian(evaluator, p, m, n),
+        )
+
+    def _with_free_repair(b: float, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag) -> float:
+        """``max(b, exact free-column repair bound)`` under the #2389 flag."""
+        if j_s is None or c_s is None or not _free_repair_enabled():
+            return float(b)
+        b_rep = _exact_free_repair_bound(
+            f_s,
+            c_s,
+            gf_s,
+            j_s,
+            lam_r,
+            s,
+            lo,
+            hi,
+            cl,
+            cu,
+            g_s,
+            s_err,
+            s_mag,
+            n_val,
+            _probe,
+            _cached_structural_linear_mask(evaluator, m) if hasattr(evaluator, "_model") else None,
+        )
+        return float(max(b, b_rep))
 
     if m > 0:
         val_x = f_x + float(lam_r @ cons) - shift
@@ -28070,6 +29161,8 @@ def _rigorous_bound_parts(
         g_x, s_err_x, s_mag_x = _lagrangian_slope(grad, None, None)
     e_mag_x = float(np.abs(np.asarray(x, dtype=np.float64)).ravel() @ s_mag_x)
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
+    if m > 0:
+        bound = _with_free_repair(bound, f_x, cons, grad, jac_x, x, g_x, s_err_x, s_mag_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
     region = _CERT_PROOF_REGION.get()
@@ -28809,6 +29902,80 @@ def _pounce_midpath_continuation(
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
 
 
+def _convex_polish_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    ipopt_options: Optional[dict],
+    t_start: float,
+    nlp_solver: str,
+    gap_tolerance: float,
+    withheld_reason: Optional[str] = None,
+) -> Optional[SolveResult]:
+    """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
+
+    The free-column repair (:func:`_exact_free_repair_bound`) certifies a point
+    whose slopes toward unbounded sides are rounding residue, but not one where
+    they are real: arki0012's pounce point stopped at stationarity 1.2e-9, with
+    slopes up to 2.4e-8 facing ``+inf``, and no sign-feasible multiplier exists
+    there (a deletion filter on the repair LP leaves a 74-row conflict, infeasible
+    by 1.7e-10). A warm-started re-solve at the endgame polish's tolerances
+    (``_ENDGAME_POLISH_NLP_OPTIONS``, #1869) moved it to slopes of 3.2e-15, where
+    the repair certifies with a gap of 1.2e-10. The re-solve runs the same
+    certificate, so it only ever replaces the result with a certified one; any
+    other outcome returns ``None`` and the caller continues as before. Under the
+    repair's flag, with the remaining time, and only on a model with an unbounded
+    variable side (the repair's class).
+    """
+    if not _free_repair_enabled() or result.x is None:
+        return None
+    if result.status not in ("iteration_limit", "feasible"):
+        return None
+    # Only when the certificate was withheld for the repair's reason: the residual
+    # gates passed and the tangent bound failed on slopes facing an unbounded side.
+    # A refusal by #849's residual gate (empty interior, multipliers not to be
+    # trusted) must stand: ``min x s.t. (x-3)^2 <= 0`` with ``x >= 1`` free above
+    # was certified by a re-solve before this gate (PR #2393 review).
+    if withheld_reason != "free-slope":
+        return None
+    # Only the class the repair is for: a model with an unbounded (or default-box)
+    # variable side. Elsewhere a withheld certificate is a deliberate refusal this
+    # re-solve must not second-guess: ``(x-3)^2 <= 0`` on a finite box has a
+    # single feasible point, #849's guard withholds it, and test_945 pins that.
+    far = False
+    for v in model._variables:
+        lo_v = np.asarray(v.lb, dtype=np.float64)
+        hi_v = np.asarray(v.ub, dtype=np.float64)
+        if np.any(~(lo_v > -_FREE_REPAIR_FAR)) or np.any(~(hi_v < _FREE_REPAIR_FAR)):
+            far = True
+            break
+    if not far:
+        return None
+    # No wall-clock gate here (#912: a clock may decide when to stop, not how much
+    # work to do): the re-solve runs on the caller's own ``time_limit``, and
+    # ``_solve_continuous`` caps it at what is left of that deadline.
+    from discopt.warm_start import primal_point_from_result
+
+    x0 = primal_point_from_result(model, result)
+    opts = dict(ipopt_options or {})
+    opts.update(_ENDGAME_POLISH_NLP_OPTIONS)
+    logger.info("Convex NLP certificate withheld; one polish re-solve at tol 1e-12 (#2389)")
+    polished = _solve_continuous(
+        model,
+        time_limit,
+        opts,
+        t_start,
+        nlp_solver,
+        initial_point=x0,
+        gap_tolerance=gap_tolerance,
+        certify_convex=True,
+    )
+    if polished.status != "optimal":
+        return None
+    polished.convex_fast_path = True
+    return polished
+
+
 def _solve_continuous(
     model: Model,
     time_limit: float,
@@ -28828,6 +29995,7 @@ def _solve_continuous(
     pinned_out: Optional[list] = None,
     widen_columns: Optional[tuple[np.ndarray, np.ndarray]] = None,
     widened_out: Optional[list] = None,
+    withheld_out: Optional[list] = None,
 ) -> SolveResult:
     """Solve a purely continuous model directly with NLP solver (no B&B).
 
@@ -29223,11 +30391,14 @@ def _solve_continuous(
     # report. Gated on ``certify_convex`` so the convexity-UNKNOWN caller (which
     # already strips the bound) is unaffected.
     if certify_convex and status == "optimal" and nlp_result.x is not None:
+        _facing_log: list = []
+        _facing_token = None
         try:
             _cl_g, _cu_g = _infer_constraint_bounds(model, evaluator)
             _refuse_region, _cvx_box = _termwise_certificate_region(
                 model, int(evaluator.n_variables)
             )
+            _facing_token = _FREE_REPAIR_FACING.set(_facing_log)
             _cert = (
                 None
                 if _refuse_region
@@ -29253,6 +30424,9 @@ def _solve_continuous(
             # outcome (it only ever downgrades), so treat it as unassessable.
             logger.warning("KKT certificate check failed to evaluate (%s); withholding", _cert_exc)
             _cert = None
+        finally:
+            if _facing_token is not None:
+                _FREE_REPAIR_FACING.reset(_facing_token)
         if (
             _cert is None
             or _cert.bound is None
@@ -29269,6 +30443,23 @@ def _solve_continuous(
                 gap_tolerance,
                 "none closes the gap" if _cert is None or _cert.bound is None else _cert.bound,
             )
+            if withheld_out is not None:
+                # Why it was withheld (#2389, PR #2393 review). "free-slope": the
+                # residual gates passed and only the bound failed, after the repair
+                # met slopes facing an unbounded side -- the one case the polish
+                # re-solve is for. Anything else ("residual", "unassessable") is a
+                # refusal by #849/#1596's guards, which must stand.
+                if _cert is None:
+                    withheld_out.append("unassessable")
+                elif (
+                    _cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
+                    or _cert.complementarity_rel > max(gap_tolerance, 1e-6)
+                ):
+                    withheld_out.append("residual")
+                elif _facing_log:
+                    withheld_out.append("free-slope")
+                else:
+                    withheld_out.append("bound")
             status = "iteration_limit"
             _gap_certified = False
             _cert = None
