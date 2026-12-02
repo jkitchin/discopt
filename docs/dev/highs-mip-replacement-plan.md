@@ -1297,3 +1297,11 @@ the box holds it, else the multiple of the coarsest power of two it holds), acce
 through the same strict feasibility checks, so it can add an incumbent and cannot move a
 bound. The model then certifies on both engines (41 nodes `hfactor`, 79 `feral`).
 `DISCOPT_LU_ENGINE` now defaults to `hfactor`; `=feral` is the opt-out.
+
+Graduation panel on the flipped tree (`c8d0334`, `feral` vs `hfactor` set explicitly,
+20 s, two solves in parallel). MIPLIB population: 0 violations over 224 solves;
+certified 13 -> 15 (+neos-498623, +app1-1, none lost); incumbents 87 -> 88; bounds 98 = 98;
+on uncertified rows the dual bound is better/worse on 36/13 and the incumbent on 27/16;
+total wall 2121 -> 2092 s. MINLP corpus (2 reps): 0 problems, certified 114 = 114, 261
+incumbent feasibility checks executed. Against HiGHS on the same population the count is
+15 vs 26 (§8.3).
