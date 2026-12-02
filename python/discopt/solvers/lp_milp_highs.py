@@ -3151,6 +3151,12 @@ def _sub_tolerance_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
     of the root relaxation is the route's own certificate and stands. The
     withdrawn label becomes ``error``, the #1295
     treatment of an unverified ``kInfeasible``.
+
+    highspy 1.16.1 fixes the mislabel. Re-measured 2026-12-02 on the same panel with
+    this guard disabled: 1.16.0 labels all 30 infeasible (the #1634 presolve-free
+    re-solve refutes each, so none is certified), 1.16.1 answers 29 certified optimal
+    and 1 feasible. The guard stays while ``highspy>=1.16`` admits 1.16.0; it can go
+    when the floor reaches 1.16.1.
     """
     if not (out.status == "infeasible" and out.gap_certified):
         return out

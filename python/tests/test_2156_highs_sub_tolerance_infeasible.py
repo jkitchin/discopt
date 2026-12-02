@@ -17,9 +17,11 @@ Checked here:
   uncertified.
 * The guard's scope: it withdraws a HiGHS-only label, leaves a Farkas proof and a
   model without sub-tolerance columns alone, and never touches ``optimal``.
-* Canary: on the shipped 13-row sub-model, raw HiGHS still answers
-  ``kInfeasible``. The shipped point is feasible on it. When this canary fails,
-  HiGHS no longer mislabels this model: re-measure the #2156 panel, then drop
+* Canary: on the shipped 13-row sub-model, raw HiGHS below 1.16.1 still answers
+  ``kInfeasible`` (the shipped point is feasible on it), and 1.16.1 answers
+  ``kOptimal``. The guard stays while a supported highspy (``>=1.16``) mislabels.
+  When the canary fails, HiGHS's behaviour on this model changed: re-measure the
+  #2156 panel, then drop
   :func:`~discopt.solvers.lp_milp_highs._sub_tolerance_infeasible_guard` or keep it
   as a documented guard.
 
@@ -244,8 +246,25 @@ def _canary_model():
     return sf, d["x_feasible"]
 
 
+#: The first highspy whose MIP answers the #2156 sub-model correctly. Measured
+#: 2026-12-02 on the #2156 panel (30 tiny-weight 2-32-32-1 networks, unmerged
+#: ``relu_extended``, guard disabled, HiGHS route): 1.16.0 labels all 30 infeasible
+#: (each refuted by the #1634 presolve-free re-solve, so none certified); 1.16.1
+#: answers 29 optimal (certified) and 1 feasible, no infeasible label.
+HIGHS_FIXED = (1, 16, 1)
+
+
+def _highspy_version() -> tuple[int, ...]:
+    from importlib.metadata import version
+
+    return tuple(int(p) for p in version("highspy").split(".")[:3])
+
+
 def test_canary_highs_still_mislabels_the_13_row_submodel():
-    """Fails when the installed HiGHS stops answering ``kInfeasible`` here (see module)."""
+    """Below :data:`HIGHS_FIXED` the installed HiGHS must still answer ``kInfeasible``
+    here, so the guard is still needed for those (supported: ``highspy>=1.16``); from it
+    on it must answer ``kOptimal``. Either branch failing means HiGHS's behaviour on
+    this model changed: re-measure the #2156 panel (see module)."""
     highspy = pytest.importorskip("highspy")
     sf, x = _canary_model()
     n = 0
@@ -261,9 +280,15 @@ def test_canary_highs_still_mislabels_the_13_row_submodel():
     st, why = R._pass_model(h, highspy, sf, True, 0.0)
     assert st == highspy.HighsStatus.kOk, why
     h.run()
-    assert R._status_name(h) == "kInfeasible", (
-        "HiGHS no longer labels the #2156 sub-model infeasible: re-measure the #2156 "
-        "panel and drop or document _sub_tolerance_infeasible_guard"
-    )
+    if _highspy_version() < HIGHS_FIXED:
+        assert R._status_name(h) == "kInfeasible", (
+            "HiGHS below 1.16.1 no longer labels the #2156 sub-model infeasible: "
+            "re-measure the #2156 panel and drop or document _sub_tolerance_infeasible_guard"
+        )
+    else:
+        assert R._status_name(h) == "kOptimal", (
+            "HiGHS >= 1.16.1 no longer solves the #2156 sub-model: the mislabel is back; "
+            "re-measure the #2156 panel"
+        )
     n += 1
     assert n == 3
