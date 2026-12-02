@@ -132,7 +132,10 @@ def _heuristic_order(monkeypatch, flag):
         real = getattr(PH, name)
 
         def spy(*a, _real=real, _name=name, **k):
-            order.append(_name)
+            # The #2399 pre-root wave (``dive=False``) runs before the root node,
+            # so it is not part of the root order this test guards.
+            if k.get("dive", True) is not False:
+                order.append(_name)
             return _real(*a, **k)
 
         monkeypatch.setattr(PH, name, spy)

@@ -50,12 +50,18 @@ def _convex_gdp():
     return m
 
 
-def _solve(build, monkeypatch, caplog, raise_on_call: int):
-    """Solve with the constructor raising on its ``raise_on_call``-th call (1-based)."""
+def _solve(build, monkeypatch, caplog, raise_on_call: int, preroot: bool = False):
+    """Solve with the constructor raising on its ``raise_on_call``-th call (1-based).
+
+    The #2399 pre-root wave (``dive=False``) is a call site of its own: by default
+    it passes through uncounted, so the other sites keep their call numbers;
+    ``preroot=True`` counts only it."""
     calls = {"n": 0}
     real = PH.one_hot_config_subnlp
 
     def flaky(*a, **k):
+        if (k.get("dive", True) is False) != preroot:
+            return real(*a, **k)
         calls["n"] += 1
         if calls["n"] == raise_on_call:
             raise _Injected("injected constructor failure")
@@ -89,6 +95,10 @@ def _assert_reported_and_solved(r, hits, site):
     [(_spatial_gdp, "spatial root"), (_convex_gdp, "nlp-bb root")],
 )
 def test_root_call_raise_is_a_warning(build, site, monkeypatch, caplog):
+    # #2399: on this model the pre-root wave already finds the optimum and the root
+    # proves it, so the root constructor (correctly) never runs; this test is about
+    # the root/deferred call sites, so the pre-root wave is pinned off.
+    monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     # The Python trees are what own these two call sites (#2015 routes the spatial
     # model to the native kernel by default; that site is tested below).
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
@@ -101,6 +111,10 @@ def test_root_call_raise_is_a_warning(build, site, monkeypatch, caplog):
     [(_spatial_gdp, "spatial deferred"), (_convex_gdp, "nlp-bb deferred")],
 )
 def test_deferred_call_raise_is_a_warning(build, site, monkeypatch, caplog):
+    # #2399: on this model the pre-root wave already finds the optimum and the root
+    # proves it, so the root constructor (correctly) never runs; this test is about
+    # the root/deferred call sites, so the pre-root wave is pinned off.
+    monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     # #2143: with the root wave forced empty, the (default-ON) LOA proposer fires and
     # LOA's own subproblem solves run the wave too, adding calls this spy would count.
@@ -113,6 +127,14 @@ def test_deferred_call_raise_is_a_warning(build, site, monkeypatch, caplog):
     monkeypatch.setattr(SV, "_gdp_config_deferred_due", lambda h, it, now: h is not None and it > 0)
     r, hits = _solve(build, monkeypatch, caplog, raise_on_call=2)
     _assert_reported_and_solved(r, hits, site)
+
+
+def test_preroot_call_raise_is_a_warning(monkeypatch, caplog):
+    """#2399: the pre-root wave's own call site reports a raise the same way."""
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "1")
+    r, hits = _solve(_spatial_gdp, monkeypatch, caplog, raise_on_call=1, preroot=True)
+    _assert_reported_and_solved(r, hits, "spatial pre-root")
 
 
 def test_native_seed_raise_is_a_warning(monkeypatch, caplog):

@@ -114,7 +114,9 @@ def _root_grants(monkeypatch, on: bool) -> tuple[list[tuple[float, ...]], list[f
         return out
 
     def cfg_spy(*a, **k):
-        grants.append(k["deadline"] - time.perf_counter())
+        # The #2399 pre-root wave (``dive=False``) has its own grant, not the root share.
+        if k.get("dive", True) is not False:
+            grants.append(k["deadline"] - time.perf_counter())
         return real_cfg(*a, **k)
 
     monkeypatch.setattr(SV, "_gdp_config_root_until", until_spy)

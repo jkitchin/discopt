@@ -103,6 +103,10 @@ def _convex_gdp():
 @pytest.mark.parametrize("build", [_spatial_gdp, _convex_gdp])
 def test_the_deferred_call_runs_with_the_rest_of_the_grant(build, monkeypatch):
     """Both routes: the root call is short, a later iteration spends the rest."""
+    # #2399: on this model the pre-root wave already finds the optimum and the root
+    # proves it, so the root constructor (correctly) never runs; this test is about
+    # the root/deferred call sites, so the pre-root wave is pinned off.
+    monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     # #2015: the native kernel now takes this model; the test is about the Python tree.
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[tuple[float, float]] = []
@@ -110,7 +114,9 @@ def test_the_deferred_call_runs_with_the_rest_of_the_grant(build, monkeypatch):
 
     def spy(*a, **k):
         t = time.perf_counter()
-        calls.append((t, k["deadline"] - t))
+        # The #2399 pre-root wave (``dive=False``) is not the root/deferred pair.
+        if k.get("dive", True) is not False:
+            calls.append((t, k["deadline"] - t))
         return real(*a, **k)
 
     # #2143: with the root wave forced empty, the (default-ON) LOA proposer fires and
@@ -135,13 +141,18 @@ def test_the_deferred_call_runs_with_the_rest_of_the_grant(build, monkeypatch):
 
 @pytest.mark.parametrize("build", [_spatial_gdp, _convex_gdp])
 def test_opt_out_is_one_full_grant(build, monkeypatch):
+    # #2399: on this model the pre-root wave already finds the optimum and the root
+    # proves it, so the root constructor (correctly) never runs; this test is about
+    # the root/deferred call sites, so the pre-root wave is pinned off.
+    monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     # #2015: the native kernel now takes this model; the test is about the Python tree.
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[float] = []
     real = PH.one_hot_config_subnlp
 
     def spy(*a, **k):
-        calls.append(k["deadline"] - time.perf_counter())
+        if k.get("dive", True) is not False:  # not the #2399 pre-root wave
+            calls.append(k["deadline"] - time.perf_counter())
         return real(*a, **k)
 
     monkeypatch.setattr(PH, "one_hot_config_subnlp", spy)
