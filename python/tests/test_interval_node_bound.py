@@ -77,17 +77,24 @@ def test_interval_bound_respects_maximize_negation():
     assert bound <= -6.0 + 1e-6
 
 
-def test_interval_bound_never_invalid_on_unsupported_ops():
+def test_interval_bound_never_invalid_on_unsupported_ops(monkeypatch):
     """Unsupported operators yield an unbounded enclosure; the helper must
     degrade to ``-inf`` (a no-op) rather than emit an invalid finite bound."""
     m = dm.Model("t")
     x = m.continuous("x", lb=0.1, ub=2.0)
     y = m.continuous("y", lb=0.5, ub=1.5)
-    # A variable exponent is not modelled by the interval evaluator -> unbounded
-    # -> -inf. (erf, sigmoid and then sign, formerly used here, are now modelled.)
+    # A variable exponent is unmodelled only with the #2402 rule opted out ->
+    # unbounded -> -inf. (erf, sigmoid and then sign, formerly used here, are
+    # now modelled.)
     m.minimize(x**y)
-    bound = S._compute_interval_bound(m, np.array([0.1, 0.5]), np.array([2.0, 1.5]), negate=False)
-    assert bound == -np.inf
+    lo, hi = np.array([0.1, 0.5]), np.array([2.0, 1.5])
+    monkeypatch.setenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", "0")
+    assert S._compute_interval_bound(m, lo, hi, negate=False) == -np.inf
+    # With the rule ON (the default) the bound is finite and valid: the minimum
+    # of x**y on the box is 0.1**1.5, at x = 0.1, y = 1.5.
+    monkeypatch.delenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT")
+    bound = S._compute_interval_bound(m, lo, hi, negate=False)
+    assert np.isfinite(bound) and bound <= 0.1**1.5
 
 
 def test_certified_optimal_is_sound():

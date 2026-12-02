@@ -9076,12 +9076,39 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
     that enclosure, and so does any float64 evaluation of it, so the width bounds
     how far apart the two can be.
 
-    Returns ``(width, "")``, or ``(None, reason)`` when the question does not
-    apply: no objective, a variable the point carries no usable value for, or an atom
-    the interval evaluator cannot enclose (an unbounded enclosure). Callers treat
-    ``None`` as "not measured", never as "measured 0". Anything else -- including
-    a failure of the walk itself -- RAISES; the caller decides what a failed
-    measurement means.
+    Returns ``(width, "")``; ``(None, reason)`` when the question does not
+    apply (no objective, a variable the point carries no value for or a value of
+    the wrong shape, an objective holding an atom the interval evaluator has no
+    rule for); or ``(math.inf, reason)`` when the point is one the objective's
+    error cannot be bounded at: a non-finite coordinate, or an enclosure that is
+    unbounded although every atom has a rule. Callers treat ``None`` as "not
+    measured", never as "measured 0", and ``inf`` as "measured unbounded", never
+    as "not applicable". Anything else -- including a failure of the walk
+    itself -- RAISES; the caller decides what a failed measurement means.
+
+    The evaluator returns ``[-inf, inf]`` for two reasons, and they mean
+    different things (#2402). An atom it has NO RULE for says nothing about the
+    point: the check does not apply, as before. From the modeling API the only
+    such atoms are a ``dm.custom`` callable (arbitrary user code; its relaxation
+    already trusts that code, and no interval evaluator can enclose it
+    rigorously) and a variable exponent over a base that may be ``<= 0``. The
+    skip is recorded in ``certificate/objective_eval_error_skipped``. An atom
+    that HAS a rule is enclosed finitely at a point inside its domain, so an
+    unbounded enclosure with no no-rule atom means some argument could not be
+    shown to lie in its domain:
+    the incumbent sits just past a domain edge (``xlogx(1 - y)`` at
+    ``y = 1 + 4.8e-13``), or cancellation leaves the argument's sign undecided
+    (``log(1 + ((A + x*y)/q - A/q))`` at ``A = 2**54``). Either way the objective
+    at the incumbent is not resolved to any tolerance, which is what the guard
+    exists to detect. Until #2402 both were reported as "not applicable", and a
+    certificate 0.4375 above a feasible point was kept.
+
+    The two are recorded separately, so an objective holding a no-rule atom AND
+    an argument outside its domain elsewhere is measured unbounded (the domain
+    failure decides; review on #2404). A domain failure is a node with a rule
+    whose operands are all enclosed finitely and whose own enclosure is not; a
+    node is not blamed for an operand that a no-rule atom below it left
+    unbounded (``log(custom(x))`` stays not applicable).
 
     The walk recurses once per DAG level, so an objective accumulated in a Python
     loop (``f = f + term``) is as deep as it has terms. It runs on the large-stack
@@ -9094,7 +9121,7 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
         return None, "no objective"
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_ad import _expr_node_count_capped, _stack_depth
-    from discopt._relax.convexity.interval_eval import evaluate_interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
     from discopt._relax.convexity.rules import _run_with_deep_recursion
 
     box: dict = {}
@@ -9102,18 +9129,27 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
         if v.name not in x:
             return None, f"the point carries no value for {v.name!r}"
         val = np.asarray(x[v.name], dtype=np.float64)
-        if val.size != int(np.prod(v.shape)) or not np.all(np.isfinite(val)):
-            return None, f"the point's value for {v.name!r} is not a finite {v.shape} array"
+        if val.size != int(np.prod(v.shape)):
+            return None, f"the point's value for {v.name!r} is not a {v.shape} array"
+        if not np.all(np.isfinite(val)):
+            return math.inf, f"the point's value for {v.name!r} is not finite"
         box[v] = Interval.point(val.reshape(v.shape))
     expr = model._objective_expression()  # builder objectives too (#1609)
     n_nodes = _expr_node_count_capped(expr, 10**7)
-    enc = _run_with_deep_recursion(
-        lambda: evaluate_interval(expr, model, box),
+    enc, no_rule, domain = _run_with_deep_recursion(
+        lambda: evaluate_interval_traced(expr, model, box),
         depth_need=_stack_depth() + _EVAL_ERROR_FRAMES_PER_NODE * n_nodes + 200,
     )
     width = float(np.max(np.asarray(enc.hi, dtype=np.float64) - enc.lo))
     if not np.isfinite(width):
-        return None, "the interval evaluator cannot enclose an atom of the objective"
+        if no_rule and not domain:
+            return None, (
+                f"the interval evaluator has no rule for an atom of the objective ({no_rule[0]})"
+            )
+        return math.inf, (
+            "the interval enclosure of the objective at the point is unbounded (an "
+            "atom's argument is not provably inside its domain there)"
+        )
     return width, ""
 
 
@@ -9194,6 +9230,19 @@ def _withhold_unresolved_objective_certificate(
         logger.debug("Objective evaluation-error check not applicable: %s (#1551).", reason)
         return
     stats["certificate/objective_eval_error"] = err
+    if not math.isfinite(err):
+        # #2402: this used to be reported as "not applicable" and the certificate
+        # kept, which published a bound 0.4375 above a feasible point.
+        stats["certificate/objective_eval_error_unbounded"] = reason
+        logger.warning(
+            "Certificate withdrawn: the objective's evaluation error at the incumbent "
+            "is unbounded (%s), so the certificate cannot be shown to be coarser than "
+            "the objective's float resolution. Reporting status='feasible' with no "
+            "bound (#1551, #2402).",
+            reason,
+        )
+        _withdraw_unresolved_certificate(result)
+        return
     if _gap_criterion(hi + err, lo, gap_tolerance, abs_gap_tol) is not None:
         return
     logger.warning(

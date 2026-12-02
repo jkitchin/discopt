@@ -20,6 +20,7 @@ Neumaier (1990), *Interval Methods for Systems of Equations*.
 
 from __future__ import annotations
 
+import contextvars
 import math
 from typing import Optional, Sequence, Union
 
@@ -85,6 +86,62 @@ def evaluate_interval(
     if _cache is None:
         _cache = {}
     return _eval(expr, model, box or {}, _cache)
+
+
+class _IntervalTrace:
+    """What :func:`evaluate_interval_traced` records: the nodes that took a
+    no-rule fallback, and the nodes that failed on their domain (#2402)."""
+
+    __slots__ = ("no_rule", "domain")
+
+    def __init__(self) -> None:
+        self.no_rule: list[str] = []
+        self.domain: list[str] = []
+
+
+#: The trace :func:`_no_rule` and :func:`_eval` record into while
+#: :func:`evaluate_interval_traced` runs.
+_NO_RULE_TRACE: contextvars.ContextVar[Optional[_IntervalTrace]] = contextvars.ContextVar(
+    "_NO_RULE_TRACE", default=None
+)
+
+
+def evaluate_interval_traced(
+    expr: Expression, model: Optional[Model], box: Optional[dict] = None
+) -> tuple[Interval, list[str], list[str]]:
+    """:func:`evaluate_interval`, plus the atoms it had NO RULE for (#2402).
+
+    ``[-inf, inf]`` is returned for two different reasons: an atom this
+    evaluator has no enclosure rule for (an opaque callable, a matrix product of
+    an unsupported form), and an atom whose argument is not provably inside its
+    domain (``log`` of an interval reaching 0, ``xlogx`` of one dipping below 0).
+    The first is a limitation of the evaluator; the second is a fact about the
+    box. The #1551 guard must tell them apart: at a degenerate box only the
+    second says the expression is unresolved there.
+
+    Returns ``(enclosure, no_rule, domain)``. ``no_rule`` names every node that
+    took a no-rule fallback. ``domain`` names every node that has a rule, whose
+    operands are all enclosed finitely, and whose own enclosure is not -- an
+    argument outside the atom's domain, or an overflow. Both are recorded, so
+    an expression holding a no-rule atom AND a domain failure elsewhere reports
+    both. A node whose operand is unbounded is not a domain failure: in
+    ``log(custom(x))`` only ``custom`` is reported.
+    """
+    trace = _IntervalTrace()
+    token = _NO_RULE_TRACE.set(trace)
+    try:
+        enc = evaluate_interval(expr, model, box)
+    finally:
+        _NO_RULE_TRACE.reset(token)
+    return enc, trace.no_rule, trace.domain
+
+
+def _no_rule(shape, what: str) -> Interval:
+    """``[-inf, inf]`` because this evaluator has no rule for ``what`` (#2402)."""
+    trace = _NO_RULE_TRACE.get()
+    if trace is not None:
+        trace.no_rule.append(what)
+    return _unbounded(shape)
 
 
 def param_box_key(name: str) -> tuple[str, str]:
@@ -206,11 +263,41 @@ def _eval(expr: Expression, model: Optional[Model], box: dict, cache: dict) -> I
                 stack.append((node, True))
                 stack.extend((c, False) for c in reversed(pending))
                 continue
+        trace = _NO_RULE_TRACE.get()
+        n_no_rule = len(trace.no_rule) if trace is not None else 0
         if is_sum:
             cache[nid] = _sum_over_generic(node, model, box, cache)
         else:
             cache[nid] = _eval_impl(node, model, box, cache)
+        if trace is not None and len(trace.no_rule) == n_no_rule:
+            _record_domain_failure(trace, node, cache)
     return cache[eid]
+
+
+def _finite(enc: Interval) -> bool:
+    return bool(np.all(np.isfinite(enc.lo)) and np.all(np.isfinite(enc.hi)))
+
+
+def _record_domain_failure(trace: "_IntervalTrace", node: Expression, cache: dict) -> None:
+    """Record ``node`` when it has a rule, all its operands are enclosed finitely,
+    and its own enclosure is not (#2402 review): an argument outside the atom's
+    domain (or an overflow), whatever else the expression holds.
+
+    Leaves are skipped (a variable's own box is not an atom's domain), and so is
+    a node whose operand is already unbounded: ``log(custom(x))`` is unbounded
+    because of the no-rule ``custom`` below it, which says nothing about ``log``.
+    """
+    if isinstance(node, (Constant, Parameter, Variable, IndexExpression)):
+        return
+    children = node.terms if isinstance(node, SumOverExpression) else _eager_children(node)
+    if not children or _finite(cache[id(node)]):
+        return
+    for c in children:
+        enc = cache.get(id(c))
+        if enc is None or not _finite(enc):
+            return
+    label = getattr(node, "func_name", None) or getattr(node, "op", None)
+    trace.domain.append(f"{type(node).__name__} {label!r}" if label else type(node).__name__)
 
 
 def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict) -> Interval:
@@ -241,7 +328,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
             return -child
         if expr.op == "abs":
             return iv.absolute(child)
-        return _unbounded(child.lo.shape)
+        return _no_rule(child.lo.shape, f"unary {expr.op!r}")
 
     # --- Binary ops -------------------------------------------------
     if isinstance(expr, BinaryOp):
@@ -257,7 +344,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
             return left / right
         if expr.op == "**":
             return _eval_power(expr, left, right)
-        return _unbounded(_broadcast_shape(left.lo.shape, right.lo.shape))
+        return _no_rule(_broadcast_shape(left.lo.shape, right.lo.shape), f"binary {expr.op!r}")
 
     # --- Function calls --------------------------------------------
     if isinstance(expr, FunctionCall):
@@ -318,7 +405,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
     if isinstance(expr, MatMulExpression):
         return _eval_matmul(expr, model, box, cache)
 
-    return _unbounded(())
+    return _no_rule((), type(expr).__name__)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -657,10 +744,18 @@ def _unbounded(shape) -> Interval:
 
 def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     """Handle ``base ** exponent`` — constant exponent only for v1."""
-    # Require a concrete scalar exponent so we know whether integer or
-    # fractional rules apply.
     if not isinstance(expr.right, (Constant, Parameter)):
-        return _unbounded(_broadcast_shape(left.lo.shape, right.lo.shape))
+        # A variable exponent. ``b**e = exp(e * log(b))`` identically for
+        # ``b > 0`` -- the identity the ranged-Parameter arm below already uses
+        # -- and the composition is outward-rounded, so it encloses the exact
+        # power (#2402). A base that may be ``<= 0`` is real only at integer
+        # exponents, which this rule does not reason about: no rule.
+        shape = _broadcast_shape(left.lo.shape, right.lo.shape)
+        if not (_variable_exponent_enabled() or _NO_RULE_TRACE.get() is not None):
+            return _no_rule(shape, "power with a variable exponent")
+        if np.any(left.lo <= 0):
+            return _no_rule(shape, "power with a variable exponent and a base not > 0")
+        return iv.exp(right * iv.log(left))
     if isinstance(expr.right, Parameter) and not np.array_equal(right.lo, right.hi):
         # A Parameter ranged by the box (:func:`param_box_key`): the exponent is
         # the interval ``right``, not ``expr.right.value``. Reading the value
@@ -674,7 +769,7 @@ def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     # or a ranged one whose box interval is degenerate.
     raw = np.asarray(right.lo if isinstance(expr.right, Parameter) else expr.right.value)
     if raw.ndim != 0:
-        return _unbounded(_broadcast_shape(left.lo.shape, raw.shape))
+        return _no_rule(_broadcast_shape(left.lo.shape, raw.shape), "power with an array exponent")
     n = float(raw)
     n_int = int(n)
     # Exact only (#2191): ``x**2.0000001`` is not ``x**2``; a near-integer
@@ -694,7 +789,7 @@ def _eval_function_call(
     expr: FunctionCall, model: Optional[Model], box: dict, cache: dict
 ) -> Interval:
     if not expr.args:
-        return _unbounded(())
+        return _no_rule((), f"function {expr.func_name!r} with no arguments")
     args = [_eval(a, model, box, cache) for a in expr.args]
 
     if expr.func_name == "max" and len(args) >= 2:
@@ -739,7 +834,9 @@ def _eval_function_call(
         return _matrix_norm_interval("norm2", Interval(lo_m, hi_m))
 
     if len(args) != 1:
-        return _unbounded(_broadcast_shape(*(a.lo.shape for a in args)))
+        return _no_rule(
+            _broadcast_shape(*(a.lo.shape for a in args)), f"function {expr.func_name!r}"
+        )
 
     arg = args[0]
     name = expr.func_name
@@ -812,7 +909,7 @@ def _eval_function_call(
     # Unsupported atoms return an unbounded enclosure; the certificate
     # will refuse to prove convexity for expressions that hit this
     # path, preserving soundness.
-    return _unbounded(arg.lo.shape)
+    return _no_rule(arg.lo.shape, f"function {name!r}")
 
 
 def _prod_interval(arg: Interval) -> Interval:
@@ -1086,7 +1183,28 @@ def _eval_matmul(
     # ``(c @ M)[0]`` raised ``IndexError: array is 0-dimensional`` in the root
     # relaxation build. Unbounded in either shape is the same enclosure, so this
     # part is bound-neutral and is not behind the flag.
-    return _unbounded(out_shape)
+    return _no_rule(out_shape, "matrix product of this form")
+
+
+def _variable_exponent_enabled() -> bool:
+    """``DISCOPT_INTERVAL_VARIABLE_EXPONENT`` -- enclose ``b**e`` with a variable
+    exponent ``e`` as ``exp(e * log(b))`` for ``b > 0`` on the solve path (#2402).
+
+    Bound-changing: such a power was ``(-inf, inf)``. The #1551 guard's
+    measurement (:func:`evaluate_interval_traced`) uses the rule whatever this
+    flag says -- the guard only withdraws, so a sound, tighter enclosure there can
+    only make it measure where it used to skip.
+
+    **Graduated (default ON, 2026-12-02).** Sound: 20,000 samples against a
+    60-digit ``decimal`` reference, 0 violations. §5 panel over 60 synthetic
+    variable-exponent models, ON vs OFF: cert-clean (0 bounds above the oracle,
+    incumbents verified) and net-positive (certified 20 -> 60, 0 lost; nodes on
+    both-certified 46 -> 46). On the 74 in-repo ``.nl`` models it fires 0 times
+    (constant-base ``b**e`` is canonicalized to ``exp`` upstream, #1256) and
+    changes nothing. ``=0`` restores ``(-inf, inf)`` on the solve path. Row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return _env_flag("DISCOPT_INTERVAL_VARIABLE_EXPONENT", default=True)
 
 
 def _matmul_enclosure_enabled() -> bool:

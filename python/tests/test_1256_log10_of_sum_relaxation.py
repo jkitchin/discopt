@@ -102,14 +102,16 @@ def test_solve_gets_a_finite_bound(build):
 
 
 @pytest.mark.smoke
-def test_a_solve_with_no_dual_bound_says_so(caplog):
+def test_a_solve_with_no_dual_bound_says_so(caplog, monkeypatch):
     """``bound=None`` used to be the only trace, and only at DEBUG."""
     m = dm.Model("unbounded_relaxation")
     x = m.continuous("x", lb=0.1, ub=2.0)
     y = m.continuous("y", lb=0.5, ub=1.5)
-    # A variable exponent stays opaque in the canonicalizer and has no interval
-    # enclosure, so this model genuinely cannot be bounded. (``sign`` was used
-    # here until it got an envelope.)
+    # A variable exponent stays opaque in the canonicalizer, and with the #2402
+    # interval rule opted out it has no enclosure, so this model genuinely cannot
+    # be bounded. (``sign`` was used here until it got an envelope; with the rule
+    # ON, its default, this model certifies 0.1316 = 0.1**1.5 + 0.1.)
+    monkeypatch.setenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", "0")
     m.minimize(x**y + x)
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         r = m.solve(time_limit=10)
