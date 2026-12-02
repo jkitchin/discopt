@@ -1208,9 +1208,9 @@ impl HFactor {
         let mut max_value = 0.0f64;
         let s = self.mc_start[ic] as usize;
         let e = s + self.mc_count_a[ic] as usize;
-        for k in s..e {
+        for x in &self.mc_value[s..e] {
             // std::max(max_value, fabs(v)): returns the first argument on ties/NaN.
-            let v = self.mc_value[k].abs();
+            let v = x.abs();
             if max_value < v {
                 max_value = v;
             }

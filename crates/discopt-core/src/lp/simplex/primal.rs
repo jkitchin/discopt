@@ -348,18 +348,20 @@ pub(crate) fn primal_dual_cleanup_wide_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE")
-            .unwrap_or_default()
-            .trim()
-        {
-            "0" | "false" | "off" => false,
-            "" | "1" | "true" | "on" => true,
-            other => panic!(
-                "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE={other:?} is not a recognized value; \
-                 use 1/on or 0/off"
-            ),
-        }
+        let raw = std::env::var("DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE").unwrap_or_default();
+        parse_primal_dual_cleanup_wide(&raw)
     })
+}
+
+fn parse_primal_dual_cleanup_wide(raw: &str) -> bool {
+    match raw.trim() {
+        "0" | "false" | "off" => false,
+        "" | "1" | "true" | "on" => true,
+        other => panic!(
+            "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE={other:?} is not a recognized value; \
+             use 1/on or 0/off"
+        ),
+    }
 }
 
 /// Whether a primal entry other than `solve_lp_cols` should run the #2236 clean-up.
