@@ -27,7 +27,6 @@ import discopt._rust as _rust
 import discopt.modeling as dm
 import numpy as np
 import pytest
-from conftest import rerun_on_feral
 
 pytest.importorskip("highspy")
 
@@ -81,19 +80,19 @@ def _cases():
         ("col-b", _coloring, (14, _rand_graph(14, 0.35, 2), 6)),
         ("kp-a", _knapsack_packing, (30, 3)),
         ("kp-b", _knapsack_packing, (40, 5)),
+        # Reaches the search on the default engine (hfactor factorization, DSE
+        # pricing), where the four above close at the root: measured 2026-12-02,
+        # 40 nodes, 602 clique-hook calls, 160 fixings. Picked from a sweep of
+        # n = 40..80 x seeds 5..8 for that property, so the hook is exercised on the
+        # path the solver ships rather than on an opt-out pivot path.
+        ("kp-c", _knapsack_packing, (60, 7)),
     ]
 
 
 @pytest.mark.correctness
-def test_clique_domain_arms_match_the_oracle(monkeypatch, request):
-    # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
-    # search. Measured on the default ``hfactor`` factorization, all four cases close at
-    # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
-    # so there the hook has nothing to compare. On Devex pricing too: measured under
-    # DSE with exact starts (the default since 2026-12-02) on feral, kp-b makes 0
-    # hook calls too, so the premise is the pivot path of feral and Devex together.
-    if rerun_on_feral(request, devex=True):
-        return
+def test_clique_domain_arms_match_the_oracle(monkeypatch):
+    # The hook needs a case that reaches the search: ``kp-c`` does on the default
+    # engine (see ``_cases``). The first four close at the root there.
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
     compared = 0
     keys = {
@@ -191,24 +190,18 @@ def test_c513_tables_and_node_probing(monkeypatch, root_probe):
 
 
 @pytest.mark.correctness
-def test_defaults_on_and_zero_opts_out(monkeypatch, request):
+def test_defaults_on_and_zero_opts_out(monkeypatch):
     """#2350 graduated ``DISCOPT_MILP_CLIQUE_DOMAIN`` and ``DISCOPT_MILP_CONFLICT``
     jointly: with neither set, both mechanisms run (the clique hook, probing, conflict
     analysis); ``=0`` turns each off and keeps the legacy search. Same verdict and
     optimum as HiGHS in all three arms."""
-    # On feral (``conftest.rerun_on_feral``): the hook needs a case that reaches the
-    # search. Measured on the default ``hfactor`` factorization, all four cases close at
-    # the root with HiGHS's optimum (kp-b: 0 hook calls; on feral 45 calls, 10 fixings),
-    # so there the hook has nothing to compare. On Devex pricing too: measured under
-    # DSE with exact starts (the default since 2026-12-02) on feral, kp-b makes 0
-    # hook calls too, so the premise is the pivot path of feral and Devex together.
-    if rerun_on_feral(request, devex=True):
-        return
+    # The hook needs a case that reaches the search: ``kp-c`` does on the default
+    # engine (see ``_cases``). The first four close at the root there.
     for k in FLAGS + ("DISCOPT_LP_ENGINE",):
         monkeypatch.delenv(k, raising=False)
-    # kp-b reaches the search (measured: 45 hook calls, 28 probes); col-a is settled at
-    # the root with nothing to probe, so it could not tell ON from OFF.
-    name, build, args = next(c for c in _cases() if c[0] == "kp-b")
+    # kp-c reaches the search on the default engine; the others settle at the root
+    # with nothing to probe, so they could not tell ON from OFF.
+    name, build, args = next(c for c in _cases() if c[0] == "kp-c")
     ref = build(*args).solve(milp_backend="highs")
     assert ref.status == "optimal", (name, ref.status)
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
@@ -226,7 +219,7 @@ def test_defaults_on_and_zero_opts_out(monkeypatch, request):
         assert r.objective == pytest.approx(ref.objective, abs=1e-6), arm
         # Probing the search's implications came from: its own, or (root probing on,
         # the default since #2360) the root separation's, which the search inherits
-        # with `hasProbed` set, so it has nothing left to probe on kp-b.
+        # with `hasProbed` set, so it may have nothing left to probe.
         probed = c.get("MilpProbeProbed", 0)
         root = c.get("MilpRootProbePresolve", 0) + c.get("MilpRootProbeProbed", 0)
         seen[arm] = (c.get("MilpCliqueDomainCalls", 0), probed, root)

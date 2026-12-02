@@ -206,6 +206,14 @@ def test_unrepairable_incumbent_keeps_the_bound_and_drops_the_point(monkeypatch)
 
 FLAG = "DISCOPT_NATIVE_NLP_PRIMAL"
 
+#: The node budget the legacy and the scored spatial rules are compared at (#1970):
+#: one budget for both, so "the scored rule closes, the legacy rule does not" is a
+#: claim at equal effort. Measured 2026-12-02 at 4,000 nodes: the legacy rule ends at
+#: the node limit 7.4e-4 above the optimum on both Devex and DSE dual pricing; the
+#: scored rule certifies at 1,977 nodes on Devex and 2,330 on DSE (the default since
+#: then; 1,133 when #1970 landed).
+RULE_BUDGET = 4000
+
 
 def _unseeded_solve(monkeypatch, flag: str, max_nodes: int, spatial: str = "0"):
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
@@ -218,9 +226,9 @@ def _unseeded_solve(monkeypatch, flag: str, max_nodes: int, spatial: str = "0"):
 
 
 def test_unseeded_kernel_cannot_close_without_the_primal_step(monkeypatch):
-    r = _unseeded_solve(monkeypatch, "0", 2000)
+    r = _unseeded_solve(monkeypatch, "0", RULE_BUDGET)
     st = r.solver_stats or {}
-    assert st.get("tree/nodes") == 2000.0, "must be the kernel's own node-limited exit"
+    assert st.get("tree/nodes") == float(RULE_BUDGET), "must be the kernel's own node-limited exit"
     assert r.status == "node_limit"
     assert st.get("tree/primal_hook_calls") == 0.0
 
@@ -239,13 +247,9 @@ def test_primal_step_certifies_the_unseeded_kernel(monkeypatch):
 
 def test_scored_branching_closes_the_unseeded_kernel_alone(monkeypatch):
     """#1970: with the scored spatial branching rule the kernel finds a
-    McCormick-tight point at the optimum on its own (measured at #1970: certified in
-    1,133 nodes, no primal-hook call), where the legacy rule ends 8.1e-4 above it.
-
-    The node budget is a cap, not the claim: which LP vertex the kernel lands on
-    decides when that point appears. Measured 2026-12-02: 1,977 nodes on Devex dual
-    pricing, 2,330 on DSE (the default since then), so the cap is 4,000."""
-    r = _unseeded_solve(monkeypatch, "0", 4000, spatial="1")
+    McCormick-tight point at the optimum on its own, with no primal-hook call, where
+    the legacy rule at the same budget ends above it (:data:`RULE_BUDGET`)."""
+    r = _unseeded_solve(monkeypatch, "0", RULE_BUDGET, spatial="1")
     st = r.solver_stats or {}
     assert st.get("tree/primal_hook_calls", 0.0) == 0.0
     assert r.status == "optimal" and r.gap_certified

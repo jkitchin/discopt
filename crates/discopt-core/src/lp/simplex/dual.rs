@@ -493,10 +493,13 @@ pub(super) fn dual_dse_exact_start_enabled() -> bool {
 
 /// `DISCOPT_LP_DUAL_DSE_CARRY`: with exact DSE starts on, an exact-weight start whose
 /// basis matrix is bit-identical to the one an earlier optimal DSE solve ended on reuses
-/// that solve's final weights instead of computing them (one BTRAN per row). This is
-/// HiGHS's cost model in the tree: it keeps its weights across bound changes
-/// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after the matrix changes.
-/// Default OFF; `=1` opts in, garbage is refused. See `DseCarry`.
+/// that solve's final weights instead of computing them (one BTRAN per row). HiGHS keeps
+/// its weights across bound changes (`HEkk::updateStatus`, `kNewBounds`) and recomputes
+/// only after the matrix changes; this implementation only reaches part of that: the
+/// carry lives inside one `DseCarryScope`, i.e. one node evaluation (its re-solves,
+/// strong-branching probes and dive) or one top-level solve's own sequence, and does not
+/// pass from a parent node to its children evaluated as separate tasks. Default OFF;
+/// `=1` opts in, garbage is refused. See `DseCarry`.
 ///
 /// **Not graduated: it makes solves nondeterministic.** The carried weights live in a
 /// thread-local cache, so a solve's pivot path depends on the history of LP solves on
@@ -526,8 +529,9 @@ pub(super) fn dual_dse_carry_enabled() -> bool {
 /// A DSE weight `w_i = ||e_iᵀB⁻¹||²` is a function of the basis matrix `B` alone, and
 /// belongs to the basic column in slot `i` (reordering the slots permutes the rows of
 /// `B⁻¹` with them). So a solve that starts from a basis whose matrix is the one an
-/// earlier solve ended on -- a branch-and-bound child warm-started from its parent's
-/// optimal basis, where only bounds changed -- can take that solve's final weights,
+/// earlier solve in the same `DseCarryScope` ended on -- a strong-branching probe or a
+/// re-solve warm-started from the node's optimal basis, where only bounds changed -- can
+/// take that solve's final weights,
 /// matched by basic column, instead of `m` BTRANs. The key is a hash of `B` as the loop
 /// sees it (each basic column's index, row indices and value bits, in column order), so
 /// a hit means the same matrix, and the weights are the ones the updates left (HiGHS

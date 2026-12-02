@@ -1906,11 +1906,12 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // The branch bound itself: a node's box is its parent's, cut by the branch,
         // then propagated. The domain carries the cut on every node propagation left
         // consistent, but on one it proved infeasible the domain stopped at the
-        // conflict and can miss it (#2043 lineage; measured on the market-split case,
-        // under DSE pricing with the weight carry: an `x8 <= 0` child reported `x8` in [1, 1] on both nodes whose
-        // domain was infeasible, and on no other). Applying the
-        // record keeps the reported box what it claims to be; an infeasible node's box
-        // then comes out empty, which it is.
+        // conflict and can miss it (#2043 lineage). The defect is the reporting, not a
+        // pricing: any pivot path whose tree has such a node reaches it. It surfaced on
+        // the market-split case when DSE pricing changed the tree: an `x8 <= 0` child
+        // reported `x8` in [1, 1], on both nodes whose domain was infeasible and on no
+        // other. Applying the record keeps the reported box what it claims to be; an
+        // infeasible node's box then comes out empty, which it is.
         if let Some(b) = d.lineage[&id].branch {
             if b.up {
                 lo[b.var] = lo[b.var].max(b.value);

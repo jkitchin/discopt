@@ -196,6 +196,29 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     assert tr["summary"]["nlp_subproblem_count"] <= 40
 
 
+def test_gate_sizing_on_the_default_pricing(monkeypatch):
+    """The same solve on the default dual pricing (DSE since 2026-12-02), unpinned:
+    certified at the same optimum with the offer adopted. Measured 2026-12-02: 53
+    fixed NLPs (Devex: 8), 1.75 s (0.79 s); the offer off costs 143. The bar is the
+    measured count with ~15% room, so a further rise fails here; bringing DSE back
+    to Devex's count is #2415."""
+    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
+    monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
+    r = _gate_sizing().solve()
+    n = 0
+    assert r.status == "optimal" and r.gap_certified
+    n += 1
+    assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
+    n += 1
+    tr = r.mip_nlp_trace
+    cs = tr["summary"]["callback_stats"]
+    assert cs["nlp_incumbent_adopted"] >= 1, cs
+    n += 1
+    assert tr["summary"]["nlp_subproblem_count"] <= 60
+    n += 1
+    assert n == 4
+
+
 def test_opt_out_wires_no_offer(monkeypatch):
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.setenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", "0")
