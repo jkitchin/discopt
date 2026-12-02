@@ -943,6 +943,11 @@ def _recap_bound_at_objective(
     return max(bound, min(proved, objective))
 
 
+#: #2387: nodes whose NLP-BB in-tree presolve was skipped because the solve's
+#: deadline had passed (a probe counter; read by ``test_2387_safe_bound_deadline``).
+_ITP_NLPBB_DEADLINE_SKIPS = [0]
+
+
 def _apply_convex_node_safe_bounds(
     evaluator,
     batch_lb,
@@ -972,7 +977,9 @@ def _apply_convex_node_safe_bounds(
 
     A node for which no safe bound is proved ABSTAINS: it imports ``-inf``, so the
     tree floors it at its inherited parent bound, never fathoms it and branches it
-    (the #598 path). ``-inf`` and sentinel entries are left untouched.
+    (the #598 path). ``-inf`` and sentinel entries are left untouched. Once
+    ``deadline`` has passed, every remaining node abstains without an LP (#2387);
+    ``counts["deadline_abstained"]`` counts those.
 
     ``budget`` is the solve's :class:`~discopt.solvers.convex_node_bound.SafeBoundBudget`
     (one per solve, so the rationing spans every batch).
@@ -1002,6 +1009,18 @@ def _apply_convex_node_safe_bounds(
     for i in range(n_batch):
         raw = float(result_lbs[i])
         if not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD:
+            continue
+        if deadline is not None and time.perf_counter() >= deadline:
+            # #2387: past the caller's deadline the node abstains instead of building
+            # and solving its linearised LP. ``certify_lp_dual`` already honoured the
+            # deadline, but the LP solve before it did not, so a wave returning at the
+            # deadline spent ~0.9 s here on squfl020-150persp (solve returned at 61.7 s
+            # for a 60 s limit). Abstaining is the sound no-bound path below: the node
+            # imports ``-inf`` and is floored at its parent bound, never fathomed.
+            result_lbs[i] = -np.inf
+            abstained += 1
+            if counts is not None:
+                counts["deadline_abstained"] = counts.get("deadline_abstained", 0) + 1
             continue
         safe, why = convex_node_safe_bound(
             evaluator,
@@ -31686,9 +31705,27 @@ def _solve_nlp_bb(
                 for _off, _sz in zip(int_offsets, int_sizes):
                     _rc_is_int[_off : _off + _sz] = True
                 _rc_is_bin = _rc_is_int & (lb == 0.0) & (ub == 1.0)
+                _rc_budget = max(2.0, min(10.0, 0.2 * float(time_limit)))
+                # #2387: never past the caller's deadline. ``t_start`` is the whole
+                # solve's clock, so a convex-route fallback entering with 3 s left
+                # used to spend the full 10 s here (squfl030-150persp at 60 s
+                # returned at 71.7 s). A shorter stage only drops valid cuts. Inside
+                # ``_role2_horizon``, so ``deterministic`` still replaces it with the
+                # role-1 remainder (#1187).
+                _rc_time = _role2_horizon(
+                    min(
+                        _rc_budget,
+                        max(0.0, float(time_limit) - (time.perf_counter() - t_start)),
+                    )
+                )
+                if _rc_time <= 0.0:
+                    # Nothing left: decline before the stage's set-up (FBBT
+                    # separation bounds, the OA root LP), which alone ran 0.7 s past
+                    # the deadline on squfl030-150persp, whose fallback entered with
+                    # 0.37 s left. The documented decline below is the flag-off path.
+                    raise RootCutsNotApplicable("no time left before the deadline (#2387)")
                 t_jax_start = time.perf_counter()
                 _rc_ev = _make_evaluator(model)  # pre-cut evaluator (cached)
-                _rc_budget = max(2.0, min(10.0, 0.2 * float(time_limit)))
                 _rc = generate_root_cuts(
                     model,
                     _rc_ev,
@@ -31696,18 +31733,7 @@ def _solve_nlp_bb(
                     ub,
                     _rc_is_int,
                     _rc_is_bin,
-                    # #2387: never past the caller's deadline. ``t_start`` is the
-                    # whole solve's clock, so a convex-route fallback entering with
-                    # 3 s left used to spend the full 10 s here (squfl030-150persp
-                    # at 60 s returned at 71.7 s). A shorter stage only drops valid
-                    # cuts. Inside ``_role2_horizon``, so ``deterministic`` still
-                    # replaces it with the role-1 remainder (#1187).
-                    time_budget_s=_role2_horizon(
-                        min(
-                            _rc_budget,
-                            max(0.0, float(time_limit) - (time.perf_counter() - t_start)),
-                        )
-                    ),
+                    time_budget_s=_rc_time,
                     # Under ``deterministic`` the wall budget above is inert, so the
                     # stage needs a deterministic working terminator of its own.
                     max_rounds=(
@@ -32193,7 +32219,15 @@ def _solve_nlp_bb(
             # fire at every node (0 % s == 0). At stride 1 this is a no-op
             # (fires everywhere either way); it only matters for stride > 1.
             _itp_depths = tree.node_depths(np.asarray(batch_ids, dtype=np.int64))
+            _itp_deadline = t_start + time_limit
             for i in range(n_batch):
+                if time.perf_counter() >= _itp_deadline:
+                    # #2387: past the deadline the remaining nodes keep their boxes
+                    # as exported -- in-tree FBBT/probing only tightens, so skipping
+                    # it is sound. On squfl020-150persp this loop ran 0.5 s past the
+                    # deadline before the last node wave.
+                    _ITP_NLPBB_DEADLINE_SKIPS[0] += n_batch - i
+                    break
                 _itp_refusal = _in_tree_presolve_refusal(in_tree_presolve_repr, len(batch_lb[i]))
                 if _itp_refusal is not None:
                     _note_in_tree_presolve_skip(_itp_refusal, 1, "NLP-BB")
@@ -32221,6 +32255,11 @@ def _solve_nlp_bb(
 
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()
+        # #2387: refresh the node NLPs' wall budget. ``remaining`` was read at the top
+        # of the iteration; the batch's own deadline is ``now + max_wall_time``, so the
+        # export/FBBT/in-tree-presolve work in between moved it past the solve's: on
+        # squfl020-150persp a wave starting 0.05 s past the deadline ran 0.45 s more.
+        opts["max_wall_time"] = max(time_limit - (t_jax_start - t_start), 0.1)
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
