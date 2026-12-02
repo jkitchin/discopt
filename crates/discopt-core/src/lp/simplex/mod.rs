@@ -182,7 +182,7 @@ pub struct SimplexOptions {
     /// `dual::perturb_primal_cleanup_enabled` for why).
     pub perturb_primal_cleanup: bool,
     /// Dual steepest-edge pricing in the dual loop when the start basis gives exact
-    /// weights for free (`DISCOPT_LP_DUAL_DSE`, default OFF; see `dual::run_dual`).
+    /// weights for free (`DISCOPT_LP_DUAL_DSE`, default `choose`; see `dual::run_dual`).
     pub dual_dse: bool,
     /// With `dual_dse`, switch to Devex for the rest of the solve when DSE stops paying
     /// for itself, as HiGHS's default `choose` strategy (`DISCOPT_LP_DUAL_DSE=choose`;

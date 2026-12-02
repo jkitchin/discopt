@@ -457,7 +457,14 @@ pub(super) fn noise_rows_default() -> bool {
 /// solve; Devex otherwise. Measured 2026-11-15 on the nine population rows without a
 /// root bound: our Devex root LPs take 1.5-5.4x HiGHS's iterations (neos-799711
 /// 78,939 vs 14,614, reblock420 21,504 vs 5,134). Changes the pivot path only.
-/// Default OFF until its panel; garbage is refused.
+/// Unset or empty: `choose` (the default). `=0` restores Devex; garbage is refused.
+///
+/// **Graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE_EXACT_START` and
+/// `DISCOPT_LP_DUAL_DSE_CARRY`** (owner's call under bar 2's clause for a faithful
+/// reference-solver component): together they are HiGHS's default dual pricing. Bundle
+/// panel vs Devex, 20 s: MIPLIB population 0 violations, certified 15 -> 14 (a row that
+/// flips in every panel), bounds 97 -> 101; MINLP corpus 0 problems, certified 114 = 114,
+/// wall geomean 1.04. Rows in `docs/dev/flag-retirement-audit.md`.
 ///
 /// `DISCOPT_LP_DUAL_DSE=choose` is HiGHS's default strategy
 /// (`simplex_dual_edge_weight_strategy = choose`): DSE as above, plus the switch to Devex
@@ -469,17 +476,18 @@ pub(super) fn dual_dse_enabled() -> bool {
 
 /// `DISCOPT_LP_DUAL_DSE_EXACT_START`: with DSE on, a start that is not all-logical
 /// gets HiGHS's treatment (`HEkkDual::solve`) instead of Devex: exact weights, one
-/// BTRAN per row, unless the start is near optimal (then Devex, as HiGHS). Default
-/// OFF until its panel; garbage is refused. Without carried weights this pays the
+/// BTRAN per row, unless the start is near optimal (then Devex, as HiGHS). Default ON
+/// (graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE`; see there); `=0` opts out, garbage
+/// is refused. Without carried weights this pays the
 /// BTRANs on every warm re-solve, where HiGHS keeps its weights across bound changes
 /// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after new rows.
 pub(super) fn dual_dse_exact_start_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_EXACT_START") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_LP_DUAL_DSE_EXACT_START={other:?} is not recognized"),
         },
     })
@@ -490,14 +498,15 @@ pub(super) fn dual_dse_exact_start_enabled() -> bool {
 /// that solve's final weights instead of computing them (one BTRAN per row). This is
 /// HiGHS's cost model in the tree: it keeps its weights across bound changes
 /// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after the matrix changes.
-/// Default OFF until its panel; garbage is refused. See `DseCarry`.
+/// Default ON (graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE`; see there); `=0` opts
+/// out, garbage is refused. See `DseCarry`.
 pub(super) fn dual_dse_carry_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_LP_DUAL_DSE_CARRY={other:?} is not recognized"),
         },
     })
@@ -604,11 +613,11 @@ enum DseMode {
 fn dual_dse_mode() -> DseMode {
     static F: std::sync::OnceLock<DseMode> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE") {
-        Err(_) => DseMode::Off,
+        Err(_) => DseMode::Choose,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => DseMode::On,
-            "choose" => DseMode::Choose,
-            "0" | "false" | "no" | "off" | "" => DseMode::Off,
+            "choose" | "" => DseMode::Choose,
+            "0" | "false" | "no" | "off" => DseMode::Off,
             other => panic!("DISCOPT_LP_DUAL_DSE={other:?} is not recognized"),
         },
     })
@@ -6601,6 +6610,11 @@ mod tests {
         super::super::primal::without_primal_dual_cleanup(|| {
             let mut compared = 0usize;
             for (label, base) in [("legacy", legacy_warm_opts()), ("shipped", opts())] {
+                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02).
+                let base = SimplexOptions {
+                    dual_dse: false,
+                    ..base
+                };
                 let mut off = base.clone();
                 off.bank_deadline_duals = true;
                 off.recover_unstable_pivot = false;
@@ -7288,15 +7302,25 @@ mod tests {
                 basic_vars,
             };
             for base in [opts(), legacy_warm_opts()] {
+                // The routes are compared along one pivot path, recorded under Devex. Under
+                // DSE (graduated 2026-12-02) the dense and sparse BTRANs' rounding moves the
+                // weights and with them the path: measured on bchoco06, both optimal,
+                // objectives -0.99998894 vs -0.99998878 (1.6e-7 relative).
+                let base = SimplexOptions {
+                    dual_dse: false,
+                    ..base
+                };
                 let mut dense = base.clone();
                 dense.dual_sparse_solves = false;
                 let mut sparse = base;
                 sparse.dual_sparse_solves = true;
                 reset();
                 set_enabled(true);
+                DseCarry::clear(); // each arm prices from its own weights
                 let d = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &dense);
                 assert_eq!(counter(Ctr::DualSparseSolvePivots), 0, "{name}: dense arm");
                 reset();
+                DseCarry::clear();
                 let s = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &sparse);
                 sparse_pivots += counter(Ctr::DualSparseSolvePivots);
                 set_enabled(false);
@@ -7576,6 +7600,7 @@ mod tests {
             exact.dual_dse = true;
             exact.dual_dse_devex_switch = false;
             exact.dual_dse_exact_start = true;
+            exact.dual_dse_carry = false; // the exact path itself, not the carry
             let a = solve_slack_lp(&warm, &devex);
             reset();
             set_enabled(true);

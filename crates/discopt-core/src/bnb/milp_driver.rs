@@ -18441,7 +18441,11 @@ pub(crate) mod sparse_milp_diff {
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
-            simplex: SimplexOptions::default(),
+            // The recorded counts are Devex's pivot path (DSE graduated 2026-12-02).
+            simplex: SimplexOptions {
+                dual_dse: false,
+                ..SimplexOptions::default()
+            },
         };
         let r = solve_milp(&lp, &[10.0, 9.0], 0.0, &o);
         assert_eq!(r.status, MilpStatus::Optimal, "status");
