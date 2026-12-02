@@ -9087,11 +9087,15 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
     itself -- RAISES; the caller decides what a failed measurement means.
 
     The evaluator returns ``[-inf, inf]`` for two reasons, and they mean
-    different things (#2402). An atom it has NO RULE for (an opaque
-    ``dm.custom`` callable, a variable exponent) says nothing about the point:
-    the check does not apply, as before. An atom that HAS a rule is enclosed
-    finitely at a point inside its domain, so an unbounded enclosure with no
-    no-rule atom means some argument could not be shown to lie in its domain:
+    different things (#2402). An atom it has NO RULE for says nothing about the
+    point: the check does not apply, as before. From the modeling API the only
+    such atoms are a ``dm.custom`` callable (arbitrary user code; its relaxation
+    already trusts that code, and no interval evaluator can enclose it
+    rigorously) and a variable exponent over a base that may be ``<= 0``. The
+    skip is recorded in ``certificate/objective_eval_error_skipped``. An atom
+    that HAS a rule is enclosed finitely at a point inside its domain, so an
+    unbounded enclosure with no no-rule atom means some argument could not be
+    shown to lie in its domain:
     the incumbent sits just past a domain edge (``xlogx(1 - y)`` at
     ``y = 1 + 4.8e-13``), or cancellation leaves the argument's sign undecided
     (``log(1 + ((A + x*y)/q - A/q))`` at ``A = 2**54``). Either way the objective

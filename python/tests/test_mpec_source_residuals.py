@@ -1088,13 +1088,16 @@ def test_review_2_local_incumbent_is_gated_on_the_source_residual():
     )
 
 
-def test_review_3_a_failed_report_does_not_destroy_the_solve():
+def test_review_3_a_failed_report_does_not_destroy_the_solve(monkeypatch):
     """HIGH 3: an operand the interval evaluator cannot walk killed a done solve.
 
     The refusal is right for the *residual* — but the row need not have anything
     to do with the relations (source primal feasibility walks every source row),
     and ``Model.solve`` had already returned a certified result.
     """
+    # ``u**v`` is the unwalkable probe only with the #2402 variable-exponent
+    # interval rule opted out (it is default ON, and walks ``u**v`` for u > 0).
+    monkeypatch.setenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", "0")
     import warnings  # noqa: PLC0415
 
     m = dm.Model("unwalkable")
@@ -1357,7 +1360,7 @@ def test_review2_2_the_sum_reduction_rounds_outward():
     _checked(isinstance(enc, Interval), "the reduction returns an Interval")
 
 
-def test_review2_3_a_stage_residual_refusal_does_not_abort_the_homotopy():
+def test_review2_3_a_stage_residual_refusal_does_not_abort_the_homotopy(monkeypatch):
     """MEDIUM 3: the per-stage residual call was bare, so it aborted the solve.
 
     ``_report_for`` guards the final report, but the in-loop
@@ -1365,6 +1368,9 @@ def test_review2_3_a_stage_residual_refusal_does_not_abort_the_homotopy():
     the interval evaluator cannot walk raised on the first iteration, which is
     strictly worse than the pre-#1148 behaviour.
     """
+    # ``u**v`` is the unwalkable probe only with the #2402 variable-exponent
+    # interval rule opted out (it is default ON, and walks ``u**v`` for u > 0).
+    monkeypatch.setenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", "0")
     import warnings  # noqa: PLC0415
 
     m = dm.Model("stage_refusal")

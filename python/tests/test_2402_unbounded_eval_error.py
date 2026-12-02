@@ -8,7 +8,11 @@ enclosure at a point means an atom's argument could not be shown to lie in its
 domain there, so the objective is not resolved to any tolerance: the guard now
 withdraws the certificate. An unbounded enclosure that comes from an atom the
 evaluator has NO RULE for (an opaque ``dm.custom`` callable, a variable exponent)
-says nothing about the point and still keeps the certificate, as before.
+says nothing about the point and still keeps the certificate, as before. The
+only such atoms reachable from the modeling API are ``dm.custom`` callables
+(arbitrary user code, which no interval evaluator can enclose rigorously) and a
+variable exponent over a base that may be ``<= 0``; ``b**y`` with ``b > 0`` now
+has a rule in the guard's measurement.
 
 Measured on ``main`` at 595e5fc (the issue's first reproducer): ``optimal``,
 ``gap_certified=True``, ``bound = -15.75`` while the feasible point
@@ -149,12 +153,73 @@ def test_no_rule_atom_is_not_applicable_and_keeps_the_certificate():
     assert "no rule" in r.solver_stats["certificate/objective_eval_error_skipped"]
 
 
-def test_variable_exponent_is_a_no_rule_atom():
+def test_variable_exponent_is_measured():
+    """``b**y`` has a rule in the guard's measurement (``exp(y log b)``, b > 0),
+    so ``log10(10**y)`` is measured, not skipped."""
     m = dm.Model("pow")
     y = m.continuous("y", lb=-8.0, ub=-1.0)
     m.minimize(dm.log10(10.0**y))
     err, reason = _objective_evaluation_error(m, {"y": np.array(-4.0)})
-    assert err is None and "variable exponent" in reason
+    assert reason == "" and err is not None and err < 1e-12
+
+
+def test_variable_exponent_with_a_base_not_positive_has_no_rule():
+    m = dm.Model("pow0")
+    x = m.continuous("x", lb=-2.0, ub=2.0)
+    y = m.continuous("y", lb=1.0, ub=3.0)
+    m.minimize(x**y)
+    err, reason = _objective_evaluation_error(m, {"x": np.array(-1.0), "y": np.array(2.0)})
+    assert err is None and "base not > 0" in reason
+
+
+def test_variable_exponent_enclosure_contains_the_exact_power():
+    """Sampled against a 60-digit ``decimal`` reference (the full sweep,
+    20000 checks, is in the PR; this is its fast slice)."""
+    from decimal import Decimal, localcontext
+
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
+
+    rng = np.random.default_rng(2402)
+    m = dm.Model("t")
+    b = m.continuous("b", lb=1e-300, ub=1e300)
+    e = m.continuous("e", lb=-1e6, ub=1e6)
+    checks = 0
+    with localcontext() as ctx:
+        ctx.prec = 60
+        for t in range(200):
+            bl = float(10 ** rng.uniform(-30, 30))
+            bh = bl if t % 2 else bl * float(10 ** rng.uniform(0, 3))
+            el = float(rng.uniform(-8, 8))
+            eh = el if t % 2 else el + float(rng.uniform(0, 4))
+            box = {b: Interval(np.array(bl), np.array(bh)), e: Interval(np.array(el), np.array(eh))}
+            enc, trace = evaluate_interval_traced(b**e, m, box)
+            assert trace == []
+            for _ in range(3):
+                bv = bl if bl == bh else float(rng.uniform(bl, bh))
+                ev = el if el == eh else float(rng.uniform(el, eh))
+                exact = Decimal(bv) ** Decimal(ev)
+                assert Decimal(float(enc.lo)) <= exact <= Decimal(float(enc.hi))
+                checks += 1
+    assert checks == 600
+
+
+def test_solve_path_variable_exponent_flag(monkeypatch):
+    """Default ON (graduated); ``DISCOPT_INTERVAL_VARIABLE_EXPONENT=0`` restores
+    ``[-inf, inf]`` on the solve path, but not in the guard's measurement."""
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval
+
+    m = dm.Model("t")
+    y = m.continuous("y", lb=-8.0, ub=-1.0)
+    m.minimize(dm.log10(10.0**y))
+    box = {y: Interval.point(np.array(-4.0))}
+    monkeypatch.delenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", raising=False)
+    assert np.isfinite(float(evaluate_interval(10.0**y, m, box).hi))
+    monkeypatch.setenv("DISCOPT_INTERVAL_VARIABLE_EXPONENT", "0")
+    assert not np.isfinite(float(evaluate_interval(10.0**y, m, box).hi))
+    err, reason = _objective_evaluation_error(m, {"y": np.array(-4.0)})
+    assert reason == "" and err is not None and err < 1e-12
 
 
 def test_trace_separates_no_rule_from_domain():
@@ -166,5 +231,6 @@ def test_trace_separates_no_rule_from_domain():
     box = {y: Interval.point(np.array(-4.0))}
     enc, trace = evaluate_interval_traced(dm.log(y), m, box)  # domain: log(-4)
     assert not np.isfinite(float(enc.lo)) and trace == []
-    enc, trace = evaluate_interval_traced(10.0**y, m, box)  # no rule
-    assert not np.isfinite(float(enc.lo)) and trace == ["power with a variable exponent"]
+    sq = dm.custom(lambda v: v * v, name="sq")(y)
+    enc, trace = evaluate_interval_traced(sq, m, box)  # no rule
+    assert not np.isfinite(float(enc.lo)) and trace == ["CustomCall"]

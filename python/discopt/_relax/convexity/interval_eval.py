@@ -697,10 +697,17 @@ def _unbounded(shape) -> Interval:
 def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     """Handle ``base ** exponent`` — constant exponent only for v1."""
     if not isinstance(expr.right, (Constant, Parameter)):
-        # A variable exponent has no rule (constant exponents only for v1).
-        return _no_rule(
-            _broadcast_shape(left.lo.shape, right.lo.shape), "power with a variable exponent"
-        )
+        # A variable exponent. ``b**e = exp(e * log(b))`` identically for
+        # ``b > 0`` -- the identity the ranged-Parameter arm below already uses
+        # -- and the composition is outward-rounded, so it encloses the exact
+        # power (#2402). A base that may be ``<= 0`` is real only at integer
+        # exponents, which this rule does not reason about: no rule.
+        shape = _broadcast_shape(left.lo.shape, right.lo.shape)
+        if not (_variable_exponent_enabled() or _NO_RULE_TRACE.get() is not None):
+            return _no_rule(shape, "power with a variable exponent")
+        if np.any(left.lo <= 0):
+            return _no_rule(shape, "power with a variable exponent and a base not > 0")
+        return iv.exp(right * iv.log(left))
     if isinstance(expr.right, Parameter) and not np.array_equal(right.lo, right.hi):
         # A Parameter ranged by the box (:func:`param_box_key`): the exponent is
         # the interval ``right``, not ``expr.right.value``. Reading the value
@@ -1129,6 +1136,27 @@ def _eval_matmul(
     # relaxation build. Unbounded in either shape is the same enclosure, so this
     # part is bound-neutral and is not behind the flag.
     return _no_rule(out_shape, "matrix product of this form")
+
+
+def _variable_exponent_enabled() -> bool:
+    """``DISCOPT_INTERVAL_VARIABLE_EXPONENT`` -- enclose ``b**e`` with a variable
+    exponent ``e`` as ``exp(e * log(b))`` for ``b > 0`` on the solve path (#2402).
+
+    Bound-changing: such a power was ``(-inf, inf)``. The #1551 guard's
+    measurement (:func:`evaluate_interval_traced`) uses the rule whatever this
+    flag says -- the guard only withdraws, so a sound, tighter enclosure there can
+    only make it measure where it used to skip.
+
+    **Graduated (default ON, 2026-12-02).** Sound: 20,000 samples against a
+    60-digit ``decimal`` reference, 0 violations. §5 panel over 60 synthetic
+    variable-exponent models, ON vs OFF: cert-clean (0 bounds above the oracle,
+    incumbents verified) and net-positive (certified 20 -> 60, 0 lost; nodes on
+    both-certified 46 -> 46). On the 74 in-repo ``.nl`` models it fires 0 times
+    (constant-base ``b**e`` is canonicalized to ``exp`` upstream, #1256) and
+    changes nothing. ``=0`` restores ``(-inf, inf)`` on the solve path. Row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return _env_flag("DISCOPT_INTERVAL_VARIABLE_EXPONENT", default=True)
 
 
 def _matmul_enclosure_enabled() -> bool:
