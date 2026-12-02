@@ -70,6 +70,11 @@ class OACutGenerationReport(NamedTuple):
     cuts: list[LinearCut]
     skipped: list[OACutSkip]
     rows: tuple[int, ...] = ()
+    #: ``nonzeros[i]`` is ``np.flatnonzero(cuts[i].coeffs)``, read from the sparse
+    #: Jacobian row the gradient came from, so a caller storing the row sparse does
+    #: not scan ``n`` columns to recover it (#2387). Empty when the Jacobian was
+    #: read densely.
+    nonzeros: tuple[np.ndarray, ...] = ()
 
 
 #: ``OACutSkip.reason`` for a row whose value or gradient at the linearization
@@ -472,6 +477,17 @@ def jacobian_row_reader(evaluator, x: np.ndarray):
     call and 29 s of an 86 s solve, called once per OA support point. Falls back
     to :meth:`evaluate_jacobian` otherwise.
     """
+    return _jacobian_row_readers(evaluator, x)[0]
+
+
+def _jacobian_row_readers(evaluator, x: np.ndarray):
+    """``(row, nonzeros)`` for :func:`jacobian_row_reader`'s Jacobian at ``x``.
+
+    ``row(k)`` is the dense gradient row. ``nonzeros(k)`` is
+    ``np.flatnonzero(row(k))`` read off the CSR row when the sparse path was
+    taken, else ``None`` (#2387). It is sorted (``sum_duplicates`` sorts the
+    indices) and drops stored zeros, ``-0.0`` among them, as ``flatnonzero`` does.
+    """
     import scipy.sparse as sp
 
     sparse = getattr(evaluator, "evaluate_sparse_jacobian", None)
@@ -489,9 +505,13 @@ def jacobian_row_reader(evaluator, x: np.ndarray):
                 out[indices[s:e]] = data[s:e]
                 return out
 
-            return row
+            def nonzeros(k: int) -> np.ndarray:
+                s, e = indptr[k], indptr[k + 1]
+                return np.asarray(indices[s:e][data[s:e] != 0.0], dtype=np.intp)
+
+            return row, nonzeros
     jac = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
-    return lambda k: jac[k, :]
+    return (lambda k: jac[k, :]), None
 
 
 def generate_oa_cuts_from_evaluator_report(
@@ -531,7 +551,7 @@ def generate_oa_cuts_from_evaluator_report(
         )
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
-    jac_row = jacobian_row_reader(evaluator, x_sol)
+    jac_row, jac_nonzeros = _jacobian_row_readers(evaluator, x_sol)
 
     if constraint_senses is None:
         constraint_senses = ["<="] * m
@@ -539,6 +559,7 @@ def generate_oa_cuts_from_evaluator_report(
     cuts = []
     skipped = []
     cut_rows: list[int] = []
+    cut_nonzeros: list[np.ndarray] = []
     for k in range(m) if rows is None else rows:
         if convex_mask is not None and not convex_mask[k]:
             reason = "not_certified_convex"
@@ -555,8 +576,12 @@ def generate_oa_cuts_from_evaluator_report(
         cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
         cuts.append(cut)
         cut_rows.append(k)
+        if jac_nonzeros is not None:
+            cut_nonzeros.append(jac_nonzeros(k))
 
-    return OACutGenerationReport(cuts=cuts, skipped=skipped, rows=tuple(cut_rows))
+    return OACutGenerationReport(
+        cuts=cuts, skipped=skipped, rows=tuple(cut_rows), nonzeros=tuple(cut_nonzeros)
+    )
 
 
 QuadraticPolynomial = dict[tuple[int, ...], float]
