@@ -167,6 +167,7 @@ fn main() -> ExitCode {
         dual_dse: SimplexOptions::default().dual_dse,
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
+        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
         dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
         dual_noise_rows: SimplexOptions::default().dual_noise_rows,
