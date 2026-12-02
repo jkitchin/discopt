@@ -233,6 +233,54 @@ def test_cold_temperatures_must_come_from_the_seeded_comparison():
         )
 
 
+def test_a_hand_built_cold_block_is_rechecked_not_trusted():
+    # Review of #2411: augment must not trust a cold= block's own declarations.
+    source = _source()
+    good = cold_arm(_cold_records(source), time_limit=60.0, hardware=_HARDWARE)
+    cases = []
+
+    narrow = copy.deepcopy(good)
+    narrow["temperatures_k"] = [250.0]  # records also hold 300 K
+    cases.append((narrow, "do not match its records"))
+
+    seeded = copy.deepcopy(good)
+    seeded["records"][0]["start"] = "pounce"
+    cases.append((seeded, "started from a point"))
+
+    local = copy.deepcopy(good)
+    local["records"][0]["state"] = "local"
+    cases.append((local, "has state"))
+
+    no_hardware = copy.deepcopy(good)
+    no_hardware["hardware"] = None
+    cases.append((no_hardware, "hardware is missing"))
+
+    not_run_with_rows = copy.deepcopy(good)
+    not_run_with_rows["state"] = "not_run"
+    cases.append((not_run_with_rows, "cannot carry records"))
+
+    unknown = copy.deepcopy(good)
+    unknown["state"] = "partial"
+    cases.append((unknown, "must be 'complete' or 'not_run'"))
+
+    for block, message in cases:
+        with pytest.raises(ValueError, match=message):
+            augment_pounce_artifact(
+                source,
+                _seeded_records(source),
+                discopt_commit=_COMMIT,
+                discopt_version="test",
+                cold=block,
+            )
+    assert len(cases) == 6
+
+    # A consistent block passes through as rebuilt by cold_arm.
+    artifact = augment_pounce_artifact(
+        source, _seeded_records(source), discopt_commit=_COMMIT, discopt_version="test", cold=good
+    )
+    assert artifact["comparison"]["cold"] == good
+
+
 # ---------------------------------------------------------------------------
 # POUNCE's v3 schema
 # ---------------------------------------------------------------------------

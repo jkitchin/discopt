@@ -4,7 +4,7 @@ This module rebuilds the ethane/n-butane phase-changing flash from
 ``pounce.examples.flash_mpcc`` on DiscOpt's expression tree.  POUNCE remains
 the owner of the fixture and of the independent Michelsen/Rachford--Rice
 oracle.  DiscOpt owns only the algebraic cubic-root encoding, the exact/local
-comparison, and the version-2 comparison records.
+comparison, and the version-3 comparison records.
 
 The zero objective is intentional.  A zero gap proves only that a feasible
 point was globally certified; the physical result is decided by the complete
@@ -15,8 +15,9 @@ The exact GDP/SOS1 arms are warm-started from the POUNCE point (after
 meets the bound at the root, so a one-node certificate is a feasibility and
 regime check *of POUNCE's point*, not an independent exact solve.  The cold arm
 (``solve_flash_temperature(..., warm_start=False)``, #2395) is that independent
-solve; it is recorded beside the v2 artifact by :func:`cold_arm_artifact`.  It
-relies on the per-root compressibility boxes from :func:`root_enclosures`.
+solve; :func:`cold_arm` builds it into the ``comparison.cold`` block of the
+``pounce-flash-results/3`` artifact.  It relies on the per-root compressibility
+boxes from :func:`root_enclosures`.
 """
 
 from __future__ import annotations
@@ -1448,6 +1449,38 @@ def _cold_not_run(reason: str) -> dict[str, Any]:
     }
 
 
+def _checked_cold_block(cold: Mapping[str, Any]) -> dict[str, Any]:
+    """Re-derive a ``cold=`` block rather than trust what it declares.
+
+    A complete block is rebuilt by :func:`cold_arm` from its own records, so the
+    cell, ``start`` and state checks run again and ``temperatures_k`` comes from
+    the records; a declared list that differs is refused.  A not-run block must
+    carry no records and a reason.
+    """
+    state = cold.get("state")
+    if state == "complete":
+        rebuilt = cold_arm(
+            cold.get("records", []),
+            time_limit=float(cold.get("time_limit_s") or 0.0),
+            hardware=cold.get("hardware") or {},
+        )
+        declared = sorted(float(t) for t in cold.get("temperatures_k", []))
+        if declared != rebuilt["temperatures_k"]:
+            raise ValueError(
+                f"cold temperatures_k {declared} do not match its records' "
+                f"{rebuilt['temperatures_k']}"
+            )
+        return rebuilt
+    if state == "not_run":
+        if cold.get("records"):
+            raise ValueError("a not_run cold arm cannot carry records")
+        reason = cold.get("reason")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("a not_run cold arm needs a reason")
+        return _cold_not_run(reason)
+    raise ValueError(f"cold arm state must be 'complete' or 'not_run', not {state!r}")
+
+
 def augment_pounce_artifact(
     pounce_artifact: Mapping[str, Any],
     records: Iterable[Mapping[str, Any]],
@@ -1482,7 +1515,7 @@ def augment_pounce_artifact(
     if cold is None:
         cold_block = _cold_not_run("the unseeded exact arm was not run (runner --cold)")
     else:
-        cold_block = copy.deepcopy(dict(cold))
+        cold_block = _checked_cold_block(cold)
         outside = sorted(set(cold_block["temperatures_k"]) - set(temperatures))
         if outside:
             raise ValueError(f"cold temperatures {outside} are not in the seeded comparison")

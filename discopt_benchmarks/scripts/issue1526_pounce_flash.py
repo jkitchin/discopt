@@ -96,7 +96,23 @@ def main() -> int:
             for failure in comparison_record_failures(solved.record):
                 failures.append(f"T={temperature:g} {method}: {failure}")
 
-    cold = None
+    def write(cold: dict | None) -> None:
+        artifact = augment_pounce_artifact(
+            pounce_artifact,
+            records,
+            discopt_commit=_git_revision(),
+            cold=cold,
+        )
+        validate_comparison_artifact(artifact, args.schema)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("w", encoding="utf-8") as handle:
+            json.dump(artifact, handle, indent=1, allow_nan=False)
+            handle.write("\n")
+        print(f"wrote schema-valid {args.output}", flush=True)
+
+    # The seeded run is written before the cold arm starts, so a failure there
+    # cannot lose it; the file is rewritten once the cold arm completes.
+    write(None)
     if args.cold:
         cold_records = []
         for temperature in temperatures:
@@ -120,30 +136,20 @@ def main() -> int:
                 )
                 for failure in comparison_record_failures(solved.record):
                     failures.append(f"T={temperature:g} {method} cold: {failure}")
-        cold = cold_arm(
-            cold_records,
-            time_limit=args.cold_time_limit,
-            hardware={
-                "cpu_count": os.cpu_count(),
-                "machine": platform.machine(),
-                "processor": platform.processor() or None,
-                "system": platform.system(),
-                "python": platform.python_version(),
-            },
+        write(
+            cold_arm(
+                cold_records,
+                time_limit=args.cold_time_limit,
+                hardware={
+                    "cpu_count": os.cpu_count(),
+                    "machine": platform.machine(),
+                    "processor": platform.processor() or None,
+                    "system": platform.system(),
+                    "python": platform.python_version(),
+                },
+            )
         )
 
-    artifact = augment_pounce_artifact(
-        pounce_artifact,
-        records,
-        discopt_commit=_git_revision(),
-        cold=cold,
-    )
-    validate_comparison_artifact(artifact, args.schema)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as handle:
-        json.dump(artifact, handle, indent=1, allow_nan=False)
-        handle.write("\n")
-    print(f"wrote schema-valid {args.output}")
     if failures:
         print("comparison completed with explicit failures:")
         for failure in failures:
