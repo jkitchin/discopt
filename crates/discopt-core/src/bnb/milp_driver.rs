@@ -18376,9 +18376,11 @@ pub(crate) mod sparse_milp_diff {
     /// unchanged; any drift is a per-node-engine regression the panel would miss.
     #[test]
     fn branching_golden() {
-        // Pinned to the pre-graduation defaults (batched search, no HiGHS root): this
-        // test's subject and measured counts belong to that configuration.
+        // Pinned to the pre-graduation defaults (batched search, no HiGHS root, the
+        // feral factorization): this test's subject and measured counts belong to that
+        // configuration.
         crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(true));
+        crate::lp::simplex::linsolve::pin_feral_for_this_thread();
 
         let a = [
             3.0, 4.0, 5.0, 2.0, 6.0, 1.0, 1.0, 0.0, //

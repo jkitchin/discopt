@@ -6448,6 +6448,8 @@ mod tests {
     // pinning something this fixture does not show.
     #[test]
     fn unstable_pivot_recovery_is_not_gated_on_a_deadline() {
+        // Measured on feral's pivot path: exactly one near-zero pivot to recover.
+        super::super::linsolve::pin_feral_for_this_thread();
         let _guard = crate::profile::test_guard();
         use crate::profile::{counter, reset, set_enabled, Ctr};
 

@@ -651,6 +651,10 @@ counters!(
     DualDseExactWeightStarts,
     // `DISCOPT_LU_ENGINE=hfactor`: factorizations built by the `HFactor` port.
     LuHFactorFactorizations,
+    // `HFactor`-route solves that failed and were re-solved on feral, and those the
+    // retry decided (`primal::engine_retry`).
+    LuHFactorFeralRetries,
+    LuHFactorFeralRescues,
     // Updates that had to re-solve (no matching cached solve), updates refused for
     // numerical trouble, and pivot-threshold raises on the `HFactor` route.
     LuHFactorUpdateResolves,
