@@ -40,6 +40,18 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`pounce-solver>=0.20` (core dependency and the `pounce` extra; was `>=0.19`).**
+  0.20.0 ships `pounce.examples/flash_results_v3.schema.json`, the
+  `pounce-flash-results/3` contract the #2395 flash artifact is validated against.
+  Every install now has it, so validating that artifact no longer needs POUNCE `main`.
+  The staged Pyodide wheel for the browser page (`crates/discopt-wasm/web/wheels/`) is
+  POUNCE's own 0.20.0 build, copied from the `v0.20.0` tag. The MIPcc27 image pins
+  `pounce-solver==0.20.0`.
+  0.20.0 renames `NlProblem.jacobian_structure()`/`hessian_structure()` to
+  `jacobianstructure()`/`hessianstructure()` with no aliases; the released 0.14.0 wheel
+  predates the shim that accepts both (#2397), so the page's discopt wheel is rebuilt at
+  0.14.1.dev0 (QP, MIQP, NLP and MINLP examples failed with `AttributeError` on 0.14.0).
+
 - **Two-pass integrality phase in the MILP IIS engine.** With bounds as elements, the
   integrality filter first relaxes columns jointly (integrality plus both bounds),
   starting with every general-integer column in one probe, and only then tries
