@@ -15389,6 +15389,88 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+# --- #2401: CPython 3.12 frame-stack chunk thrashing -------------------------------
+#
+# CPython keeps a thread's Python frames on a stack of 16 KiB chunks and, before the
+# fix for python/cpython#142183 (3.13.18 and 3.14.4; never backported to 3.12),
+# ``munmap``s a chunk the moment its first frame returns. A hot call whose frame is
+# the first one in a chunk therefore maps, page-faults and unmaps a fresh chunk on
+# every call. Where that boundary falls is the caller's stack depth plus everything
+# discopt pushes, so whether a solve thrashes was decided by how deep the *caller*
+# was. Measured on ``ex8_1_6`` (CPython 3.12.3, 3 s): sweeping the caller's frame
+# size in 1 KiB steps put 4 of 16 positions in a thrashing window (37k-233k minor
+# faults and up to ~0.8 s of system time in 3 s; under 7k faults elsewhere). Shrinking discopt's
+# frames only moves that window (measured on a split ``solve_model``: the window
+# moved from 13-16 KiB of caller depth to 1-3 KiB and kept its width).
+#
+# The fix is to choose the chunk ourselves. ``_fresh_chunk_call`` has a frame too
+# large for any 16 KiB chunk, so CPython must start a new chunk for it, and sizes that
+# chunk to hold the frame plus a 1,000-slot margin, doubling from 16 KiB: 128 KiB for
+# the size below. The solve's frames then all live in that one chunk, starting at a
+# fixed offset, with ~72 KiB above the trampoline, so no per-node call is the first
+# frame of a chunk whatever the caller's depth. The deepest stacks sampled above the
+# trampoline in 10 s solves were ~22 KiB (``ex8_1_6``, ``nvs05``, ``tspn05``) and
+# ~36 KiB (``casctanks``). The cost is one 128 KiB map per solve; the trampoline's
+# slots are never written, so all but its first page are never touched.
+#
+# The constants are CPython's (``Python/pystate.c``: ``DATA_STACK_CHUNK_SIZE`` = 16 KiB,
+# ``MINIMUM_OVERHEAD`` = 1000 slots). The frame is grown through ``co_stacksize``, an
+# upper bound the interpreter only reserves, never initialises.
+_FRESH_CHUNK_FRAME_SLOTS = 7200
+_FRESH_CHUNK = threading.local()
+
+
+def _stack_chunks_thrash(
+    implementation: str = sys.implementation.name,
+    version: tuple[int, ...] = tuple(sys.version_info[:3]),
+) -> bool:
+    """True on the CPython versions with python/cpython#142183's per-call chunk unmap."""
+    if implementation != "cpython":
+        return False
+    v = tuple(version)
+    if v < (3, 13):
+        return True
+    if v[:2] == (3, 13):
+        return v < (3, 13, 18)
+    if v[:2] == (3, 14):
+        return v < (3, 14, 4)
+    return False
+
+
+def _fresh_chunk_call(fn, args, kwargs):
+    return fn(*args, **kwargs)
+
+
+_fresh_chunk_call.__code__ = _fresh_chunk_call.__code__.replace(
+    co_stacksize=_FRESH_CHUNK_FRAME_SLOTS
+)
+
+
+def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
+    """Innermost wrapper on ``solve_model``: run the solve in its own frame-stack chunk.
+
+    See the #2401 note above. Only the outermost solve on a thread is moved: a nested
+    sub-solve (RENS, a probe) runs above the outer one, in the same chunk.
+    Innermost, so the solve body runs in the chunk on whichever thread executes it
+    (``_scoped_deep_recursion`` may hand it to a worker thread). A no-op on
+    interpreters without the bug.
+    """
+    if not _stack_chunks_thrash():
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if getattr(_FRESH_CHUNK, "active", False):
+            return fn(*args, **kwargs)
+        _FRESH_CHUNK.active = True
+        try:
+            return _fresh_chunk_call(fn, args, kwargs)
+        finally:
+            _FRESH_CHUNK.active = False
+
+    return cast(_F, wrapper)
+
+
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -15401,6 +15483,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
+@_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
     time_limit: float = 3600.0,

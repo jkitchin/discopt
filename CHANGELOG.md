@@ -56,6 +56,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Solves on CPython 3.12 no longer lose time to frame-stack chunk thrashing (#2401).**
+  CPython 3.12, 3.13 before 3.13.18 and 3.14 before 3.14.4 unmap a 16 KiB frame-stack
+  chunk as soon as it empties (python/cpython#142183), so a per-node call that landed
+  first in a chunk mapped and unmapped one on every call. Whether a solve hit this
+  depended on the caller's stack depth. `solve_model` now runs through a trampoline
+  frame too large for an ordinary chunk, which puts the whole solve in its own 128 KiB
+  chunk at a fixed offset. On `ex8_1_6` (CPython 3.12.3, caller depth swept over a
+  chunk in 384-byte steps, 1.5 s per solve), 9 of 44 depths thrashed before (up to 111k
+  minor faults) and none after. Interpreters without the bug are unchanged.
+
 - **`solve(presolve=False)` on the HiGHS MILP route no longer cross-checks a
   presolve-off result with another presolve-off solve (#2332).** The #1634 cross-check
   now runs the configuration the primary did not: presolve on when the caller pinned it
