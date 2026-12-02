@@ -275,5 +275,6 @@ def test_cold_exact_arm_certifies_the_oracle_regime(method):
     solved = solve_flash_temperature(250.0, method, time_limit=60.0, warm_start=False)
     assert not solved.warm_start_accepted, "a cold solve was handed an incumbent"
     record = solved.record
+    assert record["start"] is None, "v3 records a cold cell as started from no point"
     assert comparison_record_failures(record) == [], record
     assert record["oracle"]["regime_match"] and record["oracle"]["root_branches_match"]
