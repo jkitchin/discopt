@@ -27,6 +27,7 @@ import math
 
 import discopt.modeling as dm
 import numpy as np
+import pytest
 from discopt.modeling.core import SolveResult
 from discopt.solver import (
     _objective_evaluation_error,
@@ -141,6 +142,7 @@ def test_closed_domain_edge_keeps_its_certificate():
 def test_no_rule_atom_is_not_applicable_and_keeps_the_certificate():
     """An atom the evaluator has no rule for says nothing about the point: the
     check does not apply, and says so (the #1551 behaviour, kept)."""
+    pytest.importorskip("jax")  # dm.custom
     m = dm.Model("customcall")
     x = m.continuous("x", lb=-2.0, ub=3.0)
     m.minimize(dm.custom(lambda v: v * v, name="sq")(x))
@@ -193,8 +195,8 @@ def test_variable_exponent_enclosure_contains_the_exact_power():
             el = float(rng.uniform(-8, 8))
             eh = el if t % 2 else el + float(rng.uniform(0, 4))
             box = {b: Interval(np.array(bl), np.array(bh)), e: Interval(np.array(el), np.array(eh))}
-            enc, trace = evaluate_interval_traced(b**e, m, box)
-            assert trace == []
+            enc, no_rule, domain = evaluate_interval_traced(b**e, m, box)
+            assert no_rule == [] and domain == []
             for _ in range(3):
                 bv = bl if bl == bh else float(rng.uniform(bl, bh))
                 ev = el if el == eh else float(rng.uniform(el, eh))
@@ -223,14 +225,57 @@ def test_solve_path_variable_exponent_flag(monkeypatch):
 
 
 def test_trace_separates_no_rule_from_domain():
+    pytest.importorskip("jax")  # dm.custom
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_eval import evaluate_interval_traced
 
     m = dm.Model("t")
     y = m.continuous("y", lb=-8.0, ub=-1.0)
     box = {y: Interval.point(np.array(-4.0))}
-    enc, trace = evaluate_interval_traced(dm.log(y), m, box)  # domain: log(-4)
-    assert not np.isfinite(float(enc.lo)) and trace == []
+    enc, no_rule, domain = evaluate_interval_traced(dm.log(y), m, box)  # log(-4)
+    assert not np.isfinite(float(enc.lo)) and no_rule == [] and domain == ["FunctionCall 'log'"]
     sq = dm.custom(lambda v: v * v, name="sq")(y)
-    enc, trace = evaluate_interval_traced(sq, m, box)  # no rule
-    assert not np.isfinite(float(enc.lo)) and trace == ["CustomCall"]
+    enc, no_rule, domain = evaluate_interval_traced(sq, m, box)
+    assert not np.isfinite(float(enc.lo)) and no_rule == ["CustomCall"] and domain == []
+    # log of an operand a no-rule atom left unbounded: log is not blamed.
+    enc, no_rule, domain = evaluate_interval_traced(dm.log(sq), m, box)
+    assert no_rule == ["CustomCall"] and domain == []
+
+
+def _custom_plus(extra):
+    m = dm.Model("mixed")
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    y = m.continuous("y", lb=0.0, ub=1.0)
+    m.minimize(dm.custom(lambda v: v * v, name="sq")(x) + extra(y))
+    return m
+
+
+def test_domain_failure_beside_a_no_rule_atom_withdraws():
+    """Review on #2404: a no-rule atom elsewhere in the objective no longer hides
+    an argument outside its domain. ``xlogx(1 - y)`` at ``y`` past its bound is
+    undefined whatever the ``custom`` term is."""
+    pytest.importorskip("jax")  # dm.custom
+    m = _custom_plus(lambda y: dm.xlogx(1.0 - y))
+    pt = {"x": np.array(0.0), "y": np.array(1.0000000000004823)}
+    err, reason = _objective_evaluation_error(m, pt)
+    assert err == math.inf and "unbounded" in reason
+    r = _certified(0.0, 0.0, pt)
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert not r.gap_certified and r.bound is None
+
+
+def test_no_rule_atom_with_everything_else_in_domain_keeps_the_certificate():
+    pytest.importorskip("jax")  # dm.custom
+    m = _custom_plus(lambda y: dm.xlogx(1.0 - y))
+    pt = {"x": np.array(0.0), "y": np.array(1.0)}  # xlogx at its closed edge 0
+    err, reason = _objective_evaluation_error(m, pt)
+    assert err is None and "no rule" in reason
+
+
+def test_operand_unbounded_by_a_no_rule_atom_is_not_a_domain_failure():
+    pytest.importorskip("jax")  # dm.custom
+    m = dm.Model("logcustom")
+    x = m.continuous("x", lb=1.0, ub=3.0)
+    m.minimize(dm.log(dm.custom(lambda v: v * v, name="sq")(x)))
+    err, reason = _objective_evaluation_error(m, {"x": np.array(2.0)})
+    assert err is None and "no rule" in reason

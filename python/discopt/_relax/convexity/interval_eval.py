@@ -88,15 +88,27 @@ def evaluate_interval(
     return _eval(expr, model, box or {}, _cache)
 
 
-#: The list :func:`_no_rule` appends to while :func:`evaluate_interval_traced` runs.
-_NO_RULE_TRACE: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+class _IntervalTrace:
+    """What :func:`evaluate_interval_traced` records: the nodes that took a
+    no-rule fallback, and the nodes that failed on their domain (#2402)."""
+
+    __slots__ = ("no_rule", "domain")
+
+    def __init__(self) -> None:
+        self.no_rule: list[str] = []
+        self.domain: list[str] = []
+
+
+#: The trace :func:`_no_rule` and :func:`_eval` record into while
+#: :func:`evaluate_interval_traced` runs.
+_NO_RULE_TRACE: contextvars.ContextVar[Optional[_IntervalTrace]] = contextvars.ContextVar(
     "_NO_RULE_TRACE", default=None
 )
 
 
 def evaluate_interval_traced(
     expr: Expression, model: Optional[Model], box: Optional[dict] = None
-) -> tuple[Interval, list[str]]:
+) -> tuple[Interval, list[str], list[str]]:
     """:func:`evaluate_interval`, plus the atoms it had NO RULE for (#2402).
 
     ``[-inf, inf]`` is returned for two different reasons: an atom this
@@ -105,24 +117,30 @@ def evaluate_interval_traced(
     domain (``log`` of an interval reaching 0, ``xlogx`` of one dipping below 0).
     The first is a limitation of the evaluator; the second is a fact about the
     box. The #1551 guard must tell them apart: at a degenerate box only the
-    second says the expression is unresolved there. The returned list names
-    every node that took a no-rule fallback; it is empty when every
-    unboundedness came from a domain.
+    second says the expression is unresolved there.
+
+    Returns ``(enclosure, no_rule, domain)``. ``no_rule`` names every node that
+    took a no-rule fallback. ``domain`` names every node that has a rule, whose
+    operands are all enclosed finitely, and whose own enclosure is not -- an
+    argument outside the atom's domain, or an overflow. Both are recorded, so
+    an expression holding a no-rule atom AND a domain failure elsewhere reports
+    both. A node whose operand is unbounded is not a domain failure: in
+    ``log(custom(x))`` only ``custom`` is reported.
     """
-    trace: list[str] = []
+    trace = _IntervalTrace()
     token = _NO_RULE_TRACE.set(trace)
     try:
         enc = evaluate_interval(expr, model, box)
     finally:
         _NO_RULE_TRACE.reset(token)
-    return enc, trace
+    return enc, trace.no_rule, trace.domain
 
 
 def _no_rule(shape, what: str) -> Interval:
     """``[-inf, inf]`` because this evaluator has no rule for ``what`` (#2402)."""
     trace = _NO_RULE_TRACE.get()
     if trace is not None:
-        trace.append(what)
+        trace.no_rule.append(what)
     return _unbounded(shape)
 
 
@@ -245,11 +263,41 @@ def _eval(expr: Expression, model: Optional[Model], box: dict, cache: dict) -> I
                 stack.append((node, True))
                 stack.extend((c, False) for c in reversed(pending))
                 continue
+        trace = _NO_RULE_TRACE.get()
+        n_no_rule = len(trace.no_rule) if trace is not None else 0
         if is_sum:
             cache[nid] = _sum_over_generic(node, model, box, cache)
         else:
             cache[nid] = _eval_impl(node, model, box, cache)
+        if trace is not None and len(trace.no_rule) == n_no_rule:
+            _record_domain_failure(trace, node, cache)
     return cache[eid]
+
+
+def _finite(enc: Interval) -> bool:
+    return bool(np.all(np.isfinite(enc.lo)) and np.all(np.isfinite(enc.hi)))
+
+
+def _record_domain_failure(trace: "_IntervalTrace", node: Expression, cache: dict) -> None:
+    """Record ``node`` when it has a rule, all its operands are enclosed finitely,
+    and its own enclosure is not (#2402 review): an argument outside the atom's
+    domain (or an overflow), whatever else the expression holds.
+
+    Leaves are skipped (a variable's own box is not an atom's domain), and so is
+    a node whose operand is already unbounded: ``log(custom(x))`` is unbounded
+    because of the no-rule ``custom`` below it, which says nothing about ``log``.
+    """
+    if isinstance(node, (Constant, Parameter, Variable, IndexExpression)):
+        return
+    children = node.terms if isinstance(node, SumOverExpression) else _eager_children(node)
+    if not children or _finite(cache[id(node)]):
+        return
+    for c in children:
+        enc = cache.get(id(c))
+        if enc is None or not _finite(enc):
+            return
+    label = getattr(node, "func_name", None) or getattr(node, "op", None)
+    trace.domain.append(f"{type(node).__name__} {label!r}" if label else type(node).__name__)
 
 
 def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict) -> Interval:

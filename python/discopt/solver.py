@@ -9103,9 +9103,12 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
     exists to detect. Until #2402 both were reported as "not applicable", and a
     certificate 0.4375 above a feasible point was kept.
 
-    When an objective holds a no-rule atom AND an argument outside its domain,
-    the no-rule answer wins and the certificate is kept; the guard can only
-    measure what the evaluator can enclose.
+    The two are recorded separately, so an objective holding a no-rule atom AND
+    an argument outside its domain elsewhere is measured unbounded (the domain
+    failure decides; review on #2404). A domain failure is a node with a rule
+    whose operands are all enclosed finitely and whose own enclosure is not; a
+    node is not blamed for an operand that a no-rule atom below it left
+    unbounded (``log(custom(x))`` stays not applicable).
 
     The walk recurses once per DAG level, so an objective accumulated in a Python
     loop (``f = f + term``) is as deep as it has terms. It runs on the large-stack
@@ -9133,13 +9136,13 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
         box[v] = Interval.point(val.reshape(v.shape))
     expr = model._objective_expression()  # builder objectives too (#1609)
     n_nodes = _expr_node_count_capped(expr, 10**7)
-    enc, no_rule = _run_with_deep_recursion(
+    enc, no_rule, domain = _run_with_deep_recursion(
         lambda: evaluate_interval_traced(expr, model, box),
         depth_need=_stack_depth() + _EVAL_ERROR_FRAMES_PER_NODE * n_nodes + 200,
     )
     width = float(np.max(np.asarray(enc.hi, dtype=np.float64) - enc.lo))
     if not np.isfinite(width):
-        if no_rule:
+        if no_rule and not domain:
             return None, (
                 f"the interval evaluator has no rule for an atom of the objective ({no_rule[0]})"
             )
