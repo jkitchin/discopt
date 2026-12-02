@@ -1,6 +1,6 @@
 """#2401: a solve must not thrash CPython's frame-stack chunks, whatever the caller depth.
 
-CPython 3.12 (and 3.13 < 3.13.18, 3.14 < 3.14.4) ``munmap``s a 16 KiB frame-stack
+CPython 3.12 (and 3.13 < 3.13.13, 3.14 < 3.14.4) ``munmap``s a 16 KiB frame-stack
 chunk as soon as its first frame returns (python/cpython#142183). A hot call whose
 frame lands first in a chunk then maps, faults in and unmaps a chunk on every call.
 Measured on ``ex8_1_6`` (CPython 3.12.3, 1.5 s per solve, caller frame swept in
@@ -69,7 +69,9 @@ def _faults_at_each_depth(fn) -> list[int]:
 def test_version_gate():
     gate = S._stack_chunks_thrash
     assert gate("cpython", (3, 12, 13))
-    assert gate("cpython", (3, 13, 17))
+    # The 3.13 backport, python/cpython#146123, is first in v3.13.13.
+    assert gate("cpython", (3, 13, 12))
+    assert not gate("cpython", (3, 13, 13))
     assert not gate("cpython", (3, 13, 18))
     assert gate("cpython", (3, 14, 3))
     assert not gate("cpython", (3, 14, 4))
@@ -128,7 +130,9 @@ def test_nested_calls_reuse_the_outer_chunk_and_the_flag_resets():
 
 
 @pytest.mark.skipif(not _AFFECTED, reason="interpreter caches a spare stack chunk")
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="minor-fault counts")
+@pytest.mark.skipif(
+    not sys.platform.startswith(("linux", "darwin")), reason="needs ru_minflt fault counts"
+)
 def test_no_caller_depth_thrashes_inside_the_wrapper():
     control = _faults_at_each_depth(_hot)
     # Prove the probe fired: some depth thrashes without the fix (~1 fault per call).

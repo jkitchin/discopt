@@ -57,7 +57,7 @@ The release procedure that produces these entries is documented in
 ### Fixed
 
 - **Solves on CPython 3.12 no longer lose time to frame-stack chunk thrashing (#2401).**
-  CPython 3.12, 3.13 before 3.13.18 and 3.14 before 3.14.4 unmap a 16 KiB frame-stack
+  CPython 3.12, 3.13 before 3.13.13 and 3.14 before 3.14.4 unmap a 16 KiB frame-stack
   chunk as soon as it empties (python/cpython#142183), so a per-node call that landed
   first in a chunk mapped and unmapped one on every call. Whether a solve hit this
   depended on the caller's stack depth. `solve_model` now runs through a trampoline

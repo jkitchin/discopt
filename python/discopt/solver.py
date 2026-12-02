@@ -15392,7 +15392,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 # --- #2401: CPython 3.12 frame-stack chunk thrashing -------------------------------
 #
 # CPython keeps a thread's Python frames on a stack of 16 KiB chunks and, before the
-# fix for python/cpython#142183 (3.13.18 and 3.14.4; never backported to 3.12),
+# fix for python/cpython#142183 (3.13.13 and 3.14.4; never backported to 3.12),
 # ``munmap``s a chunk the moment its first frame returns. A hot call whose frame is
 # the first one in a chunk therefore maps, page-faults and unmaps a fresh chunk on
 # every call. Where that boundary falls is the caller's stack depth plus everything
@@ -15431,7 +15431,7 @@ def _stack_chunks_thrash(
     if v < (3, 13):
         return True
     if v[:2] == (3, 13):
-        return v < (3, 13, 18)
+        return v < (3, 13, 13)
     if v[:2] == (3, 14):
         return v < (3, 14, 4)
     return False
