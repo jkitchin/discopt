@@ -378,8 +378,18 @@ def test_polish_resolve_plumbing(monkeypatch):
 
     monkeypatch.setattr(S, "_solve_continuous", fake)
     monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "1")
+    # Only a "free-slope" refusal is re-solved; #849's "residual" refusal and an
+    # unknown reason are not, and the re-solve is never called for them.
+    for reason in ("residual", "unassessable", "bound", None):
+        assert S._convex_polish_resolve(m, withheld, 60.0, None, t0, "pounce", 1e-6, reason) is None
+    assert "opts" not in seen
     seen["reply"] = withheld  # not certified: must not replace anything
-    assert S._convex_polish_resolve(m, withheld, 60.0, {"max_iter": 7}, t0, "pounce", 1e-6) is None
+    assert (
+        S._convex_polish_resolve(
+            m, withheld, 60.0, {"max_iter": 7}, t0, "pounce", 1e-6, "free-slope"
+        )
+        is None
+    )
     assert seen["opts"]["tol"] == S._ENDGAME_POLISH_NLP_OPTIONS["tol"]
     assert seen["opts"]["max_iter"] == 7  # the caller's options are kept
     assert seen["kw"]["certify_convex"] is True
@@ -391,7 +401,7 @@ def test_polish_resolve_plumbing(monkeypatch):
         convex_fast_path = False
 
     seen["reply"] = _Certified()
-    out = S._convex_polish_resolve(m, withheld, 60.0, None, t0, "pounce", 1e-6)
+    out = S._convex_polish_resolve(m, withheld, 60.0, None, t0, "pounce", 1e-6, "free-slope")
     assert out is seen["reply"] and out.convex_fast_path is True
 
 
@@ -431,3 +441,52 @@ def test_curvature_supports_respect_the_termwise_proof_region():
         S._CERT_PROOF_REGION.reset(token)
     assert region.asked > 0  # the probe consulted the region
     assert held == -np.inf, held
+
+
+def test_polish_does_not_resolve_a_residual_refusal(monkeypatch):
+    """PR #2393 review: ``min x s.t. (x-3)^2 <= 0`` has a single feasible point, so
+    Slater fails and #849's residual gate withholds the certificate (test_945 pins
+    that on ``x in [1, 10]``). With the box opened to ``[1, inf)`` the polish
+    re-solve used to run anyway and come back certified (bound 2.9999999997): valid,
+    but exactly the outcome #849 refuses. The polish now runs only for a "free-slope"
+    refusal (residuals fine, tangent bound facing an unbounded side)."""
+    import discopt.modeling as dm
+
+    monkeypatch.setenv("DISCOPT_CERT_FREE_REPAIR", "1")
+    calls = []
+    orig = S._convex_polish_resolve
+
+    def spy(*a, **k):
+        calls.append(k.get("withheld_reason"))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(S, "_convex_polish_resolve", spy)
+    m = dm.Model("brf_squared_row_open")
+    x = m.continuous("x", lb=1.0, ub=np.inf)
+    m.subject_to((x - 3.0) ** 2 <= 0.0)
+    m.minimize(x)
+    res = m.solve()
+    assert float(np.asarray(res.x["x"])) >= 3.0 - 1e-6
+    assert res.status != "optimal", (res.status, res.bound)
+    assert calls == ["residual"], calls  # consulted, and refused for #849's reason
+
+
+def test_two_sided_row_keeps_the_ipm_sign_unless_affine():
+    """PR #2393 review: the repair chooses multiplier signs freely, so "a row with
+    two finite sides takes either sign" must rest on the row being affine (what
+    convexity certification implies), not be assumed. Row ``u - w <= q`` made
+    two-sided (``-10 <= . <= 0``), with an IPM residue of the WRONG sign (-1e-12):
+    with the row known affine the repair may set the needed positive multiplier;
+    not known affine (mask False, or no mask) it keeps the IPM's sign and declines."""
+    a, b, c, p, q = ARGS
+    m, opt, (to, uo, wo) = _family(*ARGS)
+    lam = _kkt(a, b, c, uo, wo).copy()
+    lam[2] = -1e-12
+    args = list(_repair_inputs(m, [to, uo, wo], lam))
+    cl = args[8].copy()
+    cl[2] = -10.0
+    args[8] = cl
+    affine = S._exact_free_repair_bound(*args, None, np.array([True, True, True]))
+    assert opt - 1e-9 <= affine <= opt + 1e-12, (affine, opt)
+    assert S._exact_free_repair_bound(*args, None, np.array([True, True, False])) == -np.inf
+    assert S._exact_free_repair_bound(*args, None, None) == -np.inf

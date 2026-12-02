@@ -19862,6 +19862,7 @@ def solve_model(
         _declare_route(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
+        _withheld: list = []
         result = _solve_continuous(
             model,
             time_limit,
@@ -19872,12 +19873,20 @@ def solve_model(
             warm_start=warm_start,
             gap_tolerance=gap_tolerance,
             certify_convex=True,
+            withheld_out=_withheld,
         )
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
         polished = _convex_polish_resolve(
-            model, result, time_limit, ipopt_options, t_start, nlp_solver, gap_tolerance
+            model,
+            result,
+            time_limit,
+            ipopt_options,
+            t_start,
+            nlp_solver,
+            gap_tolerance,
+            withheld_reason=_withheld[-1] if _withheld else None,
         )
         if polished is not None:
             return polished
@@ -27504,6 +27513,9 @@ def _exact_free_repair_bound(
     facing = np.where(sure, np.where(g > 0.0, far_lo, far_hi), far & ((g != 0.0) | (err > 0.0)))
     if not np.any(facing):
         return float(-np.inf)  # the plain tangent bound already sees no unbounded slope
+    facing_log = _FREE_REPAIR_FACING.get()
+    if facing_log is not None and _depth == 0:
+        facing_log.append(int(np.count_nonzero(facing)))
     # A one-sided column whose slope clearly points at its FINITE side needs only to
     # keep that sign, not to reach zero: it is not an equation (forcing it to zero
     # cost a support weight of 6e5 on arki0011, where such slopes reach 4.5). The
@@ -27574,7 +27586,24 @@ def _exact_free_repair_bound(
     # bound. Restricting the unknowns to rows the IPM gave a multiplier left
     # arki0012's sign-keeping chain infeasible by 2e-10 (a deletion filter on the
     # LP found 34 column and 36 residue-row conditions, no equation).
-    row_ok = lo_fin | hi_fin
+    # A row with two finite sides takes either sign only when it is structurally
+    # affine (``aff``; all False when the mask is unknown). That is what convexity
+    # certification implies for such a row, but the repair, unlike the IPM, chooses
+    # the sign freely, so the premise is checked here rather than assumed (PR #2393
+    # review): a two-sided row not known to be affine keeps the IPM's sign, and is
+    # not an unknown at all if the IPM left it at zero.
+    two_sided_nl = lo_fin & hi_fin & ~aff
+    row_ok = (lo_fin | hi_fin) & ~(two_sided_nl & (lam_r == 0.0))
+
+    def _sign_bad(r: int, total) -> bool:
+        """``total`` is a forbidden multiplier for row ``r``."""
+        if (total > 0 and not hi_fin[r]) or (total < 0 and not lo_fin[r]):
+            return True
+        if two_sided_nl[r]:
+            lr = lam_r[r]
+            return bool((total > 0 and not lr > 0.0) or (total < 0 and not lr < 0.0))
+        return False
+
     f_rows = {int(r) for j in F_list for r in csc.indices[csc.indptr[j] : csc.indptr[j + 1]]}
     for r in sorted(f_rows):
         if not row_ok[r]:
@@ -27787,7 +27816,7 @@ def _exact_free_repair_bound(
                     bad.add(u)
                 continue
             lp = _row_total(u, v, mu)
-            if (lp > 0 and not hi_fin[u]) or (lp < 0 and not lo_fin[u]):
+            if _sign_bad(u, lp):
                 bad.add(u)
         return True, solved, bad
 
@@ -27906,9 +27935,9 @@ def _exact_free_repair_bound(
             if not aff[u] and lr != 0.0:
                 idx = idx + sup_idx
                 dat = dat + [-lr] * len(sup_idx)
-            if not hi_fin[u]:  # total <= 0
+            if not hi_fin[u] or (two_sided_nl[u] and lr < 0.0):  # total <= 0
                 _ub(idx, dat, -lr / scale, ("row", u))
-            if not lo_fin[u]:  # total >= 0
+            if not lo_fin[u] or (two_sided_nl[u] and lr > 0.0):  # total >= 0
                 _ub(idx, [-d for d in dat], lr / scale, ("row", u))
         if sup_idx:
             _ub(sup_idx, [1.0] * len(sup_idx), 0.5 / scale, ("mu", None))
@@ -28034,7 +28063,7 @@ def _exact_free_repair_bound(
         for u, v in vals.items():
             if u < m:
                 lp_ = _row_total(u, v, mu_)
-                if (lp_ > 0 and not hi_fin[u]) or (lp_ < 0 and not lo_fin[u]):
+                if _sign_bad(u, lp_):
                     vals.clear()
                     return False, set()
         return True, {eq_cols[e] for e in ok_eq if e < n_eq_cols}
@@ -28100,7 +28129,7 @@ def _exact_free_repair_bound(
             lam_p[u] = lam_p.get(u, Fraction(0)) + v
     for r, lp in lam_p.items():
         tot = lp + mu * lam_fr.get(r, Fraction(0)) if aff[r] else lp
-        if (tot > 0 and not hi_fin[r]) or (tot < 0 and not lo_fin[r]):
+        if _sign_bad(r, tot):
             raise RuntimeError(f"#2389 repair: row {r} kept a dual-infeasible lam {float(tot)}")
 
     # --- exact bound: base point (weight mu0, multipliers lam_p / mu0) + supports ---
@@ -28366,6 +28395,15 @@ def _termwise_certificate_region(model: Model, n: int) -> tuple[bool, Any]:
 #: anchor outside it. ``None`` outside a certificate or when no region applies.
 _CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "_CERT_PROOF_REGION", default=None
+)
+
+#: #2389: a list the certificate in progress appends to each time the free-column
+#: repair met a slope facing an unbounded side, i.e. the tangent bound needed the
+#: repair. ``_solve_continuous`` reads it to say why a certificate was withheld, and
+#: only that reason earns the polish re-solve (PR #2393 review: a refusal by #849's
+#: residual gate must not be re-solved until it passes). ``None`` outside one.
+_FREE_REPAIR_FACING: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_FREE_REPAIR_FACING", default=None
 )
 
 
@@ -29774,6 +29812,7 @@ def _convex_polish_resolve(
     t_start: float,
     nlp_solver: str,
     gap_tolerance: float,
+    withheld_reason: Optional[str] = None,
 ) -> Optional[SolveResult]:
     """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
 
@@ -29793,6 +29832,13 @@ def _convex_polish_resolve(
     if not _free_repair_enabled() or result.x is None:
         return None
     if result.status not in ("iteration_limit", "feasible"):
+        return None
+    # Only when the certificate was withheld for the repair's reason: the residual
+    # gates passed and the tangent bound failed on slopes facing an unbounded side.
+    # A refusal by #849's residual gate (empty interior, multipliers not to be
+    # trusted) must stand: ``min x s.t. (x-3)^2 <= 0`` with ``x >= 1`` free above
+    # was certified by a re-solve before this gate (PR #2393 review).
+    if withheld_reason != "free-slope":
         return None
     # Only the class the repair is for: a model with an unbounded (or default-box)
     # variable side. Elsewhere a withheld certificate is a deliberate refusal this
@@ -29851,6 +29897,7 @@ def _solve_continuous(
     pinned_out: Optional[list] = None,
     widen_columns: Optional[tuple[np.ndarray, np.ndarray]] = None,
     widened_out: Optional[list] = None,
+    withheld_out: Optional[list] = None,
 ) -> SolveResult:
     """Solve a purely continuous model directly with NLP solver (no B&B).
 
@@ -30246,11 +30293,14 @@ def _solve_continuous(
     # report. Gated on ``certify_convex`` so the convexity-UNKNOWN caller (which
     # already strips the bound) is unaffected.
     if certify_convex and status == "optimal" and nlp_result.x is not None:
+        _facing_log: list = []
+        _facing_token = None
         try:
             _cl_g, _cu_g = _infer_constraint_bounds(model, evaluator)
             _refuse_region, _cvx_box = _termwise_certificate_region(
                 model, int(evaluator.n_variables)
             )
+            _facing_token = _FREE_REPAIR_FACING.set(_facing_log)
             _cert = (
                 None
                 if _refuse_region
@@ -30276,6 +30326,9 @@ def _solve_continuous(
             # outcome (it only ever downgrades), so treat it as unassessable.
             logger.warning("KKT certificate check failed to evaluate (%s); withholding", _cert_exc)
             _cert = None
+        finally:
+            if _facing_token is not None:
+                _FREE_REPAIR_FACING.reset(_facing_token)
         if (
             _cert is None
             or _cert.bound is None
@@ -30292,6 +30345,23 @@ def _solve_continuous(
                 gap_tolerance,
                 "none closes the gap" if _cert is None or _cert.bound is None else _cert.bound,
             )
+            if withheld_out is not None:
+                # Why it was withheld (#2389, PR #2393 review). "free-slope": the
+                # residual gates passed and only the bound failed, after the repair
+                # met slopes facing an unbounded side -- the one case the polish
+                # re-solve is for. Anything else ("residual", "unassessable") is a
+                # refusal by #849/#1596's guards, which must stand.
+                if _cert is None:
+                    withheld_out.append("unassessable")
+                elif (
+                    _cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
+                    or _cert.complementarity_rel > max(gap_tolerance, 1e-6)
+                ):
+                    withheld_out.append("residual")
+                elif _facing_log:
+                    withheld_out.append("free-slope")
+                else:
+                    withheld_out.append("bound")
             status = "iteration_limit"
             _gap_certified = False
             _cert = None
