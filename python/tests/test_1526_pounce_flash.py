@@ -127,6 +127,9 @@ def test_pounce_point_passes_the_only_exact_warm_start_gate():
 def test_entry_point_preserves_exact_vs_local_contract(method):
     solved = solve_flash_temperature(300.0, method, time_limit=30.0)
     record = solved.record
+    # No POUNCE point was given, so the solve started from the oracle; v3 has no
+    # value for that and the artifact builder refuses it (#2395).
+    assert record["start"] == "oracle"
     assert record["point"]["regime"] == "two_phase", record
     assert record["oracle"]["regime_match"], record
     assert record["oracle"]["root_branches_match"], record
@@ -163,6 +166,7 @@ def _failed_record(method: str) -> dict:
         "lowered": None,
         "oracle": None,
         "error": "deliberate contract fixture",
+        "start": "pounce",
     }
 
 
@@ -244,7 +248,7 @@ def _v1_artifact() -> dict:
     }
 
 
-def test_v2_augmentation_preserves_pounce_evidence_and_stamps_discopt():
+def test_augmentation_preserves_pounce_evidence_and_stamps_discopt():
     source = _v1_artifact()
     records = [_failed_record(method) for method in ("gdp", "sos1", "scholtes")]
     artifact = augment_pounce_artifact(
@@ -254,7 +258,7 @@ def test_v2_augmentation_preserves_pounce_evidence_and_stamps_discopt():
         discopt_version="test",
     )
     assert source["schema"] == "pounce-flash-results/1", "input must not be mutated"
-    assert artifact["schema"] == "pounce-flash-results/2"
+    assert artifact["schema"] == "pounce-flash-results/3"
     assert artifact["stamp"]["repositories"]["pounce"] == source["stamp"]["repositories"]["pounce"]
     assert artifact["stamp"]["repositories"]["discopt"]["commit"] == "abcdef0123456789"
     assert artifact["comparison"]["state"] == "complete"
@@ -286,11 +290,11 @@ def test_tracked_v2_artifact_is_a_reproducible_input():
     assert artifact["comparison"]["records"] == records
 
 
-def test_v2_artifact_validates_when_companion_schema_is_installed():
+def test_artifact_validates_when_companion_schema_is_installed():
     pytest.importorskip("jsonschema")
-    schema = importlib.resources.files("pounce.examples").joinpath("flash_results_v2.schema.json")
+    schema = importlib.resources.files("pounce.examples").joinpath("flash_results_v3.schema.json")
     if not schema.is_file():
-        pytest.skip("requires companion POUNCE schema PR #972")
+        pytest.skip("requires companion POUNCE schema PR jkitchin/pounce#1282")
     records = [_failed_record(method) for method in ("gdp", "sos1", "scholtes")]
     artifact = augment_pounce_artifact(
         _v1_artifact(),
