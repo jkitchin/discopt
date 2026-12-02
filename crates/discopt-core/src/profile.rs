@@ -649,7 +649,7 @@ counters!(
     // `DISCOPT_LP_DUAL_DSE_EXACT_START`: non-logical DSE starts priced by exact
     // weights, and those left to Devex as near optimal.
     DualDseExactWeightStarts,
-    // `DISCOPT_LU_ENGINE=hfactor`: factorizations built by the `HFactor` port.
+    // `DISCOPT_LU_ENGINE` (default `hfactor`): factorizations built by the `HFactor` port.
     LuHFactorFactorizations,
     // `HFactor`-route solves that failed and were re-solved on feral, and those the
     // retry decided (`primal::engine_retry`).

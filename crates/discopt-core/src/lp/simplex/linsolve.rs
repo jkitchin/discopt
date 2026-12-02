@@ -146,9 +146,6 @@ pub(crate) fn hfactor_active() -> bool {
     hfactor_engine_enabled() && !HFACTOR_SUPPRESSED.get()
 }
 
-/// Run `f` with every factorization on this thread on feral (restoring the outer
-/// state): the failure-triggered retry of an `HFactor`-route solve
-/// (`primal::engine_retry`).
 /// Keep this thread's factorizations on feral from now on (tests whose measured
 /// trajectory or counts belong to feral; each test runs on its own thread).
 #[cfg(test)]
@@ -156,6 +153,9 @@ pub(crate) fn pin_feral_for_this_thread() {
     HFACTOR_SUPPRESSED.set(true);
 }
 
+/// Run `f` with every factorization on this thread on feral (restoring the outer
+/// state): the failure-triggered retry of an `HFactor`-route solve
+/// (`primal::engine_retry`).
 pub(crate) fn with_hfactor_suppressed<T>(f: impl FnOnce() -> T) -> T {
     let outer = HFACTOR_SUPPRESSED.replace(true);
     let out = f();
@@ -164,30 +164,27 @@ pub(crate) fn with_hfactor_suppressed<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// `DISCOPT_LU_ENGINE`: which factorization the simplex's `FeralLU` builds. Unset, empty
-/// or `feral` (the default): feral's sparse/dense LU. `hfactor`: discopt's port of HiGHS
-/// 1.15.1's `HFactor` (`crate::lp::hfactor`, bit-exact against HiGHS on its replays), for
-/// every factorization that is not in numeric-focus or singular-perturb mode (those stay
-/// on feral), with HiGHS's numerical-trouble check before each pivot and a
-/// failure-triggered retry on feral (`primal::engine_retry`). Garbage is refused.
+/// or `hfactor` (the default since 2026-12-02): discopt's port of HiGHS 1.15.1's `HFactor`
+/// (`crate::lp::hfactor`, bit-exact against HiGHS on its replays), for every
+/// factorization that is not in numeric-focus or singular-perturb mode (those stay on
+/// feral), with HiGHS's numerical-trouble check before each pivot and a
+/// failure-triggered retry on feral (`primal::engine_retry`). `feral`: feral's
+/// sparse/dense LU everywhere, the opt-out (kept so the default can be A/B'd).
+/// Garbage is refused.
 ///
-/// **Why `hfactor` is not the default, and what would change that.** It passes the §5
-/// panels (cert-clean on the MIPLIB population and the MINLP corpus, positive on MILP)
-/// and every crate, smoke-minus-one and adversarial test. The one exception is
-/// `test_sign_envelope[equality_at_jump]` (`sign(x) == 0` on `[-2, 2]`: the feasible set
-/// is the single point `x = 0`): feral's node LPs happen to return `x` as exactly `0.0`
-/// and the test certifies, the `HFactor` route's return `x` within rounding of 0, no
-/// candidate satisfies `sign(x) == 0`, and the solve ends `unknown` with a sound bound.
-/// Making it the default needs candidate generation that tries such a point snapped onto
-/// the discontinuity (sound: accepted only through the exact feasibility check), not a
-/// change to the factorization. Measurements on the `DISCOPT_LU_ENGINE` row of
-/// `docs/dev/flag-retirement-audit.md`.
+/// Graduated on the §5 panels (cert-clean on the MIPLIB population and the MINLP
+/// corpus, positive on MILP). The last blocker, `test_sign_envelope[equality_at_jump]`
+/// (feasible set the single point `x = 0`, which the `HFactor` route's split points
+/// missed by rounding), was a candidate-generation gap closed by trying the simplest
+/// point of a tight box (`solver._simplest_in_box`). Measurements on the
+/// `DISCOPT_LU_ENGINE` row of `docs/dev/flag-retirement-audit.md`.
 pub(crate) fn hfactor_engine_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LU_ENGINE") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" | "feral" => false,
-            "hfactor" => true,
+            "" | "hfactor" => true,
+            "feral" => false,
             other => panic!("DISCOPT_LU_ENGINE={other:?} is not recognized (feral|hfactor)"),
         },
     })

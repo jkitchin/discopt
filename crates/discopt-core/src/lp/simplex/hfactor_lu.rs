@@ -1,7 +1,7 @@
 //! The basis factorization through discopt's port of HiGHS's `HFactor`
 //! (`crate::lp::hfactor`), behind the slot-ordered interface the simplex uses
 //! (`FeralLU`'s `factorize_basis` / `ftran` / `btran` / `ftran_sparse` / `btran_sparse`
-//! / `update`). Selected by `DISCOPT_LU_ENGINE=hfactor` (default: feral); see
+//! / `update`). Selected by `DISCOPT_LU_ENGINE` (default `hfactor`; `feral` opts out); see
 //! `linsolve.rs` `hfactor_engine_enabled`.
 //!
 //! # The slot / row correspondence

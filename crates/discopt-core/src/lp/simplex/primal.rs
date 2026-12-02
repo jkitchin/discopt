@@ -63,7 +63,7 @@ pub fn solve_lp(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
 }
 
 /// Failure-triggered retry of an `HFactor`-route solve on feral
-/// (`DISCOPT_LU_ENGINE=hfactor`). When a primal entry's solve, after its own retries
+/// (the `DISCOPT_LU_ENGINE` default). When a primal entry's solve, after its own retries
 /// and the #2236 clean-up, still ends `Numerical` or `IterLimit`, the same entry is run
 /// again with every factorization on feral, and its answer replaces the failure only
 /// when it is decided. The retry goes through the same audits and certificates as any

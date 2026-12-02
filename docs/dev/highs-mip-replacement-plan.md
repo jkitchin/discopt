@@ -1285,3 +1285,15 @@ rounding-level edge, Optimal or Numerical depending on the update's solve path),
 engine-specific crate tests, and the Python smoke and adversarial suites under
 `=hfactor`.
 
+
+**The default flip (2026-12-02).** `bchoco06` is handled by the failure-triggered feral
+retry (`primal::engine_retry`); tests whose recorded trajectory belongs to feral pin it
+per thread. The last blocker was `test_sign_envelope[equality_at_jump]` (`sign(x) == 0`
+on `[-2, 2]`, feasible set `{0}`): under `hfactor` the Python tree's split points land at
+-1.1e-15 instead of 0, so its tight boxes are `[-1.1e-15, 9.5e-7]` and neither the
+relaxation point nor the descent vertex is 0. It is a candidate-generation gap, closed
+there: a tight node box also tries its simplest point (`solver._simplest_in_box`: 0 if
+the box holds it, else the multiple of the coarsest power of two it holds), accepted only
+through the same strict feasibility checks, so it can add an incumbent and cannot move a
+bound. The model then certifies on both engines (41 nodes `hfactor`, 79 `feral`).
+`DISCOPT_LU_ENGINE` now defaults to `hfactor`; `=feral` is the opt-out.
