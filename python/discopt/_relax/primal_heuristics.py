@@ -871,6 +871,17 @@ class _RowSubsetEvaluator:
     def evaluate_jacobian(self, x: np.ndarray) -> np.ndarray:
         return np.asarray(self._base.evaluate_jacobian(x), dtype=np.float64)[self._keep]
 
+    def evaluate_sparse_jacobian(self, x: np.ndarray):
+        # Defined here, not forwarded (#2387 review): ``__getattr__`` would return
+        # all ``m_full`` rows of ``base`` (with its ``sparse_jacobian_is_exact``),
+        # indexed in the full row space while this evaluator's rows are ``keep``.
+        import scipy.sparse as sp
+
+        J = self._base.evaluate_sparse_jacobian(x)
+        if not sp.issparse(J):
+            return np.asarray(J, dtype=np.float64)[self._keep]
+        return sp.csr_matrix(J)[self._keep]
+
     def _full_lambda(self, lambda_: np.ndarray) -> np.ndarray:
         full = np.zeros(self._m_full, dtype=np.float64)
         full[self._keep] = np.asarray(lambda_, dtype=np.float64).ravel()

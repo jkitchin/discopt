@@ -440,7 +440,7 @@ class TestWideBoxSolverIntegration:
         assert result.convex_fast_path is True
         assert abs(result.objective - (2.0 * (2.0**0.5) - 2.0)) <= 1.0e-4
 
-    def test_bilinear_feasibility_x_space_recognisers_do_not_over_accept(self):
+    def test_bilinear_feasibility_x_space_recognisers_do_not_over_accept(self, monkeypatch):
         """Negative control: the *x-space* structural recognisers must NOT
         promote a genuinely nonconvex bilinear constraint to convex.
 
@@ -456,6 +456,13 @@ class TestWideBoxSolverIntegration:
         ``convex_fast_path is True`` for that single-NLP global solve. To
         exercise the classic branch-and-bound path here we opt out with
         ``solver="bb"``.
+
+        It is also a rotated cone (``5 <= u*v`` with ``u, v >= 0``), which the
+        #2387 quadratic-cone detector rewrites to norm form before
+        classification; under ``solver="bb"`` that rewrite proves the model
+        convex and solves it as one NLP. That is correct, not an over-accept, so
+        the branch-and-bound arm below turns the detector off
+        (``DISCOPT_QUAD_CONE_DETECT=0``) and the cone arm is asserted separately.
         """
         m = Model("bilinear_solver_nonconvex")
         u = m.continuous("u", lb=0.1, ub=10.0)
@@ -471,8 +478,17 @@ class TestWideBoxSolverIntegration:
 
         # Classic branch-and-bound (opting out of the GP fast path): no x-space
         # convex shortcut is taken, and the global optimum is still found.
+        monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
         result = m.solve(time_limit=60.0, solver="bb")
         assert result.status == "optimal"
         assert result.convex_fast_path is False
         # Analytic optimum: u = v = sqrt(5), objective 2*sqrt(5) ≈ 4.472.
         assert abs(result.objective - (2.0 * (5.0**0.5))) <= 1.0e-4
+
+        # The cone arm (default): the rewritten model is proved convex and the
+        # single NLP reaches the same optimum.
+        monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT")
+        coned = m.solve(time_limit=60.0, solver="bb")
+        assert coned.status == "optimal"
+        assert coned.convex_fast_path is True
+        assert abs(coned.objective - (2.0 * (5.0**0.5))) <= 1.0e-4

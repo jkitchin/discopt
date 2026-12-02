@@ -14,6 +14,8 @@ import os
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 os.environ.setdefault("JAX_ENABLE_X64", "1")
 
+import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt.callbacks import CutResult
 from discopt.modeling.core import Model
@@ -102,10 +104,20 @@ def test_lazy_constraints_on_spatial_batch_loop():
     assert res.x["b"] == pytest.approx(1.0, abs=1e-5)
 
 
-def test_incumbent_callback_veto_on_spatial_batch_loop():
+@pytest.mark.parametrize("cone_detect", [None, "0"], ids=["default", "written_form"])
+def test_incumbent_callback_veto_on_spatial_batch_loop(monkeypatch, cone_detect):
     # Regression probe for #740 (fixed on main): a vetoed incumbent must never
     # be returned, whatever path found it.
     # Vetoing every b=0 incumbent forces the accepted optimum to b=1.
+    # ``written_form`` keeps the nonconvex spatial loop, which branches past a
+    # vetoed point. ``default``: since #2387 ``x * y >= 1`` on this nonnegative
+    # box is a proven rotated cone, so the model is certified convex and its
+    # root point is integral. Vetoing it used to fathom the whole tree (status
+    # ``unknown``); a vetoed node with an unfixed integer is now split on it.
+    if cone_detect is None:
+        monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", cone_detect)
     m, x, y, b = _bilinear_binary_model()
     vetoed = []
 
@@ -120,6 +132,53 @@ def test_incumbent_callback_veto_on_spatial_batch_loop():
     assert res.status in ("optimal", "feasible")
     assert res.x["b"] == pytest.approx(1.0, abs=1e-5)
     assert res.objective == pytest.approx(4.0, abs=1e-4)
+
+
+def test_veto_of_an_integral_convex_root_branches_instead_of_fathoming():
+    # #2387 review. Convex as written, so B&B fathoms an integral NLP point: the
+    # root's point has b=0 and is vetoed. The bare veto used to sentinel the
+    # root, the tree drained and the solve reported ``unknown`` with no point,
+    # although b=1 holds acceptable points. A vetoed node with an unfixed
+    # integer is now split on it: the b=0 child is vetoed again (non-rigorously
+    # fathomed, so no certificate), and the b=1 child yields 4 - sqrt(2) + 2.
+    m = dm.Model("veto_convex_root")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.continuous("y", lb=0, ub=4)
+    b = m.binary("b")
+    m.subject_to((x - 2) ** 2 + (y - 2) ** 2 <= 1.0)
+    m.subject_to(x + y <= 3.5 + b)
+    m.minimize(x + y + 2 * b)
+    vetoed = []
+
+    def incumbent_cb(ctx, model, sol):
+        if sol["b"] < 0.5:
+            vetoed.append(dict(sol))
+            return False
+        return True
+
+    res = m.solve(incumbent_callback=incumbent_cb, time_limit=120.0)
+    assert vetoed, "incumbent callback must be consulted"
+    assert res.status == "feasible"  # the b=0 region was vetoed, never proved empty
+    assert not res.gap_certified
+    assert res.x["b"] == pytest.approx(1.0, abs=1e-5)
+    assert res.objective == pytest.approx(6.0 - 2.0**0.5, abs=1e-4)
+
+
+def test_veto_split_column_picks_an_unfixed_integer_and_covers_the_box():
+    from discopt.solver import _veto_split_column
+
+    # Columns 1 (fixed) and 2 (free) are integers; 0 is continuous.
+    sol = np.array([0.3, 2.0, 3.0])
+    lb = np.array([0.0, 2.0, 0.0])
+    ub = np.array([1.0, 2.0, 3.0])
+    # v = 3 is the top of the box, so the hint goes below it: x <= 2 / x >= 3.
+    assert _veto_split_column(sol, lb, ub, [1], [2]) == (2, 2.5)
+    lb2 = lb.copy()
+    lb2[2] = 3.0
+    assert _veto_split_column(sol, lb2, ub, [1], [2]) is None  # every integer fixed
+    inf = np.array([0.0, -np.inf, 0.0])
+    got = _veto_split_column(np.array([0.0, -4.0, 0.0]), inf, ub, [1], [1])
+    assert got == (1, -3.5)
 
 
 def test_incumbent_callback_exception_refuses_the_result():

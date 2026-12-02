@@ -327,10 +327,26 @@ def test_the_race_runs_on_an_adopted_instance(monkeypatch):
     """§6: the guard test above must not pass because the race never runs at all."""
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
+    # #2387: prob02/prob03 have rotated-cone rows; with the generic cone
+    # detector on they certify convex and are routed to the MIP-NLP family
+    # (measured: both optimal and certified, prob02 0.020 s vs 0.115 s), so the
+    # race never runs. The race is what is tested: keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     calls = _spy_race(monkeypatch)
     r = _nl("prob03").solve(time_limit=60.0)
     assert r.status == "optimal" and r.gap_certified
     assert calls == [1]
+
+
+@pytest.mark.parametrize("name,opt", [("prob02", 112235.0), ("prob03", 10.0)])
+def test_the_cone_rows_certify_on_the_default_path(name, opt, monkeypatch):
+    """The default-path companion of the pinned tests (#2387 review): with the
+    generic cone detector on, prob02/prob03 leave the race for the convex route,
+    and must still certify their known optima (minlplib.solu)."""
+    monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)
+    r = _nl(name).solve(time_limit=60.0)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(opt, rel=1e-6)
 
 
 # --------------------------------------------------------------------------
@@ -391,6 +407,11 @@ def test_bound_neutral_where_the_lift_certifies_in_its_slice(name, premise_requi
     Where it did not hold, the race ran on into its other arms and only the
     certificate is owed, not the legacy tree.
     """
+    # #2387: prob02/prob03 have rotated-cone rows; with the generic cone
+    # detector on they certify convex and are routed to the MIP-NLP family
+    # (measured: both optimal and certified, prob02 0.020 s vs 0.115 s), so the
+    # race never runs. The race is what is tested: keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.setenv("DISCOPT_IPX_RACE", "0")
     legacy = _nl(name).solve(time_limit=60.0)

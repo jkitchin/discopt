@@ -15,6 +15,7 @@ deduplication, aging, and purging of inactive cuts.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -457,12 +458,49 @@ def generate_oa_cuts_from_evaluator(
     ).cuts
 
 
+def jacobian_row_reader(evaluator, x: np.ndarray):
+    """``k -> dense gradient row k`` of ``evaluator``'s Jacobian at ``x``.
+
+    Reads rows from :meth:`evaluate_sparse_jacobian` when the evaluator declares
+    ``sparse_jacobian_is_exact`` (its sparse Jacobian carries exactly the dense
+    one's values, as the tape's does: both sum the same COO entries) and it returns
+    a scipy sparse matrix, so a caller that wants a few rows does not pay for the
+    dense ``(m, n)`` scatter. An evaluator without the declaration (the legacy JAX
+    one computes its sparse Jacobian by compressed JVPs, a different numeric path)
+    is read densely, so its cuts are unchanged. Measured
+    (#2387): on squfl030-100persp (6100 x 6400) the dense scatter was 312 MB per
+    call and 29 s of an 86 s solve, called once per OA support point. Falls back
+    to :meth:`evaluate_jacobian` otherwise.
+    """
+    import scipy.sparse as sp
+
+    sparse = getattr(evaluator, "evaluate_sparse_jacobian", None)
+    if sparse is not None and getattr(evaluator, "sparse_jacobian_is_exact", False) is True:
+        jac_s = sparse(x)
+        if sp.issparse(jac_s):
+            csr = jac_s.tocsr()
+            csr.sum_duplicates()
+            n = csr.shape[1]
+            indptr, indices, data = csr.indptr, csr.indices, csr.data
+
+            def row(k: int) -> np.ndarray:
+                out = np.zeros(n, dtype=np.float64)
+                s, e = indptr[k], indptr[k + 1]
+                out[indices[s:e]] = data[s:e]
+                return out
+
+            return row
+    jac = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+    return lambda k: jac[k, :]
+
+
 def generate_oa_cuts_from_evaluator_report(
     evaluator,
     x_sol: np.ndarray,
     constraint_senses: Optional[list[str]] = None,
     convex_mask: Optional[list[bool]] = None,
     skip_reasons: Optional[list[Optional[str]]] = None,
+    rows: Optional[Sequence[int]] = None,
 ) -> OACutGenerationReport:
     """Generate direct evaluator OA cuts and record intentionally skipped rows.
 
@@ -475,6 +513,9 @@ def generate_oa_cuts_from_evaluator_report(
     skipped with :data:`NON_FINITE_LINEARIZATION` (#1491). A caller that knows the
     row is convex over a box may replace it with tangents at
     :func:`interior_support_points`.
+
+    ``rows`` restricts the work to those row indices: other rows are neither cut
+    nor reported. ``None`` (the default) considers every row.
     """
     m = evaluator.n_constraints
     if m == 0:
@@ -490,22 +531,22 @@ def generate_oa_cuts_from_evaluator_report(
         )
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
-    jac = evaluator.evaluate_jacobian(x_sol)
+    jac_row = jacobian_row_reader(evaluator, x_sol)
 
     if constraint_senses is None:
         constraint_senses = ["<="] * m
 
     cuts = []
     skipped = []
-    rows: list[int] = []
-    for k in range(m):
+    cut_rows: list[int] = []
+    for k in range(m) if rows is None else rows:
         if convex_mask is not None and not convex_mask[k]:
             reason = "not_certified_convex"
             if skip_reasons is not None and skip_reasons[k] is not None:
                 reason = str(skip_reasons[k])
             skipped.append(OACutSkip(constraint_index=k, reason=reason))
             continue
-        grad_k = jac[k, :]
+        grad_k = jac_row(k)
         g_k = float(cons_vals[k])
         sense = constraint_senses[k]
         if not linearization_is_finite(grad_k, g_k, x_sol):
@@ -513,9 +554,9 @@ def generate_oa_cuts_from_evaluator_report(
             continue
         cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
         cuts.append(cut)
-        rows.append(k)
+        cut_rows.append(k)
 
-    return OACutGenerationReport(cuts=cuts, skipped=skipped, rows=tuple(rows))
+    return OACutGenerationReport(cuts=cuts, skipped=skipped, rows=tuple(cut_rows))
 
 
 QuadraticPolynomial = dict[tuple[int, ...], float]

@@ -78,6 +78,11 @@ def test_one_hot_search_has_nothing_to_flip(pin):
 
 @pytest.mark.parametrize("pin", ["row", "bound"])
 def test_a_pinned_model_costs_few_sub_nlps(pin, monkeypatch):
+    # The premise is a nonconvex model on the spatial tree, where the sub-NLP
+    # heuristics run. Since #2387 ``x * y >= 3`` on this nonnegative box is a
+    # proven rotated cone: the model certifies convex and is routed to the
+    # MIP-NLP family, which runs no sub-NLP heuristic. Keep the written form.
+    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
     calls = []
     real = ph.subnlp
     monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1) or real(*a, **k))
@@ -87,6 +92,18 @@ def test_a_pinned_model_costs_few_sub_nlps(pin, monkeypatch):
     assert r.status == "optimal" and r.objective == pytest.approx(4.6, abs=1e-6)
     assert calls, "the probe never saw a sub-NLP"
     assert len(calls) <= 20, f"{len(calls)} sub-NLPs (101 / 80 before the fix)"
+
+
+@pytest.mark.parametrize("pin", ["row", "bound"])
+def test_a_pinned_model_on_the_default_path_certifies(pin, monkeypatch):
+    # The default-path companion of the test above (#2387 review): with the cone
+    # detector on, the same model must still certify the same optimum.
+    monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r = _pinned(pin).solve(time_limit=60)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(4.6, abs=1e-6)
 
 
 def test_local_search_respects_the_callers_box(monkeypatch):

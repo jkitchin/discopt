@@ -475,9 +475,9 @@ def test_solve_hands_the_pass_its_presolve_gate(monkeypatch):
     seen = []
     real = soc.rewrite_squared_soc_rows
 
-    def spy(model, deadline=None):
+    def spy(model, deadline=None, **kw):
         seen.append(deadline)
-        return real(model, deadline)
+        return real(model, deadline, **kw)
 
     monkeypatch.setattr(soc, "rewrite_squared_soc_rows", spy)
     r = _issue_model("squared").solve(time_limit=30)

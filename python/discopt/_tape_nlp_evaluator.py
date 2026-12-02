@@ -282,6 +282,11 @@ class TapeNLPEvaluator:
     * a MAXIMIZE objective is negated, so every caller minimizes.
     """
 
+    #: ``evaluate_sparse_jacobian`` is exactly ``evaluate_jacobian`` (same values,
+    #: duplicates summed), so :func:`~discopt._relax.cutting_planes.jacobian_row_reader`
+    #: may read rows from it without changing any cut (#2387).
+    sparse_jacobian_is_exact = True
+
     #: Layer bucket for :mod:`discopt._timing` (issue #74). A derivative callback
     #: on this evaluator spends its time inside POUNCE's Rust tape evaluation, so
     #: it belongs to ``rust`` -- not ``jax``, which is a subset of *Python* time

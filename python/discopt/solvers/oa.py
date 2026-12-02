@@ -427,31 +427,46 @@ def _float_tuple(values) -> tuple[float, ...]:
     return tuple(np.asarray(values, dtype=np.float64).reshape(-1).tolist())
 
 
-def _row_violation(
-    coeffs: tuple[float, ...],
-    rhs: float,
-    supporting_point: Optional[tuple[float, ...]],
-) -> Optional[float]:
-    if supporting_point is None or len(supporting_point) != len(coeffs):
-        return None
-    lhs = float(np.dot(np.asarray(coeffs, dtype=np.float64), np.asarray(supporting_point)))
-    return max(0.0, lhs - float(rhs))
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MIPNLPCutRecord:
-    """Structured provenance for one generated MIP-NLP master cut."""
+    """Structured provenance for one generated MIP-NLP master cut.
+
+    The row is kept by its nonzeros (``coef_idx``/``coef_val`` over ``width``
+    columns) and the supporting point as an array (#2387). Until then both were
+    tuples of Python floats over the full master width: on squfl030-100persp
+    (6400 columns, ~7400 support cuts) that is ~95 M float objects for rows with
+    3-4 nonzeros each. :attr:`coefficients` and :attr:`supporting_point` still
+    return the dense tuples, built on demand, and :attr:`dedup_key` compares equal
+    exactly when the dense ``(coefficients, rhs)`` keys did: the same width, the
+    same nonzero columns and values (a ``-0.0`` entry is a zero in both).
+    """
 
     source: str
     global_valid: bool
     local_valid: bool
-    supporting_point: Optional[tuple[float, ...]]
+    point: Optional[np.ndarray]
     violation: Optional[float]
     constraint_id: Optional[int]
     objective_id: Optional[str]
-    coefficients: tuple[float, ...]
+    coef_idx: np.ndarray
+    coef_val: np.ndarray
+    width: int
     rhs: float
-    dedup_key: tuple[tuple[float, ...], float]
+    dedup_key: tuple
+
+    @property
+    def coefficients(self) -> tuple[float, ...]:
+        """The row as a dense tuple of Python floats (built on demand)."""
+        return _float_tuple(self.row().toarray())
+
+    @property
+    def supporting_point(self) -> Optional[tuple[float, ...]]:
+        """The supporting point as a tuple of Python floats, or ``None``."""
+        return None if self.point is None else _float_tuple(self.point)
+
+    def row(self) -> "_SparseRow":
+        """The row as a :class:`_SparseRow` (no densification)."""
+        return _SparseRow(self.coef_idx, self.coef_val, self.width)
 
     @classmethod
     def from_row(
@@ -467,25 +482,37 @@ class MIPNLPCutRecord:
         constraint_id: Optional[int] = None,
         objective_id: Optional[str] = None,
     ) -> "MIPNLPCutRecord":
-        coeff_tuple = _float_tuple(coeffs)
+        cols, vals, width = _row_nonzeros(coeffs)
+        cols = np.array(cols, dtype=np.intp, copy=True)
+        vals = np.array(vals, dtype=np.float64, copy=True)
         rhs_float = float(rhs)
-        point_tuple = None if supporting_point is None else _float_tuple(supporting_point)
-        violation_float = (
-            _row_violation(coeff_tuple, rhs_float, point_tuple)
-            if violation is None
-            else float(violation)
+        point = (
+            None
+            if supporting_point is None
+            else np.array(supporting_point, dtype=np.float64, copy=True).reshape(-1)
         )
+        if violation is not None:
+            violation_float: Optional[float] = float(violation)
+        elif point is None or point.size != width:
+            violation_float = None
+        else:
+            # The dense dot, as before, so the value is bit-identical.
+            dense = np.zeros(width, dtype=np.float64)
+            dense[cols] = vals
+            violation_float = max(0.0, float(np.dot(dense, point)) - rhs_float)
         return cls(
             source=str(source),
             global_valid=bool(global_valid),
             local_valid=bool(local_valid),
-            supporting_point=point_tuple,
+            point=point,
             violation=violation_float,
             constraint_id=constraint_id,
             objective_id=objective_id,
-            coefficients=coeff_tuple,
+            coef_idx=cols,
+            coef_val=vals,
+            width=int(width),
             rhs=rhs_float,
-            dedup_key=(coeff_tuple, rhs_float),
+            dedup_key=(int(width), _float_tuple(cols), _float_tuple(vals), rhs_float),
         )
 
 
@@ -494,7 +521,7 @@ class MIPNLPCutProvenance:
     """Deduplicated provenance ledger for MIP-NLP master cuts."""
 
     records: list[MIPNLPCutRecord] = field(default_factory=list)
-    _dedup_keys: set[tuple[tuple[float, ...], float]] = field(default_factory=set)
+    _dedup_keys: set[tuple] = field(default_factory=set)
 
     def add(self, record: MIPNLPCutRecord) -> bool:
         if record.dedup_key in self._dedup_keys:
@@ -1953,6 +1980,19 @@ class _RowEquilibratedEvaluator:
             return J.multiply(self._s[:, None]).tocsr()
         return self._s[:, None] * np.asarray(J, dtype=np.float64)
 
+    def evaluate_sparse_jacobian(self, x):
+        # Defined here, not forwarded (#2387 review): ``__getattr__`` would hand out
+        # the inner evaluator's UNSCALED rows, and ``sparse_jacobian_is_exact`` with
+        # them, so a reader pairing them with :meth:`evaluate_constraints` mixes
+        # scaled values with unscaled gradients. Same per-entry product as
+        # :meth:`evaluate_jacobian`, so the declaration still holds.
+        import scipy.sparse as sp
+
+        J = self._ev.evaluate_sparse_jacobian(x)
+        if not sp.issparse(J):
+            return self._s[:, None] * np.asarray(J, dtype=np.float64)
+        return sp.csr_matrix(J).multiply(self._s[:, None]).tocsr()
+
     def evaluate_jacobian_values(self, x):
         if self._jac_rows is None:
             self._jac_rows = np.asarray(self._ev.jacobian_structure()[0], dtype=np.int64)
@@ -3266,7 +3306,13 @@ def _append_master_cut(
     constraint_id: Optional[int] = None,
     objective_id: Optional[str] = None,
 ):
-    """Append a master cut and optional slack-relaxability metadata."""
+    """Append a master cut and optional slack-relaxability metadata.
+
+    The row is stored as a :class:`_SparseRow` (#2387): the master builders read
+    its nonzeros, which are exactly the dense row's, and every other reader sees
+    the same values through ``__array__``/``__len__``.
+    """
+    coeffs = coeffs if isinstance(coeffs, _SparseRow) else _SparseRow.from_dense(coeffs)
     oa_A_rows.append(coeffs)
     oa_b_rows.append(rhs)
     if oa_cut_relaxable is not None:
@@ -3818,8 +3864,14 @@ def _add_oa_cuts(
     cut_provenance: Optional[MIPNLPCutProvenance] = None,
     constraint_source: str = "oa",
     objective_source: str = "objective",
+    rows=None,
 ):
     """Generate OA cuts at x_star and append to cut lists.
+
+    ``rows`` restricts the constraint rows considered (see
+    :func:`~discopt._relax.cutting_planes.generate_oa_cuts_from_evaluator_report`);
+    a caller that masks all but one row passes it so the call costs O(1) rows, not
+    O(m) (#2387).
 
     Constraint cuts have length n_vars.
     Objective cuts (when nonlinear) have length n_vars+1, with the last
@@ -3848,6 +3900,7 @@ def _add_oa_cuts(
             x_star,
             constraint_senses=constraint_senses,
             convex_mask=constraint_convex_mask,
+            rows=rows,
         )
         emitted = [(k, cut, x_star) for k, cut in zip(report.rows, report.cuts, strict=True)]
         # #1491: a CONVEX row with no tangent at x_star (infinite slope) gets the
@@ -3870,6 +3923,7 @@ def _add_oa_cuts(
                     p,
                     constraint_senses=constraint_senses,
                     convex_mask=constraint_convex_mask,
+                    rows=sorted(refused),
                 )
                 emitted.extend(
                     (k, cut, p) for k, cut in zip(fan.rows, fan.cuts, strict=True) if k in refused
@@ -5128,9 +5182,9 @@ def _solve_master_milp(
 
 def _global_valid_master_cut_rows(
     cut_provenance: MIPNLPCutProvenance,
-) -> tuple[list[np.ndarray], list[float], int, int]:
+) -> tuple[list[Any], list[float], int, int]:
     """Return globally valid provenance rows for the certified-bound master."""
-    rows: list[np.ndarray] = []
+    rows: list[Any] = []
     rhs: list[float] = []
     local_excluded = 0
     integer_excluded = 0
@@ -5141,8 +5195,7 @@ def _global_valid_master_cut_rows(
         if record.source == "integer":
             integer_excluded += 1
             continue
-        coeffs = np.asarray(record.coefficients, dtype=np.float64)
-        rows.append(coeffs)
+        rows.append(record.row())
         rhs.append(float(record.rhs))
     return rows, rhs, local_excluded, integer_excluded
 
@@ -6545,6 +6598,80 @@ def _oa_support_cuts_enabled() -> bool:
     )
 
 
+def _oa_support_integer_slice_enabled() -> bool:
+    """#2387: ``DISCOPT_OA_SUPPORT_INTEGER_SLICE`` -- skip the support-point probe on
+    a row whose *nonlinear* part holds an integer column (a perspective row) unless
+    an integer column also enters it linearly.
+
+    **Mechanism.** The support rows earn their place through the master's
+    propagation of a fixed integer column (:func:`_oa_support_cuts_enabled`): on a
+    big-M row ``g(x) + M y <= M + 1`` the probe's slice is ``y = 1`` and its tangents
+    bound ``x`` there. Every probed p_ball row has that shape (one integer column,
+    linear; 50/50 rows on 10b_5p_4d_m, 100/100 on 20b_5p_2d_m). A row with no
+    integer linear column has no such slice: its tangents sit at the extremes of
+    the box, which bounds those columns already, and they buy nothing to propagate.
+    On the perspective models (squfl*persp) all 1,200 rows of squfl015-080persp
+    hold their binary *inside* the nonlinear part, and the probe cost 2.6 s and
+    3,600 master rows there (13.0 s solve vs 7.8 s with ``DISCOPT_OA_SUPPORT_CUTS=0``);
+    on squfl030-100persp, 7,422 rows from a 12 s probe cost the route its
+    certificate (certified in 21.5 s without them).
+
+    **Rows with no integer column are still probed.** A first version of this rule
+    skipped every row without an integer linear column; the panel showed that
+    wrong on m6, whose 12 OA rows are continuous hyperbolas ``14/x0 <= x6``: their
+    tangents give the master an outer approximation it has no other row for, and
+    skipping them took m6 from 2232 to 6090 nodes (deterministic, 3 repeats). The
+    support rows therefore help through two mechanisms -- the fixed-integer slice,
+    and an up-front outer approximation of a continuous curve -- and only the
+    perspective row, binary inside the curve, has neither.
+
+    **Soundness.** Only which rows are probed changes; every row that is added is
+    the same certified-convex tangent as before, so fewer rows can only weaken the
+    master, never cut a feasible point.
+
+    **Graduated default-ON 2026-11-29** (CLAUDE.md section 5, measurably helpful).
+    Panel: 112 instances (the 102 the OA route takes in the in-repo corpus plus 10
+    squfl*persp), 60 s, flag ON vs OFF interleaved, every incumbent re-verified on a
+    fresh model; the rule fires on 18. Bar 1: 672 executed checks, 0 problems; no
+    certificate lost. Bar 2: certified gained squfl030-100persp and
+    squfl040-080persp; nodes over the both-certified instances 92,068 -> 91,690;
+    total wall 558.9 -> 494.7 s; p_ball unchanged (the rule never fires there).
+    ``=0`` restores probing every row.
+
+    **Correction (same day, PR #2391 CI).** The rule as first written skipped a
+    row *before* sampling it, so a skipped row also missed step 5's refutation,
+    the route's guard against a false convexity certificate (#2021). On the
+    #1673 B4 model under a forced false certificate, that turned the default
+    route's answer into a false ``infeasible``. The panel above did not catch
+    this: no in-repo certificate is false. A skipped row is now still sampled
+    for the refutation and only its support rows are dropped. The panel's wall
+    figures included the saved probe time and are therefore retracted. Re-measured
+    at 60 s on this commit (skip-and-refute vs the first version):
+    squfl015-080persp 11.0 vs 8.6 s; squfl030-100persp 33.9 vs 23.9 s, still
+    certified; squfl040-080persp *uncertified* at 60 s vs certified in 30.1 s,
+    because the probe now takes 10 s of its budget. Against ``=0`` on this
+    commit, the rule still helps through fewer master rows: squfl015-080persp
+    11.0 vs 13.1 s, 14 vs 18 nodes; squfl010-040persp 1.31 vs 1.47 s.
+
+    **Exemption.** The refutation guards against a false *certificate*. A row that
+    is ``sqrt(sum w_i a_i**2 + c0) - t <= r`` with affine ``a_i`` and ``t`` is convex
+    by its syntax, with no certificate involved (:func:`_is_norm_of_affine_row`).
+    Such a skipped row is therefore not sampled (``oa/support_refutation_exempt``).
+    Both #2387 cone rewrites emit that form: 458 of 458 rewritten rows on
+    sssd08-04persp, ndcc12persp and squfl010-040persp are recognised. Their 46
+    ``reduced`` rows are not in that form and are still sampled. At 60 s with the
+    exemption: squfl015-080persp 8.7 s; squfl030-100persp certified, 24.1 s;
+    squfl040-080persp certified, 30.1 s. Nodes and objectives match the first
+    version, and the #1673 B4 refutation still fires.
+    """
+    return os.environ.get("DISCOPT_OA_SUPPORT_INTEGER_SLICE", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 #: The most nonlinear variables a row may have for ``_support_points_for_rows`` to
 #: probe it: the probe costs two bisections per variable, so a dense row would
 #: buy little per evaluation. A numeric knob, not a gate.
@@ -6568,6 +6695,12 @@ class _SupportPointReport:
 
     rows_probed: int = 0
     rows_skipped_dense: int = 0
+    #: Rows left unprobed because no integer column enters them linearly
+    #: (:func:`_oa_support_integer_slice_enabled`, #2387).
+    rows_skipped_no_integer_slice: int = 0
+    #: Of those, rows not sampled for the refutation either, because
+    #: :func:`_is_norm_of_affine_row` proves them convex from their syntax.
+    rows_refutation_exempt: int = 0
     #: Rows whose tightest slice (linear columns at their binding bounds) has no
     #: feasible point: the one tangent at the slice minimiser is an implied bound
     #: on those linear columns.
@@ -6610,6 +6743,114 @@ def _tangent_refutes_convexity(
     return bool(np.any(excess > _SUPPORT_REFUTE_RTOL * scale))
 
 
+def _is_norm_of_affine_row(c) -> bool:
+    """Whether ``c`` is, *syntactically*, ``sqrt(sum_i w_i a_i(x)**2 + c0) - t(x) <= r``
+    with every ``w_i > 0``, ``c0 >= 0`` and ``a_i``, ``t`` of polynomial degree <= 1.
+
+    Such a row is ``||(sqrt(w_i) a_i, sqrt(c0))||_2 <= t + r``: a Euclidean norm of an
+    affine map minus an affine form, convex by construction. This decides it from the
+    expression alone, with no curvature certificate: the polynomial degree
+    (:func:`discopt.modeling.core._expression_degree`), structural equality of a
+    product's factors, and the signs of literal constants. That is what lets the
+    support probe exempt such a row from its false-certificate refutation (#2021):
+    the refutation guards against a wrong *certificate*, and this verdict does not
+    use one. It is the form both #2387 cone rewrites emit
+    (``soc_rewrite._norm_form_row``, ``quadratic_cone``). Anything else, including
+    an equivalent row written differently, returns ``False`` and stays checked.
+    """
+    from discopt._relax.convexity.patterns import _expr_struct_eq
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        FunctionCall,
+        _expression_degree,
+    )
+
+    def scalar(e) -> bool:
+        return getattr(e, "shape", ()) in ((), (1,))
+
+    def literal(e) -> Optional[float]:
+        if isinstance(e, Constant):
+            v = np.asarray(e.value)
+            if v.size == 1:
+                f = float(v.reshape(-1)[0])
+                return f if math.isfinite(f) else None
+        return None
+
+    def affine(e) -> bool:
+        return scalar(e) and _expression_degree(e) <= 1
+
+    def weighted_square(e) -> bool:
+        w = 1.0
+        while isinstance(e, BinaryOp) and e.op == "*":
+            k = literal(e.left)
+            if k is None:
+                break
+            w *= k
+            e = e.right
+        if not (w > 0.0 and math.isfinite(w)) or not isinstance(e, BinaryOp):
+            return False
+        if e.op == "**":
+            p = literal(e.right)
+            return p == 2.0 and affine(e.left)
+        if e.op == "*":
+            return _expr_struct_eq(e.left, e.right) and affine(e.left)
+        return False
+
+    if getattr(c, "sense", None) != "<=" or not scalar(c.body):
+        return False
+    body = c.body
+    # ``lhs <= rhs`` is stored as ``lhs - rhs``: peel literal constants off the
+    # right (a constant shifts ``r`` and keeps the row's curvature).
+    while isinstance(body, BinaryOp) and body.op in ("+", "-") and literal(body.right) is not None:
+        body = body.left
+    if not (isinstance(body, BinaryOp) and body.op == "-"):
+        return False
+    root, t = body.left, body.right
+    if not (isinstance(root, FunctionCall) and root.func_name == "sqrt" and len(root.args) == 1):
+        return False
+    if not affine(t):
+        return False
+    stack = [root.args[0]]
+    n_squares = 0
+    while stack:
+        e = stack.pop()
+        if isinstance(e, BinaryOp) and e.op == "+":
+            stack.extend((e.left, e.right))
+            continue
+        v = literal(e)
+        if v is not None:
+            if v < 0.0:
+                return False
+            continue
+        if not weighted_square(e):
+            return False
+        n_squares += 1
+    return n_squares > 0
+
+
+def _norm_of_affine_row_mask(evaluator, n_rows: int) -> Optional[np.ndarray]:
+    """Per evaluator row, :func:`_is_norm_of_affine_row` of its source constraint.
+
+    Read through the evaluator's own row map (#1297: a vector constraint is several
+    rows); only a one-row constraint can be marked. ``None`` when the evaluator has
+    no row map or its rows do not add up to ``n_rows``: then no row is exempt.
+    A row-equilibrating wrapper scales rows by positive factors, which keeps a
+    convex row convex, so its forwarded map is still the right one.
+    """
+    row_map = getattr(evaluator, "constraint_row_map", None)
+    if row_map is None:
+        return None
+    entries = row_map()
+    if not entries or entries[-1][1] != n_rows:
+        return None
+    mask = np.zeros(n_rows, dtype=bool)
+    for start, stop, con in entries:
+        if stop - start == 1 and _is_norm_of_affine_row(con):
+            mask[start] = True
+    return mask
+
+
 def _support_points_for_rows(
     evaluator,
     lb: np.ndarray,
@@ -6621,6 +6862,8 @@ def _support_points_for_rows(
     work: WorkBudget,
     max_nonlinear_vars: int = _OA_SUPPORT_MAX_NONLINEAR_VARS,
     report: Optional[_SupportPointReport] = None,
+    integer_slice_mask: Optional[np.ndarray] = None,
+    structurally_convex_rows: Optional[np.ndarray] = None,
 ) -> list[tuple[int, np.ndarray]]:
     """Boundary points of each eligible ``<=`` row at the extremes of its nonlinear
     variables, for :func:`_add_oa_cuts` to take tangents at.
@@ -6655,8 +6898,23 @@ def _support_points_for_rows(
     Rows with more than ``max_nonlinear_vars`` nonlinear columns are skipped, and
     the whole probe stops once ``work`` is exhausted: its evaluation count
     (deterministic, #912) or the caller's deadline as a backstop.
+
+    With ``integer_slice_mask`` (a boolean per column), a row whose nonlinear
+    columns include a marked one is probed only when one of its *linear* columns is
+    marked and has a finite bound on its tightening side: the step 2 slice is then
+    the fixed-integer slice the master propagates. Rows with no marked nonlinear
+    column are probed as before (:func:`_oa_support_integer_slice_enabled`). Rows
+    skipped this way are counted in ``report.rows_skipped_no_integer_slice`` and
+    add no points, but are still sampled for step 5: the refutation is the route's
+    guard against a false certificate, so the skip saves master rows, not the check.
+    The one exception is a skipped row marked in ``structurally_convex_rows``
+    (:func:`_is_norm_of_affine_row`: convex by its syntax, with no certificate for
+    the refutation to catch). It is not sampled at all and is counted in
+    ``report.rows_refutation_exempt``.
     """
     from scipy.optimize import minimize
+
+    from discopt._relax.cutting_planes import jacobian_row_reader
 
     t0 = time.perf_counter()
     rep = report if report is not None else _SupportPointReport()
@@ -6673,11 +6931,11 @@ def _support_points_for_rows(
     hi_box = np.where(np.isfinite(ub), ub, np.maximum(lb, 0.0) + 1.0)
     p1 = lo_box + rng.random(n) * (hi_box - lo_box)
     p2 = lo_box + rng.random(n) * (hi_box - lo_box)
-    jac1 = np.asarray(evaluator.evaluate_jacobian(p1), dtype=np.float64)
-    jac2 = np.asarray(evaluator.evaluate_jacobian(p2), dtype=np.float64)
+    # Rows of the two Jacobians are read one at a time (#2387): the dense m x n
+    # pair was 2 x 312 MB on squfl030-100persp. Each row equals the dense row.
+    jac1_row = jacobian_row_reader(evaluator, p1)
+    jac2_row = jacobian_row_reader(evaluator, p2)
     work.charge(_SUPPORT_EVAL, 2)
-    nonlinear = ~np.isclose(jac1, jac2, rtol=1e-9, atol=1e-12)
-    linear = (~nonlinear) & (jac1 != 0.0)
     x_base = np.asarray(x_base, dtype=np.float64)
 
     def value_at(z: np.ndarray, k: int) -> float:
@@ -6692,7 +6950,7 @@ def _support_points_for_rows(
         for zz in points:
             work.charge(_SUPPORT_EVAL, 2)
             g_p = float(evaluator.evaluate_constraints(zz)[k])
-            grad_p = np.asarray(evaluator.evaluate_jacobian(zz), dtype=np.float64)[k, cols]
+            grad_p = jacobian_row_reader(evaluator, zz)(k)[cols]
             if _tangent_refutes_convexity(g_p, grad_p, zz[cols], qs, g_qs):
                 return True
         return False
@@ -6705,21 +6963,45 @@ def _support_points_for_rows(
             continue
         if constraint_senses[k] != "<=":
             continue
-        cols = np.flatnonzero(nonlinear[k])
+        jac1_k = np.asarray(jac1_row(k), dtype=np.float64)
+        nonlinear_k = ~np.isclose(jac1_k, jac2_row(k), rtol=1e-9, atol=1e-12)
+        cols = np.flatnonzero(nonlinear_k)
         if cols.size == 0:
             continue
         if cols.size > max_nonlinear_vars:
             rep.rows_skipped_dense += 1
             continue
-        rep.rows_probed += 1
+        # A row whose nonlinear part holds no integer column (m6's ``14/x0 <= x6``)
+        # is always probed: its tangents outer-approximate a continuous curve the
+        # master has no other row for (m6: 2232 -> 6090 nodes when skipped).
+        # A row the slice rule skips adds no support rows, but it is still probed
+        # for step 5: the refutation is the route's guard against a false
+        # convexity certificate (#2021), and skipping it let the #1673 B4 model's
+        # false certificate turn into a false ``infeasible`` (PR #2391 CI).
+        refute_only = False
+        if integer_slice_mask is not None and bool(np.any(integer_slice_mask[cols])):
+            linear_cols = np.flatnonzero((~nonlinear_k) & (jac1_k != 0.0))
+            slice_cols = [
+                j
+                for j in linear_cols
+                if integer_slice_mask[j] and np.isfinite(ub[j] if jac1_k[j] > 0.0 else lb[j])
+            ]
+            if not slice_cols:
+                rep.rows_skipped_no_integer_slice += 1
+                if structurally_convex_rows is not None and bool(structurally_convex_rows[k]):
+                    rep.rows_refutation_exempt += 1
+                    continue
+                refute_only = True
+        if not refute_only:
+            rep.rows_probed += 1
         #: Every finite value of row ``k`` the probe evaluates, in its ``cols``
         #: subspace -- the evidence step 5 checks the tangents against.
         samples: list[tuple[np.ndarray, float]] = []
         z = x_base.copy()
-        for j in np.flatnonzero(linear[k]):
-            if jac1[k, j] > 0.0 and np.isfinite(ub[j]):
+        for j in np.flatnonzero((~nonlinear_k) & (jac1_k != 0.0)):
+            if jac1_k[j] > 0.0 and np.isfinite(ub[j]):
                 z[j] = ub[j]
-            elif jac1[k, j] < 0.0 and np.isfinite(lb[j]):
+            elif jac1_k[j] < 0.0 and np.isfinite(lb[j]):
                 z[j] = lb[j]
         lo = lo_box[cols]
         hi = hi_box[cols]
@@ -6736,7 +7018,7 @@ def _support_points_for_rows(
             zz = _z.copy()
             zz[_cols] = xs
             work.charge(_SUPPORT_EVAL)
-            gr = np.asarray(evaluator.evaluate_jacobian(zz), dtype=np.float64)[_k, _cols]
+            gr = jacobian_row_reader(evaluator, zz)(_k)[_cols]
             return np.where(np.isfinite(gr), gr, 0.0)
 
         x0 = np.clip(z[cols], lo, hi)
@@ -6756,8 +7038,9 @@ def _support_points_for_rows(
             if refuted(k, cols, [zz]):
                 rep.rows_refuted.append(k)
                 continue
-            rep.rows_infeasible_slice += 1
-            out.append((k, zz))
+            if not refute_only:
+                rep.rows_infeasible_slice += 1
+                out.append((k, zz))
             continue
         row_points: list[np.ndarray] = []
         for i in range(cols.size):
@@ -6785,6 +7068,8 @@ def _support_points_for_rows(
                 row_points.append(zz)
         if refuted(k, cols, row_points):
             rep.rows_refuted.append(k)
+            continue
+        if refute_only:
             continue
         out.extend((k, zz) for zz in row_points)
         rep.boundary_points += len(row_points)
@@ -7465,6 +7750,12 @@ def solve_lp_nlp_bb(
                 deadline=t_start + float(time_limit),
             ),
             report=support_report,
+            integer_slice_mask=(
+                np.isin(np.arange(n_model), np.asarray(decomp.int_indices, dtype=np.int64))
+                if _oa_support_integer_slice_enabled()
+                else None
+            ),
+            structurally_convex_rows=_norm_of_affine_row_mask(evaluator, n_cons),
         )
         for row_index, point in support_points:
             row_only = [False] * n_cons
@@ -7484,6 +7775,7 @@ def solve_lp_nlp_bb(
                 oa_cut_relaxable=oa_cut_relaxable,
                 cut_provenance=cut_provenance,
                 constraint_source="support",
+                rows=(row_index,),
             )
         support_rows_added = len(oa_A_rows) - cuts_before_support
         if support_report.rows_refuted:
@@ -8298,6 +8590,12 @@ def solve_lp_nlp_bb(
     if support_rows_added:
         # #2021: the support rows the master started with (``--fired-stat``).
         route_stats["oa/support_cuts"] = float(support_rows_added)
+    if support_report is not None and support_report.rows_skipped_no_integer_slice:
+        # #2387: rows the integer-slice rule left unprobed (``--fired-stat``).
+        route_stats["oa/support_skipped_no_integer_slice"] = float(
+            support_report.rows_skipped_no_integer_slice
+        )
+        route_stats["oa/support_refutation_exempt"] = float(support_report.rows_refutation_exempt)
     if support_report is not None and support_report.rows_refuted:
         route_stats["oa/convexity_refuted"] = float(len(support_report.rows_refuted))
     row_state = getattr(decomp.evaluator, "_perspective_row_terms", None)

@@ -162,6 +162,11 @@ class AffineEvaluator:
     getting a guessed one. Build with :meth:`try_build`.
     """
 
+    #: ``evaluate_sparse_jacobian`` is exactly ``evaluate_jacobian`` (same values,
+    #: duplicates summed), so :func:`~discopt._relax.cutting_planes.jacobian_row_reader`
+    #: may read rows from it without changing any cut (#2387).
+    sparse_jacobian_is_exact = True
+
     def __init__(
         self,
         model: Model,
