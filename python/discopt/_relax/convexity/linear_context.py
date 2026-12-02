@@ -14,7 +14,9 @@ This module provides a ``LinearContext`` that holds the model's
 linear relaxation (variable bounds + linear inequality and equality
 constraints) and can answer range queries on affine expressions via
 two pure-Rust POUNCE LP solves. The range is a sound enclosure over the
-intersection of the box with the linear relaxation, so the resulting
+intersection of the box with the linear relaxation (each row relaxed by
+``termwise.ROW_SLACK``, so points that meet the rows only to tolerance are
+covered too), so the resulting
 sign label is mathematically valid as a premise of a DCP rule.
 
 Range enclosures for affine expressions are exact; for nonlinear
@@ -23,7 +25,7 @@ arguments we fall back to the declared variable box.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
@@ -227,6 +229,43 @@ class LinearContext:
     b_ub: np.ndarray
     A_eq: sp.csr_matrix
     b_eq: np.ndarray
+    _relaxed: Optional[tuple[sp.csr_matrix, np.ndarray]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def relaxed_rows(self) -> tuple[sp.csr_matrix, np.ndarray]:
+        """The rows as one ``A x <= b`` system, each relaxed by ``ROW_SLACK``.
+
+        #2388 (PR #2390 review): a sign proved by :meth:`affine_range` is a
+        premise of a curvature verdict that relaxation, OA master and NLP points
+        use, and those satisfy the rows only to tolerance. A violation ``eps`` of
+        ``a.x <= b`` moves ``x_j`` by ``eps / |a_j|``, so an enclosure over the
+        exact polyhedron does not cover them. Each row ``a.x <= b`` becomes
+        ``a.x <= b + ROW_SLACK * max(1, |b|)`` and each equality two such
+        inequalities. Relaxing can only widen the enclosure, so it can lose a
+        strict sign but never create a false one. Built once per context.
+        """
+        if self._relaxed is None:
+            from .termwise import ROW_SLACK
+
+            def slack(b: np.ndarray) -> np.ndarray:
+                return ROW_SLACK * np.maximum(1.0, np.abs(b))
+
+            A = sp.vstack([self.A_ub, self.A_eq, -self.A_eq], format="csr")
+            b = np.concatenate(
+                [
+                    self.b_ub + slack(self.b_ub),
+                    self.b_eq + slack(self.b_eq),
+                    -self.b_eq + slack(self.b_eq),
+                ]
+            )
+            self._relaxed = (A, b)
+        return self._relaxed
+
+    def box_range(self, coeffs: np.ndarray, const: float) -> tuple[float, float]:
+        """The declared-box enclosure of ``coeffs . x + const``, without the rows."""
+        lo, hi = _box_range(coeffs, self.lb, self.ub)
+        return lo + const, hi + const
 
     def affine_range(self, coeffs: np.ndarray, const: float) -> tuple[float, float]:
         """Sound enclosure of ``coeffs · x + const`` over the relaxation.
@@ -249,10 +288,12 @@ class LinearContext:
         # ``bounds`` as (lo, hi) tuples; POUNCE maps ±inf via its own sentinel.
         bounds = [(float(lo), float(hi)) for lo, hi in zip(self.lb, self.ub)]
 
-        A_ub = self.A_ub if self.A_ub.shape[0] else None
-        b_ub = self.b_ub if self.b_ub.size else None
-        A_eq = self.A_eq if self.A_eq.shape[0] else None
-        b_eq = self.b_eq if self.b_eq.size else None
+        # The rows relaxed by ROW_SLACK, equalities as two inequalities (see
+        # :meth:`relaxed_rows`): the enclosure covers every point that satisfies
+        # the rows to that tolerance, not only the exact polyhedron.
+        A_ub, b_ub = self.relaxed_rows()
+        A_eq = None
+        b_eq = None
 
         try:
             lo_res = solve_lp(
@@ -335,7 +376,9 @@ def build_linear_context(model: Model) -> Optional[LinearContext]:
 
     Returns ``None`` when the model has no variables. Nonlinear
     constraints are silently dropped; only constraints that reduce to
-    ``coeffs · x + const  sense  0`` contribute rows.
+    ``coeffs · x + const  sense  0`` contribute rows. The rows are stored
+    exactly; :meth:`LinearContext.affine_range` relaxes them by
+    :data:`~.termwise.ROW_SLACK` when it queries them.
     """
     if not model._variables:
         return None

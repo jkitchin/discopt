@@ -2434,6 +2434,13 @@ _LAZY_NOT_CARRIED = frozenset(
         # treats that as ``None`` and the proposer declines, which changes no
         # bound and no model row. Re-lowering the source model rebuilds it.
         "_gdp_disjunct_selectors",
+        # #2388: the termwise proof box's memo and the region a model-level
+        # convexity verdict rests on (``termwise.record_proof_use``). Both are
+        # derived from the model and rebuilt by the next classification; a
+        # reloaded model without them reads as "no recorded region", which only
+        # means its next solve classifies it afresh.
+        "_termwise_proof_box_memo",
+        "_termwise_proof_region",
     }
 )
 

@@ -15,7 +15,7 @@ deduplication, aging, and purging of inactive cuts.
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
@@ -74,6 +74,57 @@ class OACutGenerationReport(NamedTuple):
 #: ``OACutSkip.reason`` for a row whose value or gradient at the linearization
 #: point is not finite (#1491).
 NON_FINITE_LINEARIZATION = "non_finite_linearization"
+
+#: Skip reason for a row whose tangent would be anchored outside the box its
+#: termwise convexity proof covers (#2388, PR #2390 review).
+ANCHOR_OUTSIDE_PROOF_REGION = "anchor_outside_proof_region"
+
+
+def _evaluator_model(evaluator: Any) -> Any:
+    """The :class:`Model` behind ``evaluator``, looking through the OA route's
+    wrapper evaluators (``_ev`` / ``_eval`` / ``evaluator``); ``None`` if none."""
+    seen = 0
+    obj = evaluator
+    while obj is not None and seen < 6:
+        model = getattr(obj, "_model", None)
+        if model is not None and hasattr(model, "_constraints"):
+            return model
+        obj = next(
+            (getattr(obj, a) for a in ("_ev", "_eval", "evaluator") if hasattr(obj, a)),
+            None,
+        )
+        seen += 1
+    return None
+
+
+def anchor_outside_proof_region(evaluator: Any, x: np.ndarray) -> bool:
+    """Whether a tangent at ``x`` would leave the region a convexity proof covers.
+
+    ``False`` when no verdict on the evaluator's model rests on more than its
+    declared box (nothing changes for it). ``True`` when one does and ``x`` lies
+    outside the recorded region (``termwise.ProofRegion``: a box and the relaxed
+    linear rows), or the region cannot be matched to ``x`` (a lifted or transformed evaluator): the
+    caller then drops the cuts anchored at ``x``. That is sound unconditionally,
+    since it only removes cuts, and it makes "every tangent is anchored where
+    convexity was proved" a checked invariant rather than a tolerance argument:
+    the proof box covers points within ``ROW_SLACK`` of the linear rows, and a
+    failed or feasibility-subproblem NLP point can lie further out.
+    """
+    from discopt._relax.convexity.termwise import certificate_region
+
+    model = _evaluator_model(evaluator)
+    if model is None:
+        return False
+    x_a = np.asarray(x, dtype=np.float64).ravel()
+    try:
+        region = certificate_region(model, int(x_a.size))
+    except ValueError:
+        return True
+    if region is None:
+        return False
+    # The box and the relaxed linear rows: a sign premise proved by the LP pair
+    # holds on the polyhedron, not on the box (PR #2390 review).
+    return not region.contains(x_a)
 
 
 class NonFiniteLinearizationError(ValueError):
@@ -428,6 +479,15 @@ def generate_oa_cuts_from_evaluator_report(
     m = evaluator.n_constraints
     if m == 0:
         return OACutGenerationReport(cuts=[], skipped=[], rows=())
+
+    if anchor_outside_proof_region(evaluator, x_sol):
+        return OACutGenerationReport(
+            cuts=[],
+            skipped=[
+                OACutSkip(constraint_index=k, reason=ANCHOR_OUTSIDE_PROOF_REGION) for k in range(m)
+            ],
+            rows=(),
+        )
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
     jac = evaluator.evaluate_jacobian(x_sol)
@@ -809,10 +869,15 @@ def generate_objective_oa_cut(
 
     Returns:
         A LinearCut for the objective linearization, or ``None`` when the
-        objective's value or gradient at ``x_sol`` is not finite (#1491). An
+        objective's value or gradient at ``x_sol`` is not finite (#1491), or
+        ``x_sol`` lies outside the region its convexity proof covers (#2388). An
         infinite slope (``sqrt`` at 0) has no supporting hyperplane, so the caller
         must add no cut there rather than any finite stand-in for one.
     """
+    if anchor_outside_proof_region(evaluator, x_sol):
+        # #2388 (PR #2390 review): the objective's convexity proof covers only the
+        # recorded region; a tangent anchored outside it can cut off feasible points.
+        return None
     obj_val = evaluator.evaluate_objective(x_sol)
     grad = evaluator.evaluate_gradient(x_sol)
     if not linearization_is_finite(grad, obj_val, x_sol):
@@ -879,6 +944,14 @@ def separate_oa_cuts_report(
     m = evaluator.n_constraints
     if m == 0:
         return OACutGenerationReport(cuts=[], skipped=[], rows=())
+    if anchor_outside_proof_region(evaluator, x_sol):
+        return OACutGenerationReport(
+            cuts=[],
+            skipped=[
+                OACutSkip(constraint_index=k, reason=ANCHOR_OUTSIDE_PROOF_REGION) for k in range(m)
+            ],
+            rows=(),
+        )
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
     jac = evaluator.evaluate_jacobian(x_sol)

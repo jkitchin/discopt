@@ -52,12 +52,22 @@ def test_each_row_matches_extract_affine():
 
 
 def test_the_linear_rows_still_refine_a_range():
-    """``x0 - x2 == 0.5`` makes ``1 + x0 - x2`` exactly 1.5: the box alone says [-3, 5]."""
+    """``x0 - x2 == 0.5`` makes ``1 + x0 - x2`` exactly 1.5: the box alone says [-3, 5].
+
+    Since #2388 the range is taken over the rows relaxed by ``ROW_SLACK`` (a point
+    that meets the equality only to tolerance is covered), so it is 1.5 widened by
+    that slack, not 1.5 itself, and still far inside the box's [-3, 5].
+    """
+    from discopt._relax.convexity.termwise import ROW_SLACK
+
     m = _model()
     ctx = build_linear_context(m)
     coeffs, const = extract_affine(1 + m._variables[0][0] - m._variables[0][2], m, ctx.n_vars)
     lo, hi = ctx.affine_range(coeffs, const)
-    assert math.isclose(lo, 1.5, abs_tol=1e-5) and math.isclose(hi, 1.5, abs_tol=1e-5)
+    slack = ROW_SLACK * max(1.0, 0.5)
+    assert math.isclose(lo, 1.5 - slack, abs_tol=1e-5) and math.isclose(
+        hi, 1.5 + slack, abs_tol=1e-5
+    )
 
 
 def test_no_linear_rows_is_box_only():

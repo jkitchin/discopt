@@ -237,6 +237,13 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         return None, "node point is not a finite vector over the columns"
     # Any point of the box is a valid linearisation point; clipping costs nothing.
     xh = np.minimum(np.maximum(xh, lo), hi)
+    from discopt._relax.cutting_planes import anchor_outside_proof_region
+
+    if anchor_outside_proof_region(evaluator, xh):
+        # #2388 (PR #2390 review): when a convexity verdict rests on the linear rows
+        # (or the termwise proof box), the node box is not where convexity was
+        # proved; a tangent at a box point outside that region is not a bound.
+        return None, "node point lies outside the region its convexity was proved on"
 
     f = float(evaluator.evaluate_objective(xh))
     grad = np.asarray(evaluator.evaluate_gradient(xh), dtype=np.float64).ravel()

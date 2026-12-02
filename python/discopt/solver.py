@@ -27283,6 +27283,32 @@ def _intersect_implied_boxes(
     return lb, ub
 
 
+def _termwise_certificate_region(model: Model, n: int) -> tuple[bool, Any]:
+    """``(refuse, region)`` for :func:`_convex_nlp_certificate`'s ``convexity_box``.
+
+    ``region`` is the :class:`~discopt._relax.convexity.termwise.ProofRegion` the
+    model's convexity verdicts rest on, or ``None`` when they rest on the declared
+    box alone. ``refuse`` is ``True`` when a region was recorded but does not
+    describe the certificate's variables (a transformed model): the certificate is
+    then withheld, since it cannot check where its tangents are anchored.
+    """
+    from discopt._relax.convexity.termwise import certificate_region
+
+    try:
+        return False, certificate_region(model, n)
+    except ValueError as exc:
+        logger.info("Convex certificate refused: %s (termwise proof, #2388)", exc)
+        return True, None
+
+
+#: The proof region the certificate in progress must anchor its tangents in
+#: (#2388, PR #2390 review); read by :func:`_rigorous_bound_parts`, which skips an
+#: anchor outside it. ``None`` outside a certificate or when no region applies.
+_CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_CERT_PROOF_REGION", default=None
+)
+
+
 def _convex_nlp_certificate(
     evaluator: "NLPEvaluator",
     x: np.ndarray,
@@ -27294,6 +27320,7 @@ def _convex_nlp_certificate(
     obj_internal: Optional[float],
     gap_tolerance: float = 1e-6,
     implied_box: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    convexity_box: Any = None,
 ) -> Optional[_ConvexNLPCertificate]:
     """Recompute the *unscaled* KKT optimality residuals of a convex single-NLP.
 
@@ -27368,9 +27395,68 @@ def _convex_nlp_certificate(
     caller's FBBT box); the rigorous bound is minimized over its intersection with
     ``[lb, ub]`` (:func:`_certificate_box`). The witness searches and the residuals
     still use ``[lb, ub]``.
+
+    ``convexity_box`` (#2388, PR #2390 review), when given, is the
+    :class:`~discopt._relax.convexity.termwise.ProofRegion` the model's convexity
+    was proved on (a box and the relaxed linear rows). The minimization box is
+    intersected with its box, a point ``x`` outside the region is refused
+    (``None``), and every other tangent anchor outside it is skipped
+    (:func:`_rigorous_bound_parts`). A local NLP point is feasible only to a
+    tolerance and can sit outside the region, where the proof says nothing.
     """
+    if convexity_box is not None:
+        token = _CERT_PROOF_REGION.set(convexity_box)
+        try:
+            return _convex_nlp_certificate_in_region(
+                evaluator,
+                x,
+                multipliers,
+                lb,
+                ub,
+                cl,
+                cu,
+                obj_internal,
+                gap_tolerance,
+                implied_box,
+                convexity_box,
+            )
+        finally:
+            _CERT_PROOF_REGION.reset(token)
+    return _convex_nlp_certificate_in_region(
+        evaluator, x, multipliers, lb, ub, cl, cu, obj_internal, gap_tolerance, implied_box, None
+    )
+
+
+def _convex_nlp_certificate_in_region(
+    evaluator: "NLPEvaluator",
+    x: np.ndarray,
+    multipliers: Optional[np.ndarray],
+    lb: np.ndarray,
+    ub: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    obj_internal: Optional[float],
+    gap_tolerance: float,
+    implied_box: Optional[tuple[np.ndarray, np.ndarray]],
+    region: Any,
+) -> Optional[_ConvexNLPCertificate]:
+    """The body of :func:`_convex_nlp_certificate` (see there), with the region
+    already set for :func:`_rigorous_bound_parts`."""
     m = evaluator.n_constraints
     n = evaluator.n_variables
+    if region is not None:
+        x_c = np.asarray(x, dtype=np.float64).ravel()
+        if region.lo.shape != x_c.shape:
+            raise _CertificateShapeError(
+                f"proof region has {region.lo.shape} entries != point {x_c.shape}"
+            )
+        if not region.contains(x_c):
+            logger.info(
+                "Convex certificate refused: the point lies outside the region its "
+                "convexity was proved on (termwise / LP-premise proof, #2388)"
+            )
+            return None
+        implied_box = _intersect_implied_boxes(implied_box, (region.lo, region.hi))
     if m > 0 and multipliers is None:
         # Cannot reconstruct complementarity without constraint multipliers; the
         # caller withholds the certificate rather than trust an unverifiable one.
@@ -27839,11 +27925,16 @@ def _rigorous_bound_parts(
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
+    region = _CERT_PROOF_REGION.get()
     for pts, tol in ((witnesses, viol_tol), (supports, viol_x)):
         for s in pts:
             s = np.clip(np.asarray(s, dtype=np.float64), lo, hi)
             b_s, f_s, c_s = _support(s)
-            bound = max(bound, b_s)
+            if region is None or region.contains(s):
+                # #2388 (PR #2390 review): a tangent anchored outside the region
+                # the convexity proof covers is not a valid underestimator there;
+                # skipping it only lowers the max, so the bound stays valid.
+                bound = max(bound, b_s)
             feasible = c_s is None or (np.all(np.isfinite(c_s)) and _viol(c_s) <= tol)
             if feasible and np.isfinite(f_s) and f_s < best_f:
                 best_x, best_f = s, f_s
@@ -28987,17 +29078,25 @@ def _solve_continuous(
     if certify_convex and status == "optimal" and nlp_result.x is not None:
         try:
             _cl_g, _cu_g = _infer_constraint_bounds(model, evaluator)
-            _cert = _convex_nlp_certificate(
-                evaluator,
-                np.asarray(nlp_result.x, dtype=np.float64),
-                nlp_result.multipliers,
-                np.asarray(lb, dtype=np.float64),
-                np.asarray(ub, dtype=np.float64),
-                np.asarray(_cl_g, dtype=np.float64),
-                np.asarray(_cu_g, dtype=np.float64),
-                nlp_result.objective,
-                gap_tolerance=gap_tolerance,
-                implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
+            _refuse_region, _cvx_box = _termwise_certificate_region(
+                model, int(evaluator.n_variables)
+            )
+            _cert = (
+                None
+                if _refuse_region
+                else _convex_nlp_certificate(
+                    evaluator,
+                    np.asarray(nlp_result.x, dtype=np.float64),
+                    nlp_result.multipliers,
+                    np.asarray(lb, dtype=np.float64),
+                    np.asarray(ub, dtype=np.float64),
+                    np.asarray(_cl_g, dtype=np.float64),
+                    np.asarray(_cu_g, dtype=np.float64),
+                    nlp_result.objective,
+                    gap_tolerance=gap_tolerance,
+                    implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
+                    convexity_box=_cvx_box,
+                )
             )
         except _CertificateShapeError:
             raise  # a defect in the certificate's inputs, not an uncertifiable point
@@ -36152,6 +36251,9 @@ def _qp_convex_certificate(
         )
     # Duck-typed: the certificate uses only the evaluator protocol it implements.
     evaluator: Any = _QPCertEvaluator(obj_fn, grad_fn, A, n, Q=Qd)
+    refuse_region, cvx_box = _termwise_certificate_region(model, n)
+    if refuse_region:
+        return None
     cert = _convex_nlp_certificate(
         evaluator,
         xs,
@@ -36165,6 +36267,7 @@ def _qp_convex_certificate(
         implied_box=_intersect_implied_boxes(
             _fbbt_implied_box(model, n), _singleton_row_box(A, cl, cu, n)
         ),
+        convexity_box=cvx_box,
     )
     # No ``stationarity_rel`` gate here, unlike the NLP route. This route's
     # stationarity guard is the backend KKT-residual test in ``_solve_qp_matrix``

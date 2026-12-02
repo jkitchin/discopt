@@ -154,7 +154,32 @@ def _refine_sign(
         return current_sign
     ctx = _get_linear_context(cache)
     if ctx is None or model is None:
+        # No LinearContext: a bare ``classify_expr(expr, model)`` stays box-only,
+        # as before #2388, so its verdict holds on every sub-box of the declared
+        # one (``uniform_relax._dcp`` evaluates it on node boxes; PR #2390 review).
         return current_sign
+    from .termwise import (
+        affine_sign_on_box,
+        declared_box,
+        proof_box,
+        record_proof_use,
+        termwise_enabled,
+    )
+
+    if termwise_enabled():
+        # #2388: exact signs on boxes before the LP pair, which on arki0019 was
+        # 1432 POUNCE solves and 14 of the 16.5 s classification (the solve's
+        # budget is 15 s, past which the model is classified unknown). The
+        # declared box first: a sign it settles needs no recorded region.
+        dsign = affine_sign_on_box(expr, model, declared_box(model, cache))
+        if dsign is not None and is_strict(dsign):
+            return dsign
+        # Then the FBBT proof box, which every point within the row tolerance
+        # lies in; a premise from it is recorded with its region.
+        psign = affine_sign_on_box(expr, model, proof_box(model, cache))
+        if psign is not None and is_strict(psign):
+            record_proof_use(model, cache)
+            return psign
     aff = extract_affine(expr, model, ctx.n_vars)
     if aff is None:
         return current_sign
@@ -162,7 +187,14 @@ def _refine_sign(
     # `affine_sign`, not `affine_range`: only the sign is used here, and
     # it skips the LP pair whenever the variable box already settles it
     # (#1053 -- that was 21% of a 60 s solve on `hda`).
-    return ctx.affine_sign(coeffs, const)
+    refined = ctx.affine_sign(coeffs, const)
+    if is_strict(refined) and not is_strict(sign_from_bounds(*ctx.box_range(coeffs, const))):
+        # A strict sign the declared box alone does not give rests on the linear
+        # rows (relaxed by ROW_SLACK): record the region it holds on, so a
+        # tangent anchored outside it is refused (PR #2390 review; this also
+        # covers the premises the LP pair proved before #2388).
+        record_proof_use(model, cache)
+    return refined
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -532,9 +564,73 @@ def _classify_node(
         if qc is not None and qc != Curvature.UNKNOWN:
             info = ExprInfo(qc, info.sign)
 
+    if info.curvature == Curvature.UNKNOWN and model is not None:
+        info = _termwise_upgrade(expr, model, cache, info)
+
     cache[id(expr)] = info
     hash_cache = cache[_STRUCT_HASH_KEY]
     cache[_STRUCT_CACHE_KEY].setdefault(_struct_hash(expr, hash_cache), []).append((expr, info))
+    return info
+
+
+def _termwise_upgrade(expr: Expression, model: Model, cache: dict, info: ExprInfo) -> ExprInfo:
+    """Prove an UNKNOWN block with the exact termwise rules (#2388).
+
+    Rational-log and entropy blocks, ``log`` of a product of concave positives,
+    and CES aggregators ``(sum_i h_i)^{-q}`` (see :mod:`.termwise`). Behind
+    ``DISCOPT_TERMWISE_CONVEXITY`` (default ON, ``=0`` opts out). Only ever
+    upgrades an UNKNOWN verdict, so the existing rules' verdicts are untouched; the
+    sum rule above this node then combines the block with the other terms.
+    """
+    from .termwise import declared_box, proof_box, record_proof_use, termwise_enabled
+
+    if not termwise_enabled():
+        return info
+    model_level = _get_linear_context(cache) is not None
+
+    def box_fn():
+        # Model-level classification (a LinearContext in the cache) proves on the
+        # FBBT box and records the region; a bare classify_expr stays box-only,
+        # so its verdict holds on every sub-box of the declared one.
+        return proof_box(model, cache) if model_level else declared_box(model, cache)
+
+    def info_of(e: Expression) -> ExprInfo:
+        # The classifier's verdict for a sub-expression, with an affine one's
+        # sign refined the way the domain rules refine it (box, then linear rows).
+        sub = classify_expr_info(e, model, cache)
+        if sub.curvature == Curvature.AFFINE and not is_strict(sub.sign):
+            return ExprInfo(sub.curvature, _refine_sign(e, model, cache, sub.sign))
+        return sub
+
+    upgraded = _termwise_rules(expr, model, info, box_fn, info_of)
+    if upgraded is not info and model_level:
+        record_proof_use(model, cache)
+    return upgraded
+
+
+def _termwise_rules(
+    expr: Expression, model: Model, info: ExprInfo, box_fn: Callable, info_of: Callable
+) -> ExprInfo:
+    """The rule dispatch behind :func:`_termwise_upgrade`; ``info`` when none applies."""
+    from .termwise import (
+        ces_concave,
+        entropy_block_curvature,
+        log_product_concave,
+        rational_log_concave,
+    )
+
+    if isinstance(expr, FunctionCall) and expr.func_name == "log" and len(expr.args) == 1:
+        if rational_log_concave(expr.args[0], model, box_fn):
+            return ExprInfo(Curvature.CONCAVE, info.sign)
+        if log_product_concave(expr.args[0], model, info_of):
+            return ExprInfo(Curvature.CONCAVE, info.sign)
+    elif isinstance(expr, BinaryOp) and expr.op == "*":
+        curv = entropy_block_curvature(expr, model, box_fn)
+        if curv is not None:
+            return ExprInfo(curv, info.sign)
+    elif isinstance(expr, BinaryOp) and expr.op in ("**", "/"):
+        if ces_concave(expr, model, info_of):
+            return ExprInfo(Curvature.CONCAVE, Sign.POS)
     return info
 
 
@@ -2050,6 +2146,11 @@ def _classify_model_inner(
     import time as _time
 
     cache: dict = {}
+    # The region a verdict rests on is recorded afresh by each model-level
+    # classification (termwise.record_proof_use, PR #2390 review).
+    from .termwise import clear_proof_use
+
+    clear_proof_use(model)
     ctx = build_linear_context(model)
     if ctx is not None:
         cache[_LINEAR_CONTEXT_KEY] = ctx
@@ -2141,6 +2242,11 @@ def classify_oa_cut_convexity(
         use_certificate = certificate_route
 
     cache: dict = {}
+    # The region a verdict rests on is recorded afresh by each model-level
+    # classification (termwise.record_proof_use, PR #2390 review).
+    from .termwise import clear_proof_use
+
+    clear_proof_use(model)
     ctx = build_linear_context(model)
     if ctx is not None:
         cache[_LINEAR_CONTEXT_KEY] = ctx
