@@ -474,6 +474,116 @@ fn assemble_lp_rows(
     }
 }
 
+/// Relative shortfall of a warm-started node's safe bound below its LP objective
+/// that triggers the cold re-solve: `obj - bound > DUAL_RETRY_GAP_TOL * (1 + |obj|)`.
+/// A well-conditioned optimum's Neumaier-Shcherbina bound trails the objective by
+/// rounding only (~1e-12 on power_nlp's nodes); the defect this catches trailed it by
+/// 2.3e-6.
+const DUAL_RETRY_GAP_TOL: f64 = 1e-9;
+
+/// `DISCOPT_NODE_LP_DUAL_RETRY`: re-solve a warm-started spatial node LP cold when
+/// its certified bound trails the LP optimum, keeping the higher of the two safe
+/// bounds. Unset, empty or `1`: on. `0`: off (the pre-retry behaviour, kept so the
+/// default can be A/B'd). Garbage is refused.
+///
+/// Why: the parent's basis can be optimal for the child yet badly conditioned where
+/// the child's box is tiny. On power_nlp's node `x in [0, 3e-9]` the inherited basis
+/// has condition ~9e17 (an x^3 secant slope of 7e-18 against unit entries); one dual
+/// pivot from it ends optimal with `y ~ -3.3e8`, and the NS bound `y^T b` over the
+/// rounding-sized right-hand side `b ~ 3.6e-15` is -2.3e-6 against an LP optimum of
+/// -4e-15. The cold solve of the same LP ends at `y = 0`, bound -1e-12. Without the
+/// retry the tree cannot close the 1e-6 absolute gap and runs to its node limit.
+/// Under feral the same vertex was reached but solved inaccurately, failed the
+/// original-space audit and was re-solved cold, which hid the defect until the
+/// `hfactor` LU solved it accurately (#2406).
+///
+/// Sound: both bounds are Neumaier-Shcherbina bounds of the same LP, each valid for
+/// any `y`, so their maximum is valid; the kept solve's `x`, duals and basis come
+/// together from one solve.
+pub(crate) fn node_lp_dual_retry_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_NODE_LP_DUAL_RETRY") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_NODE_LP_DUAL_RETRY={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
+/// The safe bound of an `Optimal` node solve (`-inf` otherwise or when uncertifiable).
+#[allow(clippy::too_many_arguments)]
+fn node_safe_bound(
+    sol: &crate::lp::simplex::LpSolve,
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> f64 {
+    if sol.status != LpStatus::Optimal {
+        return f64::NEG_INFINITY;
+    }
+    let (col_ptr, row_idx, vals) = sp.raw();
+    ns_safe_bound_csc(&sol.dual, c, col_ptr, row_idx, vals, m, n_total, b, l, u)
+        .unwrap_or(f64::NEG_INFINITY)
+}
+
+/// [`node_lp_dual_retry_enabled`]'s re-solve: when the warm-started `sol` is optimal
+/// but its safe `bound` trails `sol.obj` by more than [`DUAL_RETRY_GAP_TOL`], solve
+/// the same LP cold and return whichever solve certifies the higher bound, with the
+/// extra solves and pivots spent. Otherwise `sol` and `bound` come back untouched.
+#[allow(clippy::too_many_arguments)]
+fn retry_weak_dual_cold(
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+    sol: crate::lp::simplex::LpSolve,
+    bound: f64,
+) -> (crate::lp::simplex::LpSolve, f64, usize, usize) {
+    if sol.status != LpStatus::Optimal
+        || sol.obj - bound <= DUAL_RETRY_GAP_TOL * (1.0 + sol.obj.abs())
+    {
+        return (sol, bound, 0, 0);
+    }
+    crate::profile::incr(crate::profile::Ctr::NodeLpDualRetry);
+    // The node's own cold start: the sign-matched slack basis under
+    // `cold_dual_start`, the cold primal otherwise.
+    let cold_basis = if opts.cold_dual_start {
+        cold_dual_start_basis(c, l, u, m, n_total)
+    } else {
+        None
+    };
+    let (alt, solves, pivots, _) = solve_node_lp(
+        sp,
+        m,
+        n_total,
+        c,
+        l,
+        u,
+        b,
+        cold_basis.as_ref(),
+        cold_basis.is_some(),
+        opts,
+        false,
+    );
+    let alt_bound = node_safe_bound(&alt, sp, m, n_total, c, l, u, b);
+    if alt_bound > bound {
+        crate::profile::incr(crate::profile::Ctr::NodeLpDualRetryImproved);
+        (alt, alt_bound, solves, pivots)
+    } else {
+        (sol, bound, solves, pivots)
+    }
+}
+
 /// The sign-matched slack start basis for a node LP in the kernel's standard form
 /// `[A | I] z = b`, or `None` when it would not be dual-feasible.
 ///
@@ -676,18 +786,26 @@ pub fn solve_spatial_node_with_cuts(
     );
     let lp_s = t_lp.elapsed().as_secs_f64();
     let mut n_lp_solves = n_lp_solves;
+    let mut n_pivots = n_pivots;
 
     // Rigorous safe lower bound from the row duals — NEVER the raw simplex objective
     // (which can drift above the true optimum and cause an unsound fathom). `-inf`
     // when uncertifiable, which never prunes.
-    let bound = if sol.status == LpStatus::Optimal {
-        let (col_ptr, row_idx, vals) = lp.sp.raw();
-        ns_safe_bound_csc(
-            &sol.dual, &c, col_ptr, row_idx, vals, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u,
-        )
-        .unwrap_or(f64::NEG_INFINITY)
+    let bound = node_safe_bound(&sol, &lp.sp, lp.m, lp.n_total, &c, &lp.l, &lp.u, &lp.b);
+
+    // A warm start can land on an optimal vertex whose duals are huge (an
+    // ill-conditioned, dual-degenerate basis), where the safe bound falls far below
+    // the LP optimum; re-solve cold and keep the better certificate
+    // (`DISCOPT_NODE_LP_DUAL_RETRY`, `node_lp_dual_retry_enabled`).
+    let (sol, bound) = if warm_started && node_lp_dual_retry_enabled() {
+        let (sol, bound, extra_solves, extra_pivots) = retry_weak_dual_cold(
+            &lp.sp, lp.m, lp.n_total, &c, &lp.l, &lp.u, &lp.b, opts, sol, bound,
+        );
+        n_lp_solves += extra_solves;
+        n_pivots += extra_pivots;
+        (sol, bound)
     } else {
-        f64::NEG_INFINITY
+        (sol, bound)
     };
 
     let mut tightened = Vec::new();
@@ -1121,6 +1239,80 @@ mod tests {
             },
             highs_obj,
         }
+    }
+
+    /// power_nlp's node `x in [0, 3e-9]` (captured on the default `hfactor` LU), whose
+    /// inherited warm basis has condition ~9e17. The warm solve ends `Optimal` at
+    /// HiGHS's objective but with duals ~3.3e8, so its safe bound trails the optimum
+    /// by 2.3e-6 and the tree could not close a 1e-6 gap. `retry_weak_dual_cold`
+    /// re-solves cold and certifies within rounding of HiGHS. Asserts the premise
+    /// (the weak warm bound) on whichever LU is the default, so it fails loudly if
+    /// the fixture stops exercising the defect.
+    #[test]
+    fn weak_warm_dual_bound_is_recovered_by_the_cold_retry() {
+        let f = parse_node_lp_fixture(include_str!("testdata/power_nlp_tiny_box_warm_lp.json"));
+        let highs = f.highs_obj.expect("HiGHS optimum");
+        let opts = SimplexOptions {
+            warm_flip_boxed: true,
+            ..SimplexOptions::default()
+        };
+        let (warm, _, _, _) = solve_node_lp(
+            &f.sp,
+            f.m,
+            f.n,
+            &f.c,
+            &f.l,
+            &f.u,
+            &f.b,
+            Some(&f.start),
+            false,
+            &opts,
+            false,
+        );
+        assert_eq!(warm.status, LpStatus::Optimal);
+        let warm_bound = node_safe_bound(&warm, &f.sp, f.m, f.n, &f.c, &f.l, &f.u, &f.b);
+        assert!(
+            warm_bound <= highs,
+            "a safe bound above the optimum: {warm_bound}"
+        );
+        if crate::lp::simplex::linsolve::hfactor_active() {
+            // The defect: an accurate solve of the ill-conditioned warm vertex.
+            assert!(
+                warm_bound < highs - 1e-6,
+                "premise gone: warm bound {warm_bound}"
+            );
+        }
+        let (sol, bound, solves, _) = retry_weak_dual_cold(
+            &f.sp, f.m, f.n, &f.c, &f.l, &f.u, &f.b, &opts, warm, warm_bound,
+        );
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(bound >= warm_bound);
+        assert!(bound <= highs, "a safe bound above the optimum: {bound}");
+        assert!(
+            bound >= highs - 1e-9,
+            "retry bound {bound} vs HiGHS {highs}"
+        );
+        if warm_bound < highs - 1e-6 {
+            assert_eq!(solves, 1, "the cold retry ran");
+        }
+    }
+
+    /// A well-certified warm optimum is returned untouched, with no extra solve.
+    #[test]
+    fn tight_warm_bound_skips_the_cold_retry() {
+        let f = parse_node_lp_fixture(include_str!("testdata/power_nlp_tiny_box_warm_lp.json"));
+        let opts = SimplexOptions::default();
+        let (cold, _, _, _) = solve_node_lp(
+            &f.sp, f.m, f.n, &f.c, &f.l, &f.u, &f.b, None, false, &opts, false,
+        );
+        let bound = node_safe_bound(&cold, &f.sp, f.m, f.n, &f.c, &f.l, &f.u, &f.b);
+        assert!(cold.obj - bound <= DUAL_RETRY_GAP_TOL * (1.0 + cold.obj.abs()));
+        let dual = cold.dual.clone();
+        let (sol, b2, solves, pivots) =
+            retry_weak_dual_cold(&f.sp, f.m, f.n, &f.c, &f.l, &f.u, &f.b, &opts, cold, bound);
+        assert_eq!((solves, pivots), (0, 0));
+        assert_eq!(b2.to_bits(), bound.to_bits());
+        assert_eq!(sol.dual, dual);
     }
 
     /// #2202: MINLPLib `nous1` node LPs that end `Numerical` from the basis the kernel

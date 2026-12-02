@@ -63,8 +63,13 @@ print("RESULT " + json.dumps({
 """
 
 
-def _solve(flag: str) -> dict:
-    env = {**os.environ, "DISCOPT_PROFILE": "1", "DISCOPT_SUBTOL_NOISE_GLOBAL": flag}
+def _solve(flag: str, lu_engine: str) -> dict:
+    env = {
+        **os.environ,
+        "DISCOPT_PROFILE": "1",
+        "DISCOPT_SUBTOL_NOISE_GLOBAL": flag,
+        "DISCOPT_LU_ENGINE": lu_engine,
+    }
     env.pop("DISCOPT_NS_PROJECT", None)  # the shipped default (ON)
     proc = subprocess.run(
         [sys.executable, "-c", _RUNNER, MASTER],
@@ -88,15 +93,38 @@ def test_m6_master_noise_reduced_costs_are_not_pivoted_on():
 
     Measured (dev machine, unloaded): OFF 13 ``Numerical`` / 13 sub-tol pivots /
     8 refused rays; ON 0 / 0 / 0; both ``optimal`` in ~9 s (25 406 vs 25 392 nodes).
+
+    The premise is a property of feral's pivot path (``conftest.rerun_on_feral``), so
+    both arms run on ``DISCOPT_LU_ENGINE=feral``; re-measured 2026-12-02 on feral
+    0.23.0: OFF 1 / 1 / 1, ON 0 / 0 / 0. The default ``hfactor`` factorization never
+    takes a noise-driven sub-``tol`` pivot on this master with the flag OFF or ON
+    (0 / 0 / 0 both, both ``optimal`` at 82.2568769):
+    ``test_m6_master_certifies_cleanly_on_the_default_factorization`` pins that.
     """
-    off = _solve("0")
+    off = _solve("0", "feral")
     assert off["subtol_pivots"] > 0 and off["numerical"] > 0, off
     assert off["ray_obj_reject"] > 0, off
 
-    on = _solve("1")
+    on = _solve("1", "feral")
     assert on["repairs"] > 0, on  # the sub-tol re-pricing ran
     assert on["numerical"] == 0, on
     assert on["subtol_pivots"] == 0, on
     assert on["ray_obj_reject"] == 0, on
     assert on["status"] == "optimal", on
     assert on["bound"] <= M6_OPTIMUM + 1e-6 * (1.0 + M6_OPTIMUM), on
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_m6_master_certifies_cleanly_on_the_default_factorization():
+    """On the default ``hfactor`` LU the m6 master has no noise-driven sub-``tol``
+    pivot to suppress: with the flag OFF and ON alike it ends with no ``Numerical`` LP,
+    no sub-``tol`` pivot and no refused ray, and certifies with the bound never above
+    the optimum. The sub-``tol`` re-pricing still ran in both (anti-vacuity, §6).
+    """
+    for flag in ("0", "1"):
+        r = _solve(flag, "hfactor")
+        assert r["repairs"] > 0, (flag, r)
+        assert (r["numerical"], r["subtol_pivots"], r["ray_obj_reject"]) == (0, 0, 0), (flag, r)
+        assert r["status"] == "optimal", (flag, r)
+        assert r["bound"] <= M6_OPTIMUM + 1e-6 * (1.0 + M6_OPTIMUM), (flag, r)
