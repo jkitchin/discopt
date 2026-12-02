@@ -1,0 +1,132 @@
+"""#2402: the #1551 guard must fail closed on an unbounded enclosure.
+
+``_objective_evaluation_error`` measures the objective's float64 evaluation error
+at the incumbent as the width of an outward-rounded interval enclosure. When that
+enclosure was unbounded it returned ``None`` ("not applicable"), and
+``_withhold_unresolved_objective_certificate`` kept the certificate. An unbounded
+enclosure at a point means an atom's argument could not be shown to lie in its
+domain there, so the objective is not resolved to any tolerance: the guard now
+withdraws the certificate.
+
+Measured on ``main`` at 595e5fc (the issue's first reproducer): ``optimal``,
+``gap_certified=True``, ``bound = -15.75`` while the feasible point
+``(2.75, 1.0)`` has exact objective ``-16.1875``. The incumbent's ``y`` is
+``1.0000000000004823``, past its upper bound, so ``xlogx(1 - y)`` has a negative
+argument and its enclosure is ``[-inf, inf]``.
+"""
+
+from __future__ import annotations
+
+import math
+
+import discopt.modeling as dm
+import numpy as np
+from discopt.modeling.core import SolveResult
+from discopt.solver import (
+    _objective_evaluation_error,
+    _withhold_unresolved_objective_certificate,
+)
+
+A = float(2**54)
+#: Exact objective of the first reproducer at the feasible point (2.75, 1.0).
+EXACT_AT_FEASIBLE = 2.75**2 - 5 * 2.75 + 0.0 - 10.0  # -16.1875, exact in binary
+
+
+def _xlogx_model() -> dm.Model:
+    m = dm.Model("cancel_1551_fail_open")
+    x = m.continuous("x", lb=2.75, ub=3.0)
+    y = m.continuous("y", lb=0.0, ub=1.0)
+    m.subject_to(y >= 1.0)
+    m.minimize(((A + x**2) - A) - 5.0 * x + dm.xlogx(1.0 - y) - 10.0 * y)
+    return m
+
+
+def _certified(obj: float, bound: float, x: dict) -> SolveResult:
+    return SolveResult(
+        status="optimal", objective=obj, bound=bound, gap=0.0, x=x, gap_certified=True
+    )
+
+
+def test_issue_reproducer_publishes_no_false_certificate():
+    """The issue's first reproducer, end to end."""
+    r = _xlogx_model().solve(time_limit=10.0)
+    assert r.x is not None
+    # The certified bound -15.75 sat 0.4375 above a feasible point.
+    assert not (r.gap_certified and r.bound is not None and r.bound > EXACT_AT_FEASIBLE)
+    stats = r.solver_stats or {}
+    if r.gap_certified:
+        # A certificate may survive only on a finite, measured error.
+        assert math.isfinite(stats["certificate/objective_eval_error"])
+    assert "certificate/objective_eval_error_skipped" not in stats
+
+
+def test_point_past_a_domain_edge_is_measured_unbounded():
+    m = _xlogx_model()
+    err, reason = _objective_evaluation_error(
+        m, {"x": np.array(2.75), "y": np.array(1.0000000000004823)}
+    )
+    assert err == math.inf and "unbounded" in reason
+
+
+def test_unbounded_enclosure_withdraws_the_certificate():
+    m = _xlogx_model()
+    r = _certified(-15.75, -15.75, {"x": np.array(2.75), "y": np.array(1.0000000000004823)})
+    r.root_bound, r.root_gap = -15.75, 0.0
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert not r.gap_certified and r.status == "feasible"
+    assert r.bound is None and not r.bound_valid
+    assert r.root_bound is None and r.root_gap is None
+    stats = r.solver_stats
+    assert stats["certificate/objective_unresolved"] == 1.0
+    assert stats["certificate/objective_eval_error"] == math.inf
+    assert "unbounded" in stats["certificate/objective_eval_error_unbounded"]
+    assert "certificate/objective_eval_error_skipped" not in stats
+
+
+def test_cancellation_inside_a_log_argument_withdraws():
+    """The issue's second reproducer: cancellation alone (no out-of-bounds point)
+    leaves the sign of ``log``'s argument undecided at a feasible point."""
+    m = dm.Model("cancel_ratlog")
+    x = m.continuous("x", lb=2.75, ub=3.0)
+    y = m.continuous("y", lb=2.75, ub=3.0)
+    q = 1 + x
+    m.minimize(-dm.log(1 + ((A + x * y) / q - A / q)) - x - y)
+    pt = {"x": np.array(3.0), "y": np.array(3.0)}
+    err, _ = _objective_evaluation_error(m, pt)
+    assert err == math.inf
+    r = _certified(-7.09861228867, -7.09861228867, pt)
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert not r.gap_certified and r.bound is None
+
+
+def test_non_finite_point_value_withdraws():
+    """A non-finite coordinate is a point the error cannot be bounded at, not a
+    model the check does not apply to."""
+    m = _xlogx_model()
+    pt = {"x": np.array(np.nan), "y": np.array(1.0)}
+    err, reason = _objective_evaluation_error(m, pt)
+    assert err == math.inf and "not finite" in reason
+    r = _certified(-15.75, -15.75, pt)
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert not r.gap_certified and r.bound is None
+
+
+def test_wrong_shape_is_still_not_applicable():
+    m = _xlogx_model()
+    err, reason = _objective_evaluation_error(m, {"x": np.zeros(2), "y": np.array(1.0)})
+    assert err is None and "'x'" in reason
+
+
+def test_closed_domain_edge_keeps_its_certificate():
+    """Positive control: ``xlogx`` AT its closed edge 0 is enclosed finitely, so a
+    well-scaled model whose incumbent sits exactly on the edge stays certified."""
+    m = dm.Model("edge")
+    x = m.continuous("x", lb=2.75, ub=3.0)
+    y = m.continuous("y", lb=0.0, ub=1.0)
+    m.minimize(x**2 - 5.0 * x + dm.xlogx(1.0 - y) - 10.0 * y)
+    pt = {"x": np.array(2.75), "y": np.array(1.0)}
+    err, reason = _objective_evaluation_error(m, pt)
+    assert reason == "" and err is not None and err < 1e-12
+    r = _certified(EXACT_AT_FEASIBLE, EXACT_AT_FEASIBLE, pt)
+    _withhold_unresolved_objective_certificate(r, m, 1e-4, 1e-6)
+    assert r.gap_certified and r.bound == EXACT_AT_FEASIBLE
