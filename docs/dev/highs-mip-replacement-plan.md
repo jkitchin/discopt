@@ -1438,3 +1438,40 @@ Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 
 gathering the basis columns; raising the refactor cap above ~100 was falsified in #1008
 and again here), and
 PRICE and CHUZC at ~1.4x.
+
+### 8.21 LP presolve for the pure-LP route (2026-12-03)
+
+HiGHS solves the neos-799711 LP relaxation in 22.6 s unpresolved and 5.5 s presolved; our
+pure-LP route had no LP presolve. Entry measurements, in order:
+
+1. The MILP presolve (`bnb::milp_presolve`) on all 50 LP relaxations: every reduced LP
+   has the original's objective (with the offset). Engine 160.7 -> 124.3 s, most of it
+   neos-799711 (43.6 -> 10.5 s, 59,218x41,998 -> 18,387x15,799).
+2. Its postsolve is primal only. A basis rebuilt from the postsolved point on
+   neos-799711 was dual infeasible, and the original re-solve took the full cold 34,904
+   pivots. So the reduction pays only with a dual and basis postsolve.
+3. Five rules with a known dual postsolve (fixed/empty columns, empty/singleton rows,
+   doubleton equations, implied-free substitution) carry most of it: 25,758x21,089,
+   engine 16.8 s.
+
+Built `lp/simplex/lp_presolve.rs`: those rules plus a postsolve stack that recovers `x`,
+`y`, `z` and the basis (undoing a substitution with `x_s` basic sets `y_r = z'_s / a_rs`
+and leaves every other `z` unchanged, so `z` stays exact incrementally). The answer is
+always the warm solve of the given LP from the postsolved basis, so a wrong reduction
+costs pivots, not correctness. Two bugs found on the way: round-off reduced costs (1e-16)
+picked the side of 160 singleton rows (fixed with a 1e-9 dual tolerance on postsolve
+decisions), and a quadratic fill-in count (presolve 9.6 -> 0.07 s on neos-799711; 21 s ->
+0.26 s on blp-ic98). The postsolved start needs 0 cleanup pivots on 43 of 50 LPs and on
+600 of 600 random LPs in the unit test.
+
+Panel (audit row `DISCOPT_LP_PRESOLVE`): cert-clean, harmful, kept OFF. neos-799711 goes
+44.2 -> 65.8 s: its reduced LP still takes ~26k dual pivots (HiGHS's presolved model is
+smaller), and the cleanup's sub-tolerance repair (#1595, #1953) walks 22,082 primal pivots
+from the postsolved vertex. The cleanup must run with the cold route's options: without
+`subtol_ladder`, mzzv11's cleanup ran 3,715 pivots on rounding-level reduced costs
+(1e-14..8e-13) of open slacks, with it 0.
+
+Next, by measured size: the #1953 suspects on neos-799711 (they cost the presolved route
+22k pivots and the unpresolved one 1.7k, and leave both uncertified), then more of
+HiGHS's rules with dual postsolve (forcing and redundant rows, parallel rows and columns,
+dominated columns) to get the reduced LP toward HiGHS's.

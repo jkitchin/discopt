@@ -1090,14 +1090,19 @@ pub fn solve_presolved(lp: &RowLp, opts: &SimplexOptions) -> Option<(LpSolve, Pr
 /// [`solve_equality_presolved`]. Default OFF until its §5 panel; `1` opts in.
 pub fn lp_presolve_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_lp_presolve(&std::env::var("DISCOPT_LP_PRESOLVE").unwrap_or_default()))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRESOLVE").unwrap_or_default();
+        parse_lp_presolve(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
 }
 
-fn parse_lp_presolve(raw: &str) -> bool {
+fn parse_lp_presolve(raw: &str) -> Result<bool, String> {
     match raw.trim() {
-        "" | "0" | "false" | "off" => false,
-        "1" | "true" | "on" => true,
-        other => panic!("DISCOPT_LP_PRESOLVE={other:?} is not recognized; use 1/on or 0/off"),
+        "" | "0" => Ok(false),
+        "1" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_LP_PRESOLVE={other:?} is not recognized; use 1 or 0"
+        )),
     }
 }
 
@@ -1584,10 +1589,10 @@ mod tests {
 
     #[test]
     fn lp_presolve_flag_parses_or_refuses() {
-        assert!(!parse_lp_presolve(""));
-        assert!(!parse_lp_presolve("0"));
-        assert!(parse_lp_presolve("1"));
-        assert!(parse_lp_presolve(" on "));
-        assert!(std::panic::catch_unwind(|| parse_lp_presolve("yes please")).is_err());
+        assert_eq!(parse_lp_presolve(""), Ok(false));
+        assert_eq!(parse_lp_presolve("0"), Ok(false));
+        assert_eq!(parse_lp_presolve(" 1 "), Ok(true));
+        assert!(parse_lp_presolve("on").is_err());
+        assert!(parse_lp_presolve("yes please").is_err());
     }
 }
