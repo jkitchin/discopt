@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 76 -->
 
+_76 -> 76 (2026-12-03): `DISCOPT_KERNEL_LINFORM_SQUARE` (the square of a multi-column affine form, `(x0 - x2)**2`, as a native-kernel term) was added and graduated to default ON in the same PR on its §5 panel, so it never counted here. Panel: `flag_onoff_corpus_panel.py`, in-repo corpus plus the 59 MINLPLib instances (<= 300 vars/cons) whose build records such a square, 127 instances, 30 s, arms interleaved: 0 problems, 236 incumbent checks, certified 73 -> 77 (+spectra2, kall_congruentcircles_c52, kall_diffcircles_5a, kall_diffcircles_6; none lost), no bound looser beyond run-to-run noise; `=0` opts out._
+
 _77 -> 76 (2026-12-02): `DISCOPT_LP_DUAL_DSE_EXACT_START` graduated to default ON with `DISCOPT_LP_DUAL_DSE=choose` (owner's call under bar 2's clause for a faithful reference-solver component). `DISCOPT_LP_DUAL_DSE_CARRY` was to graduate with them and stays default OFF: it makes solves nondeterministic (its row)._
 
 _76 -> 77 (2026-12-02): `DISCOPT_LP_DUAL_DSE_CARRY` (DSE weights reused across solves with the same basis matrix) added default OFF; cert-clean and neutral on its bundle panel with `DISCOPT_LP_DUAL_DSE=choose` and `DISCOPT_LP_DUAL_DSE_EXACT_START`, graduation of the three together pending the owner (row after `DISCOPT_LP_DUAL_DSE_EXACT_START`)._

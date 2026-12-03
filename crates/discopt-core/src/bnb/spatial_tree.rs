@@ -4320,6 +4320,7 @@ mod gap_criterion_tests {
                 b_coeffs: vec![1.0],
                 b_const: 0.0,
                 w: 4,
+                square: false,
             }],
             obbt_candidates: vec![],
         }

@@ -761,6 +761,77 @@ pub fn affine_square_aux_bounds(coeff: f64, cst: f64, li: f64, ui: f64) -> (f64,
     square_aux_bounds(t_lo, t_hi)
 }
 
+/// Auxiliary-variable bounds for `w = (const + sum coeffs[k]*x[cols[k]])^2` over the
+/// node box: [`square_aux_bounds`] of the form's [`linform_interval`].
+#[inline]
+pub fn linform_square_aux_bounds(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    box_lo: &[f64],
+    box_hi: &[f64],
+) -> (f64, f64) {
+    let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    square_aux_bounds(t_lo, t_hi)
+}
+
+/// The 4 envelope rows of `w = t^2` with `t = const + sum coeffs[k]*x[cols[k]]` an
+/// affine form over several columns (`(x0 - x2)^2`), over the node box. Mirrors
+/// `uniform_relax._emit_1d` for a convex `p = 2` power: the secant over
+/// `[t_lo, t_hi]` (the form's [`linform_interval`]) and the tangents at `t_lo`, the
+/// midpoint and `t_hi`, each a `t`-space row `ct*t + cw*w <= r` mapped onto the
+/// form's columns (`ct*coeffs[k]` on `cols[k]`, rhs `r - ct*const`). This is
+/// [`affine_square_rows`] with a form in place of one column, and uses its secant
+/// slope `t_lo + t_hi`, the closed form of the build's `(f_hi - f_lo)/width`.
+///
+/// Like `_emit_1d`, nothing is emitted on a base box narrower than [`MIN_WIDTH`] or
+/// with a non-finite end (the aux bounds then carry `w`), and like
+/// `_Builder.add_row`, a row whose rhs or a coefficient fails [`py_finite`] is
+/// dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn linform_square_rows(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    box_lo: &[f64],
+    box_hi: &[f64],
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
+    let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    if !(py_finite(t_lo) && py_finite(t_hi)) || t_hi - t_lo < MIN_WIDTH {
+        return;
+    }
+    let mid = 0.5 * (t_lo + t_hi);
+    let slope = t_hi + t_lo;
+    let (f_lo, f_hi) = (t_lo * t_lo, t_hi * t_hi);
+    let a = f_lo - slope * t_lo;
+    // (ct, cw, t-space rhs, derivative for the #956 guard), in `_emit_1d`'s order.
+    let specs = [
+        (-slope, 1.0, a, slope),
+        // Tangent at t0: -w + 2*t0*t <= t0^2 (`-intercept` of `t0^2 + 2*t0*(t - t0)`).
+        (2.0 * t_lo, -1.0, f_lo, 2.0 * t_lo),
+        (2.0 * mid, -1.0, mid * mid, 2.0 * mid),
+        (2.0 * t_hi, -1.0, f_hi, 2.0 * t_hi),
+    ];
+    for (ct, cw, r, d) in specs {
+        let mut rc: Vec<usize> = Vec::with_capacity(cols.len() + 1);
+        let mut rv: Vec<f64> = Vec::with_capacity(cols.len() + 1);
+        rc.push(w);
+        rv.push(cw);
+        for (k, &c) in coeffs.iter().enumerate() {
+            rc.push(cols[k]);
+            rv.push(ct * c);
+        }
+        let rhs = r - ct * cst;
+        let rhs = relaxed_rhs(rhs, envelope_1d_slack(d, t_lo, t_hi, f_lo, f_hi, cst, rhs));
+        if !py_finite(rhs) || rv.iter().any(|&v| !py_finite(v)) {
+            continue;
+        }
+        out.push((rc, rv, rhs));
+    }
+}
+
 /// Interval `[lo, hi]` of the linear form `const + sum(coeffs[k]*x[cols[k]])` over the
 /// node box `(box_lo, box_hi)` — the standard interval enclosure (a positive coeff
 /// takes the low/high endpoint, a negative coeff flips them).
@@ -914,6 +985,103 @@ pub fn bilinear_linform_aux_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lsq_residual(row: &(Vec<usize>, Vec<f64>, f64), x: &[f64]) -> f64 {
+        row.0
+            .iter()
+            .zip(&row.1)
+            .map(|(&j, &v)| v * x[j])
+            .sum::<f64>()
+            - row.2
+    }
+
+    /// A one-column form gives exactly `affine_square_rows`' rows (same order, same
+    /// coefficients and rhs): the multi-column rows are that envelope, generalised.
+    #[test]
+    fn linform_square_rows_match_affine_square_rows_on_one_column() {
+        let (lo, hi) = (vec![-1.5, 0.0], vec![2.5, 0.0]);
+        for &(coeff, cst) in &[(1.0, 0.0), (-2.0, 0.75), (0.5, -3.0)] {
+            let mut got = Vec::new();
+            linform_square_rows(&[0], &[coeff], cst, 1, &lo, &hi, &mut got);
+            let want = affine_square_rows(0, 1, coeff, cst, lo[0], hi[0]);
+            assert_eq!(got.len(), 4);
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert_eq!(g.0, vec![1, 0]);
+                assert_eq!(g.1[0], w.coeffs[1]);
+                assert!((g.1[1] - w.coeffs[0]).abs() <= 1e-15 * w.coeffs[0].abs().max(1.0));
+                assert!(
+                    (g.2 - w.rhs).abs() <= 1e-12 * w.rhs.abs().max(1.0),
+                    "{g:?} {w:?}"
+                );
+            }
+        }
+    }
+
+    /// Every row holds at every grid point of the box with `w = (x0 - 2*x2 + 1)^2`
+    /// (soundness), the secant is tight at the form's interval ends, and the aux
+    /// bounds contain the square's range. Counts its checks (CLAUDE.md §6).
+    #[test]
+    fn linform_square_rows_are_valid_on_a_grid() {
+        let (cols, coeffs, cst) = ([0usize, 2], [1.0, -2.0], 1.0);
+        let lo = vec![-1.0, 0.0, 0.5, 0.0];
+        let hi = vec![3.0, 0.0, 2.0, 0.0];
+        let mut rows = Vec::new();
+        linform_square_rows(&cols, &coeffs, cst, 3, &lo, &hi, &mut rows);
+        assert_eq!(rows.len(), 4);
+        let (wlo, whi) = linform_square_aux_bounds(&cols, &coeffs, cst, &lo, &hi);
+        let mut checks = 0usize;
+        for a in 0..=40 {
+            for b in 0..=40 {
+                let x0 = lo[0] + (hi[0] - lo[0]) * a as f64 / 40.0;
+                let x2 = lo[2] + (hi[2] - lo[2]) * b as f64 / 40.0;
+                let t = x0 - 2.0 * x2 + 1.0;
+                let x = [x0, 0.0, x2, t * t];
+                for r in &rows {
+                    assert!(lsq_residual(r, &x) <= 1e-9, "{r:?} violated at {x:?}");
+                    checks += 1;
+                }
+                assert!(wlo <= t * t && t * t <= whi);
+            }
+        }
+        assert!(checks > 6000, "{checks}");
+        // t ranges over [-4, 3]: the secant is tight at both ends.
+        let secant = &rows[0];
+        for (x0, x2) in [(-1.0, 2.0), (3.0, 0.5)] {
+            let t: f64 = x0 - 2.0 * x2 + 1.0;
+            let x = [x0, 0.0, x2, t * t];
+            assert!(lsq_residual(secant, &x).abs() <= 1e-9);
+        }
+    }
+
+    /// A zero-width or unbounded form emits no rows (`_emit_1d`'s `_MIN_WIDTH`
+    /// skip); `w` is then carried by its aux bounds alone.
+    #[test]
+    fn linform_square_rows_skip_degenerate_and_unbounded_forms() {
+        let mut rows = Vec::new();
+        linform_square_rows(
+            &[0, 1],
+            &[1.0, -1.0],
+            0.0,
+            2,
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &mut rows,
+        );
+        assert!(rows.is_empty());
+        linform_square_rows(
+            &[0, 1],
+            &[1.0, -1.0],
+            0.0,
+            2,
+            &[0.0, 0.0, 0.0],
+            &[f64::INFINITY, 1.0, 0.0],
+            &mut rows,
+        );
+        assert!(rows.is_empty());
+        let (wlo, whi) =
+            linform_square_aux_bounds(&[0, 1], &[1.0, -1.0], 0.0, &[0.0; 3], &[0.0; 3]);
+        assert!(wlo <= 0.0 && 0.0 <= whi && whi < 1e-9);
+    }
 
     fn sat(row: &EnvRow, x: &[f64], tol: f64) -> bool {
         row.residual(x) <= tol

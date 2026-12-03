@@ -3436,6 +3436,19 @@ def _try_native_spatial_kernel(
     off = float(meta["meta_obj_offset"])
     n_orig = int(spec["n_orig"])
 
+    # The optional pre-search phases (the seed and the cutoff OBBT below) stop short of
+    # the #933 reserve, as every Python-tree setup phase does since #1152. They used
+    # to run to ``outer_deadline`` itself: on kall_circles_c8a at ``time_limit=1`` the
+    # seed's multistart took the whole second, the kernel then had ``remaining = 0``,
+    # so ``_bound_reserve`` was 0, the kernel ran 0 nodes, and the bound-less arm
+    # below found no time for the root-relaxation fallback -- ``bound=None`` where the
+    # Python tree reports its root bound (CI hit it at ``time_limit=8``). The kernel's
+    # own split below is unchanged; this only keeps the slice it splits off intact.
+    _setup_deadline = outer_deadline
+    if outer_deadline is not None and rr_reserve_s > 0.0:
+        _setup_left = max(0.0, outer_deadline - time.perf_counter())
+        _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
     initial_incumbent, seed_point = _native_kernel_seed(
@@ -3445,7 +3458,7 @@ def _try_native_spatial_kernel(
         sign,
         off,
         n_orig,
-        outer_deadline,
+        _setup_deadline,
         source=source,
     )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
@@ -3463,11 +3476,11 @@ def _try_native_spatial_kernel(
 
         def _cutoff_spec(_slack: float) -> Optional[dict]:
             _box = _kernel_cutoff_obbt_box(
-                model, _lb0, _ub0, float(initial_incumbent) + off + _slack, outer_deadline
+                model, _lb0, _ub0, float(initial_incumbent) + off + _slack, _setup_deadline
             )
             if _box is None:
                 return None
-            _s = build_spatial_kernel_spec(model, bounds=_box, deadline=outer_deadline)
+            _s = build_spatial_kernel_spec(model, bounds=_box, deadline=_setup_deadline)
             if _s is not None:
                 for _k in [k for k in _s if k.startswith("meta_")]:
                     _s.pop(_k)
@@ -3481,7 +3494,7 @@ def _try_native_spatial_kernel(
         if (
             _spec_cut is not None
             and _kernel_cutoff_slack_enabled()
-            and _kernel_root_undecided(_spec_cut, outer_deadline)
+            and _kernel_root_undecided(_spec_cut, _setup_deadline)
         ):
             KERNEL_CUTOFF_OBBT_STATS["root_undecided"] += 1
             _spec_cut = _cutoff_spec(
@@ -3489,7 +3502,7 @@ def _try_native_spatial_kernel(
                     float(initial_incumbent), off, gap_tolerance, abs_gap_tolerance
                 )
             )
-            if _spec_cut is not None and _kernel_root_undecided(_spec_cut, outer_deadline):
+            if _spec_cut is not None and _kernel_root_undecided(_spec_cut, _setup_deadline):
                 _spec_cut = None
             KERNEL_CUTOFF_OBBT_STATS[
                 "slack_adopted" if _spec_cut is not None else "kept_root_box"

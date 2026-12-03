@@ -198,6 +198,12 @@ pub struct BlfTerm {
     pub b_const: f64,
     /// Output (auxiliary) column `w = A * B`.
     pub w: usize,
+    /// `w = A^2`: the producer sets `A == B` and asks for the square's exact 1-D
+    /// envelope (secant + tangents at `t_lo`, mid, `t_hi` of `t = A`,
+    /// [`mccormick_patch::linform_square_rows`]) and the `[0, max]` aux range,
+    /// mirroring `uniform_relax._build_power`'s `_emit_1d` rows for the square of a
+    /// multi-column affine form. `false` is the McCormick product.
+    pub square: bool,
 }
 
 /// The box-independent structure Python hands to the native kernel once per solve.
@@ -349,16 +355,20 @@ fn assemble_lp_rows(
         }
     }
     for t in &spec.blf_terms {
-        let (alo, ahi) = mc::bilinear_linform_aux_bounds(
-            &t.a_cols,
-            &t.a_coeffs,
-            t.a_const,
-            &t.b_cols,
-            &t.b_coeffs,
-            t.b_const,
-            lo,
-            hi,
-        );
+        let (alo, ahi) = if t.square {
+            mc::linform_square_aux_bounds(&t.a_cols, &t.a_coeffs, t.a_const, lo, hi)
+        } else {
+            mc::bilinear_linform_aux_bounds(
+                &t.a_cols,
+                &t.a_coeffs,
+                t.a_const,
+                &t.b_cols,
+                &t.b_coeffs,
+                t.b_const,
+                lo,
+                hi,
+            )
+        };
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -377,6 +387,10 @@ fn assemble_lp_rows(
         t.push_rows(lo, hi, &mut rows);
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
+        if t.square {
+            mc::linform_square_rows(&t.a_cols, &t.a_coeffs, t.a_const, t.w, lo, hi, &mut rows);
+            continue;
+        }
         mc::bilinear_linform_rows(
             &t.a_cols,
             &t.a_coeffs,
@@ -1048,6 +1062,7 @@ mod tests {
                 b_coeffs: vec![1.0],
                 b_const: 0.0,
                 w: 2,
+                square: false,
             }],
             obbt_candidates: vec![0, 1],
         };
