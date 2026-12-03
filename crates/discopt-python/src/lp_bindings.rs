@@ -21,6 +21,7 @@ use discopt_core::lp::basis::{recover_basis, Basis, AT_UPPER, BASIC};
 use discopt_core::lp::crossover::{crossover_to_vertex, LpView};
 use discopt_core::lp::gomory::{separate_gomory, GomoryCut};
 use discopt_core::lp::mir::separate_mir;
+use discopt_core::lp::simplex::lp_presolve;
 use discopt_core::lp::simplex::refine::ns_safe_bound_csc;
 use discopt_core::lp::simplex::scaled_problem::cold_dual_csc;
 use discopt_core::lp::simplex::{
@@ -749,7 +750,35 @@ pub fn solve_lp_warm_csc_py<'py>(
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
     };
-    let dual_first = if cold_dual && start.is_none() {
+    // DISCOPT_LP_PRESOLVE (default off): presolve, solve the reduced LP like the cold
+    // dual below, postsolve its basis, and finish with the warm route's own solve of
+    // this exact LP from it. Declined (None) falls through to the usual route.
+    let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {
+        let mut o = opts.clone();
+        discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
+        let r = lp_presolve::solve_equality_presolved(
+            &sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            &o,
+            &o,
+        );
+        discopt_core::profile::incr(if r.is_some() {
+            discopt_core::profile::Ctr::LpPresolveTaken
+        } else {
+            discopt_core::profile::Ctr::LpPresolveDeclined
+        });
+        r.map(|(sol, _)| sol)
+    } else {
+        None
+    };
+    let dual_first = if presolved.is_some() {
+        presolved
+    } else if cold_dual && start.is_none() {
         let mut o = opts.clone();
         discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
         cold_dual_csc(

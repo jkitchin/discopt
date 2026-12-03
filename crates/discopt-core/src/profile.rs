@@ -476,6 +476,12 @@ counters!(
     // from the all-logical basis, and how many of those it decided (certified).
     LpLogicalRescueAttempts,
     LpLogicalRescueDecided,
+    // DISCOPT_LP_PRESOLVE: pure-LP cold solves finished through presolve, ones it
+    // declined (too little reduction, or no optimal reduced basis), and the pivots of
+    // the warm cleanup on the original LP.
+    LpPresolveTaken,
+    LpPresolveDeclined,
+    LpPresolveCleanupPivots,
     LazyNearIntegralBranch,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
