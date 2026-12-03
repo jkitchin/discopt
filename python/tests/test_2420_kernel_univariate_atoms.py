@@ -240,3 +240,24 @@ def test_binding_rejects_malformed_uni_arrays(monkeypatch):
     ptr[1] = ptr[0]
     with pytest.raises(ValueError, match="empty form"):
         _rust.solve_spatial_tree_py(**dict(spec, uni_ptr=ptr), **kw)
+
+
+def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
+    """ex8_1_2's shape: ``cos(x)`` is ``[-1, 1]`` on the probe box and on the real box
+    (both wider than its period), so the powers of ``10.8 - 4.2 cos(x)`` built over it
+    have the same rows in both builds. Taken as fixed rows they were frozen at their
+    root values and never refined (ex8_1_2: 100,000 nodes, bound -6.66, optimum
+    -1.07). The narrow sub-box build moves the enclosure and the producer declines."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("saturated_cos")
+    x = m.continuous("x", lb=0.0, ub=6.28318)
+    t = 10.8095 - 4.21479 * dm.cos(x)
+    m.minimize(600800.0 / t**6 - 1071.5 / t**3)
+    assert sp.build_spatial_kernel_spec(m) is None
+    # The cos atom alone, under a linear row, is still taken.
+    m = dm.Model("plain_cos")
+    x = m.continuous("x", lb=0.0, ub=6.28318)
+    y = m.continuous("y", lb=-2.0, ub=2.0)
+    m.subject_to(y >= dm.cos(x) + 0.1 * x)
+    m.minimize(y)
+    assert sp.build_spatial_kernel_spec(m) is not None

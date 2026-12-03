@@ -686,6 +686,55 @@ def build_spatial_kernel_spec(
         if abs(float(b[r]) - float(br[r])) > 1e-6 * (1.0 + abs(float(br[r]))):
             return None
 
+    # #2420: the probe/real comparison above sees a box-dependent row only when the
+    # two boxes give its inputs different bounds. A ``UniTerm`` output's enclosure can
+    # coincide on both (``cos(x)`` is ``[-1, 1]`` on the probe box and on a real box
+    # wider than its period), so a row built over it -- ex8_1_2's
+    # ``(10.8 - 4.2 cos x)**-6`` envelope -- reads as fixed and is frozen at its root
+    # value: sound, but never refined (ex8_1_2 went from certified in 73 nodes to
+    # 100,000 nodes at a bound 6x the optimum). Compare against a third build on a
+    # narrow sub-box of the atoms' argument columns, where those enclosures move.
+    if uni_specs:
+        _arg_cols = sorted(set(uni_cols))
+        integrality_orig = np.zeros(n_orig, dtype=bool)
+        _off = 0
+        for v, sz in zip(model._variables, sizes):
+            integrality_orig[_off : _off + sz] = v.var_type in (VarType.INTEGER, VarType.BINARY)
+            _off += sz
+        sub_lb, sub_ub = lb.copy(), ub.copy()
+        for k in _arg_cols:
+            if not (k < n_orig and np.isfinite(lb[k]) and np.isfinite(ub[k])):
+                return None
+            mid = 0.5 * (lb[k] + ub[k])
+            if integrality_orig[k]:
+                lo_k = max(lb[k], float(np.floor(mid)))
+                sub_lb[k], sub_ub[k] = lo_k, min(ub[k], lo_k + 1.0)
+            else:
+                half = min(0.0625 * (ub[k] - lb[k]), 0.25)
+                sub_lb[k], sub_ub[k] = mid - half, mid + half
+        try:
+            rel_sub = _build(sub_lb, sub_ub)
+        except RelaxationBuildAborted:
+            return None
+        if rel_sub.model._A_ub is None:
+            return None
+        As = sp.csr_matrix(rel_sub.model._A_ub, dtype=np.float64)
+        As.sort_indices()
+        bs = np.asarray(rel_sub.model._b_ub, dtype=np.float64).ravel()
+        if As.shape != Ar.shape or bs.shape != br.shape:
+            return None
+        for r in range(Ar.shape[0]):
+            if r in env_rows or r in _root_box:
+                continue
+            q0, q1 = rp_indptr[r], rp_indptr[r + 1]
+            s0, s1 = As.indptr[r], As.indptr[r + 1]
+            if not np.array_equal(rp_indices[q0:q1], As.indices[s0:s1]):
+                return None
+            if not np.allclose(rp_data[q0:q1], As.data[s0:s1], rtol=1e-9, atol=1e-9):
+                return None
+            if abs(float(br[r]) - float(bs[r])) > 1e-6 * (1.0 + abs(float(br[r]))):
+                return None
+
     # Fixed (box-independent) rows: everything not owned by a term envelope.
     fixed_row_ptr = [0]
     fixed_cols: list[int] = []
