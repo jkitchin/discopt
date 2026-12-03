@@ -97,6 +97,13 @@ def test_clay0303hfsg_certifies_on_the_route(monkeypatch):
 
     monkeypatch.setenv("DISCOPT_OA_MASTER_RELAX_CUT_NOISE", "1")
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
+    # Since #2391 the default skips the support-point probe on integer slices, and on
+    # clay0303hfsg that probe's cut rows were the ones carrying the noise entries:
+    # with the skip on, the mask relaxes 0 entries (measured 2026-12-02: 12 masked /
+    # 24 relaxed before #2391 and with the opt-out below, 0 / 0 on the default). The
+    # opt-out rebuilds the rows this test was written for, so the mask is still
+    # exercised; the default route is checked separately below.
+    monkeypatch.setenv("DISCOPT_OA_SUPPORT_INTEGER_SLICE", "0")
     counters: list[dict] = []
     orig = ms.solve_milp_with_lazy_cuts
 
@@ -117,6 +124,24 @@ def test_clay0303hfsg_certifies_on_the_route(monkeypatch):
     assert counters, "the Rust lazy master never ran"
     assert counters[0]["MilpNoiseEntriesRelaxedMasked"] > 0, counters[0]
     assert counters[0]["MilpTinyEntryDecert"] == 0, counters[0]
+    route = str(res.algorithm_route)
+    assert "lp_nlp_bb" in route and "fell back" not in route, route
+    assert res.status == "optimal" and res.gap_certified, (res.status, route)
+    assert res.objective == pytest.approx(CLAY_REF, rel=1e-6)
+    assert res.bound is not None and res.bound <= CLAY_REF + 1e-6 * abs(CLAY_REF)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_clay0303hfsg_certifies_on_the_default_route(monkeypatch):
+    """The default route (support-point probe skipped on integer slices, #2391)
+    still certifies clay0303hfsg's optimum without the noise mask firing."""
+    from discopt.modeling import from_nl
+
+    monkeypatch.delenv("DISCOPT_OA_SUPPORT_INTEGER_SLICE", raising=False)
+    monkeypatch.delenv("DISCOPT_OA_MASTER_RELAX_CUT_NOISE", raising=False)
+    # 60 s is a backstop over the ~4 s measured, not the quality bar.
+    res = from_nl(str(DATA / "clay0303hfsg.nl")).solve(time_limit=60)
     route = str(res.algorithm_route)
     assert "lp_nlp_bb" in route and "fell back" not in route, route
     assert res.status == "optimal" and res.gap_certified, (res.status, route)

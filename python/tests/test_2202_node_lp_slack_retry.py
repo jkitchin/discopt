@@ -130,9 +130,13 @@ def test_permuted_nous1_has_no_undecided_nodes(monkeypatch, request):
     called directly; the Python primal hook and pricer are dropped for speed (the
     seeded initial incumbent stays), since the retry lives in the node LP.
     """
-    # Also run with the #2212 engine stage off, where the retry is the safety net.
+    # Also run with the #2212 engine stage off, where the retry is the safety net. That
+    # arm runs on feral (``conftest.rerun_on_feral``): the Numerical node LPs the retry
+    # decides come from feral's pivot path. On the default ``hfactor`` LU with the
+    # rescues off, all six orders end with 0 undecided nodes and the retry never fires
+    # (measured 2026-12-02: bounds 1.0104, 1.0389, 1.0397, 1.0032, 1.0245, 1.0298).
     if os.environ.get("DISCOPT_LP_LOGICAL_DUAL_RESCUE") != "0":
-        rerun_with_lp_rescue_off(request)
+        rerun_with_lp_rescue_off(request, lu_feral=True)
     monkeypatch.delenv(FLAG, raising=False)
     orig = _rust.solve_spatial_tree_py
     captured: dict = {}
