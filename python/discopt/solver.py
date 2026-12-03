@@ -1853,7 +1853,9 @@ def _gdp_loa_root_proposal(
         x_full = np.asarray(seed, dtype=np.float64).ravel().copy()
         x_full[: head.size] = head
     else:
-        x_full = complete_initial_point(work, head, evaluator=evaluator)
+        # The selectors are overwritten by _place_loa_configuration below, so an
+        # unassigned-column report from the completion is not news here (#2417).
+        x_full = complete_initial_point(work, head, evaluator=evaluator, report_level=logging.DEBUG)
     if x_full is None:
         logger.info("GDP LOA proposer (root): the LOA point does not complete on the model")
         return None
