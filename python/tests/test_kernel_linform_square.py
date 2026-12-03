@@ -1,5 +1,5 @@
 """The native spatial kernel's square of a multi-column affine form
-(``DISCOPT_KERNEL_LINFORM_SQUARE``, default OFF until its section 5 panel).
+(``DISCOPT_KERNEL_LINFORM_SQUARE``, default ON since its section 5 panel; ``=0`` opts out).
 
 ``(x0 - x2)**2`` gets ``_emit_1d``'s 4-row envelope (secant + 3 tangents) from
 ``_build_power``, but only the single-column square had a kernel term
@@ -47,13 +47,13 @@ def test_loaded_code_is_this_tree():
 
 
 @pytest.mark.smoke
-def test_flag_defaults_off(monkeypatch):
+def test_flag_defaults_on_and_opts_out(monkeypatch):
     from discopt._relax.spatial_producer import _linform_square_enabled
 
     monkeypatch.delenv(FLAG, raising=False)
-    assert not _linform_square_enabled()
-    monkeypatch.setenv(FLAG, "1")
     assert _linform_square_enabled()
+    monkeypatch.setenv(FLAG, "0")
+    assert not _linform_square_enabled()
 
 
 @pytest.mark.smoke
@@ -107,10 +107,10 @@ _PROPAGATE_KEYS = {
 
 
 def test_kernel_certifies_the_squared_distance_model(monkeypatch):
-    """Flag ON: the native kernel certifies d* = 0.25 (measured 27 nodes). Flag OFF the
-    model stays on the Python tree (measured uncertified after 9991 nodes / 30 s), so
-    no OFF solve is run here."""
-    monkeypatch.setenv(FLAG, "1")
+    """Default (flag ON): the native kernel certifies d* = 0.25 (measured 27 nodes).
+    With ``=0`` the model stays on the Python tree (measured uncertified after 9991
+    nodes / 30 s), so no OFF solve is run here."""
+    monkeypatch.delenv(FLAG, raising=False)
     # 30 s is a backstop over the ~0.1 s measured, not the quality bar.
     r = _spread().solve(time_limit=30)
     assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route

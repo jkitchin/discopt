@@ -184,12 +184,13 @@ def _linform_square_enabled() -> bool:
     box (their secant slope is ``t_lo + t_hi``), and the producer declines: the
     kall_* packing family and ex-style squared distances stay on the Python tree.
     The kernel regenerates the same secant + 3 tangents per box from the form's
-    interval (``mccormick_patch::linform_square_rows``). Default OFF until its
-    section 5 panel; recorded in ``docs/dev/flag-retirement-audit.md``.
+    interval (``mccormick_patch::linform_square_rows``). Default ON since its
+    section 5 panel (127 instances, certified 73 -> 77, none lost; counter note in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=False)
+    return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=True)
 
 
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
