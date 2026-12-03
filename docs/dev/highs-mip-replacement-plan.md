@@ -1557,3 +1557,36 @@ certificate instead of the old non-decision:
   `Infeasible`.
 - `presolve_repair_finds_a_completion_only_the_tolerance_admits`: an `Optimal` exact
   solve must be row-feasible at the verify tolerance (measured x = [848, 848/78000]).
+
+### 8.23 LP presolve panel re-run after 8.22 (2026-12-03)
+
+Same panel as 8.21: 50 MIPLIB LP relaxations, Python route, `DISCOPT_LP_ENGINE=rust`,
+`DISCOPT_LP_PRESOLVE` ON/OFF interleaved, 300 s, commit 104cec2.
+- Taken on 21 instances, and the cleanup took 0 pivots on all 21 (neos-799711: 22,082
+  before 8.22).
+- Engine time 146.5 s ON vs 155.2 s OFF, geometric mean ON/OFF 0.971 over 24 instances
+  above 0.5 s. neos-799711 27.9 vs 37.8 s (25,761 vs 44,756 dual pivots). mzzv11 is still
+  slower ON (6.1 vs 3.2 s, reduced-form pivot variance).
+- Objectives agree on all 50. Certified 49 ON vs 50 OFF: neos-799711 is `feasible` ON
+  and `optimal` OFF. That fails bar 1, so the flag stays OFF.
+
+**Why neos-799711 loses its certificate.** The postsolved dual is a different optimal
+vertex: `y` differs from the unpresolved one on 290 of 59,218 rows. Over the FBBT box it
+has 47 wrong-signed reduced costs, all round-off (at most 4e-15), against 21. The exact
+correction (8.22) makes those exactly zero, which disturbs the next column along each
+zero-cost recession chain, so the set grows by a few columns per round. Traced with no
+limits:
+
+| dual | rounds | columns | time | bound |
+|---|---|---|---|---|
+| unpresolved | 48 | 314 | 1.2 s | -11228065.153798556 |
+| postsolved | 160 | 1,945 | 90.6 s | -11228065.153826997 |
+
+Both bounds are within the 0.011 threshold. At the shipped limits (64 rounds, 1,024
+columns) the postsolved correction stops at 1,028 columns, and at 4,096 columns it runs
+out of rounds with 11 columns still wrong.
+
+Raising the limits would certify it at 90 s, which is not a fix. The cascade is the
+defect: each round closes one link of every chain. Next: make the correction close a
+whole chain per elimination (take the open zero-cost columns reachable from the wrong
+set through shared rows into `S` up front), measured on both duals.
