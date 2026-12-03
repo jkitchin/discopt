@@ -193,6 +193,76 @@ def _linform_square_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=True)
 
 
+def _linform_clamp_enabled() -> bool:
+    """``DISCOPT_KERNEL_LINFORM_CLAMP`` -- give each square ``BlfTerm``'s form a
+    root-valid range (``blf_form_lo/hi``) from minimising and maximising the form
+    over the root relaxation.
+
+    The kernel's square envelope takes its secant over the form's interval on the
+    column box, which never sees the model's linear rows: on kall_congruentcircles_c51
+    the ordering rows ``x_i <= x_j`` make ``x_i - x_j`` nonpositive, but the box
+    interval stays the symmetric ``[-7, 7]``, the secant is flat, and the dual bound
+    stays ~0. Lifting the form to a model column (so presolve OBBT sees the rows)
+    certified c51 but regressed other packing models because the kernel then branched
+    on the lifted columns. The clamp carries the same range into the kernel with
+    branching unchanged. Default OFF (bound-changing, CLAUDE.md section 5).
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_LINFORM_CLAMP", default=False)
+
+
+#: Counters for the clamp pass (probe evidence, CLAUDE.md section 6): ``probes`` LPs
+#: solved (the root LP included), ``tightened`` form sides given a finite clamp.
+LINFORM_CLAMP_STATS: dict = {"probes": 0, "tightened": 0}
+
+
+#: Share of the time left at the producer that the clamp pass may spend.
+_CLAMP_BUDGET_FRACTION = 0.1
+
+
+def _linform_clamps(spec: dict, deadline: Optional[float]) -> tuple:
+    """Root-valid ``(form_lo, form_hi)`` arrays for the square ``BlfTerm`` forms.
+
+    Each side is the Neumaier--Shcherbina safe bound of ``min/max A`` over the root
+    node LP (fixed rows plus every term envelope at ``global_lo/hi``), which contains
+    every feasible point of the root box, so ``form_lo <= A <= form_hi`` holds for
+    all of them and in every sub-box the kernel visits. One Rust call
+    (``square_form_clamps_py``) solves the root LP once and sweeps every form
+    warm-started from it; a side that does not solve to a finite safe bound, or is no
+    tighter than the box interval, stays at +-inf. ``deadline`` bounds the sweep;
+    unprobed sides stay at +-inf.
+
+    Measured on knp4-24 (1104 square forms): the earlier per-probe Python loop, which
+    rebuilt and cold-solved the spec through the binding for every probe, ran 606
+    probes in 20 s with none tightened, and took the kernel's whole budget. The Rust
+    sweep is ~19 ms per probe there, still ~40 s for all of them, so the pass gets
+    ``_CLAMP_BUDGET_FRACTION`` of the remaining time and Rust stops after 64 forms
+    in a row tighten nothing (``CLAMP_STALL_FORMS``). Both only leave clamps out.
+    """
+    import time
+
+    from discopt import _rust
+
+    args = {
+        k: v
+        for k, v in spec.items()
+        if not k.startswith("meta_") and k not in ("blf_form_lo", "blf_form_hi")
+    }
+    # The pass may spend at most a tenth of what is left; the kernel needs the rest.
+    tl = (
+        float("inf")
+        if deadline is None
+        else max(0.0, _CLAMP_BUDGET_FRACTION * (deadline - time.perf_counter()))
+    )
+    form_lo, form_hi, n = _rust.square_form_clamps_py(
+        **args, lo=spec["global_lo"], hi=spec["global_hi"], time_limit_s=tl
+    )
+    LINFORM_CLAMP_STATS["probes"] += int(n)
+    LINFORM_CLAMP_STATS["tightened"] += int(np.isfinite(form_lo).sum() + np.isfinite(form_hi).sum())
+    return np.asarray(form_lo, dtype=np.float64), np.asarray(form_hi, dtype=np.float64)
+
+
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
 _LP_INF = 1e20
 
@@ -680,7 +750,7 @@ def build_spatial_kernel_spec(
     if c.shape[0] != ncol:
         return None
 
-    return dict(
+    spec = dict(
         n_cols=ncol,
         n_orig=n_orig,
         c=c,
@@ -714,6 +784,9 @@ def build_spatial_kernel_spec(
         meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
         meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
     )
+    if _linform_clamp_enabled() and any(blf_square):
+        spec["blf_form_lo"], spec["blf_form_hi"] = _linform_clamps(spec, deadline)
+    return spec
 
 
 def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):

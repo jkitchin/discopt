@@ -4321,6 +4321,8 @@ mod gap_criterion_tests {
                 b_const: 0.0,
                 w: 4,
                 square: false,
+                form_lo: f64::NEG_INFINITY,
+                form_hi: f64::INFINITY,
             }],
             obbt_candidates: vec![],
         }

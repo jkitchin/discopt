@@ -303,16 +303,33 @@ fn propagate_product(
 /// range onto `w`, then push `|t| <= sqrt(w_hi)` (and, for a sign-definite `t`, the
 /// lower root) back onto the form's columns. Shared by [`EnvTerm::AffineSquare`]
 /// (one column) and a square [`BlfTerm`] (several). `None` = infeasible box.
+#[allow(clippy::too_many_arguments)]
 fn propagate_square(
     cols: &[usize],
     coeffs: &[f64],
     cst: f64,
     w: usize,
+    form_lo: f64,
+    form_hi: f64,
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
     let mut changed = false;
+    // The root-valid clamp first: every feasible point has the form inside it, so
+    // tightening the form's columns to it is sound (a no-op at +-inf).
+    if form_lo.is_finite() || form_hi.is_finite() {
+        changed |= tighten_form_to(cols, coeffs, cst, form_lo, form_hi, lo, hi)?;
+    }
     let (t_lo, t_hi) = form_interval(cols, coeffs, cst, lo, hi);
+    let (t_lo, t_hi) = (t_lo.max(form_lo), t_hi.min(form_hi));
+    if t_lo > t_hi + INFEAS_TOL * (1.0 + t_lo.abs().max(t_hi.abs())) {
+        return None;
+    }
+    let (t_lo, t_hi) = if t_lo > t_hi {
+        (t_hi, t_lo)
+    } else {
+        (t_lo, t_hi)
+    };
     // Forward (exact square range).
     let (flo, fhi) = if t_lo >= 0.0 {
         (mul_down(t_lo, t_lo), mul_up(t_hi, t_hi))
@@ -393,7 +410,16 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             }
         }
         EnvTerm::AffineSquare { j, w, coeff, cst } => {
-            changed |= propagate_square(&[j], &[coeff], cst, w, lo, hi)?;
+            changed |= propagate_square(
+                &[j],
+                &[coeff],
+                cst,
+                w,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                lo,
+                hi,
+            )?;
         }
         EnvTerm::Sqrt { x, w, coeff, cst } => {
             // arg = coeff*x + cst >= 0; w = sqrt(arg) >= 0.
@@ -592,9 +618,11 @@ fn propagate_fixpoint_rounds(
                 b_const,
                 w,
                 square,
+                form_lo,
+                form_hi,
             } = t;
             if *square {
-                match propagate_square(a_cols, a_coeffs, *a_const, *w, lo, hi) {
+                match propagate_square(a_cols, a_coeffs, *a_const, *w, *form_lo, *form_hi, lo, hi) {
                     None => return false,
                     Some(c) => changed |= c,
                 }
@@ -836,6 +864,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let mut lo = vec![1.0, 1.0, 0.0];
         let mut hi = vec![2.0, 3.0, 2.0];
@@ -859,6 +889,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: true,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let mut lo = vec![0.0, 0.0, -10.0];
         let mut hi = vec![4.0, 1.0, 1.0];
@@ -872,6 +904,41 @@ mod tests {
         );
         // w <= -1 is infeasible for a square.
         let (mut lo, mut hi) = (vec![0.0, 0.0, -10.0], vec![4.0, 1.0, -1.0]);
+        assert!(!propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
+    }
+
+    /// A clamped square (`DISCOPT_KERNEL_LINFORM_CLAMP`): with `x0 - x1` held to
+    /// `[-3, -1]` the aux gets the exact square range of the clamp, `[1, 9]`, not the
+    /// box interval's `[0, 49]`, and the form's columns are tightened to it
+    /// (`x0 <= 6`, `x1 >= 1`). A clamp the box cannot meet proves the node empty.
+    #[test]
+    fn clamped_square_propagates_the_clamp() {
+        let mut spec = empty_spec(3);
+        spec.blf_terms = vec![BlfTerm {
+            a_cols: vec![0, 1],
+            a_coeffs: vec![1.0, -1.0],
+            a_const: 0.0,
+            b_cols: vec![0, 1],
+            b_coeffs: vec![1.0, -1.0],
+            b_const: 0.0,
+            w: 2,
+            square: true,
+            form_lo: -3.0,
+            form_hi: -1.0,
+        }];
+        let mut lo = vec![0.0, 0.0, 0.0];
+        let mut hi = vec![7.0, 7.0, 100.0];
+        assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
+        assert!(
+            lo[2] >= 1.0 - 1e-6 && hi[2] <= 9.0 + 1e-6,
+            "w [{}, {}]",
+            lo[2],
+            hi[2]
+        );
+        assert!(hi[0] <= 6.0 + 1e-6, "x0 hi {}", hi[0]);
+        assert!(lo[1] >= 1.0 - 1e-6, "x1 lo {}", lo[1]);
+        // x0 - x1 >= 4 on this box, outside the clamp.
+        let (mut lo, mut hi) = (vec![5.0, 0.0, 0.0], vec![7.0, 1.0, 100.0]);
         assert!(!propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
     }
 
@@ -890,6 +957,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let mut lo = vec![0.0, 0.0, 1.0];
         let mut hi = vec![2.0, 3.0, 6.0];
@@ -964,6 +1033,8 @@ mod tests {
             b_const: 0.0,
             w: 3,
             square: false,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let mut lo = vec![0.0, 1.0, 1.0, 0.0];
         let mut hi = vec![10.0, 4.0, 4.0, 100.0];
@@ -1001,6 +1072,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let lo0 = vec![0.5, 0.5, 0.0];
         let hi0 = vec![1.5, 1.5, 5.0];
@@ -1087,6 +1160,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
         }];
         let (x, y) = (-4e12_f64, -3e-13_f64);
         let w = x * y; // ~1.2, inside [1, 2]

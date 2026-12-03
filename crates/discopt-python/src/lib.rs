@@ -70,6 +70,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         spatial_bindings::solve_spatial_node_py,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        spatial_bindings::square_form_clamps_py,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::solve_lp_batch_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::solve_milp_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::solve_milp_csc_py, m)?)?;

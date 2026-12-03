@@ -18,7 +18,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use discopt_core::bnb::spatial_kernel::{
-    assemble_node_lp, solve_spatial_node_with_cuts, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
+    assemble_node_lp, solve_spatial_node_with_cuts, square_form_clamps, BlfTerm, EnvTerm, FixedRow,
+    SpatialKernelSpec,
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
@@ -58,7 +59,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false,    blf_square=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false,    blf_square=None, blf_form_lo=None, blf_form_hi=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -136,6 +137,10 @@ pub fn solve_spatial_tree_py<'py>(
     node_lp_slack_retry: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `BlfTerm::form_lo/hi` per blf term (root-valid clamp of a square's form);
+    // `None` = no clamp (+-inf).
+    blf_form_lo: Option<PyReadonlyArray1<'py, f64>>,
+    blf_form_hi: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -165,6 +170,8 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         blf_square.as_ref(),
+        blf_form_lo.as_ref(),
+        blf_form_hi.as_ref(),
         &obbt_candidates,
     )?;
 
@@ -552,7 +559,7 @@ pub fn solve_spatial_tree_py<'py>(
     term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
-    obbt_candidates, lo, hi, cutoff=None, rounds=15,    blf_square=None,
+    obbt_candidates, lo, hi, cutoff=None, rounds=15,    blf_square=None, blf_form_lo=None, blf_form_hi=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -589,6 +596,10 @@ pub fn propagate_spec_py<'py>(
     rounds: usize,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `BlfTerm::form_lo/hi` per blf term (root-valid clamp of a square's form);
+    // `None` = no clamp (+-inf).
+    blf_form_lo: Option<PyReadonlyArray1<'py, f64>>,
+    blf_form_hi: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -618,6 +629,8 @@ pub fn propagate_spec_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         blf_square.as_ref(),
+        blf_form_lo.as_ref(),
+        blf_form_hi.as_ref(),
         &obbt_candidates,
     )?;
     let mut lo = lo.as_slice()?.to_vec();
@@ -648,7 +661,7 @@ pub fn propagate_spec_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
-    cold_dual_start=false,    blf_square=None,
+    cold_dual_start=false,    blf_square=None, blf_form_lo=None, blf_form_hi=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -688,6 +701,10 @@ pub fn solve_spatial_node_py<'py>(
     cold_dual_start: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `BlfTerm::form_lo/hi` per blf term (root-valid clamp of a square's form);
+    // `None` = no clamp (+-inf).
+    blf_form_lo: Option<PyReadonlyArray1<'py, f64>>,
+    blf_form_hi: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -717,6 +734,8 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         blf_square.as_ref(),
+        blf_form_lo.as_ref(),
+        blf_form_hi.as_ref(),
         &obbt_candidates,
     )?;
     let lo = lo.as_slice()?;
@@ -770,6 +789,108 @@ pub fn solve_spatial_node_py<'py>(
     Ok(d)
 }
 
+/// Root-valid clamps of every square blf term's affine form
+/// (`spatial_kernel::square_form_clamps`, `DISCOPT_KERNEL_LINFORM_CLAMP`): one root
+/// LP over `(lo, hi)`, then a warm-started `min`/`max` sweep of each form. Returns
+/// `(form_lo, form_hi, n_lp_solves)`, one entry per blf term (`-inf`/`+inf` where
+/// there is no clamp). `time_limit_s` bounds the sweep; sides left unprobed stay
+/// infinite. Any clamp the spec carries is ignored.
+#[pyfunction]
+#[pyo3(signature = (
+    n_cols, n_orig, c, integrality, global_lo, global_hi,
+    fixed_row_ptr, fixed_cols, fixed_coeffs, fixed_rhs,
+    term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
+    blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
+    blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
+    obbt_candidates, lo, hi, time_limit_s=f64::INFINITY, cold_dual_start=false,
+    blf_square=None,
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn square_form_clamps_py<'py>(
+    py: Python<'py>,
+    n_cols: usize,
+    n_orig: usize,
+    c: PyReadonlyArray1<'py, f64>,
+    integrality: PyReadonlyArray1<'py, i64>,
+    global_lo: PyReadonlyArray1<'py, f64>,
+    global_hi: PyReadonlyArray1<'py, f64>,
+    fixed_row_ptr: PyReadonlyArray1<'py, i64>,
+    fixed_cols: PyReadonlyArray1<'py, i64>,
+    fixed_coeffs: PyReadonlyArray1<'py, f64>,
+    fixed_rhs: PyReadonlyArray1<'py, f64>,
+    term_kind: PyReadonlyArray1<'py, i64>,
+    term_i: PyReadonlyArray1<'py, i64>,
+    term_j: PyReadonlyArray1<'py, i64>,
+    term_out: PyReadonlyArray1<'py, i64>,
+    term_p: PyReadonlyArray1<'py, i64>,
+    term_coeff: PyReadonlyArray1<'py, f64>,
+    term_cst: PyReadonlyArray1<'py, f64>,
+    blf_w: PyReadonlyArray1<'py, i64>,
+    blf_a_ptr: PyReadonlyArray1<'py, i64>,
+    blf_a_cols: PyReadonlyArray1<'py, i64>,
+    blf_a_coeffs: PyReadonlyArray1<'py, f64>,
+    blf_a_const: PyReadonlyArray1<'py, f64>,
+    blf_b_ptr: PyReadonlyArray1<'py, i64>,
+    blf_b_cols: PyReadonlyArray1<'py, i64>,
+    blf_b_coeffs: PyReadonlyArray1<'py, f64>,
+    blf_b_const: PyReadonlyArray1<'py, f64>,
+    obbt_candidates: PyReadonlyArray1<'py, i64>,
+    lo: PyReadonlyArray1<'py, f64>,
+    hi: PyReadonlyArray1<'py, f64>,
+    time_limit_s: f64,
+    cold_dual_start: bool,
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, usize)> {
+    let spec = build_spec(
+        n_cols,
+        n_orig,
+        &c,
+        &integrality,
+        &global_lo,
+        &global_hi,
+        &fixed_row_ptr,
+        &fixed_cols,
+        &fixed_coeffs,
+        &fixed_rhs,
+        &term_kind,
+        &term_i,
+        &term_j,
+        &term_out,
+        &term_p,
+        &term_coeff,
+        &term_cst,
+        &blf_w,
+        &blf_a_ptr,
+        &blf_a_cols,
+        &blf_a_coeffs,
+        &blf_a_const,
+        &blf_b_ptr,
+        &blf_b_cols,
+        &blf_b_coeffs,
+        &blf_b_const,
+        blf_square.as_ref(),
+        None,
+        None,
+        &obbt_candidates,
+    )?;
+    let lo = lo.as_slice()?;
+    let hi = hi.as_slice()?;
+    if lo.len() != n_cols || hi.len() != n_cols {
+        return Err(PyValueError::new_err("lo / hi must have length n_cols"));
+    }
+    if time_limit_s.is_nan() {
+        return Err(PyValueError::new_err("time_limit_s must not be NaN"));
+    }
+    let deadline = (time_limit_s.is_finite())
+        .then(|| Instant::now() + Duration::from_secs_f64(time_limit_s.max(0.0)));
+    let opts = SimplexOptions {
+        cold_dual_start,
+        ..SimplexOptions::default()
+    };
+    let (flo, fhi, n) = py.allow_threads(|| square_form_clamps(&spec, lo, hi, &opts, deadline));
+    Ok((PyArray1::from_vec(py, flo), PyArray1::from_vec(py, fhi), n))
+}
+
 /// Decode the flat-array spec encoding (module docs) into a [`SpatialKernelSpec`].
 /// Shared by [`solve_spatial_tree_py`] and [`propagate_spec_py`] so both read the
 /// same structure from the same arrays.
@@ -801,6 +922,8 @@ fn build_spec(
     blf_b_coeffs: &PyReadonlyArray1<'_, f64>,
     blf_b_const: &PyReadonlyArray1<'_, f64>,
     blf_square: Option<&PyReadonlyArray1<'_, i64>>,
+    blf_form_lo: Option<&PyReadonlyArray1<'_, f64>>,
+    blf_form_hi: Option<&PyReadonlyArray1<'_, f64>>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
 ) -> PyResult<SpatialKernelSpec> {
     let c = c.as_slice()?;
@@ -929,6 +1052,40 @@ fn build_spec(
         }
         None => None,
     };
+    let mut clamp = [None, None];
+    for (slot, (name, arr)) in clamp
+        .iter_mut()
+        .zip([("blf_form_lo", blf_form_lo), ("blf_form_hi", blf_form_hi)])
+    {
+        if let Some(a) = arr {
+            let v = a.as_slice()?;
+            if v.len() != n_blf {
+                return Err(PyValueError::new_err(format!(
+                    "{name} has {} entries for {n_blf} blf terms",
+                    v.len()
+                )));
+            }
+            if v.iter().any(|x| x.is_nan()) {
+                return Err(PyValueError::new_err(format!("{name} contains NaN")));
+            }
+            *slot = Some(v);
+        }
+    }
+    let [form_lo, form_hi] = clamp;
+    for t in 0..n_blf {
+        let (l, h) = (
+            form_lo.map_or(f64::NEG_INFINITY, |v| v[t]),
+            form_hi.map_or(f64::INFINITY, |v| v[t]),
+        );
+        let is_sq = square.is_some_and(|sq| sq[t] != 0);
+        // A clamp is defined only for a square's form; on a product it would be
+        // silently ignored, so refuse it. An inverted clamp is a producer defect.
+        if (!is_sq && (l.is_finite() || h.is_finite())) || l > h {
+            return Err(PyValueError::new_err(format!(
+                "blf term {t}: form clamp [{l}, {h}] invalid (square={is_sq})"
+            )));
+        }
+    }
     if a_ptr.len() != n_blf + 1
         || b_ptr.len() != n_blf + 1
         || a_const.len() != n_blf
@@ -954,6 +1111,8 @@ fn build_spec(
             b_const: b_const[t],
             w: blf_w[t] as usize,
             square: square.is_some_and(|sq| sq[t] != 0),
+            form_lo: form_lo.map_or(f64::NEG_INFINITY, |v| v[t]),
+            form_hi: form_hi.map_or(f64::INFINITY, |v| v[t]),
         });
     }
 

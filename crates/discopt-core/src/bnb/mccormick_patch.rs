@@ -799,6 +799,23 @@ pub fn linform_square_rows(
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
     let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    linform_square_rows_on(cols, coeffs, cst, w, t_lo, t_hi, out);
+}
+
+/// [`linform_square_rows`] over a caller-supplied base interval `[t_lo, t_hi]` of the
+/// form instead of its interval over the box. Valid whenever every point the
+/// relaxation must contain has its form value in `[t_lo, t_hi]` (the kernel passes
+/// the box interval intersected with a root-valid clamp, `BlfTerm::form_lo/hi`). An
+/// empty or degenerate interval emits nothing.
+pub fn linform_square_rows_on(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    t_lo: f64,
+    t_hi: f64,
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
     if !(py_finite(t_lo) && py_finite(t_hi)) || t_hi - t_lo < MIN_WIDTH {
         return;
     }
@@ -1055,6 +1072,44 @@ mod tests {
 
     /// A zero-width or unbounded form emits no rows (`_emit_1d`'s `_MIN_WIDTH`
     /// skip); `w` is then carried by its aux bounds alone.
+    /// `linform_square_rows_on` over a clamp narrower than the box interval: the
+    /// rows hold at every point whose form lies in the clamp (here `x0 - x1` in
+    /// `[-7, 0]` of the box's `[-7, 7]`), and are tighter there than the box's
+    /// secant (`w <= 49`): at `t = -2` the clamped secant gives `w <= 14`.
+    #[test]
+    fn linform_square_rows_on_a_clamp_are_valid_and_tighter() {
+        let (cols, coeffs) = (vec![0usize, 1], vec![1.0, -1.0]);
+        let mut rows = Vec::new();
+        linform_square_rows_on(&cols, &coeffs, 0.0, 2, -7.0, 0.0, &mut rows);
+        assert_eq!(rows.len(), 4);
+        let mut checked = 0;
+        for i in 0..=14 {
+            for j in 0..=14 {
+                let (x0, x1) = (0.5 * i as f64, 0.5 * j as f64);
+                if x0 > x1 {
+                    continue;
+                }
+                let z = [x0, x1, (x0 - x1) * (x0 - x1)];
+                for (rc, rv, rhs) in &rows {
+                    let lhs: f64 = rc.iter().zip(rv).map(|(&c, &v)| v * z[c]).sum();
+                    assert!(lhs <= rhs + 1e-9, "row cut ({x0}, {x1}): {lhs} > {rhs}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 400, "{checked}");
+        // Secant row: w - (t_lo + t_hi) t <= -t_lo t_hi, i.e. w <= -7 t; at t = -2, 14.
+        let (rc, rv, rhs) = &rows[0];
+        let z = [0.0, 2.0, 0.0];
+        let at: f64 = rc
+            .iter()
+            .zip(rv)
+            .filter(|(&c, _)| c != 2)
+            .map(|(&c, &v)| v * z[c])
+            .sum();
+        assert!((rhs - at - 14.0).abs() < 1e-6, "secant cap {}", rhs - at);
+    }
+
     #[test]
     fn linform_square_rows_skip_degenerate_and_unbounded_forms() {
         let mut rows = Vec::new();

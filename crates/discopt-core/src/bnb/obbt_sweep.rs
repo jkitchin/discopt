@@ -142,6 +142,69 @@ pub fn obbt_probe_sweep(
     ObbtSweepResult { bounds, n_solves }
 }
 
+/// Safe `min` and `max` of each linear form `sum(coeffs[k] * z[cols[k]])` over the
+/// LP `[A_ub | I] z = b, l <= z <= u` (the system [`obbt_probe_sweep`] takes), each
+/// probe warm-started from the previous optimal basis. The generalisation of the
+/// column sweep to an arbitrary linear objective, used for the root clamp of a
+/// square term's affine form (`DISCOPT_KERNEL_LINFORM_CLAMP`).
+///
+/// Each returned side is the probe's Neumaier--Shcherbina safe bound (never its
+/// vertex objective), `None` when the probe did not solve or the bound is not
+/// finite, or when `deadline` had passed before the probe started. A `min` side is
+/// a valid lower bound on the form over the LP's feasible set, a `max` side a valid
+/// upper bound. `keep_going(k, min, max)` sees each form's result in order; when it
+/// returns `false` the sweep stops and the remaining forms get `(None, None)`.
+/// Returns the per-form `(min, max)` and the number of LP solves.
+#[allow(clippy::too_many_arguments)]
+pub fn form_probe_sweep(
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    forms: &[(&[usize], &[f64])],
+    start: &Basis,
+    opts: &SimplexOptions,
+    deadline: Option<std::time::Instant>,
+    keep_going: &mut dyn FnMut(usize, Option<f64>, Option<f64>) -> bool,
+) -> (Vec<(Option<f64>, Option<f64>)>, usize) {
+    let mut out = Vec::with_capacity(forms.len());
+    let mut n_solves = 0usize;
+    let mut warm = start.clone();
+    let mut c = vec![0.0f64; n_total];
+    let mut stopped = false;
+    for (k, &(cols, coeffs)) in forms.iter().enumerate() {
+        if stopped {
+            out.push((None, None));
+            continue;
+        }
+        let mut sides = [None, None];
+        for (side, sense) in [1.0f64, -1.0].into_iter().enumerate() {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            for (&j, &a) in cols.iter().zip(coeffs) {
+                debug_assert!(j < n_total - m, "form column out of range");
+                c[j] += sense * a;
+            }
+            let sol = solve_lp_cols_warm(sp.clone(), m, n_total, &c, l, u, b, &warm, opts);
+            n_solves += 1;
+            // `min sense*A >= safe`, so `A >= safe` (sense +1) or `A <= -safe` (-1).
+            sides[side] = probe_safe_bound(&sol, sp, &c, m, n_total, b, l, u).map(|v| sense * v);
+            if sol.status == LpStatus::Optimal {
+                warm = sol.basis;
+            }
+            for &j in cols {
+                c[j] = 0.0;
+            }
+        }
+        out.push((sides[0], sides[1]));
+        stopped = !keep_going(k, sides[0], sides[1]);
+    }
+    (out, n_solves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +229,60 @@ mod tests {
         let l = vec![0.0, 0.0, 0.0, 0.0];
         let u = vec![5.0, 5.0, 1e20, 1e20];
         (sp, m, n_total, b, l, u)
+    }
+
+    /// `form_probe_sweep` returns the safe min/max of each form: over
+    /// `x0 + x1 <= 3, x0 <= 2, x >= 0`, `x0 + x1` lies in `[0, 3]` and `x0 - x1` in
+    /// `[-3, 2]`. A `keep_going` that returns false stops the sweep.
+    #[test]
+    fn form_sweep_bounds_each_form_and_stops_on_request() {
+        let (sp, m, n, b, l, u) = small_lp();
+        let opts = SimplexOptions::default();
+        let start = Basis::from_basic(n, vec![2, 3]);
+        let (c01, sum, diff) = ([0usize, 1], [1.0, 1.0], [1.0, -1.0]);
+        let forms: [(&[usize], &[f64]); 2] = [(&c01, &sum), (&c01, &diff)];
+        let (got, n_solves) = form_probe_sweep(
+            &sp,
+            m,
+            n,
+            &b,
+            &l,
+            &u,
+            &forms,
+            &start,
+            &opts,
+            None,
+            &mut |_, _, _| true,
+        );
+        assert_eq!(n_solves, 4);
+        let want = [(0.0, 3.0), (-3.0, 2.0)];
+        for (k, ((lo, hi), (wl, wh))) in got.iter().zip(want).enumerate() {
+            let (lo, hi) = (lo.expect("min side"), hi.expect("max side"));
+            // Safe bounds: valid (never inside the true range) and close to it.
+            assert!(
+                lo <= wl + 1e-12 && lo > wl - 1e-6,
+                "form {k}: min {lo} vs {wl}"
+            );
+            assert!(
+                hi >= wh - 1e-12 && hi < wh + 1e-6,
+                "form {k}: max {hi} vs {wh}"
+            );
+        }
+        let (got, n_solves) = form_probe_sweep(
+            &sp,
+            m,
+            n,
+            &b,
+            &l,
+            &u,
+            &forms,
+            &start,
+            &opts,
+            None,
+            &mut |_, _, _| false,
+        );
+        assert_eq!(n_solves, 2);
+        assert!(got[0].0.is_some() && got[1] == (None, None));
     }
 
     /// The sweep's tightened bounds must equal independent cold min/max solves of

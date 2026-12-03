@@ -21,7 +21,7 @@
 //! `[A | I] z = b` with one slack per `<=` row.
 
 use crate::bnb::mccormick_patch as mc;
-use crate::bnb::obbt_sweep::{obbt_probe_sweep, ObbtSweepResult};
+use crate::bnb::obbt_sweep::{form_probe_sweep, obbt_probe_sweep, ObbtSweepResult};
 use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -204,6 +204,28 @@ pub struct BlfTerm {
     /// mirroring `uniform_relax._build_power`'s `_emit_1d` rows for the square of a
     /// multi-column affine form. `false` is the McCormick product.
     pub square: bool,
+    /// Root-valid range of the square's form `A` (`square` terms only): every
+    /// feasible point of the root box has `form_lo <= A <= form_hi`. The producer
+    /// derives it by minimising and maximising `A` over the root relaxation
+    /// (`DISCOPT_KERNEL_LINFORM_CLAMP`), which sees the model's linear rows (e.g.
+    /// symmetry-breaking orderings) that the interval of `A` over the column box
+    /// does not. The square's envelope and propagation use the intersection of the
+    /// two, which only narrows the secant's base. `-inf`/`+inf` = no clamp.
+    pub form_lo: f64,
+    /// Upper end of the root-valid form range; see [`BlfTerm::form_lo`].
+    pub form_hi: f64,
+}
+
+impl BlfTerm {
+    /// Interval of the square's form `A` over the node box, intersected with the
+    /// root-valid clamp. Returned unordered-safe: a clamp disjoint from the box
+    /// interval (only possible on an infeasible node) yields `lo > hi`, which the
+    /// callers treat as an empty base (no envelope rows / infeasible propagation).
+    #[inline]
+    pub fn square_form_interval(&self, lo: &[f64], hi: &[f64]) -> (f64, f64) {
+        let (t_lo, t_hi) = mc::linform_interval(&self.a_cols, &self.a_coeffs, self.a_const, lo, hi);
+        (t_lo.max(self.form_lo), t_hi.min(self.form_hi))
+    }
 }
 
 /// The box-independent structure Python hands to the native kernel once per solve.
@@ -356,7 +378,15 @@ fn assemble_lp_rows(
     }
     for t in &spec.blf_terms {
         let (alo, ahi) = if t.square {
-            mc::linform_square_aux_bounds(&t.a_cols, &t.a_coeffs, t.a_const, lo, hi)
+            let (t_lo, t_hi) = t.square_form_interval(lo, hi);
+            if t_lo > t_hi {
+                // Clamp disjoint from the box: no point of this node satisfies the
+                // root-valid range. Leave the aux column to the fixed rows; the
+                // propagation pass proves the node empty.
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                mc::square_aux_bounds(t_lo, t_hi)
+            }
         } else {
             mc::bilinear_linform_aux_bounds(
                 &t.a_cols,
@@ -388,7 +418,16 @@ fn assemble_lp_rows(
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
         if t.square {
-            mc::linform_square_rows(&t.a_cols, &t.a_coeffs, t.a_const, t.w, lo, hi, &mut rows);
+            let (t_lo, t_hi) = t.square_form_interval(lo, hi);
+            mc::linform_square_rows_on(
+                &t.a_cols,
+                &t.a_coeffs,
+                t.a_const,
+                t.w,
+                t_lo,
+                t_hi,
+                &mut rows,
+            );
             continue;
         }
         mc::bilinear_linform_rows(
@@ -856,9 +895,178 @@ pub fn solve_spatial_node_with_cuts(
     }
 }
 
+/// Consecutive square forms without a tightened side after which
+/// [`square_form_clamps`] stops its sweep.
+pub const CLAMP_STALL_FORMS: usize = 64;
+
+/// Root-valid clamps `(form_lo, form_hi)` for every square [`BlfTerm`]'s affine form
+/// (`DISCOPT_KERNEL_LINFORM_CLAMP`): the safe `min` and `max` of the form over the
+/// node LP at `(lo, hi)`, normally the root box. The root LP contains every feasible
+/// point of the box, so the form lies in the clamp at each of them, and so in every
+/// sub-box the tree visits.
+///
+/// The LP is built with the spec's own clamps cleared (they are what is computed),
+/// solved once on `spec.c` for a starting basis, then swept by
+/// [`form_probe_sweep`]. Each side is the safe bound plus the form's constant, moved
+/// outward by `1e-9 * (1 + |v|)`, and kept only where it is tighter than the form's
+/// box interval. Every other side, every non-square term, a root LP that is not
+/// optimal, and any side not probed by `deadline` are `-inf`/`+inf`.
+///
+/// The sweep also stops once [`CLAMP_STALL_FORMS`] forms in a row tighten neither
+/// side: on knp4-24 (1104 forms, ~19 ms per warm probe) not one of the first 1058
+/// probes tightened, and the full sweep would cost ~40 s. Stopping only leaves
+/// clamps out, which loosens nothing the kernel had before.
+/// Returns `(form_lo, form_hi, n_lp_solves)`, aligned with `spec.blf_terms`.
+pub fn square_form_clamps(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    opts: &SimplexOptions,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<f64>, Vec<f64>, usize) {
+    let n = spec.blf_terms.len();
+    let mut form_lo = vec![f64::NEG_INFINITY; n];
+    let mut form_hi = vec![f64::INFINITY; n];
+    if !spec.blf_terms.iter().any(|t| t.square) {
+        return (form_lo, form_hi, 0);
+    }
+    let mut plain = spec.clone();
+    for t in plain.blf_terms.iter_mut() {
+        t.form_lo = f64::NEG_INFINITY;
+        t.form_hi = f64::INFINITY;
+    }
+    let root = solve_spatial_node(&plain, lo, hi, false, opts);
+    let mut n_solves = root.n_lp_solves;
+    if root.status != LpStatus::Optimal {
+        return (form_lo, form_hi, n_solves);
+    }
+    let lp = assemble_node_lp(&plain, lo, hi);
+    let sq: Vec<usize> = (0..n).filter(|&k| plain.blf_terms[k].square).collect();
+    let forms: Vec<(&[usize], &[f64])> = sq
+        .iter()
+        .map(|&k| {
+            let t = &plain.blf_terms[k];
+            (t.a_cols.as_slice(), t.a_coeffs.as_slice())
+        })
+        .collect();
+    let box_iv: Vec<(f64, f64)> = sq
+        .iter()
+        .map(|&k| {
+            let t = &plain.blf_terms[k];
+            mc::linform_interval(&t.a_cols, &t.a_coeffs, t.a_const, lo, hi)
+        })
+        .collect();
+    let mut stall = 0usize;
+    let mut keep_going = |i: usize, smin: Option<f64>, smax: Option<f64>| {
+        let t = &plain.blf_terms[sq[i]];
+        let (bl, bh) = box_iv[i];
+        let gained = smin.is_some_and(|v| v + t.a_const > bl + 1e-9 * (1.0 + bl.abs()))
+            || smax.is_some_and(|v| v + t.a_const < bh - 1e-9 * (1.0 + bh.abs()));
+        stall = if gained { 0 } else { stall + 1 };
+        stall < CLAMP_STALL_FORMS
+    };
+    let (sides, n) = form_probe_sweep(
+        &lp.sp,
+        lp.m,
+        lp.n_total,
+        &lp.b,
+        &lp.l,
+        &lp.u,
+        &forms,
+        &root.basis,
+        opts,
+        deadline,
+        &mut keep_going,
+    );
+    n_solves += n;
+    for ((&k, (smin, smax)), &(box_lo, box_hi)) in sq.iter().zip(sides).zip(&box_iv) {
+        let t = &plain.blf_terms[k];
+        if let Some(v) = smin {
+            let v = v + t.a_const;
+            let v = v - 1e-9 * (1.0 + v.abs());
+            if v.is_finite() && v > box_lo {
+                form_lo[k] = v;
+            }
+        }
+        if let Some(v) = smax {
+            let v = v + t.a_const;
+            let v = v + 1e-9 * (1.0 + v.abs());
+            if v.is_finite() && v < box_hi {
+                form_hi[k] = v;
+            }
+        }
+        // Round-off can only cross the two sides on an (almost) empty root; drop both.
+        if form_lo[k] > form_hi[k] {
+            form_lo[k] = f64::NEG_INFINITY;
+            form_hi[k] = f64::INFINITY;
+        }
+    }
+    (form_lo, form_hi, n_solves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `square_form_clamps` on `w = (x0 - x1)^2` with the ordering row
+    /// `x0 - x1 <= 0` over `[0, 7]^2`: the box interval of the form is `[-7, 7]`, the
+    /// root LP's is `[-7, 0]`. The max side clamps to (just above) 0; the min side is
+    /// no tighter than the box, so it stays `-inf`. A product term gets no clamp.
+    #[test]
+    fn square_form_clamps_follow_the_linear_rows() {
+        let sq = |w: usize, square: bool| BlfTerm {
+            a_cols: vec![0, 1],
+            a_coeffs: vec![1.0, -1.0],
+            a_const: 0.0,
+            b_cols: vec![0, 1],
+            b_coeffs: vec![1.0, -1.0],
+            b_const: 0.0,
+            w,
+            square,
+            form_lo: f64::NEG_INFINITY,
+            form_hi: f64::INFINITY,
+        };
+        let spec = SpatialKernelSpec {
+            n_cols: 4,
+            n_orig: 2,
+            c: vec![0.0, 0.0, -1.0, 0.0],
+            integrality: vec![false; 4],
+            global_lo: vec![0.0, 0.0, 0.0, -49.0],
+            global_hi: vec![7.0, 7.0, 49.0, 49.0],
+            fixed_rows: vec![FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, -1.0],
+                rhs: 0.0,
+            }],
+            terms: vec![],
+            blf_terms: vec![sq(2, true), sq(3, false)],
+            obbt_candidates: vec![],
+        };
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let opts = SimplexOptions::default();
+        let (flo, fhi, n) = square_form_clamps(&spec, &lo, &hi, &opts, None);
+        assert!(n >= 3, "root LP + 2 probes, got {n}");
+        assert_eq!(flo[0], f64::NEG_INFINITY);
+        assert!(fhi[0] >= 0.0 && fhi[0] < 1e-6, "form_hi {}", fhi[0]);
+        assert_eq!((flo[1], fhi[1]), (f64::NEG_INFINITY, f64::INFINITY));
+        // The clamped secant caps w at 0 on the face x0 = x1 (the box's caps it at 49).
+        let mut clamped = spec.clone();
+        clamped.blf_terms[0].form_lo = flo[0];
+        clamped.blf_terms[0].form_hi = fhi[0];
+        let free = solve_spatial_node(&spec, &lo, &hi, false, &opts);
+        let tight = solve_spatial_node(&clamped, &lo, &hi, false, &opts);
+        assert!(
+            free.bound <= -49.0 + 1e-6,
+            "max w unclamped {}",
+            -free.bound
+        );
+        assert!(
+            tight.bound >= -49.0 - 1e-6 && tight.bound > free.bound + 1.0,
+            "{} vs {}",
+            tight.bound,
+            free.bound
+        );
+    }
 
     /// A tiny bilinear model: minimize w = x*y over x,y in [0,2], with the 4
     /// McCormick rows. At the LP relaxation the minimum of w over the McCormick
@@ -1063,6 +1271,8 @@ mod tests {
                 b_const: 0.0,
                 w: 2,
                 square: false,
+                form_lo: f64::NEG_INFINITY,
+                form_hi: f64::INFINITY,
             }],
             obbt_candidates: vec![0, 1],
         };
