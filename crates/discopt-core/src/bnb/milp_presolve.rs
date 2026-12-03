@@ -433,6 +433,7 @@ struct DomSpan {
 
 impl DomSpan {
     /// Computes the span if not yet known; whether it is finite.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must read as finite; see below
     fn finite(&mut self, w: &Work, (j, sj, k, sk): (usize, f64, usize, f64)) -> bool {
         let v = *self
             .val

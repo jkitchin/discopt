@@ -494,6 +494,13 @@ pub(crate) fn logical_basis_dual_csc(
     })
 }
 
+// `cold_dual_csc` solves that equilibrated the LP, on this thread (tests run one per
+// thread, so the count is the test's own).
+#[cfg(test)]
+thread_local! {
+    static COLD_DUAL_SCALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A cold LP solve by the dual simplex from HiGHS's start, the slack/logical basis
 /// (`HEkk` builds every cold solve on the logical basis; `HEkkDual::solve`). Each row's
 /// basic column is a zero-cost singleton of it (a slack) when one exists; a row with
@@ -531,8 +538,8 @@ pub fn cold_dual_csc(
     crate::profile::incr(crate::profile::Ctr::ColdDualAttempts);
     // A zero-cost singleton per row, first come.
     let mut row_basic: Vec<usize> = vec![usize::MAX; m];
-    for j in 0..n {
-        if c[j] != 0.0 {
+    for (j, &cj) in c.iter().enumerate().take(n) {
+        if cj != 0.0 {
             continue;
         }
         let (rows, vals) = original.col(j);
@@ -558,15 +565,14 @@ pub fn cold_dual_csc(
     for j in 0..n {
         let lo = l[j] > -INF;
         let hi = u[j] < INF;
+        // The side the cost prefers when it is finite (dual feasible); otherwise any
+        // finite side, upper first. A free column is `AT_LOWER`, the engine's "free,
+        // sits at 0".
         col_status.push(if c[j] >= 0.0 && lo {
             AT_LOWER
-        } else if c[j] <= 0.0 && hi {
-            AT_UPPER
         } else if hi {
             AT_UPPER
         } else {
-            // A finite lower side, or a free column (`AT_LOWER` is the engine's
-            // "free, sits at 0").
             AT_LOWER
         });
     }
@@ -574,7 +580,7 @@ pub fn cold_dual_csc(
     for &j in &row_basic {
         col_status[j] = BASIC;
     }
-    let aug = SparseCols::from_csc(col_ptr, row_idx, vv);
+    let mut aug = SparseCols::from_csc(col_ptr, row_idx, vv);
     let mut c_a = c.to_vec();
     c_a.resize(n_a, 0.0);
     let mut l_a = l.to_vec();
@@ -585,6 +591,22 @@ pub fn cold_dual_csc(
         col_status,
         basic_vars: row_basic,
     };
+    // `solve_lp_warm_scaled_csc` expects an equilibrated LP (its caller owns the
+    // scaling), so equilibrate here as every other cold entry point does. Without
+    // it neos-799711 (entries 5.8e-4..1e8) ran the dual on raw data: 50,000 pivots,
+    // a lost factorization, nothing decided. Power-of-two factors, so the mapping
+    // back below is exact and the audits run in original units.
+    let scaling = Scaling::from_sparse(&aug, m, n_a);
+    let mut b_s = b.to_vec();
+    if let Some(s) = &scaling {
+        #[cfg(test)]
+        COLD_DUAL_SCALED.with(|k| k.set(k.get() + 1));
+        s.scale_cols(&mut aug);
+        c_a = s.scale_c(&c_a);
+        b_s = s.scale_b(b);
+        l_a = s.scale_lower(&l_a);
+        u_a = s.scale_upper(&u_a);
+    }
     let view = LpView {
         a: &[],
         m,
@@ -593,7 +615,12 @@ pub fn cold_dual_csc(
         l: &l_a,
         u: &u_a,
     };
-    let w = solve_lp_warm_scaled_csc(&view, b, &start, opts, &aug);
+    let mut w = solve_lp_warm_scaled_csc(&view, &b_s, &start, opts, &aug);
+    if let Some(s) = &scaling {
+        s.unscale_x(&mut w.x);
+        s.unscale_dual(&mut w.dual);
+        s.unscale_ray(&mut w.ray);
+    }
     let x: Vec<f64> = w.x.iter().take(n).copied().collect();
     let accepted = match w.status {
         LpStatus::Optimal => {
@@ -647,6 +674,42 @@ mod tests {
     /// equality row with no slack (a logical is added and must be expelled), a free
     /// column with a cost (dual infeasible at the start: dual phase 1), a column whose
     /// preferred side is infinite, and an infeasible LP (a Farkas ray, verified).
+    /// `cold_dual_csc` equilibrates before the dual runs (neos-799711, entries
+    /// 5.8e-4..1e8, ran the dual unscaled until it lost its factorization; the cold
+    /// primal fallback then took 338 s). On this toy the unscaled route still lands
+    /// on the optimum by another path, so the counter is what tells them apart. One row,
+    /// `1e-10 x + s = 1e-10`, `0 <= x <= 1e6`, `s >= 0`, minimize `-x`: from the slack
+    /// basis `x` starts at 1e6 (row violation 1e-4), the row leaves, and its only
+    /// other entry (1e-10) is below the ratio test's pivot threshold unless the LP is
+    /// scaled. The optimum is
+    /// `x = 1`, objective -1, and the row dual maps back to original units.
+    #[test]
+    fn cold_dual_equilibrates_a_badly_scaled_lp() {
+        let opts = SimplexOptions {
+            dual_phase1: true,
+            ..SimplexOptions::default()
+        };
+        let sp = SparseCols::from_dense(&[1e-10, 1.0], 1, 2);
+        let (c, l, u, b) = ([-1.0, 0.0], [0.0, 0.0], [1e6, 1e20], [1e-10]);
+        let before = COLD_DUAL_SCALED.with(|k| k.get());
+        let d = cold_dual_csc(&sp, 1, 2, &c, &l, &u, &b, &opts).expect("the cold dual decides it");
+        assert_eq!(
+            COLD_DUAL_SCALED.with(|k| k.get()),
+            before + 1,
+            "the LP was not equilibrated"
+        );
+        assert_eq!(d.status, LpStatus::Optimal);
+        assert!((d.x[0] - 1.0).abs() <= 1e-9, "x = {:?}", d.x);
+        assert!((d.obj + 1.0).abs() <= 1e-9, "obj = {}", d.obj);
+        // Reduced cost of x: c_x - a_x y = -1 - 1e-10 y = 0 at x = 1 (interior of its
+        // box), so y = -1e10 in original units.
+        assert!(
+            (d.dual[0] / -1e10 - 1.0).abs() <= 1e-9,
+            "dual = {:?}",
+            d.dual
+        );
+    }
+
     #[test]
     fn cold_dual_matches_the_cold_primal_and_handles_logicals_and_free_columns() {
         let opts = SimplexOptions {
