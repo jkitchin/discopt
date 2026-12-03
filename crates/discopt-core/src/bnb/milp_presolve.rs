@@ -449,6 +449,15 @@ struct Work {
     /// How far `dominated_pairs` has relaxed each row's finite sides in total (see
     /// [`Self::dom_row_ok`]); bounded by `DOM_RELAX_BUDGET * (1 + |side|)`.
     row_relax: Vec<f64>,
+    /// `col_range(c, None, false)` per column, filled lazily by
+    /// [`Self::dom_exchange_span`] during one [`Self::dominated_pairs`] pass and empty
+    /// outside it. The pass mutates the problem only after `dominates_indexed` accepts a
+    /// pair, and clears this before its next test, so every read equals a fresh scan.
+    /// Without it each candidate pair rescanned every row of both columns twice
+    /// (`col_range` finds the coefficient and the residual by scanning the row):
+    /// measured 2026-12-03 on nsrand-ipx, blp-ic98 and n2seq36q, the pass took the
+    /// whole 20 s solve budget and no LP was ever solved.
+    dom_range_cache: std::cell::RefCell<Vec<Option<(f64, f64)>>>,
     /// Rows each column appears in (may include dead rows).
     col_rows: Vec<Vec<usize>>,
     ops: Vec<PostOp>,
@@ -483,6 +492,12 @@ struct Work {
     row_agg: Vec<Option<RowAgg>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Cache hits in [`Work::col_range_cached`], so a test can show its check fired.
+    static DOM_CACHE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Work {
     fn new(f: &RowForm, feastol: f64) -> Work {
         let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); f.n];
@@ -507,6 +522,7 @@ impl Work {
             impl_l: vec![(-INF, usize::MAX); f.n],
             impl_u: vec![(INF, usize::MAX); f.n],
             row_relax: vec![0.0; f.rows.len()],
+            dom_range_cache: std::cell::RefCell::new(Vec::new()),
             col_rows,
             ops: Vec::new(),
             offset: 0.0,
@@ -1530,6 +1546,27 @@ impl Work {
         (lo, hi)
     }
 
+    /// `col_range(c, None, false)`, read from `dom_range_cache` when a
+    /// [`Self::dominated_pairs`] pass has it armed (non-empty), computed otherwise.
+    fn col_range_cached(&self, c: usize) -> (f64, f64) {
+        if let Some(Some(r)) = self.dom_range_cache.borrow().get(c) {
+            // Debug builds (every `cargo test`) check the invalidation: a hit must equal
+            // a fresh scan, bit for bit.
+            debug_assert!({
+                let f = self.col_range(c, None, false);
+                f.0.to_bits() == r.0.to_bits() && f.1.to_bits() == r.1.to_bits()
+            });
+            #[cfg(test)]
+            DOM_CACHE_HITS.with(|h| h.set(h.get() + 1));
+            return *r;
+        }
+        let r = self.col_range(c, None, false);
+        if let Some(slot) = self.dom_range_cache.borrow_mut().get_mut(c) {
+            *slot = Some(r);
+        }
+        r
+    }
+
     /// The range a domination between `j` and `k` can move weight over: the larger
     /// span of the two, each read from its declared bounds tightened by its row-implied
     /// bounds (valid for every feasible point; later reductions only shrink the set).
@@ -1563,8 +1600,8 @@ impl Work {
     /// `relax / |a|`, which is unbounded for a noise coefficient `a`. Widened by a
     /// relative 1e-9 for the round-off of `col_range`. Infinite when unbounded.
     fn dom_exchange_span(&self, j: usize, sj: f64, k: usize, sk: f64) -> f64 {
-        let (jl, ju) = self.col_range(j, None, false);
-        let (kl, ku) = self.col_range(k, None, false);
+        let (jl, ju) = self.col_range_cached(j);
+        let (kl, ku) = self.col_range_cached(k);
         let span_j = if sj > 0.0 {
             self.u[j] - self.l[j].max(jl)
         } else {
@@ -1635,7 +1672,9 @@ impl Work {
         if d_up > DomIndex::EPS || d_lo > DomIndex::EPS {
             return false;
         }
-        // Computed once per pair, and only on a near miss. Charged at the larger of the
+        // Computed once per pair, on the first row past the screen above (exact matches
+        // included, not only near misses), from column ranges that `dominated_pairs`
+        // caches between accepted dominations. Charged at the larger of the
         // directional exchange span (the sound bound) and the symmetric `dom_range`: only
         // more conservative, and it keeps the scale at which 60dfaccbd accepted pairs.
         // Measured 2026-11-15 on test_1263's portfol_roundlot OA solve: charged at the
@@ -1811,8 +1850,6 @@ impl Work {
     /// bounds change only on integer columns (or when a column becomes fixed).
     /// Candidates `k` are drawn from `j`'s shortest row, as HiGHS does.
     fn dominated_pairs(&mut self) -> bool {
-        const INT_SLACK: f64 = 1e-6;
-        let mut changed = false;
         // Column-major snapshot + signatures (see `DomIndex`). Measured 2026-11-15 on
         // neos-913984 (1,076 rows x 76,000 columns, rows up to 76k long): the
         // row-scanning test took 15.9 s of a 20 s budget and reduced nothing, which
@@ -1820,6 +1857,23 @@ impl Work {
         let mut idx = DomIndex::new(self);
         let mut in_j: Vec<bool> = vec![false; self.rows.len()];
         let mut relax: Vec<(usize, f64, f64)> = Vec::new();
+        // Armed for this pass; `dirty` marks a mutation since the last clear.
+        *self.dom_range_cache.borrow_mut() = vec![None; self.n];
+        let mut dirty = false;
+        let changed = self.dominated_pairs_loop(&mut idx, &mut in_j, &mut relax, &mut dirty);
+        self.dom_range_cache.borrow_mut().clear();
+        changed
+    }
+
+    fn dominated_pairs_loop(
+        &mut self,
+        idx: &mut DomIndex,
+        in_j: &mut [bool],
+        relax: &mut Vec<(usize, f64, f64)>,
+        dirty: &mut bool,
+    ) -> bool {
+        const INT_SLACK: f64 = 1e-6;
+        let mut changed = false;
         for j in 0..self.n {
             // Between columns every applied tightening is complete. This rule is the
             // one measured past a deadline: 28 s of one pass on n2seq36q (each column's
@@ -1857,12 +1911,19 @@ impl Work {
                     continue;
                 }
                 for &(sj, sk) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    if *dirty {
+                        // The previous accepted pair may have changed bounds or row
+                        // sides: no cached range survives it.
+                        self.dom_range_cache.borrow_mut().fill(None);
+                        *dirty = false;
+                    }
                     if !self.col_alive[k] || self.l[k] == self.u[k] || self.l[j] == self.u[j] {
                         break;
                     }
-                    if !self.dominates_indexed(&mut idx, j, sj, k, sk, &mut relax) {
+                    if !self.dominates_indexed(idx, j, sj, k, sk, relax) {
                         continue;
                     }
+                    *dirty = true;
                     // Relax first: every reduction below holds for the relaxed problem.
                     // Undone when nothing is reduced, so a domination left unused costs
                     // no slack.
@@ -1870,7 +1931,7 @@ impl Work {
                         .iter()
                         .map(|&(r, _, _)| (r, self.lo[r], self.up[r], self.row_relax[r]))
                         .collect();
-                    for &(r, add_up, sub_lo) in &relax {
+                    for &(r, add_up, sub_lo) in relax.iter() {
                         self.up[r] += add_up;
                         self.lo[r] -= sub_lo;
                         self.row_relax[r] += add_up.max(sub_lo);
@@ -3364,6 +3425,50 @@ mod tests {
             w.u[1],
             w.stats
         );
+    }
+
+    /// The dominated-columns range cache must read exactly what a fresh scan reads,
+    /// across accepted dominations that change bounds mid-pass. Columns 0, 2 and 3 are
+    /// identical but for cost, so their pairs are accepted; column 1 misses by 5e-10 on
+    /// the equality row, which rejects its pairs only after their exchange span (and
+    /// so both columns' ranges) is computed. Pair (0, 1) therefore caches column 0's
+    /// range and pair (0, 2) reads it back. `col_range_cached`'s debug assertion
+    /// compares every hit with a fresh scan; this test makes sure it ran, that the pass
+    /// reduced something, and that the optimum `x = (6, 0, 0, 0)` survives.
+    #[test]
+    fn the_dominated_pairs_range_cache_matches_a_fresh_scan() {
+        let f = RowForm {
+            n: 4,
+            rows: vec![
+                (vec![0, 1, 2, 3], vec![1.0, 1.0, 1.0, 1.0]),
+                (vec![0, 1, 2, 3], vec![1.0, 1.0 + 5e-10, 1.0, 1.0]),
+            ],
+            lo: vec![5.0, 6.0],
+            up: vec![INF, 6.0],
+            c: vec![1.0, 2.0, 3.0, 4.0],
+            l: vec![0.0; 4],
+            u: vec![10.0; 4],
+            is_int: vec![false; 4],
+        };
+        let opt = [6.0, 0.0, 0.0, 0.0];
+        assert!(
+            row_form_feasible(&f, &opt, 1e-12),
+            "the optimum must be feasible"
+        );
+        DOM_CACHE_HITS.with(|h| h.set(0));
+        let mut w = Work::new(&f, 1e-9);
+        let changed = w.dominated_pairs();
+        let hits = DOM_CACHE_HITS.with(|h| h.get());
+        assert!(changed && w.stats.dominated_pairs >= 1, "{:?}", w.stats);
+        assert!(hits > 0, "no cache hit: the debug comparison never ran");
+        for (c, &x) in opt.iter().enumerate() {
+            assert!(
+                w.l[c] <= x && w.u[c] >= x,
+                "column {c}: [{}, {}]",
+                w.l[c],
+                w.u[c]
+            );
+        }
     }
 
     /// A near-miss domination must not cut the optimum off (re-review of #2220). In

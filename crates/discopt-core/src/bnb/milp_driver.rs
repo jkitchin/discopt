@@ -5583,8 +5583,11 @@ fn solve_presolved(
         is_int,
     };
     let presolve_t0 = std::time::Instant::now();
+    // Not an RAII `Timer`: the search below starts with `profile::begin_solve`, whose
+    // reset zeroed a phase recorded here, so a presolve that spent the whole budget
+    // read as 0 ms in `DISCOPT_PROFILE` (measured: nsrand-ipx, 17 s of presolve, no
+    // `MilpPresolve` line). Recorded after the search, with the presolve counters.
     let p = {
-        let _t = crate::profile::Timer::new(crate::profile::Phase::MilpPresolve);
         presolve_until(
             &rf,
             1e-9,
@@ -5596,6 +5599,7 @@ fn solve_presolved(
                 .map(|t| t0 + std::time::Duration::from_secs_f64(t)),
         )
     };
+    let presolve_dur = presolve_t0.elapsed();
     // Diagnostic: write the reduced problem as free MPS, so another solver's presolve can
     // show what is left to remove (gap plan §12.36).
     if let Ok(path) = std::env::var("DISCOPT_MILP_PRESOLVE_DUMP") {
@@ -5783,6 +5787,7 @@ fn solve_presolved(
         None,
     );
     // After the search: its `begin_solve` resets the counters.
+    crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
     crate::profile::incr_by(crate::profile::Ctr::PresolveImpliedInt, implied as u64);
     crate::profile::incr_by(

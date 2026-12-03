@@ -1256,6 +1256,14 @@ fn record(p: Phase, nanos: u64) {
     PNANOS[i].fetch_add(nanos, Ordering::Relaxed);
 }
 
+/// Add `d` to `phase` when profiling is on: for a span measured before a
+/// [`begin_solve`] that would reset an RAII [`Timer`]'s record.
+pub fn record_phase(phase: Phase, d: std::time::Duration) {
+    if enabled() {
+        record(phase, d.as_nanos() as u64);
+    }
+}
+
 /// RAII timer that accumulates elapsed time to `phase` on drop. A no-op (no
 /// `Instant::now`) when profiling is disabled.
 pub struct Timer {
