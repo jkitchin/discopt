@@ -1127,7 +1127,17 @@ pub fn solve_presolved(lp: &RowLp, opts: &SimplexOptions) -> Option<(LpSolve, Pr
 }
 
 /// `DISCOPT_LP_PRESOLVE`: route the pure-LP binding's cold solve through
-/// [`solve_equality_presolved`]. Default OFF until its §5 panel; `1` opts in.
+/// [`solve_equality_presolved`]. Default **on** (graduated 2026-12-03); `0` solves
+/// the given LP directly; anything else is refused. Only the pure-LP route reaches it
+/// (`solve_lp(cold_dual=True)` from `solver._solve_lp_simplex`, with no start basis).
+///
+/// Graduation panel (50 MIPLIB LP relaxations, Python route, Rust engine, ON/OFF
+/// interleaved, 300 s; `highs-mip-replacement-plan.md` §8.25): certified 50 vs 50,
+/// objectives equal on 50, taken on 21, engine 138.5 s vs 146.9 s (neos-799711 27.2
+/// vs 36.8 s). mzzv11's 6.2 vs 3.2 s is input-order variance: over 10 row/column
+/// orders presolve takes fewer pivots on 7 (median 11,759 vs 13,827). Graduated as
+/// HiGHS's default presolve rules with dual postsolve (bar 2's clause for a faithful
+/// reference-solver component). Read once per process.
 pub fn lp_presolve_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1138,10 +1148,11 @@ pub fn lp_presolve_enabled() -> bool {
 
 fn parse_lp_presolve(raw: &str) -> Result<bool, String> {
     match raw.trim() {
-        "" | "0" => Ok(false),
-        "1" => Ok(true),
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
         other => Err(format!(
-            "DISCOPT_LP_PRESOLVE={other:?} is not recognized; use 1 or 0"
+            "DISCOPT_LP_PRESOLVE={other:?} is not recognized; use 1 / unset (presolve) \
+             or 0 (solve the given LP directly)"
         )),
     }
 }
@@ -1663,7 +1674,7 @@ mod tests {
 
     #[test]
     fn lp_presolve_flag_parses_or_refuses() {
-        assert_eq!(parse_lp_presolve(""), Ok(false));
+        assert_eq!(parse_lp_presolve(""), Ok(true));
         assert_eq!(parse_lp_presolve("0"), Ok(false));
         assert_eq!(parse_lp_presolve(" 1 "), Ok(true));
         assert!(parse_lp_presolve("on").is_err());

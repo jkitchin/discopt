@@ -750,7 +750,7 @@ pub fn solve_lp_warm_csc_py<'py>(
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
     };
-    // DISCOPT_LP_PRESOLVE (default off): presolve, solve the reduced LP like the cold
+    // DISCOPT_LP_PRESOLVE (default on since 2026-12-03, `=0` opts out): presolve, solve the reduced LP like the cold
     // dual below, postsolve its basis, and finish with the warm route's own solve of
     // this exact LP from it. Declined (None) falls through to the usual route.
     let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {

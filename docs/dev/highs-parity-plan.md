@@ -936,7 +936,7 @@ instances, where the task rests on one) · **Done** (commands + numeric threshol
   the node LP solves.
 - [x] **P2.4 — LP presolve with postsolve (row/column singletons, dominated/empty
   rows, doubleton equations), duals restored. NOT PURSUED (owner, 2026-11-05).** Scope: new `lp/simplex/lppresolve.rs`,
-  `lp_std_engine.RustEngine`. Flag `DISCOPT_LP_PRESOLVE` default OFF. Entry: count
+  `lp_std_engine.RustEngine`. Flag `DISCOPT_LP_PRESOLVE` default OFF (graduated to default ON 2026-12-03, `highs-mip-replacement-plan.md` §8.25-8.26). Entry: count
   removable rows/cols on the L panel with a scan script; hypothesis: ≥ 20 % of rows on ≥ 8
   of 24 instances. Done: ON vs OFF on L: identical objectives (1e-9), identical
   certification **through the full ladder on the postsolved duals** (NS gap ≤

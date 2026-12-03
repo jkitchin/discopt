@@ -1662,3 +1662,13 @@ Panel after the change (8.21 setup): certified 50 vs 50, objectives equal, no du
 count changed on any instance in either arm against the 8.24 run. Engine 138.5 s ON vs
 146.9 s OFF; geomean 1.0 over 21 instances above 0.5 s. piperout-d27 3.06 vs 3.52 s,
 neos-799711 27.2 vs 36.8 s, mzzv11 6.2 vs 3.2 s (its original-order draw, above).
+
+### 8.26 `DISCOPT_LP_PRESOLVE` graduated to default ON (2026-12-03)
+
+On the 8.25 panel (cert-clean, engine 138.5 vs 146.9 s, no slowdown attributable to
+presolve) the flag graduates under bar 2's clause for a faithful reference-solver
+component: HiGHS presolves by default, and these are its rules with dual postsolve. `=0`
+solves the given LP directly; the legacy path is intact. Only the pure-LP route reaches
+it (`solve_lp(cold_dual=True)` from `solver._solve_lp_simplex`, no start basis); the
+MILP, MINLP, OBBT and engine-wrapper callers of the binding never set `cold_dual`, so
+the LP-relaxation panel is the population it changes.
