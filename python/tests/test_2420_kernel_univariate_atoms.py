@@ -1,0 +1,242 @@
+"""#2420: univariate atoms other than ``sqrt`` reach the native spatial kernel.
+
+Under ``DISCOPT_KERNEL_UNIVARIATE_ATOMS=1`` the producer turns every ``exp``, ``log``,
+``entropy`` (``dm.xlogx``), ``tanh``, ``sin`` and ``cos`` atom whose argument is an
+affine form over original columns into a ``UniTerm`` (``uni_*`` spec arrays); the Rust
+kernel regenerates the atom's ``_emit_1d`` rows on every node box
+(``mccormick_patch::univariate_form_rows``, row fixtures in the Rust tests). These tests
+pin the Python side: the flag-off decline and byte-identical specs, the spec layout, the
+root and sub-box node LPs against cold Python builds of the same box, and a certified
+solve against an independently computed optimum.
+"""
+
+from __future__ import annotations
+
+import discopt._relax.spatial_producer as sp
+import discopt._relax.uniform_relax as ur
+import discopt.modeling as dm
+import numpy as np
+import pytest
+import scipy.optimize as sopt
+import scipy.sparse as sps
+from discopt import _rust
+from discopt.solver_tuning import current
+
+pytestmark = pytest.mark.smoke
+
+FLAG = "DISCOPT_KERNEL_UNIVARIATE_ATOMS"
+BOX = ((0.5, 3.0), (0.2, 2.0), (-1.0, 1.5))
+# SLSQP multistart (200 starts per value of y, ftol 1e-14) at y = 0,
+# x = (0.88210, 0.76066, -0.12892); the Python tree certifies the same value.
+OPT = -1.5502237236763052
+
+_NO_CUTS = dict(
+    cut_ptr=np.zeros(1, dtype=np.int64),
+    cut_cols=np.zeros(0, dtype=np.int64),
+    cut_coeffs=np.zeros(0),
+    cut_rhs=np.zeros(0),
+)
+
+
+def _model(box=BOX):
+    """One atom of each kind: ``exp``/``log`` over two-column forms, ``xlogx``,
+    ``tanh`` straddling its inflection at the root (no rows until a branch splits
+    it), ``cos`` and a concave ``sin`` in a constraint."""
+    m = dm.Model("uni2420")
+    x0 = m.continuous("x0", lb=box[0][0], ub=box[0][1])
+    x1 = m.continuous("x1", lb=box[1][0], ub=box[1][1])
+    x2 = m.continuous("x2", lb=box[2][0], ub=box[2][1])
+    y = m.binary("y")
+    m.minimize(
+        dm.exp(0.5 * x0 - x1)
+        + dm.xlogx(x1)
+        - dm.log(x0 + x2 + 2.0)
+        + 0.5 * dm.tanh(x2)
+        + 0.3 * y
+        - dm.cos(x2)
+    )
+    m.subject_to(x0 + x1 + x2 <= 2.5 + y)
+    m.subject_to(dm.sin(x0) >= 0.4)
+    return m
+
+
+def _spec(model):
+    spec = sp.build_spatial_kernel_spec(model)
+    assert spec is not None, "the kernel must take this model"
+    return {k: v for k, v in spec.items() if not k.startswith("meta_")}
+
+
+def _cold_lp(model):
+    rel = ur.build_uniform_relaxation(
+        model,
+        rlt_lineq=bool(current().rlt_lineq),
+        rlt_ineq=bool(current().rlt_ineq),
+        skip_separable_floor=True,
+        skip_convex_lift=True,
+    )
+    lp = rel.model
+    bnds = np.asarray(lp._bounds, dtype=float)
+    return sopt.linprog(
+        np.asarray(lp._c, dtype=float).ravel(),
+        A_ub=sps.csr_matrix(lp._A_ub),
+        b_ub=np.asarray(lp._b_ub, dtype=float).ravel(),
+        bounds=list(zip(bnds[:, 0], bnds[:, 1])),
+        method="highs",
+    )
+
+
+def test_flag_off_declines(monkeypatch):
+    monkeypatch.delenv(FLAG, raising=False)
+    assert sp.build_spatial_kernel_spec(_model()) is None
+
+
+def test_flag_off_build_is_unpadded(monkeypatch):
+    """Recording a form changes no row; padding happens only under the flag."""
+    plain = ur.build_uniform_relaxation(_model())
+    padded = ur.build_uniform_relaxation(_model(), pad_univariate_forms=True)
+    assert plain.shape_placeholder_rows == []
+    assert {s[0] for s in plain.univariate_form_specs} == {
+        "exp",
+        "log",
+        "entropy",
+        "tanh",
+        "sin",
+        "cos",
+    }
+    # tanh straddles 0 at the root: its block is empty unpadded, 4 placeholders padded.
+    n_plain = {s[0]: s[5] for s in plain.univariate_form_specs}
+    assert n_plain["tanh"] == 0
+    assert all(s[5] == 4 for s in padded.univariate_form_specs)
+    ph = padded.shape_placeholder_rows
+    A0 = sps.csr_matrix(plain.model._A_ub)
+    A1 = sps.csr_matrix(padded.model._A_ub)
+    assert A1.shape[0] == A0.shape[0] + len(ph) and len(ph) >= 4
+    b1 = np.asarray(padded.model._b_ub).ravel()
+    assert all(A1.getrow(r).nnz == 0 and b1[r] == 0.0 for r in ph)
+    keep = np.setdiff1d(np.arange(A1.shape[0]), ph)
+    assert (A1[keep] != A0).nnz == 0
+    np.testing.assert_array_equal(b1[keep], np.asarray(plain.model._b_ub).ravel())
+
+
+def test_flag_leaves_a_spec_without_these_atoms_unchanged(monkeypatch):
+    """A model the kernel took before #2420 gets a byte-identical spec either way."""
+    m = dm.Model("plain")
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    z = m.continuous("z", lb=0.0, ub=4.0)
+    m.subject_to(z * x >= 0.5)
+    m.subject_to(dm.sqrt(x + 1.0) + z <= 3.0)
+    m.minimize(-x + 0.2 * z)
+    monkeypatch.delenv(FLAG, raising=False)
+    off = sp.build_spatial_kernel_spec(m)
+    monkeypatch.setenv(FLAG, "1")
+    on = sp.build_spatial_kernel_spec(m)
+    assert off is not None and on is not None
+    assert set(off) == set(on) and not any(k.startswith("uni_") for k in on)
+    for k in off:
+        if isinstance(off[k], np.ndarray):
+            np.testing.assert_array_equal(off[k], on[k], err_msg=k)
+        else:
+            assert off[k] == on[k], k
+
+
+def test_spec_has_one_uni_term_per_atom(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    spec = _spec(_model())
+    codes = sp._KERNEL_UNIVARIATE_CODES
+    assert sorted(spec["uni_atom"].tolist()) == sorted(codes.values())
+    ptr = spec["uni_ptr"]
+    forms = {}
+    for t, code in enumerate(spec["uni_atom"].tolist()):
+        a, b = int(ptr[t]), int(ptr[t + 1])
+        forms[code] = (
+            dict(zip(spec["uni_cols"][a:b].tolist(), spec["uni_coeffs"][a:b].tolist())),
+            float(spec["uni_const"][t]),
+        )
+    assert forms[codes["exp"]] == ({0: 0.5, 1: -1.0}, 0.0)
+    assert forms[codes["log"]] == ({0: 1.0, 2: 1.0}, 2.0)
+    assert forms[codes["entropy"]] == ({1: 1.0}, 0.0)
+    assert forms[codes["sin"]] == ({0: 1.0}, 0.0)
+    assert len(set(spec["uni_w"].tolist())) == len(codes)
+
+
+def test_kernel_root_lp_is_the_cold_build_lp(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    spec = _spec(_model())
+    res = _rust.solve_spatial_tree_py(
+        **spec, max_nodes=1, run_propagation=False, run_obbt=False, time_limit_s=30.0
+    )
+    r = _cold_lp(_model())
+    assert r.status == 0
+    assert res["root_bound"] == pytest.approx(r.fun, abs=1e-7)
+
+
+def test_kernel_node_lp_is_the_cold_build_lp_on_sub_boxes(monkeypatch):
+    """The kernel's regenerated rows on a sub-box give the LP a cold Python build of
+    that box gives (including a box where both prove infeasibility)."""
+    monkeypatch.setenv(FLAG, "1")
+    spec = _spec(_model())
+    glo = np.asarray(spec["global_lo"], dtype=float)
+    ghi = np.asarray(spec["global_hi"], dtype=float)
+    rng = np.random.default_rng(0)
+    n_cmp = n_infeas = 0
+    for _ in range(12):
+        box = tuple(tuple(float(v) for v in np.sort(rng.uniform(a, b, 2))) for a, b in BOX)
+        lo, hi = glo.copy(), ghi.copy()
+        for j, (a, b) in enumerate(box):
+            lo[j], hi[j] = a, b
+        out = _rust.solve_spatial_node_py(**spec, lo=lo, hi=hi, **_NO_CUTS)
+        r = _cold_lp(_model(box))
+        if r.status == 2:
+            assert out["status"] == "infeasible"
+            n_infeas += 1
+            continue
+        assert r.status == 0 and out["status"] == "optimal"
+        assert out["obj"] == pytest.approx(r.fun, abs=1e-8 * max(1.0, abs(r.fun)))
+        assert out["bound"] <= out["obj"] + 1e-9
+        n_cmp += 1
+    assert n_cmp >= 8 and n_infeas >= 1, (n_cmp, n_infeas)
+
+
+def test_kernel_certifies_the_model(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    res = sp.solve_with_native_kernel(_model(), max_nodes=20000, time_limit_s=60.0)
+    assert res is not None and res["status"] == "optimal"
+    assert res["bound"] <= OPT + 1e-6
+    assert res["incumbent"] == pytest.approx(OPT, abs=1e-5)
+    r = _model().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(OPT, abs=1e-6)
+    assert r.bound <= OPT + 1e-6
+
+
+def test_log_argument_must_stay_positive_at_the_root(monkeypatch):
+    """``log``/``entropy`` arguments touching 0 decline (pole / vertical tangent)."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("logpole")
+    x = m.continuous("x", lb=0.0, ub=2.0)
+    m.minimize(-dm.log(x + 0.5) + x)
+    assert sp.build_spatial_kernel_spec(m) is not None
+    m = dm.Model("logpole0")
+    x = m.continuous("x", lb=0.0, ub=2.0)
+    m.minimize(-dm.log(x) + x)
+    assert sp.build_spatial_kernel_spec(m) is None
+
+
+def test_binding_rejects_malformed_uni_arrays(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    spec = _spec(_model())
+    kw = dict(max_nodes=1, run_propagation=False, run_obbt=False, time_limit_s=5.0)
+    partial = {k: v for k, v in spec.items() if k != "uni_const"}
+    with pytest.raises(ValueError, match="all six or none"):
+        _rust.solve_spatial_tree_py(**partial, **kw)
+    bad = dict(spec, uni_atom=np.where(spec["uni_atom"] == 0, 9, spec["uni_atom"]))
+    with pytest.raises(ValueError, match="unknown univariate atom code 9"):
+        _rust.solve_spatial_tree_py(**bad, **kw)
+    bad = dict(spec, uni_cols=np.full_like(spec["uni_cols"], 10**6))
+    with pytest.raises(ValueError, match="out of range"):
+        _rust.solve_spatial_tree_py(**bad, **kw)
+    ptr = spec["uni_ptr"].copy()
+    ptr[1] = ptr[0]
+    with pytest.raises(ValueError, match="empty form"):
+        _rust.solve_spatial_tree_py(**dict(spec, uni_ptr=ptr), **kw)

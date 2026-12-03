@@ -20,8 +20,10 @@ come from the relaxation's own interval propagation (finite), which the safe-bou
 evaluation requires.
 
 Covered term families: bilinear products, integer-power monomials, affine squares,
-univariate ``sqrt``, and negative integer powers of an affine single-column base
-(``(c*x + k)**p``, #2142) — the atoms the Rust kernel implements (``EnvTerm``). A
+univariate ``sqrt``, negative integer powers of an affine single-column base
+(``(c*x + k)**p``, #2142), and under ``DISCOPT_KERNEL_UNIVARIATE_ATOMS`` ``exp`` /
+``log`` / ``entropy`` / ``tanh`` of an affine form (#2420, ``UniTerm``) — the atoms
+the Rust kernel implements (``EnvTerm``). A
 model using any other lifted family (trilinear / multilinear / ratio / composite
 convex / non-``sqrt`` univariate) returns ``None`` here, and the caller keeps the
 trusted Python path. Soundness: the produced spec drives the same uniform McCormick
@@ -174,6 +176,59 @@ def _affine_pow_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_AFFINE_POW", default=True)
 
 
+def _univariate_atoms_enabled() -> bool:
+    """#2420: ``DISCOPT_KERNEL_UNIVARIATE_ATOMS`` -- route the univariate atoms
+    ``exp``, ``log``, ``entropy`` (``dm.xlogx``), ``tanh``, ``sin`` and ``cos`` whose
+    argument is an affine form over original columns (one, ``log(1 - x)``, or
+    several, ``log(x0 + x2)``) to the kernel's ``UniTerm`` (the ``uni_*`` spec
+    arrays). ``sin``/``cos`` verdicts come from ``mccormick_patch::sinusoid_enclosure``,
+    a port of the sound enclosure ``convexity.interval._sinusoid`` (#2190) that
+    ``_curv_sin``/``_curv_cos`` read.
+    **Default OFF** pending its §5 panel; with it off every model with such an atom
+    declines, as before, and every spec is byte-identical.
+
+    Where the envelope rows live (the issue's first question): ported to Rust, like
+    ``sqrt`` and the #2142 powers -- ``mccormick_patch::univariate_form_rows``
+    mirrors ``_emit_1d`` (secant and tangents at both ends and the midpoint, the
+    ``_BIG`` drop rule) with ``f``/``f'`` and the curvature verdicts of
+    ``_UNIVARIATE_FN`` in ``Univariate``. Parity is pinned against the Python build
+    row for row (Rust fixtures printed from ``_emit_1d``) and on sub-boxes through
+    the kernel's node LP (``test_2420_kernel_univariate_atoms.py``). Not shared: the
+    kernel regenerates rows per node without a Python call, which is its point.
+    AMP (``solver="amp"``) does not diverge from either: its MILP relaxation is
+    ``build_uniform_relaxation`` (``milp_relaxation._uniform_relaxation_delegate``),
+    so it relaxes all six atoms with the same ``_emit_1d`` rows the kernel ports.
+
+    How the rows are found: not from a probe-box support pattern, which cannot see
+    an atom whose argument leaves its domain on the probe box (``log(1 - x)`` with
+    ``x`` probed on ``[1, 7]``) or saturates there (``tanh`` at ``t = 19`` has
+    ``f' = 0``). The build records each atom's row block
+    (``univariate_form_specs``) and, under this flag, pads it to the 4 slots
+    ``_emit_1d`` can fill, so both builds hold it at the same rows whatever each box
+    emitted; the kernel regenerates the block per node.
+
+    Where the two engines can differ, the kernel is looser, never tighter: a
+    ``DISCOPT_SINGULAR_TANGENT`` re-anchored tangent or the #1510 closed-edge clamp
+    cannot fire on a box whose argument stays in ``t > 0``, which the producer
+    requires of ``log``/``entropy`` at the root, and a block the build made longer
+    than 4 rows declines.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_UNIVARIATE_ATOMS", default=False)
+
+
+#: #2420: ``mccormick_patch::Univariate::code`` -- the kernel's univariate atoms and
+#: their ``uni_atom`` codes. Keep in step with ``Univariate::from_code`` and with
+#: ``uniform_relax._KERNEL_FORM_FNAMES``.
+_KERNEL_UNIVARIATE_CODES = {"exp": 0, "log": 1, "entropy": 2, "tanh": 3, "sin": 4, "cos": 5}
+
+#: Atoms whose argument must stay strictly positive on the root box: ``log`` has
+#: its pole at 0, ``entropy`` its vertical tangent (and the #1510 closed-edge
+#: clamp, which the kernel does not mirror).
+_KERNEL_UNIVARIATE_POSITIVE = frozenset({"log", "entropy"})
+
+
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
 _LP_INF = 1e20
 
@@ -226,6 +281,9 @@ def build_spatial_kernel_spec(
     # dropped, so their row indices correspond even when the real box's
     # partial-product enclosures reach ``_BIG`` and drop rows the probe keeps.
     _affine_pow = _affine_pow_enabled()
+    # #2420: with the flag on, both builds pad each kernel univariate atom's row
+    # block to 4 slots, so it sits at the same indices whatever each box emitted.
+    _uni_atoms = _univariate_atoms_enabled()
 
     def _build(box_lb, box_ub):
         # Skip the separable objective floor and convex-lift OA rows: both are
@@ -249,6 +307,7 @@ def build_spatial_kernel_spec(
             skip_convex_lift=True,
             abort_deadline=deadline,
             keep_row_shape=_affine_pow,
+            pad_univariate_forms=_uni_atoms,
         )
 
     # STRUCTURE is identified on a PROBE box with distinct, strictly sign-matched
@@ -279,7 +338,14 @@ def build_spatial_kernel_spec(
         # row. A placeholder there is a row the probe build dropped: no term can
         # claim it, and its real-box counterpart would be compared against an
         # empty row. Decline rather than reason about which.
-        if rel.shape_placeholder_rows:
+        # #2420: a placeholder inside a kernel univariate atom's padded block is
+        # the kernel's to regenerate, not a dropped row; any other still declines.
+        _uni_blocks = set()
+        if _uni_atoms:
+            for _f, _w, _cf, _k, _r0, _n in rel.univariate_form_specs:
+                if _n == 4:
+                    _uni_blocks.update(range(int(_r0), int(_r0) + 4))
+        if any(int(r) not in _uni_blocks for r in rel.shape_placeholder_rows):
             return None
         rel_real = _build(lb, ub)
     except RelaxationBuildAborted:
@@ -307,8 +373,16 @@ def build_spatial_kernel_spec(
     # Decline lifted families the Rust kernel does not implement yet.
     if rel.trilinear_map or rel.multilinear_map or rel.ratio_map or rel.composite_multivar_specs:
         return None
-    if any(fname != "sqrt" for (fname, *_rest) in rel.univariate_atom_specs):
-        return None
+    # #2420: under the flag the kernel atoms are taken as ``UniTerm``s, read off
+    # ``univariate_form_specs`` (which covers one-column arguments too); every
+    # single-column registration of such an atom must have its form spec.
+    uni_specs = list(rel.univariate_form_specs) if _uni_atoms else []
+    _uni_ws = {int(_w) for _f, _w, *_r in uni_specs}
+    for fname, _w, *_rest in rel.univariate_atom_specs:
+        if fname == "sqrt":
+            continue
+        if fname not in _KERNEL_UNIVARIATE_CODES or int(_w) not in _uni_ws:
+            return None
     # VERTICAL TANGENT (#1111): the Rust kernel's ``mccormick_patch::univariate_rows``
     # regenerates the 4-row sqrt envelope UNCONDITIONALLY — it guards ``f`` on the
     # box but not ``f'``, so at ``t_lo == 0`` its tangent-at-``t_lo`` row is
@@ -325,9 +399,31 @@ def build_spatial_kernel_spec(
     # can only raise ``t_lo`` (branching and FBBT tighten), so a spec admitted with
     # ``t_lo > 0`` stays NaN-free at every node.
     for _fname, _w, _var, _coeff, _cst in rel.univariate_atom_specs:
+        if _fname != "sqrt":
+            continue
         ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
         tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
         if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
+            return None
+    # #2420: the argument's interval over the real root box must be finite, and
+    # strictly positive for ``log`` (pole) and ``entropy`` (vertical tangent, and
+    # the #1510 closed-edge clamp, which the kernel does not mirror). Sub-boxes can
+    # only shrink it. The block must hold exactly ``_emit_1d``'s 4 slots in BOTH
+    # builds at the same rows (a #1111 re-anchored tangent makes it longer).
+    _real_forms = {
+        int(_w): (_r0, _n) for _f, _w, _cf, _k, _r0, _n in rel_real.univariate_form_specs
+    }
+    for _fname, _w, _cf, _k, _r0, _n in uni_specs:
+        if _n != 4 or _real_forms.get(int(_w)) != (_r0, _n):
+            return None
+        t_lo = t_hi = float(_k)
+        for _j, _a in _cf.items():
+            lo_j, hi_j = float(lb[int(_j)]), float(ub[int(_j)])
+            t_lo += min(_a * lo_j, _a * hi_j)
+            t_hi += max(_a * lo_j, _a * hi_j)
+        if not (np.isfinite(t_lo) and np.isfinite(t_hi)):
+            return None
+        if _fname in _KERNEL_UNIVARIATE_POSITIVE and t_lo <= 0.0:
             return None
     # #2142: a negative power has a pole at t = 0. A real box whose base touches
     # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
@@ -491,8 +587,10 @@ def build_spatial_kernel_spec(
     for fname, w, var, coeff, cst in rel.univariate_atom_specs:
         if int(w) in claimed_aux:
             continue
-        # sqrt only (guarded above). Its concave envelope is up to 4 rows; accept
-        # whatever the build emitted for this box (>=1), the kernel regenerates them.
+        if fname != "sqrt":
+            continue  # #2420: a ``UniTerm``, claimed below
+        # sqrt: its concave envelope is up to 4 rows; accept whatever the build
+        # emitted for this box (>=1), the kernel regenerates them.
         rows = _claim(w, (var,), None)
         if not rows:
             return None
@@ -515,6 +613,28 @@ def build_spatial_kernel_spec(
             return None
         _push(4, var, -1, w, int(p), coeff, cst, rows)
 
+    # #2420: kernel univariate atoms of an affine form. Their 4-slot blocks were
+    # checked above to sit at the same rows in both builds; the kernel
+    # regenerates every one of them per box (``mccormick_patch::univariate_form_rows``).
+    uni_w: list[int] = []
+    uni_atom: list[int] = []
+    uni_ptr: list[int] = [0]
+    uni_cols: list[int] = []
+    uni_coeffs: list[float] = []
+    uni_const: list[float] = []
+    for _fname, _w, _cf, _k, _r0, _n in uni_specs:
+        if int(_w) in claimed_aux:
+            return None
+        env_rows.update(range(int(_r0), int(_r0) + 4))
+        claimed_aux.add(int(_w))
+        uni_w.append(int(_w))
+        uni_atom.append(_KERNEL_UNIVARIATE_CODES[_fname])
+        for _j, _a in sorted(_cf.items()):
+            uni_cols.append(int(_j))
+            uni_coeffs.append(float(_a))
+        uni_ptr.append(len(uni_cols))
+        uni_const.append(float(_k))
+
     # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
     # the whole premise of passing it through as a fixed row while the kernel
     # regenerates only the term envelopes per box. Verify by comparing the probe build
@@ -534,7 +654,7 @@ def build_spatial_kernel_spec(
         # (or an infinite coefficient the real-box build derived from its bound)
         # declines, as before.
         factors = set(int(i) for i in ti) | set(int(j) for j in tj if int(j) >= 0)
-        factors |= set(blf_a_cols) | set(blf_b_cols)
+        factors |= set(blf_a_cols) | set(blf_b_cols) | set(uni_cols)
         if any(k in factors or k in claimed_aux for k in free_cols):
             return None
         if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
@@ -634,6 +754,20 @@ def build_spatial_kernel_spec(
     if c.shape[0] != ncol:
         return None
 
+    # #2420: only a spec with kernel univariate atoms carries the ``uni_*`` arrays
+    # (the binding reads their absence as none), so every other spec is
+    # byte-identical with the flag off and on.
+    uni_kw = {}
+    if uni_w:
+        uni_kw = dict(
+            uni_w=np.asarray(uni_w, dtype=np.int64),
+            uni_atom=np.asarray(uni_atom, dtype=np.int64),
+            uni_ptr=np.asarray(uni_ptr, dtype=np.int64),
+            uni_cols=np.asarray(uni_cols, dtype=np.int64),
+            uni_coeffs=np.asarray(uni_coeffs, dtype=np.float64),
+            uni_const=np.asarray(uni_const, dtype=np.float64),
+        )
+
     return dict(
         n_cols=ncol,
         n_orig=n_orig,
@@ -662,6 +796,7 @@ def build_spatial_kernel_spec(
         blf_b_coeffs=np.asarray(blf_b_coeffs, dtype=np.float64),
         blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
         obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
+        **uni_kw,
         # Metadata (stripped before the kernel call): map the kernel's internal
         # minimize-convention value back to model units — model = sign*(internal+off).
         meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),

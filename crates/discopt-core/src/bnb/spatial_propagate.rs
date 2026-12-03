@@ -590,6 +590,21 @@ fn propagate_fixpoint_rounds(
                 Some(c) => changed |= c,
             }
         }
+        // 4b. #2420: univariate atoms of an affine form -- FORWARD only, as for
+        // `AffinePow`: the closed-form aux enclosure `assemble_node_lp` also
+        // intersects. No reverse step; the envelope rows carry the w -> t
+        // direction into the LP. Omitting it is sound.
+        for t in &spec.uni_terms {
+            if let Some((flo, fhi)) = crate::bnb::mccormick_patch::univariate_form_aux_bounds(
+                t.atom, &t.cols, &t.coeffs, t.cst, lo, hi,
+            ) {
+                changed |= raise_lo(lo, t.w, flo);
+                changed |= cap_hi(hi, t.w, fhi);
+                if lo[t.w] > hi[t.w] + INFEAS_TOL * rel(hi[t.w]) {
+                    return false;
+                }
+            }
+        }
         // 5. integer rounding.
         for (j, &is_int) in spec.integrality.iter().enumerate() {
             if !is_int {
@@ -684,6 +699,7 @@ mod tests {
             global_hi: vec![2.0, y],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -713,6 +729,7 @@ mod tests {
             global_hi: vec![10.0; n_cols],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }

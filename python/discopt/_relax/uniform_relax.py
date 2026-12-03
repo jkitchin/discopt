@@ -445,6 +445,13 @@ class UniformRelaxation:
     # ``_emit_1d`` envelope. The native-kernel producer emits one ``AffinePow`` term
     # per entry; the Rust kernel regenerates the same 4 rows per box.
     affine_pow_kernel_specs: list = dataclasses.field(default_factory=list)
+    # #2420: ``(fname, w, {col: coeff}, const, row_start, n_rows)`` for every
+    # ``_KERNEL_FORM_FNAMES`` atom whose argument is an affine form over ORIGINAL
+    # columns only (one or several): the native-kernel producer's ``UniTerm``. The
+    # atom's ``_emit_1d`` rows are ``rows[row_start : row_start + n_rows]``; under
+    # ``pad_univariate_forms`` the block is padded with vacuous placeholders to
+    # exactly 4 slots, so two builds over different boxes keep their row indices.
+    univariate_form_specs: list = dataclasses.field(default_factory=list)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1028,6 +1035,7 @@ class _Builder:
         keep_row_shape: bool = False,
         skip_convex_lift: bool = False,
         abort_deadline: Optional[float] = None,
+        pad_univariate_forms: bool = False,
     ):
         self.model = model
         # Absolute ``time.perf_counter()`` past which ``rep`` raises
@@ -1160,6 +1168,9 @@ class _Builder:
         # declines on that as before. Indices land in ``shape_placeholder_rows``.
         self.keep_row_shape = keep_row_shape
         self.shape_placeholder_rows: list[int] = []
+        # #2420: see ``UniformRelaxation.univariate_form_specs``.
+        self.pad_univariate_forms = pad_univariate_forms
+        self.univariate_form_specs: list = []
         self.aux_expr: dict[int, object] = {}
 
     # -- columns / rows ----------------------------------------------------- #
@@ -2851,15 +2862,51 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
         entry = _registered_envelope_entry(fname)
     if entry is None:
         return Envelope(rows=[], tight=False)  # unknown intrinsic -> interval floor
+    # #2420: the native kernel's ``UniTerm`` -- record where this atom's rows land.
+    form_start = len(ctx.rows) if fname in _KERNEL_FORM_FNAMES else None
     f, fp, curv_fn, dom_ok = entry
+    tight = False
     if not dom_ok(lo):
         edge_lo = _closed_edge_lo(fname, lo, hi, _closed_edge_tol(ctx, lt, fname))
-        if edge_lo is None:
-            return Envelope(rows=[], tight=False)  # arg box violates domain -> floor
-        lo = edge_lo  # #1510: the closed lower domain edge
-        _pin_closed_edge_aux(ctx, w, fname, lo, hi)
-    tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
+        if edge_lo is not None:
+            lo = edge_lo  # #1510: the closed lower domain edge
+            _pin_closed_edge_aux(ctx, w, fname, lo, hi)
+            tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
+        # else: arg box violates domain -> interval floor
+    else:
+        tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
+    if form_start is not None:
+        _record_univariate_form(ctx, fname, w, lt, form_start)
     return Envelope(rows=[], tight=tight)
+
+
+#: #2420: the atoms the native kernel regenerates over an affine form of original
+#: columns (``mccormick_patch::Univariate`` codes 0..5; the producer's
+#: ``_KERNEL_UNIVARIATE_CODES``).
+_KERNEL_FORM_FNAMES = frozenset({"exp", "log", "entropy", "tanh", "sin", "cos"})
+
+
+def _record_univariate_form(ctx: _Builder, fname: str, w: int, lt: LinForm, start: int) -> None:
+    """#2420: register ``w = fname(lt)`` as a native-kernel ``UniTerm`` when ``lt``
+    is a nonzero affine form over ORIGINAL columns only, with its row block
+    ``ctx.rows[start:]``. Under ``ctx.pad_univariate_forms`` the block is padded
+    with vacuous placeholders to the 4 slots ``_emit_1d`` can fill (secant and three
+    tangents), so the producer's two builds hold it at the same indices whatever
+    each box let ``_emit_1d`` emit. A block that already holds more than 4 rows
+    (a #1111 re-anchored tangent) is recorded with its true length; the producer
+    declines it. Recording changes no row; padding adds only ``0 <= 0`` rows."""
+    items = [(int(j), float(c)) for j, c in lt.coeffs.items() if c != 0.0]
+    if not items or not all(0 <= j < ctx.n_orig and math.isfinite(c) for j, c in items):
+        return
+    if not math.isfinite(float(lt.const)):
+        return
+    n = len(ctx.rows) - start
+    if ctx.pad_univariate_forms:
+        while n < 4:
+            ctx.shape_placeholder_rows.append(len(ctx.rows))
+            ctx.rows.append(({}, 0.0))
+            n += 1
+    ctx.univariate_form_specs.append((fname, int(w), dict(items), float(lt.const), start, n))
 
 
 #: #1510: the CLOSED lower domain edge of each atom whose ``dom_ok`` is strict there
@@ -3863,7 +3910,12 @@ def _build_product(ctx: _Builder, node: CNode, w: int) -> Envelope:
         if _ent is not None:
             _lt, _lo, _hi = _ent
             if _lo >= 0.0:
+                _start = len(ctx.rows)
                 _tight = _emit_1d(ctx, w, _lt, _lo, _hi, _xlogx, _xlogx_prime, "convex")
+                # #2420: the same ``entropy`` atom ``_UNIVARIATE_FN`` relaxes (same
+                # ``f``, ``f'`` and constant curvature), so the kernel's ``UniTerm``
+                # regenerates it like a ``dm.xlogx`` call.
+                _record_univariate_form(ctx, "entropy", w, _lt, _start)
                 return Envelope(rows=[], tight=_tight)
     # xexp atom (gated): recognize ``t*exp(t)`` on its convex region ``t>=-2`` and emit
     # the exact 1-D convex envelope. ``lo<-2`` (spans the inflection) or an overflow-prone
@@ -5283,6 +5335,7 @@ def build_uniform_relaxation(
     build_deadline: Optional[float] = None,
     abort_deadline: Optional[float] = None,
     keep_row_shape: bool = False,
+    pad_univariate_forms: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5344,6 +5397,11 @@ def build_uniform_relaxation(
         The native-kernel producer is the only caller: it compares two builds of
         the same model at different boxes row-for-row. Default ``False`` is
         byte-identical to before.
+    pad_univariate_forms : bool, default False
+        #2420: pad each ``univariate_form_specs`` atom's row block to exactly 4
+        rows with vacuous ``0 <= 0`` placeholders (also listed in
+        ``shape_placeholder_rows``). Only the native-kernel producer asks for it,
+        under ``DISCOPT_KERNEL_UNIVARIATE_ATOMS``. The LP is unchanged.
 
     Returns
     -------
@@ -5383,6 +5441,7 @@ def build_uniform_relaxation(
         skip_convex_lift=skip_convex_lift,
         abort_deadline=abort_deadline,
         keep_row_shape=keep_row_shape,
+        pad_univariate_forms=pad_univariate_forms,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
@@ -5629,6 +5688,7 @@ def build_uniform_relaxation(
         integrality=list(ctx.integrality),
         univariate_atom_specs=list(ctx.univariate_atom_specs),
         affine_pow_kernel_specs=list(ctx.affine_pow_kernel_specs),
+        univariate_form_specs=list(ctx.univariate_form_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

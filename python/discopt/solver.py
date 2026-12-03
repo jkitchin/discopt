@@ -13504,16 +13504,17 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     holds (``8 n`` bytes), half of the pair's packed warm-start basis (``(n + 5
     m) / 2``: one i8 per column and row, one u32 per row) and ~256 bytes of node,
     heap-entry and allocator overhead; ``m`` is taken as the fixed rows plus four
-    envelope rows per lifted term, which over-counts the 1-D terms. Rounded up to
-    ``9 n + 3 m + 256``. Measured on the n=150 synthetic of #2092 (523 columns):
-    ~7.2 KB per open node against this estimate's ~8.3 KB. An overestimate only
+    envelope rows per lifted term (``UniTerm``s included), which over-counts the 1-D
+    terms. Rounded up to ``9 n + 3 m + 256``. Measured on the n=150 synthetic of
+    #2092 (523 columns): ~7.2 KB per open node against this estimate's ~8.3 KB. An overestimate only
     stops the search earlier. ``None`` when there is no budget.
     """
     budget = _frontier_memory_bytes()
     if budget is None:
         return None
     n = int(spec["n_cols"])
-    m = (len(spec["fixed_row_ptr"]) - 1) + 4 * len(spec["term_kind"])
+    n_terms = len(spec["term_kind"]) + len(spec.get("uni_w", ()))  # #2420 UniTerms
+    m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
 
