@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false,
+    dual_proof_propagation=false, node_lp_slack_retry=false,    blf_square=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -134,6 +134,8 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -162,6 +164,7 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
     )?;
 
@@ -549,7 +552,7 @@ pub fn solve_spatial_tree_py<'py>(
     term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
-    obbt_candidates, lo, hi, cutoff=None, rounds=15,
+    obbt_candidates, lo, hi, cutoff=None, rounds=15,    blf_square=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -584,6 +587,8 @@ pub fn propagate_spec_py<'py>(
     hi: PyReadonlyArray1<'py, f64>,
     cutoff: Option<f64>,
     rounds: usize,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -612,6 +617,7 @@ pub fn propagate_spec_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
     )?;
     let mut lo = lo.as_slice()?.to_vec();
@@ -642,7 +648,7 @@ pub fn propagate_spec_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
-    cold_dual_start=false,
+    cold_dual_start=false,    blf_square=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -680,6 +686,8 @@ pub fn solve_spatial_node_py<'py>(
     cut_coeffs: PyReadonlyArray1<'py, f64>,
     cut_rhs: PyReadonlyArray1<'py, f64>,
     cold_dual_start: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -708,6 +716,7 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
     )?;
     let lo = lo.as_slice()?;
@@ -791,6 +800,7 @@ fn build_spec(
     blf_b_cols: &PyReadonlyArray1<'_, i64>,
     blf_b_coeffs: &PyReadonlyArray1<'_, f64>,
     blf_b_const: &PyReadonlyArray1<'_, f64>,
+    blf_square: Option<&PyReadonlyArray1<'_, i64>>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
 ) -> PyResult<SpatialKernelSpec> {
     let c = c.as_slice()?;
@@ -906,6 +916,19 @@ fn build_spec(
     let b_coeffs = blf_b_coeffs.as_slice()?;
     let b_const = blf_b_const.as_slice()?;
     let n_blf = blf_w.len();
+    let square = match blf_square {
+        Some(a) => {
+            let sq = a.as_slice()?;
+            if sq.len() != n_blf {
+                return Err(PyValueError::new_err(format!(
+                    "blf_square has {} entries for {n_blf} blf terms",
+                    sq.len()
+                )));
+            }
+            Some(sq)
+        }
+        None => None,
+    };
     if a_ptr.len() != n_blf + 1
         || b_ptr.len() != n_blf + 1
         || a_const.len() != n_blf
@@ -930,6 +953,7 @@ fn build_spec(
             b_coeffs: b_coeffs[bs..be].to_vec(),
             b_const: b_const[t],
             w: blf_w[t] as usize,
+            square: square.is_some_and(|sq| sq[t] != 0),
         });
     }
 
