@@ -34879,6 +34879,36 @@ def _affine_constraint_rows(
     return affine_constraint_rows(model, n_orig)
 
 
+_ROW_MATCH_RTOL = 1e-9
+_ROW_MATCH_ATOL = 1e-12
+
+
+def _row_match_close(a: np.ndarray, b: np.ndarray) -> bool:
+    """``np.allclose(a, b, rtol=1e-9, atol=1e-12)`` without its per-call overhead.
+
+    The same test (``|a - b| <= atol + rtol * |b|`` elementwise, float64) on
+    equal-shaped all-finite arrays; anything else (a shape mismatch, an infinity or
+    a NaN, whose rules ``allclose`` handles specially) goes to ``np.allclose`` itself,
+    so the answer is always ``allclose``'s. Row matching made ~178k such calls on a
+    20k-row LP (7.3 s, most of it ``allclose`` set-up).
+    """
+    if a.shape == b.shape and bool(np.isfinite(a).all()) and bool(np.isfinite(b).all()):
+        return _row_match_close_finite(a, b)
+    return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
+def _row_match_close_finite(a: np.ndarray, b: np.ndarray) -> bool:
+    """:func:`_row_match_close` on equal-shaped arrays the caller has checked finite."""
+    return bool((np.abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * np.abs(b)).all())
+
+
+def _row_match_close_scalar(a: float, b: float) -> bool:
+    """:func:`_row_match_close` on two floats (``np.allclose`` of 0-d arrays)."""
+    if math.isfinite(a) and math.isfinite(b):
+        return abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * abs(b)
+    return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
 def _matched_row_constraint_duals(
     model: Model,
     *,
@@ -34973,8 +35003,17 @@ def _matched_row_constraint_duals(
     if J.shape != (m_ev, n_orig) or g0.size != m_ev or np.isnan(cl).any():
         return None
 
+    _close_s = _row_match_close_scalar
+    # Every matrix entry compared below is finite (checked once here), so the
+    # array test is ``allclose``'s formula with no per-call finiteness check.
+    _all_finite = bool(np.isfinite(J.data).all()) and all(
+        M_ is None or bool(np.isfinite(M_.data).all()) for M_ in (A_ub_s, A_eq_s)
+    )
+
     def _close(a: np.ndarray, b: np.ndarray) -> bool:
-        return bool(np.allclose(a, b, rtol=1e-9, atol=1e-12))
+        if _all_finite and a.shape == b.shape:
+            return _row_match_close_finite(a, b)
+        return _row_match_close(a, b)
 
     def _row(M, k: int) -> tuple[tuple, np.ndarray]:
         # (support, values) of row k with explicit zeros dropped -- the dense
@@ -35053,11 +35092,11 @@ def _matched_row_constraint_duals(
                 if not _close(a, s * j_vals[k]):
                     continue
                 if is_eq:
-                    ok = cl[k] == cu[k] and _close(np.array(b), np.array(s * (cl[k] - g0[k])))
+                    ok = cl[k] == cu[k] and _close_s(b, float(s * (cl[k] - g0[k])))
                 elif s > 0:
-                    ok = np.isfinite(cu[k]) and _close(np.array(b), np.array(cu[k] - g0[k]))
+                    ok = np.isfinite(cu[k]) and _close_s(b, float(cu[k] - g0[k]))
                 else:
-                    ok = np.isfinite(cl[k]) and _close(np.array(b), np.array(-(cl[k] - g0[k])))
+                    ok = np.isfinite(cl[k]) and _close_s(b, float(-(cl[k] - g0[k])))
                 if ok:
                     hits.append((k, s))
         if len(hits) != 1:
