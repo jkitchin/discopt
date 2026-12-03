@@ -2101,6 +2101,9 @@ def solve_milp_with_lazy_cuts(
     solves: ``"devex"`` or ``"dse"``. ``None`` keeps the process-wide default
     (``DISCOPT_LP_DUAL_DSE``). It changes only the pivot path, and so, on a
     degenerate LP, which optimal vertex the tree sees; never a bound's validity.
+    ``"dse"`` turns on steepest-edge pricing only: the ``choose`` switch to Devex,
+    exact start weights and weight carry still follow their own process-wide flags,
+    so ``"dse"`` matches the engine default only while those are at their defaults.
     """
     if dual_pricing not in (None, "devex", "dse"):
         raise ValueError(f"dual_pricing={dual_pricing!r}: expected None, 'devex' or 'dse'")

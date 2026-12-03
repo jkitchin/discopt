@@ -6401,7 +6401,9 @@ def _oa_master_dual_pricing() -> Optional[str]:
     """``DISCOPT_OA_MASTER_DUAL_PRICING``: the dual simplex pricing of the in-house
     lazy OA master (#2415). ``devex`` (default) pins it to Devex; ``default`` follows
     the engine's process-wide pricing (``DISCOPT_LP_DUAL_DSE``, DSE ``choose`` since
-    #2413). Anything else raises.
+    #2413). Anything else raises. The env var's ``devex`` / ``default`` map to
+    ``solve_milp_with_lazy_cuts(dual_pricing="devex")`` / ``dual_pricing=None``; the
+    API's third value, ``"dse"``, is not offered here (``default`` is the DSE arm).
 
     Pricing changes only the pivot path, never a bound's validity. On the master it
     also picks which optimal vertex of a degenerate master LP, and so which integer

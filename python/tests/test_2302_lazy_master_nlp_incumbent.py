@@ -289,18 +289,18 @@ def test_lazy_entry_dual_pricing_is_validated_and_reported():
 
     with pytest.raises(ValueError, match="dual_pricing"):
         solve_milp_lazy_csc_py(
-            np.array([-1.0]),
-            0,
-            1,
-            np.array([0, 0], dtype=np.int64),
-            np.array([], dtype=np.int64),
-            np.array([], dtype=np.float64),
-            np.array([], dtype=np.float64),
-            np.array([0.0]),
-            np.array([1.0]),
-            np.array([0], dtype=np.int64),
-            1,
-            lambda x: [],
+            c=np.array([-1.0]),
+            m=0,
+            n=1,
+            col_ptr=np.array([0, 0], dtype=np.int64),
+            row_idx=np.array([], dtype=np.int64),
+            vals=np.array([], dtype=np.float64),
+            b=np.array([], dtype=np.float64),
+            lb=np.array([0.0]),
+            ub=np.array([1.0]),
+            integer_cols=np.array([0], dtype=np.int64),
+            n_struct=1,
+            lazy_callback=lambda x: [],
             dual_pricing="steepest",
         )
 

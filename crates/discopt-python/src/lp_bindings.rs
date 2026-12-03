@@ -2272,7 +2272,11 @@ impl Default for MilpExtra {
 
 /// `dual_pricing=` on the lazy MILP entry (#2415): `"devex"` or `"dse"` pins the
 /// engine's dual pricing for that call; `None` keeps `DISCOPT_LP_DUAL_DSE`'s default.
-/// Unknown names are refused, never defaulted.
+/// It sets `SimplexOptions::dual_dse` only: under `"dse"` the DSE-to-Devex switch,
+/// exact start weights and weight carry still follow their own process-wide flags
+/// (`DISCOPT_LP_DUAL_DSE=choose`, `_EXACT_START`, `_CARRY`), so `"dse"` is the engine
+/// default only when those are at their defaults. Unknown names are refused, never
+/// defaulted.
 fn parse_dual_pricing(raw: Option<&str>) -> PyResult<Option<bool>> {
     Ok(match raw {
         None => None,
