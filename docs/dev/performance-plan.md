@@ -16214,3 +16214,73 @@ architecture in which per-node FBBT, convexity/interval reasoning and the relaxa
 build are native. That is the plan's direction (certification-gap-plan: 0.42 ->
 <= 0.10 -> 0.05 on global50). Until then the criterion is a measured FAIL, and the
 release notes say so, as RELEASE.md already requires.
+
+## 123. #2422: root bound inference cannot admit the open-box kernel declines; the entry experiment is falsified (2026-12-03)
+
+#2422 listed 50 MINLPLib instances the native kernel producer declines because a
+column is still unbounded at the producer call (33), or because the objective has no
+finite box floor (17), and proposed OBBT over the root LP on the open columns before
+the producer runs. Its kill criterion: if most instances stay unbounded, stop and
+re-scope. **Most stay unbounded, under every arm, so the flag was not built.**
+
+**Instrument.** `scripts/issue2422_bound_inference_probe.py` solves each instance at
+`time_limit=3` and intercepts the first `build_spatial_kernel_spec` call, so every arm
+starts from the box the solver really passes: after root FBBT, the nonlinear forward
+tightening, the linear-subsystem bootstrap (`bootstrap_finite_bounds`) and root OBBT.
+It then rebuilds the producer's own relaxation at that box, which keeps every
+envelope row the finite bounds allow (strictly more than the linear bootstrap sees),
+and min/maxes each open column, up to 4 rounds. Measured on `2363990`, Linux, 4
+cores, the 50 `.nl` files from minlplib.org; LPs are scipy HiGHS (an experiment, not
+an adopted tightening). Executed probes: 4,574 (`obbt`), 4,748 (`cutoff`), 77
+(`ceiling`).
+
+| arm | reaches producer | box fully finite | producer then accepts |
+|---|---|---|---|
+| `obbt`: relaxation OBBT, open columns only | 47 | 2 (launch, nvs16) | **0** |
+| `cutoff`: same plus `c'x <= z* + 1e-4 max(1, abs(z*))`, `z*` the reference optimum | 48 | 8 (ex7_3_1..5, launch, lnts50, nvs16) | **1** (ex7_3_3) |
+| `ceiling`: every open bound replaced by an ARTIFICIAL +-100 / +-1000 (unsound) | 47 | n/a | **17** |
+
+`cutoff` is the best case for optimality-based tightening: no seed incumbent is better
+than the optimum. ex8_3_13, heatexch_spec3 and hvycrash no longer reach the producer
+on this tree (a local-NLP or no-relaxation route); heatexch_spec3 reached it once, in
+the `cutoff` run, which ran 3-way parallel and so changed the 3 s solve's path.
+
+**What the ceiling says.** 30 of 47 are declined at an arbitrary finite box, so no
+bound inference can admit them. By the first reason the ceiling run reports:
+
+- 10 use a term family the kernel does not implement: trilinear (ex7_3_1, ex7_3_4,
+  mathopt3, shiporig, wager), ratio (ex8_5_3, ex8_5_4, wallfix, wager), `exp`
+  (ex8_4_6), `sin`/`cos` (lnts50, mathopt3).
+- 4 keep a lifted column infinite on a finite box, at a domain pole (`log(x0)` at
+  `x0 = 0` in ex8_5_3, examined) or similar (ex8_4_5, ex8_6_1, like, ortez, not
+  attributed further).
+- 4 have the objective bound refused on a finite box: nvs16 by the #248 garbage-floor
+  cap (its box is already finite; the `x1**6` lift spans `[0, 6.4e13]`), ex8_1_4,
+  ex8_1_5 and mhw4d (at +-1000 only) not attributed further.
+- 12 pass all of that and are declined by a later producer check (envelope-row
+  claims, the `sqrt` tangent at 0, the probe/real row-shape match): chenery, deb10,
+  ex7_3_2, ex7_3_5, heatexch_spec2, korcns, lakes, launch, prob07, tricp, water,
+  waterx. Not attributed further.
+
+The issue's two-site split is the first check the producer happens to hit, not the
+reason the instance is out of reach.
+
+**Why the 17 stay open.** Where examined, the open columns are free in the feasible
+set, not merely unproven. haverly's one open column is the pool quality `x2`, which
+enters only as `x2*(x0 + x1)`, `x2*x0` and `x2*x1`: at zero pool flow any quality is
+feasible. In ex9_1_1 the open columns are the multipliers of a complementarity system
+(`x5*x0 == 0`, `x6*x1 == 0`), tied by `x5 + 3 x6 + x7 - x8 + x9 == 1` with
+`x8 >= 0` free to grow. ex4_1_5 has no constraints and a half-open box. The other 13
+were not attributed. maxmineig2 is the closest case: relaxation OBBT finitizes 172 of
+its 199 open originals, but 27 stay open and the finitized widths reach ~4.5e6, where
+the envelopes are vacuous.
+
+**Re-scope.** A sound bound that the feasible set does not have cannot be inferred, so
+#2422 as posed is closed by this measurement. What would admit the 17 is one of two
+different pieces of work, neither of them bound inference: (a) a kernel term that
+takes a factor with one infinite side and emits only the McCormick rows its finite
+side supports (the issue's own direction rules this out, and it would need a
+soundness design of its own), or (b) optimality-preserving reductions, such as
+restricting haverly's quality to the range of its source qualities, which remove
+feasible points and therefore need a proof that an optimum survives. The kill
+criterion ends the issue; neither (a) nor (b) is a follow-up it commits to.
