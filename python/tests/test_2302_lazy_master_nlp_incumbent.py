@@ -176,11 +176,11 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     """Certified T = 106.26 on the in-house master, with the offer adopted and far
     fewer fixed NLPs than the 119 the tree spent without it (13 measured).
 
-    On Devex dual pricing: the NLP count is the master's pivot path. Measured
-    2026-12-02, offer on / off: Devex 8 / 63 fixed NLPs (0.79 / 2.71 s), DSE (the
-    default since then) 53 / 143 (1.77 / 3.06 s), both certified at the same
-    optimum. The offer still cuts the count under DSE; the DSE cost on this
-    instance is recorded in the graduation's audit row."""
+    On Devex dual pricing everywhere: the NLP count is the master's pivot path.
+    Measured 2026-12-02, offer on / off: Devex 8 / 63 fixed NLPs (0.79 / 2.71 s), DSE
+    (the engine default since then) 53 / 143 (1.77 / 3.06 s), both certified at the
+    same optimum. The master itself is pinned to Devex by default since #2415 (see
+    ``test_gate_sizing_on_the_default_pricing``)."""
     if rerun_with_env(request, LP_DEVEX):
         return
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
@@ -197,13 +197,18 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
 
 
 def test_gate_sizing_on_the_default_pricing(monkeypatch):
-    """The same solve on the default dual pricing (DSE since 2026-12-02), unpinned:
-    certified at the same optimum with the offer adopted. Measured 2026-12-02: 53
-    fixed NLPs (Devex: 8), 1.75 s (0.79 s); the offer off costs 143. The bar is the
-    measured count with ~15% room, so a further rise fails here; bringing DSE back
-    to Devex's count is #2415."""
+    """The same solve on the default path, unpinned: certified at the same optimum
+    with the offer adopted, and the master on Devex pricing (#2415).
+
+    With DSE the engine default (#2413) the master spent 53 fixed NLPs here (Devex:
+    8), because pricing picks which optimal vertex of a degenerate master LP, and so
+    which integer assignment, reaches the NLP. The master's pricing is now a per-seam
+    choice (``DISCOPT_OA_MASTER_DUAL_PRICING``, default ``devex``). Measured
+    2026-12-03: 8 fixed NLPs, the same as Devex everywhere. The bar is that count
+    with ~15% room."""
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
+    monkeypatch.delenv("DISCOPT_OA_MASTER_DUAL_PRICING", raising=False)
     r = _gate_sizing().solve()
     n = 0
     assert r.status == "optimal" and r.gap_certified
@@ -211,12 +216,93 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
     n += 1
     tr = r.mip_nlp_trace
+    assert tr["milp_backend"] == "simplex"
+    n += 1
     cs = tr["summary"]["callback_stats"]
+    # The pin reached the engine (CLAUDE.md §6: prove the probe fired).
+    assert cs["dual_pricing"] == "devex", cs
+    n += 1
     assert cs["nlp_incumbent_adopted"] >= 1, cs
     n += 1
-    assert tr["summary"]["nlp_subproblem_count"] <= 60
+    assert tr["summary"]["nlp_subproblem_count"] <= 9
     n += 1
-    assert n == 4
+    assert n == 6
+
+
+def test_master_pricing_opt_out_follows_the_engine(monkeypatch):
+    """``DISCOPT_OA_MASTER_DUAL_PRICING=default`` hands the master the engine's
+    process-wide pricing (DSE since #2413): still certified at the same optimum,
+    and the stats say no pin was sent. Measured 2026-12-03: 53 fixed NLPs."""
+    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
+    monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
+    monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
+    r = _gate_sizing().solve()
+    assert r.status == "optimal" and r.gap_certified
+    assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
+    assert r.mip_nlp_trace["summary"]["callback_stats"]["dual_pricing"] == "default"
+
+
+def test_master_pricing_refuses_unknown_values(monkeypatch):
+    from discopt.solvers.oa import _oa_master_dual_pricing
+
+    monkeypatch.delenv("DISCOPT_OA_MASTER_DUAL_PRICING", raising=False)
+    assert _oa_master_dual_pricing() == "devex"
+    monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
+    assert _oa_master_dual_pricing() is None
+    monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "dse")
+    with pytest.raises(ValueError, match="DISCOPT_OA_MASTER_DUAL_PRICING"):
+        _oa_master_dual_pricing()
+
+
+def test_lazy_entry_dual_pricing_is_validated_and_reported():
+    """``dual_pricing=`` on the in-house lazy entry: each pin is reported in
+    ``callback_stats`` and reaches the same optimum; an unknown name is refused on
+    both sides of the binding, never defaulted."""
+    c, a_ub, b_ub, bounds, integrality = _box_knapsack()
+    seen = 0
+    for pricing in (None, "devex", "dse"):
+        r = solve_milp_with_lazy_cuts(
+            c,
+            A_ub=a_ub,
+            b_ub=b_ub,
+            bounds=bounds,
+            integrality=integrality,
+            lazy_callback=lambda x: None,
+            dual_pricing=pricing,
+        )
+        assert r.status == SolveStatus.OPTIMAL
+        assert r.objective == pytest.approx(-12.0)
+        assert r.callback_stats["dual_pricing"] == (pricing or "default")
+        seen += 1
+    assert seen == 3
+    with pytest.raises(ValueError, match="dual_pricing"):
+        solve_milp_with_lazy_cuts(
+            c,
+            A_ub=a_ub,
+            b_ub=b_ub,
+            bounds=bounds,
+            integrality=integrality,
+            lazy_callback=lambda x: None,
+            dual_pricing="steepest",
+        )
+    from discopt._rust import solve_milp_lazy_csc_py
+
+    with pytest.raises(ValueError, match="dual_pricing"):
+        solve_milp_lazy_csc_py(
+            np.array([-1.0]),
+            0,
+            1,
+            np.array([0, 0], dtype=np.int64),
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            np.array([0.0]),
+            np.array([1.0]),
+            np.array([0], dtype=np.int64),
+            1,
+            lambda x: [],
+            dual_pricing="steepest",
+        )
 
 
 def test_opt_out_wires_no_offer(monkeypatch):

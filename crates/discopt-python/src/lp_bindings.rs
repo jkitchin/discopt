@@ -1624,6 +1624,7 @@ pub fn solve_milp_csc_py<'py>(
             relaxable_rows: None,
             batched_search,
             lazy_candidate: None,
+            dual_dse: None,
         },
     )?;
     Ok((status, x, obj, bound, nodes, lp_iters))
@@ -1996,6 +1997,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            dual_dse: None,
         },
     )?;
     Ok((
@@ -2064,7 +2066,7 @@ pub fn solve_milp_relu_csc_py<'py>(
                     debug_hook=None,
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
-                    lazy_incumbent_callback=None))]
+                    lazy_incumbent_callback=None, dual_pricing=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2110,6 +2112,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     rel_gap_max_abs: bool,
     relaxable_rows: Option<Vec<bool>>,
     lazy_incumbent_callback: Option<Py<PyAny>>,
+    dual_pricing: Option<&str>,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2122,6 +2125,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     usize,
     usize,
 )> {
+    let dual_dse = parse_dual_pricing(dual_pricing)?;
     if !lazy_callback.bind(py).is_callable() {
         return Err(PyValueError::new_err("lazy_callback must be callable"));
     }
@@ -2219,6 +2223,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             rel_gap_max_abs,
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
+            dual_dse,
             ..MilpExtra::default()
         },
     )
@@ -2240,6 +2245,9 @@ struct MilpExtra {
     batched_search: bool,
     /// #2302: the lazy separator's incumbent offer (lazy entry only).
     lazy_candidate: Option<Py<PyAny>>,
+    /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
+    /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
+    dual_dse: Option<bool>,
 }
 
 impl Default for MilpExtra {
@@ -2257,8 +2265,25 @@ impl Default for MilpExtra {
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            dual_dse: None,
         }
     }
+}
+
+/// `dual_pricing=` on the lazy MILP entry (#2415): `"devex"` or `"dse"` pins the
+/// engine's dual pricing for that call; `None` keeps `DISCOPT_LP_DUAL_DSE`'s default.
+/// Unknown names are refused, never defaulted.
+fn parse_dual_pricing(raw: Option<&str>) -> PyResult<Option<bool>> {
+    Ok(match raw {
+        None => None,
+        Some("devex") => Some(false),
+        Some("dse") => Some(true),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "dual_pricing={other:?}: expected 'devex' or 'dse'"
+            )))
+        }
+    })
 }
 
 /// `Model.solve(branching_rule=...)`'s names, refused when unknown (never defaulted).
@@ -2536,6 +2561,10 @@ fn run_milp_hooked<'py>(
         batched_search: extra.batched_search,
         ..opts
     };
+    let mut opts = opts;
+    if let Some(dse) = extra.dual_dse {
+        opts.simplex.dual_dse = dse;
+    }
     if extra.bound_hook_every == 0 {
         return Err(PyValueError::new_err("node_bound_every must be >= 1"));
     }

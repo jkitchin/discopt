@@ -1338,3 +1338,17 @@ two solves in parallel):
 The recorded cost is the convex OA route (`lp_nlp_bb`): fixed NLPs up on 8 of 21
 instances and down on 2; worst is `test_2302`'s gate-sizing, 8 -> 53 NLPs, both
 certified (#2415).
+
+**Resolved by pricing the OA master with Devex (#2415).** The whole cost was the
+master's LP: with only the master pinned to Devex (`dual_pricing="devex"` on the
+in-house lazy entry, `DISCOPT_OA_MASTER_DUAL_PRICING`, default `devex`; `=default`
+follows the engine) the gate-sizing model spends 8 NLPs, the same as Devex everywhere.
+Panel (2026-12-03, on `a3f1db4` plus the change, the 22 in-repo instances that route to
+`lp_nlp_bb`, 60 s, 3 arms interleaved per instance in fresh processes, 2 reps, 2 in
+parallel): engine DSE / master on Devex / Devex everywhere certified 44 / 44 / 44, no
+objective disagreement, 132 bound checks with 0 above the reference; on the 20 rows
+where the route certifies, fixed NLPs per rep 335 / 303 / 303, and the master arm
+equals Devex everywhere on every row (fewer than DSE on 8, more on 2: fac2 20 -> 24,
+nvs12 11 -> 13); wall per rep 21.9 / 20.0 / 19.8 s. cvxnonsep_psig30 and _nsig30 are
+abandoned by the #1066 guard at 30 s in every arm and certified by the fallback; their
+NLP count is not reported when the fallback's result wins the merge.
