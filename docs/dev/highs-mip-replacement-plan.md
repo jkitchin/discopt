@@ -1401,6 +1401,11 @@ Changes, all bound-neutral (same pivots, same objective bits):
 
 neos-799711, interleaved A/B (2 runs each, load < 2.5): pivot loop 63.3/61.6 s ->
 46.9/42.8 s, CHUZR 6.4 -> 1.9 s, 44,756 pivots and objective bits identical.
+Bound-neutral panel, base vs new, interleaved, Rust engine, 120 s, the 50 MIPLIB LP
+relaxations of 8.19: status, dual pivot count and objective bits identical on all 49
+that finish in both arms; the 50th, neos-799711, finished in the new build (58 s) and hit
+the limit in the base build. Wall new/base geomean 0.84 over the 36 LPs above 1 s base,
+not a clean timing (the smoke suite ran alongside for the first half).
 
 Tried and not kept: a separate running FTRAN density per solve kind (alpha, tau, flips)
 in place of the shared one. Alpha FTRAN 2.6 -> 2.0 s, pivot loop unchanged within spread.
