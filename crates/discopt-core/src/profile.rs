@@ -217,6 +217,10 @@ timed_phases!(
     RedCostFix,
     LuSymbolic,
     LuNumeric,
+    // The two halves of an `HFactor` refactorization inside `LuNumeric`: buffer
+    // setup (`HFactor::setup`, sized from the matrix) and the build proper.
+    LuHfSetup,
+    LuHfBuild,
 );
 
 // Pivot categorization for the cold-primal simplex (degeneracy analysis).

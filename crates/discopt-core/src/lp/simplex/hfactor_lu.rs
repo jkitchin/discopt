@@ -151,6 +151,8 @@ impl PackedSolve {
 pub(crate) struct HFactorLu {
     m: usize,
     f: HFactor,
+    /// The basis matrix of the last build (kept for its buffers).
+    a: ColMatrix,
     /// `permute[slot]` = the row slot `slot` is pivoted on.
     permute: Vec<i32>,
     /// The inverse: `row_to_slot[row]` = the slot pivoted on `row`.
@@ -205,10 +207,42 @@ impl HFactorLu {
         I: Iterator<Item = C>,
         C: Iterator<Item = (usize, f64)>,
     {
-        let mut start = Vec::with_capacity(m + 1);
-        let mut index = Vec::new();
-        let mut value = Vec::new();
-        start.push(0i32);
+        // A previous factor of the same size lends its buffers: the basis matrix, the
+        // `HFactor` work arrays (set up once, as HiGHS does), the permutation and the
+        // solve vectors. Its last build succeeded (a failed one leaves no factor).
+        let prev = prev.filter(|p| p.m == m).map(|p| *p);
+        let (mut a, f, mut permute, mut row_to_slot, spare) = match prev {
+            Some(p) => (
+                p.a,
+                Some(p.f),
+                p.permute,
+                p.row_to_slot,
+                Some((
+                    p.v,
+                    p.aq,
+                    p.ep,
+                    p.ftran_cache.into_iter().next(),
+                    p.btran_spare,
+                )),
+            ),
+            None => (
+                ColMatrix {
+                    num_col: m as i32,
+                    num_row: m as i32,
+                    start: Vec::with_capacity(m + 1),
+                    index: Vec::new(),
+                    value: Vec::new(),
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+        };
+        a.start.clear();
+        a.index.clear();
+        a.value.clear();
+        a.start.push(0i32);
         for col in cols {
             for (r, v) in col {
                 if r >= m || !v.is_finite() {
@@ -217,49 +251,45 @@ impl HFactorLu {
                     )));
                 }
                 if v != 0.0 {
-                    index.push(r as i32);
-                    value.push(v);
+                    a.index.push(r as i32);
+                    a.value.push(v);
                 }
             }
-            start.push(index.len() as i32);
+            a.start.push(a.index.len() as i32);
         }
-        let a = ColMatrix {
-            num_col: m as i32,
-            num_row: m as i32,
-            start,
-            index,
-            value,
+        let mut f = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::LuHfSetup);
+            match f {
+                Some(mut f) => {
+                    f.setup_reuse(&a, m as i32, pivot_threshold, DEFAULT_PIVOT_TOLERANCE);
+                    f
+                }
+                None => HFactor::setup(&a, m as i32, pivot_threshold, DEFAULT_PIVOT_TOLERANCE),
+            }
         };
-        let mut f = HFactor::setup(&a, m as i32, pivot_threshold, DEFAULT_PIVOT_TOLERANCE);
         let mut basic: Vec<i32> = (0..m as i32).collect();
-        if f.build(&a, &mut basic) != 0 {
+        let rank_def = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::LuHfBuild);
+            f.build(&a, &mut basic)
+        };
+        if rank_def != 0 {
             return Err(LinError::Singular);
         }
-        let permute = f.permute.clone();
-        let mut row_to_slot = vec![0i32; m];
+        permute.clone_from(&f.permute);
+        row_to_slot.clear();
+        row_to_slot.resize(m, 0);
         for (s, &r) in permute.iter().enumerate() {
             row_to_slot[r as usize] = s as i32;
         }
-        let prev = prev.filter(|p| p.m == m);
-        let (v, aq, ep, ftran_spare, btran_spare) = match prev {
-            Some(p) => {
-                let p = *p;
-                (
-                    p.v,
-                    p.aq,
-                    p.ep,
-                    p.ftran_cache.into_iter().next(),
-                    p.btran_spare,
-                )
-            }
-            None => (
+        let (v, aq, ep, ftran_spare, btran_spare) = spare.unwrap_or_else(|| {
+            (
                 HVector::new(m as i32),
                 HVector::new(m as i32),
                 HVector::new(m as i32),
                 None,
                 None,
-            ),
-        };
+            )
+        });
         debug_assert!(
             [&v, &aq, &ep]
                 .iter()
@@ -269,6 +299,7 @@ impl HFactorLu {
         Ok(HFactorLu {
             m,
             f,
+            a,
             permute,
             row_to_slot,
             v,

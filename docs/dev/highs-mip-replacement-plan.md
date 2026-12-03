@@ -1410,8 +1410,21 @@ not a clean timing (the smoke suite ran alongside for the first half).
 Tried and not kept: a separate running FTRAN density per solve kind (alpha, tau, flips)
 in place of the shared one. Alpha FTRAN 2.6 -> 2.0 s, pivot loop unchanged within spread.
 
+**HFactor set up once per LP (`HFactor::setup_reuse`).** HiGHS calls `setup` once and
+builds every basis on the same buffers; we called it on every refactor, sizing and
+zeroing every work array from the new basis matrix. Split timers (`LuHfSetup`,
+`LuHfBuild`) on neos-799711: setup 1.71 s and build 4.52 s of 7.89 s over 959 builds.
+A build initialises everything it reads, so a refactor now keeps the previous factor's
+`HFactor`, basis-matrix buffers and permutation and refreshes only the thresholds and the
+matrix-sized basis buffers. `setup_reuse_after_updates_matches_highs` checks the reused
+factor against HiGHS's dumps bit for bit, after updates and after a singular build.
+Interleaved A/B against the previous commit, 3 runs each: refactor 7.23 s (sd 0.39) ->
+4.95 s (sd 0.19), setup 1.71 -> 0.20 s, pivot loop 45.1 -> 40.9 s; 44,756 pivots and
+objective bits identical in all six runs.
+
 Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 times at
-2.9 ms; we build 931 times at 7.3 ms, a fifth of it in per-build setup that HiGHS does
-once; raising the refactor cap above ~100 was falsified in #1008 and again here), the
+2.9 ms; we build 931 times at 5.3 ms, 4.1 ms of it the build proper and ~1.2 ms
+gathering the basis columns; raising the refactor cap above ~100 was falsified in #1008
+and again here), the
 periodic exact recompute every 32 pivots (path-changing, needs a flag and a panel), and
 PRICE and CHUZC at ~1.4x.
