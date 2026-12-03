@@ -23,6 +23,14 @@ from discopt._relax import primal_heuristics as PH
 
 pytestmark = pytest.mark.smoke
 
+
+@pytest.fixture(autouse=True)
+def _pre_2420_route(monkeypatch):
+    """This file probes the Python spatial tree on small ``exp`` models; since #2420
+    the native kernel takes those, so pin them to the pre-#2420 route."""
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+
+
 _FLAG = "DISCOPT_ROOT_PUMP_SKIP_WITH_INCUMBENT"
 _SKIP_LOG = "Feasibility pump (root): skipped, "
 
