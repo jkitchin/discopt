@@ -102,8 +102,8 @@ NOT_A_GATE = {
         "`highs` opt-out); unset defers to HiGHS only when the user passed highs_options"
     ),
     "DISCOPT_LP_DUAL_DSE": (
-        "a dual-pricing mode selector (`0` Devex default / `1` DSE / `choose`, HiGHS's "
-        "DSE-to-Devex switch); its modes are judged on its own audit row"
+        "a dual-pricing mode selector (`choose` default since 2026-12-02, HiGHS's "
+        "DSE-to-Devex switch / `1` DSE / `0` Devex); its modes are judged on its own audit row"
     ),
     "DISCOPT_LU_DUMP_DIR": "a directory each factorized basis is dumped to (lu_bench input)",
     "DISCOPT_LLM_MODEL": "a litellm model identifier",

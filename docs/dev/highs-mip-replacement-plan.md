@@ -1305,3 +1305,36 @@ on uncertified rows the dual bound is better/worse on 36/13 and the incumbent on
 total wall 2121 -> 2092 s. MINLP corpus (2 reps): 0 problems, certified 114 = 114, 261
 incumbent feasibility checks executed. Against HiGHS on the same population the count is
 15 vs 26 (§8.3).
+
+### 8.18 S3: dual DSE pricing graduated (2026-12-02)
+
+`DISCOPT_LP_DUAL_DSE` defaults to `choose` (dual steepest edge with HiGHS 1.15.1's switch
+to Devex) and `DISCOPT_LP_DUAL_DSE_EXACT_START` to on (exact weights at a non-slack,
+non-near-optimal start). This is HiGHS's default dual pricing less the weight carry,
+graduated by the owner under bar 2's clause for a faithful reference-solver component.
+`=0` restores Devex and the slack-only start.
+
+The weight carry (`DISCOPT_LP_DUAL_DSE_CARRY`) stays default off. Its cache is
+thread-local, so with it on a solve's pivot path depended on the LP history of its
+thread, which follows the rayon scheduler and the clock: on `test_1940`'s ex1264 lift
+race the tree differed from the legacy one in 20 of 30 parallel runs (0 of 20 with it
+off). `DseCarryScope` isolates each node evaluation, batched LP, deadline-bounded
+heuristic and top-level solve, which removes the scheduler but not the clock. The
+deterministic design carries the weights on the warm-start `Basis`, parent to child, as
+HiGHS's follow its basis; that is the next S3 step.
+
+Graduation panels (`b569e6d`'s code, Devex vs `choose` + exact start, carry off, 20 s,
+two solves in parallel):
+
+- MIPLIB population (§8.3 rule, Rust engine, 112 readable of 120): 0 violations over
+  224 solves; certified 14 -> 16 (+neos-498623, +neos-960392, none lost); bounds
+  98 -> 100; incumbents 89 -> 88; both-certified wall geomean 1.041 (n 14); total wall
+  2091 -> 2082 s.
+- MINLP corpus (74 instances, 2 reps): 0 problems, 265 incumbent feasibility checks,
+  certified 114 = 114, both-certified wall geomean 1.004.
+- In-repo corpus (74 instances, 60 s, fresh process per arm): certified 59 = 59, no
+  objective disagreement, total wall 1146 -> 1133 s.
+
+The recorded cost is the convex OA route (`lp_nlp_bb`): fixed NLPs up on 8 of 21
+instances and down on 2; worst is `test_2302`'s gate-sizing, 8 -> 53 NLPs, both
+certified (#2415).

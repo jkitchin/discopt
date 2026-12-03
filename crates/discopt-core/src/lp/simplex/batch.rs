@@ -161,12 +161,20 @@ where
                 .par_iter()
                 .map(|i| {
                     let _w = crate::work::Scope::enter(sink.clone());
+                    let _dse_carry = super::dual::DseCarryScope::enter();
                     solve_one(i)
                 })
                 .collect();
         }
     }
-    instances.iter().map(&solve_one).collect()
+    // Serially too, so the result does not depend on which branch ran.
+    instances
+        .iter()
+        .map(|i| {
+            let _dse_carry = super::dual::DseCarryScope::enter();
+            solve_one(i)
+        })
+        .collect()
 }
 
 #[cfg(test)]

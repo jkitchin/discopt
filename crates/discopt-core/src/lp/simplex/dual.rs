@@ -457,7 +457,12 @@ pub(super) fn noise_rows_default() -> bool {
 /// solve; Devex otherwise. Measured 2026-11-15 on the nine population rows without a
 /// root bound: our Devex root LPs take 1.5-5.4x HiGHS's iterations (neos-799711
 /// 78,939 vs 14,614, reblock420 21,504 vs 5,134). Changes the pivot path only.
-/// Default OFF until its panel; garbage is refused.
+/// Unset or empty: `choose` (the default). `=0` restores Devex; garbage is refused.
+///
+/// **Graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE_EXACT_START`** (owner's call under
+/// bar 2's clause for a faithful reference-solver component): HiGHS's default dual
+/// pricing, less the weight carry (`DISCOPT_LP_DUAL_DSE_CARRY`, default off, see there).
+/// Rows and panels in `docs/dev/flag-retirement-audit.md`.
 ///
 /// `DISCOPT_LP_DUAL_DSE=choose` is HiGHS's default strategy
 /// (`simplex_dual_edge_weight_strategy = choose`): DSE as above, plus the switch to Devex
@@ -469,20 +474,171 @@ pub(super) fn dual_dse_enabled() -> bool {
 
 /// `DISCOPT_LP_DUAL_DSE_EXACT_START`: with DSE on, a start that is not all-logical
 /// gets HiGHS's treatment (`HEkkDual::solve`) instead of Devex: exact weights, one
-/// BTRAN per row, unless the start is near optimal (then Devex, as HiGHS). Default
-/// OFF until its panel; garbage is refused. Without carried weights this pays the
+/// BTRAN per row, unless the start is near optimal (then Devex, as HiGHS). Default ON
+/// (graduated 2026-12-02 with `DISCOPT_LP_DUAL_DSE`; see there); `=0` opts out, garbage
+/// is refused. Without carried weights this pays the
 /// BTRANs on every warm re-solve, where HiGHS keeps its weights across bound changes
 /// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after new rows.
 pub(super) fn dual_dse_exact_start_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_EXACT_START") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_LP_DUAL_DSE_EXACT_START={other:?} is not recognized"),
+        },
+    })
+}
+
+/// `DISCOPT_LP_DUAL_DSE_CARRY`: with exact DSE starts on, an exact-weight start whose
+/// basis matrix is bit-identical to the one an earlier optimal DSE solve ended on reuses
+/// that solve's final weights instead of computing them (one BTRAN per row). HiGHS keeps
+/// its weights across bound changes (`HEkk::updateStatus`, `kNewBounds`) and recomputes
+/// only after the matrix changes; this implementation only reaches part of that: the
+/// carry lives inside one `DseCarryScope`, i.e. one node evaluation (its re-solves,
+/// strong-branching probes and dive) or one top-level solve's own sequence, and does not
+/// pass from a parent node to its children evaluated as separate tasks. Default OFF;
+/// `=1` opts in, garbage is refused. See `DseCarry`.
+///
+/// **Not graduated: it makes solves nondeterministic.** The carried weights live in a
+/// thread-local cache, so a solve's pivot path depends on the history of LP solves on
+/// its thread, and that history follows the scheduler (node batches on rayon) and the
+/// clock (deadline-bounded heuristics). `DseCarryScope` at every task boundary and
+/// heuristic removes the first and not the second. Measured 2026-12-02 on `test_1940`'s
+/// ex1264 lift race, 6 runs in parallel: the tree differed from the legacy one in 20 of
+/// 30 runs with the carry on (2962 or 3117 nodes vs 3177), 0 of 20 with it off, 0 of 10
+/// on Devex. What would graduate it: carrying the weights on the warm-start `Basis`
+/// itself (parent to child, as HiGHS's weights follow its basis), so a hit depends on
+/// the tree alone, then the bundle panels again.
+pub(super) fn dual_dse_carry_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY") {
         Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
-            other => panic!("DISCOPT_LP_DUAL_DSE_EXACT_START={other:?} is not recognized"),
+            other => panic!("DISCOPT_LP_DUAL_DSE_CARRY={other:?} is not recognized"),
         },
     })
+}
+
+/// Final dual steepest-edge weights of recent optimal solves, for
+/// `DISCOPT_LP_DUAL_DSE_CARRY`.
+///
+/// A DSE weight `w_i = ||e_iᵀB⁻¹||²` is a function of the basis matrix `B` alone, and
+/// belongs to the basic column in slot `i` (reordering the slots permutes the rows of
+/// `B⁻¹` with them). So a solve that starts from a basis whose matrix is the one an
+/// earlier solve in the same `DseCarryScope` ended on -- a strong-branching probe or a
+/// re-solve warm-started from the node's optimal basis, where only bounds changed -- can
+/// take that solve's final weights,
+/// matched by basic column, instead of `m` BTRANs. The key is a hash of `B` as the loop
+/// sees it (each basic column's index, row indices and value bits, in column order), so
+/// a hit means the same matrix, and the weights are the ones the updates left (HiGHS
+/// carries its updated weights the same way). Weights only rank leaving rows: a stale or
+/// colliding entry could make pricing worse, never a verdict or a certificate wrong.
+pub(super) struct DseCarry;
+
+/// Entries kept per thread (most recent first); each holds `m` weights.
+const DSE_CARRY_CAP: usize = 8;
+
+/// One carried weight set: the basis-matrix key and `(column, weight)` sorted by column.
+type DseCarryEntry = (u64, Vec<(usize, f64)>);
+
+thread_local! {
+    static DSE_CARRY: std::cell::RefCell<std::collections::VecDeque<DseCarryEntry>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// A unit of work that sees only the DSE weights it carries itself
+/// (`DISCOPT_LP_DUAL_DSE_CARRY`). Entering takes this thread's carried weights and
+/// starts empty; dropping restores them.
+///
+/// The cache is thread-local, and a solve fans node evaluations and batched LPs out
+/// over rayon's pool, so without a scope whether a solve finds carried weights would
+/// depend on which worker ran what before it: a hit starts from the carried weights, a
+/// miss from freshly computed ones, which differ in rounding, so the pivot path and the
+/// tree would follow the scheduler. Measured on ex1264 (`test_1940`'s lift race, four
+/// concurrent runs): 3 of 4 trees differed from the legacy one by 1-2 nodes with the
+/// unscoped cache, 0 of 4 with the carry off. Every task boundary and every top-level
+/// solve enters one, so a solve's result depends on its own inputs only.
+pub struct DseCarryScope {
+    saved: std::collections::VecDeque<DseCarryEntry>,
+}
+
+impl DseCarryScope {
+    /// Set this thread's carried weights aside until the returned scope drops.
+    pub fn enter() -> Self {
+        let saved = DSE_CARRY.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        Self { saved }
+    }
+}
+
+impl Drop for DseCarryScope {
+    fn drop(&mut self) {
+        let saved = std::mem::take(&mut self.saved);
+        DSE_CARRY.with(|c| *c.borrow_mut() = saved);
+    }
+}
+
+impl DseCarry {
+    /// Fingerprint of the basis matrix: the basic columns in ascending column order.
+    pub(super) fn key(sp: &SparseCols, basis: &[usize]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut cols: Vec<usize> = basis.to_vec();
+        cols.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cols.len().hash(&mut h);
+        for j in cols {
+            j.hash(&mut h);
+            let (rows, vals) = sp.col(j);
+            rows.hash(&mut h);
+            for v in vals {
+                v.to_bits().hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Store the weights `gamma` (by slot) of `basis` under `key`.
+    pub(super) fn store(key: u64, basis: &[usize], gamma: &[f64]) {
+        let mut w: Vec<(usize, f64)> = basis.iter().copied().zip(gamma.iter().copied()).collect();
+        w.sort_unstable_by_key(|e| e.0);
+        DSE_CARRY.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|e| e.0 != key);
+            c.push_front((key, w));
+            c.truncate(DSE_CARRY_CAP);
+        });
+        crate::profile::incr(crate::profile::Ctr::DualDseCarryStores);
+    }
+
+    /// Fill `gamma` (by slot) from the entry stored under `key`; `false` if there is
+    /// none or it does not cover every basic column.
+    pub(super) fn load(key: u64, basis: &[usize], gamma: &mut [f64]) -> bool {
+        DSE_CARRY.with(|c| {
+            let c = c.borrow();
+            let Some((_, w)) = c.iter().find(|e| e.0 == key) else {
+                return false;
+            };
+            if w.len() != basis.len() {
+                return false;
+            }
+            for (slot, &j) in basis.iter().enumerate() {
+                match w.binary_search_by_key(&j, |e| e.0) {
+                    Ok(k) => gamma[slot] = w[k].1,
+                    Err(_) => return false,
+                }
+            }
+            true
+        })
+    }
+
+    /// Drop every entry on this thread (tests).
+    #[cfg(test)]
+    pub(super) fn clear() {
+        DSE_CARRY.with(|c| c.borrow_mut().clear());
+    }
 }
 
 /// Whether the DSE-to-Devex switch is armed (`DISCOPT_LP_DUAL_DSE=choose`).
@@ -500,11 +656,11 @@ enum DseMode {
 fn dual_dse_mode() -> DseMode {
     static F: std::sync::OnceLock<DseMode> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE") {
-        Err(_) => DseMode::Off,
+        Err(_) => DseMode::Choose,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => DseMode::On,
-            "choose" => DseMode::Choose,
-            "0" | "false" | "no" | "off" | "" => DseMode::Off,
+            "choose" | "" => DseMode::Choose,
+            "0" | "false" | "no" | "off" => DseMode::Off,
             other => panic!("DISCOPT_LP_DUAL_DSE={other:?} is not recognized"),
         },
     })
@@ -2762,7 +2918,25 @@ impl<'a> PreparedDual<'a> {
         // fewer than 1000 primal infeasibilities, the largest below 1e-3) prices by
         // Devex; otherwise the exact weights are computed, one BTRAN per row
         // (`HEkk::computeDualSteepestEdgeWeights`). Without it, Devex as before.
-        if opts.dual_dse && !logical_start && opts.dual_dse_exact_start {
+        // `DISCOPT_LP_DUAL_DSE_CARRY`: the weights an earlier solve ended on, when this
+        // start's basis matrix is the one it ended on (HiGHS keeps its weights then).
+        let carry_key =
+            (opts.dual_dse && !logical_start && opts.dual_dse_exact_start && opts.dual_dse_carry)
+                .then(|| DseCarry::key(sp, &basis));
+        let carried = match carry_key {
+            Some(k) if DseCarry::load(k, &basis, &mut gamma) => {
+                crate::profile::incr(crate::profile::Ctr::DualDseCarryHits);
+                true
+            }
+            Some(_) => {
+                crate::profile::incr(crate::profile::Ctr::DualDseCarryMisses);
+                false
+            }
+            None => false,
+        };
+        if carried {
+            use_dse = true;
+        } else if opts.dual_dse && !logical_start && opts.dual_dse_exact_start {
             if dse_start_near_optimal(&mut lu, sp, self.clean_c, n, &basis, &stat, &xb, l, u, tol) {
                 crate::profile::incr(crate::profile::Ctr::DualDseNearOptimalDevex);
             } else {
@@ -3018,6 +3192,13 @@ impl<'a> PreparedDual<'a> {
                                                 crate::profile::Ctr::DualCostPerturbCleanInLoop,
                                             );
                                             self.cleaned.set(true);
+                                            if use_dse && opts.dual_dse_carry {
+                                                DseCarry::store(
+                                                    DseCarry::key(sp, &basis),
+                                                    &basis,
+                                                    &gamma,
+                                                );
+                                            }
                                             return Some(assemble(
                                                 n,
                                                 m,
@@ -3044,6 +3225,9 @@ impl<'a> PreparedDual<'a> {
                                 } else {
                                     Vec::new()
                                 };
+                                if use_dse && opts.dual_dse_carry {
+                                    DseCarry::store(DseCarry::key(sp, &basis), &basis, &gamma);
+                                }
                                 return Some(assemble(
                                     n,
                                     m,
@@ -6469,6 +6653,11 @@ mod tests {
         super::super::primal::without_primal_dual_cleanup(|| {
             let mut compared = 0usize;
             for (label, base) in [("legacy", legacy_warm_opts()), ("shipped", opts())] {
+                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02).
+                let base = SimplexOptions {
+                    dual_dse: false,
+                    ..base
+                };
                 let mut off = base.clone();
                 off.bank_deadline_duals = true;
                 off.recover_unstable_pivot = false;
@@ -7156,15 +7345,25 @@ mod tests {
                 basic_vars,
             };
             for base in [opts(), legacy_warm_opts()] {
+                // The routes are compared along one pivot path, recorded under Devex. Under
+                // DSE (graduated 2026-12-02) the dense and sparse BTRANs' rounding moves the
+                // weights and with them the path: measured on bchoco06, both optimal,
+                // objectives -0.99998894 vs -0.99998878 (1.6e-7 relative).
+                let base = SimplexOptions {
+                    dual_dse: false,
+                    ..base
+                };
                 let mut dense = base.clone();
                 dense.dual_sparse_solves = false;
                 let mut sparse = base;
                 sparse.dual_sparse_solves = true;
                 reset();
                 set_enabled(true);
+                DseCarry::clear(); // each arm prices from its own weights
                 let d = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &dense);
                 assert_eq!(counter(Ctr::DualSparseSolvePivots), 0, "{name}: dense arm");
                 reset();
+                DseCarry::clear();
                 let s = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &sparse);
                 sparse_pivots += counter(Ctr::DualSparseSolvePivots);
                 set_enabled(false);
@@ -7444,6 +7643,7 @@ mod tests {
             exact.dual_dse = true;
             exact.dual_dse_devex_switch = false;
             exact.dual_dse_exact_start = true;
+            exact.dual_dse_carry = false; // the exact path itself, not the carry
             let a = solve_slack_lp(&warm, &devex);
             reset();
             set_enabled(true);
@@ -7487,6 +7687,153 @@ mod tests {
         );
         assert!(exact_starts > 0, "the exact-weight start never ran");
         assert!(near_opt > 0, "no start was classified near optimal");
+    }
+
+    /// `DISCOPT_LP_DUAL_DSE_CARRY`: the DSE solve of a slack-basis LP stores its final
+    /// weights; a child that changes one bound and warm-starts from the optimal basis
+    /// (same basis matrix) takes them instead of the exact BTRANs, and reaches Devex's
+    /// verdict and optimum. The counters prove the carry hit and the exact path was
+    /// skipped for those starts.
+    #[test]
+    fn carried_dse_weights_match_devex_on_branching_warm_starts() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let mut carry = dse_test_base();
+        carry.dual_dse = true;
+        carry.dual_dse_devex_switch = false;
+        carry.dual_dse_exact_start = true;
+        carry.dual_dse_carry = true;
+        let mut devex = dse_test_base();
+        devex.dual_dse = false;
+        let (mut compared, mut optimal, mut hits, mut exact) = (0, 0, 0u64, 0u64);
+        for p in slack_basis_lps(60) {
+            DseCarry::clear();
+            let first = solve_slack_lp(&p, &carry);
+            if first.status != LpStatus::Optimal {
+                continue;
+            }
+            let k = p.n - p.m;
+            let Some(&j) = first
+                .basis
+                .basic_vars
+                .iter()
+                .find(|&&j| j < k && first.x[j] - p.l[j] >= 0.5)
+            else {
+                continue;
+            };
+            let mut u2 = p.u.clone();
+            u2[j] = (first.x[j] - 0.5).floor().max(p.l[j]);
+            let warm = SlackBasisLp {
+                u: u2,
+                start: first.basis.clone(),
+                sp: p.sp.clone(),
+                c: p.c.clone(),
+                l: p.l.clone(),
+                b: p.b.clone(),
+                ..p
+            };
+            let a = solve_slack_lp(&warm, &devex);
+            reset();
+            set_enabled(true);
+            let d = solve_slack_lp(&warm, &carry);
+            hits += counter(Ctr::DualDseCarryHits);
+            exact += counter(Ctr::DualDseExactWeightStarts);
+            set_enabled(false);
+            assert_eq!(
+                a.status, d.status,
+                "carried DSE weights changed the verdict"
+            );
+            if a.status == LpStatus::Optimal {
+                assert!(
+                    (a.obj - d.obj).abs() <= 1e-7 * (1.0 + a.obj.abs()),
+                    "obj {} (Devex) vs {} (DSE, carried weights)",
+                    a.obj,
+                    d.obj
+                );
+                optimal += 1;
+            }
+            compared += 1;
+        }
+        DseCarry::clear();
+        assert!(compared >= 20, "only {compared} warm starts compared");
+        assert!(
+            optimal >= 10,
+            "only {optimal} optimal warm re-solves compared"
+        );
+        assert!(
+            hits >= compared as u64 / 2,
+            "carry hit {hits} of {compared} warm starts"
+        );
+        assert_eq!(exact, 0, "a carried start also paid for exact weights");
+    }
+
+    /// The carry key is the basis matrix: invariant to the slot order of the basic
+    /// columns, and changed by any value in them or by a different basic set.
+    #[test]
+    fn dse_carry_key_is_the_basis_matrix() {
+        let a = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0]; // 2 x 3, row-major
+        let sp = SparseCols::from_dense(&a, 2, 3);
+        let mut b2 = a;
+        b2[4] = 3.5; // column 1's second entry
+        let sp2 = SparseCols::from_dense(&b2, 2, 3);
+        assert_eq!(DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[1, 0]));
+        assert_ne!(DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp2, &[0, 1]));
+        assert_ne!(DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[0, 2]));
+        // Weights travel with their column, whatever the slot order.
+        DseCarry::clear();
+        DseCarry::store(DseCarry::key(&sp, &[0, 1]), &[0, 1], &[2.0, 5.0]);
+        let mut g = [0.0; 2];
+        assert!(DseCarry::load(DseCarry::key(&sp, &[1, 0]), &[1, 0], &mut g));
+        assert_eq!(g, [5.0, 2.0]);
+        assert!(!DseCarry::load(
+            DseCarry::key(&sp2, &[0, 1]),
+            &[0, 1],
+            &mut g
+        ));
+        DseCarry::clear();
+    }
+
+    /// A `DseCarryScope` starts empty, keeps what is stored inside it to itself, and
+    /// gives the enclosing carry back untouched when it drops: a task sees only the
+    /// weights it carries, on whichever thread it runs.
+    #[test]
+    fn dse_carry_scope_isolates_and_restores() {
+        let a = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0];
+        let sp = SparseCols::from_dense(&a, 2, 3);
+        let (k01, k02) = (DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[0, 2]));
+        let mut g = [0.0; 2];
+        DseCarry::clear();
+        DseCarry::store(k01, &[0, 1], &[2.0, 5.0]);
+        {
+            let _outer = DseCarryScope::enter();
+            assert!(
+                !DseCarry::load(k01, &[0, 1], &mut g),
+                "a scope must start empty"
+            );
+            DseCarry::store(k02, &[0, 2], &[7.0, 9.0]);
+            {
+                let _inner = DseCarryScope::enter();
+                assert!(
+                    !DseCarry::load(k02, &[0, 2], &mut g),
+                    "nested scopes isolate too"
+                );
+            }
+            assert!(
+                DseCarry::load(k02, &[0, 2], &mut g),
+                "the inner drop restores"
+            );
+            assert_eq!(g, [7.0, 9.0]);
+        }
+        assert!(
+            DseCarry::load(k01, &[0, 1], &mut g),
+            "the outer drop restores"
+        );
+        assert_eq!(g, [2.0, 5.0]);
+        assert!(
+            !DseCarry::load(k02, &[0, 2], &mut g),
+            "the scope's entries do not leak"
+        );
+        DseCarry::clear();
     }
 
     /// `DISCOPT_LP_DUAL_DSE=choose` (HiGHS's `choose` strategy, `dse_switch.rs`):

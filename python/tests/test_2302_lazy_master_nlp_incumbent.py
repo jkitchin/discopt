@@ -17,6 +17,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import LP_DEVEX, rerun_with_env
 from discopt.solvers import SolveStatus
 from discopt.solvers.milp_simplex import solve_milp_with_lazy_cuts
 
@@ -171,9 +172,17 @@ def _gate_sizing(k_max: int = 5) -> dm.Model:
     return m
 
 
-def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch):
+def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     """Certified T = 106.26 on the in-house master, with the offer adopted and far
-    fewer fixed NLPs than the 119 the tree spent without it (13 measured)."""
+    fewer fixed NLPs than the 119 the tree spent without it (13 measured).
+
+    On Devex dual pricing: the NLP count is the master's pivot path. Measured
+    2026-12-02, offer on / off: Devex 8 / 63 fixed NLPs (0.79 / 2.71 s), DSE (the
+    default since then) 53 / 143 (1.77 / 3.06 s), both certified at the same
+    optimum. The offer still cuts the count under DSE; the DSE cost on this
+    instance is recorded in the graduation's audit row."""
+    if rerun_with_env(request, LP_DEVEX):
+        return
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     r = _gate_sizing().solve()
@@ -185,6 +194,29 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch):
     assert cs["nlp_incumbent_offer_wired"] is True
     assert cs["nlp_incumbent_adopted"] >= 1, cs
     assert tr["summary"]["nlp_subproblem_count"] <= 40
+
+
+def test_gate_sizing_on_the_default_pricing(monkeypatch):
+    """The same solve on the default dual pricing (DSE since 2026-12-02), unpinned:
+    certified at the same optimum with the offer adopted. Measured 2026-12-02: 53
+    fixed NLPs (Devex: 8), 1.75 s (0.79 s); the offer off costs 143. The bar is the
+    measured count with ~15% room, so a further rise fails here; bringing DSE back
+    to Devex's count is #2415."""
+    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
+    monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
+    r = _gate_sizing().solve()
+    n = 0
+    assert r.status == "optimal" and r.gap_certified
+    n += 1
+    assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
+    n += 1
+    tr = r.mip_nlp_trace
+    cs = tr["summary"]["callback_stats"]
+    assert cs["nlp_incumbent_adopted"] >= 1, cs
+    n += 1
+    assert tr["summary"]["nlp_subproblem_count"] <= 60
+    n += 1
+    assert n == 4
 
 
 def test_opt_out_wires_no_offer(monkeypatch):

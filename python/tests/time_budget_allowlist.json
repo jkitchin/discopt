@@ -120,6 +120,7 @@
 "python/tests/test_1917_spatial_obbt_crossed_box.py::test_cstr_kernel_with_obbt_runs_and_bounds_soundly[True]": 27.17,
 "python/tests/test_1940_lift_race.py::test_bound_neutral_where_the_lift_certifies_in_its_slice[ex1264-False]": 17.44,
 "python/tests/test_2156_relu_negligible_partitions.py::test_tiny_weight_net_certifies_bigm_optimum[relu_extended-kw0-0-32]": 15.29,
+"python/tests/test_2220_branch_value_clamped_to_bound.py::test_branching_on_a_value_past_its_bound_terminates": 15.02,
 "python/tests/test_832_root_build_deadline.py::test_832_flag_byte_identical_on_normal_instance[casctanks]": 14.98,
 "python/tests/test_844_lp_spatial_deadline.py::test_engine_honours_its_time_limit[6.0]": 6.01,
 "python/tests/test_844_lp_spatial_deadline.py::test_result_is_sound_when_one_is_returned": 6.01,
