@@ -402,14 +402,16 @@ def check_feasibility(
     return len(violations) == 0, violations
 
 
-#: Most reform-added discrete columns a completion will search over. The repair
-#: costs ``O(new_binaries)`` constraint evaluations per sweep; beyond this the
-#: padded point is returned unrepaired and the caller's own feasibility gate
-#: decides its fate.
+#: Most discrete columns in ONE coupled block that the repair will search over.
+#: The search is split into independent blocks (#2417), so its cost follows the
+#: largest block, not the total count; a block larger than this is left at its
+#: padded default and the caller's own feasibility gate decides the point's fate.
 _MAX_REPAIRED_DISCRETE = 64
-#: Most moves the repair will take before giving up.
+#: Most moves the repair takes in any one block before giving up.
 _MAX_REPAIR_MOVES = 32
-#: Hard cap on constraint evaluations spent completing one warm start.
+#: Hard cap on constraint evaluations spent completing one warm start. Each
+#: evaluation tests one candidate in EVERY block at once (#2417), so this bounds
+#: rounds times the largest block's neighbourhood, independent of the block count.
 _MAX_REPAIR_EVALS = 512
 
 
@@ -554,18 +556,17 @@ def complete_initial_point(model: Model, x_head, *, evaluator=None):
 
     if not discrete_cols:
         return x
-    if len(discrete_cols) > _MAX_REPAIRED_DISCRETE:
-        logger.debug(
-            "warm start: %d reform-added discrete columns exceeds the repair budget; "
-            "returning the padded point unrepaired",
-            len(discrete_cols),
-        )
-        return x
 
     try:
         repaired = _repair_discrete(model, x, discrete_cols, evaluator)
     except Exception as exc:  # noqa: BLE001 - reported; the padded point still stands
-        logger.debug("warm start: discrete repair unavailable (%s)", exc)
+        logger.warning(
+            "warm start: discrete repair of %d reform-added column(s) failed (%s: %s); "
+            "returning the padded point unrepaired",
+            len(discrete_cols),
+            type(exc).__name__,
+            exc,
+        )
         return x
     return repaired
 
@@ -649,6 +650,67 @@ def prepare_warm_start(model: Model, x0, *, route: str, evaluator=None):
     return completed
 
 
+def _exact_jacobian_structure(evaluator):
+    """The evaluator's Jacobian sparsity, or ``None`` when it is not EXACT.
+
+    The block split in :func:`_repair_discrete` is only valid if no row depends on
+    a column the structure omits. The POUNCE tape reports symbolic structure
+    (``has_sparse_structure()`` is unconditionally true there); the JAX evaluator
+    may trace its pattern at one interior point, where a value-dependent zero
+    drops a real dependency. So only the tape's structure is used, and any other
+    evaluator gets the single-block search.
+    """
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+
+    if not isinstance(evaluator, TapeNLPEvaluator):
+        return None
+    rows, cols = evaluator.jacobian_structure()
+    return np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
+
+
+def _discrete_blocks(cols: list[int], structure, n_rows: int):
+    """Split *cols* into blocks no constraint row couples, each with its rows.
+
+    Two columns share a block when some row depends on both (union-find over the
+    Jacobian structure). A row then touches at most one block, so total violation
+    is a sum of per-block terms plus a constant from rows touching no searched
+    column, and each block's search is independent of every other's.
+
+    Returns ``[(block_cols, block_rows), ...]``; ``structure=None`` gives one block
+    owning every row, which is the plain search.
+    """
+    if structure is None:
+        return [(list(cols), np.arange(n_rows))]
+    rows, jcols = structure
+    pos = {j: k for k, j in enumerate(cols)}
+    parent = list(range(len(cols)))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    keep = (rows < n_rows) & np.isin(jcols, np.asarray(cols, dtype=np.int64))
+    row_first: dict[int, int] = {}
+    for r, j in zip(rows[keep].tolist(), jcols[keep].tolist()):
+        k = pos[j]
+        first = row_first.setdefault(r, k)
+        ra, rb = find(first), find(k)
+        if ra != rb:
+            parent[rb] = ra
+    block_cols: dict[int, list[int]] = {}
+    for k, j in enumerate(cols):
+        block_cols.setdefault(find(k), []).append(j)
+    block_rows: dict[int, list[int]] = {}
+    for r, k in row_first.items():
+        block_rows.setdefault(find(k), []).append(r)
+    return [
+        (bc, np.asarray(sorted(block_rows.get(root, [])), dtype=np.int64))
+        for root, bc in block_cols.items()
+    ]
+
+
 def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
     """Best-neighbour search on total constraint violation over *cols*.
 
@@ -661,8 +723,17 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
     So the search takes the best neighbour even when it is uphill, forbids
     immediately undoing the column it just moved (a tabu of one), and remembers
     the best point it has seen. The swap then takes two moves and lands on total
-    violation 0. Bounded by an evaluation budget, and purely primal either way —
-    the caller re-verifies whatever comes back.
+    violation 0.
+
+    #2417: one search over every appended column cost about ``2n`` evaluations per
+    move for ``n`` complementarity pairs, so a fixed budget stopped covering the
+    moves above roughly 16 pairs and a feasible warm start came back with
+    selectors unassigned. The columns are now split into blocks that no row
+    couples (:func:`_discrete_blocks`); the same search runs in every block, and
+    because the blocks' violations are separable, ONE evaluation scores one
+    candidate move in every block at once. The cost follows the largest block,
+    not the number of blocks. Bounded by an evaluation budget, and purely primal
+    either way — the caller re-verifies whatever comes back.
     """
     from discopt._relax.primal_heuristics import row_violations
 
@@ -673,10 +744,9 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
 
     budget = [_MAX_REPAIR_EVALS]
 
-    def total_violation(xx: np.ndarray) -> float:
+    def violations(xx: np.ndarray) -> np.ndarray:
         budget[0] -= 1
-        v = row_violations(evaluator, xx)
-        return float(np.sum(v)) if v.size else 0.0
+        return row_violations(evaluator, xx)
 
     lb: list[float] = []
     ub: list[float] = []
@@ -698,36 +768,99 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
     if not candidates:
         return x
 
+    start_v = violations(x)
+    n_rows = int(start_v.size)
+    if n_rows == 0:
+        return x
+    blocks = _discrete_blocks(list(candidates), _exact_jacobian_structure(evaluator), n_rows)
+
+    class _Block:
+        __slots__ = ("cols", "rows", "cur", "best", "best_viol", "tabu", "moves")
+
+        def __init__(self, bcols, brows):
+            self.cols = bcols
+            self.rows = brows
+            self.cur = {j: float(x[j]) for j in bcols}
+            self.best = dict(self.cur)
+            self.best_viol = float(np.sum(start_v[brows])) if brows.size else 0.0
+            self.tabu = -1
+            self.moves = 0
+
+        def active(self) -> bool:
+            return self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES
+
+        def neighbours(self) -> list[tuple[int, float]]:
+            return [
+                (j, c)
+                for j in self.cols
+                if j != self.tabu
+                for c in candidates[j]
+                if c != self.cur[j]
+            ]
+
+    all_blocks = [_Block(bc, br) for bc, br in blocks]
+    oversized = [b for b in all_blocks if len(b.cols) > _MAX_REPAIRED_DISCRETE]
+    work = [b for b in all_blocks if len(b.cols) <= _MAX_REPAIRED_DISCRETE]
+
     cur = x.copy()
-    cur_viol = total_violation(cur)
-    best_x, best_viol = cur.copy(), cur_viol
-    tabu = -1
-    moves = 0
-    while best_viol > 0.0 and moves < _MAX_REPAIR_MOVES and budget[0] > 0:
-        move = None
-        move_viol = np.inf
-        for j, vals in candidates.items():
-            if j == tabu:
-                continue
-            keep = cur[j]
-            for cand in vals:
-                if cand == keep or budget[0] <= 0:
-                    continue
-                cur[j] = cand
-                trial = total_violation(cur)
-                if trial < move_viol:
-                    move_viol, move = trial, (j, cand)
-            cur[j] = keep
-        if move is None:
+    while budget[0] > 0:
+        live = [b for b in work if b.active()]
+        if not live:
             break
-        j, cand = move
-        cur[j] = cand
-        cur_viol = move_viol
-        tabu = j
-        moves += 1
-        if cur_viol < best_viol:
-            best_x, best_viol = cur.copy(), cur_viol
-    return best_x
+        nbrs = [b.neighbours() for b in live]
+        width = max((len(nb) for nb in nbrs), default=0)
+        if width == 0:
+            break
+        best_move: list = [None] * len(live)
+        best_move_viol = [np.inf] * len(live)
+        for t in range(width):
+            if budget[0] <= 0:
+                break
+            trial = cur.copy()
+            for nb in nbrs:
+                if t < len(nb):
+                    j, c = nb[t]
+                    trial[j] = c
+            v = violations(trial)
+            for k, (b, nb) in enumerate(zip(live, nbrs)):
+                if t < len(nb):
+                    tv = float(np.sum(v[b.rows])) if b.rows.size else 0.0
+                    if tv < best_move_viol[k]:
+                        best_move_viol[k], best_move[k] = tv, nb[t]
+        for k, b in enumerate(live):
+            if best_move[k] is None:
+                b.moves = _MAX_REPAIR_MOVES  # nothing left to try in this block
+                continue
+            j, c = best_move[k]
+            cur[j] = c
+            b.cur[j] = c
+            b.tabu = j
+            b.moves += 1
+            if best_move_viol[k] < b.best_viol:
+                b.best, b.best_viol = dict(b.cur), best_move_viol[k]
+
+    out = x.copy()
+    for b in work:
+        for j, c in b.best.items():
+            out[j] = c
+
+    unresolved = [b for b in work if b.best_viol > 0.0]
+    if unresolved or oversized:
+        logger.warning(
+            "warm start: could not assign %d of %d reform-added discrete column(s) "
+            "consistently with the given point (%d block(s) left with residual "
+            "violation %.3g; %d block(s) over the %d-column search limit left "
+            "unrepaired; evaluation budget %s). The point will likely fail the "
+            "feasibility gate and be used only as an NLP starting point.",
+            sum(len(b.cols) for b in unresolved) + sum(len(b.cols) for b in oversized),
+            len(cols),
+            len(unresolved),
+            sum(b.best_viol for b in unresolved),
+            len(oversized),
+            _MAX_REPAIRED_DISCRETE,
+            "exhausted" if budget[0] <= 0 else "not exhausted",
+        )
+    return out
 
 
 # --------------------------------------------------------------------------- #
