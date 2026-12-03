@@ -3047,6 +3047,9 @@ impl<'a> PreparedDual<'a> {
         let mut sp_out: Vec<(usize, f64)> = Vec::new();
         let mut alpha_nz: Vec<usize> = Vec::new();
         let mut rd_rows: Vec<usize> = Vec::new();
+        // The rows the leaving-row choice scans (`LeavingRows`): a superset of the
+        // primal-infeasible slots, kept up to date from the rows each pivot changes.
+        let mut rows = LeavingRows::new(m);
         for pivots in 0..stall_cap {
             let bland = stall > bland_threshold;
             // Poll the wall-clock deadline (see SimplexOptions::deadline). On a
@@ -3093,6 +3096,7 @@ impl<'a> PreparedDual<'a> {
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 since_refresh = 0;
             }
@@ -3102,8 +3106,7 @@ impl<'a> PreparedDual<'a> {
             // optimality, and verify dual feasibility on *exact* reduced costs —
             // so a drifted increment can never return a wrong optimum.
             let t_chuzr = crate::profile::Timer::new(crate::profile::Phase::DualChuzr);
-            let chosen = select_leaving_slots(
-                m,
+            let chosen = rows.select(
                 &basis,
                 &lb_b,
                 &ub_b,
@@ -3121,6 +3124,7 @@ impl<'a> PreparedDual<'a> {
                         recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                         crate::profile::Ctr::DualExitXbSolveFail,
                     )?;
+                    rows.invalidate();
                     since_refresh = 0;
                     match select_leaving_slots(
                         m,
@@ -3417,6 +3421,7 @@ impl<'a> PreparedDual<'a> {
                         recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                         crate::profile::Ctr::DualExitXbSolveFail,
                     )?;
+                    rows.invalidate();
                     // Farkas dual ray: the leaving row's `ρ = eᵣᵀ B⁻¹`. With the ratio
                     // test finding no entering column, `ρ` (or `−ρ`) is a candidate
                     // direction along which `bᵀy` beats the box-max of `(Aᵀy)ᵀz`. But a
@@ -3557,7 +3562,7 @@ impl<'a> PreparedDual<'a> {
                 let (rows, vals) = sp.col(q);
                 sp_rhs.clear();
                 sp_rhs.extend(rows.iter().copied().zip(vals.iter().copied()));
-                if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                     crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                     return None;
                 }
@@ -3611,6 +3616,7 @@ impl<'a> PreparedDual<'a> {
                             recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                             crate::profile::Ctr::DualExitXbSolveFail,
                         )?;
+                        rows.invalidate();
                         dvec = refresh_rc!();
                         updates = 0;
                         since_refresh = 0;
@@ -3641,6 +3647,7 @@ impl<'a> PreparedDual<'a> {
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 updates = 0;
                 since_refresh = 0;
@@ -3667,7 +3674,7 @@ impl<'a> PreparedDual<'a> {
                 if sparse_solves {
                     sp_rhs.clear();
                     sp_rhs.extend(rho_nz.iter().map(|&i| (i, rho[i])));
-                    if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                         return None;
                     }
@@ -3832,14 +3839,16 @@ impl<'a> PreparedDual<'a> {
                         rd[rr] = 0.0;
                     }
                     rd_rows.clear();
-                    if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitFlipFtranFail);
                         return None;
                     }
                     for &(i, v) in &sp_out {
                         xb[i] -= v;
+                        rows.touch(i);
                     }
                 } else {
+                    rows.invalidate();
                     rd.fill(0.0);
                     for &j in &flips {
                         let gap = u[j] - l[j];
@@ -3864,13 +3873,17 @@ impl<'a> PreparedDual<'a> {
             if sparse_solves {
                 for &i in &alpha_nz {
                     xb[i] -= t * alpha[i];
+                    rows.touch(i);
                 }
             } else {
                 for (xi, ai) in xb.iter_mut().zip(alpha.iter()) {
                     *xi -= t * *ai;
                 }
+                rows.invalidate();
             }
             xb[r] = v_q + t;
+            // Slot `r`'s value and bounds both change (just below).
+            rows.touch(r);
 
             stat[leaving] = if to_lower { AT_LOWER } else { AT_UPPER };
             slot_of[leaving] = -1;
@@ -3906,6 +3919,7 @@ impl<'a> PreparedDual<'a> {
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 since_refresh = 0;
             } else {
@@ -4338,6 +4352,124 @@ fn select_leaving(
     select_leaving_slots(m, basis, &lb, &ub, gamma, xb, tol, bland, tolerated)
 }
 
+/// The dual loop's leaving-row candidates, as HiGHS keeps them (`HEkkDualRHS`'s
+/// infeasibility list, updated from the rows a pivot changes): a list that is always a
+/// superset of the primal-infeasible slots. A pivot changes `x_B` only on the support
+/// of its solves and slot `r`, so those are the only rows that can join; a row that
+/// stops being violated is dropped on the next scan; any full recompute of `x_B`
+/// invalidates the list, and the next choice rebuilds it with one full scan.
+///
+/// [`Self::select`] makes exactly [`select_leaving_slots`]'s choice: the same
+/// candidates (the superset adds only rows that are not violated, which the scan skips
+/// too) and the same tie rule (the scan keeps the first strict maximum in slot order,
+/// i.e. the smallest slot among equal scores; Bland's minimum variable is
+/// order-free). The loop's verdict never rests on it: an empty choice still goes to the
+/// full recompute and full scan before `Optimal` is declared.
+/// Measured on neos-799711's cold dual (m = 59,218): the full scan was 131 us of the
+/// pivot against HiGHS's 6 us for its CHUZR.
+struct LeavingRows {
+    list: Vec<usize>,
+    mark: Vec<bool>,
+    valid: bool,
+}
+
+impl LeavingRows {
+    fn new(m: usize) -> Self {
+        LeavingRows {
+            list: Vec::new(),
+            mark: vec![false; m],
+            valid: false,
+        }
+    }
+
+    /// `x_B` (or a slot's bounds) changed wholesale: rebuild at the next choice.
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Slot `i`'s value or bounds changed: it may have become violated.
+    fn touch(&mut self, i: usize) {
+        if self.valid && !self.mark[i] {
+            self.mark[i] = true;
+            self.list.push(i);
+        }
+    }
+
+    fn violation(li: f64, ui: f64, xi: f64, tol: f64) -> Option<(f64, bool)> {
+        // As `select_leaving_slots`: a sentinel side (`±INF`) is no bound at all.
+        if li > -INF && xi < li - tol {
+            Some((li - xi, true))
+        } else if ui < INF && xi > ui + tol {
+            Some((xi - ui, false))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &mut self,
+        basis: &[usize],
+        lb: &[f64],
+        ub: &[f64],
+        gamma: &[f64],
+        xb: &[f64],
+        tol: f64,
+        bland: bool,
+        tolerated: Option<&[bool]>,
+    ) -> Option<(usize, bool, f64)> {
+        if !self.valid {
+            for &i in &self.list {
+                self.mark[i] = false;
+            }
+            self.list.clear();
+            for i in 0..xb.len() {
+                if Self::violation(lb[i], ub[i], xb[i], tol).is_some() {
+                    self.mark[i] = true;
+                    self.list.push(i);
+                }
+            }
+            self.valid = true;
+        }
+        let mut r: Option<usize> = None;
+        let mut best_score = 0.0f64;
+        let mut best_var = usize::MAX;
+        let mut to_lower = true;
+        let mut delta = 0.0f64;
+        let mut k = 0;
+        while k < self.list.len() {
+            let i = self.list[k];
+            let Some((v, lo)) = Self::violation(lb[i], ub[i], xb[i], tol) else {
+                // No longer violated: out of the list (order is irrelevant to the
+                // choice, see the tie rule).
+                self.mark[i] = false;
+                self.list.swap_remove(k);
+                continue;
+            };
+            k += 1;
+            let bi = basis[i];
+            if v <= NOISE_ROW_TOL && tolerated.is_some_and(|t| t.get(bi).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            let score = v * v / gamma[i];
+            let take = if bland {
+                bi < best_var
+            } else {
+                score > best_score || (score == best_score && r.is_some_and(|b| i < b))
+            };
+            if take {
+                best_score = score;
+                best_var = bi;
+                r = Some(i);
+                to_lower = lo;
+                delta = v;
+            }
+        }
+        r.map(|r| (r, to_lower, delta))
+    }
+}
+
 /// [`select_leaving`] with the basic variables' bounds by slot (`lb[i] = l[basis[i]]`,
 /// `ub[i] = u[basis[i]]`): the same values read in slot order instead of through
 /// `basis`, so the scan streams instead of gathering. Same rows, same order, same
@@ -4570,6 +4702,90 @@ fn assemble(
 
 #[cfg(test)]
 mod tests {
+
+    /// `LeavingRows` (the incremental CHUZR list) must choose exactly the row the full
+    /// `select_leaving_slots` scan chooses, under any sequence of per-slot changes
+    /// that are touched and wholesale changes that are invalidated. The second half
+    /// checks the test can fail: a change applied without its `touch` is caught.
+    #[test]
+    fn leaving_rows_matches_full_scan() {
+        let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+        let next = || {
+            let mut s = rng.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            rng.set(s);
+            s
+        };
+        let unit = || (next() % 1_000_000) as f64 / 1_000_000.0;
+        let m = 40;
+        let tol = 1e-9;
+        let mut checks = 0usize;
+        let mut caught = 0usize;
+        for trial in 0..200 {
+            let basis: Vec<usize> = (0..m).map(|i| (i * 7 + trial) % (3 * m)).collect();
+            let lb: Vec<f64> = (0..m)
+                .map(|_| if unit() < 0.2 { -INF } else { -unit() })
+                .collect();
+            let ub: Vec<f64> = (0..m)
+                .map(|_| if unit() < 0.2 { INF } else { unit() })
+                .collect();
+            let gamma: Vec<f64> = (0..m).map(|_| 0.5 + unit()).collect();
+            // Coarse values so score ties occur.
+            let mut xb: Vec<f64> = (0..m)
+                .map(|_| ((unit() * 8.0).floor() - 4.0) * 0.5)
+                .collect();
+            let tolerated: Vec<bool> = (0..3 * m).map(|_| unit() < 0.1).collect();
+            let bland = trial % 5 == 0;
+            let tol_opt = if trial % 3 == 0 {
+                Some(&tolerated[..])
+            } else {
+                None
+            };
+            let drop_touch = trial % 2 == 1;
+            let mut rows = LeavingRows::new(m);
+            let mut diverged = false;
+            for step in 0..60 {
+                if unit() < 0.05 {
+                    for v in xb.iter_mut() {
+                        *v = ((unit() * 8.0).floor() - 4.0) * 0.5;
+                    }
+                    rows.invalidate();
+                } else {
+                    for _ in 0..1 + (next() % 4) as usize {
+                        let i = (next() % m as u64) as usize;
+                        xb[i] = if unit() < 0.3 {
+                            lb[i].max(-1.0) + 1e-12
+                        } else {
+                            ((unit() * 8.0).floor() - 4.0) * 0.5
+                        };
+                        // On the sensitivity trials, the first change of step 5 is
+                        // applied without its touch.
+                        if !(drop_touch && step == 5) {
+                            rows.touch(i);
+                        }
+                    }
+                }
+                let want =
+                    select_leaving_slots(m, &basis, &lb, &ub, &gamma, &xb, tol, bland, tol_opt);
+                let got = rows.select(&basis, &lb, &ub, &gamma, &xb, tol, bland, tol_opt);
+                if drop_touch {
+                    diverged |= want != got;
+                } else {
+                    assert_eq!(want, got, "trial {trial} step {step}");
+                    checks += 1;
+                }
+            }
+            if diverged {
+                caught += 1;
+            }
+        }
+        assert!(checks > 5000, "only {checks} comparisons ran");
+        // Dropping a touch must be visible on some trials (it is not on all: the
+        // untouched slot may not be violated, or may be outscored).
+        assert!(caught > 0, "a dropped touch was never caught");
+    }
 
     /// #2236: on `min x1 s.t. x1 - x2 = 0, x1 free, x2 in [1, 2]` (optimum 1, exact dual
     /// y = 1), a dual carrying rounding noise leaves the free column's reduced cost

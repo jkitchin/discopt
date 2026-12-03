@@ -1367,3 +1367,46 @@ measured first: it fired (8 backtracks, 413 taboos) and still decided nothing in
 and once the LP was equilibrated none of it fired, so it was not kept. Equilibrated, the
 dual decides neos-799711 in ~63 s against HiGHS's 22.6 s unpresolved (5.5 s presolved);
 per-pivot cost and LP presolve are the remaining gap.
+
+### 8.20 Dual simplex per-pivot cost, bit-identical part (2026-12-03)
+
+Measured on neos-799711's LP relaxation (Rust engine, unpresolved; 44,756 dual pivots)
+against HiGHS's own phase timers (highspy, `highs_analysis_level=14`; 53,124 iterations
+in 24.9 s):
+
+| Phase | HiGHS | discopt before |
+|---|---|---|
+| CHUZR | 0.33 s | 5.9 s |
+| INVERT | 0.57 s (196 builds) | 6.8 s (931 builds, 7.3 ms each) |
+| Recompute (x_B, duals) | 0.63 s | 4.1 s (1,863 calls) |
+| BTRAN | 3.9 s | 4.5 s |
+| FTRAN | 3.0 s | 2.3 s |
+| PRICE | 2.3 s | 3.4 s |
+| CHUZC (ratio test) | 2.0 s | 2.9 s |
+
+Changes, all bound-neutral (same pivots, same objective bits):
+
+- **Factor adapter (`hfactor_lu.rs`).** The FT-update packed solves reuse their buffers
+  (`PackedSolve::recapture`, spare slots for the FTRAN and BTRAN caches); a sparse solve
+  clears its work vector through the index list instead of a dense `fill`; FTRANs whose
+  caller does not need sorted output (the three in `run_dual`: alpha column, DSE tau,
+  bound flips) skip the sort; a refactor builds the column matrix straight from the
+  basis columns and reuses the previous factor's work vectors.
+- **Incremental CHUZR (`LeavingRows`, `dual.rs`).** The primal-infeasible rows are kept
+  as a list: slots touched by an update are appended, rows no longer violated drop out
+  at the next choice, and every wholesale `x_B` recompute rebuilds it by full scan. The
+  tie rule (larger score, then lower slot) makes the choice independent of list order,
+  so it is the same row `select_leaving_slots` picks; `leaving_rows_matches_full_scan`
+  checks this on random update sequences and checks that a dropped touch is caught.
+
+neos-799711, interleaved A/B (2 runs each, load < 2.5): pivot loop 63.3/61.6 s ->
+46.9/42.8 s, CHUZR 6.4 -> 1.9 s, 44,756 pivots and objective bits identical.
+
+Tried and not kept: a separate running FTRAN density per solve kind (alpha, tau, flips)
+in place of the shared one. Alpha FTRAN 2.6 -> 2.0 s, pivot loop unchanged within spread.
+
+Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 times at
+2.9 ms; we build 931 times at 7.3 ms, a fifth of it in per-build setup that HiGHS does
+once; raising the refactor cap above ~100 was falsified in #1008 and again here), the
+periodic exact recompute every 32 pivots (path-changing, needs a flag and a panel), and
+PRICE and CHUZC at ~1.4x.

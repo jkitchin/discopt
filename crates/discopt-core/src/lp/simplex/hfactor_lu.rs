@@ -108,29 +108,37 @@ struct PackedSolve {
 
 impl PackedSolve {
     fn capture(v: &HVector, key: Vec<(i32, f64)>) -> Self {
+        let mut p = PackedSolve::default();
+        p.recapture(v, key.into_iter());
+        p
+    }
+
+    /// [`Self::capture`] into this solve's buffers, reusing their allocations: the
+    /// same contents, without three allocations per solve.
+    fn recapture(&mut self, v: &HVector, key: impl Iterator<Item = (i32, f64)>) {
         let n = v.pack_count.max(0) as usize;
-        let mut result = Vec::new();
+        self.key.clear();
+        self.key.extend(key);
+        self.result.clear();
         if v.count >= 0 {
             for k in 0..v.count as usize {
                 let i = v.index[k];
                 let x = v.array[i as usize];
                 if x != 0.0 {
-                    result.push((i, x));
+                    self.result.push((i, x));
                 }
             }
         } else {
             for (i, &x) in v.array.iter().enumerate() {
                 if x != 0.0 {
-                    result.push((i as i32, x));
+                    self.result.push((i as i32, x));
                 }
             }
         }
-        PackedSolve {
-            key,
-            pack_index: v.pack_index[..n].to_vec(),
-            pack_value: v.pack_value[..n].to_vec(),
-            result,
-        }
+        self.pack_index.clear();
+        self.pack_index.extend_from_slice(&v.pack_index[..n]);
+        self.pack_value.clear();
+        self.pack_value.extend_from_slice(&v.pack_value[..n]);
     }
 
     fn value_at(&self, row: i32) -> f64 {
@@ -158,6 +166,9 @@ pub(crate) struct HFactorLu {
     /// Packed solves the next update can use (see the module docs).
     ftran_cache: Vec<PackedSolve>,
     btran_cache: Option<(i32, PackedSolve)>,
+    /// Buffers of retired packed solves, reused by the next capture.
+    ftran_spare: Option<PackedSolve>,
+    btran_spare: Option<PackedSolve>,
     /// Running result densities of FTRAN and BTRAN (HiGHS's `col_aq_density` /
     /// `row_ep_density`), the expected density handed to the next solve.
     ftran_density: f64,
@@ -166,18 +177,40 @@ pub(crate) struct HFactorLu {
 
 impl HFactorLu {
     /// Factor the basis whose slot columns are `cols[slot]` (`(row, value)` lists).
+    #[cfg(test)]
     pub(crate) fn factor(
         m: usize,
         cols: &[Vec<(usize, f64)>],
         pivot_threshold: f64,
     ) -> Result<Self, LinError> {
+        Self::factor_cols(
+            m,
+            cols.iter().map(|c| c.iter().copied()),
+            pivot_threshold,
+            None,
+        )
+    }
+
+    /// Factor the basis whose slot columns `cols` yields, in slot order. `prev`, a
+    /// factor of the same dimension this one replaces, lends its solve vectors and
+    /// packed-solve buffers (all clean between solves), so a refactorization does not
+    /// reallocate and zero them; the factor itself is built from scratch either way.
+    pub(crate) fn factor_cols<I, C>(
+        m: usize,
+        cols: I,
+        pivot_threshold: f64,
+        prev: Option<Box<HFactorLu>>,
+    ) -> Result<Self, LinError>
+    where
+        I: Iterator<Item = C>,
+        C: Iterator<Item = (usize, f64)>,
+    {
         let mut start = Vec::with_capacity(m + 1);
-        let nnz: usize = cols.iter().map(|c| c.len()).sum();
-        let mut index = Vec::with_capacity(nnz);
-        let mut value = Vec::with_capacity(nnz);
+        let mut index = Vec::new();
+        let mut value = Vec::new();
         start.push(0i32);
         for col in cols {
-            for &(r, v) in col {
+            for (r, v) in col {
                 if r >= m || !v.is_finite() {
                     return Err(LinError::Backend(format!(
                         "hfactor: entry ({r}, {v}) out of range or not finite (m = {m})"
@@ -207,20 +240,48 @@ impl HFactorLu {
         for (s, &r) in permute.iter().enumerate() {
             row_to_slot[r as usize] = s as i32;
         }
+        let prev = prev.filter(|p| p.m == m);
+        let (v, aq, ep, ftran_spare, btran_spare) = match prev {
+            Some(p) => {
+                let p = *p;
+                (
+                    p.v,
+                    p.aq,
+                    p.ep,
+                    p.ftran_cache.into_iter().next(),
+                    p.btran_spare,
+                )
+            }
+            None => (
+                HVector::new(m as i32),
+                HVector::new(m as i32),
+                HVector::new(m as i32),
+                None,
+                None,
+            ),
+        };
+        debug_assert!(
+            [&v, &aq, &ep]
+                .iter()
+                .all(|h| h.array.iter().all(|x| x.to_bits() == 0)),
+            "recycled solve vectors not clean"
+        );
         Ok(HFactorLu {
             m,
             f,
             permute,
             row_to_slot,
-            v: HVector::new(m as i32),
-            aq: HVector::new(m as i32),
-            ep: HVector::new(m as i32),
+            v,
+            aq,
+            ep,
             ftran_density: 0.0,
             btran_density: 0.0,
             pivot_threshold,
             updates: 0,
             ftran_cache: Vec::with_capacity(FTRAN_CACHE),
             btran_cache: None,
+            ftran_spare,
+            btran_spare,
         })
     }
 
@@ -343,29 +404,54 @@ impl HFactorLu {
         rhs: &[(usize, f64)],
         out: &mut Vec<(usize, f64)>,
     ) -> Result<(), LinError> {
+        self.ftran_sparse_ordered(rhs, out, true)
+    }
+
+    /// [`Self::ftran_sparse`] with `out` in the solve's own index order when `sorted` is
+    /// false: the same entries, for a caller that uses them one at a time (HiGHS never
+    /// sorts a solve result).
+    pub(crate) fn ftran_sparse_ordered(
+        &mut self,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+        sorted: bool,
+    ) -> Result<(), LinError> {
         let m = self.m;
         let v = &mut self.v;
-        v.count = -1;
-        v.clear();
+        // `v` is all zero between solves (cleared through its index list after each),
+        // so only its scalars need resetting here; a dense clear would write all `m`.
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
         Self::load(v, rhs.iter().copied());
-        let mut key: Vec<(i32, f64)> = (0..v.count as usize)
-            .map(|k| (v.index[k], v.array[v.index[k] as usize]))
-            .filter(|e| e.1 != 0.0)
-            .collect();
-        key.sort_unstable_by_key(|e| e.0);
+        // The right-hand side, ascending by row (the update's cache key).
+        let mut slot = self.ftran_spare.take().unwrap_or_default();
+        slot.key.clear();
+        slot.key.extend(
+            (0..v.count as usize)
+                .map(|k| (v.index[k], v.array[v.index[k] as usize]))
+                .filter(|e| e.1 != 0.0),
+        );
+        slot.key.sort_unstable_by_key(|e| e.0);
         v.pack_flag = true;
         self.f.ftran_call(v, self.ftran_density);
+        let key = std::mem::take(&mut slot.key);
+        slot.recapture(v, key.into_iter());
         if self.ftran_cache.len() == FTRAN_CACHE {
-            self.ftran_cache.remove(0);
+            self.ftran_spare = Some(self.ftran_cache.remove(0));
         }
-        self.ftran_cache.push(PackedSolve::capture(v, key));
+        self.ftran_cache.push(slot);
         Self::note(&mut self.ftran_density, v.count, m);
-        out.clear();
-        // Row -> slot through the inverse of `permute`, then ascending by slot.
-        let row_to_slot = &self.row_to_slot;
-        gather(v, m, |row| row_to_slot[row] as usize, out);
-        out.sort_unstable_by_key(|e| e.0);
-        v.count = -1;
+        // Row -> slot through the inverse of `permute` (ascending by slot if asked).
+        if sorted {
+            gather_sorted(v, m, Some((&self.permute, &self.row_to_slot)), out);
+        } else {
+            out.clear();
+            let row_to_slot = &self.row_to_slot;
+            gather(v, m, |row| row_to_slot[row] as usize, out);
+        }
         v.clear();
         Ok(())
     }
@@ -380,21 +466,27 @@ impl HFactorLu {
         let m = self.m;
         let permute = &self.permute;
         let v = &mut self.v;
-        v.count = -1;
-        v.clear();
+        // Clean between solves; see `ftran_sparse`.
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
         Self::load(v, rhs.iter().map(|&(s, x)| (permute[s] as usize, x)));
         // A unit right-hand side is the pivot row `ρ = e_rᵀB⁻¹`: keep its packed parts.
         let unit_row = (rhs.len() == 1 && rhs[0].1 == 1.0).then(|| permute[rhs[0].0]);
         v.pack_flag = unit_row.is_some();
         self.f.btran_call(v, self.btran_density);
         if let Some(row) = unit_row {
-            self.btran_cache = Some((row, PackedSolve::capture(v, vec![(row, 1.0)])));
+            let mut slot = match self.btran_cache.take() {
+                Some((_, p)) => p,
+                None => self.btran_spare.take().unwrap_or_default(),
+            };
+            slot.recapture(v, std::iter::once((row, 1.0)));
+            self.btran_cache = Some((row, slot));
         }
         Self::note(&mut self.btran_density, v.count, m);
-        out.clear();
-        gather(v, m, |row| row, out);
-        out.sort_unstable_by_key(|e| e.0);
-        v.count = -1;
+        gather_sorted(v, m, None, out);
         v.clear();
         Ok(())
     }
@@ -472,8 +564,21 @@ impl HFactorLu {
         let row = self.permute[leaving_slot];
         let aq = self.packed_ftran(entering_col);
         let ep = self.packed_btran(row);
+        let r = self.update_with(row, entering_col, &aq, &ep);
         self.ftran_cache.clear();
         self.btran_cache = None;
+        self.ftran_spare = Some(aq);
+        self.btran_spare = Some(ep);
+        r
+    }
+
+    fn update_with(
+        &mut self,
+        row: i32,
+        entering_col: &[f64],
+        aq: &PackedSolve,
+        ep: &PackedSolve,
+    ) -> Result<(), LinError> {
         let alpha_col = aq.value_at(row);
         // A NaN pivot is refused too (`is_nan`), as a tiny one.
         if alpha_col.is_nan() || alpha_col.abs() <= MIN_UPDATE_PIVOT {
@@ -509,6 +614,45 @@ impl HFactorLu {
         self.updates += 1;
         Ok(())
     }
+}
+
+/// The nonzeros of `v` as `(slot, value)` ascending by slot, with
+/// `perm = (permute, row_to_slot)` mapping rows to slots (`None`: slot = row). Sparse
+/// results are gathered through the index list and sorted; dense ones (no index list,
+/// or more than `m / 16` entries) are read off in slot order instead, which gives the
+/// same entries in the same order without the sort.
+fn gather_sorted(
+    v: &HVector,
+    m: usize,
+    perm: Option<(&[i32], &[i32])>,
+    out: &mut Vec<(usize, f64)>,
+) {
+    out.clear();
+    if v.count < 0 || v.count as usize > m / 16 {
+        match perm {
+            Some((permute, _)) => {
+                for (s, &r) in permute.iter().enumerate().take(m) {
+                    let x = v.array[r as usize];
+                    if x != 0.0 {
+                        out.push((s, x));
+                    }
+                }
+            }
+            None => {
+                for (i, &x) in v.array.iter().enumerate().take(m) {
+                    if x != 0.0 {
+                        out.push((i, x));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    match perm {
+        Some((_, row_to_slot)) => gather(v, m, |row| row_to_slot[row] as usize, out),
+        None => gather(v, m, |row| row, out),
+    }
+    out.sort_unstable_by_key(|e| e.0);
 }
 
 /// The nonzeros of `v` as `(map(row), value)`, using its index list when it has one.
