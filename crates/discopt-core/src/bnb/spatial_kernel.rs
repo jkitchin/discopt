@@ -1247,13 +1247,16 @@ mod tests {
     /// by 2.3e-6 and the tree could not close a 1e-6 gap. `retry_weak_dual_cold`
     /// re-solves cold and certifies within rounding of HiGHS. Asserts the premise
     /// (the weak warm bound) on whichever LU is the default, so it fails loudly if
-    /// the fixture stops exercising the defect.
+    /// the fixture stops exercising the defect. Pinned to Devex pricing, on which the
+    /// fixture was captured: since the DSE default (#2413) the whole power_nlp solve
+    /// no longer reaches this vertex, but the defect class is pricing-independent.
     #[test]
     fn weak_warm_dual_bound_is_recovered_by_the_cold_retry() {
         let f = parse_node_lp_fixture(include_str!("testdata/power_nlp_tiny_box_warm_lp.json"));
         let highs = f.highs_obj.expect("HiGHS optimum");
         let opts = SimplexOptions {
             warm_flip_boxed: true,
+            dual_dse: false,
             ..SimplexOptions::default()
         };
         let (warm, _, _, _) = solve_node_lp(
