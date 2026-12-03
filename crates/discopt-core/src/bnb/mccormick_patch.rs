@@ -622,6 +622,13 @@ pub fn univariate_rows(
         if guarded && !(py_finite(g) && py_finite(gp)) {
             return vacuous;
         }
+        // #2423: a VERTICAL tangent (`sqrt` at `t = 0`: `f'(0) = +inf`) does not
+        // exist; the row it would give is an infinite coefficient with a NaN rhs
+        // (#1111). `_emit_1d` drops it and, under the producer's
+        // `DISCOPT_KERNEL_SQRT_ZERO`, holds a placeholder in its slot; mirror that.
+        if !(g.is_finite() && gp.is_finite()) {
+            return vacuous;
+        }
         let intercept = g - gp * t0;
         guard(row(s * gp * coeff, -s, -s * intercept - s * gp * cst, gp))
     };
@@ -1089,6 +1096,36 @@ mod tests {
         // base dips below zero -> sqrt undefined at the low endpoint
         assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 4.0, Univariate::Sqrt).is_none());
         assert!(sqrt_aux_bounds(1.0, 0.0, -1.0, 4.0).is_none());
+    }
+
+    /// #2423: at `t_lo = 0` the tangent slot is vacuous (no NaN/inf row), the
+    /// secant and the other two tangents are the `_emit_1d` rows, and every row
+    /// holds on the graph of `sqrt` over the box.
+    #[test]
+    fn sqrt_at_zero_keeps_a_vacuous_tangent_slot() {
+        // _emit_1d(sqrt, t=x, [0,4], concave): secant w >= x/2, tangent @ t_lo dropped.
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.0, 4.0, Univariate::Sqrt).unwrap();
+        for r in rows.iter() {
+            assert!(r.rhs.is_finite());
+            assert!(r.coeffs.iter().all(|c| c.is_finite()));
+        }
+        assert_row_eq(&rows[0], &[0.5, -1.0], 0.0); // secant
+        assert_eq!(rows[1].nnz, 0); // tangent @ t_lo = 0: vacuous
+        assert_eq!(rows[1].rhs, 0.0);
+        assert_row_eq(&rows[2], &[-0.353553390593, 1.0], 0.707106781187); // tangent @ 2
+        assert_row_eq(&rows[3], &[-0.25, 1.0], 1.0); // tangent @ t_hi=4
+
+        // Affine base reaching 0 at the upper x end: t = 4 - 2x, x in [0, 2].
+        let rows = univariate_rows(0, 1, -2.0, 4.0, 0.0, 2.0, Univariate::Sqrt).unwrap();
+        assert_eq!(rows[1].nnz, 0);
+        for k in 0..=200 {
+            let x = 2.0 * k as f64 / 200.0;
+            let w = (4.0 - 2.0 * x).max(0.0).sqrt();
+            for r in rows.iter() {
+                assert!(sat(r, &[x, w], 1e-9), "row {:?} cut ({x}, {w})", r);
+            }
+        }
+        assert_aux_widened(sqrt_aux_bounds(1.0, 0.0, 0.0, 4.0).unwrap(), (0.0, 2.0));
     }
 
     /// Concave sqrt hull validly contains w = sqrt(t) over the box, and the secant

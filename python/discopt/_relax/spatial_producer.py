@@ -174,6 +174,109 @@ def _affine_pow_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_AFFINE_POW", default=True)
 
 
+def _model_rows_fixed_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_MODEL_ROWS_FIXED`` -- never claim a row that states a
+    model constraint as a term's envelope.
+
+    The build records which rows are a constraint's own body row(s)
+    (``UniformRelaxation.model_rows``); under the flag the producer treats them the
+    way it treats the constraint-factor RLT rows (#1944): never claimed, left to the
+    fixed rows, and checked box-independent like every other fixed row. Without it
+    a constraint whose lifted body has exactly a product's support, e.g. st_e09's
+    ``4*x0*x1 + 2*x0 + 2*x1 <= 3`` -> ``4w + 2x0 + 2x1 <= 3``, is taken for a fifth
+    McCormick row of ``w = x0*x1`` and the #861 rule declines the whole spec. That
+    is a support coincidence, not a structural fact: the row is the model, the
+    kernel regenerates exactly the 4 envelope rows, and the fixed-row comparison of
+    the two producer builds still validates the constraint row. The #861 decline
+    stays for a term whose extra row is NOT a model row.
+
+    Default OFF pending its section 5 panel (``docs/dev/flag-retirement-audit.md``).
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_MODEL_ROWS_FIXED", default=False)
+
+
+def _sqrt_zero_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_SQRT_ZERO`` -- admit a ``sqrt`` atom whose argument
+    reaches exactly 0 on the root box.
+
+    ``f'(t) = 0.5/sqrt(t)`` diverges at ``t = 0``, so the tangent at that endpoint
+    does not exist. The Python build drops it (``_emit_1d``); the kernel used to
+    regenerate it unconditionally, an infinite coefficient with a NaN rhs (#1111),
+    so the producer declined any root box with ``t_lo <= 0``. The secant and the
+    two other tangents are finite there. Under the flag the kernel emits a vacuous
+    row in that slot (``univariate_rows``), the build holds a placeholder for it
+    (``keep_tangent_shape``), so both engines solve the same 3-row envelope, and
+    only ``t_lo < 0`` (``sqrt`` undefined) declines. Sub-boxes keep ``t_lo >= 0``.
+
+    Default OFF pending its section 5 panel (``docs/dev/flag-retirement-audit.md``).
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SQRT_ZERO", default=False)
+
+
+def _ratio_map_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_RATIO_MAP`` -- stop declining every model whose
+    build registered a ratio ``(prod x_i) / (prod y_j)`` in ``ratio_map``.
+
+    ``ratio_map`` is metadata (``_register_ratio_of_originals``: "no rows are
+    emitted"), read by the integer-ratio partition bound. The ratio's rows come
+    from ``_build_ratio``'s McCormick fold of its factors, each a term the producer
+    already classifies on its own: a product is a ``bilinear_linform_specs`` entry
+    (``BlfTerm``), a reciprocal ``y**-1`` of a single column is an
+    ``affine_pow_kernel_specs`` entry (kind 4). A factor the kernel has no term for
+    leaves box-dependent rows unclaimed and the fixed-row comparison declines, as
+    for any other model. Under the flag the blanket decline is dropped and those
+    per-term rules decide. Default OFF pending its section 5 panel.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_RATIO_MAP", default=False)
+
+
+def _product_chain_maps_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_PRODUCT_CHAIN`` -- stop declining every model whose
+    build registered a trilinear or higher product in ``trilinear_map`` /
+    ``multilinear_map``.
+
+    Both maps are metadata written by ``_fold_product`` (``register_product``):
+    ``x*y*z`` is relaxed as ``t = x*y`` then ``w = t*z``, two ``_emit_mccormick``
+    products that each land in ``bilinear_linform_specs`` and become ``BlfTerm`` s,
+    ``t`` being an aux factor of the second. The kernel regenerates both per box.
+    The RLT passes read the maps to seed their products and mark those rows
+    non-envelope. Under the flag the blanket decline is dropped and the per-term
+    claim and the fixed-row comparison decide. Default OFF pending its section 5
+    panel.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PRODUCT_CHAIN", default=False)
+
+
+def _pinned_monomial_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_PINNED_MONOMIAL`` -- admit a monomial ``w = x**p``
+    whose operand is pinned (``lb == ub``) on the root box and whose build emitted
+    no envelope row.
+
+    A column pinned by a single-variable model equality is collapsed by the build
+    itself (``_fix_single_var_equalities``) in the PROBE build too, so ``x0**2``
+    with ``x0 == 1`` (orth_d3m6 after its reformulation) gets no envelope row in
+    either build: the interval floor pins its aux column to ``[1, 1]``, which is
+    the whole relaxation. The
+    ``want=4`` claim declined it. Claiming no rows drops nothing from the node
+    LP; the kernel adds its four ``monomial_rows`` for the node box, each valid
+    wherever ``w == x**p`` (on a pinned operand, the tangent at the point, which
+    the column bounds already imply). Under the flag such a term claims no rows
+    when the real build pinned its operand; any other row count still declines.
+    Default OFF pending its section 5 panel.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PINNED_MONOMIAL", default=False)
+
+
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
 _LP_INF = 1e20
 
@@ -226,6 +329,12 @@ def build_spatial_kernel_spec(
     # dropped, so their row indices correspond even when the real box's
     # partial-product enclosures reach ``_BIG`` and drop rows the probe keeps.
     _affine_pow = _affine_pow_enabled()
+    _sqrt_zero = _sqrt_zero_enabled()
+    # #2423: under the ratio / product-chain flags both builds omit the log-space
+    # band (``skip_logspace_band``): the kernel has no log/exp term, and the band
+    # fires on the strictly positive probe box but not on a real box with a zero
+    # lower bound. Omitting it only loosens the kernel's relaxation.
+    _skip_logspace = _ratio_map_enabled() or _product_chain_maps_enabled()
 
     def _build(box_lb, box_ub):
         # Skip the separable objective floor and convex-lift OA rows: both are
@@ -248,7 +357,9 @@ def build_spatial_kernel_spec(
             skip_separable_floor=True,
             skip_convex_lift=True,
             abort_deadline=deadline,
-            keep_row_shape=_affine_pow,
+            keep_row_shape=_affine_pow or _sqrt_zero,
+            keep_tangent_shape=_sqrt_zero,
+            skip_logspace_band=_skip_logspace,
         )
 
     # STRUCTURE is identified on a PROBE box with distinct, strictly sign-matched
@@ -305,7 +416,13 @@ def build_spatial_kernel_spec(
         free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
 
     # Decline lifted families the Rust kernel does not implement yet.
-    if rel.trilinear_map or rel.multilinear_map or rel.ratio_map or rel.composite_multivar_specs:
+    if rel.composite_multivar_specs:
+        return None
+    # #2423: the product-chain and ratio maps are metadata; under their flags the
+    # per-term rules below decide instead.
+    if (rel.trilinear_map or rel.multilinear_map) and not _product_chain_maps_enabled():
+        return None
+    if rel.ratio_map and not _ratio_map_enabled():
         return None
     if any(fname != "sqrt" for (fname, *_rest) in rel.univariate_atom_specs):
         return None
@@ -328,7 +445,10 @@ def build_spatial_kernel_spec(
         ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
         tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
         if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
-            return None
+            # #2423: under the flag t = 0 is admitted (the kernel's tangent slot
+            # there is vacuous, as is the build's); t < 0 is outside sqrt's domain.
+            if not (_sqrt_zero and min(ta, tb) == 0.0):
+                return None
     # #2142: a negative power has a pole at t = 0. A real box whose base touches
     # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
     # open on at least one side, which the infinite-bound check above already
@@ -355,6 +475,10 @@ def build_spatial_kernel_spec(
     # are never claimed, however their support looks; they are fixed rows, checked
     # for box-independence below like every other one.
     _nonenvelope = frozenset(int(r) for r in getattr(rel, "nonenvelope_rows", ()))
+    # #2423: a row that states a model constraint is never an envelope either.
+    _model_rows_fixed = _model_rows_fixed_enabled()
+    if _model_rows_fixed:
+        _nonenvelope = _nonenvelope | frozenset(int(r) for r in rel.model_rows)
 
     def rows_with_col(cc: int):
         rows = csc.indices[csc.indptr[cc] : csc.indptr[cc + 1]]
@@ -424,7 +548,16 @@ def build_spatial_kernel_spec(
         rows: Optional[list[int]] = [
             int(r) for r in rows_with_col(int(w)) if _support_within(int(r), allowed)
         ]
-        if rows and _blf_full_support_enabled():
+        # #2423: the full-support filter's premise -- every envelope row carries
+        # every factor column -- holds only for ORIGINAL factors, whose probe
+        # bounds are strictly sign-matched. A lifted factor takes its probe bounds
+        # from interval propagation and can sit at 0 (tspn05's ``x10 * x21`` with
+        # ``x21 >= 0``), which zeroes its partner's coefficient in two genuine
+        # McCormick rows; the filter discarded them and the term declined. The
+        # rows the filter was written for are model constraints (ex8_1_7), which
+        # ``_model_rows_fixed`` already removed from ``rows_with_col``, so under
+        # that flag the filter has nothing left to do and is skipped.
+        if rows and _blf_full_support_enabled() and not _model_rows_fixed:
             # #2015: on the probe box every McCormick row of ``w = A*B`` carries a
             # nonzero coefficient on EVERY column of A and B (each is scaled by the
             # other factor's strictly sign-matched, distinct bounds), so a row with
@@ -465,10 +598,29 @@ def build_spatial_kernel_spec(
         blf_b_coeffs.extend(v for _, v in b_items)
         blf_b_ptr.append(len(blf_b_cols))
         blf_b_const.append(float(b_const))
+    _pinned_monomial = _pinned_monomial_enabled()
+    # The real build's own column box: it already carries the pins the build
+    # applies (``_fix_single_var_equalities``: ``x0 == 1`` collapses ``x0``).
+    _real_col_box = np.asarray(rel_real.model._bounds, dtype=np.float64)
+
+    def _claim_monomial(w: int, i: int) -> Optional[list[int]]:
+        rows = _claim(w, (i,), None) or []  # ``want=None`` never returns None
+        if len(rows) == 4:
+            return rows
+        # #2423: a pinned operand has no envelope rows in either build.
+        if (
+            _pinned_monomial
+            and not rows
+            and int(i) < n_orig
+            and float(_real_col_box[int(i), 0]) == float(_real_col_box[int(i), 1])
+        ):
+            return rows
+        return None
+
     for (i, p), w in rel.monomial_map.items():
         if int(w) in claimed_aux:
             continue
-        rows = _claim(w, (i,), 4)
+        rows = _claim_monomial(w, i)
         if rows is None:
             return None
         _push(1, i, -1, w, p, 0.0, 0.0, rows)
@@ -477,7 +629,7 @@ def build_spatial_kernel_spec(
         # for the same aux column — claim it once.
         if int(w) in claimed_aux:
             continue
-        rows = _claim(w, (i,), 4)
+        rows = _claim_monomial(w, i)
         if rows is None:
             return None
         _push(1, i, -1, w, int(p), 0.0, 0.0, rows)

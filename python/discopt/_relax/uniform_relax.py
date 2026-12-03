@@ -464,6 +464,14 @@ class UniformRelaxation:
     # Each is valid in every sub-box of the build box and in no larger box. Every
     # entry is also in ``nonenvelope_rows``.
     root_box_rows: list = dataclasses.field(default_factory=list)
+    # #2423: indices of the rows that state a MODEL CONSTRAINT (the body row(s) of
+    # each constraint, and the affine domain rows of its functions), as opposed to
+    # the envelope rows ``rep`` emits for the terms inside it. They carry no box
+    # data. ``x0*x1`` appearing in ``4*x0*x1 + 2*x0 + 2*x1 <= 3`` (st_e09) lifts to
+    # the row ``4w + 2x0 + 2x1 <= 3``, whose support is exactly the product's, so a
+    # support-based claim took it for a fifth McCormick row (#861). The native-kernel
+    # producer reads this list to leave them as fixed rows.
+    model_rows: list = dataclasses.field(default_factory=list)
     # #2142: indices of the vacuous ``0 <= 0`` rows a ``keep_row_shape=True`` build
     # kept in place of rows ``add_row`` / ``_emit_mccormick`` dropped. Always empty
     # for the default build.
@@ -1028,6 +1036,8 @@ class _Builder:
         keep_row_shape: bool = False,
         skip_convex_lift: bool = False,
         abort_deadline: Optional[float] = None,
+        keep_tangent_shape: bool = False,
+        skip_logspace_band: bool = False,
     ):
         self.model = model
         # Absolute ``time.perf_counter()`` past which ``rep`` raises
@@ -1049,6 +1059,9 @@ class _Builder:
         # of its atom columns (same base-LP bound; only the lazy Kelley tangents are
         # forgone), so the fast-path relaxation stays patchable and sound.
         self.skip_convex_lift = bool(skip_convex_lift)
+        # #2423: omit the additive log-space signomial band (see
+        # ``build_uniform_relaxation``'s ``skip_logspace_band``).
+        self.skip_logspace_band = bool(skip_logspace_band)
         # Box-independent per-model analysis (canonical DAG, reconstructed exprs,
         # DCP verdicts, compiled fns, curvature certs) — computed once, read here.
         # Falls back to the model's cache when constructed standalone (tests).
@@ -1142,6 +1155,9 @@ class _Builder:
         self.nonenvelope_rows: list[int] = []
         # Row indices built from the box (see ``UniformRelaxation.root_box_rows``).
         self.root_box_rows: list[int] = []
+        # Row indices that state a model constraint (see
+        # ``UniformRelaxation.model_rows``).
+        self.model_rows: list[int] = []
         self._ivbox = _interval_box(model, flat_lb, flat_ub)
         # Validation-only: aux column -> the modeling Expression whose exact value
         # that column represents (the node itself, a relaxed power, or a McCormick
@@ -1159,6 +1175,13 @@ class _Builder:
         # whose ``f'`` fails ``_finite``) still change the row count; the producer
         # declines on that as before. Indices land in ``shape_placeholder_rows``.
         self.keep_row_shape = keep_row_shape
+        # #2423: under ``keep_row_shape``, ALSO hold a placeholder for a tangent
+        # ``_emit_1d`` drops at a point where ``f``/``f'`` fails ``_finite`` (the
+        # vertical tangent of ``sqrt`` at ``t = 0``). The kernel emits a vacuous
+        # row in that slot (``mccormick_patch::univariate_rows``), so with this the
+        # probe and real-box builds keep the same row count. A separate switch so
+        # the producer's ``DISCOPT_KERNEL_SQRT_ZERO`` gates it.
+        self.keep_tangent_shape = keep_tangent_shape
         self.shape_placeholder_rows: list[int] = []
         self.aux_expr: dict[int, object] = {}
 
@@ -2596,7 +2619,10 @@ def _emit_1d(
     sgn = +1.0 if curv == "convex" else -1.0
     _secant_row(sgn)  # convex: w <= secant; concave: w >= secant
     for t0, edge in ((lo, -1), (mid, 0), (hi, +1)):
+        _before = len(ctx.rows)
         _tangent_row(t0, sgn, edge)  # convex: w >= tangent; concave: w <= tangent
+        if ctx.keep_tangent_shape and len(ctx.rows) == _before:
+            ctx.skip_row()  # #2423: hold the dropped tangent's slot
     return True
 
 
@@ -3991,6 +4017,8 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     """
     from discopt._relax.milp_relaxation import _extract_positive_product
 
+    if ctx.skip_logspace_band:
+        return False
     n_orig = ctx.n_orig
     expr = ctx._expr(node)
     # #2394: the builder's own column-bound lists, not ``n_orig``-long array copies.
@@ -5283,6 +5311,8 @@ def build_uniform_relaxation(
     build_deadline: Optional[float] = None,
     abort_deadline: Optional[float] = None,
     keep_row_shape: bool = False,
+    keep_tangent_shape: bool = False,
+    skip_logspace_band: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5344,6 +5374,20 @@ def build_uniform_relaxation(
         The native-kernel producer is the only caller: it compares two builds of
         the same model at different boxes row-for-row. Default ``False`` is
         byte-identical to before.
+    keep_tangent_shape : bool, default False
+        #2423: with ``keep_row_shape``, also hold a placeholder for each tangent
+        ``_emit_1d`` drops because ``f`` or ``f'`` is not finite there (``sqrt``
+        at ``t = 0``). Only the native-kernel producer sets it, under
+        ``DISCOPT_KERNEL_SQRT_ZERO``. Default ``False`` is byte-identical.
+    skip_logspace_band : bool, default False
+        #2423: omit the additive log-space band ``_emit_logspace_band`` lays over
+        a positive product, ratio or power. It is emitted ALONGSIDE the McCormick
+        fold, so dropping it only loosens the relaxation (a valid row dropped,
+        never one invented). The native-kernel producer sets it under its ratio /
+        product-chain flags: the kernel has no ``log`` / ``exp`` term, and the
+        band fires on the strictly positive PROBE box but not on a real box with a
+        zero lower bound, so the two builds would differ in shape. Default
+        ``False`` is byte-identical.
 
     Returns
     -------
@@ -5383,6 +5427,8 @@ def build_uniform_relaxation(
         skip_convex_lift=skip_convex_lift,
         abort_deadline=abort_deadline,
         keep_row_shape=keep_row_shape,
+        keep_tangent_shape=keep_tangent_shape,
+        skip_logspace_band=skip_logspace_band,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
@@ -5424,6 +5470,9 @@ def build_uniform_relaxation(
         lc = ctx.rep(cnode)
         sense = con.sense
         rhs_shift = float(con.rhs)
+        # Rows appended from here on state the constraint itself; ``rep`` above
+        # emitted every envelope row of the terms inside it (#2423).
+        _first_model_row = len(ctx.rows)
         if sense == "<=":  # body <= rhs
             ctx.add_row(lc.coeffs, rhs_shift - lc.const)
         elif sense == ">=":  # body >= rhs  -> -body <= -rhs
@@ -5431,6 +5480,7 @@ def build_uniform_relaxation(
         elif sense == "==":  # body == rhs (both directions)
             ctx.add_row(lc.coeffs, rhs_shift - lc.const)
             ctx.add_row(lc.scaled(-1.0).coeffs, -(rhs_shift) + lc.const)
+        ctx.model_rows.extend(range(_first_model_row, len(ctx.rows)))
         constraints_done += 1
 
     # #1979: the affine domain rows of the model's functions (``log(t)`` needs
@@ -5438,7 +5488,9 @@ def build_uniform_relaxation(
     # Implied by where the model is defined, so valid at every point it can take.
     if not build_truncated and function_domains_enabled():
         for _dterms, _dconst, _dlo in affine_domain_rows(model):
+            _first_model_row = len(ctx.rows)
             ctx.add_row({j: -a for j, a in _dterms.items()}, _dconst - _dlo)
+            ctx.model_rows.extend(range(_first_model_row, len(ctx.rows)))
 
     # Quadratic constraint-factor RLT (issue #640 Bucket 2, gated). Runs AFTER the
     # base build so every product column the base decomposition registered is
@@ -5632,6 +5684,7 @@ def build_uniform_relaxation(
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),
+        model_rows=list(ctx.model_rows),
         shape_placeholder_rows=list(ctx.shape_placeholder_rows),
     )
 
