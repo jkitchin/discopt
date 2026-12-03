@@ -1421,6 +1421,8 @@ factor against HiGHS's dumps bit for bit, after updates and after a singular bui
 Interleaved A/B against the previous commit, 3 runs each: refactor 7.23 s (sd 0.39) ->
 4.95 s (sd 0.19), setup 1.71 -> 0.20 s, pivot loop 45.1 -> 40.9 s; 44,756 pivots and
 objective bits identical in all six runs.
+Same bound-neutral panel as above (previous commit vs this one, 120 s): status, pivots
+and objective bits identical on all 50 LPs.
 
 Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 times at
 2.9 ms; we build 931 times at 5.3 ms, 4.1 ms of it the build proper and ~1.2 ms
