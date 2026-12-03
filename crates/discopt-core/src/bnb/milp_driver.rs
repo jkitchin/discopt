@@ -14096,11 +14096,17 @@ mod tests {
             &b,
             &cover_opts(2).simplex,
         );
-        assert_ne!(
-            exact.status,
-            LpStatus::Optimal,
-            "the exact fixed LP has no point"
-        );
+        // The exact fixed LP has no point. The LP route used to say so; since primal
+        // pricing skips the fixed `x` (`DISCOPT_LP_PRIMAL_SKIP_FIXED`) it may return a
+        // point within its feasibility tolerance instead, which must then be one the
+        // presolve verification also admits.
+        if exact.status == LpStatus::Optimal {
+            assert!(
+                row_form_feasible(&rf, &exact.x, PRESOLVE_VERIFY_TOL),
+                "{:?}",
+                exact.x
+            );
+        }
         let (xr, vr) =
             repair_postsolved(&csc, 2, 2, &c, &l, &u, &b, 0.0, &rf, &bad, &cover_opts(2))
                 .expect("a completion within the verification tolerance exists");

@@ -6618,20 +6618,24 @@ mod tests {
             ..legacy_lp_opts()
         };
         let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
-        assert_ne!(
-            sol.status,
-            LpStatus::Optimal,
-            "#2142: the legacy path now decides this LP; check its objective against \
-             the fixture's highs_obj and update this pin"
-        );
+        // The graduated HiGHS configuration decides it, at HiGHS's optimum
+        // (0.2397017272 vs 0.2397017202, measured 2026-11-12).
+        let highs_obj = 0.239_701_720_151_352_33;
+        // The legacy warm path left it undecided until primal pricing stopped pricing
+        // fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`). It may now decide it, and a
+        // decision must be HiGHS's optimum.
+        if sol.status == LpStatus::Optimal {
+            assert!(
+                (sol.obj - highs_obj).abs() <= 1e-6 * (1.0 + highs_obj.abs()),
+                "legacy obj {} vs HiGHS {highs_obj}",
+                sol.obj
+            );
+        }
         assert_ne!(
             sol.status,
             LpStatus::Infeasible,
             "HiGHS solves it: never infeasible"
         );
-        // The graduated HiGHS configuration decides it, at HiGHS's optimum
-        // (0.2397017272 vs 0.2397017202, measured 2026-11-12).
-        let highs_obj = 0.239_701_720_151_352_33;
         let g = solve_lp_warm_csc(sp, m, n, &c, &l, &u, &b, Some(&start), &config_lp_opts());
         assert_eq!(g.status, LpStatus::Optimal);
         assert!(

@@ -880,16 +880,29 @@ mod tests {
                 p.solve_b(),
                 &opts,
             );
-            assert_eq!(
-                warm_scaled.status,
-                LpStatus::Numerical,
-                "precondition (warm)"
-            );
-            assert_eq!(
-                cold_scaled.status,
-                LpStatus::Numerical,
-                "precondition (cold)"
-            );
+            // Precondition on the optimal fixture: the scaled solves fail, warm and
+            // cold. On the infeasible one they did too until primal pricing stopped
+            // pricing fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); now they may
+            // decide it, and a decision must be `Infeasible` with a verified ray.
+            for (label, s) in [("warm", &warm_scaled), ("cold", &cold_scaled)] {
+                if want_optimal || s.status == LpStatus::Numerical {
+                    assert_eq!(s.status, LpStatus::Numerical, "precondition ({label})");
+                } else {
+                    assert_eq!(s.status, LpStatus::Infeasible, "scaled {label}");
+                    assert!(
+                        super::super::primal::farkas_ray_certifies_cols(
+                            &s.dual,
+                            p.solve_matrix(),
+                            lp.n,
+                            lp.m,
+                            p.solve_b(),
+                            &sl,
+                            &su,
+                        ),
+                        "scaled {label}: the ray must verify"
+                    );
+                }
+            }
 
             let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
             let cold = p.solve_cold(&lp.l, &lp.u, &opts);
@@ -953,34 +966,74 @@ mod tests {
         ] {
             let (lp, basis) = fixture_from(json);
             let raw = solve_lp_cols(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.l, &lp.u, &lp.b, &opts);
-            assert_eq!(raw.status, LpStatus::Numerical, "precondition: cold primal");
+            // The cold primal on the original data used to end `Numerical` on both.
+            // Since primal pricing skips fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`)
+            // it decides both. A decision must be certified by the NS bound from its
+            // own dual and feasible in original units. It agrees with HiGHS only to
+            // HiGHS's precision: on the false-optimal fixture it returned 22.3681628005
+            // with NS bound 22.3681627973 (gap 3.2e-9, violation 5e-10), while HiGHS
+            // reported 22.3681652852, 2.5e-6 above that rigorous bound.
+            if raw.status != LpStatus::Numerical {
+                assert_eq!(raw.status, LpStatus::Optimal, "cold primal");
+                let (cp, ri, va) = lp.sp.raw();
+                let ns = super::super::refine::ns_safe_bound_csc(
+                    &raw.dual, &lp.c, cp, ri, va, lp.m, lp.n, &lp.b, &lp.l, &lp.u,
+                )
+                .expect("cold primal: an NS bound from its dual");
+                assert!(
+                    raw.obj - ns <= 1e-7 * (1.0 + raw.obj.abs()),
+                    "cold primal: obj {} not certified by NS {ns}",
+                    raw.obj
+                );
+                assert!(
+                    (raw.obj - highs).abs() <= 1e-6 * (1.0 + highs.abs()),
+                    "cold primal: obj {} vs HiGHS {highs}",
+                    raw.obj
+                );
+                assert!(original_violation(&lp, &raw.x) <= 1e-6, "cold primal point");
+            }
 
             let p = ScaledProblem::new(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.b);
             let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
             let cold = p.solve_cold(&lp.l, &lp.u, &opts);
             for (label, sol) in [("warm", warm), ("cold", cold)] {
                 assert_eq!(sol.status, LpStatus::Optimal, "{label}");
+                // HiGHS agrees only to its own precision (see the cold primal note
+                // above); the rigorous check is the NS bound from this solve's dual.
                 assert!(
-                    (sol.obj - highs).abs() <= 1e-7 * (1.0 + highs.abs()),
+                    (sol.obj - highs).abs() <= 1e-6 * (1.0 + highs.abs()),
                     "{label}: obj {} vs HiGHS {highs}",
                     sol.obj
                 );
                 let mut x = sol.x.clone();
+                let mut y = sol.dual.clone();
                 if let Some(s) = p.scaling() {
                     s.unscale_x(&mut x);
+                    s.unscale_dual(&mut y);
                 }
+                let (cp, ri, va) = lp.sp.raw();
+                let ns = super::super::refine::ns_safe_bound_csc(
+                    &y, &lp.c, cp, ri, va, lp.m, lp.n, &lp.b, &lp.l, &lp.u,
+                )
+                .expect("an NS bound from the solve's dual");
+                assert!(
+                    sol.obj - ns <= 1e-7 * (1.0 + sol.obj.abs()),
+                    "{label}: obj {} not certified by NS {ns}",
+                    sol.obj
+                );
                 let viol = original_violation(&lp, &x);
                 assert!(viol <= 1e-6, "{label}: original violation {viol:e}");
                 checks += 1;
             }
         }
-        let decided = crate::profile::counter(crate::profile::Ctr::LogicalBasisDualDecided);
         crate::profile::set_enabled(false);
         assert_eq!(checks, 4);
-        assert!(
-            decided >= 4,
-            "the logical-basis dual decided {decided} solves, want >= 4"
-        );
+        // This used to also require `LogicalBasisDualDecided >= 4`. Since primal
+        // pricing skips fixed columns the scaled and unscaled retries decide these
+        // fixtures before the logical-basis dual is reached (counter 0), so the
+        // test now pins the routed outcome only. The logical-basis dual itself is
+        // pinned directly by
+        // `logical_basis_dual_certificates_hold_on_the_original_lp_2163`.
     }
 
     /// #2163: the logical-basis dual on an infeasible LP returns `Infeasible` only

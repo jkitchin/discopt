@@ -732,7 +732,14 @@ FBBT_ROUNDS = 20
 #: wrong-signed dual column disturbs the next -- and converged to a bound equal to
 #: the objective in 0.01 s, where the old cap of 8 left the NS bound 19% below the
 #: optimum and the LP uncertified.
-EXACT_MAX_COLUMNS = 256
+#:
+#: The column cap was 256 while the elimination was dense. Since P2.5 the elimination
+#: is bounded by its work counters, so the cap now guards only the float pivot choice
+#: (a dense QR of the touched rows by ``|S|``). #1953: neos-799711's LP relaxation
+#: needed 259 columns; with the cap at 512 its correction converged in 48 rounds and
+#: 1.07 s (QR 0.27 s of it) to a bound 1.7e-6 below the objective, where the old cap
+#: left the LP uncertified and reported ``feasible``.
+EXACT_MAX_COLUMNS = 1024
 EXACT_MAX_ROUNDS = 64
 #: Work cap for one rational elimination, in bit operations (entries updated times the
 #: bit length of the operands). Rational elimination can grow its denominators, and a
@@ -1025,14 +1032,25 @@ def exact_ns_bound(
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):
         return None, "dual is not a finite vector over the rows"
     Y = [Fraction(float(v)) for v in y]
-    open_cols = np.flatnonzero((sf.xl <= -READBACK_LIMIT) | (sf.xu >= READBACK_LIMIT))
+    is_open = (sf.xl <= -READBACK_LIMIT) | (sf.xu >= READBACK_LIMIT)
+    open_cols = np.flatnonzero(is_open)
+    # The open columns' exact reduced costs, kept current as ``Y`` moves: a round
+    # changes ``Y`` on its pivot rows only, so only the columns touching those rows
+    # change, by exactly ``-a_ij * dy_i`` each. Recomputing every open column every
+    # round cost 6.6 s of a 19.6 s correction on neos-799711 (49 rounds, 18k open
+    # columns); the update is exact, so the result is identical.
+    rc = _exact_reduced_costs(Y, sf, open_cols)
+    rows_csr = sf.A.tocsr()
+    # Likewise the wrong-signed set: a column whose reduced cost did not change
+    # keeps its side, so each round re-tests only the previous wrong set and the
+    # columns the last update touched.
+    wrong_set = {j for j, r in rc.items() if _on_open_side(r, sf, j)}
     held: list[int] = []
     spent = [0]
     for rnd in range(EXACT_MAX_ROUNDS + 1):
         if deadline is not None and time.perf_counter() > deadline:
             return None, "time limit reached during the exact dual correction"
-        rc = _exact_reduced_costs(Y, sf, open_cols)
-        wrong = [j for j, r in rc.items() if _on_open_side(r, sf, j)]
+        wrong = sorted(wrong_set)
         if not wrong:
             break
         if rnd == EXACT_MAX_ROUNDS:
@@ -1054,13 +1072,25 @@ def exact_ns_bound(
         P, _, _ = sla.lu(B[:, piv[:rank]])
         prow = touched[np.argmax(P, axis=0)[:rank]]
         block = sf.A[:, indep].tocsr()[prow].toarray()  # rank x rank, block[i, k] = A[prow_i, S_k]
-        rcS = _exact_reduced_costs(Y, sf, indep)
-        M = [[Fraction(float(block[i, kc])) for i in range(rank)] for kc in range(rank)]
-        dy = _exact_solve(M, [rcS[j] for j in indep], deadline, spent)
+        # Zeros stay plain ``0``: ``_exact_solve`` keeps only nonzeros, and building a
+        # ``Fraction`` for each zero of the dense block was most of the correction's
+        # remaining cost (3.3M of them over 48 rounds on neos-799711).
+        M = [[Fraction(float(v)) if v else 0 for v in block[:, kc].tolist()] for kc in range(rank)]
+        dy = _exact_solve(M, [rc[j] for j in indep], deadline, spent)
         if dy is None:
             return None, "pivot block singular in exact arithmetic, or work/time limit reached"
+        dirty = set(wrong_set)
         for i, v in zip(prow, dy):
-            Y[int(i)] += v
+            i = int(i)
+            Y[i] += v
+            if not v:
+                continue
+            for p in range(rows_csr.indptr[i], rows_csr.indptr[i + 1]):
+                j = int(rows_csr.indices[p])
+                if is_open[j]:
+                    rc[j] -= Fraction(float(rows_csr.data[p])) * v
+                    dirty.add(j)
+        wrong_set = {j for j in dirty if _on_open_side(rc[j], sf, j)}
         held = S
 
     total = Fraction(float(sf.obj_const))

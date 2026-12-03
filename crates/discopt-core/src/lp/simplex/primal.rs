@@ -364,6 +364,40 @@ fn parse_primal_dual_cleanup_wide(raw: &str) -> bool {
     }
 }
 
+/// Whether primal pricing skips fixed nonbasic columns (`lb == ub`),
+/// `DISCOPT_LP_PRIMAL_SKIP_FIXED`, read once. **Default ON**; `=0` restores the
+/// old pricing, which treats such a column as improving whenever its reduced cost
+/// has the wrong sign for its status label.
+///
+/// A fixed column cannot move, so no reduced cost of it is a dual infeasibility
+/// (HiGHS gives such a column `nonbasicMove = 0` and never prices it). Pricing it
+/// anyway is not only a wasted pivot: with degenerate basics the ratio test finds a
+/// zero-step blocker and swaps the fixed column into the basis, which changes `y`,
+/// and an optimal vertex then prices as non-optimal on columns that can move.
+/// Measured on neos-799711's LP relaxation (the #1953 hand-off from an optimal,
+/// dual-feasible dual vertex: worst dual infeasibility 7e-12 against `tol = 1e-9`):
+/// phase 2 entered pinned artificials and `[0, 0]` equation slacks with
+/// `|d_j|` up to 44 on its first pivots and took 22,053 pivots to return to the
+/// same objective.
+fn primal_skip_fixed() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRIMAL_SKIP_FIXED").unwrap_or_default();
+        parse_primal_skip_fixed(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_primal_skip_fixed(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_PRIMAL_SKIP_FIXED={t:?} is not recognized; use 1 or 0"
+        )),
+    }
+}
+
 /// Whether a primal entry other than `solve_lp_cols` should run the #2236 clean-up.
 fn wide_cleanup_armed() -> bool {
     primal_dual_cleanup_wide_enabled()
@@ -1879,6 +1913,22 @@ fn p1_expel_forced_for_test() -> bool {
     false
 }
 
+// Test-only override of `primal_skip_fixed` for one thread, so a test can pin
+// legacy fixed-column pricing without touching the process-wide flag.
+#[cfg(test)]
+thread_local! {
+    static SKIP_FIXED_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn skip_fixed_forced_for_test() -> Option<bool> {
+    SKIP_FIXED_FORCED.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn skip_fixed_forced_for_test() -> Option<bool> {
+    None
+}
+
 /// `DISCOPT_LP_PRIMAL_INCR_PRICING` (engine work): maintain the primal
 /// simplex's reduced costs incrementally from the pivot row instead of re-pricing
 /// every column every pivot. Read once.
@@ -3378,6 +3428,7 @@ impl<'a> Simplex<'a> {
         // the same basis inverse (only fresher), so pivots and the optimum are
         // unchanged. `0` (dense backend, or feral not reporting) disables the gate.
         let mut refac_work_budget = self.lu.factor_nnz();
+        let skip_fixed = skip_fixed_forced_for_test().unwrap_or_else(primal_skip_fixed);
         // Devex reference weights γⱼ ≥ 1 for nonbasic pricing, reset per loop
         // (the basis composition differs between Phase 1 and Phase 2). Devex
         // selects the entering column maximizing dⱼ²/γⱼ — a cheap steepest-edge
@@ -3516,6 +3567,16 @@ impl<'a> Simplex<'a> {
                     (self.stat[j] == AT_LOWER && dj < -self.tol)
                         || (self.stat[j] == AT_UPPER && dj > self.tol)
                 };
+                // A fixed column (`lb == ub`: an equation's slack, an artificial
+                // pinned to `[0, 0]` in phase 2) cannot move, so its reduced cost
+                // says nothing about optimality. Entering one takes a zero step: a
+                // zero bound flip, or a degenerate exchange that makes it basic at
+                // its value and changes `y`, after which the vertex the dual
+                // certified prices as non-optimal again (see `primal_skip_fixed`).
+                if improving && skip_fixed && self.lb[j] >= self.ub[j] {
+                    crate::profile::incr(crate::profile::Ctr::PrimalFixedNotPriced);
+                    continue;
+                }
                 if improving {
                     if bland {
                         enter = Some(j);
@@ -4388,6 +4449,37 @@ impl<'a> Simplex<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// `DISCOPT_LP_PRIMAL_SKIP_FIXED`: default ON, `=0` opts out, anything else refused.
+    #[test]
+    fn primal_skip_fixed_parse_table() {
+        assert_eq!(super::parse_primal_skip_fixed(""), Ok(true));
+        assert_eq!(super::parse_primal_skip_fixed(" 1 "), Ok(true));
+        assert_eq!(super::parse_primal_skip_fixed("0"), Ok(false));
+        assert!(super::parse_primal_skip_fixed("on").is_err());
+    }
+
+    /// A fixed nonbasic column with a wrong-signed reduced cost is not a dual
+    /// infeasibility: a warm primal from the optimal basis takes no pivot.
+    /// `min x1 + x2 - 3 f` s.t. `x1 + 2 f - x2 = 0`, `x1, x2 in [0, 1]`, `f in [0, 0]`,
+    /// basis `{x2}` at 0: `y = -1`, `d_x1 = 2`, `d_f = -1` on a column that cannot
+    /// move. The old pricing entered `f` and spent a zero-step pivot on it.
+    #[test]
+    fn warm_primal_does_not_price_fixed_columns() {
+        use crate::lp::basis::Basis;
+        let cols =
+            super::SparseCols::from_csc(vec![0, 1, 2, 3], vec![0, 0, 0], vec![1.0, -1.0, 2.0]);
+        let (c, l, u, b) = ([1.0, 1.0, -3.0], [0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0]);
+        let start = Basis {
+            col_status: vec![super::AT_LOWER, super::BASIC, super::AT_LOWER],
+            basic_vars: vec![1],
+        };
+        let opts = super::SimplexOptions::default();
+        let s = super::solve_lp_cols_warm(cols, 1, 3, &c, &l, &u, &b, &start, &opts);
+        assert_eq!(s.status, super::LpStatus::Optimal);
+        assert_eq!(s.obj, 0.0);
+        assert_eq!(s.iters, 0, "a fixed column was priced as improving");
+    }
+
     /// #2236: `DISCOPT_LP_PRIMAL_DUAL_CLEANUP` graduated default ON; `=0` opts out and a
     /// value outside the table is refused rather than read as either.
     #[test]
@@ -5857,10 +5949,29 @@ mod tests {
         // pivots so the emitted basis is full-rank in real columns and
         // warm-start acceptable. The `4×4` assignment polytope (last col-sum
         // dropped → rank 7 over 16 vars) reproduces it minimally: cold basis 5/7.
+        //
+        // Since primal pricing skips fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`)
+        // the deficiency no longer arises on this LP or any `build_stall_lp(k, e)`
+        // for k in 3..9, e in 0..12 (scanned): phase 2 used to price the fixed
+        // (0-width) artificials back into the basis. The pass is pinned under
+        // legacy pricing, and the default is pinned to emit a full basis without it.
         let (a, m, n, b, c, l, u) = build_stall_lp(4, 0);
 
+        SKIP_FIXED_FORCED.with(|cell| cell.set(Some(true)));
+        let default_off = solve_with_p1_expel(&a, m, n, &b, &c, &l, &u, false);
+        SKIP_FIXED_FORCED.with(|cell| cell.set(Some(false)));
         let off = solve_with_p1_expel(&a, m, n, &b, &c, &l, &u, false);
         let on = solve_with_p1_expel(&a, m, n, &b, &c, &l, &u, true);
+        SKIP_FIXED_FORCED.with(|cell| cell.set(None));
+
+        assert_eq!(default_off.status, LpStatus::Optimal);
+        assert!((default_off.obj - off.obj).abs() < 1e-9);
+        assert!(
+            default_off.basis.basic_vars.len() == m
+                && default_off.basis.basic_vars.iter().all(|&j| j < n),
+            "skipping fixed columns emits a full real basis: {:?}",
+            default_off.basis.basic_vars
+        );
 
         // Both find the same (correct) optimum — the pass is bound-neutral.
         assert_eq!(on.status, LpStatus::Optimal);

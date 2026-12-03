@@ -211,6 +211,24 @@ def test_exact_dual_correction_recovers_a_bound_float_ns_cannot():
     assert why == "" and g == 0.0
 
 
+def test_exact_dual_correction_past_256_columns():
+    """#1953: 300 copies of the recession block need 300 exact zeros in one round.
+    neos-799711's LP relaxation needed 259 and stayed uncertified at the old 256 cap,
+    although its correction converges in about a second."""
+    k = 300
+    rows = np.repeat(np.arange(k), 3)
+    cols = np.arange(3 * k)
+    vals = np.tile([1.0, 0.1, -0.1], k)
+    A = sp.csc_matrix((vals, (rows, cols)), shape=(k, 3 * k))
+    sf = H.StdForm.from_arrays(
+        np.tile([1.0, 0.0, 0.0], k), A, np.ones(k), np.zeros(3 * k), np.tile([10.0, INF, INF], k)
+    )
+    y = np.full(k, 1e-17)
+    assert H.ns_bound(y, sf) is None
+    g, why = H.exact_ns_bound(y, sf)
+    assert why == "" and g == 0.0
+
+
 def test_exact_dual_correction_is_a_valid_bound_from_any_dual():
     sf = _recession_lp()
     rng = np.random.default_rng(0)

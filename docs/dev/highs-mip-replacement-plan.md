@@ -1475,3 +1475,85 @@ Next, by measured size: the #1953 suspects on neos-799711 (they cost the presolv
 22k pivots and the unpresolved one 1.7k, and leave both uncertified), then more of
 HiGHS's rules with dual postsolve (forcing and redundant rows, parallel rows and columns,
 dominated columns) to get the reduced LP toward HiGHS's.
+
+### 8.22 #1953 on neos-799711: fixed columns in primal pricing, exact correction cap (2026-12-03)
+
+**Retraction of 8.21.** 8.21 put the presolved cleanup's 22,082 primal pivots (and the
+unpresolved route's 1,663) on the #1953 sub-tolerance suspects. Measured, that is wrong.
+The suspects do hand the dual's vertex to the primal: the NS bound from its `y` abstains,
+so `subtol_suspects_matter` is true. But the primal entered no suspect. No candidate
+cleared the impact floor, and `SubtolStepTests` counted only 148. The dual's vertex was
+optimal and dual feasible: worst wrong-signed reduced cost 7e-12 against `tol = 1e-9` on
+columns that can move. HiGHS reports the same objective, -11228065.1538.
+
+**Cause: primal pricing priced fixed columns.** Phase 2 treated a nonbasic column with
+`lb == ub` as improving whenever its reduced cost had the wrong sign for its label. Its
+first entries were artificials pinned to `[0, 0]` and `[0, 0]` equation slacks, with
+`|d_j|` up to 44. A fixed column's step is zero, but with degenerate basics the ratio
+test makes it basic, `y` changes, and the vertex the dual certified prices as
+non-optimal on columns that can move. Recovering took 22,053 pivots to the same
+objective. HiGHS gives such a column `nonbasicMove = 0` and never prices it.
+
+Fix: `DISCOPT_LP_PRIMAL_SKIP_FIXED`, default ON, `=0` restores the old pricing. Counter:
+`PrimalFixedNotPriced`. Regression test: `warm_primal_does_not_price_fixed_columns`, 1
+pivot before and 0 after. Rust level on neos-799711:
+- presolved route: cleanup 22,053 -> 0 pivots, 66.8 -> 29.7 s;
+- unpresolved route: dual iterations 42,613 -> 32,625.
+
+**Why it stayed uncertified.** Over the FBBT box, 21 open zero-cost columns carry
+reduced costs about 1e-16 on their open side. The LP has zero-cost recession directions,
+so every optimal dual has those reduced costs exactly zero. No sign-safe margin is
+possible, which explains why a float shift with a margin cascades (21 -> 493 columns in
+16 rounds without converging). The exact correction (`exact_ns_bound`) is the right
+tool, but it stopped at 259 columns against `EXACT_MAX_COLUMNS = 256`. That cap dates
+from the dense elimination. Since P2.5 the elimination is bounded by its work counters.
+
+With the cap at 512 the correction converges: 48 rounds, bound 1.7e-6 below the
+objective (threshold 0.011). It took 5.65 s. Most of that was recomputing every open
+column's exact reduced cost each round, re-testing all 18k for the open side, and
+building a `Fraction` for each zero of the dense block. Each round changes `y` on its
+pivot rows only, so all three are now incremental. The bound is bit-identical and the
+time is 1.07 s, 0.27 s of it the float QR. The cap is now 1024. Regression test:
+`test_exact_dual_correction_past_256_columns` (300 recession blocks), which fails at 256.
+
+**50-LP panel** (Python route, `DISCOPT_LP_ENGINE=rust`, interleaved, skip-fixed ON vs
+OFF, both arms with the new correction):
+- cert-clean: every objective agrees, and no status or certificate regresses;
+- certified 50 vs 49. neos-799711 is `optimal` ON and `feasible` OFF: after the old
+  1,663-pivot hand-off the primal's `y` is not one the correction fixes within its limits;
+- the flag fired on 10 instances;
+- engine 155.1 vs 154.9 s in total, geometric mean ON/OFF 0.942 over the 23 instances
+  above 0.5 s. supportcase25 0.72 -> 0.21 s, trento1 6.1 -> 5.6 s, dano3_5 28.2 ->
+  26.1 s, neos-738098 5.4 -> 6.8 s (one run each).
+
+**74-instance MINLP panel** (`issue2115_graduation_panel.py --flag
+DISCOPT_LP_PRIMAL_SKIP_FIXED`, 30 s per instance, interleaved):
+- cert-clean: 748 executed checks, 0 violations; certified 56 vs 56;
+- the flag fired on 63 instances;
+- nodes 7,792 vs 7,766 in total, wall 699.5 vs 693.7 s;
+- bounds tighter on 4 time-limited instances (contvar, hda, nvs05, tspn10), looser on
+  one (tspn12, also time-limited at 30 s on both arms).
+
+Both bars pass, and the change is a faithful port of HiGHS's `nonbasicMove = 0`
+rule, so the flag graduates default ON.
+
+**Test pins the change moved.** Each now pins the decided outcome against a
+certificate instead of the old non-decision:
+- `full_basis_on_slackless_equality_rows_p1_0`: the P1.0 deficient basis no longer
+  arises on any `build_stall_lp(k, e)` for k in 3..9, e in 0..12. Phase 2 used to price
+  the `[0, 0]` artificials back into the basis. The test forces legacy pricing (a
+  test-only thread-local override) to keep pinning the expel pass, and pins that the
+  default emits a full real basis without it.
+- `cut_augmented_numerical_is_decided_by_the_logical_basis_dual_2163`: the cold primal
+  and the scaled retries now decide both fixtures before the logical-basis dual is
+  reached. Each decision must be certified by the NS bound from its own dual. It agrees
+  with HiGHS to 1e-6 relative, not 1e-7: our 22.3681628005 has NS bound 22.3681627973,
+  and HiGHS's 22.3681652852 is 2.5e-6 above that rigorous bound. The logical-basis dual
+  stays pinned directly by `logical_basis_dual_certificates_hold_on_the_original_lp_2163`.
+- `scaled_numerical_is_recovered_by_the_unscaled_retry_2163`: the infeasible fixture may
+  be decided `Infeasible` only with a verified Farkas ray.
+- `captured_cstr_bigm_node_lp_stays_undecided_2142`: the legacy route may now return
+  `Optimal`, but only at HiGHS's objective (0.23970171885 vs 0.23970172015); never
+  `Infeasible`.
+- `presolve_repair_finds_a_completion_only_the_tolerance_admits`: an `Optimal` exact
+  solve must be row-feasible at the verify tolerance (measured x = [848, 848/78000]).
