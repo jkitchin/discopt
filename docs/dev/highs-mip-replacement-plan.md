@@ -1338,3 +1338,32 @@ two solves in parallel):
 The recorded cost is the convex OA route (`lp_nlp_bb`): fixed NLPs up on 8 of 21
 instances and down on 2; worst is `test_2302`'s gate-sizing, 8 -> 53 NLPs, both
 certified (#2415).
+
+### 8.19 Root LP: presolve cost, primal clean-up, cold dual (2026-12-03)
+
+Three measured changes to the Rust engine's LP and MILP root, on this branch.
+
+**Presolve dominated columns.** `col_range` re-summed whole rows per candidate pair. A
+range cache (invalidated after an accepted domination) and a deferred span computation
+(`DomSpan`) leave the output byte-identical to the old code on 31 instances (presolve
+dump and log). Presolve time: nsrand-ipx 38.8 -> 3.3 s, blp-ic98 57.8 -> 1.8 s,
+n2seq36q 59.6 -> 0.6 s. What remains on nsrand-ipx is `col_range` on accepted
+dominations; activity-based bounds would remove it but are not bit-exact, so they need a
+panel.
+
+**`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP` graduated** (default ON; measurements in its audit
+row). The cut loop's warm re-solves had stalled in the dual clean-up of a perturbed
+optimum (a 22.5k-pivot zero-step run on drayage-25-32's root).
+
+**`DISCOPT_LP_STD_COLD_DUAL` graduated** (default ON; audit row). The pure-LP route on the
+Rust engine solves by the dual from the slack/logical basis, as HiGHS does, before the
+cold primal. 50 MIPLIB LP relaxations at 60 s: decided 47 -> 49, objectives agree on all
+47 both-solved LPs, wall geomean ON/OFF 0.49 (trento1 77 -> 5.8 s, air04 67 -> 1.8 s).
+The first panel found neos-799711 undecided; the cause was `cold_dual_csc` running the
+dual on the unscaled matrix (entries 5.8e-4..1e8) until its factorization broke. HiGHS-
+style recovery (backtrack to the last nonsingular basis, taboo rows, a pivot floor that
+grows with the update count, the whole budget for the perturbed run) was built and
+measured first: it fired (8 backtracks, 413 taboos) and still decided nothing in 300 s,
+and once the LP was equilibrated none of it fired, so it was not kept. Equilibrated, the
+dual decides neos-799711 in ~63 s against HiGHS's 22.6 s unpresolved (5.5 s presolved);
+per-pivot cost and LP presolve are the remaining gap.

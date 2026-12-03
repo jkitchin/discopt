@@ -35912,11 +35912,18 @@ def _lp_cold_dual_enabled() -> bool:
     ``scaled_problem.rs``) before the cold two-phase primal, which still runs when the
     dual answer is not certified. HiGHS solves an LP by the dual simplex by default;
     the cold primal grinds through degenerate phase-2 pivots on LPs the dual solves
-    directly. Default OFF pending its panel; ``=1`` opts in, garbage is refused."""
-    v = os.environ.get("DISCOPT_LP_STD_COLD_DUAL", "0").strip().lower()
-    if v in ("1", "true", "yes", "on"):
+    directly. Default ON since 2026-12-03, ``=0`` opts out, garbage is refused.
+
+    Graduation panel (50 MIPLIB LP relaxations, Rust engine, 60 s, fresh process per
+    run, interleaved): decided 47 -> 49 (+mzzv11, +neos-827175), objectives agree on
+    all 47 LPs both arms solved, wall geomean ON/OFF 0.49, total 738 -> 246 s
+    (trento1 77 -> 5.8 s, opm2-z7-s8 61 -> 6.2 s). The one loss: neos-799711, where
+    the dual needs ~63 s and OFF's cold primal returns an uncertified ``feasible``
+    point at 60 s; neither arm certifies it."""
+    v = os.environ.get("DISCOPT_LP_STD_COLD_DUAL", "1").strip().lower()
+    if v in ("1", "true", "yes", "on", ""):
         return True
-    if v in ("0", "false", "no", "off", ""):
+    if v in ("0", "false", "no", "off"):
         return False
     raise ValueError(f"DISCOPT_LP_STD_COLD_DUAL={v!r} is not recognized")
 
