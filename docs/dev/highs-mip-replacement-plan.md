@@ -1590,3 +1590,39 @@ Raising the limits would certify it at 90 s, which is not a fix. The cascade is 
 defect: each round closes one link of every chain. Next: make the correction close a
 whole chain per elimination (take the open zero-cost columns reachable from the wrong
 set through shared rows into `S` up front), measured on both duals.
+
+### 8.24 Exact dual correction without the cascade (2026-12-03)
+
+8.23 found the exact correction re-solving every column it had already zeroed, each
+round. Zeroing a wrong column moves `y` on its pivot row, which disturbs the next column
+of its zero-cost recession chain; the next round then solved the new column together
+with the whole held set, so a round cost grew with the chain.
+
+Entry experiment, rejected first: take, up front, every near-zero open column reachable
+from the wrong set through shared rows. Almost every open column is near zero (17,977 of
+18,061 on neos-799711; they are basic), so the closure is 735 columns on the unpresolved
+dual and 6,873 on the postsolved one, far more than the correction needs.
+
+What works: each round solves only its new wrong columns, through rows that no other held
+column touches, so the held columns stay exactly zero without being re-solved. When a wrong
+column has no such row, the held columns on its rows join the system, ring by ring. The
+round cap was 64; rounds now cost about their own system and their number follows the
+chain length, so the cap is 512, and the float pivot choice gets its own work count
+(`EXACT_MAX_QR_WORK`, rows x cols^2 summed, 1e10, ~3 s). Validity is unchanged: the bound
+is still summed exactly from the corrected `y`.
+
+| neos-799711 dual | before: rounds / largest system / time | after |
+|---|---|---|
+| unpresolved | 48 / 314 / 1.2 s | 48 / 131 / 0.44 s |
+| postsolved | 160 / 1,945 / 90.6 s (uncertified at the limits) | 160 / 404 / 0.78 s |
+
+Bounds: -11228065.153798528 (was ...556) and -11228065.153827868, both within the
+0.011 threshold. Regression test `test_exact_dual_correction_follows_a_long_recession_chain`
+(a 200-link chain): fails on the old code at the round cap, and with only the cap raised
+on its system size (200 columns, where the new code needs at most 4).
+
+LP presolve panel (8.21 setup, both arms with this correction): certified 50 vs 50,
+objectives equal on 50; neos-799711 `optimal` ON (28.4 s engine) and OFF (40.5 s). Engine
+144.0 vs 152.2 s in total, geomean 1.008 over 23 instances above 0.5 s; mzzv11 6.2 vs
+2.6 s and piperout-d27 4.1 vs 3.4 s slower, neos-738098, neos-1067731 and mzzv42z faster.
+The OFF arm's statuses and certificates match the 8.23 run on all 50.
