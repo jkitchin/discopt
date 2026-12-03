@@ -673,23 +673,33 @@ pub(super) fn sparse_solves_enabled() -> bool {
 /// `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`: clean up a cost-perturbed dual optimum with a
 /// warm primal phase 2 before the dual route (see `cost_perturbed_warm_solve`).
 /// Changes the pivot path and possibly which optimal vertex is returned, never the
-/// LP optimum or a verdict. **Default OFF** (`=1` opts in; garbage is refused).
-/// Graduated 2026-11-15 on the MILP population (bundled with
-/// `DISCOPT_MILP_ROOT_ROUND_BOUND`: 0 violations, certified 13 -> 14) and the MINLP
-/// corpus panel, then returned to OFF the same day: it costs portfol_roundlot (OA,
-/// `test_1263_recertification_gap`) its certificate -- `optimal` in 28.4 / 29.0 s
-/// with it off, `feasible` at 120 s with it on, incumbent 0.028292 -> 0.028402, two
-/// interleaved runs each -- a certification regression CLAUDE.md section 5 forbids.
-/// What would change that: find why the primal clean-up's vertex starves OA's
-/// incumbent search there, fix it, and re-panel including that instance.
+/// LP optimum or a verdict. **Default ON** since 2026-12-03 (`=0` opts out; garbage is
+/// refused). HiGHS cleans up a perturbed optimum the same way
+/// (`HEkkDual::solve`, `kSolvePhaseOptimalCleanup` -> primal).
+///
+/// Why: the dual-loop clean-up stalls in dual degeneracy on the MILP root cut loop's
+/// warm re-solves (a 22.5k-pivot zero-step run on drayage-25-32). Root time with it
+/// (20 s, Rust engine): mkc1 16.4 -> 0.37 s, drayage-25-32 18.6 -> 4.9 s,
+/// neos-827175 no bound -> certified in 11.8 s.
+///
+/// History: graduated 2026-11-15 and returned to OFF the same day because
+/// portfol_roundlot (OA, `test_1263_recertification_gap`) lost its certificate with it
+/// on. That no longer reproduces at `cc8857c` (after the HFactor port and DSE): with
+/// it on, `optimal` in 13.6 / 13.5 / 12.8 s, off 24.4 / 25.4 / 24.3 s (120 s limit,
+/// three runs each). The cause of the 2026-11-15 loss was not identified.
+/// Graduation panels (2026-12-03, `cc8857c`, 20 s, arms interleaved): MIPLIB
+/// population (112 readable of 120) 0 problems over 224 solves, certified 14 -> 15
+/// (+neos-827175, none lost), bounds better/worse 23/15, incumbents 13/18, wall
+/// geomean 0.991 (n 14); MINLP corpus (74 instances, 2 reps) 0 problems, 267
+/// incumbent checks, certified 114 = 114.
 pub(super) fn perturb_primal_cleanup_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(
         || match std::env::var("DISCOPT_LP_PERTURB_PRIMAL_CLEANUP") {
-            Err(_) => false,
+            Err(_) => true,
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" | "" => false,
+                "1" | "true" | "yes" | "on" | "" => true,
+                "0" | "false" | "no" | "off" => false,
                 other => panic!("DISCOPT_LP_PERTURB_PRIMAL_CLEANUP={other:?} is not recognized"),
             },
         },
