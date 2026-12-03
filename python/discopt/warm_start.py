@@ -787,7 +787,7 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
             self.moves = 0
 
         def active(self) -> bool:
-            return self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES
+            return bool(self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES)
 
         def neighbours(self) -> list[tuple[int, float]]:
             return [
@@ -821,10 +821,10 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
                 if t < len(nb):
                     j, c = nb[t]
                     trial[j] = c
-            v = violations(trial)
+            row_v = violations(trial)
             for k, (b, nb) in enumerate(zip(live, nbrs)):
                 if t < len(nb):
-                    tv = float(np.sum(v[b.rows])) if b.rows.size else 0.0
+                    tv = float(np.sum(row_v[b.rows])) if b.rows.size else 0.0
                     if tv < best_move_viol[k]:
                         best_move_viol[k], best_move[k] = tv, nb[t]
         for k, b in enumerate(live):
