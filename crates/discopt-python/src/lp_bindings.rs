@@ -435,6 +435,7 @@ pub fn solve_lp_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -587,6 +588,7 @@ pub fn solve_lp_warm_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -729,6 +731,7 @@ pub fn solve_lp_warm_csc_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -899,6 +902,7 @@ pub fn solve_lp_batch_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -2439,6 +2443,7 @@ pub(crate) fn milp_options(
             dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
             dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
             dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+            dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
             // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
             // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
             dual_stall_patience: SimplexOptions::default().dual_stall_patience,

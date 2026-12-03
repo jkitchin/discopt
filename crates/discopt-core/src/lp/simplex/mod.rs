@@ -195,6 +195,11 @@ pub struct SimplexOptions {
     /// basis matrix is identical to this start's instead of recomputing them
     /// (`DISCOPT_LP_DUAL_DSE_CARRY`; see `dual::DseCarry`).
     pub dual_dse_carry: bool,
+    /// Recompute `x_B` and the reduced costs exactly only at refactorizations (and the
+    /// loop's other exact anchors), as HiGHS does at `reinvert`, instead of also every
+    /// 32 pivots (`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`, default ON; see
+    /// `dual::dual_refresh_at_refactor`).
+    pub dual_refresh_at_refactor: bool,
     /// Consecutive degenerate dual pivots after which a **stalled** warm re-solve
     /// is abandoned for the cold solve; `0` disables the bail (#1013).
     ///
@@ -382,6 +387,7 @@ impl Default for SimplexOptions {
             dual_dse_devex_switch: dual::dual_dse_switch_enabled(),
             dual_dse_exact_start: dual::dual_dse_exact_start_enabled(),
             dual_dse_carry: dual::dual_dse_carry_enabled(),
+            dual_refresh_at_refactor: dual::dual_refresh_at_refactor(),
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),

@@ -151,13 +151,21 @@ pub(super) fn refac_interval_default() -> usize {
 /// exactly only where the dual loop refactorizes (and at its other anchors: the
 /// optimality confirmation, the unstable-pivot and pivot-trouble recoveries), not
 /// also every 32 pivots in between. HiGHS recomputes the primal and dual values at
-/// each `reinvert` and nowhere else. Default **off** (the 32-pivot refresh), `1`
-/// on; anything else is refused. Path-changing: the incremental values between
-/// refactorizations drift for up to `refac_interval` pivots instead of 32, so the
-/// choices made on them can differ. Optimality is still declared only on an exact
-/// recompute. Measured 2026-12-03 on neos-799711's LP relaxation: 1,863 refreshes
-/// at 2.6 ms, half of them the periodic ones. Read once per process.
-pub(super) fn dual_refresh_at_refactor() -> bool {
+/// each `reinvert` and nowhere else. Default **on** (graduated 2026-12-03); `0`
+/// restores the 32-pivot refresh; anything else is refused. Path-changing: the
+/// incremental values between refactorizations drift for up to `refac_interval`
+/// pivots instead of 32, so the choices made on them can differ. Optimality is
+/// still declared only on an exact recompute.
+///
+/// Measured 2026-12-03: on neos-799711's LP relaxation 1,863 refreshes at 2.6 ms,
+/// half of them the periodic ones; ON halves them (pivot loop 42.9 -> 40.7 s).
+/// Graduation panels (OFF vs ON, Rust engine): 50 MIPLIB LP relaxations, statuses
+/// and objectives agree on all 50 (within 1e-9), wall 0.999x; MIPLIB population
+/// (112 readable, 20 s) 0 violations over 224 solves, certified 15 -> 16, bounds
+/// 103 = 103; MINLP corpus (74 x 2, 20 s) 0 problems, certified 114 = 114. Cert-clean
+/// and neutral; graduated as HiGHS's own recompute schedule (bar 2's clause for a
+/// faithful reference-solver component). Read once per process.
+pub(crate) fn dual_refresh_at_refactor() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR").unwrap_or_default();
@@ -167,11 +175,11 @@ pub(super) fn dual_refresh_at_refactor() -> bool {
 
 fn parse_refresh_at_refactor(raw: &str) -> Result<bool, String> {
     match raw.trim() {
-        "" | "0" => Ok(false),
-        "1" => Ok(true),
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
         t => Err(format!(
-            "DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR={t:?}: use 1 (refresh only at \
-             refactorization) or 0 / unset (also every 32 pivots)."
+            "DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR={t:?}: use 1 / unset (refresh \
+             only at refactorization) or 0 (also every 32 pivots)."
         )),
     }
 }
@@ -2916,7 +2924,7 @@ impl<'a> PreparedDual<'a> {
         // Iterations since the last exact refresh; bound roundoff in the rank-1
         // updates by refreshing at least this often (still far cheaper than the
         // per-iteration full recompute it replaces).
-        let refresh = if dual_refresh_at_refactor() {
+        let refresh = if opts.dual_refresh_at_refactor {
             usize::MAX
         } else {
             32
@@ -5294,7 +5302,7 @@ mod tests {
     /// measure the baseline twice and report "no difference".
     #[test]
     fn refresh_at_refactor_parses_or_refuses() {
-        assert_eq!(parse_refresh_at_refactor(""), Ok(false));
+        assert_eq!(parse_refresh_at_refactor(""), Ok(true), "default is on");
         assert_eq!(parse_refresh_at_refactor("0"), Ok(false));
         assert_eq!(parse_refresh_at_refactor(" 1 "), Ok(true));
         for bad in ["yes", "2", "on"] {
@@ -6018,6 +6026,10 @@ mod tests {
         // audit would never be reached on the warm arm.
         let mut no_perturb = opts();
         no_perturb.dual_cost_perturb = 0.0;
+        // And with the 32-pivot refresh, the path this fixture was captured on: with
+        // refresh-at-refactor (graduated 2026-12-03) the warm solve never forms the
+        // scaled `Optimal` the audit must refuse.
+        no_perturb.dual_refresh_at_refactor = false;
         for warm in [None, Some(&start)] {
             crate::profile::reset_totals();
             crate::profile::set_enabled(true);
@@ -6047,26 +6059,34 @@ mod tests {
             }
             checked += 1;
         }
-        // The default warm path: the perturbed solve's ray settles it `Infeasible`.
-        crate::profile::reset_totals();
-        crate::profile::set_enabled(true);
-        let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &opts());
-        let settled = crate::profile::counter_snapshot()
-            .into_iter()
-            .find(|(k, _)| *k == "DualCostPerturbInfeasible")
-            .map_or(0, |(_, v)| v);
-        crate::profile::set_enabled(false);
-        assert_eq!(sol.status, LpStatus::Infeasible);
-        assert!(
-            settled >= 1,
-            "the perturbed infeasible verdict did not fire"
-        );
-        assert!(super::super::primal::farkas_ray_certifies_cols(
-            &sol.dual, &sp, n, m, &b, &l, &u
-        ));
-        checked += 3;
+        // The default warm path settles it `Infeasible` with a certified Farkas ray: on
+        // the 32-pivot refresh through the perturbed solve's ray, on refresh-at-refactor
+        // (the default since 2026-12-03) through the warm dual's own ray.
+        for (refresh_at_refactor, counter_name) in [
+            (false, "DualCostPerturbInfeasible"),
+            (true, "WarmVerdictInfeasible"),
+        ] {
+            let o = SimplexOptions {
+                dual_refresh_at_refactor: refresh_at_refactor,
+                ..opts()
+            };
+            crate::profile::reset_totals();
+            crate::profile::set_enabled(true);
+            let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
+            let settled = crate::profile::counter_snapshot()
+                .into_iter()
+                .find(|(k, _)| *k == counter_name)
+                .map_or(0, |(_, v)| v);
+            crate::profile::set_enabled(false);
+            assert_eq!(sol.status, LpStatus::Infeasible);
+            assert!(settled >= 1, "{counter_name} did not fire");
+            assert!(super::super::primal::farkas_ray_certifies_cols(
+                &sol.dual, &sp, n, m, &b, &l, &u
+            ));
+            checked += 3;
+        }
         assert_eq!(
-            checked, 11,
+            checked, 14,
             "false-Optimal probe did not run every assertion"
         );
     }
@@ -6922,9 +6942,12 @@ mod tests {
         super::super::primal::without_primal_dual_cleanup(|| {
             let mut compared = 0usize;
             for (label, base) in [("legacy", legacy_warm_opts()), ("shipped", opts())] {
-                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02).
+                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02), with
+                // the 32-pivot refresh (refresh-at-refactor graduated 2026-12-03 moves the
+                // path: measured, the legacy arm then bails on two unstable pivots).
                 let base = SimplexOptions {
                     dual_dse: false,
+                    dual_refresh_at_refactor: false,
                     ..base
                 };
                 let mut off = base.clone();
@@ -7618,8 +7641,13 @@ mod tests {
                 // DSE (graduated 2026-12-02) the dense and sparse BTRANs' rounding moves the
                 // weights and with them the path: measured on bchoco06, both optimal,
                 // objectives -0.99998894 vs -0.99998878 (1.6e-7 relative).
+                // Likewise with the 32-pivot refresh: under refresh-at-refactor (graduated
+                // 2026-12-03) the two routes leave this path on bchoco06's legacy-warm arm.
+                // Measured, Devex: dense Numerical -> Optimal, sparse Numerical both ways,
+                // so the default is no worse there; the paths simply part.
                 let base = SimplexOptions {
                     dual_dse: false,
+                    dual_refresh_at_refactor: false,
                     ..base
                 };
                 let mut dense = base.clone();

@@ -1031,8 +1031,12 @@ mod tests {
         // this LP infeasible by a certified Farkas ray before the false `Optimal`
         // forms (asserted at the end), so neither the old recipe's defect nor the
         // choke point's audit would be reached on the warm arm.
+        // The 32-pivot refresh too: with refresh-at-refactor (graduated 2026-12-03) the
+        // old recipe returns `Infeasible` (correct) instead of #1945's false `Optimal`,
+        // so the fixture is pinned to the path it was captured on.
         let opts = SimplexOptions {
             dual_cost_perturb: 0.0,
+            dual_refresh_at_refactor: false,
             ..SimplexOptions::default()
         };
         let mut checked = 0usize;

@@ -1424,9 +1424,17 @@ objective bits identical in all six runs.
 Same bound-neutral panel as above (previous commit vs this one, 120 s): status, pivots
 and objective bits identical on all 50 LPs.
 
+**`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` graduated (default ON).** The loop recomputed
+`x_B` and the reduced costs every 32 pivots and again at every refactorization (every
+48 updates), so half its refreshes were the periodic ones; HiGHS recomputes only at
+`reinvert`. On neos-799711: refreshes 1,863 -> 931, refresh 4.0 -> 2.0 s, pivot loop
+42.9 -> 40.7 s. The path changes, so it went through the section-5 panels (numbers in its
+audit row): cert-clean on the 50 LPs, the MIPLIB population and the MINLP corpus, and
+neutral on all three (the periodic refresh only costs where refactors are frequent and
+expensive, as on neos-799711). Graduated as HiGHS's own recompute schedule.
+
 Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 times at
 2.9 ms; we build 931 times at 5.3 ms, 4.1 ms of it the build proper and ~1.2 ms
 gathering the basis columns; raising the refactor cap above ~100 was falsified in #1008
-and again here), the
-periodic exact recompute every 32 pivots (path-changing, needs a flag and a panel), and
+and again here), and
 PRICE and CHUZC at ~1.4x.
