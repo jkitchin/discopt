@@ -494,6 +494,146 @@ pub(crate) fn logical_basis_dual_csc(
     })
 }
 
+/// A cold LP solve by the dual simplex from HiGHS's start, the slack/logical basis
+/// (`HEkk` builds every cold solve on the logical basis; `HEkkDual::solve`). Each row's
+/// basic column is a zero-cost singleton of it (a slack) when one exists; a row with
+/// none (an equality) gets a logical column `e_i` fixed at `[0, 0]`, which the dual
+/// simplex expels. Every other column is nonbasic at the bound its cost prefers, or at
+/// its finite bound (free: at 0) when that side is infinite, a dual infeasibility that
+/// `opts.dual_phase1` removes as HiGHS's dual phase 1 does.
+///
+/// Why: the cold primal from the slack basis runs phase 1 and then degenerate phase-2
+/// pivots on LPs where the dual walks straight to the optimum (the pure-LP route on
+/// the Rust engine, `DISCOPT_LP_STD_COLD_DUAL`).
+///
+/// Accepted with the standing of any warm dual solve of the engine: an `Optimal`
+/// verdict whose point passes the original rows and bounds, or a Farkas ray verified
+/// on the original data; `None` otherwise (including unbounded, a stall or an
+/// iteration limit), and the caller runs its old route. Not the value certificate
+/// [`logical_basis_dual_csc`] adds (`dual_value_certifies_cols`): that one makes any
+/// reduced-cost infeasibility above rounding on an open side `-inf`, and a simplex
+/// optimum is dual feasible to its tolerance, not exactly; measured on mkc1's LP
+/// relaxation, the dual reached the primal route's optimum (-611.85) and failed it.
+/// The returned basis is the solve's own when no logical ended basic, else empty (no
+/// usable warm start).
+#[allow(clippy::too_many_arguments)]
+pub fn cold_dual_csc(
+    original: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    const INF: f64 = 1e20;
+    crate::profile::incr(crate::profile::Ctr::ColdDualAttempts);
+    // A zero-cost singleton per row, first come.
+    let mut row_basic: Vec<usize> = vec![usize::MAX; m];
+    for j in 0..n {
+        if c[j] != 0.0 {
+            continue;
+        }
+        let (rows, vals) = original.col(j);
+        if rows.len() == 1 && vals[0] != 0.0 && row_basic[rows[0]] == usize::MAX {
+            row_basic[rows[0]] = j;
+        }
+    }
+    let (cp, ri, vals) = original.raw();
+    let mut col_ptr = cp.to_vec();
+    let mut row_idx = ri.to_vec();
+    let mut vv = vals.to_vec();
+    let mut n_a = n;
+    for (i, rb) in row_basic.iter_mut().enumerate() {
+        if *rb == usize::MAX {
+            row_idx.push(i);
+            vv.push(1.0);
+            col_ptr.push(row_idx.len());
+            *rb = n_a;
+            n_a += 1;
+        }
+    }
+    let mut col_status = Vec::with_capacity(n_a);
+    for j in 0..n {
+        let lo = l[j] > -INF;
+        let hi = u[j] < INF;
+        col_status.push(if c[j] >= 0.0 && lo {
+            AT_LOWER
+        } else if c[j] <= 0.0 && hi {
+            AT_UPPER
+        } else if hi {
+            AT_UPPER
+        } else {
+            // A finite lower side, or a free column (`AT_LOWER` is the engine's
+            // "free, sits at 0").
+            AT_LOWER
+        });
+    }
+    col_status.resize(n_a, AT_LOWER);
+    for &j in &row_basic {
+        col_status[j] = BASIC;
+    }
+    let aug = SparseCols::from_csc(col_ptr, row_idx, vv);
+    let mut c_a = c.to_vec();
+    c_a.resize(n_a, 0.0);
+    let mut l_a = l.to_vec();
+    l_a.resize(n_a, 0.0);
+    let mut u_a = u.to_vec();
+    u_a.resize(n_a, 0.0);
+    let start = Basis {
+        col_status,
+        basic_vars: row_basic,
+    };
+    let view = LpView {
+        a: &[],
+        m,
+        n: n_a,
+        c: &c_a,
+        l: &l_a,
+        u: &u_a,
+    };
+    let w = solve_lp_warm_scaled_csc(&view, b, &start, opts, &aug);
+    let x: Vec<f64> = w.x.iter().take(n).copied().collect();
+    let accepted = match w.status {
+        LpStatus::Optimal => {
+            w.dual.len() == m && point_passes_original_audit(&x, original, m, n, b, l, u)
+        }
+        LpStatus::Infeasible => farkas_ray_certifies_cols(&w.dual, original, n, m, b, l, u),
+        _ => false,
+    };
+    if !accepted {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::ColdDualDecided);
+    let complete = w.basis.basic_vars.iter().all(|&j| j < n);
+    let basis = if complete {
+        Basis {
+            col_status: w.basis.col_status.iter().take(n).copied().collect(),
+            basic_vars: w.basis.basic_vars.clone(),
+        }
+    } else {
+        Basis {
+            col_status: Vec::new(),
+            basic_vars: Vec::new(),
+        }
+    };
+    let obj = if w.status == LpStatus::Optimal {
+        x.iter().zip(c).map(|(xj, cj)| xj * cj).sum()
+    } else {
+        w.obj
+    };
+    Some(LpSolve {
+        status: w.status,
+        x,
+        obj,
+        basis,
+        iters: w.iters,
+        dual: w.dual,
+        ray: w.ray,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +643,52 @@ mod tests {
     };
 
     const INF: f64 = 1e20;
+    /// `cold_dual_csc` against the cold primal on LPs that exercise its start: an
+    /// equality row with no slack (a logical is added and must be expelled), a free
+    /// column with a cost (dual infeasible at the start: dual phase 1), a column whose
+    /// preferred side is infinite, and an infeasible LP (a Farkas ray, verified).
+    #[test]
+    fn cold_dual_matches_the_cold_primal_and_handles_logicals_and_free_columns() {
+        let opts = SimplexOptions {
+            dual_phase1: true,
+            ..SimplexOptions::default()
+        };
+        // Columns: x0 >= 0, x1 free, x2 in [0, inf) with c < 0 (preferred side +inf),
+        // s3 slack of row 1. Row 0 (equality, no slack): x0 + 2 x1 + x2 = 4.
+        // Row 1: x0 - x1 + x2 + s3 = 3, s3 >= 0. Row 2 (equality): x1 - x2 = -1.
+        let (m, n) = (3, 4);
+        let dense = vec![
+            1.0, 2.0, 1.0, 0.0, //
+            1.0, -1.0, 1.0, 1.0, //
+            0.0, 1.0, -1.0, 0.0,
+        ];
+        let sp = SparseCols::from_dense(&dense, m, n);
+        let c = vec![1.0, 1.0, -1.0, 0.0];
+        let l = vec![0.0, -INF, 0.0, 0.0];
+        let u = vec![INF, INF, INF, INF];
+        let b = vec![4.0, 3.0, -1.0];
+        let p = solve_lp_cols_scaled(sp.clone(), m, n, &c, &l, &u, &b, &opts);
+        assert_eq!(p.status, LpStatus::Optimal);
+        let d = cold_dual_csc(&sp, m, n, &c, &l, &u, &b, &opts).expect("dual decided");
+        assert_eq!(d.status, LpStatus::Optimal);
+        assert!(
+            (d.obj - p.obj).abs() <= 1e-9 * (1.0 + p.obj.abs()),
+            "dual {} vs primal {}",
+            d.obj,
+            p.obj
+        );
+        assert_eq!(d.x.len(), n);
+        assert!(point_passes_original_audit(&d.x, &sp, m, n, &b, &l, &u));
+        // Infeasible: x0 + x1 = -1 with both >= 0.
+        let sp2 = SparseCols::from_dense(&[1.0, 1.0], 1, 2);
+        let z = vec![0.0, 0.0];
+        let inf2 = vec![INF, INF];
+        let d2 = cold_dual_csc(&sp2, 1, 2, &[1.0, 1.0], &z, &inf2, &[-1.0], &opts);
+        assert_eq!(d2.expect("dual decided").status, LpStatus::Infeasible);
+        let p2 = solve_lp_cols_scaled(sp2, 1, 2, &[1.0, 1.0], &z, &inf2, &[-1.0], &opts);
+        assert_eq!(p2.status, LpStatus::Infeasible);
+    }
+
     const FIXTURE: &str = include_str!("testdata/adhya1stp_tiny_coef_false_optimal_lp.json");
 
     struct Lp {

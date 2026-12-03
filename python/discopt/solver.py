@@ -35906,6 +35906,21 @@ def _attach_solve_report(
     target.solve_report = reports[0]
 
 
+def _lp_cold_dual_enabled() -> bool:
+    """Solve the pure-LP route's LP (``rust-lp``) by the dual simplex from HiGHS's
+    slack start (``DISCOPT_LP_STD_COLD_DUAL``; ``cold_dual_csc`` in
+    ``scaled_problem.rs``) before the cold two-phase primal, which still runs when the
+    dual answer is not certified. HiGHS solves an LP by the dual simplex by default;
+    the cold primal grinds through degenerate phase-2 pivots on LPs the dual solves
+    directly. Default OFF pending its panel; ``=1`` opts in, garbage is refused."""
+    v = os.environ.get("DISCOPT_LP_STD_COLD_DUAL", "0").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError(f"DISCOPT_LP_STD_COLD_DUAL={v!r} is not recognized")
+
+
 def _solve_lp_simplex(
     model: Model,
     t_start: float,
@@ -35928,7 +35943,7 @@ def _solve_lp_simplex(
         model,
         t_start,
         time_limit,
-        _simplex_solve_lp,
+        functools.partial(_simplex_solve_lp, cold_dual=_lp_cold_dual_enabled()),
         "simplex",
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,

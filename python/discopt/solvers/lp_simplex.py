@@ -142,6 +142,7 @@ def solve_lp(
     time_limit: Optional[float] = None,
     warm_basis: Optional[object] = None,  # accepted for compatibility; ignored
     max_iter: Optional[int] = None,
+    cold_dual: bool = False,
     **_kwargs: Any,
 ) -> LPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds`` exactly.
@@ -227,6 +228,10 @@ def solve_lp(
     ub_std = np.concatenate([ub, np.full(m_ub, _LP_INF), np.zeros(m_eq)])
 
     _warm_kw: dict[str, Any] = {}
+    if cold_dual:
+        # The dual simplex from HiGHS's slack start, before the cold primal, which
+        # still runs when the dual is not certified (``cold_dual_csc``).
+        _warm_kw["cold_dual"] = True
     if max_iter is not None:
         _warm_kw["max_iter"] = int(max_iter)
     # #1925: the budget reaches the simplex (``SimplexOptions::deadline``, polled

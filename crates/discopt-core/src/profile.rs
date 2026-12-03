@@ -638,6 +638,10 @@ counters!(
     // Clean-ups of a perturbed optimum done by the warm primal phase 2
     // (`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`).
     DualCostPerturbPrimalCleanup,
+    // Cold LP solves by the dual from the slack/logical basis (`cold_dual_csc`), and
+    // those it decided (`DISCOPT_LP_STD_COLD_DUAL`).
+    ColdDualAttempts,
+    ColdDualDecided,
     // Dual loops priced by steepest edge (`DISCOPT_LP_DUAL_DSE`).
     DualDseSolves,
     // DSE rows re-chosen because their updated weight was < 1/4 of the exact one.
