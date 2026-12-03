@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 76 -->
+<!-- live-solver-math-gates: 77 -->
+
+_76 -> 77 (2026-12-03, #2420): `DISCOPT_KERNEL_UNIVARIATE_ATOMS` (exp/log/entropy/tanh/sin/cos atoms as native-kernel `UniTerm`s) added default OFF; §5 panel in progress; row under "Rows added 2026-12-03"._
 
 _77 -> 76 (2026-12-02): `DISCOPT_LP_DUAL_DSE_EXACT_START` graduated to default ON with `DISCOPT_LP_DUAL_DSE=choose` (owner's call under bar 2's clause for a faithful reference-solver component). `DISCOPT_LP_DUAL_DSE_CARRY` was to graduate with them and stays default OFF: it makes solves nondeterministic (its row)._
 
