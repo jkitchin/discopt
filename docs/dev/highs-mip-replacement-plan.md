@@ -1626,3 +1626,39 @@ objectives equal on 50; neos-799711 `optimal` ON (28.4 s engine) and OFF (40.5 s
 144.0 vs 152.2 s in total, geomean 1.008 over 23 instances above 0.5 s; mzzv11 6.2 vs
 2.6 s and piperout-d27 4.1 vs 3.4 s slower, neos-738098, neos-1067731 and mzzv42z faster.
 The OFF arm's statuses and certificates match the 8.23 run on all 50.
+
+### 8.25 The mzzv11 and piperout-d27 slowdowns under LP presolve (2026-12-03)
+
+8.24's panel had two instances slower with `DISCOPT_LP_PRESOLVE`: mzzv11 6.2 vs 2.6 s and
+piperout-d27 4.1 vs 3.4 s.
+
+**mzzv11 is order variance, not presolve.** On the captured binding input, both arms
+replay deterministically (9,349 vs 15,665 dual pivots). The same LP in the MPS form of
+`lp_presolve_pyform` gives the opposite ordering (13,379 unpresolved, 10,625 presolved).
+Over 10 random row and column orders of the captured LP (seed 0 = the original order):
+
+| arm | pivots median (min..max) | time median, geomean, sd |
+|---|---|---|
+| OFF | 13,827 (9,349..35,179) | 6.61 s, 7.04 s, 5.11 s |
+| ON | 11,759 (8,312..16,281) | 5.55 s, 5.34 s, 1.38 s |
+
+ON takes fewer pivots on 7 of 10 orders. The original order is OFF's best of the 10, so
+the panel's 2.4x is that draw. Presolve also narrows the spread.
+
+**piperout-d27 was presolve overhead.** Over 8 orders ON takes 6-8% fewer pivots on
+every one, but presolve itself took 0.37 s of a ~3.4 s solve. Each of its 4 passes cost
+~0.1 s while passes 3 and 4 found 6 substitutions and nothing. Counted per pass:
+`implied_free` scanned 2.4M rows and 133M row entries looking up the candidate's
+coefficient, because a column is proposed by every equation row it is in and was
+re-tested each time. Its answer does not depend on the proposing row and changes only
+with a reduction (every reduction records an op), so it is now cached per column keyed by
+`ops.len()`. Bound-neutral: the presolved LP, stats, op stack and offset are
+bit-identical (checksums on piperout-d27, mzzv11, neos-799711, fiball, bod; unit test
+`implied_free_cache_leaves_presolve_identical` over 600 random LPs, cache bypassed vs
+on). Presolve time: piperout-d27 0.374 -> 0.114 s, bod 0.486 -> 0.209 s, fiball 0.042 ->
+0.031 s.
+
+Panel after the change (8.21 setup): certified 50 vs 50, objectives equal, no dual pivot
+count changed on any instance in either arm against the 8.24 run. Engine 138.5 s ON vs
+146.9 s OFF; geomean 1.0 over 21 instances above 0.5 s. piperout-d27 3.06 vs 3.52 s,
+neos-799711 27.2 vs 36.8 s, mzzv11 6.2 vs 3.2 s (its original-order draw, above).

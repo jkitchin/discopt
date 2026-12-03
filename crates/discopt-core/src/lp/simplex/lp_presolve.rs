@@ -149,6 +149,23 @@ pub struct LpPresolved {
     m_orig: usize,
 }
 
+// Test-only: bypass the `implied_free` cache, and count its hits, so a test can pin
+// that cached and uncached presolves are identical.
+#[cfg(test)]
+thread_local! {
+    static IMPLIED_FREE_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IMPLIED_FREE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn implied_free_cache_off_for_test() -> bool {
+    IMPLIED_FREE_CACHE_OFF.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn implied_free_cache_off_for_test() -> bool {
+    false
+}
+
 fn inf_lo(v: f64) -> f64 {
     if v <= -INF {
         f64::NEG_INFINITY
@@ -189,6 +206,10 @@ struct Work {
     /// `act_ok`: cleared when the row's entries or one of its columns' bounds change.
     act: Vec<(f64, usize, f64, usize)>,
     act_ok: Vec<bool>,
+    /// [`Work::implied_free`] per column, with the `ops.len()` it was computed at.
+    /// Every reduction records an op, so an entry is current while no op has been
+    /// pushed since, and the cached answer is exactly the one a fresh test returns.
+    implied_free_at: Vec<(usize, bool)>,
 }
 
 impl Work {
@@ -228,6 +249,7 @@ impl Work {
             col_count,
             act: vec![(0.0, 0, 0.0, 0); m],
             act_ok: vec![false; m],
+            implied_free_at: vec![(usize::MAX, false); lp.n],
         }
     }
 
@@ -358,6 +380,24 @@ impl Work {
     /// row per side, no chaining). Exact comparisons: an implied bound only within
     /// tolerance of the real one is not taken.
     fn implied_free(&mut self, s: usize) -> bool {
+        // The test reads only column `s`'s alive rows, their entries, bounds and
+        // activities, all unchanged until the next reduction. The same column is
+        // proposed by every equation row it is in, and each test scans its rows for
+        // the coefficient: re-testing it was most of a pass on piperout-d27 (133M row
+        // entries per pass, 0.1 s), where caching gives a bit-identical presolve.
+        let gen = self.ops.len();
+        let (at, ok) = self.implied_free_at[s];
+        if at == gen && !implied_free_cache_off_for_test() {
+            #[cfg(test)]
+            IMPLIED_FREE_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            return ok;
+        }
+        let ok = self.implied_free_uncached(s);
+        self.implied_free_at[s] = (gen, ok);
+        ok
+    }
+
+    fn implied_free_uncached(&mut self, s: usize) -> bool {
         let (mut lo_ok, mut up_ok) = (!self.l[s].is_finite(), !self.u[s].is_finite());
         for i in 0..self.col_rows[s].len() {
             let q = self.col_rows[s][i];
@@ -1469,6 +1509,40 @@ mod tests {
     /// Differential: on random LPs, the presolved route's answer (a warm solve of the
     /// ORIGINAL from the postsolved basis) matches the cold solve, and the postsolved
     /// start is optimal as given on nearly all of them.
+    /// The `implied_free` cache is bound-neutral: every presolved LP, its stats and
+    /// its op stack are identical with the cache bypassed.
+    #[test]
+    fn implied_free_cache_leaves_presolve_identical() {
+        let mut r = Lcg(0x1f2e_3d4c);
+        let (mut compared, mut hits) = (0, 0);
+        for _ in 0..600 {
+            let lp = random_lp(&mut r);
+            IMPLIED_FREE_CACHE_HITS.with(|c| c.set(0));
+            let on = presolve(&lp, 1e-9, 100);
+            hits += IMPLIED_FREE_CACHE_HITS.with(|c| c.get());
+            IMPLIED_FREE_CACHE_OFF.with(|c| c.set(true));
+            let off = presolve(&lp, 1e-9, 100);
+            IMPLIED_FREE_CACHE_OFF.with(|c| c.set(false));
+            let fmt = |p: &Option<LpPresolved>| {
+                p.as_ref().map(|p| {
+                    format!(
+                        "{:?} {:?} {:?} {:?} {:?} {}",
+                        p.lp,
+                        p.stats,
+                        p.ops,
+                        p.keep_cols,
+                        p.keep_rows,
+                        p.offset.to_bits()
+                    )
+                })
+            };
+            assert_eq!(fmt(&on), fmt(&off), "{lp:?}");
+            compared += 1;
+        }
+        assert_eq!(compared, 600);
+        assert!(hits > 0, "the cache was never consulted");
+    }
+
     #[test]
     fn presolved_route_matches_the_cold_solve_on_random_lps() {
         let mut r = Lcg(0x5eed_1234);
