@@ -943,6 +943,11 @@ def _recap_bound_at_objective(
     return max(bound, min(proved, objective))
 
 
+#: #2387: nodes whose NLP-BB in-tree presolve was skipped because the solve's
+#: deadline had passed (a probe counter; read by ``test_2387_safe_bound_deadline``).
+_ITP_NLPBB_DEADLINE_SKIPS = [0]
+
+
 def _apply_convex_node_safe_bounds(
     evaluator,
     batch_lb,
@@ -972,7 +977,9 @@ def _apply_convex_node_safe_bounds(
 
     A node for which no safe bound is proved ABSTAINS: it imports ``-inf``, so the
     tree floors it at its inherited parent bound, never fathoms it and branches it
-    (the #598 path). ``-inf`` and sentinel entries are left untouched.
+    (the #598 path). ``-inf`` and sentinel entries are left untouched. Once
+    ``deadline`` has passed, every remaining node abstains without an LP (#2387);
+    ``counts["deadline_abstained"]`` counts those.
 
     ``budget`` is the solve's :class:`~discopt.solvers.convex_node_bound.SafeBoundBudget`
     (one per solve, so the rationing spans every batch).
@@ -1002,6 +1009,18 @@ def _apply_convex_node_safe_bounds(
     for i in range(n_batch):
         raw = float(result_lbs[i])
         if not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD:
+            continue
+        if deadline is not None and time.perf_counter() >= deadline:
+            # #2387: past the caller's deadline the node abstains instead of building
+            # and solving its linearised LP. ``certify_lp_dual`` already honoured the
+            # deadline, but the LP solve before it did not, so a wave returning at the
+            # deadline spent ~0.9 s here on squfl020-150persp (solve returned at 61.7 s
+            # for a 60 s limit). Abstaining is the sound no-bound path below: the node
+            # imports ``-inf`` and is floored at its parent bound, never fathomed.
+            result_lbs[i] = -np.inf
+            abstained += 1
+            if counts is not None:
+                counts["deadline_abstained"] = counts.get("deadline_abstained", 0) + 1
             continue
         safe, why = convex_node_safe_bound(
             evaluator,
@@ -4490,7 +4509,14 @@ def _rlt_root_gain(model: "Model") -> Optional[float]:
 
         def _root(rlt: bool) -> Optional[float]:
             r = MccormickLPRelaxer(model, rlt_cuts=rlt, rlt_level1=rlt, psd_cuts=False)
-            res = r.solve_at_node(lb, ub, time_limit=_RLT_ROOT_PROBE_TIME_S, separate=True)
+            # #2407: never past the live solve's own end (``None`` outside a solve).
+            res = r.solve_at_node(
+                lb,
+                ub,
+                time_limit=_RLT_ROOT_PROBE_TIME_S,
+                separate=True,
+                solve_deadline=_role1_deadline(),
+            )
             if res is None or res.status != "optimal" or res.lower_bound is None:
                 return None
             b = float(res.lower_bound)
@@ -14281,6 +14307,13 @@ def _root_relaxation_lower_bound(
                 time_limit=_role2_budget(_sep_budget),
                 build_deadline=_build_deadline,
                 rigorous_only=True,
+                # #2407: ``time_limit`` is re-anchored after the cold build, so
+                # optional tightening (rule 2: a candidate is in hand) whose build
+                # ate the grant got a fresh one past it; under ``deterministic`` that
+                # grant is the whole role-1 remainder. Cap it at the fallback's own
+                # end. The sole bound producer (rule 1) keeps its full slice, as the
+                # ``_sep_budget`` above already does.
+                solve_deadline=_fb_deadline if _have else None,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
                 sep_bound = float(node_res.lower_bound)
@@ -21546,6 +21579,14 @@ def solve_model(
                             # bound finite.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: ``time_limit`` is re-anchored AFTER the cold
+                            # build, and under ``deterministic`` it is the whole
+                            # role-1 remainder at entry, so a build that outlived
+                            # the solve handed the LPs a fresh grant past
+                            # ``time_limit`` (measured: entered at 30.08 s of a
+                            # 30 s solve with 13.6 s). Cap them at the solve's end,
+                            # as the node loops do (#1989).
+                            solve_deadline=t_start + time_limit,
                         )
                         # #930: bank the probe's proved bound WITH the box it was
                         # proved over. This solve costs real time (3.4 s on hda)
@@ -21639,6 +21680,8 @@ def solve_model(
                             # separated cuts only loosens per-node bounds.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: see the root probe above.
+                            solve_deadline=t_start + time_limit,
                         )
                         if _pool_chunks and _pool_chunks[0] is not None:
                             # solve_at_node captures each separated chunk as a
@@ -21743,6 +21786,8 @@ def solve_model(
                             # pool above) — fewer cuts only loosens, never falsifies.
                             build_deadline=_root_setup_build_deadline(),
                             abort_deadline=_setup_abort_deadline(),
+                            # #2407: see the root probe above.
+                            solve_deadline=t_start + time_limit,
                         )
                         _pool_solve_wall = time.perf_counter() - _pool_solve_t0
                         _sep_after = getattr(_mc_lp_relaxer, "_sep_timers", {})
@@ -26012,6 +26057,8 @@ def solve_model(
                             np.asarray(ub, dtype=np.float64),
                             time_limit=max(_remaining_budget(), _DEADLINE_NODE_FLOOR_S),
                             out_cuts=_rf_chunks,
+                            # #2407: the grant is restarted after the cold build.
+                            solve_deadline=t_start + time_limit,
                         )
                         if _rf_chunks and _rf_chunks[0] is not None:
                             _A_rf, _b_rf, _idents_rf = _rf_chunks[0]
@@ -31686,9 +31733,27 @@ def _solve_nlp_bb(
                 for _off, _sz in zip(int_offsets, int_sizes):
                     _rc_is_int[_off : _off + _sz] = True
                 _rc_is_bin = _rc_is_int & (lb == 0.0) & (ub == 1.0)
+                _rc_budget = max(2.0, min(10.0, 0.2 * float(time_limit)))
+                # #2387: never past the caller's deadline. ``t_start`` is the whole
+                # solve's clock, so a convex-route fallback entering with 3 s left
+                # used to spend the full 10 s here (squfl030-150persp at 60 s
+                # returned at 71.7 s). A shorter stage only drops valid cuts. Inside
+                # ``_role2_horizon``, so ``deterministic`` still replaces it with the
+                # role-1 remainder (#1187).
+                _rc_time = _role2_horizon(
+                    min(
+                        _rc_budget,
+                        max(0.0, float(time_limit) - (time.perf_counter() - t_start)),
+                    )
+                )
+                if _rc_time <= 0.0:
+                    # Nothing left: decline before the stage's set-up (FBBT
+                    # separation bounds, the OA root LP), which alone ran 0.7 s past
+                    # the deadline on squfl030-150persp, whose fallback entered with
+                    # 0.37 s left. The documented decline below is the flag-off path.
+                    raise RootCutsNotApplicable("no time left before the deadline (#2387)")
                 t_jax_start = time.perf_counter()
                 _rc_ev = _make_evaluator(model)  # pre-cut evaluator (cached)
-                _rc_budget = max(2.0, min(10.0, 0.2 * float(time_limit)))
                 _rc = generate_root_cuts(
                     model,
                     _rc_ev,
@@ -31696,7 +31761,7 @@ def _solve_nlp_bb(
                     ub,
                     _rc_is_int,
                     _rc_is_bin,
-                    time_budget_s=_role2_horizon(_rc_budget),
+                    time_budget_s=_rc_time,
                     # Under ``deterministic`` the wall budget above is inert, so the
                     # stage needs a deterministic working terminator of its own.
                     max_rounds=(
@@ -32182,7 +32247,15 @@ def _solve_nlp_bb(
             # fire at every node (0 % s == 0). At stride 1 this is a no-op
             # (fires everywhere either way); it only matters for stride > 1.
             _itp_depths = tree.node_depths(np.asarray(batch_ids, dtype=np.int64))
+            _itp_deadline = t_start + time_limit
             for i in range(n_batch):
+                if time.perf_counter() >= _itp_deadline:
+                    # #2387: past the deadline the remaining nodes keep their boxes
+                    # as exported -- in-tree FBBT/probing only tightens, so skipping
+                    # it is sound. On squfl020-150persp this loop ran 0.5 s past the
+                    # deadline before the last node wave.
+                    _ITP_NLPBB_DEADLINE_SKIPS[0] += n_batch - i
+                    break
                 _itp_refusal = _in_tree_presolve_refusal(in_tree_presolve_repr, len(batch_lb[i]))
                 if _itp_refusal is not None:
                     _note_in_tree_presolve_skip(_itp_refusal, 1, "NLP-BB")
@@ -32210,6 +32283,11 @@ def _solve_nlp_bb(
 
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()
+        # #2387: refresh the node NLPs' wall budget. ``remaining`` was read at the top
+        # of the iteration; the batch's own deadline is ``now + max_wall_time``, so the
+        # export/FBBT/in-tree-presolve work in between moved it past the solve's: on
+        # squfl020-150persp a wave starting 0.05 s past the deadline ran 0.45 s more.
+        opts["max_wall_time"] = max(time_limit - (t_jax_start - t_start), 0.1)
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(

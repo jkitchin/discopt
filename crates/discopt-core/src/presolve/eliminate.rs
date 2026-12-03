@@ -60,8 +60,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use super::leaf_occurrence::{CandidateQueue, LeafOccurrences};
 use super::polynomial::try_polynomial;
-use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
+use crate::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Per-pass statistics from variable elimination.
 #[derive(Debug, Clone, Default)]
@@ -117,56 +118,47 @@ pub fn eliminate_variables_until(
     let mut out = model.clone();
     let mut stats = EliminationStats::default();
 
-    // Iterate to a fixed point. Each pass may expose new fixings (e.g.
-    // when a previous fix made another constraint singleton).
-    loop {
+    // The candidate leaves never change during the pass: it pins bounds and drops
+    // constraints, neither of which touches the arena or a variable's type.
+    let leaves = scalar_continuous_var_leaves(&out);
+    let bodies: Vec<ExprId> = out.constraints.iter().map(|c| c.body).collect();
+    let mut occ = LeafOccurrences::build(&out.arena, &bodies, &leaves);
+    let mut queue = CandidateQueue::new(leaves.len());
+
+    // Iterate to a fixed point. Each fixing may expose new ones (dropping its
+    // equality can leave another leaf in exactly one constraint). Each outer
+    // iteration takes the FIRST acceptable leaf in arena order, as the literal
+    // rescan did; `leaf_occurrence` explains why the queue yields the same leaf.
+    // Equivalence precondition: a leaf's verdict depends only on its live count,
+    // its one constraint's body and its OWN bounds, and the pass changes a
+    // variable's bounds only by pinning the victim (which then reads as pinned).
+    'outer: loop {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 break;
             }
         }
-        let n_before = stats.variables_fixed;
-
-        // For each candidate variable, find its unique scalar leaf id
-        // and run the elimination check. We rebuild the leaf map each
-        // outer iteration because constraint indices may have shifted.
-        let leaves = scalar_continuous_var_leaves(&out);
         stats.candidates_examined += leaves.len();
 
-        let mut victim_ci: Option<usize> = None;
-        let mut victim_vblock: Option<usize> = None;
-        let mut victim_value: f64 = 0.0;
-
-        'cands: for (vblock, leaf) in &leaves {
-            // A single re-scan over all candidates can itself be slow on a large
-            // model (per candidate it walks every constraint body); poll the
-            // deadline here too so one outer iteration cannot overrun unbounded.
+        let mut victim: Option<(usize, usize, f64)> = None;
+        while let Some(p) = queue.pop_first() {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
-                    break 'cands;
+                    break 'outer;
                 }
             }
-            // Skip variables already pinned (lb == ub).
-            let lb = out.variables[*vblock].lb[0];
-            let ub = out.variables[*vblock].ub[0];
+            let (vblock, leaf) = leaves[p];
+            // Pinned (lb == ub) is permanent.
+            let lb = out.variables[vblock].lb[0];
+            let ub = out.variables[vblock].ub[0];
             if lb == ub {
                 continue;
             }
-
-            // Count constraint appearances of `leaf`.
-            let mut containing: Vec<usize> = Vec::new();
-            for (ci, c) in out.constraints.iter().enumerate() {
-                if expr_contains_leaf(&out.arena, c.body, *leaf) {
-                    containing.push(ci);
-                    if containing.len() > 1 {
-                        continue 'cands;
-                    }
-                }
-            }
-            if containing.len() != 1 {
+            // Count 0 is permanent; count > 1 is re-queued if it falls to 1.
+            if occ.live_count(p) != 1 {
                 continue;
             }
-            let ci = containing[0];
+            let ci = occ.sole_constraint(p);
             if out.constraints[ci].sense != ConstraintSense::Eq {
                 continue;
             }
@@ -183,7 +175,7 @@ pub fn eliminate_variables_until(
             let mut leaf_count = 0usize;
             let mut other_var_terms = false;
             for m in &poly.monomials {
-                let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == *leaf);
+                let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == leaf);
                 if touches_leaf {
                     if m.factors.len() == 1 && m.factors[0].1 == 1 {
                         coeff += m.coeff;
@@ -214,29 +206,31 @@ pub fn eliminate_variables_until(
                 continue;
             }
 
-            victim_ci = Some(ci);
-            victim_vblock = Some(*vblock);
-            victim_value = crate::numeric::clamp_ordered(value, lb, ub);
+            victim = Some((ci, vblock, crate::numeric::clamp_ordered(value, lb, ub)));
             break;
         }
 
-        match (victim_ci, victim_vblock) {
-            (Some(ci), Some(vb)) => {
-                out.variables[vb].lb[0] = victim_value;
-                out.variables[vb].ub[0] = victim_value;
-                out.constraints.remove(ci);
+        match victim {
+            Some((ci, vb, value)) => {
+                out.variables[vb].lb[0] = value;
+                out.variables[vb].ub[0] = value;
+                occ.remove(ci, &mut queue);
                 stats.variables_fixed += 1;
                 stats.constraints_removed += 1;
             }
-            _ => break,
-        }
-
-        // Defensive guard against accidental non-termination.
-        if stats.variables_fixed == n_before {
-            break;
+            None => break,
         }
     }
 
+    // Drop the eliminated equalities, keeping the survivors' order.
+    if stats.constraints_removed > 0 {
+        let mut ci = 0usize;
+        out.constraints.retain(|_| {
+            let keep = !occ.is_removed(ci);
+            ci += 1;
+            keep
+        });
+    }
     (out, stats)
 }
 
@@ -268,39 +262,6 @@ fn scalar_continuous_var_leaves(model: &ModelRepr) -> Vec<(usize, ExprId)> {
         }
     }
     out
-}
-
-/// True if `target` appears in the arena DAG rooted at `root`.
-fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<ExprId> = vec![root];
-    while let Some(id) = stack.pop() {
-        if id == target {
-            return true;
-        }
-        if !visited.insert(id.0) {
-            continue;
-        }
-        match arena.get(id) {
-            ExprNode::Constant(_)
-            | ExprNode::ConstantArray(_, _)
-            | ExprNode::Parameter { .. }
-            | ExprNode::Variable { .. } => {}
-            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
-                stack.push(*operand);
-            }
-            ExprNode::FunctionCall { args, .. } => {
-                stack.extend(args.iter().copied());
-            }
-            ExprNode::Index { base, .. } => stack.push(*base),
-            ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
-        }
-    }
-    false
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -692,5 +653,212 @@ mod tests {
         assert_eq!(out.constraints.len(), 0);
         assert_eq!(out.variables[0].lb[0], 1.5);
         assert_eq!(out.variables[1].ub[0], 2.5);
+    }
+}
+
+/// Differential test against the literal restart-from-the-top scan this pass
+/// used before the occurrence index (#2387): same model, same stats, on random
+/// models built to exercise chains of singletons.
+#[cfg(test)]
+mod literal_scan_equivalence {
+    use super::*;
+    use crate::expr::ExprArena;
+    use crate::presolve::leaf_occurrence::testgen::{fingerprint, random_model, Lcg};
+
+    /// Verbatim copy of the pass as of main d778c821f.
+    fn literal_reference(
+        model: &ModelRepr,
+        deadline: Option<Instant>,
+    ) -> (ModelRepr, EliminationStats) {
+        let mut out = model.clone();
+        let mut stats = EliminationStats::default();
+
+        // Iterate to a fixed point. Each pass may expose new fixings (e.g.
+        // when a previous fix made another constraint singleton).
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    break;
+                }
+            }
+            let n_before = stats.variables_fixed;
+
+            // For each candidate variable, find its unique scalar leaf id
+            // and run the elimination check. We rebuild the leaf map each
+            // outer iteration because constraint indices may have shifted.
+            let leaves = scalar_continuous_var_leaves(&out);
+            stats.candidates_examined += leaves.len();
+
+            let mut victim_ci: Option<usize> = None;
+            let mut victim_vblock: Option<usize> = None;
+            let mut victim_value: f64 = 0.0;
+
+            'cands: for (vblock, leaf) in &leaves {
+                // A single re-scan over all candidates can itself be slow on a large
+                // model (per candidate it walks every constraint body); poll the
+                // deadline here too so one outer iteration cannot overrun unbounded.
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        break 'cands;
+                    }
+                }
+                // Skip variables already pinned (lb == ub).
+                let lb = out.variables[*vblock].lb[0];
+                let ub = out.variables[*vblock].ub[0];
+                if lb == ub {
+                    continue;
+                }
+
+                // Count constraint appearances of `leaf`.
+                let mut containing: Vec<usize> = Vec::new();
+                for (ci, c) in out.constraints.iter().enumerate() {
+                    if expr_contains_leaf(&out.arena, c.body, *leaf) {
+                        containing.push(ci);
+                        if containing.len() > 1 {
+                            continue 'cands;
+                        }
+                    }
+                }
+                if containing.len() != 1 {
+                    continue;
+                }
+                let ci = containing[0];
+                if out.constraints[ci].sense != ConstraintSense::Eq {
+                    continue;
+                }
+
+                // The body must be polynomial, with a single linear
+                // monomial in `leaf` and only constant terms otherwise.
+                let body = out.constraints[ci].body;
+                let poly = match try_polynomial(&out.arena, body) {
+                    Some(p) => p,
+                    None => continue,
+                };
+
+                let mut coeff = 0.0;
+                let mut leaf_count = 0usize;
+                let mut other_var_terms = false;
+                for m in &poly.monomials {
+                    let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == *leaf);
+                    if touches_leaf {
+                        if m.factors.len() == 1 && m.factors[0].1 == 1 {
+                            coeff += m.coeff;
+                            leaf_count += 1;
+                        } else {
+                            // Non-linear in v (e.g. v^2 or v*other). Out of scope.
+                            other_var_terms = true;
+                            break;
+                        }
+                    } else {
+                        // Term in other variables — out of scope for v0.
+                        other_var_terms = true;
+                        break;
+                    }
+                }
+                // `value` divides the row's residual, round-off included, by `coeff`; a
+                // noise coefficient turns that round-off into the fixed value (#2362).
+                if other_var_terms || leaf_count == 0 || coeff.abs() <= SMALL_MATRIX_VALUE {
+                    continue;
+                }
+
+                let value = (out.constraints[ci].rhs - poly.constant) / coeff;
+                if !value.is_finite() {
+                    continue;
+                }
+                // Conservative bound check — leave infeasibility for FBBT.
+                if value < lb - 1e-12 || value > ub + 1e-12 {
+                    continue;
+                }
+
+                victim_ci = Some(ci);
+                victim_vblock = Some(*vblock);
+                victim_value = crate::numeric::clamp_ordered(value, lb, ub);
+                break;
+            }
+
+            match (victim_ci, victim_vblock) {
+                (Some(ci), Some(vb)) => {
+                    out.variables[vb].lb[0] = victim_value;
+                    out.variables[vb].ub[0] = victim_value;
+                    out.constraints.remove(ci);
+                    stats.variables_fixed += 1;
+                    stats.constraints_removed += 1;
+                }
+                _ => break,
+            }
+
+            // Defensive guard against accidental non-termination.
+            if stats.variables_fixed == n_before {
+                break;
+            }
+        }
+
+        (out, stats)
+    }
+
+    fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<ExprId> = vec![root];
+        while let Some(id) = stack.pop() {
+            if id == target {
+                return true;
+            }
+            if !visited.insert(id.0) {
+                continue;
+            }
+            match arena.get(id) {
+                ExprNode::Constant(_)
+                | ExprNode::ConstantArray(_, _)
+                | ExprNode::Parameter { .. }
+                | ExprNode::Variable { .. } => {}
+                ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+                ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
+                    stack.push(*operand);
+                }
+                ExprNode::FunctionCall { args, .. } => {
+                    stack.extend(args.iter().copied());
+                }
+                ExprNode::Index { base, .. } => stack.push(*base),
+                ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn matches_the_literal_scan_on_random_models() {
+        let mut compared = 0usize;
+        let mut acted = 0usize;
+        for seed in 0..2000u64 {
+            let mut rng = Lcg::new(seed);
+            let n = 2 + (seed as usize % 14);
+            let m = 1 + (seed as usize * 7 % 18);
+            let model = random_model(&mut rng, n, m);
+            let (want, want_s) = literal_reference(&model, None);
+            let (got, got_s) = eliminate_variables_until(&model, None);
+            assert_eq!(fingerprint(&got), fingerprint(&want), "seed {seed}: model");
+            assert_eq!(got_s.variables_fixed, want_s.variables_fixed, "seed {seed}");
+            assert_eq!(
+                got_s.constraints_removed, want_s.constraints_removed,
+                "seed {seed}"
+            );
+            assert_eq!(
+                got_s.candidates_examined, want_s.candidates_examined,
+                "seed {seed}"
+            );
+            compared += 1;
+            if want_s.constraints_removed > 1 {
+                acted += 1;
+            }
+        }
+        assert_eq!(compared, 2000);
+        // The comparison must cover multi-step chains, not just no-ops.
+        assert!(
+            acted >= 30,
+            "only {acted} models had a chain of >1 removals"
+        );
     }
 }

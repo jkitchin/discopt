@@ -486,11 +486,22 @@ class MIPNLPCutRecord:
         cols = np.array(cols, dtype=np.intp, copy=True)
         vals = np.array(vals, dtype=np.float64, copy=True)
         rhs_float = float(rhs)
-        point = (
-            None
-            if supporting_point is None
-            else np.array(supporting_point, dtype=np.float64, copy=True).reshape(-1)
-        )
+        if supporting_point is None:
+            point = None
+        elif (
+            isinstance(supporting_point, np.ndarray)
+            and supporting_point.dtype == np.float64
+            and supporting_point.ndim == 1
+            and not supporting_point.flags.writeable
+            and supporting_point.flags.owndata
+        ):
+            # #2387: a frozen point (``_frozen_point``) is shared by every row
+            # linearized at it. The copy below existed so a caller mutating its
+            # array afterwards could not rewrite the record; an array that owns its
+            # read-only buffer has no writable view to do that through.
+            point = supporting_point
+        else:
+            point = np.array(supporting_point, dtype=np.float64, copy=True).reshape(-1)
         if violation is not None:
             violation_float: Optional[float] = float(violation)
         elif point is None or point.size != width:
@@ -3848,6 +3859,26 @@ def _convex_fallback_box(evaluator) -> Optional[tuple[np.ndarray, np.ndarray]]:
     return np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
 
 
+def _frozen_point(x) -> np.ndarray:
+    """A read-only float64 copy of ``x``, for many cut records to share (#2387).
+
+    :meth:`MIPNLPCutRecord.from_row` stores a read-only point as given instead of
+    copying it, so one linearization point costs one copy, not one per row.
+    """
+    out = np.array(np.ravel(x), dtype=np.float64)  # a copy that owns its data
+    out.setflags(write=False)
+    return out
+
+
+def _report_nonzeros(report) -> tuple:
+    """Per-cut nonzero columns from an OA report, or ``None`` per cut when the
+    generator read the Jacobian densely (#2387)."""
+    nonzeros = getattr(report, "nonzeros", ())
+    if len(nonzeros) == len(report.cuts):
+        return nonzeros
+    return (None,) * len(report.cuts)
+
+
 def _add_oa_cuts(
     evaluator,
     x_star,
@@ -3902,7 +3933,15 @@ def _add_oa_cuts(
             convex_mask=constraint_convex_mask,
             rows=rows,
         )
-        emitted = [(k, cut, x_star) for k, cut in zip(report.rows, report.cuts, strict=True)]
+        # #2387: every row linearized at one point shares one read-only copy of it
+        # (the provenance ledger used to copy the full-width point once per row),
+        # and a row whose nonzeros the report read off the sparse Jacobian is
+        # stored from them rather than rediscovered by scanning ``n`` columns.
+        support_x = _frozen_point(x_star)
+        emitted = [
+            (k, cut, support_x, nz)
+            for k, cut, nz in zip(report.rows, report.cuts, _report_nonzeros(report), strict=True)
+        ]
         # #1491: a CONVEX row with no tangent at x_star (infinite slope) gets the
         # tangents at a fan of points pulled into the box instead -- each a global
         # underestimator over the box because the row is convex there. Rows skipped
@@ -3925,14 +3964,20 @@ def _add_oa_cuts(
                     convex_mask=constraint_convex_mask,
                     rows=sorted(refused),
                 )
+                support_p = _frozen_point(p)
                 emitted.extend(
-                    (k, cut, p) for k, cut in zip(fan.rows, fan.cuts, strict=True) if k in refused
+                    (k, cut, support_p, nz)
+                    for k, cut, nz in zip(fan.rows, fan.cuts, _report_nonzeros(fan), strict=True)
+                    if k in refused
                 )
-        for constraint_id, cut, support in emitted:
-            coeffs = cut.coeffs.copy()
+        for constraint_id, cut, support, nz in emitted:
+            # Read only below: a row is stored through ``_SparseRow`` (a copy of its
+            # nonzeros), and ``-coeffs`` and the perspective rewrite are new arrays.
+            coeffs = cut.coeffs
             # Filter degenerate cuts
             if np.linalg.norm(coeffs) < 1e-12:
                 continue
+            row = coeffs if nz is None else _SparseRow(nz, coeffs[nz], coeffs.size)
 
             sense = cut.sense
             original_sense = sense
@@ -3946,13 +3991,13 @@ def _add_oa_cuts(
             )
 
             if sense == "<=":
-                coeffs, row_rhs = _apply_perspective_row_cut(
+                cut_coeffs, row_rhs = _apply_perspective_row_cut(
                     evaluator, constraint_id, coeffs, cut.rhs, support, n_vars
                 )
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
-                    coeffs,
+                    row if cut_coeffs is coeffs else cut_coeffs,
                     row_rhs,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
@@ -3965,7 +4010,7 @@ def _add_oa_cuts(
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
-                    -coeffs,
+                    -row,
                     -cut.rhs,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
@@ -3979,7 +4024,7 @@ def _add_oa_cuts(
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
-                    coeffs,
+                    row,
                     cut.rhs,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
@@ -3991,7 +4036,7 @@ def _add_oa_cuts(
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
-                    -coeffs,
+                    -row,
                     -cut.rhs,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
@@ -5611,24 +5656,83 @@ def _round_single_integer_cut(row, rhs: float, integrality) -> tuple:
     """
     r = np.asarray(row, dtype=np.float64)
     nz = np.flatnonzero(r)
-    if nz.size != 1:
+    cols, vals, new_rhs = _round_single_integer_entries(nz, r[nz], rhs, integrality)
+    if cols is nz:  # not a single-integer bound: unchanged
         return row, rhs
-    j = int(nz[0])
+    out = np.zeros_like(r)
+    out[cols] = vals
+    return out, new_rhs
+
+
+def _round_single_integer_entries(
+    cols: np.ndarray, vals: np.ndarray, rhs: float, integrality
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """:func:`_round_single_integer_cut` on a row given as ``(columns, values)``.
+
+    Same verdict and same numbers as the dense function on the scattered row: the
+    lone nonzero is found among the entries (an explicit zero entry is not a
+    nonzero there either), and a rounded row is that column with coefficient
+    ``+-1`` (#2387).
+    """
+    nz = np.flatnonzero(vals)
+    if nz.size != 1:
+        return cols, vals, rhs
+    j = int(cols[nz[0]])
     integ = np.asarray(integrality)
     if j >= integ.size or not integ[j]:
-        return row, rhs
-    a = float(r[j])
+        return cols, vals, rhs
+    a = float(vals[nz[0]])
     q = rhs / a
     noise = 1e-9 * max(1.0, abs(q))
     if not math.isfinite(q) or noise >= 0.5:
         # Too large to round exactly (see ``_round_single_integer_rows``).
-        return row, rhs
-    out = np.zeros_like(r)
+        return cols, vals, rhs
+    one_col = np.array([j], dtype=np.intp)
     if a > 0.0:
-        out[j] = 1.0
-        return out, float(math.floor(q + noise))
-    out[j] = -1.0
-    return out, -float(math.ceil(q - noise))
+        return one_col, np.array([1.0]), float(math.floor(q + noise))
+    return one_col, np.array([-1.0]), -float(math.ceil(q - noise))
+
+
+#: Rows whose sparse violation test fell inside the round-off margin and were
+#: re-tested dense (:func:`_sparse_row_exceeds`). A diagnostic, read by tests.
+_SPARSE_ROW_DENSE_RETESTS = [0]
+
+
+def _sparse_row_exceeds(
+    cols: np.ndarray,
+    vals: np.ndarray,
+    x: np.ndarray,
+    threshold: float,
+    n: int,
+    *,
+    x_finite: bool,
+) -> bool:
+    """``np.dot(dense_row, x) > threshold`` for the row scattered from ``(cols, vals)``,
+    with the same answer, at the cost of the nonzeros (#2387).
+
+    A sparse sum adds in a different order from BLAS's dense dot, so the two can
+    differ in the last bits. Both are within ``gamma_n * S`` of the exact value
+    (Higham, *Accuracy and Stability*, eq. 3.5, with ``S = sum |a_i x_i|`` and
+    ``gamma_n ~ n u``), so they agree on the comparison unless the sparse value
+    lies within ``2 gamma_n S`` of the threshold. There, and whenever ``x`` has a
+    non-finite entry (the dense dot turns ``0 * inf`` into NaN; the sparse one never
+    sees it), the dense test is run as it always was. ``x_finite`` is
+    ``np.isfinite(x).all()``, taken once by the caller for all its rows.
+    """
+    if vals.size and x_finite:
+        prods = vals * x[cols]
+        s = float(np.sum(prods))
+        scale = float(np.sum(np.abs(prods)))
+        if math.isfinite(s) and math.isfinite(scale) and math.isfinite(threshold):
+            margin = 4.0 * (n + 2) * np.finfo(np.float64).eps * scale
+            if s - margin > threshold:
+                return True
+            if s + margin <= threshold:
+                return False
+    _SPARSE_ROW_DENSE_RETESTS[0] += 1
+    row = np.zeros(n, dtype=np.float64)
+    row[cols] = vals
+    return bool(float(np.dot(row, x)) > threshold)
 
 
 def _published_integral(
@@ -7171,26 +7275,6 @@ def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     )
 
 
-def _format_lazy_master_cut(
-    row,
-    *,
-    n_vars: int,
-    master: _MasterMILPData,
-    relaxable: bool,
-) -> np.ndarray:
-    """Extend an OA cut row to the active master layout for Gurobi cbLazy."""
-    return _stored_row_to_master_layout(
-        row,
-        n_vars=n_vars,
-        n_master=len(master.c),
-        use_objective_epigraph=master.use_objective_epigraph,
-        slack_index=master.slack_index,
-        relaxable=relaxable,
-        integer_binary_expansion=master.integer_binary_expansion,
-        integer_binary_start=master.integer_binary_start,
-    )
-
-
 def solve_lp_nlp_bb(
     model: Model,
     time_limit: float = 3600.0,
@@ -7905,24 +7989,38 @@ def solve_lp_nlp_bb(
         start: int, master_x: np.ndarray, *, at_incumbent: bool = False
     ) -> list[tuple[np.ndarray, float]]:
         rows: list[tuple[np.ndarray, float]] = list(collect_new_perspective_rows(master_x))
+        n_master = len(master.c)
+        master_x = np.asarray(master_x, dtype=np.float64)
+        x_finite = bool(np.isfinite(master_x).all())
         for idx in range(start, len(oa_A_rows)):
             relaxable = bool(oa_cut_relaxable[idx]) if idx < len(oa_cut_relaxable) else True
-            row = _format_lazy_master_cut(
+            # #2387: judged on the row's nonzeros, and only a returned row is made
+            # dense. Every stored row used to be scattered into a master-width
+            # vector first -- 354,000 of them in one squfl030-150persp solve, ~8 s
+            # of a 77 s solve -- to keep the few hundred the point violates.
+            cols, vals = _master_row_entries(
                 oa_A_rows[idx],
                 n_vars=n_vars,
-                master=master,
+                n_master=n_master,
+                use_objective_epigraph=master.use_objective_epigraph,
+                slack_index=master.slack_index,
                 relaxable=relaxable,
+                integer_binary_expansion=master.integer_binary_expansion,
+                integer_binary_start=master.integer_binary_start,
             )
             rhs = float(oa_b_rows[idx])
-            row, rhs = _round_single_integer_cut(row, rhs, master.integrality)
+            cols, vals, rhs = _round_single_integer_entries(cols, vals, rhs, master.integrality)
             # #1658: the violation is judged per unit of the row's largest
             # coefficient when that is below 1 (a row scaled by 1e-5 has its
             # violation scaled by 1e-5 too); rows of norm >= 1 are tested exactly
             # as before. Measured on flay03m with rows scaled by 10^U(-6,6): an
             # OA cut violated by 1.2e-2 per unit coefficient read 6.6e-7 raw, was
             # not returned, and the master point was accepted 3.3e-4 short.
-            row_norm = float(np.max(np.abs(row))) if row.size else 0.0
-            if float(np.dot(row, master_x)) > rhs + 1e-6 * min(1.0, row_norm):
+            row_norm = float(np.max(np.abs(vals))) if vals.size else 0.0
+            threshold = rhs + 1e-6 * min(1.0, row_norm)
+            if _sparse_row_exceeds(cols, vals, master_x, threshold, n_master, x_finite=x_finite):
+                row = np.zeros(n_master, dtype=np.float64)
+                row[cols] = vals
                 rows.append((row, rhs))
         # #2021 §3: at an incumbent a returned row REJECTS the point and rebuilds
         # the HiGHS tree. A split-row epigraph row can be violated through its
