@@ -97,3 +97,44 @@ def test_caller_can_lower_the_unassigned_report(caplog):
     reports = [r for r in caplog.records if "could not assign" in r.getMessage()]
     assert reports, "the probe must see the report it checks the level of"
     assert all(r.levelno == logging.DEBUG for r in reports)
+
+
+def test_nlp_tolerance_head_is_not_reported_as_unassigned(caplog, monkeypatch):
+    """#2417 review: an NLP-sourced start is feasible to ~1e-12, not exactly 0.
+
+    Measured on POUNCE gh#776's flash drum: operands at ~2.6e-12 left every block
+    with a 1e-11 residual, which the exact-zero test reported as 34 of 36 selectors
+    unassigned although the point then passed the gate and was injected. A block
+    within the gate's tolerance is repaired: no WARNING, and no further search.
+    """
+    import discopt._relax.primal_heuristics as ph
+
+    n = 18
+    m, head = _pairs_model(n)
+    head = head.copy()
+    head[head == 0.0] = 2.6e-12
+    head[n:] = 1.0 - head[:n]
+    calls = [0]
+    real = ph.row_violations
+
+    def counting(*a, **k):
+        calls[0] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(ph, "row_violations", counting)
+    with caplog.at_level(logging.WARNING, logger="discopt.warm_start"):
+        full = complete_initial_point(m, head)
+    monkeypatch.setattr(ph, "row_violations", real)
+    assert full is not None
+    viol = real(make_evaluator(m), full)
+    assert viol.size > 0
+    assert float(viol.max()) < 1e-9  # the selectors the point implies, not a near miss
+    assert float(viol.max()) > 0.0  # the probe really carries an NLP-size residual
+    assert not [r for r in caplog.records if "could not assign" in r.getMessage()]
+    _, exact_head = _pairs_model(n)
+    calls_near = calls[0]
+    calls[0] = 0
+    monkeypatch.setattr(ph, "row_violations", counting)
+    complete_initial_point(_pairs_model(n)[0], exact_head)
+    monkeypatch.setattr(ph, "row_violations", real)
+    assert calls_near == calls[0] > 0  # solved blocks stop searching

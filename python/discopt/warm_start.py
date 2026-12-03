@@ -413,6 +413,13 @@ _MAX_REPAIR_MOVES = 32
 #: evaluation tests one candidate in EVERY block at once (#2417), so this bounds
 #: rounds times the largest block's neighbourhood, independent of the block count.
 _MAX_REPAIR_EVALS = 512
+#: A block counts as repaired once its worst row is violated by at most this much.
+#: It is the absolute tolerance of the injection gate
+#: (``solver._check_constraint_feasibility``, ``tol=1e-4``), which decides the
+#: point's fate anyway. Requiring exact zero (#2417 review) reported NLP-sourced
+#: starts, feasible to ~1e-12, as failed assignments and kept searching blocks that
+#: were already as feasible as the head allows.
+_REPAIR_FEAS_TOL = 1e-4
 
 
 def _flat_size(model: Model) -> int:
@@ -732,7 +739,17 @@ class _RepairBlock:
     the violation summed over ``rows`` there, ``tabu`` the column moved last.
     """
 
-    __slots__ = ("cols", "rows", "candidates", "cur", "best", "best_viol", "tabu", "moves")
+    __slots__ = (
+        "cols",
+        "rows",
+        "candidates",
+        "cur",
+        "best",
+        "best_viol",
+        "best_max",
+        "tabu",
+        "moves",
+    )
 
     def __init__(
         self,
@@ -748,11 +765,16 @@ class _RepairBlock:
         self.cur = {j: float(x[j]) for j in cols}
         self.best = dict(self.cur)
         self.best_viol = float(np.sum(start_v[rows])) if rows.size else 0.0
+        self.best_max = float(np.max(start_v[rows])) if rows.size else 0.0
         self.tabu = -1
         self.moves = 0
 
+    def resolved(self) -> bool:
+        """Every row of the block is within the injection gate's tolerance."""
+        return self.best_max <= _REPAIR_FEAS_TOL
+
     def active(self) -> bool:
-        return bool(self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES)
+        return not self.resolved() and self.moves < _MAX_REPAIR_MOVES
 
     def neighbours(self) -> list[tuple[int, float]]:
         """Every single-column change except undoing the last move."""
@@ -849,6 +871,7 @@ def _repair_discrete(
             break
         best_move: list = [None] * len(live)
         best_move_viol = [np.inf] * len(live)
+        best_move_max = [np.inf] * len(live)
         for t in range(width):
             if budget[0] <= 0:
                 break
@@ -860,9 +883,11 @@ def _repair_discrete(
             row_v = violations(trial)
             for k, (b, nb) in enumerate(zip(live, nbrs)):
                 if t < len(nb):
-                    tv = float(np.sum(row_v[b.rows])) if b.rows.size else 0.0
+                    bv = row_v[b.rows]
+                    tv = float(np.sum(bv)) if bv.size else 0.0
                     if tv < best_move_viol[k]:
                         best_move_viol[k], best_move[k] = tv, nb[t]
+                        best_move_max[k] = float(np.max(bv)) if bv.size else 0.0
         for k, b in enumerate(live):
             if best_move[k] is None:
                 b.moves = _MAX_REPAIR_MOVES  # nothing left to try in this block
@@ -874,23 +899,25 @@ def _repair_discrete(
             b.moves += 1
             if best_move_viol[k] < b.best_viol:
                 b.best, b.best_viol = dict(b.cur), best_move_viol[k]
+                b.best_max = best_move_max[k]
 
     out = x.copy()
     for b in work:
         for j, c in b.best.items():
             out[j] = c
 
-    unresolved = [b for b in work if b.best_viol > 0.0]
+    unresolved = [b for b in work if not b.resolved()]
     if unresolved or oversized:
         logger.log(
             report_level,
             "warm start: could not assign %d of %d reform-added discrete column(s) "
-            "consistently with the given point (%d block(s) left with residual "
-            "violation %.3g; %d block(s) over the %d-column search limit left "
-            "unrepaired; evaluation budget %s).",
+            "consistently with the given point (%d block(s) left with a row violated "
+            "by more than %.0e, total residual %.3g; %d block(s) over the %d-column "
+            "search limit left unrepaired; evaluation budget %s).",
             sum(len(b.cols) for b in unresolved) + sum(len(b.cols) for b in oversized),
             len(cols),
             len(unresolved),
+            _REPAIR_FEAS_TOL,
             sum(b.best_viol for b in unresolved),
             len(oversized),
             _MAX_REPAIRED_DISCRETE,
