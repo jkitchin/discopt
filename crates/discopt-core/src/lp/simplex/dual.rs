@@ -147,6 +147,35 @@ pub(super) fn refac_interval_default() -> usize {
     })
 }
 
+/// `DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`: recompute `x_B` and the reduced costs
+/// exactly only where the dual loop refactorizes (and at its other anchors: the
+/// optimality confirmation, the unstable-pivot and pivot-trouble recoveries), not
+/// also every 32 pivots in between. HiGHS recomputes the primal and dual values at
+/// each `reinvert` and nowhere else. Default **off** (the 32-pivot refresh), `1`
+/// on; anything else is refused. Path-changing: the incremental values between
+/// refactorizations drift for up to `refac_interval` pivots instead of 32, so the
+/// choices made on them can differ. Optimality is still declared only on an exact
+/// recompute. Measured 2026-12-03 on neos-799711's LP relaxation: 1,863 refreshes
+/// at 2.6 ms, half of them the periodic ones. Read once per process.
+pub(super) fn dual_refresh_at_refactor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR").unwrap_or_default();
+        parse_refresh_at_refactor(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_refresh_at_refactor(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" | "0" => Ok(false),
+        "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR={t:?}: use 1 (refresh only at \
+             refactorization) or 0 / unset (also every 32 pivots)."
+        )),
+    }
+}
+
 /// The parse table behind [`refac_interval_default`]. Unrecognized input is
 /// refused rather than defaulted, for the reason on [`parse_stall_patience`]: an
 /// A/B arm whose value silently reads as the default makes the harness measure one
@@ -2887,7 +2916,11 @@ impl<'a> PreparedDual<'a> {
         // Iterations since the last exact refresh; bound roundoff in the rank-1
         // updates by refreshing at least this often (still far cheaper than the
         // per-iteration full recompute it replaces).
-        const REFRESH: usize = 32;
+        let refresh = if dual_refresh_at_refactor() {
+            usize::MAX
+        } else {
+            32
+        };
         let mut since_refresh = 0usize;
 
         let mut updates = 0usize;
@@ -3090,7 +3123,7 @@ impl<'a> PreparedDual<'a> {
                 return None;
             }
             // Periodic exact refresh to bound increment roundoff.
-            if since_refresh >= REFRESH {
+            if since_refresh >= refresh {
                 let _t_refresh = crate::profile::Timer::new(crate::profile::Phase::DualRefresh);
                 xb = tagged(
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
@@ -5259,6 +5292,16 @@ mod tests {
     /// byte-identical to the previous engine; anything unparseable must be refused
     /// rather than silently read as that default, which would make an A/B harness
     /// measure the baseline twice and report "no difference".
+    #[test]
+    fn refresh_at_refactor_parses_or_refuses() {
+        assert_eq!(parse_refresh_at_refactor(""), Ok(false));
+        assert_eq!(parse_refresh_at_refactor("0"), Ok(false));
+        assert_eq!(parse_refresh_at_refactor(" 1 "), Ok(true));
+        for bad in ["yes", "2", "on"] {
+            assert!(parse_refresh_at_refactor(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn refac_interval_parses_or_refuses() {
         let mut checked = 0;
