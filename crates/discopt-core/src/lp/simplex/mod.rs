@@ -182,7 +182,7 @@ pub struct SimplexOptions {
     /// `dual::perturb_primal_cleanup_enabled` for why).
     pub perturb_primal_cleanup: bool,
     /// Dual steepest-edge pricing in the dual loop when the start basis gives exact
-    /// weights for free (`DISCOPT_LP_DUAL_DSE`, default OFF; see `dual::run_dual`).
+    /// weights for free (`DISCOPT_LP_DUAL_DSE`, default `choose`; see `dual::run_dual`).
     pub dual_dse: bool,
     /// With `dual_dse`, switch to Devex for the rest of the solve when DSE stops paying
     /// for itself, as HiGHS's default `choose` strategy (`DISCOPT_LP_DUAL_DSE=choose`;
@@ -191,6 +191,10 @@ pub struct SimplexOptions {
     /// With `dual_dse`, a start that is not all-logical gets exact DSE weights (one
     /// BTRAN per row) unless it is near optimal, as HiGHS (`DISCOPT_LP_DUAL_DSE_EXACT_START`).
     pub dual_dse_exact_start: bool,
+    /// With `dual_dse_exact_start`, reuse the final DSE weights of an earlier solve whose
+    /// basis matrix is identical to this start's instead of recomputing them
+    /// (`DISCOPT_LP_DUAL_DSE_CARRY`; see `dual::DseCarry`).
+    pub dual_dse_carry: bool,
     /// Consecutive degenerate dual pivots after which a **stalled** warm re-solve
     /// is abandoned for the cold solve; `0` disables the bail (#1013).
     ///
@@ -377,6 +381,7 @@ impl Default for SimplexOptions {
             dual_dse: dual::dual_dse_enabled(),
             dual_dse_devex_switch: dual::dual_dse_switch_enabled(),
             dual_dse_exact_start: dual::dual_dse_exact_start_enabled(),
+            dual_dse_carry: dual::dual_dse_carry_enabled(),
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),

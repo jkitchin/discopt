@@ -664,6 +664,11 @@ counters!(
     PrimalPivotTroubleRefactors,
     DualPivotTroubleRefactors,
     DualDseNearOptimalDevex,
+    // `DISCOPT_LP_DUAL_DSE_CARRY`: exact-weight starts that reused a previous solve's
+    // final weights (same basis matrix), starts that found none, and weight sets stored.
+    DualDseCarryHits,
+    DualDseCarryMisses,
+    DualDseCarryStores,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.

@@ -9,7 +9,9 @@ which leaves the domain unchanged; the child LP returned the same vertex and the
 dive repeated the decision to depth 976,896, ending on the 1M-node cap uncertified
 (HiGHS: 2 nodes). HiGHS's ``resolveLp`` clamps each value to the column's LP bounds
 before the test, and so does the search now. Before the fix this test ends on its
-node cap; after it, the search certifies in about 14k nodes.
+node cap; after it, the search certifies (about 14k nodes when this test was
+written; 115k measured 2026-12-02 on the current search, 114,982 on Devex pricing
+and 115,666 on DSE).
 """
 
 import numpy as np
@@ -341,8 +343,9 @@ def test_branching_on_a_value_past_its_bound_terminates():
         bounds=[(0.0, np.inf)] * n,
         integrality=np.array(INTEGRALITY),
         gap_tolerance=GAP,
-        # Deterministic work cap, well above the ~14k nodes the fixed search needs;
-        # the unfixed search spends it all on one repeated decision.
+        # Deterministic work cap, above the ~115k nodes the fixed search needs (see
+        # the module docstring); the unfixed search spends it all on one repeated
+        # decision.
         max_nodes=200_000,
         time_limit=120.0,  # backstop only
     )
