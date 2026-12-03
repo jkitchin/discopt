@@ -3340,6 +3340,89 @@ def _kernel_multilinear_split_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_MULTILINEAR_SPLIT", default=True)
 
 
+def _kernel_clamp_slabs_enabled() -> bool:
+    """#2422: ``DISCOPT_KERNEL_CLAMP_SLABS`` (default OFF until its section 5 panel).
+
+    When the kernel producer declines a box with an infinite original bound, run the
+    kernel on the box clamped at ``+-1e3`` and accept the run only when every slab
+    outside the clamp has a rigorous relaxation floor at or above the kernel's own
+    dual bound (``_relax/clamp_slabs.py`` has the cover argument). Bound-changing
+    route switch: it moves a model from the Python tree to the kernel. Entry
+    measurement (``docs/dev/performance-plan.md`` section 123): of the 50 open-box
+    declines of #2422, every slab of ``elf`` prunes by one root LP each (27 LPs,
+    0.2 s), and the kernel certifies ``elf`` on the clamped box in 6.2 s where the
+    default path ends uncertified at 60 s.
+    """
+    return _env_flag("DISCOPT_KERNEL_CLAMP_SLABS", default=False)
+
+
+#: #2422 probe counters for the clamp-and-slab cover (CLAUDE.md section 6):
+#: ``fired`` (an open-box decline reached it), ``no_open_side``,
+#: ``producer_declined`` (the clamped box is declined too), ``slab_lp``,
+#: ``slab_unprovable``, ``slab_deadline``, ``kernel_none``, ``bound_below_slab``
+#: (the kernel's bound rose above a slab floor: run discarded), ``accepted``.
+KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
+
+
+def _try_native_kernel_clamped(model, lb, ub, n_vars, outer_deadline, rerun):
+    """Run the kernel on the clamped box and keep it only under the slab cover (#2422).
+
+    ``rerun(lb_c, ub_c)`` is :func:`_try_native_spatial_kernel` on the clamped box.
+    Returns its :class:`SolveResult` when every slab floor ``L_s`` (internal units)
+    satisfies ``L_s >= b_K``, the kernel's dual bound in the same units: then the
+    original box's minimum is ``>= min(b_K, min_s L_s) = b_K`` and the result holds
+    unchanged. Otherwise ``None`` (the caller runs the Python path).
+    """
+    from discopt._relax.clamp_slabs import (
+        clamped_box,
+        open_sides,
+        relaxation_floor,
+        slab_floor,
+    )
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+    from discopt.modeling.core import objective_sense_sign
+
+    lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
+    ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
+    if not open_sides(lb0, ub0):
+        KERNEL_CLAMP_SLAB_STATS["no_open_side"] += 1
+        return None
+    KERNEL_CLAMP_SLAB_STATS["fired"] += 1
+    lb_c, ub_c = clamped_box(lb0, ub0)
+    if build_spatial_kernel_spec(model, bounds=(lb_c, ub_c), deadline=outer_deadline) is None:
+        KERNEL_CLAMP_SLAB_STATS["producer_declined"] += 1
+        return None
+    # A slab floor below the clamped box's own root floor can never reach the
+    # kernel's bound, which starts there and only rises: stop pricing at the first.
+    screen = relaxation_floor(model, lb_c, ub_c)
+    floor = slab_floor(
+        model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
+    )
+    if floor is None:
+        return None
+    full_lb = np.array(lb, dtype=np.float64)
+    full_ub = np.array(ub, dtype=np.float64)
+    full_lb[:n_vars] = lb_c
+    full_ub[:n_vars] = ub_c
+    res = rerun(full_lb, full_ub)
+    if res is None:
+        KERNEL_CLAMP_SLAB_STATS["kernel_none"] += 1
+        return None
+    sign = objective_sense_sign(model)
+    if res.status == "infeasible":
+        b_k = float("inf")
+    elif res.bound is None or not math.isfinite(float(res.bound)):
+        KERNEL_CLAMP_SLAB_STATS["bound_below_slab"] += 1
+        return None
+    else:
+        b_k = sign * float(res.bound)
+    if not floor >= b_k:
+        KERNEL_CLAMP_SLAB_STATS["bound_below_slab"] += 1
+        return None
+    KERNEL_CLAMP_SLAB_STATS["accepted"] += 1
+    return res
+
+
 def _try_native_spatial_kernel(
     model,
     lb,
@@ -3430,6 +3513,30 @@ def _try_native_spatial_kernel(
     )
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
+        if _kernel_clamp_slabs_enabled():
+            # #2422: retry on the clamped box when the decline is an open box and
+            # every slab outside the clamp is provably no better than the kernel's
+            # bound. The rerun's box is finite, so it cannot recurse further.
+            def _rerun(_lb_c, _ub_c):
+                return _try_native_spatial_kernel(
+                    model,
+                    _lb_c,
+                    _ub_c,
+                    n_vars,
+                    gap_tolerance,
+                    max_nodes,
+                    time_limit,
+                    t_start,
+                    rust_time,
+                    jax_time,
+                    incumbent_time_extension=incumbent_time_extension,
+                    rr_reserve_s=rr_reserve_s,
+                    psd_cuts=psd_cuts,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    source=source,
+                )
+
+            return _try_native_kernel_clamped(model, lb, ub, n_vars, outer_deadline, _rerun)
         return None  # model outside the covered subset -> Python path
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     sign = float(meta["meta_obj_sense_sign"])
