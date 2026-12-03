@@ -1,11 +1,11 @@
 """#2420: univariate atoms other than ``sqrt`` reach the native spatial kernel.
 
-Under ``DISCOPT_KERNEL_UNIVARIATE_ATOMS=1`` the producer turns every ``exp``, ``log``,
-``entropy`` (``dm.xlogx``), ``tanh``, ``sin`` and ``cos`` atom whose argument is an
-affine form over original columns into a ``UniTerm`` (``uni_*`` spec arrays); the Rust
-kernel regenerates the atom's ``_emit_1d`` rows on every node box
+By default (``DISCOPT_KERNEL_UNIVARIATE_ATOMS=0`` opts out) the producer turns every
+``exp``, ``log``, ``entropy`` (``dm.xlogx``), ``tanh``, ``sin`` and ``cos`` atom whose
+argument is an affine form over original columns into a ``UniTerm`` (``uni_*`` spec
+arrays); the Rust kernel regenerates the atom's ``_emit_1d`` rows on every node box
 (``mccormick_patch::univariate_form_rows``, row fixtures in the Rust tests). These tests
-pin the Python side: the flag-off decline and byte-identical specs, the spec layout, the
+pin the Python side: the opt-out's decline and byte-identical specs, the spec layout, the
 root and sub-box node LPs against cold Python builds of the same box, and a certified
 solve against an independently computed optimum.
 """
@@ -86,7 +86,8 @@ def _cold_lp(model):
 
 
 def test_flag_off_declines(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
+    """``=0`` (the opt-out) restores the pre-#2420 decline."""
+    monkeypatch.setenv(FLAG, "0")
     assert sp.build_spatial_kernel_spec(_model()) is None
 
 
@@ -126,7 +127,7 @@ def test_flag_leaves_a_spec_without_these_atoms_unchanged(monkeypatch):
     m.subject_to(z * x >= 0.5)
     m.subject_to(dm.sqrt(x + 1.0) + z <= 3.0)
     m.minimize(-x + 0.2 * z)
-    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv(FLAG, "0")
     off = sp.build_spatial_kernel_spec(m)
     monkeypatch.setenv(FLAG, "1")
     on = sp.build_spatial_kernel_spec(m)

@@ -21,11 +21,11 @@ evaluation requires.
 
 Covered term families: bilinear products, integer-power monomials, affine squares,
 univariate ``sqrt``, negative integer powers of an affine single-column base
-(``(c*x + k)**p``, #2142), and under ``DISCOPT_KERNEL_UNIVARIATE_ATOMS`` ``exp`` /
-``log`` / ``entropy`` / ``tanh`` of an affine form (#2420, ``UniTerm``) — the atoms
-the Rust kernel implements (``EnvTerm``). A
-model using any other lifted family (trilinear / multilinear / ratio / composite
-convex / non-``sqrt`` univariate) returns ``None`` here, and the caller keeps the
+(``(c*x + k)**p``, #2142), and ``exp`` / ``log`` / ``entropy`` / ``tanh`` / ``sin`` /
+``cos`` of an affine form (#2420, ``UniTerm``; ``DISCOPT_KERNEL_UNIVARIATE_ATOMS=0``
+opts out) — the atoms the Rust kernel implements. A model using any other lifted
+family (trilinear / multilinear / ratio / composite convex / another univariate
+atom) returns ``None`` here, and the caller keeps the
 trusted Python path. Soundness: the produced spec drives the same uniform McCormick
 relaxation; the Rust patcher reproduces its envelope rows byte-for-byte (its
 differential fixtures), so the native relaxation is bound-neutral with the build.
@@ -184,8 +184,10 @@ def _univariate_atoms_enabled() -> bool:
     arrays). ``sin``/``cos`` verdicts come from ``mccormick_patch::sinusoid_enclosure``,
     a port of the sound enclosure ``convexity.interval._sinusoid`` (#2190) that
     ``_curv_sin``/``_curv_cos`` read.
-    **Default OFF** pending its §5 panel; with it off every model with such an atom
-    declines, as before, and every spec is byte-identical.
+    **Default ON** since its §5 panel (2026-12-03, ``docs/dev/flag-retirement-audit.md``:
+    120 instances, 0 problems, certified 77 -> 84, none lost). ``=0`` opts out: every
+    model with such an atom then declines to the Python tree, as before #2420, and
+    every other spec is byte-identical either way.
 
     Where the envelope rows live (the issue's first question): ported to Rust, like
     ``sqrt`` and the #2142 powers -- ``mccormick_patch::univariate_form_rows``
@@ -215,7 +217,7 @@ def _univariate_atoms_enabled() -> bool:
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_UNIVARIATE_ATOMS", default=False)
+    return _env_flag("DISCOPT_KERNEL_UNIVARIATE_ATOMS", default=True)
 
 
 #: #2420: ``mccormick_patch::Univariate::code`` -- the kernel's univariate atoms and
