@@ -407,6 +407,46 @@ impl DomIndex {
     }
 }
 
+/// A domination's exchange span (see [`Work::dom_row_ok`]), computed at most once per
+/// pair and only when needed: on the first near-miss row, or, when every row matched,
+/// once at the end for the finite-span requirement. Charged at the larger of the
+/// directional exchange span (the sound bound) and the symmetric `dom_range`: only more
+/// conservative, and it keeps the scale at which 60dfaccbd accepted pairs. Measured
+/// 2026-11-15 on test_1263's portfol_roundlot OA solve: charged at the directional span
+/// alone, a near-duplicate pair (columns 9/14 of the n=17 master) was admitted in the
+/// opposite direction via a relaxation, and the OA run lost its certificate under 4 of
+/// 5 flag configurations (feasible at 60 s). Charged this way, all 5 certify in
+/// 10.4-33.8 s, as at 60dfaccbd.
+///
+/// Deferred because the span reads `col_range`, which sums whole rows: computed on the
+/// first row past the signature screen, as it was until 2026-12-03, it was the pass's
+/// whole cost. Measured on nsrand-ipx (735 x 6,621) and blp-ic98 (717 x 13,640): 1.03e9
+/// and 4.4e8 row entries summed for it, against 1.3e7 and 1.2e7 for the pair tests
+/// themselves, and 4.1 s / 2.7 s of presolve. Same verdict and same relaxations as
+/// computing it at the first row: a pair whose span is infinite is still refused.
+#[derive(Default)]
+struct DomSpan {
+    val: Option<f64>,
+    /// A row past the screen has been accepted without reading the span.
+    needed: bool,
+}
+
+impl DomSpan {
+    /// Computes the span if not yet known; whether it is finite.
+    fn finite(&mut self, w: &Work, (j, sj, k, sk): (usize, f64, usize, f64)) -> bool {
+        let v = *self
+            .val
+            .get_or_insert_with(|| w.dom_exchange_span(j, sj, k, sk).max(w.dom_range(j, k)));
+        // Not `v < INF`: a NaN span was never refused here, and must not start to be.
+        !(v >= INF)
+    }
+
+    /// The pair's final check: false when a matched row needs a span that is infinite.
+    fn settle(&mut self, w: &Work, pair: (usize, f64, usize, f64)) -> bool {
+        !self.needed || self.finite(w, pair)
+    }
+}
+
 /// One row's activity aggregates for the aggregator's implied-free test, with the
 /// effective bounds that test uses (a column's implied bound unless this row is its
 /// source). See [`Work::implied_free_screen`].
@@ -1341,12 +1381,16 @@ impl Work {
             // A noise coefficient (`is_noise`) makes `rhs / a` and every `v / a` huge, and
             // every float above 2^53 is "integral": the row `1e-17 x_s + y = 1` would mark
             // a continuous `x_s` integer and round its bounds (#2362 sweep).
-            !self.is_noise(q, a)
-                && integral(self.up[q] / a)
+            // Cheapest first, same conjunction: `is_noise` sums the whole row, while the
+            // integrality scan usually stops at the row's first continuous column. On
+            // blp-ic98 the aggregator asked this ~41k times over ~1,900-entry equality
+            // rows, 1.3 s of 2.2 s of presolve (measured 2026-12-03).
+            integral(self.up[q] / a)
                 && qi
                     .iter()
                     .zip(qv)
                     .all(|(&k, &v)| k == s || (self.is_int[k] && integral(v / a)))
+                && !self.is_noise(q, a)
         })
     }
 
@@ -1652,7 +1696,7 @@ impl Work {
         alpha: f64,
         beta: f64,
         (j, sj, k, sk): (usize, f64, usize, f64),
-        span: &mut Option<f64>,
+        span: &mut DomSpan,
         relax: &mut Vec<(usize, f64, f64)>,
     ) -> bool {
         /// A tenth of the driver's row acceptance tolerance (`ROW_VERIFY_TOL`).
@@ -1672,23 +1716,6 @@ impl Work {
         if d_up > DomIndex::EPS || d_lo > DomIndex::EPS {
             return false;
         }
-        // Computed once per pair, on the first row past the screen above (exact matches
-        // included, not only near misses), from column ranges that `dominated_pairs`
-        // caches between accepted dominations. Charged at the larger of the
-        // directional exchange span (the sound bound) and the symmetric `dom_range`: only
-        // more conservative, and it keeps the scale at which 60dfaccbd accepted pairs.
-        // Measured 2026-11-15 on test_1263's portfol_roundlot OA solve: charged at the
-        // directional span alone, a near-duplicate pair (columns 9/14 of the n=17 master)
-        // was admitted in the opposite direction via a relaxation, and the OA run lost its
-        // certificate under 4 of 5 flag configurations (feasible at 60 s). Charged this
-        // way, all 5 certify in 10.4-33.8 s, as at 60dfaccbd.
-        let span = *span.get_or_insert_with(|| {
-            self.dom_exchange_span(j, sj, k, sk)
-                .max(self.dom_range(j, k))
-        });
-        if span >= INF {
-            return false;
-        }
         // A miss of a few ulps over a finite exchange is the coefficients' own round-off:
         // the row moves by at most a few ulps of the exchanged activity `|alpha| * span`,
         // the error its floating-point evaluation already makes. Taken as exact on every
@@ -1699,8 +1726,15 @@ impl Work {
         // repro misses by 5e-10, relative, and is not round-off.
         let ulps = DOM_ROUNDOFF_ULPS * f64::EPSILON * alpha.abs().max(beta.abs());
         if d_up <= ulps && d_lo <= ulps {
+            // Its finite-span requirement is checked once, when the pair is otherwise
+            // accepted (`DomSpan::finite`).
+            span.needed = true;
             return true;
         }
+        if !span.finite(self, (j, sj, k, sk)) {
+            return false;
+        }
+        let span = span.val.expect("computed by `finite`");
         if self.lo[r] == self.up[r] {
             return false;
         }
@@ -1743,7 +1777,7 @@ impl Work {
     ) -> bool {
         relax.clear();
         let range = self.dom_range(j, k);
-        let mut span: Option<f64> = None;
+        let mut span = DomSpan::default();
         if sj * self.c[j] > sk * self.c[k] + Self::dom_cost_tol(range) {
             return false;
         }
@@ -1787,7 +1821,7 @@ impl Work {
         for &(r, _) in &idx.colvals[j] {
             idx.scratch[r] = 0.0;
         }
-        ok
+        ok && span.settle(self, (j, sj, k, sk))
     }
 
     /// The row-scanning test [`Self::dominates_indexed`] replaced, kept as its oracle.
@@ -1802,7 +1836,7 @@ impl Work {
     ) -> bool {
         relax.clear();
         let range = self.dom_range(j, k);
-        let mut span: Option<f64> = None;
+        let mut span = DomSpan::default();
         if sj * self.c[j] > sk * self.c[k] + Self::dom_cost_tol(range) {
             return false;
         }
@@ -1829,7 +1863,7 @@ impl Work {
                 }
             }
         }
-        true
+        span.settle(self, (j, sj, k, sk))
     }
 
     /// Dominated columns, pairwise (Achterberg et al. 2020, section 6.4; Gamrath et
@@ -3423,6 +3457,31 @@ mod tests {
             "dominated_pairs boxed x_k to [{:e}, {:e}] (changed {changed}, {:?})",
             w.l[1],
             w.u[1],
+            w.stats
+        );
+    }
+
+    /// The exchange span is computed lazily (`DomSpan`), but a pair whose rows all match
+    /// exactly is still refused when its span is infinite, as when the span was read at
+    /// the first row. `min x_j + 2 x_k` over `x_j + x_k >= 1`, both in `[0, inf)`:
+    /// `x_j` dominates `x_k` with identical coefficients, and the span is unbounded.
+    #[test]
+    fn an_exact_domination_with_an_infinite_span_is_still_refused() {
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![1.0, 1.0])],
+            lo: vec![1.0],
+            up: vec![INF],
+            c: vec![1.0, 2.0],
+            l: vec![0.0, 0.0],
+            u: vec![INF, INF],
+            is_int: vec![false, false],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        let changed = w.dominated_pairs();
+        assert!(
+            !changed && w.stats.dominated_pairs == 0,
+            "accepted a pair with an infinite exchange span: {:?}",
             w.stats
         );
     }
