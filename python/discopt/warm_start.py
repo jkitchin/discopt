@@ -492,7 +492,9 @@ def _fill_defined_aux_columns(model: Model, x: np.ndarray, n_head: int, evaluato
     return out
 
 
-def complete_initial_point(model: Model, x_head, *, evaluator=None):
+def complete_initial_point(
+    model: Model, x_head, *, evaluator=None, report_level: int = logging.WARNING
+):
     """Extend a warm start over a PREFIX of ``model``'s variables to the whole vector.
 
     Solve-time reformulations *append* variables: the GDP pass lowers a
@@ -520,6 +522,11 @@ def complete_initial_point(model: Model, x_head, *, evaluator=None):
 
     Returns ``None`` when the head does not line up with a prefix of the model's
     variables, or is not finite — the caller then simply does not warm-start.
+
+    ``report_level`` is the log level for a completion that leaves discrete
+    columns unassigned (#2417: WARNING by default, so a warm start the gate then
+    rejects says why). A caller that overwrites those columns itself, such as the
+    GDP LOA proposer, passes ``logging.DEBUG``.
     """
     n = _flat_size(model)
     x_head = np.asarray(x_head, dtype=np.float64).ravel()
@@ -558,7 +565,7 @@ def complete_initial_point(model: Model, x_head, *, evaluator=None):
         return x
 
     try:
-        repaired = _repair_discrete(model, x, discrete_cols, evaluator)
+        repaired = _repair_discrete(model, x, discrete_cols, evaluator, report_level)
     except Exception as exc:  # noqa: BLE001 - reported; the padded point still stands
         logger.warning(
             "warm start: discrete repair of %d reform-added column(s) failed (%s: %s); "
@@ -659,6 +666,11 @@ def _exact_jacobian_structure(evaluator):
     may trace its pattern at one interior point, where a value-dependent zero
     drops a real dependency. So only the tape's structure is used, and any other
     evaluator gets the single-block search.
+
+    The check is on the evaluator's class, so a WRAPPED tape evaluator (a cached
+    or cut-augmented one) also gets the single-block search: still correct, but
+    it loses the #2417 scaling and runs out of budget above roughly 16 GDP pairs
+    again. A new caller should pass the tape evaluator itself, or ``None``.
     """
     from discopt._tape_nlp_evaluator import TapeNLPEvaluator
 
@@ -711,7 +723,55 @@ def _discrete_blocks(cols: list[int], structure, n_rows: int):
     ]
 
 
-def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
+class _RepairBlock:
+    """Search state of one block in :func:`_repair_discrete`.
+
+    ``cols`` are the block's searched columns and ``rows`` the constraint rows that
+    depend on them (no other block's column appears in those rows). ``cur`` is the
+    block's current assignment, ``best``/``best_viol`` the best assignment seen and
+    the violation summed over ``rows`` there, ``tabu`` the column moved last.
+    """
+
+    __slots__ = ("cols", "rows", "candidates", "cur", "best", "best_viol", "tabu", "moves")
+
+    def __init__(
+        self,
+        cols: list[int],
+        rows: np.ndarray,
+        x: np.ndarray,
+        start_v: np.ndarray,
+        candidates: dict[int, list[float]],
+    ):
+        self.cols = cols
+        self.rows = rows
+        self.candidates = candidates
+        self.cur = {j: float(x[j]) for j in cols}
+        self.best = dict(self.cur)
+        self.best_viol = float(np.sum(start_v[rows])) if rows.size else 0.0
+        self.tabu = -1
+        self.moves = 0
+
+    def active(self) -> bool:
+        return bool(self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES)
+
+    def neighbours(self) -> list[tuple[int, float]]:
+        """Every single-column change except undoing the last move."""
+        return [
+            (j, c)
+            for j in self.cols
+            if j != self.tabu
+            for c in self.candidates[j]
+            if c != self.cur[j]
+        ]
+
+
+def _repair_discrete(
+    model: Model,
+    x: np.ndarray,
+    cols: list[int],
+    evaluator,
+    report_level: int = logging.WARNING,
+):
     """Best-neighbour search on total constraint violation over *cols*.
 
     Plain 1-flip descent is not enough, and the GDP case is exactly why: the
@@ -774,31 +834,7 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
         return x
     blocks = _discrete_blocks(list(candidates), _exact_jacobian_structure(evaluator), n_rows)
 
-    class _Block:
-        __slots__ = ("cols", "rows", "cur", "best", "best_viol", "tabu", "moves")
-
-        def __init__(self, bcols, brows):
-            self.cols = bcols
-            self.rows = brows
-            self.cur = {j: float(x[j]) for j in bcols}
-            self.best = dict(self.cur)
-            self.best_viol = float(np.sum(start_v[brows])) if brows.size else 0.0
-            self.tabu = -1
-            self.moves = 0
-
-        def active(self) -> bool:
-            return bool(self.best_viol > 0.0 and self.moves < _MAX_REPAIR_MOVES)
-
-        def neighbours(self) -> list[tuple[int, float]]:
-            return [
-                (j, c)
-                for j in self.cols
-                if j != self.tabu
-                for c in candidates[j]
-                if c != self.cur[j]
-            ]
-
-    all_blocks = [_Block(bc, br) for bc, br in blocks]
+    all_blocks = [_RepairBlock(bc, br, x, start_v, candidates) for bc, br in blocks]
     oversized = [b for b in all_blocks if len(b.cols) > _MAX_REPAIRED_DISCRETE]
     work = [b for b in all_blocks if len(b.cols) <= _MAX_REPAIRED_DISCRETE]
 
@@ -846,12 +882,12 @@ def _repair_discrete(model: Model, x: np.ndarray, cols: list[int], evaluator):
 
     unresolved = [b for b in work if b.best_viol > 0.0]
     if unresolved or oversized:
-        logger.warning(
+        logger.log(
+            report_level,
             "warm start: could not assign %d of %d reform-added discrete column(s) "
             "consistently with the given point (%d block(s) left with residual "
             "violation %.3g; %d block(s) over the %d-column search limit left "
-            "unrepaired; evaluation budget %s). The point will likely fail the "
-            "feasibility gate and be used only as an NLP starting point.",
+            "unrepaired; evaluation budget %s).",
             sum(len(b.cols) for b in unresolved) + sum(len(b.cols) for b in oversized),
             len(cols),
             len(unresolved),

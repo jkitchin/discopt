@@ -84,3 +84,16 @@ def test_infeasible_head_warns_above_info(caplog):
         complete_initial_point(m, bad)
     msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("could not assign" in s for s in msgs), msgs
+
+
+def test_caller_can_lower_the_unassigned_report(caplog):
+    """A caller that overwrites the selectors itself (the GDP LOA proposer) asks for
+    DEBUG, so the report does not reach WARNING on a solve that then succeeds."""
+    m, head = _pairs_model(4)
+    bad = head.copy()
+    bad[0] = bad[4] = 0.5
+    with caplog.at_level(logging.DEBUG, logger="discopt.warm_start"):
+        complete_initial_point(m, bad, report_level=logging.DEBUG)
+    reports = [r for r in caplog.records if "could not assign" in r.getMessage()]
+    assert reports, "the probe must see the report it checks the level of"
+    assert all(r.levelno == logging.DEBUG for r in reports)
