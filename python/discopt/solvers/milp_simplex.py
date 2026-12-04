@@ -920,6 +920,191 @@ def _cold_dual_start_enabled() -> bool:
     return bool(_tuning_current().lp_cold_dual_start)
 
 
+def _cold_dual_repair_enabled() -> bool:
+    """``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF, #2427): two changes to
+    :func:`solve_lp_warm_std` that are only useful together.
+
+    * A cold solve (no start basis) takes the pure-LP route's equilibrated cold dual
+      (``cold_dual_csc``) and an unscaled warm clean-up, instead of the cold primal.
+    * Every ``optimal`` solve whose certified bound trails its objective gets
+      :func:`_ns_dual_repair`, and keeps the higher of the two bounds.
+
+    The cold dual alone was retired in PR #2425 (``DISCOPT_LP_WARM_STD_COLD_DUAL``,
+    highs-mip-replacement-plan 8.30): it is 20x faster on hda's root but stops at a
+    vertex whose duals carry noise that the NS bound multiplies by implied boxes of
+    1e9, so its certified bounds were looser. The repair recovers that bound. Default
+    OFF until the section-5 corpus panel passes; see ``flag-retirement-audit.md``.
+    Resolved per call so a test can set the env var."""
+    return os.environ.get("DISCOPT_LP_COLD_DUAL_REPAIR", "0") == "1"
+
+
+#: :func:`_ns_dual_repair` parameters. A reduced cost below ``_REPAIR_NOISE`` in
+#: magnitude may be rounding noise; a column whose implied box is wider than
+#: ``_REPAIR_WIDE`` links the rows it appears in, because noise on it is what the
+#: NS bound multiplies by that width. Measured on hda's root LP (#2427): the loss
+#: sits on a chain of 1e4..9e9-wide columns two rows deep.
+_REPAIR_NOISE = 1e-6
+_REPAIR_WIDE = 1e6
+_REPAIR_DEPTH = 3
+_REPAIR_ROUNDS = 4
+_REPAIR_MAX_ROWS = 2000
+_REPAIR_BOX = 1e3
+
+
+def _ns_dual_repair_step(y, c, a_csc, a_csr, b, flb, fub, obj):
+    """One local repair of the row duals ``y`` (see :func:`_ns_dual_repair`).
+
+    Returns a candidate ``y + delta`` or ``None``. Nothing here needs to be exact:
+    the caller re-evaluates the candidate with the rigorous NS bound."""
+    from discopt._rust import solve_lp_warm_csc_py
+
+    d = c - np.asarray(a_csc.T @ y).ravel()
+    with np.errstate(invalid="ignore"):
+        width = fub - flb
+        pot = np.nan_to_num(np.abs(d) * width, nan=0.0, posinf=1e300)
+    scale = 1e-12 * max(1.0, abs(obj))
+    seed = np.flatnonzero((np.abs(d) < _REPAIR_NOISE) & (pot > scale))
+    if seed.size == 0:
+        return None
+    wide = np.nan_to_num(width, nan=np.inf) > _REPAIR_WIDE
+    rows: set[int] = set()
+    frontier = set(int(j) for j in seed)
+    seen = set(frontier)
+    for _ in range(_REPAIR_DEPTH):
+        new_rows: set[int] = set()
+        for j in frontier:
+            new_rows.update(int(i) for i in a_csc.indices[a_csc.indptr[j] : a_csc.indptr[j + 1]])
+        new_rows -= rows
+        rows |= new_rows
+        if len(rows) > _REPAIR_MAX_ROWS:
+            return None
+        nxt: set[int] = set()
+        for i in new_rows:
+            for jj in a_csr.indices[a_csr.indptr[i] : a_csr.indptr[i + 1]]:
+                jj = int(jj)
+                if jj not in seen and wide[jj]:
+                    nxt.add(jj)
+        seen |= nxt
+        frontier = nxt
+        if not frontier:
+            break
+    r_idx = np.array(sorted(rows), dtype=np.int64)
+    cols = np.unique(a_csr[r_idx].indices)
+    dj = np.abs(d[cols])
+    dj = dj[dj < _REPAIR_NOISE]
+    sigma = float(dj.max()) if dj.size and dj.max() > 0 else 0.0
+    if sigma <= 0.0:
+        return None
+    # g(y + sigma*u) restricted to the touched columns J:
+    #   max  sigma*b_R.u + sum_j t_j
+    #   s.t. t_j <= (d_j - sigma*a_j.u) * side   for each finite side of column j
+    #        d_j - sigma*a_j.u >= 0 (<= 0)       where the upper (lower) side is open
+    #        |u| <= _REPAIR_BOX
+    aj = a_csc[r_idx][:, cols].T.tocsr()  # |J| x |R|: rows give a_j restricted to R
+    lo, hi = flb[cols], fub[cols]
+    has_t = np.isfinite(lo) | np.isfinite(hi)
+    t_of = -np.ones(cols.size, dtype=np.int64)
+    t_of[has_t] = np.arange(int(has_t.sum()))
+    n_u, n_t = r_idx.size, int(has_t.sum())
+    blocks, rhs = [], []
+    for side in (lo, hi):
+        fin = np.isfinite(side)
+        if not fin.any():
+            continue
+        k = np.flatnonzero(fin)
+        u_part = sp.diags(sigma * side[k]) @ aj[k]
+        t_part = sp.csr_matrix((np.ones(k.size), (np.arange(k.size), t_of[k])), shape=(k.size, n_t))
+        blocks.append(sp.hstack([u_part, t_part]))
+        rhs.append(d[cols][k] * side[k])
+    for open_side, sign in ((~np.isfinite(hi), 1.0), (~np.isfinite(lo), -1.0)):
+        if not open_side.any():
+            continue
+        k = np.flatnonzero(open_side)
+        blocks.append(sp.hstack([sign * sigma * aj[k], sp.csr_matrix((k.size, n_t))]))
+        rhs.append(sign * d[cols][k])
+    if not blocks:
+        return None
+    big = sp.vstack(blocks).tocsc()
+    rhs_v = np.concatenate(rhs)
+    mk = big.shape[0]
+    nv = n_u + n_t
+    a_rep = sp.hstack([big, sp.identity(mk, format="csc")], format="csc").tocsc()
+    c_rep = np.concatenate([-sigma * b[r_idx], -np.ones(n_t), np.zeros(mk)])
+    lb_rep = np.concatenate([np.full(n_u, -_REPAIR_BOX), np.full(n_t, -_INF), np.zeros(mk)])
+    ub_rep = np.concatenate([np.full(n_u, _REPAIR_BOX), np.full(n_t, _INF), np.full(mk, _INF)])
+    with _timing.charge("rust"):
+        st, x_rep, *_ = solve_lp_warm_csc_py(
+            np.ascontiguousarray(c_rep),
+            mk,
+            nv + mk,
+            np.ascontiguousarray(a_rep.indptr, dtype=np.int64),
+            np.ascontiguousarray(a_rep.indices, dtype=np.int64),
+            np.ascontiguousarray(a_rep.data, dtype=np.float64),
+            np.ascontiguousarray(rhs_v),
+            np.ascontiguousarray(lb_rep),
+            np.ascontiguousarray(ub_rep),
+            None,
+            None,
+        )
+    if st != "optimal":
+        return None
+    y2 = np.array(y, dtype=np.float64, copy=True)
+    y2[r_idx] += sigma * np.asarray(x_rep, dtype=np.float64)[:n_u]
+    return y2
+
+
+def _ns_dual_repair(
+    y: np.ndarray,
+    c: np.ndarray,
+    a_std,
+    b: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    obj: float,
+) -> Optional[float]:
+    """Raise the NS safe bound of an ``optimal`` solve by repairing its row duals
+    locally (#2427). Returns a rigorous lower bound, or ``None`` when no candidate
+    beats ``_safe_lp_lower_bound(y)``.
+
+    The NS bound ``g(y) = b'y + sum_j min_{z_j in box} (c - A'y)_j z_j`` is valid for
+    ANY ``y``. On a badly conditioned basis (hda's root: condition ~1e21) the simplex
+    duals leave reduced costs of 1e-14..1e-8 with the wrong sign on columns whose
+    implied box is 1e4..9e9 wide, and ``g`` loses their product: 0.0997 on hda's root
+    LP, which neither a tighter-tolerance re-solve nor extended-precision refinement
+    of ``B'y = c_B`` recovers (the noise is exact for that basis). Zeroing one bad
+    reduced cost moves the loss to the next wide column in its row, so this solves a
+    small LP over the rows linked to the noisy columns through wide columns:
+    ``max g(y + delta)`` with ``delta`` supported on those rows, and keeps the result
+    only when the rigorous NS evaluation of ``y + delta`` is higher. Measured on
+    hda's root LP: -7062.945890 -> -7062.846359789 (the LP optimum is about
+    -7062.846359), 38+43 repair rows, 0.02-0.06 s.
+
+    Soundness does not depend on this LP: every candidate goes through
+    :func:`_safe_lp_lower_bound`, which is valid for any multiplier vector."""
+    y = np.asarray(y, dtype=np.float64)
+    if y.size == 0 or not np.all(np.isfinite(y)):
+        return None
+    a_csc = a_std.tocsc() if sp.issparse(a_std) else sp.csc_matrix(np.asarray(a_std))
+    a_csr = a_csc.tocsr()
+    b = np.asarray(b, dtype=np.float64)
+    c = np.asarray(c, dtype=np.float64)
+    lbi = np.where(np.asarray(lb, dtype=np.float64) <= -_INF, -np.inf, lb)
+    ubi = np.where(np.asarray(ub, dtype=np.float64) >= _INF, np.inf, ub)
+    flb, fub = _fbbt_eq_bounds(a_csc, b, lbi, ubi)
+    best = _safe_lp_lower_bound(y, c, a_csc, b, lb, ub)
+    found: Optional[float] = None
+    for _ in range(_REPAIR_ROUNDS):
+        cand = _ns_dual_repair_step(y, c, a_csc, a_csr, b, flb, fub, obj)
+        if cand is None:
+            break
+        g = _safe_lp_lower_bound(cand, c, a_csc, b, lb, ub)
+        if g is None or not np.isfinite(g) or (best is not None and g <= best):
+            break
+        best = found = float(g)
+        y = cand
+    return found
+
+
 def _dual_start_slack_basis(
     c_arr: np.ndarray,
     lb: np.ndarray,
@@ -2481,8 +2666,18 @@ def solve_lp_warm_std(
     # exhausted ``max_iter`` after >150 s where this start returns the identical
     # optimum in 6.2 s. See ``SolverTuning.lp_cold_dual_start`` for the 8-LP table.
     # With the flag off, a deadline-free solve stays bit-identical to before.
-    if in_basis is None and (
-        (time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled()
+    #
+    # ``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF, #2427): a cold solve takes the
+    # pure-LP route's equilibrated dual from HiGHS's slack start instead
+    # (``cold_dual_csc``, with LP presolve first when that is on). On hda's root
+    # relaxation (3,076 x 1,147, entries 2e-16..6.3e10) the cold primal ran 51,282
+    # phase-1 pivots and 6.4 s to no result; this dual returns -7062.846 in 1,379
+    # pivots and 0.08 s. See ``_cold_dual_repair_enabled``.
+    cold_dual = in_basis is None and _cold_dual_repair_enabled()
+    if (
+        not cold_dual
+        and in_basis is None
+        and ((time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled())
     ):
         in_basis = _dual_start_slack_basis(c_arr, lb, ub, m)
 
@@ -2503,7 +2698,34 @@ def solve_lp_warm_std(
             cs0,
             bv0,
             time_limit_s=time_limit,
+            cold_dual=cold_dual,
         )
+    # ``cold_dual_csc`` returns an empty basis when a logical ended basic: no usable
+    # warm start and no column status to verify a bound against.
+    if cs is not None and (np.size(cs) != n + m or np.size(bv) != m):
+        cs, bv = None, None
+    # HiGHS's unscaled clean-up (as in ``RustEngine``, highs-mip-replacement-plan
+    # 8.27): the cold dual solves an equilibrated copy, and its mapped-back dual
+    # carries the scaled solve's tolerance into the certified bound. Re-solve this
+    # exact LP warm from its basis and keep that answer when it is optimal.
+    if cold_dual and status == "optimal" and cs is not None:
+        with _timing.charge("rust"):
+            re = solve_lp_warm_csc_py(
+                np.ascontiguousarray(c_std),
+                m,
+                n + m,
+                np.ascontiguousarray(a_std.indptr, dtype=np.int64),
+                np.ascontiguousarray(a_std.indices, dtype=np.int64),
+                np.ascontiguousarray(a_std.data, dtype=np.float64),
+                np.ascontiguousarray(b_vec),
+                np.ascontiguousarray(lb_std),
+                np.ascontiguousarray(ub_std),
+                np.ascontiguousarray(cs, dtype=np.int8),
+                np.ascontiguousarray(bv, dtype=np.int64),
+                time_limit_s=time_limit,
+            )
+        if re[0] == "optimal":
+            status, x_full, obj, _iters, cs, bv, dual, ray = re
 
     def _result_basis_cert():
         x_struct = np.asarray(x_full, dtype=np.float64)[:n]
@@ -2528,6 +2750,26 @@ def solve_lp_warm_std(
                 )
                 if safe is not None:
                     SAFE_BOUND_OUTCOMES["basis_verified"] += 1
+            # #2427 (``DISCOPT_LP_COLD_DUAL_REPAIR``, default OFF): repair the duals
+            # when the certified bound trails the vertex value, keep the higher bound.
+            if (
+                _cold_dual_repair_enabled()
+                and dual is not None
+                and np.isfinite(float(obj))
+                and (safe is None or float(obj) - float(safe) > 1e-9 * max(1.0, abs(float(obj))))
+            ):
+                repaired = _ns_dual_repair(
+                    np.asarray(dual, dtype=np.float64),
+                    c_std,
+                    a_std,
+                    b_vec,
+                    lb_std,
+                    ub_std,
+                    float(obj),
+                )
+                if repaired is not None and (safe is None or repaired > safe):
+                    safe = repaired
+                    SAFE_BOUND_OUTCOMES["ns_repaired"] += 1
             if safe is None:
                 SAFE_BOUND_OUTCOMES["declined"] += 1
                 # #1595: no rigorous bound exists for this "optimal" vertex — it
@@ -2557,7 +2799,7 @@ def solve_lp_warm_std(
                     bound=bound,
                     node_count=0,
                 ),
-                (np.asarray(cs), np.asarray(bv)),
+                (np.asarray(cs), np.asarray(bv)) if cs is not None else None,
                 LpWarmCert(
                     safe_bound=(None if safe is None else float(safe)),
                     farkas_certified=False,
