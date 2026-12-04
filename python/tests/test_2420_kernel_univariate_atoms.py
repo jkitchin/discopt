@@ -8,6 +8,12 @@ arrays); the Rust kernel regenerates the atom's ``_emit_1d`` rows on every node 
 pin the Python side: the opt-out's decline and byte-identical specs, the spec layout, the
 root and sub-box node LPs against cold Python builds of the same box, and a certified
 solve against an independently computed optimum.
+
+Composition (``DISCOPT_KERNEL_COMPOSED_ATOMS``, default ON, ``=0`` opts out): the same
+atoms over arguments that hold lifted columns, and integer powers / ``sqrt`` of affine
+forms (``uni_atom`` 6 / 7, the exponent in ``uni_param``). Pinned here: the opt-out's
+decline, lifted ``uni_cols``, feasible-point sampling of the composed node LP, the
+power / sqrt node LPs against cold builds (odd S-hull included), and certified solves.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from discopt.solver_tuning import current
 pytestmark = pytest.mark.smoke
 
 FLAG = "DISCOPT_KERNEL_UNIVARIATE_ATOMS"
+COMPOSED = "DISCOPT_KERNEL_COMPOSED_ATOMS"
 BOX = ((0.5, 3.0), (0.2, 2.0), (-1.0, 1.5))
 # SLSQP multistart (200 starts per value of y, ftol 1e-14) at y = 0,
 # x = (0.88210, 0.76066, -0.12892); the Python tree certifies the same value.
@@ -248,13 +255,32 @@ def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
     (both wider than its period), so the powers of ``10.8 - 4.2 cos(x)`` built over it
     have the same rows in both builds. Taken as fixed rows they were frozen at their
     root values and never refined (ex8_1_2: 100,000 nodes, bound -6.66, optimum
-    -1.07). The narrow sub-box build moves the enclosure and the producer declines."""
+    -1.07). The narrow sub-box build moves the enclosure and the producer declines.
+    Under ``DISCOPT_KERNEL_COMPOSED_ATOMS`` (default) the powers are kernel
+    ``UniTerm``s over the ``cos`` column instead, regenerated per node: taken, and
+    certified."""
     monkeypatch.setenv(FLAG, "1")
-    m = dm.Model("saturated_cos")
-    x = m.continuous("x", lb=0.0, ub=6.28318)
-    t = 10.8095 - 4.21479 * dm.cos(x)
-    m.minimize(600800.0 / t**6 - 1071.5 / t**3)
-    assert sp.build_spatial_kernel_spec(m) is None
+
+    def saturated():
+        m = dm.Model("saturated_cos")
+        x = m.continuous("x", lb=0.0, ub=6.28318)
+        t = 10.8095 - 4.21479 * dm.cos(x)
+        m.minimize(600800.0 / t**6 - 1071.5 / t**3)
+        return m
+
+    monkeypatch.setenv(COMPOSED, "0")
+    assert sp.build_spatial_kernel_spec(saturated()) is None
+    monkeypatch.delenv(COMPOSED)
+    spec = _spec(saturated())
+    assert sorted(spec["uni_param"].tolist()) == [-6.0, -3.0, 0.0]
+    xs = np.linspace(0.0, 6.28318, 2_000_001)
+    ts = 10.8095 - 4.21479 * np.cos(xs)
+    opt = float(np.min(600800.0 / ts**6 - 1071.5 / ts**3))
+    r = saturated().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(opt, abs=1e-6)
+    assert r.bound <= opt + 1e-6
     # The cos atom alone, under a linear row, is still taken.
     m = dm.Model("plain_cos")
     x = m.continuous("x", lb=0.0, ub=6.28318)
@@ -385,3 +411,151 @@ def test_a_shadowed_monomial_column_is_claimed(monkeypatch):
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(-5.0, abs=1e-6)
     assert r.bound <= -5.0 + 1e-6
+
+
+# -- composition: atoms whose argument holds lifted columns -------------------------
+
+# SLSQP multistart (2000 starts, ftol 1e-14) at (x, y) = (-2, 1.80594386); the
+# Python tree certifies the same value.
+COMPOSED_OPT = -1.1169962230107493
+
+
+def _composed_model():
+    """``sin`` over ``x - x*y`` and ``exp`` over ``x*y``: both arguments hold the
+    lifted column of the product ``x*y``."""
+    m = dm.Model("composed2420")
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    m.minimize(-dm.sin(x - x * y) + 0.5 * dm.exp(0.5 * x * y) + 0.1 * x)
+    m.subject_to(x + y <= 2.0)
+    return m
+
+
+def _composed_value(x, y):
+    return -np.sin(x - x * y) + 0.5 * np.exp(0.5 * x * y) + 0.1 * x
+
+
+def test_composed_atom_is_declined_without_the_flag(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "0")
+    assert sp.build_spatial_kernel_spec(_composed_model()) is None
+
+
+def test_composed_atom_becomes_a_uni_term_over_a_lifted_column(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "1")
+    spec = _spec(_composed_model())
+    n_orig = int(spec["n_orig"])
+    ptr = spec["uni_ptr"]
+    lifted = [
+        k
+        for k in range(len(spec["uni_w"]))
+        if any(int(c) >= n_orig for c in spec["uni_cols"][ptr[k] : ptr[k + 1]])
+    ]
+    assert len(spec["uni_w"]) == 2 and len(lifted) == 2
+
+
+def test_composed_node_lp_admits_every_sampled_point(monkeypatch):
+    """Feasible-point sampling: with the originals pinned at a feasible point (and on
+    a sub-box around it), the kernel's node LP is feasible and its value is at most
+    the model's objective there -- no regenerated composed row cuts the point."""
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "1")
+    spec = _spec(_composed_model())
+    glo = np.asarray(spec["global_lo"], dtype=float)
+    ghi = np.asarray(spec["global_hi"], dtype=float)
+    rng = np.random.default_rng(7)
+    checks = 0
+    for _ in range(60):
+        x, y = rng.uniform(-2.0, 3.0), rng.uniform(-1.0, 2.0)
+        if x + y > 2.0:
+            continue
+        for half in (0.0, 0.05, 0.5):
+            lo, hi = glo.copy(), ghi.copy()
+            lo[:2] = np.maximum(glo[:2], [x - half, y - half])
+            hi[:2] = np.minimum(ghi[:2], [x + half, y + half])
+            out = _rust.solve_spatial_node_py(**spec, lo=lo, hi=hi, **_NO_CUTS)
+            assert out["status"] == "optimal", (x, y, half, out["status"])
+            assert out["obj"] <= _composed_value(x, y) + 1e-7, (x, y, half)
+            checks += 1
+    assert checks >= 90, checks
+
+
+def test_kernel_certifies_the_composed_model(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "1")
+    r = _composed_model().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(COMPOSED_OPT, abs=1e-6)
+    assert r.bound <= COMPOSED_OPT + 1e-6
+
+
+POW_BOX = ((-1.5, 2.0), (0.2, 1.8))
+# SLSQP multistart (2000 starts, ftol 1e-14) at the corner (x, y) = (-1.5, 0.2).
+POW_OPT = -17.896234067442737
+
+
+def _pow_form_model(box=POW_BOX):
+    """Integer powers and ``sqrt`` of affine forms over two columns: an odd cube
+    straddling 0 at the root (the S-hull), a negative power, a square and a sqrt."""
+    m = dm.Model("powform2420")
+    x = m.continuous("x", lb=box[0][0], ub=box[0][1])
+    y = m.continuous("y", lb=box[1][0], ub=box[1][1])
+    m.minimize(
+        (x + 2 * y - 1.5) ** 3 + (x - y + 12) ** -2 + 0.3 * (x + y) ** 2 - dm.sqrt(x + y + 2)
+    )
+    m.subject_to(x * y <= 1.0)
+    return m
+
+
+def test_power_and_sqrt_forms_are_uni_terms(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "0")
+    assert sp.build_spatial_kernel_spec(_pow_form_model()) is None
+    monkeypatch.setenv(COMPOSED, "1")
+    spec = _spec(_pow_form_model())
+    pairs = sorted(zip(spec["uni_atom"].tolist(), spec["uni_param"].tolist()))
+    assert pairs == [(6, -2.0), (6, 2.0), (6, 3.0), (7, 0.0)]
+
+
+def test_power_form_node_lp_is_the_cold_build_lp_on_sub_boxes(monkeypatch):
+    """The regenerated power / sqrt rows (odd S-hull included) give the LP a cold
+    Python build of the same box gives."""
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "1")
+    spec = _spec(_pow_form_model())
+    glo = np.asarray(spec["global_lo"], dtype=float)
+    ghi = np.asarray(spec["global_hi"], dtype=float)
+    rng = np.random.default_rng(3)
+    n_cmp = n_hull = 0
+    for _ in range(30):
+        box = tuple(tuple(float(v) for v in np.sort(rng.uniform(a, b, 2))) for a, b in POW_BOX)
+        lo, hi = glo.copy(), ghi.copy()
+        for j, (a, b) in enumerate(box):
+            lo[j], hi[j] = a, b
+        out = _rust.solve_spatial_node_py(**spec, lo=lo, hi=hi, **_NO_CUTS)
+        r = _cold_lp(_pow_form_model(box))
+        if r.status == 2:
+            assert out["status"] == "infeasible"
+            continue
+        assert r.status == 0 and out["status"] == "optimal"
+        assert out["obj"] == pytest.approx(r.fun, abs=1e-8 * max(1.0, abs(r.fun)))
+        n_cmp += 1
+        t_lo, t_hi = box[0][0] + 2 * box[1][0] - 1.5, box[0][1] + 2 * box[1][1] - 1.5
+        n_hull += t_lo < 0.0 < t_hi
+    assert n_cmp >= 20 and n_hull >= 3, (n_cmp, n_hull)
+
+
+def test_kernel_certifies_the_power_form_model(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(COMPOSED, "0")
+    ref = _pow_form_model().solve(time_limit=60)
+    assert "native-spatial" not in str(ref.algorithm_route)
+    monkeypatch.setenv(COMPOSED, "1")
+    r = _pow_form_model().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert ref.gap_certified and r.status == "optimal" and r.gap_certified
+    assert ref.objective == pytest.approx(POW_OPT, abs=1e-5)
+    assert r.objective == pytest.approx(POW_OPT, abs=1e-5)
+    assert r.bound <= POW_OPT + 1e-6

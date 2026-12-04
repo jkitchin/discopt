@@ -109,6 +109,9 @@ def test_array_model_runs_in_tree_fbbt_and_matches_scalar_form(monkeypatch):
     with the flag UNSET: the per-scalar kernel is the default (graduated).
     """
     monkeypatch.delenv("DISCOPT_IN_TREE_ARRAY_FBBT", raising=False)
+    # The probe measures a Python-tree mechanism; since #2420's composition the
+    # native kernel takes this model, so pin the Python tree.
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
     rs = _dispersion(3, array=False).solve(**_CAP)
     calls_scalar = S._in_tree_presolve_global_calls()
     ra = _dispersion(3, array=True).solve(**_CAP)
@@ -124,6 +127,9 @@ def test_array_model_runs_in_tree_fbbt_and_matches_scalar_form(monkeypatch):
 def test_flag_off_skip_is_counted_and_warned(monkeypatch, caplog):
     """=0 keeps the legacy skip -- but counted and at WARNING, never silent."""
     monkeypatch.setenv("DISCOPT_IN_TREE_ARRAY_FBBT", "0")
+    # The probe measures a Python-tree mechanism; since #2420's composition the
+    # native kernel takes this model, so pin the Python tree.
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         _dispersion(3, array=True).solve(**_CAP)
     assert S._in_tree_presolve_global_calls() == 0

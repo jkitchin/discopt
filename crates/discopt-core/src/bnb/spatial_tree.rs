@@ -1924,6 +1924,10 @@ pub fn solve_spatial_tree_observed(
             } else {
                 col
             };
+            // #2420 composition: split a `branch_through` atom's argument.
+            let col = branch_through_uni(spec, col, &choice_width, |c| {
+                width(c) > config.min_box_width
+            });
             // Spatial branch at the LP value, pulled to the interior.
             Some((col, spatial_split_point(x[col], lo[col], hi[col], config)))
         } else {
@@ -2247,6 +2251,44 @@ fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
         EnvTerm::Sqrt { x: xc, .. } => [Some(xc), None],
         EnvTerm::AffinePow { x: xc, .. } => [Some(xc), None],
     }
+}
+
+/// #2420 composition: the column to split in place of `col`. While `col` is the
+/// output of a `branch_through` [`UniTerm`], move to the widest (by `width`)
+/// splittable column of that term's argument; stop at a column no such term
+/// outputs, or when no argument column is splittable. Every column is a valid
+/// split (each child's box is a sub-box), so this changes which box sequence the
+/// tree explores, never what a node proves. Bounded by the number of terms: a
+/// chain visits each term at most once.
+fn branch_through_uni(
+    spec: &SpatialKernelSpec,
+    col: usize,
+    width: &dyn Fn(usize) -> f64,
+    splittable: impl Fn(usize) -> bool,
+) -> usize {
+    let mut col = col;
+    for _ in 0..spec.uni_terms.len() {
+        let Some(t) = spec
+            .uni_terms
+            .iter()
+            .find(|t| t.branch_through && t.w == col)
+        else {
+            break;
+        };
+        let mut best = None;
+        let mut best_w = f64::NEG_INFINITY;
+        for &c in &t.cols {
+            if splittable(c) && width(c) > best_w {
+                best_w = width(c);
+                best = Some(c);
+            }
+        }
+        match best {
+            Some(c) => col = c,
+            None => break,
+        }
+    }
+    col
 }
 
 /// #1970: the spatial branching column under `config.spatial_score`, after SCIP's
@@ -2854,6 +2896,69 @@ mod tests {
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
+    }
+
+    /// #2420 composition: a split picked on a `branch_through` atom's output moves
+    /// down the chain to the original column; without the flag, or with no
+    /// splittable argument, it stays where the pick put it.
+    #[test]
+    fn branch_through_follows_an_atom_chain_to_the_original() {
+        use crate::bnb::mccormick_patch::Univariate;
+        use crate::bnb::spatial_kernel::UniTerm;
+        // w2 = cos(x0); w3 = (10.8 - 4.2 w2)^6; w4 = exp(x0 + x1).
+        let mk = |bt: bool| {
+            let mut spec = xy_min_spec();
+            spec.n_cols = 5;
+            spec.uni_terms = vec![
+                UniTerm {
+                    cols: vec![0],
+                    coeffs: vec![1.0],
+                    cst: 0.0,
+                    w: 3,
+                    atom: Univariate::Cos,
+                    branch_through: bt,
+                },
+                UniTerm {
+                    cols: vec![3],
+                    coeffs: vec![-4.2],
+                    cst: 10.8,
+                    w: 4,
+                    atom: Univariate::Pow(6),
+                    branch_through: bt,
+                },
+                UniTerm {
+                    cols: vec![0, 1],
+                    coeffs: vec![1.0, 1.0],
+                    cst: 0.0,
+                    w: 2,
+                    atom: Univariate::Exp,
+                    branch_through: bt,
+                },
+            ];
+            spec
+        };
+        let widths = [0.5, 2.0, 7.0, 2.0, 1e7];
+        let width = |c: usize| widths[c];
+        let on = mk(true);
+        assert_eq!(branch_through_uni(&on, 4, &width, |_| true), 0);
+        assert_eq!(
+            branch_through_uni(&on, 2, &width, |_| true),
+            1,
+            "widest argument"
+        );
+        assert_eq!(branch_through_uni(&on, 2, &width, |c| c != 1), 0);
+        assert_eq!(
+            branch_through_uni(&on, 4, &width, |c| c != 0),
+            3,
+            "stops above x0"
+        );
+        assert_eq!(
+            branch_through_uni(&on, 1, &width, |_| true),
+            1,
+            "not an output"
+        );
+        let off = mk(false);
+        assert_eq!(branch_through_uni(&off, 4, &width, |_| true), 4);
     }
 
     /// #1619 D-11: the operand a bilinear branch splits must not depend on the

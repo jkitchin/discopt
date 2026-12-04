@@ -3449,6 +3449,16 @@ def _try_native_spatial_kernel(
     n_orig = int(spec["n_orig"])
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
+    # #2420: the seed is a root-setup phase, so it stops short of the #933 reserve
+    # (the same slice withheld from the tree below), as #1152 made every Python
+    # root-setup phase do. Without it a seed that outlasts the budget (a 57-solve
+    # continuous multistart: 11.8 s on kall_circles_c8a) spent the reserve too, the
+    # tree never ran, and the exit's root-relaxation fallback had no time left:
+    # ``bound=None`` at ``time_limit=8``, where the Python tree reports one.
+    _seed_deadline = outer_deadline
+    if rr_reserve_s > 0.0 and outer_deadline is not None:
+        _rem0 = max(0.0, outer_deadline - time.perf_counter())
+        _seed_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _rem0)
     _t_phase = time.perf_counter()
     initial_incumbent, seed_point = _native_kernel_seed(
         model,
@@ -3457,7 +3467,7 @@ def _try_native_spatial_kernel(
         sign,
         off,
         n_orig,
-        outer_deadline,
+        _seed_deadline,
         source=source,
     )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer

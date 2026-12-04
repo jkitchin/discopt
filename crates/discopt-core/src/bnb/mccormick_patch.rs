@@ -384,32 +384,46 @@ fn odd_power_tangent_point(p: i32, endpoint: f64, lo: f64, hi: f64) -> Option<f6
 /// including its #956 outward relaxation. `None` on a non-finite box, where the
 /// cold build emits no facet.
 fn odd_power_hull_rows(i: usize, s: usize, li: f64, ui: f64, p: i32) -> Option<(EnvRow, EnvRow)> {
-    if p < 3 || p % 2 == 0 || !(li < 0.0 && 0.0 < ui) || !li.is_finite() || !ui.is_finite() {
+    let (under, over) = odd_power_hull_t(li, ui, 0.0, p)?;
+    let row = |r: TRow| EnvRow {
+        cols: [i, s, 0],
+        coeffs: [r.dt, r.cw, 0.0],
+        nnz: 2,
+        rhs: r.rhs,
+    };
+    Some((row(under), row(over)))
+}
+
+/// The `t`-space core of [`odd_power_hull_rows`]: `_emit_odd_power_hull` for
+/// `w = t^p`, `t = form + cst` over `t in [lo, hi]`, as `(under, over)` rows
+/// `dt * form + cw * w <= rhs` with the #956 relaxed rhs. `None` unless `p >= 3`
+/// is odd and the finite box straddles 0.
+fn odd_power_hull_t(lo: f64, hi: f64, cst: f64, p: i32) -> Option<(TRow, TRow)> {
+    if p < 3 || p % 2 == 0 || !(lo < 0.0 && 0.0 < hi) || !lo.is_finite() || !hi.is_finite() {
         return None;
     }
     let pf = p as f64;
-    let flo = li.powf(pf);
-    let fhi = ui.powf(pf);
-    // `_line(m, t0, ft0, under)`: sign*w - sign*m*x <= sign*(ft0 - m*t0).
+    let flo = lo.powf(pf);
+    let fhi = hi.powf(pf);
+    // `_line(m, t0, ft0, under)`: sign*w - sign*m*form <= sign*(ft0 - m*t0 + m*cst).
     let line = |m: f64, t0: f64, ft0: f64, under: bool| {
         let sign = if under { -1.0 } else { 1.0 };
-        let rhs = sign * (ft0 - m * t0 + m * 0.0);
-        EnvRow {
-            cols: [i, s, 0],
-            coeffs: [-sign * m, sign, 0.0],
-            nnz: 2,
-            rhs: relaxed_rhs(rhs, envelope_1d_slack(m, li, ui, flo, fhi, 0.0, rhs)),
+        let rhs = sign * (ft0 - m * t0 + m * cst);
+        TRow {
+            dt: -sign * m,
+            cw: sign,
+            rhs: relaxed_rhs(rhs, envelope_1d_slack(m, lo, hi, flo, fhi, cst, rhs)),
         }
     };
-    let m_u = match odd_power_tangent_point(p, li, li, ui) {
+    let m_u = match odd_power_tangent_point(p, lo, lo, hi) {
         Some(t) => pf * t.powf(pf - 1.0),
-        None => (fhi - flo) / (ui - li),
+        None => (fhi - flo) / (hi - lo),
     };
-    let m_o = match odd_power_tangent_point(p, ui, li, ui) {
+    let m_o = match odd_power_tangent_point(p, hi, lo, hi) {
         Some(t) => pf * t.powf(pf - 1.0),
-        None => (fhi - flo) / (ui - li),
+        None => (fhi - flo) / (hi - lo),
     };
-    Some((line(m_u, li, flo, true), line(m_o, ui, fhi, false)))
+    Some((line(m_u, lo, flo, true), line(m_o, hi, fhi, false)))
 }
 
 /// The 4 envelope rows for `s = x_i^p` over `[li,ui]`
@@ -607,6 +621,9 @@ pub fn sinusoid_enclosure(lo: f64, hi: f64, is_sin: bool) -> (f64, f64) {
     (next_down(lo_out).max(-1.0), next_up(hi_out).min(1.0))
 }
 
+/// #2420: the largest exponent magnitude a `UniTerm` power accepts.
+pub const MAX_FORM_POW: i32 = 64;
+
 impl Univariate {
     /// #2420: the `term_p` code of a kind-5 (`EnvTerm::Univar`) term, the
     /// producer's `_KERNEL_UNIVARIATE_CODES`. `None` for the atoms that have a
@@ -620,6 +637,40 @@ impl Univariate {
             Univariate::Sin => Some(4),
             Univariate::Cos => Some(5),
             Univariate::Sqrt | Univariate::Pow(_) => None,
+        }
+    }
+
+    /// #2420 composition: the `(uni_atom, uni_param)` pair of a `UniTerm` -- the
+    /// [`Univariate::code`] atoms with parameter 0, an integer power `Pow(p)` as
+    /// `(6, p)` and `Sqrt` as `(7, 0)`. A `UniTerm` atom's rows are always guarded
+    /// (`_Builder.add_row`'s drop of a non-finite row), `Sqrt`'s included; the
+    /// unguarded `Sqrt` path is the kind-3 term only.
+    pub fn form_code(&self) -> (i64, f64) {
+        match *self {
+            Univariate::Pow(p) => (6, p as f64),
+            Univariate::Sqrt => (7, 0.0),
+            other => (other.code().expect("code atom"), 0.0),
+        }
+    }
+
+    /// Inverse of [`Univariate::form_code`]. A power's exponent must be an integer
+    /// other than 0 and 1 with `|p| <= MAX_FORM_POW` (the builder records no other).
+    pub fn from_form_code(code: i64, param: f64) -> Option<Univariate> {
+        match code {
+            6 => {
+                if !(param.is_finite() && param.fract() == 0.0)
+                    || param.abs() > MAX_FORM_POW as f64
+                    || param == 0.0
+                    || param == 1.0
+                {
+                    return None;
+                }
+                Some(Univariate::Pow(param as i32))
+            }
+            7 => (param == 0.0).then_some(Univariate::Sqrt),
+            _ => (param == 0.0)
+                .then(|| Univariate::from_code(code))
+                .flatten(),
         }
     }
 
@@ -782,7 +833,7 @@ pub fn univariate_rows(
     let ta = coeff * x_lo + cst;
     let tb = coeff * x_hi + cst;
     let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
-    let rows = univariate_rows_t(t_lo, t_hi, cst, atom)?;
+    let rows = univariate_rows_t(t_lo, t_hi, cst, atom, is_guarded(atom))?;
     let vacuous = EnvRow {
         cols: [x, w, 0],
         coeffs: [0.0, 0.0, 0.0],
@@ -835,6 +886,7 @@ fn univariate_rows_t(
     t_hi: f64,
     cst: f64,
     atom: Univariate,
+    guarded: bool,
 ) -> Option<[Option<TRow>; 4]> {
     let width = t_hi - t_lo;
     if !t_lo.is_finite() || !t_hi.is_finite() || width < MIN_WIDTH {
@@ -851,7 +903,6 @@ fn univariate_rows_t(
     // (`1/t` with `t_lo = 1e-20`), so `Pow` mirrors the full rule, as do the #2420
     // atoms (`exp(t)` reaches it at `t ~ 43.7`). `Sqrt` keeps the plain finiteness
     // test it was validated with (#2142 leaves that path as-is).
-    let guarded = is_guarded(atom);
     if guarded && !(py_finite(t_lo) && py_finite(t_hi) && py_finite(flo) && py_finite(fhi)) {
         return None;
     }
@@ -931,19 +982,30 @@ pub fn univariate_form_rows(
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
     let (t_lo, t_hi) = atom_arg_interval(atom, cols, coeffs, cst, box_lo, box_hi);
-    let Some(rows) = univariate_rows_t(t_lo, t_hi, cst, atom) else {
-        return;
-    };
-    let guarded = is_guarded(atom);
-    for r in rows.into_iter().flatten() {
+    let mut push = |r: TRow| {
         let mut rc: Vec<usize> = cols.to_vec();
         let mut rv: Vec<f64> = coeffs.iter().map(|&c| r.dt * c).collect();
         rc.push(w);
         rv.push(r.cw);
-        if guarded && !(py_finite(r.rhs) && rv.iter().all(|&c| py_finite(c))) {
-            continue;
+        if py_finite(r.rhs) && rv.iter().all(|&c| py_finite(c)) {
+            out.push((rc, rv, r.rhs));
         }
-        out.push((rc, rv, r.rhs));
+    };
+    // An odd power on a box straddling 0 is S-shaped (`curvature` abstains): the
+    // two-facet hull of `_emit_odd_power_hull`, as `_build_power` emits it.
+    if let Univariate::Pow(p) = atom {
+        if let Some((under, over)) = odd_power_hull_t(t_lo, t_hi, cst, p) {
+            push(under);
+            push(over);
+            return;
+        }
+    }
+    // Every `UniTerm` row is guarded, `Sqrt`'s included (see `form_code`).
+    let Some(rows) = univariate_rows_t(t_lo, t_hi, cst, atom, true) else {
+        return;
+    };
+    for r in rows.into_iter().flatten() {
+        push(r);
     }
 }
 
@@ -970,6 +1032,14 @@ pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: i32)
     let ta = coeff * x_lo + cst;
     let tb = coeff * x_hi + cst;
     let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+    pow_aux_bounds_t(t_lo, t_hi, p)
+}
+
+/// The `t`-space core of [`affine_pow_aux_bounds`]: the outward-widened interval
+/// power of `[t_lo, t_hi]` (`t_lo <= t_hi`), `(-inf, inf)` when it is not finite
+/// or a negative power's box holds the pole.
+#[inline]
+pub fn pow_aux_bounds_t(t_lo: f64, t_hi: f64, p: i32) -> (f64, f64) {
     if !t_lo.is_finite() || !t_hi.is_finite() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
@@ -1046,7 +1116,17 @@ pub fn univariate_aux_bounds_t(atom: Univariate, t_lo: f64, t_hi: f64) -> Option
                 matches!(atom, Univariate::Sin),
             ))
         }
-        Univariate::Sqrt | Univariate::Pow(_) => return None,
+        // #2420 composition: the `UniTerm` power and sqrt.
+        Univariate::Pow(p) => {
+            let (lo, hi) = pow_aux_bounds_t(t_lo, t_hi, p);
+            return (lo.is_finite() || hi.is_finite()).then_some((lo, hi));
+        }
+        Univariate::Sqrt => {
+            if t_lo < 0.0 {
+                return None;
+            }
+            (t_lo.sqrt(), t_hi.sqrt())
+        }
     };
     if lo.is_nan() || hi.is_nan() {
         return None;
@@ -1823,6 +1903,128 @@ mod tests {
         assert_eq!(Univariate::Pow(-1).code(), None);
         assert_eq!(Univariate::from_code(6), None);
         assert_eq!(Univariate::from_code(-1), None);
+    }
+
+    /// #2420 composition: `UniTerm` atom codes with their parameter.
+    #[test]
+    fn form_codes_round_trip_and_reject_bad_parameters() {
+        let mut n = 0;
+        for atom in [
+            Univariate::Exp,
+            Univariate::Log,
+            Univariate::Xlogx,
+            Univariate::Tanh,
+            Univariate::Sin,
+            Univariate::Cos,
+            Univariate::Sqrt,
+            Univariate::Pow(-3),
+            Univariate::Pow(2),
+            Univariate::Pow(MAX_FORM_POW),
+        ] {
+            let (c, p) = atom.form_code();
+            assert_eq!(Univariate::from_form_code(c, p), Some(atom));
+            n += 1;
+        }
+        assert_eq!(n, 10);
+        for (c, p) in [
+            (6, 0.0),
+            (6, 1.0),
+            (6, 2.5),
+            (6, f64::NAN),
+            (6, f64::INFINITY),
+            (6, (MAX_FORM_POW + 1) as f64),
+            (7, 1.0),
+            (0, 2.0),
+            (8, 0.0),
+            (-1, 0.0),
+        ] {
+            assert_eq!(Univariate::from_form_code(c, p), None, "({c}, {p})");
+        }
+    }
+
+    /// #2420 composition: every `UniTerm` power / sqrt row over a form `t = a*x +
+    /// cst` holds at every point of the box with `w = f(t)` -- including the
+    /// odd-power S-hull on boxes straddling 0, and negative powers away from the
+    /// pole. Boxes are in `x`; `a < 0` flips the form.
+    #[test]
+    fn form_power_and_sqrt_rows_contain_the_graph() {
+        let atoms = [
+            Univariate::Pow(2),
+            Univariate::Pow(3),
+            Univariate::Pow(4),
+            Univariate::Pow(5),
+            Univariate::Pow(-1),
+            Univariate::Pow(-2),
+            Univariate::Pow(-3),
+            Univariate::Sqrt,
+        ];
+        let forms = [(1.0, 0.0), (-2.0, 0.5), (0.5, -1.25)];
+        let boxes = [
+            (-3.0, 2.0),
+            (-0.7, 4.1),
+            (0.3, 5.0),
+            (-6.0, -0.2),
+            (1e-3, 1e3),
+        ];
+        let (mut checks, mut hull_boxes) = (0usize, 0usize);
+        for &atom in &atoms {
+            for &(a, cst) in &forms {
+                for &(lo, hi) in &boxes {
+                    let mut rows = Vec::new();
+                    univariate_form_rows(
+                        &[0],
+                        &[a],
+                        cst,
+                        1,
+                        &[lo, 0.0],
+                        &[hi, 0.0],
+                        atom,
+                        &mut rows,
+                    );
+                    let (ta, tb) = (a * lo + cst, a * hi + cst);
+                    if let Univariate::Pow(p) = atom {
+                        if p >= 3 && p % 2 == 1 && ta.min(tb) < 0.0 && 0.0 < ta.max(tb) {
+                            assert_eq!(rows.len(), 2, "{atom:?} {a} {cst} {lo} {hi}");
+                            hull_boxes += 1;
+                        }
+                    }
+                    for k in 0..=400 {
+                        let x = lo + (hi - lo) * (k as f64) / 400.0;
+                        let t = a * x + cst;
+                        let w = atom.f(t);
+                        if !w.is_finite() {
+                            continue;
+                        }
+                        for (rc, rv, rhs) in &rows {
+                            let pt = [x, w];
+                            let lhs: f64 = rc.iter().zip(rv).map(|(&c, &v)| v * pt[c]).sum();
+                            let tol = 1e-9 * (1.0 + rhs.abs() + w.abs());
+                            assert!(
+                                lhs <= rhs + tol,
+                                "{atom:?} a={a} cst={cst} [{lo},{hi}] x={x}"
+                            );
+                            checks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hull_boxes >= 6, "{hull_boxes}");
+        assert!(checks > 50_000, "{checks}");
+    }
+
+    /// #2420: the `t`-space odd hull with `cst = 0` is the bare-variable hull, bit
+    /// for bit (`odd_power_hull_rows` is built on it).
+    #[test]
+    fn odd_power_hull_t_with_a_constant_shifts_the_rhs_only() {
+        let (lo, hi, p) = (-1.5, 2.25, 3);
+        let (u0, o0) = odd_power_hull_t(lo, hi, 0.0, p).unwrap();
+        let (u1, o1) = odd_power_hull_t(lo, hi, 0.75, p).unwrap();
+        assert_eq!((u0.dt, u0.cw, o0.dt, o0.cw), (u1.dt, u1.cw, o1.dt, o1.cw));
+        // rhs = sign * (ft0 - m t0 + m cst): the constant moves it by sign * m * cst
+        // (dt = -sign * m), up to the #956 outward guard.
+        assert!((u1.rhs - u0.rhs - (-u0.dt) * 0.75).abs() < 1e-9);
+        assert!((o1.rhs - o0.rhs - (-o0.dt) * 0.75).abs() < 1e-9);
     }
 
     // --- #2142: `Univariate::Pow` vs the Python `_emit_1d` reference. -----------

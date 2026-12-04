@@ -240,6 +240,46 @@ def _univariate_atoms_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_UNIVARIATE_ATOMS", default=True)
 
 
+def _composed_atoms_enabled() -> bool:
+    """``DISCOPT_KERNEL_COMPOSED_ATOMS`` (#2420) -- GRADUATED default-ON;
+    ``=0`` restores the pre-composition producer.
+
+    Admits as native-kernel ``UniTerm``s (1) the kernel univariate atoms whose
+    argument holds LIFTED columns (``sin(x - x*y)``, ``exp(x*y)``), not only
+    original ones, and (2) integer powers ``t**p`` (``|p| <= 64``, the odd S-hull
+    on a box straddling 0) and ``sqrt(t)`` of any affine form ``t`` the existing
+    families (monomial, affine square, kind-3 sqrt, affine negative power) do not
+    already claim -- ``(x + 2y - 1)**3``, ``(10.8 - 4.2 cos x)**-6``.
+
+    Bound-changing. Off, such an atom's rows stay where they were: fixed rows,
+    admitted only when the probe and real builds agree on them (frozen at the root
+    box, sound but never refined) and declined otherwise. On, the kernel
+    regenerates them per node over the argument's node-box interval, whose lifted
+    columns are bounded by the kernel's propagation fixpoint (``spatial_propagate``).
+    The root checks read a lifted column's interval off the real-box build, and the
+    sub-box comparison narrows every finite original column, since the argument
+    depends on columns the atom does not name. A form the kernel cannot take (a
+    ``sqrt`` touching 0, a negative power's pole, a block longer than 4) is left as
+    fixed rows instead of declining the model.
+
+    It also sets ``uni_branch_through``: a split the tree picks on an atom's output
+    moves to its argument, down to an original column. Without it ex8_1_2 (whose
+    solve hands the producer ``_fr_k * t**6 = c`` with ``t = 10.8 - 4.2 cos x``)
+    kept splitting the wide power column, which nothing propagates back to ``x``:
+    bound -2.42 after 10,000 nodes, uncertified at 100,000; with it, certified in
+    83 nodes.
+
+    Panel 2026-12-04 (``flag_onoff_corpus_panel.py --time-limit 30 --jobs 2 --reps
+    3``) on the 17 of 120 corpus instances whose spec the flag changes (the other
+    103 are byte-identical in both states): 0 problem rows, 102 incumbent
+    feasibility checks, certified 10 -> 14 of 17 per rep (ex8_4_4, inscribedsquare02,
+    mathopt6, nvs05; none lost), wall 231.5 -> 118.8 s per rep.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_COMPOSED_ATOMS", default=True)
+
+
 #: #2420: ``mccormick_patch::Univariate::code`` -- the kernel's univariate atoms and
 #: their ``uni_atom`` codes. Keep in step with ``Univariate::from_code`` and with
 #: ``uniform_relax._KERNEL_FORM_FNAMES``.
@@ -249,6 +289,16 @@ _KERNEL_UNIVARIATE_CODES = {"exp": 0, "log": 1, "entropy": 2, "tanh": 3, "sin": 
 #: its pole at 0, ``entropy`` its vertical tangent (and the #1510 closed-edge
 #: clamp, which the kernel does not mirror).
 _KERNEL_UNIVARIATE_POSITIVE = frozenset({"log", "entropy"})
+
+#: #2420 composition: the ``UniTerm`` atoms recorded beside the ones above, with
+#: their ``uni_atom`` codes (``Univariate::from_form_code``): an integer power
+#: ``t**p`` (``uni_param`` = p) and ``sqrt``. They are the kernel's only under
+#: ``DISCOPT_KERNEL_COMPOSED_ATOMS``, and only where no other family claimed the
+#: output first (a bare monomial, an affine square, a kind-3 sqrt, an affine
+#: negative power keep their own terms). A form the kernel cannot take is left
+#: out -- its rows stay fixed rows, held to the probe/real comparison -- rather
+#: than declining the model.
+_KERNEL_FORM_EXTRA_CODES = {"pow": 6, "sqrt": 7}
 
 
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
@@ -368,7 +418,7 @@ def build_spatial_kernel_spec(
         # no constraint, so it is left out of the fixed rows below.
         _uni_blocks: set[int] = set()
         if _uni_atoms:
-            for _f, _w, _cf, _k, _r0, _n in rel.univariate_form_specs:
+            for _f, _w, _cf, _k, _r0, _n, *_p in rel.univariate_form_specs:
                 if _n == 4:
                     _uni_blocks.update(range(int(_r0), int(_r0) + 4))
             for _r0 in getattr(rel, "padded_1d_blocks", ()):
@@ -405,6 +455,14 @@ def build_spatial_kernel_spec(
     # ``univariate_form_specs`` (which covers one-column arguments too); every
     # single-column registration of such an atom must have its form spec.
     uni_specs = list(rel.univariate_form_specs) if _uni_atoms else []
+    # A composed atom (argument over lifted columns) is the kernel's only under
+    # ``DISCOPT_KERNEL_COMPOSED_ATOMS``; otherwise its rows stay fixed rows.
+    if not _composed_atoms_enabled():
+        uni_specs = [
+            u
+            for u in uni_specs
+            if u[0] not in _KERNEL_FORM_EXTRA_CODES and all(int(j) < n_orig for j in u[2])
+        ]
     _uni_ws = {int(_w) for _f, _w, *_r in uni_specs}
     for fname, _w, *_rest in rel.univariate_atom_specs:
         if fname == "sqrt":
@@ -438,21 +496,41 @@ def build_spatial_kernel_spec(
     # the #1510 closed-edge clamp, which the kernel does not mirror). Sub-boxes can
     # only shrink it. The block must hold exactly ``_emit_1d``'s 4 slots in BOTH
     # builds at the same rows (a #1111 re-anchored tangent makes it longer).
+    # Composition: ``sqrt`` likewise needs a strictly positive argument (its
+    # vertical tangent at 0) and a negative power one that excludes its pole; a
+    # ``_KERNEL_FORM_EXTRA_CODES`` form that fails a check is left out instead.
     _real_forms = {
-        int(_w): (_r0, _n) for _f, _w, _cf, _k, _r0, _n in rel_real.univariate_form_specs
+        int(_w): (_r0, _n) for _f, _w, _cf, _k, _r0, _n, *_p in rel_real.univariate_form_specs
     }
-    for _fname, _w, _cf, _k, _r0, _n in uni_specs:
+    # A lifted argument column's interval is the real-box build's.
+    _real_bounds = np.asarray(rel_real.model._bounds, dtype=np.float64)
+    _kept_specs = []
+    for _spec in uni_specs:
+        _fname, _w, _cf, _k, _r0, _n, _param = _spec
+        _extra = _fname in _KERNEL_FORM_EXTRA_CODES
         if _n != 4 or _real_forms.get(int(_w)) != (_r0, _n):
+            if _extra:
+                continue
             return None
         t_lo = t_hi = float(_k)
         for _j, _a in _cf.items():
-            lo_j, hi_j = float(lb[int(_j)]), float(ub[int(_j)])
+            if int(_j) < n_orig:
+                lo_j, hi_j = float(lb[int(_j)]), float(ub[int(_j)])
+            else:
+                lo_j, hi_j = (float(v) for v in _real_bounds[int(_j)])
             t_lo += min(_a * lo_j, _a * hi_j)
             t_hi += max(_a * lo_j, _a * hi_j)
-        if not (np.isfinite(t_lo) and np.isfinite(t_hi)):
+        _ok = bool(np.isfinite(t_lo) and np.isfinite(t_hi))
+        if _fname in _KERNEL_UNIVARIATE_POSITIVE or _fname == "sqrt":
+            _ok = _ok and t_lo > 0.0
+        if _fname == "pow" and _param < 0.0:
+            _ok = _ok and not (t_lo <= 0.0 <= t_hi)
+        if not _ok:
+            if _extra:
+                continue
             return None
-        if _fname in _KERNEL_UNIVARIATE_POSITIVE and t_lo <= 0.0:
-            return None
+        _kept_specs.append(_spec)
+    uni_specs = _kept_specs
     # #2142: a negative power has a pole at t = 0. A real box whose base touches
     # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
     # open on at least one side, which the infinite-bound check above already
@@ -656,13 +734,17 @@ def build_spatial_kernel_spec(
     uni_cols: list[int] = []
     uni_coeffs: list[float] = []
     uni_const: list[float] = []
-    for _fname, _w, _cf, _k, _r0, _n in uni_specs:
+    uni_param: list[float] = []
+    for _fname, _w, _cf, _k, _r0, _n, _param in uni_specs:
         if int(_w) in claimed_aux:
+            if _fname in _KERNEL_FORM_EXTRA_CODES:
+                continue  # an earlier family's term
             return None
         env_rows.update(range(int(_r0), int(_r0) + 4))
         claimed_aux.add(int(_w))
         uni_w.append(int(_w))
-        uni_atom.append(_KERNEL_UNIVARIATE_CODES[_fname])
+        uni_atom.append({**_KERNEL_UNIVARIATE_CODES, **_KERNEL_FORM_EXTRA_CODES}[_fname])
+        uni_param.append(float(_param))
         for _j, _a in sorted(_cf.items()):
             uni_cols.append(int(_j))
             uni_coeffs.append(float(_a))
@@ -728,7 +810,7 @@ def build_spatial_kernel_spec(
     # value: sound, but never refined (ex8_1_2 went from certified in 73 nodes to
     # 100,000 nodes at a bound 6x the optimum). Compare against a third build on a
     # narrow sub-box of the atoms' argument columns, where those enclosures move.
-    if uni_specs:
+    if uni_w:
         _arg_cols = sorted(set(uni_cols))
         integrality_orig = np.zeros(n_orig, dtype=bool)
         _off = 0
@@ -736,6 +818,10 @@ def build_spatial_kernel_spec(
             integrality_orig[_off : _off + sz] = v.var_type in (VarType.INTEGER, VarType.BINARY)
             _off += sz
         sub_lb, sub_ub = lb.copy(), ub.copy()
+        # A composed atom's argument moves with original columns it does not name:
+        # narrow every finite original column instead.
+        if any(k >= n_orig for k in _arg_cols):
+            _arg_cols = [k for k in range(n_orig) if np.isfinite(lb[k]) and np.isfinite(ub[k])]
         for k in _arg_cols:
             if not (k < n_orig and np.isfinite(lb[k]) and np.isfinite(ub[k])):
                 return None
@@ -843,7 +929,7 @@ def build_spatial_kernel_spec(
     # #2420: only a spec with kernel univariate atoms carries the ``uni_*`` arrays
     # (the binding reads their absence as none), so every other spec is
     # byte-identical with the flag off and on.
-    uni_kw = {}
+    uni_kw: dict[str, object] = {}
     if uni_w:
         uni_kw = dict(
             uni_w=np.asarray(uni_w, dtype=np.int64),
@@ -853,6 +939,13 @@ def build_spatial_kernel_spec(
             uni_coeffs=np.asarray(uni_coeffs, dtype=np.float64),
             uni_const=np.asarray(uni_const, dtype=np.float64),
         )
+        # Only a power carries a parameter; without one the spec is as before.
+        if any(uni_param):
+            uni_kw["uni_param"] = np.asarray(uni_param, dtype=np.float64)
+        # Composition: a split the tree picks on an atom's output goes to its
+        # argument (``UniTerm::branch_through``); with the flag off, as before.
+        if _composed_atoms_enabled():
+            uni_kw["uni_branch_through"] = True
 
     return dict(
         n_cols=ncol,

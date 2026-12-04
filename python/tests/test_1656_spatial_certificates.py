@@ -71,13 +71,17 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free):
         assert stats["tree/incumbent_value_raised"] >= 1
 
 
-def test_kernel_declines_a_lift_looser_than_the_model():
+def test_kernel_declines_a_lift_looser_than_the_model(monkeypatch):
     """MINLPLib ``prob10``: the kernel's lift is strictly looser than the model
     (``c'x = 2.345`` at a McCormick-tight point whose objective is 3.446). Priced
     honestly the kernel could never close (100 000 nodes to ``node_limit``); it
     must decline at that point, exactly as #789 declined its final incumbent
-    before, and leave the model to the Python tree, which certifies 3.4455."""
+    before, and leave the model to the Python tree, which certifies 3.4455.
+    (Without #2420's composition: with it the missing ``sin`` is lifted, see
+    ``test_2015_kernel_decline_exact.test_composition_makes_the_prob10_lift_exact``.)"""
     import pathlib
+
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
 
     from discopt.modeling.core import from_nl
 

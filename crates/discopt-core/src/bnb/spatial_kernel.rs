@@ -216,6 +216,13 @@ pub struct UniTerm {
     pub w: usize,
     /// The atom.
     pub atom: mc::Univariate,
+    /// #2420 composition: when the tree picks `w` to split, split the widest
+    /// column of the argument instead (recursively, through a `UniTerm` whose
+    /// output that column is). Forward propagation carries an argument's split
+    /// to `w`; nothing carries a split of `w` back to the argument, so a tree
+    /// that keeps splitting a wide atom output (`_fr * t^6` on ex8_1_2, with
+    /// `t = 10.8 - 4.2 cos x`) narrows `w` and never `x`.
+    pub branch_through: bool,
 }
 
 impl UniTerm {
