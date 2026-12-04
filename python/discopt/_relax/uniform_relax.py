@@ -5746,6 +5746,12 @@ def build_uniform_relaxation(
     for _coeffs, _ in ctx.rows:
         _row_cols.update(_coeffs)
     obj_bound_valid = True
+    # Which test refused the bound (None when valid): ``free_cost`` (an unbounded
+    # cost column in no row), ``inf_floor`` (the box floor is -inf) or
+    # ``garbage_floor`` (#248: finite and sound, but below
+    # ``-_OBJ_BOX_FLOOR_GARBAGE_CAP``). The native kernel producer reads it: a wide
+    # finite floor is no reason to decline a route that regenerates rows per node.
+    obj_bound_refusal: Optional[str] = None
     obj_box_lb = obj_offset
     for j, coef in obj_lin.coeffs.items():
         edge = ctx.col_lb[j] if coef > 0 else ctx.col_ub[j]
@@ -5753,11 +5759,13 @@ def build_uniform_relaxation(
         if not math.isfinite(contrib):
             if j not in _row_cols:
                 obj_bound_valid = False
+                obj_bound_refusal = "free_cost"
             obj_box_lb = -math.inf
         else:
             obj_box_lb += contrib
     if not math.isfinite(obj_box_lb):
         obj_bound_valid = False
+        obj_bound_refusal = obj_bound_refusal or "inf_floor"
     # #248: when the objective's box-interval floor is garbage-wide, the LP
     # objective bound is untrustworthy and must be refused so the solver falls
     # back to the rigorous alphaBB/interval bound. This is the factorable-reform
@@ -5771,6 +5779,7 @@ def build_uniform_relaxation(
     # below truth, so a rare false refusal costs nodes, not soundness.
     elif obj_box_lb < -_OBJ_BOX_FLOOR_GARBAGE_CAP:
         obj_bound_valid = False
+        obj_bound_refusal = "garbage_floor"
 
     # ── Separable objective lower bound (issue #640 Bucket 1 — federation-parity) ──
     # ``sep_lb`` is a sound constant lower bound on the MINIMIZE-EQUIVALENT
@@ -5807,6 +5816,7 @@ def build_uniform_relaxation(
             # obj_lin >= sep_lb  <=>  -(obj_lin variable part) <= obj_lin.const - sep_lb
             ctx.add_row(obj_lin.scaled(-1.0).coeffs, obj_lin.const - sep_lb)
             obj_bound_valid = True
+            obj_bound_refusal = None
 
     # Piecewise-McCormick partition refinement (#640 S8 — AMP `disc_state`
     # recovery). When the caller (the AMP adaptive-multivariate-partitioning loop)
@@ -5862,6 +5872,7 @@ def build_uniform_relaxation(
     # spurious "unbounded"). The node solver falls back to it to report a sound
     # bound instead of declining. ``None`` when no finite floor exists.
     milp._objective_floor = obj_box_lb if math.isfinite(obj_box_lb) else None
+    milp._objective_bound_refusal = obj_bound_refusal
     # Issue #694 anytime-build provenance (informational; the LP is sound either
     # way). ``_build_truncated`` is True when the constraint loop stopped early on
     # the ``build_deadline``; the two counters record coverage for diagnostics/tests.

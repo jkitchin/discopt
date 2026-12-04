@@ -243,6 +243,40 @@ def _linform_uni_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_LINFORM_UNI", default=True)
 
 
+def _wide_floor_enabled() -> bool:
+    """``DISCOPT_KERNEL_WIDE_FLOOR`` -- admit a relaxation whose objective bound was
+    refused only by the #248 garbage-floor cap.
+
+    ``uniform_relax`` refuses the objective bound when the box-interval floor of the
+    objective is below ``-_OBJ_BOX_FLOOR_GARBAGE_CAP`` (1e10). The floor is finite
+    and the LP is sound; the cap exists because on the Python tree such a root bound
+    anchored the search and never certified (nvs16, #248). The kernel regenerates
+    every row on each node box, so the floor tightens as the tree splits, and on an
+    open box the #2422 clamp cover keeps its run only when it certifies. Under this
+    flag the producer accepts ``_objective_bound_refusal == "garbage_floor"`` and
+    still declines the unsound refusals (``free_cost``, ``inf_floor``).
+
+    Bound-changing (it routes models to the kernel). Build-only scan of 472
+    instances (214 reach the producer): 5 newly admitted (ex4_1_2, nvs16 on closed
+    boxes; ex4_1_5, ex8_1_4, ex8_1_5 on clamped open boxes), none lost. Graduated to
+    default ON on its CLAUDE.md section-5 panel (2026-12-04): cert-clean, certified
+    75 -> 75, ex4_1_2 3.45 -> 1.43 s and nvs16 0.89 -> 0.41 s on the kernel. ``=0``
+    restores the decline. ``performance-plan.md`` section 123.5; row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_WIDE_FLOOR", default=True)
+
+
+def _bound_usable(milp, wide_floor: bool) -> bool:
+    """The relaxation's objective bound is valid, or (``wide_floor``) refused only
+    because its finite floor is wide."""
+    if getattr(milp, "_objective_bound_valid", False):
+        return True
+    return wide_floor and getattr(milp, "_objective_bound_refusal", None) == "garbage_floor"
+
+
 def _odd_pow_hull_enabled() -> bool:
     """``DISCOPT_KERNEL_ODD_POW_HULL`` (#2421) -- admit an odd integer power whose
     root base box straddles 0 (``x**3`` over ``[-1, 2]``).
@@ -444,6 +478,7 @@ def build_spatial_kernel_spec(
     _real_pow = _affine_pow and _real_pow_enabled()
     # #2421: 1-D atoms over an affine form of any columns (``UniTerm``).
     _linform_uni = _real_pow and _linform_uni_enabled()
+    _wide_floor = _wide_floor_enabled()
     # #2421: odd powers over a straddling root base (two-piece hull).
     _odd_hull = _real_pow and _odd_pow_hull_enabled()
 
@@ -502,7 +537,7 @@ def build_spatial_kernel_spec(
         try:
             rel = _build(lb_p, ub_p)
             milp = rel.model
-            if milp._A_ub is None or not getattr(milp, "_objective_bound_valid", True):
+            if milp._A_ub is None or not _bound_usable(milp, _wide_floor):
                 why.append("probe")
                 return None
             # #2142: the PROBE box is where structure is read, so it must have every
@@ -531,7 +566,7 @@ def build_spatial_kernel_spec(
         # spec whose node LP is invalid. (tanksize hits this: its raw .nl box is
         # unbounded and the trusted solver first runs FBBT/presolve to finite bounds;
         # feeding the native kernel presolved bounds is the follow-up. #764.)
-        if not getattr(rel_real.model, "_objective_bound_valid", False):
+        if not _bound_usable(rel_real.model, _wide_floor):
             return None
         # #2011: an infinite bound on a LIFTED column, or with the flag off on any
         # column, declines. Under the flag a free ORIGINAL column passes here and is

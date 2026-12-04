@@ -16578,3 +16578,51 @@ lists that is these four, so no wider panel was run for this change.
 **Retraction.** Section 123.2's "casctanks ON then matches OFF: 9.2076 at 60 s" was
 measured on the pre-merge branch. On the merged tree casctanks finds no incumbent
 at 60 s under either rule (table above).
+
+### 123.5 The aux-bound declines: a wide floor is admitted; poles inside the box are not (2026-12-04)
+
+**Question.** Of the 51-instance open-box list, 14 were declined by the producer's
+two aux-bound checks: no valid objective bound (9) or a lifted column with an
+infinite bound on the clamped box (5).
+
+**Entry experiment** (probe on `_Builder.new_aux`, recording each aux created with
+an infinite bound and the node that made it, on the clamped box):
+- 5 instances had **no** infinite aux. ex4_1_5, ex8_1_4, ex8_1_5, mhw4d and nvs16
+  were refused by the #248 garbage-floor cap: the clamp at +-1e3 makes `x**4` and
+  `x**6` aux ranges reach 1e12-1e18, so the finite floor is below -1e10. With the
+  cap removed in the producer builds, 4 of the 5 are admitted (mhw4d declines
+  elsewhere).
+- 9 had infinite aux from a **pole inside the box**: `x * y**-1` and `r**-1` (ex8_4_5,
+  ex8_4_6, ex8_6_1, wager, wallfix), `log` and products of them (like), `sqrt`
+  (shiporig), a ratio (ex8_5_3, ex8_5_4). ex8_4_5 and ex8_4_6 are closed boxes
+  (`no_open_side`): e.g. `0.01 + 0.1*x14 + x15` spans 0 on x14, x15 in [-0.29, 0.29].
+  The clamp cannot help; the box contains the singularity. Of these, ex8_5_3,
+  ex8_5_4, wallfix and wager also carry ratio terms and shiporig and wager
+  trilinear ones, which the kernel declines separately.
+
+**Fix for the first group.** `uniform_relax` records the refusal reason
+(`_objective_bound_refusal`: `free_cost`, `inf_floor`, `garbage_floor`), and under
+`DISCOPT_KERNEL_WIDE_FLOOR` the producer accepts `garbage_floor` only. A free cost
+column or a -inf floor still declines.
+
+**Measured.** Build-only scan of 472 instances (the in-repo corpus and 398 MINLPLib
+instances), 214 of which reach the producer: 5 newly admitted, none lost. The open-box
+three then reach the clamp cover and stop at `slab_unprovable`: outside the clamp,
+`-2.1*x**4` and `x*y` have no finite LP floor, so ex8_1_5 is unchanged (ex4_1_5 and
+ex8_1_4 already certify on the Python tree). The gain is on closed boxes. Panel
+(`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_WIDE_FLOOR`, 118 instances, 20 s,
+jobs 2, load 3-11): certified 75 -> 75, 209 feasibility checks, route changed only on
+ex4_1_2 (3.45 -> 1.43 s) and nvs16 (0.89 -> 0.41 s), same optima; SGM(wall+1) over
+the 74 rows certified in both arms 0.991 (sd 0.118). The panel's one flagged row was
+chenery `certification lost ON` at load 11.8: the flag never fires on chenery, and
+both arms certify it at load 2 (2 runs each). **Graduated default ON.**
+
+**The pole group is not fixed.** The kernel needs a finite bound on every lifted
+column at the root. The Python tree instead carries a free aux column with its rows
+dropped until branching makes the operand sign-definite. Giving the kernel the same
+(an aux bound recomputed per node, vacuous rows while the operand box contains the
+pole, branching on the operand's columns) is the general fix. All five instances
+checked are uncertified on the Python tree at 60 s (ex8_4_5 bound 4.8e-5 against
+3.07e-4; ex8_4_6 0 against 1.1e-3; ex8_6_1 -45 against -28.4; like and mhw4d no
+bound), so the class has room to gain, but no experiment yet shows that the kernel
+would close those gaps.
