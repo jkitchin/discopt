@@ -421,6 +421,21 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
                 return None;
             }
         }
+        EnvTerm::AffineAbs {
+            x, w, coeff, cst, ..
+        } => {
+            // #2421: FORWARD only, as for AffinePow -- the outward-widened image of
+            // the base box. The fixed rows `w >= +-t` carry the reverse direction.
+            let (flo, fhi) =
+                crate::bnb::mccormick_patch::affine_abs_aux_bounds(coeff, cst, lo[x], hi[x]);
+            changed |= raise_lo(lo, w, flo);
+            if fhi.is_finite() {
+                changed |= cap_hi(hi, w, fhi);
+            }
+            if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
+                return None;
+            }
+        }
     }
     Some(changed)
 }

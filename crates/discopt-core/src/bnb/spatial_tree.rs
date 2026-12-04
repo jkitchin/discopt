@@ -842,6 +842,9 @@ fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
             }
             v
         }
+        EnvTerm::AffineAbs {
+            x: xc, coeff, cst, ..
+        } => (coeff * x[xc] + cst).abs(),
     })
 }
 
@@ -868,6 +871,7 @@ fn term_gap_and_branch_col(t: &EnvTerm, x: &[f64], width: &dyn Fn(usize) -> f64)
         EnvTerm::AffineSquare { j, .. } => j,
         EnvTerm::Sqrt { x: xc, .. } => xc,
         EnvTerm::AffinePow { x: xc, .. } => xc,
+        EnvTerm::AffineAbs { x: xc, .. } => xc,
     };
     (gap, col)
 }
@@ -2196,6 +2200,7 @@ fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
         EnvTerm::AffineSquare { j, .. } => [Some(j), None],
         EnvTerm::Sqrt { x: xc, .. } => [Some(xc), None],
         EnvTerm::AffinePow { x: xc, .. } => [Some(xc), None],
+        EnvTerm::AffineAbs { x: xc, .. } => [Some(xc), None],
     }
 }
 

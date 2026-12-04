@@ -168,10 +168,16 @@ def perspective_oa_enabled() -> bool:
 
 
 def _kernel_real_pow_enabled() -> bool:
-    """#2421: ``DISCOPT_KERNEL_REAL_POW`` -- record EVERY power of an affine
-    single-original base (real exponent) for the native kernel's ``AffinePow`` term,
-    hold each known-curvature 1-D envelope's 4 row slots in the producer's builds
-    (:func:`_emit_1d`), and admit a positive power whose base straddles 0.
+    """#2421: ``DISCOPT_KERNEL_REAL_POW`` -- widen the native kernel's 1-D terms:
+
+    * record EVERY power (real exponent) of an affine single-column base, original
+      or auxiliary, as an ``AffinePow`` term, and hold each known-curvature 1-D
+      envelope's 4 row slots in the producer's builds (:func:`_emit_1d`);
+    * admit a positive power whose base straddles 0;
+    * record ``|t|`` of an affine single-column base as an ``AffineAbs`` term (the
+      secant is regenerated per box; ``w >= +-t`` stay fixed rows);
+    * omit the log-space band (:func:`_emit_logspace_band`, an additional layer over
+      McCormick) from the producer's builds only.
 
     ``=0`` restores the #2142 producer exactly: only a negative integer power whose
     4 rows were all emitted is recorded, from :func:`_factor_value` only, with no
@@ -467,6 +473,9 @@ class UniformRelaxation:
     # ``_emit_1d`` envelope. The native-kernel producer emits one ``AffinePow`` term
     # per entry; the Rust kernel regenerates the same 4 rows per box.
     affine_pow_kernel_specs: list = dataclasses.field(default_factory=list)
+    # #2421: ``(w, col, coeff, const, secant_row)`` per ``w = |coeff*x_col + const|``
+    # (``DISCOPT_KERNEL_REAL_POW``), the kernel's ``AffineAbs`` term.
+    abs_kernel_specs: list = dataclasses.field(default_factory=list)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1145,6 +1154,7 @@ class _Builder:
         # ``DISCOPT_AFFINE_POWER_PARTITION=0`` restores the legacy unrefined path.
         self.affine_power_atom_specs: list[tuple[int, int, float, float, int]] = []
         self.affine_pow_kernel_specs: list[tuple[int, int, float, float, float]] = []
+        self.abs_kernel_specs: list[tuple[int, int, float, float, int]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
         # attached to a PARTITIONED variable. ``0`` means that pass was structurally
         # inert -- refining the partition further cannot change a single row, so the
@@ -1245,6 +1255,25 @@ class _Builder:
             return None
         return (j, float(c), float(lt.const))
 
+    def affine_single_column(self, lt: LinForm) -> Optional[tuple[int, float, float]]:
+        """``(j, coeff, const)`` iff ``lt`` is ``coeff*x_j + const`` over ONE column,
+        original OR auxiliary, with ``coeff != 0`` (#2421). An envelope over an aux
+        base is sound in the kernel exactly as over an original: the node LP bounds
+        the base column by the same interval the kernel builds the rows on."""
+        items = [(j, c) for j, c in lt.coeffs.items() if c != 0.0]
+        if len(items) != 1:
+            return None
+        j, c = items[0]
+        return (int(j), float(c), float(lt.const))
+
+    def register_abs_atom(self, w: int, lt: LinForm, secant_row: int) -> None:
+        """#2421: record ``w = |lt|`` for the kernel's ``AffineAbs`` term when ``lt``
+        is affine in one column. ``secant_row`` is the index of the secant's slot
+        (the only box-dependent row of the abs hull; ``w >= +-t`` are fixed rows)."""
+        aff = self.affine_single_column(lt)
+        if aff is not None:
+            self.abs_kernel_specs.append((w, aff[0], aff[1], aff[2], int(secant_row)))
+
     def register_pow_atom(self, w: int, lt: LinForm, p: float, *, legacy_ok: bool) -> None:
         """#2421: record ``w = lt**p`` for the native kernel when ``lt`` is affine in
         ONE original column (``EnvTerm::AffinePow``, real ``p``). Structure only: the
@@ -1253,12 +1282,17 @@ class _Builder:
         atom is recorded, also one that ``monomial_map`` or ``affine_square_map``
         holds; the producer claims each aux once, in its own order.
 
-        With ``DISCOPT_KERNEL_REAL_POW=0`` only the #2142 atoms are recorded: the
-        caller passes ``legacy_ok`` (a :func:`_factor_value` negative integer power
-        whose 4 rows were all emitted)."""
-        if not (legacy_ok or _kernel_real_pow_enabled()):
+        With ``DISCOPT_KERNEL_REAL_POW`` on, the base may be any single column,
+        original or auxiliary (:meth:`affine_single_column`). With it off only the
+        #2142 atoms are recorded: the caller passes ``legacy_ok`` (a
+        :func:`_factor_value` negative integer power of an original whose 4 rows
+        were all emitted)."""
+        if _kernel_real_pow_enabled():
+            aff = self.affine_single_column(lt)
+        elif legacy_ok:
+            aff = self.affine_single_original(lt)
+        else:
             return
-        aff = self.affine_single_original(lt)
         if aff is not None:
             self.affine_pow_kernel_specs.append((w, aff[0], aff[1], aff[2], float(p)))
 
@@ -3131,7 +3165,14 @@ def _build_abs(ctx: _Builder, w: int, lt: LinForm, lo: float, hi: float) -> Enve
     c2 = lt.scaled(-1.0).coeffs
     c2[w] = c2.get(w, 0.0) - 1.0
     ctx.add_row(c2, lt.const)
+    n0 = len(ctx.rows)
     tight = _emit_abs_secant(ctx, w, lt, lo, hi)
+    if ctx.keep_row_shape and _kernel_real_pow_enabled():
+        # #2421: the secant is the hull's one box-dependent row; hold its slot so the
+        # probe and real builds share a layout, and let the kernel regenerate it.
+        if len(ctx.rows) == n0:
+            ctx.skip_row()
+        ctx.register_abs_atom(w, lt, n0)
     return Envelope(rows=[], tight=tight)
 
 
@@ -4059,6 +4100,14 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     hull, so log-space would only add redundant columns). Returns ``True`` if emitted.
     """
     from discopt._relax.milp_relaxation import _extract_positive_product
+
+    if ctx.keep_row_shape and _kernel_real_pow_enabled():
+        # #2421: the native-kernel producer's builds omit the band. It is an
+        # ADDITIONAL layer over the McCormick fold (see above), so the kernel's
+        # relaxation without it is still valid, only looser; its ``ln``/``exp`` rows
+        # depend on the box through columns the kernel has no term for, so keeping
+        # them made every such model decline. The Python tree keeps the band.
+        return False
 
     n_orig = ctx.n_orig
     expr = ctx._expr(node)
@@ -5698,6 +5747,7 @@ def build_uniform_relaxation(
         integrality=list(ctx.integrality),
         univariate_atom_specs=list(ctx.univariate_atom_specs),
         affine_pow_kernel_specs=list(ctx.affine_pow_kernel_specs),
+        abs_kernel_specs=list(ctx.abs_kernel_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

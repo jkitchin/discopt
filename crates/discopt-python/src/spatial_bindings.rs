@@ -5,14 +5,15 @@
 //! spatial B&B with no Python boundary crossing.
 //!
 //! Term encoding (parallel arrays, one entry per lifted term):
-//! * `term_kind`: 0=Bilinear, 1=Monomial, 2=AffineSquare, 3=Sqrt, 4=AffinePow
+//! * `term_kind`: 0=Bilinear, 1=Monomial, 2=AffineSquare, 3=Sqrt, 4=AffinePow,
+//!   5=AffineAbs (#2421)
 //! * `term_i`  : operand column (`i` / `x` / `j`)
 //! * `term_j`  : second operand for Bilinear, else ignored (pass -1)
 //! * `term_out`: auxiliary output column (`w` / `s`)
 //! * `term_p`  : integer power for Monomial / AffinePow, else ignored (pass 0)
 //! * `term_pexp` (optional): real exponent per term; an AffinePow reads it in place
 //!   of `term_p` when given (#2421)
-//! * `term_coeff`, `term_cst`: affine `coeff*x+cst` for AffineSquare/Sqrt/AffinePow,
+//! * `term_coeff`, `term_cst`: affine `coeff*x+cst` for AffineSquare/Sqrt/AffinePow/AffineAbs,
 //!   else 0
 //!
 //! Fixed linear rows are passed CSR-style: `fixed_row_ptr` (len `n_fixed+1`) into
@@ -918,6 +919,12 @@ fn build_spec(
                     p,
                 }
             }
+            5 => EnvTerm::AffineAbs {
+                x: ti[k] as usize,
+                w: tout[k] as usize,
+                coeff: tcoeff[k],
+                cst: tcst[k],
+            },
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown term_kind {other} at index {k}"

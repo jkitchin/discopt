@@ -230,6 +230,7 @@ def build_spatial_kernel_spec(
     # dropped, so their row indices correspond even when the real box's
     # partial-product enclosures reach ``_BIG`` and drop rows the probe keeps.
     _affine_pow = _affine_pow_enabled()
+    _real_pow = _kernel_real_pow_enabled()
 
     def _build(box_lb, box_ub):
         # Skip the separable objective floor and convex-lift OA rows: both are
@@ -342,9 +343,12 @@ def build_spatial_kernel_spec(
     # ``_pow_curv`` does (aux enclosure only), so only the base box's finiteness
     # is required.
     affine_pow_specs = list(rel.affine_pow_kernel_specs) if _affine_pow else []
+    # #2421: the base may be an auxiliary column, so read the real build's full
+    # column bounds (the root box the kernel starts from), not the originals only.
+    _col_b = np.asarray(rel_real.model._bounds, dtype=np.float64)
     for _w, _var, _coeff, _cst, _p in affine_pow_specs:
-        ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
-        tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
+        ta = float(_coeff) * float(_col_b[int(_var), 0]) + float(_cst)
+        tb = float(_coeff) * float(_col_b[int(_var), 1]) + float(_cst)
         if not (np.isfinite(ta) and np.isfinite(tb)):
             return None
         straddles = min(ta, tb) <= 0.0 <= max(ta, tb)
@@ -382,6 +386,13 @@ def build_spatial_kernel_spec(
     texp: list[float] = []
     tcoeff: list[float] = []
     tcst: list[float] = []
+
+    def _coef(r: int, col: int) -> float:
+        p0, p1 = indptr[r], indptr[r + 1]
+        for cc, v in zip(indices[p0:p1], data[p0:p1]):
+            if int(cc) == col:
+                return float(v)
+        return 0.0
 
     def _row_support(r: int) -> set[int]:
         p0, p1 = indptr[r], indptr[r + 1]
@@ -527,6 +538,22 @@ def build_spatial_kernel_spec(
         if len(rows) != 4:
             return None
         _push(4, var, -1, w, float(p), coeff, cst, rows)
+    # #2421: |coeff*x + cst| (kind 5, ``AffineAbs``). Its hull is ``w >= +-t`` (box-
+    # independent: fixed rows, still checked below) and ONE secant, the only row
+    # the kernel regenerates. The builder recorded the secant's row slot; claim
+    # exactly that row, and decline unless it is the sole claimable row there with a
+    # positive ``w`` coefficient (or the held placeholder) -- a lifted model row on
+    # ``w`` alone must stay fixed.
+    for w, var, coeff, cst, srow in rel.abs_kernel_specs if _real_pow else []:
+        if int(w) in claimed_aux:
+            continue
+        rows = _claim(w, (var,), None)
+        if rows is None:
+            return None
+        upper = [r for r in rows if _coef(r, int(w)) > 0.0]
+        if upper not in ([int(srow)], []) or (not upper and _row_support(int(srow))):
+            return None
+        _push(5, var, -1, w, 0, coeff, cst, [int(srow)])
 
     # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
     # the whole premise of passing it through as a fixed row while the kernel

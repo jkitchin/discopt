@@ -11,6 +11,12 @@ emitter pads to a fixed row shape under ``keep_row_shape``
 
 Each model here was declined before the change (measured on the parent commit) and
 is now admitted; the kernel's whole solve must agree with the Python tree.
+
+Also under the flag: ``|t|`` of one affine column is an ``AffineAbs`` term (kind 5;
+the kernel regenerates the secant, ``w >= +-t`` stay fixed rows), a power's base may
+be an auxiliary column (``(x*y)**-0.5``), and the producer's builds omit the
+log-space band, an additional layer over McCormick (MINLPLib ``water`` and
+``chenery`` were declined for exactly these rows).
 """
 
 from __future__ import annotations
@@ -49,7 +55,29 @@ def _neg_square():
     return m
 
 
-CASES = [(_frac_half, 0.5), (_frac_three_halves, 1.5), (_neg_square, -2.0)]
+def _pow_of_product():
+    """``(x*y)**-0.5``: the power's base is the bilinear aux; the log-space band
+    fires (non-integer exponent of a positive product). Not a posynomial (``-0.3x``),
+    so it stays off the GP route."""
+    m = dm.Model("pow_of_product")
+    x = m.continuous("x", lb=1.0, ub=4.0)
+    y = m.continuous("y", lb=1.0, ub=4.0)
+    m.minimize((x * y) ** -0.5 - 0.3 * x + 0.2 * y)
+    return m
+
+
+def _abs_kink():
+    """``min x*y + 3|x - 1| - y`` on ``x in [-2, 3]``, ``y in [0, 2]``. It factors as
+    ``(1 - x)(3 - y)`` for ``x <= 1`` and ``(x - 1)(y + 3)`` for ``x >= 1``: both
+    ``>= 0``, so the optimum is ``0`` at ``x = 1``."""
+    m = dm.Model("abs_kink")
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    y = m.continuous("y", lb=0.0, ub=2.0)
+    m.minimize(x * y + 3 * dm.abs(x - 1) - y)
+    return m
+
+
+CASES = [(_frac_half, 0.5), (_frac_three_halves, 1.5), (_neg_square, -2.0), (_pow_of_product, -0.5)]
 
 
 def _box(m):
@@ -68,7 +96,7 @@ def test_producer_admits_real_power(build, p):
     m = build()
     spec = build_spatial_kernel_spec(m, bounds=_box(m))
     assert spec is not None
-    assert np.array_equal(spec["term_pexp"][spec["term_kind"] == 4], [p])
+    assert p in spec["term_pexp"][spec["term_kind"] == 4].tolist()
 
 
 @pytest.mark.parametrize("build,p", CASES)
@@ -93,8 +121,19 @@ def test_pole_in_box_still_declines():
     assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
 
 
-@pytest.mark.parametrize("build,p", CASES)
-def test_opt_out_restores_the_2142_producer(build, p, monkeypatch):
+def test_abs_is_a_kernel_term():
+    m = _abs_kink()
+    spec = build_spatial_kernel_spec(m, bounds=_box(m))
+    assert spec is not None
+    assert spec["term_kind"].tolist().count(5) == 1
+    r = _abs_kink().solve(time_limit=60)
+    assert r.algorithm_route.startswith("native-spatial")
+    assert r.status == "optimal"
+    assert abs(r.objective) <= 1e-6 and r.bound <= 1e-9
+
+
+@pytest.mark.parametrize("build", [b for b, _ in CASES] + [_abs_kink])
+def test_opt_out_restores_the_2142_producer(build, monkeypatch):
     """``=0``: only a negative integer power is recorded, without row padding. All
     three models decline, as each did on the parent commit (measured)."""
     monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "0")

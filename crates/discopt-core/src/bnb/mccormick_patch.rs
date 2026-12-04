@@ -667,6 +667,79 @@ pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, pf: f64
     widen(lo, hi)
 }
 
+/// #2421: the secant of `w = |coeff*x + cst|` over `x in [x_lo, x_hi]`, the one
+/// box-dependent row of the abs hull (`w >= +-t` are box-independent and stay fixed
+/// rows). Mirrors `uniform_relax._emit_abs_secant` row for row: the cancellation-free
+/// closed forms (`slope = (hi + lo)/width`, `a = -2*hi*lo/width` when the box
+/// straddles 0; `(+-1, 0)` when it does not) and the same outward slack. Vacuous
+/// (`0 <= 0`) where the cold build emits no row: a non-`_finite` or narrower than
+/// `MIN_WIDTH` base box, or a coefficient/rhs that `_Builder.add_row` drops. Row:
+/// `w - slope*coeff*x <= a + slope*cst`, cols `(x, w)`.
+#[inline]
+pub fn affine_abs_secant_row(
+    x: usize,
+    w: usize,
+    coeff: f64,
+    cst: f64,
+    x_lo: f64,
+    x_hi: f64,
+) -> EnvRow {
+    let vacuous = EnvRow {
+        cols: [x, w, 0],
+        coeffs: [0.0, 0.0, 0.0],
+        nnz: 0,
+        rhs: 0.0,
+    };
+    let ta = coeff * x_lo + cst;
+    let tb = coeff * x_hi + cst;
+    let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+    if !(py_finite(t_lo) && py_finite(t_hi)) || (t_hi - t_lo) < MIN_WIDTH {
+        return vacuous;
+    }
+    let width = t_hi - t_lo;
+    let (slope, a) = if t_lo >= 0.0 {
+        (1.0, 0.0)
+    } else if t_hi <= 0.0 {
+        (-1.0, 0.0)
+    } else {
+        ((t_hi + t_lo) / width, -2.0 * t_hi * t_lo / width)
+    };
+    let rhs0 = a + slope * cst;
+    let rhs = relaxed_rhs(
+        rhs0,
+        envelope_1d_slack(slope, t_lo, t_hi, t_lo.abs(), t_hi.abs(), cst, rhs0),
+    );
+    let cx = -slope * coeff;
+    if !(py_finite(rhs) && py_finite(cx)) {
+        return vacuous;
+    }
+    EnvRow {
+        cols: [x, w, 0],
+        coeffs: [cx, 1.0, 0.0],
+        nnz: 2,
+        rhs,
+    }
+}
+
+/// #2421: aux bounds of `w = |coeff*x + cst|`, the exact image of the base box,
+/// outward-widened: `[0, max]` when the box straddles 0, else the endpoints' hull.
+#[inline]
+pub fn affine_abs_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64) -> (f64, f64) {
+    let ta = coeff * x_lo + cst;
+    let tb = coeff * x_hi + cst;
+    let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+    if !t_lo.is_finite() || !t_hi.is_finite() {
+        return (0.0, f64::INFINITY);
+    }
+    let (lo, hi) = if t_lo <= 0.0 && 0.0 <= t_hi {
+        (0.0, t_lo.abs().max(t_hi.abs()))
+    } else {
+        (t_lo.abs().min(t_hi.abs()), t_lo.abs().max(t_hi.abs()))
+    };
+    let (wl, wh) = widen(lo, hi);
+    (wl.max(0.0), wh)
+}
+
 /// Auxiliary-variable bounds for `w = sqrt(coeff*x + const)` over `x in [x_lo,x_hi]`
 /// (sqrt is monotone increasing on `t >= 0`, so the aux range is the image of the
 /// base-box endpoints). Returns `None` if the base box dips below 0 (sqrt undefined).
@@ -1308,6 +1381,50 @@ mod tests {
     /// `(x, t(x)^p)` for fractional powers (convex and concave), an odd power on a
     /// sign-definite box, an even power straddling 0, and `0 < p < 1` on a box that
     /// touches 0, where `f'(0)` diverges and the tangent there must be vacuous.
+    #[test]
+    fn abs_secant_contains_the_graph_and_mirrors_emit_abs_secant() {
+        // #2421: the secant is valid on every sampled graph point of the box, is
+        // `w <= t` / `w <= -t` on a sign-definite box and the chord through both
+        // endpoint images when the box straddles 0.
+        let mut checked = 0usize;
+        for &(coeff, cst, li, ui) in &[
+            (1.0, 0.0, -1000.0, 1000.0),
+            (1.0, 0.0, -1e15, 0.05),
+            (2.0, -3.0, 0.5, 4.0),
+            (-0.5, 1.0, -2.0, 10.0),
+            (1.0, 0.0, -3.0, -1.0),
+        ] {
+            let r = affine_abs_secant_row(0, 1, coeff, cst, li, ui);
+            assert_eq!(r.nnz, 2);
+            let (alo, ahi) = affine_abs_aux_bounds(coeff, cst, li, ui);
+            for k in 0..=200 {
+                let xv = li + (ui - li) * (k as f64) / 200.0;
+                let wv = (coeff * xv + cst).abs();
+                let lhs = r.coeffs[0] * xv + r.coeffs[1] * wv;
+                assert!(
+                    lhs <= r.rhs + 1e-9 * (1.0 + r.rhs.abs()),
+                    "abs secant cuts ({xv},{wv})"
+                );
+                assert!(wv >= alo && wv <= ahi, "abs {wv} outside aux [{alo},{ahi}]");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 5 * 201);
+        // Sign-definite boxes: the secant is the line itself.
+        let r = affine_abs_secant_row(0, 1, 1.0, 0.0, 1.0, 4.0);
+        assert_eq!((r.coeffs[0], r.coeffs[1]), (-1.0, 1.0));
+        let r = affine_abs_secant_row(0, 1, 1.0, 0.0, -4.0, -1.0);
+        assert_eq!((r.coeffs[0], r.coeffs[1]), (1.0, 1.0));
+        // Symmetric straddle: slope 0, the row is w <= hi (the cold build's {w: 1}).
+        let r = affine_abs_secant_row(0, 1, 1.0, 0.0, -1000.0, 1000.0);
+        assert_eq!(r.coeffs[0], 0.0);
+        assert!(r.rhs >= 1000.0 && r.rhs < 1000.0 * (1.0 + 1e-9));
+        // Degenerate / non-_finite boxes: vacuous, as `_emit_abs_secant` emits none.
+        assert_eq!(affine_abs_secant_row(0, 1, 1.0, 0.0, 2.0, 2.0).nnz, 0);
+        assert_eq!(affine_abs_secant_row(0, 1, 1.0, 0.0, -1e20, 1.0).nnz, 0);
+        assert_eq!(affine_abs_aux_bounds(1.0, 0.0, -2.0, 3.0).0, 0.0);
+    }
+
     #[test]
     fn pow_real_exponent_hull_contains_the_graph() {
         let cases: [(f64, f64, f64, f64, f64); 8] = [

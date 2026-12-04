@@ -102,6 +102,18 @@ pub enum EnvTerm {
         /// Real exponent.
         p: f64,
     },
+    /// #2421: `w = |coeff*x + cst|` -- the secant only (1 row, vacuous where the
+    /// cold build drops it); `w >= +-t` are box-independent fixed rows.
+    AffineAbs {
+        /// Operand column.
+        x: usize,
+        /// Output column `w`.
+        w: usize,
+        /// Affine coefficient.
+        coeff: f64,
+        /// Affine constant.
+        cst: f64,
+    },
 }
 
 impl EnvTerm {
@@ -113,6 +125,7 @@ impl EnvTerm {
             EnvTerm::AffineSquare { w, .. } => w,
             EnvTerm::Sqrt { w, .. } => w,
             EnvTerm::AffinePow { w, .. } => w,
+            EnvTerm::AffineAbs { w, .. } => w,
         }
     }
 
@@ -131,6 +144,9 @@ impl EnvTerm {
             EnvTerm::AffinePow {
                 x, coeff, cst, p, ..
             } => mc::affine_pow_aux_bounds(coeff, cst, lo[x], hi[x], p),
+            EnvTerm::AffineAbs { x, coeff, cst, .. } => {
+                mc::affine_abs_aux_bounds(coeff, cst, lo[x], hi[x])
+            }
         })
     }
 
@@ -171,6 +187,10 @@ impl EnvTerm {
                     emit(&rows, out);
                 }
             }
+            EnvTerm::AffineAbs { x, w, coeff, cst } => emit(
+                &[mc::affine_abs_secant_row(x, w, coeff, cst, lo[x], hi[x])],
+                out,
+            ),
         }
     }
 }
