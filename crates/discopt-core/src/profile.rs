@@ -945,6 +945,10 @@ counters!(
     // contradicted an ancestor's bound.
     MilpTinyEntryDecert,
     MilpBoundContradictedDecert,
+    // `DISCOPT_MILP_ROW_SIDE_ROUND`: row sides tightened to an integer at the root
+    // because every column of the row is integer with an integral coefficient
+    // (HiGHS `runSetup`, `HighsMipSolverData.cpp:964-971`).
+    MilpRowSidesRounded,
     // #2136: MILP solves whose certificate was withdrawn because the returned
     // point's recomputed objective disagreed with the tree's incumbent value
     // (the value every gap test and cutoff used) beyond LP noise.

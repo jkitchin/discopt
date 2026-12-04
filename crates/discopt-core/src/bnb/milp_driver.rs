@@ -6413,6 +6413,20 @@ fn root_box(
     if !round_integer_bounds(&mut l_round[..ns], &mut u_round[..ns], is_int) {
         return None;
     }
+    if row_side_round_enabled() {
+        let k = round_integral_row_sides(
+            csc_w,
+            m,
+            n,
+            ns,
+            is_int,
+            &mut l_round,
+            &mut u_round,
+            b,
+            opts.relaxable_rows.as_deref(),
+        );
+        crate::profile::incr_by(crate::profile::Ctr::MilpRowSidesRounded, k as u64);
+    }
     // --- presolve: sound, dimension-preserving root bound tightening ---
     // Only narrows bounds (interval/FBBT contraction), so it never cuts a
     // feasible solution and needs no postsolve; the tightened bounds seed both
@@ -13333,6 +13347,190 @@ fn solution_is_integral(solution: &[f64], is_int: &[bool]) -> bool {
 /// unrounded box, so a lazy master returned `x = 4` against `ub = 3.5`. The
 /// rounding is a valid tightening, since no integer point lies in the part it
 /// removes.
+/// `DISCOPT_MILP_ROW_SIDE_ROUND`: whether the root tightens the sides of a row whose
+/// columns are all integer with integral coefficients to integers
+/// ([`round_integral_row_sides`]). Default OFF until its §5 panel; `=1` opts in. Read
+/// per solve, refusing garbage.
+fn row_side_round_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_ROW_SIDE_ROUND") {
+        Err(_) => false,
+        Ok(v) => parse_row_side_round(&v).unwrap_or_else(|e| panic!("{e}")),
+    }
+}
+
+fn parse_row_side_round(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(format!(
+            "DISCOPT_MILP_ROW_SIDE_ROUND={other:?} is not recognized (expected 1 or 0)"
+        )),
+    }
+}
+
+/// HiGHS's integral-row side rounding (`HighsMipSolverData::runSetup`,
+/// `HighsMipSolverData.cpp:964-971`, HiGHS v1.15.1, MIT; see `THIRD_PARTY_NOTICES.md`):
+/// a row whose columns are all integer with integral coefficients (fractionality
+/// <= `small_matrix_value`, 1e-9) has an integer activity, so its lower side becomes
+/// `ceil(lower - feastol)` and its upper side `floor(upper + feastol)`. HiGHS applies it
+/// to the presolved model the LP is loaded from; discopt had it only in the separators'
+/// view (`lp/highs_cutgen/bridge.rs`), so its root LP was weaker (neos-555001: 910,619
+/// vs HiGHS's 962,625 before any cut).
+///
+/// In the driver's standard form a row's sides are its slack column's bounds
+/// (`a x + sigma s = b`), so the rounding is a tightening of that slack's box. Unlike
+/// HiGHS, a side is only ever moved inward (`max(lower, ceil(lower - feastol))`): a
+/// lower side of `3 + 5e-7` stays, where HiGHS would relax it to 3, so no point the
+/// caller's rows reject is admitted. The new slack bound is nudged outward until the
+/// row side it implies is no tighter than the integer, so float division cannot cut
+/// an integer point either. Rows with no slack (equalities), with more than one
+/// slack, marked relaxable (#2223) or whose rounded sides would cross are left alone.
+/// Returns the number of sides tightened.
+#[allow(clippy::too_many_arguments)]
+fn round_integral_row_sides(
+    csc_w: &SparseCols,
+    m: usize,
+    n: usize,
+    ns: usize,
+    is_int: &[bool],
+    l: &mut [f64],
+    u: &mut [f64],
+    b: &[f64],
+    relaxable: Option<&[bool]>,
+) -> usize {
+    const FEASTOL: f64 = 1e-6; // HiGHS mip_feasibility_tolerance
+    const EPSILON: f64 = 1e-9; // HiGHS small_matrix_value
+    let mut integral = vec![true; m];
+    let mut nonempty = vec![false; m];
+    for j in 0..ns {
+        let (ri, rv) = csc_w.col(j);
+        for (&i, &v) in ri.iter().zip(rv) {
+            if v == 0.0 {
+                continue;
+            }
+            nonempty[i] = true;
+            if !is_int[j] || (v - v.round()).abs() > EPSILON {
+                integral[i] = false;
+            }
+        }
+    }
+    let mut slack: Vec<Option<(usize, f64)>> = vec![None; m];
+    let mut n_slack = vec![0usize; m];
+    for j in ns..n {
+        let (ri, rv) = csc_w.col(j);
+        let nz: Vec<(usize, f64)> = ri
+            .iter()
+            .zip(rv)
+            .filter(|(_, v)| **v != 0.0)
+            .map(|(&i, &v)| (i, v))
+            .collect();
+        for &(i, _) in &nz {
+            n_slack[i] += 1;
+        }
+        if nz.len() == 1 {
+            slack[nz[0].0] = Some((j, nz[0].1));
+        }
+    }
+    let mut changed = 0usize;
+    for i in 0..m {
+        if !integral[i] || !nonempty[i] || n_slack[i] != 1 {
+            continue;
+        }
+        if relaxable.is_some_and(|r| r.get(i).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some((j, sigma)) = slack[i] else { continue };
+        if !sigma.is_finite() || !b[i].is_finite() {
+            continue;
+        }
+        // Row activity r = b - sigma * s.
+        let (sl, su) = (l[j], u[j]);
+        let side = |s: f64, inf: f64| {
+            if s.abs() >= INF {
+                inf
+            } else {
+                b[i] - sigma * s
+            }
+        };
+        let (rlo, rup) = if sigma > 0.0 {
+            (side(su, -INF), side(sl, INF))
+        } else {
+            (side(sl, -INF), side(su, INF))
+        };
+        let rlo_new = if rlo > -INF {
+            rlo.max((rlo - FEASTOL).ceil())
+        } else {
+            rlo
+        };
+        let rup_new = if rup < INF {
+            rup.min((rup + FEASTOL).floor())
+        } else {
+            rup
+        };
+        if rlo_new > rup_new {
+            continue;
+        }
+        // The slack bound that puts the row side at `r`, nudged so that the side it
+        // implies is never tighter than `r` (`toward_row_lo`: implied side <= r).
+        let slack_for = |r: f64, toward_row_lo: bool| -> f64 {
+            let mut s = (b[i] - r) / sigma;
+            for _ in 0..4 {
+                let implied = b[i] - sigma * s;
+                let ok = if toward_row_lo {
+                    implied <= r
+                } else {
+                    implied >= r
+                };
+                if ok {
+                    break;
+                }
+                // Moving s in the direction of sign(sigma) lowers the implied side.
+                let down_side = toward_row_lo == (sigma > 0.0);
+                s = if down_side {
+                    s.next_up()
+                } else {
+                    s.next_down()
+                };
+            }
+            s
+        };
+        let mut moved = false;
+        if rlo_new > rlo {
+            let s = slack_for(rlo_new, true);
+            let ok = (b[i] - sigma * s) <= rlo_new;
+            if ok {
+                if sigma > 0.0 {
+                    if s < u[j] {
+                        u[j] = s;
+                        moved = true;
+                    }
+                } else if s > l[j] {
+                    l[j] = s;
+                    moved = true;
+                }
+            }
+            if moved {
+                changed += 1;
+            }
+        }
+        if rup_new < rup {
+            let s = slack_for(rup_new, false);
+            if (b[i] - sigma * s) >= rup_new {
+                if sigma > 0.0 {
+                    if s > l[j] {
+                        l[j] = s;
+                        changed += 1;
+                    }
+                } else if s < u[j] {
+                    u[j] = s;
+                    changed += 1;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn round_integer_bounds(l: &mut [f64], u: &mut [f64], is_int: &[bool]) -> bool {
     for (j, &it) in is_int.iter().enumerate() {
         if !it {
@@ -13760,6 +13958,167 @@ pub fn solve_milp_csc(
 
 #[cfg(test)]
 mod tests {
+
+    /// One row `a x + sigma s = b` over integer `x` (bounds [-3, 3]) and slack box
+    /// `[sl, su]`, in the driver's standard form.
+    fn one_row(
+        a: &[f64],
+        sigma: f64,
+        b: f64,
+        sl: f64,
+        su: f64,
+    ) -> (SparseCols, Vec<f64>, Vec<f64>) {
+        let ns = a.len();
+        let mut dense = a.to_vec();
+        dense.push(sigma);
+        let sp = SparseCols::from_dense(&dense, 1, ns + 1);
+        let mut l = vec![-3.0; ns];
+        let mut u = vec![3.0; ns];
+        l.push(sl);
+        u.push(su);
+        let _ = b;
+        (sp, l, u)
+    }
+
+    fn round_one(
+        a: &[f64],
+        is_int: &[bool],
+        sigma: f64,
+        b: f64,
+        sl: f64,
+        su: f64,
+    ) -> (f64, f64, usize) {
+        let ns = a.len();
+        let (sp, mut l, mut u) = one_row(a, sigma, b, sl, su);
+        let k = round_integral_row_sides(&sp, 1, ns + 1, ns, is_int, &mut l, &mut u, &[b], None);
+        (l[ns], u[ns], k)
+    }
+
+    /// neos-555001's shape: `2x + 3y >= 7.5` (surplus slack, `2x + 3y - s = 0`,
+    /// `s >= 7.5`) has an integer activity, so its lower side is 8; `<= 7.5` (`+ s =
+    /// 7.5`, `s >= 0`) becomes `<= 7`.
+    #[test]
+    fn integral_row_sides_round_inward() {
+        let (sl, su, k) = round_one(&[2.0, 3.0], &[true, true], -1.0, 0.0, 7.5, INF);
+        assert_eq!((k, su), (1, INF));
+        assert!(sl >= 8.0 && sl <= 8.0 + 1e-12, "{sl}");
+        let (sl, su, k) = round_one(&[2.0, 3.0], &[true, true], 1.0, 7.5, 0.0, INF);
+        assert_eq!((k, su), (1, INF));
+        assert!((sl - 0.5).abs() < 1e-12 && 7.5 - sl <= 7.0, "{sl}");
+        // Both sides, scaled slack: 2.5 <= 2x - y <= 6.2 written as 2x - y + 0.5 s = 0.
+        let (sl, su, k) = round_one(&[2.0, -1.0], &[true, true], 0.5, 0.0, -12.4, -5.0);
+        assert_eq!(k, 2);
+        assert!(-0.5 * sl <= 6.0 && -0.5 * sl > 6.0 - 1e-12, "{sl}");
+        assert!(-0.5 * su >= 3.0 && -0.5 * su < 3.0 + 1e-12, "{su}");
+    }
+
+    #[test]
+    fn row_side_rounding_leaves_non_integral_rows_alone() {
+        // A continuous column, a fractional coefficient, a side within feastol above an
+        // integer (HiGHS would relax it to the integer; we never move a side outward).
+        for (a, is_int, sl) in [
+            (vec![2.0, 3.0], vec![true, false], 7.5),
+            (vec![2.0, 0.5], vec![true, true], 7.5),
+            (vec![2.0, 3.0], vec![true, true], 3.0 + 5e-7),
+            (vec![2.0, 3.0], vec![true, true], 8.0),
+        ] {
+            let (l2, u2, k) = round_one(&a, &is_int, -1.0, 0.0, sl, INF);
+            assert_eq!((k, l2, u2), (0, sl, INF), "{a:?} {is_int:?} {sl}");
+        }
+        // Just below an integer, within feastol: ceil(2.9999999 - 1e-6) = 3.
+        let (l2, _, k) = round_one(&[1.0, 1.0], &[true, true], -1.0, 0.0, 2.9999999, INF);
+        assert_eq!((k, l2), (1, 3.0));
+        // An equality row (no slack) is untouched.
+        let sp = SparseCols::from_dense(&[2.0, 3.0], 1, 2);
+        let (mut l, mut u) = (vec![-3.0; 2], vec![3.0; 2]);
+        let k = round_integral_row_sides(&sp, 1, 2, 2, &[true, true], &mut l, &mut u, &[7.5], None);
+        assert_eq!((k, l, u), (0, vec![-3.0; 2], vec![3.0; 2]));
+        // A relaxable row (#2223) is untouched.
+        let (sp, mut l, mut u) = one_row(&[2.0, 3.0], -1.0, 0.0, 7.5, INF);
+        let k = round_integral_row_sides(
+            &sp,
+            1,
+            3,
+            2,
+            &[true, true],
+            &mut l,
+            &mut u,
+            &[0.0],
+            Some(&[true]),
+        );
+        assert_eq!((k, l[2]), (0, 7.5));
+    }
+
+    /// Soundness sweep: on random integral rows with fractional sides and slack
+    /// coefficients, every integer point the original slack box admits (checked
+    /// with no tolerance) is admitted by the rounded one, and the rounding never
+    /// loosens a bound.
+    #[test]
+    fn row_side_rounding_keeps_every_integer_point() {
+        let mut seed = 2429u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1_000_000) as f64 / 1_000_000.0
+        };
+        let (mut checked, mut rounded) = (0usize, 0usize);
+        for _ in 0..400 {
+            let a: Vec<f64> = (0..3).map(|_| (rnd() * 9.0).floor() - 4.0).collect();
+            let sigma = [1.0, -1.0, 2.5, -0.3, 1e-3][(rnd() * 5.0) as usize % 5];
+            let b = (rnd() - 0.5) * 20.0;
+            let r1 = (rnd() - 0.5) * 20.0;
+            let r2 = r1 + rnd() * 10.0;
+            // Slack box from a row-activity window [r1, r2]; one side open at times.
+            let (s1, s2) = ((b - r1) / sigma, (b - r2) / sigma);
+            let (mut sl, mut su) = (s1.min(s2), s1.max(s2));
+            if rnd() < 0.25 {
+                sl = -INF;
+            } else if rnd() < 0.33 {
+                su = INF;
+            }
+            let (sp, l0, u0) = one_row(&a, sigma, b, sl, su);
+            let (mut l, mut u) = (l0.clone(), u0.clone());
+            rounded +=
+                round_integral_row_sides(&sp, 1, 4, 3, &[true; 3], &mut l, &mut u, &[b], None);
+            assert!(
+                l[3] >= l0[3] && u[3] <= u0[3],
+                "loosened: {l0:?}/{u0:?} -> {l:?}/{u:?}"
+            );
+            for x0 in -3..=3 {
+                for x1 in -3..=3 {
+                    for x2 in -3..=3 {
+                        let act = a[0] * x0 as f64 + a[1] * x1 as f64 + a[2] * x2 as f64;
+                        let s = (b - act) / sigma;
+                        if s >= l0[3] && s <= u0[3] {
+                            checked += 1;
+                            assert!(
+                                s >= l[3] && s <= u[3],
+                                "cut ({x0},{x1},{x2}): s={s} not in [{}, {}] (a={a:?} sigma={sigma} b={b})",
+                                l[3],
+                                u[3]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 10_000 && rounded > 100,
+            "checked {checked}, rounded {rounded}"
+        );
+    }
+
+    #[test]
+    fn row_side_round_flag_refuses_garbage() {
+        for on in ["1", "true", " YES ", "on"] {
+            assert_eq!(parse_row_side_round(on), Ok(true), "{on:?}");
+        }
+        for off in ["0", "false", "no", "off", "", "  "] {
+            assert_eq!(parse_row_side_round(off), Ok(false), "{off:?}");
+        }
+        assert!(parse_row_side_round("maybe").is_err());
+    }
 
     /// An unrecognized flag value must refuse loudly, not fall through to an arm.
     /// A panel that exports `=on` and is handed OFF produces a comparison of the
