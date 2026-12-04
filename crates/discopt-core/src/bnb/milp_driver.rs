@@ -13404,14 +13404,14 @@ fn round_integral_row_sides(
     const EPSILON: f64 = 1e-9; // HiGHS small_matrix_value
     let mut integral = vec![true; m];
     let mut nonempty = vec![false; m];
-    for j in 0..ns {
+    for (j, &int_j) in is_int.iter().enumerate().take(ns) {
         let (ri, rv) = csc_w.col(j);
         for (&i, &v) in ri.iter().zip(rv) {
             if v == 0.0 {
                 continue;
             }
             nonempty[i] = true;
-            if !is_int[j] || (v - v.round()).abs() > EPSILON {
+            if !int_j || (v - v.round()).abs() > EPSILON {
                 integral[i] = false;
             }
         }
@@ -13489,9 +13489,9 @@ fn round_integral_row_sides(
                 // Moving s in the direction of sign(sigma) lowers the implied side.
                 let down_side = toward_row_lo == (sigma > 0.0);
                 s = if down_side {
-                    s.next_up()
+                    next_toward(s, true)
                 } else {
-                    s.next_down()
+                    next_toward(s, false)
                 };
             }
             s
@@ -13531,6 +13531,19 @@ fn round_integral_row_sides(
         }
     }
     changed
+}
+
+/// The adjacent `f64` above (`up`) or below a finite `x` (`f64::next_up` /
+/// `next_down` are newer than the crate's MSRV, 1.84).
+fn next_toward(x: f64, up: bool) -> f64 {
+    if x == 0.0 {
+        let tiny = f64::from_bits(1);
+        return if up { tiny } else { -tiny };
+    }
+    let bits = x.to_bits();
+    // Away from zero is +1 on the bit pattern, toward zero -1, for either sign.
+    let away = (x > 0.0) == up;
+    f64::from_bits(if away { bits + 1 } else { bits - 1 })
 }
 
 fn round_integer_bounds(l: &mut [f64], u: &mut [f64], is_int: &[bool]) -> bool {
@@ -14109,6 +14122,16 @@ mod tests {
             checked > 10_000 && rounded > 100,
             "checked {checked}, rounded {rounded}"
         );
+    }
+
+    #[test]
+    fn next_toward_steps_one_ulp() {
+        for x in [1.0f64, -1.0, 7.5, -0.3, 1e-300, -1e300, 0.0] {
+            let (up, down) = (next_toward(x, true), next_toward(x, false));
+            assert!(up > x && down < x, "{x}: {down} {up}");
+            assert_eq!(next_toward(up, false), if x == 0.0 { 0.0 } else { x });
+            assert_eq!(next_toward(down, true), if x == 0.0 { 0.0 } else { x });
+        }
     }
 
     #[test]
