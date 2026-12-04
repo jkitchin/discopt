@@ -51,10 +51,17 @@ print("RESULT " + json.dumps({{
 """
 
 
-def _run(flag: str | None) -> dict:
-    """Run the route in a fresh process; ``flag=None`` leaves the variable unset."""
+def _run(flag: str | None, *, skip_fixed: str = "0", expect_refusal: bool = True) -> dict:
+    """Run the route in a fresh process; ``flag=None`` leaves the variable unset.
+
+    ``skip_fixed`` sets ``DISCOPT_LP_PRIMAL_SKIP_FIXED``. The cases below pin the #2236
+    clean-up on the refusal it was built for, which the cold primal makes only when it
+    prices fixed columns (``=0``); with the default pricing it decides the fixture
+    itself (``test_default_pricing_decides_the_fixture_without_the_clean_up``)."""
     env = dict(os.environ)
-    env.update(DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
+    env.update(
+        DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_SKIP_FIXED=skip_fixed
+    )
     env.pop("DISCOPT_LP_STD_ENGINE", None)
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     if flag is not None:
@@ -72,7 +79,8 @@ def _run(flag: str | None) -> dict:
     # An explicit DISCOPT_LP_ENGINE makes the route defer to it (``(None,)``), and the
     # Rust audit counter proves the Rust primal really ran and refused (CLAUDE.md §6).
     assert "highs" not in out["engines"], out
-    assert out["bounds_refusals"] >= 1, out
+    if expect_refusal:
+        assert out["bounds_refusals"] >= 1, out
     return out
 
 
@@ -82,6 +90,17 @@ def test_opt_out_still_refuses_the_fixture():
     out = _run("0")
     assert out["attempts"] == 0
     assert out["bound"] is None
+
+
+def test_default_pricing_decides_the_fixture_without_the_clean_up():
+    """Since primal pricing skips fixed columns (``DISCOPT_LP_PRIMAL_SKIP_FIXED``,
+    HiGHS's ``nonbasicMove = 0``), the cold primal no longer makes the bounds excursion
+    on this fixture: with the clean-up opted out it returns a bound, verified, within
+    1e-8 of HiGHS's optimum and not above it (measured -0.06756047892, 1.5e-9 below)."""
+    out = _run("0", skip_fixed="1", expect_refusal=False)
+    assert out["attempts"] == 0, out
+    assert out["bound"] is not None, out
+    assert NODE_OPT - 1e-8 <= out["bound"] <= NODE_OPT, out
 
 
 @pytest.mark.parametrize("flag", [None, "1"], ids=["default", "explicit_on"])

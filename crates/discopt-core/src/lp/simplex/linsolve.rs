@@ -557,21 +557,30 @@ impl FeralLU {
         I: Iterator<Item = C>,
         C: Iterator<Item = (usize, f64)>,
     {
-        let lists: Vec<Vec<(usize, f64)>> = cols.map(|c| c.collect()).collect();
-        let nnz: usize = lists.iter().map(|c| c.len()).sum();
+        // Raw entry count, explicit zeros included, as the factor credit always counted.
+        let nnz = std::cell::Cell::new(0usize);
+        // A failed build leaves no factor (every caller abandons its solve then).
+        let prev = match self.lu.take() {
+            Some(Factored::HFactor(p)) => Some(p),
+            other => {
+                self.lu = other;
+                None
+            }
+        };
         let lu = {
             let _t = crate::profile::Timer::new(crate::profile::Phase::LuNumeric);
-            super::hfactor_lu::HFactorLu::factor(
+            super::hfactor_lu::HFactorLu::factor_cols(
                 m,
-                &lists,
+                cols.map(|c| c.inspect(|_| nnz.set(nnz.get() + 1))),
                 self.hfactor_threshold
                     .unwrap_or(crate::lp::hfactor::DEFAULT_PIVOT_THRESHOLD),
+                prev,
             )?
         };
         crate::profile::incr(crate::profile::Ctr::LuHFactorFactorizations);
         self.lu = Some(Factored::HFactor(Box::new(lu)));
         self.retained = None;
-        self.credit_factor(nnz);
+        self.credit_factor(nnz.get());
         Ok(())
     }
 
@@ -964,6 +973,25 @@ impl FeralLU {
                 lu_work(self.solve_cost);
                 Ok(())
             }
+        }
+    }
+
+    /// [`Self::ftran_sparse`] for a caller that uses the entries one at a time: on the
+    /// `HFactor` route `out` comes in the solve's index order instead of sorted by row
+    /// (the same entries, no sort); every other route is [`Self::ftran_sparse`].
+    pub fn ftran_sparse_unordered(
+        &mut self,
+        m: usize,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
+            Factored::HFactor(lu) => {
+                lu.ftran_sparse_ordered(rhs, out, false)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
+            _ => self.ftran_sparse(m, rhs, out),
         }
     }
 

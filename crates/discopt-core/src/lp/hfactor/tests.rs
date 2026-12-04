@@ -70,6 +70,53 @@ fn rebuilding_on_one_object_matches_a_fresh_build() {
     assert_eq!(checked, 2);
 }
 
+/// `setup_reuse` (the simplex's refactor path: one `HFactor` per LP, re-set up for
+/// each new basis matrix) gives HiGHS's factor bit for bit, after the previous build
+/// was updated, and across matrices of different sizes of entries, including after a
+/// singular build.
+#[test]
+fn setup_reuse_after_updates_matches_highs() {
+    use super::replay::{parse_update_spec, run_update_spec};
+    let a = parse_basis(&fixture("csched008_root", "txt"));
+    let dump_a = parse_dump(&fixture("csched008_root", "highs"));
+    let (mut f, _, def) = factor(&a);
+    assert_eq!(def, 0);
+    let spec = parse_update_spec(&fixture("csched008_root", "uspec"));
+    run_update_spec(&mut f, &spec);
+    let mut checked = 0usize;
+    for (name, want) in [
+        ("csched008_dup0", 1),
+        ("csched008_root", 0),
+        ("csched008_norow", 1),
+        ("csched008_root", 0),
+    ] {
+        let m = if name == "csched008_root" {
+            a.clone()
+        } else {
+            parse_basis(&fixture(name, "txt"))
+        };
+        let dump = if name == "csched008_root" {
+            dump_a.clone()
+        } else {
+            parse_dump(&fixture(name, "highs"))
+        };
+        f.setup_reuse(
+            &m,
+            m.num_row,
+            super::DEFAULT_PIVOT_THRESHOLD,
+            super::DEFAULT_PIVOT_TOLERANCE,
+        );
+        let mut basic: Vec<i32> = (0..m.num_row).collect();
+        let def = f.build(&m, &mut basic);
+        assert_eq!(def, want, "{name}: rank deficiency");
+        let c = compare(&f, &basic, def, &dump);
+        assert!(c.mismatches.is_empty(), "{name}: {:?}", c.mismatches);
+        assert!(c.compared > 1000, "{name}: only {} compared", c.compared);
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}
+
 /// FTRAN and BTRAN after a build equal HiGHS's on every case: the result count, the
 /// order of the index list, every nonzero's bits and the synthetic tick. The cases
 /// cover both the full-pass and the hyper-sparse solves, with and without an index list.

@@ -283,24 +283,10 @@ impl HFactor {
             ..Default::default()
         };
 
-        // Basis matrix limit size: the largest b_max_dim column counts, plus b_max_dim.
         let mut iwork = vec![0i32; nr + 1];
-        for i in 0..num_col as usize {
-            iwork[(a.start[i + 1] - a.start[i]) as usize] += 1;
-        }
-        let b_max_dim = num_row.max(num_basic);
-        let mut limit: i64 = 0;
-        let mut counted: i32 = 0;
-        let mut i = num_row;
-        while i >= 0 && counted < b_max_dim {
-            limit += i as i64 * iwork[i as usize] as i64;
-            counted += iwork[i as usize];
-            i -= 1;
-        }
-        limit += b_max_dim as i64;
-        let limit = limit as usize;
+        let limit = Self::basis_matrix_limit(a, num_basic, &mut iwork);
         f.basis_matrix_limit_size = limit;
-        let bmd = b_max_dim as usize;
+        let bmd = num_row.max(num_basic) as usize;
 
         f.iwork = iwork;
         f.b_var = vec![0; bmd];
@@ -358,6 +344,58 @@ impl HFactor {
         f.ur_index = Vec::with_capacity(limit * U_FACTOR_EXTRA_ENTRIES_MULTIPLIER);
         f.ur_value = Vec::with_capacity(limit * U_FACTOR_EXTRA_ENTRIES_MULTIPLIER);
         f
+    }
+
+    /// Basis matrix limit size: the largest `max(num_row, num_basic)` column counts of
+    /// `a`, plus that many (HiGHS `setupGeneral`). `iwork` (length `num_row + 1`) is the
+    /// count histogram.
+    fn basis_matrix_limit(a: &ColMatrix, num_basic: i32, iwork: &mut [i32]) -> usize {
+        let num_row = a.num_row;
+        iwork.fill(0);
+        for i in 0..a.num_col as usize {
+            iwork[(a.start[i + 1] - a.start[i]) as usize] += 1;
+        }
+        let b_max_dim = num_row.max(num_basic);
+        let mut limit: i64 = 0;
+        let mut counted: i32 = 0;
+        let mut i = num_row;
+        while i >= 0 && counted < b_max_dim {
+            limit += i as i64 * iwork[i as usize] as i64;
+            counted += iwork[i as usize];
+            i -= 1;
+        }
+        limit += b_max_dim as i64;
+        limit as usize
+    }
+
+    /// [`HFactor::setup`] for a factor that has already been built, keeping its
+    /// buffers. HiGHS sets up once per LP and builds many times on the same buffers;
+    /// a build initialises everything it reads (`build_simple`, `build_kernel` and
+    /// `build_finish` clear or overwrite each work array before use), so only the
+    /// thresholds and the basis-matrix buffers sized by the matrix need refreshing.
+    /// Falls back to a fresh `setup` when the dimensions changed. Call it only on a
+    /// factor whose last build succeeded: a build abandoned part way (a singular
+    /// basis) can leave the kernel's column marks set.
+    pub fn setup_reuse(
+        &mut self,
+        a: &ColMatrix,
+        num_basic: i32,
+        pivot_threshold: f64,
+        pivot_tolerance: f64,
+    ) {
+        if a.num_row != self.num_row || a.num_col != self.num_col || num_basic != self.num_basic {
+            *self = Self::setup(a, num_basic, pivot_threshold, pivot_tolerance);
+            return;
+        }
+        self.pivot_threshold = MIN_PIVOT_THRESHOLD.max(pivot_threshold.min(MAX_PIVOT_THRESHOLD));
+        self.pivot_tolerance = MIN_PIVOT_TOLERANCE.max(pivot_tolerance.min(MAX_PIVOT_TOLERANCE));
+        self.iwork.resize(a.num_row as usize + 1, 0);
+        let limit = Self::basis_matrix_limit(a, num_basic, &mut self.iwork);
+        self.basis_matrix_limit_size = limit;
+        if self.b_index.len() < limit {
+            self.b_index.resize(limit, 0);
+            self.b_value.resize(limit, 0.0);
+        }
     }
 
     /// HiGHS `HFactor::build` (no recorded refactor, no time limit): factor the basis

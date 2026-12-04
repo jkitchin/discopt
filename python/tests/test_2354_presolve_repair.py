@@ -49,8 +49,15 @@ print("COUNTERS", ctr["MilpPresolveRepairAttempts"], ctr["MilpPresolveRepaired"]
 # incumbent, and that incumbent passes the original-row check directly, so no repair
 # runs. The "repair" arm pins the capture-time trajectory to exercise the repair. The
 # "default" arm holds the shipped defaults to the same result and point check.
+# ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` (graduated after the capture) moves the
+# trajectory the same way: with it on, the reduced search's incumbent passes the check
+# directly and no repair runs, so the repair arm pins it off too.
 _ARMS = {
-    "repair": {"DISCOPT_MILP_CONFLICT": "0", "DISCOPT_MILP_CLIQUE_DOMAIN": "0"},
+    "repair": {
+        "DISCOPT_MILP_CONFLICT": "0",
+        "DISCOPT_MILP_CLIQUE_DOMAIN": "0",
+        "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP": "0",
+    },
     "default": {},
 }
 
@@ -59,7 +66,11 @@ _ARMS = {
 def test_postsolved_point_is_repaired_and_verifies(tmp_path, arm):
     xfile = tmp_path / "x.npy"
     env = dict(os.environ, DISCOPT_MILP_PRESOLVE_LOG="1", RAYON_NUM_THREADS="1")
-    for k in ("DISCOPT_MILP_CONFLICT", "DISCOPT_MILP_CLIQUE_DOMAIN"):
+    for k in (
+        "DISCOPT_MILP_CONFLICT",
+        "DISCOPT_MILP_CLIQUE_DOMAIN",
+        "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP",
+    ):
         env.pop(k, None)
     env.update(_ARMS[arm])
     # The repair counters accumulate only under DISCOPT_PROFILE; the probe reads the

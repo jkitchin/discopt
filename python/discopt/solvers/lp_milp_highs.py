@@ -732,8 +732,33 @@ FBBT_ROUNDS = 20
 #: wrong-signed dual column disturbs the next -- and converged to a bound equal to
 #: the objective in 0.01 s, where the old cap of 8 left the NS bound 19% below the
 #: optimum and the LP uncertified.
-EXACT_MAX_COLUMNS = 256
-EXACT_MAX_ROUNDS = 64
+#:
+#: The column cap was 256 while the elimination was dense. Since P2.5 the elimination
+#: is bounded by its work counters, so the cap now guards only the float pivot choice
+#: (a dense QR of the touched rows by ``|S|``). #1953: neos-799711's LP relaxation
+#: needed 259 columns; with the cap at 512 its correction converged in 48 rounds and
+#: 1.07 s (QR 0.27 s of it) to a bound 1.7e-6 below the objective, where the old cap
+#: left the LP uncertified and reported ``feasible``.
+#:
+#: The round cap was 64. Each round now solves only its new wrong columns plus the held
+#: columns on their rows (``exact_ns_bound``), so a round costs about its own system,
+#: and the number of rounds follows the length of the zero-cost recession chains. On
+#: neos-799711's dual from the LP presolve's postsolve that is 160 rounds (0.8 s; the
+#: largest system 404 columns), where the 64-round cap left it uncertified. The rounds
+#: are bounded by the work caps below, which now include the float pivot choice.
+EXACT_MAX_COLUMNS = 1024
+EXACT_MAX_ROUNDS = 512
+#: Work cap on the correction's float pivot choice, summed over its rounds: each
+#: pivoted QR of ``rows x cols`` counts ``rows * cols**2``. Measured at ~3.7e9 units/s,
+#: so ~3 s, and still one full 1,024-column QR over ~4k rows (4.3e9). neos-799711 spends
+#: 9.9e6 (unpresolved dual) and 2.9e8 (postsolved dual).
+EXACT_MAX_QR_WORK = 10_000_000_000
+
+
+class _QrBudget(Exception):
+    """The exact correction spent :data:`EXACT_MAX_QR_WORK`."""
+
+
 #: Work cap for one rational elimination, in bit operations (entries updated times the
 #: bit length of the operands). Rational elimination can grow its denominators, and a
 #: fallback must not hang a solve; a count, not a clock, so whether a bound is certified
@@ -1025,43 +1050,122 @@ def exact_ns_bound(
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):
         return None, "dual is not a finite vector over the rows"
     Y = [Fraction(float(v)) for v in y]
-    open_cols = np.flatnonzero((sf.xl <= -READBACK_LIMIT) | (sf.xu >= READBACK_LIMIT))
-    held: list[int] = []
-    spent = [0]
-    for rnd in range(EXACT_MAX_ROUNDS + 1):
-        if deadline is not None and time.perf_counter() > deadline:
-            return None, "time limit reached during the exact dual correction"
-        rc = _exact_reduced_costs(Y, sf, open_cols)
-        wrong = [j for j, r in rc.items() if _on_open_side(r, sf, j)]
-        if not wrong:
-            break
-        if rnd == EXACT_MAX_ROUNDS:
-            return None, f"{len(wrong)} reduced costs still select an open side"
-        S = sorted(set(held) | set(wrong))
-        if len(S) > EXACT_MAX_COLUMNS:
-            return None, f"{len(S)} columns need an exact zero reduced cost"
-        sub = sf.A[:, S]
+    is_open = (sf.xl <= -READBACK_LIMIT) | (sf.xu >= READBACK_LIMIT)
+    open_cols = np.flatnonzero(is_open)
+    # The open columns' exact reduced costs, kept current as ``Y`` moves: a round
+    # changes ``Y`` on its pivot rows only, so only the columns touching those rows
+    # change, by exactly ``-a_ij * dy_i`` each. Recomputing every open column every
+    # round cost 6.6 s of a 19.6 s correction on neos-799711 (49 rounds, 18k open
+    # columns); the update is exact, so the result is identical.
+    rc = _exact_reduced_costs(Y, sf, open_cols)
+    rows_csr = sf.A.tocsr()
+    # Likewise the wrong-signed set: a column whose reduced cost did not change
+    # keeps its side, so each round re-tests only the previous wrong set and the
+    # columns the last update touched.
+    wrong_set = {j for j, r in rc.items() if _on_open_side(r, sf, j)}
+    held: set[int] = set()
+    # Per row, how many held columns touch it. A step whose pivot rows carry no held
+    # column outside its own system leaves every other held reduced cost exactly zero.
+    held_on_row = np.zeros(sf.m, dtype=np.int64)
+    A_csc = sf.A.tocsc()
+
+    def rows_of(j: int) -> np.ndarray:
+        out: np.ndarray = A_csc.indices[A_csc.indptr[j] : A_csc.indptr[j + 1]]
+        return out
+
+    def pivots(cols: list[int], rows_ok: Optional[np.ndarray]):
+        """Independent columns of ``cols`` and one pivot row each, from a pivoted QR and
+        an LU of ``A[rows, cols]`` (``rows`` = the rows they touch, within ``rows_ok``)."""
+        sub = A_csc[:, cols]
         touched = np.unique(sub.indices)
+        if rows_ok is not None:
+            touched = touched[rows_ok[touched]]
         if touched.size == 0:
-            return None, "an open column with a nonzero cost has no rows"
+            return [], touched
+        qr_spent[0] += int(touched.size) * len(cols) ** 2
+        if qr_spent[0] > EXACT_MAX_QR_WORK:
+            raise _QrBudget
         B = sub[touched].toarray()
         _, R, piv = sla.qr(B, mode="economic", pivoting=True)
         d = np.abs(np.diag(R))
         rank = int(np.count_nonzero(d > 1e-10 * d[0])) if d.size and d[0] > 0.0 else 0
         if rank == 0:
-            return None, "the wrong-signed columns have no usable rows"
-        indep = [S[i] for i in piv[:rank]]
+            return [], touched
         P, _, _ = sla.lu(B[:, piv[:rank]])
-        prow = touched[np.argmax(P, axis=0)[:rank]]
+        return [cols[i] for i in piv[:rank]], touched[np.argmax(P, axis=0)[:rank]]
+
+    spent = [0]
+    qr_spent = [0]
+    for rnd in range(EXACT_MAX_ROUNDS + 1):
+        if deadline is not None and time.perf_counter() > deadline:
+            return None, "time limit reached during the exact dual correction"
+        wrong = sorted(wrong_set)
+        if not wrong:
+            break
+        if rnd == EXACT_MAX_ROUNDS:
+            return None, f"{len(wrong)} reduced costs still select an open side"
+        # Local step: zero the new wrong columns through rows that no other held column
+        # touches, so the held columns stay exactly zero without being re-solved. When
+        # some wrong column has no such row, bring in the held columns on its rows and
+        # retry, ring by ring. Re-solving the whole held set every round instead made
+        # the work grow with the zero-cost recession chains: on neos-799711's
+        # postsolved dual, 160 rounds over 1,945 columns in 90.6 s.
+        S_set = set(wrong)
+        while True:
+            if len(S_set) > EXACT_MAX_COLUMNS:
+                return None, f"{len(S_set)} columns need an exact zero reduced cost"
+            S = sorted(S_set)
+            inside = np.zeros(sf.m, dtype=np.int64)
+            for j in S_set & held:
+                inside[rows_of(j)] += 1
+            try:
+                indep, prow = pivots(S, held_on_row == inside)
+            except _QrBudget:
+                return None, "work limit reached in the exact correction's pivot choice"
+            if len(indep) == len(S):
+                break
+            ring: set[int] = set()
+            for j in S:
+                for i in rows_of(j):
+                    if held_on_row[i] > inside[i]:
+                        ring.update(
+                            int(k)
+                            for k in rows_csr.indices[rows_csr.indptr[i] : rows_csr.indptr[i + 1]]
+                            if int(k) in held
+                        )
+            ring -= S_set
+            if not ring:
+                break  # every row is open to this system; it is rank deficient itself
+            S_set |= ring
+        if not indep:
+            if not A_csc[:, S].nnz:
+                return None, "an open column with a nonzero cost has no rows"
+            return None, "the wrong-signed columns have no usable rows"
+        rank = len(indep)
         block = sf.A[:, indep].tocsr()[prow].toarray()  # rank x rank, block[i, k] = A[prow_i, S_k]
-        rcS = _exact_reduced_costs(Y, sf, indep)
-        M = [[Fraction(float(block[i, kc])) for i in range(rank)] for kc in range(rank)]
-        dy = _exact_solve(M, [rcS[j] for j in indep], deadline, spent)
+        # Zeros stay plain ``0``: ``_exact_solve`` keeps only nonzeros, and building a
+        # ``Fraction`` for each zero of the dense block was most of the correction's
+        # remaining cost (3.3M of them over 48 rounds on neos-799711).
+        M = [[Fraction(float(v)) if v else 0 for v in block[:, kc].tolist()] for kc in range(rank)]
+        dy = _exact_solve(M, [rc[j] for j in indep], deadline, spent)
         if dy is None:
             return None, "pivot block singular in exact arithmetic, or work/time limit reached"
+        dirty = set(wrong_set)
         for i, v in zip(prow, dy):
-            Y[int(i)] += v
-        held = S
+            i = int(i)
+            Y[i] += v
+            if not v:
+                continue
+            for p in range(rows_csr.indptr[i], rows_csr.indptr[i + 1]):
+                j = int(rows_csr.indices[p])
+                if is_open[j]:
+                    rc[j] -= Fraction(float(rows_csr.data[p])) * v
+                    dirty.add(j)
+        wrong_set = {j for j in dirty if _on_open_side(rc[j], sf, j)}
+        for j in S:
+            if j not in held:
+                held.add(j)
+                held_on_row[rows_of(j)] += 1
 
     total = Fraction(float(sf.obj_const))
     for i, v in enumerate(Y):

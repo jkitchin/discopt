@@ -118,6 +118,15 @@ _FLAGS = {
         "leak": lambda off: off["PrimalRowPriceSparse"] + off["PrimalRowPriceDense"],
         "show": ("PrimalRowPriceSparse", "PrimalIncrDriftReprice"),
     },
+    # Primal pricing skips a fixed nonbasic column (`lb == ub`) whose reduced cost
+    # has an improving sign; `PrimalFixedNotPriced` counts each such column left
+    # out, so any OFF is a leak. `SubtolLadderTried` shows the #1953 hand-offs.
+    "DISCOPT_LP_PRIMAL_SKIP_FIXED": {
+        "fired": lambda off, on: on["PrimalFixedNotPriced"],
+        "ran": lambda off, on: on["PrimalFixedNotPriced"] > 0,
+        "leak": lambda off: off["PrimalFixedNotPriced"],
+        "show": ("PrimalFixedNotPriced", "WarmSubtolRepair"),
+    },
     # #2212: the engine's last-resort logical-basis dual. It runs only on an engine
     # entry's `Numerical` verdict, so `LpLogicalRescueAttempts` ON is where it ran and
     # any attempt OFF is a leak; `LpLogicalRescueDecided` counts the LPs it decided.
@@ -307,6 +316,9 @@ _CTRS = (
     "PrimalRowPriceDense",
     "PrimalIncrDriftReprice",
     "PrimalIncrExactRecheck",
+    # DISCOPT_LP_PRIMAL_SKIP_FIXED.
+    "PrimalFixedNotPriced",
+    "WarmSubtolRepair",
     # #2236 DISCOPT_LP_PRIMAL_DUAL_CLEANUP.
     "PrimalDualCleanupAttempts",
     "PrimalDualCleanupPrepRefused",

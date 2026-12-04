@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** (§8: final state, population result, stop rule). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.31 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1352,3 +1352,583 @@ equals Devex everywhere on every row (fewer than DSE on 8, more on 2: fac2 20 ->
 nvs12 11 -> 13); wall per rep 21.9 / 20.0 / 19.8 s. cvxnonsep_psig30 and _nsig30 are
 abandoned by the #1066 guard at 30 s in every arm and certified by the fallback; their
 NLP count is not reported when the fallback's result wins the merge.
+
+### 8.19 Root LP: presolve cost, primal clean-up, cold dual (2026-12-03)
+
+Three measured changes to the Rust engine's LP and MILP root, on this branch.
+
+**Presolve dominated columns.** `col_range` re-summed whole rows per candidate pair. A
+range cache (invalidated after an accepted domination) and a deferred span computation
+(`DomSpan`) leave the output byte-identical to the old code on 31 instances (presolve
+dump and log). Presolve time: nsrand-ipx 38.8 -> 3.3 s, blp-ic98 57.8 -> 1.8 s,
+n2seq36q 59.6 -> 0.6 s. What remains on nsrand-ipx is `col_range` on accepted
+dominations; activity-based bounds would remove it but are not bit-exact, so they need a
+panel.
+
+**`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP` graduated** (default ON; measurements in its audit
+row). The cut loop's warm re-solves had stalled in the dual clean-up of a perturbed
+optimum (a 22.5k-pivot zero-step run on drayage-25-32's root).
+
+**`DISCOPT_LP_STD_COLD_DUAL` graduated** (default ON; audit row). The pure-LP route on the
+Rust engine solves by the dual from the slack/logical basis, as HiGHS does, before the
+cold primal. 50 MIPLIB LP relaxations at 60 s: decided 47 -> 49, objectives agree on all
+47 both-solved LPs, wall geomean ON/OFF 0.49 (trento1 77 -> 5.8 s, air04 67 -> 1.8 s).
+The first panel found neos-799711 undecided; the cause was `cold_dual_csc` running the
+dual on the unscaled matrix (entries 5.8e-4..1e8) until its factorization broke. HiGHS-
+style recovery (backtrack to the last nonsingular basis, taboo rows, a pivot floor that
+grows with the update count, the whole budget for the perturbed run) was built and
+measured first: it fired (8 backtracks, 413 taboos) and still decided nothing in 300 s,
+and once the LP was equilibrated none of it fired, so it was not kept. Equilibrated, the
+dual decides neos-799711 in ~63 s against HiGHS's 22.6 s unpresolved (5.5 s presolved);
+per-pivot cost and LP presolve are the remaining gap.
+
+### 8.20 Dual simplex per-pivot cost, bit-identical part (2026-12-03)
+
+Measured on neos-799711's LP relaxation (Rust engine, unpresolved; 44,756 dual pivots)
+against HiGHS's own phase timers (highspy, `highs_analysis_level=14`; 53,124 iterations
+in 24.9 s):
+
+| Phase | HiGHS | discopt before |
+|---|---|---|
+| CHUZR | 0.33 s | 5.9 s |
+| INVERT | 0.57 s (196 builds) | 6.8 s (931 builds, 7.3 ms each) |
+| Recompute (x_B, duals) | 0.63 s | 4.1 s (1,863 calls) |
+| BTRAN | 3.9 s | 4.5 s |
+| FTRAN | 3.0 s | 2.3 s |
+| PRICE | 2.3 s | 3.4 s |
+| CHUZC (ratio test) | 2.0 s | 2.9 s |
+
+Changes, all bound-neutral (same pivots, same objective bits):
+
+- **Factor adapter (`hfactor_lu.rs`).** The FT-update packed solves reuse their buffers
+  (`PackedSolve::recapture`, spare slots for the FTRAN and BTRAN caches); a sparse solve
+  clears its work vector through the index list instead of a dense `fill`; FTRANs whose
+  caller does not need sorted output (the three in `run_dual`: alpha column, DSE tau,
+  bound flips) skip the sort; a refactor builds the column matrix straight from the
+  basis columns and reuses the previous factor's work vectors.
+- **Incremental CHUZR (`LeavingRows`, `dual.rs`).** The primal-infeasible rows are kept
+  as a list: slots touched by an update are appended, rows no longer violated drop out
+  at the next choice, and every wholesale `x_B` recompute rebuilds it by full scan. The
+  tie rule (larger score, then lower slot) makes the choice independent of list order,
+  so it is the same row `select_leaving_slots` picks; `leaving_rows_matches_full_scan`
+  checks this on random update sequences and checks that a dropped touch is caught.
+
+neos-799711, interleaved A/B (2 runs each, load < 2.5): pivot loop 63.3/61.6 s ->
+46.9/42.8 s, CHUZR 6.4 -> 1.9 s, 44,756 pivots and objective bits identical.
+Bound-neutral panel, base vs new, interleaved, Rust engine, 120 s, the 50 MIPLIB LP
+relaxations of 8.19: status, dual pivot count and objective bits identical on all 49
+that finish in both arms; the 50th, neos-799711, finished in the new build (58 s) and hit
+the limit in the base build. Wall new/base geomean 0.84 over the 36 LPs above 1 s base,
+not a clean timing (the smoke suite ran alongside for the first half).
+
+Tried and not kept: a separate running FTRAN density per solve kind (alpha, tau, flips)
+in place of the shared one. Alpha FTRAN 2.6 -> 2.0 s, pivot loop unchanged within spread.
+
+**HFactor set up once per LP (`HFactor::setup_reuse`).** HiGHS calls `setup` once and
+builds every basis on the same buffers; we called it on every refactor, sizing and
+zeroing every work array from the new basis matrix. Split timers (`LuHfSetup`,
+`LuHfBuild`) on neos-799711: setup 1.71 s and build 4.52 s of 7.89 s over 959 builds.
+A build initialises everything it reads, so a refactor now keeps the previous factor's
+`HFactor`, basis-matrix buffers and permutation and refreshes only the thresholds and the
+matrix-sized basis buffers. `setup_reuse_after_updates_matches_highs` checks the reused
+factor against HiGHS's dumps bit for bit, after updates and after a singular build.
+Interleaved A/B against the previous commit, 3 runs each: refactor 7.23 s (sd 0.39) ->
+4.95 s (sd 0.19), setup 1.71 -> 0.20 s, pivot loop 45.1 -> 40.9 s; 44,756 pivots and
+objective bits identical in all six runs.
+Same bound-neutral panel as above (previous commit vs this one, 120 s): status, pivots
+and objective bits identical on all 50 LPs.
+
+**`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` graduated (default ON).** The loop recomputed
+`x_B` and the reduced costs every 32 pivots and again at every refactorization (every
+48 updates), so half its refreshes were the periodic ones; HiGHS recomputes only at
+`reinvert`. On neos-799711: refreshes 1,863 -> 931, refresh 4.0 -> 2.0 s, pivot loop
+42.9 -> 40.7 s. The path changes, so it went through the section-5 panels (numbers in its
+audit row): cert-clean on the 50 LPs, the MIPLIB population and the MINLP corpus, and
+neutral on all three (the periodic refresh only costs where refactors are frequent and
+expensive, as on neos-799711). Graduated as HiGHS's own recompute schedule.
+
+Remaining gap, in order of measured size: the refactor itself (HiGHS builds 196 times at
+2.9 ms; we build 931 times at 5.3 ms, 4.1 ms of it the build proper and ~1.2 ms
+gathering the basis columns; raising the refactor cap above ~100 was falsified in #1008
+and again here), and
+PRICE and CHUZC at ~1.4x.
+
+### 8.21 LP presolve for the pure-LP route (2026-12-03)
+
+HiGHS solves the neos-799711 LP relaxation in 22.6 s unpresolved and 5.5 s presolved; our
+pure-LP route had no LP presolve. Entry measurements, in order:
+
+1. The MILP presolve (`bnb::milp_presolve`) on all 50 LP relaxations: every reduced LP
+   has the original's objective (with the offset). Engine 160.7 -> 124.3 s, most of it
+   neos-799711 (43.6 -> 10.5 s, 59,218x41,998 -> 18,387x15,799).
+2. Its postsolve is primal only. A basis rebuilt from the postsolved point on
+   neos-799711 was dual infeasible, and the original re-solve took the full cold 34,904
+   pivots. So the reduction pays only with a dual and basis postsolve.
+3. Five rules with a known dual postsolve (fixed/empty columns, empty/singleton rows,
+   doubleton equations, implied-free substitution) carry most of it: 25,758x21,089,
+   engine 16.8 s.
+
+Built `lp/simplex/lp_presolve.rs`: those rules plus a postsolve stack that recovers `x`,
+`y`, `z` and the basis (undoing a substitution with `x_s` basic sets `y_r = z'_s / a_rs`
+and leaves every other `z` unchanged, so `z` stays exact incrementally). The answer is
+always the warm solve of the given LP from the postsolved basis, so a wrong reduction
+costs pivots, not correctness. Two bugs found on the way: round-off reduced costs (1e-16)
+picked the side of 160 singleton rows (fixed with a 1e-9 dual tolerance on postsolve
+decisions), and a quadratic fill-in count (presolve 9.6 -> 0.07 s on neos-799711; 21 s ->
+0.26 s on blp-ic98). The postsolved start needs 0 cleanup pivots on 43 of 50 LPs and on
+600 of 600 random LPs in the unit test.
+
+Panel (audit row `DISCOPT_LP_PRESOLVE`): cert-clean, harmful, kept OFF. neos-799711 goes
+44.2 -> 65.8 s: its reduced LP still takes ~26k dual pivots (HiGHS's presolved model is
+smaller), and the cleanup's sub-tolerance repair (#1595, #1953) walks 22,082 primal pivots
+from the postsolved vertex. The cleanup must run with the cold route's options: without
+`subtol_ladder`, mzzv11's cleanup ran 3,715 pivots on rounding-level reduced costs
+(1e-14..8e-13) of open slacks, with it 0.
+
+Next, by measured size: the #1953 suspects on neos-799711 (they cost the presolved route
+22k pivots and the unpresolved one 1.7k, and leave both uncertified), then more of
+HiGHS's rules with dual postsolve (forcing and redundant rows, parallel rows and columns,
+dominated columns) to get the reduced LP toward HiGHS's.
+
+### 8.22 #1953 on neos-799711: fixed columns in primal pricing, exact correction cap (2026-12-03)
+
+**Retraction of 8.21.** 8.21 put the presolved cleanup's 22,082 primal pivots (and the
+unpresolved route's 1,663) on the #1953 sub-tolerance suspects. Measured, that is wrong.
+The suspects do hand the dual's vertex to the primal: the NS bound from its `y` abstains,
+so `subtol_suspects_matter` is true. But the primal entered no suspect. No candidate
+cleared the impact floor, and `SubtolStepTests` counted only 148. The dual's vertex was
+optimal and dual feasible: worst wrong-signed reduced cost 7e-12 against `tol = 1e-9` on
+columns that can move. HiGHS reports the same objective, -11228065.1538.
+
+**Cause: primal pricing priced fixed columns.** Phase 2 treated a nonbasic column with
+`lb == ub` as improving whenever its reduced cost had the wrong sign for its label. Its
+first entries were artificials pinned to `[0, 0]` and `[0, 0]` equation slacks, with
+`|d_j|` up to 44. A fixed column's step is zero, but with degenerate basics the ratio
+test makes it basic, `y` changes, and the vertex the dual certified prices as
+non-optimal on columns that can move. Recovering took 22,053 pivots to the same
+objective. HiGHS gives such a column `nonbasicMove = 0` and never prices it.
+
+Fix: `DISCOPT_LP_PRIMAL_SKIP_FIXED`, default ON, `=0` restores the old pricing. Counter:
+`PrimalFixedNotPriced`. Regression test: `warm_primal_does_not_price_fixed_columns`, 1
+pivot before and 0 after. Rust level on neos-799711:
+- presolved route: cleanup 22,053 -> 0 pivots, 66.8 -> 29.7 s;
+- unpresolved route: dual iterations 42,613 -> 32,625.
+
+**Why it stayed uncertified.** Over the FBBT box, 21 open zero-cost columns carry
+reduced costs about 1e-16 on their open side. The LP has zero-cost recession directions,
+so every optimal dual has those reduced costs exactly zero. No sign-safe margin is
+possible, which explains why a float shift with a margin cascades (21 -> 493 columns in
+16 rounds without converging). The exact correction (`exact_ns_bound`) is the right
+tool, but it stopped at 259 columns against `EXACT_MAX_COLUMNS = 256`. That cap dates
+from the dense elimination. Since P2.5 the elimination is bounded by its work counters.
+
+With the cap at 512 the correction converges: 48 rounds, bound 1.7e-6 below the
+objective (threshold 0.011). It took 5.65 s. Most of that was recomputing every open
+column's exact reduced cost each round, re-testing all 18k for the open side, and
+building a `Fraction` for each zero of the dense block. Each round changes `y` on its
+pivot rows only, so all three are now incremental. The bound is bit-identical and the
+time is 1.07 s, 0.27 s of it the float QR. The cap is now 1024. Regression test:
+`test_exact_dual_correction_past_256_columns` (300 recession blocks), which fails at 256.
+
+**50-LP panel** (Python route, `DISCOPT_LP_ENGINE=rust`, interleaved, skip-fixed ON vs
+OFF, both arms with the new correction):
+- cert-clean: every objective agrees, and no status or certificate regresses;
+- certified 50 vs 49. neos-799711 is `optimal` ON and `feasible` OFF: after the old
+  1,663-pivot hand-off the primal's `y` is not one the correction fixes within its limits;
+- the flag fired on 10 instances;
+- engine 155.1 vs 154.9 s in total, geometric mean ON/OFF 0.942 over the 23 instances
+  above 0.5 s. supportcase25 0.72 -> 0.21 s, trento1 6.1 -> 5.6 s, dano3_5 28.2 ->
+  26.1 s, neos-738098 5.4 -> 6.8 s (one run each).
+
+**74-instance MINLP panel** (`issue2115_graduation_panel.py --flag
+DISCOPT_LP_PRIMAL_SKIP_FIXED`, 30 s per instance, interleaved):
+- cert-clean: 748 executed checks, 0 violations; certified 56 vs 56;
+- the flag fired on 63 instances;
+- nodes 7,792 vs 7,766 in total, wall 699.5 vs 693.7 s;
+- bounds tighter on 4 time-limited instances (contvar, hda, nvs05, tspn10), looser on
+  one (tspn12, also time-limited at 30 s on both arms).
+
+Both bars pass, and the change is a faithful port of HiGHS's `nonbasicMove = 0`
+rule, so the flag graduates default ON.
+
+**Test pins the change moved.** Each now pins the decided outcome against a
+certificate instead of the old non-decision:
+- `full_basis_on_slackless_equality_rows_p1_0`: the P1.0 deficient basis no longer
+  arises on any `build_stall_lp(k, e)` for k in 3..9, e in 0..12. Phase 2 used to price
+  the `[0, 0]` artificials back into the basis. The test forces legacy pricing (a
+  test-only thread-local override) to keep pinning the expel pass, and pins that the
+  default emits a full real basis without it.
+- `cut_augmented_numerical_is_decided_by_the_logical_basis_dual_2163`: the cold primal
+  and the scaled retries now decide both fixtures before the logical-basis dual is
+  reached. Each decision must be certified by the NS bound from its own dual. It agrees
+  with HiGHS to 1e-6 relative, not 1e-7: our 22.3681628005 has NS bound 22.3681627973,
+  and HiGHS's 22.3681652852 is 2.5e-6 above that rigorous bound. The logical-basis dual
+  stays pinned directly by `logical_basis_dual_certificates_hold_on_the_original_lp_2163`.
+- `scaled_numerical_is_recovered_by_the_unscaled_retry_2163`: the infeasible fixture may
+  be decided `Infeasible` only with a verified Farkas ray.
+- `captured_cstr_bigm_node_lp_stays_undecided_2142`: the legacy route may now return
+  `Optimal`, but only at HiGHS's objective (0.23970171885 vs 0.23970172015); never
+  `Infeasible`.
+- `presolve_repair_finds_a_completion_only_the_tolerance_admits`: an `Optimal` exact
+  solve must be row-feasible at the verify tolerance (measured x = [848, 848/78000]).
+
+### 8.23 LP presolve panel re-run after 8.22 (2026-12-03)
+
+Same panel as 8.21: 50 MIPLIB LP relaxations, Python route, `DISCOPT_LP_ENGINE=rust`,
+`DISCOPT_LP_PRESOLVE` ON/OFF interleaved, 300 s, commit 104cec2.
+- Taken on 21 instances, and the cleanup took 0 pivots on all 21 (neos-799711: 22,082
+  before 8.22).
+- Engine time 146.5 s ON vs 155.2 s OFF, geometric mean ON/OFF 0.971 over 24 instances
+  above 0.5 s. neos-799711 27.9 vs 37.8 s (25,761 vs 44,756 dual pivots). mzzv11 is still
+  slower ON (6.1 vs 3.2 s, reduced-form pivot variance).
+- Objectives agree on all 50. Certified 49 ON vs 50 OFF: neos-799711 is `feasible` ON
+  and `optimal` OFF. That fails bar 1, so the flag stays OFF.
+
+**Why neos-799711 loses its certificate.** The postsolved dual is a different optimal
+vertex: `y` differs from the unpresolved one on 290 of 59,218 rows. Over the FBBT box it
+has 47 wrong-signed reduced costs, all round-off (at most 4e-15), against 21. The exact
+correction (8.22) makes those exactly zero, which disturbs the next column along each
+zero-cost recession chain, so the set grows by a few columns per round. Traced with no
+limits:
+
+| dual | rounds | columns | time | bound |
+|---|---|---|---|---|
+| unpresolved | 48 | 314 | 1.2 s | -11228065.153798556 |
+| postsolved | 160 | 1,945 | 90.6 s | -11228065.153826997 |
+
+Both bounds are within the 0.011 threshold. At the shipped limits (64 rounds, 1,024
+columns) the postsolved correction stops at 1,028 columns, and at 4,096 columns it runs
+out of rounds with 11 columns still wrong.
+
+Raising the limits would certify it at 90 s, which is not a fix. The cascade is the
+defect: each round closes one link of every chain. Next: make the correction close a
+whole chain per elimination (take the open zero-cost columns reachable from the wrong
+set through shared rows into `S` up front), measured on both duals.
+
+### 8.24 Exact dual correction without the cascade (2026-12-03)
+
+8.23 found the exact correction re-solving every column it had already zeroed, each
+round. Zeroing a wrong column moves `y` on its pivot row, which disturbs the next column
+of its zero-cost recession chain; the next round then solved the new column together
+with the whole held set, so a round cost grew with the chain.
+
+Entry experiment, rejected first: take, up front, every near-zero open column reachable
+from the wrong set through shared rows. Almost every open column is near zero (17,977 of
+18,061 on neos-799711; they are basic), so the closure is 735 columns on the unpresolved
+dual and 6,873 on the postsolved one, far more than the correction needs.
+
+What works: each round solves only its new wrong columns, through rows that no other held
+column touches, so the held columns stay exactly zero without being re-solved. When a wrong
+column has no such row, the held columns on its rows join the system, ring by ring. The
+round cap was 64; rounds now cost about their own system and their number follows the
+chain length, so the cap is 512, and the float pivot choice gets its own work count
+(`EXACT_MAX_QR_WORK`, rows x cols^2 summed, 1e10, ~3 s). Validity is unchanged: the bound
+is still summed exactly from the corrected `y`.
+
+| neos-799711 dual | before: rounds / largest system / time | after |
+|---|---|---|
+| unpresolved | 48 / 314 / 1.2 s | 48 / 131 / 0.44 s |
+| postsolved | 160 / 1,945 / 90.6 s (uncertified at the limits) | 160 / 404 / 0.78 s |
+
+Bounds: -11228065.153798528 (was ...556) and -11228065.153827868, both within the
+0.011 threshold. Regression test `test_exact_dual_correction_follows_a_long_recession_chain`
+(a 200-link chain): fails on the old code at the round cap, and with only the cap raised
+on its system size (200 columns, where the new code needs at most 4).
+
+LP presolve panel (8.21 setup, both arms with this correction): certified 50 vs 50,
+objectives equal on 50; neos-799711 `optimal` ON (28.4 s engine) and OFF (40.5 s). Engine
+144.0 vs 152.2 s in total, geomean 1.008 over 23 instances above 0.5 s; mzzv11 6.2 vs
+2.6 s and piperout-d27 4.1 vs 3.4 s slower, neos-738098, neos-1067731 and mzzv42z faster.
+The OFF arm's statuses and certificates match the 8.23 run on all 50.
+
+### 8.25 The mzzv11 and piperout-d27 slowdowns under LP presolve (2026-12-03)
+
+8.24's panel had two instances slower with `DISCOPT_LP_PRESOLVE`: mzzv11 6.2 vs 2.6 s and
+piperout-d27 4.1 vs 3.4 s.
+
+**mzzv11 is order variance, not presolve.** On the captured binding input, both arms
+replay deterministically (9,349 vs 15,665 dual pivots). The same LP in the MPS form of
+`lp_presolve_pyform` gives the opposite ordering (13,379 unpresolved, 10,625 presolved).
+Over 10 random row and column orders of the captured LP (seed 0 = the original order):
+
+| arm | pivots median (min..max) | time median, geomean, sd |
+|---|---|---|
+| OFF | 13,827 (9,349..35,179) | 6.61 s, 7.04 s, 5.11 s |
+| ON | 11,759 (8,312..16,281) | 5.55 s, 5.34 s, 1.38 s |
+
+ON takes fewer pivots on 7 of 10 orders. The original order is OFF's best of the 10, so
+the panel's 2.4x is that draw. Presolve also narrows the spread.
+
+**piperout-d27 was presolve overhead.** Over 8 orders ON takes 6-8% fewer pivots on
+every one, but presolve itself took 0.37 s of a ~3.4 s solve. Each of its 4 passes cost
+~0.1 s while passes 3 and 4 found 6 substitutions and nothing. Counted per pass:
+`implied_free` scanned 2.4M rows and 133M row entries looking up the candidate's
+coefficient, because a column is proposed by every equation row it is in and was
+re-tested each time. Its answer does not depend on the proposing row and changes only
+with a reduction (every reduction records an op), so it is now cached per column keyed by
+`ops.len()`. Bound-neutral: the presolved LP, stats, op stack and offset are
+bit-identical (checksums on piperout-d27, mzzv11, neos-799711, fiball, bod; unit test
+`implied_free_cache_leaves_presolve_identical` over 600 random LPs, cache bypassed vs
+on). Presolve time: piperout-d27 0.374 -> 0.114 s, bod 0.486 -> 0.209 s, fiball 0.042 ->
+0.031 s.
+
+Panel after the change (8.21 setup): certified 50 vs 50, objectives equal, no dual pivot
+count changed on any instance in either arm against the 8.24 run. Engine 138.5 s ON vs
+146.9 s OFF; geomean 1.0 over 21 instances above 0.5 s. piperout-d27 3.06 vs 3.52 s,
+neos-799711 27.2 vs 36.8 s, mzzv11 6.2 vs 3.2 s (its original-order draw, above).
+
+### 8.26 `DISCOPT_LP_PRESOLVE` graduated to default ON (2026-12-03)
+
+On the 8.25 panel (cert-clean, engine 138.5 vs 146.9 s, no slowdown attributable to
+presolve) the flag graduates under bar 2's clause for a faithful reference-solver
+component: HiGHS presolves by default, and these are its rules with dual postsolve. `=0`
+solves the given LP directly; the legacy path is intact. Only the pure-LP route reaches
+it (`solve_lp(cold_dual=True)` from `solver._solve_lp_simplex`, no start basis); the
+MILP, MINLP, OBBT and engine-wrapper callers of the binding never set `cold_dual`, so
+the LP-relaxation panel is the population it changes.
+
+Re-run on the merge with main plus the 8.29 fix (`836597c`, same 50 LPs, ON/OFF
+interleaved, 300 s): taken on 21, certified 50 vs 50, objectives agree on all 50, no
+crash; engine 122.4 vs 132.2 s, geometric mean ON/OFF 0.98 over 19 instances above
+0.5 s.
+
+### 8.27 Side effects found by the full suite after 8.26 (2026-12-04)
+
+The non-slow suite after the graduation had 7 failures. Three are environment only
+(`sympy` is not installed here; CI installs it). The other four come from flags
+graduated earlier in this work, not from presolve.
+
+**A certification regression, fixed.** `test_badly_scaled_relaxation_lp_is_certified`
+(feral LU) ended `feasible`, NS bound 1.2e-4 below an objective of 3e-9, after
+`DISCOPT_LP_PRIMAL_SKIP_FIXED` graduated. The cold solve breaks down and the
+equilibrated retry runs in both arms. With the flag on, the equilibrated solve ends at
+a basis whose mapped dual (`y = R y'`) has a reduced cost of -1.8e-8 on a column at 0
+with an FBBT side of 5,943: 1.09e-4 of the 1.21e-4 gap. The basis itself is optimal: a
+fresh sparse LU of it with refinement certifies at gap 1e-12. The error is the scaled
+solve's tolerance carried back through the factors, so the fix is HiGHS's unscaled
+clean-up: after an optimal equilibrated solve, `RustEngine` re-solves the original LP
+warm from that basis (1 pivot here; 1-2 on all three arms measured) and returns it if
+optimal, else the mapped answer as before. `solve_lp_std` re-verifies either.
+
+Falsified on the way, recorded so it is not retried: extending the exact dual
+correction to zero finite-sided columns whose loss at `x` is large does not fix this
+case. Zeroing column 220's reduced cost moved the same 1.09e-4 to column 35 through
+their shared row, and the chain ended on column 232, basic at 5.9e6 inside its box and
+linearly dependent on the zeroed set, where no zero-reduced-cost correction can remove
+it. A sign-feasible dual needs a re-solve, not a linear correction.
+
+**Test premises moved by graduated engine changes, re-pinned with measurements.**
+- `test_2354_presolve_repair[repair]`: with `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP` on, the
+  reduced search's point passes the original-row check and no repair runs (counters
+  0/0; 1/1 with it off). The repair arm pins it off, like the two MILP flags it already
+  pins.
+- `test_issue362...legacy_baseline`: with skip-fixed on, the engine's own warm solve
+  decides the vendored node LP (safe bound 5.470728084009 vs LP optimum
+  5.470728084011, flag 0). The legacy test pins `DISCOPT_LP_PRIMAL_SKIP_FIXED=0`; a new
+  test holds the default to a sound, decided bound.
+- `test_2142` pin: skip-fixed decides 8 of the 12 cstr big-M node LPs (was 3), each
+  optimal at HiGHS's objective on an audited point with a full row dual. The strict
+  xfail bar (10 of 12) still fails, so it stays.
+
+### 8.28 MILP search strength: entry measurement at `cc4c2e5` (2026-12-04)
+
+The §8.3 population (same 120 names, `sel_stem` order), discopt at `cc4c2e5` (Rust
+engine) against highspy **1.16.1** (`threads=1`, `mip_rel_gap=1e-4`), 20 s, two solves in
+parallel, arm order alternating. 111 rows readable by both. **0 violations** over 112
+checked discopt solves. Certified **17 vs 32**; no incumbent 23 vs 13; total wall 2022 vs
+1808 s; no discopt solve past 25 s. HiGHS 1.16.1 certifies 32 where 1.15.1 certified 26,
+so the target moved. Only-discopt: disctom, decomp2. Only-HiGHS: 17.
+
+**Root bound, one node each** (discopt `max_nodes=1`, HiGHS `mip_max_nodes=1`, 60 s),
+gap to the optimum. Equal on 8 of the 17 (swath1, neos18, aflow30a, rlp1, pigeon-08,
+oglio, neos-960392; mkc1 ours better): those are tree or primal rows. HiGHS stronger on
+9. Splitting those with HiGHS's LP relaxation and its root with presolve off, then
+tracing our own root cut loop's LP per round:
+
+| row | LP | HiGHS root, presolve off | HiGHS root | ours, end of root cut loop (rounds) |
+|---|---|---|---|---|
+| drayage-25-32 | 0.644 | 0.032 | 0.0007 | 0.049 (24) |
+| neos-932721 | 0.954 | 0 | 0 | 0.732 (6) |
+| neos-555001 | 0.248 | 0 | 0 | 0.043 (15) |
+| drayage-25-27 | 0.738 | 0.015 | 0.007 | 0.106 (19) |
+| piperout-d27 | 0.128 | 0 | 0 | 0.074 (3) |
+| neos-595904 | 0.092 | 0.002 | 0.001 | 0.051 (34) |
+| nursesched-sprint02 | 0.062 | 0 | 0 | 0.017 (5) |
+| mik-250-20-75-4 | 0.179 | 0.028 | 0.022 | 0.029 (28) |
+| nu25-pr12 | 0.021 | 0.003 | 0.002 | 0.0035 (42) |
+
+What this says:
+- **Presolve is not the gap.** HiGHS with presolve off closes nearly all of each row.
+- ~~**The root cut loop is the gap on 7 rows.** neos-555001: the LP reaches 1,158,619 by
+  round 3 and does not move again for 11 rounds while 300+ more cuts are appended, so
+  the cuts appended are not cutting the point.~~ **Retracted in §8.29**: the cuts do cut
+  the point, and neos-555001's gap is integral-row side rounding, not the cut loop.
+- **Not every HiGHS root close is cuts.** neos-932721: HiGHS's cuts take the bound to
+  36,259 (of 52,030); a sub-MIP (`L`) then finds the optimum and the bound meets it.
+- **The per-round NS bound abstains on most cut rounds** (neos-555001 14/15, nu25-pr12
+  42/42; the cut rows' open slack columns). The round bound uses bare
+  `ns_safe_bound_csc`, without the node ladder (`node_ns_bound`: repair, projection,
+  FBBT box). In a full solve the root node certifies the cut LP through that ladder, so
+  this costs only when a deadline stops the solve before the root node. (**Incomplete,
+  §8.29**: on the HiGHS-design search route a round bound that *was* seeded is dropped
+  too.)
+
+### 8.29 Corrections to 8.28 (2026-12-04)
+
+A second look at 8.28's root-gap rows (per-round traces of our root loop, and HiGHS
+1.15.1 built from source with prints in `HighsMipSolverData`, `presolve=off`,
+`mip_max_nodes=1`) falsified two of its conclusions.
+
+**neos-555001 is not a cut-loop stall.** Every cut our root loop appended was violated at
+the LP point it was separated from (efficacy 2e-3 to 0.8, 14 rounds, 16 to 73 cuts each),
+and every later LP satisfied every earlier cut row (worst slack -3e-13). The LP value stays
+at 1,158,619.2 from round 3 because it moves along a degenerate face (fractional integers
+400 -> 679). HiGHS's first root LP, with 0 cuts and 0 column-bound changes, is 962,625,
+against the plain LP relaxation 910,619.2. Its root LP differs from the model in 107 row
+lower bounds and nothing else (`7.6485 -> 8`, `3.53 -> 4`, ...): `runSetup`
+(`HighsMipSolverData.cpp:964-971`) rounds each side of a row whose columns are all integer
+with integral coefficients, `ceil(lower - feastol)` / `floor(upper + feastol)`, with
+presolve off too. discopt applies that rounding only to the separators' view
+(`lp/highs_cutgen/bridge.rs:253-262`), never to the LP. Both cut loops add the same
+248,000 (ours 910,619.2 -> 1,158,619.2; HiGHS 962,625 -> 1,210,625); the missing 52,000
+is the rounding. Reproduced: the model with those 107 sides rounded (matrix and costs
+identical, every side tightened inward) solves `optimal` at 1,210,625 in 1 node and 2.2 s
+at 20 s, against `feasible`, bound 1,158,619.2, 220 nodes, 20.5 s on the original. Over
+the 112 readable population models, 2 have such a row with a fractional side
+(neos-555001, neos-738098; 6 with gcd scaling), so the expected population gain is about
+one certificate. It is a follow-up (faithful port of a HiGHS default, bound-changing, §5).
+
+**How our top-level root loop ends on the 9 rows** (root-only runs):
+
+| row | exit | round |
+|---|---|---|
+| drayage-25-32, drayage-25-27 | 1,500 total-cut cap | 24, 19 |
+| neos-932721, nursesched-sprint02, piperout-d27, neos-595904 | root-cut time budget | 6, 5, 3, 32 |
+| mik-250-20-75-4, nu25-pr12, neos-555001 | HiGHS stall rule | 27, 41, 14 |
+
+The budget is `0.5 * min(0.5 * remaining, 10 s)`, at most 5 s whatever the time limit
+(`solver.py`, `_SIMPLEX_MILP_BUDGET_CAP_S`). neos-932721 was still climbing when stopped
+(2534 -> 3573 -> 13,944 over its last rounds); HiGHS 1.15.1 with presolve off spends 4-24 s
+at its own root on these rows. So 8.28's "the root cut loop is the gap on 7 rows" is
+retracted: on 6 rows the loop is cut short by its own budget or cap, which is a
+measurement to make (lift each, panel against base) before any change. Caveat: those
+HiGHS traces are 1.15.1, 8.28's table is 1.16.1; on drayage-25-27 the two disagree
+(1.15.1 presolve off ends its root at 81,441, which does not match 8.28's 0.015), so that
+row of 8.28's table is unconfirmed.
+
+**A proved root bound is dropped on the HiGHS-design search route** (defect, fixed in
+`29702ed`). On neos-3703351-marne at 20 s the root loop seeds the tree's root
+bound with 317,056.2104 (its NS bound, 3 rounds, 0.68 s), and the solve returns no bound.
+The search takes its root bound from the root node's own LP, which is `-inf` when that
+LP hits the deadline, and the result never consults the seeded floor. The fix hands the
+search `max(root node bound, tree global lower bound)`; the regression test
+`a_seeded_root_bound_survives_an_untrusted_root_evaluation` fails without it (bound
+`-inf`) and passes with it.
+
+Panel (merged head with the fix vs the same head with it removed, 120 rows, 20 s, two
+solves in parallel, arm order alternating, each solve checked against the md5 of its
+build): 0 soundness problems on either arm (no bound past `.solu`, no false certificate,
+no incumbent violation), 17 vs 17 certified, 8 rows unreadable by the MPS reader on both.
+32 rows' bounds differ between arms, but the same build against itself on those 32 rows
+moves 15 of them (up to 9.2 % relative), and a repeat of the 10 rows that held still
+under that noise run reverses or erases every move but one (piperout-d27 8,074 / 8,024
+became 8,024 / 8,074). The one that reproduces is marne: no bound before (3 of 3 runs),
+317,056.2103854 after (2 of 2), optimum 317,056.210386. The fix changes no other row
+beyond run-to-run spread.
+
+**The per-round NS ladder is not worth building now.** Of the 8 population rows with no
+bound at 20 s, 7 never finish their first root LP (`IterLimit` at 17-19 s: mzzv11,
+dano3_5, tbfp-network, neos-799711, 30_70_45_095_98, mzzv42z, neos-3216931-puriri), so
+no round bound exists to certify; the eighth is marne, the dropped seed above.
+
+### 8.30 The MINLP root LP's cold primal, and a retired cold-dual route (2026-12-04)
+
+PR #2425's CI timed out in `test_row_filter_loose_bound`'s `DISCOPT_RELAX_ROW_FILTER=0`
+arm (162 s locally; 30 s on main). `DISCOPT_LP_PRIMAL_SKIP_FIXED` (8.22) makes that arm's
+first certified bound on hda's root usable (-1,875,149.7 against -219,529,105 on main), so
+the separation loop runs 7 rounds and 14 LPs instead of 1 round and 2. The default path
+is not slower (24.9 s against 30 s on main, same bound).
+
+Each LP is the cost, and it is the same on main: `solve_lp_warm_std`'s cold solve runs
+the primal from scratch on a 3,076 x 1,147 relaxation with entries 2e-16..6.3e10, 50k-178k
+phase-1 pivots and 6-26 s per LP, and 12 of the 14 end undecided. HiGHS (presolve off)
+solves the caller-equilibrated form in 1,348 iterations and 0.03 s; the pure-LP route's
+equilibrated cold dual (8.19) solves the unscaled form in 1,379 pivots and 0.08 s.
+
+**Built and retired: `DISCOPT_LP_WARM_STD_COLD_DUAL`.** It sent those cold solves through
+the cold dual (then an unscaled warm clean-up, as in 8.27). hda's root: 162 -> 1.04 s with
+the filter off, 24.9 -> 1.04 s by default. The certified root bound became 0.1 looser
+(-7062.846 -> -7062.946; optimum -5964.534). The loss is one column, nonbasic at its lower
+bound with reduced cost -1.1e-11 (wrong-signed noise against coefficients to 6.3e10) and
+an implied upper side of 9.0e9: 0.0995 of the 0.0997. Neither a re-solve from that basis at
+tolerance 1e-12 (6 pivots, objective now exact, bound unchanged), nor the #2115 exact
+projection (-7062.957), nor the #1953 exact correction (abstains, 4 open columns) recovered
+it; extending the correction to finite-sided columns was falsified in 8.27.
+
+Panel (`flag_onoff_corpus_panel.py`, 74 vendored `.nl`, 20 s, interleaved, 2 in parallel):
+fired on 39 instances (cold-dual calls counted per solve); 0 problems over 132 incumbent
+checks; certified 57 = 57; total wall 450.9 vs 451.0 s. Two further interleaved reps of the
+moved rows reproduced every move: looser on nvs05 (5.089 -> 4.031), tspn10, bchoco07/08 and
+ex14_1_9, tighter on tspn08 (258.4 -> 264.8). Bar 1 forbids a looser bound, and bar 2 found
+nothing to trade for it, so the flag and its code were deleted (audit row kept as
+**removed**). The test's opt-out arms now run `separate=False`: an opt-out must not break
+the root LP's certified bound, which is what they assert (25.3 s here).
+
+**Open gap.** A cold route for the MINLP relaxation's LPs that is as fast as the cold dual
+and certifies bounds as tight as today's. The bound is the obstacle, not the vertex: the
+cold dual reaches the optimum, but at a vertex whose duals carry noise that NS multiplies by
+implied boxes of 1e9 and more.
+
+### 8.31 The open gap of 8.30: a cold dual plus a local dual repair, graduated (2026-12-04, #2427)
+
+**Reframe.** 8.30's "hda root -7062.846 by default" does not come from the first root LP.
+Traced through `MilpRelaxationModel.solve`: on that LP the cold primal and the equilibrated
+retry both end without an answer (6.7 s, 17.5 s), and `solve_milp`'s fallback certifies
+-6.0e8. The -7062.8463598416 comes from the next cut round, warm-started from that
+fallback's basis. The retired cold dual stops at a vertex 2e-4 worse in objective
+(-7062.846159 against -7062.846360): the reduced cost -1.1e-11 on the 9e9-wide column is
+real at that basis (refining `B'y = c_B` in extended precision leaves it unchanged; the
+basis condition is ~1e21), inside the pricing tolerance, and the next round keeps that
+vertex.
+
+**Falsified on the way.** A re-solve from the cold dual's basis at pricing tolerance
+1e-15 reaches the optimum (-7062.846359, 8 pivots) but certifies -7062.846416: the loss
+moves to a slack whose dual is 3.6e-14 against a 1.6e9 box, and zeroing it moves the loss
+to the next wide column in its row. Column scaling by the implied width does not change
+the warm solve's pricing (the warm CSC path equilibrates).
+
+**`_ns_dual_repair`.** The NS bound is valid for any multiplier, so it can be maximized
+locally: a small LP over the rows linked to near-zero reduced costs (below 1e-6) through
+columns wider than 1e6, solved on the in-house simplex, with every candidate re-checked by
+`_safe_lp_lower_bound`. On hda's root LP: -7062.945890 -> -7062.8463597884 (38+43 rows,
+0.02-0.06 s), 5.3e-8 tighter than today's bound.
+
+**`DISCOPT_LP_COLD_DUAL_REPAIR`, and three panels.** All three: 74 vendored `.nl`, 20 s,
+ON/OFF interleaved, 2 in parallel.
+
+| Version | Problems | Certified | Wall off/on (s) | Looser bounds |
+|---|---|---|---|---|
+| cold dual on every cold solve, repair on every solve with a gap | 0 | 57 = 57 | 459.5 / 460.9 | nvs05 5.089 -> 4.031, tspn10, ex14_1_9 (as in 8.30) |
+| primal capped at 2,000 pivots, then the cold dual; repair above 1e-6 | 0 | 57 = 57 | 453.2 / 455.6 | hda -6995.665 -> -7035.540, nvs05 5.089 -> 4.319 |
+| cap only the cold primal; repair only the cold dual's lineage | 0 | 57 = 57 | 456.3 / 457.0 | none |
+
+8.30's nvs05 reading was wrong. Per LP the flag is tighter there (its 436-row root LP
+certifies 0.68266 against -0.358 by default). The loss was speed: at a fixed node budget
+(`max_nodes`, `deterministic=True`) the first version was 25% slower, since the cold dual
+replaced cold solves the primal finishes in 0.02 s and took 36 quick `numerical` exits from
+the existing equilibrated retry. The second version's hda loss came from capping the #928
+deadline route (the dual from the slack basis), whose diversion then failed. The third
+version leaves both routes alone: nvs05 at 60 nodes is bit-identical, 22.3 vs 21.9 s.
+
+**What the clean panel proves: little.** A probe counting diversions and repairs per
+instance (same 74, 20 s) found 0 of each. Every `Model.solve` passes a deadline (default
+3,600 s), so its cold LPs take the #928 dual start and never reach the capped primal. The
+flag changes deadline-free calls only: direct `MccormickLPRelaxer.solve_at_node` and
+root-LP calls, which include the claim-baseline gate (passes, `MAX_UNREPRODUCED_ROOT_LP`
+unchanged) and tests such as `test_row_filter_loose_bound`. hda's root there: 25.8 s /
+-7062.8463598416 -> 2.6 s / -7062.8463597884.
+
+**Graduated default ON by owner decision (2026-12-04).** It is cert-clean and neutral on
+full solves, and it fixes the one class it touches. Neither bar-2 reason for graduating a
+neutral flag (a reference-solver component, a prerequisite) applies, so this is recorded
+as an owner exception. `=0` restores the previous route.

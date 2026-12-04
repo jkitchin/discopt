@@ -22,6 +22,7 @@ pub mod dual;
 pub(crate) mod farkas_exact;
 pub(crate) mod hfactor_lu;
 pub mod linsolve;
+pub mod lp_presolve;
 pub mod presolve;
 pub mod primal;
 pub mod project;
@@ -178,7 +179,7 @@ pub struct SimplexOptions {
     /// (on unless `=0`); see `dual::sparse_solves_enabled` for the measurement.
     pub dual_sparse_solves: bool,
     /// Clean up a cost-perturbed dual optimum with a warm primal phase 2 before the
-    /// dual route (`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`, default OFF, `=1` opts in; see
+    /// dual route (`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`, default ON, `=0` opts out; see
     /// `dual::perturb_primal_cleanup_enabled` for why).
     pub perturb_primal_cleanup: bool,
     /// Dual steepest-edge pricing in the dual loop when the start basis gives exact
@@ -195,6 +196,11 @@ pub struct SimplexOptions {
     /// basis matrix is identical to this start's instead of recomputing them
     /// (`DISCOPT_LP_DUAL_DSE_CARRY`; see `dual::DseCarry`).
     pub dual_dse_carry: bool,
+    /// Recompute `x_B` and the reduced costs exactly only at refactorizations (and the
+    /// loop's other exact anchors), as HiGHS does at `reinvert`, instead of also every
+    /// 32 pivots (`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`, default ON; see
+    /// `dual::dual_refresh_at_refactor`).
+    pub dual_refresh_at_refactor: bool,
     /// Consecutive degenerate dual pivots after which a **stalled** warm re-solve
     /// is abandoned for the cold solve; `0` disables the bail (#1013).
     ///
@@ -382,6 +388,7 @@ impl Default for SimplexOptions {
             dual_dse_devex_switch: dual::dual_dse_switch_enabled(),
             dual_dse_exact_start: dual::dual_dse_exact_start_enabled(),
             dual_dse_carry: dual::dual_dse_carry_enabled(),
+            dual_refresh_at_refactor: dual::dual_refresh_at_refactor(),
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),

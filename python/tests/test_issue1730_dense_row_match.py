@@ -25,14 +25,22 @@ def _dense_lp(m_rows: int = 300, n: int = 40):
 
 def test_dense_row_match_is_not_quadratic(monkeypatch):
     m, A, c = _dense_lp()
+    import discopt.solver as solver_mod
+
+    # Every row comparison goes through one of these (``np.allclose`` itself only off
+    # the all-finite path, which this LP never takes).
     calls = {"n": 0}
-    real = np.allclose
 
-    def counting(*args, **kwargs):
-        calls["n"] += 1
-        return real(*args, **kwargs)
+    def counting(real):
+        def f(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
 
-    monkeypatch.setattr(np, "allclose", counting)
+        return f
+
+    for name in ("_row_match_close", "_row_match_close_finite"):
+        monkeypatch.setattr(solver_mod, name, counting(getattr(solver_mod, name)))
+    monkeypatch.setattr(np, "allclose", counting(np.allclose))
     r = m.solve()
     assert r.status == "optimal"
     rows = A.shape[0]
