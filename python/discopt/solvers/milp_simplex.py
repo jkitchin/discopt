@@ -950,6 +950,18 @@ def _cold_primal_pivot_cap(n: int, m: int) -> int:
     return 2000
 
 
+class _ColdDualBasis(tuple):
+    """An ``out_basis`` from ``solve_lp_warm_std`` whose lineage starts at a cold-dual
+    diversion (``DISCOPT_LP_COLD_DUAL_REPAIR``). The type is the marker: a warm solve
+    from such a basis gets :func:`_ns_dual_repair` and returns the marker again, so
+    the repair runs only where the cold dual's noisy duals can reach. On nvs05,
+    repairing every solve with a bound gap cost 13% wall (28 repairs, an identical
+    tree). A caller that rebuilds the tuple drops the marker; that only skips the
+    repair, so the bound stays rigorous."""
+
+    __slots__ = ()
+
+
 #: How often ``DISCOPT_LP_COLD_DUAL_REPAIR`` sent a cold solve to the cold dual,
 #: keyed by the capped solve's exit status. Diagnostic only (proves the path fired).
 COLD_DUAL_DIVERSIONS: "collections.Counter[str]" = collections.Counter()
@@ -2704,7 +2716,12 @@ def solve_lp_warm_std(
 
     cs0 = None if in_basis is None else np.ascontiguousarray(in_basis[0], dtype=np.int8)
     bv0 = None if in_basis is None else np.ascontiguousarray(in_basis[1], dtype=np.int64)
-    capped = repair_on and was_cold
+    # Only the cold PRIMAL is capped: a cold solve that already starts the dual from
+    # the slack basis (the #928 deadline route) keeps its own path. Capping that one
+    # too sent hda's 3,384-row root (full solve, 20 s) to a cold dual that failed:
+    # bound -6995.665 -> -7035.540.
+    capped = repair_on and was_cold and in_basis is None
+    repair_lineage = repair_on and isinstance(in_basis, _ColdDualBasis)
     cap_kw = {"max_iter": _cold_primal_pivot_cap(n, m)} if capped else {}
     _t_start = time.perf_counter()
 
@@ -2802,10 +2819,11 @@ def solve_lp_warm_std(
                 )
                 if safe is not None:
                     SAFE_BOUND_OUTCOMES["basis_verified"] += 1
-            # #2427 (``DISCOPT_LP_COLD_DUAL_REPAIR``, default OFF): repair the duals
-            # when the certified bound trails the vertex value, keep the higher bound.
+            # #2427 (``DISCOPT_LP_COLD_DUAL_REPAIR``, default OFF): on a cold-dual
+            # solve or a warm solve from its basis (``_ColdDualBasis``), repair the
+            # duals when the certified bound trails the vertex value; keep the higher.
             if (
-                _cold_dual_repair_enabled()
+                (cold_dual or repair_lineage)
                 and dual is not None
                 and np.isfinite(float(obj))
                 and (
@@ -2854,7 +2872,15 @@ def solve_lp_warm_std(
                     bound=bound,
                     node_count=0,
                 ),
-                (np.asarray(cs), np.asarray(bv)) if cs is not None else None,
+                (
+                    None
+                    if cs is None
+                    else (
+                        _ColdDualBasis((np.asarray(cs), np.asarray(bv)))
+                        if cold_dual or repair_lineage
+                        else (np.asarray(cs), np.asarray(bv))
+                    )
+                ),
                 LpWarmCert(
                     safe_bound=(None if safe is None else float(safe)),
                     farkas_certified=False,
