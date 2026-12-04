@@ -87,15 +87,20 @@ def test_slab_floor_values():
     assert stats["slab_unprovable"] == 1
 
 
-def _fake_kernel(status: str, bound):
-    return lambda lb_c, ub_c: SimpleNamespace(status=status, bound=bound)
+def _fake_kernel(status: str, bound, seen=None):
+    def run(lb_c, ub_c, time_limit):
+        if seen is not None:
+            seen.append((np.array(lb_c), np.array(ub_c), time_limit))
+        return SimpleNamespace(status=status, bound=bound)
+
+    return run
 
 
 @pytest.mark.parametrize(
     "status,bound,accepted",
     [
         ("optimal", 0.0, True),  # b_K far below the slab floor (>= 1e6)
-        ("time_limit", 5e5, True),
+        ("time_limit", 5e5, False),  # sound, but uncertified on half the budget
         ("optimal", 2e6, False),  # b_K above the slab floor: the slab may hold better
         ("time_limit", None, False),  # no kernel bound to compare
         ("infeasible", None, False),  # the slab is not proven empty
@@ -105,10 +110,28 @@ def test_acceptance_rule(status, bound, accepted):
     m = _model(0.0)
     lb, ub = np.array([0.0, 1.0]), np.array([INF, 2.0])
     S.KERNEL_CLAMP_SLAB_STATS.clear()
-    res = S._try_native_kernel_clamped(m, lb, ub, 2, None, _fake_kernel(status, bound))
+    res = S._try_native_kernel_clamped(m, lb, ub, 2, 0.0, INF, None, _fake_kernel(status, bound))
     assert (res is not None) == accepted
     assert S.KERNEL_CLAMP_SLAB_STATS["accepted"] == int(accepted)
     assert S.KERNEL_CLAMP_SLAB_STATS["slab_lp"] == 1
+
+
+def test_clamped_run_box_and_budget():
+    """The rerun gets the clamped box and half of the remaining budget."""
+    import time
+
+    m = _model(0.0)
+    lb, ub = np.array([0.0, 1.0]), np.array([INF, 2.0])
+    seen: list = []
+    t0 = time.perf_counter()
+    S._try_native_kernel_clamped(
+        m, lb, ub, 2, t0, 100.0, t0 + 100.0, _fake_kernel("optimal", 0.0, seen)
+    )
+    assert len(seen) == 1
+    lb_c, ub_c, limit = seen[0]
+    assert np.array_equal(lb_c, [0.0, 1.0]) and np.array_equal(ub_c, [CLAMP_HALF_WIDTH, 2.0])
+    spent = time.perf_counter() - t0
+    assert 50.0 <= limit <= spent + 50.0
 
 
 def test_whole_solve_optimum_inside_clamp(monkeypatch):

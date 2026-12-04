@@ -16284,3 +16284,72 @@ soundness design of its own), or (b) optimality-preserving reductions, such as
 restricting haverly's quality to the range of its source qualities, which remove
 feasible points and therefore need a proof that an optimum survives. The kill
 criterion ends the issue; neither (a) nor (b) is a follow-up it commits to.
+
+### 123.1 The clamp-and-slab cover: the kernel on a finite box, the rest proved by LP (2026-12-04)
+
+The re-scope above asked for a *bound* the feasible set does not have. A cover does not
+need one. Clamp every open side at `+-C` (`C = 1e3`), so the producer sees a finite box
+`B_C`, and cover the rest of the original box `B` with one slab per open side,
+`{x in B : x_j >= C}` or `{x in B : x_j <= -C}`. The slabs keep every other open side
+open. Then `min_B f >= min(b_K, min_s L_s)`, where `b_K` is the kernel's dual bound on
+`B_C` and `L_s` is a rigorous floor on slab `s`: the dual bound of the uniform
+relaxation LP over the slab (`MilpRelaxationModel.solve`), or `+inf` for a slab whose
+LP is infeasible with a verified Farkas ray. When every `L_s >= b_K`, the kernel's run
+holds for `B` unchanged: its incumbent lies in `B_C` and is feasible in `B`, and its
+bound is global. `DISCOPT_KERNEL_CLAMP_SLABS` (`solver._try_native_kernel_clamped`,
+`_relax/clamp_slabs.py`, default OFF).
+
+**Entry experiment** (scratch `slab_probe.py`, scipy HiGHS, reference optimum as the
+cutoff, the 17 instances the ceiling arm admits): every slab prunes on one root LP for
+elf (27 slabs), ex7_3_3 (7), feedtray2 (1) and haverly (1). Of these, only elf is
+uncertified on the default path. On the clamped box the kernel certifies elf in 6.2 s,
+and the Python tree on the same clamped box takes 39.8 s. hybriddynamic_fixedcc/varcc,
+water4 and waterz keep slabs at their clamped root floor even after per-slab
+`bootstrap_finite_bounds` plus 3 rounds of cutoff OBBT (`slab_probe2.py`, 270 LPs). Their
+outer slabs keep the same open columns as the whole box, so one LP cannot close them.
+
+**The first wiring harmed water4, and is retracted.** Run uncapped, the kernel used all
+60 s on water4's clamped box. The run was then discarded, because the kernel's bound rose
+past a slab floor that had cleared the prescreen by 6e-11 (195.7521225427935 vs
+195.75212254273495). The Python tree started with nothing left: 0 nodes and no bound,
+where OFF reaches bound 214.2 in 479 nodes. Two fixes:
+
+- the prescreen lifts the clamped root floor by `1e-6 * max(1, |root|)` before comparing,
+  which decides only whether to try; acceptance stays exact;
+- the clamped run gets half the remaining budget and is kept only when it certifies,
+  so a discarded run leaves the Python tree at least half the budget.
+
+**#2422 panel** (the 50 instances, 60 s, 3-way parallel, `2363990` + this change, ON vs
+the OFF baseline). The flag fires on 50. 27 have the clamped box declined too (a term
+family, as section 123 found), and 7 have no open original column left by the producer
+call. Final code on the 16 that get further:
+
+| instance | OFF | ON |
+|---|---|---|
+| elf | feasible, bound 0.0400 at 60 s | **optimal 0.191667 in 7.9 s** (27 slab LPs, accepted) |
+| haverly | optimal, 3.03 s | optimal, 0.70 s (accepted) |
+| ex7_3_3 | optimal, 0.58 s | optimal, 0.50 s (accepted) |
+| 13 others | | slab refused at the screen; same status, same or better bound (waterz 23.1 -> 24.5, run-to-run), wall within +0.6 s except demo7 6.7 -> 8.1 s |
+
+Certified 21 -> 22. No bound crosses its reference. The 7 ex9_* rows that the first
+wiring accepted cost +0.5 to +1.9 s each. Their slab floors equal the optimum, so they now
+stop at the screen.
+
+**maxmineig2 is infeasible in exact arithmetic.** This explains the "false optima" of
+0.849/0.788/0.697 that an earlier, unpublished probe in this investigation blamed on
+the incremental LP's warm Farkas check. Constraints 97 and 98 are identical except for
+the coefficient of `x199` (`-0.1` and `0.9`), so their difference forces `x199 = 0`.
+Constraint 44 reads `x199 = x99 + sum x_a x_b` with `x99 >= 1e-8`, nine factors
+`>= 1e-8` and nine `>= 0.01`, so `x199 >= 1.09e-8`. The ray the warm solve returned uses
+exactly those two rows: `g0 = 2.18e-8 > 0`, re-checked in rational arithmetic. The Farkas
+check is right. The MINLPLib value 0.3955069 belongs to points feasible only to about
+`5e-9`, and any run that reasons exactly can prune them. Bounds on maxmineig2 above its
+reference are therefore not evidence of an unsound bound.
+
+**Not shipped: repairing an injected incumbent** (`DISCOPT_INJECT_REPAIR_PRICE`,
+measured, then reverted). This change routed a Python-tree candidate that fails the row
+arbiter through `repair_point` and priced it at the repaired point. Over the 50 at 60 s
+it certified hybriddynamic_fixedcc (optimal 1.4737778 in 3.6 s). Its only other status
+change was maxmineig2 "optimal" at 0.39617, above the reference, which per the paragraph
+above is the model's exact infeasibility and not this change. It needs a regression test
+on a fixture-sized model before it can ship.
