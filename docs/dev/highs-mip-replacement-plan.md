@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.32 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.33 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1973,3 +1973,54 @@ parallel, Rust engine): 0 problems over 224 checked solves.
 `=0` restores the previous root. neos-738098, the other population model with a
 fractional integral side, is unchanged: it times out in both arms with the same bound
 (-1,099, 2 nodes).
+
+### 8.33 The root cut loop's limits: time binds, the cut cap does not (2026-12-04)
+
+8.29 found six population rows whose top-level root loop ends on a limit, not on the
+stall rule: drayage-25-32 and drayage-25-27 on the 1,500-cut total cap, neos-932721,
+nursesched-sprint02, piperout-d27 and neos-595904 on the root-cut time budget,
+`root_cut_time_s = 0.5 * min(0.5 * remaining, 10 s)` (`_milp_root_cut_budget`,
+`_SIMPLEX_MILP_BUDGET_CAP_S`), at most 5 s whatever the time limit. Measured here by
+patching `_milp_root_cut_budget` in the solve's process (no solver change), at `317075b`
+(row-side rounding on), 20 s, arms interleaved, Rust engine.
+
+**Entry, the six rows** (base / T: 12 s root / C: 6,000-cut cap / TC: both):
+
+| row | base | T | C | TC |
+|---|---|---|---|---|
+| neos-932721 | bound 25,369 | **certified 52,030, 14.6 s** | = base | = T |
+| nursesched-sprint02 | 57 | 58 | 57 | 58 |
+| piperout-d27 | 8,074 | 8,092 | 8,074 | 8,092 |
+| neos-595904 | 61,595 | 61,699 | 61,595 | 61,880 |
+| drayage-25-27 | 97,001 | 97,001 | 95,415 | 99,876 |
+| drayage-25-32 | 88,256 | = | = | = |
+
+The cap is not the lever: lifting it alone does nothing on the two rows that reach it.
+
+**Population, base vs R** (R: the root loop gets the whole engine slice,
+`root_cut_time_s = max(0.5, engine_budget)`, i.e. 10 s at 20 s; 120 rows, 112 readable):
+0 problems over 224 checked solves; certified 19 -> 21 (+neos-932721, +neos-960392), none
+lost; total wall 2043.7 -> 2038.6 s; bound better on 22 uncertified rows, worse on 6;
+incumbent lost on nsrand-ipx and neos6, gained on ns2071214 and neos-686190. Repeated twice
+more on the movers: neos-932721 certifies 3/3 (~14 s); neos-960392 2/3, at the limit
+(20.5-20.7 s); nursesched-sprint02 reaches the optimum's bound 58 3/3 and certifies 1/3;
+nsrand-ipx loses its incumbent 2/3; the 19 rows both arms certify take 122.6 -> 133.9 s,
+reproducibly on neos-913984 (11-12 -> 17.5-17.8 s) and decomp2 (9.1-9.5 -> 13 s).
+
+**Two costs, each a defect a longer root exposes, not a trade-off of cutting harder:**
+
+1. *neos6 loses its bound* (base: 83, the optimum, 2/3; R: none, 3/3). Under R the loop
+   spends the whole slice, all 18 rounds abstain from the NS round bound
+   (`RootRoundBoundAbstain` 18, `Seeded` 0), the root node's LP then stops at its iteration
+   limit, and nothing is certified. Base stops at 4.8 s with 2 rounds seeded. This is
+   8.28's per-round ladder gap (the round bound is bare `ns_safe_bound_csc`, without the
+   node ladder), which 8.29 judged not worth building while only marne needed it.
+2. *Rows that close at the root pay for the extra rounds.* neos-913984 closes at the root
+   in both arms (search loop < 1 ms); its root loop takes 7.5 s (base) vs 13.2 s (R),
+   decomp2 5.8 vs 9.0 s. The loop has no incumbent to close a gap against: the root RENS
+   that supplies it runs after the loop, so the loop runs to its budget.
+
+**Not changed.** R is cert-clean and net helpful, but both costs are fixable and would
+also be paid by any longer root. Next, in order: certify the root rounds through the node
+ladder (cost 1), then move the root heuristic ahead of the late rounds as HiGHS's
+`evaluateRootNode` does (cost 2), then panel R again.
