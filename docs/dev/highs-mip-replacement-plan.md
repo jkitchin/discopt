@@ -1710,3 +1710,43 @@ it. A sign-feasible dual needs a re-solve, not a linear correction.
 - `test_2142` pin: skip-fixed decides 8 of the 12 cstr big-M node LPs (was 3), each
   optimal at HiGHS's objective on an audited point with a full row dual. The strict
   xfail bar (10 of 12) still fails, so it stays.
+
+### 8.28 MILP search strength: entry measurement at `cc4c2e5` (2026-12-04)
+
+The §8.3 population (same 120 names, `sel_stem` order), discopt at `cc4c2e5` (Rust
+engine) against highspy **1.16.1** (`threads=1`, `mip_rel_gap=1e-4`), 20 s, two solves in
+parallel, arm order alternating. 111 rows readable by both. **0 violations** over 112
+checked discopt solves. Certified **17 vs 32**; no incumbent 23 vs 13; total wall 2022 vs
+1808 s; no discopt solve past 25 s. HiGHS 1.16.1 certifies 32 where 1.15.1 certified 26,
+so the target moved. Only-discopt: disctom, decomp2. Only-HiGHS: 17.
+
+**Root bound, one node each** (discopt `max_nodes=1`, HiGHS `mip_max_nodes=1`, 60 s),
+gap to the optimum. Equal on 8 of the 17 (swath1, neos18, aflow30a, rlp1, pigeon-08,
+oglio, neos-960392; mkc1 ours better): those are tree or primal rows. HiGHS stronger on
+9. Splitting those with HiGHS's LP relaxation and its root with presolve off, then
+tracing our own root cut loop's LP per round:
+
+| row | LP | HiGHS root, presolve off | HiGHS root | ours, end of root cut loop (rounds) |
+|---|---|---|---|---|
+| drayage-25-32 | 0.644 | 0.032 | 0.0007 | 0.049 (24) |
+| neos-932721 | 0.954 | 0 | 0 | 0.732 (6) |
+| neos-555001 | 0.248 | 0 | 0 | 0.043 (15) |
+| drayage-25-27 | 0.738 | 0.015 | 0.007 | 0.106 (19) |
+| piperout-d27 | 0.128 | 0 | 0 | 0.074 (3) |
+| neos-595904 | 0.092 | 0.002 | 0.001 | 0.051 (34) |
+| nursesched-sprint02 | 0.062 | 0 | 0 | 0.017 (5) |
+| mik-250-20-75-4 | 0.179 | 0.028 | 0.022 | 0.029 (28) |
+| nu25-pr12 | 0.021 | 0.003 | 0.002 | 0.0035 (42) |
+
+What this says:
+- **Presolve is not the gap.** HiGHS with presolve off closes nearly all of each row.
+- **The root cut loop is the gap on 7 rows.** neos-555001: the LP reaches 1,158,619 by
+  round 3 and does not move again for 11 rounds while 300+ more cuts are appended, so
+  the cuts appended are not cutting the point. HiGHS reaches 1,210,625 at the root.
+- **Not every HiGHS root close is cuts.** neos-932721: HiGHS's cuts take the bound to
+  36,259 (of 52,030); a sub-MIP (`L`) then finds the optimum and the bound meets it.
+- **The per-round NS bound abstains on most cut rounds** (neos-555001 14/15, nu25-pr12
+  42/42; the cut rows' open slack columns). The round bound uses bare
+  `ns_safe_bound_csc`, without the node ladder (`node_ns_bound`: repair, projection,
+  FBBT box). In a full solve the root node certifies the cut LP through that ladder, so
+  this costs only when a deadline stops the solve before the root node.
