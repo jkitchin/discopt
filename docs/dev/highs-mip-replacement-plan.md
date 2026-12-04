@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.29 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.30 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1840,3 +1840,41 @@ beyond run-to-run spread.
 bound at 20 s, 7 never finish their first root LP (`IterLimit` at 17-19 s: mzzv11,
 dano3_5, tbfp-network, neos-799711, 30_70_45_095_98, mzzv42z, neos-3216931-puriri), so
 no round bound exists to certify; the eighth is marne, the dropped seed above.
+
+### 8.30 The MINLP root LP's cold primal, and a retired cold-dual route (2026-12-04)
+
+PR #2425's CI timed out in `test_row_filter_loose_bound`'s `DISCOPT_RELAX_ROW_FILTER=0`
+arm (162 s locally; 30 s on main). `DISCOPT_LP_PRIMAL_SKIP_FIXED` (8.22) makes that arm's
+first certified bound on hda's root usable (-1,875,149.7 against -219,529,105 on main), so
+the separation loop runs 7 rounds and 14 LPs instead of 1 round and 2. The default path
+is not slower (24.9 s against 30 s on main, same bound).
+
+Each LP is the cost, and it is the same on main: `solve_lp_warm_std`'s cold solve runs
+the primal from scratch on a 3,076 x 1,147 relaxation with entries 2e-16..6.3e10, 50k-178k
+phase-1 pivots and 6-26 s per LP, and 12 of the 14 end undecided. HiGHS (presolve off)
+solves the caller-equilibrated form in 1,348 iterations and 0.03 s; the pure-LP route's
+equilibrated cold dual (8.19) solves the unscaled form in 1,379 pivots and 0.08 s.
+
+**Built and retired: `DISCOPT_LP_WARM_STD_COLD_DUAL`.** It sent those cold solves through
+the cold dual (then an unscaled warm clean-up, as in 8.27). hda's root: 162 -> 1.04 s with
+the filter off, 24.9 -> 1.04 s by default. The certified root bound became 0.1 looser
+(-7062.846 -> -7062.946; optimum -5964.534). The loss is one column, nonbasic at its lower
+bound with reduced cost -1.1e-11 (wrong-signed noise against coefficients to 6.3e10) and
+an implied upper side of 9.0e9: 0.0995 of the 0.0997. Neither a re-solve from that basis at
+tolerance 1e-12 (6 pivots, objective now exact, bound unchanged), nor the #2115 exact
+projection (-7062.957), nor the #1953 exact correction (abstains, 4 open columns) recovered
+it; extending the correction to finite-sided columns was falsified in 8.27.
+
+Panel (`flag_onoff_corpus_panel.py`, 74 vendored `.nl`, 20 s, interleaved, 2 in parallel):
+fired on 39 instances (cold-dual calls counted per solve); 0 problems over 132 incumbent
+checks; certified 57 = 57; total wall 450.9 vs 451.0 s. Two further interleaved reps of the
+moved rows reproduced every move: looser on nvs05 (5.089 -> 4.031), tspn10, bchoco07/08 and
+ex14_1_9, tighter on tspn08 (258.4 -> 264.8). Bar 1 forbids a looser bound, and bar 2 found
+nothing to trade for it, so the flag and its code were deleted (audit row kept as
+**removed**). The test's opt-out arms now run `separate=False`: an opt-out must not break
+the root LP's certified bound, which is what they assert (25.3 s here).
+
+**Open gap.** A cold route for the MINLP relaxation's LPs that is as fast as the cold dual
+and certifies bounds as tight as today's. The bound is the obstacle, not the vertex: the
+cold dual reaches the optimum, but at a vertex whose duals carry noise that NS multiplies by
+implied boxes of 1e9 and more.

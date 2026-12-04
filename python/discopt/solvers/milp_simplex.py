@@ -920,16 +920,6 @@ def _cold_dual_start_enabled() -> bool:
     return bool(_tuning_current().lp_cold_dual_start)
 
 
-def _warm_std_cold_dual_enabled() -> bool:
-    """``DISCOPT_LP_WARM_STD_COLD_DUAL`` (default OFF): ``solve_lp_warm_std``'s cold
-    solves (no start basis) go through the pure-LP route's equilibrated cold dual.
-
-    Default OFF pending the section-5 corpus panel (it changes which optimal vertex,
-    and so which certified bound and which cuts, a MINLP root relaxation gets).
-    Resolved per call so a test can set the env var."""
-    return os.environ.get("DISCOPT_LP_WARM_STD_COLD_DUAL", "0") == "1"
-
-
 def _dual_start_slack_basis(
     c_arr: np.ndarray,
     lb: np.ndarray,
@@ -2491,19 +2481,8 @@ def solve_lp_warm_std(
     # exhausted ``max_iter`` after >150 s where this start returns the identical
     # optimum in 6.2 s. See ``SolverTuning.lp_cold_dual_start`` for the 8-LP table.
     # With the flag off, a deadline-free solve stays bit-identical to before.
-    #
-    # ``DISCOPT_LP_WARM_STD_COLD_DUAL`` (default OFF): a cold solve takes the pure-LP
-    # route's equilibrated dual from HiGHS's slack start instead (``cold_dual_csc``,
-    # with LP presolve first when that is on), falling back to the route below when
-    # that dual is not certified. On hda's root relaxation (3,076 x 1,147, entries
-    # 2e-16..6.3e10) the cold primal ran 51,282 phase-1 pivots and 34 s to an error;
-    # this dual returns the optimum -7062.846 in 1,379 pivots and 0.08 s (HiGHS: 1,291
-    # iterations, ``Infeasible`` unscaled). See ``_warm_std_cold_dual_enabled``.
-    cold_dual = in_basis is None and _warm_std_cold_dual_enabled()
-    if (
-        not cold_dual
-        and in_basis is None
-        and ((time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled())
+    if in_basis is None and (
+        (time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled()
     ):
         in_basis = _dual_start_slack_basis(c_arr, lb, ub, m)
 
@@ -2524,34 +2503,7 @@ def solve_lp_warm_std(
             cs0,
             bv0,
             time_limit_s=time_limit,
-            cold_dual=cold_dual,
         )
-    # ``cold_dual_csc`` returns an empty basis when a logical ended basic: no usable
-    # warm start and no column status to verify a bound against.
-    if cs is not None and (np.size(cs) != n + m or np.size(bv) != m):
-        cs, bv = None, None
-    # HiGHS's unscaled clean-up (as in ``RustEngine``, highs-mip-replacement-plan
-    # 8.27): the cold dual solves an equilibrated copy, and its mapped-back dual
-    # carries the scaled solve's tolerance into the certified bound. Re-solve this
-    # exact LP warm from its basis and keep that answer when it is optimal.
-    if cold_dual and status == "optimal" and cs is not None:
-        with _timing.charge("rust"):
-            re = solve_lp_warm_csc_py(
-                np.ascontiguousarray(c_std),
-                m,
-                n + m,
-                np.ascontiguousarray(a_std.indptr, dtype=np.int64),
-                np.ascontiguousarray(a_std.indices, dtype=np.int64),
-                np.ascontiguousarray(a_std.data, dtype=np.float64),
-                np.ascontiguousarray(b_vec),
-                np.ascontiguousarray(lb_std),
-                np.ascontiguousarray(ub_std),
-                np.ascontiguousarray(cs, dtype=np.int8),
-                np.ascontiguousarray(bv, dtype=np.int64),
-                time_limit_s=time_limit,
-            )
-        if re[0] == "optimal":
-            status, x_full, obj, _iters, cs, bv, dual, ray = re
 
     def _result_basis_cert():
         x_struct = np.asarray(x_full, dtype=np.float64)[:n]
@@ -2605,7 +2557,7 @@ def solve_lp_warm_std(
                     bound=bound,
                     node_count=0,
                 ),
-                (np.asarray(cs), np.asarray(bv)) if cs is not None else None,
+                (np.asarray(cs), np.asarray(bv)),
                 LpWarmCert(
                     safe_bound=(None if safe is None else float(safe)),
                     farkas_certified=False,
