@@ -1070,7 +1070,8 @@ def exact_ns_bound(
     A_csc = sf.A.tocsc()
 
     def rows_of(j: int) -> np.ndarray:
-        return A_csc.indices[A_csc.indptr[j] : A_csc.indptr[j + 1]]
+        out: np.ndarray = A_csc.indices[A_csc.indptr[j] : A_csc.indptr[j + 1]]
+        return out
 
     def pivots(cols: list[int], rows_ok: Optional[np.ndarray]):
         """Independent columns of ``cols`` and one pivot row each, from a pivoted QR and
@@ -1123,7 +1124,7 @@ def exact_ns_bound(
                 return None, "work limit reached in the exact correction's pivot choice"
             if len(indep) == len(S):
                 break
-            ring = set()
+            ring: set[int] = set()
             for j in S:
                 for i in rows_of(j):
                     if held_on_row[i] > inside[i]:
