@@ -452,6 +452,17 @@ class UniformRelaxation:
     # straddling box takes the two-piece hull instead). ``p`` is a float. Read by
     # the native-kernel producer only under ``DISCOPT_KERNEL_REAL_POW``.
     affine_real_pow_kernel_specs: list = dataclasses.field(default_factory=list)
+    # #2421: ``(w, coeffs, const, atom, p, rows)`` for every 1-D atom ``w = f(t)``,
+    # ``t = const + sum coeffs[j]*col_j`` over ANY columns, that ``_emit_1d`` gave its
+    # full 4-row envelope, from ``_build_univariate_call`` (``f`` in
+    # ``_KERNEL_UNI_ATOMS``), ``_build_power`` and ``_factor_value`` (``f = t**p``).
+    # ``atom`` is the kernel's code (0 = pow, then exp, log, log10, log2, sqrt, and
+    # 6 = ``p * exp(t)`` for the log-space band); ``p`` is read for pow and 6 only.
+    # ``rows`` are the ``_A_ub`` indices ``_emit_1d`` wrote (placeholders included).
+    # One ``w`` can carry two entries (an atom and a log-space band on it). Read by
+    # the native-kernel producer only under ``DISCOPT_KERNEL_LINFORM_UNI``; an atom
+    # another kernel family claims is left to that family.
+    linform_uni_kernel_specs: list = dataclasses.field(default_factory=list)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1139,6 +1150,8 @@ class _Builder:
         self.affine_pow_kernel_specs: list[tuple[int, int, float, float, int]] = []
         # #2421 (see ``UniformRelaxation.affine_real_pow_kernel_specs``).
         self.affine_real_pow_kernel_specs: list[tuple[int, int, float, float, float]] = []
+        # #2421 (see ``UniformRelaxation.linform_uni_kernel_specs``).
+        self.linform_uni_kernel_specs: list[tuple[int, dict, float, int, float, tuple]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
         # attached to a PARTITIONED variable. ``0`` means that pass was structurally
         # inert -- refining the partition further cannot change a single row, so the
@@ -2907,8 +2920,31 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
             return Envelope(rows=[], tight=False)  # arg box violates domain -> floor
         lo = edge_lo  # #1510: the closed lower domain edge
         _pin_closed_edge_aux(ctx, w, fname, lo, hi)
+    n0 = len(ctx.rows)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
+    if tight and fname in _KERNEL_UNI_ATOMS:
+        _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS[fname], 0.0, n0)
     return Envelope(rows=[], tight=tight)
+
+
+#: #2421: the ``_UNIVARIATE_FN`` atoms the native kernel regenerates over an affine
+#: form (``Univariate`` in ``mccormick_patch.rs``), by its atom code. ``0`` is the
+#: power ``t**p`` (``_build_power`` / ``_factor_value``).
+_KERNEL_UNI_ATOMS: dict[str, int] = {"exp": 1, "log": 2, "log10": 3, "log2": 4, "sqrt": 5}
+#: ``coef * exp(t)`` with ``p = coef`` (the log-space band's ``w = coef*exp(s)``).
+_KERNEL_UNI_ATOMS_SCALED_EXP = 6
+
+
+def _record_linform_uni(ctx: "_Builder", w: int, lt: LinForm, atom: int, p: float, n0: int) -> None:
+    """#2421: record ``w = atom(lt)`` for the native kernel (``UniTerm``), once its
+    ``_emit_1d`` envelope was emitted into rows ``n0 ..`` (with any tangent
+    placeholders). The row indices travel with the spec: the producer claims exactly
+    those rows, so a model constraint over the same columns (``exp(t) <= 5`` on the
+    aux alone) is never mistaken for an envelope row. A constant base has no rows."""
+    coeffs = {int(j): float(c) for j, c in lt.coeffs.items() if c != 0.0}
+    if coeffs:
+        rows = tuple(range(int(n0), len(ctx.rows)))
+        ctx.linform_uni_kernel_specs.append((int(w), coeffs, float(lt.const), atom, float(p), rows))
 
 
 #: #1510: the CLOSED lower domain edge of each atom whose ``dom_ok`` is strict there
@@ -3513,7 +3549,10 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     curv = _pow_curv(p, lo, hi)
     f = lambda t: float(t) ** p  # noqa: E731
     fp = _pow_deriv(p)
+    n0 = len(ctx.rows)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv)
+    if tight:
+        _record_linform_uni(ctx, w, lt, 0, p, n0)
     # #2421: a non-integer or negative-integer power of an affine single-original
     # base is recorded for the native kernel, which regenerates the same 4 rows per
     # box (``EnvTerm::AffinePow`` with a real exponent). A positive integer power is
@@ -3527,6 +3566,12 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     if curv is None and float(p).is_integer():
         if _emit_odd_power_hull(ctx, w, lt, lo, hi, int(p)):
             tight = True
+            # #2421: the hull is 2 rows where a sign-definite box gets ``_emit_1d``'s
+            # 4. Under ``keep_tangent_shape`` hold the other 2 slots, so a base that
+            # straddles 0 on the real box only keeps the probe build's row count.
+            # The native kernel emits the same hull and leaves the same 2 empty.
+            ctx.skip_tangent_row()
+            ctx.skip_tangent_row()
     # A power of a positive product ``(∏ xⱼ)**p`` also admits the (tighter) log-space
     # signomial band directly over the original factors (additive, sound).
     if _emit_logspace_band(ctx, w, node):
@@ -3636,7 +3681,10 @@ def _factor_value(
     curv = _pow_curv(e, bb[0], bb[1])
     f = lambda t: float(t) ** e  # noqa: E731
     fp = lambda t: e * (float(t) ** (e - 1.0))  # noqa: E731
+    n0 = len(ctx.rows)
     tight = _emit_1d(ctx, aux, lb_base, bb[0], bb[1], f, fp, curv)
+    if tight:
+        _record_linform_uni(ctx, aux, lb_base, 0, float(e), n0)
     # #2142: a NEGATIVE integer power of an affine single-original base (the hull
     # eps-perspective's ``1/yhat``) is recorded for the native kernel, which
     # regenerates the 4-row envelope per box (``EnvTerm::AffinePow``). Positive
@@ -4086,7 +4134,9 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
             from discopt import modeling as _dm
 
             ctx.aux_expr[z] = _dm.log(flat_expr[i])
-        _emit_1d(ctx, z, LinForm.col(i), lo_i, hi_i, math.log, lambda t: 1.0 / t, "concave")
+        n0 = len(ctx.rows)
+        if _emit_1d(ctx, z, LinForm.col(i), lo_i, hi_i, math.log, lambda t: 1.0 / t, "concave"):
+            _record_linform_uni(ctx, z, LinForm.col(i), _KERNEL_UNI_ATOMS["log"], 0.0, n0)
         z_cols.append(z)
         a_list.append(af)
         s_lo += af * (zlo if af > 0 else zhi)
@@ -4116,7 +4166,11 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     def f(t: float) -> float:
         return coef * math.exp(float(t))
 
-    _emit_1d(ctx, w, LinForm.col(s), s_lo, s_hi, f, f, "convex" if coef > 0 else "concave")
+    n0 = len(ctx.rows)
+    if _emit_1d(ctx, w, LinForm.col(s), s_lo, s_hi, f, f, "convex" if coef > 0 else "concave"):
+        # #2421: ``w`` may own another envelope (its power / product rows); the
+        # producer claims this one by the rows it was emitted into.
+        _record_linform_uni(ctx, w, LinForm.col(s), _KERNEL_UNI_ATOMS_SCALED_EXP, float(coef), n0)
     return True
 
 
@@ -5697,6 +5751,7 @@ def build_uniform_relaxation(
         univariate_atom_specs=list(ctx.univariate_atom_specs),
         affine_pow_kernel_specs=list(ctx.affine_pow_kernel_specs),
         affine_real_pow_kernel_specs=list(ctx.affine_real_pow_kernel_specs),
+        linform_uni_kernel_specs=list(ctx.linform_uni_kernel_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

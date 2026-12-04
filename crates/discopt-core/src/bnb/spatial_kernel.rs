@@ -202,6 +202,45 @@ pub struct BlfTerm {
     pub w: usize,
 }
 
+/// #2421: a univariate atom of an affine form, `w = atom(t)` with
+/// `t = cst + Σ coeffs·x[cols]` over any structural columns (originals or
+/// auxiliaries), relaxed per box by [`mccormick_patch::univariate_form_rows`] --
+/// the `_emit_1d` envelope of an atom whose base is not one original column
+/// (`log(x0 + x1)`, `exp(aux)`, `(x0 - x1)**2`).
+#[derive(Clone, Debug)]
+pub struct UniTerm {
+    /// Columns of the base form.
+    pub cols: Vec<usize>,
+    /// Coefficients of the base form, aligned with `cols`.
+    pub coeffs: Vec<f64>,
+    /// Constant of the base form.
+    pub cst: f64,
+    /// Output (auxiliary) column `w`.
+    pub w: usize,
+    /// The atom.
+    pub atom: mc::Univariate,
+}
+
+impl UniTerm {
+    /// The base form's interval over the box (outward rounded).
+    pub fn t_interval(&self, lo: &[f64], hi: &[f64]) -> (f64, f64) {
+        mc::affine_form_interval(&self.cols, &self.coeffs, self.cst, lo, hi)
+    }
+
+    /// `atom(t)` at the point `x`; `None` where it is not finite.
+    pub fn true_value(&self, x: &[f64]) -> Option<f64> {
+        let t = self.cst
+            + self
+                .cols
+                .iter()
+                .zip(self.coeffs.iter())
+                .map(|(&c, &a)| a * x[c])
+                .sum::<f64>();
+        let v = self.atom.f(t);
+        v.is_finite().then_some(v)
+    }
+}
+
 /// The box-independent structure Python hands to the native kernel once per solve.
 #[derive(Clone, Debug)]
 pub struct SpatialKernelSpec {
@@ -223,6 +262,8 @@ pub struct SpatialKernelSpec {
     pub terms: Vec<EnvTerm>,
     /// Affine-form product terms `w = A*B` (variable-width envelopes).
     pub blf_terms: Vec<BlfTerm>,
+    /// #2421: univariate atoms of an affine form (variable-width envelopes).
+    pub uni_terms: Vec<UniTerm>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
 }
@@ -369,6 +410,17 @@ fn assemble_lp_rows(
         }
     }
 
+    for t in &spec.uni_terms {
+        let (t_lo, t_hi) = t.t_interval(lo, hi);
+        let (alo, ahi) = mc::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
+        if alo.is_finite() {
+            l[t.w] = l[t.w].max(alo);
+        }
+        if ahi.is_finite() {
+            u[t.w] = u[t.w].min(ahi);
+        }
+    }
+
     // Rows: fixed rows, then per-term envelope rows (fixed-width, then affine-form).
     let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> =
         Vec::with_capacity(spec.fixed_rows.len() + spec.terms.len() * 4 + spec.blf_terms.len() * 4);
@@ -390,6 +442,12 @@ fn assemble_lp_rows(
             lo,
             hi,
             &mut rows,
+        );
+    }
+    for t in spec.uni_terms.iter().filter(|_| envelopes) {
+        let (t_lo, t_hi) = t.t_interval(lo, hi);
+        mc::univariate_form_rows(
+            &t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, &mut rows,
         );
     }
     for cut in cuts {
@@ -863,6 +921,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -917,6 +976,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -1042,6 +1102,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
                 a_coeffs: vec![1.0],
@@ -1127,6 +1188,7 @@ mod tests {
                 rhs: -ui,
             }],
             terms: vec![EnvTerm::Monomial { i: 0, s: 1, p: 3 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
