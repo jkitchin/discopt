@@ -3535,11 +3535,13 @@ fn root_round_bound_enabled() -> bool {
 /// the node NS ladder ([`ns_ladder`]) where the bare NS bound abstains, so a
 /// root loop stopped by its budget still leaves a bound (highs-mip-replacement-plan
 /// 8.33: neos6 under a longer root, 18 of 18 rounds abstained and the solve ended
-/// with none). Sound by the ladder's own argument. Default OFF until its §5 panel;
-/// `=1` opts in. Read per solve, refusing garbage.
+/// with none). Sound by the ladder's own argument. **Default ON** since its §5 panel
+/// (8.34: 0 problems over 336 solves, neutral at today's root budget, fires on 55 of
+/// 112 models at no measurable cost; graduated as a prerequisite of a longer root
+/// loop); `=0` opts out. Read per solve, refusing garbage.
 fn root_round_ladder_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_ROUND_LADDER") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_ROOT_ROUND_LADDER", &v),
     }
 }

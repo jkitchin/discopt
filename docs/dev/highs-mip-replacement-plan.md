@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.33 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.34 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -2024,3 +2024,42 @@ reproducibly on neos-913984 (11-12 -> 17.5-17.8 s) and decomp2 (9.1-9.5 -> 13 s)
 also be paid by any longer root. Next, in order: certify the root rounds through the node
 ladder (cost 1), then move the root heuristic ahead of the late rounds as HiGHS's
 `evaluateRootNode` does (cost 2), then panel R again.
+
+### 8.34 Root rounds certified through the node ladder, graduated (2026-12-04)
+
+The first cost of a longer root (8.33): a root separation round's bound is the bare NS
+bound (`ns_safe_bound_csc`), which abstains when an open cut slack or surplus carries a
+reduced cost that is rounding noise of the wrong sign; a tree node's bound goes through a
+ladder (open-column repair, #2115 projection, the FBBT box, the incumbent cutoff,
+`node_ns_bound`). The ladder now takes its inputs as `NsData`, so the node path calls it
+unchanged and the root loop calls it where the bare bound abstains
+(`DISCOPT_MILP_ROOT_ROUND_LADDER`, counter `RootRoundBoundLadder`).
+
+**Entry.** neos6 under 8.33's longer root (R), 20 s: without the ladder 18 of 18 rounds
+abstain and the solve ends with no bound; with it all 19 rounds certify (through the
+open-column repair; the FBBT and projection steps never fired) and the bound is 83, the
+optimum.
+
+**Panel** (the 8.3 population, 120 rows, 112 readable, 20 s, three arms in rotating
+order, 2 in parallel, at `e24bacc`, row-side rounding on):
+
+| arm | certified | total wall (s) | no incumbent | no bound |
+|---|---|---|---|---|
+| base (ladder off) | 19 | 2041.8 | 22 | 7 |
+| L (ladder on) | 19 | 2043.4 | 22 | 7 |
+| RL (ladder on, root gets the whole engine slice) | 21 | 2048.3 | 23 | 7 |
+
+0 problems over 336 checked solves. L vs base: no certificate gained or lost, the rows both
+certify take 252 vs 253 nodes and 122.4 vs 123.2 s. Bounds on uncertified rows moved on 19
+(6 better, 13 worse, nearly all by under 1 % of the gap). The ladder can only raise a root
+floor, so those moves are path and timing: at a fixed 200 nodes on the four models where
+it fires most (gen-ip054, neos-480878, neos-3046615-murg, pk1), bounds and node counts are
+identical and the walls agree within run-to-run spread, twice each. A firing probe
+(`DISCOPT_PROFILE=1`, 5 s) counts ladder-certified rounds on 55 of 112 models.
+
+**Graduated default ON**: cert-clean, neutral at today's budget, and a stated
+prerequisite of the longer root (§5 bar 2, reason b). `=0` restores the bare round bound.
+
+**RL vs base**: +neos-932721, +neos-960392, none lost; neos6 keeps its bound (83). Cost 2
+of 8.33 is untouched, as expected: neos6 and blp-ic98 end with no incumbent, and the rows
+both arms certify take 122.4 -> 130.0 s. Next: run the root RENS ahead of the late rounds.
