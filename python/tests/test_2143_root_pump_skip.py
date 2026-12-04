@@ -224,12 +224,18 @@ def test_skip_decision_takes_the_larger_of_tree_and_root_bound():
 
 
 def test_on_runs_the_pumps_without_an_incumbent(monkeypatch, caplog):
-    """MINLPLib ``ex1221`` reaches both root pumps with no incumbent: ON runs them."""
+    """MINLPLib ``ex1221`` reaches both root pumps with no incumbent: ON runs them.
+
+    The pumps belong to the Python spatial tree. Since #2421 ``ex1221``'s ``x**1.5``
+    atoms are a native-kernel term, so the kernel certifies it at its root and the
+    tree never runs; pin the solve to the tree with the kernel's opt-out.
+    """
     from pathlib import Path
 
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv(_FLAG, "1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
     real_pump = PH.feasibility_pump
 
