@@ -2895,8 +2895,8 @@ def _kernel_seed_root_probe_enabled() -> bool:
     LP the full solve starts from, an infeasible kernel exit was never accepted, and
     a seed is only an upper bound. It can change which optimal seed the full solve
     gets, so it is bound-changing in the CLAUDE.md section-5
-    sense. Graduated to default ON on its panel (2026-12-04: cert-clean, 149
-    certified both ways, otpop 13.8 -> 1.7 s, ex7_3_6 19.3 -> 7.3 s); ``=0``
+    sense. Graduated to default ON on its panel (2026-12-04: cert-clean, certified
+    148 -> 150, none lost, otpop 13.9 -> 1.7 s, ex7_3_6 19.5 -> 7.4 s); ``=0``
     restores the full seed phase. Row in ``docs/dev/flag-retirement-audit.md``.
     """
     return os.environ.get("DISCOPT_KERNEL_SEED_ROOT_PROBE", "1").strip().lower() not in (
