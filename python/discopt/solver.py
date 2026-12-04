@@ -3341,19 +3341,23 @@ def _kernel_multilinear_split_enabled() -> bool:
 
 
 def _kernel_clamp_slabs_enabled() -> bool:
-    """#2422: ``DISCOPT_KERNEL_CLAMP_SLABS`` (default OFF until its section 5 panel).
+    """#2422: ``DISCOPT_KERNEL_CLAMP_SLABS`` (**default ON**; ``=0`` opts out).
 
     When the kernel producer declines a box with an infinite original bound, run the
-    kernel on the box clamped at ``+-1e3`` and accept the run only when every slab
-    outside the clamp has a rigorous relaxation floor at or above the kernel's own
-    dual bound (``_relax/clamp_slabs.py`` has the cover argument). Bound-changing
-    route switch: it moves a model from the Python tree to the kernel. Entry
-    measurement (``docs/dev/performance-plan.md`` section 123): of the 50 open-box
-    declines of #2422, every slab of ``elf`` prunes by one root LP each (27 LPs,
-    0.2 s), and the kernel certifies ``elf`` on the clamped box in 6.2 s where the
-    default path ends uncertified at 60 s.
+    kernel on the box clamped at ``+-1e3`` and accept the run only when it certifies
+    and every slab outside the clamp has a rigorous relaxation floor at or above the
+    kernel's own dual bound (``_relax/clamp_slabs.py`` has the cover argument).
+    Bound-changing route switch: it moves a model from the Python tree to the kernel.
+
+    Graduated 2026-12-04 on its section 5 panel (``docs/dev/performance-plan.md``
+    section 123.1). In-repo corpus, 20 s, ``flag_onoff_corpus_panel.py``: 74 rows,
+    0 problems, certified 57 -> 57, 134 feasibility checks, wall ratio ON/OFF 0.98
+    (sd of the log ratio 0.28); the route changes only on haverly (3.1 -> 0.8 s).
+    The 50 open-box declines of #2422 at 60 s: certified 21 -> 22 (elf, uncertified
+    at 60 s OFF, optimal in 7.9 s ON), no bound past its reference, no bound lost.
+    ``=0`` restores the plain decline.
     """
-    return _env_flag("DISCOPT_KERNEL_CLAMP_SLABS", default=False)
+    return _env_flag("DISCOPT_KERNEL_CLAMP_SLABS", default=True)
 
 
 #: #2422 probe counters for the clamp-and-slab cover (CLAUDE.md section 6):

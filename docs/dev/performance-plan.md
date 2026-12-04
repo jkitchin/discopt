@@ -16297,7 +16297,7 @@ relaxation LP over the slab (`MilpRelaxationModel.solve`), or `+inf` for a slab 
 LP is infeasible with a verified Farkas ray. When every `L_s >= b_K`, the kernel's run
 holds for `B` unchanged: its incumbent lies in `B_C` and is feasible in `B`, and its
 bound is global. `DISCOPT_KERNEL_CLAMP_SLABS` (`solver._try_native_kernel_clamped`,
-`_relax/clamp_slabs.py`, default OFF).
+`_relax/clamp_slabs.py`; graduated default-ON on the panels below, `=0` opts out).
 
 **Entry experiment** (scratch `slab_probe.py`, scipy HiGHS, reference optimum as the
 cutoff, the 17 instances the ceiling arm admits): every slab prunes on one root LP for
@@ -16353,3 +16353,14 @@ it certified hybriddynamic_fixedcc (optimal 1.4737778 in 3.6 s). Its only other 
 change was maxmineig2 "optimal" at 0.39617, above the reference, which per the paragraph
 above is the model's exact infeasibility and not this change. It needs a regression test
 on a fixture-sized model before it can ship.
+
+**Section 5 panel, in-repo corpus** (`flag_onoff_corpus_panel.py --flag
+DISCOPT_KERNEL_CLAMP_SLABS --time-limit 20 --jobs 3`, 74 instances, interleaved): 0
+problems, certified 57 -> 57, none gained or lost, 134 incumbent feasibility checks,
+wall ratio ON/OFF 0.98 over the 57 both-certified rows (sd of the log ratio 0.28). The
+route changes only on haverly (3.1 -> 0.8 s, accepted). The other rows with node or
+bound drift are noise from this flag's point of view: re-run with the counters, nvs05 and tspn12
+have no open side (`no_open_side`), cvxnonsep_psig30 never reaches the kernel (convex
+route), contvar has its clamped box declined, and prolog stops at the screen after one
+LP. Both bars pass, cert-clean and measurably helpful (elf), so the flag graduates
+default-ON in the PR that introduces it.

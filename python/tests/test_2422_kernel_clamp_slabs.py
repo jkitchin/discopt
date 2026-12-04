@@ -1,6 +1,6 @@
 """#2422: the clamp-and-slab cover that admits an open-box model to the native kernel.
 
-``DISCOPT_KERNEL_CLAMP_SLABS=1`` runs the kernel on the box clamped at ``+-1e3`` and
+``DISCOPT_KERNEL_CLAMP_SLABS`` (default ON) runs the kernel on the box clamped at ``+-1e3`` and
 keeps the run only when every slab outside the clamp has a rigorous floor at or
 above the kernel's dual bound (``_relax/clamp_slabs.py``). These tests pin the cover
 geometry, the acceptance rule in both directions, and a whole solve each way: one
@@ -157,8 +157,13 @@ def test_whole_solve_optimum_outside_clamp(monkeypatch):
     assert r.bound <= 2999.75 + 1e-4
 
 
-def test_flag_off_is_inert(monkeypatch):
+def test_default_on(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_CLAMP_SLABS", raising=False)
+    assert S._kernel_clamp_slabs_enabled()
+
+
+def test_opt_out_is_inert(monkeypatch):
+    monkeypatch.setenv("DISCOPT_KERNEL_CLAMP_SLABS", "0")
     S.KERNEL_CLAMP_SLAB_STATS.clear()
     r = _model(0.0).solve(time_limit=60)
     assert sum(S.KERNEL_CLAMP_SLAB_STATS.values()) == 0
