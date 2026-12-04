@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** (§8: final state, population result, stop rule). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.29 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1740,13 +1740,70 @@ tracing our own root cut loop's LP per round:
 
 What this says:
 - **Presolve is not the gap.** HiGHS with presolve off closes nearly all of each row.
-- **The root cut loop is the gap on 7 rows.** neos-555001: the LP reaches 1,158,619 by
+- ~~**The root cut loop is the gap on 7 rows.** neos-555001: the LP reaches 1,158,619 by
   round 3 and does not move again for 11 rounds while 300+ more cuts are appended, so
-  the cuts appended are not cutting the point. HiGHS reaches 1,210,625 at the root.
+  the cuts appended are not cutting the point.~~ **Retracted in §8.29**: the cuts do cut
+  the point, and neos-555001's gap is integral-row side rounding, not the cut loop.
 - **Not every HiGHS root close is cuts.** neos-932721: HiGHS's cuts take the bound to
   36,259 (of 52,030); a sub-MIP (`L`) then finds the optimum and the bound meets it.
 - **The per-round NS bound abstains on most cut rounds** (neos-555001 14/15, nu25-pr12
   42/42; the cut rows' open slack columns). The round bound uses bare
   `ns_safe_bound_csc`, without the node ladder (`node_ns_bound`: repair, projection,
   FBBT box). In a full solve the root node certifies the cut LP through that ladder, so
-  this costs only when a deadline stops the solve before the root node.
+  this costs only when a deadline stops the solve before the root node. (**Incomplete,
+  §8.29**: on the HiGHS-design search route a round bound that *was* seeded is dropped
+  too.)
+
+### 8.29 Corrections to 8.28 (2026-12-04)
+
+A second look at 8.28's root-gap rows (per-round traces of our root loop, and HiGHS
+1.15.1 built from source with prints in `HighsMipSolverData`, `presolve=off`,
+`mip_max_nodes=1`) falsified two of its conclusions.
+
+**neos-555001 is not a cut-loop stall.** Every cut our root loop appended was violated at
+the LP point it was separated from (efficacy 2e-3 to 0.8, 14 rounds, 16 to 73 cuts each),
+and every later LP satisfied every earlier cut row (worst slack -3e-13). The LP value stays
+at 1,158,619.2 from round 3 because it moves along a degenerate face (fractional integers
+400 -> 679). HiGHS's first root LP, with 0 cuts and 0 column-bound changes, is 962,625,
+against the plain LP relaxation 910,619.2. Its root LP differs from the model in 107 row
+lower bounds and nothing else (`7.6485 -> 8`, `3.53 -> 4`, ...): `runSetup`
+(`HighsMipSolverData.cpp:964-971`) rounds each side of a row whose columns are all integer
+with integral coefficients, `ceil(lower - feastol)` / `floor(upper + feastol)`, with
+presolve off too. discopt applies that rounding only to the separators' view
+(`lp/highs_cutgen/bridge.rs:253-262`), never to the LP. Both cut loops add the same
+248,000 (ours 910,619.2 -> 1,158,619.2; HiGHS 962,625 -> 1,210,625); the missing 52,000
+is the rounding. Reproduced: the model with those 107 sides rounded (matrix and costs
+identical, every side tightened inward) solves `optimal` at 1,210,625 in 1 node and 2.2 s
+at 20 s, against `feasible`, bound 1,158,619.2, 220 nodes, 20.5 s on the original. Over
+the 112 readable population models, 2 have such a row with a fractional side
+(neos-555001, neos-738098; 6 with gcd scaling), so the expected population gain is about
+one certificate. It is a follow-up (faithful port of a HiGHS default, bound-changing, §5).
+
+**How our top-level root loop ends on the 9 rows** (root-only runs):
+
+| row | exit | round |
+|---|---|---|
+| drayage-25-32, drayage-25-27 | 1,500 total-cut cap | 24, 19 |
+| neos-932721, nursesched-sprint02, piperout-d27, neos-595904 | root-cut time budget | 6, 5, 3, 32 |
+| mik-250-20-75-4, nu25-pr12, neos-555001 | HiGHS stall rule | 27, 41, 14 |
+
+The budget is `0.5 * min(0.5 * remaining, 10 s)`, at most 5 s whatever the time limit
+(`solver.py`, `_SIMPLEX_MILP_BUDGET_CAP_S`). neos-932721 was still climbing when stopped
+(2534 -> 3573 -> 13,944 over its last rounds); HiGHS 1.15.1 with presolve off spends 4-24 s
+at its own root on these rows. So 8.28's "the root cut loop is the gap on 7 rows" is
+retracted: on 6 rows the loop is cut short by its own budget or cap, which is a
+measurement to make (lift each, panel against base) before any change. Caveat: those
+HiGHS traces are 1.15.1, 8.28's table is 1.16.1; on drayage-25-27 the two disagree
+(1.15.1 presolve off ends its root at 81,441, which does not match 8.28's 0.015), so that
+row of 8.28's table is unconfirmed.
+
+**A proved root bound is dropped on the HiGHS-design search route** (defect, fixed in
+the next commit). On neos-3703351-marne at 20 s the root loop seeds the tree's root
+bound with 317,056.2104 (its NS bound, 3 rounds, 0.68 s), and the solve returns no bound.
+The search takes its root bound from the root node's own LP, which is `-inf` when that
+LP hits the deadline, and the result never consults the seeded floor.
+
+**The per-round NS ladder is not worth building now.** Of the 8 population rows with no
+bound at 20 s, 7 never finish their first root LP (`IterLimit` at 17-19 s: mzzv11,
+dano3_5, tbfp-network, neos-799711, 30_70_45_095_98, mzzv42z, neos-3216931-puriri), so
+no round bound exists to certify; the eighth is marne, the dropped seed above.
