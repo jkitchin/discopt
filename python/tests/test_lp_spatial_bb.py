@@ -416,6 +416,8 @@ def test_gap_tolerance_exit_publishes_the_proven_bound_not_the_incumbent(sense, 
     # exact MILP, so the LP-spatial gap-tolerance exit under test is never
     # reached. Pin the spatial route so the test does not depend on that default.
     monkeypatch.setenv("DISCOPT_INTEGER_PRODUCT_INDEXED", "0")
+    # #2421's DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take the maximize arm.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     opt = _oracle_1627()  # minimize-sense optimum (49.61427314400109)
     m = _miqp_1627(sense)
     r = m.solve(time_limit=30, lp_spatial=True)

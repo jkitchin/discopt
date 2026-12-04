@@ -233,13 +233,14 @@ def _linform_uni_enabled() -> bool:
       looser there (tspn05: no certificate in 30 s and a bound of 187.6 after
       10,000 kernel nodes, where the Python tree certifies 191.26 in 21 nodes).
 
-    Bound-changing (it routes models to the kernel), so default OFF pending the
-    CLAUDE.md section-5 panel; row in ``docs/dev/flag-retirement-audit.md``.
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
     Requires ``DISCOPT_KERNEL_REAL_POW`` (the tangent placeholders).
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_LINFORM_UNI", default=False)
+    return _env_flag("DISCOPT_KERNEL_LINFORM_UNI", default=True)
 
 
 def _odd_pow_hull_enabled() -> bool:
@@ -254,12 +255,13 @@ def _odd_pow_hull_enabled() -> bool:
     ``univariate_form_rows``) with the other two slots empty, and the cold build
     holds tangent placeholders there.
 
-    Bound-changing (it routes models to the kernel), so default OFF pending the
-    CLAUDE.md section-5 panel; row in ``docs/dev/flag-retirement-audit.md``.
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_ODD_POW_HULL", default=False)
+    return _env_flag("DISCOPT_KERNEL_ODD_POW_HULL", default=True)
 
 
 def _uni_root_ok(
@@ -317,12 +319,13 @@ def _subbox_probe_enabled() -> bool:
     it. Only a decline the probe decides is retried, once, so a model admitted
     without the flag gets the same spec with it.
 
-    Bound-changing (it routes models to the kernel), so default OFF pending the
-    CLAUDE.md section-5 panel; row in ``docs/dev/flag-retirement-audit.md``.
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_SUBBOX_PROBE", default=False)
+    return _env_flag("DISCOPT_KERNEL_SUBBOX_PROBE", default=True)
 
 
 #: Golden-ratio conjugate: ``(k * _PHI) % 1`` spreads the sub-box fractions so no

@@ -2478,13 +2478,14 @@ def _pow_zero_edge_enabled() -> bool:
     had no McCormick rows, and the native kernel declined the model for the free
     lifted column (``x**0.5 * y**1.5`` over ``x in [0, 4]``). A base that reaches
     below 0 keeps the legacy ``(-inf, inf)``: ``t**e`` is undefined there.
-    Bound-changing (tighter aux bounds and new rows); default OFF until its section
-    5 panel. ``=1`` turns it on. Read at call time."""
-    return os.environ.get("DISCOPT_POW_ZERO_EDGE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    Bound-changing (tighter aux bounds and new rows). Graduated to default ON on its
+    section-5 panel (2026-12-04, bundled with the #2421 kernel flags); ``=0``
+    restores the free aux. Read at call time."""
+    return os.environ.get("DISCOPT_POW_ZERO_EDGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

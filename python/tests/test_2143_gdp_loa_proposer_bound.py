@@ -21,6 +21,15 @@ from types import SimpleNamespace
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 pytest.importorskip("pounce")
 
 import discopt.modeling as dm  # noqa: E402

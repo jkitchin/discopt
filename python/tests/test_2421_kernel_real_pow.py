@@ -124,8 +124,13 @@ def test_fixed_base_holds_four_placeholders(monkeypatch):
 
 def test_placeholder_outside_an_affine_pow_term_declines(monkeypatch):
     """Only ``AffinePow`` is known to leave a dropped ``_emit_1d`` row out on the
-    kernel side; a placeholder in any other term's rows declines."""
+    kernel side; a placeholder in any other term's rows declines.
+
+    Pinned to ``DISCOPT_KERNEL_LINFORM_UNI=0``: under it (default ON since #2421's
+    later panel) ``sqrt`` is a ``UniTerm``, which leaves the same slot empty, and the
+    model is admitted (last assertion)."""
     monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     m = dm.Model("sqrt_fixed")
     x = m.continuous("x", lb=1, ub=9)
     z = m.continuous("z", lb=0, ub=9)
@@ -135,6 +140,8 @@ def test_placeholder_outside_an_affine_pow_term_declines(monkeypatch):
     builds = _spy_builds(monkeypatch)
     assert sp.build_spatial_kernel_spec(m, bounds=fixed) is None
     assert builds[-1].tangent_placeholder_rows  # the decline is the guard, not a mismatch
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "1")
+    assert sp.build_spatial_kernel_spec(m, bounds=fixed) is not None
 
 
 def test_singular_tangent_declines_a_vertical_tangent(monkeypatch):

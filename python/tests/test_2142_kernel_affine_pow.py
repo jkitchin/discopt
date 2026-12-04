@@ -135,7 +135,12 @@ def test_kernel_certifies_the_small_model():
 
 
 def test_probe_box_placeholder_declines(monkeypatch):
-    """A row the PROBE build drops cannot be claimed or compared: decline."""
+    """A row the PROBE build drops cannot be claimed or compared: decline.
+
+    Pinned to ``DISCOPT_KERNEL_SUBBOX_PROBE=0``: since #2421 that decline is retried
+    on a probe box inside the real box, where the rows stay finite, and the model is
+    admitted (last assertion)."""
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBBOX_PROBE", "0")
     m = dm.Model("probe_drop")
     x = m.continuous("x", lb=0, ub=1)
     z = m.continuous("z", lb=0, ub=1)
@@ -146,6 +151,8 @@ def test_probe_box_placeholder_declines(monkeypatch):
     builds = _spy_builds(monkeypatch)
     assert sp.build_spatial_kernel_spec(m) is None
     assert len(builds) == 1 and builds[0].shape_placeholder_rows
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBBOX_PROBE", "1")
+    assert sp.build_spatial_kernel_spec(m) is not None
 
 
 def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch):

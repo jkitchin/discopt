@@ -30,8 +30,14 @@ UNI = "DISCOPT_KERNEL_LINFORM_UNI"
 
 @pytest.fixture(autouse=True)
 def _flags_off(monkeypatch):
+    # Default ON since the section-5 panel; each test sets the arm.
     for f in (EDGE, UNI, "DISCOPT_KERNEL_ODD_POW_HULL", "DISCOPT_KERNEL_SUBBOX_PROBE"):
-        monkeypatch.delenv(f, raising=False)
+        monkeypatch.setenv(f, "0")
+
+
+def test_pow_zero_edge_default_on(monkeypatch):
+    monkeypatch.delenv(EDGE, raising=False)
+    assert ur._pow_zero_edge_enabled()
 
 
 def _band_zero_model():

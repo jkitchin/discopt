@@ -22,6 +22,15 @@ from discopt.debug.context import DebugContext
 from discopt.debug.engine import Control, DebugCommandEngine
 from discopt.debug.session import DebugSession
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 # ── fakes ───────────────────────────────────────────────────────────────────
 
 

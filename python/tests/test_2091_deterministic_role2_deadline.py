@@ -30,7 +30,7 @@ def _seed_with(deterministic: bool, role1_deadline):
     m.minimize(x)
     seen: list = []
 
-    def candidates(model, lb, ub, n_orig, deadline):
+    def candidates(model, lb, ub, n_orig, deadline, **_kw):
         seen.append(deadline)
         yield np.array([0.5])
 

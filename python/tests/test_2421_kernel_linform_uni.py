@@ -34,8 +34,17 @@ FLAGS = (UNI, ODD, SUB)
 
 @pytest.fixture(autouse=True)
 def _flags_off(monkeypatch):
+    # The flags are default ON since their section-5 panel; each test sets the arm.
+    for f in FLAGS:
+        monkeypatch.setenv(f, "0")
+
+
+def test_flags_default_on(monkeypatch):
     for f in FLAGS:
         monkeypatch.delenv(f, raising=False)
+    assert sp._linform_uni_enabled()
+    assert sp._odd_pow_hull_enabled()
+    assert sp._subbox_probe_enabled()
 
 
 def _uni_model():
@@ -271,3 +280,39 @@ def test_a_lift_certified_atom_declines(monkeypatch):
 
     monkeypatch.setattr(ur, "build_uniform_relaxation", no_record)
     assert sp.build_spatial_kernel_spec(m) is not None
+
+
+def test_kernel_route_passes_the_callers_nlp_options(monkeypatch):
+    """The native-kernel route's NLP solves (seed, multistart, repair) take the
+    caller's ``pounce_options``, with each solve's wall cap only shortened by a
+    caller's ``max_wall_time``. They used to drop them (#1533's alias test caught it
+    once this module's flags routed its double-well model to the kernel)."""
+    import discopt.solver as solver
+    from discopt.solvers import nlp_pounce
+
+    for f in FLAGS:
+        monkeypatch.delenv(f, raising=False)
+    calls: list[dict] = []
+    real = nlp_pounce.solve_nlp
+
+    def spy(*args, **kwargs):
+        calls.append(dict(kwargs.get("options") or {}))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", spy)
+    m = dm.Model("well")
+    x = m.continuous("x", lb=-3, ub=3)
+    y = m.continuous("y", lb=-3, ub=3)
+    m.minimize((x**2 - 1) ** 2 + y**2 + 0.3 * x)
+    m.subject_to(x + y >= -2)
+    r = m.solve(pounce_options={"tol": 1e-9, "max_wall_time": 100.0}, time_limit=20)
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    assert calls, "no NLP solve was observed"
+    assert all(c.get("tol") == 1e-9 for c in calls), calls
+    assert all(c.get("max_wall_time", 0.0) <= 12.0 for c in calls), calls
+    # The helper: caller over base, cap only shortened.
+    o = solver._kernel_nlp_options({"tol": 1e-9, "max_wall_time": 0.5}, {"tol": 1e-7}, 4.0)
+    assert o == {"tol": 1e-9, "max_wall_time": 0.5}
+    assert solver._kernel_nlp_options(None, {"max_iter": 5}, 2.0)["max_wall_time"] == 2.0
+    assert solver._kernel_heuristic_options({"max_wall_time": 9.0}) == {"max_wall_time": 3.0}
+    assert solver._kernel_heuristic_options(None) is None

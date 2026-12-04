@@ -2416,7 +2416,36 @@ def _native_kernel_source_only_failure(model, x_flat, source) -> bool:
     return not verify_point(src_model, x[: int(src_nvars)]).ok
 
 
-def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=None):
+def _kernel_nlp_options(user: Optional[dict], base: dict, cap_s: Optional[float]) -> dict:
+    """NLP options for one kernel-route solve (#2421): ``base``, then the caller's
+    ``ipopt_options`` / ``pounce_options`` over it (an explicit request wins, as in
+    ``primal_heuristics._heuristic_nlp_options`` and the Python tree's node NLPs),
+    then the route's wall-clock cap, which a caller's ``max_wall_time`` can only
+    shorten. The kernel route used to drop the caller's options entirely."""
+    opts = dict(base)
+    if user:
+        opts.update(user)
+    if cap_s is not None:
+        opts["max_wall_time"] = min(float(cap_s), float(opts.get("max_wall_time", math.inf)))
+    return opts
+
+
+def _kernel_heuristic_options(user: Optional[dict]) -> Optional[dict]:
+    """The caller's NLP options for a ``primal_heuristics`` call on the kernel route.
+    Those helpers merge them over their own seed and cap each solve with
+    ``setdefault("max_wall_time", ...)``, so a caller's ``max_wall_time`` is passed
+    only as a shortening of the 3 s per-solve cap they apply."""
+    if not user:
+        return None
+    opts = dict(user)
+    if "max_wall_time" in opts:
+        opts["max_wall_time"] = min(3.0, float(opts["max_wall_time"]))
+    return opts
+
+
+def _native_kernel_repair_point(
+    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None
+):
     """One KKT-accurate local re-solve of the lift from ``x_flat`` (#1522).
 
     Returns ``(x_new, model_objective)`` for a point that verifies on the lift AND on
@@ -2461,11 +2490,10 @@ def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=Non
         fix_ub = np.where(int_mask, x0, fix_ub)
     cl, cu = _infer_constraint_bounds(model, evaluator)
     constraint_bounds = list(zip(cl, cu)) if cl else None
-    opts = pounce_option_defaults()
-    opts.update(pounce_incumbent_options())
-    if budget is not None:
-        opts["max_wall_time"] = float(budget)
-    opts["print_level"] = 0
+    base = pounce_option_defaults()
+    base.update(pounce_incumbent_options())
+    base["print_level"] = 0
+    opts = _kernel_nlp_options(nlp_options, base, budget)
     res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
     if res.status != SolveStatus.OPTIMAL or res.x is None:
         return None
@@ -2478,7 +2506,7 @@ def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=Non
     return x_new, float(obj)
 
 
-def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline):
+def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline, nlp_options=None):
     """The kernel's in-tree primal step (#1522, ``SolverTuning.native_nlp_primal``).
 
     Returns ``hook(x, incumbent)`` for ``solve_spatial_tree_py(primal_hook=...)``.
@@ -2502,7 +2530,7 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline)
             return None
         x0 = np.asarray(x, dtype=np.float64)[:n_orig]
         out = _native_kernel_repair_point(
-            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S
+            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S, nlp_options=nlp_options
         )
         if out is None:
             return None
@@ -2836,7 +2864,7 @@ def _kernel_seed_ils_enabled() -> bool:
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 
 
-def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
+def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=None):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
     across the covered subset (MINLP *and* pure-continuous). Each yielded point is only
@@ -2891,11 +2919,11 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
         r = backend(
             ev,
             midpoint,
-            options={
-                "print_level": 0,
-                "max_iter": 500,
-                "max_wall_time": max(1e-3, min(4.0, deadline - time.perf_counter())),
-            },
+            options=_kernel_nlp_options(
+                nlp_options,
+                {"print_level": 0, "max_iter": 500},
+                max(1e-3, min(4.0, deadline - time.perf_counter())),
+            ),
         )
         if getattr(r, "x", None) is not None:
             xr = np.asarray(r.x, dtype=np.float64)
@@ -2933,14 +2961,14 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
                 for idx, val in zip(enum_idx, combo):
                     x0[idx] = val
                 try:
+                    _sub_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
                     cand = subnlp(
                         model,
                         x0,
                         evaluator=ev,
                         backend=backend,
-                        time_budget=_role2_budget(
-                            max(1e-3, min(3.0, deadline - time.perf_counter()))
-                        ),
+                        nlp_options=_kernel_nlp_options(nlp_options, {}, _sub_budget),
+                        time_budget=_sub_budget,
                     )
                 except Exception as exc:  # pragma: no cover - defensive
                     logger.debug("native seed subnlp raised: %s", exc)
@@ -3024,6 +3052,7 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             model,
             xr if xr is not None else base,
             backend=backend,
+            nlp_options=_kernel_heuristic_options(nlp_options),
             evaluator=ev,
             deadline=deadline,
             box=(lb, ub),
@@ -3039,6 +3068,7 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             cand = continuous_multistart(
                 model,
                 n_starts=int(min(64, max(16, 2 * int(n_orig)))),
+                nlp_options=_kernel_heuristic_options(nlp_options),
                 evaluator=ev,
                 deadline=deadline,
             )
@@ -3048,7 +3078,9 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             logger.debug("native seed multistart raised: %s", exc)
 
 
-def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None):
+def _native_kernel_seed(
+    model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None, nlp_options=None
+):
     """Return ``(internal_value, point)`` — a genuinely-attained incumbent to seed the
     native solve (``internal_value`` in kernel-internal minimize units, ``point`` the
     verified original-variable vector) — or ``(None, None)`` if no verified feasible
@@ -3075,7 +3107,9 @@ def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, s
         return None, None
     best_internal: Optional[float] = None
     best_point = None
-    for x_cand in _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
+    for x_cand in _native_kernel_seed_candidates(
+        model, lb, ub, n_orig, deadline, nlp_options=nlp_options
+    ):
         if x_cand.shape[0] < n_orig:
             continue
         point = x_cand[:n_orig].copy()
@@ -3364,6 +3398,9 @@ def _try_native_spatial_kernel(
     # factorable lift, so every point the kernel reports or seeds is verified
     # against the problem the caller posed and not only against the lift.
     source=None,
+    # #2421: the caller's ``ipopt_options`` / ``pounce_options``, for every NLP solve
+    # on this route (seed, in-tree repair, exit repair).
+    nlp_options: Optional[dict] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -3447,6 +3484,7 @@ def _try_native_spatial_kernel(
         n_orig,
         outer_deadline,
         source=source,
+        nlp_options=nlp_options,
     )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
@@ -3683,7 +3721,9 @@ def _try_native_spatial_kernel(
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
     if _tuning().native_nlp_primal:
         solve_kwargs["primal_hook"] = _timing.as_interpreted(
-            _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline)
+            _native_kernel_primal_hook(
+                model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
+            )
         )
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
@@ -3802,7 +3842,9 @@ def _try_native_spatial_kernel(
             # here -- its gap was closed against the rejected value -- and keeps
             # the decline below.
             _t_phase = time.perf_counter()
-            _repaired = _native_kernel_repair_point(model, x_flat[:n_orig], source, outer_deadline)
+            _repaired = _native_kernel_repair_point(
+                model, x_flat[:n_orig], source, outer_deadline, nlp_options=nlp_options
+            )
             _native_jax_s += time.perf_counter() - _t_phase
             _crosses = False
             if _repaired is not None:
@@ -20662,6 +20704,7 @@ def solve_model(
             psd_cuts=psd_cuts,
             abs_gap_tolerance=abs_gap_tolerance,
             source=_ks_source,
+            nlp_options=ipopt_options,
         )
         if _native_result is not None and _ks_split:
             # The split's aux columns are not ``model``'s: report ``model``'s columns.
@@ -34701,10 +34744,23 @@ def _solve_node_nlp_kkt(
     Prefers POUNCE (pure-Rust Ipopt port); falls back to cyipopt when POUNCE
     is unavailable. Used to re-solve nodes whose IPM iterate stalled at a
     non-KKT point, where the objective is not a valid lower bound.
+
+    With neither installed there is no KKT-valid solver: the result is
+    ``SolveStatus.ERROR`` and every caller (an optional polish, refine, recovery
+    or repair pass, each gated on the status) skips its pass. It used to call
+    cyipopt regardless and raise its ``ImportError``, which crashed a minimal
+    install's solve once the native kernel's repair hook reached it (#2421:
+    ``test_75_tape_nlp_evaluator.test_solve_degrades_to_jax_when_pounce_is_missing``).
     """
-    if _default_nlp_solver() == "pounce":
+    backend = _default_nlp_solver()
+    if backend == "pounce":
         return _solve_node_nlp_pounce(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
-    return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
+    if backend == "ipopt":
+        return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
+    from discopt.solvers import NLPResult
+
+    logger.info("no KKT-valid NLP backend (POUNCE or cyipopt) installed; node re-solve skipped")
+    return NLPResult(status=SolveStatus.ERROR)
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,15 @@ import numpy as np
 import pytest
 from discopt.solver_tuning import SolverTuning
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 # ── the issue's pq pooling plant (seeded; 17 columns) ────────────────────────
 
 
