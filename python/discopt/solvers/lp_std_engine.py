@@ -206,6 +206,27 @@ class RustEngine:
         if scaled.name == "rust:numerical":
             return raw
         RUST_EQUIL_RETRY_STATS["decided"] += 1
+        if scaled.status == "optimal":
+            # HiGHS's unscaled clean-up: the scaled solve is optimal to its tolerances
+            # in its own space, and ``y = R y'`` carries that error back multiplied by
+            # the factors. Re-solve the original LP warm from the scaled basis. Measured
+            # on the ex14_1_7 fixture under feral LU with ``DISCOPT_LP_PRIMAL_SKIP_FIXED``
+            # on: the mapped dual left a reduced cost of -1.8e-8 on a column with a box
+            # 5,943 wide and the NS bound 1.2e-4 below the objective (uncertified); the
+            # warm unscaled solve took 1 pivot and certifies at the declared box (gap
+            # 1e-12). If it does not end optimal, the mapped scaled answer stands.
+            rem2 = None if time_limit is None else float(time_limit) - (time.perf_counter() - t0)
+            if rem2 is None or rem2 > 0.0:
+                RUST_EQUIL_RETRY_STATS["unscaled_cleanup"] += 1
+                clean = self._solve(
+                    sf.c, sf.A, sf.b, sf.xl, sf.xu, rem2,
+                    start=(scaled.col_status, scaled.basic_vars),
+                )  # fmt: skip
+                if clean.status == "optimal":
+                    RUST_EQUIL_RETRY_STATS["unscaled_cleanup_optimal"] += 1
+                    clean.name += "+equilibrated+unscaled"
+                    clean.iters += raw.iters + scaled.iters
+                    return clean
         out = LpRaw(
             scaled.status,
             scaled.name + "+equilibrated",
@@ -223,7 +244,7 @@ class RustEngine:
             out.x_primal = C * scaled.x_primal
         return out
 
-    def _solve(self, c, A, b, xl, xu, time_limit) -> LpRaw:
+    def _solve(self, c, A, b, xl, xu, time_limit, start=None) -> LpRaw:
         from discopt._rust import solve_lp_warm_csc_py
 
         m, n = A.shape
@@ -242,8 +263,8 @@ class RustEngine:
                 np.ascontiguousarray(b, dtype=np.float64),
                 np.ascontiguousarray(xl, dtype=np.float64),
                 np.ascontiguousarray(xu, dtype=np.float64),
-                None,
-                None,
+                None if start is None else np.ascontiguousarray(start[0], dtype=np.int8),
+                None if start is None else np.ascontiguousarray(start[1], dtype=np.int64),
                 **kw,
             )
         name = f"rust:{status}"
@@ -275,8 +296,15 @@ class RustEngine:
 
 
 #: Process-wide counts of the numerical-breakdown retry: ``attempts`` (the cold solve broke
-#: down and the retry ran) and ``decided`` (the equilibrated solve did not break down).
-RUST_EQUIL_RETRY_STATS: dict[str, int] = {"attempts": 0, "decided": 0}
+#: down and the retry ran), ``decided`` (the equilibrated solve did not break down), and the
+#: unscaled clean-up after an optimal equilibrated solve: ``unscaled_cleanup`` (it ran) and
+#: ``unscaled_cleanup_optimal`` (its warm solve of the original LP ended optimal).
+RUST_EQUIL_RETRY_STATS: dict[str, int] = {
+    "attempts": 0,
+    "decided": 0,
+    "unscaled_cleanup": 0,
+    "unscaled_cleanup_optimal": 0,
+}
 
 
 def _equilibrated_retry_enabled() -> bool:

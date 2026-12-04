@@ -1672,3 +1672,41 @@ solves the given LP directly; the legacy path is intact. Only the pure-LP route 
 it (`solve_lp(cold_dual=True)` from `solver._solve_lp_simplex`, no start basis); the
 MILP, MINLP, OBBT and engine-wrapper callers of the binding never set `cold_dual`, so
 the LP-relaxation panel is the population it changes.
+
+### 8.27 Side effects found by the full suite after 8.26 (2026-12-04)
+
+The non-slow suite after the graduation had 7 failures. Three are environment only
+(`sympy` is not installed here; CI installs it). The other four come from flags
+graduated earlier in this work, not from presolve.
+
+**A certification regression, fixed.** `test_badly_scaled_relaxation_lp_is_certified`
+(feral LU) ended `feasible`, NS bound 1.2e-4 below an objective of 3e-9, after
+`DISCOPT_LP_PRIMAL_SKIP_FIXED` graduated. The cold solve breaks down and the
+equilibrated retry runs in both arms. With the flag on, the equilibrated solve ends at
+a basis whose mapped dual (`y = R y'`) has a reduced cost of -1.8e-8 on a column at 0
+with an FBBT side of 5,943: 1.09e-4 of the 1.21e-4 gap. The basis itself is optimal: a
+fresh sparse LU of it with refinement certifies at gap 1e-12. The error is the scaled
+solve's tolerance carried back through the factors, so the fix is HiGHS's unscaled
+clean-up: after an optimal equilibrated solve, `RustEngine` re-solves the original LP
+warm from that basis (1 pivot here; 1-2 on all three arms measured) and returns it if
+optimal, else the mapped answer as before. `solve_lp_std` re-verifies either.
+
+Falsified on the way, recorded so it is not retried: extending the exact dual
+correction to zero finite-sided columns whose loss at `x` is large does not fix this
+case. Zeroing column 220's reduced cost moved the same 1.09e-4 to column 35 through
+their shared row, and the chain ended on column 232, basic at 5.9e6 inside its box and
+linearly dependent on the zeroed set, where no zero-reduced-cost correction can remove
+it. A sign-feasible dual needs a re-solve, not a linear correction.
+
+**Test premises moved by graduated engine changes, re-pinned with measurements.**
+- `test_2354_presolve_repair[repair]`: with `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP` on, the
+  reduced search's point passes the original-row check and no repair runs (counters
+  0/0; 1/1 with it off). The repair arm pins it off, like the two MILP flags it already
+  pins.
+- `test_issue362...legacy_baseline`: with skip-fixed on, the engine's own warm solve
+  decides the vendored node LP (safe bound 5.470728084009 vs LP optimum
+  5.470728084011, flag 0). The legacy test pins `DISCOPT_LP_PRIMAL_SKIP_FIXED=0`; a new
+  test holds the default to a sound, decided bound.
+- `test_2142` pin: skip-fixed decides 8 of the 12 cstr big-M node LPs (was 3), each
+  optimal at HiGHS's objective on an audited point with a full row dual. The strict
+  xfail bar (10 of 12) still fails, so it stays.

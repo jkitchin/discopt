@@ -46,7 +46,7 @@ os.environ.setdefault("JAX_ENABLE_X64", "1")
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from conftest import rerun_with_lp_rescue_off
+from conftest import LP_RESCUE_OFF, rerun_with_env, rerun_with_lp_rescue_off
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
 _LP_NPZ = os.path.join(_DATA, "nvs05_node171_decline_lp.npz")
@@ -98,9 +98,10 @@ def test_decline_lp_flag_on_surfaces_ns_safe_bound(monkeypatch):
 def test_decline_lp_flag_disabled_restores_legacy_baseline(monkeypatch, request):
     """Flag disabled (=0, the graduation escape hatch): the generic path reports
     no certificate — the pre-#362 legacy search is reachable and unchanged. Run with
-    the #2212 engine stage off: that stage now decides this LP and certifies it, so the
-    legacy baseline is the engine without it."""
-    if rerun_with_lp_rescue_off(request):
+    the #2212 engine stage off and primal pricing of fixed columns restored
+    (``DISCOPT_LP_PRIMAL_SKIP_FIXED=0``): each now decides this LP and certifies it, so
+    the legacy baseline is the engine without them (see the next test)."""
+    if rerun_with_env(request, {**LP_RESCUE_OFF, "DISCOPT_LP_PRIMAL_SKIP_FIXED": "0"}):
         return
     monkeypatch.setenv(_FLAG, "0")
     res = _solve_decline_lp()
@@ -108,6 +109,23 @@ def test_decline_lp_flag_disabled_restores_legacy_baseline(monkeypatch, request)
     assert res.safe_bound is None, (
         f"flag disabled must leave the generic path certificate-free, got {res.safe_bound!r}"
     )
+
+
+def test_default_pricing_decides_the_decline_lp_without_the_flag(monkeypatch, request):
+    """With the engine stages off but primal pricing skipping fixed columns (the default
+    since #1953), the warm solve no longer breaks down on this LP: it is decided and
+    certified with the flag disabled. Measured: safe bound 5.470728084009397 against
+    the LP optimum 5.470728084010654 (flag 0); ``None`` with ``DISCOPT_LP_PRIMAL_SKIP_FIXED=0``."""
+    if rerun_with_lp_rescue_off(request):
+        return
+    monkeypatch.setenv(_FLAG, "0")
+    res = _solve_decline_lp()
+    assert res.status == "optimal"
+    assert res.safe_bound is not None and math.isfinite(res.safe_bound)
+    assert res.safe_bound <= _NODE_LP_OPT + 1e-9, (
+        f"UNSOUND: NS safe bound {res.safe_bound!r} exceeds the LP optimum {_NODE_LP_OPT}"
+    )
+    assert res.safe_bound >= 5.0, f"NS bound unexpectedly loose: {res.safe_bound!r}"
 
 
 @pytest.mark.slow
