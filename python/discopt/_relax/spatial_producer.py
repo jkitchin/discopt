@@ -174,6 +174,37 @@ def _affine_pow_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_AFFINE_POW", default=True)
 
 
+def _real_pow_enabled() -> bool:
+    """#2421: ``DISCOPT_KERNEL_REAL_POW`` -- route ``_build_power`` atoms
+    ``w = (c*x + k)**p`` over an affine single-ORIGINAL base, with ``p`` a
+    non-integer (``x**0.6``, ``x**1.5``, ``x**(1/3)``) or a negative integer
+    (``x**-1``), to the kernel's ``AffinePow`` term (kind 4) with a real exponent
+    (``term_pexp``). Both producer builds then also hold a placeholder for every
+    ``_emit_1d`` tangent ``_tangent_row`` drops
+    (``build_uniform_relaxation(keep_tangent_shape=True)``), so a vertical tangent
+    at a real-box edge (``t**0.6`` at ``t = 0``) no longer changes the row count;
+    the kernel's ``univariate_rows`` emits a vacuous row in the same slot.
+
+    Before #2421 every such atom's 4 rows fell to the fixed rows, differed between
+    the probe and the real box, and declined the whole model: 37 of the #2421
+    "site A" instances carry one, and the "site B" fractional-power instances lost
+    a vertical tangent or a fixed base's rows on the real box only.
+
+    **Graduated (default ON, 2026-12-03, #2421); ``=0`` restores the decline.**
+    §5 panel (``flag_onoff_corpus_panel.py``, 30 s, interleaved, 153 instances:
+    the in-repo corpus plus every MINLPLib instance <= 300 vars/cons whose
+    relaxation records such an atom or that the flag admits at presolved bounds):
+    cert-clean (0 problems, 242 incumbent feasibility checks, no certificate
+    lost); certified 84 -> 88 (batch_nc, ex5_4_4, ex7_2_4, st_e41); tighter
+    bounds at the limit on 7 of the 9 rerouted uncertified instances, looser on
+    synheat (-0.45%); total wall 2313 -> 2214 s. Row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_REAL_POW", default=True)
+
+
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
 _LP_INF = 1e20
 
@@ -226,6 +257,9 @@ def build_spatial_kernel_spec(
     # dropped, so their row indices correspond even when the real box's
     # partial-product enclosures reach ``_BIG`` and drop rows the probe keeps.
     _affine_pow = _affine_pow_enabled()
+    # #2421: real-exponent power atoms (kind 4 with ``term_pexp``). Needs the
+    # #2142 placeholders too: the kind-4 term is that machinery.
+    _real_pow = _affine_pow and _real_pow_enabled()
 
     def _build(box_lb, box_ub):
         # Skip the separable objective floor and convex-lift OA rows: both are
@@ -249,6 +283,7 @@ def build_spatial_kernel_spec(
             skip_convex_lift=True,
             abort_deadline=deadline,
             keep_row_shape=_affine_pow,
+            keep_tangent_shape=_real_pow,
         )
 
     # STRUCTURE is identified on a PROBE box with distinct, strictly sign-matched
@@ -340,6 +375,29 @@ def build_spatial_kernel_spec(
         tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
         if not (np.isfinite(ta) and np.isfinite(tb)) or min(ta, tb) <= 0.0 <= max(ta, tb):
             return None
+    # #2421: ``_build_power`` atoms with a real exponent. A negative ``p`` has the
+    # pole guard above. A non-integer ``p`` is real only for ``t >= 0``: a root
+    # base box reaching below 0 has no envelope and an open aux (already declined
+    # by the infinite-bound check; said explicitly here). At ``t_lo == 0`` with
+    # ``0 < p < 1`` the tangent there is vertical: the cold build drops it (a
+    # tangent placeholder) and the kernel emits a vacuous row in the same slot --
+    # unless ``singular_tangent`` re-anchors it at an interior point the kernel
+    # knows nothing about, which declines, as for ``sqrt`` above.
+    real_pow_specs = list(rel.affine_real_pow_kernel_specs) if _real_pow else []
+    if real_pow_specs:
+        _singular = bool(_tuning().singular_tangent)
+        for _w, _var, _coeff, _cst, _p in real_pow_specs:
+            ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
+            tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
+            if not (np.isfinite(ta) and np.isfinite(tb)):
+                return None
+            t_lo, t_hi = min(ta, tb), max(ta, tb)
+            if _p < 0.0 and t_lo <= 0.0 <= t_hi:
+                return None
+            if not float(_p).is_integer() and t_lo < 0.0:
+                return None
+            if _singular and 0.0 < _p < 1.0 and t_lo <= 0.0:
+                return None
 
     A = sp.csr_matrix(milp._A_ub, dtype=np.float64)
     A.sort_indices()
@@ -504,6 +562,12 @@ def build_spatial_kernel_spec(
     # strictly monotone there), so a row on ``w`` alone is a lifted model
     # constraint, not an envelope row: it stays a fixed row, and anything other
     # than exactly 4 full-support rows declines (the #861 / #2015 rule).
+    # ``tpexp`` carries each term's real exponent when ``term_pexp`` is emitted
+    # (#2421); it stays aligned with ``tk`` (``nan`` for the non-power kinds).
+    tpexp: list[float] = [float("nan")] * len(tk)
+    # The 4 envelope rows of every ``AffinePow`` term: the only rows the kernel
+    # leaves vacuous where the cold build dropped a tangent (#2421 guard below).
+    pow_rows: set[int] = set()
     for w, var, coeff, cst, p in affine_pow_specs:
         if int(w) in claimed_aux:
             continue
@@ -514,6 +578,21 @@ def build_spatial_kernel_spec(
         if len(rows) != 4:
             return None
         _push(4, var, -1, w, int(p), coeff, cst, rows)
+        tpexp.append(float(p))
+        pow_rows.update(rows)
+    # #2421: the same claim for ``_build_power``'s real-exponent atoms.
+    for w, var, coeff, cst, p in real_pow_specs:
+        if int(w) in claimed_aux:
+            continue
+        rows = _claim(w, (var,), None)
+        if rows is None:
+            return None
+        rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
+        if len(rows) != 4:
+            return None
+        _push(4, var, -1, w, int(p) if float(p).is_integer() else 0, coeff, cst, rows)
+        tpexp.append(float(p))
+        pow_rows.update(rows)
 
     # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
     # the whole premise of passing it through as a fixed row while the kernel
@@ -528,6 +607,15 @@ def build_spatial_kernel_spec(
     Ar.sort_indices()
     br = np.asarray(rel_real.model._b_ub, dtype=np.float64).ravel()
     if Ar.shape != A.shape or br.shape[0] != b.shape[0]:
+        return None
+    # #2421: a real-box ``_emit_1d`` placeholder stands for a row the kernel must
+    # also leave out: a dropped tangent (``univariate_rows``' guarded path emits a
+    # vacuous row) or a degenerate base box (``univariate_rows`` returns no rows).
+    # Only ``AffinePow`` is known to mirror both; any other term's generator might
+    # emit its row, and a fixed row there is a row the cold build dropped. So
+    # every one must sit in an ``AffinePow`` term's claimed rows, or the model
+    # declines.
+    if any(int(r) not in pow_rows for r in getattr(rel_real, "tangent_placeholder_rows", ())):
         return None
     if free_cols:
         # #2011: only purely linear free columns. A free factor of any lifted term
@@ -633,6 +721,10 @@ def build_spatial_kernel_spec(
 
     if c.shape[0] != ncol:
         return None
+    if len(tpexp) != len(tk):
+        # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a
+        # producer defect, and a dropped exponent would be read as ``p = 0``.
+        raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
 
     return dict(
         n_cols=ncol,
@@ -650,6 +742,9 @@ def build_spatial_kernel_spec(
         term_j=np.asarray(tj, dtype=np.int64),
         term_out=np.asarray(tout, dtype=np.int64),
         term_p=np.asarray(tp, dtype=np.int64),
+        # #2421: emitted only under the flag, so the OFF spec is unchanged. Without
+        # it the kernel reads ``term_p`` (0 for a non-integer exponent).
+        **({"term_pexp": np.asarray(tpexp, dtype=np.float64)} if _real_pow else {}),
         term_coeff=np.asarray(tcoeff, dtype=np.float64),
         term_cst=np.asarray(tcst, dtype=np.float64),
         blf_w=np.asarray(blf_w, dtype=np.int64),

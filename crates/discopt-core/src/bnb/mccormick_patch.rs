@@ -459,14 +459,22 @@ pub const MIN_WIDTH: f64 = 1e-12;
 /// A univariate atom `w = f(t)` with `t = coeff*x + const`, relaxed by its exact
 /// two-sided 1-D envelope (secant + tangents). The variants carry their own
 /// curvature and closed-form `f`/`f'`; extend this enum to widen coverage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Univariate {
     /// `f(t) = sqrt(t)` — concave on `t >= 0` (the coverage `tanksize` needs).
     Sqrt,
-    /// `f(t) = t^p` for an integer `p` (#2142; the producer registers only `p < 0`,
-    /// the hull eps-perspective's `1/yhat`), mirroring `uniform_relax._factor_value`
-    /// -> `_emit_1d` with `_pow_curv`'s curvature verdict.
-    Pow(i32),
+    /// `f(t) = t^p` for a constant real `p` (#2142 registered integer `p < 0`, the
+    /// hull eps-perspective's `1/yhat`; #2421 adds any real `p` under
+    /// `DISCOPT_KERNEL_REAL_POW`), mirroring `uniform_relax._factor_value` /
+    /// `_build_power` -> `_emit_1d` with `_pow_curv`'s curvature verdict. An
+    /// integer `p` is carried exactly (every `i32` is an `f64`).
+    Pow(f64),
+}
+
+/// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
+#[inline]
+fn pow_is_int(p: f64) -> bool {
+    p.is_finite() && p.fract() == 0.0
 }
 
 /// Curvature of a univariate atom over its (sign-definite) box.
@@ -484,15 +492,20 @@ impl Univariate {
     pub fn curvature(&self, t_lo: f64, t_hi: f64) -> Option<Curv> {
         match *self {
             Univariate::Sqrt => Some(Curv::Concave),
-            Univariate::Pow(p) => {
-                let pf = p as f64;
-                if p % 2 == 0 && p > 0 {
+            Univariate::Pow(pf) => {
+                // `_pow_curv`, branch for branch.
+                let is_int = pow_is_int(pf);
+                if is_int && pf > 0.0 && (pf % 2.0) == 0.0 {
                     return Some(Curv::Convex);
                 }
-                if p < 0 && t_lo <= 0.0 && 0.0 <= t_hi {
+                if pf < 0.0 && t_lo <= 0.0 && 0.0 <= t_hi {
                     return None;
                 }
                 if t_lo < 0.0 && 0.0 < t_hi {
+                    return None;
+                }
+                if t_hi <= 0.0 && !is_int {
+                    // Negative base, fractional power: not real.
                     return None;
                 }
                 let mut mid = 0.5 * (t_lo + t_hi);
@@ -523,7 +536,7 @@ impl Univariate {
             Univariate::Sqrt => t.sqrt(),
             // `float(t) ** e` in Python. `0.0 ** -1` is `inf` here where Python
             // raises; both decline (the finiteness checks in `univariate_rows`).
-            Univariate::Pow(p) => t.powf(p as f64),
+            Univariate::Pow(p) => t.powf(p),
         }
     }
 
@@ -531,7 +544,21 @@ impl Univariate {
     pub fn fp(&self, t: f64) -> f64 {
         match *self {
             Univariate::Sqrt => 0.5 / t.sqrt(),
-            Univariate::Pow(p) => (p as f64) * t.powf(p as f64 - 1.0),
+            // `_pow_deriv` (#1118): at `t == 0` with `p < 1` the limit is taken, not
+            // divided: `+inf` for `0 < p < 1` (a vertical tangent), `NaN` for
+            // `p <= 0` (a pole). Both fail `py_finite`, so the row is vacuous, as
+            // `_tangent_row` drops it. Elsewhere it is the bare exponentiation.
+            Univariate::Pow(p) => {
+                if t == 0.0 && p < 1.0 {
+                    if p > 0.0 {
+                        f64::INFINITY
+                    } else {
+                        f64::NAN
+                    }
+                } else {
+                    p * t.powf(p - 1.0)
+                }
+            }
         }
     }
 }
@@ -632,20 +659,28 @@ pub fn univariate_rows(
 /// `_pow_bounds` (the interval power, outward-widened). `(-inf, inf)` for a negative
 /// power of a box that holds 0: the producer declines such a root box, and
 /// branching only shrinks the box, so the kernel never meets one.
+///
+/// #2421: a non-integer `p` is real only on `t >= 0`, where `t^p` is monotone, so
+/// the range is the image of the base-box endpoints. A box reaching `t < 0` is open
+/// (`_pow_bounds` returns `(-inf, inf)` for any `lo <= 0` there; the endpoint image
+/// is kept for `t_lo == 0`, which is exact and finite for `p > 0`).
 #[inline]
-pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: i32) -> (f64, f64) {
+pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: f64) -> (f64, f64) {
     let ta = coeff * x_lo + cst;
     let tb = coeff * x_hi + cst;
     let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
     if !t_lo.is_finite() || !t_hi.is_finite() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    if p < 0 && t_lo <= 0.0 && 0.0 <= t_hi {
+    if p < 0.0 && t_lo <= 0.0 && 0.0 <= t_hi {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    let pf = p as f64;
-    let (flo, fhi) = (t_lo.powf(pf), t_hi.powf(pf));
-    let (lo, hi) = if p > 0 && p % 2 == 0 && t_lo < 0.0 && 0.0 < t_hi {
+    let is_int = pow_is_int(p);
+    if !is_int && t_lo < 0.0 {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    let (flo, fhi) = (t_lo.powf(p), t_hi.powf(p));
+    let (lo, hi) = if is_int && p > 0.0 && (p % 2.0) == 0.0 && t_lo < 0.0 && 0.0 < t_hi {
         (0.0, flo.max(fhi))
     } else {
         (flo.min(fhi), flo.max(fhi))
@@ -653,7 +688,14 @@ pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: i32)
     if !lo.is_finite() || !hi.is_finite() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    widen(lo, hi)
+    let (lo, hi) = widen(lo, hi);
+    // A power of a nonnegative base is nonnegative, exactly (#1981's rule in
+    // `_pow_bounds`); the outward widening must not step below 0 for a
+    // non-integer `p`, whose base is `>= 0` here.
+    if !is_int {
+        return (lo.max(0.0), hi);
+    }
+    (lo, hi)
 }
 
 /// Auxiliary-variable bounds for `w = sqrt(coeff*x + const)` over `x in [x_lo,x_hi]`
@@ -1143,13 +1185,13 @@ mod tests {
     #[test]
     fn pow_neg1_bare_matches_emit_1d_reference() {
         // t = x over [1, 4]: convex, decreasing.
-        let rows = univariate_rows(0, 1, 1.0, 0.0, 1.0, 4.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 1.0, 4.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_eq(&rows[0], &[0.25, 1.0], 1.2500000000000115);
         assert_row_eq(&rows[1], &[-1.0, -1.0], -1.9999999999999751);
         assert_row_eq(&rows[2], &[-0.16, -1.0], -0.7999999999999914);
         assert_row_eq(&rows[3], &[-0.0625, -1.0], -0.4999999999999938);
         assert_aux_widened(
-            affine_pow_aux_bounds(1.0, 0.0, 1.0, 4.0, -1),
+            affine_pow_aux_bounds(1.0, 0.0, 1.0, 4.0, -1.0),
             (0.24999999999999994, 1.0000000000000004),
         );
     }
@@ -1157,7 +1199,7 @@ mod tests {
     #[test]
     fn pow_neg1_affine_matches_emit_1d_reference() {
         // t = 2x + 1, x in [1, 4] -> t in [3, 9].
-        let rows = univariate_rows(0, 1, 2.0, 1.0, 1.0, 4.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, 2.0, 1.0, 1.0, 4.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_eq(&rows[0], &[0.07407407407407407, 1.0], 0.4074074074074113);
         assert_row_eq(&rows[1], &[-0.2222222222222222, -1.0], -0.5555555555555485);
         assert_row_eq(
@@ -1177,12 +1219,12 @@ mod tests {
     #[test]
     fn pow_neg1_eps_perspective_matches_emit_1d_reference() {
         let (c, k) = (0.99999999, 1e-8);
-        let rows = univariate_rows(0, 1, c, k, 0.25, 1.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, c, k, 0.25, 1.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_rel(&rows[0], &[3.999999840000004, 1.0], 4.999999840000051);
         assert_row_rel(&rows[1], &[-15.99999888000005, -1.0], -7.999999599999917);
         assert_row_rel(&rows[2], &[-2.5599999436800007, -1.0], -3.199999955199966);
         assert_row_rel(&rows[3], &[-0.99999999, -1.0], -1.9999999899999752);
-        let rows = univariate_rows(0, 1, c, k, 0.0, 1.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, c, k, 0.0, 1.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_rel(&rows[0], &[99999999.0, 1.0], 100000000.00000107);
         assert_row_rel(&rows[1], &[-9999999900000000.0, -1.0], -99999964.47286214);
         assert_row_rel(&rows[2], &[-3.9999998800000025, -1.0], -3.999999564728605);
@@ -1195,29 +1237,29 @@ mod tests {
     fn pow_neg1_negative_base_is_concave() {
         // t = -x, x in [1, 4] -> t in [-4, -1].
         assert_eq!(
-            Univariate::Pow(-1).curvature(-4.0, -1.0),
+            Univariate::Pow(-1.0).curvature(-4.0, -1.0),
             Some(Curv::Concave)
         );
-        let rows = univariate_rows(0, 1, -1.0, 0.0, 1.0, 4.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, -1.0, 0.0, 1.0, 4.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_eq(&rows[0], &[0.25, -1.0], 1.2500000000000115);
         assert_row_eq(&rows[1], &[-0.0625, 1.0], -0.4999999999999938);
         assert_row_eq(&rows[2], &[-0.16, 1.0], -0.7999999999999914);
         assert_row_eq(&rows[3], &[-1.0, 1.0], -1.9999999999999751);
         assert_aux_widened(
-            affine_pow_aux_bounds(-1.0, 0.0, 1.0, 4.0, -1),
+            affine_pow_aux_bounds(-1.0, 0.0, 1.0, 4.0, -1.0),
             (-1.0000000000000004, -0.24999999999999994),
         );
     }
 
     #[test]
     fn pow_neg2_matches_emit_1d_reference() {
-        let rows = univariate_rows(0, 1, 1.0, 0.0, 1.0, 4.0, Univariate::Pow(-2)).unwrap();
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 1.0, 4.0, Univariate::Pow(-2.0)).unwrap();
         assert_row_eq(&rows[0], &[0.3125, 1.0], 1.3125000000000127);
         assert_row_eq(&rows[1], &[-2.0, -1.0], -2.9999999999999574);
         assert_row_eq(&rows[2], &[-0.128, -1.0], -0.47999999999999293);
         assert_row_eq(&rows[3], &[-0.03125, -1.0], -0.18749999999999534);
         assert_aux_widened(
-            affine_pow_aux_bounds(1.0, 0.0, 1.0, 4.0, -2),
+            affine_pow_aux_bounds(1.0, 0.0, 1.0, 4.0, -2.0),
             (0.06249999999999997, 1.0000000000000007),
         );
     }
@@ -1227,7 +1269,7 @@ mod tests {
     /// keeps the slot as a VACUOUS row, which is the same LP.
     #[test]
     fn pow_neg1_tangent_past_big_is_vacuous_like_the_cold_build() {
-        let rows = univariate_rows(0, 1, 1.0, 0.0, 1e-12, 1.0, Univariate::Pow(-1)).unwrap();
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 1e-12, 1.0, Univariate::Pow(-1.0)).unwrap();
         assert_row_rel(&rows[0], &[1000000000000.0, 1.0], 1000000000001.0106);
         assert_eq!(
             rows[1].nnz, 0,
@@ -1237,37 +1279,160 @@ mod tests {
         assert_row_rel(&rows[2], &[-3.9999999999919993, -1.0], -3.9964472863171707);
         assert_row_rel(&rows[3], &[-1.0, -1.0], -1.9964472863211888);
         // `_emit_1d` declines outright once an endpoint VALUE reaches `_BIG`.
-        assert!(univariate_rows(0, 1, 1.0, 0.0, 1e-20, 1.0, Univariate::Pow(-1)).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 1e-20, 1.0, Univariate::Pow(-1.0)).is_none());
     }
 
     /// No envelope where `_pow_curv` abstains (a negative power of a box touching
     /// or holding the pole) or the box is degenerate; the aux enclosure is open there.
     #[test]
     fn pow_neg_pole_or_degenerate_yields_none() {
-        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::Pow(-1)).is_none());
-        assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 2.0, Univariate::Pow(-1)).is_none());
-        assert!(univariate_rows(0, 1, 1.0, 0.0, -2.0, 0.0, Univariate::Pow(-2)).is_none());
-        assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Pow(-1)).is_none());
-        assert_eq!(Univariate::Pow(-1).curvature(-1.0, 2.0), None);
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::Pow(-1.0)).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 2.0, Univariate::Pow(-1.0)).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -2.0, 0.0, Univariate::Pow(-2.0)).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Pow(-1.0)).is_none());
+        assert_eq!(Univariate::Pow(-1.0).curvature(-1.0, 2.0), None);
         let open = (f64::NEG_INFINITY, f64::INFINITY);
-        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, -1.0, 2.0, -1), open);
-        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, 0.0, 2.0, -1), open);
+        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, -1.0, 2.0, -1.0), open);
+        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, 0.0, 2.0, -1.0), open);
         assert_eq!(
-            affine_pow_aux_bounds(1.0, 0.0, 1.0, f64::INFINITY, -1),
+            affine_pow_aux_bounds(1.0, 0.0, 1.0, f64::INFINITY, -1.0),
             open
         );
+    }
+
+    /// #2421: a real exponent. The envelope and aux bounds contain every true point
+    /// `(x, t(x)^p)` on grids over sign-definite base boxes (concave `0 < p < 1`,
+    /// convex `p > 1` and `p < 0`, a scaled/shifted and a reversed base), each row
+    /// is tight somewhere on the box (the secant at both ends, each tangent at its
+    /// point), and the curvature matches `_pow_curv`.
+    #[test]
+    fn real_pow_rows_are_valid_and_tight_on_a_grid() {
+        let cases: [(f64, f64, f64, f64, f64); 7] = [
+            (1.0, 0.0, 0.5, 9.0, 0.6),
+            (1.0, 0.0, 1.0, 40.0, 1.0 / 3.0),
+            (2.0, 1.0, 0.0, 4.0, 1.5),
+            (-1.0, 10.0, 1.0, 8.0, 0.75),
+            (1.0, 0.0, 0.2, 3.0, -0.5),
+            (0.5, 1.0, 0.0, 6.0, -1.3),
+            (1.0, 0.0, 1e-3, 1e3, 2.7),
+        ];
+        let n = 200;
+        let mut checked = 0usize;
+        for &(coeff, cst, li, ui, p) in &cases {
+            let rows = univariate_rows(0, 1, coeff, cst, li, ui, Univariate::Pow(p)).unwrap();
+            let (alo, ahi) = affine_pow_aux_bounds(coeff, cst, li, ui, p);
+            assert!(alo.is_finite() && ahi.is_finite(), "p={p}: open aux bounds");
+            let mut tight = [f64::INFINITY; 4];
+            for k in 0..=n {
+                let x = li + (ui - li) * (k as f64) / (n as f64);
+                let w = (coeff * x + cst).powf(p);
+                for (ri, r) in rows.iter().enumerate() {
+                    let res = r.residual(&[x, w]);
+                    assert!(
+                        res <= 0.0,
+                        "pow p={p} t={coeff}x+{cst}: true point x={x} cut by {res:e}"
+                    );
+                    tight[ri] = tight[ri].min(-res);
+                    checked += 1;
+                }
+                assert!(w >= alo && w <= ahi, "pow {w} outside aux [{alo},{ahi}]");
+                checked += 1;
+            }
+            // Every row touches the graph on the grid (it is an envelope, not just a
+            // valid inequality). The midpoint tangent touches at the box midpoint,
+            // which the even grid hits.
+            for (ri, g) in tight.iter().enumerate() {
+                assert!(
+                    *g <= 1e-6 * (1.0 + ahi.abs()),
+                    "p={p}: row {ri} never within {g:e} of the graph"
+                );
+            }
+        }
+        assert_eq!(checked, 7 * 201 * 5, "probe did not fire as expected");
+    }
+
+    /// #2421: `Univariate::Pow` curvature mirrors `_pow_curv` for real exponents,
+    /// and a fractional power of a base reaching below 0 has no envelope and an
+    /// open aux (the producer declines such a root box; a sub-box of an admitted
+    /// root box never reaches one).
+    #[test]
+    fn real_pow_curvature_and_domain() {
+        assert_eq!(
+            Univariate::Pow(0.6).curvature(0.0, 4.0),
+            Some(Curv::Concave)
+        );
+        assert_eq!(Univariate::Pow(1.5).curvature(0.0, 4.0), Some(Curv::Convex));
+        assert_eq!(
+            Univariate::Pow(-0.5).curvature(1.0, 4.0),
+            Some(Curv::Convex)
+        );
+        assert_eq!(Univariate::Pow(0.6).curvature(-1.0, 4.0), None);
+        assert_eq!(Univariate::Pow(0.6).curvature(-4.0, -1.0), None);
+        assert_eq!(Univariate::Pow(-0.5).curvature(0.0, 4.0), None);
+        // Integer exponents keep their #2142 verdicts.
+        assert_eq!(
+            Univariate::Pow(2.0).curvature(-1.0, 4.0),
+            Some(Curv::Convex)
+        );
+        assert_eq!(
+            Univariate::Pow(3.0).curvature(-4.0, -1.0),
+            Some(Curv::Concave)
+        );
+        assert_eq!(
+            Univariate::Pow(-1.0).curvature(-4.0, -1.0),
+            Some(Curv::Concave)
+        );
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 4.0, Univariate::Pow(0.6)).is_none());
+        let open = (f64::NEG_INFINITY, f64::INFINITY);
+        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, -1.0, 4.0, 0.6), open);
+        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, -4.0, -1.0, 0.6), open);
+        // `t_lo == 0` is in the domain of a positive fractional power: finite,
+        // nonnegative bounds.
+        let (lo, hi) = affine_pow_aux_bounds(1.0, 0.0, 0.0, 4.0, 0.5);
+        assert!(lo == 0.0 && hi >= 2.0 && hi < 2.0 + 1e-9, "[{lo}, {hi}]");
+    }
+
+    /// #2421: at `t_lo == 0` the tangent of `t^p` (`0 < p < 1`) is vertical. The
+    /// cold build drops it (`_pow_deriv` gives `+inf`, failing `_finite`) and holds
+    /// a placeholder; the kernel emits a vacuous row in the same slot and keeps the
+    /// secant and the other two tangents, which stay valid.
+    #[test]
+    fn real_pow_vertical_tangent_at_zero_is_vacuous() {
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.0, 4.0, Univariate::Pow(0.6)).unwrap();
+        // Order: secant, tangent @ t_lo, @ mid, @ t_hi.
+        assert_eq!(rows[1].nnz, 0, "tangent at 0 must be vacuous");
+        assert_eq!(rows[1].rhs, 0.0);
+        for (k, r) in rows.iter().enumerate() {
+            if k != 1 {
+                assert_eq!(r.nnz, 2, "row {k} must be kept");
+            }
+        }
+        let mut checked = 0;
+        for k in 0..=100 {
+            let x = 4.0 * (k as f64) / 100.0;
+            for r in &rows {
+                assert!(r.residual(&[x, x.powf(0.6)]) <= 0.0);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 404);
+        // `p >= 1` has a finite slope at 0: all four rows are real.
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.0, 4.0, Univariate::Pow(1.5)).unwrap();
+        assert!(rows.iter().all(|r| r.nnz == 2));
+        // A degenerate base box has no rows (the cold build holds 4 placeholders).
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Pow(0.6)).is_none());
     }
 
     /// The power envelope and aux bounds contain every true point `(x, t(x)^p)` of
     /// the box, on boxes from the eps-perspective's `[1e-8, 1]` to ordinary ones.
     #[test]
     fn pow_hull_contains_the_graph() {
-        let cases: [(f64, f64, f64, f64, i32); 5] = [
-            (0.99999999, 1e-8, 0.0, 1.0, -1),
-            (0.99999999, 1e-8, 0.3, 0.9, -1),
-            (2.0, 1.0, 1.0, 4.0, -1),
-            (-1.5, -0.5, 0.2, 3.0, -1),
-            (1.0, 0.0, 0.5, 6.0, -3),
+        let cases: [(f64, f64, f64, f64, f64); 5] = [
+            (0.99999999, 1e-8, 0.0, 1.0, -1.0),
+            (0.99999999, 1e-8, 0.3, 0.9, -1.0),
+            (2.0, 1.0, 1.0, 4.0, -1.0),
+            (-1.5, -0.5, 0.2, 3.0, -1.0),
+            (1.0, 0.0, 0.5, 6.0, -3.0),
         ];
         let n = 64;
         let mut checked = 0usize;
@@ -1276,7 +1441,7 @@ mod tests {
             let (alo, ahi) = affine_pow_aux_bounds(coeff, cst, li, ui, p);
             for k in 0..=n {
                 let x = li + (ui - li) * (k as f64) / (n as f64);
-                let w = (coeff * x + cst).powi(p);
+                let w = (coeff * x + cst).powf(p);
                 for r in &rows {
                     let res = r.residual(&[x, w]);
                     assert!(

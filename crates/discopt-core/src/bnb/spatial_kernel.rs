@@ -86,10 +86,12 @@ pub enum EnvTerm {
         /// Affine constant inside the sqrt.
         cst: f64,
     },
-    /// #2142: `w = (coeff*x + cst)^p`, integer `p` (the producer registers only
-    /// `p < 0`) — the `_emit_1d` envelope of a 1-D power atom over an affine
-    /// single-column base: 4 rows, some of them vacuous where the cold build drops
-    /// the row, or none (aux floor only) on a degenerate box.
+    /// #2142: `w = (coeff*x + cst)^p` — the `_emit_1d` envelope of a 1-D power atom
+    /// over an affine single-column base: 4 rows, some of them vacuous where the
+    /// cold build drops the row, or none (aux floor only) on a degenerate box or one
+    /// with no curvature verdict. The producer registers integer `p < 0` (#2142)
+    /// and, under `DISCOPT_KERNEL_REAL_POW`, any real `p` of a `_build_power` atom
+    /// (#2421).
     AffinePow {
         /// Operand column.
         x: usize,
@@ -99,8 +101,8 @@ pub enum EnvTerm {
         coeff: f64,
         /// Affine constant.
         cst: f64,
-        /// Integer exponent.
-        p: i32,
+        /// Exponent (an integer is carried exactly).
+        p: f64,
     },
 }
 

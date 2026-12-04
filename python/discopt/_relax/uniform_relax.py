@@ -445,6 +445,13 @@ class UniformRelaxation:
     # ``_emit_1d`` envelope. The native-kernel producer emits one ``AffinePow`` term
     # per entry; the Rust kernel regenerates the same 4 rows per box.
     affine_pow_kernel_specs: list = dataclasses.field(default_factory=list)
+    # #2421: ``(w, var_idx, coeff, const, p)`` for every power atom
+    # ``w = (coeff*x_var + const)**p`` that ``_build_power`` gave its full 4-row
+    # ``_emit_1d`` envelope, with ``p`` a non-integer or a negative integer (a
+    # positive integer power is a monomial / affine square, or an odd power whose
+    # straddling box takes the two-piece hull instead). ``p`` is a float. Read by
+    # the native-kernel producer only under ``DISCOPT_KERNEL_REAL_POW``.
+    affine_real_pow_kernel_specs: list = dataclasses.field(default_factory=list)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -468,6 +475,12 @@ class UniformRelaxation:
     # kept in place of rows ``add_row`` / ``_emit_mccormick`` dropped. Always empty
     # for the default build.
     shape_placeholder_rows: list = dataclasses.field(default_factory=list)
+    # #2421: the subset of ``shape_placeholder_rows`` held for ``_emit_1d`` rows
+    # not emitted: a tangent ``_tangent_row`` dropped (``f``/``f'`` not finite at
+    # the tangent point, e.g. the vertical tangent of ``t**0.6`` at ``t = 0``), or
+    # all 4 rows on a base fixed to a point. Only a
+    # ``keep_tangent_shape=True`` build records any.
+    tangent_placeholder_rows: list = dataclasses.field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -1028,6 +1041,7 @@ class _Builder:
         keep_row_shape: bool = False,
         skip_convex_lift: bool = False,
         abort_deadline: Optional[float] = None,
+        keep_tangent_shape: bool = False,
     ):
         self.model = model
         # Absolute ``time.perf_counter()`` past which ``rep`` raises
@@ -1123,6 +1137,8 @@ class _Builder:
         # ``DISCOPT_AFFINE_POWER_PARTITION=0`` restores the legacy unrefined path.
         self.affine_power_atom_specs: list[tuple[int, int, float, float, int]] = []
         self.affine_pow_kernel_specs: list[tuple[int, int, float, float, int]] = []
+        # #2421 (see ``UniformRelaxation.affine_real_pow_kernel_specs``).
+        self.affine_real_pow_kernel_specs: list[tuple[int, int, float, float, float]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
         # attached to a PARTITIONED variable. ``0`` means that pass was structurally
         # inert -- refining the partition further cannot change a single row, so the
@@ -1160,6 +1176,15 @@ class _Builder:
         # declines on that as before. Indices land in ``shape_placeholder_rows``.
         self.keep_row_shape = keep_row_shape
         self.shape_placeholder_rows: list[int] = []
+        # #2421: also hold the index of an ``_emit_1d`` tangent row that
+        # ``_tangent_row`` drops (the "a tangent whose ``f'`` fails ``_finite``"
+        # skip above), and of all 4 rows on a degenerate base box, so a vertical
+        # tangent at a box edge or a fixed base no longer shortens the build.
+        # Indices go to both ``shape_placeholder_rows`` and
+        # ``tangent_placeholder_rows``. Only the producer asks for it, under
+        # ``DISCOPT_KERNEL_REAL_POW``; the LP is unchanged.
+        self.keep_tangent_shape = keep_tangent_shape
+        self.tangent_placeholder_rows: list[int] = []
         self.aux_expr: dict[int, object] = {}
 
     # -- columns / rows ----------------------------------------------------- #
@@ -1249,6 +1274,14 @@ class _Builder:
     def skip_row(self) -> None:
         """A row is dropped: under ``keep_row_shape`` hold its index (#2142)."""
         if self.keep_row_shape:
+            self.shape_placeholder_rows.append(len(self.rows))
+            self.rows.append(({}, 0.0))
+
+    def skip_tangent_row(self) -> None:
+        """An ``_emit_1d`` tangent is dropped: under ``keep_tangent_shape`` hold its
+        index (#2421)."""
+        if self.keep_tangent_shape:
+            self.tangent_placeholder_rows.append(len(self.rows))
             self.shape_placeholder_rows.append(len(self.rows))
             self.rows.append(({}, 0.0))
 
@@ -2506,6 +2539,14 @@ def _emit_1d(
     width = hi - lo
     if not _finite(lo, hi) or width < _MIN_WIDTH:
         # Degenerate/unbounded box: the aux interval floor is the sound relaxation.
+        # #2421: under ``keep_tangent_shape`` hold the 4 rows' indices when the base
+        # is a fixed variable (finite, zero width): fixed on the real box by
+        # presolve, never on the producer's probe box. A constant base is
+        # degenerate on every box and an unbounded one leaves the aux open, so
+        # neither gets a placeholder (one on the probe box would decline).
+        if _finite(lo, hi) and any(c != 0.0 for c in lt.coeffs.values()):
+            for _ in range(4):
+                ctx.skip_tangent_row()
         return False
     try:
         # An endpoint on an open domain edge (``atanh(1.0)``) evaluates to inf;
@@ -2540,6 +2581,14 @@ def _emit_1d(
         )
 
     def _tangent_row(t0: float, sign: float, edge: int = 0) -> None:
+        # #2421: a tangent that emits no row (every early return below) holds its
+        # index under ``keep_tangent_shape``; a no-op otherwise.
+        n0 = len(ctx.rows)
+        _tangent_row_impl(t0, sign, edge)
+        if len(ctx.rows) == n0:
+            ctx.skip_tangent_row()
+
+    def _tangent_row_impl(t0: float, sign: float, edge: int = 0) -> None:
         # sign*(w - (f(t0) + f'(t0)(t - t0))) >= 0  ->  -sign*w + sign*f'(t0)*t <= ...
         # ``edge`` is -1 at ``lo``, +1 at ``hi``, 0 for an interior point.
         try:
@@ -3465,6 +3514,15 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     f = lambda t: float(t) ** p  # noqa: E731
     fp = _pow_deriv(p)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv)
+    # #2421: a non-integer or negative-integer power of an affine single-original
+    # base is recorded for the native kernel, which regenerates the same 4 rows per
+    # box (``EnvTerm::AffinePow`` with a real exponent). A positive integer power is
+    # left out: ``x**p`` is a monomial, ``(c*x + d)**2`` an affine square, and an
+    # odd power of a straddling box takes the two-piece hull below instead.
+    if tight and (not float(p).is_integer() or p < 0.0):
+        aff = ctx.affine_single_original(lt)
+        if aff is not None:
+            ctx.affine_real_pow_kernel_specs.append((w, aff[0], aff[1], aff[2], float(p)))
     # Sign-straddling odd power: _pow_curv abstains (S-shaped) -> two-piece hull.
     if curv is None and float(p).is_integer():
         if _emit_odd_power_hull(ctx, w, lt, lo, hi, int(p)):
@@ -5283,6 +5341,7 @@ def build_uniform_relaxation(
     build_deadline: Optional[float] = None,
     abort_deadline: Optional[float] = None,
     keep_row_shape: bool = False,
+    keep_tangent_shape: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5344,6 +5403,13 @@ def build_uniform_relaxation(
         The native-kernel producer is the only caller: it compares two builds of
         the same model at different boxes row-for-row. Default ``False`` is
         byte-identical to before.
+    keep_tangent_shape : bool, default False
+        #2421: also hold a vacuous row in place of every ``_emit_1d`` tangent that
+        ``_tangent_row`` drops (``f``/``f'`` not finite at the tangent point) and
+        of all 4 rows on a base fixed to a point (finite, zero width),
+        recording the indices in ``tangent_placeholder_rows`` and
+        ``shape_placeholder_rows``. The LP is unchanged. Only the native-kernel
+        producer passes it, under ``DISCOPT_KERNEL_REAL_POW``.
 
     Returns
     -------
@@ -5383,6 +5449,7 @@ def build_uniform_relaxation(
         skip_convex_lift=skip_convex_lift,
         abort_deadline=abort_deadline,
         keep_row_shape=keep_row_shape,
+        keep_tangent_shape=keep_tangent_shape,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
@@ -5629,10 +5696,12 @@ def build_uniform_relaxation(
         integrality=list(ctx.integrality),
         univariate_atom_specs=list(ctx.univariate_atom_specs),
         affine_pow_kernel_specs=list(ctx.affine_pow_kernel_specs),
+        affine_real_pow_kernel_specs=list(ctx.affine_real_pow_kernel_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),
         shape_placeholder_rows=list(ctx.shape_placeholder_rows),
+        tangent_placeholder_rows=list(ctx.tangent_placeholder_rows),
     )
 
 
