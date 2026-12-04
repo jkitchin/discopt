@@ -186,16 +186,14 @@ def _kernel_real_pow_enabled() -> bool:
     the flag decides which models reach the kernel and which terms it regenerates
     per box. Read at call time.
 
-    **Default OFF, measured 2026-12-04** (``performance-plan.md`` section 123.2):
-    cert-clean on the 117-instance panel (0 problems, certified 72 -> 72), wall
-    ON/OFF 0.968, five instances faster on the kernel, and ``chenery`` certified at
-    60 s. Not graduated because it is measurably harmful on ``casctanks``: the
-    kernel takes it, its NLP seed finds no point, and with no feasibility pump after
-    the seed it ends with no incumbent (20 s: no bound either) where the Python tree
-    finds one. What would change that: an incumbent heuristic on the kernel route
-    for a model whose seed fails, or a cap on the seed's share of the budget.
+    **Graduated default ON 2026-12-04** (``performance-plan.md`` section 123.2):
+    cert-clean on the 117-instance panel (0 problems, certified 72 -> 72, no
+    incumbent lost), wall ON/OFF 0.924, five instances faster on the kernel, and
+    ``chenery`` certified at 60 s. The first panel lost ``casctanks``' incumbent; the
+    kernel route now declines an integer model whose seed finds no verified point
+    (``solver._kernel_seed_gate_enabled``, part of this flag), which closed that.
     """
-    return os.environ.get("DISCOPT_KERNEL_REAL_POW", "0").strip().lower() not in (
+    return os.environ.get("DISCOPT_KERNEL_REAL_POW", "1").strip().lower() not in (
         "0",
         "false",
         "no",

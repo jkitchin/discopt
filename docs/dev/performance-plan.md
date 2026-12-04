@@ -16446,7 +16446,25 @@ declines, final code at `13ce0f3`):
   (-73.2 against -90.2). heatexch_spec3 at 20 s loses its incumbent in 1 of 3 runs
   under load: the clamped run did not find one in its half budget.
 
-**The flag therefore stays default-OFF**, recorded in `flag-retirement-audit.md`.
-What would graduate it: an incumbent heuristic on the kernel route for a model whose
-seed fails, or a cap on the seed's share of the budget, followed by a rerun of this
-panel with no lost incumbent.
+The flag was held default-OFF on that run.
+
+**The casctanks fix.** Measured over the 19 kernel-route corpus instances at 20 s:
+casctanks is the only one whose seed fails (the others seed in 0.02-4.2 s, elf the
+slowest). A feasibility pump from the root LP point was tried as a kernel-route
+fallback and dropped: the root LP is degenerate, the in-solve vertex differs from a
+standalone solve by 0.90, and the pump fails from it and from the NLP relaxation
+point. The fix is a routing rule, part of the flag: when the seed finds no verified
+point on a model with integer variables, the kernel route declines and the Python
+tree runs, with its pump and integer local search. The seed is held to half the
+remaining budget so the tree has time. casctanks ON then matches OFF: 9.2076 at
+60 s, and at 20 s bound 6.39 (OFF 6.04), with no incumbent in either arm on this run.
+elf, tanksize, ex1221, ex1225, ex1226 and nvs08 still certify on the kernel.
+
+**Panel rerun** (same command, 117 instances): 0 problems, certified 72 -> 72, 212
+feasibility checks, no incumbent lost or gained, wall ON/OFF 0.924 over the 72 rows
+certified in both arms (sd of the log ratio 0.275). ex1221, ex1225, ex1226 and nvs08
+are faster, as before. Bounds differ on six uncertified rows. On nvs05, prob07 and
+ex8_5_4 the sign flips between runs (noise). chenery's 20 s bound is looser ON in all
+three runs (-1189.6 against -1177.8), but ON certifies it at 60 s and OFF does not.
+heatexch_spec2 and casctanks have tighter bounds ON. **Graduated default ON**; `=0`
+restores the #2142 producer and the old seed routing.

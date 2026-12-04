@@ -7,7 +7,7 @@ number of rows on the two boxes (a vertical tangent at ``t = 0`` for ``0 < p < 1
 made every such model decline. Now every power of one affine original is registered
 as an ``AffinePow`` term carrying its real exponent (``term_pexp``), and the 1-D
 emitter pads to a fixed row shape under ``keep_row_shape``
-(``DISCOPT_KERNEL_REAL_POW``; ``=0`` restores the #2142 producer).
+(``DISCOPT_KERNEL_REAL_POW``, default ON; ``=0`` restores the #2142 producer).
 
 Each model here was declined before the change (measured on the parent commit) and
 is now admitted; the kernel's whole solve must agree with the Python tree.
@@ -139,3 +139,44 @@ def test_opt_out_restores_the_2142_producer(build, monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "0")
     m = build()
     assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
+
+
+def _ex1221():
+    from pathlib import Path
+
+    from discopt.modeling.core import from_nl
+
+    return from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
+
+
+def test_integer_model_without_seed_goes_to_python_tree(monkeypatch):
+    """casctanks: the kernel took an integer model whose seed found no point, and it
+    ended with no incumbent where the Python tree (pump, local search) finds one. An
+    integer model with no verified seed now declines the kernel route. Simulated on
+    ex1221 (which seeds and takes the kernel) by making the seed fail."""
+    import discopt.solver as S
+
+    assert _ex1221().solve(time_limit=60).algorithm_route.startswith("native-spatial")
+    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    before = S.KERNEL_SEED_GATE_STATS["declined"]
+    r = _ex1221().solve(time_limit=60)
+    assert S.KERNEL_SEED_GATE_STATS["declined"] == before + 1
+    assert not r.algorithm_route.startswith("native-spatial")
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
+
+
+def test_continuous_model_without_seed_keeps_the_kernel(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    r = _frac_half().solve(time_limit=60)
+    assert r.algorithm_route.startswith("native-spatial")
+    assert r.status == "optimal"
+
+
+def test_default_is_on(monkeypatch):
+    from discopt._relax.uniform_relax import _kernel_real_pow_enabled
+
+    monkeypatch.delenv("DISCOPT_KERNEL_REAL_POW", raising=False)
+    assert _kernel_real_pow_enabled()

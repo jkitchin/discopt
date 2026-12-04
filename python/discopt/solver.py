@@ -2331,6 +2331,29 @@ def _root_lp_probe_tight_enabled() -> bool:
 # uses to seed its first incumbent.)
 _NATIVE_SEED_HEURISTIC_S = 12.0
 
+#: #2421: the seed's share of the remaining budget under ``DISCOPT_KERNEL_REAL_POW``
+#: (see :func:`_kernel_seed_gate_enabled`).
+_KERNEL_SEED_BUDGET_FRAC = 0.5
+
+
+def _kernel_seed_gate_enabled() -> bool:
+    """#2421: the native kernel takes an integer model only with a verified seed.
+
+    When the seed finds no verified feasible point on a model with integer variables,
+    the kernel route declines and the Python tree runs, with the primal heuristics
+    the kernel route lacks (the root feasibility pump, integer local search from its
+    point). The seed is held to half of the remaining budget so that tree has time.
+    Measured: on the 117-instance #2421 panel, casctanks is the only kernel-route
+    instance whose seed fails (0 candidates in 9.4 s at 20 s; the other 18 seed in
+    0.02-4.2 s), and on the kernel it ended with no incumbent where the Python tree
+    finds one. With this rule it reaches the Python tree and finds 9.2076 at 60 s,
+    as with the flag off. Part of ``DISCOPT_KERNEL_REAL_POW``, the flag that sent
+    casctanks to the kernel (``=0`` turns both off).
+    """
+    from discopt._relax.uniform_relax import _kernel_real_pow_enabled
+
+    return _kernel_real_pow_enabled()
+
 
 def _native_kernel_verify_point(model, x_flat, source=None):
     """Rigorously verify that ``x_flat`` (length ``n_orig``, original-variable order)
@@ -3071,6 +3094,11 @@ def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, s
     deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
     if outer_deadline is not None:
         deadline = min(deadline, float(outer_deadline))
+        if _kernel_seed_gate_enabled():
+            # #2421: at most half of what is left, so a seed that finds nothing
+            # leaves the Python tree (which the caller then routes to) time to run.
+            now = time.perf_counter()
+            deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))
     if time.perf_counter() >= deadline:
         return None, None
     best_internal: Optional[float] = None
@@ -3367,6 +3395,8 @@ def _kernel_clamp_slabs_enabled() -> bool:
 #: (the capped run ended without a certificate: discarded), ``bound_below_slab``
 #: (the kernel's bound rose above a slab floor: discarded), ``accepted``.
 KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
+#: #2421: how often the kernel route declined an integer model with no verified seed.
+KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
 
 
 #: #2422: the share of the remaining budget the clamped kernel run may spend. A run
@@ -3623,6 +3653,14 @@ def _try_native_spatial_kernel(
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
     _native_jax_s += time.perf_counter() - _t_phase
+    if initial_incumbent is None and _kernel_seed_gate_enabled():
+        from discopt.modeling.core import VarType as _VT
+
+        if any(v.var_type != _VT.CONTINUOUS for v in model._variables):
+            # #2421: no verified seed on an integer model -> the Python tree.
+            KERNEL_SEED_GATE_STATS["declined"] += 1
+            logger.info("Native kernel: no verified seed on an integer model; Python tree")
+            return None
 
     # #1871: the Python tree re-runs root OBBT with the incumbent as a cutoff the
     # moment it has one (Phase C); the kernel's box was fixed before its seed
