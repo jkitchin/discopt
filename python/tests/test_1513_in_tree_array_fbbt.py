@@ -100,6 +100,18 @@ def _dispersion(n: int, array: bool) -> dm.Model:
 _CAP = dict(time_limit=600, deterministic=True, max_nodes=60)
 
 
+def _pin_python_tree(monkeypatch):
+    """In-tree FBBT is the PYTHON node loop's step. Since the native kernel took the
+    multi-column square (``DISCOPT_KERNEL_LINFORM_SQUARE``, #2419) this dispersion
+    model routes to the kernel by default and never reaches it, so pin the Python
+    tree with the kernel's documented opt-out."""
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+
+
+def _assert_python_tree(r):
+    assert "(Python tree)" in (r.algorithm_route or ""), r.algorithm_route
+
+
 def test_array_model_runs_in_tree_fbbt_and_matches_scalar_form(monkeypatch):
     """The array form fires the kernel and walks the SAME tree as the scalar form.
 
@@ -109,13 +121,13 @@ def test_array_model_runs_in_tree_fbbt_and_matches_scalar_form(monkeypatch):
     with the flag UNSET: the per-scalar kernel is the default (graduated).
     """
     monkeypatch.delenv("DISCOPT_IN_TREE_ARRAY_FBBT", raising=False)
-    # The probe measures a Python-tree mechanism; since #2420's composition the
-    # native kernel takes this model, so pin the Python tree.
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    _pin_python_tree(monkeypatch)
     rs = _dispersion(3, array=False).solve(**_CAP)
     calls_scalar = S._in_tree_presolve_global_calls()
     ra = _dispersion(3, array=True).solve(**_CAP)
     calls_array = S._in_tree_presolve_global_calls()
+    _assert_python_tree(rs)
+    _assert_python_tree(ra)
     assert calls_array > 0, "the array model never ran in-tree FBBT (#1513)"
     assert S._in_tree_presolve_skipped() == {}
     assert calls_array == calls_scalar
@@ -127,11 +139,10 @@ def test_array_model_runs_in_tree_fbbt_and_matches_scalar_form(monkeypatch):
 def test_flag_off_skip_is_counted_and_warned(monkeypatch, caplog):
     """=0 keeps the legacy skip -- but counted and at WARNING, never silent."""
     monkeypatch.setenv("DISCOPT_IN_TREE_ARRAY_FBBT", "0")
-    # The probe measures a Python-tree mechanism; since #2420's composition the
-    # native kernel takes this model, so pin the Python tree.
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    _pin_python_tree(monkeypatch)
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
-        _dispersion(3, array=True).solve(**_CAP)
+        r = _dispersion(3, array=True).solve(**_CAP)
+    _assert_python_tree(r)
     assert S._in_tree_presolve_global_calls() == 0
     skipped = S._in_tree_presolve_skipped()
     assert sum(skipped.values()) > 0

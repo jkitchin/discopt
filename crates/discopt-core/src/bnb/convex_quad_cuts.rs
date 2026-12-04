@@ -426,6 +426,7 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w,
+            square: false,
         }
     }
 

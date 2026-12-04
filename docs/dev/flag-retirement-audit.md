@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 76 -->
 
+_76 -> 76 (2026-12-03): `DISCOPT_KERNEL_LINFORM_SQUARE` (the square of a multi-column affine form, `(x0 - x2)**2`, as a native-kernel term) was added and graduated to default ON in the same PR on its §5 panel, so it never counted here. Panel: `flag_onoff_corpus_panel.py`, in-repo corpus plus the 59 MINLPLib instances (<= 300 vars/cons) whose build records such a square, 127 instances, 30 s, arms interleaved: 0 problems, 236 incumbent checks, certified 73 -> 77 (+spectra2, kall_congruentcircles_c52, kall_diffcircles_5a, kall_diffcircles_6; none lost), no bound looser beyond run-to-run noise; `=0` opts out._
+
 _76 -> 76 (2026-12-03, #2420): `DISCOPT_KERNEL_UNIVARIATE_ATOMS` (exp/log/entropy/tanh/sin/cos atoms as native-kernel `UniTerm`s) was added and graduated to default ON in the same PR on its §5 panel, so it never counted here; row under "Rows added 2026-12-03"._
 
 _76 -> 76 (2026-12-04, #2420): `DISCOPT_KERNEL_COMPOSED_ATOMS` (kernel `UniTerm`s over lifted argument columns, plus integer powers and `sqrt` of affine forms) was added and graduated to default ON in the same PR on its §5 panel, so it never counted here; row under "Rows added 2026-12-03"._

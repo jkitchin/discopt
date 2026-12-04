@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false,
     uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false,
+    uni_param=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -160,6 +160,8 @@ pub fn solve_spatial_tree_py<'py>(
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`).
     uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -188,6 +190,7 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
         [&uni_coeffs, &uni_const],
@@ -581,7 +584,7 @@ pub fn solve_spatial_tree_py<'py>(
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cutoff=None, rounds=15,
     uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false,
+    uni_param=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -629,6 +632,8 @@ pub fn propagate_spec_py<'py>(
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`).
     uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -657,6 +662,7 @@ pub fn propagate_spec_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
         [&uni_coeffs, &uni_const],
@@ -693,7 +699,7 @@ pub fn propagate_spec_py<'py>(
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
     cold_dual_start=false,
     uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false,
+    uni_param=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -744,6 +750,8 @@ pub fn solve_spatial_node_py<'py>(
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`).
     uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -772,6 +780,7 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
         [&uni_coeffs, &uni_const],
@@ -859,6 +868,7 @@ fn build_spec(
     blf_b_cols: &PyReadonlyArray1<'_, i64>,
     blf_b_coeffs: &PyReadonlyArray1<'_, f64>,
     blf_b_const: &PyReadonlyArray1<'_, f64>,
+    blf_square: Option<&PyReadonlyArray1<'_, i64>>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
     uni_i64: [&Option<PyReadonlyArray1<'_, i64>>; 4],
     uni_f64: [&Option<PyReadonlyArray1<'_, f64>>; 2],
@@ -978,6 +988,19 @@ fn build_spec(
     let b_coeffs = blf_b_coeffs.as_slice()?;
     let b_const = blf_b_const.as_slice()?;
     let n_blf = blf_w.len();
+    let square = match blf_square {
+        Some(a) => {
+            let sq = a.as_slice()?;
+            if sq.len() != n_blf {
+                return Err(PyValueError::new_err(format!(
+                    "blf_square has {} entries for {n_blf} blf terms",
+                    sq.len()
+                )));
+            }
+            Some(sq)
+        }
+        None => None,
+    };
     if a_ptr.len() != n_blf + 1
         || b_ptr.len() != n_blf + 1
         || a_const.len() != n_blf
@@ -1002,6 +1025,7 @@ fn build_spec(
             b_coeffs: b_coeffs[bs..be].to_vec(),
             b_const: b_const[t],
             w: blf_w[t] as usize,
+            square: square.is_some_and(|sq| sq[t] != 0),
         });
     }
 

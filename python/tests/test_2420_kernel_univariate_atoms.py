@@ -516,7 +516,16 @@ def test_power_and_sqrt_forms_are_uni_terms(monkeypatch):
     monkeypatch.setenv(COMPOSED, "1")
     spec = _spec(_pow_form_model())
     pairs = sorted(zip(spec["uni_atom"].tolist(), spec["uni_param"].tolist()))
+    # ``(x + y)**2`` is a multi-column affine square: #2419's square ``BlfTerm``
+    # claims it first, and the power form steps aside.
+    assert pairs == [(6, -2.0), (6, 3.0), (7, 0.0)]
+    assert spec["blf_square"].tolist().count(1) == 1
+    # Without that family the composed power form takes the square instead.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_SQUARE", "0")
+    spec = _spec(_pow_form_model())
+    pairs = sorted(zip(spec["uni_atom"].tolist(), spec["uni_param"].tolist()))
     assert pairs == [(6, -2.0), (6, 2.0), (6, 3.0), (7, 0.0)]
+    assert 1 not in spec["blf_square"].tolist()
 
 
 def test_power_form_node_lp_is_the_cold_build_lp_on_sub_boxes(monkeypatch):
