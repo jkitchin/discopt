@@ -50,3 +50,26 @@ def test_producer_on_a_deep_constraint_returns():
     m.minimize(m._variables[0])
     # Admit or decline are both fine; raising is the bug.
     sp.build_spatial_kernel_spec(m)
+
+
+def test_affine_linearizer_walks_a_deep_sum_in_order():
+    """(c) autocorr_bern20-15 and kin: ``_linearize_affine_expr_sparse`` recursed once
+    per term of a left-deep linear sum. The explicit-stack walk keeps the recursive
+    pre-order, so a repeated column accumulates in the same order (same floats)."""
+    from discopt._relax.milp_relaxation import _linearize_affine_expr_sparse
+
+    m = dm.Model("lin_chain")
+    x = m.continuous("x", lb=-1, ub=1)
+    y = m.continuous("y", lb=-1, ub=1)
+    n = 4 * sys.getrecursionlimit()
+    e = 0.5 * x
+    want_x, want_y, want_c = 0.5, 0.0, 0.0
+    for k in range(n):
+        cx, cy = 0.1 * (k % 3 + 1), -(k % 5) / 7.0
+        e = e + cx * x - cy * y + 0.25
+        want_x += cx
+        want_y += -cy
+        want_c += 0.25
+    coeff, const = _linearize_affine_expr_sparse(e, m, 2)
+    assert coeff[0] == want_x and coeff[1] == want_y  # same order: bit-identical
+    assert const == want_c
