@@ -327,6 +327,91 @@ pub fn bilinear_rows(
     ]
 }
 
+/// Tangent point of the line through `(endpoint, endpoint^p)` touching `t^p` (odd
+/// `p >= 3`), on the side opposite the endpoint. A port of
+/// `uniform_relax._odd_power_tangent_point`, operation for operation (`powf` is
+/// the C `pow` Python's `float ** int` calls), so the facets match the cold build
+/// bit for bit. `None` only when the tangency is certified to lie outside the box
+/// (the secant is then the exact facet); `Some(0.0)` when `endpoint^p` underflows
+/// (the monotone slope-0 row is valid). The bisection keeps the bracket end on the
+/// `h(0)` side of the root, whose smaller slope only loosens the facet (#2198).
+fn odd_power_tangent_point(p: i32, endpoint: f64, lo: f64, hi: f64) -> Option<f64> {
+    let pf = p as f64;
+    let h = |t: f64| (pf - 1.0) * t.powf(pf) - pf * endpoint * t.powf(pf - 1.0) + endpoint.powf(pf);
+    let h0 = endpoint.powf(pf);
+    if h0 == 0.0 {
+        return Some(0.0);
+    }
+    let mut far = if endpoint < 0.0 { hi } else { lo };
+    let h_far = h(far);
+    if h_far == 0.0 {
+        return Some(far);
+    }
+    if (h_far > 0.0) == (h0 > 0.0) {
+        return None;
+    }
+    if endpoint.abs() < far.abs() {
+        let h_mid = h(-endpoint);
+        if h_mid == 0.0 {
+            return Some(-endpoint);
+        }
+        if (h_mid > 0.0) != (h0 > 0.0) {
+            far = -endpoint;
+        }
+    }
+    let mut near = 0.0f64;
+    for _ in 0..200 {
+        let m = 0.5 * (near + far);
+        if m == near || m == far {
+            break;
+        }
+        let hm = h(m);
+        if hm == 0.0 {
+            return Some(m);
+        }
+        if (hm > 0.0) == (h0 > 0.0) {
+            near = m;
+        } else {
+            far = m;
+        }
+    }
+    Some(near)
+}
+
+/// The two facets of the convex/concave hull of `s = x_i^p`, odd `p >= 3`, over a
+/// sign-straddling box `li < 0 < ui`: `(under, over)`. A port of
+/// `uniform_relax._emit_odd_power_hull` with the bare variable as base (`cst = 0`),
+/// including its #956 outward relaxation. `None` on a non-finite box, where the
+/// cold build emits no facet.
+fn odd_power_hull_rows(i: usize, s: usize, li: f64, ui: f64, p: i32) -> Option<(EnvRow, EnvRow)> {
+    if p < 3 || p % 2 == 0 || !(li < 0.0 && 0.0 < ui) || !li.is_finite() || !ui.is_finite() {
+        return None;
+    }
+    let pf = p as f64;
+    let flo = li.powf(pf);
+    let fhi = ui.powf(pf);
+    // `_line(m, t0, ft0, under)`: sign*w - sign*m*x <= sign*(ft0 - m*t0).
+    let line = |m: f64, t0: f64, ft0: f64, under: bool| {
+        let sign = if under { -1.0 } else { 1.0 };
+        let rhs = sign * (ft0 - m * t0 + m * 0.0);
+        EnvRow {
+            cols: [i, s, 0],
+            coeffs: [-sign * m, sign, 0.0],
+            nnz: 2,
+            rhs: relaxed_rhs(rhs, envelope_1d_slack(m, li, ui, flo, fhi, 0.0, rhs)),
+        }
+    };
+    let m_u = match odd_power_tangent_point(p, li, li, ui) {
+        Some(t) => pf * t.powf(pf - 1.0),
+        None => (fhi - flo) / (ui - li),
+    };
+    let m_o = match odd_power_tangent_point(p, ui, li, ui) {
+        Some(t) => pf * t.powf(pf - 1.0),
+        None => (fhi - flo) / (ui - li),
+    };
+    Some((line(m_u, li, flo, true), line(m_o, ui, fhi, false)))
+}
+
 /// The 4 envelope rows for `s = x_i^p` over `[li,ui]`
 /// (secant + tangents at `li`, the box midpoint, and `ui`). Mirrors
 /// `incremental_mccormick._monomial_rows`; `p = 2` is the plain square.
@@ -354,13 +439,14 @@ pub fn monomial_rows(i: usize, s: usize, li: f64, ui: f64, p: i32) -> [EnvRow; 4
     // positive width the true secant is the sound convex overestimator.
     let slope = if ui <= li { dfl } else { (fu - fl) / (ui - li) };
     // Odd `p` on a SIGN-STRADDLING box: `x^p` is S-shaped there, so neither the
-    // convex nor the concave hull is valid and this fixed 4-row pattern cannot
-    // express the real (2-facet) hull. `_build_structure` declines the term and so
-    // does `spatial_producer`, so this is unreachable from the kernel — but the
-    // concave branch it used to fall into emitted rows that made the node LP
-    // INFEASIBLE (measured: every straddling `p = 5` probe box), which as a node
-    // result reads as "fathomed", i.e. a silently pruned optimum. Emit four vacuous
-    // `0 <= 0` rows instead: sound, merely loose, and never wrong.
+    // convex nor the concave 4-row hull is valid. #2420: emit the cold build's
+    // exact two-facet hull instead (`_emit_odd_power_hull`, Liberti & Pantelides
+    // 2003) in the first two slots and two vacuous `0 <= 0` rows in the others --
+    // the same 4-slot block the producer pads the Python rows to. Before #2420 this
+    // case emitted four vacuous rows: unreachable from the kernel then (the
+    // producer declined such a term on its row count), and the concave branch it
+    // used to fall into made the node LP INFEASIBLE (measured: every straddling
+    // `p = 5` probe box), which reads as "fathomed", a silently pruned optimum.
     if p % 2 == 1 && li < 0.0 && ui > 0.0 {
         let vacuous = EnvRow {
             cols: [i, s, 0],
@@ -368,7 +454,10 @@ pub fn monomial_rows(i: usize, s: usize, li: f64, ui: f64, p: i32) -> [EnvRow; 4
             nnz: 0,
             rhs: 0.0,
         };
-        return [vacuous; 4];
+        let Some((under, over)) = odd_power_hull_rows(i, s, li, ui, p) else {
+            return [vacuous; 4];
+        };
+        return [under, over, vacuous, vacuous];
     }
     let convex = (p % 2 == 0) || (li >= 0.0);
     // #956: the tangent-at-`ui` rhs is `f'(ui)*ui - f(ui)`, a cancelling subtraction
@@ -2493,22 +2582,80 @@ mod monomial_straddle_tests {
         assert_eq!(checks, 12, "probe executed no comparisons");
     }
 
-    /// Odd `p` on a straddling box is S-shaped: neither hull is valid, so the rows
-    /// must be vacuous rather than the concave branch (which made the node LP
-    /// infeasible, i.e. silently fathomed the optimum).
+    /// #2420: odd `p` on a straddling box gets the cold build's two-facet hull
+    /// (`_emit_odd_power_hull`) in slots 0 and 1, bit for bit, and vacuous rows in
+    /// slots 2 and 3. Fixtures printed by the Python emitter with the bare column as
+    /// base (`LinForm.col(0)`, aux column 1): `(cx, cs, rhs)` per facet.
     #[test]
-    fn odd_power_on_a_straddling_box_emits_vacuous_rows() {
+    fn odd_power_on_a_straddling_box_matches_emit_odd_power_hull() {
+        #[rustfmt::skip]
+        let cases: [(f64, f64, i32, [(f64, f64, f64); 2]); 6] = [
+            (-2.0, 3.0, 3, [(3.0, -1.0, 2.000000000000135), (-6.75, 1.0, 6.750000000000192)]),
+            (-1.0, 4.0, 5, [(0.6735532234764098, -1.0, 0.3264467765272389), (-205.0, 1.0, 204.00000000000728)]),
+            (-4.0, 0.5, 3, [(14.25, -1.0, 7.000000000000455), (-0.1875, 1.0, 0.03125000000023015)]),
+            (-3.0, 3.0, 7, [(462.98344870539916, -1.0, 798.049653883818), (-462.98344870539916, 1.0, 798.049653883818)]),
+            (-0.001, 2.0, 3, [(7.5e-07, -1.0, 2.500284217147604e-10), (-3.9980010000000004, 1.0, 0.003998000000056123)]),
+            (-5.0, 10.0, 3, [(18.75, -1.0, 31.25000000000433), (-75.0, 1.0, 250.0000000000071)]),
+        ];
         let mut checks = 0usize;
-        for &(li, ui) in &[(-10.0, 10.0), (-0.5, 3.0), (-2.0, 5.0)] {
-            for p in [3i32, 5, 7] {
-                for r in monomial_rows(0, 1, li, ui, p).iter() {
-                    assert_eq!(r.nnz, 0, "non-vacuous row for [{li},{ui}]^{p}");
-                    assert_eq!(r.rhs, 0.0);
-                    checks += 1;
+        for (li, ui, p, want) in cases {
+            let rows = monomial_rows(0, 1, li, ui, p);
+            for (k, &(cx, cs, rhs)) in want.iter().enumerate() {
+                assert_eq!(rows[k].nnz, 2, "[{li},{ui}]^{p} slot {k}");
+                assert_eq!(rows[k].cols[..2], [0, 1]);
+                assert_eq!(rows[k].coeffs[0], cx, "[{li},{ui}]^{p} slot {k} cx");
+                assert_eq!(rows[k].coeffs[1], cs, "[{li},{ui}]^{p} slot {k} cs");
+                assert_eq!(rows[k].rhs, rhs, "[{li},{ui}]^{p} slot {k} rhs");
+                checks += 1;
+            }
+            for r in &rows[2..] {
+                assert_eq!(r.nnz, 0);
+                assert_eq!(r.rhs, 0.0);
+                checks += 1;
+            }
+        }
+        assert_eq!(checks, 24, "probe executed no comparisons");
+    }
+
+    /// The straddling-odd hull never cuts a point of the graph, and the box LP it
+    /// defines is non-empty (the pre-#956/#2198 failure modes: a facet on the wrong
+    /// side, and the concave branch that made the node LP infeasible).
+    #[test]
+    fn odd_power_hull_contains_the_graph_on_straddling_boxes() {
+        let mut checks = 0usize;
+        for &(li, ui) in &[
+            (-10.0, 10.0),
+            (-0.5, 3.0),
+            (-2.0, 5.0),
+            (-1e-6, 7.0),
+            (-3.18e5, 1.27e6),
+            (-9.0, 1e-9),
+        ] {
+            for p in [3i32, 5, 7, 9] {
+                let rows = monomial_rows(0, 1, li, ui, p);
+                for k in 0..=400 {
+                    let t: f64 = li + (ui - li) * (k as f64) / 400.0;
+                    for t in [t, 0.0] {
+                        let w = t.powi(p);
+                        for r in rows.iter().filter(|r| r.nnz > 0) {
+                            let lhs = r.coeffs[0] * t + r.coeffs[1] * w;
+                            let tol = 1e-12 * (1.0 + r.rhs.abs());
+                            assert!(
+                                lhs <= r.rhs + tol,
+                                "[{li},{ui}]^{p} cuts t={t}: {lhs} > {}",
+                                r.rhs
+                            );
+                            checks += 1;
+                        }
+                    }
                 }
             }
         }
-        assert_eq!(checks, 36, "probe executed no comparisons");
+        assert_eq!(
+            checks,
+            6 * 4 * 401 * 2 * 2,
+            "probe executed {checks} comparisons"
+        );
     }
 
     /// Even `p` still gets the real convex hull on a straddling box (`x^p` is convex

@@ -416,6 +416,11 @@ def test_gap_tolerance_exit_publishes_the_proven_bound_not_the_incumbent(sense, 
     # exact MILP, so the LP-spatial gap-tolerance exit under test is never
     # reached. Pin the spatial route so the test does not depend on that default.
     monkeypatch.setenv("DISCOPT_INTEGER_PRODUCT_INDEXED", "0")
+    # #2420: with the fixed row slots the kernel's cutoff-OBBT re-spec at the box
+    # OBBT pins (x = (0, -3, 3)) is admitted, and the max-sense solve certifies with
+    # gap 0 in one node, never reaching the exit under test (measured: bound
+    # -49.61427314399963 vs the oracle -49.61427314400109). Pin the pre-#2420 producer.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     opt = _oracle_1627()  # minimize-sense optimum (49.61427314400109)
     m = _miqp_1627(sense)
     r = m.solve(time_limit=30, lp_spatial=True)

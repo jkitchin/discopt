@@ -286,3 +286,102 @@ def test_spatial_split_of_an_integer_column_makes_progress():
     assert r.node_count < 1000
     assert r.objective == pytest.approx(opt, abs=1e-9)
     assert r.bound <= opt + 1e-6
+
+
+# --- #2420 fixed row slots: a power block keeps its 4 rows on every box -------
+
+
+def _odd_cube_model():
+    """``x**3`` over ``[-1.5, 2.5]`` straddles 0, where the cold build emits the
+    two-facet odd-power hull (``_emit_odd_power_hull``), while the producer's
+    sign-matched probe box gets the 4-row convex hull."""
+    m = dm.Model("odd_cube")
+    x = m.continuous("x", lb=-1.5, ub=2.5)
+    y = m.continuous("y", lb=-1.0, ub=1.0)
+    m.minimize(x**3 - 3.0 * x + (y - 0.3) ** 2)
+    m.subject_to(x + y <= 1.2)
+    return m
+
+
+def _odd_cube_opt():
+    # y = min(0.3, 1.2 - x) eliminates y; the rest is a 1-D minimisation.
+    def h(x):
+        y = min(0.3, 1.2 - x)
+        return x**3 - 3.0 * x + (y - 0.3) ** 2
+
+    best = min(
+        (
+            sopt.minimize_scalar(h, bounds=b, method="bounded", options={"xatol": 1e-12})
+            for b in [(-1.5, 0.9), (0.9, 2.5)]
+        ),
+        key=lambda r: r.fun,
+    )
+    return float(best.fun)
+
+
+def test_odd_power_straddling_zero_reaches_the_kernel(monkeypatch):
+    """Before #2420 the probe build's 4 rows against the real build's 2 shifted every
+    later row index and the producer declined (mathopt5_1). Padded to 4 slots, the
+    term is a kernel monomial, which regenerates the two-facet hull per box."""
+    monkeypatch.setenv(FLAG, "0")
+    assert sp.build_spatial_kernel_spec(_odd_cube_model()) is None
+    monkeypatch.delenv(FLAG)
+    spec = _spec(_odd_cube_model())
+    pows = [int(p) for k, p in zip(spec["term_kind"], spec["term_p"]) if int(k) == 1]
+    assert 3 in pows, pows
+    opt = _odd_cube_opt()
+    r = _odd_cube_model().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(opt, abs=1e-6)
+    assert r.bound <= opt + 1e-6
+
+
+def test_power_of_a_fixed_column_keeps_its_slots(monkeypatch):
+    """``z**2`` with ``z`` fixed: ``_emit_1d`` emits nothing on the real box
+    (``width < _MIN_WIDTH``) and 4 rows on the probe box. Padded, the two builds
+    agree on every row index; flag off they do not and the producer declines."""
+
+    def model():
+        m = dm.Model("fixed_sq")
+        x = m.continuous("x", lb=0.0, ub=4.0)
+        z = m.continuous("z", lb=1.0, ub=1.0)
+        m.minimize((x - 1.5) ** 2 + z**2 + x * z)
+        return m
+
+    monkeypatch.setenv(FLAG, "0")
+    assert sp.build_spatial_kernel_spec(model()) is None
+    monkeypatch.delenv(FLAG)
+    _spec(model())
+    r = model().solve(time_limit=60)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(2.25, abs=1e-6)  # x = 1, z = 1
+    assert r.bound <= 2.25 + 1e-6
+
+
+def test_a_shadowed_monomial_column_is_claimed(monkeypatch):
+    """``x*x*y`` and ``x**2`` lift ``x**2`` into two columns; ``monomial_map`` kept
+    only the later one, so the earlier one's envelope rows were taken for fixed
+    rows and the producer declined. Both are now kernel monomials."""
+
+    def model():
+        m = dm.Model("shadow")
+        x = m.continuous("x", lb=-2.0, ub=3.0)
+        y = m.continuous("y", lb=-1.0, ub=2.0)
+        m.minimize(x * x * y + y)
+        m.subject_to(x**2 + y <= 3.0)
+        return m
+
+    rel = ur.build_uniform_relaxation(model(), pad_univariate_forms=True, keep_row_shape=True)
+    assert len(rel.shadowed_powers) == 1
+    ((i, p, col),) = rel.shadowed_powers
+    assert (i, p) == (0, 2) and col != rel.monomial_map[(0, 2)]
+    spec = _spec(model())
+    outs = {int(o) for k, o in zip(spec["term_kind"], spec["term_out"]) if int(k) == 1}
+    assert outs == {col, rel.monomial_map[(0, 2)]}
+    # y (x^2 + 1) is least at y = -1 and the largest x^2 the constraint allows, 4.
+    r = model().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-5.0, abs=1e-6)
+    assert r.bound <= -5.0 + 1e-6

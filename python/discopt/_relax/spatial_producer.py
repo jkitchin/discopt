@@ -187,7 +187,27 @@ def _univariate_atoms_enabled() -> bool:
     **Default ON** since its §5 panel (2026-12-03, ``docs/dev/flag-retirement-audit.md``:
     120 instances, 0 problems, certified 77 -> 84, none lost). ``=0`` opts out: every
     model with such an atom then declines to the Python tree, as before #2420, and
-    every other spec is byte-identical either way.
+    so does every model only the fixed row slots below admit; every spec the
+    producer built before #2420 is byte-identical either way (measured below).
+
+    Fixed row slots (same flag). The producer reads structure off a sign-matched
+    probe box and compares every other row with a build at the real box, so a 1-D
+    block whose row count depends on the box shifted every later row index and
+    declined the model. Under this flag each power block (``_emit_1d`` or the
+    two-facet odd-power hull) and each non-kernel univariate call block is padded
+    to 4 slots too (``padded_1d_blocks``): a fixed column's power (``width <
+    _MIN_WIDTH``, no row), a ``sqrt`` tangent with an infinite slope, and an odd
+    power on a box straddling 0 (2 rows; ``monomial_rows`` now emits the same two
+    facets, bit for bit, where it used to emit vacuous rows). A placeholder in an
+    unclaimed block is compared like any fixed row and left out of the spec. And a
+    monomial column a later registration of the same power hid from
+    ``monomial_map`` (``shadowed_powers``) is claimed as the kernel term it is.
+    Measured 2026-12-04 over the 120-instance population: specs byte-identical on
+    119, mathopt5_1 newly admitted (certified on the kernel in 0.3 s and 3 nodes,
+    -0.9996118217 vs minlplib.solu -0.9996118219; the Python tree took 0.66 s and
+    5 nodes). The other declines it was aimed at (ramsey, st_e37, mathopt5_6,
+    inscribedsquare03) now pass the layout check and decline on a family the
+    kernel lacks: a fractional power, a power of a lifted sum, ``abs``.
 
     Where the envelope rows live (the issue's first question): ported to Rust, like
     ``sqrt`` and the #2142 powers -- ``mccormick_patch::univariate_form_rows``
@@ -342,11 +362,17 @@ def build_spatial_kernel_spec(
         # empty row. Decline rather than reason about which.
         # #2420: a placeholder inside a kernel univariate atom's padded block is
         # the kernel's to regenerate, not a dropped row; any other still declines.
-        _uni_blocks = set()
+        # The same holds for a padded power / univariate-call block
+        # (``padded_1d_blocks``): its placeholder is compared with the real build's
+        # row at the same index like every fixed row, and a placeholder in both is
+        # no constraint, so it is left out of the fixed rows below.
+        _uni_blocks: set[int] = set()
         if _uni_atoms:
             for _f, _w, _cf, _k, _r0, _n in rel.univariate_form_specs:
                 if _n == 4:
                     _uni_blocks.update(range(int(_r0), int(_r0) + 4))
+            for _r0 in getattr(rel, "padded_1d_blocks", ()):
+                _uni_blocks.update(range(int(_r0), int(_r0) + 4))
         if any(int(r) not in _uni_blocks for r in rel.shape_placeholder_rows):
             return None
         rel_real = _build(lb, ub)
@@ -563,7 +589,13 @@ def build_spatial_kernel_spec(
         blf_b_coeffs.extend(v for _, v in b_items)
         blf_b_ptr.append(len(blf_b_cols))
         blf_b_const.append(float(b_const))
-    for (i, p), w in rel.monomial_map.items():
+    # #2420: a monomial column a later registration of the same power shadowed
+    # in the map is the same kernel term (under the flag; off, it declines as
+    # before when its rows turn out box-dependent).
+    _monomials = list(rel.monomial_map.items())
+    if _uni_atoms:
+        _monomials += [((i, p), w) for i, p, w in getattr(rel, "shadowed_powers", ())]
+    for (i, p), w in _monomials:
         if int(w) in claimed_aux:
             continue
         rows = _claim(w, (i,), 4)
@@ -742,8 +774,11 @@ def build_spatial_kernel_spec(
     fixed_cols: list[int] = []
     fixed_coeffs: list[float] = []
     fixed_rhs: list[float] = []
+    # #2420: a padded block's placeholder that no term claimed was checked above to
+    # be a placeholder in the real build too; ``0 <= 0`` is not a row.
+    _probe_placeholders = frozenset(int(r) for r in rel.shape_placeholder_rows)
     for r in range(A.shape[0]):
-        if r in env_rows:
+        if r in env_rows or r in _probe_placeholders:
             continue
         if r in _root_box:
             row = Ar.getrow(r)
