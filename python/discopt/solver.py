@@ -3376,7 +3376,9 @@ KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
 _KERNEL_CLAMP_BUDGET_FRAC = 0.5
 
 
-def _try_native_kernel_clamped(model, lb, ub, n_vars, t_start, time_limit, outer_deadline, rerun):
+def _try_native_kernel_clamped(
+    model, lb, ub, n_vars, t_start, time_limit, outer_deadline, rerun, discard=None
+):
     """Run the kernel on the clamped box and keep it only under the slab cover (#2422).
 
     ``rerun(lb_c, ub_c, time_limit)`` is :func:`_try_native_spatial_kernel` on the
@@ -3389,6 +3391,13 @@ def _try_native_kernel_clamped(model, lb, ub, n_vars, t_start, time_limit, outer
     ``infeasible``): it spends at most :data:`_KERNEL_CLAMP_BUDGET_FRAC` of the
     remaining budget, so an uncertified exit would stop the solve early. Otherwise
     ``None`` (the caller runs the Python path on the rest of the budget).
+
+    #2421: a discarded run's incumbent is a point of the clamped box, hence of the
+    original box, so it is not thrown away: when ``discard`` is a dict and the run
+    holds a finite incumbent, ``discard["x"]`` receives its point (``{name: value}``)
+    for the caller to hand to the Python tree as a warm start, which re-verifies it
+    against the model before it may seed anything. Primal only: as an incumbent
+    it can tighten the tree's cutoff, never loosen a bound.
     """
     from discopt._relax.clamp_slabs import (
         clamped_box,
@@ -3397,7 +3406,6 @@ def _try_native_kernel_clamped(model, lb, ub, n_vars, t_start, time_limit, outer
         slab_floor,
     )
     from discopt._relax.spatial_producer import build_spatial_kernel_spec
-    from discopt.modeling.core import objective_sense_sign
 
     lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
     ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
@@ -3433,6 +3441,20 @@ def _try_native_kernel_clamped(model, lb, ub, n_vars, t_start, time_limit, outer
     if res is None:
         KERNEL_CLAMP_SLAB_STATS["kernel_none"] += 1
         return None
+    accepted = _clamped_run_accepted(model, res, floor)
+    if accepted is None and discard is not None:
+        obj = getattr(res, "objective", None)
+        if res.x is not None and obj is not None and math.isfinite(float(obj)):
+            discard["x"] = dict(res.x)
+            KERNEL_CLAMP_SLAB_STATS["incumbent_handed_on"] += 1
+    return accepted
+
+
+def _clamped_run_accepted(model, res, floor):
+    """The #2422 acceptance rule on a finished clamped run: ``res`` when it
+    certifies and every slab floor is ``>=`` its dual bound, else ``None``."""
+    from discopt.modeling.core import objective_sense_sign
+
     if res.status not in ("optimal", "infeasible"):
         KERNEL_CLAMP_SLAB_STATS["kernel_uncertified"] += 1
         return None
@@ -3475,6 +3497,10 @@ def _try_native_spatial_kernel(
     # factorable lift, so every point the kernel reports or seeds is verified
     # against the problem the caller posed and not only against the lift.
     source=None,
+    # #2421: a dict the #2422 clamp cover fills with ``{"x": point}`` when it
+    # discards a clamped kernel run that holds an incumbent (see
+    # ``_try_native_kernel_clamped``); the caller hands it to the Python tree.
+    clamp_discard: Optional[dict] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -3565,7 +3591,15 @@ def _try_native_spatial_kernel(
                 )
 
             return _try_native_kernel_clamped(
-                model, lb, ub, n_vars, t_start, time_limit, outer_deadline, _rerun
+                model,
+                lb,
+                ub,
+                n_vars,
+                t_start,
+                time_limit,
+                outer_deadline,
+                _rerun,
+                discard=clamp_discard,
             )
         return None  # model outside the covered subset -> Python path
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
@@ -20754,6 +20788,7 @@ def solve_model(
         return _native_kernel_covers(model, lb, ub, n_vars)
 
     _warn_native_kernel_bypassed(_native_bypass, covers=_bypass_coverage)
+    _kernel_clamp_discard: dict = {}
     if not _native_budget_spent and not _native_bypass:
         # #1990: a model whose only kernel-blocking terms are products of three or
         # more variables goes to the kernel as its bilinear-chain split.
@@ -20799,6 +20834,7 @@ def solve_model(
             psd_cuts=psd_cuts,
             abs_gap_tolerance=abs_gap_tolerance,
             source=_ks_source,
+            clamp_discard=_kernel_clamp_discard,
         )
         if _native_result is not None and _ks_split:
             # The split's aux columns are not ``model``'s: report ``model``'s columns.
@@ -20813,6 +20849,19 @@ def solve_model(
                 "native-spatial: discopt Rust spatial branch-and-bound kernel"
             )
         return _native_result
+    # #2421: a clamped kernel run the #2422 cover discarded may still hold an
+    # incumbent (a point of the clamped box, so of the original box). Hand it to
+    # the Python tree as a warm start when the caller gave none; the warm-start
+    # block below completes it to this model's columns and re-checks feasibility
+    # before injecting it. Primal only: it can tighten a cutoff, never loosen a bound.
+    _kc_x = _kernel_clamp_discard.get("x") if _kernel_clamp_discard else None
+    if initial_point is None and _kc_x is not None:
+        try:
+            initial_point = np.concatenate(
+                [np.ravel(np.asarray(_kc_x[v.name], dtype=np.float64)) for v in model._variables]
+            )
+        except KeyError:
+            initial_point = None
     # #1614: everything past this point is the Python spatial tree.
     _declare_route(
         "spatial-bb: discopt spatial branch and bound (Python tree"

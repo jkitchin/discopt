@@ -87,11 +87,11 @@ def test_slab_floor_values():
     assert stats["slab_unprovable"] == 1
 
 
-def _fake_kernel(status: str, bound, seen=None):
+def _fake_kernel(status: str, bound, seen=None, x=None, objective=None):
     def run(lb_c, ub_c, time_limit):
         if seen is not None:
             seen.append((np.array(lb_c), np.array(ub_c), time_limit))
-        return SimpleNamespace(status=status, bound=bound)
+        return SimpleNamespace(status=status, bound=bound, x=x, objective=objective)
 
     return run
 
@@ -114,6 +114,39 @@ def test_acceptance_rule(status, bound, accepted):
     assert (res is not None) == accepted
     assert S.KERNEL_CLAMP_SLAB_STATS["accepted"] == int(accepted)
     assert S.KERNEL_CLAMP_SLAB_STATS["slab_lp"] == 1
+
+
+@pytest.mark.parametrize(
+    "status,bound,objective,handed_on",
+    [
+        ("time_limit", 5e5, 3.0, True),  # discarded, holds an incumbent: hand it on
+        ("time_limit", 5e5, None, False),  # discarded, no incumbent
+        ("optimal", 0.0, 0.0, False),  # accepted: the run is the result
+    ],
+)
+def test_discarded_run_hands_its_incumbent_on(status, bound, objective, handed_on):
+    """#2421: a clamped run the cover discards keeps its incumbent for the Python
+    tree (a point of the clamped box is a point of the original box)."""
+    m = _model(0.0)
+    lb, ub = np.array([0.0, 1.0]), np.array([INF, 2.0])
+    x = {"x": 1.5, "y": 1.0} if objective is not None else None
+    discard: dict = {}
+    S.KERNEL_CLAMP_SLAB_STATS.clear()
+    S._try_native_kernel_clamped(
+        m,
+        lb,
+        ub,
+        2,
+        0.0,
+        INF,
+        None,
+        _fake_kernel(status, bound, x=x, objective=objective),
+        discard=discard,
+    )
+    assert ("x" in discard) == handed_on
+    assert S.KERNEL_CLAMP_SLAB_STATS["incumbent_handed_on"] == int(handed_on)
+    if handed_on:
+        assert discard["x"] == x
 
 
 def test_clamped_run_box_and_budget():
