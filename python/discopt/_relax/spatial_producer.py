@@ -277,6 +277,25 @@ def _pinned_monomial_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PINNED_MONOMIAL", default=False)
 
 
+def _linform_square_enabled() -> bool:
+    """``DISCOPT_KERNEL_LINFORM_SQUARE`` -- route the square of an affine form over
+    SEVERAL original columns (``w = (x0 - x2)**2``, a squared distance) to the
+    kernel as a square ``BlfTerm`` (``blf_square``) instead of declining the model.
+
+    Without it the build's 4 ``_emit_1d`` rows of such a square are claimed by no
+    term, so they fall to the fixed rows, differ between the probe and the real
+    box (their secant slope is ``t_lo + t_hi``), and the producer declines: the
+    kall_* packing family and ex-style squared distances stay on the Python tree.
+    The kernel regenerates the same secant + 3 tangents per box from the form's
+    interval (``mccormick_patch::linform_square_rows``). Default ON since its
+    section 5 panel (127 instances, certified 73 -> 77, none lost; counter note in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=True)
+
+
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
 _LP_INF = 1e20
 
@@ -640,6 +659,33 @@ def build_spatial_kernel_spec(
         if rows is None:
             return None
         _push(2, j, -1, w, 0, coeff, cst, rows)
+    # Squares of a multi-column affine form: a ``BlfTerm`` with ``A == B`` and
+    # ``blf_square = 1``, whose kernel rows are the square's exact 1-D envelope
+    # (``mccormick_patch::linform_square_rows``), not McCormick. Exactly the 4
+    # ``_emit_1d`` rows, each with support inside the form's columns and ``w``; a
+    # lifted model constraint on ``w`` alone (``(x0-x2)**2 <= 4`` -> ``{w} <= 4``)
+    # would make it 5 and decline, the #861 rule the single-column path follows.
+    blf_square: list[int] = [0] * len(blf_w)
+    if _linform_square_enabled():
+        for w, form, cst in rel.linform_square_specs:
+            if int(w) in claimed_aux:
+                continue
+            items = sorted((int(k), float(v)) for k, v in form.items())
+            rows = _claim(int(w), tuple(k for k, _ in items), 4)
+            if rows is None:
+                return None
+            env_rows.update(rows)
+            claimed_aux.add(int(w))
+            blf_w.append(int(w))
+            blf_square.append(1)
+            for cols, coeffs, ptr, const in (
+                (blf_a_cols, blf_a_coeffs, blf_a_ptr, blf_a_const),
+                (blf_b_cols, blf_b_coeffs, blf_b_ptr, blf_b_const),
+            ):
+                cols.extend(k for k, _ in items)
+                coeffs.extend(v for _, v in items)
+                ptr.append(len(cols))
+                const.append(float(cst))
     for fname, w, var, coeff, cst in rel.univariate_atom_specs:
         if int(w) in claimed_aux:
             continue
@@ -813,6 +859,7 @@ def build_spatial_kernel_spec(
         blf_b_cols=np.asarray(blf_b_cols, dtype=np.int64),
         blf_b_coeffs=np.asarray(blf_b_coeffs, dtype=np.float64),
         blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
+        blf_square=np.asarray(blf_square, dtype=np.int64),
         obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
         # Metadata (stripped before the kernel call): map the kernel's internal
         # minimize-convention value back to model units — model = sign*(internal+off).
