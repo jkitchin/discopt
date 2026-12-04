@@ -950,6 +950,14 @@ thread_local! {
     static FORCE_HIGHS_MIP_SEARCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests hand the HiGHS-design search a root whose own evaluation proved no bound
+    /// (its LP stopped), as on neos-3703351-marne at 20 s (highs-mip-replacement-plan
+    /// 8.29).
+    static FORCE_ROOT_HANDOFF_UNTRUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn highs_mip_search() -> bool {
     if crate::lp::cmir::legacy_defaults() {
         return false;
@@ -8985,12 +8993,31 @@ fn solve_milp_node_search(
                 // The root evaluation's bound (node-local cuts included), when
                 // trusted; HiGHS does not separate the root node again either.
                 let r0 = &outs[0].result;
-                let root_bound =
-                    if r0.lower_bound.is_finite() && r0.lower_bound < INFEAS_SENTINEL - 1.0 {
-                        r0.lower_bound
-                    } else {
-                        f64::NEG_INFINITY
-                    };
+                // Tests model a root node evaluation whose LP stopped: no bound from it.
+                #[cfg(test)]
+                let r0_untrusted = FORCE_ROOT_HANDOFF_UNTRUSTED.with(|f| f.get());
+                #[cfg(not(test))]
+                let r0_untrusted = false;
+                let root_bound = if !r0_untrusted
+                    && r0.lower_bound.is_finite()
+                    && r0.lower_bound < INFEAS_SENTINEL - 1.0
+                {
+                    r0.lower_bound
+                } else {
+                    f64::NEG_INFINITY
+                };
+                // The tree's global bound already holds every proved root floor: the
+                // root cut rounds' NS bounds (`seed_root_bound`) and the root node's own.
+                // Without it a root node whose LP hit the deadline handed the search
+                // `-inf`, and the result reported no bound although one was proved:
+                // neos-3703351-marne at 20 s seeded 317,056.2104 (its optimum) at
+                // 0.68 s and returned `bound None` (highs-mip-replacement-plan 8.29).
+                let tree_bound = tm.stats().global_lower_bound;
+                let root_bound = if tree_bound.is_finite() && tree_bound < INFEAS_SENTINEL - 1.0 {
+                    root_bound.max(tree_bound)
+                } else {
+                    root_bound
+                };
                 // The batched search's sub-MIP heuristics (RENS without an incumbent,
                 // RINS with one; the HiGHS RENS variant when its base exists), on the
                 // same schedule: due every SUB_MIP_BATCH_STRIDE * 64 nodes, backing
@@ -19630,6 +19657,60 @@ mod root_cut_budget_tests {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
+    }
+
+    /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
+    /// root node's own evaluation yields none (its LP stopped by the deadline). Before,
+    /// the HiGHS-design search took its root bound from that evaluation alone and a
+    /// solve stopped there reported `-inf` (neos-3703351-marne: `bound None` at 20 s with
+    /// its optimum proved at 0.68 s).
+    #[test]
+    fn a_seeded_root_bound_survives_an_untrusted_root_evaluation() {
+        let (sp, m, ns, c, b, l, u) = knapsack(200);
+        let n = l.len();
+        // One cut round and few cuts, so the root does not close the knapsack and the
+        // search has a tree to run.
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.cut_rounds = 1;
+            o.root_cuts = 2;
+            o.heuristics = false;
+            o.node_propagation = true; // the HiGHS-design search route requires it
+            o.gmi_cuts = false;
+            o.presolve = false;
+            o
+        };
+        FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &base());
+        assert_eq!(full.status, MilpStatus::Optimal);
+        assert!(
+            full.nodes > 1,
+            "the root closed the instance; the search never ran"
+        );
+        let opt = full.obj;
+        // The root node evaluation proves no bound and every node LP of the search stops
+        // at once, so the result's bound is exactly the root bound the search was handed.
+        let mut o = base();
+        o.max_nodes = 20;
+        FORCE_ROOT_HANDOFF_UNTRUSTED.with(|f| f.set(true));
+        highs_env::NODE_LP_STOPS.with(|f| f.set(true));
+        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        highs_env::NODE_LP_STOPS.with(|f| f.set(false));
+        FORCE_ROOT_HANDOFF_UNTRUSTED.with(|f| f.set(false));
+        FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+        assert!(
+            r.bound.is_finite(),
+            "the root cut rounds proved a bound and the result dropped it: {:?} ({:?})",
+            r.bound,
+            r.status
+        );
+        // Soundness: never above the optimum (minimize).
+        assert!(
+            r.bound <= opt + 1e-9 * (1.0 + opt.abs()),
+            "bound {} above optimum {}",
+            r.bound,
+            opt
+        );
     }
 
     /// The budget really gates the separation phase, and gating it is visible.

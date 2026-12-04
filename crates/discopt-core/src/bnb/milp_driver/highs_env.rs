@@ -65,6 +65,10 @@ thread_local! {
     /// ([`node_iter_limit_enabled`]'s regression test).
     pub(super) static NODE_MAX_ITER: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Every node LP of the search stops at once (`max_iter = 0`), as when the
+    /// deadline falls on the search's first node (neos-3703351-marne at 20 s,
+    /// highs-mip-replacement-plan 8.29).
+    pub(super) static NODE_LP_STOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Limits and tolerances for [`run`].
@@ -2130,6 +2134,23 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // Before the reference-point check: a symmetric copy of the point may be
         // what this node keeps.
         self.sym_dynamic(node);
+        #[cfg(test)]
+        let stalled = NODE_LP_STOPS.with(|f| f.get()).then(|| {
+            let mut o = self.ctx.simplex.clone();
+            o.max_iter = 0;
+            o
+        });
+        #[cfg(test)]
+        let ctx = make_ctx(
+            self.ctx,
+            &self.lp,
+            if stalled.is_some() {
+                &stalled
+            } else {
+                &self.node_simplex
+            },
+        );
+        #[cfg(not(test))]
         let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
         #[cfg(test)]
         NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
