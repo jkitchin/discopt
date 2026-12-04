@@ -234,8 +234,15 @@ def build_spatial_kernel_spec(
     from discopt._relax.incremental_mccormick import row_support_within
     from discopt._relax.model_utils import flat_variable_bounds
     from discopt._relax.uniform_relax import RelaxationBuildAborted, build_uniform_relaxation
-    from discopt.modeling.core import VarType
+    from discopt.modeling.core import Constraint, VarType
     from discopt.solver_tuning import current as _tuning
+
+    # The kernel enforces algebraic rows only. An SOS, indicator, disjunctive or
+    # logical constraint has no ``body``: the relaxation build used to raise
+    # ``AttributeError`` on it (water3, waters, watersbp at declared bounds), and
+    # dropping it instead would certify points that violate it. Decline (#2421).
+    if any(not isinstance(c, Constraint) for c in model._constraints):
+        return None
 
     # Columns 0..n_orig-1 of the relaxation are the model's variables flattened in
     # C order, one per scalar ELEMENT. Without the flag a model with any array
