@@ -2863,6 +2863,57 @@ def _kernel_seed_ils_enabled() -> bool:
 #: (``"found"``) -- the probe counter (CLAUDE.md section 6).
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2421: the seed's root probe -- ``probed`` (the root node ran), ``root_infeasible``
+#: (the seed was skipped and the model handed to the Python tree), ``early_stop``
+#: (a verified candidate closed the gap to the root bound before the seed's
+#: deadline). The probe counter (CLAUDE.md section 6).
+KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
+
+
+def _kernel_seed_root_probe_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_ROOT_PROBE`` (#2421) -- run the kernel's root node once,
+    unseeded, before the seed phase, and use its verdict to cut the seed short.
+
+    The seed phase has a fixed 12 s budget (``_NATIVE_SEED_HEURISTIC_S``) that its
+    pure-continuous multistart spends in full whatever it has found. Measured: on
+    otpop the first candidate (0.10 s) is already optimal and the multistart ran
+    11.9 s more, then the kernel certified at node 1 (Python tree 1.8 s, kernel
+    route 13.7 s); on ex7_3_6 the multistart ran 11.4 s on a model with no feasible
+    point, then the kernel's root LP was infeasible in 0.0 s and the route handed
+    the model to the Python tree anyway (7.0 s vs 19.1 s). Under the flag:
+
+    * a root LP proven infeasible skips the seed and returns to the Python tree at
+      once -- the same hand-off as before, without the seed;
+    * otherwise the seed stops at the first verified candidate within the kernel's
+      acceptance gap (:func:`_kernel_cutoff_slack`) of the root bound.
+
+    Neither changes what a certificate rests on: the probe is one node of the same
+    LP the full solve starts from, an infeasible kernel exit was never accepted, and
+    a seed is only an upper bound. It does change which seed the full solve gets
+    (at most one gap away), so it is bound-changing in the CLAUDE.md section-5
+    sense: default OFF until its panel; row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_ROOT_PROBE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _kernel_root_probe(spec: dict, outer_deadline: Optional[float]) -> Optional[dict]:
+    """One unseeded node of the kernel over ``spec`` (#2421), or ``None`` when the
+    solve has no time left. No hooks: the result is a verdict on the root LP only.
+    Bounded deterministically (one node, the simplex's own iteration cap), so it
+    takes the solve's remaining time as its limit, like :func:`_kernel_root_undecided`."""
+    from discopt import _rust
+
+    remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
+    if remaining is not None and remaining <= 0.0:
+        return None
+    with _timing.charge("rust"):
+        return _rust.solve_spatial_tree_py(**spec, max_nodes=1, time_limit_s=remaining)
+
 
 def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=None):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
@@ -3079,7 +3130,16 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=
 
 
 def _native_kernel_seed(
-    model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None, nlp_options=None
+    model,
+    lb,
+    ub,
+    sign,
+    off,
+    n_orig,
+    outer_deadline=None,
+    source=None,
+    nlp_options=None,
+    stop_at=None,
 ):
     """Return ``(internal_value, point)`` — a genuinely-attained incumbent to seed the
     native solve (``internal_value`` in kernel-internal minimize units, ``point`` the
@@ -3097,7 +3157,11 @@ def _native_kernel_seed(
     solve proves optimality without ever improving on (and thus re-recording) the seed.
     A verified feasible objective is only ever an *upper bound*: seeding it can prune and
     cutoff-propagate but can never loosen a bound or invent an incumbent, so an
-    unverifiable candidate is simply dropped and the full solve runs unseeded."""
+    unverifiable candidate is simply dropped and the full solve runs unseeded.
+
+    ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, slack)``
+    in internal units, ``slack`` a function of the incumbent; the first verified
+    candidate within ``slack(best)`` of the kernel's root bound ends the search."""
     # Absolute perf_counter() deadline, so the absolute form (_role2_deadline), not
     # _role2_horizon, whose deterministic value is a *duration* (#2091).
     deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
@@ -3107,9 +3171,10 @@ def _native_kernel_seed(
         return None, None
     best_internal: Optional[float] = None
     best_point = None
-    for x_cand in _native_kernel_seed_candidates(
+    candidates = _native_kernel_seed_candidates(
         model, lb, ub, n_orig, deadline, nlp_options=nlp_options
-    ):
+    )
+    for x_cand in candidates:
         if x_cand.shape[0] < n_orig:
             continue
         point = x_cand[:n_orig].copy()
@@ -3122,6 +3187,10 @@ def _native_kernel_seed(
         if best_internal is None or internal < best_internal:
             best_internal = internal
             best_point = point
+        if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
+            KERNEL_SEED_PROBE_STATS["early_stop"] += 1
+            candidates.close()
+            break
     if best_internal is None:
         return None, None
     return best_internal, best_point
@@ -3473,6 +3542,31 @@ def _try_native_spatial_kernel(
     off = float(meta["meta_obj_offset"])
     n_orig = int(spec["n_orig"])
 
+    # #2421: the root node first, so the seed can stop once it has closed the gap
+    # (or never start on a root LP that is infeasible).
+    _seed_stop_at = None
+    if _kernel_seed_root_probe_enabled():
+        _t_phase = time.perf_counter()
+        _probe = _kernel_root_probe(spec, outer_deadline)
+        _native_rust_s += time.perf_counter() - _t_phase
+        if _probe is not None:
+            KERNEL_SEED_PROBE_STATS["probed"] += 1
+            if _probe.get("status") == "infeasible":
+                # The same hand-off as an infeasible full solve below, without the
+                # seed: the kernel's infeasible exit is not accepted.
+                KERNEL_SEED_PROBE_STATS["root_infeasible"] += 1
+                logger.info(
+                    "native spatial kernel: root LP infeasible; seed skipped, solving on "
+                    "the Python path"
+                )
+                return None
+            _rb = _probe.get("root_bound")
+            if _rb is not None and math.isfinite(float(_rb)):
+                _seed_stop_at = (
+                    float(_rb),
+                    lambda inc: _kernel_cutoff_slack(inc, off, gap_tolerance, abs_gap_tolerance),
+                )
+
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
     initial_incumbent, seed_point = _native_kernel_seed(
@@ -3485,6 +3579,7 @@ def _try_native_spatial_kernel(
         outer_deadline,
         source=source,
         nlp_options=nlp_options,
+        stop_at=_seed_stop_at,
     )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
