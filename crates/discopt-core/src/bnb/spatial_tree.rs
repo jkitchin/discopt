@@ -1941,9 +1941,17 @@ pub fn solve_spatial_tree_observed(
         // branch's `floor + 0.5`, and a spatial point the reading happened to split
         // properly) is left exactly as it was.
         let pick = pick.map(|(c, at)| {
+            if !spec.integrality[c] {
+                return (c, at);
+            }
+            // Reason over the integers in the box: propagation can leave an
+            // integer column at a fractional bound (lo = 4e-7 on a binary), and
+            // `lo.ceil()` there would name a split whose only child is the parent.
+            let li = (lo[c] - 1e-12).ceil();
+            let ui = (hi[c] + 1e-12).floor();
             let f_old = (at - 0.5).floor();
-            if spec.integrality[c] && !(f_old >= lo[c] - 1e-12 && hi[c] >= f_old + 1.0 - 1e-12) {
-                let f = at.floor().min(hi[c].floor() - 1.0).max(lo[c].ceil());
+            if ui >= li + 1.0 && !(f_old >= li && f_old + 1.0 <= ui) {
+                let f = at.floor().min(ui - 1.0).max(li);
                 (c, f + 0.5)
             } else {
                 (c, at)
