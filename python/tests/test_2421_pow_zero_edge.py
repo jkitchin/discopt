@@ -33,6 +33,8 @@ def _flags_off(monkeypatch):
     # Default ON since the section-5 panel; each test sets the arm.
     for f in (EDGE, UNI, "DISCOPT_KERNEL_ODD_POW_HULL", "DISCOPT_KERNEL_SUBBOX_PROBE"):
         monkeypatch.setenv(f, "0")
+    # ``DISCOPT_KERNEL_POLE_AUX`` (section 123.7) admits the zero-edge box on its own.
+    monkeypatch.setenv("DISCOPT_KERNEL_POLE_AUX", "0")
 
 
 def test_pow_zero_edge_default_on(monkeypatch):

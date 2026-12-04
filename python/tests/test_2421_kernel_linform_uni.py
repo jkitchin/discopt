@@ -37,6 +37,9 @@ def _flags_off(monkeypatch):
     # The flags are default ON since their section-5 panel; each test sets the arm.
     for f in FLAGS:
         monkeypatch.setenv(f, "0")
+    # ``DISCOPT_KERNEL_POLE_AUX`` (section 123.7) admits a probe box that crosses a
+    # domain edge on its own (held slots); off, so each arm here is its flag alone.
+    monkeypatch.setenv("DISCOPT_KERNEL_POLE_AUX", "0")
 
 
 def test_flags_default_on(monkeypatch):

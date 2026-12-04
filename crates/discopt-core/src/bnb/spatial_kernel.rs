@@ -389,6 +389,28 @@ pub fn assemble_global_rows_lp(
     assemble_lp_rows(spec, lo, hi, cuts, false)
 }
 
+/// The LP layer's `1e20` sentinel, read as an open bound.
+const LP_SENTINEL: f64 = 1e20;
+
+/// `(lo, hi)` with every `|bound| >= 1e20` replaced by the matching infinity.
+pub(crate) fn open_box(lo: &[f64], hi: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let l = lo
+        .iter()
+        .map(|&v| {
+            if v <= -LP_SENTINEL {
+                f64::NEG_INFINITY
+            } else {
+                v
+            }
+        })
+        .collect();
+    let h = hi
+        .iter()
+        .map(|&v| if v >= LP_SENTINEL { f64::INFINITY } else { v })
+        .collect();
+    (l, h)
+}
+
 fn assemble_lp_rows(
     spec: &SpatialKernelSpec,
     lo: &[f64],
@@ -404,6 +426,14 @@ fn assemble_lp_rows(
     // box-derived envelope range (intersection = tighten-only, sound).
     let mut l = lo.to_vec();
     let mut u = hi.to_vec();
+    // Rows and aux bounds are generated over the OPEN box: a `±1e20` sentinel bound
+    // (a #2011 free column, a pole aux) is a real infinity there. Read as a number,
+    // a sentinel scaled by a small coefficient (`1e-3 * r`, `r <= 1e20`) is an
+    // ordinary-looking 1e17 endpoint, and a McCormick row built on it cuts every
+    // point with `|r| > 1e20`. As infinities, every product with an open end is
+    // non-finite and the generators skip the row, as the cold build does.
+    let (lo_open, hi_open) = open_box(lo, hi);
+    let (lo, hi) = (&lo_open[..], &hi_open[..]);
     for t in &spec.terms {
         if let Some((alo, ahi)) = t.aux_bounds(lo, hi) {
             let a = t.aux_col();
@@ -1510,5 +1540,144 @@ mod tests {
             n_checked += 1;
         }
         assert_eq!(n_checked, 2, "both fixtures exercised");
+    }
+
+    /// The pole chain `r = 1/(0.1 + x0 + x1)`, `w = x2 * (1e-3 * r)`, with `r` and `w`
+    /// on the `1e20` sentinel at the root (`DISCOPT_KERNEL_POLE_AUX`). Columns:
+    /// x0, x1 in [-1, 1], x2 in [0.5, 2], r = 3, w = 4.
+    fn pole_chain_spec() -> SpatialKernelSpec {
+        SpatialKernelSpec {
+            n_cols: 5,
+            n_orig: 3,
+            c: vec![0.0, 0.0, 0.0, 0.0, 1.0],
+            integrality: vec![false; 5],
+            global_lo: vec![-1.0, -1.0, 0.5, -1e20, -1e20],
+            global_hi: vec![1.0, 1.0, 2.0, 1e20, 1e20],
+            fixed_rows: vec![],
+            terms: vec![],
+            blf_terms: vec![BlfTerm {
+                a_cols: vec![2],
+                a_coeffs: vec![1.0],
+                a_const: 0.0,
+                b_cols: vec![3],
+                b_coeffs: vec![1e-3],
+                b_const: 0.0,
+                w: 4,
+            }],
+            uni_terms: vec![UniTerm {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, 1.0],
+                cst: 0.1,
+                w: 3,
+                atom: mc::Univariate::Pow(-1.0),
+            }],
+            obbt_candidates: vec![],
+        }
+    }
+
+    /// A sentinel bound scaled by a small coefficient (`1e-3 * r`, `r <= 1e20`) reads
+    /// as a finite 1e17 endpoint; a McCormick row built on it would cut every point
+    /// with `|r| > 1e20`. Over the open box the product's rows are skipped.
+    #[test]
+    fn sentinel_factor_builds_no_mccormick_row() {
+        let spec = pole_chain_spec();
+        let lp = assemble_node_lp(&spec, &spec.global_lo, &spec.global_hi);
+        let (rows_w, _) = lp.sp.col(4);
+        assert!(
+            rows_w.is_empty(),
+            "a row on w was built from the sentinel: {rows_w:?}"
+        );
+        // r's base holds the pole: no envelope row and an open bound either.
+        let (rows_r, _) = lp.sp.col(3);
+        assert!(rows_r.is_empty());
+        assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
+    }
+
+    /// Soundness on sub-boxes with and without the pole: after the node's
+    /// propagation, every node-LP row and column bound holds at true points
+    /// (`r = 1/t`, `w = x2 * 1e-3 * r`), including points next to the pole.
+    #[test]
+    fn pole_chain_rows_hold_at_true_points_on_every_sub_box() {
+        let spec = pole_chain_spec();
+        let mut seed: u64 = 0x2422_2421;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let (mut n_checks, mut n_pole_boxes, mut n_clear_boxes) = (0usize, 0usize, 0usize);
+        for _ in 0..400 {
+            let mut lo = spec.global_lo.clone();
+            let mut hi = spec.global_hi.clone();
+            for j in 0..3 {
+                let (a, b) = (spec.global_lo[j], spec.global_hi[j]);
+                let (p, q) = (a + (b - a) * rnd(), a + (b - a) * rnd());
+                lo[j] = p.min(q);
+                hi[j] = p.max(q).max(p.min(q) + 1e-6);
+            }
+            if !crate::bnb::spatial_propagate::propagate_spec_fixpoint(
+                &spec, &mut lo, &mut hi, None, 20,
+            ) {
+                continue;
+            }
+            let (t_lo, t_hi) = (0.1 + lo[0] + lo[1], 0.1 + hi[0] + hi[1]);
+            if t_lo <= 0.0 && 0.0 <= t_hi {
+                n_pole_boxes += 1;
+            } else {
+                n_clear_boxes += 1;
+            }
+            let lp = assemble_node_lp(&spec, &lo, &hi);
+            for k in 0..60 {
+                let mut x = vec![0.0; 5];
+                for j in 0..3 {
+                    x[j] = lo[j] + (hi[j] - lo[j]) * rnd();
+                }
+                // Every few points, step next to the pole when the box holds it.
+                if k % 5 == 0 && t_lo <= 0.0 && 0.0 <= t_hi {
+                    x[1] = (-0.1 - x[0] + 1e-9 * (rnd() - 0.5)).clamp(lo[1], hi[1]);
+                }
+                let t = 0.1 + x[0] + x[1];
+                if t.abs() < 1e-14 {
+                    continue;
+                }
+                x[3] = 1.0 / t;
+                x[4] = x[2] * 1e-3 * x[3];
+                for j in 0..5 {
+                    let tol = 1e-9 * (1.0 + x[j].abs());
+                    assert!(
+                        lp.l[j] - tol <= x[j] && x[j] <= lp.u[j] + tol,
+                        "column {j} bound [{}, {}] excludes the true value {}",
+                        lp.l[j],
+                        lp.u[j],
+                        x[j]
+                    );
+                }
+                let mut act = vec![0.0; lp.m];
+                let mut mag = vec![0.0; lp.m];
+                for j in 0..5 {
+                    let (rows, vals) = lp.sp.col(j);
+                    for (&r, &v) in rows.iter().zip(vals.iter()) {
+                        act[r] += v * x[j];
+                        mag[r] += (v * x[j]).abs();
+                    }
+                }
+                for r in 0..lp.m {
+                    let tol = 1e-9 * (1.0 + lp.b[r].abs() + mag[r]);
+                    assert!(
+                        act[r] <= lp.b[r] + tol,
+                        "row {r} cuts a true point: {} > {} at {x:?}, box {lo:?}..{hi:?}",
+                        act[r],
+                        lp.b[r]
+                    );
+                }
+                n_checks += 1;
+            }
+        }
+        assert!(n_checks > 1000, "only {n_checks} checks ran");
+        assert!(
+            n_pole_boxes > 20 && n_clear_boxes > 20,
+            "{n_pole_boxes} / {n_clear_boxes}"
+        );
     }
 }

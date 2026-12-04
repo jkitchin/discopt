@@ -16625,7 +16625,7 @@ pole, branching on the operand's columns) is the general fix. All five instances
 checked are uncertified on the Python tree at 60 s (ex8_4_5 bound 4.8e-5 against
 3.07e-4; ex8_4_6 0 against 1.1e-3; ex8_6_1 -45 against -28.4; like and mhw4d no
 bound), so the class has room to gain, but no experiment yet shows that the kernel
-would close those gaps.
+would close those gaps. (Built in section 123.7: ex8_4_5 now certifies; the others are blocked elsewhere.)
 
 ### 123.6 Trilinear products reach the native kernel; no target changes route yet (2026-12-04)
 
@@ -16688,3 +16688,89 @@ the seed trial on kport40). `=0` restores the decline. Not pursued here, for the
 session: `multilinear_map` (arity >= 4) is lowered by the same `_fold_product` chain,
 so its decline is likely metadata too (bchoco06-08, nvs09, hmittelman, ex7_3_6,
 autocorr_*, hadamard_* record one). That needs its own entry check.
+
+### 123.7 Lifted columns at a pole reach the native kernel; ex8_4_5 certifies (2026-12-04)
+
+**Question.** Section 123.5 left the pole group: the producer declines a model with
+a lifted column whose real-box bound is infinite because its operand box holds a pole.
+Can the kernel do what the Python tree does (an open aux, no rows while the operand box
+holds the pole, rows once branching moves it off)?
+
+**Entry experiment.** On ex8_4_5 with the denominators pinned positive (a sub-box,
+col3 >= 0.1), the kernel certified in 2.3 s against 14.2 s on the Python tree, so the
+kernel closes the gap once the rows exist. With a first version of the flag on the
+full box, ex8_4_5 was admitted (16 sentinel columns) and certified on the kernel in
+5.2 s (bound 3.06486e-4 <= bestdual 3.074847e-4); flag off it was uncertified at
+60 s, bound 5.77e-5.
+
+**Implementation** (`DISCOPT_KERNEL_POLE_AUX`):
+- `uniform_relax`: under `keep_pole_shape`, an `_emit_1d` atom whose operand box
+  holds a pole emits no row but holds its 4 slots (`_Builder.hold_pole_slots`), and the
+  caller records it as a `UniTerm` (`held_pole_at`), so the probe and real builds keep
+  one row shape and the kernel owns the atom. A curvature-free box is held only at a
+  real pole (`t**p`, `p < 0`, over a base straddling 0: `_emit_1d(pole=)`, passed by
+  `_build_power` and `_factor_value`) or an open base. `log`/`sqrt` whose operand
+  crosses the domain edge hold and record in `_build_call`.
+- `spatial_producer`: such a column is admitted when it is a claimed term output and
+  every real-box row is finite; it carries the `1e20` sentinel. `_uni_root_ok` admits
+  a root base that reaches the pole or the domain edge.
+- `spatial_kernel.rs` `assemble_lp_rows`: `open_box` reads `|v| >= 1e20` as an infinite
+  bound before the envelope generators run. Without it, a McCormick row over a
+  sentinel factor has finite-looking coefficients (the CLAUDE.md `INF` trap): the
+  Rust test `sentinel_factor_builds_no_mccormick_row` builds 4 such rows on the old
+  code. `univariate_form_rows` already emits nothing at a non-finite endpoint or an
+  undefined curvature.
+
+**Three defects found on the way and fixed.** The first two before the panel:
+1. An odd power over a straddling base held 4 slots and then took its two-piece hull
+   (2 rows + 2 placeholders): 8 slots per atom, ex8_6_1 real build 1350 rows against
+   the probe's 1170. The hold now fires only at a pole.
+2. The first hold fired on *any* curvature-free box (a straddling `sin`, a fractional
+   power below 0). It recorded the atom, and the root check then declined it, where
+   the legacy build left a bounded interval floor: deb10, ex14_1_4, mathopt4 and prob10
+   lost admission in the first scan. Restricting the hold to a real pole or an open
+   base restored all four.
+3. After the panel, with the default ON, smoke's
+   `test_negative_power_of_lifted_sum_solves` (`(x + y)**-0.5 <= z`, optimum next to
+   the pole) hit `node_limit` at 100,000 nodes, bound 0.987 against 1. The Rust aux
+   enclosure `affine_pow_aux_bounds` returned `(-inf, inf)` for any negative power of
+   a base box holding 0, so a node box at the corner left `w` unbounded below at every
+   depth and was never pruned. It now gives the one-sided enclosure
+   (`neg_pow_pole_bounds`: `[t_hi**p, +inf)` on `[0, t_hi]`, the `_neg_pow_touching_zero`
+   rule, and for a non-integer `p` over any box reaching `t <= 0`, since `t**p` is real
+   only for `t > 0`): 0.37 s, optimal. Rust test
+   `neg_pow_pole_bounds_contain_every_true_point` (over 10,000 true points on 36 boxes).
+   The change reaches only pole-admitted models (a straddling negative power declined
+   at the root before), so the panel was re-run on the 8 newly admitted instances x 2
+   reps: 0 problem rows, 32 feasibility checks, certified 6 -> 8 (ex8_4_5 both reps),
+   none lost, the same rows as before.
+
+**Measured.** Build-only scan, 484 instances (the in-repo corpus and MINLPLib), 233
+reach the producer: 8 newly admitted (ex1224, nvs09, st_e29, ex8_4_5, ex8_4_6;
+ex8_6_1, least, shiporig on the clamped open box), 0 lost. Panel
+(`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_POLE_AUX`, in-repo corpus plus the
+8, 79 instances x 2 reps, 20 s, jobs 2, load 2.7-6.7): 0 problem rows, 284 incumbent
+feasibility checks, certified 114 -> 116, none lost.
+
+| instance | ON vs OFF (both reps) |
+|---|---|
+| ex8_4_5 | certifies on the kernel, 4.9 s; OFF uncertified at 20 s (bound 1.4e-5) |
+| ex8_4_6 | kernel, bound stays at 0 (OFF 0); uncertified both arms |
+| ex8_6_1 | clamped spec builds, but the #2422 slab cover cannot accept: the slab floor can never beat the root floor (-45, the sum of the pair-energy minima). Python tree, unchanged |
+| least, shiporig | admitted at build, unchanged at 20 s |
+| nvs09 | kernel, 1 node, 10.4 s against 5.6 s: 9.7 s is the kernel seed's sub-NLP integer enumeration (431 sub-NLPs) |
+| ex1224, st_e29 | kernel, 1.5-2.0 s against 0.8-1.0 s, the same seed cost |
+
+SGM(wall+1) over the 114 rows certified in both arms 1.019 (sd 0.104); total wall
+1065 -> 1044 s. **Graduated default ON** (measurably helpful: a certificate gained on
+both reps, no certificate lost, no broad regression). `=0` restores the decline.
+
+**Not fixed here.** like, ex8_5_3 and ex8_5_4 decline at `_bound_usable`: the cost
+sits on a pole aux (`free_cost` refusal), so the root LP may be unbounded; admitting
+that needs the kernel to treat an unbounded node LP as bound `-inf` and branch, which
+is its own soundness question. wallfix still declines (section 123.5 names its ratio
+terms; not re-traced here). The seed cost on nvs09/ex1224/st_e29 is the kernel seed's
+bracket enumeration over the free integers (`_native_kernel_seed_candidates`): on
+nvs09 it runs 431 sub-NLPs (9.7 s) before a kernel solve that closes at the root in
+0.01 s. Why it does not stop sooner is not yet traced; it applies to any integer
+model on the kernel route, not only to pole models.

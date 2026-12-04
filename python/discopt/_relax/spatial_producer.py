@@ -271,6 +271,20 @@ def _wide_floor_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_WIDE_FLOOR", default=True)
 
 
+def _pole_aux_enabled() -> bool:
+    """``DISCOPT_KERNEL_POLE_AUX`` -- admit a lifted column whose bound is infinite
+    at the real box because its operand reaches a pole (``1/t``, ``log t``,
+    ``sqrt t`` with ``t`` spanning the singularity). The build holds the atom's 4
+    envelope slots and records it as a ``UniTerm``; the kernel emits its rows only on
+    a node box whose operand avoids the pole, and reads the column's ``1e20`` sentinel
+    bound as open. Graduated default ON 2026-12-04 on its section-5 panel
+    (``performance-plan.md`` section 123.7); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_POLE_AUX", default=True)
+
+
 def _bound_usable(milp, wide_floor: bool) -> bool:
     """The relaxation's objective bound is valid, or (``wide_floor``) refused only
     because its finite floor is wide."""
@@ -337,7 +351,13 @@ def _trilinear_enabled() -> bool:
 
 
 def _uni_root_ok(
-    atom: int, p: float, t_lo: float, t_hi: float, singular: bool, odd_hull: bool = False
+    atom: int,
+    p: float,
+    t_lo: float,
+    t_hi: float,
+    singular: bool,
+    odd_hull: bool = False,
+    pole: bool = False,
 ) -> bool:
     """#2421: the root base interval of a ``UniTerm`` on which the kernel emits the
     cold build's rows at every sub-box: finite, inside the atom's domain with a
@@ -348,14 +368,18 @@ def _uni_root_ok(
     unless ``singular_tangent`` re-anchors it in the cold build only."""
     big = 1e15
     if not (np.isfinite(t_lo) and np.isfinite(t_hi)) or max(abs(t_lo), abs(t_hi)) >= big:
-        return False
+        # ``pole``: a base over an open pole aux. The kernel emits no row and keeps
+        # the aux open until a node box makes the base finite.
+        return pole
     eps = 1e-9 * (1.0 + max(abs(t_lo), abs(t_hi)))
     if atom == 1:  # exp: exp(t_hi) must stay below the cold build's _BIG (1e19)
         return t_hi <= 40.0
     if atom == 6:  # p * exp(t), the log-space band
         return p != 0.0 and t_hi <= 40.0 and abs(p) * math.exp(min(t_hi, 40.0)) < big
     if atom in (2, 3, 4, 5):  # log, log10, log2, sqrt
-        return t_lo > eps
+        # ``pole``: a root base that reaches the domain edge is admitted; the kernel
+        # emits no row on a box where ``f`` is not finite at both ends.
+        return pole or t_lo > eps
     if atom in (7, 8):  # sin, cos: one curvature over the whole root box
         from discopt._relax.uniform_relax import _curv_cos, _curv_sin
 
@@ -368,11 +392,11 @@ def _uni_root_ok(
             return True
         if e > 0:  # odd: sign-definite, or the two-piece hull under its flag
             return odd_hull or t_lo >= 0.0 or t_hi <= 0.0
-        return t_lo > eps or t_hi < -eps  # e <= 0: no pole in the box
+        return pole or t_lo > eps or t_hi < -eps  # e <= 0: no pole in the box
     if p < 0.0:
-        return t_lo > eps
+        return pole or t_lo > eps
     if t_lo < 0.0:
-        return False
+        return pole
     if singular and 0.0 < p < 1.0 and t_lo <= eps:
         return False
     return True
@@ -517,6 +541,7 @@ def build_spatial_kernel_spec(
     # #2421: 1-D atoms over an affine form of any columns (``UniTerm``).
     _linform_uni = _real_pow and _linform_uni_enabled()
     _wide_floor = _wide_floor_enabled()
+    _pole_aux = _pole_aux_enabled()
     # #2421: odd powers over a straddling root base (two-piece hull).
     _odd_hull = _real_pow and _odd_pow_hull_enabled()
 
@@ -543,6 +568,7 @@ def build_spatial_kernel_spec(
             abort_deadline=deadline,
             keep_row_shape=_affine_pow,
             keep_tangent_shape=_real_pow,
+            keep_pole_shape=_pole_aux and _real_pow,
             # #2421: a log-space band over a factor whose real-box lower bound is 0
             # is emitted on the positive probe box only (a shape decline). Decide it
             # on the real box in both builds; the kernel then has no band there.
@@ -611,9 +637,14 @@ def build_spatial_kernel_spec(
         # checked below to be no lifted term's factor.
         _real_inf = np.isinf(np.asarray(rel_real.model._bounds, dtype=np.float64)).any(axis=1)
         free_cols: list[int] = []
+        pole_cols: list[int] = []
         if _real_inf.any():
-            if not _free_linear_enabled() or _real_inf[n_orig:].any():
+            if not _free_linear_enabled():
                 return None
+            if _real_inf[n_orig:].any():
+                if not _pole_aux:
+                    return None
+                pole_cols = [n_orig + int(k) for k in np.flatnonzero(_real_inf[n_orig:])]
             free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
 
         # Decline lifted families the Rust kernel does not implement yet. A trilinear
@@ -666,7 +697,9 @@ def build_spatial_kernel_spec(
         for _w, _var, _coeff, _cst, _p in affine_pow_specs:
             ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
             tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
-            if not (np.isfinite(ta) and np.isfinite(tb)) or min(ta, tb) <= 0.0 <= max(ta, tb):
+            if not (np.isfinite(ta) and np.isfinite(tb)):
+                return None
+            if min(ta, tb) <= 0.0 <= max(ta, tb) and not _pole_aux:
                 return None
         # #2421: ``_build_power`` atoms with a real exponent. A negative ``p`` has the
         # pole guard above. A non-integer ``p`` is real only for ``t >= 0``: a root
@@ -685,9 +718,9 @@ def build_spatial_kernel_spec(
                 if not (np.isfinite(ta) and np.isfinite(tb)):
                     return None
                 t_lo, t_hi = min(ta, tb), max(ta, tb)
-                if _p < 0.0 and t_lo <= 0.0 <= t_hi:
+                if _p < 0.0 and t_lo <= 0.0 <= t_hi and not _pole_aux:
                     return None
-                if not float(_p).is_integer() and t_lo < 0.0:
+                if not float(_p).is_integer() and t_lo < 0.0 and not _pole_aux:
                     return None
                 if _singular and 0.0 < _p < 1.0 and t_lo <= 0.0:
                     return None
@@ -1012,6 +1045,14 @@ def build_spatial_kernel_spec(
         _ph_ok = pow_rows | odd_mono_rows | fixed_base_rows
         if any(int(r) not in _ph_ok for r in getattr(rel_real, "tangent_placeholder_rows", ())):
             return None
+        if pole_cols:
+            # A lifted column unbounded at the real box: only the output of a term the
+            # kernel regenerates per node box, so its bound is recomputed (and finite
+            # once the operand box avoids the pole) at every node.
+            if any(k not in claimed_aux for k in pole_cols):
+                return None
+            if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
+                return None
         if free_cols:
             # #2011: only purely linear free columns. A free factor of any lifted term
             # (or an infinite coefficient the real-box build derived from its bound)
@@ -1103,12 +1144,12 @@ def build_spatial_kernel_spec(
         # #2011: an admitted free column carries the LP layer's sentinel, never ``inf``.
         # Under the flag, any other non-finite original bound was not checked above, so
         # it declines (with the flag off this is the legacy path).
+        _admitted = set(free_cols) | set(pole_cols)
         if free_cols or _free_linear_enabled():
-            _admitted = set(free_cols)
             for col in np.flatnonzero(~(np.isfinite(global_lo) & np.isfinite(global_hi))):
                 if int(col) not in _admitted:
                     return None
-        for k in free_cols:
+        for k in [*free_cols, *pole_cols]:
             if not np.isfinite(global_lo[k]):
                 global_lo[k] = -_LP_INF
             if not np.isfinite(global_hi[k]):
@@ -1128,7 +1169,7 @@ def build_spatial_kernel_spec(
                     t_lo += a * (lo_c if a >= 0.0 else hi_c)
                     t_hi += a * (hi_c if a >= 0.0 else lo_c)
                 atom, p = int(uni_meta[4 * t + 1]), float(uni_meta[4 * t + 2])
-                if not _uni_root_ok(atom, p, t_lo, t_hi, _singular, _odd_hull):
+                if not _uni_root_ok(atom, p, t_lo, t_hi, _singular, _odd_hull, _pole_aux):
                     return None
         if len(tpexp) != len(tk):
             # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a

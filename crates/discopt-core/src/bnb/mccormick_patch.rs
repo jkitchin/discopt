@@ -998,10 +998,69 @@ pub fn univariate_rows(
     Some([secant, tangent(t_lo), tangent(mid), tangent(t_hi)])
 }
 
+/// The enclosure of `t**p` (`p < 0`) over a base box `[t_lo, t_hi]` that contains
+/// the pole `t = 0`: one-sided where the function is monotone on each side, as
+/// `uniform_relax._neg_pow_touching_zero` (#1979) gives it for a box with 0 as one
+/// closed edge. The finite end is rounded outward.
+/// - non-integer `p`: `t**p` is real only for `t > 0`, so over the domain the image
+///   is `[t_hi**p, +inf)` when `t_hi > 0` (a point with `t <= 0` is infeasible). This
+///   also covers an outward-rounded `t_lo = -tiny` from [`affine_form_interval`].
+/// - integer `p`: `[t_hi**p, +inf)` on `[0, t_hi]`; on `[t_lo, 0]` `[t_lo**p, +inf)`
+///   (even) or `(-inf, t_lo**p]` (odd); straddling, `[max(|t_lo|, t_hi)**p, +inf)`
+///   for an even `p` (`|t|**p` decreases in `|t|`) and open for an odd one.
+///
+/// `DISCOPT_KERNEL_POLE_AUX` (#2421, `performance-plan.md` section 123.7): without a
+/// lower bound here, a node box whose operand still reaches the pole keeps the aux
+/// unbounded at every depth and is never pruned (a 100,000-node spin on
+/// `(x + y)**-0.5 <= z` with the optimum next to the pole).
+fn neg_pow_pole_bounds(t_lo: f64, t_hi: f64, p: f64, is_int: bool) -> (f64, f64) {
+    let open = (f64::NEG_INFINITY, f64::INFINITY);
+    let down = |v: f64| {
+        if v.is_finite() {
+            widen(v, v).0
+        } else {
+            f64::NAN
+        }
+    };
+    let up = |v: f64| {
+        if v.is_finite() {
+            widen(v, v).1
+        } else {
+            f64::NAN
+        }
+    };
+    let (lo, hi) = if !is_int {
+        if t_hi > 0.0 {
+            (down(t_hi.powf(p)).max(0.0), f64::INFINITY)
+        } else {
+            return open;
+        }
+    } else {
+        let even = (p % 2.0) == 0.0;
+        if t_lo == 0.0 && t_hi > 0.0 {
+            (down(t_hi.powf(p)), f64::INFINITY)
+        } else if t_hi == 0.0 && t_lo < 0.0 {
+            if even {
+                (down(t_lo.powf(p)), f64::INFINITY)
+            } else {
+                (f64::NEG_INFINITY, up(t_lo.powf(p)))
+            }
+        } else if even && t_lo < 0.0 && t_hi > 0.0 {
+            (down((-t_lo).max(t_hi).powf(p)), f64::INFINITY)
+        } else {
+            return open;
+        }
+    };
+    if lo.is_nan() || hi.is_nan() {
+        return open;
+    }
+    (lo, hi)
+}
+
 /// #2142: aux bounds of `w = (coeff*x + cst)^p` over `x in [x_lo, x_hi]`, mirroring
-/// `_pow_bounds` (the interval power, outward-widened). `(-inf, inf)` for a negative
-/// power of a box that holds 0: the producer declines such a root box, and
-/// branching only shrinks the box, so the kernel never meets one.
+/// `_pow_bounds` (the interval power, outward-widened). A negative power of a box
+/// that holds 0 is one-sided where that is sound ([`neg_pow_pole_bounds`]); the
+/// producer admits such a box only under `DISCOPT_KERNEL_POLE_AUX`.
 ///
 /// #2421: a non-integer `p` is real only on `t >= 0`, where `t^p` is monotone, so
 /// the range is the image of the base-box endpoints. A box reaching `t < 0` is open
@@ -1015,10 +1074,10 @@ pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: f64)
     if !t_lo.is_finite() || !t_hi.is_finite() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    if p < 0.0 && t_lo <= 0.0 && 0.0 <= t_hi {
-        return (f64::NEG_INFINITY, f64::INFINITY);
-    }
     let is_int = pow_is_int(p);
+    if p < 0.0 && t_lo <= 0.0 && 0.0 <= t_hi {
+        return neg_pow_pole_bounds(t_lo, t_hi, p, is_int);
+    }
     if !is_int && t_lo < 0.0 {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
@@ -1699,7 +1758,8 @@ mod tests {
     }
 
     /// No envelope where `_pow_curv` abstains (a negative power of a box touching
-    /// or holding the pole) or the box is degenerate; the aux enclosure is open there.
+    /// or holding the pole) or the box is degenerate; the aux enclosure is open
+    /// there, except on the side a closed pole edge bounds.
     #[test]
     fn pow_neg_pole_or_degenerate_yields_none() {
         assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::Pow(-1.0)).is_none());
@@ -1709,7 +1769,13 @@ mod tests {
         assert_eq!(Univariate::Pow(-1.0).curvature(-1.0, 2.0), None);
         let open = (f64::NEG_INFINITY, f64::INFINITY);
         assert_eq!(affine_pow_aux_bounds(1.0, 0.0, -1.0, 2.0, -1.0), open);
-        assert_eq!(affine_pow_aux_bounds(1.0, 0.0, 0.0, 2.0, -1.0), open);
+        // 0 as one closed edge: `[2**-1, +inf)`, rounded outward, as
+        // `_neg_pow_touching_zero` gives it (`DISCOPT_KERNEL_POLE_AUX`).
+        let (lo, hi) = affine_pow_aux_bounds(1.0, 0.0, 0.0, 2.0, -1.0);
+        assert!(
+            lo <= 0.5 && lo > 0.5 - 1e-12 && hi == f64::INFINITY,
+            "[{lo}, {hi}]"
+        );
         assert_eq!(
             affine_pow_aux_bounds(1.0, 0.0, 1.0, f64::INFINITY, -1.0),
             open
@@ -2875,5 +2941,53 @@ mod monomial_straddle_tests {
             }
         }
         assert_eq!(checked, 200 * 50 * 8, "probe did not fire as expected");
+    }
+
+    /// `DISCOPT_KERNEL_POLE_AUX`: the one-sided enclosure of `t**p` (`p < 0`) over a
+    /// base box holding the pole contains `t**p` at every real point of the box, and
+    /// is finite on the side the monotone branch bounds.
+    #[test]
+    fn neg_pow_pole_bounds_contain_every_true_point() {
+        let boxes = [
+            (0.0, 2.0),
+            (0.0, 1e-6),
+            (-1e-16, 0.5),
+            (-3.0, 0.0),
+            (-2.0, 5.0),
+            (-0.25, 0.1),
+        ];
+        let mut checked = 0usize;
+        let mut finite_side = 0usize;
+        for &p in &[-0.5, -1.5, -1.0, -2.0, -3.0, -4.0] {
+            for &(a, b) in &boxes {
+                let (lo, hi) = affine_pow_aux_bounds(1.0, 0.0, a, b, p);
+                assert!(lo <= hi);
+                if lo.is_finite() || hi.is_finite() {
+                    finite_side += 1;
+                }
+                for k in 0..=400 {
+                    let t = a + (b - a) * (k as f64) / 400.0;
+                    let v = t.powf(p);
+                    if t == 0.0 || !v.is_finite() {
+                        continue; // the pole, or no real value (t < 0, fractional p)
+                    }
+                    assert!(
+                        lo <= v && v <= hi,
+                        "p={p} box=[{a},{b}] t={t}: {v} not in [{lo},{hi}]"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        // (0, 2) and (0, 1e-6) for all six; (-1e-16, 0.5) and (-0.25, 0.1) for the
+        // two fractional; (-3, 0) and (-2, 5) for the even and odd integers as stated.
+        assert!(
+            finite_side >= 6 * 2 + 2 * 2 + 4 + 2,
+            "finite sides: {finite_side}"
+        );
+        assert!(checked > 10_000, "probe did not fire: {checked}");
+        // The corner case of the spin: `(x + y)**-0.5` with `x + y` in `[0, 2e-4]`.
+        let (lo, hi) = affine_pow_aux_bounds(1.0, 0.0, 0.0, 2e-4, -0.5);
+        assert!(lo > 70.0 && hi == f64::INFINITY, "[{lo}, {hi}]");
     }
 }

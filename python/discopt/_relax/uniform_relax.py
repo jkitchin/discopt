@@ -1064,8 +1064,17 @@ class _Builder:
         keep_tangent_shape: bool = False,
         logspace_box: "Optional[tuple[Any, Any]]" = None,
         record_lift_cols: bool = False,
+        keep_pole_shape: bool = False,
     ):
         self.model = model
+        # ``DISCOPT_KERNEL_POLE_AUX`` (producer builds only): an ``_emit_1d`` atom with
+        # no sound envelope on a finite base box (its base holds a pole or a domain
+        # edge, or it has no single curvature) holds its 4 row slots, so the probe and
+        # real builds keep the same shape. The kernel regenerates the atom per node
+        # box and emits no row on a box where none is sound. The LP is unchanged.
+        self.keep_pole_shape = keep_pole_shape
+        #: Row index where ``hold_pole_slots`` last held an atom's 4 slots (-1: none).
+        self.pole_hold_row = -1
         # #2421: record the columns of every node ``_try_convex_lift`` would lift
         # (see ``UniformRelaxation.lift_certified_cols``).
         self.record_lift_cols = bool(record_lift_cols)
@@ -1328,6 +1337,20 @@ class _Builder:
         if self.keep_row_shape:
             self.shape_placeholder_rows.append(len(self.rows))
             self.rows.append(({}, 0.0))
+
+    def hold_pole_slots(self) -> None:
+        """``DISCOPT_KERNEL_POLE_AUX``: an ``_emit_1d`` atom whose operand box holds a
+        pole (or is open) emits no row here. Hold its 4 indices, so the build keeps
+        the row shape of a box that avoids the pole, and mark where: the caller
+        records the atom as a kernel term, which regenerates the rows per node box
+        and emits none while the node's operand box still holds the pole."""
+        self.pole_hold_row = len(self.rows)
+        for _ in range(4):
+            self.skip_tangent_row()
+
+    def held_pole_at(self, n0: int) -> bool:
+        """Did the ``_emit_1d`` call that started at row ``n0`` hold its slots?"""
+        return self.keep_pole_shape and self.pole_hold_row == n0
 
     def skip_tangent_row(self) -> None:
         """An ``_emit_1d`` tangent is dropped: under ``keep_tangent_shape`` hold its
@@ -2622,6 +2645,7 @@ def _emit_1d(
     f: Callable[[float], float],
     fp: Callable[[float], float],
     curv: Optional[str],
+    pole: bool = False,
 ) -> bool:
     """Emit the sound 1-D envelope of ``w = f(t)`` with ``t = lt ∈ [lo, hi]``.
 
@@ -2634,9 +2658,23 @@ def _emit_1d(
 
     Returns ``True`` iff the exact two-sided envelope was emitted (``tight``).
     """
+    # ``DISCOPT_KERNEL_POLE_AUX`` (``keep_pole_shape``): an atom whose operand box
+    # holds a pole emits no row here; hold its 4 slots (``hold_pole_slots``). With no
+    # curvature, only a pole the caller names (``pole``: ``t**p``, ``p < 0``, over a
+    # box straddling 0) or an open base qualifies: any other curvature-free box (a
+    # straddling ``sin``) keeps the legacy interval floor, which the kernel claims
+    # through the aux bound.
+    _hold = ctx.keep_pole_shape and any(c != 0.0 for c in lt.coeffs.values())
     if curv is None:
+        if _hold and (pole or not _finite(lo, hi)):
+            ctx.hold_pole_slots()
         return False
     width = hi - lo
+    if _hold and not _finite(lo, hi):
+        # A base that is itself an open pole aux: the kernel emits no row until a
+        # node box makes it finite.
+        ctx.hold_pole_slots()
+        return False
     if not _finite(lo, hi) or width < _MIN_WIDTH:
         # Degenerate/unbounded box: the aux interval floor is the sound relaxation.
         # #2421: under ``keep_tangent_shape`` hold the 4 rows' indices when the base
@@ -2657,11 +2695,16 @@ def _emit_1d(
         # #1979: a pole at one closed edge (``0.0 ** -1`` raises rather than
         # returning inf). With the flag on, read a raising endpoint as the pole and
         # keep the tangent half; off, decline as before.
-        if _pole_envelope_enabled():
+        if _hold:
+            # The kernel emits no row with a pole on the box: hold the 4 slots.
+            ctx.hold_pole_slots()
+        elif _pole_envelope_enabled():
             _emit_1d_at_pole(ctx, w, lt, lo, hi, f, fp, curv, _f_or_inf(f, lo), _f_or_inf(f, hi))
         return False
     if not _finite(flo, fhi):
-        if _pole_envelope_enabled():
+        if _hold:
+            ctx.hold_pole_slots()
+        elif _pole_envelope_enabled():
             _emit_1d_at_pole(ctx, w, lt, lo, hi, f, fp, curv, flo, fhi)
         return False
     slope = (fhi - flo) / width  # secant slope
@@ -3004,12 +3047,23 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
     if not dom_ok(lo):
         edge_lo = _closed_edge_lo(fname, lo, hi, _closed_edge_tol(ctx, lt, fname))
         if edge_lo is None:
+            # ``DISCOPT_KERNEL_POLE_AUX``: a kernel atom (``log``, ``sqrt``) whose
+            # operand box crosses its domain edge holds its slots and is recorded;
+            # the kernel's rows appear once a node box lies inside the domain.
+            if (
+                ctx.keep_pole_shape
+                and fname in _KERNEL_UNI_ATOMS
+                and any(c != 0.0 for c in lt.coeffs.values())
+            ):
+                n0 = len(ctx.rows)
+                ctx.hold_pole_slots()
+                _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS[fname], 0.0, n0)
             return Envelope(rows=[], tight=False)  # arg box violates domain -> floor
         lo = edge_lo  # #1510: the closed lower domain edge
         _pin_closed_edge_aux(ctx, w, fname, lo, hi)
     n0 = len(ctx.rows)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
-    if tight and fname in _KERNEL_UNI_ATOMS:
+    if (tight or ctx.held_pole_at(n0)) and fname in _KERNEL_UNI_ATOMS:
         _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS[fname], 0.0, n0)
     return Envelope(rows=[], tight=tight)
 
@@ -3654,8 +3708,8 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     f = lambda t: float(t) ** p  # noqa: E731
     fp = _pow_deriv(p)
     n0 = len(ctx.rows)
-    tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv)
-    if tight:
+    tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv, pole=p < 0.0 and lo <= 0.0 <= hi)
+    if tight or ctx.held_pole_at(n0):
         _record_linform_uni(ctx, w, lt, 0, p, n0)
     # #2421: a non-integer or negative-integer power of an affine single-original
     # base is recorded for the native kernel, which regenerates the same 4 rows per
@@ -3786,8 +3840,10 @@ def _factor_value(
     f = lambda t: float(t) ** e  # noqa: E731
     fp = lambda t: e * (float(t) ** (e - 1.0))  # noqa: E731
     n0 = len(ctx.rows)
-    tight = _emit_1d(ctx, aux, lb_base, bb[0], bb[1], f, fp, curv)
-    if tight:
+    tight = _emit_1d(
+        ctx, aux, lb_base, bb[0], bb[1], f, fp, curv, pole=e < 0.0 and bb[0] <= 0.0 <= bb[1]
+    )
+    if tight or ctx.held_pole_at(n0):
         _record_linform_uni(ctx, aux, lb_base, 0, float(e), n0)
     # #2142: a NEGATIVE integer power of an affine single-original base (the hull
     # eps-perspective's ``1/yhat``) is recorded for the native kernel, which
@@ -3870,7 +3926,7 @@ def _relax_var_power(ctx: _Builder, col: int, n: int) -> tuple[LinForm, tuple[fl
     f = lambda t: float(t) ** n  # noqa: E731
     fp = lambda t: n * (float(t) ** (n - 1.0))  # noqa: E731
     n0 = len(ctx.rows)
-    if _emit_1d(ctx, aux, base_lin, lo0, hi0, f, fp, curv):
+    if _emit_1d(ctx, aux, base_lin, lo0, hi0, f, fp, curv) or ctx.held_pole_at(n0):
         # #2421: ``monomial_map`` keeps one aux per ``(col, n)``; a product that
         # repeats ``x**n`` makes a fresh aux each time, whose rows the native kernel
         # then claims as a ``UniTerm`` (the registered one stays a monomial term).
@@ -4261,7 +4317,9 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
 
             ctx.aux_expr[z] = _dm.log(flat_expr[i])
         n0 = len(ctx.rows)
-        if _emit_1d(ctx, z, LinForm.col(i), lo_i, hi_i, math.log, lambda t: 1.0 / t, "concave"):
+        if _emit_1d(
+            ctx, z, LinForm.col(i), lo_i, hi_i, math.log, lambda t: 1.0 / t, "concave"
+        ) or ctx.held_pole_at(n0):
             _record_linform_uni(ctx, z, LinForm.col(i), _KERNEL_UNI_ATOMS["log"], 0.0, n0)
         z_cols.append(z)
         a_list.append(af)
@@ -4293,7 +4351,9 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
         return coef * math.exp(float(t))
 
     n0 = len(ctx.rows)
-    if _emit_1d(ctx, w, LinForm.col(s), s_lo, s_hi, f, f, "convex" if coef > 0 else "concave"):
+    if _emit_1d(
+        ctx, w, LinForm.col(s), s_lo, s_hi, f, f, "convex" if coef > 0 else "concave"
+    ) or ctx.held_pole_at(n0):
         # #2421: ``w`` may own another envelope (its power / product rows); the
         # producer claims this one by the rows it was emitted into.
         _record_linform_uni(ctx, w, LinForm.col(s), _KERNEL_UNI_ATOMS_SCALED_EXP, float(coef), n0)
@@ -5524,6 +5584,7 @@ def build_uniform_relaxation(
     keep_tangent_shape: bool = False,
     logspace_box: "Optional[tuple[Any, Any]]" = None,
     record_lift_cols: bool = False,
+    keep_pole_shape: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5644,6 +5705,7 @@ def build_uniform_relaxation(
         keep_tangent_shape=keep_tangent_shape,
         logspace_box=logspace_box,
         record_lift_cols=record_lift_cols,
+        keep_pole_shape=keep_pole_shape,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
