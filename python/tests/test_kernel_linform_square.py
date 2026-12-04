@@ -73,7 +73,14 @@ def test_relaxation_records_each_multicolumn_square():
 @pytest.mark.smoke
 def test_producer_declines_off_and_emits_square_terms_on(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
+    # #2420's composition takes such a square as an integer-power ``UniTerm``
+    # when this family is off; with both off the decline is back.
+    off = build_spatial_kernel_spec(_spread())
+    assert off is not None and 1 not in off["blf_square"].tolist()
+    assert sorted(off["uni_param"].tolist()) == [2.0, 2.0, 2.0]
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
     assert build_spatial_kernel_spec(_spread()) is None, "OFF keeps the decline"
+    monkeypatch.delenv("DISCOPT_KERNEL_COMPOSED_ATOMS")
     monkeypatch.setenv(FLAG, "1")
     spec = build_spatial_kernel_spec(_spread())
     assert spec is not None

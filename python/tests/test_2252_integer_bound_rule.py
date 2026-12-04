@@ -517,11 +517,30 @@ def _spatial_family(seed):
 
 
 @pytest.mark.parametrize("seed", range(8))
-def test_spatial_bb_reports_the_objective_its_point_attains(seed):
+def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
+    # #2420 sends this family (exp/log of affine forms) to the native kernel; the
+    # opt-out keeps it on the Python tree this test is about.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     m = _spatial_family(seed)
     r = m.solve(time_limit=30)
     # The probe reached the route under test.
     assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
+    flat = [float(np.ravel(r.x[v.name])[0]) for v in m._variables]
+    v = verify_point(m, flat, with_objective=True)
+    assert v.ok, v.reason
+    assert r.objective == v.objective, (r.objective, v.objective)
+    assert r.bound <= r.objective + 1e-6
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_native_kernel_reports_the_objective_its_point_attains(seed):
+    """#2352's contract on the native kernel (#2420): it reported its relaxation
+    reading mapped to model units, f(x) only to rounding (seeds 3 and 7: 5.6e-14 and
+    -6.6e-14 off)."""
+    m = _spatial_family(seed)
+    r = m.solve(time_limit=30)
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
     flat = [float(np.ravel(r.x[v.name])[0]) for v in m._variables]
     v = verify_point(m, flat, with_objective=True)

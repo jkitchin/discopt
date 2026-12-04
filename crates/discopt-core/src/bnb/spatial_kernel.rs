@@ -206,6 +206,51 @@ pub struct BlfTerm {
     pub square: bool,
 }
 
+/// #2420: a univariate atom `w = atom(t)` of an affine form
+/// `t = cst + Σ coeffs·x[cols]` (`exp`, `log`, `xlogx`/`entropy`, `tanh`; one
+/// column or several, `log(x0 + x2)`), relaxed by `_emit_1d`'s secant and three
+/// tangents over the form's interval ([`mc::univariate_form_rows`]).
+#[derive(Clone, Debug)]
+pub struct UniTerm {
+    /// Columns of the argument form.
+    pub cols: Vec<usize>,
+    /// Coefficients of the form, aligned with `cols`.
+    pub coeffs: Vec<f64>,
+    /// Constant of the form.
+    pub cst: f64,
+    /// Output (auxiliary) column `w`.
+    pub w: usize,
+    /// The atom.
+    pub atom: mc::Univariate,
+    /// #2420 composition: when the tree picks `w` to split, split the widest
+    /// column of the argument instead (recursively, through a `UniTerm` whose
+    /// output that column is). Forward propagation carries an argument's split
+    /// to `w`; nothing carries a split of `w` back to the argument, so a tree
+    /// that keeps splitting a wide atom output (`_fr * t^6` on ex8_1_2, with
+    /// `t = 10.8 - 4.2 cos x`) narrows `w` and never `x`.
+    pub branch_through: bool,
+}
+
+impl UniTerm {
+    /// The argument `t` at the point `x`.
+    pub fn arg(&self, x: &[f64]) -> f64 {
+        self.cst
+            + self
+                .cols
+                .iter()
+                .zip(self.coeffs.iter())
+                .map(|(&c, &a)| a * x[c])
+                .sum::<f64>()
+    }
+
+    /// `f(t)` at the point `x`; `None` outside the atom's domain (NaN, or the
+    /// `-inf` of `ln 0`) -- an infeasible point, never accepted.
+    pub fn true_value(&self, x: &[f64]) -> Option<f64> {
+        let v = self.atom.f(self.arg(x));
+        v.is_finite().then_some(v)
+    }
+}
+
 /// The box-independent structure Python hands to the native kernel once per solve.
 #[derive(Clone, Debug)]
 pub struct SpatialKernelSpec {
@@ -227,6 +272,8 @@ pub struct SpatialKernelSpec {
     pub terms: Vec<EnvTerm>,
     /// Affine-form product terms `w = A*B` (variable-width envelopes).
     pub blf_terms: Vec<BlfTerm>,
+    /// #2420: univariate atoms of an affine form, `w = f(t)` (variable-width).
+    pub uni_terms: Vec<UniTerm>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
 }
@@ -376,10 +423,26 @@ fn assemble_lp_rows(
             u[t.w] = u[t.w].min(ahi);
         }
     }
+    for t in &spec.uni_terms {
+        if let Some((alo, ahi)) =
+            mc::univariate_form_aux_bounds(t.atom, &t.cols, &t.coeffs, t.cst, lo, hi)
+        {
+            if alo.is_finite() {
+                l[t.w] = l[t.w].max(alo);
+            }
+            if ahi.is_finite() {
+                u[t.w] = u[t.w].min(ahi);
+            }
+        }
+    }
 
     // Rows: fixed rows, then per-term envelope rows (fixed-width, then affine-form).
-    let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> =
-        Vec::with_capacity(spec.fixed_rows.len() + spec.terms.len() * 4 + spec.blf_terms.len() * 4);
+    let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> = Vec::with_capacity(
+        spec.fixed_rows.len()
+            + spec.terms.len() * 4
+            + spec.blf_terms.len() * 4
+            + spec.uni_terms.len() * 4,
+    );
     for fr in &spec.fixed_rows {
         rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
     }
@@ -403,6 +466,9 @@ fn assemble_lp_rows(
             hi,
             &mut rows,
         );
+    }
+    for t in spec.uni_terms.iter().filter(|_| envelopes) {
+        mc::univariate_form_rows(&t.cols, &t.coeffs, t.cst, t.w, lo, hi, t.atom, &mut rows);
     }
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
@@ -875,6 +941,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -929,6 +996,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -1054,6 +1122,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
                 a_coeffs: vec![1.0],
@@ -1140,6 +1209,7 @@ mod tests {
                 rhs: -ui,
             }],
             terms: vec![EnvTerm::Monomial { i: 0, s: 1, p: 3 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };

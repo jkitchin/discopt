@@ -298,9 +298,12 @@ def test_quit_early_keeps_bound_below_incumbent():
 
 @pytest.mark.smoke
 @pytest.mark.requires_pounce
-def test_session_reuse_after_quit_is_inert_but_sound():
+def test_session_reuse_after_quit_is_inert_but_sound(monkeypatch):
     """Reusing a quit session leaves it detached: the second solve never
     pauses, and — critically — is not stopped early by the stale session."""
+    # #2420: the native kernel takes this ``exp`` model and the debugger's checkpoints
+    # live in the Python tree; pin it to the pre-#2420 route.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     sess = DebugSession(QuitFrontend())
     debug.attach(sess)
     try:
@@ -323,10 +326,13 @@ def test_session_reuse_after_quit_is_inert_but_sound():
 
 @pytest.mark.smoke
 @pytest.mark.requires_pounce
-def test_step_through_every_checkpoint_is_bound_neutral():
+def test_step_through_every_checkpoint_is_bound_neutral(monkeypatch):
     """CLAUDE.md §5: pausing at EVERY checkpoint and running read-only
     inspection commands at each pause must leave node_count and the certified
     objective exactly unchanged."""
+    # #2420: the native kernel takes this ``exp`` model and the debugger's checkpoints
+    # live in the Python tree; pin it to the pre-#2420 route.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     base = _spatial_model().solve(time_limit=20.0)
 
     fe = WalkFrontend()

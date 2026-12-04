@@ -174,6 +174,9 @@ def test_bound_tightening_relaxation_is_unchanged(monkeypatch):
 
 def _solve(monkeypatch, flag):
     monkeypatch.setenv(FLAG, flag)
+    # The probe measures a Python-tree mechanism; since #2420's composition the
+    # native kernel takes this model, so pin the Python tree.
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
     return build_synthesis_nl().solve(gdp_method="hull", time_limit=120)
 
 

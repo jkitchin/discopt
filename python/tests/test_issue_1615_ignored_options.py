@@ -83,6 +83,8 @@ def test_explicit_tuning_routes_off_native_kernel(kernel_calls):
         {"presolve": False},
         {"in_tree_presolve_stride": 0},
         {"obbt_at_root": False},
+        # #2420: the kernel's in-tree NLP runs the default POUNCE options.
+        {"pounce_options": {"max_iter": 3000}},
     ],
 )
 def test_kernel_ignored_levers_route_to_python_engine(kernel_calls, kw):
@@ -104,6 +106,19 @@ def test_kernel_lever_defaults_are_not_flagged():
         )
         == []
     )
+
+
+def test_nlp_backend_requests_are_levers():
+    """#2420: an explicit Ipopt request or POUNCE options are not read by the
+    kernel's in-tree NLP; the default backend names are not levers."""
+    base = dict(strategy="best_first", rlt="auto", presolve=True, in_tree_presolve_stride=1)
+    lev = solver_mod._native_kernel_ignored_levers
+    for name in ("pounce", "ipm", "sparse_ipm", "simplex"):
+        assert lev(**base, kwargs={}, nlp_solver=name) == [], name
+    assert lev(**base, kwargs={}, nlp_solver="ipopt") == ["nlp_solver"]
+    assert lev(**base, kwargs={}, nlp_solver="cyipopt") == ["nlp_solver"]
+    assert lev(**base, kwargs={}, pounce_options={"tol": 1e-9}) == ["pounce_options"]
+    assert lev(**base, kwargs={}, pounce_options={}) == []
 
 
 def test_mu_init_honoured_under_warm_start():

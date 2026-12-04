@@ -302,11 +302,14 @@ def _bilinear():
 
 
 def _rate_law():
+    # A fractional power: outside the kernel's term families. (The original
+    # ``exp(-1000 / T)`` rate law is an ``exp`` over the lifted ``1/T`` column,
+    # which the kernel takes since #2420's ``DISCOPT_KERNEL_COMPOSED_ATOMS``.)
     m = dm.Model("cstr")
     T = m.continuous("T", lb=300, ub=400)
     c = m.continuous("c", lb=0, ub=1)
     m.minimize(c + 0.001 * T)
-    m.subject_to(c == 1 - 0.5 * dm.exp(-1000.0 / T))
+    m.subject_to(c == 1 - 0.5 * (T / 400.0) ** 1.5)
     return m
 
 

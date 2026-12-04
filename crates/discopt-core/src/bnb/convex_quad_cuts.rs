@@ -445,6 +445,7 @@ mod tests {
                 EnvTerm::Monomial { i: 0, s: 2, p: 2 },
                 EnvTerm::Monomial { i: 1, s: 3, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![blf(0, 1, 4)],
             obbt_candidates: vec![],
         }

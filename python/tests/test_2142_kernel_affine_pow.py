@@ -87,10 +87,21 @@ def test_small_model_gets_an_affine_pow_term(monkeypatch):
 
 
 def test_opt_out_restores_the_decline(monkeypatch):
+    # #2420's composition also takes a negative power of an affine form, as a
+    # ``UniTerm`` (``uni_atom`` 6), so the pre-#2142 decline needs both opt-outs.
     monkeypatch.setenv("DISCOPT_KERNEL_AFFINE_POW", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
     builds = _spy_builds(monkeypatch)
     assert sp.build_spatial_kernel_spec(_small()) is None
     assert builds and all(not b.shape_placeholder_rows for b in builds)
+
+
+def test_without_the_affine_pow_family_the_reciprocal_is_a_form_power(monkeypatch):
+    monkeypatch.setenv("DISCOPT_KERNEL_AFFINE_POW", "0")
+    spec = sp.build_spatial_kernel_spec(_small())
+    assert spec is not None
+    assert int((spec["term_kind"] == 4).sum()) == 0
+    assert spec["uni_atom"].tolist() == [6] and spec["uni_param"].tolist() == [-1.0]
 
 
 def test_kernel_root_lp_is_the_cold_build_lp():

@@ -29,6 +29,14 @@ from discopt._relax import primal_heuristics as PH  # noqa: E402
 
 pytestmark = pytest.mark.smoke
 
+
+@pytest.fixture(autouse=True)
+def _pre_2420_route(monkeypatch):
+    """This file probes the Python spatial tree on small ``exp`` models; since #2420
+    the native kernel takes those, so pin them to the pre-#2420 route."""
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+
+
 FLAG = "DISCOPT_GDP_LOA_PROPOSER_BOUND"
 INSTALLED = "installed as the root dual bound"
 #: The toy's optimum: x = 2 in the left disjunct (cost (2-3)^2 + 1).

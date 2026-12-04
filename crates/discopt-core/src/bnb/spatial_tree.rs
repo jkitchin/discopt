@@ -1646,6 +1646,28 @@ pub fn solve_spatial_tree_observed(
                 branch_col = best;
             }
         }
+        // #2420: univariate atoms of an affine form; branch the widest column of
+        // the argument (an infinite gap -- a point outside the domain -- included).
+        for t in &spec.uni_terms {
+            let gap = t
+                .true_value(x)
+                .map_or(f64::INFINITY, |v| (x[t.w] - v).abs());
+            worst_gap = worst_gap.max(gap);
+            let score = choice_gap(gap, t.w);
+            if score > worst_score {
+                worst_score = score;
+                let mut best = None;
+                let mut best_w = -1.0f64;
+                for &c in &t.cols {
+                    let cw = choice_width(c);
+                    if cw > best_w {
+                        best_w = cw;
+                        best = Some(c);
+                    }
+                }
+                branch_col = best;
+            }
+        }
         let terms_tight = worst_gap <= config.mccormick_tol;
 
         let mut accepted_lp_point = false;
@@ -1902,11 +1924,33 @@ pub fn solve_spatial_tree_observed(
             } else {
                 col
             };
+            // #2420 composition: split a `branch_through` atom's argument.
+            let col = branch_through_uni(spec, col, &choice_width, |c| {
+                width(c) > config.min_box_width
+            });
             // Spatial branch at the LP value, pulled to the interior.
             Some((col, spatial_split_point(x[col], lo[col], hi[col], config)))
         } else {
             fallback()
         };
+        // #2420: `push_children` reads an integer column's split as `floor + 0.5`
+        // (the convention of the integer branch above). A SPATIAL pick on an integer
+        // column -- a lifted term whose operand is integer, or the widest-column
+        // fallback -- carries a real split point instead: at 0.375 in [0, 1] it made
+        // `floor(0.375 - 0.5) = -1`, an empty down child and an up child equal to the
+        // parent, and the tree re-solved that box until its node limit (a separable
+        // `sin` of integers: 100,000 nodes, uncertified). Where that reading leaves a
+        // child empty, snap to the integer split at or below the point that leaves
+        // both non-empty. A split that already had both children (every integer
+        // branch's `floor + 0.5`, and a spatial point the reading happened to split
+        // properly) is left exactly as it was.
+        let pick = pick.map(|(c, at)| {
+            if spec.integrality[c] {
+                (c, snap_integer_split(at, lo[c], hi[c]))
+            } else {
+                (c, at)
+            }
+        });
         let Some((split_col, split_at)) = pick else {
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.
@@ -2178,6 +2222,24 @@ fn push_children(
 /// `config.spatial_midpull` of the way from `xv` to the midpoint (`0` is the
 /// legacy LP-value split). Any point strictly inside the box gives two covering
 /// children, so the choice moves no bound.
+/// #2420: the split point for an integer column `[lo, hi]` that `push_children`
+/// reads as `floor(at - 0.5) + 0.5`. A spatial point that reading would turn into
+/// an empty child is snapped to the integer split at or below it that leaves both
+/// children non-empty; a point it already splits properly, and a box holding at
+/// most one integer, are returned unchanged. The box is read through the integers
+/// it contains: propagation can leave a binary at `lo = 4e-7`, where `lo.ceil()`
+/// would name a split whose only child is the parent.
+fn snap_integer_split(at: f64, lo: f64, hi: f64) -> f64 {
+    let li = (lo - 1e-12).ceil();
+    let ui = (hi + 1e-12).floor();
+    let f_old = (at - 0.5).floor();
+    if ui >= li + 1.0 && !(f_old >= li && f_old + 1.0 <= ui) {
+        at.floor().min(ui - 1.0).max(li) + 0.5
+    } else {
+        at
+    }
+}
+
 fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) -> f64 {
     let m = config.spatial_midpull.clamp(0.0, 1.0);
     let p = if m > 0.0 {
@@ -2197,6 +2259,44 @@ fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
         EnvTerm::Sqrt { x: xc, .. } => [Some(xc), None],
         EnvTerm::AffinePow { x: xc, .. } => [Some(xc), None],
     }
+}
+
+/// #2420 composition: the column to split in place of `col`. While `col` is the
+/// output of a `branch_through` [`UniTerm`], move to the widest (by `width`)
+/// splittable column of that term's argument; stop at a column no such term
+/// outputs, or when no argument column is splittable. Every column is a valid
+/// split (each child's box is a sub-box), so this changes which box sequence the
+/// tree explores, never what a node proves. Bounded by the number of terms: a
+/// chain visits each term at most once.
+fn branch_through_uni(
+    spec: &SpatialKernelSpec,
+    col: usize,
+    width: &dyn Fn(usize) -> f64,
+    splittable: impl Fn(usize) -> bool,
+) -> usize {
+    let mut col = col;
+    for _ in 0..spec.uni_terms.len() {
+        let Some(t) = spec
+            .uni_terms
+            .iter()
+            .find(|t| t.branch_through && t.w == col)
+        else {
+            break;
+        };
+        let mut best = None;
+        let mut best_w = f64::NEG_INFINITY;
+        for &c in &t.cols {
+            if splittable(c) && width(c) > best_w {
+                best_w = width(c);
+                best = Some(c);
+            }
+        }
+        match best {
+            Some(c) => col = c,
+            None => break,
+        }
+    }
+    col
 }
 
 /// #1970: the spatial branching column under `config.spatial_score`, after SCIP's
@@ -2253,6 +2353,17 @@ fn spatial_score_pick(
         let gap = (x[t.w] - a_val * b_val).abs();
         if gap > 0.0 {
             let mut cols: Vec<usize> = t.a_cols.iter().chain(t.b_cols.iter()).copied().collect();
+            cols.sort_unstable();
+            cols.dedup();
+            add(&mut cols.into_iter(), gap, t.w);
+        }
+    }
+    for t in &spec.uni_terms {
+        let gap = t
+            .true_value(x)
+            .map_or(f64::INFINITY, |v| (x[t.w] - v).abs());
+        if gap > 0.0 {
+            let mut cols = t.cols.clone();
             cols.sort_unstable();
             cols.dedup();
             add(&mut cols.into_iter(), gap, t.w);
@@ -2633,6 +2744,12 @@ fn max_term_gap(spec: &SpatialKernelSpec, x: &[f64]) -> f64 {
         let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
         worst = worst.max((x[t.w] - a_val * b_val).abs());
     }
+    for t in &spec.uni_terms {
+        worst = worst.max(
+            t.true_value(x)
+                .map_or(f64::INFINITY, |v| (x[t.w] - v).abs()),
+        );
+    }
     if worst.is_nan() {
         f64::INFINITY
     } else {
@@ -2783,9 +2900,73 @@ mod tests {
                 rhs: -3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
+    }
+
+    /// #2420 composition: a split picked on a `branch_through` atom's output moves
+    /// down the chain to the original column; without the flag, or with no
+    /// splittable argument, it stays where the pick put it.
+    #[test]
+    fn branch_through_follows_an_atom_chain_to_the_original() {
+        use crate::bnb::mccormick_patch::Univariate;
+        use crate::bnb::spatial_kernel::UniTerm;
+        // w2 = cos(x0); w3 = (10.8 - 4.2 w2)^6; w4 = exp(x0 + x1).
+        let mk = |bt: bool| {
+            let mut spec = xy_min_spec();
+            spec.n_cols = 5;
+            spec.uni_terms = vec![
+                UniTerm {
+                    cols: vec![0],
+                    coeffs: vec![1.0],
+                    cst: 0.0,
+                    w: 3,
+                    atom: Univariate::Cos,
+                    branch_through: bt,
+                },
+                UniTerm {
+                    cols: vec![3],
+                    coeffs: vec![-4.2],
+                    cst: 10.8,
+                    w: 4,
+                    atom: Univariate::Pow(6),
+                    branch_through: bt,
+                },
+                UniTerm {
+                    cols: vec![0, 1],
+                    coeffs: vec![1.0, 1.0],
+                    cst: 0.0,
+                    w: 2,
+                    atom: Univariate::Exp,
+                    branch_through: bt,
+                },
+            ];
+            spec
+        };
+        let widths = [0.5, 2.0, 7.0, 2.0, 1e7];
+        let width = |c: usize| widths[c];
+        let on = mk(true);
+        assert_eq!(branch_through_uni(&on, 4, &width, |_| true), 0);
+        assert_eq!(
+            branch_through_uni(&on, 2, &width, |_| true),
+            1,
+            "widest argument"
+        );
+        assert_eq!(branch_through_uni(&on, 2, &width, |c| c != 1), 0);
+        assert_eq!(
+            branch_through_uni(&on, 4, &width, |c| c != 0),
+            3,
+            "stops above x0"
+        );
+        assert_eq!(
+            branch_through_uni(&on, 1, &width, |_| true),
+            1,
+            "not an output"
+        );
+        let off = mk(false);
+        assert_eq!(branch_through_uni(&off, 4, &width, |_| true), 4);
     }
 
     /// #1619 D-11: the operand a bilinear branch splits must not depend on the
@@ -2998,6 +3179,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         };
@@ -3060,6 +3242,40 @@ mod tests {
     // A pure integer-branch case: minimize -x s.t. x in [0,2] integer, no terms.
     // Optimum x=2, obj -2. Exercises integer branching + acceptance.
     #[test]
+    fn integer_split_snap_leaves_both_children_non_empty() {
+        // `floor(0.375 - 0.5) = -1` would be an empty down child on [0, 1].
+        assert_eq!(snap_integer_split(0.375, 0.0, 1.0), 0.5);
+        // A binary propagated to lo = 4e-7 holds only the integer 1: no split to
+        // make (`lo.ceil()` used to name 1.5, whose only child is the parent).
+        assert_eq!(snap_integer_split(0.375, 4e-7, 1.0), 0.375);
+        assert_eq!(snap_integer_split(1.2, 4e-7, 1.0), 1.2);
+        // Rounding noise below an integer bound does not lose it.
+        assert_eq!(snap_integer_split(0.375, -4e-13, 1.0 + 4e-13), 0.5);
+        // At or past the top integer: snap down to the last proper split.
+        assert_eq!(snap_integer_split(3.6, 0.0, 3.0), 2.5);
+        assert_eq!(snap_integer_split(3.0, 0.0, 3.0), 3.0); // [0, 2] and [3, 3]
+        assert_eq!(snap_integer_split(7.2, -2.0, 5.0), 4.5);
+        // A split the reading already makes proper is left exactly as it was.
+        assert_eq!(snap_integer_split(2.5, 0.0, 4.0), 2.5);
+        assert_eq!(snap_integer_split(1.7, 0.0, 4.0), 1.7);
+        // A box with one integer (or none) has no split to make: unchanged.
+        assert_eq!(snap_integer_split(0.3, 4e-7, 0.9), 0.3);
+        assert_eq!(snap_integer_split(1.0, 1.0, 1.0), 1.0);
+        // Every snapped point gives floor(at - 0.5) in [li, ui - 1].
+        let mut checks = 0;
+        for &(lo, hi) in &[(0.0, 1.0), (-4e-13, 1.0), (-3.0, 4.0), (-0.5, 2.5)] {
+            let (li, ui) = ((lo - 1e-12_f64).ceil(), (hi + 1e-12_f64).floor());
+            for k in 0..=80 {
+                let at = lo - 1.0 + (hi - lo + 2.0) * k as f64 / 80.0;
+                let f = (snap_integer_split(at, lo, hi) - 0.5).floor();
+                assert!(f >= li && f + 1.0 <= ui, "lo={lo} hi={hi} at={at} f={f}");
+                checks += 1;
+            }
+        }
+        assert_eq!(checks, 4 * 81);
+    }
+
+    #[test]
     fn integer_branch_finds_optimum() {
         let spec = SpatialKernelSpec {
             n_cols: 1,
@@ -3070,6 +3286,7 @@ mod tests {
             global_hi: vec![2.0],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3097,6 +3314,7 @@ mod tests {
             global_hi: vec![5.0; 4],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3154,6 +3372,7 @@ mod tests {
                 })
                 .collect(),
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3189,6 +3408,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 2, w: 6 },
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3329,6 +3549,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3815,6 +4036,7 @@ mod gap_criterion_tests {
                 rhs: 3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -3912,6 +4134,7 @@ mod gap_criterion_tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -4089,6 +4312,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }
@@ -4285,6 +4509,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }
@@ -4312,6 +4537,7 @@ mod gap_criterion_tests {
                 EnvTerm::Monomial { i: 0, s: 2, p: 2 },
                 EnvTerm::Monomial { i: 1, s: 3, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
                 a_coeffs: vec![1.0],

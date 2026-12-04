@@ -14,6 +14,7 @@ is 0 (the origin is feasible) — a false certificate on a default-ON path.
 Separately, odd ``p`` on a straddling box took the *concave* branch of
 ``monomial_rows``. ``x**p`` is S-shaped there, so neither hull is valid; the rows it
 emitted made the node LP INFEASIBLE, which as a node result reads as "fathomed".
+Since #2420 that case emits the two-facet S-hull of ``_emit_odd_power_hull``.
 """
 
 from __future__ import annotations
@@ -127,29 +128,42 @@ def test_regenerated_monomial_envelope_never_cuts_a_point_in_its_box():
 
 
 @pytest.mark.smoke
-def test_odd_power_on_a_straddling_root_never_reaches_the_kernel():
-    """The producer must not hand the kernel an S-shaped term the spec cannot express.
+def test_odd_power_on_a_straddling_root_reaches_the_kernel_with_its_hull(monkeypatch):
+    """An S-shaped term reaches the kernel only with rows that express it.
 
-    It declines because the cold build emits the 2-facet S-hull (2 rows) and the spec
-    claims exactly 4 rows per monomial. That is an *incidental* gate, which is why
-    ``monomial_rows`` also refuses the case directly: if the S-hull ever grew to 4
-    rows the producer would start accepting, and the concave branch it used to fall
-    into emits rows that make the node LP infeasible — a silently fathomed optimum.
+    Before #2420 the producer declined it because the cold build emits the 2-facet
+    S-hull (2 rows) and the spec claimed exactly 4 rows per monomial -- an
+    *incidental* gate, backed by ``monomial_rows`` refusing the case directly (the
+    concave branch it used to fall into made the node LP infeasible, a silently
+    fathomed optimum). #2420 pads the block to 4 slots and ``monomial_rows`` emits
+    the same 2-facet hull, bit for bit (Rust fixtures from
+    ``_emit_odd_power_hull``), so the term is admitted and solved. With
+    ``DISCOPT_KERNEL_UNIVARIATE_ATOMS=0`` the incidental gate is back.
     """
     from discopt import Model
     from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
-    straddling = Model()
-    x = straddling.continuous("x", lb=-2.0, ub=3.0)
-    y = straddling.continuous("y", lb=0.0, ub=5.0)
-    straddling.subject_to(x**3 + y <= 4.0)
-    straddling.minimize(x**3 - y)
-    assert build_spatial_kernel_spec(straddling) is None, (
-        "odd power on a root box spanning zero must not reach the kernel"
-    )
+    def straddling():
+        m = Model()
+        x = m.continuous("x", lb=-2.0, ub=3.0)
+        y = m.continuous("y", lb=0.0, ub=5.0)
+        m.subject_to(x**3 + y <= 4.0)
+        m.minimize(x**3 - y)
+        return m
 
-    # Control: the SAME model on a sign-definite root IS accepted, so this asserts a
-    # real discrimination and not a producer that declines everything.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    assert build_spatial_kernel_spec(straddling()) is None
+    monkeypatch.delenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS")
+    assert build_spatial_kernel_spec(straddling()) is not None
+    # x**3 - y is least at x = -2 (x**3 = -8) with y at its bound 5 (5 <= 4 + 8).
+    r = straddling().solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-13.0, abs=1e-6)
+    assert r.bound <= -13.0 + 1e-6
+
+    # Control: the SAME model on a sign-definite root is accepted in both flag
+    # states, so this asserts a real discrimination.
     definite = Model()
     xd = definite.continuous("x", lb=0.5, ub=3.0)
     yd = definite.continuous("y", lb=0.0, ub=5.0)
