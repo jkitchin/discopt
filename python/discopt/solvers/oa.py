@@ -6397,6 +6397,36 @@ def _oa_master_nlp_incumbent_enabled() -> bool:
     )
 
 
+def _oa_master_dual_pricing() -> Optional[str]:
+    """``DISCOPT_OA_MASTER_DUAL_PRICING``: the dual simplex pricing of the in-house
+    lazy OA master (#2415). ``devex`` (default) pins it to Devex; ``default`` follows
+    the engine's process-wide pricing (``DISCOPT_LP_DUAL_DSE``, DSE ``choose`` since
+    #2413). Anything else raises. The env var's ``devex`` / ``default`` map to
+    ``solve_milp_with_lazy_cuts(dual_pricing="devex")`` / ``dual_pricing=None``; the
+    API's third value, ``"dse"``, is not offered here (``default`` is the DSE arm).
+
+    Pricing changes only the pivot path, never a bound's validity. On the master it
+    also picks which optimal vertex of a degenerate master LP, and so which integer
+    assignment, reaches the fixed-NLP subproblem, and DSE's picks cost more NLPs.
+    Measured 2026-12-03 (``test_2302``'s gate-sizing model, both certified at the same
+    optimum): engine DSE 53 fixed NLPs, master on Devex 8, Devex everywhere 8; the
+    corpus panel is in #2415's PR and ``docs/dev/flag-retirement-audit.md``'s
+    ``DISCOPT_LP_DUAL_DSE`` row.
+
+    A documented per-seam choice, not a graduation candidate (CLAUDE.md §5 "out of
+    scope": ``=default`` is the opt-out that lets the seam be A/B'd). What would change
+    it: a master that picks its vertex independently of the pivot path (for example a
+    tie-break toward the incumbent assignment), or a panel showing the engine's
+    default pricing at or below Devex's NLP count on the ``lp_nlp_bb`` population.
+    """
+    raw = os.environ.get("DISCOPT_OA_MASTER_DUAL_PRICING", "devex").strip().lower()
+    if raw == "devex":
+        return "devex"
+    if raw == "default":
+        return None
+    raise ValueError(f"DISCOPT_OA_MASTER_DUAL_PRICING={raw!r}: expected 'devex' or 'default'")
+
+
 def _oa_master_relax_cut_noise_enabled() -> bool:
     """``DISCOPT_OA_MASTER_RELAX_CUT_NOISE``: let the in-house lazy master relax
     gradient-noise entries of the OA cut rows past the absolute cap (#2223).
@@ -8435,6 +8465,10 @@ def solve_lp_nlp_bb(
             lazy_kwargs["node_callback"] = node_callback
             lazy_kwargs["node_hook_rounds"] = _oa_node_cut_rounds()
             lazy_kwargs["node_hook_cut_cap"] = _oa_node_cut_cap()
+        # #2415: the master's dual pricing is a per-seam choice (Devex by default).
+        master_pricing = _oa_master_dual_pricing()
+        if master_pricing is not None:
+            lazy_kwargs["dual_pricing"] = master_pricing
     # "highs" checks in at every restart and, between them, on an interval. That
     # is what lets a caller budget this method by progress (#1066) -- and, hook or
     # no hook, what lets a driver notice its own certificate the moment the bound

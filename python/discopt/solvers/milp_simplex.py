@@ -1625,6 +1625,7 @@ def _solve_lazy_tree(
     mip_start: Optional[np.ndarray] = None,
     relaxable_ub_rows: Optional[np.ndarray] = None,
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
+    dual_pricing: Optional[str] = None,
     _restarts_so_far: int = 0,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
@@ -1677,6 +1678,9 @@ def _solve_lazy_tree(
         "relaxable_rows": 0 if relaxable_std is None else int(sum(relaxable_std)),
         "incumbent_offer_calls": 0,
         "incumbent_offers": 0,
+        # #2415: the pricing actually requested of the engine ("default": the
+        # process-wide DISCOPT_LP_DUAL_DSE), so a caller can check its pin reached it.
+        "dual_pricing": "default" if dual_pricing is None else dual_pricing,
     }
 
     def _separate(x_full: np.ndarray) -> list[tuple[np.ndarray, float]]:
@@ -1852,6 +1856,7 @@ def _solve_lazy_tree(
                 if incumbent_callback is None
                 else {"lazy_incumbent_callback": _timing.as_interpreted(_offer_incumbent)}
             ),
+            **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
         )
     wall_time = time.perf_counter() - t0
     # The binding counts calls the driver actually made; this side counts calls it
@@ -2002,6 +2007,7 @@ def solve_milp_with_lazy_cuts(
     mip_start: Optional[np.ndarray] = None,
     relaxable_ub_rows: Optional[np.ndarray] = None,
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
+    dual_pricing: Optional[str] = None,
 ) -> MILPResult:
     """Single-tree MILP solve with a lazy-constraint separator, on the Rust simplex.
 
@@ -2090,7 +2096,17 @@ def solve_milp_with_lazy_cuts(
     driver actually folded in, after dedup and the cap). ``mipnode_calls == 0`` is
     the same kind of signal: the fractional separator never ran, which is NOT the
     same as it having found nothing to cut.
+
+    ``dual_pricing`` (#2415) pins the dual simplex pricing of every LP this call
+    solves: ``"devex"`` or ``"dse"``. ``None`` keeps the process-wide default
+    (``DISCOPT_LP_DUAL_DSE``). It changes only the pivot path, and so, on a
+    degenerate LP, which optimal vertex the tree sees; never a bound's validity.
+    ``"dse"`` turns on steepest-edge pricing only: the ``choose`` switch to Devex,
+    exact start weights and weight carry still follow their own process-wide flags,
+    so ``"dse"`` matches the engine default only while those are at their defaults.
     """
+    if dual_pricing not in (None, "devex", "dse"):
+        raise ValueError(f"dual_pricing={dual_pricing!r}: expected None, 'devex' or 'dse'")
     max_restarts = _lazy_restarts()
     common = dict(
         c=c,
@@ -2101,6 +2117,7 @@ def solve_milp_with_lazy_cuts(
         gap_tolerance=gap_tolerance,
         max_nodes=max_nodes,
         node_hook_rounds=node_hook_rounds,
+        dual_pricing=dual_pricing,
     )
     if max_restarts == 0:
         # One true single tree: exactly the pre-#2223 call.

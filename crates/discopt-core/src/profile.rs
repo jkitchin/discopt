@@ -612,6 +612,11 @@ counters!(
     // `Numerical`/`IterLimit`, and how many of those the re-solve decided.
     NodeLpSlackRetry,
     NodeLpSlackRetryDecided,
+    // Spatial-kernel node LPs whose warm-started optimum's safe bound trailed the LP
+    // objective (`DISCOPT_NODE_LP_DUAL_RETRY`), re-solved cold, and how many of those
+    // the cold solve's bound improved.
+    NodeLpDualRetry,
+    NodeLpDualRetryImproved,
     // Degeneracy-stall detection in the warm dual loop (#1013). `DualStallTrips`
     // above fires only when the F2 *cap* is reached, so an LP that grinds below
     // the cap reads 0 there while 43% of its pivots take a zero-length step —
