@@ -192,6 +192,9 @@ def _solve_with_failed_wave(monkeypatch, flag: str):
 
 def test_failed_wave_gets_the_loa_point_injected(monkeypatch):
     """Fails without the proposer: the wave returns nothing and no LOA point exists."""
+    # #2420: the native kernel now takes this model; this test is about the Python
+    # tree, so keep it on the pre-#2420 route.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     r, calls, records = _solve_with_failed_wave(monkeypatch, "1")
     assert len(calls) == 1 and calls[0] is not None
     assert any("GDP config subNLP incumbent" in m for m in records), records

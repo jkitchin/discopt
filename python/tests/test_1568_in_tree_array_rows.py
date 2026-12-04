@@ -420,6 +420,9 @@ def test_unexpandable_row_default_solve_emits_no_warning(monkeypatch, caplog):
     """Default-ON: a model with a row ``expand`` refuses (``maximum``) must not
     WARN on an ordinary solve -- it is a missing reduction, not a fault -- and the
     note it does log names no internal expression-node id."""
+    # #2420: the native kernel now takes this model; this test is about the Python
+    # tree, so keep it on the pre-#2420 route.
+    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     import logging
 
     import discopt.solver as S

@@ -1929,6 +1929,26 @@ pub fn solve_spatial_tree_observed(
         } else {
             fallback()
         };
+        // #2420: `push_children` reads an integer column's split as `floor + 0.5`
+        // (the convention of the integer branch above). A SPATIAL pick on an integer
+        // column -- a lifted term whose operand is integer, or the widest-column
+        // fallback -- carries a real split point instead: at 0.375 in [0, 1] it made
+        // `floor(0.375 - 0.5) = -1`, an empty down child and an up child equal to the
+        // parent, and the tree re-solved that box until its node limit (a separable
+        // `sin` of integers: 100,000 nodes, uncertified). Where that reading leaves a
+        // child empty, snap to the integer split at or below the point that leaves
+        // both non-empty. A split that already had both children (every integer
+        // branch's `floor + 0.5`, and a spatial point the reading happened to split
+        // properly) is left exactly as it was.
+        let pick = pick.map(|(c, at)| {
+            let f_old = (at - 0.5).floor();
+            if spec.integrality[c] && !(f_old >= lo[c] - 1e-12 && hi[c] >= f_old + 1.0 - 1e-12) {
+                let f = at.floor().min(hi[c].floor() - 1.0).max(lo[c].ceil());
+                (c, f + 0.5)
+            } else {
+                (c, at)
+            }
+        });
         let Some((split_col, split_at)) = pick else {
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.

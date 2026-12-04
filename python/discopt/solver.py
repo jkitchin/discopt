@@ -2272,6 +2272,8 @@ def _native_kernel_ignored_levers(
     presolve,
     in_tree_presolve_stride,
     kwargs,
+    nlp_solver="pounce",
+    pounce_options=None,
 ) -> list[str]:
     """Names of explicitly-set search options the native kernel would ignore (#1615).
 
@@ -2290,6 +2292,16 @@ def _native_kernel_ignored_levers(
         levers.append("in_tree_presolve_stride")
     if kwargs.get("obbt_at_root", True) is False:
         levers.append("obbt_at_root")
+    # The kernel's in-tree NLP (``_native_kernel_repair_point``) always runs the
+    # default KKT backend with the default POUNCE options, so a caller's
+    # ``nlp_solver``/``pounce_options`` would be dropped without a word -- a refused
+    # POUNCE option never refused (``test_1585_textbook_findings``), an explicit
+    # ``nlp_solver="ipopt"`` never reaching cyipopt. Found when #2420 moved such
+    # models onto the kernel; the Python engine honours both.
+    if nlp_solver in ("ipopt", "cyipopt"):
+        levers.append("nlp_solver")
+    if pounce_options:
+        levers.append("pounce_options")
     return levers
 
 
@@ -3681,7 +3693,11 @@ def _try_native_spatial_kernel(
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
-    if _tuning().native_nlp_primal:
+    # The hook's local solve needs a KKT-valid NLP backend (POUNCE or cyipopt,
+    # ``_solve_node_nlp_kkt``); with neither installed there is nothing for it to
+    # run, so the kernel searches without it instead of raising cyipopt's
+    # ImportError out of the tree (#2420: a minimal install without POUNCE).
+    if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
         solve_kwargs["primal_hook"] = _timing.as_interpreted(
             _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline)
         )
@@ -3894,6 +3910,22 @@ def _try_native_spatial_kernel(
                 _model_obj,
             )
             return None
+        # #2352 on this route: the reported objective is the objective AT the reported
+        # point, on the problem the caller posed (the pre-lift ``source`` when the
+        # factorable lift ran). The kernel's value is its relaxation reading mapped to
+        # model units; it agreed with f(x) only to rounding (seeds 3 and 7 of
+        # ``test_2252``'s family: 5.6e-14 and -6.6e-14 off once #2420 sent them here).
+        # The certificate is re-tested on the final pair below.
+        if obj_val is not None and _model_obj is not None:
+            assert x_flat is not None  # set with ``obj_val`` (see the assert above)
+            if source is not None:
+                from discopt.validation.feasibility import verify_point as _vp_src
+
+                _at_obj = _vp_src(source[0], x_flat[: source[1]], with_objective=True).objective
+            else:
+                _at_obj = _model_obj
+            if _at_obj is not None and math.isfinite(float(_at_obj)):
+                obj_val = float(_at_obj)
 
     # #933: a bound-less time-limited kernel exit spends the withheld reserve on
     # the rigorous root-relaxation fallback instead of reporting no dual bound
@@ -4114,6 +4146,24 @@ def _try_native_spatial_kernel(
         _native_stats["root/status"] = str(_root_status)
     _root_internal = res.get("root_bound")
     root_bound_val: Optional[float] = None
+    # #1383: the certificate must survive the FINAL (objective, bound) pair; the
+    # objective may have moved to f(x) above (#2352).
+    from discopt.modeling.core import ObjectiveSense as _ObjSenseWS
+
+    _ws_max = model._objective is not None and model._objective.sense == _ObjSenseWS.MAXIMIZE
+    _ws_abs = _DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance)
+    native_status, gap_val, _native_certified, _ws_bound = _withhold_stale_certificate(
+        native_status,
+        obj_val,
+        bound_val,
+        gap_val,
+        native_status == "optimal" and math.isfinite(bound_val),
+        _ws_max,
+        gap_tolerance,
+        _ws_abs,
+        "native spatial kernel",
+    )
+    del _ws_bound  # downgrade-only: it never touches the bound
     root_gap_val: Optional[float] = None
     root_time_val: Optional[float] = None
     if _root_internal is not None and math.isfinite(float(_root_internal)):
@@ -4138,7 +4188,7 @@ def _try_native_spatial_kernel(
         # gap — nvs13 at ``max_nodes=5`` exited ``node_limit`` with a 66% gap and
         # used to report True here, disagreeing with every Python driver and with
         # every consumer of the flag (``_route_result_is_certified``, phase gates).
-        gap_certified=(native_status == "optimal" and math.isfinite(bound_val)),
+        gap_certified=_native_certified,
         # #1244: stated explicitly rather than left to the ``gap_certified``
         # derivation. ``bound_val`` here is either the kernel's own rigorous
         # frontier minimum (`TreeStatus` never reports a bound it did not prove)
@@ -20594,6 +20644,8 @@ def solve_model(
         presolve=presolve,
         in_tree_presolve_stride=in_tree_presolve_stride,
         kwargs=kwargs,
+        nlp_solver=nlp_solver,
+        pounce_options=pounce_options,
     )
     _native_bypass = _native_kernel_bypass_reasons(
         mccormick_bounds=mccormick_bounds,

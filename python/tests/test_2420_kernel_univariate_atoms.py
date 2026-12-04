@@ -262,3 +262,27 @@ def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
     m.subject_to(y >= dm.cos(x) + 0.1 * x)
     m.minimize(y)
     assert sp.build_spatial_kernel_spec(m) is not None
+
+
+def test_spatial_split_of_an_integer_column_makes_progress():
+    """A spatial pick on an integer column carried a real split point that
+    ``push_children`` read as ``floor + 0.5``: at 0.375 in ``[0, 1]`` one child was
+    empty and the other the parent box, re-solved to the node limit (100,000 nodes,
+    ``node_limit``). Here ``sin(1.7 x0)`` has no curvature verdict on ``x0 in [0, 1]``
+    (the sound enclosure's margin crosses 0), so the kernel splits ``x0`` spatially."""
+    import math
+
+    m = dm.Model("int_sin")
+    x0 = m.integer("x0", lb=-2, ub=3)
+    x1 = m.integer("x1", lb=-5, ub=7)
+    m.minimize(-dm.sin(1.7 * x0) + 0.03 * x0 - dm.sin(0.5 * x1) + 0.03 * x1)
+    opt = sum(
+        min(-math.sin(a * k) + 0.03 * k for k in range(lo, hi + 1))
+        for lo, hi, a in [(-2, 3, 1.7), (-5, 7, 0.5)]
+    )
+    r = m.solve(time_limit=60)
+    assert "native-spatial" in str(r.algorithm_route)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.node_count)
+    assert r.node_count < 1000
+    assert r.objective == pytest.approx(opt, abs=1e-9)
+    assert r.bound <= opt + 1e-6
