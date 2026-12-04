@@ -2884,21 +2884,31 @@ def _kernel_seed_root_probe_enabled() -> bool:
 
     * a root LP proven infeasible skips the seed and returns to the Python tree at
       once -- the same hand-off as before, without the seed;
-    * otherwise the seed stops at the first verified candidate within the kernel's
-      acceptance gap (:func:`_kernel_cutoff_slack`) of the root bound.
+    * otherwise the seed stops at the first verified candidate that attains the
+      root bound to round-off (``_SEED_ROOT_ATTAINED_RTOL``): it is then provably
+      optimal and no later candidate can improve on it. Stopping anywhere inside
+      the kernel's acceptance gap instead returned a worse point than the full
+      seed (``test_2100_shared_sum_dag``: -0.99999816 where the seed went on to
+      find -1.0), a certificate-valid but real loss, so the stop is not that loose.
 
     Neither changes what a certificate rests on: the probe is one node of the same
     LP the full solve starts from, an infeasible kernel exit was never accepted, and
-    a seed is only an upper bound. It does change which seed the full solve gets
-    (at most one gap away), so it is bound-changing in the CLAUDE.md section-5
-    sense: default OFF until its panel; row in ``docs/dev/flag-retirement-audit.md``.
+    a seed is only an upper bound. It can change which optimal seed the full solve
+    gets, so it is bound-changing in the CLAUDE.md section-5
+    sense. Graduated to default ON on its panel (2026-12-04: cert-clean, 149
+    certified both ways, otpop 13.8 -> 1.7 s, ex7_3_6 19.3 -> 7.3 s); ``=0``
+    restores the full seed phase. Row in ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_KERNEL_SEED_ROOT_PROBE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_KERNEL_SEED_ROOT_PROBE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
+
+
+#: #2421: the seed stops once ``best - root_bound <= rtol * max(1, |best + offset|)``.
+_SEED_ROOT_ATTAINED_RTOL = 1e-9
 
 
 def _kernel_root_probe(spec: dict, outer_deadline: Optional[float]) -> Optional[dict]:
@@ -3159,9 +3169,10 @@ def _native_kernel_seed(
     cutoff-propagate but can never loosen a bound or invent an incumbent, so an
     unverifiable candidate is simply dropped and the full solve runs unseeded.
 
-    ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, slack)``
-    in internal units, ``slack`` a function of the incumbent; the first verified
-    candidate within ``slack(best)`` of the kernel's root bound ends the search."""
+    ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, tol)``
+    in internal units, ``tol`` a function of the incumbent; the first verified
+    candidate within ``tol(best)`` of the kernel's root bound (the bound attained)
+    ends the search."""
     # Absolute perf_counter() deadline, so the absolute form (_role2_deadline), not
     # _role2_horizon, whose deterministic value is a *duration* (#2091).
     deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
@@ -3564,7 +3575,7 @@ def _try_native_spatial_kernel(
             if _rb is not None and math.isfinite(float(_rb)):
                 _seed_stop_at = (
                     float(_rb),
-                    lambda inc: _kernel_cutoff_slack(inc, off, gap_tolerance, abs_gap_tolerance),
+                    lambda inc: _SEED_ROOT_ATTAINED_RTOL * max(1.0, abs(inc + off)),
                 )
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.

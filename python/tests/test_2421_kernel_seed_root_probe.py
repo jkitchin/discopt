@@ -43,8 +43,10 @@ def _seed(monkeypatch, stop_at):
     return out, consumed
 
 
-def test_flag_is_default_off(monkeypatch):
+def test_flag_is_default_on(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
+    assert S._kernel_seed_root_probe_enabled()
+    monkeypatch.setenv(FLAG, "0")
     assert not S._kernel_seed_root_probe_enabled()
 
 
@@ -61,6 +63,7 @@ def test_seed_stops_at_the_first_candidate_within_the_gap(monkeypatch):
 
 
 def test_an_infeasible_root_skips_the_seed_and_hands_off(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
     base = _model().solve(time_limit=30)
     assert base.algorithm_route.startswith("native-spatial"), base.algorithm_route
     monkeypatch.setenv(FLAG, "1")
@@ -79,6 +82,7 @@ def test_an_infeasible_root_skips_the_seed_and_hands_off(monkeypatch):
 
 
 def test_the_probe_fires_and_the_answer_is_unchanged(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
     base = _model().solve(time_limit=30)
     monkeypatch.setenv(FLAG, "1")
     S.KERNEL_SEED_PROBE_STATS.clear()
