@@ -921,21 +921,29 @@ def _cold_dual_start_enabled() -> bool:
 
 
 def _cold_dual_repair_enabled() -> bool:
-    """``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF, #2427): two changes to
-    :func:`solve_lp_warm_std` that are only useful together.
+    """``DISCOPT_LP_COLD_DUAL_REPAIR`` (**default ON** since #2427; ``=0`` opts out):
+    two changes to :func:`solve_lp_warm_std` that are only useful together.
 
-    * A cold solve (no start basis) takes the pure-LP route's equilibrated cold dual
-      (``cold_dual_csc``) and an unscaled warm clean-up, instead of the cold primal.
-    * Every ``optimal`` solve whose certified bound trails its objective gets
-      :func:`_ns_dual_repair`, and keeps the higher of the two bounds.
+    * A cold solve that would run the cold primal (no start basis and no deadline;
+      a deadline already starts the dual from the slack basis, #928) runs it under a
+      2,000-pivot cap (``_cold_primal_pivot_cap``) and, at that cap, is re-solved by
+      the pure-LP route's equilibrated cold dual plus an unscaled warm clean-up.
+    * That solve, and every warm solve from its basis (``_ColdDualBasis``), gets
+      :func:`_ns_dual_repair` when its certified bound trails its objective, and
+      keeps the higher of the two bounds.
 
     The cold dual alone was retired in PR #2425 (``DISCOPT_LP_WARM_STD_COLD_DUAL``,
-    highs-mip-replacement-plan 8.30): it is 20x faster on hda's root but stops at a
-    vertex whose duals carry noise that the NS bound multiplies by implied boxes of
-    1e9, so its certified bounds were looser. The repair recovers that bound. Default
-    OFF until the section-5 corpus panel passes; see ``flag-retirement-audit.md``.
+    highs-mip-replacement-plan 8.30): its duals carry noise that the NS bound
+    multiplies by implied boxes of 1e9, so its certified bounds were looser. The
+    repair recovers that bound (8.31). hda's root through ``MccormickLPRelaxer``:
+    25.8 s / -7062.8463598416 off, 2.6 s / -7062.8463597884 on.
+
+    Graduated by owner decision (2026-12-04): the section-5 panel (74 .nl, 20 s) was
+    cert-clean and neutral, and a probe showed it fired on 0 of the 74 full solves,
+    since every ``Model.solve`` passes a deadline. It changes deadline-free calls
+    only (direct relaxer and root-LP calls, such as the claim-baseline gate).
     Resolved per call so a test can set the env var."""
-    return os.environ.get("DISCOPT_LP_COLD_DUAL_REPAIR", "0") == "1"
+    return os.environ.get("DISCOPT_LP_COLD_DUAL_REPAIR", "1") != "0"
 
 
 def _cold_primal_pivot_cap(n: int, m: int) -> int:

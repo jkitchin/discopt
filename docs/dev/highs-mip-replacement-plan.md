@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.30 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.31 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1878,3 +1878,57 @@ the root LP's certified bound, which is what they assert (25.3 s here).
 and certifies bounds as tight as today's. The bound is the obstacle, not the vertex: the
 cold dual reaches the optimum, but at a vertex whose duals carry noise that NS multiplies by
 implied boxes of 1e9 and more.
+
+### 8.31 The open gap of 8.30: a cold dual plus a local dual repair, graduated (2026-12-04, #2427)
+
+**Reframe.** 8.30's "hda root -7062.846 by default" does not come from the first root LP.
+Traced through `MilpRelaxationModel.solve`: on that LP the cold primal and the equilibrated
+retry both end without an answer (6.7 s, 17.5 s), and `solve_milp`'s fallback certifies
+-6.0e8. The -7062.8463598416 comes from the next cut round, warm-started from that
+fallback's basis. The retired cold dual stops at a vertex 2e-4 worse in objective
+(-7062.846159 against -7062.846360): the reduced cost -1.1e-11 on the 9e9-wide column is
+real at that basis (refining `B'y = c_B` in extended precision leaves it unchanged; the
+basis condition is ~1e21), inside the pricing tolerance, and the next round keeps that
+vertex.
+
+**Falsified on the way.** A re-solve from the cold dual's basis at pricing tolerance
+1e-15 reaches the optimum (-7062.846359, 8 pivots) but certifies -7062.846416: the loss
+moves to a slack whose dual is 3.6e-14 against a 1.6e9 box, and zeroing it moves the loss
+to the next wide column in its row. Column scaling by the implied width does not change
+the warm solve's pricing (the warm CSC path equilibrates).
+
+**`_ns_dual_repair`.** The NS bound is valid for any multiplier, so it can be maximized
+locally: a small LP over the rows linked to near-zero reduced costs (below 1e-6) through
+columns wider than 1e6, solved on the in-house simplex, with every candidate re-checked by
+`_safe_lp_lower_bound`. On hda's root LP: -7062.945890 -> -7062.8463597884 (38+43 rows,
+0.02-0.06 s), 5.3e-8 tighter than today's bound.
+
+**`DISCOPT_LP_COLD_DUAL_REPAIR`, and three panels.** All three: 74 vendored `.nl`, 20 s,
+ON/OFF interleaved, 2 in parallel.
+
+| Version | Problems | Certified | Wall off/on (s) | Looser bounds |
+|---|---|---|---|---|
+| cold dual on every cold solve, repair on every solve with a gap | 0 | 57 = 57 | 459.5 / 460.9 | nvs05 5.089 -> 4.031, tspn10, ex14_1_9 (as in 8.30) |
+| primal capped at 2,000 pivots, then the cold dual; repair above 1e-6 | 0 | 57 = 57 | 453.2 / 455.6 | hda -6995.665 -> -7035.540, nvs05 5.089 -> 4.319 |
+| cap only the cold primal; repair only the cold dual's lineage | 0 | 57 = 57 | 456.3 / 457.0 | none |
+
+8.30's nvs05 reading was wrong. Per LP the flag is tighter there (its 436-row root LP
+certifies 0.68266 against -0.358 by default). The loss was speed: at a fixed node budget
+(`max_nodes`, `deterministic=True`) the first version was 25% slower, since the cold dual
+replaced cold solves the primal finishes in 0.02 s and took 36 quick `numerical` exits from
+the existing equilibrated retry. The second version's hda loss came from capping the #928
+deadline route (the dual from the slack basis), whose diversion then failed. The third
+version leaves both routes alone: nvs05 at 60 nodes is bit-identical, 22.3 vs 21.9 s.
+
+**What the clean panel proves: little.** A probe counting diversions and repairs per
+instance (same 74, 20 s) found 0 of each. Every `Model.solve` passes a deadline (default
+3,600 s), so its cold LPs take the #928 dual start and never reach the capped primal. The
+flag changes deadline-free calls only: direct `MccormickLPRelaxer.solve_at_node` and
+root-LP calls, which include the claim-baseline gate (passes, `MAX_UNREPRODUCED_ROOT_LP`
+unchanged) and tests such as `test_row_filter_loose_bound`. hda's root there: 25.8 s /
+-7062.8463598416 -> 2.6 s / -7062.8463597884.
+
+**Graduated default ON by owner decision (2026-12-04).** It is cert-clean and neutral on
+full solves, and it fixes the one class it touches. Neither bar-2 reason for graduating a
+neutral flag (a reference-solver component, a prerequisite) applies, so this is recorded
+as an owner exception. `=0` restores the previous route.

@@ -1,8 +1,9 @@
 """#2427: cold MINLP root LPs through the cold dual plus a local NS dual repair.
 
-``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF) routes ``solve_lp_warm_std``'s cold
-solves through the equilibrated cold dual and repairs the row duals of any optimal
-solve whose certified bound trails its objective (``_ns_dual_repair``).
+``DISCOPT_LP_COLD_DUAL_REPAIR`` (default ON; ``=0`` opts out) sends a deadline-free
+cold solve the primal cannot finish in 2,000 pivots to the equilibrated cold dual,
+and repairs the row duals of that solve and of warm solves from its basis when the
+certified bound trails the objective (``_ns_dual_repair``).
 
 Measured on hda's root relaxation: the cold primal runs 51k+ phase-1 pivots per LP
 (25.8 s for the root, the first LP undecided); the cold dual alone is fast (1.19 s)
@@ -21,7 +22,7 @@ import pytest
 import scipy.sparse as sp
 
 _HDA = Path(__file__).parent / "data" / "minlplib_nl" / "hda.nl"
-#: hda's root McCormick bound on the default route (flag OFF), measured on the
+#: hda's root McCormick bound before #2427 (the flag OFF), measured on the
 #: commit that added this test. The flag may not certify anything looser.
 _HDA_ROOT_TODAY = -7062.8463598416365
 #: hda's global optimum (minlplib.solu); every root bound must sit at or below it.
@@ -118,14 +119,14 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
 
 
 @pytest.mark.skipif(not _HDA.exists(), reason="hda.nl not in the corpus")
-def test_hda_root_is_fast_and_no_looser_with_the_flag(monkeypatch):
-    """Fails before the change: without the flag's cold dual, hda's root runs the
-    cold primal's 51k+ phase-1 pivots (and the variable has no effect)."""
+def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
+    """Fails before the change: hda's root ran the cold primal's 51k+ phase-1 pivots
+    (25.8 s) and certified -7062.8463598416."""
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
     from discopt._rust import profile_counters_py, profile_reset_py
     from discopt.modeling.core import from_nl
 
-    monkeypatch.setenv("DISCOPT_LP_COLD_DUAL_REPAIR", "1")
+    monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in m._variables])
@@ -141,6 +142,23 @@ def test_hda_root_is_fast_and_no_looser_with_the_flag(monkeypatch):
     assert pivots < 5000, f"{pivots} cold-primal phase-1 pivots: the cold dual did not run"
 
 
-def test_flag_defaults_off(monkeypatch):
+def test_flag_defaults_on_with_an_opt_out(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
+    assert MS._cold_dual_repair_enabled() is True
+    monkeypatch.setenv("DISCOPT_LP_COLD_DUAL_REPAIR", "0")
     assert MS._cold_dual_repair_enabled() is False
+
+
+def test_a_deadline_solve_keeps_its_own_route(monkeypatch):
+    """A cold solve with a deadline starts the dual from the slack basis (#928) and
+    is never capped or diverted: hda's full-solve root went -6995.665 -> -7035.540
+    when it was."""
+    monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
+    (c, a_std, b, lb, ub), _opt = _wide_chain_lp()
+    n = 3
+    before = sum(MS.COLD_DUAL_DIVERSIONS.values())
+    res, _basis = MS.solve_lp_warm_std(
+        c[:n], a_std[:, :n], b, list(zip(lb[:n], ub[:n])), None, time_limit=10.0
+    )
+    assert res is not None and res.objective == pytest.approx(-2.0)
+    assert sum(MS.COLD_DUAL_DIVERSIONS.values()) == before
