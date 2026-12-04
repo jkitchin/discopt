@@ -2741,4 +2741,139 @@ mod monomial_straddle_tests {
         assert_eq!(affine_abs_secant_row(0, 1, 1.0, 0.0, -1e20, 1.0).nnz, 0);
         assert_eq!(affine_abs_aux_bounds(1.0, 0.0, -2.0, 3.0).0, 0.0);
     }
+
+    // --- DISCOPT_KERNEL_TRILINEAR: a trilinear product `w = x*y*z` is lowered by the
+    //     cold build (`uniform_relax._fold_product`) to two McCormick products, an
+    //     intermediate `t = x*y` and `w = t*z`; the kernel regenerates each as a
+    //     `BlfTerm` through `bilinear_linform_rows`. ---
+
+    /// Columns of the trilinear fixture: x, y, z, then `w` (the trilinear aux, col 3)
+    /// and the intermediate `t = x*y` (col 4), the build's own layout.
+    const TRI_ROOT_LO: [f64; 5] = [-1.0, 0.5, -2.0, -12.000000000000004, -3.0];
+    const TRI_ROOT_HI: [f64; 5] = [2.0, 3.0, -0.5, 6.000000000000002, 6.0];
+
+    /// The two products' rows on a box, in the build's order (`t` first).
+    fn trilinear_chain_rows(lo: &[f64], hi: &[f64]) -> Vec<(Vec<usize>, Vec<f64>, f64)> {
+        let mut out = Vec::new();
+        bilinear_linform_rows(&[0], &[1.0], 0.0, &[1], &[1.0], 0.0, 4, lo, hi, &mut out);
+        bilinear_linform_rows(&[4], &[1.0], 0.0, &[2], &[1.0], 0.0, 3, lo, hi, &mut out);
+        out
+    }
+
+    /// Root rows = the cold build's rows for `min x*y*z + x` over
+    /// `x in [-1, 2], y in [0.5, 3], z in [-2, -0.5]`, EXACTLY (the build's
+    /// `rel.model._A_ub` / `_b_ub` printed with `repr`, guard included), so the
+    /// kernel's root relaxation of a trilinear term is the Python one.
+    #[test]
+    fn trilinear_chain_matches_python_reference() {
+        assert!(
+            super::outward_rounding_enabled(),
+            "the #956 guard is off; the fixture assumes it"
+        );
+        let rows = trilinear_chain_rows(&TRI_ROOT_LO, &TRI_ROOT_HI);
+        // (col, coeff) sorted by column, rhs -- the build's rows 0..8.
+        let expect: [(&[(usize, f64)], f64); 8] = [
+            (&[(0, 0.5), (1, -1.0), (4, -1.0)], -0.4999999999999627),
+            (&[(0, 3.0), (1, 2.0), (4, -1.0)], 6.000000000000085),
+            (&[(0, -0.5), (1, -2.0), (4, 1.0)], -0.9999999999999503),
+            (&[(0, -3.0), (1, 1.0), (4, 1.0)], 3.000000000000064),
+            (&[(2, -3.0), (3, -1.0), (4, -2.0)], 6.000000000000128),
+            (&[(2, 6.0), (3, -1.0), (4, -0.5)], -2.9999999999998934),
+            (&[(2, -6.0), (3, 1.0), (4, 2.0)], 12.00000000000017),
+            (&[(2, 3.0), (3, 1.0), (4, 0.5)], -1.49999999999992),
+        ];
+        assert_eq!(rows.len(), expect.len());
+        for ((cols, coeffs, rhs), (want, want_rhs)) in rows.iter().zip(expect.iter()) {
+            let mut got: Vec<(usize, f64)> =
+                cols.iter().copied().zip(coeffs.iter().copied()).collect();
+            got.sort_by_key(|&(c, _)| c);
+            assert_eq!(got.as_slice(), *want);
+            assert_eq!(*rhs, *want_rhs);
+        }
+        // The root aux enclosures are the build's column bounds (guard included).
+        let (tl, th) = bilinear_linform_aux_bounds(
+            &[0],
+            &[1.0],
+            0.0,
+            &[1],
+            &[1.0],
+            0.0,
+            &TRI_ROOT_LO,
+            &TRI_ROOT_HI,
+        );
+        assert!(tl <= -3.0 && th >= 6.0 && tl > -3.0 - 1e-12 && th < 6.0 + 1e-12);
+    }
+
+    /// Every row of the chain is valid on every sub-box: sampled sub-boxes of the
+    /// root, with `t`'s box either re-derived from the sub-box (the kernel's
+    /// propagation) or left at the root (propagation off), never cut a true point
+    /// `(x, y, z, x*y*z, x*y)`, and `w`'s enclosure over `t`'s box holds it.
+    #[test]
+    fn trilinear_chain_rows_never_cut_a_true_point_on_any_sub_box() {
+        assert!(
+            super::outward_rounding_enabled(),
+            "the #956 guard is off; the fixture assumes it"
+        );
+        let mut seed: u64 = 0x2b99_2f0e_1d3c_4a57;
+        let mut unif = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let mut checked = 0usize;
+        for case in 0..200 {
+            let mut lo = TRI_ROOT_LO.to_vec();
+            let mut hi = TRI_ROOT_HI.to_vec();
+            for k in 0..3 {
+                let (a, b) = (unif(), unif());
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                let w = TRI_ROOT_HI[k] - TRI_ROOT_LO[k];
+                lo[k] = TRI_ROOT_LO[k] + a * w;
+                hi[k] = TRI_ROOT_LO[k] + b * w;
+            }
+            if case % 2 == 0 {
+                // Propagated: t's box from the sub-box, then w's from t and z.
+                let (tl, th) =
+                    bilinear_linform_aux_bounds(&[0], &[1.0], 0.0, &[1], &[1.0], 0.0, &lo, &hi);
+                lo[4] = tl.max(TRI_ROOT_LO[4]);
+                hi[4] = th.min(TRI_ROOT_HI[4]);
+                let (wl, wh) =
+                    bilinear_linform_aux_bounds(&[4], &[1.0], 0.0, &[2], &[1.0], 0.0, &lo, &hi);
+                lo[3] = wl.max(TRI_ROOT_LO[3]);
+                hi[3] = wh.min(TRI_ROOT_HI[3]);
+            }
+            let rows = trilinear_chain_rows(&lo, &hi);
+            assert_eq!(rows.len(), 8, "a finite box emits every row");
+            for _ in 0..50 {
+                let x = lo[0] + unif() * (hi[0] - lo[0]);
+                let y = lo[1] + unif() * (hi[1] - lo[1]);
+                let z = lo[2] + unif() * (hi[2] - lo[2]);
+                let t = x * y;
+                let w = t * z;
+                assert!(
+                    t >= lo[4] && t <= hi[4],
+                    "t = {t} outside [{}, {}]",
+                    lo[4],
+                    hi[4]
+                );
+                assert!(
+                    w >= lo[3] && w <= hi[3],
+                    "w = {w} outside [{}, {}]",
+                    lo[3],
+                    hi[3]
+                );
+                let pt = [x, y, z, w, t];
+                for (cols, coeffs, rhs) in &rows {
+                    let mut act = -rhs;
+                    for (k, &c) in coeffs.iter().enumerate() {
+                        act += c * pt[cols[k]];
+                    }
+                    assert!(act <= 0.0, "case {case}: true point cut by {act:e}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 200 * 50 * 8, "probe did not fire as expected");
+    }
 }

@@ -22,11 +22,13 @@ evaluation requires.
 Covered term families: bilinear products, integer-power monomials, affine squares,
 univariate ``sqrt``, and negative integer powers of an affine single-column base
 (``(c*x + k)**p``, #2142) — the atoms the Rust kernel implements (``EnvTerm``). A
-model using any other lifted family (trilinear / multilinear / ratio / composite
-convex / non-``sqrt`` univariate) returns ``None`` here, and the caller keeps the
-trusted Python path. Soundness: the produced spec drives the same uniform McCormick
-relaxation; the Rust patcher reproduces its envelope rows byte-for-byte (its
-differential fixtures), so the native relaxation is bound-neutral with the build.
+model using any other lifted family (multilinear / ratio / composite convex /
+non-``sqrt`` univariate; trilinear only under ``DISCOPT_KERNEL_TRILINEAR=0``, the
+default admitting it as the two ``BlfTerm``s the build lowers it to) returns ``None`` here,
+and the caller keeps the trusted Python path. Soundness: the produced spec drives
+the same uniform McCormick relaxation; the Rust patcher reproduces its envelope
+rows byte-for-byte (its differential fixtures), so the native relaxation is
+bound-neutral with the build.
 """
 
 from __future__ import annotations
@@ -262,6 +264,42 @@ def _odd_pow_hull_enabled() -> bool:
     from discopt.solver_tuning import _env_flag
 
     return _env_flag("DISCOPT_KERNEL_ODD_POW_HULL", default=True)
+
+
+def _trilinear_enabled() -> bool:
+    """``DISCOPT_KERNEL_TRILINEAR`` -- admit a model whose relaxation records a
+    trilinear product ``w = x*y*z`` of distinct finite columns (``trilinear_map``).
+
+    The cold build lowers such a product by recursive McCormick
+    (``uniform_relax._fold_product``, and ``_lift_pair`` for the RLT-lifted cubes):
+    an intermediate aux ``t = x*y`` and then ``w = t*z``, each through
+    ``_emit_mccormick``, which records a ``bilinear_linform_specs`` entry for it. So
+    both products are ordinary ``BlfTerm``s the kernel already regenerates per box
+    (``mccormick_patch::bilinear_linform_rows``, byte-for-byte the build's rows), with
+    ``t``'s enclosure from the kernel's own propagation, and ``trilinear_map`` is
+    metadata only (the Python tree's OBBT / separator families). The decline was
+    for a term family the kernel lacked; it has it. Under the flag a trilinear term
+    is admitted when its output column is a claimed ``BlfTerm`` output; any row of
+    its lowering that no term claims is still checked box-independent with every
+    other fixed row, so a box-dependent row outside a ``BlfTerm`` still declines.
+
+    Bound-changing (it routes models to the kernel). **Graduated (default ON,
+    2026-12-04) under CLAUDE.md section 5 bar 2(b), as a prerequisite; ``=0``
+    restores the decline.** Panel (``flag_onoff_corpus_panel.py``, 20 s, 97
+    instances: the in-repo corpus plus the 29 MINLPLib instances <= 300 vars/cons
+    whose relaxation records a trilinear but no higher-arity product): cert-clean,
+    0 problems, 169 incumbent feasibility checks, certified 60 -> 61, none lost,
+    SGM(wall+1) 0.995; no instance changes its final route at 20 s. The admitted
+    targets still end on the Python tree for other reasons: ex7_3_1 / ex7_3_4 on
+    the #2422 slab cover (the clamped kernel run is discarded; ex7_3_1's handed-on
+    incumbent makes it 1.1 -> 0.75 s), kport40 on the unseeded-integer trial,
+    ex8_4_8_bnd / transswitch* decline elsewhere at the presolved box, mathopt3 on
+    ``sin``/``cos`` over a multi-period box. ``performance-plan.md`` section 123.5.
+    Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_TRILINEAR", default=True)
 
 
 def _uni_root_ok(
@@ -543,9 +581,10 @@ def build_spatial_kernel_spec(
                 return None
             free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
 
-        # Decline lifted families the Rust kernel does not implement yet.
+        # Decline lifted families the Rust kernel does not implement yet. A trilinear
+        # product is two ``BlfTerm``s (``_trilinear_enabled``); checked after the claims.
         if (
-            rel.trilinear_map
+            (rel.trilinear_map and not _trilinear_enabled())
             or rel.multilinear_map
             or rel.ratio_map
             or rel.composite_multivar_specs
@@ -742,6 +781,16 @@ def build_spatial_kernel_spec(
             blf_b_coeffs.extend(v for _, v in b_items)
             blf_b_ptr.append(len(blf_b_cols))
             blf_b_const.append(float(b_const))
+        # ``DISCOPT_KERNEL_TRILINEAR``: each trilinear product's output must be a
+        # ``BlfTerm`` just claimed (the last McCormick of its recursive lowering), in
+        # both builds; anything else is a lowering the kernel does not reproduce.
+        if _trilinear_enabled() and (rel.trilinear_map or rel_real.trilinear_map):
+            _blf_out = set(blf_w)
+            if any(
+                int(w) not in _blf_out
+                for w in (*rel.trilinear_map.values(), *rel_real.trilinear_map.values())
+            ):
+                return None
         # #2421: rows of odd monomials, which hold the two-piece hull's tangent
         # placeholders on a straddling real box (``_odd_hull``).
         odd_mono_rows: set[int] = set()
