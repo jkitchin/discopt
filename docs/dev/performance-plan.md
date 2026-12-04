@@ -16364,3 +16364,89 @@ have no open side (`no_open_side`), cvxnonsep_psig30 never reaches the kernel (c
 route), contvar has its clamped box declined, and prolog stops at the screen after one
 LP. Both bars pass, cert-clean and measurably helpful (elf), so the flag graduates
 default-ON in the PR that introduces it.
+
+### 123.2 #2421 on the clamped box: real powers, aux bases and `abs` reach the kernel; the flag stays OFF (2026-12-04)
+
+Of the 28 open-box instances that #2422's cover left uncertified, 8 were blocked by
+#2421: the producer's probe-box build and real-box build disagree on rows that no
+kernel term claims. Attributing each mismatched row to the emitter that wrote it found
+four causes:
+
+* **Powers that were never kernel terms.** #2142 registered only negative integer
+  powers of an original column. A fractional power (`x**0.6`) or a power of an aux
+  (`(x30*x4)**-0.674` in chenery) left its envelope as fixed rows, and those rows
+  depend on the box.
+* **A row count that depends on the box.** `_emit_1d` drops a tangent at a vertical
+  edge (`t = 0` for `0 < p < 1`), so the probe build and the real build have
+  different shapes.
+* **`abs`.** Its secant depends on the box and the kernel had no term for it (water).
+* **The log-space band.** Its `ln`/`exp` rows run through columns the kernel has no
+  term for (chenery).
+
+The fix, under `DISCOPT_KERNEL_REAL_POW`:
+
+* `AffinePow` takes a real exponent, and its base may be any single column. The
+  kernel's curvature rule mirrors `_pow_curv`.
+* The 1-D emitter keeps 4 row slots, with placeholders for dropped rows.
+* A new `AffineAbs` term regenerates the `abs` secant; its rows are checked against
+  the graph in Rust tests.
+* The producer's builds leave out the log-space band. The Python tree keeps it.
+
+Re-checked on the clamped box, 8 of the 8 are now admitted by the producer.
+
+Recoveries at 60 s:
+
+* **chenery** is certified at -1058.91986 in 13.4 s on the kernel. The reference is
+  -1058.919856; OFF stays uncertified, with bound -1177.8.
+* **The other seven are not recovered.** The obstacle is no longer #2421:
+  * For waterx, water, prob07 and ex7_3_5, the uniform relaxation's LP floor on a
+    slab lies below the optimum at every clamp width tried. For example, waterx at
+    `C = 1e5` has a slab floor of 145 against an optimum of 909, and prob07 at
+    `C = 1e7` has 87,187 against 154,990.
+  * lakes has no valid slab floor at all.
+  * deb10 has 117 open sides, more than the cover's cap of 64.
+  * heatexch_spec2's cover is provable (slab floor 1.77e6 against an optimum of
+    634,978), but the kernel did not certify it even with the whole 600 s budget
+    (bound 623,510).
+
+**The incumbent hand-on.** When the cover discards a clamped run, the Python tree
+gets half the budget, and the run's incumbent used to be dropped. The incumbent is a
+point of the clamped box, so it is also a point of the original box. It now goes to
+the tree as a warm start, which re-verifies it before use. Interleaved A/B with the
+flag ON:
+
+| instance | budget | hand-on | dropped |
+|---|---|---|---|
+| heatexch_spec3 | 20 s | 497,417 | no incumbent |
+| heatexch_spec2 | 20 s | 727,628 | 779,147 |
+| heatexch_spec2 | 60 s | 681,195 | 779,147 |
+| heatexch_spec3 | 60 s | 489,510 | 466,380 (one sample) |
+
+**Section 5 panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_REAL_POW
+--time-limit 20 --jobs 3`, 117 instances: the in-repo corpus plus the 50 #2422
+declines, final code at `13ce0f3`):
+
+* **Cert-clean.** 0 problems, certified 72 -> 72, 210 incumbent feasibility checks.
+* **Speed.** The wall ratio ON/OFF over the 72 rows certified in both arms is 0.968
+  (sd of the log ratio 0.29). These move to the kernel and get faster:
+
+  | instance | OFF | ON |
+  |---|---|---|
+  | ex1221 | 0.57 s | 0.24 s |
+  | ex1225 | 1.35 s | 0.99 s |
+  | ex1226 | 1.81 s | 0.44 s |
+  | nvs08 | 1.08 s | 0.29 s |
+  | ex7_3_2 | 1.55 s | 1.36 s |
+
+* **Harm.** casctanks moves to the kernel. Its NLP seed finds no point (0 candidates
+  in 12.4 s), and nothing runs after the seed the way the feasibility pump and
+  integer local search do in the Python tree (where they find 26.44 at 48 s and
+  9.2076 at 60 s). ON ends with no incumbent. At 20 s it also ends with no bound,
+  because the seed runs against the whole deadline; at 60 s its bound is better
+  (-73.2 against -90.2). heatexch_spec3 at 20 s loses its incumbent in 1 of 3 runs
+  under load: the clamped run did not find one in its half budget.
+
+**The flag therefore stays default-OFF**, recorded in `flag-retirement-audit.md`.
+What would graduate it: an incumbent heuristic on the kernel route for a model whose
+seed fails, or a cap on the seed's share of the budget, followed by a rerun of this
+panel with no lost incumbent.
