@@ -16468,3 +16468,17 @@ ex8_5_4 the sign flips between runs (noise). chenery's 20 s bound is looser ON i
 three runs (-1189.6 against -1177.8), but ON certifies it at 60 s and OFF does not.
 heatexch_spec2 and casctanks have tighter bounds ON. **Graduated default ON**; `=0`
 restores the #2142 producer and the old seed routing.
+
+**Merged with the parallel #2421 branch (2026-12-04).** A second session solved the
+same issue on `claude/great-rubin-vqfkv5`, with the same flag name. Head-to-head on
+the 117 instances (20 s, both branches at defaults): the same 57 corpus instances
+certified, theirs faster (wall ratio 0.844, sd 0.52) because more models reach the
+kernel (st_e36 9.8 -> 1.95 s, nvs01 3.8 -> 0.44 s). On the open-box list, elf
+certified only here (#2422's clamp cover) and ortez only there. The merge keeps
+their pieces of the overlap: `UniTerm` over any affine form, tangent placeholders,
+and the log-space band decided on the real box instead of omitted. Dropped from this
+section's change: the aux-base `AffinePow`, the 4-slot `_emit_1d` padding, and the
+band omission. Kept: `AffineAbs`, the integer-no-seed decline, and #2422. An earlier
+reading had demo7 certified only on their branch. That was retracted: demo7
+certifies on both when the machine is idle and on neither under load; see the
+section on the demo7 load cliff.

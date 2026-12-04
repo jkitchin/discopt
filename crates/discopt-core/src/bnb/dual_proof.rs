@@ -403,6 +403,7 @@ mod tests {
             global_hi: vec![1.0; n],
             fixed_rows: rows,
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }
@@ -653,6 +654,7 @@ mod tests {
                 rhs: -0.5,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };

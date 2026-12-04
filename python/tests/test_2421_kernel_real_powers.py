@@ -5,18 +5,17 @@ box, and declines when a row it does not claim differs between them. A power who
 envelope is not registered as a kernel term, or whose emitter writes a different
 number of rows on the two boxes (a vertical tangent at ``t = 0`` for ``0 < p < 1``),
 made every such model decline. Now every power of one affine original is registered
-as an ``AffinePow`` term carrying its real exponent (``term_pexp``), and the 1-D
-emitter pads to a fixed row shape under ``keep_row_shape``
-(``DISCOPT_KERNEL_REAL_POW``, default ON; ``=0`` restores the #2142 producer).
+as an ``AffinePow`` term carrying its real exponent (``term_pexp``), and both
+producer builds hold a placeholder where ``_emit_1d`` drops a tangent on one box
+only (``DISCOPT_KERNEL_REAL_POW``, default ON; ``=0`` restores the #2142 producer).
 
 Each model here was declined before the change (measured on the parent commit) and
 is now admitted; the kernel's whole solve must agree with the Python tree.
 
 Also under the flag: ``|t|`` of one affine column is an ``AffineAbs`` term (kind 5;
-the kernel regenerates the secant, ``w >= +-t`` stay fixed rows), a power's base may
-be an auxiliary column (``(x*y)**-0.5``), and the producer's builds omit the
-log-space band, an additional layer over McCormick (MINLPLib ``water`` and
-``chenery`` were declined for exactly these rows).
+the kernel regenerates the secant, ``w >= +-t`` stay fixed rows; MINLPLib ``water``
+was declined for exactly this row), and a power of an auxiliary column
+(``(x*y)**-0.5``) is a ``UniTerm`` (``DISCOPT_KERNEL_LINFORM_UNI``).
 """
 
 from __future__ import annotations
@@ -96,7 +95,12 @@ def test_producer_admits_real_power(build, p):
     m = build()
     spec = build_spatial_kernel_spec(m, bounds=_box(m))
     assert spec is not None
-    assert p in spec["term_pexp"][spec["term_kind"] == 4].tolist()
+    if build is _pow_of_product:
+        # A power of an aux column is a ``UniTerm`` (``DISCOPT_KERNEL_LINFORM_UNI``):
+        # ``uni_meta`` holds 4 floats per atom, the exponent among them.
+        assert p in spec["uni_meta"].tolist()
+    else:
+        assert p in spec["term_pexp"][spec["term_kind"] == 4].tolist()
 
 
 @pytest.mark.parametrize("build,p", CASES)
@@ -176,7 +180,7 @@ def test_continuous_model_without_seed_keeps_the_kernel(monkeypatch):
 
 
 def test_default_is_on(monkeypatch):
-    from discopt._relax.uniform_relax import _kernel_real_pow_enabled
+    from discopt._relax.spatial_producer import _real_pow_enabled
 
     monkeypatch.delenv("DISCOPT_KERNEL_REAL_POW", raising=False)
-    assert _kernel_real_pow_enabled()
+    assert _real_pow_enabled()

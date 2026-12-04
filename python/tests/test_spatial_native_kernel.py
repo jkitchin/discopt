@@ -229,12 +229,15 @@ def test_sqrt_model_is_supported():
 
 
 def test_unsupported_atom_returns_none():
-    """A model using an atom the kernel does not implement (exp) yields None."""
-    from discopt.modeling.core import exp as dexp
+    """A model using an atom the kernel does not implement (tanh) yields None.
+
+    This used ``exp``, which the kernel implements since #2421
+    (``DISCOPT_KERNEL_LINFORM_UNI``)."""
+    import discopt.modeling as dm
 
     m = Model()
     x = m.continuous("x", lb=0.0, ub=2.0)
-    m.minimize(dexp(x) + x)
+    m.minimize(dm.tanh(x) + x)
     spec = build_spatial_kernel_spec(m)
     assert spec is None
 

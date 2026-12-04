@@ -65,6 +65,9 @@ def _instrumented_native_solve(monkeypatch, *, calls):
     monkeypatch.setattr(S, "_native_kernel_seed", fake_seed)
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", fake_native)
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
+    # #2421's root probe is a second call of the faked binding; these tests account
+    # for one native solve with a known duration.
+    monkeypatch.setenv("DISCOPT_KERNEL_SEED_ROOT_PROBE", "0")
     return _bilinear_min().solve(time_limit=30.0, verify_incumbent=False)
 
 

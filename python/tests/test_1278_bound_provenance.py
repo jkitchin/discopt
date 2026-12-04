@@ -37,6 +37,15 @@ import numpy as np
 import pytest
 from discopt._relax.mccormick_lp import BOUND_PROVENANCE, reset_bound_provenance
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 pytestmark = [pytest.mark.smoke]
 
 #: Every tag ``_certify`` can emit. A new arm added without a tag would make the

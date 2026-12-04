@@ -1650,6 +1650,28 @@ pub fn solve_spatial_tree_observed(
                 branch_col = best;
             }
         }
+        // #2421: univariate atoms of an affine form -- branch the widest base column.
+        for t in &spec.uni_terms {
+            let gap = match t.true_value(x) {
+                Some(v) => (x[t.w] - v).abs(),
+                None => f64::INFINITY,
+            };
+            worst_gap = worst_gap.max(gap);
+            let score = choice_gap(gap, t.w);
+            if score > worst_score {
+                worst_score = score;
+                let mut best = None;
+                let mut best_w = -1.0f64;
+                for &c in &t.cols {
+                    let cw = choice_width(c);
+                    if cw > best_w {
+                        best_w = cw;
+                        best = Some(c);
+                    }
+                }
+                branch_col = best;
+            }
+        }
         let terms_tight = worst_gap <= config.mccormick_tol;
 
         let mut accepted_lp_point = false;
@@ -2263,6 +2285,18 @@ fn spatial_score_pick(
             add(&mut cols.into_iter(), gap, t.w);
         }
     }
+    for t in &spec.uni_terms {
+        let gap = match t.true_value(x) {
+            Some(v) => (x[t.w] - v).abs(),
+            None => f64::INFINITY,
+        };
+        if gap > 0.0 {
+            let mut cols = t.cols.clone();
+            cols.sort_unstable();
+            cols.dedup();
+            add(&mut cols.into_iter(), gap, t.w);
+        }
+    }
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
     if cands.is_empty() {
         return None;
@@ -2638,6 +2672,12 @@ fn max_term_gap(spec: &SpatialKernelSpec, x: &[f64]) -> f64 {
         let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
         worst = worst.max((x[t.w] - a_val * b_val).abs());
     }
+    for t in &spec.uni_terms {
+        worst = worst.max(match t.true_value(x) {
+            Some(v) => (x[t.w] - v).abs(),
+            None => f64::INFINITY,
+        });
+    }
     if worst.is_nan() {
         f64::INFINITY
     } else {
@@ -2788,6 +2828,7 @@ mod tests {
                 rhs: -3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -3003,6 +3044,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         };
@@ -3075,6 +3117,7 @@ mod tests {
             global_hi: vec![2.0],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3102,6 +3145,7 @@ mod tests {
             global_hi: vec![5.0; 4],
             fixed_rows: vec![],
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3159,6 +3203,7 @@ mod tests {
                 })
                 .collect(),
             terms: vec![],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3194,6 +3239,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 2, w: 6 },
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3334,6 +3380,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -3820,6 +3867,7 @@ mod gap_criterion_tests {
                 rhs: 3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
@@ -3917,6 +3965,7 @@ mod gap_criterion_tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         };
@@ -4094,6 +4143,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }
@@ -4290,6 +4340,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
         }
@@ -4317,6 +4368,7 @@ mod gap_criterion_tests {
                 EnvTerm::Monomial { i: 0, s: 2, p: 2 },
                 EnvTerm::Monomial { i: 1, s: 3, p: 2 },
             ],
+            uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
                 a_coeffs: vec![1.0],
