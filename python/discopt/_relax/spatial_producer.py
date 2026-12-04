@@ -191,13 +191,13 @@ def _real_pow_enabled() -> bool:
     a vertical tangent or a fixed base's rows on the real box only.
 
     **Graduated (default ON, 2026-12-03, #2421); ``=0`` restores the decline.**
-    §5 panel (``flag_onoff_corpus_panel.py``, 30 s, interleaved, 153 instances:
+    §5 panel (``flag_onoff_corpus_panel.py``, 30 s, interleaved, 155 instances:
     the in-repo corpus plus every MINLPLib instance <= 300 vars/cons whose
     relaxation records such an atom or that the flag admits at presolved bounds):
-    cert-clean (0 problems, 242 incumbent feasibility checks, no certificate
-    lost); certified 84 -> 88 (batch_nc, ex5_4_4, ex7_2_4, st_e41); tighter
-    bounds at the limit on 7 of the 9 rerouted uncertified instances, looser on
-    synheat (-0.45%); total wall 2313 -> 2214 s. Row in
+    cert-clean (0 problems, 245 incumbent feasibility checks, no certificate
+    lost); certified 84 -> 90 (batch_nc, batch0812_nc, ex5_4_4, ex7_2_4,
+    gsg_0001, st_e41); tighter bounds at the limit on 7 of the 9 rerouted
+    uncertified instances, looser on synheat (-0.45%). Row in
     ``docs/dev/flag-retirement-audit.md``.
     """
     from discopt.solver_tuning import _env_flag
