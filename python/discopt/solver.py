@@ -2337,18 +2337,22 @@ _KERNEL_SEED_BUDGET_FRAC = 0.5
 
 
 def _kernel_seed_gate_enabled() -> bool:
-    """#2421: the native kernel takes an integer model only with a verified seed.
+    """#2421: an unseeded integer model gets a capped kernel trial, then the Python tree.
 
     When the seed finds no verified feasible point on a model with integer variables,
-    the kernel route declines and the Python tree runs, with the primal heuristics
-    the kernel route lacks (the root feasibility pump, integer local search from its
-    point). The seed is held to half of the remaining budget so that tree has time.
-    Measured: on the 117-instance #2421 panel, casctanks is the only kernel-route
-    instance whose seed fails (0 candidates in 9.4 s at 20 s; the other 18 seed in
-    0.02-4.2 s), and on the kernel it ended with no incumbent where the Python tree
-    finds one. With this rule it reaches the Python tree and finds 9.2076 at 60 s,
-    as with the flag off. Part of ``DISCOPT_KERNEL_REAL_POW``, the flag that sent
-    casctanks to the kernel (``=0`` turns both off).
+    the kernel runs with half of the remaining budget (and none of the #844/#917
+    reserve extensions). If it ends without a certificate and without an incumbent,
+    its result is discarded and the Python tree runs on what is left, with the primal
+    heuristics the kernel route lacks (the root feasibility pump, integer local
+    search). The seed is held to half of the remaining budget too, so that tree has
+    time. Measured: casctanks is the only kernel-route instance of the 117-instance
+    #2421 panel whose seed fails, and on the kernel it ended with no incumbent where
+    the Python tree finds one. The first version declined before the kernel ran; on
+    batch_nc and batch0812_nc the seed fails too, but the kernel finds its own
+    incumbent and certifies (batch_nc 3.0 s on the kernel; no incumbent in 30 s on
+    the Python tree), so the decline waits for the kernel's answer
+    (``performance-plan.md`` section 123.4). Part of ``DISCOPT_KERNEL_REAL_POW``, the
+    flag that sent casctanks to the kernel (``=0`` turns both off).
     """
     from discopt._relax.spatial_producer import _real_pow_enabled
 
@@ -3509,7 +3513,9 @@ def _kernel_clamp_slabs_enabled() -> bool:
 #: (the capped run ended without a certificate: discarded), ``bound_below_slab``
 #: (the kernel's bound rose above a slab floor: discarded), ``accepted``.
 KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
-#: #2421: how often the kernel route declined an integer model with no verified seed.
+#: #2421: an integer model with no verified seed on the kernel route. ``trial`` (the
+#: kernel ran capped), ``trial_kept`` (it certified or found an incumbent), ``declined``
+#: (it found neither: handed to the Python tree).
 KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
 
 
@@ -3797,14 +3803,15 @@ def _try_native_spatial_kernel(
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
     _native_jax_s += time.perf_counter() - _t_phase
+    # #2421: no verified seed on an integer model -> a capped kernel trial; the
+    # Python tree takes over if the kernel finds no incumbent either.
+    _unseeded_trial = False
     if initial_incumbent is None and _kernel_seed_gate_enabled():
         from discopt.modeling.core import VarType as _VT
 
-        if any(v.var_type != _VT.CONTINUOUS for v in model._variables):
-            # #2421: no verified seed on an integer model -> the Python tree.
-            KERNEL_SEED_GATE_STATS["declined"] += 1
-            logger.info("Native kernel: no verified seed on an integer model; Python tree")
-            return None
+        _unseeded_trial = any(v.var_type != _VT.CONTINUOUS for v in model._variables)
+        if _unseeded_trial:
+            KERNEL_SEED_GATE_STATS["trial"] += 1
 
     # #1871: the Python tree re-runs root OBBT with the incumbent as a cutoff the
     # moment it has one (Phase C); the kernel's box was fixed before its seed
@@ -4027,6 +4034,16 @@ def _try_native_spatial_kernel(
     # it (-1149.20 -> -1100.40).
     if _incumbent_extension > 0.0:
         solve_kwargs["incumbent_time_extension_s"] = float(_incumbent_extension)
+    if _unseeded_trial and outer_deadline is not None:
+        # Half of what is left; no reserve may stretch it past that, so a trial
+        # that finds nothing leaves the Python tree the other half.
+        _left = max(0.0, float(outer_deadline) - time.perf_counter())
+        solve_kwargs["time_limit_s"] = min(
+            solve_kwargs["time_limit_s"] if solve_kwargs["time_limit_s"] is not None else _left,
+            _KERNEL_SEED_BUDGET_FRAC * _left,
+        )
+        solve_kwargs.pop("bound_time_extension_s", None)
+        solve_kwargs.pop("incumbent_time_extension_s", None)
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective.
@@ -4078,6 +4095,15 @@ def _try_native_spatial_kernel(
         return None  # other incomplete exits retain the established Python fallback
     if native_status == "optimal" and res.get("incumbent") is None:
         return None  # an optimal result must carry a feasible incumbent
+    if _unseeded_trial:
+        if native_status != "optimal" and res.get("incumbent") is None:
+            KERNEL_SEED_GATE_STATS["declined"] += 1
+            logger.info(
+                "Native kernel: no verified seed and no incumbent on an integer model "
+                "after a capped trial; Python tree"
+            )
+            return None
+        KERNEL_SEED_GATE_STATS["trial_kept"] += 1
 
     sign = float(res["meta_obj_sense_sign"])
     off = float(res["meta_obj_offset"])

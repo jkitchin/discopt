@@ -76,6 +76,17 @@ def _abs_kink():
     return m
 
 
+def _abs_smooth():
+    """``min 0.5|x - 1| + (x - 2)**2 + x*y`` on ``x in [-2, 3]``, ``y in [0, 2]``: ``x*y``
+    is minimized at ``y = 0`` for ``x >= 0``; on ``x >= 1`` the rest is minimized at
+    ``x = 1.75`` (value 0.4375), on ``x <= 1`` at ``x = 1`` (value 1)."""
+    m = dm.Model("abs_smooth")
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    y = m.continuous("y", lb=0.0, ub=2.0)
+    m.minimize(0.5 * dm.abs(x - 1) + (x - 2) ** 2 + x * y)
+    return m
+
+
 CASES = [(_frac_half, 0.5), (_frac_three_halves, 1.5), (_neg_square, -2.0), (_pow_of_product, -0.5)]
 
 
@@ -130,10 +141,14 @@ def test_abs_is_a_kernel_term():
     spec = build_spatial_kernel_spec(m, bounds=_box(m))
     assert spec is not None
     assert spec["term_kind"].tolist().count(5) == 1
-    r = _abs_kink().solve(time_limit=60)
+    # The kernel solve uses a model whose optimum is off the kink: at the kink
+    # (``_abs_kink``, optimum 0 at x = 1) the secant closes only by bisecting toward
+    # x = 1, 559 nodes and 16 s, over the fast lane's budget.
+    r = _abs_smooth().solve(time_limit=60)
     assert r.algorithm_route.startswith("native-spatial")
     assert r.status == "optimal"
-    assert abs(r.objective) <= 1e-6 and r.bound <= 1e-9
+    assert r.objective == pytest.approx(0.4375, abs=1e-6)
+    assert r.bound <= 0.4375 + 1e-9
 
 
 @pytest.mark.parametrize("build", [b for b, _ in CASES] + [_abs_kink])
@@ -153,18 +168,48 @@ def _ex1221():
     return from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
 
 
-def test_integer_model_without_seed_goes_to_python_tree(monkeypatch):
-    """casctanks: the kernel took an integer model whose seed found no point, and it
-    ended with no incumbent where the Python tree (pump, local search) finds one. An
-    integer model with no verified seed now declines the kernel route. Simulated on
-    ex1221 (which seeds and takes the kernel) by making the seed fail."""
+def test_integer_model_without_seed_kernel_finds_incumbent_keeps_the_kernel(monkeypatch):
+    """batch_nc: the seed found no point, but the kernel finds its own incumbent and
+    certifies (3 s; the Python tree has none in 30 s). The unseeded trial keeps a
+    kernel result that has an incumbent. Simulated on ex1221 by making the seed fail."""
     import discopt.solver as S
 
-    assert _ex1221().solve(time_limit=60).algorithm_route.startswith("native-spatial")
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    before = dict(S.KERNEL_SEED_GATE_STATS)
+    r = _ex1221().solve(time_limit=60)
+    assert S.KERNEL_SEED_GATE_STATS["trial"] == before.get("trial", 0) + 1
+    assert S.KERNEL_SEED_GATE_STATS["trial_kept"] == before.get("trial_kept", 0) + 1
+    assert r.algorithm_route.startswith("native-spatial")
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
+
+
+def test_integer_model_without_seed_or_kernel_incumbent_goes_to_python_tree(monkeypatch):
+    """casctanks: no seed, and the kernel ends with no incumbent. The capped trial's
+    result is discarded and the Python tree runs. Simulated on ex1221 by making the
+    seed fail and stripping the kernel's incumbent; the trial gets at most half of
+    the remaining budget."""
+    import discopt.solver as S
+    from discopt import _rust
+
+    orig = _rust.solve_spatial_tree_py
+    grants: list[float] = []
+
+    def no_incumbent(**kw):
+        res = orig(**kw)
+        if kw.get("max_nodes", 0) > 1:
+            grants.append(float(kw["time_limit_s"]))
+            assert "bound_time_extension_s" not in kw
+            assert "incumbent_time_extension_s" not in kw
+            res.update(status="time_limit", incumbent=None, incumbent_x=[])
+        return res
+
+    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    monkeypatch.setattr(_rust, "solve_spatial_tree_py", no_incumbent)
     before = S.KERNEL_SEED_GATE_STATS["declined"]
     r = _ex1221().solve(time_limit=60)
     assert S.KERNEL_SEED_GATE_STATS["declined"] == before + 1
+    assert len(grants) == 1 and grants[0] <= 30.0
     assert not r.algorithm_route.startswith("native-spatial")
     assert r.status == "optimal"
     assert r.objective == pytest.approx(7.66718007, rel=1e-6)

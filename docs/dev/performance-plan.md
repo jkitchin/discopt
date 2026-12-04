@@ -16457,7 +16457,7 @@ point. The fix is a routing rule, part of the flag: when the seed finds no verif
 point on a model with integer variables, the kernel route declines and the Python
 tree runs, with its pump and integer local search. The seed is held to half the
 remaining budget so the tree has time. casctanks ON then matches OFF: 9.2076 at
-60 s, and at 20 s bound 6.39 (OFF 6.04), with no incumbent in either arm on this run.
+60 s (retracted for the merged tree in section 123.4), and at 20 s bound 6.39 (OFF 6.04), with no incumbent in either arm on this run.
 elf, tanksize, ex1221, ex1225, ex1226 and nvs08 still certify on the kernel.
 
 **Panel rerun** (same command, 117 instances): 0 problems, certified 72 -> 72, 212
@@ -16532,5 +16532,49 @@ ON** (measurably helpful under load, cert-clean).
 **Boundary notes, no change made.**
 - chenery at 20 s sits on the clamp cover's half-budget boundary: the kernel needs
   about 9.3 s of its ~9.6 s, so it certifies or not by run.
-- heatexch_spec3 at 20 s finds an incumbent in about half the runs. With the
-  integer-no-seed decline ON it found one 2 of 2, OFF 0 of 2; the decline stays.
+- heatexch_spec3 at 20 s found an incumbent in about half the runs on the pre-merge
+  branch. On the merged tree it found none in 5 runs at load below 2, under the old
+  decline (2 runs) and the trial below (3 runs), with the same bound (44217.18) in
+  every run. The pre-merge "2 of 2 with the decline, 0 of 2 without" does not carry
+  over to the merged tree.
+
+### 123.4 The unseeded-integer decline becomes a capped kernel trial (2026-12-04)
+
+**Merge check that caught it.** The other #2421 session sent its 226-instance
+cross-run (its branch 21ea7c0 against this one before the merge, 30 s): 148 against
+143 certified, with seven instances only on its side. Five of them (ex8_1_7, ex8_4_4,
+hhfair, himmel16, kall_congruentcircles_c63) certify on the merged tree at 30 s.
+batch_nc and batch0812_nc did not: no incumbent, Python tree route. Run interleaved
+at load ~1, its tree certified batch_nc on the kernel in 3.5 s (twice) while the
+merged tree reached the 30 s limit with bound 166224 (twice).
+
+**Cause.** The integer-no-seed decline (section 123.2) sent both to the Python tree:
+their seed finds no verified point either, but the kernel finds its own incumbent.
+Patching `_kernel_seed_gate_enabled` to False: batch_nc optimal on the kernel in
+3.0 s. The decline assumed that a failed seed meant the kernel would also fail. That
+held only for casctanks.
+
+**Fix.** Under the same flag, an integer model with no verified seed runs the kernel
+with half of what remains and without the #844/#917 reserve extensions. The result
+is kept if it certifies or has an incumbent. Otherwise it is discarded and the Python
+tree runs on the other half. Counter `KERNEL_SEED_GATE_STATS` (`trial`, `trial_kept`,
+`declined`). Tests: `test_2421_kernel_real_powers.py` (seed patched to fail on
+ex1221: kernel kept; the same with the kernel's incumbent stripped: Python tree,
+trial grant <= half). Both fail on the old rule.
+
+**Measured on the merged tree, load ~1.**
+
+| instance | limit | old decline | trial |
+|---|---|---|---|
+| batch_nc | 30 s | no incumbent, Python tree | optimal 3.1 s, kernel |
+| batch0812_nc | 30 s | no incumbent, Python tree | optimal 10.3 s, kernel |
+| casctanks | 60 s | no incumbent, bound -90.18 | no incumbent, bound -90.18 |
+| casctanks | 20 s | - | no incumbent, bound 6.39 |
+| heatexch_spec3 | 20 s | no incumbent, bound 44217.18 (2/2) | the same (3/3) |
+
+The gate fires only on integer models whose seed fails. On the 117- and 226-instance
+lists that is these four, so no wider panel was run for this change.
+
+**Retraction.** Section 123.2's "casctanks ON then matches OFF: 9.2076 at 60 s" was
+measured on the pre-merge branch. On the merged tree casctanks finds no incumbent
+at 60 s under either rule (table above).
