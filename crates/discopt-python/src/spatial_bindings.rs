@@ -18,7 +18,7 @@
 //! Univariate atoms of an affine form (#2421, optional): `uni_ptr` (len `n_uni+1`)
 //! into `uni_cols`/`uni_coeffs` (the base form `t`), and `uni_meta`, 4 floats per
 //! term: `[w, atom, p, cst]` with `atom` 0=Pow(p), 1=Exp, 2=Log, 3=Log10, 4=Log2,
-//! 5=Sqrt, 6=ScaledExp(p) (`p * exp(t)`); `p` is read for Pow and ScaledExp only.
+//! 5=Sqrt, 6=ScaledExp(p) (`p * exp(t)`), 7=Sin, 8=Cos; `p` is read for Pow and ScaledExp only.
 //! Omitted means no such terms.
 //!
 //! Fixed linear rows are passed CSR-style: `fixed_row_ptr` (len `n_fixed+1`) into
@@ -875,6 +875,8 @@ fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTe
             4 => Univariate::Log2,
             5 => Univariate::Sqrt,
             6 if m[2].is_finite() && m[2] != 0.0 => Univariate::ScaledExp(m[2]),
+            7 => Univariate::Sin,
+            8 => Univariate::Cos,
             _ => return Err(PyValueError::new_err(format!("bad uni atom at {t}"))),
         };
         let tc: Vec<usize> = cols[a..b].iter().map(|&v| v as usize).collect();

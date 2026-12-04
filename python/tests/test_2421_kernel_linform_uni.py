@@ -3,7 +3,7 @@
 Three default-OFF flags, each with its own model class here:
 
 * ``DISCOPT_KERNEL_LINFORM_UNI`` -- 1-D atoms over an affine form of ANY columns
-  (``log(x + 2y)``, ``(x - y)**2``, ``exp(aux)``) and the log-space band
+  (``log(x + 2y)``, ``(x - y)**2``, ``exp(aux)``, ``sin(x - y)``) and the log-space band
   (``w = coef*exp(s)``, ``z = ln x``) become ``UniTerm``s
   (``mccormick_patch::univariate_form_rows``).
 * ``DISCOPT_KERNEL_ODD_POW_HULL`` -- an odd power over a root base box that
@@ -81,8 +81,35 @@ def _domain_model():
 
 
 # (model, flags it also needs, the flag under test)
+def _trig_model():
+    # sin and cos of x - y over boxes of one curvature (sin > 0 on [0.1, 2.5],
+    # cos < 0 on [1.7, 3.0]); the default probe box crosses zeros of both.
+    m = dm.Model("trig")
+    x = m.continuous("x", lb=0.6, ub=2.5)
+    y = m.continuous("y", lb=0, ub=0.5)
+    z = m.continuous("z", lb=2.2, ub=3.0)
+    m.subject_to(dm.sin(x - y) >= 0.3)
+    m.subject_to(x + z <= 4.5)
+    m.minimize(-dm.sin(x - y) + dm.cos(z - y) + 0.1 * x)
+    return m
+
+
+def _repeated_power_model():
+    # x**4 in two products: each makes its own ``x**4`` aux, and ``monomial_map``
+    # keeps only one (ex7_3_6).
+    m = dm.Model("repeated_power")
+    x = m.continuous("x", lb=0.5, ub=1.5)
+    y = m.continuous("y", lb=1, ub=2)
+    z = m.continuous("z", lb=0, ub=1)
+    m.subject_to(x**4 * y - x**4 * z >= 0.2)
+    m.minimize(x**4 * z + y - 0.5 * x)
+    return m
+
+
 CASES = [
     pytest.param(_uni_model, (), UNI, id="linform"),
+    pytest.param(_repeated_power_model, (), UNI, id="repeated-power"),
+    pytest.param(_trig_model, (SUB,), UNI, id="sin-cos"),
     pytest.param(_band_model, (), UNI, id="logspace-band"),
     pytest.param(_odd_model, (), ODD, id="odd-hull"),
     pytest.param(_domain_model, (UNI,), SUB, id="subbox-probe"),
@@ -201,3 +228,46 @@ def test_odd_hull_needs_the_real_pow_placeholders(monkeypatch):
     _on(monkeypatch, (ODD,))
     monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "0")
     assert sp.build_spatial_kernel_spec(_odd_model()) is None
+
+
+def _norm_model():
+    # A Euclidean norm, sqrt((x - u)**2 + (y - v)**2): the default build lifts it to
+    # an exact OA aux; the kernel would relax it as sqrt of an aux (secant only).
+    m = dm.Model("norm")
+    # The two boxes are apart, so the norm's argument stays >= 2 (no vertical
+    # tangent of sqrt at 0).
+    x = m.continuous("x", lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=1)
+    u = m.continuous("u", lb=2, ub=3)
+    v = m.continuous("v", lb=2, ub=3)
+    m.subject_to(x + y >= 1)
+    m.subject_to(u + v <= 5)
+    m.minimize(dm.sqrt((x - u) ** 2 + (y - v) ** 2) + 0.1 * x)
+    return m
+
+
+def test_a_lift_certified_atom_declines(monkeypatch):
+    """tspn05: the kernel's bound stalled (no certificate in 30 s) where the Python
+    tree, with the norm's convex lift, certifies in 21 nodes. A ``UniTerm`` on a
+    column the default build lifts declines. (The default probe box puts the norm's
+    argument at 0, so the sub-box probe is needed for the admission below.)"""
+    monkeypatch.setenv(UNI, "1")
+    monkeypatch.setenv(SUB, "1")
+    m = _norm_model()
+    rel = ur.build_uniform_relaxation(m, skip_convex_lift=True, record_lift_cols=True)
+    sqrt_ws = {spec[0] for spec in rel.linform_uni_kernel_specs if spec[3] == 5}
+    assert sqrt_ws and sqrt_ws <= rel.lift_certified_cols
+    # Recording changes nothing in the LP.
+    plain = ur.build_uniform_relaxation(m, skip_convex_lift=True)
+    assert plain.lift_certified_cols == frozenset()
+    assert (sps.csr_matrix(plain.model._A_ub) != sps.csr_matrix(rel.model._A_ub)).nnz == 0
+    assert sp.build_spatial_kernel_spec(m) is None
+    # The decline is this rule: without the recorded columns the spec is admitted.
+    orig = ur.build_uniform_relaxation
+
+    def no_record(*a, **k):
+        k["record_lift_cols"] = False
+        return orig(*a, **k)
+
+    monkeypatch.setattr(ur, "build_uniform_relaxation", no_record)
+    assert sp.build_spatial_kernel_spec(m) is not None

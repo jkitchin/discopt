@@ -457,12 +457,18 @@ class UniformRelaxation:
     # full 4-row envelope, from ``_build_univariate_call`` (``f`` in
     # ``_KERNEL_UNI_ATOMS``), ``_build_power`` and ``_factor_value`` (``f = t**p``).
     # ``atom`` is the kernel's code (0 = pow, then exp, log, log10, log2, sqrt, and
-    # 6 = ``p * exp(t)`` for the log-space band); ``p`` is read for pow and 6 only.
+    # 6 = ``p * exp(t)`` for the log-space band, 7 = sin, 8 = cos); ``p`` is read
+    # for pow and 6 only.
     # ``rows`` are the ``_A_ub`` indices ``_emit_1d`` wrote (placeholders included).
     # One ``w`` can carry two entries (an atom and a log-space band on it). Read by
     # the native-kernel producer only under ``DISCOPT_KERNEL_LINFORM_UNI``; an atom
     # another kernel family claims is left to that family.
     linform_uni_kernel_specs: list = dataclasses.field(default_factory=list)
+    # #2421: under ``record_lift_cols`` (with ``skip_convex_lift``), the columns of
+    # every node the default build lifts to an exact convex/concave OA aux. The
+    # native kernel relaxes such a node by its atoms instead (looser): the producer
+    # declines a ``UniTerm`` on one of these columns.
+    lift_certified_cols: frozenset = frozenset()
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1053,8 +1059,17 @@ class _Builder:
         skip_convex_lift: bool = False,
         abort_deadline: Optional[float] = None,
         keep_tangent_shape: bool = False,
+        logspace_box: "Optional[tuple[Any, Any]]" = None,
+        record_lift_cols: bool = False,
     ):
         self.model = model
+        # #2421: record the columns of every node ``_try_convex_lift`` would lift
+        # (see ``UniformRelaxation.lift_certified_cols``).
+        self.record_lift_cols = bool(record_lift_cols)
+        self.lift_certified_cols: set[int] = set()
+        # #2421: the box ``_emit_logspace_band`` decides on (original columns), when
+        # it is not the build box. See ``build_uniform_relaxation``.
+        self.logspace_box = logspace_box
         # Absolute ``time.perf_counter()`` past which ``rep`` raises
         # ``RelaxationBuildAborted`` (polled every ``_ABORT_POLL_STRIDE`` calls).
         self._abort_deadline = abort_deadline
@@ -1936,8 +1951,22 @@ class _Builder:
                     f"{self._abort_polls} node relaxations"
                 )
         out = None if self.skip_convex_lift else self._try_convex_lift(node)
+        # #2421: under ``skip_convex_lift`` the producer still asks which nodes the
+        # cold build WOULD lift (an exact OA lift the native kernel does not have).
+        lift_certified = (
+            out is None
+            and self.record_lift_cols
+            and self.skip_convex_lift
+            and self._lift_certificate(node) is not None
+        )
         if out is None:
             out = self._rep_impl(node)
+        if lift_certified and out.const == 0.0 and len(out.coeffs) == 1:
+            # The node is one atom's aux (``sqrt(sum of squares)``); a sum the cold
+            # build lifts is relaxed term by term here, by its own terms.
+            ((j, cj),) = out.coeffs.items()
+            if cj == 1.0:
+                self.lift_certified_cols.add(int(j))
         self._rep[id(node)] = out
         return out
 
@@ -2038,28 +2067,18 @@ class _Builder:
                 return False
         return any(abs(c) > 2.0 * _COMPOSITE_CURV_TOL for c in pairs.values())
 
-    def _try_convex_lift(self, node: CNode) -> Optional[LinForm]:
-        """Lift ``node`` to an aux and register a composite convex/concave spec if
-        its curvature is CERTIFIED over the box; else return ``None``.
-
-        Reuses the surviving, class-general detectors and the ``_separate_convex``
-        spec shape (``CompositeMultivarRelaxation``) verbatim — this only *connects*
-        them to the engine's decomposition. Registration is EXACT-only and sound by
-        construction: the aux equals ``g`` over genuinely-original affine-free vars,
-        curvature is proven (DCP or the interval-Hessian PSD certificate), and the
-        supporting tangent ``_separate_convex`` adds is a global under-/over-estimator
-        that never cuts a feasible point.
-        """
+    def _lift_certificate(self, node: CNode) -> "Optional[tuple]":
+        """The curvature certificate ``_try_convex_lift`` lifts on: ``(curvature,
+        idxs, flat_lb, flat_ub, cbox)`` when ``node`` is lift-eligible over >= 2
+        original columns with a finite box and its curvature is certified (DCP, else
+        the box interval-Hessian certificate); ``None`` otherwise. Adds no column or
+        row."""
         if not self._lift_eligible(node):
             return None
         # #1520: no except. These are in-package modules, not optional
         # dependencies; failing to import them is a broken install, not a decline.
         from discopt._relax.convexity import Curvature
-        from discopt._relax.milp_relaxation import (
-            _LIFT_MAX_CROSS_TERM_ARG_MAGNITUDE,
-            CompositeMultivarRelaxation,
-            _build_convexity_box,
-        )
+        from discopt._relax.milp_relaxation import _build_convexity_box
 
         idxs = sorted(int(j) for j in var_support(node))
         if len(idxs) < 2 or any(j >= self.n_orig for j in idxs):
@@ -2069,7 +2088,6 @@ class _Builder:
         hi = flat_ub[idxs]
         if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))) or np.any(hi < lo):
             return None
-
         # The shared arrays are read-only and replaced, never mutated, so identity
         # means equality and the O(n_orig) comparison is needed only after a rebuild.
         cached = self._cbox_cache
@@ -2094,6 +2112,29 @@ class _Builder:
             if box_curv is None:
                 return None
             curvature = box_curv
+
+        return curvature, idxs, flat_lb, flat_ub, cbox
+
+    def _try_convex_lift(self, node: CNode) -> Optional[LinForm]:
+        """Lift ``node`` to an aux and register a composite convex/concave spec if
+        its curvature is CERTIFIED over the box; else return ``None``.
+
+        Reuses the surviving, class-general detectors and the ``_separate_convex``
+        spec shape (``CompositeMultivarRelaxation``) verbatim — this only *connects*
+        them to the engine's decomposition. Registration is EXACT-only and sound by
+        construction: the aux equals ``g`` over genuinely-original affine-free vars,
+        curvature is proven (DCP or the interval-Hessian PSD certificate), and the
+        supporting tangent ``_separate_convex`` adds is a global under-/over-estimator
+        that never cuts a feasible point.
+        """
+        cert = self._lift_certificate(node)
+        if cert is None:
+            return None
+        curvature, idxs, flat_lb, flat_ub, cbox = cert
+        from discopt._relax.milp_relaxation import (
+            _LIFT_MAX_CROSS_TERM_ARG_MAGNITUDE,
+            CompositeMultivarRelaxation,
+        )
 
         # Sound interval enclosure of g over the box -> finite aux column bounds.
         col_lo, col_hi = self.bounds(node)
@@ -2423,6 +2464,27 @@ def _pole_envelope_enabled() -> bool:
         "no",
         "off",
         "",
+    )
+
+
+def _pow_zero_edge_enabled() -> bool:
+    """#2421: ``DISCOPT_POW_ZERO_EDGE`` -- enclose ``t**e`` for a positive
+    non-integer ``e`` on a base box ``[0, hi]`` as ``[0, hi**e]`` (``_pow_bounds``).
+
+    ``t**e`` with ``e > 0`` is defined, continuous and increasing on ``[0, inf)``, so
+    ``[0, hi**e]`` (upper end outward-rounded) is its exact range there. The legacy
+    branch required ``lo > 0`` for the ``exp(e*log(t))`` enclosure and returned
+    ``(-inf, inf)`` at ``lo = 0``: the power's aux column was free, a product with it
+    had no McCormick rows, and the native kernel declined the model for the free
+    lifted column (``x**0.5 * y**1.5`` over ``x in [0, 4]``). A base that reaches
+    below 0 keeps the legacy ``(-inf, inf)``: ``t**e`` is undefined there.
+    Bound-changing (tighter aux bounds and new rows); default OFF until its section
+    5 panel. ``=1`` turns it on. Read at call time."""
+    return os.environ.get("DISCOPT_POW_ZERO_EDGE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
@@ -2930,7 +2992,15 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
 #: #2421: the ``_UNIVARIATE_FN`` atoms the native kernel regenerates over an affine
 #: form (``Univariate`` in ``mccormick_patch.rs``), by its atom code. ``0`` is the
 #: power ``t**p`` (``_build_power`` / ``_factor_value``).
-_KERNEL_UNI_ATOMS: dict[str, int] = {"exp": 1, "log": 2, "log10": 3, "log2": 4, "sqrt": 5}
+_KERNEL_UNI_ATOMS: dict[str, int] = {
+    "exp": 1,
+    "log": 2,
+    "log10": 3,
+    "log2": 4,
+    "sqrt": 5,
+    "sin": 7,
+    "cos": 8,
+}
 #: ``coef * exp(t)`` with ``p = coef`` (the log-space band's ``w = coef*exp(s)``).
 _KERNEL_UNI_ATOMS_SCALED_EXP = 6
 
@@ -3713,6 +3783,13 @@ def _pow_bounds(lo: float, hi: float, e: float) -> tuple[float, float]:
         r = enc ** int(e)
     elif lo > 0.0:
         r = iv.exp(Interval.point(float(e)) * iv.log(enc))
+    elif lo == 0.0 and e > 0.0 and hi >= 0.0 and _pow_zero_edge_enabled():
+        # #2421: ``t**e`` is increasing on ``[0, hi]`` with ``0**e = 0``.
+        if hi == 0.0:
+            return (0.0, 0.0)
+        top = iv.exp(Interval.point(float(e)) * iv.log(Interval.point(float(hi))))
+        rh = float(np.asarray(top.hi))
+        return (0.0, rh if math.isfinite(rh) else math.inf)
     else:
         return (-math.inf, math.inf)
     rl, rh = float(np.asarray(r.lo)), float(np.asarray(r.hi))
@@ -3758,7 +3835,12 @@ def _relax_var_power(ctx: _Builder, col: int, n: int) -> tuple[LinForm, tuple[fl
     curv = _pow_curv(float(n), lo0, hi0)
     f = lambda t: float(t) ** n  # noqa: E731
     fp = lambda t: n * (float(t) ** (n - 1.0))  # noqa: E731
-    _emit_1d(ctx, aux, base_lin, lo0, hi0, f, fp, curv)
+    n0 = len(ctx.rows)
+    if _emit_1d(ctx, aux, base_lin, lo0, hi0, f, fp, curv):
+        # #2421: ``monomial_map`` keeps one aux per ``(col, n)``; a product that
+        # repeats ``x**n`` makes a fresh aux each time, whose rows the native kernel
+        # then claims as a ``UniTerm`` (the registered one stays a monomial term).
+        _record_linform_uni(ctx, aux, base_lin, 0, float(n), n0)
     if ctx.track_aux_exprs:
         from discopt._relax.canonical_expr import _flat_var_expr
 
@@ -4108,6 +4190,16 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     coef, factors = pp
     if len(factors) < 2 or coef == 0.0:
         return False
+    if ctx.logspace_box is not None:
+        # #2421: the band exists only where it also exists on this box (the
+        # producer's real box), so a probe build and a real-box build agree on it.
+        dlb, dub = ctx.logspace_box
+        if _extract_positive_product(expr, ctx.model, n_orig, dlb, dub) is None:
+            return False
+        for i in factors:
+            lo_d, hi_d = float(dlb[i]), float(dub[i])
+            if not (lo_d > 1e-12 and math.isfinite(hi_d) and hi_d > lo_d * (1.0 + 1e-15)):
+                return False
     items = sorted(factors.items())
     non_trivial = len(items) >= 3 or any(not float(a).is_integer() or a < 0 for _i, a in items)
     if not non_trivial:
@@ -5396,6 +5488,8 @@ def build_uniform_relaxation(
     abort_deadline: Optional[float] = None,
     keep_row_shape: bool = False,
     keep_tangent_shape: bool = False,
+    logspace_box: "Optional[tuple[Any, Any]]" = None,
+    record_lift_cols: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5464,6 +5558,16 @@ def build_uniform_relaxation(
         recording the indices in ``tangent_placeholder_rows`` and
         ``shape_placeholder_rows``. The LP is unchanged. Only the native-kernel
         producer passes it, under ``DISCOPT_KERNEL_REAL_POW``.
+    logspace_box : optional ``(flat_lb, flat_ub)``
+        #2421: decide the log-space signomial band (``_emit_logspace_band``) on
+        this box as well as on ``box``: the band is emitted only where both have
+        every factor strictly positive and of finite positive width. The native
+        kernel producer passes its real box to its probe build too, so the band
+        is in both builds or in neither. ``None`` (default) is the legacy rule.
+    record_lift_cols : bool, default False
+        #2421: with ``skip_convex_lift``, record in ``lift_certified_cols`` the
+        columns of every node the default build would lift (``_lift_certificate``).
+        The LP is unchanged.
 
     Returns
     -------
@@ -5504,6 +5608,8 @@ def build_uniform_relaxation(
         abort_deadline=abort_deadline,
         keep_row_shape=keep_row_shape,
         keep_tangent_shape=keep_tangent_shape,
+        logspace_box=logspace_box,
+        record_lift_cols=record_lift_cols,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
@@ -5752,6 +5858,7 @@ def build_uniform_relaxation(
         affine_pow_kernel_specs=list(ctx.affine_pow_kernel_specs),
         affine_real_pow_kernel_specs=list(ctx.affine_real_pow_kernel_specs),
         linform_uni_kernel_specs=list(ctx.linform_uni_kernel_specs),
+        lift_certified_cols=frozenset(ctx.lift_certified_cols),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

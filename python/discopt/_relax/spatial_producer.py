@@ -211,7 +211,7 @@ def _linform_uni_enabled() -> bool:
     of ANY columns to the native kernel.
 
     ``w = f(t)``, ``t = const + sum a_j col_j``, with ``f`` a power, ``exp``,
-    ``log``, ``log10``, ``log2`` or ``sqrt`` (``UniformRelaxation.
+    ``log``, ``log10``, ``log2``, ``sqrt``, ``sin`` or ``cos`` (``UniformRelaxation.
     linform_uni_kernel_specs``): the ``_emit_1d`` envelope of an atom whose base is
     several columns (``log(x0 + x1)``, ``(x0 - x1)**2``) or an auxiliary column
     (``exp(aux)``, ``sqrt(aux)``). Before #2421 no kernel term covered those rows,
@@ -219,6 +219,19 @@ def _linform_uni_enabled() -> bool:
     and declined the whole model. The kernel regenerates them per box from the
     form's column interval (``UniTerm``, ``mccormick_patch::univariate_form_rows``).
     Also covers ``exp``/``log``/... of ONE original column, which declined outright.
+    Under the same flag:
+
+    * the log-space band (``w = coef*exp(s)``, ``z = ln x``) is a set of
+      ``UniTerm``s, and both builds decide whether to emit it on the real box
+      (``logspace_box``), so a factor whose real lower bound is 0 drops it from both;
+    * a repeated ``x**n`` (one aux per product, one ``monomial_map`` entry) is
+      claimed as a ``UniTerm``;
+    * a dropped vertical tangent on the probe box is admitted inside a ``UniTerm``'s
+      recorded rows;
+    * an atom the default build lifts to an exact convex/concave OA aux (a Euclidean
+      norm ``sqrt(sum of squares)``) declines: the kernel's secant/tangent rows are
+      looser there (tspn05: no certificate in 30 s and a bound of 187.6 after
+      10,000 kernel nodes, where the Python tree certifies 191.26 in 21 nodes).
 
     Bound-changing (it routes models to the kernel), so default OFF pending the
     CLAUDE.md section-5 panel; row in ``docs/dev/flag-retirement-audit.md``.
@@ -269,6 +282,10 @@ def _uni_root_ok(
         return p != 0.0 and t_hi <= 40.0 and abs(p) * math.exp(min(t_hi, 40.0)) < big
     if atom in (2, 3, 4, 5):  # log, log10, log2, sqrt
         return t_lo > eps
+    if atom in (7, 8):  # sin, cos: one curvature over the whole root box
+        from discopt._relax.uniform_relax import _curv_cos, _curv_sin
+
+        return (_curv_sin if atom == 7 else _curv_cos)(t_lo, t_hi) is not None
     if atom != 0:
         return False
     if float(p).is_integer():
@@ -427,7 +444,7 @@ def build_spatial_kernel_spec(
     # #2421: odd powers over a straddling root base (two-piece hull).
     _odd_hull = _real_pow and _odd_pow_hull_enabled()
 
-    def _build(box_lb, box_ub):
+    def _build(box_lb, box_ub, record_lift_cols=False):
         # Skip the separable objective floor and convex-lift OA rows: both are
         # box-dependent rows the closed-form kernel patcher does NOT regenerate (the
         # floor is an objective row; the lift adds extra tangents beyond the
@@ -450,6 +467,11 @@ def build_spatial_kernel_spec(
             abort_deadline=deadline,
             keep_row_shape=_affine_pow,
             keep_tangent_shape=_real_pow,
+            # #2421: a log-space band over a factor whose real-box lower bound is 0
+            # is emitted on the positive probe box only (a shape decline). Decide it
+            # on the real box in both builds; the kernel then has no band there.
+            logspace_box=(lb, ub) if _linform_uni else None,
+            record_lift_cols=record_lift_cols,
         )
 
     # STRUCTURE is identified on a PROBE box with distinct, strictly sign-matched
@@ -484,10 +506,18 @@ def build_spatial_kernel_spec(
             # row. A placeholder there is a row the probe build dropped: no term can
             # claim it, and its real-box counterpart would be compared against an
             # empty row. Decline rather than reason about which.
-            if rel.shape_placeholder_rows:
+            # #2421 (``_linform_uni``): a dropped ``_emit_1d`` TANGENT on the probe box
+            # (``sqrt`` of a sum of squares at ``t = 0``) is the one exception, when it
+            # lies in a ``UniTerm``'s recorded rows: that term is claimed by the rows
+            # its build recorded, not by reading their support, and the kernel
+            # regenerates them per box. Checked after the claims below.
+            probe_tph = set(int(r) for r in getattr(rel, "tangent_placeholder_rows", ()))
+            if any(int(r) not in probe_tph for r in rel.shape_placeholder_rows) or (
+                probe_tph and not _linform_uni
+            ):
                 why.append("probe")
                 return None
-            rel_real = _build(lb, ub)
+            rel_real = _build(lb, ub, record_lift_cols=_linform_uni)
         except RelaxationBuildAborted:
             return None
         if rel_real.model._A_ub is None:
@@ -807,12 +837,19 @@ def build_spatial_kernel_spec(
         # over the same columns (``exp(t) <= 5``) is not among the recorded rows, so it
         # stays a fixed row (#861).
         uni_ptr: list[int] = [0]
+        uni_rows: set[int] = set()
         uni_cols: list[int] = []
         uni_coeffs: list[float] = []
         uni_meta: list[float] = []
         for w, ucoeffs, ucst, uatom, up, urows in (
             rel.linform_uni_kernel_specs if _linform_uni else ()
         ):
+            # The default build lifts this atom to an exact convex/concave OA aux
+            # (``sqrt`` of a sum of squares, a Euclidean norm); the kernel's secant /
+            # tangent rows are looser there and its bound can stall where the
+            # Python tree certifies (tspn05: 21 nodes vs no certificate). Decline.
+            if int(w) in rel_real.lift_certified_cols:
+                return None
             items = sorted((int(k), float(v)) for k, v in ucoeffs.items())
             allowed = {k for k, _ in items} | {int(w)}
             full = [int(r) for r in urows]
@@ -829,6 +866,7 @@ def build_spatial_kernel_spec(
             env_rows.update(rows)
             claimed_aux.add(int(w))
             pow_rows.update(rows)
+            uni_rows.update(rows)
             uni_cols.extend(k for k, _ in items)
             uni_coeffs.extend(v for _, v in items)
             uni_ptr.append(len(uni_cols))
@@ -856,6 +894,9 @@ def build_spatial_kernel_spec(
         # emit its row, and a fixed row there is a row the cold build dropped. So
         # every one must sit in an ``AffinePow`` term's claimed rows, or the model
         # declines.
+        if not probe_tph <= uni_rows:
+            why.append("probe")
+            return None
         _ph_ok = pow_rows | odd_mono_rows | fixed_base_rows
         if any(int(r) not in _ph_ok for r in getattr(rel_real, "tangent_placeholder_rows", ())):
             return None

@@ -21,9 +21,12 @@ What this file pins, in the order CLAUDE.md §5 asks for on a bound-CHANGING pat
    objective directions, with a counter proving the facet actually moved something.
 5. The **lazy** placement (#1115, the default inside the flag) registers a spec for a
    power atom too, not just for the named ones.
-6. The native spatial kernel keeps DECLINING a zero-touching fractional-power box, in
-   both flag states — ``mccormick_patch::univariate_rows`` regenerates an endpoint
-   tangent unconditionally and would write an ``inf`` slope into a node LP.
+6. The native spatial kernel never writes an ``inf`` slope into a node LP for a
+   zero-touching fractional power. Until #2421 it declined the model (no term family
+   took the atom). Under ``DISCOPT_KERNEL_REAL_POW`` (default ON) it is an
+   ``AffinePow`` term whose Rust generator leaves the vertical-tangent slot empty,
+   as the cold build drops it; with the eager recovery the cold build re-anchors that
+   tangent where the kernel does not, so that model still declines.
 """
 
 from __future__ import annotations
@@ -303,15 +306,37 @@ def test_lazy_placement_registers_a_spec_for_a_power_atom(label, p, lo, hi):
 
 
 # --------------------------------------------------------------------------- #
-# 6. The native kernel must keep declining a zero-touching fractional power
+# 6. The native kernel never writes an ``inf`` slope for a zero-touching power
 # --------------------------------------------------------------------------- #
+def _kernel_root_bound(spec):
+    from discopt import _rust
+
+    spec = {k: v for k, v in spec.items() if not k.startswith("meta_")}
+    res = _rust.solve_spatial_tree_py(
+        **spec, max_nodes=1, run_propagation=False, run_obbt=False, time_limit_s=30.0
+    )
+    return res["root_bound"]
+
+
 @pytest.mark.parametrize("state", ["0", "1"])
-def test_native_kernel_declines_zero_touching_power(flag, state):
-    """The Rust ``mccormick_patch::univariate_rows`` regenerates an endpoint tangent
-    unconditionally; an ``inf`` slope in a node LP is the landmine #1113 closed for
-    ``sqrt``. A fractional power reaches the kernel through no term family at all, so
-    the producer must decline it — asserted rather than assumed, because the recovery
-    now emits a row on this path where it used to emit none."""
+def test_native_kernel_zero_touching_power(flag, state, monkeypatch):
+    """An ``inf`` slope in a node LP is the landmine #1113 closed for ``sqrt``. Under
+    ``DISCOPT_KERNEL_REAL_POW`` the kernel takes ``y == x**0.5`` as an ``AffinePow``
+    term: on ``x in [0, 4]`` its tangent at ``t = 0`` is an EMPTY row, as the cold
+    build drops it, so the root LP is the exact ``max sqrt(x) = 2``, not garbage. The
+    eager recovery re-anchors that tangent in the cold build only, so the producer
+    declines there. ``DISCOPT_KERNEL_REAL_POW=0`` restores the old decline."""
     flag(state)
+    zero = build_spatial_kernel_spec(_pow_model(0.5, 0.0, 4.0))
+    away = build_spatial_kernel_spec(_pow_model(0.5, 1.0, 4.0))
+    if state == "1":
+        assert zero is None
+    else:
+        assert zero is not None
+        # min -y, y = sqrt(x): the concave overestimators at t = 2, 4 bound y by 2.
+        assert _kernel_root_bound(zero) == pytest.approx(-2.0, abs=1e-6)
+    assert away is not None
+    assert _kernel_root_bound(away) == pytest.approx(-2.0, abs=1e-6)
+    monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "0")
     assert build_spatial_kernel_spec(_pow_model(0.5, 0.0, 4.0)) is None
     assert build_spatial_kernel_spec(_pow_model(0.5, 1.0, 4.0)) is None

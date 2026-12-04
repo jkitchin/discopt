@@ -66,6 +66,8 @@
 //! cost is `~3.6e-15` relative on every bound — below every tolerance the solver
 //! reasons with (abs `1e-6`, rel `1e-4`, integrality `1e-5`).
 
+use crate::presolve::fbbt;
+
 /// A single envelope inequality `sum(coeffs[k] * x[cols[k]]) <= rhs`.
 ///
 /// Bilinear rows touch 3 columns `(x_i, x_j, w)`; monomial/affine-square rows touch
@@ -581,6 +583,12 @@ pub enum Univariate {
     /// `w = coef * exp(s)` (`_emit_logspace_band`): convex for `c > 0`, concave
     /// for `c < 0`.
     ScaledExp(f64),
+    /// #2421: `f(t) = sin(t)`. Convex where `sin <= 0` on the whole box, concave
+    /// where `sin >= 0` (`_curv_sin`: `sin'' = -sin`), from the sound interval
+    /// enclosure; no verdict (no row) on a box where `sin` changes sign.
+    Sin,
+    /// #2421: `f(t) = cos(t)`, as `Sin` with `cos'' = -cos` (`_curv_cos`).
+    Cos,
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -607,6 +615,25 @@ impl Univariate {
                 Some(Curv::Concave)
             }
             Univariate::Exp => Some(Curv::Convex),
+            Univariate::Sin | Univariate::Cos => {
+                if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
+                    return None;
+                }
+                let box_ = fbbt::Interval::new(t_lo, t_hi);
+                let enc = if matches!(*self, Univariate::Sin) {
+                    fbbt::interval_sin(&box_)
+                } else {
+                    fbbt::interval_cos(&box_)
+                };
+                // f'' = -f: f <= 0 on the box is convex, f >= 0 concave.
+                if enc.hi <= 0.0 {
+                    Some(Curv::Convex)
+                } else if enc.lo >= 0.0 {
+                    Some(Curv::Concave)
+                } else {
+                    None
+                }
+            }
             Univariate::ScaledExp(c) => {
                 if c > 0.0 {
                     Some(Curv::Convex)
@@ -667,6 +694,8 @@ impl Univariate {
             Univariate::Log => t.ln(),
             Univariate::Log10 => t.log10(),
             Univariate::Log2 => t.log2(),
+            Univariate::Sin => t.sin(),
+            Univariate::Cos => t.cos(),
         }
     }
 
@@ -696,6 +725,9 @@ impl Univariate {
             Univariate::Log => 1.0 / t,
             Univariate::Log10 => 1.0 / (t * std::f64::consts::LN_10),
             Univariate::Log2 => 1.0 / (t * std::f64::consts::LN_2),
+            // `np.cos`, `-np.sin` (`_UNIVARIATE_FN["sin"/"cos"]`).
+            Univariate::Sin => t.cos(),
+            Univariate::Cos => -t.sin(),
         }
     }
 }
@@ -735,6 +767,18 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
     let open = (f64::NEG_INFINITY, f64::INFINITY);
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
         return open;
+    }
+    // Not monotone: the sound interval enclosure (``[-1, 1]`` past a period).
+    match atom {
+        Univariate::Sin => {
+            let e = fbbt::interval_sin(&fbbt::Interval::new(t_lo, t_hi));
+            return (e.lo, e.hi);
+        }
+        Univariate::Cos => {
+            let e = fbbt::interval_cos(&fbbt::Interval::new(t_lo, t_hi));
+            return (e.lo, e.hi);
+        }
+        _ => {}
     }
     let dom_lo = match atom {
         Univariate::Sqrt => t_lo >= 0.0,
@@ -1648,6 +1692,62 @@ mod tests {
             }
         }
         assert_eq!(checked, 7 * 201 * 5, "probe did not fire as expected");
+    }
+
+    /// #2421: `sin` / `cos` rows are valid on a grid over a box of one curvature,
+    /// their aux bounds enclose the graph, and a box across a zero of the atom gets
+    /// no row (no curvature verdict, as `_curv_sin` / `_curv_cos`).
+    #[test]
+    fn sin_cos_rows_are_valid_and_abstain_across_a_sign_change() {
+        // t = x0 - x1 with x1 in [0, 0.5]; x0 picks a box inside one sign of
+        // sin / cos (a verdict) or across a zero (no verdict, no row).
+        let cols = [0usize, 1];
+        let coeffs = [1.0, -1.0];
+        let n = 30;
+        let mut checked = 0usize;
+        let mut abstained = 0usize;
+        for (atom, x0_lo, x0_hi, expect) in [
+            (Univariate::Sin, 0.6, 2.5, true), // t in [0.1, 2.5]: sin > 0, concave
+            (Univariate::Sin, 3.8, 5.9, true), // t in [3.3, 5.9]: sin < 0, convex
+            (Univariate::Sin, 2.0, 4.0, false), // crosses pi
+            (Univariate::Cos, -0.9, 1.3, true), // t in [-1.4, 1.3]: cos > 0, concave
+            (Univariate::Cos, 2.2, 4.5, true), // t in [1.7, 4.5]: cos < 0, convex
+            (Univariate::Cos, 1.0, 2.5, false), // crosses pi/2
+        ] {
+            let (lo, hi) = ([x0_lo, 0.0, -2.0], [x0_hi, 0.5, 2.0]);
+            let (t_lo, t_hi) = affine_form_interval(&cols, &coeffs, 0.0, &lo, &hi);
+            let mut rows = Vec::new();
+            let ok = univariate_form_rows(&cols, &coeffs, 0.0, 2, t_lo, t_hi, atom, &mut rows);
+            assert_eq!(ok, expect, "{atom:?} on [{t_lo}, {t_hi}]");
+            if !ok {
+                assert!(rows.is_empty());
+                abstained += 1;
+                continue;
+            }
+            assert_eq!(rows.len(), 4);
+            let (alo, ahi) = univariate_t_aux_bounds(t_lo, t_hi, atom);
+            for a in 0..=n {
+                for b in 0..=n {
+                    let x0 = x0_lo + (x0_hi - x0_lo) * a as f64 / n as f64;
+                    let x1 = 0.5 * b as f64 / n as f64;
+                    let w = atom.f(x0 - x1);
+                    let v = [x0, x1, w];
+                    for (ri, (rc, rv, rhs)) in rows.iter().enumerate() {
+                        let act: f64 = rc.iter().zip(rv.iter()).map(|(&c, &k)| k * v[c]).sum();
+                        assert!(act - rhs <= 0.0, "{atom:?} row {ri}: ({x0},{x1}) cut");
+                        checked += 1;
+                    }
+                    assert!(w >= alo && w <= ahi, "{atom:?}: {w} outside [{alo},{ahi}]");
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 31 * 31 * 4);
+        assert_eq!(abstained, 2);
+        // The aux bounds of a box with a peak reach it.
+        let (_, hi) = univariate_t_aux_bounds(1.0, 2.0, Univariate::Sin);
+        assert!(hi >= 1.0);
+        let (lo, _) = univariate_t_aux_bounds(3.0, 3.5, Univariate::Cos);
+        assert!(lo <= -1.0);
     }
 
     /// #2421: the affine-form generator is valid at every point of a 2-D grid for
