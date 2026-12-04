@@ -16626,3 +16626,65 @@ checked are uncertified on the Python tree at 60 s (ex8_4_5 bound 4.8e-5 against
 3.07e-4; ex8_4_6 0 against 1.1e-3; ex8_6_1 -45 against -28.4; like and mhw4d no
 bound), so the class has room to gain, but no experiment yet shows that the kernel
 would close those gaps.
+
+### 123.6 Trilinear products reach the native kernel; no target changes route yet (2026-12-04)
+
+**Hypothesis.** The producer's trilinear decline (`rel.trilinear_map` in
+`spatial_producer._attempt`) is the only thing keeping ex7_3_1, ex7_3_4 and mathopt3
+(1-2 trilinear terms each) off the kernel, and the kernel needs a new term for them.
+
+**What the code says.** The cold build has no trilinear envelope. `_fold_product`
+lowers `x*y*z` to `t = x*y` (an intermediate aux) and `w = t*z`, two
+`_emit_mccormick` calls, and each records a `bilinear_linform_specs` entry; the RLT
+cube lift (`_lift_pair`) does the same. Both products are `BlfTerm`s the kernel
+already regenerates per box, with `t`'s enclosure from its propagation.
+`trilinear_map` is metadata for the Python tree's OBBT and separators (the
+multilinear separator's arity cap of 4 means it never fires on a trilinear term).
+The `DISCOPT_TRILINEAR=meyer|exact` tuning fields have no reader. So the second half
+of the hypothesis is false: no new `EnvTerm` is needed.
+
+**Entry experiment** (`tri_scan.py` and `entry_probe.py`, scratch). Scan: of the
+in-repo corpus and 445 MINLPLib instances <= 300 vars/cons with a nonlinear function,
+29 record a trilinear product and no higher-arity one (at the declared box, open
+sides clamped as in #2422). The producer ran at the box the solver hands it (captured
+in a 3 s solve), with the decline as shipped and with `trilinear_map` emptied. 6 go
+from decline to admit: ex7_3_1, ex7_3_4, ex8_4_8_bnd, kport40, transswitch0009p and
+transswitch0014p. In each, every trilinear output is a `BlfTerm` output. mathopt3
+still declines: its `sin`/`cos` over x in [-1000, 1000] has no single curvature and
+no `UniTerm`, which is separate work.
+
+**Change.** `DISCOPT_KERNEL_TRILINEAR`: under it the decline is lifted, and each
+trilinear output must be a claimed `BlfTerm` output in both builds, or the model
+declines. Every other row of the lowering is still checked box-independent with the
+fixed rows. Rust fixtures: the kernel's 8 rows for `min x*y*z + x` equal the build's
+`_A_ub`/`_b_ub` exactly. 80,000 row-vs-true-point checks over 200 sub-boxes found none
+cut, with `t`'s box either propagated or left at the root. Python: the kernel root LP
+equals the cold-build LP, and on `max xyz s.t. x + 2y + z <= 4` the kernel and the
+Python tree certify -32/27.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_TRILINEAR`, 20 s, 2 jobs,
+97 instances: the corpus plus the 29, load 9-11 from a concurrent session): 0 problems,
+169 incumbent feasibility checks, certified 60 -> 61 (cvxnonsep_nsig30, no trilinear
+term: run-to-run), none lost, SGM(wall+1) 0.995, total wall 875 -> 872 s. Rerun of 20
+instances x 2 reps at load ~1 (the targets plus the rows in flight while a test
+briefly swapped the producer file): 0 problems, 68 checks, 20 = 20 certified, SGM
+0.988.
+
+**Why no route changes at 20 s.** The solver traced at its own box, flag ON:
+
+| instance | producer | outcome |
+|---|---|---|
+| ex7_3_1 | admit (clamped open box) | kernel certifies the clamp; a slab floor is below its bound, so the run is discarded (`bound_below_slab`); its incumbent is handed on: 1.1 -> 0.7 / 0.8 s |
+| ex7_3_4 | admit (clamped open box) | slab floor unprovable (`slab_unprovable`); Python tree, same bound |
+| kport40 | admit | unseeded-integer kernel trial finds no incumbent, discarded (`KERNEL_SEED_GATE_STATS` trial 1, declined 1) |
+| ex8_4_8_bnd | decline | a `BlfTerm` claims != 4 rows (the #861 rule) at the presolved box |
+| transswitch0009p/0014p | decline | probe and real builds differ in shape |
+| mathopt3 | decline | `sin`/`cos` over a multi-period box |
+
+**Verdict.** Cert-clean and neutral. Graduated default ON under bar 2(b) as a
+prerequisite: no kernel route for a trilinear model exists without it, and each row
+above names the follow-up that would use it (the slab cover's acceptance on ex7_3_1,
+the seed trial on kport40). `=0` restores the decline. Not pursued here, for the next
+session: `multilinear_map` (arity >= 4) is lowered by the same `_fold_product` chain,
+so its decline is likely metadata too (bchoco06-08, nvs09, hmittelman, ex7_3_6,
+autocorr_*, hadamard_* record one). That needs its own entry check.
