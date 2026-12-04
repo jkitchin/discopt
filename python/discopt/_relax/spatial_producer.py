@@ -986,6 +986,9 @@ def build_spatial_kernel_spec(
             uni_const=np.asarray(uni_const, dtype=np.float64),
         )
         # Only a power carries a parameter; without one the spec is as before.
+        # ``any`` is the right test because every other atom records 0.0 and a
+        # power's exponent is never 0 (``uniform_relax._is_form_power`` excludes
+        # 0 and 1), so a spec with a power always has a nonzero entry.
         if any(uni_param):
             uni_kw["uni_param"] = np.asarray(uni_param, dtype=np.float64)
         # Composition: a split the tree picks on an atom's output goes to its

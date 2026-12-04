@@ -2300,6 +2300,9 @@ def _native_kernel_ignored_levers(
     # models onto the kernel; the Python engine honours both.
     if nlp_solver in ("ipopt", "cyipopt"):
         levers.append("nlp_solver")
+    # Every other value is POUNCE on the Python engine too: ``"ipm"``/``"sparse_ipm"``
+    # are aliases kept since the JAX IPM was retired, and ``"pounce"`` is the
+    # default the kernel already runs (``_solve_node_nlp``), so none is a departure.
     if pounce_options:
         levers.append("pounce_options")
     return levers

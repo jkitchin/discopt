@@ -1945,18 +1945,8 @@ pub fn solve_spatial_tree_observed(
         // branch's `floor + 0.5`, and a spatial point the reading happened to split
         // properly) is left exactly as it was.
         let pick = pick.map(|(c, at)| {
-            if !spec.integrality[c] {
-                return (c, at);
-            }
-            // Reason over the integers in the box: propagation can leave an
-            // integer column at a fractional bound (lo = 4e-7 on a binary), and
-            // `lo.ceil()` there would name a split whose only child is the parent.
-            let li = (lo[c] - 1e-12).ceil();
-            let ui = (hi[c] + 1e-12).floor();
-            let f_old = (at - 0.5).floor();
-            if ui >= li + 1.0 && !(f_old >= li && f_old + 1.0 <= ui) {
-                let f = at.floor().min(ui - 1.0).max(li);
-                (c, f + 0.5)
+            if spec.integrality[c] {
+                (c, snap_integer_split(at, lo[c], hi[c]))
             } else {
                 (c, at)
             }
@@ -2232,6 +2222,24 @@ fn push_children(
 /// `config.spatial_midpull` of the way from `xv` to the midpoint (`0` is the
 /// legacy LP-value split). Any point strictly inside the box gives two covering
 /// children, so the choice moves no bound.
+/// #2420: the split point for an integer column `[lo, hi]` that `push_children`
+/// reads as `floor(at - 0.5) + 0.5`. A spatial point that reading would turn into
+/// an empty child is snapped to the integer split at or below it that leaves both
+/// children non-empty; a point it already splits properly, and a box holding at
+/// most one integer, are returned unchanged. The box is read through the integers
+/// it contains: propagation can leave a binary at `lo = 4e-7`, where `lo.ceil()`
+/// would name a split whose only child is the parent.
+fn snap_integer_split(at: f64, lo: f64, hi: f64) -> f64 {
+    let li = (lo - 1e-12).ceil();
+    let ui = (hi + 1e-12).floor();
+    let f_old = (at - 0.5).floor();
+    if ui >= li + 1.0 && !(f_old >= li && f_old + 1.0 <= ui) {
+        at.floor().min(ui - 1.0).max(li) + 0.5
+    } else {
+        at
+    }
+}
+
 fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) -> f64 {
     let m = config.spatial_midpull.clamp(0.0, 1.0);
     let p = if m > 0.0 {
@@ -3233,6 +3241,40 @@ mod tests {
 
     // A pure integer-branch case: minimize -x s.t. x in [0,2] integer, no terms.
     // Optimum x=2, obj -2. Exercises integer branching + acceptance.
+    #[test]
+    fn integer_split_snap_leaves_both_children_non_empty() {
+        // `floor(0.375 - 0.5) = -1` would be an empty down child on [0, 1].
+        assert_eq!(snap_integer_split(0.375, 0.0, 1.0), 0.5);
+        // A binary propagated to lo = 4e-7 holds only the integer 1: no split to
+        // make (`lo.ceil()` used to name 1.5, whose only child is the parent).
+        assert_eq!(snap_integer_split(0.375, 4e-7, 1.0), 0.375);
+        assert_eq!(snap_integer_split(1.2, 4e-7, 1.0), 1.2);
+        // Rounding noise below an integer bound does not lose it.
+        assert_eq!(snap_integer_split(0.375, -4e-13, 1.0 + 4e-13), 0.5);
+        // At or past the top integer: snap down to the last proper split.
+        assert_eq!(snap_integer_split(3.6, 0.0, 3.0), 2.5);
+        assert_eq!(snap_integer_split(3.0, 0.0, 3.0), 3.0); // [0, 2] and [3, 3]
+        assert_eq!(snap_integer_split(7.2, -2.0, 5.0), 4.5);
+        // A split the reading already makes proper is left exactly as it was.
+        assert_eq!(snap_integer_split(2.5, 0.0, 4.0), 2.5);
+        assert_eq!(snap_integer_split(1.7, 0.0, 4.0), 1.7);
+        // A box with one integer (or none) has no split to make: unchanged.
+        assert_eq!(snap_integer_split(0.3, 4e-7, 0.9), 0.3);
+        assert_eq!(snap_integer_split(1.0, 1.0, 1.0), 1.0);
+        // Every snapped point gives floor(at - 0.5) in [li, ui - 1].
+        let mut checks = 0;
+        for &(lo, hi) in &[(0.0, 1.0), (-4e-13, 1.0), (-3.0, 4.0), (-0.5, 2.5)] {
+            let (li, ui) = ((lo - 1e-12_f64).ceil(), (hi + 1e-12_f64).floor());
+            for k in 0..=80 {
+                let at = lo - 1.0 + (hi - lo + 2.0) * k as f64 / 80.0;
+                let f = (snap_integer_split(at, lo, hi) - 0.5).floor();
+                assert!(f >= li && f + 1.0 <= ui, "lo={lo} hi={hi} at={at} f={f}");
+                checks += 1;
+            }
+        }
+        assert_eq!(checks, 4 * 81);
+    }
+
     #[test]
     fn integer_branch_finds_optimum() {
         let spec = SpatialKernelSpec {

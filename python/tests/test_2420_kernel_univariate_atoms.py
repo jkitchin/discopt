@@ -18,6 +18,9 @@ power / sqrt node LPs against cold builds (odd S-hull included), and certified s
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import discopt._relax.spatial_producer as sp
 import discopt._relax.uniform_relax as ur
 import discopt.modeling as dm
@@ -43,6 +46,18 @@ _NO_CUTS = dict(
     cut_coeffs=np.zeros(0),
     cut_rhs=np.zeros(0),
 )
+
+
+def test_loaded_code_is_this_tree():
+    """CLAUDE.md section 8: the package and the compiled extension under test are
+    this tree's, and both carry the #2420 composition."""
+    import discopt
+
+    here = os.path.realpath(Path(__file__).parents[1] / "discopt")
+    assert os.path.realpath(discopt.__file__).startswith(here)
+    assert os.path.realpath(_rust.__file__).startswith(here)
+    assert hasattr(sp, "_composed_atoms_enabled")
+    assert "uni_branch_through" in (_rust.solve_spatial_tree_py.__text_signature__ or "")
 
 
 def _model(box=BOX):
