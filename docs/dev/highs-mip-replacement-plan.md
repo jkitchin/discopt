@@ -1812,10 +1812,24 @@ HiGHS traces are 1.15.1, 8.28's table is 1.16.1; on drayage-25-27 the two disagr
 row of 8.28's table is unconfirmed.
 
 **A proved root bound is dropped on the HiGHS-design search route** (defect, fixed in
-the next commit). On neos-3703351-marne at 20 s the root loop seeds the tree's root
+`29702ed`). On neos-3703351-marne at 20 s the root loop seeds the tree's root
 bound with 317,056.2104 (its NS bound, 3 rounds, 0.68 s), and the solve returns no bound.
 The search takes its root bound from the root node's own LP, which is `-inf` when that
-LP hits the deadline, and the result never consults the seeded floor.
+LP hits the deadline, and the result never consults the seeded floor. The fix hands the
+search `max(root node bound, tree global lower bound)`; the regression test
+`a_seeded_root_bound_survives_an_untrusted_root_evaluation` fails without it (bound
+`-inf`) and passes with it.
+
+Panel (merged head with the fix vs the same head with it removed, 120 rows, 20 s, two
+solves in parallel, arm order alternating, each solve checked against the md5 of its
+build): 0 soundness problems on either arm (no bound past `.solu`, no false certificate,
+no incumbent violation), 17 vs 17 certified, 8 rows unreadable by the MPS reader on both.
+32 rows' bounds differ between arms, but the same build against itself on those 32 rows
+moves 15 of them (up to 9.2 % relative), and a repeat of the 10 rows that held still
+under that noise run reverses or erases every move but one (piperout-d27 8,074 / 8,024
+became 8,024 / 8,074). The one that reproduces is marne: no bound before (3 of 3 runs),
+317,056.2103854 after (2 of 2), optimum 317,056.210386. The fix changes no other row
+beyond run-to-run spread.
 
 **The per-round NS ladder is not worth building now.** Of the 8 population rows with no
 bound at 20 s, 7 never finish their first root LP (`IterLimit` at 17-19 s: mzzv11,
