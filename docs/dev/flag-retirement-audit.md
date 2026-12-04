@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 76 -->
+<!-- live-solver-math-gates: 77 -->
+
+_76 -> 77 (2026-12-04, #2421): `KERNEL_SEED_ROOT_PROBE` added default OFF; its §5 panel is running (row after `DISCOPT_POW_ZERO_EDGE`)._
 
 _76 -> 76 (2026-12-04, #2421): `KERNEL_LINFORM_UNI`, `KERNEL_ODD_POW_HULL`, `KERNEL_SUBBOX_PROBE` and `POW_ZERO_EDGE` were added and graduated to default ON in the same PR on one bundle §5 panel, so they never counted here; rows under "Rows added 2026-12-04"._
 
