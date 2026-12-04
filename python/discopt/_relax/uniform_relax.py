@@ -167,6 +167,28 @@ def perspective_oa_enabled() -> bool:
     )
 
 
+def _kernel_real_pow_enabled() -> bool:
+    """#2421: ``DISCOPT_KERNEL_REAL_POW`` -- record EVERY power of an affine
+    single-original base (real exponent) for the native kernel's ``AffinePow`` term,
+    hold each known-curvature 1-D envelope's 4 row slots in the producer's builds
+    (:func:`_emit_1d`), and admit a positive power whose base straddles 0.
+
+    ``=0`` restores the #2142 producer exactly: only a negative integer power whose
+    4 rows were all emitted is recorded, from :func:`_factor_value` only, with no
+    row-slot padding and the old straddle guard. The Python tree is untouched either
+    way (only the producer reads ``affine_pow_kernel_specs`` and ``keep_row_shape``);
+    the flag decides which models reach the kernel and which terms it regenerates
+    per box. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_REAL_POW", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
 #: #1662: set while a bound-tightening pass (root/node OBBT, DBBT) builds its
 #: relaxation. The perspective OA rows then stay out of that relaxation, so the
 #: flag changes only the node LP and the tightening passes see exactly the OFF
@@ -1122,7 +1144,7 @@ class _Builder:
         # ``(w, var_idx, coeff, const, p)``. GRADUATED default-ON (#1351);
         # ``DISCOPT_AFFINE_POWER_PARTITION=0`` restores the legacy unrefined path.
         self.affine_power_atom_specs: list[tuple[int, int, float, float, int]] = []
-        self.affine_pow_kernel_specs: list[tuple[int, int, float, float, int]] = []
+        self.affine_pow_kernel_specs: list[tuple[int, int, float, float, float]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
         # attached to a PARTITIONED variable. ``0`` means that pass was structurally
         # inert -- refining the partition further cannot change a single row, so the
@@ -1222,6 +1244,23 @@ class _Builder:
         if not (0 <= j < self.n_orig):
             return None
         return (j, float(c), float(lt.const))
+
+    def register_pow_atom(self, w: int, lt: LinForm, p: float, *, legacy_ok: bool) -> None:
+        """#2421: record ``w = lt**p`` for the native kernel when ``lt`` is affine in
+        ONE original column (``EnvTerm::AffinePow``, real ``p``). Structure only: the
+        kernel regenerates the 4-row ``_emit_1d`` envelope per box, and the producer
+        claims the rows only when exactly 4 full-support rows match. Every power
+        atom is recorded, also one that ``monomial_map`` or ``affine_square_map``
+        holds; the producer claims each aux once, in its own order.
+
+        With ``DISCOPT_KERNEL_REAL_POW=0`` only the #2142 atoms are recorded: the
+        caller passes ``legacy_ok`` (a :func:`_factor_value` negative integer power
+        whose 4 rows were all emitted)."""
+        if not (legacy_ok or _kernel_real_pow_enabled()):
+            return
+        aff = self.affine_single_original(lt)
+        if aff is not None:
+            self.affine_pow_kernel_specs.append((w, aff[0], aff[1], aff[2], float(p)))
 
     def register_power(self, i: int, p: int, col: int) -> None:
         """Register an aux holding ``x_i**p`` (``p`` integer >= 2) as a monomial."""
@@ -2490,6 +2529,35 @@ def _emit_1d(
     fp: Callable[[float], float],
     curv: Optional[str],
 ) -> bool:
+    """:func:`_emit_1d_rows`, holding the envelope's 4 row slots under ``keep_row_shape``.
+
+    #2421: with ``keep_row_shape`` (the native-kernel producer's two builds), an
+    envelope whose curvature is known always takes exactly 4 row indices: a row
+    ``_emit_1d_rows`` drops on this box (a degenerate or unbounded base box, a
+    non-finite endpoint, a tangent whose ``f'`` diverges) leaves a placeholder.
+    The probe build and the real-box build then have the same row layout, so a
+    1-D atom the kernel regenerates per box does not shift every later row. A
+    placeholder is the empty row ``0 <= 0``: the relaxation is unchanged. With
+    ``curv`` unknown no row is emitted and none is held, as before.
+    """
+    n0 = len(ctx.rows)
+    tight = _emit_1d_rows(ctx, w, lt, lo, hi, f, fp, curv)
+    if ctx.keep_row_shape and curv is not None and _kernel_real_pow_enabled():
+        for _ in range(4 - (len(ctx.rows) - n0)):
+            ctx.skip_row()
+    return tight
+
+
+def _emit_1d_rows(
+    ctx: _Builder,
+    w: int,
+    lt: LinForm,
+    lo: float,
+    hi: float,
+    f: Callable[[float], float],
+    fp: Callable[[float], float],
+    curv: Optional[str],
+) -> bool:
     """Emit the sound 1-D envelope of ``w = f(t)`` with ``t = lt ∈ [lo, hi]``.
 
     Soundness. For ``f`` convex on ``[lo,hi]``: (over) the secant chord lies on or
@@ -3465,6 +3533,7 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     f = lambda t: float(t) ** p  # noqa: E731
     fp = _pow_deriv(p)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv)
+    ctx.register_pow_atom(w, lt, p, legacy_ok=False)
     # Sign-straddling odd power: _pow_curv abstains (S-shaped) -> two-piece hull.
     if curv is None and float(p).is_integer():
         if _emit_odd_power_hull(ctx, w, lt, lo, hi, int(p)):
@@ -3579,15 +3648,14 @@ def _factor_value(
     f = lambda t: float(t) ** e  # noqa: E731
     fp = lambda t: e * (float(t) ** (e - 1.0))  # noqa: E731
     tight = _emit_1d(ctx, aux, lb_base, bb[0], bb[1], f, fp, curv)
-    # #2142: a NEGATIVE integer power of an affine single-original base (the hull
-    # eps-perspective's ``1/yhat``) is recorded for the native kernel, which
-    # regenerates the 4-row envelope per box (``EnvTerm::AffinePow``). Positive
-    # powers of a scaled/shifted base are deliberately not registered: they would
-    # route further models to the kernel, which #2142 did not measure.
-    if tight and float(e).is_integer() and int(e) < 0:
-        aff = ctx.affine_single_original(lb_base)
-        if aff is not None:
-            ctx.affine_pow_kernel_specs.append((aux, aff[0], aff[1], aff[2], int(e)))
+    # #2142 / #2421: a power of an affine single-original base is recorded for the
+    # native kernel, which regenerates the 4-row envelope per box
+    # (``EnvTerm::AffinePow``). #2142 recorded only negative integer powers whose
+    # rows were all emitted; #2421 (``DISCOPT_KERNEL_REAL_POW``) records every
+    # real exponent.
+    ctx.register_pow_atom(
+        aux, lb_base, e, legacy_ok=bool(tight and float(e).is_integer() and int(e) < 0)
+    )
     # A bare-original integer power factor ``x_i**e`` is itself a lifted monomial.
     bi = ctx.single_orig_col(lb_base)
     if bi is not None and float(e).is_integer() and int(e) >= 2:
@@ -3653,6 +3721,7 @@ def _relax_var_power(ctx: _Builder, col: int, n: int) -> tuple[LinForm, tuple[fl
     f = lambda t: float(t) ** n  # noqa: E731
     fp = lambda t: n * (float(t) ** (n - 1.0))  # noqa: E731
     _emit_1d(ctx, aux, base_lin, lo0, hi0, f, fp, curv)
+    ctx.register_pow_atom(aux, base_lin, float(n), legacy_ok=False)
     if ctx.track_aux_exprs:
         from discopt._relax.canonical_expr import _flat_var_expr
 

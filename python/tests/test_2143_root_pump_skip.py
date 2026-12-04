@@ -230,6 +230,9 @@ def test_on_runs_the_pumps_without_an_incumbent(monkeypatch, caplog):
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv(_FLAG, "1")
+    # The pumps under test run in the Python tree; since #2421 the native kernel
+    # admits ex1221 (it certifies 7.66718 in 1 node), so pin the Python route.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
     real_pump = PH.feasibility_pump
 

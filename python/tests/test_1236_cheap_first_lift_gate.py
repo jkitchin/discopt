@@ -49,7 +49,10 @@ CORPORA = (
 #: `nvs02` left it on 2026-11-14, when `DISCOPT_LP_PRIMAL_INCR_PRICING` graduated: the
 #: lifted model now certifies in 2 nodes, against 3 un-lifted, same optimum
 #: 5.96418452307 in both arms, so the gate no longer wins there either.
-LIFT_DECLINED = {"nvs14": 3}
+#: `nvs14` went 3 -> 1 on 2026-12-04 (#2421): its un-lifted model was already on the
+#: native kernel, which now carries its powers as ``AffinePow`` terms and certifies
+#: the same optimum -40358.1547693 at the root (the Python tree takes 7 on both).
+LIFT_DECLINED = {"nvs14": 1}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the
 #: probe it spends first must not cost them their certificate.
@@ -69,6 +72,8 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # The node counts above were measured before #2015's full-support claim let the
     # native kernel take prob03's un-lifted model; pin the engines they belong to.
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", "0")
+    # nvs14's count below is the kernel's with #2421's real-power terms.
+    monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "1")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

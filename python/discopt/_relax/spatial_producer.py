@@ -202,7 +202,11 @@ def build_spatial_kernel_spec(
     to the kernel; :func:`solve_with_native_kernel` strips them automatically."""
     from discopt._relax.incremental_mccormick import row_support_within
     from discopt._relax.model_utils import flat_variable_bounds
-    from discopt._relax.uniform_relax import RelaxationBuildAborted, build_uniform_relaxation
+    from discopt._relax.uniform_relax import (
+        RelaxationBuildAborted,
+        _kernel_real_pow_enabled,
+        build_uniform_relaxation,
+    )
     from discopt.modeling.core import VarType
     from discopt.solver_tuning import current as _tuning
 
@@ -333,12 +337,18 @@ def build_spatial_kernel_spec(
     # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
     # open on at least one side, which the infinite-bound check above already
     # declines; say so explicitly rather than lean on it. Sub-boxes cannot reach
-    # the pole from a root box that excludes it.
+    # the pole from a root box that excludes it. #2421: a POSITIVE power has no
+    # pole; where its base straddles 0 the kernel's curvature abstains exactly as
+    # ``_pow_curv`` does (aux enclosure only), so only the base box's finiteness
+    # is required.
     affine_pow_specs = list(rel.affine_pow_kernel_specs) if _affine_pow else []
     for _w, _var, _coeff, _cst, _p in affine_pow_specs:
         ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
         tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
-        if not (np.isfinite(ta) and np.isfinite(tb)) or min(ta, tb) <= 0.0 <= max(ta, tb):
+        if not (np.isfinite(ta) and np.isfinite(tb)):
+            return None
+        straddles = min(ta, tb) <= 0.0 <= max(ta, tb)
+        if straddles and (float(_p) < 0.0 or not _kernel_real_pow_enabled()):
             return None
 
     A = sp.csr_matrix(milp._A_ub, dtype=np.float64)
@@ -369,6 +379,7 @@ def build_spatial_kernel_spec(
     tj: list[int] = []
     tout: list[int] = []
     tp: list[int] = []
+    texp: list[float] = []
     tcoeff: list[float] = []
     tcst: list[float] = []
 
@@ -392,7 +403,10 @@ def build_spatial_kernel_spec(
         ti.append(int(i))
         tj.append(int(j))
         tout.append(int(out))
-        tp.append(int(p))
+        # ``term_p`` is the integer power the kernel's Monomial reads; ``term_pexp``
+        # the real exponent of an AffinePow (#2421). An integer power is in both.
+        tp.append(int(p) if float(p).is_integer() else 0)
+        texp.append(float(p))
         tcoeff.append(float(coeff))
         tcst.append(float(cst))
         env_rows.update(rows)
@@ -497,9 +511,8 @@ def build_spatial_kernel_spec(
         if not rows:
             return None
         _push(3, var, -1, w, 0, coeff, cst, rows)
-    # #2142: negative integer powers of an affine single-column base (kind 4). The
-    # build registered only atoms whose 4 ``_emit_1d`` rows it emitted on the probe
-    # box; the kernel regenerates them per box (``Univariate::Pow``). Every one of
+    # #2142 / #2421: real powers of an affine single-column base (kind 4). The
+    # kernel regenerates them per box (``Univariate::Pow``). Every one of
     # those rows has a nonzero coefficient on BOTH ``var`` and ``w`` (the base is
     # strictly monotone there), so a row on ``w`` alone is a lifted model
     # constraint, not an envelope row: it stays a fixed row, and anything other
@@ -513,7 +526,7 @@ def build_spatial_kernel_spec(
         rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
         if len(rows) != 4:
             return None
-        _push(4, var, -1, w, int(p), coeff, cst, rows)
+        _push(4, var, -1, w, float(p), coeff, cst, rows)
 
     # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
     # the whole premise of passing it through as a fixed row while the kernel
@@ -650,6 +663,7 @@ def build_spatial_kernel_spec(
         term_j=np.asarray(tj, dtype=np.int64),
         term_out=np.asarray(tout, dtype=np.int64),
         term_p=np.asarray(tp, dtype=np.int64),
+        term_pexp=np.asarray(texp, dtype=np.float64),
         term_coeff=np.asarray(tcoeff, dtype=np.float64),
         term_cst=np.asarray(tcst, dtype=np.float64),
         blf_w=np.asarray(blf_w, dtype=np.int64),

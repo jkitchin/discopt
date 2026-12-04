@@ -86,10 +86,10 @@ pub enum EnvTerm {
         /// Affine constant inside the sqrt.
         cst: f64,
     },
-    /// #2142: `w = (coeff*x + cst)^p`, integer `p` (the producer registers only
-    /// `p < 0`) — the `_emit_1d` envelope of a 1-D power atom over an affine
-    /// single-column base: 4 rows, some of them vacuous where the cold build drops
-    /// the row, or none (aux floor only) on a degenerate box.
+    /// #2142 / #2421: `w = (coeff*x + cst)^p`, real `p` — the `_emit_1d` envelope of
+    /// a 1-D power atom over an affine single-column base: 4 rows, some of them
+    /// vacuous where the cold build drops the row, or none (aux floor only) on a
+    /// degenerate box or where `_pow_curv` abstains.
     AffinePow {
         /// Operand column.
         x: usize,
@@ -99,8 +99,8 @@ pub enum EnvTerm {
         coeff: f64,
         /// Affine constant.
         cst: f64,
-        /// Integer exponent.
-        p: i32,
+        /// Real exponent.
+        p: f64,
     },
 }
 

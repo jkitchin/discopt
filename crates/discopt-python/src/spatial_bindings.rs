@@ -10,6 +10,8 @@
 //! * `term_j`  : second operand for Bilinear, else ignored (pass -1)
 //! * `term_out`: auxiliary output column (`w` / `s`)
 //! * `term_p`  : integer power for Monomial / AffinePow, else ignored (pass 0)
+//! * `term_pexp` (optional): real exponent per term; an AffinePow reads it in place
+//!   of `term_p` when given (#2421)
 //! * `term_coeff`, `term_cst`: affine `coeff*x+cst` for AffineSquare/Sqrt/AffinePow,
 //!   else 0
 //!
@@ -58,7 +60,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false,
+    dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -134,6 +136,9 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
+    // #2421: the real exponent of each AffinePow term (`term_kind == 4`); `None`
+    // reads `term_p` as before.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -163,6 +168,7 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         &obbt_candidates,
+        term_pexp.as_ref(),
     )?;
 
     // Budget semantics, deliberately explicit at the boundary rather than left to
@@ -549,7 +555,7 @@ pub fn solve_spatial_tree_py<'py>(
     term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
-    obbt_candidates, lo, hi, cutoff=None, rounds=15,
+    obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -584,6 +590,9 @@ pub fn propagate_spec_py<'py>(
     hi: PyReadonlyArray1<'py, f64>,
     cutoff: Option<f64>,
     rounds: usize,
+    // #2421: the real exponent of each AffinePow term (`term_kind == 4`); `None`
+    // reads `term_p` as before.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -613,6 +622,7 @@ pub fn propagate_spec_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         &obbt_candidates,
+        term_pexp.as_ref(),
     )?;
     let mut lo = lo.as_slice()?.to_vec();
     let mut hi = hi.as_slice()?.to_vec();
@@ -642,7 +652,7 @@ pub fn propagate_spec_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
-    cold_dual_start=false,
+    cold_dual_start=false, term_pexp=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -680,6 +690,9 @@ pub fn solve_spatial_node_py<'py>(
     cut_coeffs: PyReadonlyArray1<'py, f64>,
     cut_rhs: PyReadonlyArray1<'py, f64>,
     cold_dual_start: bool,
+    // #2421: the real exponent of each AffinePow term (`term_kind == 4`); `None`
+    // reads `term_p` as before.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -709,6 +722,7 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_coeffs,
         &blf_b_const,
         &obbt_candidates,
+        term_pexp.as_ref(),
     )?;
     let lo = lo.as_slice()?;
     let hi = hi.as_slice()?;
@@ -792,6 +806,7 @@ fn build_spec(
     blf_b_coeffs: &PyReadonlyArray1<'_, f64>,
     blf_b_const: &PyReadonlyArray1<'_, f64>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
+    term_pexp: Option<&PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<SpatialKernelSpec> {
     let c = c.as_slice()?;
     let integrality = integrality.as_slice()?;
@@ -838,7 +853,16 @@ fn build_spec(
     let tp = term_p.as_slice()?;
     let tcoeff = term_coeff.as_slice()?;
     let tcst = term_cst.as_slice()?;
+    let texp: Option<&[f64]> = match term_pexp {
+        Some(a) => Some(a.as_slice()?),
+        None => None,
+    };
     let nt = kind.len();
+    if texp.is_some_and(|e| e.len() != nt) {
+        return Err(PyValueError::new_err(
+            "term_pexp must have the same length as term_kind",
+        ));
+    }
     if [
         ti.len(),
         tj.len(),
@@ -879,13 +903,21 @@ fn build_spec(
                 coeff: tcoeff[k],
                 cst: tcst[k],
             },
-            4 => EnvTerm::AffinePow {
-                x: ti[k] as usize,
-                w: tout[k] as usize,
-                coeff: tcoeff[k],
-                cst: tcst[k],
-                p: tp[k] as i32,
-            },
+            4 => {
+                let p = texp.map_or(tp[k] as f64, |e| e[k]);
+                if !p.is_finite() || p == 0.0 {
+                    return Err(PyValueError::new_err(format!(
+                        "AffinePow term {k}: exponent {p} must be finite and nonzero"
+                    )));
+                }
+                EnvTerm::AffinePow {
+                    x: ti[k] as usize,
+                    w: tout[k] as usize,
+                    coeff: tcoeff[k],
+                    cst: tcst[k],
+                    p,
+                }
+            }
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown term_kind {other} at index {k}"

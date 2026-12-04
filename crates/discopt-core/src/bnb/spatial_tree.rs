@@ -836,7 +836,7 @@ fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
             ..
         } => {
             let t = coeff * x[xc] + cst;
-            let v = t.powf(p as f64);
+            let v = t.powf(p);
             if !v.is_finite() {
                 return None;
             }
