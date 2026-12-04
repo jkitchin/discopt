@@ -1687,6 +1687,11 @@ it (`solve_lp(cold_dual=True)` from `solver._solve_lp_simplex`, no start basis);
 MILP, MINLP, OBBT and engine-wrapper callers of the binding never set `cold_dual`, so
 the LP-relaxation panel is the population it changes.
 
+Re-run on the merge with main plus the 8.29 fix (`836597c`, same 50 LPs, ON/OFF
+interleaved, 300 s): taken on 21, certified 50 vs 50, objectives agree on all 50, no
+crash; engine 122.4 vs 132.2 s, geometric mean ON/OFF 0.98 over 19 instances above
+0.5 s.
+
 ### 8.27 Side effects found by the full suite after 8.26 (2026-12-04)
 
 The non-slow suite after the graduation had 7 failures. Three are environment only
