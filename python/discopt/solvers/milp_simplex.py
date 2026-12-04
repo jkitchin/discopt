@@ -938,6 +938,23 @@ def _cold_dual_repair_enabled() -> bool:
     return os.environ.get("DISCOPT_LP_COLD_DUAL_REPAIR", "0") == "1"
 
 
+def _cold_primal_pivot_cap(n: int, m: int) -> int:
+    """Pivot cap for a cold solve under ``DISCOPT_LP_COLD_DUAL_REPAIR`` before it
+    falls to the cold dual. A fixed 2,000: HiGHS solves hda's root LP (3,076 rows) in
+    1,348 iterations and the cold dual in 1,379, so a cold primal still running at
+    2,000 is already slower than either whole solve (it ran 51k-178k there). The cap
+    bounds each of the engine's internal attempts, not their sum: on hda's root LP a
+    cap of 12,669 still spent 6.0 s reaching ``numerical``, 2,000 spends 1.4 s
+    (measured). A work count, not a clock, so the diversion is deterministic."""
+    del n, m
+    return 2000
+
+
+#: How often ``DISCOPT_LP_COLD_DUAL_REPAIR`` sent a cold solve to the cold dual,
+#: keyed by the capped solve's exit status. Diagnostic only (proves the path fired).
+COLD_DUAL_DIVERSIONS: "collections.Counter[str]" = collections.Counter()
+
+
 #: :func:`_ns_dual_repair` parameters. A reduced cost below ``_REPAIR_NOISE`` in
 #: magnitude may be rounding noise; a column whose implied box is wider than
 #: ``_REPAIR_WIDE`` links the rows it appears in, because noise on it is what the
@@ -949,6 +966,9 @@ _REPAIR_DEPTH = 3
 _REPAIR_ROUNDS = 4
 _REPAIR_MAX_ROWS = 2000
 _REPAIR_BOX = 1e3
+#: Repair only when the certified bound trails the vertex value by more than this
+#: (relative): each repair costs an FBBT pass and a small LP (0.02-0.06 s measured).
+_REPAIR_MIN_GAP = 1e-6
 
 
 def _ns_dual_repair_step(y, c, a_csc, a_csr, b, flb, fub, obj):
@@ -2667,22 +2687,26 @@ def solve_lp_warm_std(
     # optimum in 6.2 s. See ``SolverTuning.lp_cold_dual_start`` for the 8-LP table.
     # With the flag off, a deadline-free solve stays bit-identical to before.
     #
-    # ``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF, #2427): a cold solve takes the
-    # pure-LP route's equilibrated dual from HiGHS's slack start instead
-    # (``cold_dual_csc``, with LP presolve first when that is on). On hda's root
-    # relaxation (3,076 x 1,147, entries 2e-16..6.3e10) the cold primal ran 51,282
-    # phase-1 pivots and 6.4 s to no result; this dual returns -7062.846 in 1,379
-    # pivots and 0.08 s. See ``_cold_dual_repair_enabled``.
-    cold_dual = in_basis is None and _cold_dual_repair_enabled()
-    if (
-        not cold_dual
-        and in_basis is None
-        and ((time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled())
+    # ``DISCOPT_LP_COLD_DUAL_REPAIR`` (default OFF, #2427): a cold solve runs the
+    # route below under a pivot cap (``_cold_primal_pivot_cap``); when it stops at
+    # that cap it is re-solved by the pure-LP route's
+    # equilibrated dual from HiGHS's slack start (``cold_dual_csc``, with LP presolve
+    # first when that is on). An LP the route below finishes under the cap is solved
+    # exactly as with the flag off. On hda's root relaxation (3,076 x 1,147, entries
+    # 2e-16..6.3e10) the cold primal ran 51,282 phase-1 pivots and 6.4 s to no
+    # result; the cold dual returns -7062.846 in 1,379 pivots and 0.08 s.
+    repair_on = _cold_dual_repair_enabled()
+    was_cold = in_basis is None
+    if in_basis is None and (
+        (time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled()
     ):
         in_basis = _dual_start_slack_basis(c_arr, lb, ub, m)
 
     cs0 = None if in_basis is None else np.ascontiguousarray(in_basis[0], dtype=np.int8)
     bv0 = None if in_basis is None else np.ascontiguousarray(in_basis[1], dtype=np.int64)
+    capped = repair_on and was_cold
+    cap_kw = {"max_iter": _cold_primal_pivot_cap(n, m)} if capped else {}
+    _t_start = time.perf_counter()
 
     with _timing.charge("rust"):
         status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
@@ -2698,8 +2722,36 @@ def solve_lp_warm_std(
             cs0,
             bv0,
             time_limit_s=time_limit,
-            cold_dual=cold_dual,
+            **cap_kw,
         )
+    cold_dual = False
+    # Only the cap's own early exit is diverted. A ``numerical`` exit keeps the
+    # existing recovery (the caller's equilibrated retry): on nvs05 diverting it too
+    # sent 36 cold LPs to the cold dual and cost 25% wall for an identical tree.
+    if capped and status == "iter_limit":
+        left = None
+        if time_limit is not None and np.isfinite(time_limit):
+            left = float(time_limit) - (time.perf_counter() - _t_start)
+        # A deadline exit is not a numerical failure: the budget is spent.
+        if left is None or left > 0.0:
+            COLD_DUAL_DIVERSIONS[status] += 1
+            cold_dual = True
+            with _timing.charge("rust"):
+                status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
+                    np.ascontiguousarray(c_std),
+                    m,
+                    n + m,
+                    np.ascontiguousarray(a_std.indptr, dtype=np.int64),
+                    np.ascontiguousarray(a_std.indices, dtype=np.int64),
+                    np.ascontiguousarray(a_std.data, dtype=np.float64),
+                    np.ascontiguousarray(b_vec),
+                    np.ascontiguousarray(lb_std),
+                    np.ascontiguousarray(ub_std),
+                    None,
+                    None,
+                    time_limit_s=left,
+                    cold_dual=True,
+                )
     # ``cold_dual_csc`` returns an empty basis when a logical ended basic: no usable
     # warm start and no column status to verify a bound against.
     if cs is not None and (np.size(cs) != n + m or np.size(bv) != m):
@@ -2756,7 +2808,10 @@ def solve_lp_warm_std(
                 _cold_dual_repair_enabled()
                 and dual is not None
                 and np.isfinite(float(obj))
-                and (safe is None or float(obj) - float(safe) > 1e-9 * max(1.0, abs(float(obj))))
+                and (
+                    safe is None
+                    or float(obj) - float(safe) > _REPAIR_MIN_GAP * max(1.0, abs(float(obj)))
+                )
             ):
                 repaired = _ns_dual_repair(
                     np.asarray(dual, dtype=np.float64),
