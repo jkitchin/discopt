@@ -3531,6 +3531,19 @@ fn root_round_bound_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_MILP_ROOT_ROUND_LADDER`: certify a root separation round's LP through
+/// the node NS ladder ([`ns_ladder`]) where the bare NS bound abstains, so a
+/// root loop stopped by its budget still leaves a bound (highs-mip-replacement-plan
+/// 8.33: neos6 under a longer root, 18 of 18 rounds abstained and the solve ended
+/// with none). Sound by the ladder's own argument. Default OFF until its §5 panel;
+/// `=1` opts in. Read per solve, refusing garbage.
+fn root_round_ladder_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_ROOT_ROUND_LADDER") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_MILP_ROOT_ROUND_LADDER", &v),
+    }
+}
+
 /// `DISCOPT_MILP_CENTRAL_ROUNDING`: HiGHS's central rounding at the root (default
 /// OFF until its population panel). Garbage is refused.
 fn central_rounding_enabled() -> bool {
@@ -4781,13 +4794,13 @@ fn ns_project_enabled() -> bool {
 /// noise sign, and a free column needs `r_j = 0` exactly, which scaling cannot
 /// produce. Valid for any `y`: weak duality holds for the exact `y*`, and the
 /// evaluation is a lower bound over every point of its enclosure.
-fn node_ns_bound_projected(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
     use crate::lp::simplex::project::{ns_bound_enclosed, project_dual_closed, ProjectFail};
     if !ns_project_enabled() {
         return None;
     }
-    let (m, n) = (ctx.m_w, ctx.n_w);
-    let pd = match project_dual_closed(y, ctx.c_w, ctx.csc_rc, m, n, l, |j| u[j] >= INF) {
+    let (m, n) = (d.m, d.n);
+    let pd = match project_dual_closed(y, d.c, d.csc, m, n, l, |j| u[j] >= INF) {
         Ok(pd) => pd,
         Err(ProjectFail::Nothing) => return None,
         Err(ProjectFail::Singular) => {
@@ -4801,14 +4814,46 @@ fn node_ns_bound_projected(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Op
         }
     };
     crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
-    let g = ns_bound_enclosed(&pd, ctx.c_w, ctx.csc_rc, m, n, ctx.b_w, l, u);
+    let g = ns_bound_enclosed(&pd, d.c, d.csc, m, n, d.b, l, u);
     if g.is_some() {
         crate::profile::incr(crate::profile::Ctr::NodeNsProjectRescue);
     }
     g
 }
 
-/// #1953: the NS safe bound for a node from its unscaled dual `y`, or `None`.
+/// What the NS ladder ([`ns_ladder`]) reads: an LP's **unscaled** rows `A x = b`
+/// (`csc`, `m` x `n`), costs, column integrality for FBBT, the simplex tolerance,
+/// and the incumbent value (objective constant included) for the cutoff step.
+struct NsData<'a> {
+    csc: &'a SparseCols,
+    c: &'a [f64],
+    b: &'a [f64],
+    m: usize,
+    n: usize,
+    is_int_full: &'a [bool],
+    tol: f64,
+    inc: Option<f64>,
+    obj_const: f64,
+}
+
+/// [`ns_ladder`] over a tree node's LP.
+fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+    let d = NsData {
+        csc: ctx.csc_rc,
+        c: ctx.c_w,
+        b: ctx.b_w,
+        m: ctx.m_w,
+        n: ctx.n_w,
+        is_int_full: ctx.is_int_full,
+        tol: ctx.opts.simplex.tol,
+        inc: ctx.inc_snapshot,
+        obj_const: ctx.obj_const,
+    };
+    ns_ladder(&d, y, l, u)
+}
+
+/// #1953: the NS safe bound for a node (or, with `DISCOPT_MILP_ROOT_ROUND_LADDER`, a
+/// finished root separation round) from its unscaled dual `y`, or `None`.
 ///
 /// Each stage tries `y`, then its open-column repair
 /// (`scaled_dual_for_open_columns_csc`, the Python ladder's #1729 step), then the
@@ -4831,30 +4876,21 @@ fn node_ns_bound_projected(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Op
 /// `L'` over the node cut down to `{c x <= U}` gives `min(L', U)` for the whole
 /// node: either the node holds a point better than `U`, whose value is then
 /// `>= L'`, or every point is `>= U`.
-fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
-    let (cp, ri, vals) = ctx.csc_rc.raw();
+fn ns_ladder(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+    let (cp, ri, vals) = d.csc.raw();
     // NS from `y`, then from its open-column repair over the same box.
     let ns = |l: &[f64], u: &[f64]| {
-        ns_safe_bound_csc(y, ctx.c_w, cp, ri, vals, ctx.m_w, ctx.n_w, ctx.b_w, l, u)
+        ns_safe_bound_csc(y, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
             .or_else(|| {
-                let y2 = scaled_dual_for_open_columns_csc(y, ctx.c_w, cp, ri, vals, ctx.n_w, l, u)?;
-                ns_safe_bound_csc(&y2, ctx.c_w, cp, ri, vals, ctx.m_w, ctx.n_w, ctx.b_w, l, u)
+                let y2 = scaled_dual_for_open_columns_csc(y, d.c, cp, ri, vals, d.n, l, u)?;
+                ns_safe_bound_csc(&y2, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
             })
-            .or_else(|| node_ns_bound_projected(ctx, y, l, u))
+            .or_else(|| node_ns_bound_projected(d, y, l, u))
     };
     if let Some(g) = ns(l, u) {
         return Some(g);
     }
-    let pr = fbbt_rows(
-        ctx.csc_rc,
-        ctx.m_w,
-        ctx.n_w,
-        l,
-        u,
-        ctx.b_w,
-        ctx.is_int_full,
-        ctx.opts.simplex.tol,
-    );
+    let pr = fbbt_rows(d.csc, d.m, d.n, l, u, d.b, d.is_int_full, d.tol);
     if pr.infeasible {
         return None;
     }
@@ -4862,20 +4898,20 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> 
         crate::profile::incr(crate::profile::Ctr::NodeNsFbbt);
         return Some(g);
     }
-    let inc = ctx.inc_snapshot.filter(|v| v.is_finite())?;
+    let inc = d.inc.filter(|v| v.is_finite())?;
     let pr = fbbt_rows_with_row(
-        ctx.csc_rc,
-        ctx.m_w,
-        ctx.n_w,
+        d.csc,
+        d.m,
+        d.n,
         &pr.l,
         &pr.u,
-        ctx.b_w,
-        ctx.is_int_full,
-        ctx.opts.simplex.tol,
-        Some((ctx.c_w, sub_up(inc, ctx.obj_const))),
+        d.b,
+        d.is_int_full,
+        d.tol,
+        Some((d.c, sub_up(inc, d.obj_const))),
     );
     // Empty under the cutoff: no point of the node beats the incumbent.
-    let cap = sub_down(inc, ctx.obj_const);
+    let cap = sub_down(inc, d.obj_const);
     let g = if pr.infeasible {
         Some(cap)
     } else {
@@ -7423,9 +7459,36 @@ fn solve_milp_node_search(
                 // reported none at 20 s, its cut rounds having spent the rest.
                 if root_round_bound_enabled() {
                     let (cp, ri, va) = csc_w.raw();
-                    if let Some(g) =
+                    // `DISCOPT_MILP_ROOT_ROUND_LADDER`: where the bare bound abstains (an
+                    // open cut slack or surplus whose reduced cost is zero only up to
+                    // rounding), the node ladder: open-column repair, exact projection,
+                    // the FBBT box, the incumbent cutoff (8.28, 8.33).
+                    let g =
                         ns_safe_bound_csc(&root.dual, &c_w, cp, ri, va, m_w, n_w, &b_w, &l_w, &u_w)
-                    {
+                            .or_else(|| {
+                                if !root_round_ladder_enabled() {
+                                    return None;
+                                }
+                                let mut iff = is_int_full.clone();
+                                iff.resize(n_w, false);
+                                let d = NsData {
+                                    csc: &csc_w,
+                                    c: &c_w,
+                                    b: &b_w,
+                                    m: m_w,
+                                    n: n_w,
+                                    is_int_full: &iff,
+                                    tol: opts.simplex.tol,
+                                    inc: tm.incumbent().map(|(_, v)| v),
+                                    obj_const,
+                                };
+                                let g = ns_ladder(&d, &root.dual, &l_w, &u_w);
+                                if g.is_some() {
+                                    crate::profile::incr(crate::profile::Ctr::RootRoundBoundLadder);
+                                }
+                                g
+                            });
+                    if let Some(g) = g {
                         tm.seed_root_bound(g.min(root.obj) + obj_const);
                         crate::profile::incr(crate::profile::Ctr::RootRoundBoundSeeded);
                     } else {
@@ -14122,6 +14185,44 @@ mod tests {
             checked > 10_000 && rounded > 100,
             "checked {checked}, rounded {rounded}"
         );
+    }
+
+    /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
+    /// cost is rounding noise of the wrong sign (its box is open above, so the noise
+    /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
+    /// `x + y - s1 = 1`, `x - s2 = 2`, optimum 2 with duals (0, 1); noise of -1e-12 on
+    /// the first dual gives `s1` a reduced cost of -1e-12.
+    #[test]
+    fn ns_ladder_certifies_what_the_bare_bound_abstains_on() {
+        let a = [1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0];
+        let csc = SparseCols::from_dense(&a, 2, 4);
+        let c = [1.0, 1.0, 0.0, 0.0];
+        let b = [1.0, 2.0];
+        let l = [0.0; 4];
+        let u = [10.0, 10.0, INF, INF];
+        let y = [-1e-12, 1.0];
+        let (cp, ri, va) = csc.raw();
+        assert!(
+            ns_safe_bound_csc(&y, &c, cp, ri, va, 2, 4, &b, &l, &u).is_none(),
+            "the fixture no longer abstains: it tests nothing"
+        );
+        let d = NsData {
+            csc: &csc,
+            c: &c,
+            b: &b,
+            m: 2,
+            n: 4,
+            is_int_full: &[false; 4],
+            tol: 1e-9,
+            inc: None,
+            obj_const: 0.0,
+        };
+        let g = ns_ladder(&d, &y, &l, &u).expect("the ladder abstained too");
+        assert!(
+            g <= 2.0 + 1e-12,
+            "a bound above the LP optimum is unsound: {g}"
+        );
+        assert!(g >= 2.0 - 1e-9, "a loose ladder bound: {g}");
     }
 
     #[test]
