@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.31 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.32 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1932,3 +1932,44 @@ unchanged) and tests such as `test_row_filter_loose_bound`. hda's root there: 25
 full solves, and it fixes the one class it touches. Neither bar-2 reason for graduating a
 neutral flag (a reference-solver component, a prerequisite) applies, so this is recorded
 as an owner exception. `=0` restores the previous route.
+
+### 8.32 Integral-row side rounding in the root LP, graduated (2026-12-04)
+
+8.29 found that neos-555001's root gap is HiGHS's integral-row side rounding
+(`runSetup`, `HighsMipSolverData.cpp:964-971`), which discopt applied to the separators'
+view only. `DISCOPT_MILP_ROW_SIDE_ROUND` (`round_integral_row_sides`, called from
+`root_box`) applies it to the model every search solves: a row whose columns are all
+integer with integral coefficients (fractionality <= 1e-9) gets `ceil(lower - feastol)` /
+`floor(upper + feastol)`. In the driver's standard form that is a tightening of the row's
+slack box. Two departures from HiGHS, both stricter: a side only moves inward (a lower side
+of `3 + 5e-7` stays, HiGHS relaxes it to 3), and the new slack bound is nudged until the
+side it implies is no tighter than the integer. Equality rows, rows with several slacks and
+#2223 relaxable rows are left alone.
+
+**Firing.** With `DISCOPT_PROFILE=1`, 5 s per model: it rounds at least one side on 66 of
+the 112 readable population models, not only the 2 whose input rows have a fractional side
+(8.29). The rest are presolved models and sub-MIPs, which HiGHS also rounds, since it runs
+`runSetup` on the presolved model of every MIP solver.
+
+**Panel** (the 8.3 population, 120 rows, 112 readable, 20 s, ON/OFF interleaved, 2 in
+parallel, Rust engine): 0 problems over 224 checked solves.
+
+| | certified | total wall (s) | no incumbent |
+|---|---|---|---|
+| OFF | 17 | 2074.3 | 22 |
+| ON | 19 | 2043.4 | 22 |
+
+- Gained: neos-555001 (1 node, 2.5 s, at the optimum 1,210,625; OFF stops at 1,158,619.2
+  after ~210 nodes) and nu25-pr12 (57 nodes, ~13.8 s). Both reproduce 3/3. None lost.
+- The 17 rows both arms certify are unchanged: 194 = 194 nodes, 105.0 = 105.0 s.
+- Time-limited bounds, repeated twice more where the panel moved them: prod1 better 3/3
+  (-61 vs -63), supportcase17 looser 3/3 (227-252 vs 290; optimum 1,330). piperout-03,
+  neos18 and blp-ic98 were noise (equal or swapping on repeats).
+- supportcase17 is a search-path effect, not a weaker relaxation: the root bound is equal
+  (3.0), and at a fixed 1,000 nodes ON is 63 vs OFF 62 (sub-MIPs off: 87 vs 36). The
+  20 s loss comes with a different incumbent sequence and node mix.
+
+**Graduated default ON** (cert-clean, +2 certified, a faithful HiGHS default; §5 bar 2).
+`=0` restores the previous root. neos-738098, the other population model with a
+fractional integral side, is unchanged: it times out in both arms with the same bound
+(-1,099, 2 nodes).

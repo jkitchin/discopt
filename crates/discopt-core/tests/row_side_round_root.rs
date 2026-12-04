@@ -9,7 +9,8 @@
 //! not. Root cuts, heuristics, MILP presolve and the HiGHS-design search are off, so
 //! nothing else can move the bound.
 //!
-//! One binary, one test, two solves: the flag is read per solve (CLAUDE.md §6).
+//! One binary, one test, three solves (OFF, ON, unset = the default, ON): the flag is
+//! read per solve (CLAUDE.md §6).
 
 mod objlat_common;
 

@@ -13349,19 +13349,21 @@ fn solution_is_integral(solution: &[f64], is_int: &[bool]) -> bool {
 /// removes.
 /// `DISCOPT_MILP_ROW_SIDE_ROUND`: whether the root tightens the sides of a row whose
 /// columns are all integer with integral coefficients to integers
-/// ([`round_integral_row_sides`]). Default OFF until its §5 panel; `=1` opts in. Read
+/// ([`round_integral_row_sides`]). Default ON since its §5 panel (highs-mip-replacement
+/// plan 8.32: certified 17 -> 19 of 112, none lost, 0 problems); `=0` opts out. Read
 /// per solve, refusing garbage.
 fn row_side_round_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROW_SIDE_ROUND") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_row_side_round(&v).unwrap_or_else(|e| panic!("{e}")),
     }
 }
 
 fn parse_row_side_round(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" | "" => Ok(false),
+        // "" is the shell's spelling of unset: the default (on).
+        "1" | "true" | "yes" | "on" | "" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
         other => Err(format!(
             "DISCOPT_MILP_ROW_SIDE_ROUND={other:?} is not recognized (expected 1 or 0)"
         )),
@@ -14111,10 +14113,10 @@ mod tests {
 
     #[test]
     fn row_side_round_flag_refuses_garbage() {
-        for on in ["1", "true", " YES ", "on"] {
+        for on in ["1", "true", " YES ", "on", "", "  "] {
             assert_eq!(parse_row_side_round(on), Ok(true), "{on:?}");
         }
-        for off in ["0", "false", "no", "off", "", "  "] {
+        for off in ["0", "false", "no", "off", " OFF "] {
             assert_eq!(parse_row_side_round(off), Ok(false), "{off:?}");
         }
         assert!(parse_row_side_round("maybe").is_err());

@@ -945,7 +945,7 @@ counters!(
     // contradicted an ancestor's bound.
     MilpTinyEntryDecert,
     MilpBoundContradictedDecert,
-    // `DISCOPT_MILP_ROW_SIDE_ROUND`: row sides tightened to an integer at the root
+    // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient
     // (HiGHS `runSetup`, `HighsMipSolverData.cpp:964-971`).
     MilpRowSidesRounded,
