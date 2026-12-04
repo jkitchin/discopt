@@ -16482,3 +16482,55 @@ band omission. Kept: `AffineAbs`, the integer-no-seed decline, and #2422. An ear
 reading had demo7 certified only on their branch. That was retracted: demo7
 certifies on both when the machine is idle and on neither under load; see the
 section on the demo7 load cliff.
+
+The merged tree, on the same 117 instances (20 s, jobs 2, against both branches
+interleaved): corpus certified 57 / 57 / 57 (merged / theirs / this section's
+branch), the open-box list 17 / 15 / 15 (the merged tree has elf, ortez and
+chenery). No errors, no infeasible incumbents.
+
+### 123.3 The demo7 load cliff: a root probe that times out drops the relaxer (2026-12-04)
+
+**Symptom.** demo7 (MINLPLib, `time_limit=20`) certifies in 3 nodes on an idle
+machine and stays at bound -5.3e6 after ~400 nodes under load (load average 6 on 4
+cores). Both #2421 branches show it, so it is not a merge artifact.
+
+**Root cause, measured.** On the Python spatial path the root McCormick probe
+decides whether `_mc_lp_relaxer` is the bound source for the whole solve. Its grant
+is `max(0.1 * time_limit, 2 s)`. Idle, the probe takes 0.27 s and returns
+lb -1589354. Under load it takes 2.2-2.7 s, returns `uncertified` with
+`lower_bound=None` (bound verification declines once the grant is spent), and
+`_probe_useful` is False, so `_mc_mode = "none"` and the tree runs on interval
+bounds. A probe that ran out of time was treated the same as one that proved the
+relaxer useless. `RAYON_NUM_THREADS=1` makes no difference.
+
+**Falsified on the way.**
+- *Box repair.* Projecting incumbent and probe points into the variable box before
+  the probe fired 124 times on demo7 and changed nothing. Reverted.
+- *Retry the probe with a second grant.* Lost the incumbent in 2 of 3 runs at
+  load 6 (the retry eats the time the heuristics needed). Dropped.
+
+**Fix.** `DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT` (default ON, `solver.py`
+`_root_probe_keep_on_timeout_enabled`, counter `ROOT_PROBE_TIMEOUT_STATS`): a probe
+that returns no bound, is not `infeasible`, and used at least its whole grant keeps
+the relaxer. The relaxer still only ever supplies verified bounds per node; the flag
+changes which bound source runs, never what a bound means. `=0` restores the drop.
+Test: `test_root_probe_keep_on_timeout.py` forces a timed-out probe on haverly (ON:
+relaxer kept, optimal -400; `=0`: dropped after one call).
+
+**demo7 at 20 s.** Load 6: ON certifies 2 of 3 (the third ends at bound
+-1589042.45, no incumbent), `=0` certifies 0 of 3. Load 3: both arms certify in all
+runs; ON was slower in runs with a fixed arm order, which reads as order noise.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT`,
+117 instances, 20 s, jobs 3, interleaved): 0 problems, certified 73 -> 74 (chenery
+gained), none lost, 206 incumbent feasibility checks, no incumbent lost or gained,
+wall ON/OFF 0.983 (sd of the log ratio 0.185). Bound drift on casctanks and chenery
+was checked directly: the counter shows the flag did not fire on either, and the
+`=0` arm swings by the same amount across runs, so it is spread. **Graduated default
+ON** (measurably helpful under load, cert-clean).
+
+**Boundary notes, no change made.**
+- chenery at 20 s sits on the clamp cover's half-budget boundary: the kernel needs
+  about 9.3 s of its ~9.6 s, so it certifies or not by run.
+- heatexch_spec3 at 20 s finds an incumbent in about half the runs. With the
+  integer-no-seed decline ON it found one 2 of 2, OFF 0 of 2; the decline stays.

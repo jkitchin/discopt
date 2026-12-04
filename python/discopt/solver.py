@@ -6001,6 +6001,34 @@ def _extract_variable_info(model: Model):
 # callers and the unexplained 1e-4 gap closed with it rather than being restated.
 
 
+#: How often the root McCormick probe timed out with no verdict and the relaxer was
+#: kept (see :func:`_root_probe_keep_on_timeout_enabled`).
+ROOT_PROBE_TIMEOUT_STATS: collections.Counter = collections.Counter()
+
+
+def _root_probe_keep_on_timeout_enabled() -> bool:
+    """``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT`` (default ON; ``=0`` drops the relaxer
+    as before).
+
+    The spatial path's root probe decides whether the McCormick LP relaxer is kept
+    for the whole solve, under a wall-clock grant of ``max(0.1*time_limit, 2 s)``.
+    A probe that spent that grant and returned no bound (its LP ran out of time,
+    or its bound verification got none) dropped the relaxer exactly as one that
+    proved it useless, so the solve's bound source depended on the machine's load.
+    Measured on demo7 at ``time_limit=20``: idle, the probe takes 0.27 s, bounds at
+    -1589354 and the solve certifies in 3 nodes; under load it takes 2.2-2.7 s,
+    comes back ``uncertified``, the relaxer is dropped and the bound stays at
+    -5.3e6 after ~400 nodes. Now such a probe keeps the relaxer; the root cut pool
+    solve that follows (grant ``max(0.25*time_limit, 5 s)``) and every node LP
+    produce and verify their own bounds as before. A probe that finishes in its
+    grant is judged exactly as before, so the change is inert on any solve whose
+    probe does not time out. A retry of the probe was tried first and dropped: it
+    spent the extra seconds before the incumbent heuristics, and lost demo7's
+    incumbent in 2 of 3 loaded runs.
+    """
+    return _env_flag("DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT", default=True)
+
+
 def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     """Whether ``x`` lies inside the evaluator's own variable box.
 
@@ -21928,6 +21956,7 @@ def solve_model(
                         # *tightens* a per-node bound the fallback also computes —
                         # skipping it never changes the reported bound's validity.
                         _probe = None
+                        _probe_timed_out = False
                     else:
                         # #1152: the remainder MINUS the root-fallback reserve
                         # (``_setup_remaining_budget``); unchanged when the flag
@@ -21941,6 +21970,7 @@ def solve_model(
                             _role2_saturate(max(time_limit * 0.1, 2.0), 0.1),
                             max(_probe_remaining, _DEADLINE_NODE_FLOOR_S),
                         )
+                        _probe_t0 = time.perf_counter()
                         _probe = _mc_lp_relaxer.solve_at_node(
                             _probe_lb,
                             _probe_ub,
@@ -21963,6 +21993,18 @@ def solve_model(
                             # as the node loops do (#1989).
                             solve_deadline=t_start + time_limit,
                         )
+                        # A probe that used its whole grant and came back with no
+                        # verdict has not shown the relaxer is useless; see
+                        # :func:`_root_probe_keep_on_timeout_enabled`.
+                        _probe_timed_out = (
+                            _root_probe_keep_on_timeout_enabled()
+                            and _probe is not None
+                            and _probe.lower_bound is None
+                            and _probe.status != "infeasible"
+                            and time.perf_counter() - _probe_t0 >= float(_probe_budget)
+                        )
+                        if _probe_timed_out:
+                            ROOT_PROBE_TIMEOUT_STATS["kept"] += 1
                         # #930: bank the probe's proved bound WITH the box it was
                         # proved over. This solve costs real time (3.4 s on hda)
                         # and its result was previously consumed only as the
@@ -22002,7 +22044,9 @@ def solve_model(
                                 if _seed is not None:
                                     tree.seed_root_bound(float(_seed))
                     _probe_useful = _probe is not None and (
-                        _probe.status == "infeasible" or _probe.lower_bound is not None
+                        _probe.status == "infeasible"
+                        or _probe.lower_bound is not None
+                        or _probe_timed_out
                     )
                     if not _probe_useful:
                         _mc_lp_relaxer = None
