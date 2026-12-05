@@ -2382,6 +2382,16 @@ reduced problem do little: probing alone 7,950x9,094, the aggregator alone 8,002
 probing with the aggregator 6,285x7,064. So the gap is probing whose conclusions the
 aggregator applies, not a rule we lack. HiGHS run twice on its own output moves little
 (mzzv42z 6,291x7,015 -> 6,204x7,005), so a fresh contingent does not explain it either: our
-probing finds fewer substitutions than HiGHS's on the same rows. Next: diff the
-substitutions and implications of the two probings on our reduced mzzv42z.
+probing finds fewer substitutions than HiGHS's on the same rows.
+
+HiGHS's dev log on our reduced mzzv42z (`log_dev_level=1`) shows why the pair matters:
+with probing alone, the dominated-columns step before probing fixes 0 columns and the
+first probing call stops after 1,239 evaluations (51 rows, 23 columns deleted). With the
+aggregator also on (it removes 1 row / 2 columns first), dominated columns fixes 1 column,
+and the first probing call runs 5,834 evaluations (617 rows, 949 columns), the second
+5,815 (361 / 774). A near-identical problem changes probing's stopping point (its
+neighbourhood-query and failure budgets) by 5x. So the gap is how far probing gets before
+its budgets stop it, not a missing rule. That makes it a place where we can improve on
+HiGHS (port the idea, not just the code): a budget that does not stop a productive run.
+Not attempted yet.
 
