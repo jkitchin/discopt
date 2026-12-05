@@ -90,6 +90,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A kernel-routed solve reported a point a barrier distance off its active bound
+  (#2421).** The Python tree ends with a KKT re-solve of its incumbent in the declared box
+  and the #1043 crossover onto a weakly active bound; the native kernel route had
+  neither. On `min x exp(x) + cos(y) + z**3 - z**2` it certified `y = 3.1415369`
+  (examiner stationarity 5.6e-05, tolerance 1e-06). The kernel exit now runs the same
+  polish, adopting a point only when it verifies against the posed model, is no worse,
+  and does not cross the bound; the certificate is re-tested on the final pair.
+  `DISCOPT_KERNEL_EXIT_CROSSOVER=0` opts out.
 - **Kernel spatial splits on integer columns (#2420).** A spatial split point on an
   integer column (a lifted term over an integer operand, or the widest-column fallback)
   could leave one child empty and the other equal to its parent, so the tree re-solved

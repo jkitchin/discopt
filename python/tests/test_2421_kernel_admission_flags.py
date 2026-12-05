@@ -136,49 +136,62 @@ def _odd_product():
     return m
 
 
-@pytest.mark.parametrize(
-    "make,flags",
-    [
-        (_xlogx, ("DISCOPT_KERNEL_XLOGX",)),
-        (_pole_cost, ("DISCOPT_KERNEL_POLE_COST",)),
-        (_blf_rows, ("DISCOPT_KERNEL_BLF_ROWS",)),
-        (_abs_form, ("DISCOPT_KERNEL_ABS_FORM",)),
-        (lambda: from_nl(str(CORPUS / "wallfix.nl")), ("DISCOPT_KERNEL_RATIO",)),
-        (lambda: from_nl(str(CORPUS / "heatexch_gen1.nl")), ("DISCOPT_KERNEL_BLF_HOLD",)),
-        (
-            lambda: from_nl(str(CORPUS / "contvar.nl")),
-            ("DISCOPT_KERNEL_EXP_RANGE", "DISCOPT_KERNEL_RATIO"),
-        ),
-        (
-            lambda: from_nl(str(DATA / "issue_2421" / "mhw4d.nl")),
-            ("DISCOPT_KERNEL_CURV_HOLD",),
-        ),
-        (_norm, ("DISCOPT_KERNEL_NORM_OA",)),
-        (_norm_half, ("DISCOPT_KERNEL_NORM_OA",)),
-    ],
-    ids=[
-        "xlogx",
-        "pole_cost",
-        "blf_rows",
-        "abs_form",
-        "ratio",
-        "blf_hold",
-        "exp_range",
-        "curv",
-        "norm_oa",
-        "norm_oa_pow_half",
-    ],
+_ADMIT_CASES = list(
+    zip(
+        [
+            "xlogx",
+            "pole_cost",
+            "blf_rows",
+            "abs_form",
+            "ratio",
+            "blf_hold",
+            "exp_range",
+            "curv",
+            "norm_oa",
+            "norm_oa_pow_half",
+        ],
+        [
+            (_xlogx, ("DISCOPT_KERNEL_XLOGX",)),
+            (_pole_cost, ("DISCOPT_KERNEL_POLE_COST",)),
+            (_blf_rows, ("DISCOPT_KERNEL_BLF_ROWS",)),
+            (_abs_form, ("DISCOPT_KERNEL_ABS_FORM",)),
+            (lambda: from_nl(str(CORPUS / "wallfix.nl")), ("DISCOPT_KERNEL_RATIO",)),
+            (lambda: from_nl(str(CORPUS / "heatexch_gen1.nl")), ("DISCOPT_KERNEL_BLF_HOLD",)),
+            (
+                lambda: from_nl(str(CORPUS / "contvar.nl")),
+                ("DISCOPT_KERNEL_EXP_RANGE", "DISCOPT_KERNEL_RATIO"),
+            ),
+            (
+                lambda: from_nl(str(DATA / "issue_2421" / "mhw4d.nl")),
+                ("DISCOPT_KERNEL_CURV_HOLD",),
+            ),
+            (_norm, ("DISCOPT_KERNEL_NORM_OA",)),
+            (_norm_half, ("DISCOPT_KERNEL_NORM_OA",)),
+        ],
+    )
 )
-def test_each_flag_admits_its_class(flags_off, make, flags):
-    assert not _admitted(make), "declined with every flag off"
-    for f in flags:
+
+
+def _admit_arms():
+    """One spec build per test (contvar's build alone is ~2 s, ~6 s on CI): the
+    all-off decline, the all-on admission, and each named flag dropped in turn."""
+    for name, (make, flags) in _ADMIT_CASES:
+        yield pytest.param(make, (), False, id=f"{name}-all_off")
+        yield pytest.param(make, flags, True, id=f"{name}-on")
+        if len(flags) > 1:
+            for f in flags:
+                rest = tuple(g for g in flags if g != f)
+                yield pytest.param(make, rest, False, id=f"{name}-without_{f}")
+
+
+@pytest.mark.parametrize("make,on,admits", list(_admit_arms()))
+def test_each_flag_admits_its_class(flags_off, make, on, admits):
+    """Declined with every flag off, admitted with the named flags on, and (for a
+    class that needs several) declined with any one of them off again. A
+    single-flag class's "without" arm is its all-off arm."""
+    for f in on:
         flags_off.setenv(f, "1")
-    assert _admitted(make), f"admitted with {flags}"
-    # Each named flag is needed: with any one of them off again, it declines.
-    for f in flags:
-        flags_off.setenv(f, "0")
-        assert not _admitted(make), f"still admitted without {f}"
-        flags_off.setenv(f, "1")
+    assert _admitted(make) is admits, (on, admits)
 
 
 def test_var_power_odd_hull_tightens_soundly(flags_off):

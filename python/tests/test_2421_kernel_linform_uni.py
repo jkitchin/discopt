@@ -210,7 +210,8 @@ def test_admitted_specs_are_unchanged_by_the_flags(monkeypatch):
     flagged = sp.build_spatial_kernel_spec(small())
     assert flagged is not None
     extra = set(flagged) - set(base)
-    assert extra == {"uni_ptr", "uni_cols", "uni_coeffs", "uni_meta"}
+    # ``uni_branch_through`` since the #2420 merge (``DISCOPT_KERNEL_UNI_BRANCH_THROUGH``).
+    assert extra == {"uni_ptr", "uni_cols", "uni_coeffs", "uni_meta", "uni_branch_through"}
     assert list(flagged["uni_ptr"]) == [0]
     for k, v in base.items():
         if isinstance(v, np.ndarray):
@@ -265,6 +266,9 @@ def test_a_lift_certified_atom_declines(monkeypatch):
     argument at 0, so the sub-box probe is needed for the admission below.)"""
     monkeypatch.setenv(UNI, "1")
     monkeypatch.setenv(SUB, "1")
+    # ``DISCOPT_KERNEL_NORM_OA`` (default ON) admits this norm as a ``NormTerm``;
+    # the lift decline is what this test observes.
+    monkeypatch.setenv("DISCOPT_KERNEL_NORM_OA", "0")
     m = _norm_model()
     rel = ur.build_uniform_relaxation(m, skip_convex_lift=True, record_lift_cols=True)
     sqrt_ws = {spec[0] for spec in rel.linform_uni_kernel_specs if spec[3] == 5}
@@ -289,7 +293,9 @@ def test_kernel_route_passes_the_callers_nlp_options(monkeypatch):
     """The native-kernel route's NLP solves (seed, multistart, repair) take the
     caller's ``pounce_options``, with each solve's wall cap only shortened by a
     caller's ``max_wall_time``. They used to drop them (#1533's alias test caught it
-    once this module's flags routed its double-well model to the kernel)."""
+    once this module's flags routed its double-well model to the kernel). Passed as
+    ``ipopt_options``: since #1615 (main) a non-empty ``pounce_options`` routes the
+    solve to the Python tree instead (``_native_kernel_ignored_levers``)."""
     import discopt.solver as solver
     from discopt.solvers import nlp_pounce
 
@@ -308,7 +314,7 @@ def test_kernel_route_passes_the_callers_nlp_options(monkeypatch):
     y = m.continuous("y", lb=-3, ub=3)
     m.minimize((x**2 - 1) ** 2 + y**2 + 0.3 * x)
     m.subject_to(x + y >= -2)
-    r = m.solve(pounce_options={"tol": 1e-9, "max_wall_time": 100.0}, time_limit=20)
+    r = m.solve(ipopt_options={"tol": 1e-9, "max_wall_time": 100.0}, time_limit=20)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert calls, "no NLP solve was observed"
     assert all(c.get("tol") == 1e-9 for c in calls), calls

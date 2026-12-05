@@ -107,6 +107,8 @@ def test_node_nonlinear_tightening_still_reports_infeasibility():
 
 def test_node_mccormick_lp_defect_fails_the_solve(monkeypatch):
     """The per-node ``solve_at_node`` handlers (serial and batched) are gone."""
+    # The handlers live on the Python tree; #2421's kernel admits this model.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
     monkeypatch.setattr(
         MccormickLPRelaxer, "solve_at_node", _counting_raiser(lambda: _Boom("mc"), calls)
@@ -118,6 +120,8 @@ def test_node_mccormick_lp_defect_fails_the_solve(monkeypatch):
 
 def test_node_loop_mccormick_lp_defect_fails_the_solve(monkeypatch):
     """Past the root probe: the node-loop ``solve_at_node`` handlers are gone too."""
+    # The handlers live on the Python tree; #2421's kernel admits this model.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     orig = MccormickLPRelaxer.solve_at_node
     calls: list[int] = []
 

@@ -179,15 +179,26 @@ def test_native_producer_declines_rather_than_dropping_a_model_row(monkeypatch):
         if len(rows) > 4:
             over_claiming += 1
     assert over_claiming > 0, "fixture no longer exercises the over-claiming shape"
+
+    def _lifted_row_kept(spec):
+        blf_w = {int(w) for w in spec["blf_w"]}
+        ptr, cols = spec["fixed_row_ptr"], spec["fixed_cols"]
+        return [
+            r
+            for r in range(len(ptr) - 1)
+            if set(int(c) for c in cols[ptr[r] : ptr[r + 1]]) <= blf_w
+        ]
+
+    # Both claims off: the #861 decline.
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_BLF_ROWS", "0")
     assert build_spatial_kernel_spec(m) is None
 
-    monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
-    spec = build_spatial_kernel_spec(m)
-    assert spec is not None
-    blf_w = {int(w) for w in spec["blf_w"]}
-    ptr, cols = spec["fixed_row_ptr"], spec["fixed_cols"]
-    kept = [
-        r for r in range(len(ptr) - 1) if set(int(c) for c in cols[ptr[r] : ptr[r + 1]]) <= blf_w
-    ]
-    assert kept, "the lifted model row was dropped from the spec's fixed rows"
+    # Either claim alone keeps the row as a FIXED row: #2015 by support, #2421's
+    # ``DISCOPT_KERNEL_BLF_ROWS`` by the build's record of the 4 envelope rows.
+    for on in ("DISCOPT_KERNEL_BLF_FULL_SUPPORT", "DISCOPT_KERNEL_BLF_ROWS"):
+        monkeypatch.delenv(on, raising=False)
+        spec = build_spatial_kernel_spec(m)
+        assert spec is not None, on
+        assert _lifted_row_kept(spec), f"{on}: the lifted model row was dropped"
+        monkeypatch.setenv(on, "0")

@@ -12,7 +12,8 @@ the shipped enclosure:
 * every enclosure contains every sampled value (feasible-point sampling);
 * the root relaxation bound on a pole box is ``-inf`` and never above the sampled
   box minimum elsewhere;
-* end to end: ``min 1/x`` on ``[0, 5]`` stays uncertified with no bound.
+* end to end: ``min 1/x`` on ``[0, 5]`` stays uncertified with no bound on the
+  Python tree; the native kernel (#2421) certifies the true optimum 0.2.
 """
 
 from __future__ import annotations
@@ -118,12 +119,27 @@ def test_touching_box_is_unbounded(box):
     assert float(enc.lo) == -math.inf and float(enc.hi) == math.inf
 
 
-def test_min_reciprocal_on_a_pole_touching_box_is_uncertified():
+def _min_reciprocal():
     m = dm.Model("e")
     x = m.continuous("x", lb=0, ub=5)
     m.minimize(1 / x)
-    r = m.solve(time_limit=20)
+    return m
+
+
+def test_min_reciprocal_on_a_pole_touching_box_is_uncertified(monkeypatch):
+    """The Python tree's enclosure: no bound, uncertified."""
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    r = _min_reciprocal().solve(time_limit=20)
     assert r.bound is None and not r.gap_certified
+
+
+def test_min_reciprocal_on_a_pole_touching_box_kernel_bound_is_valid():
+    """#2421: the native kernel (``DISCOPT_KERNEL_LINFORM_UNI``) admits the model and
+    certifies the true optimum 0.2. Whatever the route, a bound never exceeds it."""
+    r = _min_reciprocal().solve(time_limit=20)
+    assert r.bound is None or r.bound <= 0.2 + 1e-9
+    if r.gap_certified:
+        assert r.objective == pytest.approx(0.2, abs=1e-6)
 
 
 @pytest.mark.parametrize(

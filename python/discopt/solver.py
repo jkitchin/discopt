@@ -3374,6 +3374,113 @@ _NATIVE_POLISH_RESERVE_S = 0.5
 _NATIVE_POLISH_RESERVE_FRAC = 0.05
 
 
+def _native_exit_vertex_crossover(
+    model, x_flat, obj_val, bound_val, deadline, source=None, nlp_options=None
+):
+    """The #1043(b) terminal polish on the native kernel's reported point.
+
+    Returns ``(x_new, obj_new)`` or ``None`` to keep the kernel's point.
+
+    The Python tree ends every solve with a KKT re-solve of its incumbent (integers
+    fixed, continuous columns in the DECLARED box) and a crossover that places a
+    coordinate the interior-point method stopped a barrier distance short of ON its
+    bound (:func:`_weakly_active_crossover`). The kernel route had neither, so a
+    kernel-routed model reported that barrier-interior neighbour. Measured on
+    ``nlp_001_010`` (``min x exp(x) + cos(y) + z**3 - z**2``, ``y`` reduced to
+    ``[-pi, pi]`` by the periodicity pass) once #2421 admitted it: certified
+    ``optimal`` at ``y = 3.1415369``, examiner stationarity 5.6e-05 against its
+    1e-06 tolerance, where the Python tree reports ``y = -pi``.
+
+    Purely primal, with the Python tree's acceptance bars: the candidate must verify
+    against the posed model (:func:`_native_kernel_verify_point`, the gate the
+    kernel's own incumbent passed), be no worse than the kernel's objective by more
+    than rounding, and not cross the reported bound. The caller re-tests the
+    certificate on the final pair (``_withhold_stale_certificate``).
+    """
+    from discopt.modeling.core import ObjectiveSense as _ObjSenseVC
+    from discopt.solvers import SolveStatus as _SSVC
+    from discopt.solvers import pounce_incumbent_options
+
+    # The solve's own end is role 1 (it is never routed away); the 5 s piece of what
+    # is left is role 2, so ``deterministic`` drops it and the NLP's iteration cap
+    # bounds the polish instead (#912, #1116).
+    budget: Optional[float] = _role2_budget(5.0)
+    if deadline is not None:
+        left = float(deadline) - time.perf_counter()
+        if left <= 0.05:
+            return None
+        budget = left if budget is None else min(budget, left)
+    is_max = model._objective is not None and model._objective.sense == _ObjSenseVC.MAXIMIZE
+    evaluator = _make_evaluator(model)
+    x0 = np.asarray(x_flat, dtype=np.float64).copy()
+    _, _, _, int_offsets, int_sizes = _extract_variable_info(model)
+    decl = getattr(evaluator, "variable_bounds", None)
+    if decl is None:
+        return None
+    lo = np.asarray(decl[0], dtype=np.float64).ravel().copy()
+    hi = np.asarray(decl[1], dtype=np.float64).ravel().copy()
+    if lo.size != x0.size or hi.size != x0.size:
+        return None
+    for off, sz in zip(int_offsets, int_sizes):
+        for k in range(int(sz)):
+            v = float(round(float(x0[off + k])))
+            lo[off + k] = hi[off + k] = x0[off + k] = v
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    # The caller's options over the incumbent options, as the kernel's other NLPs.
+    opts = _kernel_nlp_options(nlp_options, pounce_incumbent_options(), budget)
+    opts.setdefault("print_level", 0)
+    try:
+        pol = _solve_node_nlp_kkt(evaluator, x0, lo, hi, list(zip(cl, cu)) if cl else None, opts)
+    except Exception as exc:
+        # Best-effort, as the Python tree's terminal polish: a failed re-solve keeps
+        # the kernel's verified point (test_c3_incumbent_rounding forces this).
+        logger.info("native exit crossover: the KKT re-solve failed (%s); point kept", exc)
+        return None
+    if pol.status != _SSVC.OPTIMAL or pol.x is None or not np.all(np.isfinite(pol.x)):
+        return None
+    cand = np.asarray(pol.x, dtype=np.float64).copy()
+    for off, sz in zip(int_offsets, int_sizes):
+        for k in range(int(sz)):
+            cand[off + k] = x0[off + k]
+    if pol.bound_multipliers_lower is not None and pol.bound_multipliers_upper is not None:
+        snap = _weakly_active_crossover(
+            cand,
+            lo,
+            hi,
+            pol.bound_multipliers_lower,
+            pol.bound_multipliers_upper,
+            evaluator.evaluate_gradient(cand),
+        )
+        if snap:
+            snapped = cand.copy()
+            for j, bv in snap.items():
+                snapped[j] = bv
+            f_c = float(evaluator.evaluate_objective(cand))
+            f_s = float(evaluator.evaluate_objective(snapped))
+            if np.isfinite(f_s) and f_s <= f_c + 1e-12 * (1.0 + abs(f_c)):
+                cand = snapped
+    ok, new_obj = _native_kernel_verify_point(model, cand, source=source)
+    if not ok or new_obj is None or not math.isfinite(float(new_obj)):
+        return None
+    if source is not None:
+        from discopt.validation.feasibility import verify_point as _vp_vc
+
+        new_obj = _vp_vc(source[0], cand[: source[1]], with_objective=True).objective
+        if new_obj is None or not math.isfinite(float(new_obj)):
+            return None
+    new_obj = float(new_obj)
+    tol = 1e-12 * (1.0 + abs(obj_val))
+    worse = new_obj < obj_val - tol if is_max else new_obj > obj_val + tol
+    if worse:
+        return None
+    if bound_val is not None and math.isfinite(bound_val):
+        btol = 1e-6 * (1.0 + abs(bound_val))
+        crosses = new_obj > bound_val + btol if is_max else new_obj < bound_val - btol
+        if crosses:
+            return None
+    return cand, new_obj
+
+
 def _native_exit_primal_polish(model, x_flat, obj_val, bound_val, n_orig, deadline, source=None):
     """Improve an UNCERTIFIED native-kernel incumbent before reporting it (#1193).
 
@@ -4413,6 +4520,22 @@ def _try_native_spatial_kernel(
                 native_status,
             )
             native_status = "optimal"
+
+    # #1043(b) on this route: the Python tree's terminal KKT polish + vertex crossover.
+    if _native_exit_crossover_enabled() and x_flat is not None and obj_val is not None:
+        _t_phase = time.perf_counter()
+        _crossed = _native_exit_vertex_crossover(
+            model,
+            x_flat,
+            obj_val,
+            bound_val,
+            _polish_deadline,
+            source=source,
+            nlp_options=nlp_options,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
+        if _crossed is not None:
+            x_flat, obj_val = _crossed
 
     x_dict = _unpack_solution(model, x_flat) if x_flat is not None else None
     wall_time = time.perf_counter() - t_start
@@ -6096,6 +6219,15 @@ def _extract_variable_info(model: Model):
 #: How often the root McCormick probe timed out with no verdict and the relaxer was
 #: kept (see :func:`_root_probe_keep_on_timeout_enabled`).
 ROOT_PROBE_TIMEOUT_STATS: collections.Counter = collections.Counter()
+
+
+def _native_exit_crossover_enabled() -> bool:
+    """``DISCOPT_KERNEL_EXIT_CROSSOVER`` (default ON; ``=0`` reports the kernel's
+    point as it left the search). A documented opt-out, not a graduation candidate:
+    it ports the Python tree's shipped #1043(b) terminal polish to the kernel route
+    (:func:`_native_exit_vertex_crossover`), is purely primal, and keeps the
+    certificate re-test on the final pair. It exists so the port can be A/B'd."""
+    return _env_flag("DISCOPT_KERNEL_EXIT_CROSSOVER", default=True)
 
 
 def _root_probe_keep_on_timeout_enabled() -> bool:

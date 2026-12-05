@@ -367,6 +367,12 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solver.py",
+        "deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))",
+        1,
+        "derived",  # #2421: ``deadline`` is already ``now + _NATIVE_SEED_HEURISTIC_S`` (12 s)
+    ),
+    (
+        "solver.py",
         "_bound_reserve = min(float(rr_reserve_s), 0.5 * remaining)",
         1,
         "derived",  # ``rr_reserve_s`` <= ``_ROOT_FALLBACK_RESERVE_S`` (3 s)

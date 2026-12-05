@@ -934,7 +934,7 @@ pub fn univariate_form_rows(
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) -> bool {
     let width = t_hi - t_lo;
-    if !(py_finite(t_lo) && py_finite(t_hi)) || !(width >= MIN_WIDTH) {
+    if !(py_finite(t_lo) && py_finite(t_hi)) || width.is_nan() || width < MIN_WIDTH {
         return false;
     }
     if let Univariate::Abs = atom {
