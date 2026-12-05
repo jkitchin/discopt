@@ -17067,3 +17067,42 @@ It stays default ON as a documented opt-out.
 **#2420's pinned instances on the merge** (60 s each): mathopt5_1 (3 nodes), ex8_4_4
 (399), inscribedsquare02, nvs05 (315), ex8_1_2 (69) and mathopt6 certify on the kernel.
 
+
+### 123.12 The merged head, default configuration, and the post-merge fixes (2026-12-05)
+
+**Default-config cert-clean run on the head (76bc531).** The 129-instance graduation
+panel (§123.1-§123.9) ran before the merge, and the merge added `tanh` rows and changed
+the branching pick. To cover the merged code as it ships, `flag_onoff_corpus_panel.py`
+ran over the same 129 instances with a flag no code reads
+(`--flag DISCOPT_PANEL_DEFAULT_PROBE`), so both arms are the default configuration
+(20 s, 1 rep, 3 jobs, `minlplib.solu` oracle):
+- 0 instances with a problem: no bound above its reference optimum, no certified
+  objective off its reference, 0 errors;
+- 238 incumbent feasibility checks executed;
+- certified 92 in each arm, none gained or lost between the two default runs;
+- wall 658 s.
+
+For comparison, the pre-merge panel's ON arm certified 174 rows over 2 reps (87 per
+rep) on the same 129 instances.
+
+**Post-merge fixes** (each with a regression test that fails before it):
+- *Kernel exit crossover* (`DISCOPT_KERNEL_EXIT_CROSSOVER`, default ON, documented
+  opt-out). The kernel route had no #1043(b) terminal polish. It certified `nlp_001_010`
+  at `y = 3.1415369`, with examiner stationarity 5.6e-05 against a 1e-06 tolerance. It
+  now runs the Python tree's KKT re-solve in the declared box and the weakly-active
+  crossover, adopting a point only when the point verifies against the posed model, is
+  no worse, and does not cross the bound. A/B over 46 kernel instances at 30 s: 0
+  status, certification or objective changes; certified 35 vs 35.
+- *Capped unseeded trial* (review defect 2). A trial that stopped on its time cap
+  uncertified ended the solve at half the budget. Its incumbent now warm-starts the
+  Python tree. On the 73 integer corpus instances at 30 s this fires on none (7
+  trials: 1 certified, 6 found no incumbent).
+- *Clamped rerun* (review defect 3) now forwards the caller's NLP options.
+
+**A wall cost, not a soundness issue: models no route can bound.** On
+`test_1616_pole_excluded_by_constraints`'s reformer model, neither route finds a
+finite bound. The Python tree stops at its root (1 node, 0.4 s). The kernel, which now
+admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,445
+nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
+The open question for this class is a kernel exit when no node has produced a bound
+after a fixed amount of work, as the Python tree in effect does. Not attempted here.
