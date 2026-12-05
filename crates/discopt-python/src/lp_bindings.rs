@@ -1675,7 +1675,7 @@ pub fn solve_milp_csc_py<'py>(
         max_open_nodes,
         None,
         MilpExtra {
-            root_cut_noinc_time_s: root_cut_noinc_time_s,
+            root_cut_noinc_time_s,
             stall_time_s,
             extend_no_incumbent_s,
             selection,

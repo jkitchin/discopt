@@ -2149,4 +2149,28 @@ pure-MILP route under `DISCOPT_MILP_ROOT_FULL_SLICE` together with the whole-sli
 `root_cut_time_s`. Firing probe, neos6 20 s: off 12 rounds, objective 114; on, one stop
 for want of an incumbent, 21 rounds, objective 99.
 
-Population panel: running (`DISCOPT_MILP_ROOT_FULL_SLICE` 0 vs 1).
+Population panel (`pop_panel_fs.py`, 112 readable rows, 20 s, 224 solves, max load 4.71
+on 4 cores), flag 0 vs 1:
+
+| | off | on |
+|---|---|---|
+| problems | 0 | 0 |
+| certified | 20 | 19 |
+| total wall (s) | 2043.3 | 2041.7 |
+| rows both certify: wall (s) / nodes | 110.3 / 253 | 111.6 / 253 |
+| mean / median dual gap, 85 rows neither certifies | 0.2106 / 0.0689 | 0.2011 / 0.0667 |
+| no incumbent | 24 | 25 |
+
+Bounds on those 85 rows: 20 better, 13 worse. The gains are large and repeat in all
+three runs (neos-932721 0.63 -> 0.10, nursesched-sprint-hidden09 0.29 -> 0.16,
+rococoB10-011000 0.39 -> 0.36); the largest loss is prod1 0.089 -> 0.107. Primal gap
+8 better / 9 worse. The certification (neos-960392, off only) and the incumbent (neos6,
+on lost it) were repeated twice each on an idle machine: neos-960392 certified in
+neither arm, and neos6 lost its incumbent once with the flag off and never with it on.
+Both are run-to-run noise (neos-960392 had already flipped in 8.35's RG and this
+section's entry). Cert-clean, helpful on the dual bound, not harmful: **graduated
+default ON** (`=0` restores the half share throughout).
+
+The 8.33 plan's root-loop work ends here: row sides (8.32), the round-bound ladder
+(8.34), the gap exit (8.35) and the root budget (8.36). Next: the first root LP's speed
+(7 rows with no bound at 20 s), then the tree's primal search.

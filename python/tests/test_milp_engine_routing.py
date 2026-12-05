@@ -59,6 +59,7 @@ def test_root_cut_budget_is_on_by_default(monkeypatch):
     """
     monkeypatch.delenv("DISCOPT_MILP_ROOT_CUTS", raising=False)
     monkeypatch.delenv("DISCOPT_MILP_ROOT_CMIR", raising=False)
+    monkeypatch.delenv("DISCOPT_MILP_ROOT_FULL_SLICE", raising=False)
     opts = _milp_root_cut_budget(20.0)
     assert opts is not None, "the graduated budget must reach a plain Model.solve()"
     # Pin the panel's configuration, not merely "some cuts": A0.1's whole failure
@@ -69,7 +70,10 @@ def test_root_cut_budget_is_on_by_default(monkeypatch):
     assert opts["cut_rounds"] == 150
     assert opts["cmir_cuts"] is True and opts["gmi_cuts"] is True
     assert opts["cut_select"] is True
-    assert opts["root_cut_time_s"] == 10.0  # half the engine slice
+    # DISCOPT_MILP_ROOT_FULL_SLICE (default ON): the whole slice once an incumbent
+    # exists, half while none does.
+    assert opts["root_cut_time_s"] == 20.0
+    assert opts["root_cut_noinc_time_s"] == 10.0
     monkeypatch.setenv("DISCOPT_MILP_ROOT_CMIR", "0")
     off = _milp_root_cut_budget(20.0)
     assert (off["root_cuts"], off["cut_rounds"], off["cmir_cuts"]) == (500, 50, False)
@@ -85,7 +89,26 @@ def test_root_cut_budget_opt_out_restores_the_legacy_single_pass(monkeypatch, of
 def test_root_cut_budget_floor_survives_a_tiny_slice(monkeypatch):
     """A short budget still gets one useful separation pass rather than none."""
     monkeypatch.delenv("DISCOPT_MILP_ROOT_CUTS", raising=False)
-    assert _milp_root_cut_budget(0.2)["root_cut_time_s"] == 0.5
+    monkeypatch.delenv("DISCOPT_MILP_ROOT_FULL_SLICE", raising=False)
+    tiny = _milp_root_cut_budget(0.2)
+    assert tiny["root_cut_time_s"] == 0.5 and tiny["root_cut_noinc_time_s"] == 0.5
+
+
+def test_root_full_slice_opt_out_restores_the_half_share(monkeypatch):
+    """``DISCOPT_MILP_ROOT_FULL_SLICE=0`` (highs-mip-replacement-plan 8.36) gives back the
+    pre-graduation budget exactly: half the slice, no separate no-incumbent cap."""
+    monkeypatch.delenv("DISCOPT_MILP_ROOT_CUTS", raising=False)
+    monkeypatch.setenv("DISCOPT_MILP_ROOT_FULL_SLICE", "0")
+    off = _milp_root_cut_budget(20.0)
+    assert off["root_cut_time_s"] == 10.0 and "root_cut_noinc_time_s" not in off
+
+
+@pytest.mark.parametrize("bad", ["2", "yes", "on"])
+def test_root_full_slice_refuses_garbage(monkeypatch, bad):
+    monkeypatch.delenv("DISCOPT_MILP_ROOT_CUTS", raising=False)
+    monkeypatch.setenv("DISCOPT_MILP_ROOT_FULL_SLICE", bad)
+    with pytest.raises(ValueError, match="DISCOPT_MILP_ROOT_FULL_SLICE"):
+        _milp_root_cut_budget(20.0)
 
 
 def test_default_solve_reaches_the_engine(monkeypatch):

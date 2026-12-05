@@ -41793,7 +41793,7 @@ def _milp_root_cut_budget(engine_budget: float) -> Optional[dict]:
 
 
 def _milp_root_full_slice_opts(engine_budget: float) -> dict:
-    """``DISCOPT_MILP_ROOT_FULL_SLICE`` (default OFF, panel running): the pure-MILP root separation
+    """``DISCOPT_MILP_ROOT_FULL_SLICE`` (default ON; ``=0`` opts out): the pure-MILP root separation
     loop may use the engine's whole time slice once the solve holds an incumbent, and
     keeps half of it while it holds none.
 
@@ -41807,14 +41807,17 @@ def _milp_root_full_slice_opts(engine_budget: float) -> dict:
     ``root_cut_noinc_time_s`` keeps the old half while there is no incumbent.
 
     Bound-changing (a different cut set, hence a different tree), so gated per CLAUDE.md
-    section 5: default OFF until its population panel; ``=1`` opts in. Read at call time;
+    section 5. **Default ON** since its population panel (8.36: 0 problems over 224 solves;
+    mean dual gap on the rows neither arm certifies 0.2106 -> 0.2011, neos-932721 0.63 ->
+    0.10; certifications and incumbents unchanged once two run-to-run flips were repeated
+    on an idle machine); ``=0`` restores the half share throughout. Read at call time;
     anything but ``0``/``1`` is refused.
     """
-    raw = os.environ.get("DISCOPT_MILP_ROOT_FULL_SLICE", "0").strip()
-    if raw not in ("0", "1"):
-        raise ValueError(f"DISCOPT_MILP_ROOT_FULL_SLICE={raw!r}: expected 0 or 1")
+    raw = os.environ.get("DISCOPT_MILP_ROOT_FULL_SLICE", "1").strip()
     if raw == "0":
         return {}
+    if raw != "1":
+        raise ValueError(f"DISCOPT_MILP_ROOT_FULL_SLICE={raw!r}: expected 0 or 1")
     return {
         "root_cut_time_s": max(0.5, float(engine_budget)),
         "root_cut_noinc_time_s": max(0.5, 0.5 * float(engine_budget)),
