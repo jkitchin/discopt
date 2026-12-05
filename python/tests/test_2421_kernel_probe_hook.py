@@ -56,7 +56,9 @@ def test_opt_out_runs_the_seed_search(monkeypatch):
     calls = _seed_calls(monkeypatch)
     before = S.KERNEL_SEED_PROBE_STATS["probe_seed"]
     # The seed search is what costs the time; stub it so this arm stays cheap.
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (calls.append(1), (None, None))[1])
+    monkeypatch.setattr(
+        S, "_native_kernel_seed", lambda *a, **k: (calls.append(1), (None, None))[1]
+    )
     r = _log_floor().solve(time_limit=60)
     assert S.KERNEL_SEED_PROBE_STATS["probe_seed"] == before
     assert calls == [1]
