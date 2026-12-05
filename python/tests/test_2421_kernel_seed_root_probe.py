@@ -67,7 +67,9 @@ def test_an_infeasible_root_skips_the_seed_and_hands_off(monkeypatch):
     base = _model().solve(time_limit=30)
     assert base.algorithm_route.startswith("native-spatial"), base.algorithm_route
     monkeypatch.setenv(FLAG, "1")
-    monkeypatch.setattr(S, "_kernel_root_probe", lambda spec, dl: {"status": "infeasible"})
+    monkeypatch.setattr(
+        S, "_kernel_root_probe", lambda spec, dl, hooks=None: {"status": "infeasible"}
+    )
 
     def no_seed(*_a, **_k):
         raise AssertionError("the seed ran after an infeasible root")
