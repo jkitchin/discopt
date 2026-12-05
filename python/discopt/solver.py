@@ -2913,7 +2913,8 @@ KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
 
 def _kernel_probe_hook_enabled() -> bool:
-    """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default OFF until its section-5 panel).
+    """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default ON since its section-5 panel, ``=0``
+    restores the hook-less probe and always runs the seed search).
 
     The seed (:func:`_native_kernel_seed`) only sets a cutoff, and on a model whose
     NLPs fail it spends its whole budget finding nothing: ``log(x) <= -709`` over
@@ -2927,7 +2928,7 @@ def _kernel_probe_hook_enabled() -> bool:
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=False)
+    return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=True)
 
 
 def _kernel_seed_root_probe_enabled() -> bool:
@@ -2992,7 +2993,9 @@ def _kernel_root_probe(
     return out
 
 
-def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=None):
+def _native_kernel_seed_candidates(
+    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None
+):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
     across the covered subset (MINLP *and* pure-continuous). Each yielded point is only
@@ -3199,6 +3202,7 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=
                 nlp_options=_kernel_heuristic_options(nlp_options),
                 evaluator=ev,
                 deadline=deadline,
+                stop_when=stop_when,
             )
             if cand is not None and cand[0] is not None:
                 yield np.asarray(cand[0], dtype=np.float64)
@@ -3254,8 +3258,29 @@ def _native_kernel_seed(
         return None, None
     best_internal: Optional[float] = None
     best_point = None
+
+    def _attains_root_bound(x_flat) -> bool:
+        # The stop rule below, applied inside a candidate source that tries many
+        # points (the continuous multistart): it is one candidate, and it ran all its
+        # starts after one had attained the root bound. Measured on a 600-column
+        # ``sin(sum(x)/100)*y + y``: start 1 reached 9.1e-10 against a root bound of
+        # -1e-12 and the remaining starts ran to the 12 s deadline.
+        if x_flat.shape[0] < n_orig:
+            return False
+        ok_s, obj_s = _native_kernel_verify_point(model, x_flat[:n_orig], source=source)
+        if not ok_s or obj_s is None:
+            return False
+        v = sign * float(obj_s) - off
+        return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
+
     candidates = _native_kernel_seed_candidates(
-        model, lb, ub, n_orig, deadline, nlp_options=nlp_options
+        model,
+        lb,
+        ub,
+        n_orig,
+        deadline,
+        nlp_options=nlp_options,
+        stop_when=_attains_root_bound if stop_at is not None else None,
     )
     for x_cand in candidates:
         if x_cand.shape[0] < n_orig:
@@ -3453,6 +3478,14 @@ def _native_exit_vertex_crossover(
     # The caller's options over the incumbent options, as the kernel's other NLPs.
     opts = _kernel_nlp_options(nlp_options, pounce_incumbent_options(), budget)
     opts.setdefault("print_level", 0)
+    if _default_nlp_solver() == "pounce":
+        # POUNCE re-solves a local-infeasible or failed verdict along up to four more
+        # trajectories before believing it. That ladder protects a verdict someone
+        # consumes; here a failure only keeps the kernel's already-verified point, so
+        # the re-solves buy nothing. Measured on ``log(x) <= -709``, x in [0, 1]: the
+        # re-solve is locally infeasible from every start and the ladder made it
+        # 2.6 s instead of ~0.1 s. A caller's explicit ``second_opinion`` still wins.
+        opts.setdefault("second_opinion", "off")
     try:
         pol = _solve_node_nlp_kkt(evaluator, x0, lo, hi, list(zip(cl, cu)) if cl else None, opts)
     except Exception as exc:

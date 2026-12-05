@@ -17098,6 +17098,18 @@ rep) on the same 129 instances.
   Python tree. On the 73 integer corpus instances at 30 s this fires on none (7
   trials: 1 certified, 6 found no incumbent).
 - *Clamped rerun* (review defect 3) now forwards the caller's NLP options.
+- *Seed time on two fast-lane tests* (CI shards over the 15 s budget). Measured
+  against main's wheel, interleaved, 2 reps: `log(x) <= -709` took 0.2 s on main (the
+  Python tree) and 15.3 s here, because the kernel now admits it and its seed's 17 NLPs
+  are all locally infeasible (each ~0.7 s, most of it POUNCE's second-opinion ladder);
+  the 600-column `wide_sin` took 12.7 s on main and 13.5 s here, 12 s of it the seed's
+  multistart on both. Fixes: `DISCOPT_KERNEL_PROBE_HOOK` graduated (the probe's
+  verified root incumbent replaces the seed; panel in its audit row), the exit
+  crossover's re-solve runs without the ladder, and the seed's root-bound stop reaches
+  inside the multistart. After: 2.0 s and 3.0 s. `portfol_roundlot`'s OA test timing
+  out at 60 s is not this branch: main took 32.0 / 33.2 s locally vs 32.4 / 31.6 s
+  here, and main's own CI failed the same test (`('feasible', False)`, run
+  47371469917, coverage shard 3).
 
 **A wall cost, not a soundness issue: models no route can bound.** On
 `test_1616_pole_excluded_by_constraints`'s reformer model, neither route finds a

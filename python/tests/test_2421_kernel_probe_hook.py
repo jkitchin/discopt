@@ -5,7 +5,8 @@ becomes the seed, so the seed search is skipped.
 Measured case: ``log(x) <= -709`` over ``x in [0, 1]`` (the adversarial enclosure
 test's model). The seed spent its whole 12 s budget there (relaxation point infeasible,
 17 multistart NLPs crawling near ``x = 1e-308``) and found nothing, then the kernel
-found the optimum at its first node.
+found the optimum at its first node. Default ON since its section-5 panel; ``=0`` opts
+out, and this file pins both arms explicitly.
 """
 
 from __future__ import annotations

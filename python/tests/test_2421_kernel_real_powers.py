@@ -180,6 +180,8 @@ def test_integer_model_without_seed_kernel_finds_incumbent_keeps_the_kernel(monk
     import discopt.solver as S
 
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     before = dict(S.KERNEL_SEED_GATE_STATS)
     r = _ex1221().solve(time_limit=60)
     assert S.KERNEL_SEED_GATE_STATS["trial"] == before.get("trial", 0) + 1
@@ -210,6 +212,8 @@ def test_integer_model_without_seed_or_kernel_incumbent_goes_to_python_tree(monk
         return res
 
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", no_incumbent)
     before = S.KERNEL_SEED_GATE_STATS["declined"]
     r = _ex1221().solve(time_limit=60)
@@ -243,6 +247,8 @@ def test_capped_trial_ending_uncertified_hands_its_incumbent_to_the_python_tree(
         return res
 
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", uncertified)
     before = dict(S.KERNEL_SEED_GATE_STATS)
     r = _ex1221().solve(time_limit=60)
@@ -257,6 +263,8 @@ def test_continuous_model_without_seed_keeps_the_kernel(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     r = _frac_half().solve(time_limit=60)
     assert r.algorithm_route.startswith("native-spatial")
     assert r.status == "optimal"

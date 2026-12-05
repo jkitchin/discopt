@@ -1918,6 +1918,7 @@ def continuous_multistart(
     deadline: Optional[float] = None,
     feas_tol: float = 1e-6,
     incumbent_obj: Optional[float] = None,
+    stop_when: Optional[Callable[[np.ndarray], bool]] = None,
 ) -> Optional[tuple[np.ndarray, float]]:
     """Stratified continuous multistart for pure-continuous nonconvex models.
 
@@ -1960,6 +1961,10 @@ def continuous_multistart(
         incumbent_obj: Current incumbent objective, if any. Purely
             informational for early exit bookkeeping — points are kept only if
             they beat it, but the caller's injection still re-checks.
+        stop_when: Called on each new best point; ``True`` ends the loop with that
+            point. The native-kernel seed passes its root-bound stop rule
+            (#2421), so a start that attains the root bound is not followed by
+            the rest of the starts.
 
     Returns:
         ``(x, obj)`` for the best constraint-feasible local optimum found that
@@ -2019,6 +2024,8 @@ def continuous_multistart(
         if obj < best_obj:
             best_obj = obj
             best_x = x_out.copy()
+            if stop_when is not None and stop_when(best_x):
+                break
 
     if best_x is None:
         return None

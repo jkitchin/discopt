@@ -62,6 +62,55 @@ def test_seed_stops_at_the_first_candidate_within_the_gap(monkeypatch):
     assert consumed == [0.5, 0.2, 0.0] and obj == pytest.approx(0.0)
 
 
+def test_the_stop_rule_reaches_inside_the_multistart(monkeypatch):
+    """The continuous multistart is ONE seed candidate, so the between-candidate stop
+    never cut it short: on a 600-column ``sin(sum(x)/100)*y + y`` its first start
+    attained the root bound and the other starts ran to the 12 s deadline. The seed
+    now hands the rule to the multistart, which ends at the first start meeting it."""
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    seen: list = []
+
+    def candidates(model, lb, ub, n_orig, deadline, stop_when=None, **_kw):
+        for v in (0.5, 0.2, 0.0):  # the multistart's improving starts
+            seen.append(v)
+            if stop_when is not None and stop_when(np.array([v])):
+                break
+        yield np.array([seen[-1]])
+
+    monkeypatch.setattr(S, "_native_kernel_seed_candidates", candidates)
+    args = (m, np.array([0.0]), np.array([1.0]), 1.0, 0.0, 1)
+    obj, _pt = S._native_kernel_seed(*args, stop_at=(0.15, lambda inc: 0.1))
+    assert seen == [0.5, 0.2] and obj == pytest.approx(0.2)
+    seen.clear()
+    obj, _pt = S._native_kernel_seed(*args, stop_at=None)
+    assert seen == [0.5, 0.2, 0.0] and obj == pytest.approx(0.0)
+
+
+def test_multistart_ends_when_stop_when_accepts():
+    from discopt._relax.primal_heuristics import continuous_multistart
+    from discopt.solvers import NLPResult, SolveStatus
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize((x - 0.3) ** 2)
+    calls: list = []
+
+    def backend(ev, x0, options=None):
+        calls.append(1)
+        xs = np.array([0.3 + 0.1 / len(calls)])  # improves on every start
+        return NLPResult(
+            status=SolveStatus.OPTIMAL, x=xs, objective=float(ev.evaluate_objective(xs))
+        )
+
+    out = continuous_multistart(m, n_starts=8, backend=backend, stop_when=lambda xb: True)
+    assert out is not None and len(calls) == 1
+    calls.clear()
+    out = continuous_multistart(m, n_starts=8, backend=backend)
+    assert out is not None and len(calls) == 8
+
+
 def test_an_infeasible_root_skips_the_seed_and_hands_off(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     base = _model().solve(time_limit=30)

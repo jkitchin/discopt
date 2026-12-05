@@ -100,6 +100,25 @@ The release procedure that produces these entries is documented in
   polish, adopting a point only when it verifies against the posed model, is no worse,
   and does not cross the bound; the certificate is re-tested on the final pair.
   `DISCOPT_KERNEL_EXIT_CROSSOVER=0` opts out.
+- **Bound tightening cut off the optimum on a tiny negative square (false certificate).**
+  `SeparableQuadraticUpperBoundRule` treats a square coefficient in `[-1e-12, 0)` as
+  convex and dropped it as zero, which is a relaxation only for a coefficient >= 0. On
+  `-4e-13*x**2 + y <= 1` over `x in [-1e6, 2e6]` the dropped term is worth -1.6: the
+  rule implied `y <= 1` where `y = 2.6` is feasible, and a solve seeded with a
+  feasible 1.41 certified 1.41 as the optimum (true 2.58). The minimum of a tiny
+  concave square is now taken at the box ends, and the interval tightening moves
+  `a*max(lb^2, ub^2)` into the right-hand side instead of dropping it. On main the bad
+  bound was hidden whenever the seed already sat past it; the #2421 probe hook seeded
+  below it and exposed it.
+- **The kernel seed ran to its 12 s deadline after it had its answer (#2421).** Two
+  cases. A seed whose NLPs all fail (`log(x) <= -709` on `[0, 1]`) found nothing in
+  12 s, while the kernel's root node finds the optimum; the root probe now runs with the
+  solve's pricer and primal hook, and a verified root incumbent that attains the root
+  bound replaces the seed search (`DISCOPT_KERNEL_PROBE_HOOK`, default ON, `=0` opts
+  out): 15.3 -> 2.0 s. And the pure-continuous multistart, a single seed candidate, ran
+  all its starts after one had attained the root bound; the stop rule now reaches inside
+  it (600-column `sin(sum(x)/100)*y + y`: 13.5 -> 3.0 s; `DISCOPT_KERNEL_SEED_ROOT_PROBE=0`
+  restores the full seed).
 - **Kernel spatial splits on integer columns (#2420).** A spatial split point on an
   integer column (a lifted term over an integer operand, or the widest-column fallback)
   could leave one child empty and the other equal to its parent, so the tree re-solved
