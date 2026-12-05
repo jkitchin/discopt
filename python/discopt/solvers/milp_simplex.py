@@ -2000,6 +2000,9 @@ def _solve_lazy_tree(
                         "dual_bound": state.get("bound"),
                         "restarts": int(_restarts_so_far),
                         "lazy_cuts": stats["lazy_cuts"],
+                        # #2432: nodes this tree has processed, so a caller can
+                        # budget on search work (the OA route's primal trigger).
+                        "nodes": state.get("nodes"),
                     }
                 )
             ):

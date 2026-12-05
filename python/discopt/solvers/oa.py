@@ -57,7 +57,7 @@ from discopt.solvers.mip_nlp_options import (
 if TYPE_CHECKING:
     from discopt._relax.nlp_evaluator import NLPEvaluator
     from discopt._relax.soc_outer import SocOuterBlock
-    from discopt.solvers import SolveStatus
+    from discopt.solvers import MILPResult, SolveStatus
 
 logger = logging.getLogger(__name__)
 
@@ -6397,6 +6397,215 @@ def _oa_master_nlp_incumbent_enabled() -> bool:
     )
 
 
+#: #2432: share of the route's ``time_limit`` the master-point primal phase may spend,
+#: counted from when the trigger fires (and never past the route's own deadline).
+_MASTER_PRIMAL_SHARE = 0.4
+#: #2432: first per-round node budget of the plain master MILP; doubled after a round
+#: that returned no integral point. A node budget rather than a wall cap, so which
+#: points the phase proposes does not depend on machine speed. Measured on the
+#: ``fo7``/``o7_ar5_1`` initial masters: no point at 200 nodes, a point at 1,000.
+_MASTER_PRIMAL_ROUND_NODES = 1000
+#: #2432: rounds before the phase gives up, whatever time is left.
+_MASTER_PRIMAL_MAX_ROUNDS = 12
+#: #2432: master nodes the single tree runs with no incumbent before the phase
+#: interrupts it. A tree that finds its own point first never runs the phase and is
+#: unchanged. Measured on the #2432 layout masters: ~900 nodes/s, 0 integral nodes in
+#: 13,379; on the in-repo corpus the tree finds its first point well before this.
+_MASTER_PRIMAL_TRIGGER_NODES = 1000
+#: #2432: the trigger fires only while the route has used at most this share of its
+#: ``time_limit``. A tree whose nodes are slow (``tls6``: 1,019 nodes took 14.3 s of
+#: 15) would otherwise be interrupted with no budget left for the phase or the
+#: restarted tree.
+_MASTER_PRIMAL_TRIGGER_LATEST_SHARE = 0.25
+
+
+def _merge_master_runs(first: "MILPResult", second: "MILPResult") -> "MILPResult":
+    """The lazy master's result after a #2432 interrupt-and-restart.
+
+    ``second`` is a complete search of the same relaxation (it starts from the same
+    master rows; the separator's pool only adds valid rows), so its status and point
+    are the result. Each tree's bound is a valid lower bound on that relaxation's
+    optimum (an interrupted tree keeps a valid bound, it is only uncertified), so the
+    larger of the two is reported: a restarted tree stopped early must not discard
+    what the first one proved. The work of both trees is counted: node counts and
+    every integer count in ``callback_stats`` are summed, other entries come from
+    ``second``.
+    """
+    merged = dict(second.callback_stats or {})
+    for key, val in (first.callback_stats or {}).items():
+        other = merged.get(key)
+        if (
+            isinstance(val, int)
+            and not isinstance(val, bool)
+            and isinstance(other, int)
+            and not isinstance(other, bool)
+        ):
+            merged[key] = val + other
+    bounds = [b for b in (first.bound, second.bound) if b is not None and math.isfinite(b)]
+    bound = max(bounds) if bounds else second.bound
+    if bound is not None and second.objective is not None and math.isfinite(second.objective):
+        # Never report a bound past the second tree's own incumbent; lowering a
+        # lower bound is always sound.
+        bound = min(bound, float(second.objective))
+    return dataclasses.replace(
+        second,
+        bound=bound,
+        node_count=int(first.node_count or 0) + int(second.node_count or 0),
+        iterations=int(first.iterations or 0) + int(second.iterations or 0),
+        wall_time=float(first.wall_time or 0.0) + float(second.wall_time or 0.0),
+        callback_stats=merged,
+    )
+
+
+def _lp_nlp_bb_master_primal_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_MASTER_PRIMAL``: when the in-house lazy master has searched
+    ``_MASTER_PRIMAL_TRIGGER_NODES`` nodes with no incumbent, find one from integral
+    points of the master MILP and restart the tree from it (#2432).
+
+    **Why.** The in-house lazy master runs the driver's *batched* search: the
+    HiGHS-design search (plunging, its primal heuristics) is refused whenever a
+    lazy hook is installed. On convex big-M models whose relaxation leaves many
+    binaries fractional, the batched search never reaches an integral node, so the
+    separator -- the only place a fixed NLP is solved -- is never called. Measured
+    on ``fo7`` (#2432): 13,379 master nodes in 15 s, **0** lazy calls; the same
+    initial master solved as a plain MILP found an integral point (23.51) through
+    the HiGHS-design search, and the batched search alone found none in 8,874 nodes.
+
+    **What.** The route's check-in stops the tree once it has processed the trigger's
+    node count with no incumbent. :func:`_run_master_point_primal` then solves a
+    private copy of the master as a plain MILP under a node budget, hands its point
+    to the route's own lazy separator (fixed NLP, verified ``accept_incumbent``, and
+    only the rows the single tree would add for that point), adds the returned rows
+    plus a no-good over the binary columns to the private copy, and repeats. A fresh
+    tree then searches the rest of the budget, seeded with the incumbent as
+    ``mip_start``; :func:`_merge_master_runs` counts both trees' work. A tree that
+    finds its own point before the trigger never runs the phase and is the flag-off
+    search exactly.
+
+    **Soundness.** No point is adopted unless ``accept_incumbent``'s exit screen
+    passes it. The rows the separator adds to the shared pool are the rows the
+    single tree adds at the same point. The no-good cuts stay in the heuristic's
+    private copy and never reach the tree. Both trees search the same relaxation and
+    each one's bound is valid for it, so the larger is reported. The trigger fires
+    only within ``_MASTER_PRIMAL_TRIGGER_LATEST_SHARE`` of the route's budget, so a
+    slow tree is never interrupted with nothing left to restart with.
+
+    **Why a trigger, not a pre-pass.** Run before the tree, the phase cost the
+    corpus instances whose tree finds a point unaided: ``clay0303hfsg`` 3.24 ->
+    6.02 s (sd <= 0.14, 3 reps), 2.2 of its 2.8 s in fixed NLPs on master optima the
+    tree never visits.
+
+    **Graduated on introduction** (CLAUDE.md §5; ``=0`` restores the old tree
+    exactly). Panel 2026-12-05, 30 s, OFF/ON interleaved
+    (``scripts/panel_2432_master_point_primal.py``): the #2432 set, points 0/27 ->
+    18/27, all verified, 0 objectives past ``minlplib.solu``, 0 bounds past an
+    optimum, ``m7_ar4_1`` certified; the in-repo corpus (74 instances), 438 checks,
+    0 problems, certified 59 -> 60, nodes 7,722 -> 7,235, wall 591.0 -> 590.7 s,
+    the trigger firing on none of its 22 route instances. Entry experiment and the
+    falsified alternatives: ``docs/dev/performance-plan.md`` §124.
+    """
+    return os.environ.get("DISCOPT_LP_NLP_BB_MASTER_PRIMAL", "1") not in (
+        "0",
+        "",
+        "false",
+        "False",
+    )
+
+
+def _run_master_point_primal(
+    master: "_MasterMILPData",
+    lazy_callback: Callable[[np.ndarray], list[tuple[np.ndarray, float]]],
+    *,
+    has_incumbent: Callable[[], bool],
+    deadline: float,
+) -> dict[str, object]:
+    """Look for a first incumbent from plain-MILP points of ``master`` (#2432).
+
+    See :func:`_lp_nlp_bb_master_primal_enabled`. Returns counts for the trace;
+    ``found`` says whether ``has_incumbent()`` turned true during the phase.
+    """
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.milp_simplex import solve_milp as _plain_milp
+
+    t0 = time.perf_counter()
+    integrality = np.asarray(master.integrality, dtype=bool)
+    int_cols = np.flatnonzero(integrality)
+    lo = np.array([b[0] for b in master.bounds], dtype=np.float64)
+    hi = np.array([b[1] for b in master.bounds], dtype=np.float64)
+    # A no-good over the integer columns is one linear row only when all of them
+    # are binary; otherwise the phase relies on the separator's rows alone.
+    binary_only = bool(int_cols.size) and bool(
+        np.all(lo[int_cols] >= 0.0) and np.all(hi[int_cols] <= 1.0)
+    )
+    n_master = len(master.c)
+    a_rows: list[sp.csr_matrix] = []
+    if master.A_ub is not None:
+        a_rows.append(sp.csr_matrix(master.A_ub))
+    b_parts: list[np.ndarray] = []
+    if master.b_ub is not None:
+        b_parts.append(np.asarray(master.b_ub, dtype=np.float64).ravel())
+    stats: dict[str, object] = {
+        "enabled": True,
+        "rounds": 0,
+        "milp_without_point": 0,
+        "separator_calls": 0,
+        "separator_rows": 0,
+        "nogood_rows": 0,
+        "found": False,
+        "wall_s": 0.0,
+    }
+    nodes = _MASTER_PRIMAL_ROUND_NODES
+    for _ in range(_MASTER_PRIMAL_MAX_ROUNDS):
+        left = deadline - time.perf_counter()
+        if left <= 0.0 or has_incumbent():
+            break
+        stats["rounds"] = int(cast(int, stats["rounds"])) + 1
+        a_ub = sp.vstack(a_rows).tocsr() if a_rows else None
+        b_ub = np.concatenate(b_parts) if b_parts else None
+        res = _plain_milp(
+            c=master.c,
+            A_ub=a_ub,
+            b_ub=b_ub,
+            A_eq=master.A_eq,
+            b_eq=master.b_eq,
+            bounds=master.bounds,
+            integrality=master.integrality,
+            time_limit=left,
+            max_nodes=nodes,
+        )
+        if res.x is None:
+            if res.status == SolveStatus.INFEASIBLE:
+                break
+            stats["milp_without_point"] = int(cast(int, stats["milp_without_point"])) + 1
+            nodes *= 2
+            continue
+        x = np.asarray(res.x, dtype=np.float64).ravel()
+        stats["separator_calls"] = int(cast(int, stats["separator_calls"])) + 1
+        rows = lazy_callback(x)
+        if has_incumbent():
+            stats["found"] = True
+            break
+        for row, rhs in rows or []:
+            a_rows.append(sp.csr_matrix(np.asarray(row, dtype=np.float64).reshape(1, n_master)))
+            b_parts.append(np.array([float(rhs)]))
+        stats["separator_rows"] = int(cast(int, stats["separator_rows"])) + len(rows or [])
+        if binary_only:
+            # Exclude this assignment from the private copy only: whether its fixed
+            # NLP failed for want of a point or for a solver failure, the next round
+            # should propose another one. The tree never sees this row.
+            ones = np.round(x[int_cols]) > 0.5
+            row = np.zeros(n_master, dtype=np.float64)
+            row[int_cols] = np.where(ones, 1.0, -1.0)
+            a_rows.append(sp.csr_matrix(row.reshape(1, n_master)))
+            b_parts.append(np.array([float(np.count_nonzero(ones)) - 1.0]))
+            stats["nogood_rows"] = int(cast(int, stats["nogood_rows"])) + 1
+        elif not rows:
+            break  # nothing would move the next round off this point
+    stats["wall_s"] = round(time.perf_counter() - t0, 3)
+    logger.info("LP/NLP BB master-point primal (#2432): %s", stats)
+    return stats
+
+
 def _oa_master_dual_pricing() -> Optional[str]:
     """``DISCOPT_OA_MASTER_DUAL_PRICING``: the dual simplex pricing of the in-house
     lazy OA master (#2415). ``devex`` (default) pins it to Devex; ``default`` follows
@@ -8269,8 +8478,6 @@ def solve_lp_nlp_bb(
         )
         return rows
 
-    from discopt.solvers import MILPResult
-
     solve_milp_with_lazy_cuts: Callable[..., MILPResult]
     if lazy_backend == "gurobi":
         from discopt.solvers.gurobi import (
@@ -8289,6 +8496,15 @@ def solve_lp_nlp_bb(
         lazy_kwargs_offer: dict[str, object] = {"incumbent_callback": incumbent_offer}
     else:
         lazy_kwargs_offer = {}
+
+    # #2432: the no-incumbent master-point primal phase (default off). Armed here;
+    # it runs only if the tree reaches ``_MASTER_PRIMAL_TRIGGER_NODES`` with no
+    # incumbent (see the check-in below and the restart after the master call).
+    master_primal_armed = (
+        lazy_backend == "simplex" and incumbent is None and _lp_nlp_bb_master_primal_enabled()
+    )
+    master_primal_stats: dict[str, object] = {"enabled": master_primal_armed, "triggered": False}
+    master_primal_fired = [False]
 
     master_mip_start = None
     if shot_profile and incumbent is not None:
@@ -8474,7 +8690,67 @@ def solve_lp_nlp_bb(
     # no hook, what lets a driver notice its own certificate the moment the bound
     # meets the incumbent instead of at whatever later instant the separator runs
     # dry.
+    if master_primal_armed:
+        route_terminate = callback_terminate
+
+        def _terminate_or_trigger(snapshot: dict[str, object]) -> Union[bool, str]:
+            verdict = route_terminate(snapshot)
+            if verdict or snapshot.get("context") == "final":
+                return verdict
+            nodes = snapshot.get("nodes")
+            if (
+                incumbent is None
+                and nodes is not None
+                and int(cast(int, nodes)) >= _MASTER_PRIMAL_TRIGGER_NODES
+                and time.perf_counter() - t_start
+                <= _MASTER_PRIMAL_TRIGGER_LATEST_SHARE * float(time_limit)
+            ):
+                master_primal_fired[0] = True
+                return True
+            return False
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_trigger
     master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+    if master_primal_fired[0]:
+        # #2432: the tree ran ``_MASTER_PRIMAL_TRIGGER_NODES`` nodes without one
+        # integral point its separator accepted. Look for an incumbent from plain-MILP
+        # points of the master, then search again from a fresh tree seeded with it.
+        # ``_merge_master_runs`` keeps the larger of the two trees' valid bounds.
+        first_master = master_result
+        trigger_at = time.perf_counter() - t_start
+        master_primal_stats.update(
+            _run_master_point_primal(
+                master,
+                lazy_callback,
+                has_incumbent=lambda: incumbent is not None,
+                deadline=min(
+                    t_start + float(time_limit),
+                    time.perf_counter() + _MASTER_PRIMAL_SHARE * float(time_limit),
+                ),
+            )
+        )
+        master_primal_stats["triggered"] = True
+        master_primal_stats["trigger_s"] = round(trigger_at, 3)
+        logger.info(
+            "LP/NLP BB master-point primal (#2432): fired at %.2f s of %.1f s after %d nodes",
+            trigger_at,
+            float(time_limit),
+            int(first_master.node_count or 0),
+        )
+        master_primal_stats["first_tree_nodes"] = int(first_master.node_count or 0)
+        lazy_kwargs["terminate_callback"] = route_terminate
+        lazy_kwargs["time_limit"] = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
+        if incumbent is not None:
+            lazy_kwargs["mip_start"] = _extend_master_mip_start(
+                master,
+                n_vars=n_vars,
+                mip_start=incumbent,
+                mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+            )
+        master_result = _merge_master_runs(
+            first_master,
+            solve_milp_with_lazy_cuts(**lazy_kwargs),  # type: ignore[arg-type]
+        )
     wall_time = time.perf_counter() - t_start
 
     bound = None
@@ -8577,6 +8853,7 @@ def solve_lp_nlp_bb(
     # driver's row check and the re-separation. Zero offers with the offer wired
     # means no fixed NLP improved the incumbent after a veto, NOT that offers failed.
     callback_stats["nlp_incumbent_offer_wired"] = bool(offer_nlp_incumbent)
+    callback_stats["master_primal"] = master_primal_stats
     callback_stats["nlp_incumbent_offered"] = int(nlp_incumbent_offered[0])
     callback_stats["nlp_incumbent_adopted"] = int(nlp_incumbent_adopted[0])
     # Distinguish "the early exit never had a bound to judge" from "it judged and

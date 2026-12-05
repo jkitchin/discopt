@@ -17118,3 +17118,114 @@ admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,44
 nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
 The open question for this class is a kernel exit when no node has produced a bound
 after a fixed amount of work, as the Python tree in effect does. Not attempted here.
+
+## 124. #2432: no incumbent on 27 MINLPLib instances; the in-house LP/NLP-BB master never reaches an integral node; a master-point primal phase (2026-12-05)
+
+#2432 listed 27 instances where discopt searches for 30 s (127 to 51,326 nodes) and
+returns no point, while SCIP finds one on each, mostly inside its tree. 20 are convex
+big-M layout models (`fo*`, `o7*`, `m7*`, `no7*`). Measured on `c16b234`, Linux, 4
+cores, `time_limit=30`, single solve per process.
+
+**Where the 30 s goes.** On the 20 layout instances the convex-MINLP route
+(`mip-nlp/lp_nlp_bb`, in-house `simplex` master) runs 15 s, then falls back to NLP-BB
+for the other 15 s. Both halves find nothing, for the same reason.
+
+- *The lazy master never calls its separator.* Counting `lazy_callback` calls on
+  `o7_ar5_1` (direct `solve_lp_nlp_bb`, 15 s): 13,379 master nodes, **0** lazy calls,
+  187 fractional-node calls. With a lazy hook the Rust driver is held on its *batched*
+  search (`highs_route` requires `lazy.is_none()`), which on these masters never
+  reaches an integral LP point. The same initial master of `fo7` (114 columns, 225
+  rows, 42 binaries), solved as a plain MILP for 20 s: HiGHS 19.37, the Rust
+  HiGHS-design search 23.51, the batched search (`DISCOPT_HIGHS_MIP_SEARCH=0`)
+  **no point** in 8,874 nodes, batched plus plunging (`DISCOPT_HIGHS_DIVE=1`) 26.47.
+- *NLP-BB advances one level per batch.* Recording the fixed-integer count of every
+  exported node and the fractional count of every imported one on `fo7`
+  (`DISCOPT_CONVEX_MINLP_ROUTE=0`, `strategy="depth_first"`, 20 s): 383 node NLPs,
+  deepest node 26 of 42 binaries fixed, **every** node relaxation at least 14
+  fractional, 0 integral. With `batch_size=16` each batch holds 16 siblings at the
+  same depth, so even depth-first gains one level per batch.
+
+**Falsified (recorded so they are not re-tried).**
+
+- *H2, node selection in NLP-BB.* `best_first` / `depth_first` / `best_estimate` at
+  `batch_size=16`, NLP-BB only, 30 s: 0/7, 0/7, 0/7 on the first seven layout
+  instances (run stopped there; the mechanism above explains it). `depth_first` at
+  `batch_size=1` takes the serial node path, ~10x slower per node: 97 nodes on `fo7`
+  in 30 s, no point.
+- *H1, in-tree diving.* A `node_callback` running `fractional_diving` from the best
+  batch node every 50 nodes, and a variant with one-level backtracking: no point on
+  `fo7` (10 dives, 319 sub-NLPs, 15 backtracks). The failing sub-NLPs are genuine
+  local infeasibility (Ipopt code 2, 8/8 sampled), not solver failures: on these
+  layout models most roundings of the disjunction binaries are infeasible, and a
+  one-path dive dead-ends.
+- *Plunging in the lazy master.* `DISCOPT_HIGHS_DIVE=1` on the default route: 4/27
+  (`fo7_ar25_1`, `m7_ar2_1`, `m7_ar4_1`, `o7_ar5_1`). `DISCOPT_MILP_DIVE_STRIDE=10`:
+  0/2 on `fo7`, `o7_ar5_1`. `init_strategy="fp"` (the route's MILP-projection pump):
+  no point on `fo7` in 15 s.
+
+**Entry experiment for what shipped.** Dump the route's initial master, solve it as a
+plain MILP (2 s rounds), fix the integers of its point, solve the NLP, and on failure
+add a no-good and repeat: a verified point on **16/20** layout instances within 15 s
+(kill criterion: fewer than 5). The two `fo9` misses are masters that return no point
+in a round.
+
+**What shipped: `DISCOPT_LP_NLP_BB_MASTER_PRIMAL`** (`solvers/oa.py`,
+`_run_master_point_primal`, `_merge_master_runs`; graduated on introduction, see the
+audit row). When the in-house lazy tree has processed 1,000 nodes with no incumbent
+(read at the driver's check-in, which now carries `nodes`), the route stops it, solves
+a private copy of the master as a plain MILP under a 1,000-node budget (doubled after a
+round with no point), passes its point to the route's **own** `lazy_callback` (fixed
+NLP, verified `accept_incumbent`, only the rows the single tree would add at that
+point), adds those rows and a private no-good over the binary columns to the copy, and
+repeats for up to 12 rounds or 40% of the route's `time_limit`. A fresh tree then
+searches the rest of the budget with the incumbent as `mip_start`; the larger of the
+two trees' valid bounds is reported (clamped to the second tree's incumbent). A node
+budget, not a wall cap, so which points the phase proposes does not depend on machine
+speed. The trigger fires only within the first 25% of the route's `time_limit`
+(`_MASTER_PRIMAL_TRIGGER_LATEST_SHARE`).
+
+*Late trigger (found while checking this section, fixed before merge).* The first
+trigger version had no window. Run directly, `solve_lp_nlp_bb` on `tls6` with
+`time_limit=15` reached 1,019 nodes at 14.32 s. The phase then ran 1 round (0.33 s,
+no point) and the restarted tree got `time_limit=0`: 1 node, `iteration_limit`. The
+merge took that empty tree's bound and discarded the first tree's. That is sound,
+because a weaker lower bound is still valid, but it throws away proven work. Both
+problems are fixed: the window, and the merge keeping the larger bound
+(`test_late_trigger_does_not_fire`, `test_merge_keeps_the_larger_valid_bound`). In
+the 27-instance rerun below, every trigger fired between 1.9 and 4.1 s of the 30 s
+budget, so the window removes none of them.
+
+*Why a trigger, not a pre-pass (measured, then changed).* The first version ran the
+phase before the tree. On the in-repo corpus it fired on 20 of the 22 route
+instances, found a point on all 20, and cost the ones whose tree finds a point
+unaided: `clay0303hfsg` 3.24 -> 6.02 s, `m3` 0.44 -> 1.01 s, `tls2` 2.22 -> 2.56 s
+(3 serial interleaved reps, sd <= 0.21 s), same certified optima. 2.2 of
+`clay0303hfsg`'s 2.8 s were fixed NLPs on master optima the tree never visits. With
+the trigger the phase fires on **none** of the 22, and those three are identical to OFF.
+
+Panel, 30 s, OFF then ON interleaved, 3 solves at a time,
+`scripts/panel_2432_master_point_primal.py` / `probe.py`-equivalent on the 27:
+
+| set | arm | points | verified | past `.solu` opt | bound past opt | certified | nodes | wall |
+|---|---|---|---|---|---|---|---|---|
+| #2432 (27) | OFF | 0 | - | 0 | 0 | 0 | | |
+| #2432 (27) | ON | **18** | 18/18 | 0 | 0 | 1 (`m7_ar4_1`, 106.7569 in 11 s) | | |
+| #2432 (27), with the window | ON | **18** | 18/18 | 0 | 0 | 1 (`m7_ar4_1`, 9.3 s) | | |
+| corpus (74) | OFF | 66 | 66/66 | 0 | 0 | 59 | 7,722 | 591.0 s |
+| corpus (74) | ON | 66 | 66/66 | 0 | 0 | 60 | 7,235 | 590.7 s |
+
+Corpus: 438 executed checks, 0 problems; every row that differs is run-to-run noise
+(the trigger fired nowhere; `cvxnonsep_nsig30` OFF alone varies 4,995 / 5,051 nodes,
+and `tspn10` certifies at 28.3 s vs times out at 30.1 s, off the route). On the 27 the
+phase fires on 20 (all layout), finds a point on 18 in 1.5 to 12.1 s (1 to 4 rounds),
+and the reported bound rises wherever it does, since the restarted tree prunes
+(`o7_2` 0.0 -> 66.1, `m7_ar2_1` 90.9 -> 152.0). `fo9` and `fo9_ar5_1` trigger but get
+no master point in 3 rounds. Untouched: the 3 nonconvex QCPs on the native spatial
+route (`kall_diffcircles_7`, `pooling_sppa0stp`, `wastewater15m2`), `sfacloc2_3_95`
+(spatial B&B), and `pedigree_ex485`, `tls6`, `tls7`. These three run on the route,
+but their trees are slow, so the trigger never fires: `tls6` reaches 1,019 nodes only
+at 14.3 s, and `pedigree_ex485` runs 266 nodes in 15 s, with 11 integral points that
+its separator rejects. The route's 15 s guard then hands over to NLP-BB. SCIP finds
+theirs by undercover, fractional diving, ALNS and adaptive diving; they need a
+different mechanism, and NLP-BB's one-level-per-batch descent above is the next lever
+for the last three.
