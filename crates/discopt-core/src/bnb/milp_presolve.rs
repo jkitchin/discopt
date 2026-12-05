@@ -974,6 +974,11 @@ impl Work {
             p.presolve_probing(false, 0, alive_rows.len(), nnz as i64)
         };
         self.stats.probing_dual_fixed += dom.dfp_fixings();
+        crate::profile::incr_by(crate::profile::Ctr::MilpPresolveDualFixings, dom.dfp_fixings() as u64);
+        crate::profile::incr_by(
+            crate::profile::Ctr::MilpPresolveDualConcluded,
+            implics.dfp_conclusions as u64,
+        );
         self.stats.probing_dual_concluded += implics.dfp_conclusions;
         dom.dfp_clear();
         crate::profile::incr_by(crate::profile::Ctr::MilpPresolveProbed, st.probed as u64);
