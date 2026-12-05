@@ -952,6 +952,9 @@ counters!(
     // `DISCOPT_MILP_ROOT_ROUND_LADDER`: root separation rounds whose bound the node NS
     // ladder certified after the bare NS bound abstained.
     RootRoundBoundLadder,
+    // `DISCOPT_MILP_ROOT_GAP_EXIT`: root separation loops ended because the certified
+    // root bound closed the gap to the incumbent.
+    RootGapExit,
     // #2136: MILP solves whose certificate was withdrawn because the returned
     // point's recomputed objective disagreed with the tree's incumbent value
     // (the value every gap test and cutoff used) beyond LP noise.

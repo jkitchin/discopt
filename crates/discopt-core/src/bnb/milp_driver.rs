@@ -3546,6 +3546,16 @@ fn root_round_ladder_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_ROOT_GAP_EXIT`: end the root separation loop once the certified
+/// root bound closes the gap to the incumbent (HiGHS `checkLimits` in its root loop).
+/// Default OFF until its §5 panel; `=1` opts in. Read per solve, refusing garbage.
+fn root_gap_exit_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_ROOT_GAP_EXIT") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_MILP_ROOT_GAP_EXIT", &v),
+    }
+}
+
 /// `DISCOPT_MILP_CENTRAL_ROUNDING`: HiGHS's central rounding at the root (default
 /// OFF until its population panel). Garbage is refused.
 fn central_rounding_enabled() -> bool {
@@ -7496,6 +7506,16 @@ fn solve_milp_node_search(
                     } else {
                         crate::profile::incr(crate::profile::Ctr::RootRoundBoundAbstain);
                     }
+                }
+                // `DISCOPT_MILP_ROOT_GAP_EXIT`: HiGHS ends root separation once the gap is
+                // within tolerance (`checkLimits()` at the head of every round,
+                // `HighsMipSolverData.cpp:2172`; `evaluateRootLp` prunes past
+                // `optimality_limit`). The test is the tree's own (`gap_closed`, on the
+                // certified global bound the round bound just seeded), so the loop stops
+                // exactly when the tree would certify; further cuts cannot help (8.35).
+                if root_gap_exit_enabled() && gap_closed(&tm, opts) {
+                    crate::profile::incr(crate::profile::Ctr::RootGapExit);
+                    break;
                 }
                 // Keep this round's optimal basis for the root B&B node. If the loop
                 // exits now (tailing off / no cuts) it already spans the final matrix;

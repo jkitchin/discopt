@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.34 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.35 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -2025,6 +2025,12 @@ also be paid by any longer root. Next, in order: certify the root rounds through
 ladder (cost 1), then move the root heuristic ahead of the late rounds as HiGHS's
 `evaluateRootNode` does (cost 2), then panel R again.
 
+**Retracted (8.35):** cost 2's diagnosis above is wrong on both counts. HiGHS runs RENS
+*after* its separation loop too (`HighsMipSolverData.cpp:2398`). And neos-913984 and
+decomp2 do have an incumbent during the loop: feasibility jump finds the optimum before the
+root, and the first round's certified bound already equals it. The loop ran on because it
+has no closed-gap exit; HiGHS's has one.
+
 ### 8.34 Root rounds certified through the node ladder, graduated (2026-12-04)
 
 The first cost of a longer root (8.33): a root separation round's bound is the bare NS
@@ -2062,4 +2068,31 @@ prerequisite of the longer root (§5 bar 2, reason b). `=0` restores the bare ro
 
 **RL vs base**: +neos-932721, +neos-960392, none lost; neos6 keeps its bound (83). Cost 2
 of 8.33 is untouched, as expected: neos6 and blp-ic98 end with no incumbent, and the rows
-both arms certify take 122.4 -> 130.0 s. Next: run the root RENS ahead of the late rounds.
+both arms certify take 122.4 -> 130.0 s. Next: cost 2, re-diagnosed in 8.35.
+
+### 8.35 The root cut loop ends when the gap closes (2026-12-05)
+
+8.33's cost 2 (rows that close at the root pay for every extra round) was misdiagnosed
+there as a heuristic-ordering issue; see the retraction under 8.33. A temporary per-round
+trace (reverted) on the two reproducible rows:
+
+- neos-913984: round 0's LP is 1,000 and the incumbent (feasibility jump, pre-root) is
+  1,000 at 0.47 s; the loop runs 5 more rounds, to 4.74 s.
+- decomp2: closed at round 1 (-160 = -160, 0.33 s), still separating at 3.94 s.
+
+HiGHS 1.16.1 on neos-913984: feasibility jump finds 1,000 at 0.7 s, the first root LP is
+1,000, zero separation rounds, 1 node, 4.4 s. Its root loop calls `checkLimits()` (which
+returns once the gap is within `mip_rel_gap`) at the head of every round
+(`HighsMipSolverData.cpp:2172`), and `evaluateRootLp` prunes the root once its bound
+passes `optimality_limit`. discopt's loop seeds a certified round bound every round
+(`DISCOPT_MILP_ROOT_ROUND_BOUND`, 8.34's ladder) and never compares it with the incumbent.
+
+`DISCOPT_MILP_ROOT_GAP_EXIT` (counter `RootGapExit`) ends the loop right after a round's
+bound is seeded when `gap_closed(tm, opts)` holds: the tree's own criterion, on the
+certified global bound, so the loop stops exactly when the tree would certify. It changes
+no bound, only how many cuts the root appends after the gap has closed.
+
+Entry, 20 s, exit off / on: neos-913984 11.0 -> 2.7 s, decomp2 7.1 -> 2.3 s, both
+certified at the same optimum, 1 node each.
+
+Population panel: running (base / G: exit on / RG: exit on with 8.33's longer root).
