@@ -2389,9 +2389,14 @@ with probing alone, the dominated-columns step before probing fixes 0 columns an
 first probing call stops after 1,239 evaluations (51 rows, 23 columns deleted). With the
 aggregator also on (it removes 1 row / 2 columns first), dominated columns fixes 1 column,
 and the first probing call runs 5,834 evaluations (617 rows, 949 columns), the second
-5,815 (361 / 774). A near-identical problem changes probing's stopping point (its
-neighbourhood-query and failure budgets) by 5x. So the gap is how far probing gets before
-its budgets stop it, not a missing rule. That makes it a place where we can improve on
-HiGHS (port the idea, not just the code): a budget that does not stop a productive run.
-Not attempted yet.
+5,815 (361 / 774). A near-identical problem moves probing's stopping point by 5x.
+Our own presolve re-run on the same file stops on the probing contingent (1,000 plus bound
+changes) after 1,015 of 8,883 binaries, as HiGHS alone does (1,239). But that is not what
+limits our full root presolve: there the first call stops on the deletion limit after 6,600
+probes and the later calls try every candidate, and raising the base contingent to 5,000 or
+20,000 changes no size on mzzv42z, mzzv11, piperout-d27, neos-3216931-puriri or reblock420.
+(An earlier version of this note said the gap was the probing budget; that is retracted.)
+Open: why HiGHS's probing, once past the budget, finds substitutions and fixings on rows
+where our exhaustive later calls find none. A bit-exact replay of one probing call on the
+dumped file against HiGHS is the next instrument.
 
