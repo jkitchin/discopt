@@ -16214,3 +16214,907 @@ architecture in which per-node FBBT, convexity/interval reasoning and the relaxa
 build are native. That is the plan's direction (certification-gap-plan: 0.42 ->
 <= 0.10 -> 0.05 on global50). Until then the criterion is a measured FAIL, and the
 release notes say so, as RELEASE.md already requires.
+
+## 123. #2422: root bound inference cannot admit the open-box kernel declines; the entry experiment is falsified (2026-12-03)
+
+#2422 listed 50 MINLPLib instances the native kernel producer declines because a
+column is still unbounded at the producer call (33), or because the objective has no
+finite box floor (17), and proposed OBBT over the root LP on the open columns before
+the producer runs. Its kill criterion: if most instances stay unbounded, stop and
+re-scope. **Most stay unbounded, under every arm, so the flag was not built.**
+
+**Instrument.** `scripts/issue2422_bound_inference_probe.py` solves each instance at
+`time_limit=3` and intercepts the first `build_spatial_kernel_spec` call, so every arm
+starts from the box the solver really passes: after root FBBT, the nonlinear forward
+tightening, the linear-subsystem bootstrap (`bootstrap_finite_bounds`) and root OBBT.
+It then rebuilds the producer's own relaxation at that box, which keeps every
+envelope row the finite bounds allow (strictly more than the linear bootstrap sees),
+and min/maxes each open column, up to 4 rounds. Measured on `2363990`, Linux, 4
+cores, the 50 `.nl` files from minlplib.org; LPs are scipy HiGHS (an experiment, not
+an adopted tightening). Executed probes: 4,574 (`obbt`), 4,748 (`cutoff`), 77
+(`ceiling`).
+
+| arm | reaches producer | box fully finite | producer then accepts |
+|---|---|---|---|
+| `obbt`: relaxation OBBT, open columns only | 47 | 2 (launch, nvs16) | **0** |
+| `cutoff`: same plus `c'x <= z* + 1e-4 max(1, abs(z*))`, `z*` the reference optimum | 48 | 8 (ex7_3_1..5, launch, lnts50, nvs16) | **1** (ex7_3_3) |
+| `ceiling`: every open bound replaced by an ARTIFICIAL +-100 / +-1000 (unsound) | 47 | n/a | **17** |
+
+`cutoff` is the best case for optimality-based tightening: no seed incumbent is better
+than the optimum. ex8_3_13, heatexch_spec3 and hvycrash no longer reach the producer
+on this tree (a local-NLP or no-relaxation route); heatexch_spec3 reached it once, in
+the `cutoff` run, which ran 3-way parallel and so changed the 3 s solve's path.
+
+**What the ceiling says.** 30 of 47 are declined at an arbitrary finite box, so no
+bound inference can admit them. By the first reason the ceiling run reports:
+
+- 10 use a term family the kernel does not implement: trilinear (ex7_3_1, ex7_3_4,
+  mathopt3, shiporig, wager), ratio (ex8_5_3, ex8_5_4, wallfix, wager), `exp`
+  (ex8_4_6), `sin`/`cos` (lnts50, mathopt3).
+- 4 keep a lifted column infinite on a finite box, at a domain pole (`log(x0)` at
+  `x0 = 0` in ex8_5_3, examined) or similar (ex8_4_5, ex8_6_1, like, ortez, not
+  attributed further).
+- 4 have the objective bound refused on a finite box: nvs16 by the #248 garbage-floor
+  cap (its box is already finite; the `x1**6` lift spans `[0, 6.4e13]`), ex8_1_4,
+  ex8_1_5 and mhw4d (at +-1000 only) not attributed further.
+- 12 pass all of that and are declined by a later producer check (envelope-row
+  claims, the `sqrt` tangent at 0, the probe/real row-shape match): chenery, deb10,
+  ex7_3_2, ex7_3_5, heatexch_spec2, korcns, lakes, launch, prob07, tricp, water,
+  waterx. Not attributed further.
+
+The issue's two-site split is the first check the producer happens to hit, not the
+reason the instance is out of reach.
+
+**Why the 17 stay open.** Where examined, the open columns are free in the feasible
+set, not merely unproven. haverly's one open column is the pool quality `x2`, which
+enters only as `x2*(x0 + x1)`, `x2*x0` and `x2*x1`: at zero pool flow any quality is
+feasible. In ex9_1_1 the open columns are the multipliers of a complementarity system
+(`x5*x0 == 0`, `x6*x1 == 0`), tied by `x5 + 3 x6 + x7 - x8 + x9 == 1` with
+`x8 >= 0` free to grow. ex4_1_5 has no constraints and a half-open box. The other 13
+were not attributed. maxmineig2 is the closest case: relaxation OBBT finitizes 172 of
+its 199 open originals, but 27 stay open and the finitized widths reach ~4.5e6, where
+the envelopes are vacuous.
+
+**Re-scope.** A sound bound that the feasible set does not have cannot be inferred, so
+#2422 as posed is closed by this measurement. What would admit the 17 is one of two
+different pieces of work, neither of them bound inference: (a) a kernel term that
+takes a factor with one infinite side and emits only the McCormick rows its finite
+side supports (the issue's own direction rules this out, and it would need a
+soundness design of its own), or (b) optimality-preserving reductions, such as
+restricting haverly's quality to the range of its source qualities, which remove
+feasible points and therefore need a proof that an optimum survives. The kill
+criterion ends the issue; neither (a) nor (b) is a follow-up it commits to.
+
+### 123.1 The clamp-and-slab cover: the kernel on a finite box, the rest proved by LP (2026-12-04)
+
+The re-scope above asked for a *bound* the feasible set does not have. A cover does not
+need one. Clamp every open side at `+-C` (`C = 1e3`), so the producer sees a finite box
+`B_C`, and cover the rest of the original box `B` with one slab per open side,
+`{x in B : x_j >= C}` or `{x in B : x_j <= -C}`. The slabs keep every other open side
+open. Then `min_B f >= min(b_K, min_s L_s)`, where `b_K` is the kernel's dual bound on
+`B_C` and `L_s` is a rigorous floor on slab `s`: the dual bound of the uniform
+relaxation LP over the slab (`MilpRelaxationModel.solve`), or `+inf` for a slab whose
+LP is infeasible with a verified Farkas ray. When every `L_s >= b_K`, the kernel's run
+holds for `B` unchanged: its incumbent lies in `B_C` and is feasible in `B`, and its
+bound is global. `DISCOPT_KERNEL_CLAMP_SLABS` (`solver._try_native_kernel_clamped`,
+`_relax/clamp_slabs.py`; graduated default-ON on the panels below, `=0` opts out).
+
+**Entry experiment** (scratch `slab_probe.py`, scipy HiGHS, reference optimum as the
+cutoff, the 17 instances the ceiling arm admits): every slab prunes on one root LP for
+elf (27 slabs), ex7_3_3 (7), feedtray2 (1) and haverly (1). Of these, only elf is
+uncertified on the default path. On the clamped box the kernel certifies elf in 6.2 s,
+and the Python tree on the same clamped box takes 39.8 s. hybriddynamic_fixedcc/varcc,
+water4 and waterz keep slabs at their clamped root floor even after per-slab
+`bootstrap_finite_bounds` plus 3 rounds of cutoff OBBT (`slab_probe2.py`, 270 LPs). Their
+outer slabs keep the same open columns as the whole box, so one LP cannot close them.
+
+**The first wiring harmed water4, and is retracted.** Run uncapped, the kernel used all
+60 s on water4's clamped box. The run was then discarded, because the kernel's bound rose
+past a slab floor that had cleared the prescreen by 6e-11 (195.7521225427935 vs
+195.75212254273495). The Python tree started with nothing left: 0 nodes and no bound,
+where OFF reaches bound 214.2 in 479 nodes. Two fixes:
+
+- the prescreen lifts the clamped root floor by `1e-6 * max(1, |root|)` before comparing,
+  which decides only whether to try; acceptance stays exact;
+- the clamped run gets half the remaining budget and is kept only when it certifies,
+  so a discarded run leaves the Python tree at least half the budget.
+
+**#2422 panel** (the 50 instances, 60 s, 3-way parallel, `2363990` + this change, ON vs
+the OFF baseline). The flag fires on 50. 27 have the clamped box declined too (a term
+family, as section 123 found), and 7 have no open original column left by the producer
+call. Final code on the 16 that get further:
+
+| instance | OFF | ON |
+|---|---|---|
+| elf | feasible, bound 0.0400 at 60 s | **optimal 0.191667 in 7.9 s** (27 slab LPs, accepted) |
+| haverly | optimal, 3.03 s | optimal, 0.70 s (accepted) |
+| ex7_3_3 | optimal, 0.58 s | optimal, 0.50 s (accepted) |
+| 13 others | | slab refused at the screen; same status, same or better bound (waterz 23.1 -> 24.5, run-to-run), wall within +0.6 s except demo7 6.7 -> 8.1 s |
+
+Certified 21 -> 22. No bound crosses its reference. The 7 ex9_* rows that the first
+wiring accepted cost +0.5 to +1.9 s each. Their slab floors equal the optimum, so they now
+stop at the screen.
+
+**maxmineig2 is infeasible in exact arithmetic.** This explains the "false optima" of
+0.849/0.788/0.697 that an earlier, unpublished probe in this investigation blamed on
+the incremental LP's warm Farkas check. Constraints 97 and 98 are identical except for
+the coefficient of `x199` (`-0.1` and `0.9`), so their difference forces `x199 = 0`.
+Constraint 44 reads `x199 = x99 + sum x_a x_b` with `x99 >= 1e-8`, nine factors
+`>= 1e-8` and nine `>= 0.01`, so `x199 >= 1.09e-8`. The ray the warm solve returned uses
+exactly those two rows: `g0 = 2.18e-8 > 0`, re-checked in rational arithmetic. The Farkas
+check is right. The MINLPLib value 0.3955069 belongs to points feasible only to about
+`5e-9`, and any run that reasons exactly can prune them. Bounds on maxmineig2 above its
+reference are therefore not evidence of an unsound bound.
+
+**Not shipped: repairing an injected incumbent** (`DISCOPT_INJECT_REPAIR_PRICE`,
+measured, then reverted). This change routed a Python-tree candidate that fails the row
+arbiter through `repair_point` and priced it at the repaired point. Over the 50 at 60 s
+it certified hybriddynamic_fixedcc (optimal 1.4737778 in 3.6 s). Its only other status
+change was maxmineig2 "optimal" at 0.39617, above the reference, which per the paragraph
+above is the model's exact infeasibility and not this change. It needs a regression test
+on a fixture-sized model before it can ship.
+
+**Section 5 panel, in-repo corpus** (`flag_onoff_corpus_panel.py --flag
+DISCOPT_KERNEL_CLAMP_SLABS --time-limit 20 --jobs 3`, 74 instances, interleaved): 0
+problems, certified 57 -> 57, none gained or lost, 134 incumbent feasibility checks,
+wall ratio ON/OFF 0.98 over the 57 both-certified rows (sd of the log ratio 0.28). The
+route changes only on haverly (3.1 -> 0.8 s, accepted). The other rows with node or
+bound drift are noise from this flag's point of view: re-run with the counters, nvs05 and tspn12
+have no open side (`no_open_side`), cvxnonsep_psig30 never reaches the kernel (convex
+route), contvar has its clamped box declined, and prolog stops at the screen after one
+LP. Both bars pass, cert-clean and measurably helpful (elf), so the flag graduates
+default-ON in the PR that introduces it.
+
+### 123.2 #2421 on the clamped box: real powers, aux bases and `abs` reach the kernel; the flag stays OFF (2026-12-04)
+
+Of the 28 open-box instances that #2422's cover left uncertified, 8 were blocked by
+#2421: the producer's probe-box build and real-box build disagree on rows that no
+kernel term claims. Attributing each mismatched row to the emitter that wrote it found
+four causes:
+
+* **Powers that were never kernel terms.** #2142 registered only negative integer
+  powers of an original column. A fractional power (`x**0.6`) or a power of an aux
+  (`(x30*x4)**-0.674` in chenery) left its envelope as fixed rows, and those rows
+  depend on the box.
+* **A row count that depends on the box.** `_emit_1d` drops a tangent at a vertical
+  edge (`t = 0` for `0 < p < 1`), so the probe build and the real build have
+  different shapes.
+* **`abs`.** Its secant depends on the box and the kernel had no term for it (water).
+* **The log-space band.** Its `ln`/`exp` rows run through columns the kernel has no
+  term for (chenery).
+
+The fix, under `DISCOPT_KERNEL_REAL_POW`:
+
+* `AffinePow` takes a real exponent, and its base may be any single column. The
+  kernel's curvature rule mirrors `_pow_curv`.
+* The 1-D emitter keeps 4 row slots, with placeholders for dropped rows.
+* A new `AffineAbs` term regenerates the `abs` secant; its rows are checked against
+  the graph in Rust tests.
+* The producer's builds leave out the log-space band. The Python tree keeps it.
+
+Re-checked on the clamped box, 8 of the 8 are now admitted by the producer.
+
+Recoveries at 60 s:
+
+* **chenery** is certified at -1058.91986 in 13.4 s on the kernel. The reference is
+  -1058.919856; OFF stays uncertified, with bound -1177.8.
+* **The other seven are not recovered.** The obstacle is no longer #2421:
+  * For waterx, water, prob07 and ex7_3_5, the uniform relaxation's LP floor on a
+    slab lies below the optimum at every clamp width tried. For example, waterx at
+    `C = 1e5` has a slab floor of 145 against an optimum of 909, and prob07 at
+    `C = 1e7` has 87,187 against 154,990.
+  * lakes has no valid slab floor at all.
+  * deb10 has 117 open sides, more than the cover's cap of 64.
+  * heatexch_spec2's cover is provable (slab floor 1.77e6 against an optimum of
+    634,978), but the kernel did not certify it even with the whole 600 s budget
+    (bound 623,510).
+
+**The incumbent hand-on.** When the cover discards a clamped run, the Python tree
+gets half the budget, and the run's incumbent used to be dropped. The incumbent is a
+point of the clamped box, so it is also a point of the original box. It now goes to
+the tree as a warm start, which re-verifies it before use. Interleaved A/B with the
+flag ON:
+
+| instance | budget | hand-on | dropped |
+|---|---|---|---|
+| heatexch_spec3 | 20 s | 497,417 | no incumbent |
+| heatexch_spec2 | 20 s | 727,628 | 779,147 |
+| heatexch_spec2 | 60 s | 681,195 | 779,147 |
+| heatexch_spec3 | 60 s | 489,510 | 466,380 (one sample) |
+
+**Section 5 panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_REAL_POW
+--time-limit 20 --jobs 3`, 117 instances: the in-repo corpus plus the 50 #2422
+declines, final code at `13ce0f3`):
+
+* **Cert-clean.** 0 problems, certified 72 -> 72, 210 incumbent feasibility checks.
+* **Speed.** The wall ratio ON/OFF over the 72 rows certified in both arms is 0.968
+  (sd of the log ratio 0.29). These move to the kernel and get faster:
+
+  | instance | OFF | ON |
+  |---|---|---|
+  | ex1221 | 0.57 s | 0.24 s |
+  | ex1225 | 1.35 s | 0.99 s |
+  | ex1226 | 1.81 s | 0.44 s |
+  | nvs08 | 1.08 s | 0.29 s |
+  | ex7_3_2 | 1.55 s | 1.36 s |
+
+* **Harm.** casctanks moves to the kernel. Its NLP seed finds no point (0 candidates
+  in 12.4 s), and nothing runs after the seed the way the feasibility pump and
+  integer local search do in the Python tree (where they find 26.44 at 48 s and
+  9.2076 at 60 s). ON ends with no incumbent. At 20 s it also ends with no bound,
+  because the seed runs against the whole deadline; at 60 s its bound is better
+  (-73.2 against -90.2). heatexch_spec3 at 20 s loses its incumbent in 1 of 3 runs
+  under load: the clamped run did not find one in its half budget.
+
+The flag was held default-OFF on that run.
+
+**The casctanks fix.** Measured over the 19 kernel-route corpus instances at 20 s:
+casctanks is the only one whose seed fails (the others seed in 0.02-4.2 s, elf the
+slowest). A feasibility pump from the root LP point was tried as a kernel-route
+fallback and dropped: the root LP is degenerate, the in-solve vertex differs from a
+standalone solve by 0.90, and the pump fails from it and from the NLP relaxation
+point. The fix is a routing rule, part of the flag: when the seed finds no verified
+point on a model with integer variables, the kernel route declines and the Python
+tree runs, with its pump and integer local search. The seed is held to half the
+remaining budget so the tree has time. casctanks ON then matches OFF: 9.2076 at
+60 s (retracted for the merged tree in section 123.4), and at 20 s bound 6.39 (OFF 6.04), with no incumbent in either arm on this run.
+elf, tanksize, ex1221, ex1225, ex1226 and nvs08 still certify on the kernel.
+
+**Panel rerun** (same command, 117 instances): 0 problems, certified 72 -> 72, 212
+feasibility checks, no incumbent lost or gained, wall ON/OFF 0.924 over the 72 rows
+certified in both arms (sd of the log ratio 0.275). ex1221, ex1225, ex1226 and nvs08
+are faster, as before. Bounds differ on six uncertified rows. On nvs05, prob07 and
+ex8_5_4 the sign flips between runs (noise). chenery's 20 s bound is looser ON in all
+three runs (-1189.6 against -1177.8), but ON certifies it at 60 s and OFF does not.
+heatexch_spec2 and casctanks have tighter bounds ON. **Graduated default ON**; `=0`
+restores the #2142 producer and the old seed routing.
+
+**Merged with the parallel #2421 branch (2026-12-04).** A second session solved the
+same issue on `claude/great-rubin-vqfkv5`, with the same flag name. Head-to-head on
+the 117 instances (20 s, both branches at defaults): the same 57 corpus instances
+certified, theirs faster (wall ratio 0.844, sd 0.52) because more models reach the
+kernel (st_e36 9.8 -> 1.95 s, nvs01 3.8 -> 0.44 s). On the open-box list, elf
+certified only here (#2422's clamp cover) and ortez only there. The merge keeps
+their pieces of the overlap: `UniTerm` over any affine form, tangent placeholders,
+and the log-space band decided on the real box instead of omitted. Dropped from this
+section's change: the aux-base `AffinePow`, the 4-slot `_emit_1d` padding, and the
+band omission. Kept: `AffineAbs`, the integer-no-seed decline, and #2422. An earlier
+reading had demo7 certified only on their branch. That was retracted: demo7
+certifies on both when the machine is idle and on neither under load; see the
+section on the demo7 load cliff.
+
+The merged tree, on the same 117 instances (20 s, jobs 2, against both branches
+interleaved): corpus certified 57 / 57 / 57 (merged / theirs / this section's
+branch), the open-box list 17 / 15 / 15 (the merged tree has elf, ortez and
+chenery). No errors, no infeasible incumbents.
+
+### 123.3 The demo7 load cliff: a root probe that times out drops the relaxer (2026-12-04)
+
+**Symptom.** demo7 (MINLPLib, `time_limit=20`) certifies in 3 nodes on an idle
+machine and stays at bound -5.3e6 after ~400 nodes under load (load average 6 on 4
+cores). Both #2421 branches show it, so it is not a merge artifact.
+
+**Root cause, measured.** On the Python spatial path the root McCormick probe
+decides whether `_mc_lp_relaxer` is the bound source for the whole solve. Its grant
+is `max(0.1 * time_limit, 2 s)`. Idle, the probe takes 0.27 s and returns
+lb -1589354. Under load it takes 2.2-2.7 s, returns `uncertified` with
+`lower_bound=None` (bound verification declines once the grant is spent), and
+`_probe_useful` is False, so `_mc_mode = "none"` and the tree runs on interval
+bounds. A probe that ran out of time was treated the same as one that proved the
+relaxer useless. `RAYON_NUM_THREADS=1` makes no difference.
+
+**Falsified on the way.**
+- *Box repair.* Projecting incumbent and probe points into the variable box before
+  the probe fired 124 times on demo7 and changed nothing. Reverted.
+- *Retry the probe with a second grant.* Lost the incumbent in 2 of 3 runs at
+  load 6 (the retry eats the time the heuristics needed). Dropped.
+
+**Fix.** `DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT` (default ON, `solver.py`
+`_root_probe_keep_on_timeout_enabled`, counter `ROOT_PROBE_TIMEOUT_STATS`): a probe
+that returns no bound, is not `infeasible`, and used at least its whole grant keeps
+the relaxer. The relaxer still only ever supplies verified bounds per node; the flag
+changes which bound source runs, never what a bound means. `=0` restores the drop.
+Test: `test_root_probe_keep_on_timeout.py` forces a timed-out probe on haverly (ON:
+relaxer kept, optimal -400; `=0`: dropped after one call).
+
+**demo7 at 20 s.** Load 6: ON certifies 2 of 3 (the third ends at bound
+-1589042.45, no incumbent), `=0` certifies 0 of 3. Load 3: both arms certify in all
+runs; ON was slower in runs with a fixed arm order, which reads as order noise.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT`,
+117 instances, 20 s, jobs 3, interleaved): 0 problems, certified 73 -> 74 (chenery
+gained), none lost, 206 incumbent feasibility checks, no incumbent lost or gained,
+wall ON/OFF 0.983 (sd of the log ratio 0.185). Bound drift on casctanks and chenery
+was checked directly: the counter shows the flag did not fire on either, and the
+`=0` arm swings by the same amount across runs, so it is spread. **Graduated default
+ON** (measurably helpful under load, cert-clean).
+
+**Boundary notes, no change made.**
+- chenery at 20 s sits on the clamp cover's half-budget boundary: the kernel needs
+  about 9.3 s of its ~9.6 s, so it certifies or not by run.
+- heatexch_spec3 at 20 s found an incumbent in about half the runs on the pre-merge
+  branch. On the merged tree it found none in 5 runs at load below 2, under the old
+  decline (2 runs) and the trial below (3 runs), with the same bound (44217.18) in
+  every run. The pre-merge "2 of 2 with the decline, 0 of 2 without" does not carry
+  over to the merged tree.
+
+### 123.4 The unseeded-integer decline becomes a capped kernel trial (2026-12-04)
+
+**Merge check that caught it.** The other #2421 session sent its 226-instance
+cross-run (its branch 21ea7c0 against this one before the merge, 30 s): 148 against
+143 certified, with seven instances only on its side. Five of them (ex8_1_7, ex8_4_4,
+hhfair, himmel16, kall_congruentcircles_c63) certify on the merged tree at 30 s.
+batch_nc and batch0812_nc did not: no incumbent, Python tree route. Run interleaved
+at load ~1, its tree certified batch_nc on the kernel in 3.5 s (twice) while the
+merged tree reached the 30 s limit with bound 166224 (twice).
+
+**Cause.** The integer-no-seed decline (section 123.2) sent both to the Python tree:
+their seed finds no verified point either, but the kernel finds its own incumbent.
+Patching `_kernel_seed_gate_enabled` to False: batch_nc optimal on the kernel in
+3.0 s. The decline assumed that a failed seed meant the kernel would also fail. That
+held only for casctanks.
+
+**Fix.** Under the same flag, an integer model with no verified seed runs the kernel
+with half of what remains and without the #844/#917 reserve extensions. The result
+is kept if it certifies or has an incumbent. Otherwise it is discarded and the Python
+tree runs on the other half. Counter `KERNEL_SEED_GATE_STATS` (`trial`, `trial_kept`,
+`declined`). Tests: `test_2421_kernel_real_powers.py` (seed patched to fail on
+ex1221: kernel kept; the same with the kernel's incumbent stripped: Python tree,
+trial grant <= half). Both fail on the old rule.
+
+**Measured on the merged tree, load ~1.**
+
+| instance | limit | old decline | trial |
+|---|---|---|---|
+| batch_nc | 30 s | no incumbent, Python tree | optimal 3.1 s, kernel |
+| batch0812_nc | 30 s | no incumbent, Python tree | optimal 10.3 s, kernel |
+| casctanks | 60 s | no incumbent, bound -90.18 | no incumbent, bound -90.18 |
+| casctanks | 20 s | - | no incumbent, bound 6.39 |
+| heatexch_spec3 | 20 s | no incumbent, bound 44217.18 (2/2) | the same (3/3) |
+
+The gate fires only on integer models whose seed fails. On the 117- and 226-instance
+lists that is these four, so no wider panel was run for this change.
+
+**Retraction.** Section 123.2's "casctanks ON then matches OFF: 9.2076 at 60 s" was
+measured on the pre-merge branch. On the merged tree casctanks finds no incumbent
+at 60 s under either rule (table above).
+
+### 123.5 The aux-bound declines: a wide floor is admitted; poles inside the box are not (2026-12-04)
+
+**Question.** Of the 51-instance open-box list, 14 were declined by the producer's
+two aux-bound checks: no valid objective bound (9) or a lifted column with an
+infinite bound on the clamped box (5).
+
+**Entry experiment** (probe on `_Builder.new_aux`, recording each aux created with
+an infinite bound and the node that made it, on the clamped box):
+- 5 instances had **no** infinite aux. ex4_1_5, ex8_1_4, ex8_1_5, mhw4d and nvs16
+  were refused by the #248 garbage-floor cap: the clamp at +-1e3 makes `x**4` and
+  `x**6` aux ranges reach 1e12-1e18, so the finite floor is below -1e10. With the
+  cap removed in the producer builds, 4 of the 5 are admitted (mhw4d declines
+  elsewhere).
+- 9 had infinite aux from a **pole inside the box**: `x * y**-1` and `r**-1` (ex8_4_5,
+  ex8_4_6, ex8_6_1, wager, wallfix), `log` and products of them (like), `sqrt`
+  (shiporig), a ratio (ex8_5_3, ex8_5_4). ex8_4_5 and ex8_4_6 are closed boxes
+  (`no_open_side`): e.g. `0.01 + 0.1*x14 + x15` spans 0 on x14, x15 in [-0.29, 0.29].
+  The clamp cannot help; the box contains the singularity. Of these, ex8_5_3,
+  ex8_5_4, wallfix and wager also carry ratio terms and shiporig and wager
+  trilinear ones, which the kernel declines separately.
+
+**Fix for the first group.** `uniform_relax` records the refusal reason
+(`_objective_bound_refusal`: `free_cost`, `inf_floor`, `garbage_floor`), and under
+`DISCOPT_KERNEL_WIDE_FLOOR` the producer accepts `garbage_floor` only. A free cost
+column or a -inf floor still declines.
+
+**Measured.** Build-only scan of 472 instances (the in-repo corpus and 398 MINLPLib
+instances), 214 of which reach the producer: 5 newly admitted, none lost. The open-box
+three then reach the clamp cover and stop at `slab_unprovable`: outside the clamp,
+`-2.1*x**4` and `x*y` have no finite LP floor, so ex8_1_5 is unchanged (ex4_1_5 and
+ex8_1_4 already certify on the Python tree). The gain is on closed boxes. Panel
+(`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_WIDE_FLOOR`, 118 instances, 20 s,
+jobs 2, load 3-11): certified 75 -> 75, 209 feasibility checks, route changed only on
+ex4_1_2 (3.45 -> 1.43 s) and nvs16 (0.89 -> 0.41 s), same optima; SGM(wall+1) over
+the 74 rows certified in both arms 0.991 (sd 0.118). The panel's one flagged row was
+chenery `certification lost ON` at load 11.8: the flag never fires on chenery, and
+both arms certify it at load 2 (2 runs each). **Graduated default ON.**
+
+**The pole group is not fixed.** The kernel needs a finite bound on every lifted
+column at the root. The Python tree instead carries a free aux column with its rows
+dropped until branching makes the operand sign-definite. Giving the kernel the same
+(an aux bound recomputed per node, vacuous rows while the operand box contains the
+pole, branching on the operand's columns) is the general fix. All five instances
+checked are uncertified on the Python tree at 60 s (ex8_4_5 bound 4.8e-5 against
+3.07e-4; ex8_4_6 0 against 1.1e-3; ex8_6_1 -45 against -28.4; like and mhw4d no
+bound), so the class has room to gain, but no experiment yet shows that the kernel
+would close those gaps. (Built in section 123.7: ex8_4_5 now certifies; the others are blocked elsewhere.)
+
+### 123.6 Trilinear products reach the native kernel; no target changes route yet (2026-12-04)
+
+**Hypothesis.** The producer's trilinear decline (`rel.trilinear_map` in
+`spatial_producer._attempt`) is the only thing keeping ex7_3_1, ex7_3_4 and mathopt3
+(1-2 trilinear terms each) off the kernel, and the kernel needs a new term for them.
+
+**What the code says.** The cold build has no trilinear envelope. `_fold_product`
+lowers `x*y*z` to `t = x*y` (an intermediate aux) and `w = t*z`, two
+`_emit_mccormick` calls, and each records a `bilinear_linform_specs` entry; the RLT
+cube lift (`_lift_pair`) does the same. Both products are `BlfTerm`s the kernel
+already regenerates per box, with `t`'s enclosure from its propagation.
+`trilinear_map` is metadata for the Python tree's OBBT and separators (the
+multilinear separator's arity cap of 4 means it never fires on a trilinear term).
+The `DISCOPT_TRILINEAR=meyer|exact` tuning fields have no reader. So the second half
+of the hypothesis is false: no new `EnvTerm` is needed.
+
+**Entry experiment** (`tri_scan.py` and `entry_probe.py`, scratch). Scan: of the
+in-repo corpus and 445 MINLPLib instances <= 300 vars/cons with a nonlinear function,
+29 record a trilinear product and no higher-arity one (at the declared box, open
+sides clamped as in #2422). The producer ran at the box the solver hands it (captured
+in a 3 s solve), with the decline as shipped and with `trilinear_map` emptied. 6 go
+from decline to admit: ex7_3_1, ex7_3_4, ex8_4_8_bnd, kport40, transswitch0009p and
+transswitch0014p. In each, every trilinear output is a `BlfTerm` output. mathopt3
+still declines: its `sin`/`cos` over x in [-1000, 1000] has no single curvature and
+no `UniTerm`, which is separate work.
+
+**Change.** `DISCOPT_KERNEL_TRILINEAR`: under it the decline is lifted, and each
+trilinear output must be a claimed `BlfTerm` output in both builds, or the model
+declines. Every other row of the lowering is still checked box-independent with the
+fixed rows. Rust fixtures: the kernel's 8 rows for `min x*y*z + x` equal the build's
+`_A_ub`/`_b_ub` exactly. 80,000 row-vs-true-point checks over 200 sub-boxes found none
+cut, with `t`'s box either propagated or left at the root. Python: the kernel root LP
+equals the cold-build LP, and on `max xyz s.t. x + 2y + z <= 4` the kernel and the
+Python tree certify -32/27.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_TRILINEAR`, 20 s, 2 jobs,
+97 instances: the corpus plus the 29, load 9-11 from a concurrent session): 0 problems,
+169 incumbent feasibility checks, certified 60 -> 61 (cvxnonsep_nsig30, no trilinear
+term: run-to-run), none lost, SGM(wall+1) 0.995, total wall 875 -> 872 s. Rerun of 20
+instances x 2 reps at load ~1 (the targets plus the rows in flight while a test
+briefly swapped the producer file): 0 problems, 68 checks, 20 = 20 certified, SGM
+0.988.
+
+**Why no route changes at 20 s.** The solver traced at its own box, flag ON:
+
+| instance | producer | outcome |
+|---|---|---|
+| ex7_3_1 | admit (clamped open box) | kernel certifies the clamp; a slab floor is below its bound, so the run is discarded (`bound_below_slab`); its incumbent is handed on: 1.1 -> 0.7 / 0.8 s |
+| ex7_3_4 | admit (clamped open box) | slab floor unprovable (`slab_unprovable`); Python tree, same bound |
+| kport40 | admit | unseeded-integer kernel trial finds no incumbent, discarded (`KERNEL_SEED_GATE_STATS` trial 1, declined 1) |
+| ex8_4_8_bnd | decline | a `BlfTerm` claims != 4 rows (the #861 rule) at the presolved box |
+| transswitch0009p/0014p | decline | probe and real builds differ in shape |
+| mathopt3 | decline | `sin`/`cos` over a multi-period box |
+
+**Verdict.** Cert-clean and neutral. Graduated default ON under bar 2(b) as a
+prerequisite: no kernel route for a trilinear model exists without it, and each row
+above names the follow-up that would use it (the slab cover's acceptance on ex7_3_1,
+the seed trial on kport40). `=0` restores the decline. Not pursued here, for the next
+session: `multilinear_map` (arity >= 4) is lowered by the same `_fold_product` chain,
+so its decline is likely metadata too (bchoco06-08, nvs09, hmittelman, ex7_3_6,
+autocorr_*, hadamard_* record one). That needs its own entry check.
+
+### 123.7 Lifted columns at a pole reach the native kernel; ex8_4_5 certifies (2026-12-04)
+
+**Question.** Section 123.5 left the pole group: the producer declines a model with
+a lifted column whose real-box bound is infinite because its operand box holds a pole.
+Can the kernel do what the Python tree does (an open aux, no rows while the operand box
+holds the pole, rows once branching moves it off)?
+
+**Entry experiment.** On ex8_4_5 with the denominators pinned positive (a sub-box,
+col3 >= 0.1), the kernel certified in 2.3 s against 14.2 s on the Python tree, so the
+kernel closes the gap once the rows exist. With a first version of the flag on the
+full box, ex8_4_5 was admitted (16 sentinel columns) and certified on the kernel in
+5.2 s (bound 3.06486e-4 <= bestdual 3.074847e-4); flag off it was uncertified at
+60 s, bound 5.77e-5.
+
+**Implementation** (`DISCOPT_KERNEL_POLE_AUX`):
+- `uniform_relax`: under `keep_pole_shape`, an `_emit_1d` atom whose operand box
+  holds a pole emits no row but holds its 4 slots (`_Builder.hold_pole_slots`), and the
+  caller records it as a `UniTerm` (`held_pole_at`), so the probe and real builds keep
+  one row shape and the kernel owns the atom. A curvature-free box is held only at a
+  real pole (`t**p`, `p < 0`, over a base straddling 0: `_emit_1d(pole=)`, passed by
+  `_build_power` and `_factor_value`) or an open base. `log`/`sqrt` whose operand
+  crosses the domain edge hold and record in `_build_call`.
+- `spatial_producer`: such a column is admitted when it is a claimed term output and
+  every real-box row is finite; it carries the `1e20` sentinel. `_uni_root_ok` admits
+  a root base that reaches the pole or the domain edge.
+- `spatial_kernel.rs` `assemble_lp_rows`: `open_box` reads `|v| >= 1e20` as an infinite
+  bound before the envelope generators run. Without it, a McCormick row over a
+  sentinel factor has finite-looking coefficients (the CLAUDE.md `INF` trap): the
+  Rust test `sentinel_factor_builds_no_mccormick_row` builds 4 such rows on the old
+  code. `univariate_form_rows` already emits nothing at a non-finite endpoint or an
+  undefined curvature.
+
+**Three defects found on the way and fixed.** The first two before the panel:
+1. An odd power over a straddling base held 4 slots and then took its two-piece hull
+   (2 rows + 2 placeholders): 8 slots per atom, ex8_6_1 real build 1350 rows against
+   the probe's 1170. The hold now fires only at a pole.
+2. The first hold fired on *any* curvature-free box (a straddling `sin`, a fractional
+   power below 0). It recorded the atom, and the root check then declined it, where
+   the legacy build left a bounded interval floor: deb10, ex14_1_4, mathopt4 and prob10
+   lost admission in the first scan. Restricting the hold to a real pole or an open
+   base restored all four.
+3. After the panel, with the default ON, smoke's
+   `test_negative_power_of_lifted_sum_solves` (`(x + y)**-0.5 <= z`, optimum next to
+   the pole) hit `node_limit` at 100,000 nodes, bound 0.987 against 1. The Rust aux
+   enclosure `affine_pow_aux_bounds` returned `(-inf, inf)` for any negative power of
+   a base box holding 0, so a node box at the corner left `w` unbounded below at every
+   depth and was never pruned. It now gives the one-sided enclosure
+   (`neg_pow_pole_bounds`: `[t_hi**p, +inf)` on `[0, t_hi]`, the `_neg_pow_touching_zero`
+   rule, and for a non-integer `p` over any box reaching `t <= 0`, since `t**p` is real
+   only for `t > 0`): 0.37 s, optimal. Rust test
+   `neg_pow_pole_bounds_contain_every_true_point` (over 10,000 true points on 36 boxes).
+   The change reaches only pole-admitted models (a straddling negative power declined
+   at the root before), so the panel was re-run on the 8 newly admitted instances x 2
+   reps: 0 problem rows, 32 feasibility checks, certified 6 -> 8 (ex8_4_5 both reps),
+   none lost, the same rows as before.
+
+**Measured.** Build-only scan, 484 instances (the in-repo corpus and MINLPLib), 233
+reach the producer: 8 newly admitted (ex1224, nvs09, st_e29, ex8_4_5, ex8_4_6;
+ex8_6_1, least, shiporig on the clamped open box), 0 lost. Panel
+(`flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_POLE_AUX`, in-repo corpus plus the
+8, 79 instances x 2 reps, 20 s, jobs 2, load 2.7-6.7): 0 problem rows, 284 incumbent
+feasibility checks, certified 114 -> 116, none lost.
+
+| instance | ON vs OFF (both reps) |
+|---|---|
+| ex8_4_5 | certifies on the kernel, 4.9 s; OFF uncertified at 20 s (bound 1.4e-5) |
+| ex8_4_6 | kernel, bound stays at 0 (OFF 0); uncertified both arms |
+| ex8_6_1 | clamped spec builds, but the #2422 slab cover cannot accept: the slab floor can never beat the root floor (-45, the sum of the pair-energy minima). Python tree, unchanged |
+| least, shiporig | admitted at build, unchanged at 20 s |
+| nvs09 | kernel, 1 node, 10.4 s against 5.6 s: 9.7 s is the kernel seed's sub-NLP integer enumeration (431 sub-NLPs) |
+| ex1224, st_e29 | kernel, 1.5-2.0 s against 0.8-1.0 s, the same seed cost |
+
+SGM(wall+1) over the 114 rows certified in both arms 1.019 (sd 0.104); total wall
+1065 -> 1044 s. **Graduated default ON** (measurably helpful: a certificate gained on
+both reps, no certificate lost, no broad regression). `=0` restores the decline.
+
+**Not fixed here.** like, ex8_5_3 and ex8_5_4 decline at `_bound_usable`: the cost
+sits on a pole aux (`free_cost` refusal), so the root LP may be unbounded; admitting
+that needs the kernel to treat an unbounded node LP as bound `-inf` and branch, which
+is its own soundness question. wallfix still declines (section 123.5 names its ratio
+terms; not re-traced here). The seed cost on nvs09/ex1224/st_e29 is the kernel seed's
+bracket enumeration over the free integers (`_native_kernel_seed_candidates`): on
+nvs09 it runs 431 sub-NLPs (9.7 s) before a kernel solve that closes at the root in
+0.01 s. Why it does not stop sooner is not yet traced; it applies to any integer
+model on the kernel route, not only to pole models.
+
+### 123.8 The rest of #2421's probe/real declines: nine admission flags; #2422 closes on its slab measurement (2026-12-05)
+
+**Question.** Section 123.7 left #2421's tail: models whose probe and real builds differ
+in row shape for reasons other than a pole column. What does each need, and what does
+the clamp-and-slab cover (section 123.1) leave of #2422?
+
+**Attribution.** Each of #2421's 84 instances was traced to the first row whose probe
+and real builds differ (`rowdiff`/`shapediff`, a 30 s capture for the 8 whose root probe
+needs it). Every reachable instance falls into one of these classes. Each class has its
+own flag, so each admission can be attributed (`test_2421_kernel_admission_flags.py`
+turns them on one at a time):
+
+| flag | class | mechanism | probe |
+|---|---|---|---|
+| `DISCOPT_KERNEL_RATIO` | a quotient of originals (`ratio_map`) | the cold build already lowers it to `y**-1` (a `UniTerm`/`AffinePow`) and a McCormick `BlfTerm`; the decline treated metadata as a row. Each registered output must be a claimed `BlfTerm` output in both builds | wallfix |
+| `DISCOPT_KERNEL_XLOGX` | `x*log(x)` (entropy) | new kernel atom `Univariate::XLogX` (code 9): convex, secant and tangents per box; the call builder records the presolved `entropy` node too | ex8_5_3 |
+| `DISCOPT_KERNEL_POLE_COST` | objective cost on a pole column (`free_cost`/`inf_floor` refusal) | the root LP may be unbounded; the tree already reads an unbounded node LP as `Undecided` and branches (`verdict_for`), and node propagation bounds the column once the operand leaves the pole | ex8_5_3 |
+| `DISCOPT_KERNEL_BLF_ROWS` | a model row over exactly a product's support (#861) | claim the 4 rows `_emit_mccormick` appended (`blf_emit_rows`), not every row on the support; the rest stay fixed rows and pass the box-independence check | contvar |
+| `DISCOPT_KERNEL_BLF_HOLD` | a McCormick row over an open factor bound; a monomial payload past `_BIG` | the build holds the slot (`blf_held_rows`); the kernel's `BlfTerm` emits nothing over an open bound (`open_box`), and `monomial_rows_dropping_big` drops what the cold build drops | heatexch_gen1/2, ex8_1_3 |
+| `DISCOPT_KERNEL_EXP_RANGE` | `exp` base past `t = 40` | the cap was a margin on the `_BIG` row drop, which the kernel applies per row; the admission test is now `|c| exp(t_hi) < 1e18` | contvar |
+| `DISCOPT_KERNEL_CURV_HOLD` | `sin`/`cos` over more than one curvature region | hold the 4 slots and record the `UniTerm`; the kernel emits no row until branching narrows the operand | mhw4d, ex8_1_2 |
+| `DISCOPT_KERNEL_ABS_FORM` | `|t|` of a multi-column affine form | new atom `Univariate::Abs` (code 10): the two tangents are box-independent fixed rows; the kernel regenerates the secant | primary |
+| `DISCOPT_VAR_POWER_ODD_HULL` | `x**n` (odd `n >= 3`) over a box straddling 0, reached through `_relax_var_power` | the two-piece hull `_build_power` already gives `x**3` written as a power; before, the same monomial got only the interval floor by this path (ex8_1_3: 18 atoms). Bound-changing: on `x**3*y`, `x in [-2, 1.5]`, floor -16.0 -> -10.5625 (true minimum -9.75) | ex8_1_3 |
+
+**A tenth flag, retired.** `DISCOPT_KERNEL_LIFT_ATOMS` claimed an atom the default build
+lifts to an exact convex OA aux (`lift_certified_cols`, `sqrt` of a sum of squares) as a
+plain `UniTerm`. The kernel's secant/tangent rows are looser than the lift: on the
+10-flag panel tspn05 lost its certificate on both reps (OFF optimal, 21 nodes, 2.1 s;
+ON `time_limit` at 20 s, 23,436 nodes, bound 191.089 vs 191.255). **Retraction:** an
+earlier note in this work said tspn05/tspn08 were unaffected by this flag; that was
+measured before `DISCOPT_KERNEL_BLF_ROWS` let tspn05 reach the check, and it is wrong
+with both on. The flag and its code were deleted (bar 1, a certification loss); the
+decline stands. The instances it admitted (nvs05, nvs22, eq6_1, ex8_6_2, maxmin, the tspn family, contvar's clamped box) need a
+kernel term for the convex lift itself, not the generic atom (built for the norms in section 123.9).
+
+**A defect found on the panel and fixed.** With `CURV_HOLD`, ex8_1_2 hit the 100,000-node
+limit at bound -1.553 (OFF: optimal, -1.07093). The `cos` term was
+held while its operand box spans more than one curvature region, so the kernel emitted no row for it and its aux kept the `[-1, 1]` enclosure; the branching rules scored the term by its gap at the LP point and kept splitting other columns, never the operand that would give the term rows. `spatial_tree.rs` `uni_branch_gap` now scores a `Sin`/`Cos`
+`UniTerm` with no curvature on the node box as an infinite gap, so its operand is split
+first (both in the legacy rule and in `spatial_score_pick`). ex8_1_2 with the flag:
+optimal, -1.07086, bound -1.07096, 2,065 nodes, 0.6 s.
+
+**A second defect, found by smoke after graduation, and fixed.** #2192's reproducer
+(`k ((x - 1)**2 / (k (1 + x**2))) + 0.5 x`, `k = 2**-1000`) hit `node_limit` at
+100,000 nodes, bound -1.5 vs optimum 0.1, under `BLF_HOLD`. The aux `1/(k (1 + x**2))`
+is >= 1.07e300 on every box: finite, but past the `1e20` sentinel, so the kernel reads
+it as open at every node, no envelope over it ever forms, and branching cannot change
+that. The producer now declines a spec with a column whose whole interval lies past the
+sentinel (`global_lo >= 1e20` or `global_hi <= -1e20`); a wide interval that only reaches
+past it (`x**8` over `[-1e3, 1e3]`) still admits, since branching narrows it. The
+reproducer certifies 0.1 in 3 nodes on the Python tree again
+(`test_a_column_wholly_past_the_sentinel_declines`). The other five smoke failures were
+the opt-out arms of earlier tests that a new flag now also admits by a second route; each
+now pins that flag off too: nvs14 (`BLF_HOLD`, 3 -> 1 node, same certified objective),
+the straddling odd power with `ODD_POW_HULL=0` (`BLF_HOLD` holds the hull's slots; 16
+box/exponent variants solved on both engines, all agree, bounds valid), `x*y == 2` with
+`BLF_FULL_SUPPORT=0` (`BLF_ROWS`), and two pole-in-box models (`POLE_COST`).
+
+**Build-only scan** (484 instances, the in-repo corpus and MINLPLib, every flag off vs on,
+60 s cap per build, the second run after the retirement and the sentinel decline): 247
+never reach the producer (another route takes them, or the capture times out); of the
+237 that do, 169 are admitted either way, 53 are newly admitted, 15 still decline with
+every flag on, and 0 are lost (admitted with the flags off, declined with them on). A first scan with
+`LIFT_ATOMS` also on admitted 66; the 13 it alone admitted (nvs05, nvs22, eq6_1,
+ex8_6_2, maxmin, contvar on its clamped box, tspn05/08/10/12/15 and two that timed out at
+capture on the second run) went with the retirement.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag <the nine>`, in-repo corpus plus the 55
+admitted instances outside it, 129 instances x 2 reps, 20 s, jobs 3): 0 problem rows, 476 incumbent
+feasibility checks, no certificate lost on any row. Certified rows 154 -> 174:
+
+| instance | OFF (rep 0 / rep 1) | ON |
+|---|---|---|
+| ex6_1_1, ex6_1_3, ex6_2_6, ex6_2_8 | uncertified at 20 s | native kernel, optimal in 1.2-5.4 s |
+| ex8_5_2, ex8_5_5, ex8_5_6 | uncertified at 20 s | native kernel, optimal in 0.9-7.0 s |
+| inscribedsquare01, inscribedsquare02 | uncertified at 20 s | native kernel, optimal in 1.4-6.3 s |
+| ex6_1_4, ex8_5_4 | optimal at 15.0 / 16.6 s on one rep, uncertified on the other | optimal in 0.5-1.7 s |
+| parallel | incumbent 924.2956, bound -57,563 | incumbent 924.3811, bound 924.125, uncertified at 20 s (it certified on the 10-flag run) |
+| ex8_1_2 | optimal, 1.5 / 2.1 s | optimal, 0.6 / 0.9 s (the `uni_branch_gap` fix) |
+| minlphi | optimal, 0.9 / 1.3 s | optimal, 3.6 / 5.1 s (kernel route) |
+
+Over the 154 rows certified in both arms, SGM((ON wall + 1)/(OFF wall + 1)) 0.882
+(sd of the log ratio 0.436); total wall 2407 -> 1895 s; load 0.1-7.4 (4 cores, jobs 3).
+The run was cut by a container restart at row 152; the 106 instances without a second
+repetition were re-run as their own panel, so every instance has 2 rows. heatexch_gen1/2,
+mhw4d and wallfix are open-box models: the producer now builds their clamped spec, and
+the run still ends on the Python tree, so the #2422 slab cover did not accept it (mhw4d:
+none of its 10 slab LPs gives a floor; the others not traced here). contvar is admitted
+on its full box but declines on its clamped one (the `lift_certified_cols` decline, see
+`LIFT_ATOMS` below).
+
+**Graduated default ON**, all nine (bar 1 clean; bar 2 measurably helpful: 9 instances
+gain a certificate on both reps, none lost, no broad slowdown; minlphi is the one slower
+row, 4x on both reps, still certified). Each keeps its `=0` opt-out, which restores the
+decline.
+
+**#2422.** Section 123.1's cover accepts a clamped kernel bound only when every slab's LP
+floor beats it. Measured on the 24 open-box instances the cover still declines (one
+relaxation LP per open side, 339 slab LPs, 20 s each, against the MINLPLib optimum):
+3 pass the slab test (ex9_1_1, ex9_1_5, ex9_1_8; what declines them is elsewhere and
+not traced here), 8 can never (the slab floor is below the optimum, so no single-LP slab
+rule closes them: ex7_3_4, ex7_3_5, ex9_1_2, ex9_2_5, hybriddynamic_fixedcc, prob07,
+water4, waterx), and 13 have at least one slab whose LP gives no floor (unbounded or
+undefined: demo7, ex4_1_5, ex8_1_4, ex8_1_5, ex8_1_3, feedtray2, hybriddynamic_varcc,
+launch, mhw4d, prolog, shiporig, water, waterz). The issue's kill criterion is met: no
+root-bound inference over slabs admits the remainder; what remains needs branching on
+the open sides, which the Python tree already does. #2422 closes on this measurement.
+
+### 123.9 Euclidean norms reach the native kernel; nvs05 and tspn08 certify (2026-12-05)
+
+**Question.** Section 123.8 retired `DISCOPT_KERNEL_LIFT_ATOMS`: it handed the kernel a
+column the default build lifts to an exact convex OA aux as a plain `UniTerm`, and the
+kernel's atom rows were too loose (tspn05 lost its certificate). Six of #2421's
+instances still decline at that check. What do they lift, and can the kernel carry it?
+
+**Attribution.** Every lifted column in nvs05, nvs22, eq6_1, maxmin and the tspn family
+is a Euclidean norm, `sqrt(sum_i c_i L_i**2)` with `c_i > 0`
+(counted over the captured root boxes: eq6_1 28, maxmin 78, tspn05 10, tspn08 28,
+nvs05 1). ex8_6_2 lifts powers of a sum of squares inside `exp` (a Lennard-Jones
+energy), and contvar `log(0.05 / (x y))`: neither is a norm, and both still decline.
+(**Retracted in section 123.10:** ex8_6_2's lifted columns are norms, written
+`(...)**0.5`, which this attribution's `sqrt`-only match missed.)
+
+**Implementation** (`DISCOPT_KERNEL_NORM_OA`):
+- `uniform_relax._norm_forms` records, at a lift-certified `sqrt` node of that shape,
+  the forms `u_i = sqrt(c_i) L_i` (`norm_specs`); the producer admits the column only
+  when that record exists, and passes the forms packed (`norm_spec`).
+- `spatial_kernel.rs` `NormTerm`: per node box, `w >= g . u(x)` for unit directions
+  `g`: the direction of `u` at the box center and at each corner of the box of `u`
+  (`d <= 3`), else `+-e_i`. Each row is valid at every point by Cauchy-Schwarz
+  (`g . u <= ||u||`), so no function value enters it; `g` is shrunk by `1e-12` so
+  `||g|| <= 1` after rounding, and the right-hand side is relaxed by `1e-12 (1 + mag)`
+  over the box. The atom rows stay; these only add. The aux enclosure is the norm of the
+  nearest and farthest points of the box of `u`.
+- The same tangent at the LP point, `g = u(x*)/||u(x*)||`, is separated by the node
+  loop (`NormTerm::separate`, `SpatialTreeConfig::norm_cut_rounds`, 5 rounds, set
+  only when a norm term was admitted), with its slack sized over the spec's global
+  bounds so the cut is valid on every box (cuts reach dual proofs).
+- Rust test `norm_rows_and_bounds_contain_every_true_point` (over 100,000 row checks at
+  true points on random 2-D and 5-D boxes); Python tests in
+  `test_2421_kernel_admission_flags.py` (`_norm` admission, the packing, nvs05
+  certifying on the kernel).
+
+**Measured.** Build-only scan, 484 instances, only this flag toggled: 8 newly admitted
+(nvs05, nvs22, eq6_1, maxmin, tspn05/08/10/15), 0 lost. Without the LP-point cuts (box
+rows only), panel on those plus tspn12, 2 reps, 20 s: certified rows 4 -> 6 (nvs05),
+tspn08 bound 260.9 -> 289.5. With them (the shipped version), same panel, load 0.9-5.3:
+0 problem rows, 36 incumbent feasibility checks, certified rows 4 -> 8, none lost.
+
+| instance | OFF (Python tree) | ON (kernel) |
+|---|---|---|
+| nvs05 | uncertified at 20 s, bound 4.32 / 4.80 | optimal, 6.5 / 7.0 s |
+| tspn08 | uncertified, bound 260.86 | optimal, 5.6 s |
+| tspn05 | optimal, 3.1 / 2.8 s | optimal, 0.9 / 0.8 s |
+| nvs22 | optimal, 10.7 / 11.2 s | optimal, 2.0 / 2.5 s |
+| tspn10 | uncertified, bound 165.12 | uncertified, bound 219.9 / 221.1 |
+| tspn12 | uncertified, bound 199.38 | uncertified, bound 214.4 / 216.0 |
+| maxmin | uncertified, bound -1.04 / -1.01 | uncertified, bound -0.908 / -0.915 |
+| eq6_1 | uncertified, bound -0.497 | uncertified, bound -48.5 / -47.0 (incumbent 797.11 both) |
+| tspn15 | uncertified, bound 254.03, incumbent 327.14 | uncertified, bound 253.85, incumbent 334.29 (2 kernel nodes in 20 s) |
+
+**Graduated default ON** (bar 1 clean; bar 2 measurably helpful: two certificates
+gained on both reps, two certified instances 3-5x faster, three bounds tighter). Two
+instances are worse and are recorded, not hidden: eq6_1's bound, which is not the
+norms (with or without the LP-point cuts it stays near -48; the uniform relaxation's
+root LP on its box is -2757.6 with or without the separable floor and the lift rows, so
+the Python tree's -0.497 comes from its OA separation of the other lifted nodes, the
+convex quadratics and the `-sqrt` sums, which the kernel does not separate), and
+tspn15, where the kernel completes 2 nodes in 20 s (not traced). `=0` restores the
+decline.
+
+**Not done here.** ex8_6_2 and contvar still decline at the lift check: their lifted
+nodes are not norms, and the kernel has no general convex-composite term (it would need
+value and gradient of an arbitrary expression per cut).
+
+### 123.10 ex8_6_2's distances are norms; contvar's convex monomial stays declined (2026-12-05)
+
+**Question.** After section 123.9, two of #2421's 84 instances still decline at the
+lift check: ex8_6_2 and contvar. What do their lifted columns hold?
+
+**Attribution** (the declined `UniTerm`, its lifted node, on the captured root box):
+- ex8_6_2: 45 lifted columns, each a pairwise distance
+  `((x_i - x_j)**2 + (y_i - y_j)**2 + (z_i - z_j)**2)**0.5`. That is a Euclidean norm.
+  Section 123.9 called it "not a norm" because `_norm_forms` matched only a `sqrt`
+  call; the canonical tree keeps `**0.5` as a `pow` node. Retracted there.
+- contvar: column 473, `log(0.15 w)` with `w = 1/(x93 x94)`. This equals
+  `log 0.15 - ln x93 - ln x94`, convex on the positive box. The inner `1/(x y)` columns
+  (448, 474) are lift-certified too, but they are not `UniTerm` outputs.
+
+**ex8_6_2: the norm match accepts `(...)**0.5`** (`uniform_relax._norm_forms`). This is
+under the graduated `DISCOPT_KERNEL_NORM_OA`; the `NormTerm` is unchanged. Build-only
+scan, 484 instances, `NORM_OA` off vs on with the extension: newly admitted, the 8 of
+section 123.9 plus ex8_6_2 and tspn12 (tspn12 was in section 123.9's panel; it did
+not reach the producer in that scan), 0 lost. Panel (`--flag DISCOPT_KERNEL_NORM_OA
+--only ex8_6_2`, 2 reps, 20 s): 0 problem rows, 4 incumbent feasibility checks.
+Neither arm certifies. The bound goes from -451.92 (Python tree) to -426.19 / -424.93
+(kernel), with the same incumbent -31.8886 (MINLPLib best, dual bound -45). At 60 s:
+-451.92 -> -418.11. Test: `_norm_half` in `test_2421_kernel_admission_flags.py`.
+
+**contvar: a convex-monomial kernel term, built, measured, retired.**
+`DISCOPT_KERNEL_MONO_OA` gave the kernel a `MonoTerm`. It held `w = c prod x_j**e_j`
+(every `e_j < 0`), or with a log flag `log c + sum e_j ln x_j`. Its rows were tangent
+planes of the joint function at the box center and corners, plus the tangent at the LP
+point separated by the node loop. Each row is valid at every positive point.
+The Rust test (rows, aux bounds and global cuts at true points, both forms, 1 to 5
+factors) passed. Build-only scan, 484 instances, this flag alone: contvar newly
+admitted, nothing else changed, 0 lost.
+
+Panel (`--only contvar`, 2 reps, 20 s): 0 problem rows, neither arm certifies. The
+bound fell from 171,259.7 (Python tree) to 98,924.5 (kernel) on both reps.
+At 60 s the kernel's incumbent was 813,745.1 against the Python tree's 809,149.8 (the
+MINLPLib optimum). The kernel spends about 2.4 s per node on contvar. Its bound moved
+between 98,924.5 and 170,413.0 with the separation round count (0, 1, 2, 5 at 20 s
+and 60 s) and never reached the Python tree's. The Python tree's root bound comes from
+its OA of the other lifted nodes, which the kernel does not separate (the same gap as
+eq6_1 in section 123.9).
+
+**Retired** (section 5: measurably harmful on the one instance it admits). The flag
+and the implementation (Rust `MonoTerm`, its binding, the Python recording and the
+producer admission) were deleted in the same PR that introduced them, so they never
+reached `main`. contvar's decline stands as the measured outcome: on this kernel the
+Python tree is the better route for it.
+
+**#2421 tally.** Of the 84 instances, 83 are now admitted by flags that graduated
+(sections 123.7-123.10: 82 before this section, plus ex8_6_2). contvar declines because a
+kernel term was built for its class and measured worse (above). The issue's plan
+(diagnose every row difference, fix by emitter class) is complete.
+
+### 123.11 Merging #2420: one `UniTerm`, and held atoms ranked by gap (2026-12-05)
+
+**What merged.** #2420 (on `main`) and #2421 (this branch) each built a native-kernel
+`UniTerm` for univariate atoms of an affine form. The merge keeps #2421's
+(`DISCOPT_KERNEL_LINFORM_UNI`, `uni_meta = [w, atom, p, cst]`), which already took every
+atom #2420 routes except `tanh`, and ports #2420's other pieces onto it:
+- `tanh` as atom 11 (`Univariate::Tanh`; concave for `t >= 0`, convex for `t <= 0`). A
+  box straddling 0 is held like `sin`/`cos` (`keep_curv_shape`, `_uni_root_ok`).
+- The split-through rule (`spatial_tree::branch_through_uni`) as the opt-out
+  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON). On ex8_1_2 it is worth 2065 -> 69
+  nodes (both certified).
+- `DISCOPT_KERNEL_LINFORM_SQUARE` unchanged. It claims a multi-column square before
+  the `UniTerm` loop does, except when the square's rows hold a dropped-tangent
+  placeholder: only the `UniTerm` mirrors that placeholder. Without the exception,
+  ex8_6_2 declined.
+
+`DISCOPT_KERNEL_UNIVARIATE_ATOMS` and `DISCOPT_KERNEL_COMPOSED_ATOMS` were retired as
+entry points, together with #2420's padded row slots, which #2421's placeholder holds
+cover (`flag-retirement-audit.md`).
+
+**Admission, build-only, 129 instances** (in-repo corpus plus the #2421 panel set),
+pre-merge branch against the merge: the same 68 admitted. The spec differs on 8, where
+`blf_square` now holds a squared distance that a `Pow(2)` `UniTerm` held before
+(tspn05-15, eq6_1, st_e36, ex8_6_2).
+
+**mathopt6 did not certify after the merge, and did not on the pre-merge branch
+either** (100,000 nodes, bound -3.442 against -3.30687, incumbent -2.960). `main`
+certified it in 605 nodes on an identically shaped spec. The cause was in the pick, not
+the relaxation. #2421's `uni_branch_gap` returned an infinite gap for a held atom (no
+envelope on its box), so every held atom tied. The tie then went to the first term
+(legacy rule) or the lowest column index (`spatial_score_pick`), whatever its
+violation. Evidence: with `uni_branch_through` on or off, mathopt6's run was
+bit-identical, so the pick never reached a composed atom's argument. Fix: a held atom
+still outranks every unheld one, and held atoms rank among themselves by their finite
+gap (`held_uni_terms_rank_by_their_gap`). This changes branching, not what any node
+proves.
+
+A/B, interleaved, the 47 instances with `UniTerm`s (above, plus ex8_4_4,
+inscribedsquare02 and nvs05), 30 s, 2 reps, infinite-gap rule against gap ranking:
+- 0 problem rows: no bound above the `minlplib.solu` reference, and every certified
+  objective at the reference.
+- Certified runs 68 -> 70 (mathopt6 on both reps: 100,000 -> 709 nodes, 0.4 s).
+- inscribedsquare02: 10,121 -> 6,237 nodes.
+- 31 of 47 instances bit-identical on rep 1. The other 16 are time-limited runs whose
+  node counts and bounds move within their own rep-to-rep spread.
+- Total wall 879.1 -> 856.7 s.
+
+This A/B reads `SolveResult` only. Incumbents were verified independently by the
+panel below, on the merged tree.
+
+Panel `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_UNI_BRANCH_THROUGH` over the
+same 47 instances (20 s, 2 reps, 2 jobs):
+- 0 problem rows;
+- 188 incumbent feasibility checks executed;
+- certified 68 -> 68, none gained or lost;
+- wall 672 s.
+
+At 20 s the split-through rule changes no certificate on this set. Its measured value is
+node count: ex8_1_2 certifies in both arms, in 2065 nodes without it and 69 with it.
+It stays default ON as a documented opt-out.
+
+**#2420's pinned instances on the merge** (60 s each): mathopt5_1 (3 nodes), ex8_4_4
+(399), inscribedsquare02, nvs05 (315), ex8_1_2 (69) and mathopt6 certify on the kernel.
+
+
+### 123.12 The merged head, default configuration, and the post-merge fixes (2026-12-05)
+
+**Default-config cert-clean run on the head (76bc531).** The 129-instance graduation
+panel (§123.1-§123.9) ran before the merge, and the merge added `tanh` rows and changed
+the branching pick. To cover the merged code as it ships, `flag_onoff_corpus_panel.py`
+ran over the same 129 instances with a flag no code reads
+(`--flag DISCOPT_PANEL_DEFAULT_PROBE`), so both arms are the default configuration
+(20 s, 1 rep, 3 jobs, `minlplib.solu` oracle):
+- 0 instances with a problem: no bound above its reference optimum, no certified
+  objective off its reference, 0 errors;
+- 238 incumbent feasibility checks executed;
+- certified 92 in each arm, none gained or lost between the two default runs;
+- wall 658 s.
+
+For comparison, the pre-merge panel's ON arm certified 174 rows over 2 reps (87 per
+rep) on the same 129 instances.
+
+**Post-merge fixes** (each with a regression test that fails before it):
+- *Kernel exit crossover* (`DISCOPT_KERNEL_EXIT_CROSSOVER`, default ON, documented
+  opt-out). The kernel route had no #1043(b) terminal polish. It certified `nlp_001_010`
+  at `y = 3.1415369`, with examiner stationarity 5.6e-05 against a 1e-06 tolerance. It
+  now runs the Python tree's KKT re-solve in the declared box and the weakly-active
+  crossover, adopting a point only when the point verifies against the posed model, is
+  no worse, and does not cross the bound. A/B over 46 kernel instances at 30 s: 0
+  status, certification or objective changes; certified 35 vs 35.
+- *Capped unseeded trial* (review defect 2). A trial that stopped on its time cap
+  uncertified ended the solve at half the budget. Its incumbent now warm-starts the
+  Python tree. On the 73 integer corpus instances at 30 s this fires on none (7
+  trials: 1 certified, 6 found no incumbent).
+- *Clamped rerun* (review defect 3) now forwards the caller's NLP options.
+- *Seed time on two fast-lane tests* (CI shards over the 15 s budget). Measured
+  against main's wheel, interleaved, 2 reps: `log(x) <= -709` took 0.2 s on main (the
+  Python tree) and 15.3 s here, because the kernel now admits it and its seed's 17 NLPs
+  are all locally infeasible (each ~0.7 s, most of it POUNCE's second-opinion ladder);
+  the 600-column `wide_sin` took 12.7 s on main and 13.5 s here, 12 s of it the seed's
+  multistart on both. Fixes: `DISCOPT_KERNEL_PROBE_HOOK` graduated (the probe's
+  verified root incumbent replaces the seed; panel in its audit row), the exit
+  crossover's re-solve runs without the ladder, and the seed's root-bound stop reaches
+  inside the multistart. After: 2.0 s and 3.0 s. `portfol_roundlot`'s OA test timing
+  out at 60 s is not this branch: main took 32.0 / 33.2 s locally vs 32.4 / 31.6 s
+  here, and main's own CI failed the same test (`('feasible', False)`, run
+  47371469917, coverage shard 3).
+
+**A wall cost, not a soundness issue: models no route can bound.** On
+`test_1616_pole_excluded_by_constraints`'s reformer model, neither route finds a
+finite bound. The Python tree stops at its root (1 node, 0.4 s). The kernel, which now
+admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,445
+nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
+The open question for this class is a kernel exit when no node has produced a bound
+after a fixed amount of work, as the Python tree in effect does. Not attempted here.

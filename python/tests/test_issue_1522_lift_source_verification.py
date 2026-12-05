@@ -222,6 +222,8 @@ def _unseeded_solve(monkeypatch, flag: str, max_nodes: int, spatial: str = "0"):
     # spatial branching rule. Since #1970 the scored rule (the default) closes the
     # unseeded kernel on its own (see the last test of this block).
     monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_BRANCHING", spatial)
+    # Unseeded means unseeded: the #2421 probe hook would seed from the root probe.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     return _prob09().solve(deterministic=True, max_nodes=max_nodes)
 
 

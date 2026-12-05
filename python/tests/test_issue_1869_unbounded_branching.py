@@ -54,7 +54,10 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     deprioritising haverly's affine-defined outputs keeps the search off the
     unbounded column, and it certifies -400 in 35 nodes through a complete
     search (``termination == "exhausted"``, bound -400.00000015 <= the oracle).
-    It is pinned off too, so this test still observes the #467 fathom."""
+    It is pinned off too, so this test still observes the #467 fathom. Since #2421 the
+    native kernel takes haverly (certifying -400, bound -400.0063 <= the oracle); the
+    fathom is a Python-tree mechanism, so the solve is pinned to that tree."""
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv(FLAG, "0")
     monkeypatch.setenv("DISCOPT_RLT_STRIP_RETRY", "0")
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")

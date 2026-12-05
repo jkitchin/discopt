@@ -39,9 +39,9 @@ def test_kernel_certifies_the_integral_optimum(monkeypatch, eps, big_m, c):
 
     def trace(**kwargs):
         res = tree(**kwargs)
-        # #1983's root probe is a one-node call with no hooks; only the search
-        # itself prices incumbents through ``incumbent_value``.
-        if "incumbent_value" in kwargs:
+        # #1983's root probe is a one-node call (since #2421's probe hook it also
+        # carries the pricer); only the search itself is kept.
+        if "incumbent_value" in kwargs and kwargs.get("max_nodes") != 1:
             kernel.append(res)
         return res
 

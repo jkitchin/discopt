@@ -21,6 +21,15 @@ from types import SimpleNamespace
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 pytest.importorskip("pounce")
 
 import discopt.modeling as dm  # noqa: E402
@@ -28,14 +37,6 @@ import discopt.solver as S  # noqa: E402
 from discopt._relax import primal_heuristics as PH  # noqa: E402
 
 pytestmark = pytest.mark.smoke
-
-
-@pytest.fixture(autouse=True)
-def _pre_2420_route(monkeypatch):
-    """This file probes the Python spatial tree on small ``exp`` models; since #2420
-    the native kernel takes those, so pin them to the pre-#2420 route."""
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
-
 
 FLAG = "DISCOPT_GDP_LOA_PROPOSER_BOUND"
 INSTALLED = "installed as the root dual bound"

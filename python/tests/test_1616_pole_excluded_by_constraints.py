@@ -86,8 +86,13 @@ def _pole_warnings(caplog):
 
 
 def test_solve_warning_names_the_implied_range_not_a_box_pole(caplog):
+    # Since #2421 (``DISCOPT_KERNEL_POLE_COST``) the native kernel takes this model.
+    # No route bounds it (every leaf touching a face ``n_i = 0`` keeps
+    # ``n_i log(n_i / S)`` open), and the kernel searched to the 30 s limit (27 s,
+    # 51,445 nodes) where the Python tree stops at its root. The warning is the
+    # subject here, so a node budget ends the search deterministically.
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
-        r = _reformer().solve(time_limit=30)
+        r = _reformer().solve(time_limit=30, max_nodes=200)
     assert r.bound is None  # unchanged: the diagnostic changes no bound
     (msg,) = _pole_warnings(caplog)
     assert "linear constraints keep it away from 0" in msg
@@ -105,7 +110,9 @@ def test_genuine_pole_keeps_the_pole_warning(caplog):
 
 def test_the_advised_reformulation_certifies():
     """The advice is measured, not hoped: N with the implied bound certifies."""
-    plain = _reformer().solve(time_limit=30)
+    # ``max_nodes``: the plain model has no bound on any route and the native kernel
+    # (#2421) would search it to the time limit; see the test above.
+    plain = _reformer().solve(time_limit=30, max_nodes=200)
     lifted = _reformer(aux_lb=3.0).solve(time_limit=30)
     assert lifted.status == "optimal" and lifted.gap_certified
     assert lifted.bound <= lifted.objective + 1e-6

@@ -47,11 +47,11 @@ def test_a_seed_that_spends_its_budget_leaves_the_bound_reserve(monkeypatch):
     seen: list[float] = []
     real_seed = S._native_kernel_seed
 
-    def slow_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None):
+    def slow_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None, **kw):
         seen.append(float(outer_deadline))
         while time.perf_counter() < outer_deadline:
             time.sleep(0.01)
-        return real_seed(model, lb, ub, sign, off, n_orig, outer_deadline, source=source)
+        return real_seed(model, lb, ub, sign, off, n_orig, outer_deadline, source=source, **kw)
 
     monkeypatch.setattr(S, "_native_kernel_seed", slow_seed)
     t0 = time.perf_counter()

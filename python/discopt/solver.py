@@ -2346,6 +2346,33 @@ def _root_lp_probe_tight_enabled() -> bool:
 # uses to seed its first incumbent.)
 _NATIVE_SEED_HEURISTIC_S = 12.0
 
+#: #2421: the seed's share of the remaining budget under ``DISCOPT_KERNEL_REAL_POW``
+#: (see :func:`_kernel_seed_gate_enabled`).
+_KERNEL_SEED_BUDGET_FRAC = 0.5
+
+
+def _kernel_seed_gate_enabled() -> bool:
+    """#2421: an unseeded integer model gets a capped kernel trial, then the Python tree.
+
+    When the seed finds no verified feasible point on a model with integer variables,
+    the kernel runs with half of the remaining budget (and none of the #844/#917
+    reserve extensions). If it ends without a certificate and without an incumbent,
+    its result is discarded and the Python tree runs on what is left, with the primal
+    heuristics the kernel route lacks (the root feasibility pump, integer local
+    search). The seed is held to half of the remaining budget too, so that tree has
+    time. Measured: casctanks is the only kernel-route instance of the 117-instance
+    #2421 panel whose seed fails, and on the kernel it ended with no incumbent where
+    the Python tree finds one. The first version declined before the kernel ran; on
+    batch_nc and batch0812_nc the seed fails too, but the kernel finds its own
+    incumbent and certifies (batch_nc 3.0 s on the kernel; no incumbent in 30 s on
+    the Python tree), so the decline waits for the kernel's answer
+    (``performance-plan.md`` section 123.4). Part of ``DISCOPT_KERNEL_REAL_POW``, the
+    flag that sent casctanks to the kernel (``=0`` turns both off).
+    """
+    from discopt._relax.spatial_producer import _real_pow_enabled
+
+    return _real_pow_enabled()
+
 
 def _native_kernel_verify_point(model, x_flat, source=None):
     """Rigorously verify that ``x_flat`` (length ``n_orig``, original-variable order)
@@ -2431,7 +2458,36 @@ def _native_kernel_source_only_failure(model, x_flat, source) -> bool:
     return not verify_point(src_model, x[: int(src_nvars)]).ok
 
 
-def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=None):
+def _kernel_nlp_options(user: Optional[dict], base: dict, cap_s: Optional[float]) -> dict:
+    """NLP options for one kernel-route solve (#2421): ``base``, then the caller's
+    ``ipopt_options`` / ``pounce_options`` over it (an explicit request wins, as in
+    ``primal_heuristics._heuristic_nlp_options`` and the Python tree's node NLPs),
+    then the route's wall-clock cap, which a caller's ``max_wall_time`` can only
+    shorten. The kernel route used to drop the caller's options entirely."""
+    opts = dict(base)
+    if user:
+        opts.update(user)
+    if cap_s is not None:
+        opts["max_wall_time"] = min(float(cap_s), float(opts.get("max_wall_time", math.inf)))
+    return opts
+
+
+def _kernel_heuristic_options(user: Optional[dict]) -> Optional[dict]:
+    """The caller's NLP options for a ``primal_heuristics`` call on the kernel route.
+    Those helpers merge them over their own seed and cap each solve with
+    ``setdefault("max_wall_time", ...)``, so a caller's ``max_wall_time`` is passed
+    only as a shortening of the 3 s per-solve cap they apply."""
+    if not user:
+        return None
+    opts = dict(user)
+    if "max_wall_time" in opts:
+        opts["max_wall_time"] = min(3.0, float(opts["max_wall_time"]))
+    return opts
+
+
+def _native_kernel_repair_point(
+    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None
+):
     """One KKT-accurate local re-solve of the lift from ``x_flat`` (#1522).
 
     Returns ``(x_new, model_objective)`` for a point that verifies on the lift AND on
@@ -2476,11 +2532,10 @@ def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=Non
         fix_ub = np.where(int_mask, x0, fix_ub)
     cl, cu = _infer_constraint_bounds(model, evaluator)
     constraint_bounds = list(zip(cl, cu)) if cl else None
-    opts = pounce_option_defaults()
-    opts.update(pounce_incumbent_options())
-    if budget is not None:
-        opts["max_wall_time"] = float(budget)
-    opts["print_level"] = 0
+    base = pounce_option_defaults()
+    base.update(pounce_incumbent_options())
+    base["print_level"] = 0
+    opts = _kernel_nlp_options(nlp_options, base, budget)
     res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
     if res.status != SolveStatus.OPTIMAL or res.x is None:
         return None
@@ -2493,7 +2548,7 @@ def _native_kernel_repair_point(model, x_flat, source, outer_deadline, max_s=Non
     return x_new, float(obj)
 
 
-def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline):
+def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline, nlp_options=None):
     """The kernel's in-tree primal step (#1522, ``SolverTuning.native_nlp_primal``).
 
     Returns ``hook(x, incumbent)`` for ``solve_spatial_tree_py(primal_hook=...)``.
@@ -2517,7 +2572,7 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline)
             return None
         x0 = np.asarray(x, dtype=np.float64)[:n_orig]
         out = _native_kernel_repair_point(
-            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S
+            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S, nlp_options=nlp_options
         )
         if out is None:
             return None
@@ -2850,8 +2905,97 @@ def _kernel_seed_ils_enabled() -> bool:
 #: (``"found"``) -- the probe counter (CLAUDE.md section 6).
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2421: the seed's root probe -- ``probed`` (the root node ran), ``root_infeasible``
+#: (the seed was skipped and the model handed to the Python tree), ``early_stop``
+#: (a verified candidate closed the gap to the root bound before the seed's
+#: deadline). The probe counter (CLAUDE.md section 6).
+KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
-def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
+
+def _kernel_probe_hook_enabled() -> bool:
+    """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default ON since its section-5 panel, ``=0``
+    restores the hook-less probe and always runs the seed search).
+
+    The seed (:func:`_native_kernel_seed`) only sets a cutoff, and on a model whose
+    NLPs fail it spends its whole budget finding nothing: ``log(x) <= -709`` over
+    ``x in [0, 1]`` spent 12.0 s in the seed (relaxation point infeasible, 17
+    multistart NLPs crawling near ``x = 1e-308``), then the kernel found the optimum at
+    its first node in ~1 s; the Python tree solves it in 0.2 s. With the flag, the root
+    probe runs with the full solve's pricer and primal hook. When its incumbent verifies
+    against the posed model and meets the probe's own root bound (the
+    ``DISCOPT_KERNEL_SEED_ROOT_PROBE`` stop rule), it IS the seed and the seed search
+    is skipped. Sound for the reason the seed is: a verified point only sets a cutoff.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=True)
+
+
+def _kernel_seed_root_probe_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_ROOT_PROBE`` (#2421) -- run the kernel's root node once,
+    unseeded, before the seed phase, and use its verdict to cut the seed short.
+
+    The seed phase has a fixed 12 s budget (``_NATIVE_SEED_HEURISTIC_S``) that its
+    pure-continuous multistart spends in full whatever it has found. Measured: on
+    otpop the first candidate (0.10 s) is already optimal and the multistart ran
+    11.9 s more, then the kernel certified at node 1 (Python tree 1.8 s, kernel
+    route 13.7 s); on ex7_3_6 the multistart ran 11.4 s on a model with no feasible
+    point, then the kernel's root LP was infeasible in 0.0 s and the route handed
+    the model to the Python tree anyway (7.0 s vs 19.1 s). Under the flag:
+
+    * a root LP proven infeasible skips the seed and returns to the Python tree at
+      once -- the same hand-off as before, without the seed;
+    * otherwise the seed stops at the first verified candidate that attains the
+      root bound to round-off (``_SEED_ROOT_ATTAINED_RTOL``): it is then provably
+      optimal and no later candidate can improve on it. Stopping anywhere inside
+      the kernel's acceptance gap instead returned a worse point than the full
+      seed (``test_2100_shared_sum_dag``: -0.99999816 where the seed went on to
+      find -1.0), a certificate-valid but real loss, so the stop is not that loose.
+
+    Neither changes what a certificate rests on: the probe is one node of the same
+    LP the full solve starts from, an infeasible kernel exit was never accepted, and
+    a seed is only an upper bound. It can change which optimal seed the full solve
+    gets, so it is bound-changing in the CLAUDE.md section-5
+    sense. Graduated to default ON on its panel (2026-12-04: cert-clean, certified
+    148 -> 150, none lost, otpop 13.9 -> 1.7 s, ex7_3_6 19.5 -> 7.4 s); ``=0``
+    restores the full seed phase. Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_ROOT_PROBE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+#: #2421: the seed stops once ``best - root_bound <= rtol * max(1, |best + offset|)``.
+_SEED_ROOT_ATTAINED_RTOL = 1e-9
+
+
+def _kernel_root_probe(
+    spec: dict, outer_deadline: Optional[float], hooks: Optional[dict] = None
+) -> Optional[dict]:
+    """One unseeded node of the kernel over ``spec`` (#2421), or ``None`` when the
+    solve has no time left. Without ``hooks`` the result is a verdict on the root LP
+    only; with them (``DISCOPT_KERNEL_PROBE_HOOK``: the full solve's incumbent pricer
+    and primal hook) the root node may also return an incumbent.
+    Bounded deterministically (one node, the simplex's own iteration cap), so it
+    takes the solve's remaining time as its limit, like :func:`_kernel_root_undecided`."""
+    from discopt import _rust
+
+    remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
+    if remaining is not None and remaining <= 0.0:
+        return None
+    with _timing.charge("rust"):
+        out: dict = _rust.solve_spatial_tree_py(
+            **spec, max_nodes=1, time_limit_s=remaining, **(hooks or {})
+        )
+    return out
+
+
+def _native_kernel_seed_candidates(
+    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None
+):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
     across the covered subset (MINLP *and* pure-continuous). Each yielded point is only
@@ -2906,11 +3050,11 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
         r = backend(
             ev,
             midpoint,
-            options={
-                "print_level": 0,
-                "max_iter": 500,
-                "max_wall_time": max(1e-3, min(4.0, deadline - time.perf_counter())),
-            },
+            options=_kernel_nlp_options(
+                nlp_options,
+                {"print_level": 0, "max_iter": 500},
+                max(1e-3, min(4.0, deadline - time.perf_counter())),
+            ),
         )
         if getattr(r, "x", None) is not None:
             xr = np.asarray(r.x, dtype=np.float64)
@@ -2948,14 +3092,14 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
                 for idx, val in zip(enum_idx, combo):
                     x0[idx] = val
                 try:
+                    _sub_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
                     cand = subnlp(
                         model,
                         x0,
                         evaluator=ev,
                         backend=backend,
-                        time_budget=_role2_budget(
-                            max(1e-3, min(3.0, deadline - time.perf_counter()))
-                        ),
+                        nlp_options=_kernel_nlp_options(nlp_options, {}, _sub_budget),
+                        time_budget=_sub_budget,
                     )
                 except Exception as exc:  # pragma: no cover - defensive
                     logger.debug("native seed subnlp raised: %s", exc)
@@ -3039,6 +3183,7 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             model,
             xr if xr is not None else base,
             backend=backend,
+            nlp_options=_kernel_heuristic_options(nlp_options),
             evaluator=ev,
             deadline=deadline,
             box=(lb, ub),
@@ -3054,8 +3199,10 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             cand = continuous_multistart(
                 model,
                 n_starts=int(min(64, max(16, 2 * int(n_orig)))),
+                nlp_options=_kernel_heuristic_options(nlp_options),
                 evaluator=ev,
                 deadline=deadline,
+                stop_when=stop_when,
             )
             if cand is not None and cand[0] is not None:
                 yield np.asarray(cand[0], dtype=np.float64)
@@ -3063,7 +3210,18 @@ def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
             logger.debug("native seed multistart raised: %s", exc)
 
 
-def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None):
+def _native_kernel_seed(
+    model,
+    lb,
+    ub,
+    sign,
+    off,
+    n_orig,
+    outer_deadline=None,
+    source=None,
+    nlp_options=None,
+    stop_at=None,
+):
     """Return ``(internal_value, point)`` — a genuinely-attained incumbent to seed the
     native solve (``internal_value`` in kernel-internal minimize units, ``point`` the
     verified original-variable vector) — or ``(None, None)`` if no verified feasible
@@ -3080,17 +3238,51 @@ def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, s
     solve proves optimality without ever improving on (and thus re-recording) the seed.
     A verified feasible objective is only ever an *upper bound*: seeding it can prune and
     cutoff-propagate but can never loosen a bound or invent an incumbent, so an
-    unverifiable candidate is simply dropped and the full solve runs unseeded."""
+    unverifiable candidate is simply dropped and the full solve runs unseeded.
+
+    ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, tol)``
+    in internal units, ``tol`` a function of the incumbent; the first verified
+    candidate within ``tol(best)`` of the kernel's root bound (the bound attained)
+    ends the search."""
     # Absolute perf_counter() deadline, so the absolute form (_role2_deadline), not
     # _role2_horizon, whose deterministic value is a *duration* (#2091).
     deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
     if outer_deadline is not None:
         deadline = min(deadline, float(outer_deadline))
+        if _kernel_seed_gate_enabled():
+            # #2421: at most half of what is left, so a seed that finds nothing
+            # leaves the Python tree (which the caller then routes to) time to run.
+            now = time.perf_counter()
+            deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))
     if time.perf_counter() >= deadline:
         return None, None
     best_internal: Optional[float] = None
     best_point = None
-    for x_cand in _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline):
+
+    def _attains_root_bound(x_flat) -> bool:
+        # The stop rule below, applied inside a candidate source that tries many
+        # points (the continuous multistart): it is one candidate, and it ran all its
+        # starts after one had attained the root bound. Measured on a 600-column
+        # ``sin(sum(x)/100)*y + y``: start 1 reached 9.1e-10 against a root bound of
+        # -1e-12 and the remaining starts ran to the 12 s deadline.
+        if x_flat.shape[0] < n_orig:
+            return False
+        ok_s, obj_s = _native_kernel_verify_point(model, x_flat[:n_orig], source=source)
+        if not ok_s or obj_s is None:
+            return False
+        v = sign * float(obj_s) - off
+        return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
+
+    candidates = _native_kernel_seed_candidates(
+        model,
+        lb,
+        ub,
+        n_orig,
+        deadline,
+        nlp_options=nlp_options,
+        stop_when=_attains_root_bound if stop_at is not None else None,
+    )
+    for x_cand in candidates:
         if x_cand.shape[0] < n_orig:
             continue
         point = x_cand[:n_orig].copy()
@@ -3103,6 +3295,10 @@ def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, s
         if best_internal is None or internal < best_internal:
             best_internal = internal
             best_point = point
+        if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
+            KERNEL_SEED_PROBE_STATS["early_stop"] += 1
+            candidates.close()
+            break
     if best_internal is None:
         return None, None
     return best_internal, best_point
@@ -3225,6 +3421,121 @@ ENDGAME_POLISH_STATS: "collections.Counter[str]" = collections.Counter()
 #: keeps a clock-limited exit from arriving with nothing left to spend it in.
 _NATIVE_POLISH_RESERVE_S = 0.5
 _NATIVE_POLISH_RESERVE_FRAC = 0.05
+
+
+def _native_exit_vertex_crossover(
+    model, x_flat, obj_val, bound_val, deadline, source=None, nlp_options=None
+):
+    """The #1043(b) terminal polish on the native kernel's reported point.
+
+    Returns ``(x_new, obj_new)`` or ``None`` to keep the kernel's point.
+
+    The Python tree ends every solve with a KKT re-solve of its incumbent (integers
+    fixed, continuous columns in the DECLARED box) and a crossover that places a
+    coordinate the interior-point method stopped a barrier distance short of ON its
+    bound (:func:`_weakly_active_crossover`). The kernel route had neither, so a
+    kernel-routed model reported that barrier-interior neighbour. Measured on
+    ``nlp_001_010`` (``min x exp(x) + cos(y) + z**3 - z**2``, ``y`` reduced to
+    ``[-pi, pi]`` by the periodicity pass) once #2421 admitted it: certified
+    ``optimal`` at ``y = 3.1415369``, examiner stationarity 5.6e-05 against its
+    1e-06 tolerance, where the Python tree reports ``y = -pi``.
+
+    Purely primal, with the Python tree's acceptance bars: the candidate must verify
+    against the posed model (:func:`_native_kernel_verify_point`, the gate the
+    kernel's own incumbent passed), be no worse than the kernel's objective by more
+    than rounding, and not cross the reported bound. The caller re-tests the
+    certificate on the final pair (``_withhold_stale_certificate``).
+    """
+    from discopt.modeling.core import ObjectiveSense as _ObjSenseVC
+    from discopt.solvers import SolveStatus as _SSVC
+    from discopt.solvers import pounce_incumbent_options
+
+    # The solve's own end is role 1 (it is never routed away); the 5 s piece of what
+    # is left is role 2, so ``deterministic`` drops it and the NLP's iteration cap
+    # bounds the polish instead (#912, #1116).
+    budget: Optional[float] = _role2_budget(5.0)
+    if deadline is not None:
+        left = float(deadline) - time.perf_counter()
+        if left <= 0.05:
+            return None
+        budget = left if budget is None else min(budget, left)
+    is_max = model._objective is not None and model._objective.sense == _ObjSenseVC.MAXIMIZE
+    evaluator = _make_evaluator(model)
+    x0 = np.asarray(x_flat, dtype=np.float64).copy()
+    _, _, _, int_offsets, int_sizes = _extract_variable_info(model)
+    decl = getattr(evaluator, "variable_bounds", None)
+    if decl is None:
+        return None
+    lo = np.asarray(decl[0], dtype=np.float64).ravel().copy()
+    hi = np.asarray(decl[1], dtype=np.float64).ravel().copy()
+    if lo.size != x0.size or hi.size != x0.size:
+        return None
+    for off, sz in zip(int_offsets, int_sizes):
+        for k in range(int(sz)):
+            v = float(round(float(x0[off + k])))
+            lo[off + k] = hi[off + k] = x0[off + k] = v
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    # The caller's options over the incumbent options, as the kernel's other NLPs.
+    opts = _kernel_nlp_options(nlp_options, pounce_incumbent_options(), budget)
+    opts.setdefault("print_level", 0)
+    if _default_nlp_solver() == "pounce":
+        # POUNCE re-solves a local-infeasible or failed verdict along up to four more
+        # trajectories before believing it. That ladder protects a verdict someone
+        # consumes; here a failure only keeps the kernel's already-verified point, so
+        # the re-solves buy nothing. Measured on ``log(x) <= -709``, x in [0, 1]: the
+        # re-solve is locally infeasible from every start and the ladder made it
+        # 2.6 s instead of ~0.1 s. A caller's explicit ``second_opinion`` still wins.
+        opts.setdefault("second_opinion", "off")
+    try:
+        pol = _solve_node_nlp_kkt(evaluator, x0, lo, hi, list(zip(cl, cu)) if cl else None, opts)
+    except Exception as exc:
+        # Best-effort, as the Python tree's terminal polish: a failed re-solve keeps
+        # the kernel's verified point (test_c3_incumbent_rounding forces this).
+        logger.info("native exit crossover: the KKT re-solve failed (%s); point kept", exc)
+        return None
+    if pol.status != _SSVC.OPTIMAL or pol.x is None or not np.all(np.isfinite(pol.x)):
+        return None
+    cand = np.asarray(pol.x, dtype=np.float64).copy()
+    for off, sz in zip(int_offsets, int_sizes):
+        for k in range(int(sz)):
+            cand[off + k] = x0[off + k]
+    if pol.bound_multipliers_lower is not None and pol.bound_multipliers_upper is not None:
+        snap = _weakly_active_crossover(
+            cand,
+            lo,
+            hi,
+            pol.bound_multipliers_lower,
+            pol.bound_multipliers_upper,
+            evaluator.evaluate_gradient(cand),
+        )
+        if snap:
+            snapped = cand.copy()
+            for j, bv in snap.items():
+                snapped[j] = bv
+            f_c = float(evaluator.evaluate_objective(cand))
+            f_s = float(evaluator.evaluate_objective(snapped))
+            if np.isfinite(f_s) and f_s <= f_c + 1e-12 * (1.0 + abs(f_c)):
+                cand = snapped
+    ok, new_obj = _native_kernel_verify_point(model, cand, source=source)
+    if not ok or new_obj is None or not math.isfinite(float(new_obj)):
+        return None
+    if source is not None:
+        from discopt.validation.feasibility import verify_point as _vp_vc
+
+        new_obj = _vp_vc(source[0], cand[: source[1]], with_objective=True).objective
+        if new_obj is None or not math.isfinite(float(new_obj)):
+            return None
+    new_obj = float(new_obj)
+    tol = 1e-12 * (1.0 + abs(obj_val))
+    worse = new_obj < obj_val - tol if is_max else new_obj > obj_val + tol
+    if worse:
+        return None
+    if bound_val is not None and math.isfinite(bound_val):
+        btol = 1e-6 * (1.0 + abs(bound_val))
+        crosses = new_obj > bound_val + btol if is_max else new_obj < bound_val - btol
+        if crosses:
+            return None
+    return cand, new_obj
 
 
 def _native_exit_primal_polish(model, x_flat, obj_val, bound_val, n_orig, deadline, source=None):
@@ -3355,6 +3666,144 @@ def _kernel_multilinear_split_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_MULTILINEAR_SPLIT", default=True)
 
 
+def _kernel_clamp_slabs_enabled() -> bool:
+    """#2422: ``DISCOPT_KERNEL_CLAMP_SLABS`` (**default ON**; ``=0`` opts out).
+
+    When the kernel producer declines a box with an infinite original bound, run the
+    kernel on the box clamped at ``+-1e3`` and accept the run only when it certifies
+    and every slab outside the clamp has a rigorous relaxation floor at or above the
+    kernel's own dual bound (``_relax/clamp_slabs.py`` has the cover argument).
+    Bound-changing route switch: it moves a model from the Python tree to the kernel.
+
+    Graduated 2026-12-04 on its section 5 panel (``docs/dev/performance-plan.md``
+    section 123.1). In-repo corpus, 20 s, ``flag_onoff_corpus_panel.py``: 74 rows,
+    0 problems, certified 57 -> 57, 134 feasibility checks, wall ratio ON/OFF 0.98
+    (sd of the log ratio 0.28); the route changes only on haverly (3.1 -> 0.8 s).
+    The 50 open-box declines of #2422 at 60 s: certified 21 -> 22 (elf, uncertified
+    at 60 s OFF, optimal in 7.9 s ON), no bound past its reference, no bound lost.
+    ``=0`` restores the plain decline.
+    """
+    return _env_flag("DISCOPT_KERNEL_CLAMP_SLABS", default=True)
+
+
+#: #2422 probe counters for the clamp-and-slab cover (CLAUDE.md section 6):
+#: ``fired`` (an open-box decline reached it), ``no_open_side``,
+#: ``producer_declined`` (the clamped box is declined too), ``slab_lp``,
+#: ``slab_unprovable``, ``slab_deadline``, ``kernel_none``, ``kernel_uncertified``
+#: (the capped run ended without a certificate: discarded), ``bound_below_slab``
+#: (the kernel's bound rose above a slab floor: discarded), ``accepted``.
+KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
+#: #2421: an integer model with no verified seed on the kernel route. ``trial`` (the
+#: kernel ran capped), ``trial_kept`` (it certified or found an incumbent), ``declined``
+#: (it found neither: handed to the Python tree), ``trial_handed_on`` (it stopped on
+#: its time cap uncertified: its incumbent warm-starts the Python tree).
+KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
+
+
+#: #2422: the share of the remaining budget the clamped kernel run may spend. A run
+#: that does not certify is discarded, and the Python tree runs on what is left;
+#: measured, an uncapped discarded run left water4 0 nodes and no bound (the
+#: default path reaches bound 214 in 479 nodes at 60 s).
+_KERNEL_CLAMP_BUDGET_FRAC = 0.5
+
+
+def _try_native_kernel_clamped(
+    model, lb, ub, n_vars, t_start, time_limit, outer_deadline, rerun, discard=None
+):
+    """Run the kernel on the clamped box and keep it only under the slab cover (#2422).
+
+    ``rerun(lb_c, ub_c, time_limit)`` is :func:`_try_native_spatial_kernel` on the
+    clamped box with the given total ``time_limit`` (measured from ``t_start``).
+
+    Sound acceptance: every slab floor ``L_s`` (internal units) must satisfy
+    ``L_s >= b_K``, the kernel's dual bound in the same units. Then the original
+    box's minimum is ``>= min(b_K, min_s L_s) = b_K``, and the result holds
+    unchanged. The run is also kept only when it certifies (``optimal`` or
+    ``infeasible``): it spends at most :data:`_KERNEL_CLAMP_BUDGET_FRAC` of the
+    remaining budget, so an uncertified exit would stop the solve early. Otherwise
+    ``None`` (the caller runs the Python path on the rest of the budget).
+
+    #2421: a discarded run's incumbent is a point of the clamped box, hence of the
+    original box, so it is not thrown away: when ``discard`` is a dict and the run
+    holds a finite incumbent, ``discard["x"]`` receives its point (``{name: value}``)
+    for the caller to hand to the Python tree as a warm start, which re-verifies it
+    against the model before it may seed anything. Primal only: as an incumbent
+    it can tighten the tree's cutoff, never loosen a bound.
+    """
+    from discopt._relax.clamp_slabs import (
+        clamped_box,
+        open_sides,
+        relaxation_floor,
+        slab_floor,
+    )
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+
+    lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
+    ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
+    if not open_sides(lb0, ub0):
+        KERNEL_CLAMP_SLAB_STATS["no_open_side"] += 1
+        return None
+    KERNEL_CLAMP_SLAB_STATS["fired"] += 1
+    lb_c, ub_c = clamped_box(lb0, ub0)
+    if build_spatial_kernel_spec(model, bounds=(lb_c, ub_c), deadline=outer_deadline) is None:
+        KERNEL_CLAMP_SLAB_STATS["producer_declined"] += 1
+        return None
+    # A slab floor at or below the clamped box's root floor can never pass: the
+    # kernel's bound starts there and rises. The screen is lifted by a relative
+    # margin so a floor equal to it up to rounding is refused before the kernel
+    # runs (water4: slab floor 195.7521225427935 vs root floor 195.75212254273495).
+    # The screen only decides whether to try; acceptance below is exact.
+    root = relaxation_floor(model, lb_c, ub_c)
+    screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
+    floor = slab_floor(
+        model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
+    )
+    if floor is None:
+        return None
+    full_lb = np.array(lb, dtype=np.float64)
+    full_ub = np.array(ub, dtype=np.float64)
+    full_lb[:n_vars] = lb_c
+    full_ub[:n_vars] = ub_c
+    run_limit = float(time_limit)
+    if math.isfinite(run_limit):
+        spent = time.perf_counter() - t_start
+        run_limit = spent + _KERNEL_CLAMP_BUDGET_FRAC * max(0.0, run_limit - spent)
+    res = rerun(full_lb, full_ub, run_limit)
+    if res is None:
+        KERNEL_CLAMP_SLAB_STATS["kernel_none"] += 1
+        return None
+    accepted = _clamped_run_accepted(model, res, floor)
+    if accepted is None and discard is not None:
+        obj = getattr(res, "objective", None)
+        if res.x is not None and obj is not None and math.isfinite(float(obj)):
+            discard["x"] = dict(res.x)
+            KERNEL_CLAMP_SLAB_STATS["incumbent_handed_on"] += 1
+    return accepted
+
+
+def _clamped_run_accepted(model, res, floor):
+    """The #2422 acceptance rule on a finished clamped run: ``res`` when it
+    certifies and every slab floor is ``>=`` its dual bound, else ``None``."""
+    from discopt.modeling.core import objective_sense_sign
+
+    if res.status not in ("optimal", "infeasible"):
+        KERNEL_CLAMP_SLAB_STATS["kernel_uncertified"] += 1
+        return None
+    sign = objective_sense_sign(model)
+    if res.status == "infeasible":
+        b_k = float("inf")
+    elif res.bound is None or not math.isfinite(float(res.bound)):
+        KERNEL_CLAMP_SLAB_STATS["bound_below_slab"] += 1
+        return None
+    else:
+        b_k = sign * float(res.bound)
+    if not floor >= b_k:
+        KERNEL_CLAMP_SLAB_STATS["bound_below_slab"] += 1
+        return None
+    KERNEL_CLAMP_SLAB_STATS["accepted"] += 1
+    return res
+
+
 def _try_native_spatial_kernel(
     model,
     lb,
@@ -3379,6 +3828,13 @@ def _try_native_spatial_kernel(
     # factorable lift, so every point the kernel reports or seeds is verified
     # against the problem the caller posed and not only against the lift.
     source=None,
+    # #2421: a dict the #2422 clamp cover fills with ``{"x": point}`` when it
+    # discards a clamped kernel run that holds an incumbent (see
+    # ``_try_native_kernel_clamped``); the caller hands it to the Python tree.
+    clamp_discard: Optional[dict] = None,
+    # #2421: the caller's ``ipopt_options`` / ``pounce_options``, for every NLP solve
+    # on this route (seed, in-tree repair, exit repair).
+    nlp_options: Optional[dict] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -3445,6 +3901,41 @@ def _try_native_spatial_kernel(
     )
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
+        if _kernel_clamp_slabs_enabled():
+            # #2422: retry on the clamped box when the decline is an open box and
+            # every slab outside the clamp is provably no better than the kernel's
+            # bound. The rerun's box is finite, so it cannot recurse further.
+            def _rerun(_lb_c, _ub_c, _time_limit):
+                return _try_native_spatial_kernel(
+                    model,
+                    _lb_c,
+                    _ub_c,
+                    n_vars,
+                    gap_tolerance,
+                    max_nodes,
+                    _time_limit,
+                    t_start,
+                    rust_time,
+                    jax_time,
+                    incumbent_time_extension=0.0,
+                    rr_reserve_s=rr_reserve_s,
+                    psd_cuts=psd_cuts,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    source=source,
+                    nlp_options=nlp_options,
+                )
+
+            return _try_native_kernel_clamped(
+                model,
+                lb,
+                ub,
+                n_vars,
+                t_start,
+                time_limit,
+                outer_deadline,
+                _rerun,
+                discard=clamp_discard,
+            )
         return None  # model outside the covered subset -> Python path
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     sign = float(meta["meta_obj_sense_sign"])
@@ -3463,23 +3954,89 @@ def _try_native_spatial_kernel(
     if outer_deadline is not None and rr_reserve_s > 0.0:
         _setup_left = max(0.0, outer_deadline - time.perf_counter())
         _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+    # #2421: the root node first, so the seed can stop once it has closed the gap
+    # (or never start on a root LP that is infeasible).
+    _seed_stop_at = None
+    _probe_seed: Optional[tuple] = None
+    if _kernel_seed_root_probe_enabled():
+        _t_phase = time.perf_counter()
+        _probe_hooks: Optional[dict] = None
+        if _kernel_probe_hook_enabled():
+            # The full solve's pricer and primal hook (built the same way below).
+            _probe_hooks = {
+                "incumbent_value": _timing.as_interpreted(
+                    _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=spec)
+                )
+            }
+            if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
+                _probe_hooks["primal_hook"] = _timing.as_interpreted(
+                    _native_kernel_primal_hook(
+                        model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
+                    )
+                )
+        _probe = _kernel_root_probe(spec, _setup_deadline, _probe_hooks)
+        _native_rust_s += time.perf_counter() - _t_phase
+        if _probe is not None:
+            KERNEL_SEED_PROBE_STATS["probed"] += 1
+            if _probe.get("status") == "infeasible":
+                # The same hand-off as an infeasible full solve below, without the
+                # seed: the kernel's infeasible exit is not accepted.
+                KERNEL_SEED_PROBE_STATS["root_infeasible"] += 1
+                logger.info(
+                    "native spatial kernel: root LP infeasible; seed skipped, solving on "
+                    "the Python path"
+                )
+                return None
+            _rb = _probe.get("root_bound")
+            if _rb is not None and math.isfinite(float(_rb)):
+                _seed_stop_at = (
+                    float(_rb),
+                    lambda inc: _SEED_ROOT_ATTAINED_RTOL * max(1.0, abs(inc + off)),
+                )
+                # ``DISCOPT_KERNEL_PROBE_HOOK``: a root incumbent that verifies and meets
+                # the root bound is the seed the search below would stop at.
+                _px = _probe.get("incumbent_x")
+                if _probe_hooks is not None and _px is not None and len(_px) >= n_orig:
+                    _pt = np.asarray(_px, dtype=np.float64)[:n_orig].copy()
+                    _ok, _pobj = _native_kernel_verify_point(model, _pt, source=source)
+                    if _ok and _pobj is not None:
+                        _pint = sign * float(_pobj) - off
+                        if math.isfinite(_pint) and _pint - _seed_stop_at[0] <= _seed_stop_at[1](
+                            _pint
+                        ):
+                            _probe_seed = (_pint, _pt)
+                            KERNEL_SEED_PROBE_STATS["probe_seed"] += 1
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
-    initial_incumbent, seed_point = _native_kernel_seed(
-        model,
-        np.asarray(lb, dtype=np.float64)[:n_vars],
-        np.asarray(ub, dtype=np.float64)[:n_vars],
-        sign,
-        off,
-        n_orig,
-        _setup_deadline,
-        source=source,
-    )
+    if _probe_seed is not None:
+        initial_incumbent, seed_point = _probe_seed
+    else:
+        initial_incumbent, seed_point = _native_kernel_seed(
+            model,
+            np.asarray(lb, dtype=np.float64)[:n_vars],
+            np.asarray(ub, dtype=np.float64)[:n_vars],
+            sign,
+            off,
+            n_orig,
+            _setup_deadline,
+            source=source,
+            nlp_options=nlp_options,
+            stop_at=_seed_stop_at,
+        )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
     _native_jax_s += time.perf_counter() - _t_phase
+    # #2421: no verified seed on an integer model -> a capped kernel trial; the
+    # Python tree takes over if the kernel finds no incumbent either.
+    _unseeded_trial = False
+    if initial_incumbent is None and _kernel_seed_gate_enabled():
+        from discopt.modeling.core import VarType as _VT
+
+        _unseeded_trial = any(v.var_type != _VT.CONTINUOUS for v in model._variables)
+        if _unseeded_trial:
+            KERNEL_SEED_GATE_STATS["trial"] += 1
 
     # #1871: the Python tree re-runs root OBBT with the incumbent as a cutoff the
     # moment it has one (Phase C); the kernel's box was fixed before its seed
@@ -3702,6 +4259,16 @@ def _try_native_spatial_kernel(
     # it (-1149.20 -> -1100.40).
     if _incumbent_extension > 0.0:
         solve_kwargs["incumbent_time_extension_s"] = float(_incumbent_extension)
+    if _unseeded_trial and outer_deadline is not None:
+        # Half of what is left; no reserve may stretch it past that, so a trial
+        # that finds nothing leaves the Python tree the other half.
+        _left = max(0.0, float(outer_deadline) - time.perf_counter())
+        solve_kwargs["time_limit_s"] = min(
+            solve_kwargs["time_limit_s"] if solve_kwargs["time_limit_s"] is not None else _left,
+            _KERNEL_SEED_BUDGET_FRAC * _left,
+        )
+        solve_kwargs.pop("bound_time_extension_s", None)
+        solve_kwargs.pop("incumbent_time_extension_s", None)
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective.
@@ -3715,7 +4282,9 @@ def _try_native_spatial_kernel(
     # ImportError out of the tree (#2420: a minimal install without POUNCE).
     if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
         solve_kwargs["primal_hook"] = _timing.as_interpreted(
-            _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline)
+            _native_kernel_primal_hook(
+                model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
+            )
         )
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
@@ -3755,6 +4324,15 @@ def _try_native_spatial_kernel(
         return None  # other incomplete exits retain the established Python fallback
     if native_status == "optimal" and res.get("incumbent") is None:
         return None  # an optimal result must carry a feasible incumbent
+    if _unseeded_trial:
+        if native_status != "optimal" and res.get("incumbent") is None:
+            KERNEL_SEED_GATE_STATS["declined"] += 1
+            logger.info(
+                "Native kernel: no verified seed and no incumbent on an integer model "
+                "after a capped trial; Python tree"
+            )
+            return None
+        KERNEL_SEED_GATE_STATS["trial_kept"] += 1
 
     sign = float(res["meta_obj_sense_sign"])
     off = float(res["meta_obj_offset"])
@@ -3834,7 +4412,9 @@ def _try_native_spatial_kernel(
             # here -- its gap was closed against the rejected value -- and keeps
             # the decline below.
             _t_phase = time.perf_counter()
-            _repaired = _native_kernel_repair_point(model, x_flat[:n_orig], source, outer_deadline)
+            _repaired = _native_kernel_repair_point(
+                model, x_flat[:n_orig], source, outer_deadline, nlp_options=nlp_options
+            )
             _native_jax_s += time.perf_counter() - _t_phase
             _crosses = False
             if _repaired is not None:
@@ -4031,6 +4611,22 @@ def _try_native_spatial_kernel(
             )
             native_status = "optimal"
 
+    # #1043(b) on this route: the Python tree's terminal KKT polish + vertex crossover.
+    if _native_exit_crossover_enabled() and x_flat is not None and obj_val is not None:
+        _t_phase = time.perf_counter()
+        _crossed = _native_exit_vertex_crossover(
+            model,
+            x_flat,
+            obj_val,
+            bound_val,
+            _polish_deadline,
+            source=source,
+            nlp_options=nlp_options,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
+        if _crossed is not None:
+            x_flat, obj_val = _crossed
+
     x_dict = _unpack_solution(model, x_flat) if x_flat is not None else None
     wall_time = time.perf_counter() - t_start
     gap_val = _gap_mod.reported_gap(obj_val, bound_val)
@@ -4187,7 +4783,7 @@ def _try_native_spatial_kernel(
         root_time_val = float(res.get("root_time_s") or 0.0)
         if obj_val is not None and math.isfinite(obj_val):
             root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
-    return SolveResult(
+    _result = SolveResult(
         status=native_status,
         objective=obj_val,
         bound=bound_val,
@@ -4223,6 +4819,29 @@ def _try_native_spatial_kernel(
         # the gap closed (the kernel reports a drained tree as optimal too).
         termination=("gap" if native_status == "optimal" else native_status),
     )
+    # #2421 review (defect 2): an unseeded integer trial runs on HALF of what is left
+    # so that, when it does not certify, the Python tree has the other half. A trial
+    # that stopped on that cap holding an incumbent used to end the solve here, so the
+    # other half was never spent. Hand its verified incumbent to the Python tree as a
+    # warm start instead (the #2422 cover's ``discard["x"]`` path, re-verified there).
+    # A ``node_limit`` exit keeps its result: the caller's ``max_nodes`` is spent.
+    if (
+        _unseeded_trial
+        and _result.status == "time_limit"
+        and clamp_discard is not None
+        and _result.x is not None
+        and outer_deadline is not None
+        and time.perf_counter() < float(outer_deadline)
+    ):
+        clamp_discard["x"] = dict(_result.x)
+        KERNEL_SEED_GATE_STATS["trial_handed_on"] += 1
+        logger.info(
+            "Native kernel: capped unseeded trial ended uncertified at %s; its incumbent "
+            "goes to the Python tree as a warm start",
+            obj_val,
+        )
+        return None
+    return _result
 
 
 # P3 branch-and-reduce: per-node probing (issue #632). When the in-tree FBBT
@@ -5708,6 +6327,43 @@ def _extract_variable_info(model: Model):
 # construction; see ``_solve_miqp_bb._node_point_feasible``). Both now call
 # ``_matrix_solution_feasible``, the repo's single arbiter, so the helper had no
 # callers and the unexplained 1e-4 gap closed with it rather than being restated.
+
+
+#: How often the root McCormick probe timed out with no verdict and the relaxer was
+#: kept (see :func:`_root_probe_keep_on_timeout_enabled`).
+ROOT_PROBE_TIMEOUT_STATS: collections.Counter = collections.Counter()
+
+
+def _native_exit_crossover_enabled() -> bool:
+    """``DISCOPT_KERNEL_EXIT_CROSSOVER`` (default ON; ``=0`` reports the kernel's
+    point as it left the search). A documented opt-out, not a graduation candidate:
+    it ports the Python tree's shipped #1043(b) terminal polish to the kernel route
+    (:func:`_native_exit_vertex_crossover`), is purely primal, and keeps the
+    certificate re-test on the final pair. It exists so the port can be A/B'd."""
+    return _env_flag("DISCOPT_KERNEL_EXIT_CROSSOVER", default=True)
+
+
+def _root_probe_keep_on_timeout_enabled() -> bool:
+    """``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT`` (default ON; ``=0`` drops the relaxer
+    as before).
+
+    The spatial path's root probe decides whether the McCormick LP relaxer is kept
+    for the whole solve, under a wall-clock grant of ``max(0.1*time_limit, 2 s)``.
+    A probe that spent that grant and returned no bound (its LP ran out of time,
+    or its bound verification got none) dropped the relaxer exactly as one that
+    proved it useless, so the solve's bound source depended on the machine's load.
+    Measured on demo7 at ``time_limit=20``: idle, the probe takes 0.27 s, bounds at
+    -1589354 and the solve certifies in 3 nodes; under load it takes 2.2-2.7 s,
+    comes back ``uncertified``, the relaxer is dropped and the bound stays at
+    -5.3e6 after ~400 nodes. Now such a probe keeps the relaxer; the root cut pool
+    solve that follows (grant ``max(0.25*time_limit, 5 s)``) and every node LP
+    produce and verify their own bounds as before. A probe that finishes in its
+    grant is judged exactly as before, so the change is inert on any solve whose
+    probe does not time out. A retry of the probe was tried first and dropped: it
+    spent the extra seconds before the incumbent heuristics, and lost demo7's
+    incumbent in 2 of 3 loaded runs.
+    """
+    return _env_flag("DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT", default=True)
 
 
 def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
@@ -13579,7 +14235,8 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     if budget is None:
         return None
     n = int(spec["n_cols"])
-    n_terms = len(spec["term_kind"]) + len(spec.get("uni_w", ()))  # #2420 UniTerms
+    # UniTerms: one ``uni_ptr`` entry per term past the leading 0 (#2421).
+    n_terms = len(spec["term_kind"]) + max(len(spec.get("uni_ptr", (0,))) - 1, 0)
     m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
@@ -20686,6 +21343,7 @@ def solve_model(
         return _native_kernel_covers(model, lb, ub, n_vars)
 
     _warn_native_kernel_bypassed(_native_bypass, covers=_bypass_coverage)
+    _kernel_clamp_discard: dict = {}
     if not _native_budget_spent and not _native_bypass:
         # #1990: a model whose only kernel-blocking terms are products of three or
         # more variables goes to the kernel as its bilinear-chain split.
@@ -20731,6 +21389,8 @@ def solve_model(
             psd_cuts=psd_cuts,
             abs_gap_tolerance=abs_gap_tolerance,
             source=_ks_source,
+            clamp_discard=_kernel_clamp_discard,
+            nlp_options=ipopt_options,
         )
         if _native_result is not None and _ks_split:
             # The split's aux columns are not ``model``'s: report ``model``'s columns.
@@ -20745,6 +21405,20 @@ def solve_model(
                 "native-spatial: discopt Rust spatial branch-and-bound kernel"
             )
         return _native_result
+    # #2421: a clamped kernel run the #2422 cover discarded may still hold an
+    # incumbent (a point of the clamped box, so of the original box). Hand it to
+    # the Python tree as a warm start when the caller gave none; the warm-start
+    # block below completes it to this model's columns and re-checks feasibility
+    # before injecting it. Primal only: it can tighten a cutoff, never loosen a bound.
+    _kc_x = _kernel_clamp_discard.get("x") if _kernel_clamp_discard else None
+    if initial_point is None and _kc_x is not None:
+        try:
+            initial_point = np.concatenate(
+                [np.ravel(np.asarray(_kc_x[v.name], dtype=np.float64)) for v in model._variables]
+            )
+        except KeyError as _kc_missing:
+            logger.info("kernel incumbent hand-off dropped: no value for column %s", _kc_missing)
+            initial_point = None
     # #1614: everything past this point is the Python spatial tree.
     _declare_route(
         "spatial-bb: discopt spatial branch and bound (Python tree"
@@ -21624,6 +22298,7 @@ def solve_model(
                         # *tightens* a per-node bound the fallback also computes —
                         # skipping it never changes the reported bound's validity.
                         _probe = None
+                        _probe_timed_out = False
                     else:
                         # #1152: the remainder MINUS the root-fallback reserve
                         # (``_setup_remaining_budget``); unchanged when the flag
@@ -21637,6 +22312,7 @@ def solve_model(
                             _role2_saturate(max(time_limit * 0.1, 2.0), 0.1),
                             max(_probe_remaining, _DEADLINE_NODE_FLOOR_S),
                         )
+                        _probe_t0 = time.perf_counter()
                         _probe = _mc_lp_relaxer.solve_at_node(
                             _probe_lb,
                             _probe_ub,
@@ -21659,6 +22335,18 @@ def solve_model(
                             # as the node loops do (#1989).
                             solve_deadline=t_start + time_limit,
                         )
+                        # A probe that used its whole grant and came back with no
+                        # verdict has not shown the relaxer is useless; see
+                        # :func:`_root_probe_keep_on_timeout_enabled`.
+                        _probe_timed_out = (
+                            _root_probe_keep_on_timeout_enabled()
+                            and _probe is not None
+                            and _probe.lower_bound is None
+                            and _probe.status != "infeasible"
+                            and time.perf_counter() - _probe_t0 >= float(_probe_budget)
+                        )
+                        if _probe_timed_out:
+                            ROOT_PROBE_TIMEOUT_STATS["kept"] += 1
                         # #930: bank the probe's proved bound WITH the box it was
                         # proved over. This solve costs real time (3.4 s on hda)
                         # and its result was previously consumed only as the
@@ -21698,7 +22386,9 @@ def solve_model(
                                 if _seed is not None:
                                     tree.seed_root_bound(float(_seed))
                     _probe_useful = _probe is not None and (
-                        _probe.status == "infeasible" or _probe.lower_bound is not None
+                        _probe.status == "infeasible"
+                        or _probe.lower_bound is not None
+                        or _probe_timed_out
                     )
                     if not _probe_useful:
                         _mc_lp_relaxer = None
@@ -34770,10 +35460,23 @@ def _solve_node_nlp_kkt(
     Prefers POUNCE (pure-Rust Ipopt port); falls back to cyipopt when POUNCE
     is unavailable. Used to re-solve nodes whose IPM iterate stalled at a
     non-KKT point, where the objective is not a valid lower bound.
+
+    With neither installed there is no KKT-valid solver: the result is
+    ``SolveStatus.ERROR`` and every caller (an optional polish, refine, recovery
+    or repair pass, each gated on the status) skips its pass. It used to call
+    cyipopt regardless and raise its ``ImportError``, which crashed a minimal
+    install's solve once the native kernel's repair hook reached it (#2421:
+    ``test_75_tape_nlp_evaluator.test_solve_degrades_to_jax_when_pounce_is_missing``).
     """
-    if _default_nlp_solver() == "pounce":
+    backend = _default_nlp_solver()
+    if backend == "pounce":
         return _solve_node_nlp_pounce(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
-    return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
+    if backend == "ipopt":
+        return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
+    from discopt.solvers import NLPResult
+
+    logger.info("no KKT-valid NLP backend (POUNCE or cyipopt) installed; node re-solve skipped")
+    return NLPResult(status=SolveStatus.ERROR)
 
 
 # ---------------------------------------------------------------------------

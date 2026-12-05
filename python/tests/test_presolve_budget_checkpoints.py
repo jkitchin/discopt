@@ -48,7 +48,12 @@ def test_model_solve_charges_its_pre_work(monkeypatch):
     seen: list[float] = []
 
     def slow_build(*a, **k):
-        time.sleep(1.0)  # stands in for a costly evaluator build
+        # Stands in for a costly evaluator build in the pre-work. Only builds
+        # before ``solve_model`` are slowed: the assertion is about what reaches it,
+        # and a sleep on every build made the test's wall a count of the solver's
+        # own builds (7 on main, 18 with the #2421 probe hook: 17 s on CI).
+        if not seen:
+            time.sleep(1.0)
         return real_build(*a, **k)
 
     def spy(*a, **k):
