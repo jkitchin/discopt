@@ -3548,10 +3548,12 @@ fn root_round_ladder_enabled() -> bool {
 
 /// `DISCOPT_MILP_ROOT_GAP_EXIT`: end the root separation loop once the certified
 /// root bound closes the gap to the incumbent (HiGHS `checkLimits` in its root loop).
-/// Default OFF until its §5 panel; `=1` opts in. Read per solve, refusing garbage.
+/// **Default ON** since its §5 panel (highs-mip-replacement-plan 8.35: 0 problems over
+/// 336 solves, certified 19 = 19, rows both arms certify 129.5 -> 103.2 s); `=0` opts
+/// out. Read per solve, refusing garbage.
 fn root_gap_exit_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_GAP_EXIT") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_ROOT_GAP_EXIT", &v),
     }
 }

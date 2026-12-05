@@ -10,7 +10,7 @@
 //! solve still certifies the optimum. The saved work is measured on real models in
 //! highs-mip-replacement-plan 8.35 (neos-913984 11.0 -> 2.7 s, decomp2 7.1 -> 2.3 s).
 //!
-//! One binary, one test, two solves: the flag is read per solve (CLAUDE.md §6).
+//! One binary, one test, three solves (off / on / unset = default ON): the flag is read per solve (CLAUDE.md §6).
 
 mod objlat_common;
 
@@ -61,8 +61,12 @@ fn a_closed_gap_ends_the_root_cut_loop() {
     std::env::set_var("DISCOPT_MILP_ROOT_GAP_EXIT", "1");
     let on = solve_milp(&lp, &b, 0.0, &o);
     let fired_on = counter(Ctr::RootGapExit);
-    assert_eq!((fired_off, fired_on), (0, 1));
-    for r in [&off, &on] {
+    std::env::remove_var("DISCOPT_MILP_ROOT_GAP_EXIT");
+    let dflt = solve_milp(&lp, &b, 0.0, &o);
+    let fired_dflt = counter(Ctr::RootGapExit);
+    // The counters reset per solve: off 0, on 1, the default (ON) 1.
+    assert_eq!((fired_off, fired_on, fired_dflt), (0, 1, 1));
+    for r in [&off, &on, &dflt] {
         assert_eq!(r.status, MilpStatus::Optimal);
         assert!(
             (r.obj - 8.0).abs() < 1e-9 && (r.bound - 8.0).abs() < 1e-9,

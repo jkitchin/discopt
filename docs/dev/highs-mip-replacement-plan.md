@@ -2095,4 +2095,27 @@ no bound, only how many cuts the root appends after the gap has closed.
 Entry, 20 s, exit off / on: neos-913984 11.0 -> 2.7 s, decomp2 7.1 -> 2.3 s, both
 certified at the same optimum, 1 node each.
 
-Population panel: running (base / G: exit on / RG: exit on with 8.33's longer root).
+Population panel (`pop_panel_ge.py`, 120 rows, 112 readable, 20 s, 336 solves, max load
+3.95 on 4 cores). Arms: base, G (exit on), RG (exit on, plus 8.33's longer root: the root
+gets the whole engine slice).
+
+| | base | G | RG |
+|---|---|---|---|
+| problems | 0 | 0 | 0 |
+| certified | 19 | 19 | 21 |
+| total wall (s) | 2057.7 | 2031.1 | 2035.5 |
+| rows both certify with base: wall (s) | 129.5 | 103.2 | 108.4 |
+| same rows: nodes | 253 | 239 | 253 |
+| no incumbent | 25 | 24 | 25 |
+| no bound | 7 | 7 | 7 |
+
+G vs base: no certification gained or lost; acc-tight2 7.3 -> 1.1 s, disctom 5.5 -> 1.5 s,
+neos-913984 12.0 -> 4.9 s, decomp2 9.8 -> 4.4 s, nexp-150-20-1-5 4.2 -> 2.8 s. Final bounds
+on the uncertified rows: 15 better, 15 worse (search-path noise, as the exit changes the
+cut set the tree starts from). Incumbent gained on neos6, none lost. Cert-clean and
+helpful: **graduated default ON** (`=0` opts out).
+
+RG vs base: +neos-932721, +neos-960392 certified, none lost; both-certified wall 129.5 ->
+108.4 s, so the gap exit removes 8.33's cost 2 (122.4 -> 130.0 s there; here the longer
+root is cheaper than base on those rows). Bounds 23 better / 12 worse. Incumbent lost on
+nsrand-ipx, gained on ns2071214. Next: the longer root itself (8.36).
