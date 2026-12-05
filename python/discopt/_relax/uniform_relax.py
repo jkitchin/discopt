@@ -2530,14 +2530,12 @@ def _var_power_odd_hull_enabled() -> bool:
     so the same monomial had a weaker relaxation depending on how it was reached,
     and the native kernel producer saw a probe/real row-shape mismatch (ex8_1_3: 18
     such atoms). Bound-changing (tighter, sound: each facet touches the graph and
-    lies on its side over the box), so default OFF until its section-5 panel.
+    lies on its side over the box). Default ON since its section-5 panel; ``=0`` restores
+    the interval floor.
     ``performance-plan.md`` section 123.8. Read at call time."""
-    return os.environ.get("DISCOPT_VAR_POWER_ODD_HULL", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_VAR_POWER_ODD_HULL", default=True)
 
 
 def _pole_envelope_enabled() -> bool:

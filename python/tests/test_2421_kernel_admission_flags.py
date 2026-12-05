@@ -1,6 +1,6 @@
-"""#2421: the default-OFF native-kernel admission flags of ``performance-plan.md`` 123.8.
+"""#2421: the native-kernel admission flags of ``performance-plan.md`` 123.8.
 
-Each flag admits one class of model the kernel producer declined on a probe/real-box
+Each flag (default ON since its section-5 panel) admits one class of model the kernel producer declined on a probe/real-box
 mismatch. Every test pins all of them off, then turns on only the flag under test, so
 each admission is attributed to exactly the flags it needs.
 
@@ -192,7 +192,7 @@ def test_kernel_route_certifies_soundly(flags_off, make, flags, opt):
         assert r.bound <= opt + 1e-6
 
 
-def test_defaults_are_off(monkeypatch):
+def test_defaults_are_on(monkeypatch):
     from discopt._relax import spatial_producer as sp
     from discopt._relax import uniform_relax as ur
 
@@ -210,4 +210,7 @@ def test_defaults_are_off(monkeypatch):
         sp._abs_form_enabled,
     )
     assert len(readers) == len(FLAGS)
+    assert all(r() for r in readers)
+    for f in FLAGS:
+        monkeypatch.setenv(f, "0")
     assert not any(r() for r in readers)

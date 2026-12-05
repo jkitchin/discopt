@@ -294,10 +294,11 @@ def _pole_cost_enabled() -> bool:
     as undecided and branches with the parent's bound (``-inf`` at the root), and
     node propagation bounds the column once branching moves its operand off the
     pole. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_POLE_COST", default=False)
+    return _env_flag("DISCOPT_KERNEL_POLE_COST", default=True)
 
 
 def _bound_usable(milp, wide_floor: bool) -> bool:
@@ -338,10 +339,11 @@ def _ratio_enabled() -> bool:
     ``ratio_map`` is metadata (the #309 partition bound's index). Each registered
     output must be a claimed ``BlfTerm`` output in both builds, or the model
     declines. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_RATIO", default=False)
+    return _env_flag("DISCOPT_KERNEL_RATIO", default=True)
 
 
 def _xlogx_enabled() -> bool:
@@ -350,10 +352,11 @@ def _xlogx_enabled() -> bool:
     atom (code 9), which regenerates the same secant and tangents per box. Off, its
     rows stay unclaimed and the model declines as before. ``performance-plan.md``
     section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_XLOGX", default=False)
+    return _env_flag("DISCOPT_KERNEL_XLOGX", default=True)
 
 
 def _curv_hold_enabled() -> bool:
@@ -363,10 +366,11 @@ def _curv_hold_enabled() -> bool:
     the kernel's ``univariate_form_rows`` emits no row on a box without a single
     curvature, so the aux keeps its ``[-1, 1]`` enclosure until branching narrows
     the operand. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_CURV_HOLD", default=False)
+    return _env_flag("DISCOPT_KERNEL_CURV_HOLD", default=True)
 
 
 def _abs_form_enabled() -> bool:
@@ -377,10 +381,11 @@ def _abs_form_enabled() -> bool:
     same closed forms as ``_emit_abs_secant``). The one-column case is the existing
     ``AffineAbs`` term. Measured: primary's ``|x40 - x42|``. ``performance-plan.md``
     section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_ABS_FORM", default=False)
+    return _env_flag("DISCOPT_KERNEL_ABS_FORM", default=True)
 
 
 def _blf_hold_enabled() -> bool:
@@ -396,10 +401,11 @@ def _blf_hold_enabled() -> bool:
 
     Each held slot is a row neither engine emits, so the relaxation only loosens
     where both do. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_BLF_HOLD", default=False)
+    return _env_flag("DISCOPT_KERNEL_BLF_HOLD", default=True)
 
 
 def _blf_rows_enabled() -> bool:
@@ -412,10 +418,11 @@ def _blf_rows_enabled() -> bool:
     knows which 4 rows ``_emit_mccormick`` appended; the others stay fixed rows, so
     no model row is dropped, and the box-independence check validates them as for
     every other fixed row. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_BLF_ROWS", default=False)
+    return _env_flag("DISCOPT_KERNEL_BLF_ROWS", default=True)
 
 
 def _exp_range_enabled() -> bool:
@@ -427,10 +434,11 @@ def _exp_range_enabled() -> bool:
     (``univariate_form_rows`` pushes an empty row where the build skips one), so the
     cap is a margin, not a soundness bound. Measured: contvar's ``10**(x - 4.25)``
     reaches ``t_hi = 40.03`` and declined. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_EXP_RANGE", default=False)
+    return _env_flag("DISCOPT_KERNEL_EXP_RANGE", default=True)
 
 
 def _trilinear_enabled() -> bool:

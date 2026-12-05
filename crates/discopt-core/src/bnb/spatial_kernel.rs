@@ -118,7 +118,7 @@ pub enum EnvTerm {
     },
 }
 
-/// `DISCOPT_KERNEL_BLF_HOLD` (default OFF; `spatial_producer._blf_hold_enabled`):
+/// `DISCOPT_KERNEL_BLF_HOLD` (default ON, `=0` off, as `_env_flag`; `spatial_producer._blf_hold_enabled`):
 /// a monomial row whose payload reaches `_BIG` is emitted empty, matching the cold
 /// build the producer admitted the model against. Read once.
 fn blf_hold_enabled() -> bool {
@@ -127,13 +127,8 @@ fn blf_hold_enabled() -> bool {
     *ON.get_or_init(|| {
         std::env::var("DISCOPT_KERNEL_BLF_HOLD")
             .ok()
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
+            .map(|v| v != "0")
+            .unwrap_or(true)
     })
 }
 
