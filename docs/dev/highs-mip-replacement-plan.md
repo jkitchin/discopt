@@ -2230,4 +2230,21 @@ each, identical status, pivots and objective bits:
 | neos-3216931-puriri | 6.7 / 6.8 | 5.6 / 6.2 | 0.67 -> 0.47 |
 | 30_70_45_095_98 | 12.7 / 13.0 | 12.9 / 11.9 | 1.4 -> 1.1 |
 
-Bound-neutral panel (the 50 LP relaxations of 8.19): running.
+Bound-neutral panels, interleaved, base vs new build (each run asserts which build it
+loaded):
+
+- The 50 LP relaxations of 8.19, 120 s: status, dual pivots and objective bits identical
+  on 50 of 50. Dual loop over the 17 LPs above 1 s: 124.1 -> 114.3 s, geomean 0.92 (one
+  run each; tbfp-network 11.2 -> 6.7 s, dano3_5 25.8 -> 21.8 s).
+- 30 MIPLIB population MILPs (the 19 certified rows plus 11 that branch),
+  `deterministic=True`, 300 nodes: status, nodes, objective and bound bits and dual
+  pivots identical on 29. The 30th, drayage-25-32, is not deterministic in the base build
+  itself: three base runs gave the same bound and 299 nodes but different incumbents and
+  63,502 / 128,938 / 121,887 dual pivots. Its bound was identical in every run of both
+  builds. Filed as a separate defect.
+- `cargo test -p discopt-core` 1,345 passed; `pytest -m smoke` 4,866 passed; adversarial
+  19 passed.
+
+Remaining per-pivot gap on puriri's LP, in order: refactorization (4.3x per LP), PRICE
+and the ratio test (still ~2x on tbfp-network's dense rows), BTRAN 1.9x. Then presolve
+strength (HiGHS removes 2,330 of puriri's 5,989 rows; ours 66).
