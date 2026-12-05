@@ -662,10 +662,59 @@ pub struct Domain {
     /// `mipdata_->implications` (probing, [`super::probing`]): when set, fixing a
     /// binary also runs `implications.applyImplications` from [`Self::change_bound`].
     implications: Option<Arc<Implications>>,
+    /// HiGHS 1.16 `dualFixProbingPropagation` (presolve probing only; `None` on every
+    /// other domain, which then behaves exactly as without it).
+    dfp: Option<Box<DualFixProbing>>,
+    /// `dualFixProbingActive_`: track row sides made redundant by bound tightenings.
+    dfp_active: bool,
 }
 
 /// Recursion depth of `addImplications` before fixings are queued instead.
 const CLIQUE_MAX_DEPTH: u32 = 256;
+
+/// HiGHS 1.16 `HighsDomain::DualFixProbingPropagation` (`HighsDomain.cpp`): during a
+/// presolve probe, a row side that the probe made redundant no longer locks its
+/// columns; a column whose locks against its cost-favoured direction are all gone is
+/// fixed at that bound (dual fixing inside the probe). Zero-cost columns are fixed
+/// after propagation settles (`propagateZeroCosts`), their direction kept consistent
+/// across probes. Conclusions drawn this way hold for some optimal point, not every
+/// feasible one, which is why probing treats changes after the zero-cost position as
+/// unsafe. Lifting-opportunity recording is not ported.
+#[derive(Clone, Debug)]
+pub struct DualFixProbing {
+    cost: Vec<f64>,
+    /// Per row side (`2 row + is_rhs`).
+    redundant_flags: Vec<bool>,
+    redundant_inds: Vec<(usize, bool)>,
+    previous_redundant_size: usize,
+    num_global_redundant: usize,
+    num_cached_global_redundant: usize,
+    /// 0 undecided, 1 fix lower, 2 fix upper.
+    zero_cost_dirs: Vec<u8>,
+    fixed_zero_cost: Vec<(usize, u8)>,
+    applying_zero_cost: bool,
+    /// `zeroCostStartPos_` (`usize::MAX` for `kHighsIInf`).
+    zero_cost_start_pos: usize,
+    enabled: bool,
+    lower_locks: Vec<i64>,
+    upper_locks: Vec<i64>,
+    lower_reduced: Vec<i64>,
+    upper_reduced: Vec<i64>,
+    clear_reduced: Vec<usize>,
+    candidates: Vec<usize>,
+    candidate_flags: Vec<bool>,
+    global_candidates: Vec<usize>,
+    /// Dual fixings applied (cost-signed and zero-cost), for the caller's counts.
+    pub fixings: usize,
+}
+
+impl DualFixProbing {
+    fn is_active(&self) -> bool {
+        self.enabled
+            && (!self.candidates.is_empty()
+                || self.redundant_inds.len() > self.previous_redundant_size)
+    }
+}
 
 impl Domain {
     /// `HighsDomain(mipsolver)` + `computeRowActivities()`, over the global bounds.
@@ -717,6 +766,8 @@ impl Domain {
             clique_depth: 0,
             clique_pending: Vec::new(),
             implications: None,
+            dfp: None,
+            dfp_active: false,
         };
         d.compute_row_activities();
         d
@@ -2460,6 +2511,12 @@ impl Domain {
         let (start, mut end) = (model.a_start[col], model.a_start[col + 1]);
         let ft = self.feastol;
         let inf = if lower { -INF } else { INF };
+        let track = self.dfp_active
+            && if lower {
+                newbound > oldbound
+            } else {
+                newbound < oldbound
+            };
         let mut i = start;
         while i < end {
             let row = model.a_index[i];
@@ -2472,6 +2529,9 @@ impl Domain {
                 let delta = compute_delta(val, oldbound, newbound, inf, &mut ninf);
                 self.activitymininf[row] = ninf;
                 self.activitymin[row] += delta;
+                if track {
+                    self.dfp_update_lhs_redundant(row);
+                }
                 if delta <= 0.0 {
                     self.capacity_threshold[row] = if lower {
                         self.update_threshold_lb_change(
@@ -2512,6 +2572,9 @@ impl Domain {
                 let delta = compute_delta(val, oldbound, newbound, inf, &mut ninf);
                 self.activitymaxinf[row] = ninf;
                 self.activitymax[row] += delta;
+                if track {
+                    self.dfp_update_rhs_redundant(row);
+                }
                 if delta >= 0.0 {
                     self.capacity_threshold[row] = if lower {
                         self.update_threshold_lb_change(
@@ -2963,6 +3026,354 @@ impl Domain {
         self.chain_branched.clear();
     }
 
+    /// `dualFixProbingPropagation.recomputeLocks()` with the model's costs: locks of
+    /// every column, and the row sides already redundant.
+    pub fn dfp_recompute_locks(&mut self, cost: &[f64]) {
+        let n = self.model.ncols;
+        let m = self.model.nrows();
+        let mut d = DualFixProbing {
+            cost: cost[..n].to_vec(),
+            redundant_flags: vec![false; 2 * m],
+            redundant_inds: Vec::with_capacity(2 * m),
+            previous_redundant_size: 0,
+            num_global_redundant: 0,
+            num_cached_global_redundant: 0,
+            zero_cost_dirs: vec![0; n],
+            fixed_zero_cost: Vec::new(),
+            applying_zero_cost: false,
+            zero_cost_start_pos: usize::MAX,
+            enabled: false,
+            lower_locks: vec![0; n],
+            upper_locks: vec![0; n],
+            lower_reduced: vec![0; n],
+            upper_reduced: vec![0; n],
+            clear_reduced: Vec::new(),
+            candidates: Vec::new(),
+            candidate_flags: vec![false; n],
+            global_candidates: Vec::new(),
+            fixings: 0,
+        };
+        let model = Arc::clone(&self.model);
+        for col in 0..n {
+            for k in model.a_start[col]..model.a_start[col + 1] {
+                let row = model.a_index[k];
+                let val = model.a_value[k];
+                let (lhs, rhs) = (model.row_lower[row], model.row_upper[row]);
+                if (val > 0.0 && rhs != INF) || (val < 0.0 && lhs != -INF) {
+                    d.upper_locks[col] += 1;
+                }
+                if (val > 0.0 && lhs != -INF) || (val < 0.0 && rhs != INF) {
+                    d.lower_locks[col] += 1;
+                }
+            }
+        }
+        self.dfp = Some(Box::new(d));
+        for row in 0..m {
+            self.dfp_update_rhs_redundant(row);
+            self.dfp_update_lhs_redundant(row);
+        }
+    }
+
+    /// Whether dual-fix-probing locks are set up ([`Self::dfp_recompute_locks`]).
+    pub fn has_dfp(&self) -> bool {
+        self.dfp.is_some()
+    }
+
+    /// Dual fixings applied inside probes so far.
+    pub fn dfp_fixings(&self) -> usize {
+        self.dfp.as_ref().map_or(0, |d| d.fixings)
+    }
+
+    /// Drop the dual-fix-probing state (end of presolve probing).
+    pub fn dfp_clear(&mut self) {
+        self.dfp = None;
+        self.dfp_active = false;
+    }
+
+    /// `setDualFixProbingActive`.
+    pub fn set_dfp_active(&mut self, v: bool) {
+        self.dfp_active = v && self.dfp.is_some();
+    }
+
+    /// `getDualFixProbingActive`.
+    pub fn dfp_active(&self) -> bool {
+        self.dfp_active
+    }
+
+    /// `getZeroCostFixingPosition` (`usize::MAX`: none).
+    pub fn dfp_zero_cost_position(&self) -> usize {
+        self.dfp
+            .as_ref()
+            .map_or(usize::MAX, |d| d.zero_cost_start_pos)
+    }
+
+    /// `setZeroCostFixingPosition`.
+    pub fn dfp_set_zero_cost_position(&mut self, v: usize) {
+        if let Some(d) = self.dfp.as_mut() {
+            d.zero_cost_start_pos = v;
+        }
+    }
+
+    fn dfp_update_rhs_redundant(&mut self, row: usize) {
+        let up = self.model.row_upper[row];
+        let redundant = self.activitymaxinf[row] == 0 && self.activitymax[row] - up <= self.feastol;
+        let Some(d) = self.dfp.as_mut() else { return };
+        let idx = 2 * row + 1;
+        if self.activitymaxinf[row] != 0 || d.redundant_flags[idx] || up == INF {
+            return;
+        }
+        if redundant {
+            d.redundant_inds.push((row, true));
+            d.redundant_flags[idx] = true;
+            if !d.enabled {
+                d.num_global_redundant += 1;
+            }
+        }
+    }
+
+    fn dfp_update_lhs_redundant(&mut self, row: usize) {
+        let lo = self.model.row_lower[row];
+        let redundant = self.activitymininf[row] == 0 && lo - self.activitymin[row] <= self.feastol;
+        let Some(d) = self.dfp.as_mut() else { return };
+        let idx = 2 * row;
+        if self.activitymininf[row] != 0 || d.redundant_flags[idx] || lo == -INF {
+            return;
+        }
+        if redundant {
+            d.redundant_inds.push((row, false));
+            d.redundant_flags[idx] = true;
+            if !d.enabled {
+                d.num_global_redundant += 1;
+            }
+        }
+    }
+
+    /// `beginProbing()`.
+    pub fn dfp_begin_probing(&mut self) {
+        let Some(d) = self.dfp.as_mut() else { return };
+        d.previous_redundant_size = d.num_global_redundant;
+        debug_assert_eq!(d.redundant_inds.len(), d.num_global_redundant);
+        d.fixed_zero_cost.clear();
+        d.zero_cost_start_pos = usize::MAX;
+        d.applying_zero_cost = false;
+        d.enabled = true;
+        for &c in &d.clear_reduced {
+            d.lower_reduced[c] = 0;
+            d.upper_reduced[c] = 0;
+        }
+        d.clear_reduced.clear();
+        self.dfp_cache_global_redundant_rows();
+    }
+
+    /// `endProbing()`.
+    pub fn dfp_end_probing(&mut self) {
+        let Some(d) = self.dfp.as_mut() else { return };
+        d.enabled = false;
+        for i in d.num_global_redundant..d.redundant_inds.len() {
+            let (row, rhs) = d.redundant_inds[i];
+            d.redundant_flags[2 * row + rhs as usize] = false;
+        }
+        d.redundant_inds.truncate(d.num_global_redundant);
+        d.fixed_zero_cost.clear();
+        d.applying_zero_cost = false;
+        for &c in &d.candidates {
+            d.candidate_flags[c] = false;
+        }
+        d.candidates.clear();
+    }
+
+    /// `cacheGlobalRedundantRows()`.
+    fn dfp_cache_global_redundant_rows(&mut self) {
+        let model = Arc::clone(&self.model);
+        let Some(d) = self.dfp.as_mut() else { return };
+        while d.num_cached_global_redundant < d.num_global_redundant {
+            let (row, is_rhs) = d.redundant_inds[d.num_cached_global_redundant];
+            d.num_cached_global_redundant += 1;
+            for k in model.ar_start[row]..model.ar_start[row + 1] {
+                let val = model.ar_value[k];
+                if val == 0.0 {
+                    continue;
+                }
+                let col = model.ar_index[k];
+                let is_upper = (val > 0.0) == is_rhs;
+                let locks = if is_upper {
+                    &mut d.upper_locks[col]
+                } else {
+                    &mut d.lower_locks[col]
+                };
+                *locks -= 1;
+                let cost = d.cost[col];
+                if *locks == 0 && ((is_upper && cost <= 0.0) || (!is_upper && cost >= 0.0)) {
+                    d.global_candidates.push(col);
+                }
+            }
+        }
+        let mut num = 0;
+        for i in 0..d.global_candidates.len() {
+            let col = d.global_candidates[i];
+            if self.col_lower[col] == self.col_upper[col] || d.candidate_flags[col] {
+                continue;
+            }
+            d.global_candidates[num] = col;
+            num += 1;
+            d.candidate_flags[col] = true;
+            d.candidates.push(col);
+        }
+        d.global_candidates.truncate(num);
+    }
+
+    fn dfp_is_active(&self) -> bool {
+        self.dfp.as_ref().is_some_and(|d| d.is_active())
+    }
+
+    /// `DualFixProbingPropagation::propagate()`.
+    fn dfp_propagate(&mut self) {
+        if !self.dfp_is_active() {
+            return;
+        }
+        let model = Arc::clone(&self.model);
+        let mut d = self.dfp.take().expect("active");
+        for i in d.previous_redundant_size..d.redundant_inds.len() {
+            let (row, is_rhs) = d.redundant_inds[i];
+            let is_lhs = !is_rhs;
+            for j in model.ar_start[row]..model.ar_start[row + 1] {
+                let col = model.ar_index[j];
+                if self.col_lower[col] == self.col_upper[col] {
+                    continue;
+                }
+                let val = model.ar_value[j];
+                let cost = d.cost[col];
+                if val == 0.0 {
+                    continue;
+                }
+                let reduces_lower = (val > 0.0) == is_lhs;
+                if reduces_lower && cost >= 0.0 {
+                    if d.lower_reduced[col] == 0 && d.upper_reduced[col] == 0 {
+                        d.clear_reduced.push(col);
+                    }
+                    d.lower_reduced[col] += 1;
+                    if d.lower_reduced[col] == d.lower_locks[col] && !d.candidate_flags[col] {
+                        d.candidates.push(col);
+                        d.candidate_flags[col] = true;
+                    }
+                } else if !reduces_lower && cost <= 0.0 {
+                    if d.lower_reduced[col] == 0 && d.upper_reduced[col] == 0 {
+                        d.clear_reduced.push(col);
+                    }
+                    d.upper_reduced[col] += 1;
+                    if d.upper_reduced[col] == d.upper_locks[col] && !d.candidate_flags[col] {
+                        d.candidates.push(col);
+                        d.candidate_flags[col] = true;
+                    }
+                }
+            }
+        }
+        d.previous_redundant_size = d.redundant_inds.len();
+        let cands = std::mem::take(&mut d.candidates);
+        let mut fixings: Vec<DomainChange> = Vec::new();
+        for &col in &cands {
+            if self.col_lower[col] == self.col_upper[col] {
+                continue;
+            }
+            let cost = d.cost[col];
+            let to_lb = self.col_lower[col] != -INF
+                && cost >= 0.0
+                && d.lower_reduced[col] == d.lower_locks[col];
+            let to_ub = self.col_upper[col] != INF
+                && cost <= 0.0
+                && d.upper_reduced[col] == d.upper_locks[col];
+            if !to_lb && !to_ub {
+                continue;
+            }
+            if cost == 0.0 {
+                let mut dir = d.zero_cost_dirs[col];
+                if dir == 0 {
+                    dir = if to_lb { 1 } else { 2 };
+                }
+                if dir == 1 && to_lb {
+                    d.fixed_zero_cost.push((col, 1));
+                } else if dir == 2 && to_ub {
+                    d.fixed_zero_cost.push((col, 2));
+                }
+            } else if to_lb {
+                fixings.push(DomainChange {
+                    boundval: self.col_lower[col],
+                    column: col,
+                    boundtype: BoundType::Upper,
+                });
+            } else {
+                fixings.push(DomainChange {
+                    boundval: self.col_upper[col],
+                    column: col,
+                    boundtype: BoundType::Lower,
+                });
+            }
+        }
+        for &c in &cands {
+            d.candidate_flags[c] = false;
+        }
+        self.dfp = Some(d);
+        // HiGHS applies each fixing as it is found, reading the bound at that moment;
+        // a fixing only changes its own column, so reading all bounds first is the same
+        // unless an earlier fixing's propagation moved this column, which `change_bound`
+        // then handles (a non-tightening change is a no-op).
+        for f in fixings {
+            if self.infeasible {
+                break;
+            }
+            let bv = if f.boundtype == BoundType::Upper {
+                self.col_lower[f.column]
+            } else {
+                self.col_upper[f.column]
+            };
+            if self.col_lower[f.column] == self.col_upper[f.column] {
+                continue;
+            }
+            self.change_bound(DomainChange { boundval: bv, ..f }, Reason::Unspecified);
+            if let Some(d) = self.dfp.as_mut() {
+                d.fixings += 1;
+            }
+        }
+    }
+
+    /// `DualFixProbingPropagation::propagateZeroCosts()`.
+    fn dfp_propagate_zero_costs(&mut self) {
+        let Some(d) = self.dfp.as_mut() else { return };
+        if d.fixed_zero_cost.is_empty() {
+            return;
+        }
+        d.applying_zero_cost = true;
+        if d.zero_cost_start_pos == usize::MAX {
+            d.zero_cost_start_pos = self.domchgstack.len();
+        }
+        let fixings = std::mem::take(&mut d.fixed_zero_cost);
+        for (col, dir) in fixings {
+            if self.col_lower[col] == self.col_upper[col] {
+                continue;
+            }
+            let chg = if dir == 1 {
+                DomainChange {
+                    boundval: self.col_lower[col],
+                    column: col,
+                    boundtype: BoundType::Upper,
+                }
+            } else {
+                DomainChange {
+                    boundval: self.col_upper[col],
+                    column: col,
+                    boundtype: BoundType::Lower,
+                }
+            };
+            self.change_bound(chg, Reason::Unspecified);
+            if self.infeasible {
+                break;
+            }
+            let d = self.dfp.as_mut().expect("present");
+            d.zero_cost_dirs[col] = dir;
+            d.fixings += 1;
+        }
+    }
+
     /// `propagate()`: true when there was anything to propagate.
     pub fn propagate(&mut self) -> bool {
         if !self.have_propagation_rows() {
@@ -3090,6 +3501,17 @@ impl Domain {
                 }
                 inds.clear();
             }
+            if self.dfp.is_some() {
+                if !self.infeasible && self.dfp_is_active() {
+                    self.dfp_propagate();
+                }
+                if !self.infeasible
+                    && self.dfp.as_ref().is_some_and(|d| d.enabled)
+                    && !self.have_propagation_rows()
+                {
+                    self.dfp_propagate_zero_costs();
+                }
+            }
         }
         true
     }
@@ -3104,6 +3526,7 @@ impl Domain {
                 .conflictpools
                 .iter()
                 .any(|cp| !cp.propagate_conflict_inds.is_empty())
+            || (!self.infeasible && self.dfp_is_active())
     }
 
     /// Debug check (HiGHS's `#ifndef NDEBUG` asserts): the incremental activities

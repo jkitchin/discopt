@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.37 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.38 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -2248,3 +2248,58 @@ loaded):
 Remaining per-pivot gap on puriri's LP, in order: refactorization (4.3x per LP), PRICE
 and the ratio test (still ~2x on tbfp-network's dense rows), BTRAN 1.9x. Then presolve
 strength (HiGHS removes 2,330 of puriri's 5,989 rows; ours 66).
+
+### 8.38 Presolve probing edits the presolved problem (2026-12-05)
+
+**Why.** HiGHS removes over twice as many rows as our MILP presolve on 11 of the 111
+readable population rows (neos-3216931-puriri 2,330 vs 66, reblock420 10,403 vs 0,
+neos-738098 12,096 vs 294). Turning HiGHS's rules off one at a time on those 11
+(`presolve_rule_off`, presolve only) ranks them: probing keeps +25,878 rows and +13,698
+columns, the aggregator +6,119 / +7,777, parallel rows/columns +378 / +2,085, dual-fixing
+probing +594 / +600, sparsify +723 / +409; enumeration is net negative (-1,146 / -612).
+Across all 111 rows our presolve already removes more rows in total (321,170 vs 196,313),
+so the gap is concentrated, not general.
+
+**What.** `DISCOPT_MILP_PRESOLVE_PROBING` (`milp_presolve.rs` `Work::probing`): once the
+fast rules stall, HiGHS's presolve probing schedule (the existing
+`Prober::presolve_probing` port, `extractCliques` first) runs on the alive rows, and
+`finaliseProbing`'s edits are applied: bounds and fixings, the substitutions of
+`applyConflictGraphSubstitutions` (probing's `substcol = offset + scale * staycol`, now
+recorded in `Implications`, and the clique table's `x_s = x_r` / `1 - x_r`), clique
+extensions, and the rows clique merging subsumed. One deviation: HiGHS deletes a row
+whenever the table drops its clique, which is sound for HiGHS because its search keeps
+the table. Ours rebuilds the table from the reduced rows, so a row goes only when another
+alive clique row contains all its literals and its lower side is redundant. Not ported
+yet: `liftingForProbing`, dual-fixing probing (not in the 1.15.1 source).
+
+**Soundness.** `presolve_probing_preserves_the_optimum`: 4,000 random pure-binary clique
+programs, optimum and postsolve feasibility by enumeration against the original, on 6
+seeds; every reduction kind fires.
+
+**Effect on the gap rows** (rows removed, off -> on, top-level presolve): puriri 66 ->
+1,883, reblock420 0 -> 7,462, neos-738098 294 -> 2,835, mzzv42z 156 -> 1,080, mzzv11 753
+-> 1,523, piperout-d27 4,211 -> 5,721; root bounds at one node piperout-03 72,918 ->
+74,832, piperout-d27 7,197 -> 7,264. Cost: presolve 0.45 -> 4.2 s on nursesched-sprint02,
+about 4 s on reblock420.
+
+**Panel** (§8.3 population, Rust engine, 20 s, gap 1e-4, 3 in parallel, arm order
+alternating, fresh process per solve; 112 readable rows):
+
+| | off | on |
+|---|---|---|
+| problems (224 solves, certificates and bounds vs `=opt=`, incumbents re-checked) | 0 | 0 |
+| certified | 19 | 20 (+piperout-03, +neos-932721, -app1-1) |
+| incumbents | 87 | 89 (+piperout-03, +neos-595904) |
+| bounds | 106 | 105 (-reblock420) |
+| mean / median dual gap, 91 rows neither certifies | 0.2559 / 0.0764 | 0.2557 / 0.0747 |
+| total wall | 2066.4 s | 2066.9 s |
+
+Largest gap gains nursesched-sprint-hidden09 -0.175, reblock166 -0.065; the only loss
+above 0.05 is reblock420, whose off-arm bound came from a root LP finishing just under the
+deadline: rerun alone, neither arm has a bound (root LP 18.1 s off, 13.7 s on plus 4.1 s
+of presolve). **Graduated default ON**: cert-clean, neutral to positive, a faithful port
+of a component HiGHS runs by default (bar 2). `=0` opts out.
+
+Next presolve rules, by the ranking above: the aggregator's remaining gap (neos-799711,
+piperout, mzzv), parallel columns, `liftingForProbing`, then the small ones (zero-cost
+singletons, column stuffing, dependent free columns).

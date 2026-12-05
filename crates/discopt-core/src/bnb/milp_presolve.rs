@@ -146,6 +146,10 @@ pub struct PresolveStats {
     pub probing_bounds: usize,
     /// Presolve probing: columns substituted out.
     pub probing_substituted: usize,
+    /// Dual-fix probing: dual fixings made inside probes.
+    pub probing_dual_fixed: usize,
+    /// Dual-fix probing: global fixings and clique pairs both probes concluded.
+    pub probing_dual_concluded: usize,
     /// Passes over the rule set.
     pub passes: usize,
     /// Aggregator implied-free tests answered from [`Work::implied_free_rejected`]
@@ -532,6 +536,9 @@ struct Work {
     /// Answer repeat implied-free tests from `implied_free_rejected` (always, outside
     /// the test that checks the cache against the uncached rule).
     cache_implied_free: bool,
+    /// Presolve probing also runs HiGHS 1.16's dual-fix probing
+    /// (`DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`).
+    probing_dual_fix: bool,
     /// Per column: `(epoch, answer)` of the aggregator's last [`Work::implied_integral`]
     /// call. Valid while `epoch` is unchanged, by the same argument as
     /// `implied_free_rejected`: no row, row side or integrality changes between two
@@ -585,6 +592,7 @@ impl Work {
             implied_free_rejected: vec![u64::MAX; f.n],
             deadline: None,
             cache_implied_free: true,
+            probing_dual_fix: false,
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
         }
@@ -863,7 +871,7 @@ impl Work {
     }
 
     /// HiGHS `HPresolve::runProbing` with `finaliseProbing`'s edits of the problem
-    /// (`DISCOPT_MILP_PRESOLVE_PROBING`): build the domain and clique table over the
+    /// (`DISCOPT_MILP_PRESOLVE_PROBING`, default ON): build the domain and clique table over the
     /// alive rows (`prepareProbing`: propagate, `extractCliques`), probe every binary
     /// on HiGHS's schedule ([`Prober::presolve_probing`], which ends with
     /// `cleanupFixed` and `runCliqueMerging`), then apply what it found, in
@@ -952,11 +960,22 @@ impl Work {
         if !dom.domain_change_stack().is_empty() {
             dom.commit_as_global();
         }
+        if self.probing_dual_fix {
+            // HiGHS 1.16 dual-fix probing: locks over the alive rows, costs as they
+            // stand (removed columns carry none and appear in no row).
+            let cost: Vec<f64> = (0..n)
+                .map(|j| if self.col_alive[j] { self.c[j] } else { 0.0 })
+                .collect();
+            dom.dfp_recompute_locks(&cost);
+        }
         let mut implics = Implications::new(n);
         let st = {
             let mut p = Prober::new(&mut dom, &mut table, &mut implics);
             p.presolve_probing(false, 0, alive_rows.len(), nnz as i64)
         };
+        self.stats.probing_dual_fixed += dom.dfp_fixings();
+        self.stats.probing_dual_concluded += implics.dfp_conclusions;
+        dom.dfp_clear();
         crate::profile::incr_by(crate::profile::Ctr::MilpPresolveProbed, st.probed as u64);
         if dom.infeasible() {
             self.infeasible = true;
@@ -3381,15 +3400,18 @@ pub fn presolve_until(
         deadline,
         true,
         presolve_probing_enabled(),
+        presolve_dual_fix_probing_enabled(),
     )
 }
 
 /// `DISCOPT_MILP_PRESOLVE_PROBING`: HiGHS's presolve probing with `finaliseProbing`'s
-/// problem edits ([`Work::probing`]). Default OFF until its §5 panel. Read per presolve,
-/// refusing garbage.
+/// problem edits ([`Work::probing`]). **Default ON** since its §5 panel
+/// (highs-mip-replacement-plan 8.38: 0 problems over 224 solves, certified 19 -> 20,
+/// incumbents 87 -> 89, dual gap unchanged; HiGHS runs it by default, bar 2's
+/// faithful-component clause); `=0` opts out. Read per presolve, refusing garbage.
 fn presolve_probing_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_PROBING") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -3398,6 +3420,21 @@ fn presolve_probing_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`: HiGHS 1.16's dual-fix probing inside
+/// presolve probing (`kPresolveRuleDualFixProbing`). Default OFF until its §5 panel.
+/// Read per presolve, refusing garbage.
+fn presolve_dual_fix_probing_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn presolve_impl(
     f: &RowForm,
     feastol: f64,
@@ -3407,10 +3444,12 @@ fn presolve_impl(
     deadline: Option<std::time::Instant>,
     cache_implied_free: bool,
     probing: bool,
+    probing_dual_fix: bool,
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
+    w.probing_dual_fix = probing_dual_fix;
     // Integer bounds rounded inward first.
     for j in 0..f.n {
         if w.is_int[j] {
@@ -3638,8 +3677,8 @@ mod tests {
         let check = |f: &RowForm| {
             let (mut n, mut h, mut hi) = (0usize, 0usize, 0usize);
             for (ii, sp) in [(false, false), (true, false), (true, true)] {
-                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false);
-                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false);
+                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false, false);
+                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false, false);
                 assert_eq!(b.stats.implied_free_cached, 0);
                 assert_eq!(b.stats.implied_integral_cached, 0);
                 assert_eq!(b.stats.implied_free_screened, 0);
@@ -4333,6 +4372,18 @@ mod tests {
     /// §6). The arm without probing runs alongside as the control.
     #[test]
     fn presolve_probing_preserves_the_optimum() {
+        presolve_probing_preserves_the_optimum_with(false);
+    }
+
+    /// The same with HiGHS 1.16's dual-fix probing on: its conclusions hold for some
+    /// optimum only, so the optimum value must survive (it does not promise the
+    /// feasible set).
+    #[test]
+    fn presolve_dual_fix_probing_preserves_the_optimum() {
+        presolve_probing_preserves_the_optimum_with(true);
+    }
+
+    fn presolve_probing_preserves_the_optimum_with(dual_fix: bool) {
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -4340,15 +4391,18 @@ mod tests {
         let (mut checked, mut infeasible) = (0usize, 0usize);
         let (mut rows_del, mut lifted, mut fixed, mut subst) = (0usize, 0usize, 0usize, 0usize);
         let mut smaller = 0usize;
+        let (mut dual_fixed, mut dual_concluded) = (0usize, 0usize);
         for _ in 0..4000 {
             let f = random_clique_ip(&mut r);
             let want = brute_min(&f);
-            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false);
-            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true);
+            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false);
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, dual_fix);
             rows_del += p.stats.probing_rows;
             lifted += p.stats.probing_lifted;
             fixed += p.stats.probing_fixed;
             subst += p.stats.probing_substituted;
+            dual_fixed += p.stats.probing_dual_fixed;
+            dual_concluded += p.stats.probing_dual_concluded;
             if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
                 smaller += 1;
             }
@@ -4385,6 +4439,12 @@ mod tests {
             checked > 1500 && infeasible > 20 && rows_del > 20 && lifted > 5 && fixed > 50 && subst > 50 && smaller > 200,
             "probe fired too little: checked {checked} infeasible {infeasible} rows {rows_del} lifted {lifted} fixed {fixed} substituted {subst} smaller {smaller}"
         );
+        assert!(
+            !dual_fix || (dual_fixed > 50 && dual_concluded > 20),
+            "dual-fix probing fired too little: dual fixings {dual_fixed} conclusions {dual_concluded}"
+        );
+        assert!(dual_fix || dual_fixed + dual_concluded == 0);
+        eprintln!("dual_fix={dual_fix}: dual fixings {dual_fixed} conclusions {dual_concluded} fixed {fixed} subst {subst}");
     }
 
     /// Exact optimum of a problem whose last column (`h`) is continuous and all others

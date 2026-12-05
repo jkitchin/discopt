@@ -59,6 +59,15 @@ pub struct Implications {
     /// (`HPresolve::applyConflictGraphSubstitutions`). Recording one changes nothing
     /// else probing does (HiGHS also sets `colsubstituted`; see `run_probing`).
     pub substitutions: Vec<ImplSubstitution>,
+    /// `colsubstituted` (read only by dual-fix probing, see `run_probing`).
+    col_substituted: Vec<bool>,
+    /// HiGHS 1.16 `dualFixProbingBinInds_` / `dualFixProbingBinFlags_`: per binary,
+    /// how each probe of the current column moved it (0 undecided, 1 fixed at its
+    /// lower bound, 2 at its upper), as `(down, up)`.
+    dfp_bin_inds: Vec<usize>,
+    dfp_bin_flags: Vec<(u8, u8)>,
+    /// Global fixings and clique pairs the two probes' tentative fixings concluded.
+    pub dfp_conclusions: usize,
 }
 
 /// `HighsSubstitution`: `substcol = offset + scale * staycol`.
@@ -96,6 +105,10 @@ impl Implications {
             num_implications: 0,
             next_cleanup_call: 0,
             substitutions: Vec::new(),
+            col_substituted: vec![false; ncols],
+            dfp_bin_inds: Vec::new(),
+            dfp_bin_flags: vec![(0, 0); ncols],
+            dfp_conclusions: 0,
         }
     }
 
@@ -249,6 +262,14 @@ impl<'a> Prober<'a> {
         self.dom.is_binary(col)
     }
 
+    /// `clearTentativeCliques()`.
+    fn clear_tentative(&mut self) {
+        for &c in &self.implics.dfp_bin_inds {
+            self.implics.dfp_bin_flags[c] = (0, 0);
+        }
+        self.implics.dfp_bin_inds.clear();
+    }
+
     fn is_fixed(&self, col: usize) -> bool {
         self.dom.col_lower[col] == self.dom.col_upper[col]
     }
@@ -270,6 +291,10 @@ impl<'a> Prober<'a> {
             return true;
         }
         let changedend = self.dom.changed_cols().len();
+        let dfp = self.dom.dfp_active();
+        if dfp {
+            self.dom.dfp_begin_probing();
+        }
         let stackimplicstart = self.dom.domain_change_stack().len() + 1;
         let probe = if val == 1 {
             DomainChange {
@@ -290,6 +315,9 @@ impl<'a> Prober<'a> {
         if !self.dom.infeasible() {
             self.dom.propagate();
         }
+        if dfp {
+            self.dom.dfp_end_probing();
+        }
         if self.dom.infeasible() {
             self.dom.backtrack();
             self.dom.clear_changed_cols_from(changedend);
@@ -302,6 +330,20 @@ impl<'a> Prober<'a> {
         let num_entries = self.table.num_entries() as i64;
         let max_entries = 100_000 + self.dom.num_model_nonzeros() as i64;
         let mut implics: Vec<DomainChange> = Vec::new();
+        // Dual-fix probing: changes from the first zero-cost fixing on hold only for
+        // some optimum (`unsafeStackStart`); without it every change is safe.
+        let unsafe_start = if dfp {
+            self.dom.dfp_zero_cost_position()
+        } else {
+            stackimplicend
+        };
+        let mut safe_end = 0usize;
+        let orig_stack: Vec<DomainChange> = if dfp {
+            self.dom.domain_change_stack()[stackimplicstart.min(stackimplicend)..stackimplicend]
+                .to_vec()
+        } else {
+            Vec::new()
+        };
         {
             let stack = self.dom.domain_change_stack();
             let reasons = self.dom.domain_change_reasons();
@@ -312,11 +354,41 @@ impl<'a> Prober<'a> {
                     }
                 }
                 implics.push(stack[i]);
+                if i < unsafe_start {
+                    safe_end += 1;
+                }
             }
         }
         self.dom.backtrack();
         self.dom.clear_changed_cols_from(changedend);
         debug_assert!(self.dom.domain_change_stack().is_empty());
+        if dfp {
+            for c in &orig_stack {
+                if self.is_binary(c.column) {
+                    let f = &mut self.implics.dfp_bin_flags[c.column];
+                    if *f == (0, 0) {
+                        self.implics.dfp_bin_inds.push(c.column);
+                    }
+                    // `TentativeFixing::record`: a raised lower bound fixes the binary
+                    // at its upper bound; the first record per probe direction stays.
+                    let dir = if c.boundtype == BoundType::Lower {
+                        2
+                    } else {
+                        1
+                    };
+                    let probe = if val == 1 { &mut f.1 } else { &mut f.0 };
+                    if *probe == 0 {
+                        *probe = dir;
+                    }
+                }
+            }
+            if safe_end < implics.len() {
+                // Unsafe implications on binaries are dropped (they became tentative
+                // fixings above); unsafe ones on other columns are kept, as in HiGHS.
+                let tail = implics.split_off(safe_end);
+                implics.extend(tail.into_iter().filter(|a| !self.is_binary(a.column)));
+            }
+        }
 
         // Implications on binaries become size-2 cliques; `partition` keeps the
         // non-binary ones first.
@@ -376,6 +448,11 @@ impl<'a> Prober<'a> {
         {
             return false;
         }
+        let dfp = self.dom.dfp_active();
+        if dfp {
+            self.clear_tentative();
+            self.dom.dfp_set_zero_cost_position(usize::MAX);
+        }
         let fixed_before = self.dom.infeasible();
         if self.compute_implications(col, 1) || self.dom.infeasible() {
             if !fixed_before && self.is_fixed(col) {
@@ -394,6 +471,88 @@ impl<'a> Prober<'a> {
         }
         if self.table.substitution(col).is_some() {
             return true;
+        }
+        if dfp && !self.implics.dfp_bin_inds.is_empty() {
+            let inds = std::mem::take(&mut self.implics.dfp_bin_inds);
+            for &k in &inds {
+                if !self.is_binary(k) || self.implics.col_substituted[k] {
+                    continue;
+                }
+                if self.dom.infeasible() {
+                    self.implics.dfp_bin_inds = inds;
+                    self.clear_tentative();
+                    return true;
+                }
+                let (down, up) = self.implics.dfp_bin_flags[k];
+                let full = self.table.is_full();
+                match (down, up) {
+                    (0, 0) => continue,
+                    (1, 1) | (2, 2) => {
+                        self.implics.dfp_conclusions += 1;
+                        let v = if down == 1 {
+                            self.dom.col_lower[k]
+                        } else {
+                            self.dom.col_upper[k]
+                        };
+                        let bt = if down == 1 {
+                            BoundType::Upper
+                        } else {
+                            BoundType::Lower
+                        };
+                        self.dom.change_bound(
+                            DomainChange {
+                                boundval: v,
+                                column: k,
+                                boundtype: bt,
+                            },
+                            Reason::Unspecified,
+                        );
+                    }
+                    // Down probe fixes k at 1, up probe at 0: k = 1 - col.
+                    (2, 1) if !full => {
+                        self.implics.dfp_conclusions += 1;
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 1), CliqueVar::new(k, 1)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 0), CliqueVar::new(k, 0)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                    }
+                    // Down probe fixes k at 0, up probe at 1: k = col.
+                    (1, 2) if !full => {
+                        self.implics.dfp_conclusions += 1;
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 1), CliqueVar::new(k, 0)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 0), CliqueVar::new(k, 1)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                    }
+                    _ => {}
+                }
+                if self.dom.infeasible() {
+                    self.implics.dfp_bin_inds = inds;
+                    self.clear_tentative();
+                    return true;
+                }
+            }
+            self.implics.dfp_bin_inds = inds;
+            self.clear_tentative();
+            self.commit();
         }
         let up = std::mem::take(&mut self.implics.implications_up);
         let down = std::mem::take(&mut self.implics.implications_down);
@@ -445,6 +604,7 @@ impl<'a> Prober<'a> {
                         offset: lb_down,
                         scale: lb_up - lb_down,
                     });
+                    self.implics.col_substituted[implcol] = true;
                     continue;
                 }
                 let lb = lb_down.min(lb_up);
@@ -588,6 +748,7 @@ impl Prober<'_> {
             }
         }
         binaries.sort();
+        let dfp_enabled = !submip && self.dom.has_dfp();
         let fixed_start = self.num_fixed_cols();
         let calc_num_del = |p: &Self| -> i64 {
             (p.num_fixed_cols() - fixed_start) as i64 + p.table.substitutions().len() as i64
@@ -624,7 +785,12 @@ impl Prober<'_> {
             }
             let mut num_bound_chgs = 0usize;
             let cliques_before = self.table.num_cliques() as i64;
-            if !self.run_probing(i, &mut num_bound_chgs) {
+            // HiGHS 1.16 dual-fix probing (`kPresolveRuleDualFixProbing`, not in
+            // sub-MIPs): on only when the caller set the locks up on the domain.
+            self.dom.set_dfp_active(dfp_enabled);
+            let probed = self.run_probing(i, &mut num_bound_chgs);
+            self.dom.set_dfp_active(false);
+            if !probed {
                 continue;
             }
             st.probed += 1;
