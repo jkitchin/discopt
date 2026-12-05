@@ -17118,3 +17118,78 @@ admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,44
 nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
 The open question for this class is a kernel exit when no node has produced a bound
 after a fixed amount of work, as the Python tree in effect does. Not attempted here.
+
+## 124. #2430: orth_d3m6's bound is limited by tree size, not by the relaxation; the root candidates are falsified (2026-12-05)
+
+#2430 reported orth_d3m6's dual bound stuck at 0 on both spatial routes at 60 s
+(incumbent 0.70711, MINLPLib best dual 0.7071058). Its hypothesis was that the McCormick
+relaxation of the sign-straddling trilinear determinants admits `t = 0`. It named three
+root candidates, with the kill criterion "no root bound above 0 from any of them".
+**The kill criterion fired. The bound does leave 0, but only after about 10^4 nodes.**
+No relaxation change was built.
+
+**Instrument.** `scripts/issue2430_orth_bound_probe.py` rebuilds the model from
+minlplib.org's `orth_d3m6.gms` under its GAMS names, so the published `p1.sol` maps onto
+it. Every LP is `MccormickLPRelaxer.solve_at_node`, and each optimal bound is asserted
+`<= 0.7071068`. Measured on `c16b234`, Linux, 4 cores; kernel runs on #2429's head
+(`claude/gifted-knuth-tpv7h7`), which admits the instance.
+
+**1. The relaxation is tight near the optimum** (`--arm boxes`). This is the bound on
+boxes of half-width `d` around the published optimum, with `t` free:
+
+| d | 1.0 | 0.5 | 0.25 | 0.1 | 0.05 | 0.01 | 0.001 |
+|---|---|---|---|---|---|---|---|
+| bound | 0 | 0.167 | 0.466 | 0.653 | 0.692 | 0.7065 | 0.7071 |
+
+**2. The root candidates are falsified** (`--arm root`). Each candidate's rows reach the
+LP (rows 933 -> 1055 `sphere_rlt`, 1149 `frame_rlt`, 939 `ball`). The root bound stays at
+0 (`|bound| < 2e-14`) under every arm, root OBBT included (9 bounds moved). The arms
+were also tested on 100 random sign-orthant boxes, with each of the 14 free vector
+components restricted to `[-1, 0]` or `[0, 1]`:
+
+| arm | zero bound | positive | infeasible / empty |
+|---|---|---|---|
+| baseline | 51 | 49 | 0 |
+| `sphere_rlt` (`u_ka (abs(u_k)^2 - 1) = 0`) | 51 | 49 | 0 |
+| `frame_rlt` (frame rows x each `w_j`) | 51 | 49 | 0 |
+| `ball` (`abs(u_k)^2 <= 1`) | 51 | 49 | 0 |
+| root OBBT, then orthants | 21 | 27 | 52 empty |
+
+Each RLT candidate multiplies a constraint by a variable whose box straddles or touches
+0, and its new products relax to their McCormick boxes. In a scratch variant of the orthant arm (same relaxer), on boxes of width 2/3 (3 pieces
+per component, 150 random cells) the cells are 141 infeasible, 8 positive and 1 zero. On
+width 1/2 they are 146 infeasible and 4 positive (bounds 0.39..0.88). The zero region
+is closed by bound width alone.
+
+**3. The tree size.** Knuth's random-dive estimate (`--arm knuth`, 60 dives, widest
+component bisected, no per-node FBBT) of the nodes whose bound is still <= 1e-6:
+
+| seed | mean | median |
+|---|---|---|
+| 0 | 3.3e6 | 1.3e5 |
+| 1 | 8.9e5 | 1.3e5 |
+
+The native kernel (with per-node propagation) needs fewer. Its measured runs below
+were single solves, two at a time on 4 cores:
+
+| time limit | nodes | bound |
+|---|---|---|
+| 60 s | 1,473 | -1e-12 |
+| 300 s | 8,806 | -1e-12 |
+| 600 s | 17,351 | 0.0298 |
+| 1200 s | 39,223 | 0.0907 |
+
+So "bound > 0 at 60 s" needs about 6-12x fewer nodes, or about 6-12x the node rate (about
+30 nodes/s here). For comparison, MINLPLib lists SCIP 0.361, BARON 0.293 and LINDO 0.256
+as dual bounds.
+
+**Symmetry, measured and not adopted.** Reflecting every vector's y (or z) component
+maps the model onto itself, because `u_1` and `u_2` have pinned zeros there. So
+`x11 >= 0` and `x13 >= 0` are valid for this instance. With both, the Knuth estimate is
+mean 8.1e5 / median 2.3e5 (seed 0) and 5.9e5 / 3.3e4 (seed 1): no better than the noise
+of 60 dives. Imposing them is also instance-specific (§2). Only a general sign-symmetry
+detector could ship, and this measurement does not justify building one.
+
+**Not done.** No relaxation flag or default changed. The Python tree's 15 nodes in 30 s
+on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
+3.4 s to 19.0 s before the first incumbent. The kernel replaces that route once #2429 lands.
