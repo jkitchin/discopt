@@ -1123,6 +1123,13 @@ def _min_univariate_quadratic(a: float, b: float, lb: float, ub: float) -> float
         raise ValueError("nonconvex univariate quadratic is not supported")
 
     if abs(a) <= 1e-12:
+        if a < 0.0:
+            # Concave, so the minimum is at an endpoint. Dropping ``a*x^2`` is a
+            # valid lower bound only for ``a >= 0``: ``-4e-13*x**2 + y <= 1`` over
+            # ``x in [-1e6, 2e6]`` read x's minimum contribution as 0 instead of
+            # -1.6, implied ``y <= 1`` where ``y = 2.6`` is feasible, and a solve
+            # certified 1.41 as the optimum of a model whose optimum is 2.58.
+            return min(a * lb * lb + b * lb, a * ub * ub + b * ub)
         return min(b * lb, b * ub)
 
     x_star = -b / (2.0 * a)
@@ -1243,6 +1250,13 @@ def _tighten_univariate_quadratic_interval(
         # nonzero ``b`` is NOT: ``5 - 1e-13*y <= 0`` over ``y <= 1e14`` was read as
         # ``5 <= 0`` and a feasible model was proved infeasible (#1617). Only an exact
         # zero makes the row a constant; any other ``b`` is divided through.
+        if a < 0.0:
+            # Nor is dropping a tiny ``a < 0``: ``a*x^2`` reaches ``a*max(lb^2, ub^2)``
+            # in the box, so ``b*x <= rhs - a*x^2 <= rhs - a*max(lb^2, ub^2)`` is
+            # the valid relaxation (an unbounded box makes it vacuous).
+            rhs = rhs - a * max(lb * lb, ub * ub)
+            if not np.isfinite(rhs):
+                return (lb, ub)
         if b == 0.0:
             return (lb, ub) if rhs >= -_EMPTY_INTERVAL_FEAS_TOL else None
         bound = rhs / b
