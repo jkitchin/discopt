@@ -1129,6 +1129,10 @@ def _min_univariate_quadratic(a: float, b: float, lb: float, ub: float) -> float
             # ``x in [-1e6, 2e6]`` read x's minimum contribution as 0 instead of
             # -1.6, implied ``y <= 1`` where ``y = 2.6`` is feasible, and a solve
             # certified 1.41 as the optimum of a model whose optimum is 2.58.
+            # An open side makes the concave term unbounded below; ``0 * inf`` would
+            # be nan and ``min`` would then return the finite endpoint.
+            if not (math.isfinite(lb) and math.isfinite(ub)):
+                return -math.inf
             return min(a * lb * lb + b * lb, a * ub * ub + b * ub)
         return min(b * lb, b * ub)
 
