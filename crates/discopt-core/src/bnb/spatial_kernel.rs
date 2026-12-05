@@ -118,6 +118,25 @@ pub enum EnvTerm {
     },
 }
 
+/// `DISCOPT_KERNEL_BLF_HOLD` (default OFF; `spatial_producer._blf_hold_enabled`):
+/// a monomial row whose payload reaches `_BIG` is emitted empty, matching the cold
+/// build the producer admitted the model against. Read once.
+fn blf_hold_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_KERNEL_BLF_HOLD")
+            .ok()
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
 impl EnvTerm {
     /// The auxiliary (output) column this term defines.
     pub fn aux_col(&self) -> usize {
@@ -164,7 +183,13 @@ impl EnvTerm {
             EnvTerm::Bilinear { i, j, w } => {
                 emit(&mc::bilinear_rows(i, j, w, lo[i], hi[i], lo[j], hi[j]), out)
             }
-            EnvTerm::Monomial { i, s, p } => emit(&mc::monomial_rows(i, s, lo[i], hi[i], p), out),
+            EnvTerm::Monomial { i, s, p } => {
+                if blf_hold_enabled() {
+                    emit(&mc::monomial_rows_dropping_big(i, s, lo[i], hi[i], p), out)
+                } else {
+                    emit(&mc::monomial_rows(i, s, lo[i], hi[i], p), out)
+                }
+            }
             EnvTerm::AffineSquare { j, w, coeff, cst } => {
                 emit(&mc::affine_square_rows(j, w, coeff, cst, lo[j], hi[j]), out)
             }

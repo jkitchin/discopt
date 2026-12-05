@@ -878,6 +878,8 @@ fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTe
             6 if m[2].is_finite() && m[2] != 0.0 => Univariate::ScaledExp(m[2]),
             7 => Univariate::Sin,
             8 => Univariate::Cos,
+            9 => Univariate::XLogX,
+            10 => Univariate::Abs,
             _ => return Err(PyValueError::new_err(format!("bad uni atom at {t}"))),
         };
         let tc: Vec<usize> = cols[a..b].iter().map(|&v| v as usize).collect();

@@ -467,6 +467,10 @@ class UniformRelaxation:
     # the native-kernel producer only under ``DISCOPT_KERNEL_LINFORM_UNI``; an atom
     # another kernel family claims is left to that family.
     linform_uni_kernel_specs: list = dataclasses.field(default_factory=list)
+    # ``DISCOPT_KERNEL_POLE_AUX`` (``keep_pole_shape``): ``w -> (4 row indices)`` of a
+    # McCormick product that held a slot for a row dropped over an open factor bound.
+    blf_held_rows: dict = dataclasses.field(default_factory=dict)
+    blf_emit_rows: dict = dataclasses.field(default_factory=dict)
     # #2421: under ``record_lift_cols`` (with ``skip_convex_lift``), the columns of
     # every node the default build lifts to an exact convex/concave OA aux. The
     # native kernel relaxes such a node by its atoms instead (looser): the producer
@@ -1065,6 +1069,8 @@ class _Builder:
         logspace_box: "Optional[tuple[Any, Any]]" = None,
         record_lift_cols: bool = False,
         keep_pole_shape: bool = False,
+        keep_curv_shape: bool = False,
+        keep_blf_hold: bool = False,
     ):
         self.model = model
         # ``DISCOPT_KERNEL_POLE_AUX`` (producer builds only): an ``_emit_1d`` atom with
@@ -1073,6 +1079,12 @@ class _Builder:
         # real builds keep the same shape. The kernel regenerates the atom per node
         # box and emits no row on a box where none is sound. The LP is unchanged.
         self.keep_pole_shape = keep_pole_shape
+        # ``DISCOPT_KERNEL_CURV_HOLD``: with ``keep_pole_shape``, a ``sin``/``cos``
+        # atom whose operand box spans more than one curvature region holds too.
+        self.keep_curv_shape = keep_curv_shape and keep_pole_shape
+        # ``DISCOPT_KERNEL_BLF_HOLD``: with ``keep_pole_shape``, a McCormick row over a
+        # non-finite factor bound holds its slot (``_emit_mccormick``).
+        self.keep_blf_hold = keep_blf_hold and keep_pole_shape
         #: Row index where ``hold_pole_slots`` last held an atom's 4 slots (-1: none).
         self.pole_hold_row = -1
         # #2421: record the columns of every node ``_try_convex_lift`` would lift
@@ -1179,6 +1191,9 @@ class _Builder:
         self.affine_real_pow_kernel_specs: list[tuple[int, int, float, float, float]] = []
         # #2421 (see ``UniformRelaxation.linform_uni_kernel_specs``).
         self.linform_uni_kernel_specs: list[tuple[int, dict, float, int, float, tuple]] = []
+        # ``keep_pole_shape``: a McCormick product's rows when one was held.
+        self.blf_held_rows: dict[int, tuple[int, ...]] = {}
+        self.blf_emit_rows: dict[int, tuple[int, ...]] = {}
         # #2421 (see ``UniformRelaxation.abs_kernel_specs``).
         self.abs_kernel_specs: list[tuple[int, int, float, float, int]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
@@ -1308,6 +1323,15 @@ class _Builder:
         aff = self.affine_single_column(lt)
         if aff is not None:
             self.abs_kernel_specs.append((w, aff[0], aff[1], aff[2], int(secant_row)))
+            return
+        # ``DISCOPT_KERNEL_ABS_FORM``: a form over several columns (primary's
+        # ``|x40 - x42|``) is the kernel's ``Abs`` ``UniTerm``, which regenerates
+        # this one secant row per box.
+        coeffs = {int(j): float(c) for j, c in lt.coeffs.items() if c != 0.0}
+        if coeffs:
+            self.linform_uni_kernel_specs.append(
+                (int(w), coeffs, float(lt.const), _KERNEL_UNI_ATOMS_ABS, 0.0, (int(secant_row),))
+            )
 
     def register_power(self, i: int, p: int, col: int) -> None:
         """Register an aux holding ``x_i**p`` (``p`` integer >= 2) as a monomial."""
@@ -2496,6 +2520,26 @@ def _interior_tangent_point(
 # --------------------------------------------------------------------------- #
 # Shared 1-D secant/tangent emission (the composite-envelope math)
 # --------------------------------------------------------------------------- #
+def _var_power_odd_hull_enabled() -> bool:
+    """``DISCOPT_VAR_POWER_ODD_HULL`` -- relax an odd power ``x**n`` (``n >= 3``) of an
+    original variable over a box straddling 0 by the two-piece hull
+    (``_emit_odd_power_hull``) in ``_relax_var_power``.
+
+    ``_build_power`` already does this for ``x**3`` written as a power; the
+    polynomial-expansion path (``_relax_var_power``) left only the interval floor,
+    so the same monomial had a weaker relaxation depending on how it was reached,
+    and the native kernel producer saw a probe/real row-shape mismatch (ex8_1_3: 18
+    such atoms). Bound-changing (tighter, sound: each facet touches the graph and
+    lies on its side over the box), so default OFF until its section-5 panel.
+    ``performance-plan.md`` section 123.8. Read at call time."""
+    return os.environ.get("DISCOPT_VAR_POWER_ODD_HULL", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _pole_envelope_enabled() -> bool:
     """#1979: ``DISCOPT_POLE_ENVELOPE`` -- one-sided 1-D envelopes at a closed-edge
     pole (``_emit_1d_at_pole``) and the one-sided enclosure of a negative power on a
@@ -3062,9 +3106,23 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
         lo = edge_lo  # #1510: the closed lower domain edge
         _pin_closed_edge_aux(ctx, w, fname, lo, hi)
     n0 = len(ctx.rows)
-    tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv_fn(lo, hi))
+    tight = _emit_1d(
+        ctx,
+        w,
+        lt,
+        lo,
+        hi,
+        f,
+        fp,
+        curv_fn(lo, hi),
+        pole=ctx.keep_curv_shape and fname in ("sin", "cos"),
+    )
     if (tight or ctx.held_pole_at(n0)) and fname in _KERNEL_UNI_ATOMS:
         _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS[fname], 0.0, n0)
+    elif tight and fname == "entropy":
+        # The ``x*log(x)`` the presolve rewrote to an ``entropy`` node: the same atom
+        # ``_build_product`` records (``DISCOPT_KERNEL_XLOGX`` claims it).
+        _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS_XLOGX, 0.0, n0)
     return Envelope(rows=[], tight=tight)
 
 
@@ -3082,6 +3140,10 @@ _KERNEL_UNI_ATOMS: dict[str, int] = {
 }
 #: ``coef * exp(t)`` with ``p = coef`` (the log-space band's ``w = coef*exp(s)``).
 _KERNEL_UNI_ATOMS_SCALED_EXP = 6
+#: ``t * ln(t)``, the entropy atom ``_build_product`` recognizes (``XLogX``).
+_KERNEL_UNI_ATOMS_XLOGX = 9
+#: ``|t|`` of a form over several columns: one secant row (``_build_abs``).
+_KERNEL_UNI_ATOMS_ABS = 10
 
 
 def _record_linform_uni(ctx: "_Builder", w: int, lt: LinForm, atom: int, p: float, n0: int) -> None:
@@ -3730,6 +3792,11 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
             # The native kernel emits the same hull and leaves the same 2 empty.
             ctx.skip_tangent_row()
             ctx.skip_tangent_row()
+            # ``DISCOPT_KERNEL_CURV_HOLD``: the hull on THIS box (the probe base
+            # straddles too, as for ``(x - y)**3``): record the atom, whose kernel
+            # ``UniTerm`` emits the same hull in its first 2 slots and 2 empty ones.
+            if ctx.keep_curv_shape and len(ctx.rows) - n0 == 4 and int(p) >= 3:
+                _record_linform_uni(ctx, w, lt, 0, p, n0)
     # A power of a positive product ``(∏ xⱼ)**p`` also admits the (tighter) log-space
     # signomial band directly over the original factors (additive, sound).
     if _emit_logspace_band(ctx, w, node):
@@ -3787,6 +3854,8 @@ def _emit_mccormick(ctx: _Builder, w: int, la: LinForm, ba, lb_: LinForm, bb) ->
     ctx.bilinear_linform_specs.append(
         (w, dict(la.coeffs), float(la.const), dict(lb_.coeffs), float(lb_.const))
     )
+    n0 = len(ctx.rows)
+    held = False
     for coef_a, coef_b, cc, sign in (
         (bL, aL, -aL * bL, +1.0),  # w >= aL*b + bL*a - aL*bL
         (bH, aH, -aH * bH, +1.0),  # w >= aH*b + bH*a - aH*bH
@@ -3794,7 +3863,13 @@ def _emit_mccormick(ctx: _Builder, w: int, la: LinForm, ba, lb_: LinForm, bb) ->
         (bH, aL, -aL * bH, -1.0),  # w <= aL*b + bH*a - aL*bH
     ):
         if not _finite(coef_a, coef_b, cc):
-            ctx.skip_row()
+            if ctx.keep_blf_hold:
+                # A factor bound open at a pole: the kernel's ``BlfTerm`` emits no row
+                # here either, until a node box bounds the factor. Hold the slot.
+                ctx.skip_tangent_row()
+                held = True
+            else:
+                ctx.skip_row()
             continue
         # E = coef_a*a + coef_b*b + cc.  sign=+1 => w >= E (under); sign=-1 => w <= E
         # (over).  As a `<=` row:  (-sign)*w + sign*E <= 0.
@@ -3814,6 +3889,12 @@ def _emit_mccormick(ctx: _Builder, w: int, la: LinForm, ba, lb_: LinForm, bb) ->
                 envelope_product_slack(coef_a, coef_b, aL, aH, bL, bH, la.const, lb_.const, rhs),
             ),
         )
+    if held and len(ctx.rows) - n0 == 4:
+        ctx.blf_held_rows[int(w)] = tuple(range(n0, n0 + 4))
+    elif len(ctx.rows) - n0 == 4:
+        # The product's own 4 envelope rows, so the kernel producer can tell them
+        # from a lifted model row over the same columns (``DISCOPT_KERNEL_BLF_ROWS``).
+        ctx.blf_emit_rows.setdefault(int(w), tuple(range(n0, n0 + 4)))
 
 
 def _factor_value(
@@ -3840,11 +3921,26 @@ def _factor_value(
     f = lambda t: float(t) ** e  # noqa: E731
     fp = lambda t: e * (float(t) ** (e - 1.0))  # noqa: E731
     n0 = len(ctx.rows)
+    # ``DISCOPT_KERNEL_CURV_HOLD``: a fractional power whose base box leaves the
+    # domain (``t < 0``; primary's probe box puts one at ``[-12, 0]`` where the real
+    # box has ``[0.14, 0.86]``) holds its slots too: the kernel emits no row on such
+    # a box either (``t**e`` is NaN there, ``univariate_form_rows`` declines).
+    _off_domain = ctx.keep_curv_shape and not float(e).is_integer() and bb[0] < 0.0
     tight = _emit_1d(
-        ctx, aux, lb_base, bb[0], bb[1], f, fp, curv, pole=e < 0.0 and bb[0] <= 0.0 <= bb[1]
+        ctx,
+        aux,
+        lb_base,
+        bb[0],
+        bb[1],
+        f,
+        fp,
+        curv,
+        pole=(e < 0.0 and bb[0] <= 0.0 <= bb[1]) or _off_domain,
     )
     if tight or ctx.held_pole_at(n0):
         _record_linform_uni(ctx, aux, lb_base, 0, float(e), n0)
+    else:
+        tight = _odd_power_hull_fallback(ctx, aux, lb_base, bb[0], bb[1], float(e), curv, n0)
     # #2142: a NEGATIVE integer power of an affine single-original base (the hull
     # eps-perspective's ``1/yhat``) is recorded for the native kernel, which
     # regenerates the 4-row envelope per box (``EnvTerm::AffinePow``). Positive
@@ -3913,6 +4009,41 @@ def _neg_pow_touching_zero(lo: float, hi: float, e: float) -> Optional[tuple[flo
     return None
 
 
+def _odd_power_hull_fallback(
+    ctx: _Builder,
+    w: int,
+    lt: LinForm,
+    lo: float,
+    hi: float,
+    p: float,
+    curv: Optional[str],
+    n0: int,
+) -> bool:
+    """``DISCOPT_VAR_POWER_ODD_HULL``: the two-piece hull for an odd power ``t**p``
+    (``p >= 3``) whose base box straddles 0, where ``_emit_1d`` emitted nothing.
+
+    ``_build_power`` already gives ``x**3`` this hull; the product paths
+    (``_relax_var_power``, ``_factor_value``) left only the interval floor. Hold
+    the other 2 slots (the shape of a sign-definite box) and record the atom: the
+    kernel's ``UniTerm`` / ``monomial_rows`` emit the same hull with the same 2
+    slots empty. Returns whether the hull was emitted."""
+    if not (
+        curv is None
+        and float(p).is_integer()
+        and int(p) % 2 == 1
+        and int(p) >= 3
+        and len(ctx.rows) == n0
+        and _var_power_odd_hull_enabled()
+        and _emit_odd_power_hull(ctx, w, lt, lo, hi, int(p))
+    ):
+        return False
+    ctx.skip_tangent_row()
+    ctx.skip_tangent_row()
+    if len(ctx.rows) - n0 == 4:
+        _record_linform_uni(ctx, w, lt, 0, float(p), n0)
+    return True
+
+
 def _relax_var_power(ctx: _Builder, col: int, n: int) -> tuple[LinForm, tuple[float, float]]:
     """Relax ``x_col**n`` (``n`` integer >= 2) into a fresh aux with the tight
     secant/tangent power envelope, register it as monomial ``(col, n)`` and return
@@ -3931,6 +4062,8 @@ def _relax_var_power(ctx: _Builder, col: int, n: int) -> tuple[LinForm, tuple[fl
         # repeats ``x**n`` makes a fresh aux each time, whose rows the native kernel
         # then claims as a ``UniTerm`` (the registered one stays a monomial term).
         _record_linform_uni(ctx, aux, base_lin, 0, float(n), n0)
+    else:
+        _odd_power_hull_fallback(ctx, aux, base_lin, lo0, hi0, float(n), curv, n0)
     if ctx.track_aux_exprs:
         from discopt._relax.canonical_expr import _flat_var_expr
 
@@ -4141,7 +4274,11 @@ def _build_product(ctx: _Builder, node: CNode, w: int) -> Envelope:
         if _ent is not None:
             _lt, _lo, _hi = _ent
             if _lo >= 0.0:
+                n0 = len(ctx.rows)
                 _tight = _emit_1d(ctx, w, _lt, _lo, _hi, _xlogx, _xlogx_prime, "convex")
+                if _tight:
+                    # #2421: the kernel's ``XLogX`` atom regenerates these rows per box.
+                    _record_linform_uni(ctx, w, _lt, _KERNEL_UNI_ATOMS_XLOGX, 0.0, n0)
                 return Envelope(rows=[], tight=_tight)
     # xexp atom (gated): recognize ``t*exp(t)`` on its convex region ``t>=-2`` and emit
     # the exact 1-D convex envelope. ``lo<-2`` (spans the inflection) or an overflow-prone
@@ -5585,6 +5722,8 @@ def build_uniform_relaxation(
     logspace_box: "Optional[tuple[Any, Any]]" = None,
     record_lift_cols: bool = False,
     keep_pole_shape: bool = False,
+    keep_curv_shape: bool = False,
+    keep_blf_hold: bool = False,
 ) -> UniformRelaxation:
     """Build the uniform factorable relaxation of ``model`` over ``box``.
 
@@ -5706,6 +5845,8 @@ def build_uniform_relaxation(
         logspace_box=logspace_box,
         record_lift_cols=record_lift_cols,
         keep_pole_shape=keep_pole_shape,
+        keep_curv_shape=keep_curv_shape,
+        keep_blf_hold=keep_blf_hold,
     )
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
@@ -5966,6 +6107,8 @@ def build_uniform_relaxation(
         abs_kernel_specs=list(ctx.abs_kernel_specs),
         affine_real_pow_kernel_specs=list(ctx.affine_real_pow_kernel_specs),
         linform_uni_kernel_specs=list(ctx.linform_uni_kernel_specs),
+        blf_held_rows=dict(ctx.blf_held_rows),
+        blf_emit_rows=dict(ctx.blf_emit_rows),
         lift_certified_cols=frozenset(ctx.lift_certified_cols),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),

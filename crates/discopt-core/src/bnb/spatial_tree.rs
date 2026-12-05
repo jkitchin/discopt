@@ -20,8 +20,9 @@
 
 use crate::bnb::convex_quad_cuts::{detect_convex_quad_forms, separate_round, ConvexQuadForm};
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
+use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult,
+    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -1652,10 +1653,7 @@ pub fn solve_spatial_tree_observed(
         }
         // #2421: univariate atoms of an affine form -- branch the widest base column.
         for t in &spec.uni_terms {
-            let gap = match t.true_value(x) {
-                Some(v) => (x[t.w] - v).abs(),
-                None => f64::INFINITY,
-            };
+            let gap = uni_branch_gap(t, x, &lo, &hi, config.mccormick_tol);
             worst_gap = worst_gap.max(gap);
             let score = choice_gap(gap, t.w);
             if score > worst_score {
@@ -2214,6 +2212,29 @@ fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) ->
     clamp_interior(p, lo, hi)
 }
 
+/// `DISCOPT_KERNEL_CURV_HOLD` (#2421): the branching gap of a [`UniTerm`] at the LP
+/// point `x` over the node box. A `sin`/`cos` atom whose base box spans more than one
+/// curvature region emits no envelope row there, so only its operand's box ties the
+/// aux to `x`; a positive gap then reads as infinite, so the branch splits the
+/// atom's OWN operand. Ranking it by its finite gap let a downstream term's aux
+/// (the `cos` aux as the base of `(a cos + b)**-6`) win every pick, which never
+/// narrows the operand: ex8_1_2's two `cos` atoms stayed decoupled and the bound
+/// stalled at the sum of the per-term minima for 100,000 nodes.
+fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> f64 {
+    let gap = match t.true_value(x) {
+        Some(v) => (x[t.w] - v).abs(),
+        None => return f64::INFINITY,
+    };
+    // Within the acceptance tolerance the point is already feasible for this atom.
+    if gap > tol && matches!(t.atom, mc::Univariate::Sin | mc::Univariate::Cos) {
+        let (t_lo, t_hi) = t.t_interval(lo, hi);
+        if t.atom.curvature(t_lo, t_hi).is_none() {
+            return f64::INFINITY;
+        }
+    }
+    gap
+}
+
 /// The operand columns of a lifted term (a bilinear term's two, a 1-D term's one).
 fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
     match *t {
@@ -2286,10 +2307,7 @@ fn spatial_score_pick(
         }
     }
     for t in &spec.uni_terms {
-        let gap = match t.true_value(x) {
-            Some(v) => (x[t.w] - v).abs(),
-            None => f64::INFINITY,
-        };
+        let gap = uni_branch_gap(t, x, lo, hi, config.mccormick_tol);
         if gap > 0.0 {
             let mut cols = t.cols.clone();
             cols.sort_unstable();

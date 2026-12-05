@@ -500,6 +500,27 @@ pub fn monomial_rows(i: usize, s: usize, li: f64, ui: f64, p: i32) -> [EnvRow; 4
     }
 }
 
+/// [`monomial_rows`] with every row whose payload reaches the cold build's `_BIG`
+/// (1e19) emitted vacuous, as the cold build drops it (`_Builder.add_row`) and as
+/// `univariate_form_rows` already does, rather than handing the LP a row with 1e21
+/// coefficients (`x**8` over `[-1e3, 1e3]`). Dropping a row only loosens the
+/// relaxation. Used by the kernel under `DISCOPT_KERNEL_BLF_HOLD`.
+pub fn monomial_rows_dropping_big(i: usize, s: usize, li: f64, ui: f64, p: i32) -> [EnvRow; 4] {
+    let mut rows = monomial_rows(i, s, li, ui, p);
+    for r in rows.iter_mut() {
+        let ok = py_finite(r.rhs) && r.coeffs[..r.nnz].iter().all(|&c| py_finite(c));
+        if !ok {
+            *r = EnvRow {
+                cols: [i, s, 0],
+                coeffs: [0.0, 0.0, 0.0],
+                nnz: 0,
+                rhs: 0.0,
+            };
+        }
+    }
+    rows
+}
+
 /// The 4 envelope rows for `w = (coeff*x + const)^2` over `x in [li,ui]` (secant +
 /// tangents at `t_lo`, the midpoint, `t_hi`, where `t = coeff*x + const`). `t^2` is
 /// convex for every `t` (no sign gating). Mirrors `_affine_square_rows`; each row is
@@ -589,6 +610,16 @@ pub enum Univariate {
     Sin,
     /// #2421: `f(t) = cos(t)`, as `Sin` with `cos'' = -cos` (`_curv_cos`).
     Cos,
+    /// #2421 (`DISCOPT_KERNEL_XLOGX`): `f(t) = t ln t` on `t >= 0`, convex, with the
+    /// continuous extension `f(0) = 0` and `f'(0) = -inf` (the vertical tangent the
+    /// cold build drops): `uniform_relax._xlogx` / `_xlogx_prime`, the entropy atom
+    /// `_build_product` recognizes in `x*log(x)`.
+    XLogX,
+    /// #2421 (`DISCOPT_KERNEL_ABS_FORM`): `f(t) = |t|` of an affine form over any
+    /// columns, as `uniform_relax._build_abs` relaxes it: the two tangents
+    /// `w >= +-t` are box-independent fixed rows, and the one box-dependent row is
+    /// the secant (`_emit_abs_secant`), which [`univariate_form_rows`] emits alone.
+    Abs,
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -614,7 +645,7 @@ impl Univariate {
             Univariate::Sqrt | Univariate::Log | Univariate::Log10 | Univariate::Log2 => {
                 Some(Curv::Concave)
             }
-            Univariate::Exp => Some(Curv::Convex),
+            Univariate::Exp | Univariate::XLogX | Univariate::Abs => Some(Curv::Convex),
             Univariate::Sin | Univariate::Cos => {
                 if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
                     return None;
@@ -696,6 +727,16 @@ impl Univariate {
             Univariate::Log2 => t.log2(),
             Univariate::Sin => t.sin(),
             Univariate::Cos => t.cos(),
+            // `_xlogx`: `0` at the closed edge, `t * math.log(t)` elsewhere (NaN for
+            // `t < 0`, where Python raises; both emit no row).
+            Univariate::XLogX => {
+                if t == 0.0 {
+                    0.0
+                } else {
+                    t * t.ln()
+                }
+            }
+            Univariate::Abs => t.abs(),
         }
     }
 
@@ -728,6 +769,24 @@ impl Univariate {
             // `np.cos`, `-np.sin` (`_UNIVARIATE_FN["sin"/"cos"]`).
             Univariate::Sin => t.cos(),
             Univariate::Cos => -t.sin(),
+            // `_xlogx_prime`: `-inf` at `t == 0`, `math.log(t) + 1.0` elsewhere.
+            Univariate::XLogX => {
+                if t == 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    t.ln() + 1.0
+                }
+            }
+            // A subgradient; only the secant is ever built from `Abs`.
+            Univariate::Abs => {
+                if t > 0.0 {
+                    1.0
+                } else if t < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }
         }
     }
 }
@@ -780,6 +839,34 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         }
         _ => {}
     }
+    if let Univariate::Abs = atom {
+        // Not monotone: `0` inside a straddling box, else the endpoints'.
+        let (fa, fb) = (t_lo.abs(), t_hi.abs());
+        let lo = if t_lo <= 0.0 && 0.0 <= t_hi {
+            0.0
+        } else {
+            fa.min(fb)
+        };
+        let (lo, hi) = widen(lo, fa.max(fb));
+        return (lo.max(0.0), hi);
+    }
+    if let Univariate::XLogX = atom {
+        // Not monotone: decreasing on `[0, 1/e]`, increasing after, minimum `-1/e`.
+        if t_lo < 0.0 {
+            return open;
+        }
+        let (fa, fb) = (atom.f(t_lo), atom.f(t_hi));
+        if !(fa.is_finite() && fb.is_finite()) {
+            return open;
+        }
+        let inv_e = (-1.0f64).exp();
+        let lo = if t_lo <= inv_e && inv_e <= t_hi {
+            -inv_e
+        } else {
+            fa.min(fb)
+        };
+        return widen(lo, fa.max(fb));
+    }
     let dom_lo = match atom {
         Univariate::Sqrt => t_lo >= 0.0,
         Univariate::Log | Univariate::Log10 | Univariate::Log2 => t_lo > 0.0,
@@ -830,6 +917,33 @@ pub fn univariate_form_rows(
     let width = t_hi - t_lo;
     if !(py_finite(t_lo) && py_finite(t_hi)) || !(width >= MIN_WIDTH) {
         return false;
+    }
+    if let Univariate::Abs = atom {
+        // `_emit_abs_secant`: `w - slope*t <= a`, closed forms without cancellation.
+        let (slope, a) = if t_lo >= 0.0 {
+            (1.0, 0.0)
+        } else if t_hi <= 0.0 {
+            (-1.0, 0.0)
+        } else {
+            ((t_hi + t_lo) / width, -2.0 * t_hi * t_lo / width)
+        };
+        let rhs0 = a + slope * cst;
+        let rhs = relaxed_rhs(
+            rhs0,
+            envelope_1d_slack(slope, t_lo, t_hi, t_lo.abs(), t_hi.abs(), cst, rhs0),
+        );
+        let mut rc = vec![w];
+        let mut rv = vec![1.0];
+        for (&j, &c) in cols.iter().zip(coeffs.iter()) {
+            rc.push(j);
+            rv.push(-slope * c);
+        }
+        if py_finite(rhs) && rv.iter().all(|&v| py_finite(v)) {
+            out.push((rc, rv, rhs));
+        } else {
+            out.push((Vec::new(), Vec::new(), 0.0));
+        }
+        return true;
     }
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
@@ -1959,6 +2073,113 @@ mod tests {
         );
     }
 
+    /// `XLogX` (`t ln t`, the entropy atom): the rows never cut a true point, the
+    /// aux enclosure holds the interior minimum `-1/e`, and on a base touching the
+    /// closed edge `t = 0` (where `f' = -inf`) the tangent there is an empty row,
+    /// as the cold build drops it.
+    #[test]
+    fn xlogx_rows_and_bounds_contain_every_true_point() {
+        guard_on();
+        let mut checked = 0usize;
+        for &(t_lo, t_hi, edge) in &[(0.2, 2.5, false), (0.0, 3.0, true), (1.0, 7.0, false)] {
+            let mut rows = Vec::new();
+            assert!(univariate_form_rows(
+                &[0],
+                &[1.0],
+                0.0,
+                1,
+                t_lo,
+                t_hi,
+                Univariate::XLogX,
+                &mut rows
+            ));
+            assert_eq!(rows.len(), 4);
+            let empty = rows.iter().filter(|r| r.0.is_empty()).count();
+            assert_eq!(
+                empty,
+                usize::from(edge),
+                "[{t_lo}, {t_hi}]: {empty} empty rows"
+            );
+            let (alo, ahi) = univariate_t_aux_bounds(t_lo, t_hi, Univariate::XLogX);
+            let inv_e = (-1.0f64).exp();
+            if t_lo <= inv_e && inv_e <= t_hi {
+                assert!(alo <= -inv_e);
+            }
+            for k in 0..=200 {
+                let t = t_lo + (t_hi - t_lo) * k as f64 / 200.0;
+                let w = Univariate::XLogX.f(t);
+                assert!(w >= alo && w <= ahi, "{w} outside [{alo}, {ahi}]");
+                let v = [t, w];
+                for (rc, rv, rhs) in &rows {
+                    let act: f64 = rc.iter().zip(rv.iter()).map(|(&c, &a)| a * v[c]).sum();
+                    assert!(act <= *rhs, "t = {t}: row cut by {:e}", act - rhs);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "probe did not fire");
+        // A base below 0 is outside the domain: no rows, an open enclosure.
+        let mut rows = Vec::new();
+        assert!(!univariate_form_rows(
+            &[0],
+            &[1.0],
+            0.0,
+            1,
+            -1.0,
+            2.0,
+            Univariate::XLogX,
+            &mut rows
+        ));
+        let (alo, ahi) = univariate_t_aux_bounds(-1.0, 2.0, Univariate::XLogX);
+        assert!(alo == f64::NEG_INFINITY && ahi == f64::INFINITY);
+    }
+
+    /// `Abs` of a two-column form: one secant row, equal to the one-column
+    /// `affine_abs_secant_row` on the same `t` interval, never cutting a true point;
+    /// the enclosure is `[0, max |t|]` on a straddling box.
+    #[test]
+    fn abs_form_row_is_the_secant_and_contains_every_true_point() {
+        guard_on();
+        // t = 0.5 + x0 - x1 over x0 in [-1, 2], x1 in [0, 3]: t in [-2.5, 2.5].
+        let (cols, coeffs, cst) = ([0usize, 1], [1.0, -1.0], 0.5);
+        let (lo, hi) = ([-1.0, 0.0, 0.0], [2.0, 3.0, 0.0]);
+        let (t_lo, t_hi) = affine_form_interval(&cols, &coeffs, cst, &lo, &hi);
+        let mut rows = Vec::new();
+        assert!(univariate_form_rows(
+            &cols,
+            &coeffs,
+            cst,
+            2,
+            t_lo,
+            t_hi,
+            Univariate::Abs,
+            &mut rows
+        ));
+        assert_eq!(rows.len(), 1);
+        // Same slope and rhs as the one-column term over the same t interval.
+        // `t = 1*y + 0.5` over `y in [t_lo - 0.5, t_hi - 0.5]`: same t box, same const.
+        let one = affine_abs_secant_row(0, 1, 1.0, cst, t_lo - cst, t_hi - cst);
+        assert_eq!(rows[0].2, one.rhs);
+        assert_eq!(rows[0].1[1], one.coeffs[0]);
+        let (alo, ahi) = univariate_t_aux_bounds(t_lo, t_hi, Univariate::Abs);
+        assert!(alo <= 0.0 && alo >= -1e-12 && ahi >= 2.5);
+        let mut checked = 0usize;
+        for a in 0..=30 {
+            for b in 0..=30 {
+                let x0 = -1.0 + 3.0 * a as f64 / 30.0;
+                let x1 = 3.0 * b as f64 / 30.0;
+                let w = (cst + x0 - x1).abs();
+                let v = [x0, x1, w];
+                let (rc, rv, rhs) = &rows[0];
+                let act: f64 = rc.iter().zip(rv.iter()).map(|(&c, &k)| k * v[c]).sum();
+                assert!(act <= *rhs, "({x0}, {x1}) cut by {:e}", act - rhs);
+                assert!(w >= alo && w <= ahi);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 31 * 31);
+    }
+
     /// #2421: on a one-column form the generator reproduces `univariate_rows`'s
     /// `Pow` rows (same coefficients, same guarded rhs), and a vertical tangent is
     /// an empty row in the same slot.
@@ -2374,6 +2595,28 @@ mod tests {
 
     /// A point on the graph of the relaxed function is never cut, at magnitudes
     /// where the unguarded rows cut it by 1.2e-4 (square) / 6.4e1 (cubic).
+    #[test]
+    fn monomial_rows_drop_a_payload_past_big_like_the_cold_build() {
+        guard_on();
+        // x**8 over [-1e3, 1e3]: the endpoint tangents and the secant carry 8e21 /
+        // 1e24 and the cold build drops them; the midpoint tangent (s >= 0) stays.
+        let rows = monomial_rows_dropping_big(0, 1, -1e3, 1e3, 8);
+        let kept: Vec<_> = rows.iter().filter(|r| r.nnz > 0).collect();
+        assert_eq!(kept.len(), 1);
+        for r in &rows {
+            assert!(r.coeffs.iter().all(|c| c.abs() < 1e19) && r.rhs.abs() < 1e19);
+        }
+        let mut checked = 0usize;
+        for k in 0..=64 {
+            let x = -1e3 + 2e3 * (k as f64) / 64.0;
+            for r in &rows {
+                assert!(r.residual(&[x, x.powi(8)]) <= 1e-6 * (1.0 + x.powi(8)));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
     #[test]
     fn monomial_rows_never_cut_the_true_point_at_large_magnitude() {
         guard_on();
