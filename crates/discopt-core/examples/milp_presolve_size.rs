@@ -1,7 +1,8 @@
 //! Root MILP presolve size on an (uncompressed) MPS file, for A/B of presolve rules
 //! without the Python extension: `cargo run --release --example milp_presolve_size --
-//! file.mps`. The rule flags are read from the environment, as in a solve.
-use discopt_core::bnb::milp_presolve::{presolve_until, RowForm};
+//! file.mps [reduced.mps]`. The rule flags are read from the environment, as in a solve; a
+//! second path receives the reduced problem as free MPS.
+use discopt_core::bnb::milp_presolve::{presolve_until, to_free_mps, RowForm};
 use discopt_core::mps::read_mps_str;
 
 fn main() {
@@ -52,4 +53,7 @@ fn main() {
         p.infeasible,
         p.stats
     );
+    if let Some(out) = std::env::args().nth(2) {
+        std::fs::write(&out, to_free_mps(&p.form)).unwrap();
+    }
 }

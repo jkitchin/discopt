@@ -2345,7 +2345,8 @@ shrank the problem by more than 1% or stopped on its deletion limit, with
 `probingContingent`, `numProbed`, `numProbes[col]` (the score divisor) and
 `probingNumDelCol` persisting between calls. Ported as `ProbingCarry`; we probed once.
 Root presolve, off -> on (`examples/milp_presolve_size.rs`, timed under panel load):
-mzzv42z 9,380x10,148 -> 8,003x9,122 (HiGHS on the original: 8,228x9,004), mzzv11
+mzzv42z 9,380x10,148 -> 8,003x9,122 (HiGHS on the original: 6,291x7,015; an earlier
+"8,228x9,004" here was wrong and is retracted), mzzv11
 7,977x8,225 -> 6,115x6,915, piperout-d27 11,817x8,525 -> 9,305x7,093; reblock420 and
 neos-799711 unchanged. Presolve time 1.1-3x (mzzv42z 4.5 -> 14.6 s); the on arm hits the
 20-pass cap on three of them. Brute-force test: 729 of 4,000 programs probed more than once,
@@ -2372,3 +2373,15 @@ substitution, and the rest) remove nothing (`presolve_rule_off` set to all but o
 the parallel pairs were also counted directly: none). Their credit in the leave-one-out
 attribution is downstream of probing and this rule. Brute-force test: 20,000 programs,
 2,307 removals; admitting a column with cost fails it. Still owed: its §5 panel.
+
+**Where mzzv42z's presolve gap is (all five flags on).** Ours: 8,003x9,122; HiGHS on the
+original: 6,291x7,015; mzzv11 6,115x6,915 vs 5,511x5,751. HiGHS's full presolve on our
+reduced mzzv42z reaches 6,222x7,072. Leave-one-out there: probing +1,712 rows / +2,043
+columns, aggregator +313 / +173, everything else under 62 rows. But single rules on our
+reduced problem do little: probing alone 7,950x9,094, the aggregator alone 8,002x9,120;
+probing with the aggregator 6,285x7,064. So the gap is probing whose conclusions the
+aggregator applies, not a rule we lack. HiGHS run twice on its own output moves little
+(mzzv42z 6,291x7,015 -> 6,204x7,005), so a fresh contingent does not explain it either: our
+probing finds fewer substitutions than HiGHS's on the same rows. Next: diff the
+substitutions and implications of the two probings on our reduced mzzv42z.
+
