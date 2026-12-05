@@ -2363,6 +2363,12 @@ improvement: HiGHS's pump cost signs are the reverse of the textbook pump's.
 HiGHS's `zeroCostSingleton`: a continuous zero-cost column alone in a row with both sides
 finite is projected into the row's sides (exact for a continuous column), recovered in
 postsolve. HiGHS credited it with 214 rows / 176 columns on our presolved neos-799711; ours
-removes 59 columns there and nothing on mzzv11 or piperout-d27, so the rest of HiGHS's
-credit is downstream of rules we order differently. Brute-force test: 20,000 programs,
+removes 59 columns there in the full root presolve, and nothing on mzzv11 or
+piperout-d27. On the dumped reduced neos-799711 (14,446x11,414), HiGHS with only this rule
+on removes 97 columns, and so does ours; with our other rules after it ours reaches
+14,101x11,182, below HiGHS's full presolve on the same file (14,232x11,238). On that file
+and on the reduced mzzv42z, HiGHS's other rules alone (aggregator, parallel, free-column
+substitution, and the rest) remove nothing (`presolve_rule_off` set to all but one rule;
+the parallel pairs were also counted directly: none). Their credit in the leave-one-out
+attribution is downstream of probing and this rule. Brute-force test: 20,000 programs,
 2,307 removals; admitting a column with cost fails it. Still owed: its §5 panel.
