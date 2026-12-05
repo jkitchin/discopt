@@ -142,6 +142,10 @@ pub struct PresolveStats {
     pub col_stuffed: usize,
     /// Equations removed as linearly dependent ([`Work::dependent_equations`]).
     pub dependent_eqs: usize,
+    /// Columns eliminated by Fourier-Motzkin ([`Work::fourier_motzkin`]).
+    pub fm_cols: usize,
+    /// Rows Fourier-Motzkin added.
+    pub fm_rows_added: usize,
     /// Rows `Prober::presolve_enumeration` enumerated.
     pub enum_rows: usize,
     /// Cliques it added.
@@ -233,6 +237,19 @@ pub enum PostOp {
         int: bool,
         /// The removed rows as `(entries, finite side)`, entries including `x_j`.
         rows: Vec<(Vec<(usize, f64)>, f64)>,
+    },
+    /// Column `j` (no cost, bounds `[l, u]`) eliminated by Fourier-Motzkin from
+    /// `rows` (entries in original indices, sides): undone by picking `x_j` in the
+    /// interval those rows leave it.
+    Fm {
+        /// Eliminated column.
+        j: usize,
+        /// Its lower bound.
+        l: f64,
+        /// Its upper bound.
+        u: f64,
+        /// The rows it was eliminated from, as they were then.
+        rows: Vec<(Vec<(usize, f64)>, f64, f64)>,
     },
     /// Zero-cost singleton (HiGHS `zeroCostSingleton`): continuous `x_j`, zero cost,
     /// was the only column of row `lo <= a x_j + terms <= up` outside `terms` and was
@@ -402,6 +419,36 @@ impl Presolved {
                     }
                     x[j] = v;
                 }
+                PostOp::Fm { j, l, u, ref rows } => {
+                    // Every stored row bounds `x_j` given the columns restored so far;
+                    // Fourier-Motzkin kept their projection, so the interval is
+                    // nonempty up to rounding. `x_j` has no cost: any point of it is
+                    // optimal.
+                    let (mut tlo, mut tup) = (l, u);
+                    for (terms, lo, up) in rows {
+                        let mut a = 0.0;
+                        let mut rest = 0.0;
+                        for &(k, v) in terms {
+                            if k == j {
+                                a += v;
+                            } else {
+                                rest += v * x[k];
+                            }
+                        }
+                        if a == 0.0 {
+                            continue;
+                        }
+                        let (t1, t2) = ((lo - rest) / a, (up - rest) / a);
+                        let (r1, r2) = if a > 0.0 { (t1, t2) } else { (t2, t1) };
+                        tlo = tlo.max(r1);
+                        tup = tup.min(r2);
+                    }
+                    x[j] = if tlo <= tup {
+                        0.0f64.max(tlo).min(tup)
+                    } else {
+                        0.5 * (tlo + tup)
+                    };
+                }
                 PostOp::Slack {
                     j,
                     a,
@@ -434,6 +481,123 @@ impl Presolved {
             }
         }
         x
+    }
+}
+
+/// HiGHS's indexed max-heap of Fourier-Motzkin candidates (`fourierMotzkin`'s `Heap`),
+/// ordered by nonzero reduction, then row reduction.
+struct FmHeap {
+    entries: Vec<(usize, i64, i64)>,
+    pos: Vec<usize>,
+}
+
+impl FmHeap {
+    const NONE: usize = usize::MAX;
+    fn new(n: usize) -> Self {
+        FmHeap {
+            entries: Vec::new(),
+            pos: vec![Self::NONE; n],
+        }
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    fn contains(&self, c: usize) -> bool {
+        self.pos[c] != Self::NONE
+    }
+    fn push(&mut self, c: usize, ne: i64, mr: i64) {
+        self.pos[c] = self.entries.len();
+        self.entries.push((c, ne, mr));
+    }
+    fn insert(&mut self, c: usize, ne: i64, mr: i64) {
+        self.push(c, ne, mr);
+        self.sift_up(self.pos[c]);
+    }
+    /// HiGHS `top()` then `remove(top)`.
+    fn pop(&mut self) -> Option<usize> {
+        let c = self.entries.first()?.0;
+        self.remove(c);
+        Some(c)
+    }
+    fn remove(&mut self, c: usize) {
+        let p = self.pos[c];
+        if p == Self::NONE {
+            return;
+        }
+        let last = self.entries.len() - 1;
+        self.swap(p, last);
+        self.pos[c] = Self::NONE;
+        self.entries.pop();
+        self.sift_up(p);
+        self.sift_down(p);
+    }
+    fn update(&mut self, c: usize, ne: i64, mr: i64) {
+        let p = self.pos[c];
+        if p == Self::NONE {
+            return;
+        }
+        self.entries[p].1 = ne;
+        self.entries[p].2 = mr;
+        self.sift_up(p);
+        self.sift_down(p);
+    }
+    fn heapify(&mut self) {
+        for i in (0..self.entries.len() / 2).rev() {
+            self.sift_down(i);
+        }
+    }
+    fn better(&self, i: usize, j: usize) -> bool {
+        let (a, b) = (self.entries[i], self.entries[j]);
+        if a.1 != b.1 {
+            a.1 > b.1
+        } else {
+            a.2 > b.2
+        }
+    }
+    fn swap(&mut self, i: usize, j: usize) {
+        if i == j {
+            return;
+        }
+        self.entries.swap(i, j);
+        self.pos[self.entries[i].0] = i;
+        self.pos[self.entries[j].0] = j;
+    }
+    fn sift_up(&mut self, mut i: usize) {
+        if i >= self.entries.len() {
+            return;
+        }
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if !self.better(i, parent) {
+                break;
+            }
+            self.swap(i, parent);
+            i = parent;
+        }
+    }
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.entries.len();
+        if i >= n {
+            return;
+        }
+        loop {
+            let mut best = i;
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            if l < n && self.better(l, best) {
+                best = l;
+            }
+            if r < n && self.better(r, best) {
+                best = r;
+            }
+            if best == i {
+                break;
+            }
+            self.swap(i, best);
+            i = best;
+        }
     }
 }
 
@@ -662,6 +826,8 @@ struct Work {
     col_stuffing_on: bool,
     /// Run [`Work::dependent_equations`] once, when the passes stall.
     dependent_eq_on: bool,
+    /// Run [`Work::fourier_motzkin`] once, after the first pass.
+    fm_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -729,6 +895,7 @@ impl Work {
             enumeration_on: false,
             col_stuffing_on: false,
             dependent_eq_on: false,
+            fm_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -1072,6 +1239,376 @@ impl Work {
                 self.stats.dependent_eqs += 1;
                 changed = true;
             }
+        }
+        changed
+    }
+
+    /// Alive entries of column `k`: `(row, coefficient)`, each row once.
+    fn col_entries_alive(&self, k: usize) -> Vec<(usize, f64)> {
+        let mut e: Vec<(usize, f64)> = Vec::new();
+        for &q in &self.col_rows[k] {
+            if !self.row_alive[q] || e.iter().any(|&(r, _)| r == q) {
+                continue;
+            }
+            if let Some(p) = self.rows[q].0.iter().position(|&t| t == k) {
+                e.push((q, self.rows[q].1[p]));
+            }
+        }
+        e
+    }
+
+    /// Append row `lo <= terms <= up` (a new row, no shift) and return its index.
+    fn push_row(&mut self, ri: Vec<usize>, rv: Vec<f64>, lo: f64, up: f64) -> usize {
+        let r = self.rows.len();
+        for &j in &ri {
+            self.col_rows[j].push(r);
+        }
+        self.rows.push((ri, rv));
+        self.lo.push(lo);
+        self.up.push(up);
+        self.shift.push(0.0);
+        self.row_alive.push(true);
+        self.row_relax.push(0.0);
+        self.row_agg.push(None);
+        r
+    }
+
+    /// HiGHS 1.16 `fourierMotzkin` (`HPresolveFourierMotzkin.cpp`), with its default
+    /// `presolve_fm_obj_reformulation = false`: eliminate continuous zero-cost columns
+    /// that appear in no equation and only with coefficients in `[1e-3, 1e3]` by
+    /// combining each row bounding them from above (`I+`, finite upper bound counted as a
+    /// singleton row) with each row bounding them from below (`I-`), as long as the
+    /// elimination does not add nonzeros (`neRed > 0`, or `= 0` with fewer rows). The
+    /// candidates are scored and taken from HiGHS's indexed max-heap; new rows are scaled
+    /// as HiGHS does (`s = |a+||a-| / (|a+| + |a-|)`), summed in `CDouble`, cleared of
+    /// entries `<= 1e-9`, dropped when redundant on the column bounds and dropped by
+    /// Cernikov's rule (a row combining more than `k + 2` original rows after `k`
+    /// eliminations is implied by the others). The projection keeps the feasible set of
+    /// the other columns, and the column has no cost, so the optimum is unchanged;
+    /// postsolve picks the column in the interval its stored rows leave it.
+    ///
+    /// Departures: HiGHS sorts the candidates with `pdqsort` by column size (unstable);
+    /// here ties keep column order. Implied bounds sourced by a removed row are forgotten
+    /// (conservative; the implied-free test then loses them).
+    fn fourier_motzkin(&mut self) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        use std::collections::{BTreeSet, HashMap};
+        const MAX_COEF: f64 = 1e3;
+        const MAX_NUM_FAILS: usize = 100;
+        const MAX_HEAP_SIZE: usize = 10000;
+        const SMALL: f64 = 1e-9;
+        // Sentinels for the bound rows.
+        const UB_ROW: usize = usize::MAX - 1;
+        const LB_ROW: usize = usize::MAX - 2;
+        let feastol = self.feastol;
+        let accept = |v: f64| v == 0.0 || (v.abs() >= 1.0 / MAX_COEF && v.abs() <= MAX_COEF);
+        let is_candidate = |w: &Work, col: usize| -> bool {
+            if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 {
+                return false;
+            }
+            let e = w.col_entries_alive(col);
+            !e.is_empty() && e.iter().all(|&(q, a)| w.lo[q] != w.up[q] && accept(a))
+        };
+        // HiGHS `checkRows` + `checkNonZeros`: (I+, I-, neRed, mrRed), or None.
+        let check = |w: &Work,
+                     col: usize,
+                     pp: &mut Vec<i64>,
+                     pm: &mut Vec<i64>|
+         -> Option<(Vec<usize>, Vec<usize>, i64, i64)> {
+            let (mut ip, mut im) = (Vec::new(), Vec::new());
+            let (mut ne_p, mut ne_m) = (0i64, 0i64);
+            for (q, a) in w.col_entries_alive(col) {
+                let sz = w.rows[q].0.len() as i64;
+                if w.lo[q] != -INF && w.up[q] != INF {
+                    ip.push(q);
+                    ne_p += sz;
+                    im.push(q);
+                    ne_m += sz;
+                } else {
+                    let dir = if w.up[q] != INF { 1.0 } else { -1.0 };
+                    if dir * a > 0.0 {
+                        ip.push(q);
+                        ne_p += sz;
+                    } else {
+                        im.push(q);
+                        ne_m += sz;
+                    }
+                }
+            }
+            if w.u[col] != INF {
+                ip.push(UB_ROW);
+                ne_p += 1;
+            }
+            if w.l[col] != -INF {
+                im.push(LB_ROW);
+                ne_m += 1;
+            }
+            if ip.is_empty() || im.is_empty() {
+                return None;
+            }
+            // HiGHS `collectAffectedCols`, on I+ then I-.
+            let mut affected = Vec::new();
+            for (set, plus) in [(&ip, true), (&im, false)] {
+                for &q in set {
+                    if q >= w.rows.len() {
+                        continue;
+                    }
+                    for &k in &w.rows[q].0 {
+                        if k == col {
+                            continue;
+                        }
+                        let (mk, ok) = if plus { (pp[k], pm[k]) } else { (pm[k], pp[k]) };
+                        if mk == 0 && ok == 0 {
+                            affected.push(k);
+                        }
+                        if plus {
+                            pp[k] += 1;
+                        } else {
+                            pm[k] += 1;
+                        }
+                    }
+                }
+            }
+            let mut correction = 0i64;
+            for &k in &affected {
+                correction += pp[k] * pm[k];
+                pp[k] = 0;
+                pm[k] = 0;
+            }
+            let (mp, mm) = (ip.len() as i64, im.len() as i64);
+            let ne_old = ne_p + ne_m;
+            let ne_new = mp * (ne_m - mm) + mm * (ne_p - mp) - correction;
+            Some((ip, im, ne_old - ne_new, mp + mm - mp * mm))
+        };
+        let is_reduction = |ne: i64, mr: i64| ne > 0 || (ne == 0 && mr > 0);
+        let n = self.n;
+        let mut pp = vec![0i64; n];
+        let mut pm = vec![0i64; n];
+        // Candidates, by column size.
+        let mut cands: Vec<usize> = (0..n).filter(|&c| is_candidate(self, c)).collect();
+        if cands.is_empty() {
+            return false;
+        }
+        cands.sort_by_key(|&c| self.col_entries_alive(c).len());
+        let mut heap = FmHeap::new(n);
+        let mut fails = 0usize;
+        for &col in &cands {
+            match check(self, col, &mut pp, &mut pm) {
+                Some((_, _, ne, mr)) if is_reduction(ne, mr) => {
+                    fails = 0;
+                    heap.push(col, ne, mr);
+                    if heap.len() >= MAX_HEAP_SIZE {
+                        break;
+                    }
+                }
+                _ => {
+                    fails += 1;
+                    if fails > MAX_NUM_FAILS {
+                        break;
+                    }
+                }
+            }
+        }
+        if heap.is_empty() {
+            return false;
+        }
+        heap.heapify();
+        // Cernikov: distinct original rows behind each derived row. Bound rows of
+        // column `c` are `-(2c+1)` (upper) and `-(2c+2)` (lower).
+        let mut originals: HashMap<usize, BTreeSet<i64>> = HashMap::new();
+        let insert_orig =
+            |set: &mut BTreeSet<i64>, o: &HashMap<usize, BTreeSet<i64>>, row: usize, col: usize| {
+                if row == UB_ROW {
+                    set.insert(-(2 * col as i64 + 1));
+                } else if row == LB_ROW {
+                    set.insert(-(2 * col as i64 + 2));
+                } else if let Some(s) = o.get(&row) {
+                    set.extend(s.iter().copied());
+                } else {
+                    set.insert(row as i64);
+                }
+            };
+        let mut num_elim = 0usize;
+        let mut changed = false;
+        while let Some(col) = heap.pop() {
+            if self.out_of_time() {
+                break;
+            }
+            let Some((ip, im, _, _)) = check(self, col, &mut pp, &mut pm) else {
+                continue;
+            };
+            // HiGHS `getRowData`: (|a|, direction, bound) of `direction * row <= bound`.
+            let row_data = |w: &Work, row: usize, mult: f64| -> (f64, f64, f64) {
+                if row >= w.rows.len() {
+                    (1.0, 1.0, if mult > 0.0 { w.u[col] } else { -w.l[col] })
+                } else {
+                    let p = w.rows[row].0.iter().position(|&t| t == col).unwrap();
+                    let a = w.rows[row].1[p];
+                    let dir = if mult * a > 0.0 { 1.0 } else { -1.0 };
+                    (a.abs(), dir, if dir > 0.0 { w.up[row] } else { -w.lo[row] })
+                }
+            };
+            let mut new_rows: Vec<(Vec<(usize, CDouble)>, f64, usize, usize)> = Vec::new();
+            let mut mark = vec![usize::MAX; n];
+            for &pr in &ip {
+                let (pa, pd, pb) = row_data(self, pr, 1.0);
+                for &mr in &im {
+                    let (ma, md, mb) = row_data(self, mr, -1.0);
+                    let sc = (pa * ma) / (pa + ma);
+                    let (ps, ms) = (sc / pa, sc / ma);
+                    let mut ent: Vec<(usize, CDouble)> = Vec::new();
+                    for (row, scale) in [(pr, pd * ps), (mr, md * ms)] {
+                        if row >= self.rows.len() {
+                            continue;
+                        }
+                        let (ri, rv) = &self.rows[row];
+                        for (&k, &a) in ri.iter().zip(rv) {
+                            if k == col {
+                                continue;
+                            }
+                            let v = scale * a;
+                            if mark[k] == usize::MAX {
+                                mark[k] = ent.len();
+                                ent.push((k, CDouble::from(v)));
+                            } else {
+                                ent[mark[k]].1 += v;
+                            }
+                        }
+                    }
+                    for &(k, _) in &ent {
+                        mark[k] = usize::MAX;
+                    }
+                    ent.retain(|(_, v)| v.abs() > SMALL);
+                    let upper = (CDouble::from(ps) * pb + CDouble::from(ms) * mb).to_f64();
+                    new_rows.push((ent, upper, pr, mr));
+                }
+            }
+            // Filter, then add.
+            let mut kept: Vec<(Vec<usize>, Vec<f64>, f64, BTreeSet<i64>)> = Vec::new();
+            for (ent, upper, pr, mr) in new_rows {
+                // HiGHS `checkNewRow`.
+                let (mut ilo, mut iup) = (CDouble::from(0.0), CDouble::from(0.0));
+                let (mut lof, mut upf) = (true, true);
+                for &(k, v) in &ent {
+                    let (lb, ub) = (self.l[k], self.u[k]);
+                    if v > 0.0 {
+                        lof = lof && lb != -INF;
+                        if lof {
+                            ilo += v * lb;
+                        }
+                        upf = upf && ub != INF;
+                        if upf {
+                            iup += v * ub;
+                        }
+                    } else {
+                        lof = lof && ub != INF;
+                        if lof {
+                            ilo += v * ub;
+                        }
+                        upf = upf && lb != -INF;
+                        if upf {
+                            iup += v * lb;
+                        }
+                    }
+                    if !lof && !upf {
+                        break;
+                    }
+                }
+                if lof || upf {
+                    let lower = if lof { ilo.to_f64() } else { -INF };
+                    let up_act = if upf { iup.to_f64() } else { INF };
+                    if lower > upper + feastol {
+                        self.infeasible = true;
+                        return true;
+                    }
+                    if up_act <= upper + feastol {
+                        continue;
+                    }
+                }
+                let mut merged = BTreeSet::new();
+                insert_orig(&mut merged, &originals, pr, col);
+                insert_orig(&mut merged, &originals, mr, col);
+                if merged.len() > num_elim + 2 {
+                    continue;
+                }
+                let (ri, rv): (Vec<usize>, Vec<f64>) =
+                    ent.into_iter().map(|(k, v)| (k, v.to_f64())).unzip();
+                kept.push((ri, rv, upper, merged));
+            }
+            // Postsolve data: the rows of `col` as they are now.
+            let mut stored = Vec::new();
+            for &q in ip.iter().chain(&im) {
+                if q >= self.rows.len() || stored.iter().any(|&(r, _, _, _)| r == q) {
+                    continue;
+                }
+                let (ri, rv) = &self.rows[q];
+                let terms: Vec<(usize, f64)> = ri.iter().copied().zip(rv.iter().copied()).collect();
+                stored.push((q, terms, self.lo[q], self.up[q]));
+            }
+            self.ops.push(PostOp::Fm {
+                j: col,
+                l: self.l[col],
+                u: self.u[col],
+                rows: stored
+                    .into_iter()
+                    .map(|(_, t, lo, up)| (t, lo, up))
+                    .collect(),
+            });
+            for (ri, rv, upper, merged) in kept {
+                let r = self.push_row(ri, rv, -INF, upper);
+                originals.insert(r, merged);
+                self.stats.fm_rows_added += 1;
+            }
+            self.col_alive[col] = false;
+            num_elim += 1;
+            self.stats.fm_cols += 1;
+            changed = true;
+            let mut affected: Vec<usize> = Vec::new();
+            for &q in ip.iter().chain(&im) {
+                if q >= self.rows.len() || !self.row_alive[q] {
+                    continue;
+                }
+                originals.remove(&q);
+                self.row_alive[q] = false;
+                for &k in &self.rows[q].0 {
+                    if k != col && !affected.contains(&k) {
+                        affected.push(k);
+                    }
+                }
+            }
+            // HiGHS: re-score the affected candidates.
+            for k in affected {
+                let cand = is_candidate(self, k);
+                if !heap.contains(k) && !cand {
+                    continue;
+                }
+                let score = if cand {
+                    check(self, k, &mut pp, &mut pm)
+                } else {
+                    None
+                };
+                match score {
+                    Some((_, _, ne, mr)) if is_reduction(ne, mr) => {
+                        if heap.contains(k) {
+                            heap.update(k, ne, mr);
+                        } else {
+                            heap.insert(k, ne, mr);
+                        }
+                    }
+                    _ => heap.remove(k),
+                }
+            }
+        }
+        if changed {
+            for k in 0..self.n {
+                if self.impl_l[k].1 != usize::MAX && !self.row_alive[self.impl_l[k].1] {
+                    self.impl_l[k] = (-INF, usize::MAX);
+                }
+                if self.impl_u[k].1 != usize::MAX && !self.row_alive[self.impl_u[k].1] {
+                    self.impl_u[k] = (INF, usize::MAX);
+                }
+            }
+            self.epoch += 1;
         }
         changed
     }
@@ -4374,6 +4911,8 @@ thread_local! {
     static STRENGTHEN_INEQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_COL_STUFFING`.
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
+    pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`.
     static DEPENDENT_EQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
@@ -4417,6 +4956,20 @@ fn presolve_col_stuffing_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_COL_STUFFING={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN` (default OFF, pending a panel): HiGHS 1.16's
+/// `fourierMotzkin` ([`Work::fourier_motzkin`]), once, after the first pass (HiGHS runs
+/// it once per MIP presolve, after its first fast presolve loop).
+fn presolve_fm_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -4495,6 +5048,9 @@ fn presolve_impl(
     w.col_stuffing_on = COL_STUFFING_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_col_stuffing_enabled);
+    w.fm_on = FM_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_fm_enabled);
     w.dependent_eq_on = DEPENDENT_EQ_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_dependent_eq_enabled);
@@ -4528,6 +5084,15 @@ fn presolve_impl(
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
         let mut changed = w.pass();
+        // HiGHS: Fourier-Motzkin once, after the first fast presolve loop.
+        if w.fm_on
+            && w.stats.passes == 1
+            && !w.infeasible
+            && !w.out_of_time()
+            && w.fourier_motzkin()
+        {
+            changed = true;
+        }
         if try_sparsify && !w.infeasible && !w.out_of_time() {
             // HiGHS `problemSizeReduction`: the larger of the row and column reductions,
             // in percent.
@@ -6333,6 +6898,185 @@ mod tests {
     /// an optional continuous last column, with one-sided rows holding several singleton
     /// columns of mixed cost signs; exact optimum by enumeration
     /// (`exact_min_one_continuous` with a continuous column). `XSEED` reseeds.
+    /// Programs with integer columns and one continuous zero-cost column (the last)
+    /// that appears only in inequality and ranged rows, sometimes with an infinite
+    /// bound. [`Work::fourier_motzkin`] alone must keep, for every integer point of the
+    /// box, "some value of the continuous column is feasible" exactly as the
+    /// eliminated system says (the projection); the whole presolve with the rule on must
+    /// keep the optimum (`exact_min_one_continuous`) and return a feasible postsolved
+    /// point. `XSEED` reseeds.
+    #[test]
+    fn fourier_motzkin_keeps_the_projection() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(53));
+        let (mut points, mut elim, mut checked) = (0usize, 0usize, 0usize);
+        for _ in 0..6000 {
+            let ni = r.int(2, 4) as usize;
+            let n = ni + 1;
+            let h = ni;
+            let mut l: Vec<f64> = (0..n).map(|_| r.int(-1, 0) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + r.int(1, 2) as f64).collect();
+            l[h] = if r.int(0, 3) == 0 {
+                -INF
+            } else {
+                r.int(-2, 0) as f64
+            };
+            u[h] = if r.int(0, 3) == 0 {
+                INF
+            } else {
+                r.int(1, 3) as f64
+            };
+            let mut c: Vec<f64> = (0..n).map(|_| r.int(-4, 4) as f64).collect();
+            c[h] = 0.0;
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(2, 4) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ni {
+                    if r.int(0, 2) > 0 {
+                        ri.push(j);
+                        rv.push(r.int(-3, 3) as f64);
+                    }
+                }
+                ri.push(h);
+                let a = r.int(1, 3) as f64 * if r.int(0, 1) == 0 { -1.0 } else { 1.0 };
+                rv.push(if r.int(0, 4) == 0 { a * 0.5 } else { a });
+                let keep: Vec<usize> = (0..ri.len()).filter(|&k| rv[k] != 0.0).collect();
+                let (ri, rv): (Vec<usize>, Vec<f64>) = keep.iter().map(|&k| (ri[k], rv[k])).unzip();
+                let base = r.int(-3, 4) as f64;
+                match r.int(0, 4) {
+                    0 => {
+                        lo.push(base - r.int(1, 3) as f64);
+                        up.push(base);
+                    }
+                    1 | 2 => {
+                        lo.push(-INF);
+                        up.push(base);
+                    }
+                    _ => {
+                        lo.push(base);
+                        up.push(INF);
+                    }
+                }
+                rows.push((ri, rv));
+            }
+            // A row of integer columns only, so not every row holds `h`.
+            if r.int(0, 1) == 0 {
+                rows.push((vec![0, 1], vec![1.0, 1.0]));
+                lo.push(-INF);
+                up.push(r.int(0, 3) as f64);
+            }
+            let mut is_int = vec![true; n];
+            is_int[h] = false;
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int,
+            };
+            // The rule alone.
+            let mut w = Work::new(&f, 1e-9);
+            w.fourier_motzkin();
+            if w.infeasible {
+                assert!(
+                    exact_min_one_continuous(&f).is_none(),
+                    "declared infeasible: {f:?}"
+                );
+                continue;
+            }
+            elim += w.stats.fm_cols;
+            if w.stats.fm_cols > 0 {
+                let mut x = f.l[..h].to_vec();
+                x.push(0.0);
+                loop {
+                    points += 1;
+                    // Original: some x_h in [l_h, u_h] satisfies every row.
+                    let (mut hl, mut hu) = (f.l[h], f.u[h]);
+                    let mut ok = true;
+                    for (k, (ri, rv)) in f.rows.iter().enumerate() {
+                        let (mut a, mut rest) = (0.0, 0.0);
+                        for (&j, &v) in ri.iter().zip(rv) {
+                            if j == h {
+                                a += v;
+                            } else {
+                                rest += v * x[j];
+                            }
+                        }
+                        if a == 0.0 {
+                            ok &= rest >= f.lo[k] - 1e-9 && rest <= f.up[k] + 1e-9;
+                        } else {
+                            let (t1, t2) = ((f.lo[k] - rest) / a, (f.up[k] - rest) / a);
+                            let (q1, q2) = if a > 0.0 { (t1, t2) } else { (t2, t1) };
+                            hl = hl.max(q1);
+                            hu = hu.min(q2);
+                        }
+                    }
+                    let orig = ok && hl <= hu + 1e-9;
+                    // Eliminated system: the alive rows, which no longer hold `h`.
+                    let elim_ok = (0..w.rows.len()).filter(|&k| w.row_alive[k]).all(|k| {
+                        let (ri, rv) = &w.rows[k];
+                        assert!(!ri.contains(&h), "an alive row still holds the column");
+                        let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                        v >= w.lo[k] - 1e-7 && v <= w.up[k] + 1e-7
+                    });
+                    assert_eq!(orig, elim_ok, "projection differs at {x:?} for {f:?}");
+                    let mut j = 0;
+                    while j < h && x[j] >= f.u[j] {
+                        x[j] = f.l[j];
+                        j += 1;
+                    }
+                    if j == h {
+                        break;
+                    }
+                    x[j] += 1.0;
+                }
+            }
+            // The whole presolve with the rule on.
+            let want = exact_min_one_continuous(&f);
+            FM_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            FM_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            if p.form.is_int.iter().any(|&b| !b) {
+                continue; // the continuous column survived: no exact reduced oracle
+            }
+            match (
+                want,
+                brute_min(&p.form).map(|(v, x)| (v, p.postsolve(&x, f.n))),
+            ) {
+                (None, None) => {}
+                (Some(wv), Some((gv, x))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    assert!(
+                        row_form_feasible(&f, &x, 1e-7),
+                        "postsolved {x:?} infeasible for {f:?}"
+                    );
+                }
+                (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
+            }
+        }
+        eprintln!("fourier-motzkin: points {points} eliminations {elim} checked {checked}");
+        assert!(elim > 500, "the rule fired too rarely: {elim}");
+        assert!(points > 5000, "too few points checked: {points}");
+        assert!(checked > 500, "too few presolve optima checked: {checked}");
+    }
+
     /// Random integer equation systems with planted dependent equations (integer
     /// combinations of two or three others, with the combined right-hand side) and
     /// planted inconsistent ones (the same left-hand side, right-hand side off by one).

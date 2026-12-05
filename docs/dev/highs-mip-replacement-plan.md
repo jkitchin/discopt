@@ -2450,3 +2450,21 @@ presolve the rule is therefore an addition beyond HiGHS and graduates only on a 
 benefit (§5 bar 2, without reason (a)). The HiGHS LP default it ports belongs in the
 pure-LP route's presolve (`lp/simplex/lp_presolve.rs`), which does not have it yet.
 
+**Fourier-Motzkin** (`DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`, default OFF): HiGHS 1.16's
+`fourierMotzkin`, which its MIP presolve runs once per presolve
+(`tryFourierMotzkin = mipsolver != nullptr`), with its default
+`presolve_fm_obj_reformulation = false`, so only zero-cost columns qualify. Candidates:
+continuous, zero cost, in no equation, coefficients in `[1e-3, 1e3]`; scored by nonzero
+and row reduction (HiGHS's `checkNonZeros`, finite bounds counted as singleton rows) in
+HiGHS's indexed max-heap, kept only if the elimination does not add nonzeros. Each
+`(I+, I-)` pair gives a row scaled by `s = |a+||a-| / (|a+| + |a-|)`, summed in `CDouble`;
+rows redundant on the column bounds and rows Cernikov's rule marks implied are dropped.
+Postsolve picks the column in the interval its stored rows leave it. This is the first
+rule that adds rows: the driver's rebuild (`solve_presolved`) gives each added row a fresh
+slack on `[-up, -lo]`. Departures: candidate ties keep column order (HiGHS's `pdqsort`
+is unstable); implied bounds sourced by an eliminated row are forgotten. Placement: once
+after our first pass, where HiGHS runs it after its first fast loop. Tests: 6,000 programs
+keep the projection on 37,421 integer points (2,088 eliminations) and 3,009 presolve
+optima; 1,000 driver solves certify 837 optima with 73 added rows. Still owed: its §5
+panel.
+

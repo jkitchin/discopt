@@ -5942,10 +5942,21 @@ fn solve_presolved(
     let m2 = f.rows.len();
     let mut red_row = vec![usize::MAX; m];
     for (r2, &i) in p.keep_rows.iter().enumerate() {
-        red_row[i] = r2;
+        // A row index past `m` is a row presolve added (Fourier-Motzkin): it has no
+        // original slack and gets a fresh one below.
+        if i < m {
+            red_row[i] = r2;
+        }
     }
     let b2: Vec<f64> = (0..m2)
-        .map(|r2| b[p.keep_rows[r2]] - p.row_shift[r2])
+        .map(|r2| {
+            let i = p.keep_rows[r2];
+            if i < m {
+                b[i] - p.row_shift[r2]
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
     for (r2, (ri, rv)) in f.rows.iter().enumerate() {
@@ -6005,6 +6016,20 @@ fn solve_presolved(
         } else {
             u[j]
         });
+    }
+    // Rows presolve added: `a x + s = 0` with `s` in `[-up, -lo]`, widened as above.
+    for r2 in 0..m2 {
+        if p.keep_rows[r2] < m {
+            continue;
+        }
+        has_slack[r2] = true;
+        let (mut sl, mut su) = (-f.up[r2], -f.lo[r2]);
+        sl -= 1e-9 * (1.0 + sl.abs());
+        su += 1e-9 * (1.0 + su.abs());
+        cols.push(vec![(r2, 1.0)]);
+        c2.push(0.0);
+        l2.push(if sl.is_finite() { sl } else { -INF });
+        u2.push(if su.is_finite() { su } else { INF });
     }
     // A slack's box comes from its row's reduced range intersected with the slack's own
     // bounds. When that range is a point, rounding in the shifted right-hand side can
@@ -6100,7 +6125,7 @@ fn solve_presolved(
     );
     crate::profile::incr_by(
         crate::profile::Ctr::MilpPresolveRowsRemoved,
-        (m - p.form.rows.len()) as u64,
+        m.saturating_sub(p.form.rows.len()) as u64,
     );
     // The reduced problem's verdict is not a certificate for the original: an
     // unbounded one may be a relaxation that dropped implied bounds (aggregator), and
@@ -17549,6 +17574,157 @@ mod tests {
         eprintln!("compared {compared} optimal {optimal} aggregations {aggregations} dominated(derived) {dominated} fallbacks {fallbacks} presolve_infeasible {presolve_infeasible} redundant-by-implied {red_implied}");
         assert!(compared > 50 && optimal > 30 && aggregations > 20 && dominated > 10 && red_implied > 10,
             "probe fired too little: compared {compared} optimal {optimal} aggregations {aggregations} dominated by derived dual bounds {dominated}");
+    }
+
+    /// Fourier-Motzkin through the driver: the rule adds rows past the original `m`,
+    /// which the rebuild gives fresh slacks. Mixed problems whose continuous columns
+    /// have no cost and sit in `<=` rows only (FM candidates), solved with the rule on
+    /// through [`solve_presolved`], must certify the unpresolved optimum with a point
+    /// feasible on the original rows.
+    #[test]
+    fn fourier_motzkin_rows_keep_the_driver_optimum() {
+        use crate::bnb::milp_presolve::{presolve, RowForm, FM_TEST};
+        let mut seed = 7u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut optimal, mut fired, mut added) = (0usize, 0usize, 0usize);
+        for _ in 0..1000 {
+            let ns = rnd(3, 6) as usize;
+            let is_int: Vec<bool> = (0..ns).map(|j| j < 2 || rnd(0, 2) == 0).collect();
+            let l: Vec<f64> = (0..ns).map(|_| rnd(-2, 0) as f64).collect();
+            let u: Vec<f64> = l
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| {
+                    if !is_int[j] && rnd(0, 2) == 0 {
+                        INF
+                    } else {
+                        v + rnd(1, 4) as f64
+                    }
+                })
+                .collect();
+            let c: Vec<f64> = (0..ns)
+                .map(|j| if is_int[j] { rnd(-4, 4) as f64 } else { 0.0 })
+                .collect();
+            let mut rows: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+            let mut b = Vec::new();
+            for _ in 0..rnd(2, 5) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ns {
+                    if rnd(0, 1) == 0 {
+                        let v = rnd(-3, 3);
+                        if v != 0 {
+                            ri.push(j);
+                            rv.push(v as f64);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                rows.push((ri, rv));
+                b.push(rnd(-2, 6) as f64);
+            }
+            let m = rows.len();
+            if m == 0 {
+                continue;
+            }
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            for (i, (ri, rv)) in rows.iter().enumerate() {
+                for (&j, &v) in ri.iter().zip(rv) {
+                    cols[j].push((i, v));
+                }
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for i in 0..m {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(INF);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+            let o = opts(ns, ints);
+            let base = solve_milp_node_search(
+                csc.clone(),
+                m,
+                n,
+                &cf,
+                &lf,
+                &uf,
+                &b,
+                0.0,
+                &o,
+                None,
+                None,
+                None,
+            );
+            FM_TEST.with(|t| t.set(Some(true)));
+            let rf = RowForm {
+                n: ns,
+                rows: rows.clone(),
+                lo: vec![f64::NEG_INFINITY; m],
+                up: b.clone(),
+                c: c.clone(),
+                l: l.clone(),
+                u: u.iter()
+                    .map(|&v| if v >= INF { f64::INFINITY } else { v })
+                    .collect(),
+                is_int: is_int.clone(),
+            };
+            let st = presolve(&rf, 1e-9, 20).stats;
+            let t0 = std::time::Instant::now();
+            let pre = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None);
+            FM_TEST.with(|t| t.set(None));
+            if st.fm_cols > 0 {
+                fired += 1;
+                added += st.fm_rows_added;
+            }
+            let Some(pre) = pre else { continue };
+            if base.status == MilpStatus::Optimal {
+                optimal += 1;
+                assert_eq!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "presolve lost the certificate"
+                );
+                assert!(
+                    (pre.obj - base.obj).abs() <= 1e-6 * (1.0 + base.obj.abs()),
+                    "optimum changed: {} vs {}",
+                    pre.obj,
+                    base.obj
+                );
+                for ((ri, rv), &bi) in rows.iter().zip(&b) {
+                    let act: f64 = ri.iter().zip(rv).map(|(&j, &v)| v * pre.x[j]).sum();
+                    assert!(act <= bi + 1e-6 * (1.0 + bi.abs()), "row violated");
+                }
+            } else if base.status == MilpStatus::Infeasible {
+                assert_ne!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "a point in an infeasible problem"
+                );
+            }
+        }
+        eprintln!("fm driver: optimal {optimal} fired {fired} rows added {added}");
+        assert!(
+            optimal > 100 && fired > 30 && added > 30,
+            "probe fired too little: optimal {optimal} fired {fired} added {added}"
+        );
     }
 
     /// #2163 / #2165 review: #1380's witness `min -x + 3z, x <= M z, x in [0, 10]`,
