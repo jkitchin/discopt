@@ -2350,3 +2350,11 @@ mzzv42z 9,380x10,148 -> 8,003x9,122 (HiGHS on the original: 8,228x9,004), mzzv11
 neos-799711 unchanged. Presolve time 1.1-3x (mzzv42z 4.5 -> 14.6 s); the on arm hits the
 20-pass cap on three of them. Brute-force test: 729 of 4,000 programs probed more than once,
 optimum and postsolve checked. Still owed: its §5 panel.
+
+**Root feasibility pump graduates** (`DISCOPT_MILP_FEASIBILITY_PUMP`, #2231, now default
+ON). §5 panel over the population, 112 pairs at 20 s, `=0` vs `=1`: 0 problems; certified
+19 -> 20 (neos-498623); incumbents 88 -> 89 (ns2071214 gains one, none lost); incumbent
+values better on 9, worse on 5; bounds better 13 / worse 16, inside the run spread (the
+dual-fix probing panel's was 16 / 11); mean gap 0.488 -> 0.484; total wall 2,112 -> 2,134 s.
+Cert-clean, not harmful, and a HiGHS default, so it graduates under bar 2(a). Open as an
+improvement: HiGHS's pump cost signs are the reverse of the textbook pump's.

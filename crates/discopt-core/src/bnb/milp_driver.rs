@@ -3710,10 +3710,12 @@ fn linesearch_rounding(
 
 /// `DISCOPT_MILP_FEASIBILITY_PUMP`: HiGHS's root feasibility pump
 /// ([`try_feasibility_pump`]) when the root ends without an incumbent (#2231). Default
-/// OFF until its §5 panel. Read per solve, refusing garbage.
+/// ON since its §5 panel (2026-12-05, 112 pairs at 20 s: 0 problems, certified 19 -> 20,
+/// incumbents 88 -> 89, mean gap 0.488 -> 0.484, wall +1%); `=0` is the opt-out. Read
+/// per solve, refusing garbage.
 fn feasibility_pump_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_FEASIBILITY_PUMP") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_FEASIBILITY_PUMP", &v),
     }
 }
