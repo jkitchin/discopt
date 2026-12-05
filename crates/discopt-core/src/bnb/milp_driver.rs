@@ -1229,6 +1229,7 @@ fn fbbt_rows(
 /// rows; a queued row is re-propagated from a freshly computed activity range (no
 /// incremental drift). Like [`fbbt_rows_exact`] it only steers which candidates the
 /// heuristic tries: every resulting point is re-verified on the original rows.
+#[derive(Clone)]
 struct IncProp {
     rows: Vec<Vec<(usize, f64)>>,
     cols: Vec<Vec<usize>>,
@@ -3631,17 +3632,47 @@ fn try_central_rounding(
     crate::profile::incr(crate::profile::Ctr::CentralRoundingCenters);
     let p2 = &center.x[..ns];
     let p1 = &first_lp_x[..ns];
-    let feastol = opts.simplex.tol.max(1e-6);
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+    let (found, tries) =
+        linesearch_rounding(base, locks, obj_const, ns, is_int, &ints, p1, p2, opts, local);
+    crate::profile::incr_by(crate::profile::Ctr::CentralRoundingTries, tries as u64);
+    if found.is_some() {
+        crate::profile::incr(crate::profile::Ctr::CentralRoundingFound);
+    }
+    found
+}
+
+/// HiGHS `linesearchRounding` (`HighsPrimalHeuristics.cpp`, 1.16.1 `:1053-1107`): round
+/// along the segment from `p1` to `p2`. At each step every integer column is rounded up
+/// when nothing locks it up, down when nothing locks it down, and to the nearest integer
+/// of the convex combination otherwise; the step advances to the next alpha at which
+/// some column's rounding changes. Each rounded point goes through [`fix_and_complete`]
+/// (HiGHS `tryRoundedPoint`); the first that completes and verifies is returned, with
+/// the number of points tried.
+#[allow(clippy::too_many_arguments)]
+fn linesearch_rounding(
+    base: &SubMipBase,
+    locks: &(Vec<u32>, Vec<u32>),
+    obj_const: f64,
+    ns: usize,
+    is_int: &[bool],
+    ints: &[usize],
+    p1: &[f64],
+    p2: &[f64],
+    opts: &MilpOptions,
+    local: Option<std::time::Instant>,
+) -> (Option<(Vec<f64>, f64)>, usize) {
+    let feastol = opts.simplex.tol.max(1e-6);
     let mut rounded = vec![0.0; ns];
     let mut alpha = 0.0f64;
+    let mut tries = 0usize;
     while alpha < 1.0 {
         if local.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
+            return (None, tries);
         }
         let mut next_alpha = 1.0f64;
         let mut reached_p2 = true;
-        for &j in &ints {
+        for &j in ints {
             if locks.0[j] == 0 {
                 rounded[j] = (p1[j].max(p2[j]) - feastol).ceil();
                 continue;
@@ -3662,20 +3693,202 @@ fn try_central_rounding(
                 next_alpha = t;
             }
         }
-        crate::profile::incr(crate::profile::Ctr::CentralRoundingTries);
+        tries += 1;
         let mut value = |j: usize| rounded[j];
         if let Ok(found) =
-            fix_and_complete(base, obj_const, ns, is_int, &ints, &mut value, opts, local)
+            fix_and_complete(base, obj_const, ns, is_int, ints, &mut value, opts, local)
         {
-            crate::profile::incr(crate::profile::Ctr::CentralRoundingFound);
-            return Some(found);
+            return (Some(found), tries);
         }
         if reached_p2 {
-            return None;
+            return (None, tries);
         }
         alpha = next_alpha;
     }
-    None
+    (None, tries)
+}
+
+/// `DISCOPT_MILP_FEASIBILITY_PUMP`: HiGHS's root feasibility pump
+/// ([`try_feasibility_pump`]) when the root ends without an incumbent (#2231). Default
+/// OFF until its §5 panel. Read per solve, refusing garbage.
+fn feasibility_pump_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_FEASIBILITY_PUMP") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_MILP_FEASIBILITY_PUMP", &v),
+    }
+}
+
+/// Share of the remaining wall budget the pump may use (discopt's addition: HiGHS
+/// bounds it by LP iterations only, which are kept below as well).
+const FEASIBILITY_PUMP_TIME_SHARE: f64 = 0.1;
+
+/// HiGHS's feasibility pump (`HighsPrimalHeuristics::feasibilityPump`,
+/// `HighsPrimalHeuristics.cpp` 1.16.1 `:1570-1678`; HiGHS is MIT licensed, Copyright (c)
+/// HiGHS, license text in `THIRD_PARTY_NOTICES.md`), run at the end of the root when
+/// there is no incumbent (`HighsMipSolverData::evaluateRootNode`). Starting from the LP
+/// optimum, while the LP point has fractional integers:
+///
+/// 1. round each integer column to `floor(x + U(0.4, 0.6))`, clamped into the bounds that
+///    propagating the earlier roundings left ([`IncProp`], HiGHS's `localdom`);
+/// 2. a rounded point seen before is a cycle: up to twice, flip 10 random integer columns
+///    (toward the LP point, or to a bound when it equals it); still a cycle, stop;
+/// 3. [`linesearch_rounding`] from the LP point to the rounded point; a verified point
+///    ends the pump;
+/// 4. stop after `1000 + 5 * root_iters` LP iterations;
+/// 5. set the objective to `-1` on integer columns whose LP value is at or above the
+///    rounded value and `+1` on the others (`0` where a lock is zero), each with a
+///    `U(-1e-4, 1e-4)` perturbation, and re-solve warm with a limit of `5 * root_iters`
+///    iterations.
+///
+/// An LP point with no fractional integer is the pump's own incumbent. Every point is
+/// re-verified on the original rows ([`validate_seed_incumbent`]).
+///
+/// Departures from HiGHS: the LP is the base relaxation without the root cuts; the
+/// average root LP iteration count is the iteration count of this pump's first LP
+/// solve; a wall-clock share bounds it too; and an LP solve that ends without an
+/// optimal status ends the pump (HiGHS carries on with whatever point the LP left).
+/// Step 5's signs are HiGHS's as written (they move the LP away from the rounded point,
+/// not toward it as the textbook distance objective does); a faithful baseline first.
+#[allow(clippy::too_many_arguments)]
+fn try_feasibility_pump(
+    base: &SubMipBase,
+    locks: &(Vec<u32>, Vec<u32>),
+    obj_const: f64,
+    ns: usize,
+    is_int: &[bool],
+    opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
+    seed: u64,
+) -> Option<(Vec<f64>, f64)> {
+    crate::profile::incr(crate::profile::Ctr::FeasPumpRuns);
+    let local = deadline.map(|d| {
+        let left = d.saturating_duration_since(std::time::Instant::now());
+        std::time::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+    });
+    let feastol = opts.simplex.tol.max(1e-6);
+    let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+    if ints.is_empty() {
+        return None;
+    }
+    let mut simplex = opts.simplex.clone();
+    simplex.deadline = match (simplex.deadline, local) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
+    let mut sol = solve_lp_root_csc(
+        &base.csc, base.m, base.n, &base.c, &base.l, &base.u, &base.b, &simplex,
+    );
+    if sol.status != LpStatus::Optimal || sol.x.len() < ns {
+        return None;
+    }
+    let root_iters = sol.iters.max(1);
+    let mut total_iters = sol.iters;
+    simplex.max_iter = 5 * root_iters;
+    let mut rng = seed ^ 0x5EED_F00D_CAFE_D00D;
+    let uniform = |lo: f64, hi: f64, rng: &mut u64| lo + (hi - lo) * rr_uniform(rng);
+    let mut cost = vec![0.0; base.n];
+    let template = IncProp::new(
+        &base.csc, base.m, base.n, &base.b, &base.is_int_full, &base.l, &base.u,
+    );
+    let mut seen: HashSet<Vec<i64>> = HashSet::new();
+    let fractional = |x: &[f64]| ints.iter().any(|&j| (x[j] - x[j].round()).abs() > feastol);
+    while fractional(&sol.x) {
+        if local.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        crate::profile::incr(crate::profile::Ctr::FeasPumpRounds);
+        let lpsol = sol.x.clone();
+        let mut rounded = lpsol[..ns].to_vec();
+        let mut refpoint: Vec<i64> = Vec::with_capacity(ints.len());
+        let mut prop = template.clone();
+        let mut dom_ok = true;
+        for &j in &ints {
+            let (lo, hi) = if dom_ok { (prop.l[j], prop.u[j]) } else { (base.l[j], base.u[j]) };
+            let v = (rounded[j] + uniform(0.4, 0.6, &mut rng)).floor().max(lo).min(hi);
+            rounded[j] = v;
+            refpoint.push(v as i64);
+            if dom_ok && !prop.set(j, v, v) {
+                dom_ok = false;
+            }
+        }
+        let mut cycle = !seen.insert(refpoint.clone());
+        for _ in 0..2 {
+            if !cycle {
+                break;
+            }
+            for _ in 0..10 {
+                let pos = ((rr_uniform(&mut rng) * ints.len() as f64) as usize).min(ints.len() - 1);
+                let j = ints[pos];
+                rounded[j] = if rounded[j] > lpsol[j] {
+                    lpsol[j].floor()
+                } else if rounded[j] < lpsol[j] {
+                    lpsol[j].ceil()
+                } else if rounded[j] < base.u[j] {
+                    base.u[j]
+                } else {
+                    base.l[j]
+                };
+                refpoint[pos] = rounded[j] as i64;
+            }
+            cycle = !seen.insert(refpoint.clone());
+        }
+        if cycle {
+            crate::profile::incr(crate::profile::Ctr::FeasPumpCycles);
+            return None;
+        }
+        let (found, _) = linesearch_rounding(
+            base, locks, obj_const, ns, is_int, &ints, &lpsol[..ns], &rounded, opts, local,
+        );
+        if let Some(f) = found {
+            crate::profile::incr(crate::profile::Ctr::FeasPumpFound);
+            return Some(f);
+        }
+        if total_iters >= 1000 + 5 * root_iters {
+            break;
+        }
+        for &j in &ints {
+            cost[j] = if locks.0[j] == 0 || locks.1[j] == 0 {
+                0.0
+            } else if lpsol[j] > rounded[j] - feastol {
+                -1.0 + uniform(-1e-4, 1e-4, &mut rng)
+            } else {
+                1.0 + uniform(-1e-4, 1e-4, &mut rng)
+            };
+        }
+        let lp = LpView {
+            a: &[],
+            m: base.m,
+            n: base.n,
+            c: &cost,
+            l: &base.l,
+            u: &base.u,
+        };
+        let next = solve_lp_warm_scaled_csc(&lp, &base.b, &sol.basis, &simplex, &base.csc);
+        crate::profile::incr_by(crate::profile::Ctr::FeasPumpLpIters, next.iters as u64);
+        if next.iters == 0 || next.status != LpStatus::Optimal || next.x.len() < ns {
+            break;
+        }
+        total_iters += next.iters;
+        sol = next;
+    }
+    if fractional(&sol.x) {
+        return None;
+    }
+    let (x, obj) = validate_seed_incumbent(
+        &sol.x[..ns],
+        ns,
+        is_int,
+        &base.csc,
+        &base.b,
+        &base.c,
+        &base.l,
+        &base.u,
+        base.m,
+        base.n,
+    )?;
+    crate::profile::incr(crate::profile::Ctr::FeasPumpFound);
+    Some((x, obj + obj_const))
 }
 
 /// Why [`fix_and_complete`] produced no point.
@@ -8224,6 +8437,29 @@ fn solve_milp_node_search(
             if let Some((x, v)) =
                 try_central_rounding(base, locks, obj_const, ns, &heur_is_int, x0, opts, deadline)
             {
+                tm.inject_incumbent(x, v);
+            }
+        }
+    }
+
+    // HiGHS's feasibility pump (#2231): at the end of the root, while there is no
+    // incumbent (`HighsMipSolverData::evaluateRootNode`, `upper_limit == inf && !submip`).
+    if feasibility_pump_enabled()
+        && milp_depth == 0
+        && opts.heuristics
+        && tm.incumbent().is_none_or(|(_, v)| v >= INFEAS_SENTINEL - 1.0)
+    {
+        if let (Some(base), Some(locks)) = (sub_mip_base.as_ref(), rr_locks.as_ref()) {
+            if let Some((x, v)) = try_feasibility_pump(
+                base,
+                locks,
+                obj_const,
+                ns,
+                &heur_is_int,
+                opts,
+                deadline,
+                0x5EED_F00D,
+            ) {
                 tm.inject_incumbent(x, v);
             }
         }
@@ -15403,6 +15639,109 @@ mod tests {
             assert_eq!(u, v);
             assert!((0.0..1.0).contains(&u));
         }
+    }
+
+    /// The feasibility pump (#2231) returns only verified points: on random small
+    /// equality-form MILPs (integer structurals, `<=` rows with a continuous slack), every
+    /// point it returns is integral, satisfies every row and bound, is valued as `c x`,
+    /// and is no better than the enumerated optimum; and it finds a point on a real share
+    /// of the feasible ones (the probe fires). `XSEED` reseeds.
+    #[test]
+    fn feasibility_pump_returns_verified_points() {
+        let mut st: u64 = std::env::var("XSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(2231);
+        let mut int = |lo: i64, hi: i64| lo + (rr_uniform(&mut st) * (hi - lo + 1) as f64) as i64;
+        let opts = cover_opts(6);
+        let (mut feasible, mut found, mut runs) = (0usize, 0usize, 0usize);
+        for _ in 0..400 {
+            let ns = int(2, 6) as usize;
+            let m = int(1, 4) as usize;
+            let n = ns + m;
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+            let mut b = vec![0.0; m];
+            for (r, br) in b.iter_mut().enumerate() {
+                for col in cols.iter_mut().take(ns) {
+                    if int(0, 2) > 0 {
+                        let v = int(-3, 5) as f64;
+                        if v != 0.0 {
+                            col.push((r, v));
+                        }
+                    }
+                }
+                cols[ns + r].push((r, 1.0));
+                *br = int(2, 12) as f64 + if int(0, 3) == 0 { 0.5 } else { 0.0 };
+            }
+            let (mut cp, mut ri, mut va) = (vec![0usize], Vec::new(), Vec::new());
+            for col in &cols {
+                for &(r, v) in col {
+                    ri.push(r);
+                    va.push(v);
+                }
+                cp.push(ri.len());
+            }
+            let csc = SparseCols::from_csc(cp, ri, va);
+            let mut c: Vec<f64> = (0..ns).map(|_| -(int(0, 5) as f64)).collect();
+            c.extend(std::iter::repeat_n(0.0, m));
+            let mut l = vec![0.0; n];
+            let mut u: Vec<f64> = (0..ns).map(|_| int(1, 4) as f64).collect();
+            u.extend(std::iter::repeat_n(INF, m));
+            for j in 0..ns {
+                l[j] = 0.0;
+            }
+            let mut is_int_full = vec![true; ns];
+            is_int_full.extend(std::iter::repeat_n(false, m));
+            let base = SubMipBase { csc, m, n, c: c.clone(), l: l.clone(), u: u.clone(), b: b.clone(), is_int_full };
+            // Enumerated optimum over the structurals (slack = b - A x >= 0).
+            let mut best: Option<f64> = None;
+            let mut x = vec![0.0; ns];
+            loop {
+                let ok = (0..m).all(|r| {
+                    let act: f64 = (0..ns)
+                        .map(|j| cols[j].iter().filter(|e| e.0 == r).map(|e| e.1 * x[j]).sum::<f64>())
+                        .sum();
+                    act <= b[r] + 1e-9
+                });
+                if ok {
+                    let v: f64 = (0..ns).map(|j| c[j] * x[j]).sum();
+                    best = Some(best.map_or(v, |bv: f64| bv.min(v)));
+                }
+                let mut j = 0;
+                while j < ns {
+                    x[j] += 1.0;
+                    if x[j] <= u[j] {
+                        break;
+                    }
+                    x[j] = 0.0;
+                    j += 1;
+                }
+                if j == ns {
+                    break;
+                }
+            }
+            let locks = rounding_locks(&base, ns);
+            let is_int = vec![true; ns];
+            runs += 1;
+            let got = try_feasibility_pump(&base, &locks, 0.0, ns, &is_int, &opts, None, 7);
+            if best.is_some() {
+                feasible += 1;
+            }
+            if let Some((px, pv)) = got {
+                found += 1;
+                let opt = best.expect("pump found a point in an infeasible problem");
+                assert!(px.iter().all(|v| (v - v.round()).abs() <= 1e-9), "fractional {px:?}");
+                for r in 0..m {
+                    let act: f64 = (0..ns)
+                        .map(|j| cols[j].iter().filter(|e| e.0 == r).map(|e| e.1 * px[j]).sum::<f64>())
+                        .sum();
+                    assert!(act <= b[r] + 1e-6, "row {r} violated: {act} > {}", b[r]);
+                }
+                assert!((0..ns).all(|j| px[j] >= -1e-9 && px[j] <= u[j] + 1e-9));
+                let v: f64 = (0..ns).map(|j| c[j] * px[j]).sum();
+                assert!((v - pv).abs() <= 1e-6 * (1.0 + v.abs()), "value {pv} vs c x {v}");
+                assert!(pv >= opt - 1e-6, "pump point {pv} beats the optimum {opt}");
+            }
+        }
+        eprintln!("feasibility pump: runs {runs} feasible {feasible} found {found}");
+        assert!(runs == 400 && feasible > 200 && found > feasible / 5, "pump fired too little: feasible {feasible} found {found}");
     }
 
     #[test]

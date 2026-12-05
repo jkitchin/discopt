@@ -551,6 +551,13 @@ counters!(
     CentralRoundingNoCenter,
     CentralRoundingTries,
     CentralRoundingFound,
+    // HiGHS root feasibility pump (`DISCOPT_MILP_FEASIBILITY_PUMP`, #2231): runs,
+    // rounding rounds, cycles that ended it, LP iterations, incumbents found.
+    FeasPumpRuns,
+    FeasPumpRounds,
+    FeasPumpCycles,
+    FeasPumpLpIters,
+    FeasPumpFound,
     RcFixRefactor,
     // Node reduced-cost fixing (gap plan §12.25): calls, nodes where it tightened
     // at least one integer column, and integer bounds tightened.
