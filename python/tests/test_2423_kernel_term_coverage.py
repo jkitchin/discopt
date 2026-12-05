@@ -71,7 +71,11 @@ def _linform_sqrt():
     m = dm.Model("linform_sqrt")
     x0 = m.continuous("x0", lb=0, ub=3)
     x1 = m.continuous("x1", lb=0, ub=3)
-    m.minimize(dm.sqrt((x0 - x1) ** 2 + (x0 + x1 - 2) ** 2) - 0.2 * x0 * x1)
+    # The argument reaches 0 on the box (at x0 = x1 = 1), which is the shape under
+    # test; the product coefficient keeps the OPTIMUM off that kink, at (2, 2). With
+    # 0.2 the optimum sat on it and every local NLP solve paid for the
+    # nondifferentiable point: 20 s on both routes, over the fast-lane budget.
+    m.minimize(dm.sqrt((x0 - x1) ** 2 + (x0 + x1 - 2) ** 2) - x0 * x1)
     m.subject_to(x0 + x1 <= 4)
     return m
 
