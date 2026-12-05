@@ -3633,8 +3633,9 @@ fn try_central_rounding(
     let p2 = &center.x[..ns];
     let p1 = &first_lp_x[..ns];
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-    let (found, tries) =
-        linesearch_rounding(base, locks, obj_const, ns, is_int, &ints, p1, p2, opts, local);
+    let (found, tries) = linesearch_rounding(
+        base, locks, obj_const, ns, is_int, &ints, p1, p2, opts, local,
+    );
     crate::profile::incr_by(crate::profile::Ctr::CentralRoundingTries, tries as u64);
     if found.is_some() {
         crate::profile::incr(crate::profile::Ctr::CentralRoundingFound);
@@ -3791,7 +3792,13 @@ fn try_feasibility_pump(
     let uniform = |lo: f64, hi: f64, rng: &mut u64| lo + (hi - lo) * rr_uniform(rng);
     let mut cost = vec![0.0; base.n];
     let template = IncProp::new(
-        &base.csc, base.m, base.n, &base.b, &base.is_int_full, &base.l, &base.u,
+        &base.csc,
+        base.m,
+        base.n,
+        &base.b,
+        &base.is_int_full,
+        &base.l,
+        &base.u,
     );
     let mut seen: HashSet<Vec<i64>> = HashSet::new();
     let fractional = |x: &[f64]| ints.iter().any(|&j| (x[j] - x[j].round()).abs() > feastol);
@@ -3806,8 +3813,15 @@ fn try_feasibility_pump(
         let mut prop = template.clone();
         let mut dom_ok = true;
         for &j in &ints {
-            let (lo, hi) = if dom_ok { (prop.l[j], prop.u[j]) } else { (base.l[j], base.u[j]) };
-            let v = (rounded[j] + uniform(0.4, 0.6, &mut rng)).floor().max(lo).min(hi);
+            let (lo, hi) = if dom_ok {
+                (prop.l[j], prop.u[j])
+            } else {
+                (base.l[j], base.u[j])
+            };
+            let v = (rounded[j] + uniform(0.4, 0.6, &mut rng))
+                .floor()
+                .max(lo)
+                .min(hi);
             rounded[j] = v;
             refpoint.push(v as i64);
             if dom_ok && !prop.set(j, v, v) {
@@ -3840,7 +3854,16 @@ fn try_feasibility_pump(
             return None;
         }
         let (found, _) = linesearch_rounding(
-            base, locks, obj_const, ns, is_int, &ints, &lpsol[..ns], &rounded, opts, local,
+            base,
+            locks,
+            obj_const,
+            ns,
+            is_int,
+            &ints,
+            &lpsol[..ns],
+            &rounded,
+            opts,
+            local,
         );
         if let Some(f) = found {
             crate::profile::incr(crate::profile::Ctr::FeasPumpFound);
@@ -8449,7 +8472,9 @@ fn solve_milp_node_search(
     if feasibility_pump_enabled()
         && milp_depth == 0
         && opts.heuristics
-        && tm.incumbent().is_none_or(|(_, v)| v >= INFEAS_SENTINEL - 1.0)
+        && tm
+            .incumbent()
+            .is_none_or(|(_, v)| v >= INFEAS_SENTINEL - 1.0)
     {
         if let (Some(base), Some(locks)) = (sub_mip_base.as_ref(), rr_locks.as_ref()) {
             if let Some((x, v)) = try_feasibility_pump(
@@ -15650,7 +15675,10 @@ mod tests {
     /// of the feasible ones (the probe fires). `XSEED` reseeds.
     #[test]
     fn feasibility_pump_returns_verified_points() {
-        let mut st: u64 = std::env::var("XSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(2231);
+        let mut st: u64 = std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2231);
         let mut int = |lo: i64, hi: i64| lo + (rr_uniform(&mut st) * (hi - lo + 1) as f64) as i64;
         let opts = cover_opts(6);
         let (mut feasible, mut found, mut runs) = (0usize, 0usize, 0usize);
@@ -15691,14 +15719,29 @@ mod tests {
             }
             let mut is_int_full = vec![true; ns];
             is_int_full.extend(std::iter::repeat_n(false, m));
-            let base = SubMipBase { csc, m, n, c: c.clone(), l: l.clone(), u: u.clone(), b: b.clone(), is_int_full };
+            let base = SubMipBase {
+                csc,
+                m,
+                n,
+                c: c.clone(),
+                l: l.clone(),
+                u: u.clone(),
+                b: b.clone(),
+                is_int_full,
+            };
             // Enumerated optimum over the structurals (slack = b - A x >= 0).
             let mut best: Option<f64> = None;
             let mut x = vec![0.0; ns];
             loop {
                 let ok = (0..m).all(|r| {
                     let act: f64 = (0..ns)
-                        .map(|j| cols[j].iter().filter(|e| e.0 == r).map(|e| e.1 * x[j]).sum::<f64>())
+                        .map(|j| {
+                            cols[j]
+                                .iter()
+                                .filter(|e| e.0 == r)
+                                .map(|e| e.1 * x[j])
+                                .sum::<f64>()
+                        })
                         .sum();
                     act <= b[r] + 1e-9
                 });
@@ -15729,21 +15772,36 @@ mod tests {
             if let Some((px, pv)) = got {
                 found += 1;
                 let opt = best.expect("pump found a point in an infeasible problem");
-                assert!(px.iter().all(|v| (v - v.round()).abs() <= 1e-9), "fractional {px:?}");
+                assert!(
+                    px.iter().all(|v| (v - v.round()).abs() <= 1e-9),
+                    "fractional {px:?}"
+                );
                 for r in 0..m {
                     let act: f64 = (0..ns)
-                        .map(|j| cols[j].iter().filter(|e| e.0 == r).map(|e| e.1 * px[j]).sum::<f64>())
+                        .map(|j| {
+                            cols[j]
+                                .iter()
+                                .filter(|e| e.0 == r)
+                                .map(|e| e.1 * px[j])
+                                .sum::<f64>()
+                        })
                         .sum();
                     assert!(act <= b[r] + 1e-6, "row {r} violated: {act} > {}", b[r]);
                 }
                 assert!((0..ns).all(|j| px[j] >= -1e-9 && px[j] <= u[j] + 1e-9));
                 let v: f64 = (0..ns).map(|j| c[j] * px[j]).sum();
-                assert!((v - pv).abs() <= 1e-6 * (1.0 + v.abs()), "value {pv} vs c x {v}");
+                assert!(
+                    (v - pv).abs() <= 1e-6 * (1.0 + v.abs()),
+                    "value {pv} vs c x {v}"
+                );
                 assert!(pv >= opt - 1e-6, "pump point {pv} beats the optimum {opt}");
             }
         }
         eprintln!("feasibility pump: runs {runs} feasible {feasible} found {found}");
-        assert!(runs == 400 && feasible > 200 && found > feasible / 5, "pump fired too little: feasible {feasible} found {found}");
+        assert!(
+            runs == 400 && feasible > 200 && found > feasible / 5,
+            "pump fired too little: feasible {feasible} found {found}"
+        );
     }
 
     #[test]

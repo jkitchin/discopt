@@ -826,7 +826,9 @@ impl Prober<'_> {
             if self.dom.is_redundant_row(i) {
                 continue;
             }
-            let Some(b) = binary_row(self.dom, i) else { continue };
+            let Some(b) = binary_row(self.dom, i) else {
+                continue;
+            };
             let (mut s1, mut s2) = (0i64, 0i64);
             for &c in &b {
                 let up = self.table.num_implications_val(c, true) as i64;
@@ -893,7 +895,9 @@ impl Prober<'_> {
             if self.dom.is_redundant_row(row) {
                 continue;
             }
-            let Some(vars) = binary_row(self.dom, row) else { continue };
+            let Some(vars) = binary_row(self.dom, row) else {
+                continue;
+            };
             let nv = vars.len();
             st.rows += 1;
             // Depth-first enumeration: `branches[k]` = (stack position, changed cols).
@@ -905,12 +909,22 @@ impl Prober<'_> {
             loop {
                 let mut backtrack = self.dom.infeasible();
                 if !backtrack {
-                    let bv = vars.iter().copied().find(|&v| self.dom.col_lower[v] != self.dom.col_upper[v]);
+                    let bv = vars
+                        .iter()
+                        .copied()
+                        .find(|&v| self.dom.col_lower[v] != self.dom.col_upper[v]);
                     match bv {
                         Some(v) => {
-                            branches.push((self.dom.domain_change_stack().len(), self.dom.changed_cols().len()));
+                            branches.push((
+                                self.dom.domain_change_stack().len(),
+                                self.dom.changed_cols().len(),
+                            ));
                             self.dom.change_bound(
-                                DomainChange { boundval: 0.0, column: v, boundtype: BoundType::Upper },
+                                DomainChange {
+                                    boundval: 0.0,
+                                    column: v,
+                                    boundtype: BoundType::Upper,
+                                },
                                 Reason::Branching,
                             );
                         }
@@ -968,7 +982,11 @@ impl Prober<'_> {
                     self.dom.clear_changed_cols_from(nchanged);
                     if chg.boundtype == BoundType::Upper {
                         self.dom.change_bound(
-                            DomainChange { boundval: 1.0, column: chg.column, boundtype: BoundType::Lower },
+                            DomainChange {
+                                boundval: 1.0,
+                                column: chg.column,
+                                boundtype: BoundType::Lower,
+                            },
                             Reason::Branching,
                         );
                         more = true;
@@ -983,11 +1001,19 @@ impl Prober<'_> {
             if nsol == 0 {
                 // Every fixing of the row's binaries is infeasible.
                 self.dom.change_bound(
-                    DomainChange { boundval: 1.0, column: vars[0], boundtype: BoundType::Lower },
+                    DomainChange {
+                        boundval: 1.0,
+                        column: vars[0],
+                        boundtype: BoundType::Lower,
+                    },
                     Reason::Unspecified,
                 );
                 self.dom.change_bound(
-                    DomainChange { boundval: 0.0, column: vars[0], boundtype: BoundType::Upper },
+                    DomainChange {
+                        boundval: 0.0,
+                        column: vars[0],
+                        boundtype: BoundType::Upper,
+                    },
                     Reason::Unspecified,
                 );
                 break;
@@ -1000,7 +1026,8 @@ impl Prober<'_> {
                 let val = if max_active == 1 { 1 } else { 0 };
                 let clique: Vec<CliqueVar> = vars.iter().map(|&v| CliqueVar::new(v, val)).collect();
                 let mut v = view(self.dom, &self.is_int);
-                self.table.add_clique(&mut v, &clique, min_active == max_active, K_HIGHS_IINF);
+                self.table
+                    .add_clique(&mut v, &clique, min_active == max_active, K_HIGHS_IINF);
                 if self.dom.infeasible() {
                     break;
                 }
@@ -1008,14 +1035,22 @@ impl Prober<'_> {
             for &c in &wc_cols {
                 if wc_lo[c] > self.dom.col_lower[c] {
                     self.dom.change_bound(
-                        DomainChange { boundval: wc_lo[c], column: c, boundtype: BoundType::Lower },
+                        DomainChange {
+                            boundval: wc_lo[c],
+                            column: c,
+                            boundtype: BoundType::Lower,
+                        },
                         Reason::Unspecified,
                     );
                     st.bounds += 1;
                 }
                 if !self.dom.infeasible() && wc_up[c] < self.dom.col_upper[c] {
                     self.dom.change_bound(
-                        DomainChange { boundval: wc_up[c], column: c, boundtype: BoundType::Upper },
+                        DomainChange {
+                            boundval: wc_up[c],
+                            column: c,
+                            boundtype: BoundType::Upper,
+                        },
                         Reason::Unspecified,
                     );
                     st.bounds += 1;

@@ -2430,3 +2430,15 @@ postsolve; always adding the row clique fails it. Still owed: its §5 panel.
 (discopt's presolve keeps none). Test: 20,000 programs, 14,200 optima checked through
 postsolve, 2,254 fixings. Still owed: its §5 panel.
 
+**Dependent equations** (`DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`, default OFF): HiGHS's
+`removeDependentEquations`. The alive equations, ordered by (length, row) as HiGHS's
+`equations` set is, become the columns of a matrix whose rows are the problem's columns
+plus one row of right-hand sides; the HFactor port's `build` reports the rank deficiency
+and the equations it left without a pivot, and those rows go. The right-hand-side row is
+what makes it sound: an inconsistent equation is independent. Runs once, when the passes
+and probing stall, as in HiGHS. No wall-clock cut-off (HiGHS has one, at
+`max(1, min(0.01 time_limit, 100))` s; the HFactor port has none). Test: 4,000 random
+systems with planted dependent and inconsistent equations keep their 464,753 enumerated
+integer points exactly (6,074 removals) and 2,136 presolve optima; dropping the
+right-hand-side row fails it. Still owed: its §5 panel.
+

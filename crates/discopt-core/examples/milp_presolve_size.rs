@@ -6,7 +6,9 @@ use discopt_core::bnb::milp_presolve::{presolve_until, to_free_mps, RowForm};
 use discopt_core::mps::read_mps_str;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: milp_presolve_size FILE.mps");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: milp_presolve_size FILE.mps");
     let mm = read_mps_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let fin = |v: f64| {
         if v >= 1e20 {
