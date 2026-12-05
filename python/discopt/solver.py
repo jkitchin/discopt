@@ -2912,6 +2912,24 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
 
+def _kernel_probe_hook_enabled() -> bool:
+    """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default OFF until its section-5 panel).
+
+    The seed (:func:`_native_kernel_seed`) only sets a cutoff, and on a model whose
+    NLPs fail it spends its whole budget finding nothing: ``log(x) <= -709`` over
+    ``x in [0, 1]`` spent 12.0 s in the seed (relaxation point infeasible, 17
+    multistart NLPs crawling near ``x = 1e-308``), then the kernel found the optimum at
+    its first node in ~1 s; the Python tree solves it in 0.2 s. With the flag, the root
+    probe runs with the full solve's pricer and primal hook. When its incumbent verifies
+    against the posed model and meets the probe's own root bound (the
+    ``DISCOPT_KERNEL_SEED_ROOT_PROBE`` stop rule), it IS the seed and the seed search
+    is skipped. Sound for the reason the seed is: a verified point only sets a cutoff.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=False)
+
+
 def _kernel_seed_root_probe_enabled() -> bool:
     """``DISCOPT_KERNEL_SEED_ROOT_PROBE`` (#2421) -- run the kernel's root node once,
     unseeded, before the seed phase, and use its verdict to cut the seed short.
@@ -2953,9 +2971,13 @@ def _kernel_seed_root_probe_enabled() -> bool:
 _SEED_ROOT_ATTAINED_RTOL = 1e-9
 
 
-def _kernel_root_probe(spec: dict, outer_deadline: Optional[float]) -> Optional[dict]:
+def _kernel_root_probe(
+    spec: dict, outer_deadline: Optional[float], hooks: Optional[dict] = None
+) -> Optional[dict]:
     """One unseeded node of the kernel over ``spec`` (#2421), or ``None`` when the
-    solve has no time left. No hooks: the result is a verdict on the root LP only.
+    solve has no time left. Without ``hooks`` the result is a verdict on the root LP
+    only; with them (``DISCOPT_KERNEL_PROBE_HOOK``: the full solve's incumbent pricer
+    and primal hook) the root node may also return an incumbent.
     Bounded deterministically (one node, the simplex's own iteration cap), so it
     takes the solve's remaining time as its limit, like :func:`_kernel_root_undecided`."""
     from discopt import _rust
@@ -2964,7 +2986,9 @@ def _kernel_root_probe(spec: dict, outer_deadline: Optional[float]) -> Optional[
     if remaining is not None and remaining <= 0.0:
         return None
     with _timing.charge("rust"):
-        out: dict = _rust.solve_spatial_tree_py(**spec, max_nodes=1, time_limit_s=remaining)
+        out: dict = _rust.solve_spatial_tree_py(
+            **spec, max_nodes=1, time_limit_s=remaining, **(hooks or {})
+        )
     return out
 
 
@@ -3900,9 +3924,24 @@ def _try_native_spatial_kernel(
     # #2421: the root node first, so the seed can stop once it has closed the gap
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
+    _probe_seed: Optional[tuple] = None
     if _kernel_seed_root_probe_enabled():
         _t_phase = time.perf_counter()
-        _probe = _kernel_root_probe(spec, _setup_deadline)
+        _probe_hooks: Optional[dict] = None
+        if _kernel_probe_hook_enabled():
+            # The full solve's pricer and primal hook (built the same way below).
+            _probe_hooks = {
+                "incumbent_value": _timing.as_interpreted(
+                    _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=spec)
+                )
+            }
+            if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
+                _probe_hooks["primal_hook"] = _timing.as_interpreted(
+                    _native_kernel_primal_hook(
+                        model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
+                    )
+                )
+        _probe = _kernel_root_probe(spec, _setup_deadline, _probe_hooks)
         _native_rust_s += time.perf_counter() - _t_phase
         if _probe is not None:
             KERNEL_SEED_PROBE_STATS["probed"] += 1
@@ -3921,21 +3960,37 @@ def _try_native_spatial_kernel(
                     float(_rb),
                     lambda inc: _SEED_ROOT_ATTAINED_RTOL * max(1.0, abs(inc + off)),
                 )
+                # ``DISCOPT_KERNEL_PROBE_HOOK``: a root incumbent that verifies and meets
+                # the root bound is the seed the search below would stop at.
+                _px = _probe.get("incumbent_x")
+                if _probe_hooks is not None and _px is not None and len(_px) >= n_orig:
+                    _pt = np.asarray(_px, dtype=np.float64)[:n_orig].copy()
+                    _ok, _pobj = _native_kernel_verify_point(model, _pt, source=source)
+                    if _ok and _pobj is not None:
+                        _pint = sign * float(_pobj) - off
+                        if math.isfinite(_pint) and _pint - _seed_stop_at[0] <= _seed_stop_at[1](
+                            _pint
+                        ):
+                            _probe_seed = (_pint, _pt)
+                            KERNEL_SEED_PROBE_STATS["probe_seed"] += 1
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
-    initial_incumbent, seed_point = _native_kernel_seed(
-        model,
-        np.asarray(lb, dtype=np.float64)[:n_vars],
-        np.asarray(ub, dtype=np.float64)[:n_vars],
-        sign,
-        off,
-        n_orig,
-        _setup_deadline,
-        source=source,
-        nlp_options=nlp_options,
-        stop_at=_seed_stop_at,
-    )
+    if _probe_seed is not None:
+        initial_incumbent, seed_point = _probe_seed
+    else:
+        initial_incumbent, seed_point = _native_kernel_seed(
+            model,
+            np.asarray(lb, dtype=np.float64)[:n_vars],
+            np.asarray(ub, dtype=np.float64)[:n_vars],
+            sign,
+            off,
+            n_orig,
+            _setup_deadline,
+            source=source,
+            nlp_options=nlp_options,
+            stop_at=_seed_stop_at,
+        )
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
