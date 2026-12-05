@@ -315,15 +315,26 @@ def test_no_divide_by_zero_warning(flag, label, atom, fnp, lo, hi, state):
 # 6. Native-kernel guard
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("state", ["0", "1"])
-def test_native_kernel_declines_zero_touching_sqrt(flag, state):
-    """``mccormick_patch::univariate_rows`` regenerates the tangent at ``t_lo``
-    unconditionally, so at ``t_lo == 0`` it would write ``f'(0) = inf`` and
-    ``intercept = NaN`` into the node LP. The producer must decline that box in
-    both flag states — and must still ADMIT an equivalent box away from zero, or
-    the guard is over-broad."""
+def test_native_kernel_zero_touching_sqrt(flag, state, monkeypatch):
+    """At ``t_lo == 0`` the tangent is vertical. The cold build drops it and holds
+    its slot; since #2423 (``DISCOPT_KERNEL_SQRT_ZERO``, default ON) the kernel's
+    ``univariate_rows`` leaves the same slot vacuous instead of writing
+    ``f'(0) = inf`` and ``intercept = NaN`` into the node LP, so the producer
+    admits the box. Under ``singular_tangent`` (state ``"1"``) the build re-anchors
+    the tangent at an interior point the kernel does not reproduce, and with
+    ``DISCOPT_KERNEL_SQRT_ZERO=0`` the pre-#2423 guard holds: both decline. An
+    equivalent box away from zero is admitted in every state, or the guard is
+    over-broad."""
     m0 = _atom_model(dm.sqrt, 0.0, 4.0)
     m1 = _atom_model(dm.sqrt, 1.0, 4.0)
     flag(state)
+    monkeypatch.delenv("DISCOPT_KERNEL_SQRT_ZERO", raising=False)
+    if state == "1":
+        assert build_spatial_kernel_spec(m0) is None, "re-anchored tangent must decline"
+    else:
+        assert build_spatial_kernel_spec(m0) is not None, "vacuous t = 0 slot is admitted"
+    assert build_spatial_kernel_spec(m1) is not None, "guard must not reject a regular box"
+    monkeypatch.setenv("DISCOPT_KERNEL_SQRT_ZERO", "0")
     assert build_spatial_kernel_spec(m0) is None, "zero-touching sqrt box must decline"
     assert build_spatial_kernel_spec(m1) is not None, "guard must not reject a regular box"
 

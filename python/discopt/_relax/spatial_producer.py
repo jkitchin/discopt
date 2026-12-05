@@ -1020,7 +1020,9 @@ def build_spatial_kernel_spec(
             if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
                 # #2423: under the flag t = 0 is admitted (the kernel's tangent slot
                 # there is vacuous, as is the build's); t < 0 is outside the domain.
-                if not (_sqrt_zero and min(ta, tb) == 0.0):
+                # ``singular_tangent`` re-anchors that tangent at an interior point
+                # the kernel does not reproduce: decline, as the real-power path does.
+                if not (_sqrt_zero and min(ta, tb) == 0.0 and not bool(_tuning().singular_tangent)):
                     return None
         # #2142: a negative power has a pole at t = 0. A real box whose base touches
         # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
