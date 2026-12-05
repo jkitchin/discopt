@@ -368,6 +368,11 @@ counters!(
     // row was computed row-wise over the nonzeros of rho (`DualRowwisePrice`).
     DualPivots,
     DualRowwisePrice,
+    // Row-wise PRICE calls that passed `HYPER_PRICE_DENSITY` and finished dense.
+    DualRowwisePriceDense,
+    // Dual ratio test: eligible candidates, and breakpoints the bound-flip walk visited.
+    DualRatioCands,
+    DualRatioWalked,
     // Dual pivots whose pivot-row and entering-column solves went through the
     // sparse-in/sparse-out route (`SimplexOptions::dual_sparse_solves`).
     DualSparseSolvePivots,

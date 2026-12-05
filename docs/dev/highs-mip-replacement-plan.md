@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.35 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.37 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -2174,3 +2174,60 @@ default ON** (`=0` restores the half share throughout).
 The 8.33 plan's root-loop work ends here: row sides (8.32), the round-bound ladder
 (8.34), the gap exit (8.35) and the root budget (8.36). Next: the first root LP's speed
 (7 rows with no bound at 20 s), then the tree's primal search.
+
+### 8.37 The no-bound rows: pivot count is at parity, PRICE and the ratio test are not (2026-12-05)
+
+Seven population rows end with no bound at 20 s (8.36 panel): mzzv11, dano3_5,
+tbfp-network, neos-799711, 30_70_45_095_98, mzzv42z, neos-3216931-puriri. HiGHS (MIP,
+1 thread, 20 s) has a bound on five of them; on mzzv11 and mzzv42z its presolve takes
+the whole 20 s too.
+
+**Retraction (same day).** A first comparison put our root at 1.5-2.7x HiGHS's dual
+iterations. It compared our whole root (cut rounds included) with HiGHS's single LP.
+On the same LP relaxation (pure-LP route, Rust engine, steepest edge) the counts are
+at parity:
+
+| LP relaxation | ours, pivots | HiGHS, iterations (DSE, no presolve) |
+|---|---|---|
+| neos-3216931-puriri | 13,688 | 11,105 |
+| tbfp-network | 8,744 | 10,838 |
+| 30_70_45_095_98 | 18,466 | 28,856 |
+
+Inside the MILP the counts move by up to 2x with small changes to the LP (puriri's root:
+28,978 with our presolve, 17,003 without, though it removes only 66 rows and 11
+columns), within the spread such counts show; HiGHS's MIP root LP on puriri took 22,923
+iterations after a presolve that removes 2,330 rows and 698 columns. Ruled out on the
+way: the six HiGHS-configuration LP members (each knocked out, pivots unchanged),
+sparsify (28,978 -> 27,414), scaling (puriri's matrix range is 3, tbfp's and 30_70's 1).
+
+**Per-pivot cost** (puriri's LP, ours 6.79 s for 13,688 pivots, HiGHS 2.71 s for 11,105,
+`highs_analysis_level=14`): PRICE 3.2x, the ratio test 2.8x, refactorization 4.3x per
+LP, BTRAN 1.9x, CHUZR 1.6x; FTRAN is faster here (0.7x). On tbfp-network the ratio test
+was 8.2 s of an 11.9 s dual loop.
+
+Two causes, both against HiGHS 1.15.1:
+
+- **PRICE switched to the column dots at 10 % density of ρ.** HiGHS's default
+  (`RowSwitchColSwitch`, `HEkk::choosePriceTechnique`) prices row-wise up to 75 %, and
+  its row-wise PRICE stops keeping the index of touched columns past 10 % of the columns
+  and finishes dense (`priceByRowWithSwitch`, `kHyperPriceDensity`). Ported both rules.
+- **The ratio test sorted every eligible candidate.** The bound-flipping walk visits 1.6
+  breakpoints per pivot on tbfp-network out of 17,000 candidates (dano3_5: 1.03 of
+  4,800), and the full sort was most of the ratio time. `bfrt_walk` now takes the
+  breakpoints from a heap keyed by (ratio, position), which yields exactly the stable
+  sort's prefix (`bfrt_walk_matches_the_full_sort`: 2,000 random candidate sets with
+  forced ties and infinite gaps). A NaN ratio, on which the old sort could panic, now
+  orders last.
+
+Both changes keep the pivot path: every α entry gets the same terms in the same order,
+and the walk sees the same breakpoints. Interleaved A/B on the LP relaxations, 2 runs
+each, identical status, pivots and objective bits:
+
+| LP | dual loop, before (s) | after (s) | ratio test, before -> after (s) |
+|---|---|---|---|
+| tbfp-network | 11.1 / 12.0 | 6.4 / 8.1 | 7.7 -> 3.5 |
+| dano3_5 | 28.0 / 25.4 | 21.6 / 20.6 | 8.8 -> 4.7 |
+| neos-3216931-puriri | 6.7 / 6.8 | 5.6 / 6.2 | 0.67 -> 0.47 |
+| 30_70_45_095_98 | 12.7 / 13.0 | 12.9 / 11.9 | 1.4 -> 1.1 |
+
+Bound-neutral panel (the 50 LP relaxations of 8.19): running.

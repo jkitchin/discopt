@@ -107,10 +107,17 @@ const STALL_PATIENCE: usize = 2048;
 ///
 /// Read once per process: the bail changes which engine solves a stalled LP, so
 /// flipping it mid-solve would make a measurement incomparable with itself.
-/// The pivot row is computed row-wise when `ρ` has fewer than `m / this` nonzeros
-/// (density below 10 %, HiGHS's switch-over region for its row-wise PRICE). Speed
-/// only: both ways give the same pivot row.
-const ROWWISE_PRICE_DENSITY: usize = 10;
+/// The pivot row is computed row-wise unless `ρ` is denser than this, HiGHS's
+/// `density_for_column_price_switch` (`HEkk::choosePriceTechnique`, 1.15.1, under its
+/// default `simplex_price_strategy` `RowSwitchColSwitch`). Speed only: both ways give
+/// the same pivot row, bit for bit.
+const COL_PRICE_DENSITY: f64 = 0.75;
+
+/// Row-wise PRICE stops keeping the list of touched columns once it passes this
+/// fraction of the columns and finishes with a dense result, HiGHS's
+/// `kHyperPriceDensity` switch in `HighsSparseMatrix::priceByRowWithSwitch`. The
+/// values are unchanged; only the ratio test then scans every column.
+const HYPER_PRICE_DENSITY: f64 = 0.1;
 
 pub(super) fn stall_patience_default() -> usize {
     static PATIENCE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3415,10 +3422,15 @@ impl<'a> PreparedDual<'a> {
                 None => {}
             }
             alpha_r_dense = false;
-            if rows_ok && rho_nz.len() * ROWWISE_PRICE_DENSITY < m {
+            if rows_ok && (rho_nz.len() as f64) <= COL_PRICE_DENSITY * m as f64 {
                 let rows = row_copy.get_or_insert_with(|| sp.transpose_rows(m));
                 let mut t = std::mem::take(&mut touched_buf);
-                for &i in &rho_nz {
+                // HiGHS's switch: track the touched columns while they stay
+                // hyper-sparse, then accumulate the remaining rows densely.
+                let track_cap = (HYPER_PRICE_DENSITY * n as f64) as usize;
+                let mut next = 0;
+                while next < rho_nz.len() && t.len() <= track_cap {
+                    let i = rho_nz[next];
                     let yi = rho[i];
                     let (cols, vals) = rows.row(i);
                     for (k, &j) in cols.iter().enumerate() {
@@ -3430,9 +3442,29 @@ impl<'a> PreparedDual<'a> {
                             }
                         }
                     }
+                    next += 1;
                 }
-                t.sort_unstable();
-                touched = Some(t);
+                if next < rho_nz.len() {
+                    for &i in &rho_nz[next..] {
+                        let yi = rho[i];
+                        let (cols, vals) = rows.row(i);
+                        for (k, &j) in cols.iter().enumerate() {
+                            if stat[j] != BASIC {
+                                alpha_r[j] += yi * vals[k];
+                            }
+                        }
+                    }
+                    for &j in &t {
+                        mark[j] = false;
+                    }
+                    t.clear();
+                    touched_buf = t;
+                    alpha_r_dense = true;
+                    crate::profile::incr(crate::profile::Ctr::DualRowwisePriceDense);
+                } else {
+                    t.sort_unstable();
+                    touched = Some(t);
+                }
                 crate::profile::incr(crate::profile::Ctr::DualRowwisePrice);
             } else {
                 alpha_r_dense = true;
@@ -3532,10 +3564,10 @@ impl<'a> PreparedDual<'a> {
                     return None;
                 }
             }
-            cand.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
             // Ratio-test state for the per-pivot trace (written only when tracing).
             let (mut trace_stop, mut trace_ncand) = (0usize, 0usize);
             let (q, flips): (usize, Vec<usize>) = if bland {
+                cand.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
                 // Bland (anti-cycling): the plain min-ratio dual pivot with the
                 // smallest-index tie-break and NO bound flips (a short step). The
                 // long-step bound-flipping below can revisit a basis under
@@ -3553,25 +3585,17 @@ impl<'a> PreparedDual<'a> {
                 // closed. The last candidate is always taken as the entering column
                 // (never flipped), so even if the bound gaps can't fully close
                 // `delta` the step is a valid dual pivot and the search progresses.
-                let mut slope = 0.0f64;
-                let last = cand.len() - 1;
-                let mut stop = last;
-                for (idx, &(j, _ratio, aj)) in cand.iter().enumerate() {
-                    let gap = u[j] - l[j];
-                    slope += aj * gap;
-                    if idx == last || gap >= INF || slope >= delta - tol {
-                        stop = idx; // this breakpoint enters the basis; stop flipping
-                        break;
-                    }
-                }
+                let (q, flips) = bfrt_walk(&cand, l, u, delta, tol);
+                crate::profile::incr_by(crate::profile::Ctr::DualRatioCands, cand.len() as u64);
+                crate::profile::incr_by(
+                    crate::profile::Ctr::DualRatioWalked,
+                    flips.len() as u64 + 1,
+                );
                 if trace {
-                    trace_stop = stop;
+                    trace_stop = flips.len();
                     trace_ncand = cand.len();
                 }
-                (
-                    cand[stop].0,
-                    cand[..stop].iter().map(|&(j, _, _)| j).collect(),
-                )
+                (q, flips)
             };
             // Apply the bound flips (no basis change); their effect on x_B and the
             // reduced costs is realized by the next iteration's exact recompute.
@@ -4578,6 +4602,64 @@ fn select_leaving_slots(
 /// `(j, |d_j/α_rj|, |α_rj|)`. `alpha_r[j] = ρ·A_j` (the pivot row) is precomputed
 /// for every nonbasic `j`; `dvec` supplies the reduced costs (maintained, not
 /// recomputed). Eligibility is the usual dual sign test against the leaving bound.
+/// The bound-flipping walk of the dual ratio test: breakpoints in increasing ratio
+/// (ties in candidate order, as a stable sort gives), flipping each finite-bounded one
+/// until the slope closes `delta`; the breakpoint where the walk stops enters. Returns
+/// the entering column and the flipped columns in walk order.
+///
+/// Only the breakpoints the walk reaches are ordered: a heap keyed by (ratio,
+/// position) yields exactly the stable sort's prefix. The walk usually stops within
+/// two breakpoints while the candidate set can hold most columns (measured: 1.6 of
+/// 17,000 per pivot on tbfp-network's LP, where the full sort was 8.2 of the dual
+/// loop's 11.9 s; HiGHS's `HEkkDualRow` likewise works through groups of breakpoints
+/// rather than sorting them all). Ordered by `total_cmp`, which for these ratios
+/// (`|d/a|`, never -0.0) agrees with the `partial_cmp` sort this replaced; a NaN ratio,
+/// on which that sort could panic ("does not correctly implement a total order"), now
+/// orders last instead.
+fn bfrt_walk(
+    cand: &[(usize, f64, f64)],
+    l: &[f64],
+    u: &[f64],
+    delta: f64,
+    tol: f64,
+) -> (usize, Vec<usize>) {
+    let step = |j: usize, aj: f64, slope: &mut f64, is_last: bool| -> bool {
+        let gap = u[j] - l[j];
+        *slope += aj * gap;
+        is_last || gap >= INF || *slope >= delta - tol
+    };
+    let last = cand.len() - 1;
+    let mut slope = 0.0f64;
+    let mut flips = Vec::new();
+    // Ratios are `|d/a|`, never -0.0, so `total_cmp` agrees with `partial_cmp` here.
+    #[derive(PartialEq)]
+    struct Key(f64, usize);
+    impl Eq for Key {}
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Key {
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            // Reversed: `BinaryHeap` is a max-heap.
+            o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
+        }
+    }
+    let mut heap: std::collections::BinaryHeap<Key> =
+        cand.iter().enumerate().map(|(k, c)| Key(c.1, k)).collect();
+    let mut idx = 0;
+    while let Some(Key(_, k)) = heap.pop() {
+        let (j, _, aj) = cand[k];
+        if step(j, aj, &mut slope, idx == last) {
+            return (j, flips);
+        }
+        flips.push(j);
+        idx += 1;
+    }
+    unreachable!("the last breakpoint always stops the walk");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_candidates(
     n: usize,
@@ -4593,17 +4675,10 @@ fn build_candidates(
     let mut cand = Vec::new();
     // `cols`: the ascending columns the pivot row can be nonzero on (row-wise PRICE);
     // every other column has α_rj = 0 and is not eligible. Same order, same set.
-    let all: Vec<usize>;
-    let cols = match cols {
-        Some(c) => c,
-        None => {
-            all = (0..n).collect();
-            &all
-        }
-    };
-    for &j in cols {
+    // Without a list every column is scanned in order (no index vector is built).
+    let mut visit = |j: usize| {
         if stat[j] == BASIC || u[j] - l[j] <= tol {
-            continue;
+            return;
         }
         let arj = alpha_r[j];
         let eligible = if stat[j] == AT_LOWER {
@@ -4620,6 +4695,10 @@ fn build_candidates(
         if eligible {
             cand.push((j, (dvec[j] / arj).abs(), arj.abs()));
         }
+    };
+    match cols {
+        Some(c) => c.iter().for_each(|&j| visit(j)),
+        None => (0..n).for_each(visit),
     }
     cand
 }
@@ -4748,6 +4827,80 @@ mod tests {
     /// `select_leaving_slots` scan chooses, under any sequence of per-slot changes
     /// that are touched and wholesale changes that are invalidated. The second half
     /// checks the test can fail: a change applied without its `touch` is caught.
+    /// `bfrt_walk` must give exactly what the full stable sort followed by the walk gave
+    /// (the code it replaced): same entering column, same flips in the same order.
+    /// Coarse ratios force ties and some gaps are infinite.
+    #[test]
+    fn bfrt_walk_matches_the_full_sort() {
+        let rng = std::cell::Cell::new(0x2545_f491_4f6c_dd1du64);
+        let next = || {
+            let mut s = rng.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            rng.set(s);
+            s
+        };
+        let unit = || (next() % 1_000_000) as f64 / 1_000_000.0;
+        let reference = |cand: &[(usize, f64, f64)], l: &[f64], u: &[f64], delta: f64, tol: f64| {
+            let mut c = cand.to_vec();
+            c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
+            let (mut slope, last) = (0.0f64, c.len() - 1);
+            let mut stop = last;
+            for (idx, &(j, _, aj)) in c.iter().enumerate() {
+                let gap = u[j] - l[j];
+                slope += aj * gap;
+                if idx == last || gap >= INF || slope >= delta - tol {
+                    stop = idx;
+                    break;
+                }
+            }
+            (
+                c[stop].0,
+                c[..stop].iter().map(|&(j, _, _)| j).collect::<Vec<_>>(),
+            )
+        };
+        let n = 60;
+        let (mut checks, mut long_walks) = (0usize, 0usize);
+        for trial in 0..2000 {
+            let l: Vec<f64> = (0..n).map(|_| 0.0).collect();
+            let u: Vec<f64> = (0..n)
+                .map(|_| {
+                    if unit() < 0.1 {
+                        INF
+                    } else {
+                        (unit() * 4.0).floor() * 0.25 + 0.01
+                    }
+                })
+                .collect();
+            let k = 1 + (next() % n as u64) as usize;
+            let mut cols: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                cols.swap(i, (next() % (i as u64 + 1)) as usize);
+            }
+            let cand: Vec<(usize, f64, f64)> = cols[..k]
+                .iter()
+                .map(|&j| (j, (unit() * 6.0).floor() * 0.5, 0.1 + unit()))
+                .collect();
+            let delta = unit() * 3.0;
+            let tol = 1e-9;
+            let got = bfrt_walk(&cand, &l, &u, delta, tol);
+            assert_eq!(got, reference(&cand, &l, &u, delta, tol), "trial {trial}");
+            checks += 1;
+            long_walks += (got.1.len() >= 2) as usize;
+        }
+        // The probe fired on the cases that matter (CLAUDE.md §6).
+        assert_eq!(checks, 2000);
+        assert!(
+            long_walks > 100,
+            "only {long_walks} walks flipped two or more"
+        );
+        // A NaN ratio orders last and does not panic.
+        let cand = [(0, f64::NAN, 1.0), (1, 0.5, 1.0), (2, 0.25, 1.0)];
+        let (l, u) = ([0.0; 3], [1.0; 3]);
+        assert_eq!(bfrt_walk(&cand, &l, &u, 10.0, 1e-9), (0, vec![2, 1]));
+    }
+
     #[test]
     fn leaving_rows_matches_full_scan() {
         let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
