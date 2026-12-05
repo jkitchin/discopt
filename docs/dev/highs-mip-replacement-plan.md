@@ -2442,3 +2442,11 @@ systems with planted dependent and inconsistent equations keep their 464,753 enu
 integer points exactly (6,074 removals) and 2,136 presolve optima; dropping the
 right-hand-side row fails it. Still owed: its §5 panel.
 
+*Correction (2026-12-05, same day).* The paragraph above and the audit row first called
+this "a faithful HiGHS default". It is not one for a MIP: HiGHS 1.16 initialises
+`dependentEquationsCalled = mipsolver != nullptr` (`HPresolve::presolve`), so its MIP
+presolve never calls `removeDependentEquations`; only LP presolve does. In the MILP
+presolve the rule is therefore an addition beyond HiGHS and graduates only on a measured
+benefit (§5 bar 2, without reason (a)). The HiGHS LP default it ports belongs in the
+pure-LP route's presolve (`lp/simplex/lp_presolve.rs`), which does not have it yet.
+

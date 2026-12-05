@@ -4423,7 +4423,10 @@ fn presolve_col_stuffing_enabled() -> bool {
 
 /// `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ` (default OFF, pending a panel): HiGHS's
 /// `removeDependentEquations` ([`Work::dependent_equations`]), once, when the presolve
-/// passes and probing stall (where HiGHS 1.16 `HPresolve::presolve` calls it).
+/// passes and probing stall (where HiGHS 1.16 `HPresolve::presolve` calls it for an LP).
+/// HiGHS's MIP presolve never calls it (`dependentEquationsCalled = mipsolver !=
+/// nullptr`), so here it is an addition beyond HiGHS: it graduates only on a measured
+/// benefit, not as a reference-solver default.
 fn presolve_dependent_eq_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ") {
         Err(_) => false,
