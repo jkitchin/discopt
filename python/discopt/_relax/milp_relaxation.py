@@ -659,6 +659,8 @@ class MilpRelaxationModel:
         # Rigorous box-interval objective floor (#640 Bucket 2, nvs22); set by
         # ``build_uniform_relaxation``. ``None`` unless a finite floor was computed.
         self._objective_floor: Optional[float] = None
+        # Why ``build_uniform_relaxation`` refused the objective bound (or ``None``).
+        self._objective_bound_refusal: Optional[str] = None
         # #1351 defect 2: atoms the last partition-refinement pass could act on.
         # ``0`` => that pass was structurally inert. ``None`` => no partitions.
         self._partition_refinable_atoms: Optional[int] = None

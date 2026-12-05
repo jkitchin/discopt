@@ -595,7 +595,7 @@ def _uni_root_ok(
     if atom == 10:  # |t|: convex everywhere, one secant row
         return True
     if atom in (7, 8) and curv_hold:  # no single curvature: no row until branching
-        return np.isfinite(t_lo) and np.isfinite(t_hi)
+        return bool(np.isfinite(t_lo) and np.isfinite(t_hi))
     if atom in (7, 8):  # sin, cos: one curvature over the whole root box
         from discopt._relax.uniform_relax import _curv_cos, _curv_sin
 
@@ -1540,8 +1540,8 @@ def build_spatial_kernel_spec(
             for t in range(len(uni_ptr) - 1):
                 a0, a1 = uni_ptr[t], uni_ptr[t + 1]
                 t_lo = t_hi = uni_meta[4 * t + 3]
-                for col, a in zip(uni_cols[a0:a1], uni_coeffs[a0:a1]):
-                    lo_c, hi_c = float(global_lo[col]), float(global_hi[col])
+                for ucol, a in zip(uni_cols[a0:a1], uni_coeffs[a0:a1]):
+                    lo_c, hi_c = float(global_lo[ucol]), float(global_hi[ucol])
                     t_lo += a * (lo_c if a >= 0.0 else hi_c)
                     t_hi += a * (hi_c if a >= 0.0 else lo_c)
                 atom, p = int(uni_meta[4 * t + 1]), float(uni_meta[4 * t + 2])

@@ -2964,7 +2964,8 @@ def _kernel_root_probe(spec: dict, outer_deadline: Optional[float]) -> Optional[
     if remaining is not None and remaining <= 0.0:
         return None
     with _timing.charge("rust"):
-        return _rust.solve_spatial_tree_py(**spec, max_nodes=1, time_limit_s=remaining)
+        out: dict = _rust.solve_spatial_tree_py(**spec, max_nodes=1, time_limit_s=remaining)
+    return out
 
 
 def _native_kernel_seed_candidates(model, lb, ub, n_orig, deadline, nlp_options=None):
