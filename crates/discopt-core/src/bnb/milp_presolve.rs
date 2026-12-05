@@ -150,6 +150,9 @@ pub struct PresolveStats {
     pub probing_dual_fixed: usize,
     /// Dual-fix probing: global fixings and clique pairs both probes concluded.
     pub probing_dual_concluded: usize,
+    /// Inequality rows turned into equations by their implied row-dual sign
+    /// ([`Work::dual_implied_equations`]).
+    pub dual_implied_eqs: usize,
     /// Passes over the rule set.
     pub passes: usize,
     /// Aggregator implied-free tests answered from [`Work::implied_free_rejected`]
@@ -539,6 +542,9 @@ struct Work {
     /// Presolve probing also runs HiGHS 1.16's dual-fix probing
     /// (`DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`).
     probing_dual_fix: bool,
+    /// Run [`Work::dual_implied_equations`] when the fast rules stall, and let
+    /// [`Work::dominated_cols`] take dual constraints from implied column bounds.
+    dual_implied_eq: bool,
     /// Per column: `(epoch, answer)` of the aggregator's last [`Work::implied_integral`]
     /// call. Valid while `epoch` is unchanged, by the same argument as
     /// `implied_free_rejected`: no row, row side or integrality changes between two
@@ -593,6 +599,7 @@ impl Work {
             deadline: None,
             cache_implied_free: true,
             probing_dual_fix: false,
+            dual_implied_eq: false,
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
         }
@@ -868,6 +875,123 @@ impl Work {
                 self.col_rows[t].push(q);
             }
         }
+    }
+
+    /// Inequality rows whose row-dual sign is implied become equations (HiGHS's
+    /// `isDualImpliedLeq` / `isDualImpliedGeq`, which let its aggregator substitute
+    /// through such a row, and `isImpliedEquationAtLower` / `AtUpper`).
+    ///
+    /// Why this keeps the optimum of the MILP. Fix the integer columns at any values;
+    /// what is left is an LP `P` over the continuous columns. Take one continuous column
+    /// `k` whose upper (lower) bound is infinite or implied by a single row and the
+    /// declared bounds of its other columns ([`Self::col_range`]). Dropping that bound
+    /// leaves the feasible set of `P` as it is, and the LP without it has the dual
+    /// constraint `a_k^T y <= c_k` (`>= c_k`). With the sign bounds of the other rows of
+    /// `k` that constraint bounds `y_q`; when that bound already implies `y_q`'s own sign
+    /// (`y_q <= 0` for a `<=` row, `>= 0` for a `>=` row), dropping the sign leaves the
+    /// dual region as it is, and the dual of `P` with `q` as an equation has the same
+    /// optimum. `P` with `q` an equation is a subset of `P` on which the dropped bound
+    /// of `k` still holds, so its optimum equals `P`'s. That holds for every integer
+    /// point, hence for the MILP. A ranged row needs the derived bound strictly past `0`
+    /// (complementary slackness then keeps it tight at that side at every optimum).
+    ///
+    /// Only one column's dual constraint enters each derivation (no chain), and the
+    /// derivation reads the other rows' sign bounds. Turning `q` into an equation drops
+    /// its sign bound, so every column of `q` is then barred from deriving another
+    /// conversion in this sweep (`tainted`); the next sweep reads `q` as free.
+    fn dual_implied_equations(&mut self) -> bool {
+        let mut tainted = vec![false; self.n];
+        let mut changed = false;
+        for k in 0..self.n {
+            if k % 64 == 0 && self.out_of_time() {
+                break;
+            }
+            if !self.col_alive[k] || self.is_int[k] || tainted[k] {
+                continue;
+            }
+            let mut ek: Vec<(usize, f64)> = Vec::new();
+            for &q in &self.col_rows[k] {
+                if !self.row_alive[q] {
+                    continue;
+                }
+                if let Some(p) = self.rows[q].0.iter().position(|&t| t == k) {
+                    ek.push((q, self.rows[q].1[p]));
+                }
+            }
+            if ek.is_empty() || !ek.iter().any(|&(q, _)| self.lo[q] != self.up[q]) {
+                continue;
+            }
+            let implied = if self.u[k] == INF && self.l[k] == -INF {
+                (true, true)
+            } else {
+                let (il, iu) = self.col_range(k, None, false);
+                (self.l[k] == -INF || il >= self.l[k], self.u[k] == INF || iu <= self.u[k])
+            };
+            'sense: for sense in [1.0f64, -1.0] {
+                // sense = +1: upper bound dropped, `a^T y <= c`; -1: lower, `a^T y >= c`.
+                if (sense > 0.0 && !implied.1) || (sense < 0.0 && !implied.0) {
+                    continue;
+                }
+                let mins: Vec<f64> = ek
+                    .iter()
+                    .map(|&(q, a)| {
+                        let (lo, up) = self.sign_dual_bounds(q);
+                        let s = sense * a;
+                        let v = if s > 0.0 { s * lo } else { s * up };
+                        if v.is_nan() {
+                            0.0
+                        } else {
+                            v
+                        }
+                    })
+                    .collect();
+                let ninf = mins.iter().filter(|v| v.is_infinite()).count();
+                if ninf > 1 || (ninf == 0 && ek.len() > 64) {
+                    continue;
+                }
+                let rhs = sense * self.c[k];
+                for (p, &(q, a)) in ek.iter().enumerate() {
+                    if self.lo[q] == self.up[q] || (ninf == 1 && mins[p].is_finite()) {
+                        continue;
+                    }
+                    // The others' minimum, summed directly (no cancellation).
+                    let rest: f64 = mins
+                        .iter()
+                        .enumerate()
+                        .filter(|&(t, _)| t != p)
+                        .map(|(_, v)| *v)
+                        .sum();
+                    // `s y_q <= rhs - rest`: with `s > 0` an upper bound on `y_q`, with
+                    // `s < 0` a lower one; either way it is past `0` toward the row's
+                    // own sign when `rhs - rest <= 0`.
+                    let s = sense * a;
+                    let d = rhs - rest;
+                    let (lo_fin, up_fin) = (self.lo[q] > -INF, self.up[q] < INF);
+                    let side = if lo_fin && up_fin {
+                        let margin = 1e-9 * (1.0 + rhs.abs() + rest.abs());
+                        (d < -margin).then(|| if s > 0.0 { self.up[q] } else { self.lo[q] })
+                    } else if up_fin && s > 0.0 {
+                        (d <= 0.0).then_some(self.up[q])
+                    } else if lo_fin && s < 0.0 {
+                        (d <= 0.0).then_some(self.lo[q])
+                    } else {
+                        None
+                    };
+                    let Some(v) = side else { continue };
+                    self.lo[q] = v;
+                    self.up[q] = v;
+                    self.stats.dual_implied_eqs += 1;
+                    self.epoch += 1;
+                    changed = true;
+                    for &j in &self.rows[q].0 {
+                        tainted[j] = true;
+                    }
+                    // `k` is in `q`: no more derivations from it in this sweep.
+                    break 'sense;
+                }
+            }
+        }
+        changed
     }
 
     /// HiGHS `HPresolve::runProbing` with `finaliseProbing`'s edits of the problem
@@ -2654,12 +2778,20 @@ impl Work {
             }
             // Dual constraints: `sense = +1` for `a^T y <= c` (upper bound infinite),
             // `-1` for `a^T y >= c` (lower bound infinite), i.e. `sense a^T y <= sense c`.
+            // A bound implied by one row and the declared bounds of its other columns
+            // (HiGHS `isStrictlyImpliedForDual`) is never needed: dropping it leaves
+            // every LP in the argument above with the same feasible set, for any value
+            // of `x_j` within its bounds, so `k` still adds its dual constraint.
+            let implied = if !self.dual_implied_eq {
+                (self.l[k] == -INF, self.u[k] == INF)
+            } else if self.l[k] == -INF && self.u[k] == INF {
+                (true, true)
+            } else {
+                let (il, iu) = self.col_range(k, None, false);
+                (self.l[k] == -INF || il >= self.l[k], self.u[k] == INF || iu <= self.u[k])
+            };
             for sense in [1.0f64, -1.0] {
-                let unbounded = if sense > 0.0 {
-                    self.u[k] == INF
-                } else {
-                    self.l[k] == -INF
-                };
+                let unbounded = if sense > 0.0 { implied.1 } else { implied.0 };
                 if !unbounded {
                     continue;
                 }
@@ -3406,6 +3538,7 @@ pub fn presolve_until(
         true,
         presolve_probing_enabled(),
         presolve_dual_fix_probing_enabled(),
+        presolve_dual_implied_eq_enabled(),
     )
 }
 
@@ -3439,6 +3572,21 @@ fn presolve_dual_fix_probing_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`: turn inequality rows whose row-dual sign
+/// is implied into equations ([`Work::dual_implied_equations`], HiGHS's
+/// `isDualImpliedFree` / `isImpliedEquationAt*` feeding its aggregator). Default OFF
+/// until its §5 panel. Read per presolve, refusing garbage.
+fn presolve_dual_implied_eq_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn presolve_impl(
     f: &RowForm,
@@ -3450,8 +3598,10 @@ fn presolve_impl(
     cache_implied_free: bool,
     probing: bool,
     probing_dual_fix: bool,
+    dual_implied_eq: bool,
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
+    w.dual_implied_eq = dual_implied_eq;
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
     w.probing_dual_fix = probing_dual_fix;
@@ -3490,6 +3640,10 @@ fn presolve_impl(
                     changed = true;
                 }
             }
+        }
+        if !changed && w.dual_implied_eq && !w.infeasible && !w.out_of_time() {
+            // New equations feed the doubleton and aggregator rules: resume the passes.
+            changed = w.dual_implied_equations();
         }
         if !changed {
             // HiGHS probes once the fast rules stall (`HPresolve::presolve`), then
@@ -3682,8 +3836,8 @@ mod tests {
         let check = |f: &RowForm| {
             let (mut n, mut h, mut hi) = (0usize, 0usize, 0usize);
             for (ii, sp) in [(false, false), (true, false), (true, true)] {
-                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false, false);
-                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false, false);
+                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false, false, false);
+                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false, false, false);
                 assert_eq!(b.stats.implied_free_cached, 0);
                 assert_eq!(b.stats.implied_integral_cached, 0);
                 assert_eq!(b.stats.implied_free_screened, 0);
@@ -4400,8 +4554,8 @@ mod tests {
         for _ in 0..4000 {
             let f = random_clique_ip(&mut r);
             let want = brute_min(&f);
-            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false);
-            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, dual_fix);
+            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, dual_fix, false);
             rows_del += p.stats.probing_rows;
             lifted += p.stats.probing_lifted;
             fixed += p.stats.probing_fixed;
@@ -4547,6 +4701,147 @@ mod tests {
             }
         }
         assert_eq!(checked, 12);
+    }
+
+    /// [`Work::dual_implied_equations`] keeps the optimum: small integer programs plus
+    /// one continuous column `h` (last), whose bounds are often infinite or implied,
+    /// with mostly inequality rows; exact optimum per integer point
+    /// ([`exact_min_one_continuous`]) against the reduced problem's, with the rule off
+    /// as the size control. `XSEED` reseeds.
+    #[test]
+    fn dual_implied_equations_preserve_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let pick = |r: &mut Lcg| -> f64 {
+            match r.int(0, 9) {
+                0 => 0.5,
+                1 => -1.5,
+                _ => r.int(-3, 3) as f64,
+            }
+        };
+        let (mut checked, mut converted, mut fired, mut smaller) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..20000 {
+            let ni = r.int(1, 3) as usize;
+            let n = ni + 1;
+            let mut l: Vec<f64> = (0..ni).map(|_| r.int(-2, 1) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + r.int(0, 3) as f64).collect();
+            let (lh, uh) = match r.int(0, 3) {
+                0 => (-INF, INF),
+                1 => (r.int(-4, 0) as f64, INF),
+                2 => (-INF, r.int(0, 4) as f64),
+                _ => {
+                    let a = r.int(-6, 0) as f64;
+                    (a, a + r.int(0, 12) as f64)
+                }
+            };
+            l.push(lh);
+            u.push(uh);
+            let c: Vec<f64> = (0..n).map(|_| r.int(-4, 4) as f64).collect();
+            let m = r.int(1, 4) as usize;
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..m {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                let with_h = r.int(0, 2) > 0;
+                for j in 0..n {
+                    let take = if j == ni { with_h } else { r.int(0, 2) > 0 };
+                    if take {
+                        let v = if j == ni {
+                            [1.0, -1.0, 2.0, 0.5][r.int(0, 3) as usize]
+                        } else {
+                            pick(&mut r)
+                        };
+                        if v != 0.0 {
+                            ri.push(j);
+                            rv.push(v);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                let base = r.int(-4, 4) as f64 + if r.int(0, 5) == 0 { 0.5 } else { 0.0 };
+                match r.int(0, 6) {
+                    0 => {
+                        lo.push(base);
+                        up.push(base);
+                    }
+                    1 => {
+                        lo.push(base);
+                        up.push(base + r.int(1, 4) as f64);
+                    }
+                    2 | 3 => {
+                        lo.push(-INF);
+                        up.push(base);
+                    }
+                    _ => {
+                        lo.push(base);
+                        up.push(INF);
+                    }
+                }
+                rows.push((ri, rv));
+            }
+            let mut is_int = vec![true; n];
+            is_int[ni] = false;
+            let f = RowForm { n, rows, lo, up, c, l, u, is_int };
+            let want = exact_min_one_continuous(&f);
+            if want.is_some_and(|v| !v.is_finite()) {
+                continue; // unbounded
+            }
+            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, true);
+            converted += p.stats.dual_implied_eqs;
+            if p.stats.dual_implied_eqs > 0 {
+                fired += 1;
+            }
+            if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
+                smaller += 1;
+            }
+            if p.infeasible {
+                assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                continue;
+            }
+            let cont = p.form.is_int.iter().filter(|&&b| !b).count();
+            assert!(cont <= 1 && (cont == 0 || !p.form.is_int[p.form.n - 1]));
+            if cont == 1 {
+                let got = exact_min_one_continuous(&p.form);
+                match (want, got) {
+                    (None, None) => {}
+                    (Some(wv), Some(gv)) => {
+                        checked += 1;
+                        assert!(
+                            (wv - (gv + p.offset)).abs() <= 1e-9,
+                            "optimum changed: {wv} vs {} for {f:?}",
+                            gv + p.offset
+                        );
+                    }
+                    _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
+                }
+                continue;
+            }
+            let got = brute_min(&p.form);
+            match (want, &got) {
+                (None, None) => {}
+                (Some(wv), Some((gv, gx))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-9,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    let x = p.postsolve(gx, f.n);
+                    assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                    assert!(x.iter().zip(&f.l).zip(&f.u).all(|((x, l), u)| *x >= l - 1e-9 && *x <= u + 1e-9));
+                }
+                _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
+            }
+        }
+        eprintln!("dual implied eqs: checked {checked} converted {converted} fired {fired} smaller {smaller}");
+        assert!(
+            checked > 5000 && converted > 300 && fired > 300 && smaller > 50,
+            "dual implied equations fired too little: checked {checked} converted {converted} fired {fired} smaller {smaller}"
+        );
     }
 
     #[test]
