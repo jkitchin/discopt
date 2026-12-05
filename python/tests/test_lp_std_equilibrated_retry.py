@@ -60,7 +60,10 @@ def test_badly_scaled_relaxation_lp_is_certified(monkeypatch, request):
     assert out.status == "optimal" and out.gap_certified, out.message
     # HiGHS: optimal 0. The certified bound is a valid lower bound near it.
     assert out.bound is not None and -1e-5 <= out.bound <= 1e-9
-    assert out.highs_status.endswith("+equilibrated")
+    # The equilibrated solve's basis, re-solved warm on the original LP (HiGHS's unscaled
+    # clean-up): without it this fixture ends ``feasible`` with an NS bound 1.2e-4 below
+    # the objective under feral and ``DISCOPT_LP_PRIMAL_SKIP_FIXED`` on.
+    assert out.highs_status.endswith("+equilibrated+unscaled"), out.highs_status
 
 
 def test_default_factorization_certifies_without_the_retry(monkeypatch, request):
@@ -74,7 +77,7 @@ def test_default_factorization_certifies_without_the_retry(monkeypatch, request)
         out = H.solve_lp_std(_fixture_stdform(), engine="rust")
         assert out.status == "optimal" and out.gap_certified, (retry, out.message)
         assert out.bound is not None and -1e-5 <= out.bound <= 1e-9, retry
-        assert not out.highs_status.endswith("+equilibrated"), (retry, out.highs_status)
+        assert "+equilibrated" not in out.highs_status, (retry, out.highs_status)
 
 
 def test_opt_out_restores_the_previous_error(monkeypatch, request):
@@ -120,16 +123,20 @@ def test_forced_breakdown_maps_back_exactly(monkeypatch, feasible):
     real = E.RustEngine._solve
     calls = []
 
-    def first_breaks(self, c, A, b, xl, xu, time_limit):
-        calls.append(1)
+    def first_breaks(self, c, A, b, xl, xu, time_limit, start=None):
+        calls.append(start is not None)
         if len(calls) == 1:
             return E.LpRaw("undecided", "rust:numerical", iters=1.0)
-        return real(self, c, A, b, xl, xu, time_limit)
+        return real(self, c, A, b, xl, xu, time_limit, start=start)
 
     monkeypatch.setattr(E.RustEngine, "_solve", first_breaks)
     out = H.solve_lp_std(sf, engine="rust")
     assert len(calls) >= 2, "the retry never ran"
-    assert out.highs_status.endswith("+equilibrated")
+    assert "+equilibrated" in out.highs_status
+    # An optimal equilibrated solve is re-solved warm on the original LP from its basis.
+    assert calls[2:3] == ([True] if feasible else []), calls
+    if feasible:
+        assert out.highs_status.endswith("+equilibrated+unscaled"), out.highs_status
     assert out.status == direct.status and out.gap_certified
     if feasible:
         tol = 1e-7 * max(1.0, abs(direct.objective))

@@ -494,6 +494,173 @@ pub(crate) fn logical_basis_dual_csc(
     })
 }
 
+// `cold_dual_csc` solves that equilibrated the LP, on this thread (tests run one per
+// thread, so the count is the test's own).
+#[cfg(test)]
+thread_local! {
+    static COLD_DUAL_SCALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A cold LP solve by the dual simplex from HiGHS's start, the slack/logical basis
+/// (`HEkk` builds every cold solve on the logical basis; `HEkkDual::solve`). Each row's
+/// basic column is a zero-cost singleton of it (a slack) when one exists; a row with
+/// none (an equality) gets a logical column `e_i` fixed at `[0, 0]`, which the dual
+/// simplex expels. Every other column is nonbasic at the bound its cost prefers, or at
+/// its finite bound (free: at 0) when that side is infinite, a dual infeasibility that
+/// `opts.dual_phase1` removes as HiGHS's dual phase 1 does.
+///
+/// Why: the cold primal from the slack basis runs phase 1 and then degenerate phase-2
+/// pivots on LPs where the dual walks straight to the optimum (the pure-LP route on
+/// the Rust engine, `DISCOPT_LP_STD_COLD_DUAL`).
+///
+/// Accepted with the standing of any warm dual solve of the engine: an `Optimal`
+/// verdict whose point passes the original rows and bounds, or a Farkas ray verified
+/// on the original data; `None` otherwise (including unbounded, a stall or an
+/// iteration limit), and the caller runs its old route. Not the value certificate
+/// [`logical_basis_dual_csc`] adds (`dual_value_certifies_cols`): that one makes any
+/// reduced-cost infeasibility above rounding on an open side `-inf`, and a simplex
+/// optimum is dual feasible to its tolerance, not exactly; measured on mkc1's LP
+/// relaxation, the dual reached the primal route's optimum (-611.85) and failed it.
+/// The returned basis is the solve's own when no logical ended basic, else empty (no
+/// usable warm start).
+#[allow(clippy::too_many_arguments)]
+pub fn cold_dual_csc(
+    original: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    const INF: f64 = 1e20;
+    crate::profile::incr(crate::profile::Ctr::ColdDualAttempts);
+    // A zero-cost singleton per row, first come.
+    let mut row_basic: Vec<usize> = vec![usize::MAX; m];
+    for (j, &cj) in c.iter().enumerate().take(n) {
+        if cj != 0.0 {
+            continue;
+        }
+        let (rows, vals) = original.col(j);
+        if rows.len() == 1 && vals[0] != 0.0 && row_basic[rows[0]] == usize::MAX {
+            row_basic[rows[0]] = j;
+        }
+    }
+    let (cp, ri, vals) = original.raw();
+    let mut col_ptr = cp.to_vec();
+    let mut row_idx = ri.to_vec();
+    let mut vv = vals.to_vec();
+    let mut n_a = n;
+    for (i, rb) in row_basic.iter_mut().enumerate() {
+        if *rb == usize::MAX {
+            row_idx.push(i);
+            vv.push(1.0);
+            col_ptr.push(row_idx.len());
+            *rb = n_a;
+            n_a += 1;
+        }
+    }
+    let mut col_status = Vec::with_capacity(n_a);
+    for j in 0..n {
+        let lo = l[j] > -INF;
+        let hi = u[j] < INF;
+        // The side the cost prefers when it is finite (dual feasible); otherwise any
+        // finite side, upper first. A free column is `AT_LOWER`, the engine's "free,
+        // sits at 0".
+        col_status.push(if c[j] >= 0.0 && lo {
+            AT_LOWER
+        } else if hi {
+            AT_UPPER
+        } else {
+            AT_LOWER
+        });
+    }
+    col_status.resize(n_a, AT_LOWER);
+    for &j in &row_basic {
+        col_status[j] = BASIC;
+    }
+    let mut aug = SparseCols::from_csc(col_ptr, row_idx, vv);
+    let mut c_a = c.to_vec();
+    c_a.resize(n_a, 0.0);
+    let mut l_a = l.to_vec();
+    l_a.resize(n_a, 0.0);
+    let mut u_a = u.to_vec();
+    u_a.resize(n_a, 0.0);
+    let start = Basis {
+        col_status,
+        basic_vars: row_basic,
+    };
+    // `solve_lp_warm_scaled_csc` expects an equilibrated LP (its caller owns the
+    // scaling), so equilibrate here as every other cold entry point does. Without
+    // it neos-799711 (entries 5.8e-4..1e8) ran the dual on raw data: 50,000 pivots,
+    // a lost factorization, nothing decided. Power-of-two factors, so the mapping
+    // back below is exact and the audits run in original units.
+    let scaling = Scaling::from_sparse(&aug, m, n_a);
+    let mut b_s = b.to_vec();
+    if let Some(s) = &scaling {
+        #[cfg(test)]
+        COLD_DUAL_SCALED.with(|k| k.set(k.get() + 1));
+        s.scale_cols(&mut aug);
+        c_a = s.scale_c(&c_a);
+        b_s = s.scale_b(b);
+        l_a = s.scale_lower(&l_a);
+        u_a = s.scale_upper(&u_a);
+    }
+    let view = LpView {
+        a: &[],
+        m,
+        n: n_a,
+        c: &c_a,
+        l: &l_a,
+        u: &u_a,
+    };
+    let mut w = solve_lp_warm_scaled_csc(&view, &b_s, &start, opts, &aug);
+    if let Some(s) = &scaling {
+        s.unscale_x(&mut w.x);
+        s.unscale_dual(&mut w.dual);
+        s.unscale_ray(&mut w.ray);
+    }
+    let x: Vec<f64> = w.x.iter().take(n).copied().collect();
+    let accepted = match w.status {
+        LpStatus::Optimal => {
+            w.dual.len() == m && point_passes_original_audit(&x, original, m, n, b, l, u)
+        }
+        LpStatus::Infeasible => farkas_ray_certifies_cols(&w.dual, original, n, m, b, l, u),
+        _ => false,
+    };
+    if !accepted {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::ColdDualDecided);
+    let complete = w.basis.basic_vars.iter().all(|&j| j < n);
+    let basis = if complete {
+        Basis {
+            col_status: w.basis.col_status.iter().take(n).copied().collect(),
+            basic_vars: w.basis.basic_vars.clone(),
+        }
+    } else {
+        Basis {
+            col_status: Vec::new(),
+            basic_vars: Vec::new(),
+        }
+    };
+    let obj = if w.status == LpStatus::Optimal {
+        x.iter().zip(c).map(|(xj, cj)| xj * cj).sum()
+    } else {
+        w.obj
+    };
+    Some(LpSolve {
+        status: w.status,
+        x,
+        obj,
+        basis,
+        iters: w.iters,
+        dual: w.dual,
+        ray: w.ray,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +670,88 @@ mod tests {
     };
 
     const INF: f64 = 1e20;
+    /// `cold_dual_csc` against the cold primal on LPs that exercise its start: an
+    /// equality row with no slack (a logical is added and must be expelled), a free
+    /// column with a cost (dual infeasible at the start: dual phase 1), a column whose
+    /// preferred side is infinite, and an infeasible LP (a Farkas ray, verified).
+    /// `cold_dual_csc` equilibrates before the dual runs (neos-799711, entries
+    /// 5.8e-4..1e8, ran the dual unscaled until it lost its factorization; the cold
+    /// primal fallback then took 338 s). On this toy the unscaled route still lands
+    /// on the optimum by another path, so the counter is what tells them apart. One row,
+    /// `1e-10 x + s = 1e-10`, `0 <= x <= 1e6`, `s >= 0`, minimize `-x`: from the slack
+    /// basis `x` starts at 1e6 (row violation 1e-4), the row leaves, and its only
+    /// other entry (1e-10) is below the ratio test's pivot threshold unless the LP is
+    /// scaled. The optimum is
+    /// `x = 1`, objective -1, and the row dual maps back to original units.
+    #[test]
+    fn cold_dual_equilibrates_a_badly_scaled_lp() {
+        let opts = SimplexOptions {
+            dual_phase1: true,
+            ..SimplexOptions::default()
+        };
+        let sp = SparseCols::from_dense(&[1e-10, 1.0], 1, 2);
+        let (c, l, u, b) = ([-1.0, 0.0], [0.0, 0.0], [1e6, 1e20], [1e-10]);
+        let before = COLD_DUAL_SCALED.with(|k| k.get());
+        let d = cold_dual_csc(&sp, 1, 2, &c, &l, &u, &b, &opts).expect("the cold dual decides it");
+        assert_eq!(
+            COLD_DUAL_SCALED.with(|k| k.get()),
+            before + 1,
+            "the LP was not equilibrated"
+        );
+        assert_eq!(d.status, LpStatus::Optimal);
+        assert!((d.x[0] - 1.0).abs() <= 1e-9, "x = {:?}", d.x);
+        assert!((d.obj + 1.0).abs() <= 1e-9, "obj = {}", d.obj);
+        // Reduced cost of x: c_x - a_x y = -1 - 1e-10 y = 0 at x = 1 (interior of its
+        // box), so y = -1e10 in original units.
+        assert!(
+            (d.dual[0] / -1e10 - 1.0).abs() <= 1e-9,
+            "dual = {:?}",
+            d.dual
+        );
+    }
+
+    #[test]
+    fn cold_dual_matches_the_cold_primal_and_handles_logicals_and_free_columns() {
+        let opts = SimplexOptions {
+            dual_phase1: true,
+            ..SimplexOptions::default()
+        };
+        // Columns: x0 >= 0, x1 free, x2 in [0, inf) with c < 0 (preferred side +inf),
+        // s3 slack of row 1. Row 0 (equality, no slack): x0 + 2 x1 + x2 = 4.
+        // Row 1: x0 - x1 + x2 + s3 = 3, s3 >= 0. Row 2 (equality): x1 - x2 = -1.
+        let (m, n) = (3, 4);
+        let dense = vec![
+            1.0, 2.0, 1.0, 0.0, //
+            1.0, -1.0, 1.0, 1.0, //
+            0.0, 1.0, -1.0, 0.0,
+        ];
+        let sp = SparseCols::from_dense(&dense, m, n);
+        let c = vec![1.0, 1.0, -1.0, 0.0];
+        let l = vec![0.0, -INF, 0.0, 0.0];
+        let u = vec![INF, INF, INF, INF];
+        let b = vec![4.0, 3.0, -1.0];
+        let p = solve_lp_cols_scaled(sp.clone(), m, n, &c, &l, &u, &b, &opts);
+        assert_eq!(p.status, LpStatus::Optimal);
+        let d = cold_dual_csc(&sp, m, n, &c, &l, &u, &b, &opts).expect("dual decided");
+        assert_eq!(d.status, LpStatus::Optimal);
+        assert!(
+            (d.obj - p.obj).abs() <= 1e-9 * (1.0 + p.obj.abs()),
+            "dual {} vs primal {}",
+            d.obj,
+            p.obj
+        );
+        assert_eq!(d.x.len(), n);
+        assert!(point_passes_original_audit(&d.x, &sp, m, n, &b, &l, &u));
+        // Infeasible: x0 + x1 = -1 with both >= 0.
+        let sp2 = SparseCols::from_dense(&[1.0, 1.0], 1, 2);
+        let z = vec![0.0, 0.0];
+        let inf2 = vec![INF, INF];
+        let d2 = cold_dual_csc(&sp2, 1, 2, &[1.0, 1.0], &z, &inf2, &[-1.0], &opts);
+        assert_eq!(d2.expect("dual decided").status, LpStatus::Infeasible);
+        let p2 = solve_lp_cols_scaled(sp2, 1, 2, &[1.0, 1.0], &z, &inf2, &[-1.0], &opts);
+        assert_eq!(p2.status, LpStatus::Infeasible);
+    }
+
     const FIXTURE: &str = include_str!("testdata/adhya1stp_tiny_coef_false_optimal_lp.json");
 
     struct Lp {
@@ -631,16 +880,29 @@ mod tests {
                 p.solve_b(),
                 &opts,
             );
-            assert_eq!(
-                warm_scaled.status,
-                LpStatus::Numerical,
-                "precondition (warm)"
-            );
-            assert_eq!(
-                cold_scaled.status,
-                LpStatus::Numerical,
-                "precondition (cold)"
-            );
+            // Precondition on the optimal fixture: the scaled solves fail, warm and
+            // cold. On the infeasible one they did too until primal pricing stopped
+            // pricing fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); now they may
+            // decide it, and a decision must be `Infeasible` with a verified ray.
+            for (label, s) in [("warm", &warm_scaled), ("cold", &cold_scaled)] {
+                if want_optimal || s.status == LpStatus::Numerical {
+                    assert_eq!(s.status, LpStatus::Numerical, "precondition ({label})");
+                } else {
+                    assert_eq!(s.status, LpStatus::Infeasible, "scaled {label}");
+                    assert!(
+                        super::super::primal::farkas_ray_certifies_cols(
+                            &s.dual,
+                            p.solve_matrix(),
+                            lp.n,
+                            lp.m,
+                            p.solve_b(),
+                            &sl,
+                            &su,
+                        ),
+                        "scaled {label}: the ray must verify"
+                    );
+                }
+            }
 
             let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
             let cold = p.solve_cold(&lp.l, &lp.u, &opts);
@@ -704,34 +966,74 @@ mod tests {
         ] {
             let (lp, basis) = fixture_from(json);
             let raw = solve_lp_cols(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.l, &lp.u, &lp.b, &opts);
-            assert_eq!(raw.status, LpStatus::Numerical, "precondition: cold primal");
+            // The cold primal on the original data used to end `Numerical` on both.
+            // Since primal pricing skips fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`)
+            // it decides both. A decision must be certified by the NS bound from its
+            // own dual and feasible in original units. It agrees with HiGHS only to
+            // HiGHS's precision: on the false-optimal fixture it returned 22.3681628005
+            // with NS bound 22.3681627973 (gap 3.2e-9, violation 5e-10), while HiGHS
+            // reported 22.3681652852, 2.5e-6 above that rigorous bound.
+            if raw.status != LpStatus::Numerical {
+                assert_eq!(raw.status, LpStatus::Optimal, "cold primal");
+                let (cp, ri, va) = lp.sp.raw();
+                let ns = super::super::refine::ns_safe_bound_csc(
+                    &raw.dual, &lp.c, cp, ri, va, lp.m, lp.n, &lp.b, &lp.l, &lp.u,
+                )
+                .expect("cold primal: an NS bound from its dual");
+                assert!(
+                    raw.obj - ns <= 1e-7 * (1.0 + raw.obj.abs()),
+                    "cold primal: obj {} not certified by NS {ns}",
+                    raw.obj
+                );
+                assert!(
+                    (raw.obj - highs).abs() <= 1e-6 * (1.0 + highs.abs()),
+                    "cold primal: obj {} vs HiGHS {highs}",
+                    raw.obj
+                );
+                assert!(original_violation(&lp, &raw.x) <= 1e-6, "cold primal point");
+            }
 
             let p = ScaledProblem::new(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.b);
             let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
             let cold = p.solve_cold(&lp.l, &lp.u, &opts);
             for (label, sol) in [("warm", warm), ("cold", cold)] {
                 assert_eq!(sol.status, LpStatus::Optimal, "{label}");
+                // HiGHS agrees only to its own precision (see the cold primal note
+                // above); the rigorous check is the NS bound from this solve's dual.
                 assert!(
-                    (sol.obj - highs).abs() <= 1e-7 * (1.0 + highs.abs()),
+                    (sol.obj - highs).abs() <= 1e-6 * (1.0 + highs.abs()),
                     "{label}: obj {} vs HiGHS {highs}",
                     sol.obj
                 );
                 let mut x = sol.x.clone();
+                let mut y = sol.dual.clone();
                 if let Some(s) = p.scaling() {
                     s.unscale_x(&mut x);
+                    s.unscale_dual(&mut y);
                 }
+                let (cp, ri, va) = lp.sp.raw();
+                let ns = super::super::refine::ns_safe_bound_csc(
+                    &y, &lp.c, cp, ri, va, lp.m, lp.n, &lp.b, &lp.l, &lp.u,
+                )
+                .expect("an NS bound from the solve's dual");
+                assert!(
+                    sol.obj - ns <= 1e-7 * (1.0 + sol.obj.abs()),
+                    "{label}: obj {} not certified by NS {ns}",
+                    sol.obj
+                );
                 let viol = original_violation(&lp, &x);
                 assert!(viol <= 1e-6, "{label}: original violation {viol:e}");
                 checks += 1;
             }
         }
-        let decided = crate::profile::counter(crate::profile::Ctr::LogicalBasisDualDecided);
         crate::profile::set_enabled(false);
         assert_eq!(checks, 4);
-        assert!(
-            decided >= 4,
-            "the logical-basis dual decided {decided} solves, want >= 4"
-        );
+        // This used to also require `LogicalBasisDualDecided >= 4`. Since primal
+        // pricing skips fixed columns the scaled and unscaled retries decide these
+        // fixtures before the logical-basis dual is reached (counter 0), so the
+        // test now pins the routed outcome only. The logical-basis dual itself is
+        // pinned directly by
+        // `logical_basis_dual_certificates_hold_on_the_original_lp_2163`.
     }
 
     /// #2163: the logical-basis dual on an infeasible LP returns `Infeasible` only
@@ -782,8 +1084,12 @@ mod tests {
         // this LP infeasible by a certified Farkas ray before the false `Optimal`
         // forms (asserted at the end), so neither the old recipe's defect nor the
         // choke point's audit would be reached on the warm arm.
+        // The 32-pivot refresh too: with refresh-at-refactor (graduated 2026-12-03) the
+        // old recipe returns `Infeasible` (correct) instead of #1945's false `Optimal`,
+        // so the fixture is pinned to the path it was captured on.
         let opts = SimplexOptions {
             dual_cost_perturb: 0.0,
+            dual_refresh_at_refactor: false,
             ..SimplexOptions::default()
         };
         let mut checked = 0usize;

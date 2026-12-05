@@ -19,7 +19,9 @@
 //! Univariate atoms of an affine form (#2421, optional): `uni_ptr` (len `n_uni+1`)
 //! into `uni_cols`/`uni_coeffs` (the base form `t`), and `uni_meta`, 4 floats per
 //! term: `[w, atom, p, cst]` with `atom` 0=Pow(p), 1=Exp, 2=Log, 3=Log10, 4=Log2,
-//! 5=Sqrt, 6=ScaledExp(p) (`p * exp(t)`), 7=Sin, 8=Cos; `p` is read for Pow and ScaledExp only.
+//! 5=Sqrt, 6=ScaledExp(p) (`p * exp(t)`), 7=Sin, 8=Cos, 9=XLogX, 10=Abs, 11=Tanh;
+//! `p` is read for Pow and ScaledExp only. `uni_branch_through` (#2420) sets every
+//! term's `UniTerm::branch_through`.
 //! Omitted means no such terms.
 //!
 //! Fixed linear rows are passed CSR-style: `fixed_row_ptr` (len `n_fixed+1`) into
@@ -70,7 +72,7 @@ use std::time::{Duration, Instant};
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -158,6 +160,11 @@ pub fn solve_spatial_tree_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    // #2420: branch a `UniTerm` output column through its argument
+    // (`UniTerm::branch_through`), every term.
+    uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -186,6 +193,7 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         term_pexp.as_ref(),
         UniArrays {
@@ -194,6 +202,7 @@ pub fn solve_spatial_tree_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
         },
     )?;
 
@@ -583,7 +592,7 @@ pub fn solve_spatial_tree_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -628,6 +637,11 @@ pub fn propagate_spec_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    // #2420: branch a `UniTerm` output column through its argument
+    // (`UniTerm::branch_through`), every term.
+    uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -656,6 +670,7 @@ pub fn propagate_spec_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         term_pexp.as_ref(),
         UniArrays {
@@ -664,6 +679,7 @@ pub fn propagate_spec_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
         },
     )?;
     let mut lo = lo.as_slice()?.to_vec();
@@ -695,7 +711,7 @@ pub fn propagate_spec_py<'py>(
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
     cold_dual_start=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -743,6 +759,11 @@ pub fn solve_spatial_node_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    // #2420: branch a `UniTerm` output column through its argument
+    // (`UniTerm::branch_through`), every term.
+    uni_branch_through: bool,
+    // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
+    blf_square: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -771,6 +792,7 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_cols,
         &blf_b_coeffs,
         &blf_b_const,
+        blf_square.as_ref(),
         &obbt_candidates,
         term_pexp.as_ref(),
         UniArrays {
@@ -779,6 +801,7 @@ pub fn solve_spatial_node_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
         },
     )?;
     let lo = lo.as_slice()?;
@@ -842,6 +865,7 @@ struct UniArrays<'a, 'py> {
     coeffs: Option<&'a PyReadonlyArray1<'py, f64>>,
     meta: Option<&'a PyReadonlyArray1<'py, f64>>,
     norm: Option<&'a PyReadonlyArray1<'py, f64>>,
+    branch_through: bool,
 }
 
 fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTerm>> {
@@ -893,6 +917,7 @@ fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTe
             8 => Univariate::Cos,
             9 => Univariate::XLogX,
             10 => Univariate::Abs,
+            11 => Univariate::Tanh,
             _ => return Err(PyValueError::new_err(format!("bad uni atom at {t}"))),
         };
         let tc: Vec<usize> = cols[a..b].iter().map(|&v| v as usize).collect();
@@ -907,6 +932,7 @@ fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTe
             cst: m[3],
             w: w as usize,
             atom,
+            branch_through: uni.branch_through,
         });
     }
     Ok(out)
@@ -1000,6 +1026,7 @@ fn build_spec(
     blf_b_cols: &PyReadonlyArray1<'_, i64>,
     blf_b_coeffs: &PyReadonlyArray1<'_, f64>,
     blf_b_const: &PyReadonlyArray1<'_, f64>,
+    blf_square: Option<&PyReadonlyArray1<'_, i64>>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
     term_pexp: Option<&PyReadonlyArray1<'_, f64>>,
     uni: UniArrays<'_, '_>,
@@ -1146,6 +1173,19 @@ fn build_spec(
     let b_coeffs = blf_b_coeffs.as_slice()?;
     let b_const = blf_b_const.as_slice()?;
     let n_blf = blf_w.len();
+    let square = match blf_square {
+        Some(a) => {
+            let sq = a.as_slice()?;
+            if sq.len() != n_blf {
+                return Err(PyValueError::new_err(format!(
+                    "blf_square has {} entries for {n_blf} blf terms",
+                    sq.len()
+                )));
+            }
+            Some(sq)
+        }
+        None => None,
+    };
     if a_ptr.len() != n_blf + 1
         || b_ptr.len() != n_blf + 1
         || a_const.len() != n_blf
@@ -1170,6 +1210,7 @@ fn build_spec(
             b_coeffs: b_coeffs[bs..be].to_vec(),
             b_const: b_const[t],
             w: blf_w[t] as usize,
+            square: square.is_some_and(|sq| sq[t] != 0),
         });
     }
 

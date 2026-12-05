@@ -217,6 +217,10 @@ timed_phases!(
     RedCostFix,
     LuSymbolic,
     LuNumeric,
+    // The two halves of an `HFactor` refactorization inside `LuNumeric`: buffer
+    // setup (`HFactor::setup`, sized from the matrix) and the build proper.
+    LuHfSetup,
+    LuHfBuild,
 );
 
 // Pivot categorization for the cold-primal simplex (degeneracy analysis).
@@ -472,6 +476,12 @@ counters!(
     // from the all-logical basis, and how many of those it decided (certified).
     LpLogicalRescueAttempts,
     LpLogicalRescueDecided,
+    // DISCOPT_LP_PRESOLVE: pure-LP cold solves finished through presolve, ones it
+    // declined (too little reduction, or no optimal reduced basis), and the pivots of
+    // the warm cleanup on the original LP.
+    LpPresolveTaken,
+    LpPresolveDeclined,
+    LpPresolveCleanupPivots,
     LazyNearIntegralBranch,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
@@ -643,6 +653,10 @@ counters!(
     // Clean-ups of a perturbed optimum done by the warm primal phase 2
     // (`DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`).
     DualCostPerturbPrimalCleanup,
+    // Cold LP solves by the dual from the slack/logical basis (`cold_dual_csc`), and
+    // those it decided (`DISCOPT_LP_STD_COLD_DUAL`).
+    ColdDualAttempts,
+    ColdDualDecided,
     // Dual loops priced by steepest edge (`DISCOPT_LP_DUAL_DSE`).
     DualDseSolves,
     // DSE rows re-chosen because their updated weight was < 1/4 of the exact one.
@@ -807,6 +821,9 @@ counters!(
     // reduced cost survived one dual-refinement step with margin over its measured
     // error, and so was admitted to the sub-tolerance ratio test.
     SubtolSuspectConfirmed,
+    // A fixed nonbasic column (`lb == ub`) whose reduced cost had an improving sign,
+    // left out of primal pricing (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
+    PrimalFixedNotPriced,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,
     // which keeps the monotone dual loop alive; `Bails` counts the hand-off to the
@@ -1259,6 +1276,14 @@ fn record(p: Phase, nanos: u64) {
     let i = p as usize;
     PCOUNT[i].fetch_add(1, Ordering::Relaxed);
     PNANOS[i].fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Add `d` to `phase` when profiling is on: for a span measured before a
+/// [`begin_solve`] that would reset an RAII [`Timer`]'s record.
+pub fn record_phase(phase: Phase, d: std::time::Duration) {
+    if enabled() {
+        record(phase, d.as_nanos() as u64);
+    }
 }
 
 /// RAII timer that accumulates elapsed time to `phase` on drop. A no-op (no

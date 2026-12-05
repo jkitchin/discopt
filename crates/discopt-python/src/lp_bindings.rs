@@ -21,7 +21,9 @@ use discopt_core::lp::basis::{recover_basis, Basis, AT_UPPER, BASIC};
 use discopt_core::lp::crossover::{crossover_to_vertex, LpView};
 use discopt_core::lp::gomory::{separate_gomory, GomoryCut};
 use discopt_core::lp::mir::separate_mir;
+use discopt_core::lp::simplex::lp_presolve;
 use discopt_core::lp::simplex::refine::ns_safe_bound_csc;
+use discopt_core::lp::simplex::scaled_problem::cold_dual_csc;
 use discopt_core::lp::simplex::{
     solve_lp as simplex_solve_lp, solve_lp_batch, solve_lp_warm, solve_lp_warm_csc, LpInstance,
     LpStatus, SimplexOptions, SparseCols,
@@ -434,6 +436,7 @@ pub fn solve_lp_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -586,6 +589,7 @@ pub fn solve_lp_warm_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -647,10 +651,16 @@ pub fn solve_lp_warm_py<'py>(
 /// computed a per-LP budget had it silently dropped — on nvs24 one node LP ran 47 s
 /// against the 0.2 s its caller passed, 59 494 degenerate dual pivots deep, turning
 /// a 3.9 s solve budget into 53 s.
+///
+/// `cold_dual`: with no start basis, solve by the dual simplex from HiGHS's
+/// slack/logical start ([`cold_dual_csc`], with the MILP engine's HiGHS LP members,
+/// dual phase 1 among them) before the cold route; that route still runs when the
+/// dual attempt is not certified. An empty `basic_vars` on an optimal return means
+/// the solve has no usable basis (a logical ended basic).
 #[pyfunction]
 #[pyo3(signature = (c, m, n, col_ptr, row_idx, vals, b, lb, ub,
                     start_col_status=None, start_basic_vars=None, tol=1e-9, max_iter=100_000,
-                    time_limit_s=None, warm_flip_boxed=false))]
+                    time_limit_s=None, warm_flip_boxed=false, cold_dual=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_lp_warm_csc_py<'py>(
     py: Python<'py>,
@@ -669,6 +679,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     max_iter: usize,
     time_limit_s: Option<f64>,
     warm_flip_boxed: bool,
+    cold_dual: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -721,6 +732,7 @@ pub fn solve_lp_warm_csc_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -738,17 +750,64 @@ pub fn solve_lp_warm_csc_py<'py>(
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
     };
-    let sol = solve_lp_warm_csc(
-        sp,
-        m,
-        n,
-        c.as_slice()?,
-        lb.as_slice()?,
-        ub.as_slice()?,
-        b.as_slice()?,
-        start.as_ref(),
-        &opts,
-    );
+    // DISCOPT_LP_PRESOLVE (default on since 2026-12-03, `=0` opts out): presolve, solve the reduced LP like the cold
+    // dual below, postsolve its basis, and finish with the warm route's own solve of
+    // this exact LP from it. Declined (None) falls through to the usual route.
+    let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {
+        let mut o = opts.clone();
+        discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
+        let r = lp_presolve::solve_equality_presolved(
+            &sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            &o,
+            &o,
+        );
+        discopt_core::profile::incr(if r.is_some() {
+            discopt_core::profile::Ctr::LpPresolveTaken
+        } else {
+            discopt_core::profile::Ctr::LpPresolveDeclined
+        });
+        r.map(|(sol, _)| sol)
+    } else {
+        None
+    };
+    let dual_first = if presolved.is_some() {
+        presolved
+    } else if cold_dual && start.is_none() {
+        let mut o = opts.clone();
+        discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
+        cold_dual_csc(
+            &sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            &o,
+        )
+    } else {
+        None
+    };
+    let sol = match dual_first {
+        Some(sol) => sol,
+        None => solve_lp_warm_csc(
+            sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            start.as_ref(),
+            &opts,
+        ),
+    };
     // THRU-5: emit the per-node warm-dual phase profile to stderr when
     // DISCOPT_PROFILE is set (no-op otherwise), so the pure-LP node-bound path
     // (the dominant per-node cost) is visible alongside the solve_milp_py driver.
@@ -872,6 +931,7 @@ pub fn solve_lp_batch_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
         dual_stall_patience: SimplexOptions::default().dual_stall_patience,
@@ -2441,6 +2501,7 @@ pub(crate) fn milp_options(
             dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
             dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
             dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+            dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
             // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
             // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
             dual_stall_patience: SimplexOptions::default().dual_stall_patience,

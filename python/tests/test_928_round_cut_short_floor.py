@@ -190,6 +190,9 @@ def test_root_round_is_never_declined_by_the_admission_check(monkeypatch):
     and the test reads that round's own result; ``time_limit`` is only a backstop.
     """
     monkeypatch.setenv("DISCOPT_NODE_ROUND_BUDGET", "1")
+    # The probe measures a Python-tree mechanism; since #2420's composition the
+    # native kernel takes this model, so pin the Python tree.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     monkeypatch.setattr(MccormickLPRelaxer, "expected_build_cost", lambda self: 1e6, raising=True)
 
     # Count the rounds the NODE LOOPS ran: those are the calls carrying a

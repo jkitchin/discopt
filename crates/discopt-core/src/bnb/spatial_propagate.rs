@@ -299,6 +299,49 @@ fn propagate_product(
     Some(changed)
 }
 
+/// `w = t^2` with `t = cst + sum coeffs[k]*x[cols[k]]`: forward the exact square
+/// range onto `w`, then push `|t| <= sqrt(w_hi)` (and, for a sign-definite `t`, the
+/// lower root) back onto the form's columns. Shared by [`EnvTerm::AffineSquare`]
+/// (one column) and a square [`BlfTerm`] (several). `None` = infeasible box.
+fn propagate_square(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    lo: &mut [f64],
+    hi: &mut [f64],
+) -> Option<bool> {
+    let mut changed = false;
+    let (t_lo, t_hi) = form_interval(cols, coeffs, cst, lo, hi);
+    // Forward (exact square range).
+    let (flo, fhi) = if t_lo >= 0.0 {
+        (mul_down(t_lo, t_lo), mul_up(t_hi, t_hi))
+    } else if t_hi <= 0.0 {
+        (mul_down(t_hi, t_hi), mul_up(t_lo, t_lo))
+    } else {
+        (0.0, mul_up(t_lo, t_lo).max(mul_up(t_hi, t_hi)))
+    };
+    changed |= raise_lo(lo, w, flo);
+    changed |= cap_hi(hi, w, fhi);
+    if hi[w] < -INFEAS_TOL {
+        return None;
+    }
+    if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
+        return None;
+    }
+    // Reverse: |t| <= sqrt(w_hi); sign-definite t also gets the lower root.
+    let r = sqrt_up(hi[w].max(0.0));
+    let (mut nlo, mut nhi) = (-r, r);
+    let rl = sqrt_down(lo[w].max(0.0));
+    if t_lo >= 0.0 {
+        nlo = nlo.max(rl);
+    } else if t_hi <= 0.0 {
+        nhi = nhi.min(-rl);
+    }
+    changed |= tighten_form_to(cols, coeffs, cst, nlo, nhi, lo, hi)?;
+    Some(changed)
+}
+
 /// One fixed-width term: forward + guarded reverse. `None` = infeasible.
 fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<bool> {
     let mut changed = false;
@@ -350,34 +393,7 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             }
         }
         EnvTerm::AffineSquare { j, w, coeff, cst } => {
-            // t = coeff*x + cst; w = t^2.
-            let (t_lo, t_hi) = form_interval(&[j], &[coeff], cst, lo, hi);
-            // Forward (exact square range).
-            let (flo, fhi) = if t_lo >= 0.0 {
-                (mul_down(t_lo, t_lo), mul_up(t_hi, t_hi))
-            } else if t_hi <= 0.0 {
-                (mul_down(t_hi, t_hi), mul_up(t_lo, t_lo))
-            } else {
-                (0.0, mul_up(t_lo, t_lo).max(mul_up(t_hi, t_hi)))
-            };
-            changed |= raise_lo(lo, w, flo);
-            changed |= cap_hi(hi, w, fhi);
-            if hi[w] < -INFEAS_TOL {
-                return None;
-            }
-            if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
-                return None;
-            }
-            // Reverse: |t| <= sqrt(w_hi); sign-definite t also gets the lower root.
-            let r = sqrt_up(hi[w].max(0.0));
-            let (mut nlo, mut nhi) = (-r, r);
-            let rl = sqrt_down(lo[w].max(0.0));
-            if t_lo >= 0.0 {
-                nlo = nlo.max(rl);
-            } else if t_hi <= 0.0 {
-                nhi = nhi.min(-rl);
-            }
-            changed |= tighten_form_to(&[j], &[coeff], cst, nlo, nhi, lo, hi)?;
+            changed |= propagate_square(&[j], &[coeff], cst, w, lo, hi)?;
         }
         EnvTerm::Sqrt { x, w, coeff, cst } => {
             // arg = coeff*x + cst >= 0; w = sqrt(arg) >= 0.
@@ -590,7 +606,15 @@ fn propagate_fixpoint_rounds(
                 b_coeffs,
                 b_const,
                 w,
+                square,
             } = t;
+            if *square {
+                match propagate_square(a_cols, a_coeffs, *a_const, *w, lo, hi) {
+                    None => return false,
+                    Some(c) => changed |= c,
+                }
+                continue;
+            }
             match propagate_product(
                 a_cols, a_coeffs, *a_const, b_cols, b_coeffs, *b_const, *w, lo, hi,
             ) {
@@ -846,12 +870,44 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w: 2,
+            square: false,
         }];
         let mut lo = vec![1.0, 1.0, 0.0];
         let mut hi = vec![2.0, 3.0, 2.0];
         assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
         assert!(lo[2] >= 1.0 - 1e-6, "w lo {} (forward)", lo[2]);
         assert!(hi[1] <= 2.0 + 1e-6, "y hi {} (reverse w/x)", hi[1]);
+    }
+
+    /// A square `BlfTerm` (`w = (x0 - x1)^2`) propagates as a square, not as the
+    /// product of two independent copies of the form: forward `w >= 0` on a
+    /// straddling `t` (the product rule would give `w >= -4`), reverse `|t| <= 1`.
+    #[test]
+    fn square_blf_term_propagates_as_a_square() {
+        let mut spec = empty_spec(3);
+        spec.blf_terms = vec![BlfTerm {
+            a_cols: vec![0, 1],
+            a_coeffs: vec![1.0, -1.0],
+            a_const: 0.0,
+            b_cols: vec![0, 1],
+            b_coeffs: vec![1.0, -1.0],
+            b_const: 0.0,
+            w: 2,
+            square: true,
+        }];
+        let mut lo = vec![0.0, 0.0, -10.0];
+        let mut hi = vec![4.0, 1.0, 1.0];
+        assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
+        // `raise_lo` rounds outward by `EPS`, so the floor lands just below 0.
+        assert!(lo[2] >= -1e-6, "w lo {} (square forward)", lo[2]);
+        assert!(
+            hi[0] <= 2.0 + 1e-6,
+            "x0 hi {} (reverse |x0 - x1| <= 1)",
+            hi[0]
+        );
+        // w <= -1 is infeasible for a square.
+        let (mut lo, mut hi) = (vec![0.0, 0.0, -10.0], vec![4.0, 1.0, -1.0]);
+        assert!(!propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
     }
 
     /// The entry experiment's load-bearing case: factors touching zero block the
@@ -868,6 +924,7 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w: 2,
+            square: false,
         }];
         let mut lo = vec![0.0, 0.0, 1.0];
         let mut hi = vec![2.0, 3.0, 6.0];
@@ -941,6 +998,7 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w: 3,
+            square: false,
         }];
         let mut lo = vec![0.0, 1.0, 1.0, 0.0];
         let mut hi = vec![10.0, 4.0, 4.0, 100.0];
@@ -977,6 +1035,7 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w: 2,
+            square: false,
         }];
         let lo0 = vec![0.5, 0.5, 0.0];
         let hi0 = vec![1.5, 1.5, 5.0];
@@ -1062,6 +1121,7 @@ mod tests {
             b_coeffs: vec![1.0],
             b_const: 0.0,
             w: 2,
+            square: false,
         }];
         let (x, y) = (-4e12_f64, -3e-13_f64);
         let w = x * y; // ~1.2, inside [1, 2]

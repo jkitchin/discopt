@@ -211,6 +211,74 @@ def test_exact_dual_correction_recovers_a_bound_float_ns_cannot():
     assert why == "" and g == 0.0
 
 
+def test_exact_dual_correction_past_256_columns():
+    """#1953: 300 copies of the recession block need 300 exact zeros in one round.
+    neos-799711's LP relaxation needed 259 and stayed uncertified at the old 256 cap,
+    although its correction converges in about a second."""
+    k = 300
+    rows = np.repeat(np.arange(k), 3)
+    cols = np.arange(3 * k)
+    vals = np.tile([1.0, 0.1, -0.1], k)
+    A = sp.csc_matrix((vals, (rows, cols)), shape=(k, 3 * k))
+    sf = H.StdForm.from_arrays(
+        np.tile([1.0, 0.0, 0.0], k), A, np.ones(k), np.zeros(3 * k), np.tile([10.0, INF, INF], k)
+    )
+    y = np.full(k, 1e-17)
+    assert H.ns_bound(y, sf) is None
+    g, why = H.exact_ns_bound(y, sf)
+    assert why == "" and g == 0.0
+
+
+def _halving_chain(n_links):
+    """Rows ``0..L``, each with a cost ``0.5**i`` column (``b_i = 1``), and rows ``i``,
+    ``i + 1`` linked by a zero-cost pair of open columns ``±(0.5 e_i - e_{i+1})``. Every
+    optimal dual has ``y_{i+1} = 0.5 y_i`` exactly, so one ulp on ``y_0`` puts a link on
+    its open side, and zeroing it disturbs the next link: a zero-cost recession chain."""
+    m = n_links + 1
+    rows, cols, vals = list(range(m)), list(range(m)), [1.0] * m
+    col = m
+    for i in range(n_links):
+        for s in (1.0, -1.0):
+            rows += [i, i + 1]
+            cols += [col, col]
+            vals += [0.5 * s, -s]
+            col += 1
+    A = sp.csc_matrix((vals, (rows, cols)), shape=(m, col))
+    y = 0.5 ** np.arange(m)
+    sf = H.StdForm.from_arrays(
+        np.r_[y, np.zeros(col - m)], A, np.ones(m), np.zeros(col),
+        np.r_[np.full(m, 10.0), np.full(col - m, INF)],
+    )  # fmt: skip
+    return sf, y, float(y.sum())
+
+
+def test_exact_dual_correction_follows_a_long_recession_chain(monkeypatch):
+    """The correction must walk a chain longer than its old 64-round cap, and each round
+    must solve only the newly disturbed links (plus held columns on their rows), not
+    every column it has already zeroed. Re-solving the whole held set made the work grow
+    with the chain: neos-799711's dual from the LP presolve's postsolve took 160 rounds
+    over 1,945 columns and 90.6 s; it now takes 0.8 s."""
+    sizes = []
+    solve = H._exact_solve
+
+    def counted(M, rhs, *a):
+        sizes.append(len(rhs))
+        return solve(M, rhs, *a)
+
+    monkeypatch.setattr(H, "_exact_solve", counted)
+    sf, y_exact, opt = _halving_chain(200)
+    for ulp in (np.nextafter(1.0, 2.0), np.nextafter(1.0, 0.0)):
+        y = y_exact.copy()
+        y[0] = ulp
+        assert H.ns_bound(y, sf) is None
+        sizes.clear()
+        g, why = H.exact_ns_bound(y, sf)
+        assert why == "" and g is not None
+        assert opt - 1e-9 <= g <= opt
+        assert len(sizes) > 64, sizes  # the chain is longer than the old round cap
+        assert max(sizes) <= 4, sizes  # each round is local, not the whole held set
+
+
 def test_exact_dual_correction_is_a_valid_bound_from_any_dual():
     sf = _recession_lp()
     rng = np.random.default_rng(0)

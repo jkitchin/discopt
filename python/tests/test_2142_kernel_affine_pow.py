@@ -87,6 +87,8 @@ def test_small_model_gets_an_affine_pow_term(monkeypatch):
 
 
 def test_opt_out_restores_the_decline(monkeypatch):
+    # #2421's ``UniTerm`` family (``DISCOPT_KERNEL_LINFORM_UNI``) is built on these
+    # placeholders, so this one opt-out switches it off too.
     monkeypatch.setenv("DISCOPT_KERNEL_AFFINE_POW", "0")
     builds = _spy_builds(monkeypatch)
     assert sp.build_spatial_kernel_spec(_small()) is None
@@ -150,7 +152,10 @@ def test_probe_box_placeholder_declines(monkeypatch):
     m.minimize(-x - z)
     builds = _spy_builds(monkeypatch)
     assert sp.build_spatial_kernel_spec(m) is None
-    assert len(builds) == 1 and builds[0].shape_placeholder_rows
+    # The probe build holds the dropped rows as placeholders. Under #2421's
+    # ``_linform_uni`` they are TANGENT placeholders, which the probe check lets
+    # through to the real build; the decline then comes at the term claims.
+    assert builds and builds[0].shape_placeholder_rows
     monkeypatch.setenv("DISCOPT_KERNEL_SUBBOX_PROBE", "1")
     assert sp.build_spatial_kernel_spec(m) is not None
 

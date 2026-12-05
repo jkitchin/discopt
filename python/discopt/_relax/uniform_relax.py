@@ -479,6 +479,14 @@ class UniformRelaxation:
     # #2421: ``w -> [(coeffs, const), ...]``, the forms ``u_i`` with ``w = ||u||_2``,
     # for the lift-certified Euclidean norms (``DISCOPT_KERNEL_NORM_OA``).
     norm_specs: dict = dataclasses.field(default_factory=dict)
+    # Squares of an affine form over SEVERAL columns, ``w = (sum_k a_k x_k + c)**2``
+    # (``(x0 - x2)**2``, squared distances): entries ``(w, dict(coeffs), const)`` for
+    # every such square ``_build_power`` gave its exact 4-row ``_emit_1d`` envelope
+    # with the base enclosure equal to the form's own interval. A pure record (no
+    # row depends on it), exposed so the native-kernel producer can emit a
+    # square ``BlfTerm`` (``blf_square``) whose rows the kernel regenerates per box. The
+    # single-column case stays in ``affine_square_map``.
+    linform_square_specs: list = dataclasses.field(default_factory=list)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1201,6 +1209,7 @@ class _Builder:
         self.blf_emit_rows: dict[int, tuple[int, ...]] = {}
         # #2421 (see ``UniformRelaxation.abs_kernel_specs``).
         self.abs_kernel_specs: list[tuple[int, int, float, float, int]] = []
+        self.linform_square_specs: list[tuple[int, dict, float]] = []
         # #1351 defect 2: how many atoms the LAST partition-refinement pass found
         # attached to a PARTITIONED variable. ``0`` means that pass was structurally
         # inert -- refining the partition further cannot change a single row, so the
@@ -3131,6 +3140,7 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
     if entry is None:
         return Envelope(rows=[], tight=False)  # unknown intrinsic -> interval floor
     f, fp, curv_fn, dom_ok = entry
+    tight = False
     if not dom_ok(lo):
         edge_lo = _closed_edge_lo(fname, lo, hi, _closed_edge_tol(ctx, lt, fname))
         if edge_lo is None:
@@ -3158,7 +3168,7 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
         f,
         fp,
         curv_fn(lo, hi),
-        pole=ctx.keep_curv_shape and fname in ("sin", "cos"),
+        pole=ctx.keep_curv_shape and fname in ("sin", "cos", "tanh"),
     )
     if (tight or ctx.held_pole_at(n0)) and fname in _KERNEL_UNI_ATOMS:
         _record_linform_uni(ctx, w, lt, _KERNEL_UNI_ATOMS[fname], 0.0, n0)
@@ -3180,6 +3190,9 @@ _KERNEL_UNI_ATOMS: dict[str, int] = {
     "sqrt": 5,
     "sin": 7,
     "cos": 8,
+    # #2420 (ported onto #2421's kernel atoms by the merge): concave on t >= 0,
+    # convex on t <= 0, no verdict straddling 0 (``_curv_by_sign``).
+    "tanh": 11,
 }
 #: ``coef * exp(t)`` with ``p = coef`` (the log-space band's ``w = coef*exp(s)``).
 _KERNEL_UNI_ATOMS_SCALED_EXP = 6
@@ -3787,6 +3800,32 @@ def _try_finite_domain_trig_square_table(
     return True
 
 
+def _base_is_linform_interval(ctx: _Builder, items, const: float, lo: float, hi: float) -> bool:
+    """True when every column of the form is ORIGINAL and the base enclosure
+    ``[lo, hi]`` equals the form's interval sum over the box (to rounding).
+
+    That sum is what the native kernel's ``linform_interval`` recomputes per node, so
+    only then are its regenerated rows the rows built here. An aux column's node
+    bound is the kernel's own, and an expression whose interval evaluation is looser
+    than the sum (a repeated variable) builds over a wider ``[lo, hi]``: neither is
+    recorded."""
+    s_lo = s_hi = float(const)
+    for j, c in sorted(items):
+        if not 0 <= j < ctx.n_orig:
+            return False
+        a, b = ctx.col_lb[j], ctx.col_ub[j]
+        if c >= 0.0:
+            s_lo += c * a
+            s_hi += c * b
+        else:
+            s_lo += c * b
+            s_hi += c * a
+    if not (math.isfinite(s_lo) and math.isfinite(s_hi)):
+        return False
+    tol = 1e-12 * max(1.0, abs(s_lo), abs(s_hi))
+    return abs(s_lo - lo) <= tol and abs(s_hi - hi) <= tol
+
+
 def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     """``w = t**p``; ``t`` = base LinForm, ``p`` = constant exponent.
 
@@ -3858,6 +3897,12 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
         items = [(j, c) for j, c in lt.coeffs.items() if c != 0.0]
         if len(items) == 1 and 0 <= items[0][0] < ctx.n_orig:
             ctx.affine_square_map[items[0][0], w] = (float(items[0][1]), float(lt.const))
+        elif len(items) > 1 and _base_is_linform_interval(ctx, items, lt.const, lo, hi):
+            # Several columns (``(x0 - x2)**2``). Recorded only when the base
+            # enclosure the rows were built from IS the form's interval sum, the
+            # enclosure the Rust kernel recomputes per box; otherwise its rows
+            # would be built over a different ``[lo, hi]`` and not reproduce these.
+            ctx.linform_square_specs.append((w, dict(items), float(lt.const)))
     # #1351: an integer power over a base that is affine in ONE original but NOT the
     # bare ``x_i`` (``(x_i - c)**p``) gets no ``monomial_map`` entry -- that key
     # *means* ``x_i**p`` and ``single_orig_col`` rightly refuses a shifted/scaled
@@ -6154,6 +6199,7 @@ def build_uniform_relaxation(
         blf_emit_rows=dict(ctx.blf_emit_rows),
         lift_certified_cols=frozenset(ctx.lift_certified_cols),
         norm_specs=dict(ctx.norm_specs),
+        linform_square_specs=list(ctx.linform_square_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

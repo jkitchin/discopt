@@ -311,11 +311,14 @@ def _bilinear():
 
 
 def _rate_law():
+    # ``atan``: outside the kernel's term families. (The original
+    # ``exp(-1000 / T)`` rate law, and #2420's ``T**1.5`` stand-in, are both kernel
+    # ``UniTerm``s since the #2421 merge.)
     m = dm.Model("cstr")
     T = m.continuous("T", lb=300, ub=400)
     c = m.continuous("c", lb=0, ub=1)
     m.minimize(c + 0.001 * T)
-    m.subject_to(c == 1 - 0.5 * dm.exp(-1000.0 / T))
+    m.subject_to(c == 1 - 0.5 * dm.atan(T / 400.0))
     return m
 
 

@@ -2272,6 +2272,8 @@ def _native_kernel_ignored_levers(
     presolve,
     in_tree_presolve_stride,
     kwargs,
+    nlp_solver="pounce",
+    pounce_options=None,
 ) -> list[str]:
     """Names of explicitly-set search options the native kernel would ignore (#1615).
 
@@ -2290,6 +2292,19 @@ def _native_kernel_ignored_levers(
         levers.append("in_tree_presolve_stride")
     if kwargs.get("obbt_at_root", True) is False:
         levers.append("obbt_at_root")
+    # The kernel's in-tree NLP (``_native_kernel_repair_point``) always runs the
+    # default KKT backend with the default POUNCE options, so a caller's
+    # ``nlp_solver``/``pounce_options`` would be dropped without a word -- a refused
+    # POUNCE option never refused (``test_1585_textbook_findings``), an explicit
+    # ``nlp_solver="ipopt"`` never reaching cyipopt. Found when #2420 moved such
+    # models onto the kernel; the Python engine honours both.
+    if nlp_solver in ("ipopt", "cyipopt"):
+        levers.append("nlp_solver")
+    # Every other value is POUNCE on the Python engine too: ``"ipm"``/``"sparse_ipm"``
+    # are aliases kept since the JAX IPM was retired, and ``"pounce"`` is the
+    # default the kernel already runs (``_solve_node_nlp``), so none is a departure.
+    if pounce_options:
+        levers.append("pounce_options")
     return levers
 
 
@@ -3760,12 +3775,24 @@ def _try_native_spatial_kernel(
     off = float(meta["meta_obj_offset"])
     n_orig = int(spec["n_orig"])
 
+    # The optional pre-search phases (the seed and the cutoff OBBT below) stop short of
+    # the #933 reserve, as every Python-tree setup phase does since #1152. They used
+    # to run to ``outer_deadline`` itself: on kall_circles_c8a at ``time_limit=1`` the
+    # seed's multistart took the whole second, the kernel then had ``remaining = 0``,
+    # so ``_bound_reserve`` was 0, the kernel ran 0 nodes, and the bound-less arm
+    # below found no time for the root-relaxation fallback -- ``bound=None`` where the
+    # Python tree reports its root bound (CI hit it at ``time_limit=8``). The kernel's
+    # own split below is unchanged; this only keeps the slice it splits off intact.
+    _setup_deadline = outer_deadline
+    if outer_deadline is not None and rr_reserve_s > 0.0:
+        _setup_left = max(0.0, outer_deadline - time.perf_counter())
+        _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
     # #2421: the root node first, so the seed can stop once it has closed the gap
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
     if _kernel_seed_root_probe_enabled():
         _t_phase = time.perf_counter()
-        _probe = _kernel_root_probe(spec, outer_deadline)
+        _probe = _kernel_root_probe(spec, _setup_deadline)
         _native_rust_s += time.perf_counter() - _t_phase
         if _probe is not None:
             KERNEL_SEED_PROBE_STATS["probed"] += 1
@@ -3794,7 +3821,7 @@ def _try_native_spatial_kernel(
         sign,
         off,
         n_orig,
-        outer_deadline,
+        _setup_deadline,
         source=source,
         nlp_options=nlp_options,
         stop_at=_seed_stop_at,
@@ -3823,11 +3850,11 @@ def _try_native_spatial_kernel(
 
         def _cutoff_spec(_slack: float) -> Optional[dict]:
             _box = _kernel_cutoff_obbt_box(
-                model, _lb0, _ub0, float(initial_incumbent) + off + _slack, outer_deadline
+                model, _lb0, _ub0, float(initial_incumbent) + off + _slack, _setup_deadline
             )
             if _box is None:
                 return None
-            _s = build_spatial_kernel_spec(model, bounds=_box, deadline=outer_deadline)
+            _s = build_spatial_kernel_spec(model, bounds=_box, deadline=_setup_deadline)
             if _s is not None:
                 for _k in [k for k in _s if k.startswith("meta_")]:
                     _s.pop(_k)
@@ -3841,7 +3868,7 @@ def _try_native_spatial_kernel(
         if (
             _spec_cut is not None
             and _kernel_cutoff_slack_enabled()
-            and _kernel_root_undecided(_spec_cut, outer_deadline)
+            and _kernel_root_undecided(_spec_cut, _setup_deadline)
         ):
             KERNEL_CUTOFF_OBBT_STATS["root_undecided"] += 1
             _spec_cut = _cutoff_spec(
@@ -3849,7 +3876,7 @@ def _try_native_spatial_kernel(
                     float(initial_incumbent), off, gap_tolerance, abs_gap_tolerance
                 )
             )
-            if _spec_cut is not None and _kernel_root_undecided(_spec_cut, outer_deadline):
+            if _spec_cut is not None and _kernel_root_undecided(_spec_cut, _setup_deadline):
                 _spec_cut = None
             KERNEL_CUTOFF_OBBT_STATS[
                 "slack_adopted" if _spec_cut is not None else "kept_root_box"
@@ -4051,7 +4078,11 @@ def _try_native_spatial_kernel(
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
-    if _tuning().native_nlp_primal:
+    # The hook's local solve needs a KKT-valid NLP backend (POUNCE or cyipopt,
+    # ``_solve_node_nlp_kkt``); with neither installed there is nothing for it to
+    # run, so the kernel searches without it instead of raising cyipopt's
+    # ImportError out of the tree (#2420: a minimal install without POUNCE).
+    if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
         solve_kwargs["primal_hook"] = _timing.as_interpreted(
             _native_kernel_primal_hook(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
@@ -4277,6 +4308,22 @@ def _try_native_spatial_kernel(
                 _model_obj,
             )
             return None
+        # #2352 on this route: the reported objective is the objective AT the reported
+        # point, on the problem the caller posed (the pre-lift ``source`` when the
+        # factorable lift ran). The kernel's value is its relaxation reading mapped to
+        # model units; it agreed with f(x) only to rounding (seeds 3 and 7 of
+        # ``test_2252``'s family: 5.6e-14 and -6.6e-14 off once #2420 sent them here).
+        # The certificate is re-tested on the final pair below.
+        if obj_val is not None and _model_obj is not None:
+            assert x_flat is not None  # set with ``obj_val`` (see the assert above)
+            if source is not None:
+                from discopt.validation.feasibility import verify_point as _vp_src
+
+                _at_obj = _vp_src(source[0], x_flat[: source[1]], with_objective=True).objective
+            else:
+                _at_obj = _model_obj
+            if _at_obj is not None and math.isfinite(float(_at_obj)):
+                obj_val = float(_at_obj)
 
     # #933: a bound-less time-limited kernel exit spends the withheld reserve on
     # the rigorous root-relaxation fallback instead of reporting no dual bound
@@ -4497,6 +4544,24 @@ def _try_native_spatial_kernel(
         _native_stats["root/status"] = str(_root_status)
     _root_internal = res.get("root_bound")
     root_bound_val: Optional[float] = None
+    # #1383: the certificate must survive the FINAL (objective, bound) pair; the
+    # objective may have moved to f(x) above (#2352).
+    from discopt.modeling.core import ObjectiveSense as _ObjSenseWS
+
+    _ws_max = model._objective is not None and model._objective.sense == _ObjSenseWS.MAXIMIZE
+    _ws_abs = _DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance)
+    native_status, gap_val, _native_certified, _ws_bound = _withhold_stale_certificate(
+        native_status,
+        obj_val,
+        bound_val,
+        gap_val,
+        native_status == "optimal" and math.isfinite(bound_val),
+        _ws_max,
+        gap_tolerance,
+        _ws_abs,
+        "native spatial kernel",
+    )
+    del _ws_bound  # downgrade-only: it never touches the bound
     root_gap_val: Optional[float] = None
     root_time_val: Optional[float] = None
     if _root_internal is not None and math.isfinite(float(_root_internal)):
@@ -4521,7 +4586,7 @@ def _try_native_spatial_kernel(
         # gap — nvs13 at ``max_nodes=5`` exited ``node_limit`` with a 66% gap and
         # used to report True here, disagreeing with every Python driver and with
         # every consumer of the flag (``_route_result_is_certified``, phase gates).
-        gap_certified=(native_status == "optimal" and math.isfinite(bound_val)),
+        gap_certified=_native_certified,
         # #1244: stated explicitly rather than left to the ``gap_certified``
         # derivation. ``bound_val`` here is either the kernel's own rigorous
         # frontier minimum (`TreeStatus` never reports a bound it did not prove)
@@ -13915,16 +13980,18 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     holds (``8 n`` bytes), half of the pair's packed warm-start basis (``(n + 5
     m) / 2``: one i8 per column and row, one u32 per row) and ~256 bytes of node,
     heap-entry and allocator overhead; ``m`` is taken as the fixed rows plus four
-    envelope rows per lifted term, which over-counts the 1-D terms. Rounded up to
-    ``9 n + 3 m + 256``. Measured on the n=150 synthetic of #2092 (523 columns):
-    ~7.2 KB per open node against this estimate's ~8.3 KB. An overestimate only
+    envelope rows per lifted term (``UniTerm``s included), which over-counts the 1-D
+    terms. Rounded up to ``9 n + 3 m + 256``. Measured on the n=150 synthetic of
+    #2092 (523 columns): ~7.2 KB per open node against this estimate's ~8.3 KB. An overestimate only
     stops the search earlier. ``None`` when there is no budget.
     """
     budget = _frontier_memory_bytes()
     if budget is None:
         return None
     n = int(spec["n_cols"])
-    m = (len(spec["fixed_row_ptr"]) - 1) + 4 * len(spec["term_kind"])
+    # UniTerms: one ``uni_ptr`` entry per term past the leading 0 (#2421).
+    n_terms = len(spec["term_kind"]) + max(len(spec.get("uni_ptr", (0,))) - 1, 0)
+    m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
 
@@ -21004,6 +21071,8 @@ def solve_model(
         presolve=presolve,
         in_tree_presolve_stride=in_tree_presolve_stride,
         kwargs=kwargs,
+        nlp_solver=nlp_solver,
+        pounce_options=pounce_options,
     )
     _native_bypass = _native_kernel_bypass_reasons(
         mccormick_bounds=mccormick_bounds,
@@ -35337,6 +35406,36 @@ def _affine_constraint_rows(
     return affine_constraint_rows(model, n_orig)
 
 
+_ROW_MATCH_RTOL = 1e-9
+_ROW_MATCH_ATOL = 1e-12
+
+
+def _row_match_close(a: np.ndarray, b: np.ndarray) -> bool:
+    """``np.allclose(a, b, rtol=1e-9, atol=1e-12)`` without its per-call overhead.
+
+    The same test (``|a - b| <= atol + rtol * |b|`` elementwise, float64) on
+    equal-shaped all-finite arrays; anything else (a shape mismatch, an infinity or
+    a NaN, whose rules ``allclose`` handles specially) goes to ``np.allclose`` itself,
+    so the answer is always ``allclose``'s. Row matching made ~178k such calls on a
+    20k-row LP (7.3 s, most of it ``allclose`` set-up).
+    """
+    if a.shape == b.shape and bool(np.isfinite(a).all()) and bool(np.isfinite(b).all()):
+        return _row_match_close_finite(a, b)
+    return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
+def _row_match_close_finite(a: np.ndarray, b: np.ndarray) -> bool:
+    """:func:`_row_match_close` on equal-shaped arrays the caller has checked finite."""
+    return bool((np.abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * np.abs(b)).all())
+
+
+def _row_match_close_scalar(a: float, b: float) -> bool:
+    """:func:`_row_match_close` on two floats (``np.allclose`` of 0-d arrays)."""
+    if math.isfinite(a) and math.isfinite(b):
+        return abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * abs(b)
+    return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
 def _matched_row_constraint_duals(
     model: Model,
     *,
@@ -35431,8 +35530,17 @@ def _matched_row_constraint_duals(
     if J.shape != (m_ev, n_orig) or g0.size != m_ev or np.isnan(cl).any():
         return None
 
+    _close_s = _row_match_close_scalar
+    # Every matrix entry compared below is finite (checked once here), so the
+    # array test is ``allclose``'s formula with no per-call finiteness check.
+    _all_finite = bool(np.isfinite(J.data).all()) and all(
+        M_ is None or bool(np.isfinite(M_.data).all()) for M_ in (A_ub_s, A_eq_s)
+    )
+
     def _close(a: np.ndarray, b: np.ndarray) -> bool:
-        return bool(np.allclose(a, b, rtol=1e-9, atol=1e-12))
+        if _all_finite and a.shape == b.shape:
+            return _row_match_close_finite(a, b)
+        return _row_match_close(a, b)
 
     def _row(M, k: int) -> tuple[tuple, np.ndarray]:
         # (support, values) of row k with explicit zeros dropped -- the dense
@@ -35511,11 +35619,11 @@ def _matched_row_constraint_duals(
                 if not _close(a, s * j_vals[k]):
                     continue
                 if is_eq:
-                    ok = cl[k] == cu[k] and _close(np.array(b), np.array(s * (cl[k] - g0[k])))
+                    ok = cl[k] == cu[k] and _close_s(b, float(s * (cl[k] - g0[k])))
                 elif s > 0:
-                    ok = np.isfinite(cu[k]) and _close(np.array(b), np.array(cu[k] - g0[k]))
+                    ok = np.isfinite(cu[k]) and _close_s(b, float(cu[k] - g0[k]))
                 else:
-                    ok = np.isfinite(cl[k]) and _close(np.array(b), np.array(-(cl[k] - g0[k])))
+                    ok = np.isfinite(cl[k]) and _close_s(b, float(-(cl[k] - g0[k])))
                 if ok:
                     hits.append((k, s))
         if len(hits) != 1:
@@ -36364,6 +36472,28 @@ def _attach_solve_report(
     target.solve_report = reports[0]
 
 
+def _lp_cold_dual_enabled() -> bool:
+    """Solve the pure-LP route's LP (``rust-lp``) by the dual simplex from HiGHS's
+    slack start (``DISCOPT_LP_STD_COLD_DUAL``; ``cold_dual_csc`` in
+    ``scaled_problem.rs``) before the cold two-phase primal, which still runs when the
+    dual answer is not certified. HiGHS solves an LP by the dual simplex by default;
+    the cold primal grinds through degenerate phase-2 pivots on LPs the dual solves
+    directly. Default ON since 2026-12-03, ``=0`` opts out, garbage is refused.
+
+    Graduation panel (50 MIPLIB LP relaxations, Rust engine, 60 s, fresh process per
+    run, interleaved): decided 47 -> 49 (+mzzv11, +neos-827175), objectives agree on
+    all 47 LPs both arms solved, wall geomean ON/OFF 0.49, total 738 -> 246 s
+    (trento1 77 -> 5.8 s, opm2-z7-s8 61 -> 6.2 s). The one loss: neos-799711, where
+    the dual needs ~63 s and OFF's cold primal returns an uncertified ``feasible``
+    point at 60 s; neither arm certifies it."""
+    v = os.environ.get("DISCOPT_LP_STD_COLD_DUAL", "1").strip().lower()
+    if v in ("1", "true", "yes", "on", ""):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"DISCOPT_LP_STD_COLD_DUAL={v!r} is not recognized")
+
+
 def _solve_lp_simplex(
     model: Model,
     t_start: float,
@@ -36386,7 +36516,7 @@ def _solve_lp_simplex(
         model,
         t_start,
         time_limit,
-        _simplex_solve_lp,
+        functools.partial(_simplex_solve_lp, cold_dual=_lp_cold_dual_enabled()),
         "simplex",
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,

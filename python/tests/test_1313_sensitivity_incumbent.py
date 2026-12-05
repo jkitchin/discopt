@@ -47,7 +47,11 @@ def test_sensitivity_uses_the_solved_incumbent():
     m, _p, _x = _double_well()
     r = m.solve()
     assert r.status == "optimal"
-    assert r.bound is not None and abs(r.objective - r.bound) < 1e-4  # certified
+    # Certified at the solver's relative gap tolerance (1e-4). Since #2420 the
+    # native kernel takes this model (exp of a lifted square) and closes at rel
+    # gap 2.9e-5 (abs 1.5e-4 on |obj| = 5), which an absolute 1e-4 misread.
+    assert r.gap_certified and r.bound is not None
+    assert r.bound <= r.objective + 1e-9 and r.gap <= 1e-4
 
     s = m.sensitivity()
 

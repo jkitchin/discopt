@@ -14,6 +14,7 @@ is 0 (the origin is feasible) — a false certificate on a default-ON path.
 Separately, odd ``p`` on a straddling box took the *concave* branch of
 ``monomial_rows``. ``x**p`` is S-shaped there, so neither hull is valid; the rows it
 emitted made the node LP INFEASIBLE, which as a node result reads as "fathomed".
+Since #2420 that case emits the two-facet S-hull of ``_emit_odd_power_hull``.
 """
 
 from __future__ import annotations

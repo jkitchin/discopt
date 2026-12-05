@@ -620,6 +620,9 @@ pub enum Univariate {
     /// `w >= +-t` are box-independent fixed rows, and the one box-dependent row is
     /// the secant (`_emit_abs_secant`), which [`univariate_form_rows`] emits alone.
     Abs,
+    /// #2420: `f(t) = tanh(t)` -- concave on `t >= 0`, convex on `t <= 0`, no
+    /// verdict on a box straddling 0 (`_curv_by_sign(False)`).
+    Tanh,
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -646,6 +649,15 @@ impl Univariate {
                 Some(Curv::Concave)
             }
             Univariate::Exp | Univariate::XLogX | Univariate::Abs => Some(Curv::Convex),
+            Univariate::Tanh => {
+                if t_lo >= 0.0 {
+                    Some(Curv::Concave)
+                } else if t_hi <= 0.0 {
+                    Some(Curv::Convex)
+                } else {
+                    None // straddles the inflection at 0
+                }
+            }
             Univariate::Sin | Univariate::Cos => {
                 if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
                     return None;
@@ -737,6 +749,7 @@ impl Univariate {
                 }
             }
             Univariate::Abs => t.abs(),
+            Univariate::Tanh => t.tanh(),
         }
     }
 
@@ -786,6 +799,11 @@ impl Univariate {
                 } else {
                     0.0
                 }
+            }
+            // `1 - tanh(t)**2` (`_UNIVARIATE_FN["tanh"]`).
+            Univariate::Tanh => {
+                let th = t.tanh();
+                1.0 - th * th
             }
         }
     }
@@ -886,6 +904,7 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         Univariate::Sqrt | Univariate::Exp => (lo.max(0.0), hi),
         Univariate::ScaledExp(c) if c > 0.0 => (lo.max(0.0), hi),
         Univariate::ScaledExp(_) => (lo, hi.min(0.0)),
+        Univariate::Tanh => (lo.max(-1.0), hi.min(1.0)),
         _ => (lo, hi),
     }
 }
@@ -1043,6 +1062,61 @@ pub fn univariate_rows(
     let ta = coeff * x_lo + cst;
     let tb = coeff * x_hi + cst;
     let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+    let rows = univariate_rows_t(t_lo, t_hi, cst, atom, is_guarded(atom))?;
+    let vacuous = EnvRow {
+        cols: [x, w, 0],
+        coeffs: [0.0, 0.0, 0.0],
+        nnz: 0,
+        rhs: 0.0,
+    };
+    let guarded = is_guarded(atom);
+    Some(rows.map(|r| match r {
+        None => vacuous,
+        Some(r) => {
+            let row = EnvRow {
+                cols: [x, w, 0],
+                coeffs: [r.dt * coeff, r.cw, 0.0],
+                nnz: 2,
+                rhs: r.rhs,
+            };
+            if !guarded || (py_finite(row.rhs) && row.coeffs[..2].iter().all(|&c| py_finite(c))) {
+                row
+            } else {
+                vacuous
+            }
+        }
+    }))
+}
+
+/// One `_emit_1d` row in `t`-space: `dt * t + cw * w <= rhs`, before `t` is
+/// expanded over the argument's columns. `rhs` already carries the #956 guard and
+/// the argument's constant.
+#[derive(Clone, Copy, Debug)]
+struct TRow {
+    dt: f64,
+    cw: f64,
+    rhs: f64,
+}
+
+/// `Sqrt` rows pass through unguarded (as validated); every other atom mirrors
+/// `_Builder.add_row`'s drop of a non-finite or `>= _BIG` coefficient / rhs.
+#[inline]
+fn is_guarded(atom: Univariate) -> bool {
+    !matches!(atom, Univariate::Sqrt)
+}
+
+/// The `t`-space core of [`univariate_rows`] / [`univariate_form_rows`]: the four
+/// `_emit_1d` rows of `w = atom(t)` over `t in [t_lo, t_hi]`, `t = form + cst`.
+/// A `None` slot is a tangent `_tangent_row` does not emit (`f`/`f'` at its point
+/// fails `_finite`; guarded atoms only). `None` overall mirrors `tight = False`.
+#[inline]
+fn univariate_rows_t(
+    t_lo: f64,
+    t_hi: f64,
+    cst: f64,
+    atom: Univariate,
+    guarded: bool,
+) -> Option<[Option<TRow>; 4]> {
     let width = t_hi - t_lo;
     if !t_lo.is_finite() || !t_hi.is_finite() || width < MIN_WIDTH {
         return None;
@@ -1055,11 +1129,10 @@ pub fn univariate_rows(
     // `_emit_1d` declines unless `_finite(lo, hi)` and `_finite(flo, fhi)`, where
     // `_finite` is `isfinite and |v| < _BIG (1e19)`. A power's endpoint value is
     // the one quantity here that reaches that range on a box the kernel visits
-    // (`1/t` with `t_lo = 1e-20`), so `Pow` mirrors the full rule. `Sqrt` keeps the
-    // plain finiteness test it was validated with (#2142 leaves that path as-is).
-    if matches!(atom, Univariate::Pow(_))
-        && !(py_finite(t_lo) && py_finite(t_hi) && py_finite(flo) && py_finite(fhi))
-    {
+    // (`1/t` with `t_lo = 1e-20`), so `Pow` mirrors the full rule, as do the #2420
+    // atoms (`exp(t)` reaches it at `t ~ 43.7`). `Sqrt` keeps the plain finiteness
+    // test it was validated with (#2142 leaves that path as-is).
+    if guarded && !(py_finite(t_lo) && py_finite(t_hi) && py_finite(flo) && py_finite(fhi)) {
         return None;
     }
     let slope = (fhi - flo) / width;
@@ -1069,45 +1142,29 @@ pub fn univariate_rows(
         Curv::Convex => 1.0,
         Curv::Concave => -1.0,
     };
-    // #2142 (`Pow` only): `_Builder.add_row` drops a row whose rhs or coefficient
-    // is non-finite or reaches `_BIG`, and `_tangent_row` emits nothing when
-    // `f`/`f'` at the tangent point fails `_finite`. Mirror both with a VACUOUS row
-    // (`0 <= 0`, no columns): the term keeps its 4 slots and the LP is the one the
-    // cold build solves. `Sqrt` rows pass through unguarded, as before.
-    let vacuous = EnvRow {
-        cols: [x, w, 0],
-        coeffs: [0.0, 0.0, 0.0],
-        nnz: 0,
-        rhs: 0.0,
-    };
-    let guarded = matches!(atom, Univariate::Pow(_));
-    let guard = |r: EnvRow| -> EnvRow {
-        if !guarded || (py_finite(r.rhs) && r.coeffs[..r.nnz].iter().all(|&c| py_finite(c))) {
-            r
-        } else {
-            vacuous
-        }
-    };
     // #956: same outward guard as the other generators, in `t`-space — `f` is
-    // monotone on the box (all covered atoms are), so `|w| <= max(|flo|, |fhi|)`.
-    let row = |cx: f64, cw: f64, rhs: f64, d: f64| EnvRow {
-        cols: [x, w, 0],
-        coeffs: [cx, cw, 0.0],
-        nnz: 2,
+    // monotone or single-curvature on the box, so `|w| <= max(|flo|, |fhi|)`
+    // bounds the magnitudes the guard is sized by (as in Python).
+    let row = |dt: f64, cw: f64, rhs: f64, d: f64| TRow {
+        dt,
+        cw,
         rhs: relaxed_rhs(rhs, envelope_1d_slack(d, t_lo, t_hi, flo, fhi, cst, rhs)),
     };
     // secant: sign*w <= sign*(flo + slope*(t - t_lo)); intercept a = flo - slope*t_lo.
     let a = flo - slope * t_lo;
-    let secant = guard(row(-s * slope * coeff, s, s * (a + slope * cst), slope));
+    let secant = Some(row(-s * slope, s, s * (a + slope * cst), slope));
     // tangent at t0: sign*w >= sign*(f(t0) + f'(t0)*(t - t0)).
+    // #2142: `_tangent_row` emits nothing when `f`/`f'` at the tangent point fails
+    // `_finite`; the callers turn that slot into a VACUOUS row (`0 <= 0`), so the
+    // term keeps its 4 slots. `Sqrt` rows pass through unguarded, as before.
     let tangent = |t0: f64| {
         let g = atom.f(t0);
         let gp = atom.fp(t0);
         if guarded && !(py_finite(g) && py_finite(gp)) {
-            return vacuous;
+            return None;
         }
         let intercept = g - gp * t0;
-        guard(row(s * gp * coeff, -s, -s * intercept - s * gp * cst, gp))
+        Some(row(s * gp, -s, -s * intercept - s * gp * cst, gp))
     };
     Some([secant, tangent(t_lo), tangent(mid), tangent(t_hi)])
 }
@@ -1185,6 +1242,14 @@ pub fn affine_pow_aux_bounds(coeff: f64, cst: f64, x_lo: f64, x_hi: f64, p: f64)
     let ta = coeff * x_lo + cst;
     let tb = coeff * x_hi + cst;
     let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+    pow_aux_bounds_t(t_lo, t_hi, p)
+}
+
+/// The `t`-space core of [`affine_pow_aux_bounds`]: the outward-widened interval
+/// power of `[t_lo, t_hi]` (`t_lo <= t_hi`), `(-inf, inf)` when it is not finite
+/// or a negative power's box holds the pole.
+#[inline]
+pub fn pow_aux_bounds_t(t_lo: f64, t_hi: f64, p: f64) -> (f64, f64) {
     if !t_lo.is_finite() || !t_hi.is_finite() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
@@ -1392,6 +1457,77 @@ pub fn affine_square_aux_bounds(coeff: f64, cst: f64, li: f64, ui: f64) -> (f64,
     square_aux_bounds(t_lo, t_hi)
 }
 
+/// Auxiliary-variable bounds for `w = (const + sum coeffs[k]*x[cols[k]])^2` over the
+/// node box: [`square_aux_bounds`] of the form's [`linform_interval`].
+#[inline]
+pub fn linform_square_aux_bounds(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    box_lo: &[f64],
+    box_hi: &[f64],
+) -> (f64, f64) {
+    let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    square_aux_bounds(t_lo, t_hi)
+}
+
+/// The 4 envelope rows of `w = t^2` with `t = const + sum coeffs[k]*x[cols[k]]` an
+/// affine form over several columns (`(x0 - x2)^2`), over the node box. Mirrors
+/// `uniform_relax._emit_1d` for a convex `p = 2` power: the secant over
+/// `[t_lo, t_hi]` (the form's [`linform_interval`]) and the tangents at `t_lo`, the
+/// midpoint and `t_hi`, each a `t`-space row `ct*t + cw*w <= r` mapped onto the
+/// form's columns (`ct*coeffs[k]` on `cols[k]`, rhs `r - ct*const`). This is
+/// [`affine_square_rows`] with a form in place of one column, and uses its secant
+/// slope `t_lo + t_hi`, the closed form of the build's `(f_hi - f_lo)/width`.
+///
+/// Like `_emit_1d`, nothing is emitted on a base box narrower than [`MIN_WIDTH`] or
+/// with a non-finite end (the aux bounds then carry `w`), and like
+/// `_Builder.add_row`, a row whose rhs or a coefficient fails [`py_finite`] is
+/// dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn linform_square_rows(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    box_lo: &[f64],
+    box_hi: &[f64],
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
+    let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    if !(py_finite(t_lo) && py_finite(t_hi)) || t_hi - t_lo < MIN_WIDTH {
+        return;
+    }
+    let mid = 0.5 * (t_lo + t_hi);
+    let slope = t_hi + t_lo;
+    let (f_lo, f_hi) = (t_lo * t_lo, t_hi * t_hi);
+    let a = f_lo - slope * t_lo;
+    // (ct, cw, t-space rhs, derivative for the #956 guard), in `_emit_1d`'s order.
+    let specs = [
+        (-slope, 1.0, a, slope),
+        // Tangent at t0: -w + 2*t0*t <= t0^2 (`-intercept` of `t0^2 + 2*t0*(t - t0)`).
+        (2.0 * t_lo, -1.0, f_lo, 2.0 * t_lo),
+        (2.0 * mid, -1.0, mid * mid, 2.0 * mid),
+        (2.0 * t_hi, -1.0, f_hi, 2.0 * t_hi),
+    ];
+    for (ct, cw, r, d) in specs {
+        let mut rc: Vec<usize> = Vec::with_capacity(cols.len() + 1);
+        let mut rv: Vec<f64> = Vec::with_capacity(cols.len() + 1);
+        rc.push(w);
+        rv.push(cw);
+        for (k, &c) in coeffs.iter().enumerate() {
+            rc.push(cols[k]);
+            rv.push(ct * c);
+        }
+        let rhs = r - ct * cst;
+        let rhs = relaxed_rhs(rhs, envelope_1d_slack(d, t_lo, t_hi, f_lo, f_hi, cst, rhs));
+        if !py_finite(rhs) || rv.iter().any(|&v| !py_finite(v)) {
+            continue;
+        }
+        out.push((rc, rv, rhs));
+    }
+}
+
 /// Interval `[lo, hi]` of the linear form `const + sum(coeffs[k]*x[cols[k]])` over the
 /// node box `(box_lo, box_hi)` — the standard interval enclosure (a positive coeff
 /// takes the low/high endpoint, a negative coeff flips them).
@@ -1416,6 +1552,34 @@ pub fn linform_interval(
         }
     }
     (lo, hi)
+}
+
+/// #2420: [`linform_interval`] rounded OUTWARD, for the univariate atoms of an
+/// affine form. Every product and sum in the plain evaluation errs by at most half
+/// an ulp of a value bounded by `S = |cst| + sum |a_k| max(|lo_k|, |hi_k|)`, so
+/// `2 (n + 1) eps S` plus one ulp step covers the accumulated rounding. This is the
+/// kernel's counterpart of `_Builder.bounds`, whose interval evaluation also rounds
+/// outward: a curvature verdict or an aux enclosure read off an inward-rounded
+/// range could miss an inflection or an endpoint by an ulp. Non-finite in, as is.
+pub fn linform_interval_outward(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    box_lo: &[f64],
+    box_hi: &[f64],
+) -> (f64, f64) {
+    use crate::presolve::directed::{next_down, next_up};
+    let (lo, hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return (lo, hi);
+    }
+    let mut mag = cst.abs();
+    for (k, &c) in coeffs.iter().enumerate() {
+        let j = cols[k];
+        mag += c.abs() * box_lo[j].abs().max(box_hi[j].abs());
+    }
+    let slack = 2.0 * (coeffs.len() as f64 + 1.0) * f64::EPSILON * mag;
+    (next_down(lo - slack), next_up(hi + slack))
 }
 
 /// The (up to) 4 McCormick rows for `w = A * B`, where `A` and `B` are affine forms
@@ -1545,6 +1709,103 @@ pub fn bilinear_linform_aux_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lsq_residual(row: &(Vec<usize>, Vec<f64>, f64), x: &[f64]) -> f64 {
+        row.0
+            .iter()
+            .zip(&row.1)
+            .map(|(&j, &v)| v * x[j])
+            .sum::<f64>()
+            - row.2
+    }
+
+    /// A one-column form gives exactly `affine_square_rows`' rows (same order, same
+    /// coefficients and rhs): the multi-column rows are that envelope, generalised.
+    #[test]
+    fn linform_square_rows_match_affine_square_rows_on_one_column() {
+        let (lo, hi) = (vec![-1.5, 0.0], vec![2.5, 0.0]);
+        for &(coeff, cst) in &[(1.0, 0.0), (-2.0, 0.75), (0.5, -3.0)] {
+            let mut got = Vec::new();
+            linform_square_rows(&[0], &[coeff], cst, 1, &lo, &hi, &mut got);
+            let want = affine_square_rows(0, 1, coeff, cst, lo[0], hi[0]);
+            assert_eq!(got.len(), 4);
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert_eq!(g.0, vec![1, 0]);
+                assert_eq!(g.1[0], w.coeffs[1]);
+                assert!((g.1[1] - w.coeffs[0]).abs() <= 1e-15 * w.coeffs[0].abs().max(1.0));
+                assert!(
+                    (g.2 - w.rhs).abs() <= 1e-12 * w.rhs.abs().max(1.0),
+                    "{g:?} {w:?}"
+                );
+            }
+        }
+    }
+
+    /// Every row holds at every grid point of the box with `w = (x0 - 2*x2 + 1)^2`
+    /// (soundness), the secant is tight at the form's interval ends, and the aux
+    /// bounds contain the square's range. Counts its checks (CLAUDE.md §6).
+    #[test]
+    fn linform_square_rows_are_valid_on_a_grid() {
+        let (cols, coeffs, cst) = ([0usize, 2], [1.0, -2.0], 1.0);
+        let lo = vec![-1.0, 0.0, 0.5, 0.0];
+        let hi = vec![3.0, 0.0, 2.0, 0.0];
+        let mut rows = Vec::new();
+        linform_square_rows(&cols, &coeffs, cst, 3, &lo, &hi, &mut rows);
+        assert_eq!(rows.len(), 4);
+        let (wlo, whi) = linform_square_aux_bounds(&cols, &coeffs, cst, &lo, &hi);
+        let mut checks = 0usize;
+        for a in 0..=40 {
+            for b in 0..=40 {
+                let x0 = lo[0] + (hi[0] - lo[0]) * a as f64 / 40.0;
+                let x2 = lo[2] + (hi[2] - lo[2]) * b as f64 / 40.0;
+                let t = x0 - 2.0 * x2 + 1.0;
+                let x = [x0, 0.0, x2, t * t];
+                for r in &rows {
+                    assert!(lsq_residual(r, &x) <= 1e-9, "{r:?} violated at {x:?}");
+                    checks += 1;
+                }
+                assert!(wlo <= t * t && t * t <= whi);
+            }
+        }
+        assert!(checks > 6000, "{checks}");
+        // t ranges over [-4, 3]: the secant is tight at both ends.
+        let secant = &rows[0];
+        for (x0, x2) in [(-1.0, 2.0), (3.0, 0.5)] {
+            let t: f64 = x0 - 2.0 * x2 + 1.0;
+            let x = [x0, 0.0, x2, t * t];
+            assert!(lsq_residual(secant, &x).abs() <= 1e-9);
+        }
+    }
+
+    /// A zero-width or unbounded form emits no rows (`_emit_1d`'s `_MIN_WIDTH`
+    /// skip); `w` is then carried by its aux bounds alone.
+    #[test]
+    fn linform_square_rows_skip_degenerate_and_unbounded_forms() {
+        let mut rows = Vec::new();
+        linform_square_rows(
+            &[0, 1],
+            &[1.0, -1.0],
+            0.0,
+            2,
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &mut rows,
+        );
+        assert!(rows.is_empty());
+        linform_square_rows(
+            &[0, 1],
+            &[1.0, -1.0],
+            0.0,
+            2,
+            &[0.0, 0.0, 0.0],
+            &[f64::INFINITY, 1.0, 0.0],
+            &mut rows,
+        );
+        assert!(rows.is_empty());
+        let (wlo, whi) =
+            linform_square_aux_bounds(&[0, 1], &[1.0, -1.0], 0.0, &[0.0; 3], &[0.0; 3]);
+        assert!(wlo <= 0.0 && 0.0 <= whi && whi < 1e-9);
+    }
 
     fn sat(row: &EnvRow, x: &[f64], tol: f64) -> bool {
         row.residual(x) <= tol
@@ -1741,6 +2002,409 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- #2420: the kind-5 atoms vs the Python `_emit_1d` reference. ----------
+    //
+    // Each fixture is the row block `build_uniform_relaxation(skip_separable_floor,
+    // skip_convex_lift)` emits for `w == f(coeff*x + cst)` on the stated box,
+    // printed with `repr` (guard included); order secant, tangent @ t_lo, @ mid,
+    // @ t_hi. Coefficients `(x, w)`. Checked to 1e-12 relative: the libm `exp`/
+    // `ln`/`tanh` may differ from numpy's in the last bit.
+
+    /// The form path widens the argument interval outward before taking the image,
+    /// so its aux enclosure holds the Python one and exceeds it only by rounding.
+    fn assert_aux_encloses(got: (f64, f64), expect: (f64, f64)) {
+        let tol = |v: f64| 1e-13 * (1.0 + v.abs());
+        assert!(
+            got.0 <= expect.0 && got.0 >= expect.0 - tol(expect.0),
+            "aux lo {} vs {}",
+            got.0,
+            expect.0
+        );
+        assert!(
+            got.1 >= expect.1 && got.1 <= expect.1 + tol(expect.1),
+            "aux hi {} vs {}",
+            got.1,
+            expect.1
+        );
+    }
+
+    /// Aux enclosure of `atom(t)` over a form's box, `None` when both ends are
+    /// open (the atom undefined on part of the box). Adapts #2420's form tests to
+    /// [`univariate_t_aux_bounds`] (the merge kept #2421's API).
+    fn univariate_form_aux_bounds(
+        atom: Univariate,
+        cols: &[usize],
+        coeffs: &[f64],
+        cst: f64,
+        lo: &[f64],
+        hi: &[f64],
+    ) -> Option<(f64, f64)> {
+        let (t_lo, t_hi) = affine_form_interval(cols, coeffs, cst, lo, hi);
+        let (a, b) = univariate_t_aux_bounds(t_lo, t_hi, atom);
+        (a.is_finite() || b.is_finite()).then_some((a, b))
+    }
+
+    /// [`univariate_form_rows`] over a box of the form's columns, its non-vacuous
+    /// rows only (#2420's form tests read the rows a box emits).
+    #[allow(clippy::too_many_arguments)]
+    fn form_rows_box(
+        cols: &[usize],
+        coeffs: &[f64],
+        cst: f64,
+        w: usize,
+        lo: &[f64],
+        hi: &[f64],
+        atom: Univariate,
+        out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+    ) {
+        let (t_lo, t_hi) = affine_form_interval(cols, coeffs, cst, lo, hi);
+        let mut all = Vec::new();
+        univariate_form_rows(cols, coeffs, cst, w, t_lo, t_hi, atom, &mut all);
+        // Rows sorted by column (#2421 emits `w` first, #2420 last).
+        out.extend(
+            all.into_iter()
+                .filter(|(c, _, _)| !c.is_empty())
+                .map(|(c, v, r)| {
+                    let mut z: Vec<(usize, f64)> = c.into_iter().zip(v).collect();
+                    z.sort_by_key(|&(j, _)| j);
+                    let (c, v): (Vec<usize>, Vec<f64>) = z.into_iter().unzip();
+                    (c, v, r)
+                }),
+        );
+    }
+
+    /// Single-column aux enclosure through the form API.
+    fn aux1(atom: Univariate, coeff: f64, cst: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+        univariate_form_aux_bounds(atom, &[0], &[coeff], cst, &[lo], &[hi])
+    }
+
+    /// The form rows of a one-column form are the single-column rows (vacuous
+    /// slots omitted), to rounding.
+    #[test]
+    fn form_rows_of_one_column_are_the_univariate_rows() {
+        let cases = [
+            (Univariate::Exp, 2.0, 1.0, 0.0, 1.0),
+            (Univariate::Log, -1.5, 9.0, 0.5, 3.0),
+            (Univariate::XLogX, 1.0, 0.0, 0.0, 1.0),
+            (Univariate::Tanh, 0.5, -2.0, -6.0, 3.0),
+            (Univariate::Exp, 1.0, 0.0, 0.0, 50.0),
+        ];
+        let mut n = 0;
+        for (atom, c, k, lo, hi) in cases {
+            let mut out = Vec::new();
+            form_rows_box(&[0], &[c], k, 1, &[lo], &[hi], atom, &mut out);
+            let single: Vec<EnvRow> = univariate_rows(0, 1, c, k, lo, hi, atom)
+                .map(|r| r.into_iter().filter(|r| r.nnz > 0).collect())
+                .unwrap_or_default();
+            assert_eq!(out.len(), single.len(), "{atom:?}");
+            // The form path relaxes over the OUTWARD-rounded argument interval, so
+            // its rows agree with the single-column rows to rounding, not bits.
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs()));
+            for (f, r) in out.iter().zip(single.iter()) {
+                assert_eq!(f.0, vec![0, 1]);
+                assert!(
+                    close(f.1[0], r.coeffs[0]),
+                    "{atom:?} {} vs {}",
+                    f.1[0],
+                    r.coeffs[0]
+                );
+                assert!(close(f.1[1], r.coeffs[1]), "{atom:?}");
+                assert!(close(f.2, r.rhs), "{atom:?} rhs {} vs {}", f.2, r.rhs);
+                n += 1;
+            }
+        }
+        assert!(n >= 12, "compared only {n} rows");
+    }
+
+    /// `log(x0 + 2 x1)` and `xlogx(3 - x0 + x1)`: every form row holds at points of
+    /// the graph over a 2-D grid, and the aux enclosure contains every value.
+    #[test]
+    fn form_rows_hold_on_a_two_column_grid() {
+        let cases = [
+            (Univariate::Log, [1.0, 2.0], 0.0, [0.5, 0.1], [2.0, 3.0]),
+            (Univariate::XLogX, [-1.0, 1.0], 3.0, [0.0, 0.0], [2.0, 4.0]),
+            (Univariate::Exp, [0.5, -0.25], 1.0, [-3.0, -2.0], [4.0, 6.0]),
+            (Univariate::Tanh, [1.0, 1.0], 0.0, [0.1, 0.2], [1.5, 2.5]),
+        ];
+        let mut n_checked = 0;
+        for (atom, a, k, lo, hi) in cases {
+            let mut out = Vec::new();
+            form_rows_box(&[0, 1], &a, k, 2, &lo, &hi, atom, &mut out);
+            assert_eq!(out.len(), 4, "{atom:?} emitted {} rows", out.len());
+            let (alo, ahi) = univariate_form_aux_bounds(atom, &[0, 1], &a, k, &lo, &hi).unwrap();
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let x0 = lo[0] + (hi[0] - lo[0]) * (i as f64) / 40.0;
+                    let x1 = lo[1] + (hi[1] - lo[1]) * (j as f64) / 40.0;
+                    let wv = atom.f(k + a[0] * x0 + a[1] * x1);
+                    let pt = [x0, x1, wv];
+                    for (rc, rv, rhs) in &out {
+                        let lhs: f64 = rc.iter().zip(rv).map(|(&c, &v)| v * pt[c]).sum();
+                        assert!(lhs <= *rhs, "{atom:?} cuts ({x0}, {x1}): {lhs} > {rhs}");
+                        n_checked += 1;
+                    }
+                    assert!(alo <= wv && wv <= ahi, "{atom:?} aux misses {wv}");
+                }
+            }
+        }
+        assert!(n_checked > 20_000, "checked only {n_checked}");
+    }
+
+    #[test]
+    fn exp_affine_matches_emit_1d_reference() {
+        let rows = univariate_rows(0, 1, 2.0, 1.0, 0.0, 1.0, Univariate::Exp).unwrap();
+        assert_row_rel(&rows[0], &[-17.367255094728634, 1.0], 2.7182818284592507);
+        assert_row_rel(&rows[1], &[5.43656365691809, -1.0], -2.718281828458926);
+        assert_row_rel(
+            &rows[2],
+            &[14.778112197861306, -1.0],
+            1.7991567815624276e-13,
+        );
+        assert_row_rel(&rows[3], &[40.17107384637537, -1.0], 20.085536923188137);
+        assert_aux_encloses(
+            aux1(Univariate::Exp, 2.0, 1.0, 0.0, 1.0).unwrap(),
+            (2.7182818284590446, 20.08553692318769),
+        );
+    }
+
+    #[test]
+    fn log_affine_matches_emit_1d_reference() {
+        let rows = univariate_rows(0, 1, 2.0, 1.0, 1.0, 4.0, Univariate::Log).unwrap();
+        assert_row_rel(&rows[0], &[0.3662040962227031, -1.0], -0.7324081924453897);
+        assert_row_rel(&rows[1], &[-0.6666666666666667, 1.0], 0.43194562200146414);
+        assert_row_rel(&rows[2], &[-0.33333333333333326, 1.0], 0.9584261358947391);
+        assert_row_rel(&rows[3], &[-0.22222222222222213, 1.0], 1.3083356884473472);
+        assert_aux_encloses(
+            aux1(Univariate::Log, 2.0, 1.0, 1.0, 4.0).unwrap(),
+            (1.0986122886681093, 2.19722457733622),
+        );
+    }
+
+    #[test]
+    fn xlogx_matches_emit_1d_reference() {
+        // `dm.xlogx(x)`, x in [0.1, 2]: the box holds the minimum at 1/e.
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.1, 2.0, Univariate::XLogX).unwrap();
+        assert_row_rel(&rows[0], &[-0.8508173002206817, 1.0], -0.3153402393214606);
+        assert_row_rel(&rows[1], &[-1.3025850929940455, -1.0], 0.10000000000001454);
+        assert_row_rel(&rows[2], &[1.0487901641694322, -1.0], 1.0500000000000165);
+        assert_row_rel(&rows[3], &[1.6931471805599454, -1.0], 2.000000000000024);
+        assert_aux_encloses(
+            aux1(Univariate::XLogX, 1.0, 0.0, 0.1, 2.0).unwrap(),
+            (-0.3678794411714427, 1.3862943611198921),
+        );
+    }
+
+    #[test]
+    fn tanh_both_signs_match_emit_1d_reference() {
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.5, 2.0, Univariate::Tanh).unwrap();
+        assert_row_rel(&rows[0], &[0.3346069485438714, -1.0], -0.2948136829880672);
+        assert_row_rel(&rows[1], &[-0.7864477329659274, 1.0], 0.06889329077705529);
+        assert_row_rel(&rows[2], &[-0.28041486618043265, 1.0], 0.4977650572319792);
+        assert_row_rel(&rows[3], &[-0.07065082485316443, 1.0], 0.8227259303694949);
+        let rows = univariate_rows(0, 1, 2.0, 0.0, -1.0, -0.25, Univariate::Tanh).unwrap();
+        assert_row_rel(&rows[0], &[-0.6692138970877427, 1.0], -0.29481368298806715);
+        assert_row_rel(&rows[1], &[0.1413016497063284, -1.0], 0.8227259303694954);
+        assert_row_rel(&rows[2], &[0.5608297323608649, -1.0], 0.4977650572319795);
+        assert_row_rel(&rows[3], &[1.572895465931855, -1.0], 0.06889329077705529);
+        assert_aux_encloses(
+            aux1(Univariate::Tanh, 2.0, 0.0, -1.0, -0.25).unwrap(),
+            (-0.964027580075818, -0.46211715726000924),
+        );
+    }
+
+    /// sin/cos: the curvature verdict is read off the sound enclosure of `-f`
+    /// (`_curv_sin`/`_curv_cos`), the aux bound is that enclosure. Fixtures printed
+    /// from the Python build of `sin(x)` / `cos(2x + 1)`.
+    #[test]
+    fn sin_cos_match_emit_1d_reference() {
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.2, 2.5, Univariate::Sin).unwrap();
+        assert_row_rel(&rows[0], &[0.17382731013430233, -1.0], -0.1639038687681965);
+        assert_row_rel(&rows[1], &[-0.9800665778412416, 1.0], 0.002656015226823726);
+        assert_row_rel(&rows[2], &[-0.2190066870930415, 1.0], 0.6800643302510595);
+        assert_row_rel(&rows[3], &[0.8011436155469337, 1.0], 2.6013311829713093);
+        assert_aux_encloses(
+            aux1(Univariate::Sin, 1.0, 0.0, 0.2, 2.5).unwrap(),
+            (0.19866933079506122, 1.0),
+        );
+        let rows = univariate_rows(0, 1, 2.0, 1.0, 0.5, 1.4, Univariate::Cos).unwrap();
+        assert_row_rel(&rows[0], &[0.416467639296971, 1.0], -0.20791301689864963);
+        assert_row_rel(&rows[1], &[-1.8185948536513636, -1.0], -0.4931505902785194);
+        assert_row_rel(&rows[2], &[-0.47849865842796396, -1.0], 0.5163844396430336);
+        assert_row_rel(&rows[3], &[1.2237157818854392, -1.0], 2.5041698065540534);
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 3.5, 6.0, Univariate::Sin).unwrap();
+        assert_row_rel(&rows[0], &[-0.02854709179627759, 1.0], -0.45069804897658783);
+        assert_row_rel(&rows[1], &[-0.9364566872907963, -1.0], -2.9268151778281357);
+        assert_row_rel(&rows[2], &[0.03760215288797655, -1.0], 1.1779030151932728);
+        assert_row_rel(&rows[3], &[0.960170286650366, -1.0], 6.040437218101165);
+        // Straddling a zero of sin: no verdict, no rows.
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 4.0, Univariate::Sin).is_none());
+        // The enclosure holds both extrema it straddles.
+        let e = fbbt::interval_sin(&fbbt::Interval::new(-0.5, 7.0));
+        assert_eq!((e.lo, e.hi), (-1.0, 1.0));
+    }
+
+    /// Where `_emit_1d` emits nothing (no curvature verdict, a degenerate box, an
+    /// endpoint outside the domain or past `_BIG`), so does the kernel; and the
+    /// aux enclosure refuses a box the atom is undefined on.
+    #[test]
+    fn kind5_atoms_decline_where_emit_1d_does() {
+        // tanh straddling its inflection: `_curv_by_sign` abstains.
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::Tanh).is_none());
+        // log / xlogx below their domain; log at the pole.
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::Log).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 2.0, Univariate::Log).is_none());
+        assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 2.0, Univariate::XLogX).is_none());
+        // exp(50) > _BIG = 1e19: `_finite(flo, fhi)` fails.
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 50.0, Univariate::Exp).is_none());
+        // pinned box.
+        assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Exp).is_none());
+        assert!(aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).is_none());
+        assert!(aux1(Univariate::XLogX, 1.0, 0.0, -0.5, 2.0).is_none());
+        assert!(aux1(Univariate::Exp, 1.0, 0.0, f64::NEG_INFINITY, 1.0).is_none());
+    }
+
+    /// xlogx on a box starting at its closed edge 0: the secant through (0, 0)
+    /// stands and the vertical tangent at 0 is a vacuous row (`_tangent_row` drops
+    /// it, `_xlogx_prime(0) = -inf`).
+    #[test]
+    fn xlogx_vertical_tangent_at_zero_is_vacuous() {
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.0, 1.0, Univariate::XLogX).unwrap();
+        assert_eq!(rows[1].nnz, 0);
+        assert_eq!(rows[1].rhs, 0.0);
+        assert_eq!(rows[0].nnz, 2);
+        assert_eq!(rows[2].nnz, 2);
+        assert_eq!(rows[3].nnz, 2);
+    }
+
+    /// Soundness on a grid of boxes: no row cuts a point of the graph, and the aux
+    /// enclosure holds every value, for each atom over boxes of both signs, wide
+    /// and narrow, and with large magnitudes (the #956 guard's regime).
+    #[test]
+    fn kind5_hull_and_aux_contain_the_graph() {
+        let boxes: [(Univariate, f64, f64, f64, f64); 16] = [
+            (Univariate::Exp, 1.0, 0.0, -3.0, 2.0),
+            (Univariate::Exp, -0.5, 2.0, -40.0, 10.0),
+            (Univariate::Exp, 1.0, 0.0, 30.0, 43.0),
+            (Univariate::Log, 1.0, 0.0, 1e-7, 0.5),
+            (Univariate::Log, 3.0, -1.0, 1.0, 1e6),
+            (Univariate::XLogX, 1.0, 0.0, 1e-7, 0.5),
+            (Univariate::XLogX, 1.0, 0.0, 0.2, 40.0),
+            (Univariate::XLogX, -2.0, 5.0, 0.0, 2.4),
+            (Univariate::Tanh, 1.0, 0.0, 0.0, 5.0),
+            (Univariate::Tanh, 1.0, 0.0, -9.0, -1e-3),
+            (Univariate::Tanh, 0.1, 3.0, -20.0, 100.0),
+            (Univariate::Tanh, 1.0, 0.0, 1e-9, 2e-9),
+            (Univariate::Sin, 1.0, 0.0, 0.1, 3.0),
+            (Univariate::Sin, -2.0, 1.0, 1.0, 2.5),
+            (Univariate::Cos, 1.0, 0.0, -1.5, 1.5),
+            (Univariate::Cos, 0.5, 100.0, -3.0, 3.0),
+        ];
+        let mut n_checked = 0;
+        for &(atom, coeff, cst, li, ui) in &boxes {
+            let rows = univariate_rows(0, 1, coeff, cst, li, ui, atom);
+            let aux = aux1(atom, coeff, cst, li, ui);
+            let n = 400;
+            for a in 0..=n {
+                let xi = li + (ui - li) * (a as f64) / (n as f64);
+                let w = atom.f(coeff * xi + cst);
+                assert!(w.is_finite(), "{atom:?} at {xi}");
+                let x = [xi, w];
+                if let Some(rows) = rows {
+                    for r in &rows {
+                        assert!(
+                            r.residual(&x) <= 0.0,
+                            "{atom:?} [{li}, {ui}] true point {xi} cut: residual {}",
+                            r.residual(&x)
+                        );
+                        n_checked += 1;
+                    }
+                }
+                let (lo, hi) = aux.expect("aux enclosure on a finite in-domain box");
+                assert!(
+                    lo <= w && w <= hi,
+                    "{atom:?} aux [{lo}, {hi}] misses {w} at {xi}"
+                );
+            }
+        }
+        assert!(n_checked > 10_000, "the grid checked only {n_checked} rows");
+    }
+
+    /// #2420 composition: every `UniTerm` power / sqrt row over a form `t = a*x +
+    /// cst` holds at every point of the box with `w = f(t)` -- including the
+    /// odd-power S-hull on boxes straddling 0, and negative powers away from the
+    /// pole. Boxes are in `x`; `a < 0` flips the form.
+    #[test]
+    fn form_power_and_sqrt_rows_contain_the_graph() {
+        let atoms = [
+            Univariate::Pow(2.0),
+            Univariate::Pow(3.0),
+            Univariate::Pow(4.0),
+            Univariate::Pow(5.0),
+            Univariate::Pow(-1.0),
+            Univariate::Pow(-2.0),
+            Univariate::Pow(-3.0),
+            Univariate::Sqrt,
+        ];
+        let forms = [(1.0, 0.0), (-2.0, 0.5), (0.5, -1.25)];
+        let boxes = [
+            (-3.0, 2.0),
+            (-0.7, 4.1),
+            (0.3, 5.0),
+            (-6.0, -0.2),
+            (1e-3, 1e3),
+        ];
+        let (mut checks, mut hull_boxes) = (0usize, 0usize);
+        for &atom in &atoms {
+            for &(a, cst) in &forms {
+                for &(lo, hi) in &boxes {
+                    let mut rows = Vec::new();
+                    form_rows_box(&[0], &[a], cst, 1, &[lo, 0.0], &[hi, 0.0], atom, &mut rows);
+                    let (ta, tb) = (a * lo + cst, a * hi + cst);
+                    if let Univariate::Pow(p) = atom {
+                        if p >= 3.0 && p % 2.0 == 1.0 && ta.min(tb) < 0.0 && 0.0 < ta.max(tb) {
+                            assert_eq!(rows.len(), 2, "{atom:?} {a} {cst} {lo} {hi}");
+                            hull_boxes += 1;
+                        }
+                    }
+                    for k in 0..=400 {
+                        let x = lo + (hi - lo) * (k as f64) / 400.0;
+                        let t = a * x + cst;
+                        let w = atom.f(t);
+                        if !w.is_finite() {
+                            continue;
+                        }
+                        for (rc, rv, rhs) in &rows {
+                            let pt = [x, w];
+                            let lhs: f64 = rc.iter().zip(rv).map(|(&c, &v)| v * pt[c]).sum();
+                            let tol = 1e-9 * (1.0 + rhs.abs() + w.abs());
+                            assert!(
+                                lhs <= rhs + tol,
+                                "{atom:?} a={a} cst={cst} [{lo},{hi}] x={x}"
+                            );
+                            checks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hull_boxes >= 6, "{hull_boxes}");
+        assert!(checks > 50_000, "{checks}");
+    }
+
+    /// #2420: the `t`-space odd hull with a constant only shifts the right-hand
+    /// side (`odd_power_hull_facets`, `(k, cw, rhs)` with `k = -sign * m`).
+    #[test]
+    fn odd_power_hull_t_with_a_constant_shifts_the_rhs_only() {
+        let (lo, hi, p) = (-1.5, 2.25, 3);
+        let [u0, o0] = odd_power_hull_facets(p, lo, hi, 0.0).unwrap();
+        let [u1, o1] = odd_power_hull_facets(p, lo, hi, 0.75).unwrap();
+        assert_eq!((u0.0, u0.1, o0.0, o0.1), (u1.0, u1.1, o1.0, o1.1));
+        // rhs = sign * (ft0 - m t0 + m cst): the constant moves it by -k * cst, up
+        // to the #956 outward guard.
+        assert!((u1.2 - u0.2 - (-u0.0) * 0.75).abs() < 1e-9);
+        assert!((o1.2 - o0.2 - (-o0.0) * 0.75).abs() < 1e-9);
     }
 
     // --- #2142: `Univariate::Pow` vs the Python `_emit_1d` reference. -----------

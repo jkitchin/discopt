@@ -240,6 +240,12 @@ pub struct BlfTerm {
     pub b_const: f64,
     /// Output (auxiliary) column `w = A * B`.
     pub w: usize,
+    /// `w = A^2`: the producer sets `A == B` and asks for the square's exact 1-D
+    /// envelope (secant + tangents at `t_lo`, mid, `t_hi` of `t = A`,
+    /// [`mccormick_patch::linform_square_rows`]) and the `[0, max]` aux range,
+    /// mirroring `uniform_relax._build_power`'s `_emit_1d` rows for the square of a
+    /// multi-column affine form. `false` is the McCormick product.
+    pub square: bool,
 }
 
 /// #2421: a univariate atom of an affine form, `w = atom(t)` with
@@ -259,9 +265,27 @@ pub struct UniTerm {
     pub w: usize,
     /// The atom.
     pub atom: mc::Univariate,
+    /// #2420 composition: when the tree picks `w` to split, split the widest
+    /// column of the argument instead (recursively, through a `UniTerm` whose
+    /// output that column is). Forward propagation carries an argument's split
+    /// to `w`; nothing carries a split of `w` back to the argument, so a tree
+    /// that keeps splitting a wide atom output (`_fr * t^6` on ex8_1_2, with
+    /// `t = 10.8 - 4.2 cos x`) narrows `w` and never `x`.
+    pub branch_through: bool,
 }
 
 impl UniTerm {
+    /// The argument `t` at the point `x`.
+    pub fn arg(&self, x: &[f64]) -> f64 {
+        self.cst
+            + self
+                .cols
+                .iter()
+                .zip(self.coeffs.iter())
+                .map(|(&c, &a)| a * x[c])
+                .sum::<f64>()
+    }
+
     /// The base form's interval over the box (outward rounded).
     pub fn t_interval(&self, lo: &[f64], hi: &[f64]) -> (f64, f64) {
         mc::affine_form_interval(&self.cols, &self.coeffs, self.cst, lo, hi)
@@ -269,14 +293,7 @@ impl UniTerm {
 
     /// `atom(t)` at the point `x`; `None` where it is not finite.
     pub fn true_value(&self, x: &[f64]) -> Option<f64> {
-        let t = self.cst
-            + self
-                .cols
-                .iter()
-                .zip(self.coeffs.iter())
-                .map(|(&c, &a)| a * x[c])
-                .sum::<f64>();
-        let v = self.atom.f(t);
+        let v = self.atom.f(self.arg(x));
         v.is_finite().then_some(v)
     }
 }
@@ -655,16 +672,20 @@ fn assemble_lp_rows(
         }
     }
     for t in &spec.blf_terms {
-        let (alo, ahi) = mc::bilinear_linform_aux_bounds(
-            &t.a_cols,
-            &t.a_coeffs,
-            t.a_const,
-            &t.b_cols,
-            &t.b_coeffs,
-            t.b_const,
-            lo,
-            hi,
-        );
+        let (alo, ahi) = if t.square {
+            mc::linform_square_aux_bounds(&t.a_cols, &t.a_coeffs, t.a_const, lo, hi)
+        } else {
+            mc::bilinear_linform_aux_bounds(
+                &t.a_cols,
+                &t.a_coeffs,
+                t.a_const,
+                &t.b_cols,
+                &t.b_coeffs,
+                t.b_const,
+                lo,
+                hi,
+            )
+        };
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -672,7 +693,6 @@ fn assemble_lp_rows(
             u[t.w] = u[t.w].min(ahi);
         }
     }
-
     for t in &spec.uni_terms {
         let (t_lo, t_hi) = t.t_interval(lo, hi);
         let (alo, ahi) = mc::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
@@ -693,8 +713,12 @@ fn assemble_lp_rows(
     }
 
     // Rows: fixed rows, then per-term envelope rows (fixed-width, then affine-form).
-    let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> =
-        Vec::with_capacity(spec.fixed_rows.len() + spec.terms.len() * 4 + spec.blf_terms.len() * 4);
+    let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> = Vec::with_capacity(
+        spec.fixed_rows.len()
+            + spec.terms.len() * 4
+            + spec.blf_terms.len() * 4
+            + spec.uni_terms.len() * 4,
+    );
     for fr in &spec.fixed_rows {
         rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
     }
@@ -702,6 +726,10 @@ fn assemble_lp_rows(
         t.push_rows(lo, hi, &mut rows);
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
+        if t.square {
+            mc::linform_square_rows(&t.a_cols, &t.a_coeffs, t.a_const, t.w, lo, hi, &mut rows);
+            continue;
+        }
         mc::bilinear_linform_rows(
             &t.a_cols,
             &t.a_coeffs,
@@ -1388,6 +1416,7 @@ mod tests {
                 b_coeffs: vec![1.0],
                 b_const: 0.0,
                 w: 2,
+                square: false,
             }],
             obbt_candidates: vec![0, 1],
         };
@@ -1791,6 +1820,7 @@ mod tests {
                 b_coeffs: vec![1e-3],
                 b_const: 0.0,
                 w: 4,
+                square: false,
             }],
             norm_terms: vec![],
             uni_terms: vec![UniTerm {
@@ -1799,6 +1829,7 @@ mod tests {
                 cst: 0.1,
                 w: 3,
                 atom: mc::Univariate::Pow(-1.0),
+                branch_through: false,
             }],
             obbt_candidates: vec![],
         }

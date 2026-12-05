@@ -330,6 +330,45 @@ def _odd_pow_hull_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_ODD_POW_HULL", default=True)
 
 
+def _linform_square_enabled() -> bool:
+    """``DISCOPT_KERNEL_LINFORM_SQUARE`` -- route the square of an affine form over
+    SEVERAL original columns (``w = (x0 - x2)**2``, a squared distance) to the
+    kernel as a square ``BlfTerm`` (``blf_square``) instead of declining the model.
+
+    Without it the build's 4 ``_emit_1d`` rows of such a square are claimed by no
+    term, so they fall to the fixed rows, differ between the probe and the real
+    box (their secant slope is ``t_lo + t_hi``), and the producer declines: the
+    kall_* packing family and ex-style squared distances stay on the Python tree.
+    The kernel regenerates the same secant + 3 tangents per box from the form's
+    interval (``mccormick_patch::linform_square_rows``). Default ON since its
+    section 5 panel (127 instances, certified 73 -> 77, none lost; counter note in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=True)
+
+
+def _uni_branch_through_enabled() -> bool:
+    """``DISCOPT_KERNEL_UNI_BRANCH_THROUGH`` -- a documented opt-out (default ON).
+
+    Sets ``uni_branch_through`` on a spec with ``UniTerm``s: a spatial split the
+    tree picks on an atom's output column moves to the widest splittable column of
+    its argument, down a chain of atoms to an original column
+    (``spatial_tree::branch_through_uni``). Every column is a valid split, so this
+    changes which boxes the tree explores, never what a node proves. Ported from
+    #2420's ``DISCOPT_KERNEL_COMPOSED_ATOMS`` (retired by the #2421 merge, which
+    keeps its ``UniTerm`` core): without it ex8_1_2 (``t = 10.8 - 4.2 cos x``,
+    ``t**-6``) kept splitting the wide power column, which nothing propagates back
+    to ``x``: bound -2.42 after 10,000 nodes, uncertified at 100,000; with it,
+    certified in 83 nodes (#2420's measurement). ``=0`` keeps the split where the
+    pick put it, for A/B.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_UNI_BRANCH_THROUGH", default=True)
+
+
 def _ratio_enabled() -> bool:
     """``DISCOPT_KERNEL_RATIO`` -- admit a model whose relaxation records a quotient
     of bare originals (``ratio_map``, ``w = x / y``). The cold build lowers it as
@@ -561,6 +600,9 @@ def _uni_root_ok(
         from discopt._relax.uniform_relax import _curv_cos, _curv_sin
 
         return (_curv_sin if atom == 7 else _curv_cos)(t_lo, t_hi) is not None
+    if atom == 11:  # tanh: concave on t >= 0, convex on t <= 0
+        # Straddling 0 has no verdict: held slots until branching, as for sin/cos.
+        return curv_hold or t_lo >= 0.0 or t_hi <= 0.0
     if atom != 0:
         return False
     if float(p).is_integer():
@@ -974,6 +1016,15 @@ def build_spatial_kernel_spec(
             allowed = set(operands) | {aux}
             rows = [int(r) for r in rows_with_col(aux) if _support_within(int(r), allowed)]
             if want is not None and len(rows) != want:
+                # A short count because the PROBE build held some of this term's rows
+                # as placeholders is decided by the probe box: say so, so the
+                # sub-box probe retry (``_subbox_probe``) gets its chance.
+                # Placeholder rows are empty, so they cannot be tied to one term; any
+                # held row in the probe build marks the decline. The retry is a
+                # full attempt with every check of its own, so this costs a build at
+                # most and never admits anything by itself.
+                if rel.shape_placeholder_rows:
+                    why.append("probe-claim")
                 return None
             return rows
 
@@ -1145,6 +1196,44 @@ def build_spatial_kernel_spec(
                 return None
             _push(2, j, -1, w, 0, coeff, cst, rows)
             _note_fixed_base(int(j), rows)
+        # Squares of a multi-column affine form: a ``BlfTerm`` with ``A == B`` and
+        # ``blf_square = 1``, whose kernel rows are the square's exact 1-D envelope
+        # (``mccormick_patch::linform_square_rows``), not McCormick. Exactly the 4
+        # ``_emit_1d`` rows, each with support inside the form's columns and ``w``; a
+        # lifted model constraint on ``w`` alone (``(x0-x2)**2 <= 4`` -> ``{w} <= 4``)
+        # would make it 5 and decline, the #861 rule the single-column path follows.
+        # Claimed before the ``_linform_uni`` loop below, which then leaves the square
+        # here (its 4 rows are already claimed).
+        blf_square: list[int] = [0] * len(blf_w)
+        _sq_tph = {
+            int(r) for b in (rel, rel_real) for r in getattr(b, "tangent_placeholder_rows", ())
+        }
+        if _linform_square_enabled():
+            for w, form, cst in rel.linform_square_specs:
+                if int(w) in claimed_aux:
+                    continue
+                items = sorted((int(k), float(v)) for k, v in form.items())
+                rows = _claim(int(w), tuple(k for k, _ in items), 4)
+                if rows is None:
+                    return None
+                # A square whose rows hold a dropped-tangent placeholder in either
+                # build is left to the ``_linform_uni`` loop: its ``UniTerm`` mirrors
+                # the placeholder (checked below), the square ``BlfTerm`` does not
+                # (measured: ex8_6_2's squared distances, declined otherwise).
+                if _linform_uni and _sq_tph.intersection(rows):
+                    continue
+                env_rows.update(rows)
+                claimed_aux.add(int(w))
+                blf_w.append(int(w))
+                blf_square.append(1)
+                for cols, coeffs, ptr, const in (
+                    (blf_a_cols, blf_a_coeffs, blf_a_ptr, blf_a_const),
+                    (blf_b_cols, blf_b_coeffs, blf_b_ptr, blf_b_const),
+                ):
+                    cols.extend(k for k, _ in items)
+                    coeffs.extend(v for _, v in items)
+                    ptr.append(len(cols))
+                    const.append(float(cst))
         for fname, w, var, coeff, cst in rel.univariate_atom_specs:
             if int(w) in claimed_aux or fname != "sqrt":
                 continue
@@ -1491,6 +1580,7 @@ def build_spatial_kernel_spec(
                     "uni_cols": np.asarray(uni_cols, dtype=np.int64),
                     "uni_coeffs": np.asarray(uni_coeffs, dtype=np.float64),
                     "uni_meta": np.asarray(uni_meta, dtype=np.float64),
+                    "uni_branch_through": _uni_branch_through_enabled(),
                 }
                 if _linform_uni
                 else {}
@@ -1512,6 +1602,7 @@ def build_spatial_kernel_spec(
             blf_b_cols=np.asarray(blf_b_cols, dtype=np.int64),
             blf_b_coeffs=np.asarray(blf_b_coeffs, dtype=np.float64),
             blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
+            blf_square=np.asarray(blf_square, dtype=np.int64),
             obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
             # Metadata (stripped before the kernel call): map the kernel's internal
             # minimize-convention value back to model units — model = sign*(internal+off).

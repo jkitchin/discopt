@@ -147,6 +147,43 @@ pub(super) fn refac_interval_default() -> usize {
     })
 }
 
+/// `DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`: recompute `x_B` and the reduced costs
+/// exactly only where the dual loop refactorizes (and at its other anchors: the
+/// optimality confirmation, the unstable-pivot and pivot-trouble recoveries), not
+/// also every 32 pivots in between. HiGHS recomputes the primal and dual values at
+/// each `reinvert` and nowhere else. Default **on** (graduated 2026-12-03); `0`
+/// restores the 32-pivot refresh; anything else is refused. Path-changing: the
+/// incremental values between refactorizations drift for up to `refac_interval`
+/// pivots instead of 32, so the choices made on them can differ. Optimality is
+/// still declared only on an exact recompute.
+///
+/// Measured 2026-12-03: on neos-799711's LP relaxation 1,863 refreshes at 2.6 ms,
+/// half of them the periodic ones; ON halves them (pivot loop 42.9 -> 40.7 s).
+/// Graduation panels (OFF vs ON, Rust engine): 50 MIPLIB LP relaxations, statuses
+/// and objectives agree on all 50 (within 1e-9), wall 0.999x; MIPLIB population
+/// (112 readable, 20 s) 0 violations over 224 solves, certified 15 -> 16, bounds
+/// 103 = 103; MINLP corpus (74 x 2, 20 s) 0 problems, certified 114 = 114. Cert-clean
+/// and neutral; graduated as HiGHS's own recompute schedule (bar 2's clause for a
+/// faithful reference-solver component). Read once per process.
+pub(crate) fn dual_refresh_at_refactor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR").unwrap_or_default();
+        parse_refresh_at_refactor(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_refresh_at_refactor(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR={t:?}: use 1 / unset (refresh \
+             only at refactorization) or 0 (also every 32 pivots)."
+        )),
+    }
+}
+
 /// The parse table behind [`refac_interval_default`]. Unrecognized input is
 /// refused rather than defaulted, for the reason on [`parse_stall_patience`]: an
 /// A/B arm whose value silently reads as the default makes the harness measure one
@@ -673,23 +710,33 @@ pub(super) fn sparse_solves_enabled() -> bool {
 /// `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`: clean up a cost-perturbed dual optimum with a
 /// warm primal phase 2 before the dual route (see `cost_perturbed_warm_solve`).
 /// Changes the pivot path and possibly which optimal vertex is returned, never the
-/// LP optimum or a verdict. **Default OFF** (`=1` opts in; garbage is refused).
-/// Graduated 2026-11-15 on the MILP population (bundled with
-/// `DISCOPT_MILP_ROOT_ROUND_BOUND`: 0 violations, certified 13 -> 14) and the MINLP
-/// corpus panel, then returned to OFF the same day: it costs portfol_roundlot (OA,
-/// `test_1263_recertification_gap`) its certificate -- `optimal` in 28.4 / 29.0 s
-/// with it off, `feasible` at 120 s with it on, incumbent 0.028292 -> 0.028402, two
-/// interleaved runs each -- a certification regression CLAUDE.md section 5 forbids.
-/// What would change that: find why the primal clean-up's vertex starves OA's
-/// incumbent search there, fix it, and re-panel including that instance.
+/// LP optimum or a verdict. **Default ON** since 2026-12-03 (`=0` opts out; garbage is
+/// refused). HiGHS cleans up a perturbed optimum the same way
+/// (`HEkkDual::solve`, `kSolvePhaseOptimalCleanup` -> primal).
+///
+/// Why: the dual-loop clean-up stalls in dual degeneracy on the MILP root cut loop's
+/// warm re-solves (a 22.5k-pivot zero-step run on drayage-25-32). Root time with it
+/// (20 s, Rust engine): mkc1 16.4 -> 0.37 s, drayage-25-32 18.6 -> 4.9 s,
+/// neos-827175 no bound -> certified in 11.8 s.
+///
+/// History: graduated 2026-11-15 and returned to OFF the same day because
+/// portfol_roundlot (OA, `test_1263_recertification_gap`) lost its certificate with it
+/// on. That no longer reproduces at `cc8857c` (after the HFactor port and DSE): with
+/// it on, `optimal` in 13.6 / 13.5 / 12.8 s, off 24.4 / 25.4 / 24.3 s (120 s limit,
+/// three runs each). The cause of the 2026-11-15 loss was not identified.
+/// Graduation panels (2026-12-03, `cc8857c`, 20 s, arms interleaved): MIPLIB
+/// population (112 readable of 120) 0 problems over 224 solves, certified 14 -> 15
+/// (+neos-827175, none lost), bounds better/worse 23/15, incumbents 13/18, wall
+/// geomean 0.991 (n 14); MINLP corpus (74 instances, 2 reps) 0 problems, 267
+/// incumbent checks, certified 114 = 114.
 pub(super) fn perturb_primal_cleanup_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(
         || match std::env::var("DISCOPT_LP_PERTURB_PRIMAL_CLEANUP") {
-            Err(_) => false,
+            Err(_) => true,
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" | "" => false,
+                "1" | "true" | "yes" | "on" | "" => true,
+                "0" | "false" | "no" | "off" => false,
                 other => panic!("DISCOPT_LP_PERTURB_PRIMAL_CLEANUP={other:?} is not recognized"),
             },
         },
@@ -2877,7 +2924,11 @@ impl<'a> PreparedDual<'a> {
         // Iterations since the last exact refresh; bound roundoff in the rank-1
         // updates by refreshing at least this often (still far cheaper than the
         // per-iteration full recompute it replaces).
-        const REFRESH: usize = 32;
+        let refresh = if opts.dual_refresh_at_refactor {
+            usize::MAX
+        } else {
+            32
+        };
         let mut since_refresh = 0usize;
 
         let mut updates = 0usize;
@@ -3037,6 +3088,9 @@ impl<'a> PreparedDual<'a> {
         let mut sp_out: Vec<(usize, f64)> = Vec::new();
         let mut alpha_nz: Vec<usize> = Vec::new();
         let mut rd_rows: Vec<usize> = Vec::new();
+        // The rows the leaving-row choice scans (`LeavingRows`): a superset of the
+        // primal-infeasible slots, kept up to date from the rows each pivot changes.
+        let mut rows = LeavingRows::new(m);
         for pivots in 0..stall_cap {
             let bland = stall > bland_threshold;
             // Poll the wall-clock deadline (see SimplexOptions::deadline). On a
@@ -3077,12 +3131,13 @@ impl<'a> PreparedDual<'a> {
                 return None;
             }
             // Periodic exact refresh to bound increment roundoff.
-            if since_refresh >= REFRESH {
+            if since_refresh >= refresh {
                 let _t_refresh = crate::profile::Timer::new(crate::profile::Phase::DualRefresh);
                 xb = tagged(
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 since_refresh = 0;
             }
@@ -3092,8 +3147,7 @@ impl<'a> PreparedDual<'a> {
             // optimality, and verify dual feasibility on *exact* reduced costs —
             // so a drifted increment can never return a wrong optimum.
             let t_chuzr = crate::profile::Timer::new(crate::profile::Phase::DualChuzr);
-            let chosen = select_leaving_slots(
-                m,
+            let chosen = rows.select(
                 &basis,
                 &lb_b,
                 &ub_b,
@@ -3111,6 +3165,7 @@ impl<'a> PreparedDual<'a> {
                         recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                         crate::profile::Ctr::DualExitXbSolveFail,
                     )?;
+                    rows.invalidate();
                     since_refresh = 0;
                     match select_leaving_slots(
                         m,
@@ -3407,6 +3462,7 @@ impl<'a> PreparedDual<'a> {
                         recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                         crate::profile::Ctr::DualExitXbSolveFail,
                     )?;
+                    rows.invalidate();
                     // Farkas dual ray: the leaving row's `ρ = eᵣᵀ B⁻¹`. With the ratio
                     // test finding no entering column, `ρ` (or `−ρ`) is a candidate
                     // direction along which `bᵀy` beats the box-max of `(Aᵀy)ᵀz`. But a
@@ -3547,7 +3603,7 @@ impl<'a> PreparedDual<'a> {
                 let (rows, vals) = sp.col(q);
                 sp_rhs.clear();
                 sp_rhs.extend(rows.iter().copied().zip(vals.iter().copied()));
-                if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                     crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                     return None;
                 }
@@ -3601,6 +3657,7 @@ impl<'a> PreparedDual<'a> {
                             recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                             crate::profile::Ctr::DualExitXbSolveFail,
                         )?;
+                        rows.invalidate();
                         dvec = refresh_rc!();
                         updates = 0;
                         since_refresh = 0;
@@ -3631,6 +3688,7 @@ impl<'a> PreparedDual<'a> {
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 updates = 0;
                 since_refresh = 0;
@@ -3657,7 +3715,7 @@ impl<'a> PreparedDual<'a> {
                 if sparse_solves {
                     sp_rhs.clear();
                     sp_rhs.extend(rho_nz.iter().map(|&i| (i, rho[i])));
-                    if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                         return None;
                     }
@@ -3822,14 +3880,16 @@ impl<'a> PreparedDual<'a> {
                         rd[rr] = 0.0;
                     }
                     rd_rows.clear();
-                    if lu.ftran_sparse(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitFlipFtranFail);
                         return None;
                     }
                     for &(i, v) in &sp_out {
                         xb[i] -= v;
+                        rows.touch(i);
                     }
                 } else {
+                    rows.invalidate();
                     rd.fill(0.0);
                     for &j in &flips {
                         let gap = u[j] - l[j];
@@ -3854,13 +3914,17 @@ impl<'a> PreparedDual<'a> {
             if sparse_solves {
                 for &i in &alpha_nz {
                     xb[i] -= t * alpha[i];
+                    rows.touch(i);
                 }
             } else {
                 for (xi, ai) in xb.iter_mut().zip(alpha.iter()) {
                     *xi -= t * *ai;
                 }
+                rows.invalidate();
             }
             xb[r] = v_q + t;
+            // Slot `r`'s value and bounds both change (just below).
+            rows.touch(r);
 
             stat[leaving] = if to_lower { AT_LOWER } else { AT_UPPER };
             slot_of[leaving] = -1;
@@ -3896,6 +3960,7 @@ impl<'a> PreparedDual<'a> {
                     recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                     crate::profile::Ctr::DualExitXbSolveFail,
                 )?;
+                rows.invalidate();
                 dvec = refresh_rc!();
                 since_refresh = 0;
             } else {
@@ -4328,6 +4393,124 @@ fn select_leaving(
     select_leaving_slots(m, basis, &lb, &ub, gamma, xb, tol, bland, tolerated)
 }
 
+/// The dual loop's leaving-row candidates, as HiGHS keeps them (`HEkkDualRHS`'s
+/// infeasibility list, updated from the rows a pivot changes): a list that is always a
+/// superset of the primal-infeasible slots. A pivot changes `x_B` only on the support
+/// of its solves and slot `r`, so those are the only rows that can join; a row that
+/// stops being violated is dropped on the next scan; any full recompute of `x_B`
+/// invalidates the list, and the next choice rebuilds it with one full scan.
+///
+/// [`Self::select`] makes exactly [`select_leaving_slots`]'s choice: the same
+/// candidates (the superset adds only rows that are not violated, which the scan skips
+/// too) and the same tie rule (the scan keeps the first strict maximum in slot order,
+/// i.e. the smallest slot among equal scores; Bland's minimum variable is
+/// order-free). The loop's verdict never rests on it: an empty choice still goes to the
+/// full recompute and full scan before `Optimal` is declared.
+/// Measured on neos-799711's cold dual (m = 59,218): the full scan was 131 us of the
+/// pivot against HiGHS's 6 us for its CHUZR.
+struct LeavingRows {
+    list: Vec<usize>,
+    mark: Vec<bool>,
+    valid: bool,
+}
+
+impl LeavingRows {
+    fn new(m: usize) -> Self {
+        LeavingRows {
+            list: Vec::new(),
+            mark: vec![false; m],
+            valid: false,
+        }
+    }
+
+    /// `x_B` (or a slot's bounds) changed wholesale: rebuild at the next choice.
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Slot `i`'s value or bounds changed: it may have become violated.
+    fn touch(&mut self, i: usize) {
+        if self.valid && !self.mark[i] {
+            self.mark[i] = true;
+            self.list.push(i);
+        }
+    }
+
+    fn violation(li: f64, ui: f64, xi: f64, tol: f64) -> Option<(f64, bool)> {
+        // As `select_leaving_slots`: a sentinel side (`±INF`) is no bound at all.
+        if li > -INF && xi < li - tol {
+            Some((li - xi, true))
+        } else if ui < INF && xi > ui + tol {
+            Some((xi - ui, false))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &mut self,
+        basis: &[usize],
+        lb: &[f64],
+        ub: &[f64],
+        gamma: &[f64],
+        xb: &[f64],
+        tol: f64,
+        bland: bool,
+        tolerated: Option<&[bool]>,
+    ) -> Option<(usize, bool, f64)> {
+        if !self.valid {
+            for &i in &self.list {
+                self.mark[i] = false;
+            }
+            self.list.clear();
+            for i in 0..xb.len() {
+                if Self::violation(lb[i], ub[i], xb[i], tol).is_some() {
+                    self.mark[i] = true;
+                    self.list.push(i);
+                }
+            }
+            self.valid = true;
+        }
+        let mut r: Option<usize> = None;
+        let mut best_score = 0.0f64;
+        let mut best_var = usize::MAX;
+        let mut to_lower = true;
+        let mut delta = 0.0f64;
+        let mut k = 0;
+        while k < self.list.len() {
+            let i = self.list[k];
+            let Some((v, lo)) = Self::violation(lb[i], ub[i], xb[i], tol) else {
+                // No longer violated: out of the list (order is irrelevant to the
+                // choice, see the tie rule).
+                self.mark[i] = false;
+                self.list.swap_remove(k);
+                continue;
+            };
+            k += 1;
+            let bi = basis[i];
+            if v <= NOISE_ROW_TOL && tolerated.is_some_and(|t| t.get(bi).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            let score = v * v / gamma[i];
+            let take = if bland {
+                bi < best_var
+            } else {
+                score > best_score || (score == best_score && r.is_some_and(|b| i < b))
+            };
+            if take {
+                best_score = score;
+                best_var = bi;
+                r = Some(i);
+                to_lower = lo;
+                delta = v;
+            }
+        }
+        r.map(|r| (r, to_lower, delta))
+    }
+}
+
 /// [`select_leaving`] with the basic variables' bounds by slot (`lb[i] = l[basis[i]]`,
 /// `ub[i] = u[basis[i]]`): the same values read in slot order instead of through
 /// `basis`, so the scan streams instead of gathering. Same rows, same order, same
@@ -4560,6 +4743,90 @@ fn assemble(
 
 #[cfg(test)]
 mod tests {
+
+    /// `LeavingRows` (the incremental CHUZR list) must choose exactly the row the full
+    /// `select_leaving_slots` scan chooses, under any sequence of per-slot changes
+    /// that are touched and wholesale changes that are invalidated. The second half
+    /// checks the test can fail: a change applied without its `touch` is caught.
+    #[test]
+    fn leaving_rows_matches_full_scan() {
+        let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+        let next = || {
+            let mut s = rng.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            rng.set(s);
+            s
+        };
+        let unit = || (next() % 1_000_000) as f64 / 1_000_000.0;
+        let m = 40;
+        let tol = 1e-9;
+        let mut checks = 0usize;
+        let mut caught = 0usize;
+        for trial in 0..200 {
+            let basis: Vec<usize> = (0..m).map(|i| (i * 7 + trial) % (3 * m)).collect();
+            let lb: Vec<f64> = (0..m)
+                .map(|_| if unit() < 0.2 { -INF } else { -unit() })
+                .collect();
+            let ub: Vec<f64> = (0..m)
+                .map(|_| if unit() < 0.2 { INF } else { unit() })
+                .collect();
+            let gamma: Vec<f64> = (0..m).map(|_| 0.5 + unit()).collect();
+            // Coarse values so score ties occur.
+            let mut xb: Vec<f64> = (0..m)
+                .map(|_| ((unit() * 8.0).floor() - 4.0) * 0.5)
+                .collect();
+            let tolerated: Vec<bool> = (0..3 * m).map(|_| unit() < 0.1).collect();
+            let bland = trial % 5 == 0;
+            let tol_opt = if trial % 3 == 0 {
+                Some(&tolerated[..])
+            } else {
+                None
+            };
+            let drop_touch = trial % 2 == 1;
+            let mut rows = LeavingRows::new(m);
+            let mut diverged = false;
+            for step in 0..60 {
+                if unit() < 0.05 {
+                    for v in xb.iter_mut() {
+                        *v = ((unit() * 8.0).floor() - 4.0) * 0.5;
+                    }
+                    rows.invalidate();
+                } else {
+                    for _ in 0..1 + (next() % 4) as usize {
+                        let i = (next() % m as u64) as usize;
+                        xb[i] = if unit() < 0.3 {
+                            lb[i].max(-1.0) + 1e-12
+                        } else {
+                            ((unit() * 8.0).floor() - 4.0) * 0.5
+                        };
+                        // On the sensitivity trials, the first change of step 5 is
+                        // applied without its touch.
+                        if !(drop_touch && step == 5) {
+                            rows.touch(i);
+                        }
+                    }
+                }
+                let want =
+                    select_leaving_slots(m, &basis, &lb, &ub, &gamma, &xb, tol, bland, tol_opt);
+                let got = rows.select(&basis, &lb, &ub, &gamma, &xb, tol, bland, tol_opt);
+                if drop_touch {
+                    diverged |= want != got;
+                } else {
+                    assert_eq!(want, got, "trial {trial} step {step}");
+                    checks += 1;
+                }
+            }
+            if diverged {
+                caught += 1;
+            }
+        }
+        assert!(checks > 5000, "only {checks} comparisons ran");
+        // Dropping a touch must be visible on some trials (it is not on all: the
+        // untouched slot may not be violated, or may be outscored).
+        assert!(caught > 0, "a dropped touch was never caught");
+    }
 
     /// #2236: on `min x1 s.t. x1 - x2 = 0, x1 free, x2 in [1, 2]` (optimum 1, exact dual
     /// y = 1), a dual carrying rounding noise leaves the free column's reduced cost
@@ -5033,6 +5300,16 @@ mod tests {
     /// byte-identical to the previous engine; anything unparseable must be refused
     /// rather than silently read as that default, which would make an A/B harness
     /// measure the baseline twice and report "no difference".
+    #[test]
+    fn refresh_at_refactor_parses_or_refuses() {
+        assert_eq!(parse_refresh_at_refactor(""), Ok(true), "default is on");
+        assert_eq!(parse_refresh_at_refactor("0"), Ok(false));
+        assert_eq!(parse_refresh_at_refactor(" 1 "), Ok(true));
+        for bad in ["yes", "2", "on"] {
+            assert!(parse_refresh_at_refactor(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn refac_interval_parses_or_refuses() {
         let mut checked = 0;
@@ -5749,6 +6026,10 @@ mod tests {
         // audit would never be reached on the warm arm.
         let mut no_perturb = opts();
         no_perturb.dual_cost_perturb = 0.0;
+        // And with the 32-pivot refresh, the path this fixture was captured on: with
+        // refresh-at-refactor (graduated 2026-12-03) the warm solve never forms the
+        // scaled `Optimal` the audit must refuse.
+        no_perturb.dual_refresh_at_refactor = false;
         for warm in [None, Some(&start)] {
             crate::profile::reset_totals();
             crate::profile::set_enabled(true);
@@ -5778,26 +6059,34 @@ mod tests {
             }
             checked += 1;
         }
-        // The default warm path: the perturbed solve's ray settles it `Infeasible`.
-        crate::profile::reset_totals();
-        crate::profile::set_enabled(true);
-        let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &opts());
-        let settled = crate::profile::counter_snapshot()
-            .into_iter()
-            .find(|(k, _)| *k == "DualCostPerturbInfeasible")
-            .map_or(0, |(_, v)| v);
-        crate::profile::set_enabled(false);
-        assert_eq!(sol.status, LpStatus::Infeasible);
-        assert!(
-            settled >= 1,
-            "the perturbed infeasible verdict did not fire"
-        );
-        assert!(super::super::primal::farkas_ray_certifies_cols(
-            &sol.dual, &sp, n, m, &b, &l, &u
-        ));
-        checked += 3;
+        // The default warm path settles it `Infeasible` with a certified Farkas ray: on
+        // the 32-pivot refresh through the perturbed solve's ray, on refresh-at-refactor
+        // (the default since 2026-12-03) through the warm dual's own ray.
+        for (refresh_at_refactor, counter_name) in [
+            (false, "DualCostPerturbInfeasible"),
+            (true, "WarmVerdictInfeasible"),
+        ] {
+            let o = SimplexOptions {
+                dual_refresh_at_refactor: refresh_at_refactor,
+                ..opts()
+            };
+            crate::profile::reset_totals();
+            crate::profile::set_enabled(true);
+            let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
+            let settled = crate::profile::counter_snapshot()
+                .into_iter()
+                .find(|(k, _)| *k == counter_name)
+                .map_or(0, |(_, v)| v);
+            crate::profile::set_enabled(false);
+            assert_eq!(sol.status, LpStatus::Infeasible);
+            assert!(settled >= 1, "{counter_name} did not fire");
+            assert!(super::super::primal::farkas_ray_certifies_cols(
+                &sol.dual, &sp, n, m, &b, &l, &u
+            ));
+            checked += 3;
+        }
         assert_eq!(
-            checked, 11,
+            checked, 14,
             "false-Optimal probe did not run every assertion"
         );
     }
@@ -6329,20 +6618,24 @@ mod tests {
             ..legacy_lp_opts()
         };
         let sol = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
-        assert_ne!(
-            sol.status,
-            LpStatus::Optimal,
-            "#2142: the legacy path now decides this LP; check its objective against \
-             the fixture's highs_obj and update this pin"
-        );
+        // The graduated HiGHS configuration decides it, at HiGHS's optimum
+        // (0.2397017272 vs 0.2397017202, measured 2026-11-12).
+        let highs_obj = 0.239_701_720_151_352_33;
+        // The legacy warm path left it undecided until primal pricing stopped pricing
+        // fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`). It may now decide it, and a
+        // decision must be HiGHS's optimum.
+        if sol.status == LpStatus::Optimal {
+            assert!(
+                (sol.obj - highs_obj).abs() <= 1e-6 * (1.0 + highs_obj.abs()),
+                "legacy obj {} vs HiGHS {highs_obj}",
+                sol.obj
+            );
+        }
         assert_ne!(
             sol.status,
             LpStatus::Infeasible,
             "HiGHS solves it: never infeasible"
         );
-        // The graduated HiGHS configuration decides it, at HiGHS's optimum
-        // (0.2397017272 vs 0.2397017202, measured 2026-11-12).
-        let highs_obj = 0.239_701_720_151_352_33;
         let g = solve_lp_warm_csc(sp, m, n, &c, &l, &u, &b, Some(&start), &config_lp_opts());
         assert_eq!(g.status, LpStatus::Optimal);
         assert!(
@@ -6653,9 +6946,12 @@ mod tests {
         super::super::primal::without_primal_dual_cleanup(|| {
             let mut compared = 0usize;
             for (label, base) in [("legacy", legacy_warm_opts()), ("shipped", opts())] {
-                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02).
+                // The unstable pivot is on Devex's path (DSE graduated 2026-12-02), with
+                // the 32-pivot refresh (refresh-at-refactor graduated 2026-12-03 moves the
+                // path: measured, the legacy arm then bails on two unstable pivots).
                 let base = SimplexOptions {
                     dual_dse: false,
+                    dual_refresh_at_refactor: false,
                     ..base
                 };
                 let mut off = base.clone();
@@ -7349,8 +7645,13 @@ mod tests {
                 // DSE (graduated 2026-12-02) the dense and sparse BTRANs' rounding moves the
                 // weights and with them the path: measured on bchoco06, both optimal,
                 // objectives -0.99998894 vs -0.99998878 (1.6e-7 relative).
+                // Likewise with the 32-pivot refresh: under refresh-at-refactor (graduated
+                // 2026-12-03) the two routes leave this path on bchoco06's legacy-warm arm.
+                // Measured, Devex: dense Numerical -> Optimal, sparse Numerical both ways,
+                // so the default is no worse there; the paths simply part.
                 let base = SimplexOptions {
                     dual_dse: false,
+                    dual_refresh_at_refactor: false,
                     ..base
                 };
                 let mut dense = base.clone();

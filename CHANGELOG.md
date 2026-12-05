@@ -12,6 +12,19 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **The native spatial kernel takes univariate atoms, their compositions, powers and
+  `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
+  affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
+  (`|p| <= 64`) and `sqrt` of affine forms are kernel terms whose envelope rows are
+  regenerated per node box in Rust, instead of declining the model to the Python tree.
+  A split picked on such a term's output moves to its argument. Two flags, both default
+  ON on their section 5 panels: `DISCOPT_KERNEL_UNIVARIATE_ATOMS` (120 instances,
+  certified 77 -> 84, none lost) and `DISCOPT_KERNEL_COMPOSED_ATOMS` (17 changed
+  instances, certified 10 -> 14 per rep, none lost, wall 231.5 -> 118.8 s per rep).
+  Measurements in `docs/dev/flag-retirement-audit.md`. Merged with #2421, which built
+  the same `UniTerm` in parallel: both flags are retired as entry points, and the atoms
+  are `DISCOPT_KERNEL_LINFORM_UNI` terms (`=0` opts out). The split-through rule is
+  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON, `=0` opts out).
 - **Solve-free structural sweep in the MILP IIS engine.** Between filter phases and on
   the final answer, `compute_iis` drops the integrality and bounds of columns no kept row
   touches, rows that hold over the column boxes, and rows a monotone (pure-literal)
@@ -40,6 +53,15 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Kernel route defaults outside the #2420 flags.** These apply to every model the
+  native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
+  - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`
+    now routes the solve to the Python tree, with the #1615 warning naming the option.
+    The kernel's in-tree NLP always ran POUNCE with default options, so these requests
+    were dropped without a word; the Python tree honours both, and is slower.
+  - The reported objective is `f(x)` at the incumbent rather than the kernel's
+    relaxation reading of it (they differed by about 6e-14). The certificate is
+    re-checked on the final objective/bound pair.
 - **`pounce-solver>=0.20` (core dependency and the `pounce` extra; was `>=0.19`).**
   0.20.0 ships `pounce.examples/flash_results_v3.schema.json`, the
   `pounce-flash-results/3` contract the #2395 flash artifact is validated against.
@@ -68,6 +90,13 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Kernel spatial splits on integer columns (#2420).** A spatial split point on an
+  integer column (a lifted term over an integer operand, or the widest-column fallback)
+  could leave one child empty and the other equal to its parent, so the tree re-solved
+  the same box until its node limit (100,000 nodes on a separable `sin` of integers).
+  The split is now snapped to the integer split at or below it that leaves both
+  children non-empty, reasoning over the integers the box contains; a split that was
+  already proper is unchanged. This applies to every kernel model.
 - **Solves on CPython 3.12 no longer lose time to frame-stack chunk thrashing (#2401).**
   CPython 3.12, 3.13 before 3.13.13 and 3.14 before 3.14.4 unmap a 16 KiB frame-stack
   chunk as soon as it empties (python/cpython#142183), so a per-node call that landed

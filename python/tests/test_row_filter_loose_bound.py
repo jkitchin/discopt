@@ -76,11 +76,11 @@ _HDA_OPT = -5964.534084  # minlplib.solu
 _MIN_FILTER_GAIN = 1.05
 
 
-def _root_bound():
+def _root_bound(separate: bool = True):
     model = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in model._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
-    return MccormickLPRelaxer(model).solve_at_node(lb, ub)
+    return MccormickLPRelaxer(model).solve_at_node(lb, ub, separate=separate)
 
 
 def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
@@ -186,6 +186,17 @@ def test_cleanup_root_is_not_looser_than_the_failed_lp_path():
     "flag", ["DISCOPT_RELAX_ROW_FILTER_LOOSE_BOUND", "DISCOPT_RELAX_ROW_FILTER"]
 )
 def test_opt_out_keeps_a_valid_bound(monkeypatch, flag):
+    """Each opt-out arm still certifies a sound root bound.
+
+    Without the cut rounds (``separate=False``): what an opt-out must not break is the
+    bound the root LP certifies, not separation. With them, the ``DISCOPT_RELAX_ROW_FILTER``
+    arm took 162 s here once ``DISCOPT_LP_PRIMAL_SKIP_FIXED`` made its first bound usable
+    (-1.88e6 against -2.20e8), so the loop ran 7 rounds instead of 1, each paying a cold
+    primal phase 1 of 50k-178k pivots on this badly scaled LP (PR #2425 CI;
+    highs-mip-replacement-plan 8.30). That cost is the open gap 8.30 records; the
+    separating arm of the filter is ``test_hda_root_bound_is_not_the_loose_safe_bound``.
+    """
     monkeypatch.setenv(flag, "0")
-    res = _root_bound()
-    assert res.lower_bound is None or res.lower_bound <= _HDA_OPT
+    res = _root_bound(separate=False)
+    assert res.status == "optimal" and res.lower_bound is not None
+    assert res.lower_bound <= _HDA_OPT

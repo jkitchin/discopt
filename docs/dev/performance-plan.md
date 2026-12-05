@@ -17002,3 +17002,68 @@ Python tree is the better route for it.
 (sections 123.7-123.10: 82 before this section, plus ex8_6_2). contvar declines because a
 kernel term was built for its class and measured worse (above). The issue's plan
 (diagnose every row difference, fix by emitter class) is complete.
+
+### 123.11 Merging #2420: one `UniTerm`, and held atoms ranked by gap (2026-12-05)
+
+**What merged.** #2420 (on `main`) and #2421 (this branch) each built a native-kernel
+`UniTerm` for univariate atoms of an affine form. The merge keeps #2421's
+(`DISCOPT_KERNEL_LINFORM_UNI`, `uni_meta = [w, atom, p, cst]`), which already took every
+atom #2420 routes except `tanh`, and ports #2420's other pieces onto it:
+- `tanh` as atom 11 (`Univariate::Tanh`; concave for `t >= 0`, convex for `t <= 0`). A
+  box straddling 0 is held like `sin`/`cos` (`keep_curv_shape`, `_uni_root_ok`).
+- The split-through rule (`spatial_tree::branch_through_uni`) as the opt-out
+  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON). On ex8_1_2 it is worth 2065 -> 69
+  nodes (both certified).
+- `DISCOPT_KERNEL_LINFORM_SQUARE` unchanged. It claims a multi-column square before
+  the `UniTerm` loop does, except when the square's rows hold a dropped-tangent
+  placeholder: only the `UniTerm` mirrors that placeholder. Without the exception,
+  ex8_6_2 declined.
+
+`DISCOPT_KERNEL_UNIVARIATE_ATOMS` and `DISCOPT_KERNEL_COMPOSED_ATOMS` were retired as
+entry points, together with #2420's padded row slots, which #2421's placeholder holds
+cover (`flag-retirement-audit.md`).
+
+**Admission, build-only, 129 instances** (in-repo corpus plus the #2421 panel set),
+pre-merge branch against the merge: the same 68 admitted. The spec differs on 8, where
+`blf_square` now holds a squared distance that a `Pow(2)` `UniTerm` held before
+(tspn05-15, eq6_1, st_e36, ex8_6_2).
+
+**mathopt6 did not certify after the merge, and did not on the pre-merge branch
+either** (100,000 nodes, bound -3.442 against -3.30687, incumbent -2.960). `main`
+certified it in 605 nodes on an identically shaped spec. The cause was in the pick, not
+the relaxation. #2421's `uni_branch_gap` returned an infinite gap for a held atom (no
+envelope on its box), so every held atom tied. The tie then went to the first term
+(legacy rule) or the lowest column index (`spatial_score_pick`), whatever its
+violation. Evidence: with `uni_branch_through` on or off, mathopt6's run was
+bit-identical, so the pick never reached a composed atom's argument. Fix: a held atom
+still outranks every unheld one, and held atoms rank among themselves by their finite
+gap (`held_uni_terms_rank_by_their_gap`). This changes branching, not what any node
+proves.
+
+A/B, interleaved, the 47 instances with `UniTerm`s (above, plus ex8_4_4,
+inscribedsquare02 and nvs05), 30 s, 2 reps, infinite-gap rule against gap ranking:
+- 0 problem rows: no bound above the `minlplib.solu` reference, and every certified
+  objective at the reference.
+- Certified runs 68 -> 70 (mathopt6 on both reps: 100,000 -> 709 nodes, 0.4 s).
+- inscribedsquare02: 10,121 -> 6,237 nodes.
+- 31 of 47 instances bit-identical on rep 1. The other 16 are time-limited runs whose
+  node counts and bounds move within their own rep-to-rep spread.
+- Total wall 879.1 -> 856.7 s.
+
+This A/B reads `SolveResult` only. Incumbents were verified independently by the
+panel below, on the merged tree.
+
+Panel `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_UNI_BRANCH_THROUGH` over the
+same 47 instances (20 s, 2 reps, 2 jobs):
+- 0 problem rows;
+- 188 incumbent feasibility checks executed;
+- certified 68 -> 68, none gained or lost;
+- wall 672 s.
+
+At 20 s the split-through rule changes no certificate on this set. Its measured value is
+node count: ex8_1_2 certifies in both arms, in 2065 nodes without it and 69 with it.
+It stays default ON as a documented opt-out.
+
+**#2420's pinned instances on the merge** (60 s each): mathopt5_1 (3 nodes), ex8_4_4
+(399), inscribedsquare02, nvs05 (315), ex8_1_2 (69) and mathopt6 certify on the kernel.
+
