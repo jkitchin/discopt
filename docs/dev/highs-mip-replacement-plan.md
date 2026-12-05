@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.38 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.39 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -2303,3 +2303,37 @@ of a component HiGHS runs by default (bar 2). `=0` opts out.
 Next presolve rules, by the ranking above: the aggregator's remaining gap (neos-799711,
 piperout, mzzv), parallel columns, `liftingForProbing`, then the small ones (zero-cost
 singletons, column stuffing, dependent free columns).
+
+### 8.39 Dual-fix probing graduates; dual-implied equations (2026-12-05)
+
+**Dual-fix probing** (`DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`, HiGHS 1.16
+`kPresolveRuleDualFixProbing`). It fires on real instances (mzzv42z: 4,244 dual fixings, 42
+conclusions) but barely changes presolved size (mzzv42z 1,080 / 1,569 removed both arms;
+puriri rows 1,883 -> 1,887). HiGHS agrees: on mzzv42z its own probing step deletes 471 rows
+/ 1,302 columns with the rule and 472 / 1,233 without, so the +725 rows in the rule-off
+ranking above is mostly downstream drift, not the rule. Panel (§8.3 population, as in 8.38,
+112 readable rows, 224 solves): 0 problems; certified 19 -> 20; incumbents 89 = 89; bounds
+better on 16, worse on 11; mean gap 0.4864 -> 0.4843 (gap here is
+`|obj - bound| / max(|obj|, |bound|)`, 1 without both, over all 112 rows, so not comparable
+with 8.38's figure); wall 2,097 -> 2,098 s. **Graduated default ON** (bar 2,
+faithful-component clause). `=0` opts out.
+
+**Where HiGHS still out-reduces us (neos-799711).** HiGHS presolve on our presolved problem
+removes 3,069 more rows; switching off one rule at a time, almost all of it (2,930 rows)
+goes with dominated columns, forcing columns or weakly dominated columns (they share
+`detectDominatedCol`); the aggregator accounts for 25, parallel 62, probing 37. HiGHS's
+dual constraints come from columns whose bounds are *implied* by the rows
+(`isStrictlyImpliedForDual`); ours used only infinite bounds.
+
+**Dual-implied equations** (`DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`, default OFF): (1) when
+the fast rules stall, an inequality row whose dual sign is implied by one continuous
+column's dual constraint (that column's bound infinite or implied by one row and declared
+bounds) and the other rows' sign bounds becomes an equation, which feeds the doubleton and
+aggregator rules; (2) `dominated_cols` takes dual constraints from implied-bound columns
+too. Argument and taint rule in `Work::dual_implied_equations`'s doc. Brute-force test
+(20,000 programs with one continuous column, exact optimum per integer point): ~490
+conversions, dominated fixings ~1,160 -> ~1,700, seeds 77/1/2/3; loosening either test
+fails it. neos-799711 root presolve (`examples/milp_presolve_size.rs`): 18,142 -> 17,058
+rows, 15,709 -> 14,283 columns; HiGHS reaches 12,479 / 11,599. Still owed: its §5 panel,
+and the dominated-column gap HiGHS keeps beyond this (forcing columns are not ported).
+

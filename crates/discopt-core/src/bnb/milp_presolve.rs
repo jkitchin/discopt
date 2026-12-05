@@ -3559,11 +3559,14 @@ fn presolve_probing_enabled() -> bool {
 }
 
 /// `DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`: HiGHS 1.16's dual-fix probing inside
-/// presolve probing (`kPresolveRuleDualFixProbing`). Default OFF until its §5 panel.
-/// Read per presolve, refusing garbage.
+/// presolve probing (`kPresolveRuleDualFixProbing`). **Default ON** since its §5 panel
+/// (highs-mip-replacement-plan 8.39: 0 problems over 224 solves, certified 19 -> 20,
+/// incumbents 89 = 89, bounds better on 16 / worse on 11, wall equal; HiGHS runs it by
+/// default, bar 2's faithful-component clause); `=0` opts out. Read per presolve,
+/// refusing garbage.
 fn presolve_dual_fix_probing_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
