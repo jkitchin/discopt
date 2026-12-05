@@ -109,3 +109,91 @@ def test_kernel_matches_python_tree(default_flags, factory):
     assert ref.gap_certified, (ref.status, ref.algorithm_route)
     assert got.objective == pytest.approx(ref.objective, abs=1e-5, rel=1e-5)
     assert got.bound <= ref.objective + 1e-6 * (1 + abs(ref.objective))
+
+
+# ---------------------------------------------------------------------------
+# The three classes PR #2428 still declined, each behind its own flag (graduated
+# default ON; ``=0`` restores the decline).
+# ---------------------------------------------------------------------------
+
+
+def _sqrt_at_zero():
+    """``sqrt`` whose argument's box reaches 0: the vertical tangent there is a held
+    slot (kriging_peaks-full*, kall_ellipsoids_tc02b)."""
+    m = dm.Model("sqrt_zero")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.continuous("y", lb=0, ub=4)
+    m.minimize(-dm.sqrt(x) + x * y - 0.5 * y)
+    m.subject_to(x + y <= 5)
+    return m
+
+
+def _pinned_monomial():
+    """A monomial of an original pinned by an equality: its 4 rows are held slots on
+    both boxes (orth_d3m6)."""
+    m = dm.Model("pinned_monomial")
+    x = m.continuous("x", lb=0, ub=2)
+    y = m.continuous("y", lb=0, ub=2)
+    z = m.continuous("z", lb=0, ub=2)
+    m.minimize(z * y - x**2 * y - z)
+    m.subject_to(x == 1)
+    m.subject_to(y + z <= 3)
+    return m
+
+
+def _square_rows():
+    """A model constraint on a multi-column square alone, lifted to rows over the
+    square's aux next to its 4 envelope rows (hs62)."""
+    m = dm.Model("square_rows")
+    x0 = m.continuous("x0", lb=0, ub=2)
+    x1 = m.continuous("x1", lb=0, ub=2)
+    x2 = m.continuous("x2", lb=0, ub=2)
+    m.minimize(-x0 * x1 + x2)
+    m.subject_to((x0 + x1 - x2 - 1) ** 2 <= 0.25)
+    return m
+
+
+FLAGGED = [
+    (_sqrt_at_zero, "DISCOPT_KERNEL_SQRT_ZERO"),
+    (_pinned_monomial, "DISCOPT_KERNEL_PINNED_MONOMIAL"),
+    (_square_rows, "DISCOPT_KERNEL_SQUARE_ROWS"),
+]
+FLAGGED_IDS = [f.__name__.lstrip("_") for f, _ in FLAGGED]
+
+
+@pytest.mark.parametrize(("factory", "flag"), FLAGGED, ids=FLAGGED_IDS)
+def test_default_admits_and_opt_out_declines(default_flags, factory, flag):
+    assert build_spatial_kernel_spec(factory()) is not None
+    default_flags.setenv(flag, "0")
+    assert build_spatial_kernel_spec(factory()) is None
+
+
+@pytest.mark.parametrize(("factory", "flag"), FLAGGED, ids=FLAGGED_IDS)
+def test_flagged_kernel_matches_python_tree(default_flags, factory, flag):
+    got = _solve(factory())
+    assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
+    assert got.gap_certified, (got.status, got.bound, got.objective)
+    default_flags.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    ref = _solve(factory())
+    assert not ref.algorithm_route.startswith("native-spatial"), ref.algorithm_route
+    assert ref.gap_certified, (ref.status, ref.algorithm_route)
+    assert got.objective == pytest.approx(ref.objective, abs=1e-5, rel=1e-5)
+    assert got.bound <= ref.objective + 1e-6 * (1 + abs(ref.objective))
+
+
+def test_build_records_held_and_square_slots():
+    """The records the two row-ownership flags read: a pinned base's 4 held slots
+    (``fixed_base_slots``) and a multi-column square's 4 emitted rows
+    (``square_emit_rows``), each 4 consecutive rows of the build."""
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    # The shape-keeping options the producer builds with (they hold the slots).
+    kw = dict(skip_convex_lift=True, keep_row_shape=True, keep_tangent_shape=True)
+    rel = build_uniform_relaxation(_pinned_monomial(), **kw)
+    assert rel.fixed_base_slots, "pinned x**2 must record its held slots"
+    for slots in rel.fixed_base_slots.values():
+        assert list(slots) == list(range(slots[0], slots[0] + 4))
+    rel = build_uniform_relaxation(_square_rows(), **kw)
+    assert {int(w) for w, _, _ in rel.linform_square_specs} == set(rel.square_emit_rows)
+    for rows in rel.square_emit_rows.values():
+        assert list(rows) == list(range(rows[0], rows[0] + 4))

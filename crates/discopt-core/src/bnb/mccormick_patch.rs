@@ -1163,6 +1163,13 @@ fn univariate_rows_t(
         if guarded && !(py_finite(g) && py_finite(gp)) {
             return None;
         }
+        // #2423: a VERTICAL tangent (`sqrt` at `t = 0`: `f'(0) = +inf`) does not
+        // exist; the row it would give is an infinite coefficient with a NaN rhs
+        // (#1111). `_emit_1d` drops it and holds its slot; the vacuous slot mirrors
+        // that for the unguarded atoms too.
+        if !(g.is_finite() && gp.is_finite()) {
+            return None;
+        }
         let intercept = g - gp * t0;
         Some(row(s * gp, -s, -s * intercept - s * gp * cst, gp))
     };
@@ -1981,6 +1988,27 @@ mod tests {
         // base dips below zero -> sqrt undefined at the low endpoint
         assert!(univariate_rows(0, 1, 1.0, 0.0, -1.0, 4.0, Univariate::Sqrt).is_none());
         assert!(sqrt_aux_bounds(1.0, 0.0, -1.0, 4.0).is_none());
+    }
+
+    /// #2423: `sqrt` on a box whose base reaches `t = 0` has no tangent there
+    /// (`f'(0) = +inf`); the slot is the vacuous `0 <= 0` row `_emit_1d` holds,
+    /// not an infinite coefficient with a NaN rhs. The other three rows are the
+    /// ordinary secant and tangents and stay valid on the box.
+    #[test]
+    fn sqrt_vertical_tangent_at_zero_is_vacuous() {
+        let rows = univariate_rows(0, 1, 1.0, 0.0, 0.0, 4.0, Univariate::Sqrt).unwrap();
+        assert_eq!(rows[1].nnz, 0, "tangent at t = 0 must be the vacuous slot");
+        assert_eq!(rows[1].rhs, 0.0);
+        assert_row_eq(&rows[0], &[0.5, -1.0], 0.0); // secant w >= t/2
+        assert_row_eq(&rows[3], &[-0.25, 1.0], 1.0); // tangent @ t_hi=4
+        for r in [&rows[0], &rows[2], &rows[3]] {
+            assert!(r.coeffs.iter().chain([&r.rhs]).all(|v| v.is_finite()));
+            for a in 0..=40 {
+                let t = 4.0 * (a as f64) / 40.0;
+                let lhs = r.coeffs[0] * t + r.coeffs[1] * t.sqrt();
+                assert!(lhs <= r.rhs + 1e-12, "row {r:?} cuts (t, sqrt t) at t = {t}");
+            }
+        }
     }
 
     /// Concave sqrt hull validly contains w = sqrt(t) over the box, and the secant
