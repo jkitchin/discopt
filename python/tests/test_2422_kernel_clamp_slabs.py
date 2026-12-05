@@ -190,6 +190,28 @@ def test_whole_solve_optimum_outside_clamp(monkeypatch):
     assert r.bound <= 2999.75 + 1e-4
 
 
+def test_clamped_rerun_takes_the_callers_nlp_options(monkeypatch):
+    """#2421 review, defect 3: the clamped rerun forwarded every argument except
+    ``nlp_options``, so the clamped kernel's NLP solves ignored the caller's
+    ``ipopt_options``."""
+    monkeypatch.setenv("DISCOPT_KERNEL_CLAMP_SLABS", "1")
+    orig = S._try_native_spatial_kernel
+    seen: list = []
+
+    def spy(*a, **kw):
+        seen.append(kw.get("nlp_options"))
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(S, "_try_native_spatial_kernel", spy)
+    S.KERNEL_CLAMP_SLAB_STATS.clear()
+    opts = {"tol": 1e-9}
+    r = _model(0.0).solve(time_limit=60, ipopt_options=opts)
+    assert S.KERNEL_CLAMP_SLAB_STATS["accepted"] == 1, dict(S.KERNEL_CLAMP_SLAB_STATS)
+    assert len(seen) == 2, seen  # the open-box call, then the clamped rerun
+    assert seen == [opts, opts], seen
+    assert r.status == "optimal"
+
+
 def test_default_on(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_CLAMP_SLABS", raising=False)
     assert S._kernel_clamp_slabs_enabled()

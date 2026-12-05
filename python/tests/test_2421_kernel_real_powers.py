@@ -220,6 +220,39 @@ def test_integer_model_without_seed_or_kernel_incumbent_goes_to_python_tree(monk
     assert r.objective == pytest.approx(7.66718007, rel=1e-6)
 
 
+def test_capped_trial_ending_uncertified_hands_its_incumbent_to_the_python_tree(
+    monkeypatch,
+):
+    """#2421 review, defect 2: a capped unseeded trial that stops on its time cap
+    holding an incumbent but no certificate used to END the solve at half the budget.
+    Its incumbent now warm-starts the Python tree, which gets the other half. Simulated
+    on ex1221: the seed fails and the kernel's exit is rewritten to an uncertified
+    ``time_limit`` (bound loosened, incumbent kept). Before the fix this returned the
+    kernel's ``time_limit`` result."""
+    import discopt.solver as S
+    from discopt import _rust
+
+    orig = _rust.solve_spatial_tree_py
+    trial_x: list = []
+
+    def uncertified(**kw):
+        res = orig(**kw)
+        if kw.get("max_nodes", 0) > 1 and res.get("incumbent") is not None:
+            trial_x.append(list(res["incumbent_x"]))
+            res.update(status="time_limit", bound=float(res["bound"]) - 10.0)
+        return res
+
+    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    monkeypatch.setattr(_rust, "solve_spatial_tree_py", uncertified)
+    before = dict(S.KERNEL_SEED_GATE_STATS)
+    r = _ex1221().solve(time_limit=60)
+    assert trial_x, "the kernel trial found no incumbent; the test proves nothing"
+    assert S.KERNEL_SEED_GATE_STATS["trial_handed_on"] == before.get("trial_handed_on", 0) + 1
+    assert not r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
+
+
 def test_continuous_model_without_seed_keeps_the_kernel(monkeypatch):
     import discopt.solver as S
 

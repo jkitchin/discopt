@@ -3638,7 +3638,8 @@ def _kernel_clamp_slabs_enabled() -> bool:
 KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
 #: #2421: an integer model with no verified seed on the kernel route. ``trial`` (the
 #: kernel ran capped), ``trial_kept`` (it certified or found an incumbent), ``declined``
-#: (it found neither: handed to the Python tree).
+#: (it found neither: handed to the Python tree), ``trial_handed_on`` (it stopped on
+#: its time cap uncertified: its incumbent warm-starts the Python tree).
 KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
 
 
@@ -3864,6 +3865,7 @@ def _try_native_spatial_kernel(
                     psd_cuts=psd_cuts,
                     abs_gap_tolerance=abs_gap_tolerance,
                     source=source,
+                    nlp_options=nlp_options,
                 )
 
             return _try_native_kernel_clamped(
@@ -4693,7 +4695,7 @@ def _try_native_spatial_kernel(
         root_time_val = float(res.get("root_time_s") or 0.0)
         if obj_val is not None and math.isfinite(obj_val):
             root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
-    return SolveResult(
+    _result = SolveResult(
         status=native_status,
         objective=obj_val,
         bound=bound_val,
@@ -4729,6 +4731,29 @@ def _try_native_spatial_kernel(
         # the gap closed (the kernel reports a drained tree as optimal too).
         termination=("gap" if native_status == "optimal" else native_status),
     )
+    # #2421 review (defect 2): an unseeded integer trial runs on HALF of what is left
+    # so that, when it does not certify, the Python tree has the other half. A trial
+    # that stopped on that cap holding an incumbent used to end the solve here, so the
+    # other half was never spent. Hand its verified incumbent to the Python tree as a
+    # warm start instead (the #2422 cover's ``discard["x"]`` path, re-verified there).
+    # A ``node_limit`` exit keeps its result: the caller's ``max_nodes`` is spent.
+    if (
+        _unseeded_trial
+        and _result.status == "time_limit"
+        and clamp_discard is not None
+        and _result.x is not None
+        and outer_deadline is not None
+        and time.perf_counter() < float(outer_deadline)
+    ):
+        clamp_discard["x"] = dict(_result.x)
+        KERNEL_SEED_GATE_STATS["trial_handed_on"] += 1
+        logger.info(
+            "Native kernel: capped unseeded trial ended uncertified at %s; its incumbent "
+            "goes to the Python tree as a warm start",
+            obj_val,
+        )
+        return None
+    return _result
 
 
 # P3 branch-and-reduce: per-node probing (issue #632). When the in-tree FBBT
@@ -21303,7 +21328,8 @@ def solve_model(
             initial_point = np.concatenate(
                 [np.ravel(np.asarray(_kc_x[v.name], dtype=np.float64)) for v in model._variables]
             )
-        except KeyError:
+        except KeyError as _kc_missing:
+            logger.info("kernel incumbent hand-off dropped: no value for column %s", _kc_missing)
             initial_point = None
     # #1614: everything past this point is the Python spatial tree.
     _declare_route(
