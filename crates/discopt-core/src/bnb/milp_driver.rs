@@ -2542,6 +2542,14 @@ pub struct MilpOptions {
     /// This is not the ceiling on the whole solve -- that stays `time_limit_s`,
     /// which the loop also honors (see the guard at the top of the round).
     pub root_cut_time_s: Option<f64>,
+    /// The root separation budget while the solve holds no incumbent, in seconds from
+    /// the start of the solve; `None` keeps `root_cut_time_s` throughout. Set shorter
+    /// than `root_cut_time_s`, it leaves a solve with no feasible point the time its
+    /// primal search needs (heuristics, dives) and lets one with an incumbent spend
+    /// the rest of the root budget on its bound (highs-mip-replacement-plan 8.36:
+    /// neos6 kept its incumbent under the longer root only with this cap). Ignored in
+    /// a sub-MIP, whose budget its caller sets.
+    pub root_cut_noinc_time_s: Option<f64>,
 
     /// Drop root cuts that are slack at the final root LP before the tree starts.
     ///
@@ -7335,6 +7343,17 @@ fn solve_milp_node_search(
                 }
                 if let Some(dl) = root_cut_deadline {
                     if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+                // `root_cut_noinc_time_s`: with no incumbent yet, the root stops at its
+                // shorter budget and leaves the rest to the primal search (8.36).
+                if let Some(rc) = opts.root_cut_noinc_time_s {
+                    if !in_sub_mip()
+                        && tm.incumbent().is_none()
+                        && t_start.elapsed().as_secs_f64() >= rc.max(0.0)
+                    {
+                        crate::profile::incr(crate::profile::Ctr::RootNoIncumbentStop);
                         break;
                     }
                 }
@@ -14417,6 +14436,7 @@ mod tests {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -15730,6 +15750,7 @@ mod tests {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -18494,6 +18515,7 @@ mod tests {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -18646,6 +18668,7 @@ pub(crate) mod sparse_milp_diff {
                 node_hook_rounds: 0,
                 node_hook_cut_cap: 0,
                 root_cut_time_s: None,
+                root_cut_noinc_time_s: None,
                 relaxable_rows: None,
                 batched_search: false,
                 root_cut_prune: true,
@@ -18998,6 +19021,7 @@ pub(crate) mod sparse_milp_diff {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -19327,6 +19351,7 @@ mod lazy_separation {
                 node_hook_rounds: 0,
                 node_hook_cut_cap: 0,
                 root_cut_time_s: None,
+                root_cut_noinc_time_s: None,
                 relaxable_rows: None,
                 batched_search: false,
                 root_cut_prune: true,
@@ -19709,6 +19734,7 @@ mod node_separation {
                 node_hook_rounds: rounds,
                 node_hook_cut_cap: cap,
                 root_cut_time_s: None,
+                root_cut_noinc_time_s: None,
                 relaxable_rows: None,
                 batched_search: false,
                 root_cut_prune: true,
@@ -20007,6 +20033,7 @@ mod lazy_infeasible_node {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -20161,6 +20188,7 @@ mod root_cut_budget_tests {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -21013,6 +21041,7 @@ mod tiny_entry_tests {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -22207,6 +22236,7 @@ mod hook_stop_2223 {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,
@@ -22604,6 +22634,7 @@ mod relaxable_rows_2223 {
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
+            root_cut_noinc_time_s: None,
             relaxable_rows: None,
             batched_search: false,
             root_cut_prune: true,

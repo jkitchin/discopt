@@ -2119,3 +2119,34 @@ RG vs base: +neos-932721, +neos-960392 certified, none lost; both-certified wall
 108.4 s, so the gap exit removes 8.33's cost 2 (122.4 -> 130.0 s there; here the longer
 root is cheaper than base on those rows). Bounds 23 better / 12 worse. Incumbent lost on
 nsrand-ipx, gained on ns2071214. Next: the longer root itself (8.36).
+
+### 8.36 The longer root, kept for solves that have an incumbent (2026-12-05)
+
+8.35's RG arm (the root may use the engine's whole slice instead of half) against G (the
+gap exit alone): +neos-932721, +neos-960392 certified, none lost; uncertified bounds 25
+better / 8 worse; both-certified wall 103.2 -> 108.4 s (all nu25-pr12). It lost the
+incumbent on nsrand-ipx and neos6. Repeated twice each at 20 s: both losses reproduce
+(RG ends with no feasible point, G finds one every run), while RG's bound on nsrand-ipx
+is better (50149-50158 vs 50056-50058). The extra root time is taken from the primal
+search on models that have no feasible point yet.
+
+Hypothesis: give the root the whole slice only once an incumbent exists. Entry
+experiment (a temporary per-round check, top-level solves only), 10 movers, 20 s:
+
+| instance | G | RG | RG + half cap without incumbent |
+|---|---|---|---|
+| neos6 | incumbent | none | incumbent |
+| neos-932721 | open | certified | certified |
+| rococoB10-011000 bound | 11729 | 12303 | 12213 |
+| nursesched-sprint-hidden09 bound | 239 | 302 | 298 |
+
+neos-960392's RG certification did not repeat (noise in 8.35), and ns2071214's
+incumbent gain needs the whole slice with no incumbent, so the cap gives it up.
+
+Implementation: `MilpOptions::root_cut_noinc_time_s` (Rust; checked at the head of
+each root round, top-level solves only, counter `RootNoIncumbentStop`), set by the
+pure-MILP route under `DISCOPT_MILP_ROOT_FULL_SLICE` together with the whole-slice
+`root_cut_time_s`. Firing probe, neos6 20 s: off 12 rounds, objective 114; on, one stop
+for want of an incumbent, 21 rounds, objective 99.
+
+Population panel: running (`DISCOPT_MILP_ROOT_FULL_SLICE` 0 vs 1).

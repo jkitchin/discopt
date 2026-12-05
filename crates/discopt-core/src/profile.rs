@@ -955,6 +955,8 @@ counters!(
     // `DISCOPT_MILP_ROOT_GAP_EXIT`: root separation loops ended because the certified
     // root bound closed the gap to the incumbent.
     RootGapExit,
+    // highs-mip-replacement-plan 8.36: root loops ended by `root_cut_noinc_time_s`.
+    RootNoIncumbentStop,
     // #2136: MILP solves whose certificate was withdrawn because the returned
     // point's recomputed objective disagreed with the tree's incumbent value
     // (the value every gap test and cutoff used) beyond LP noise.

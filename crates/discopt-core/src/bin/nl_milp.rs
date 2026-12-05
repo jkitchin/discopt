@@ -366,6 +366,7 @@ fn run() -> Result<(), String> {
         node_hook_rounds: 0,
         node_hook_cut_cap: 0,
         root_cut_time_s: Some(args.time_limit * 0.5),
+        root_cut_noinc_time_s: None,
         relaxable_rows: None,
         batched_search: false,
         root_cut_prune: true,

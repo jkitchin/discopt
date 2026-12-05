@@ -1547,7 +1547,7 @@ pub fn ns_safe_bound_csc_py(
                     node_propagation=true, reduced_cost_fixing=true,
                     sb_max_cands=6, sb_node_budget=48,
                     initial_incumbent=None, time_limit_s=None, root_cut_time_s=None,
-                    root_cut_prune=true,
+                    root_cut_noinc_time_s=None, root_cut_prune=true,
                     debug_hook=None, abs_gap_tol=None, max_open_nodes=None,
                     stall_time_s=None, node_selection=None,
                     extend_no_incumbent_s=None, branching_rule=None,
@@ -1588,6 +1588,7 @@ pub fn solve_milp_csc_py<'py>(
     initial_incumbent: Option<PyReadonlyArray1<'py, f64>>,
     time_limit_s: Option<f64>,
     root_cut_time_s: Option<f64>,
+    root_cut_noinc_time_s: Option<f64>,
     root_cut_prune: bool,
     debug_hook: Option<Py<PyAny>>,
     abs_gap_tol: Option<f64>,
@@ -1674,6 +1675,7 @@ pub fn solve_milp_csc_py<'py>(
         max_open_nodes,
         None,
         MilpExtra {
+            root_cut_noinc_time_s: root_cut_noinc_time_s,
             stall_time_s,
             extend_no_incumbent_s,
             selection,
@@ -2047,6 +2049,7 @@ pub fn solve_milp_relu_csc_py<'py>(
         max_open_nodes,
         Some(&sep),
         MilpExtra {
+            root_cut_noinc_time_s: None,
             stall_time_s,
             extend_no_incumbent_s,
             selection: parse_node_selection(node_selection.as_deref())?,
@@ -2280,6 +2283,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
         None,
         None,
         MilpExtra {
+            root_cut_noinc_time_s: None,
             rel_gap_max_abs,
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
@@ -2292,6 +2296,8 @@ pub fn solve_milp_lazy_csc_py<'py>(
 /// Driver options a Python entry passes beyond [`milp_options`]'s arguments.
 struct MilpExtra {
     stall_time_s: Option<f64>,
+    /// `MilpOptions::root_cut_noinc_time_s` (`solve_milp_csc_py` only).
+    root_cut_noinc_time_s: Option<f64>,
     extend_no_incumbent_s: Option<f64>,
     selection: Option<discopt_core::bnb::pool::SelectionStrategy>,
     branch_rule: Option<discopt_core::bnb::branching::BranchRule>,
@@ -2315,6 +2321,7 @@ impl Default for MilpExtra {
     /// derived `Default` gave 0, which the cadence check rightly refuses.
     fn default() -> Self {
         MilpExtra {
+            root_cut_noinc_time_s: None,
             stall_time_s: None,
             extend_no_incumbent_s: None,
             selection: None,
@@ -2471,6 +2478,7 @@ pub(crate) fn milp_options(
         node_hook_cut_cap,
         initial_incumbent,
         root_cut_time_s: parse_budget_secs(root_cut_time_s)?,
+        root_cut_noinc_time_s: None,
         root_cut_prune,
         relaxable_rows: None,
         batched_search: false,
@@ -2618,6 +2626,7 @@ fn run_milp_hooked<'py>(
     )?;
     let opts = MilpOptions {
         stall_time_s: parse_budget_secs(extra.stall_time_s)?,
+        root_cut_noinc_time_s: parse_budget_secs(extra.root_cut_noinc_time_s)?,
         extend_no_incumbent_s: parse_budget_secs(extra.extend_no_incumbent_s)?,
         selection: extra.selection.unwrap_or(opts.selection),
         branch_rule: extra.branch_rule.unwrap_or(opts.branch_rule),
