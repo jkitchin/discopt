@@ -150,6 +150,10 @@ pub struct PresolveStats {
     pub probing_dual_fixed: usize,
     /// Dual-fix probing: global fixings and clique pairs both probes concluded.
     pub probing_dual_concluded: usize,
+    /// Forcing columns removed with their rows ([`Work::forcing_cols`]).
+    pub forcing_cols: usize,
+    /// Rows removed by forcing columns.
+    pub forcing_col_rows: usize,
     /// Inequality rows turned into equations by their implied row-dual sign
     /// ([`Work::dual_implied_equations`]).
     pub dual_implied_eqs: usize,
@@ -197,6 +201,22 @@ pub enum PostOp {
         rhs: f64,
         /// The row's other entries.
         terms: Vec<(usize, f64)>,
+    },
+    /// Forcing column (HiGHS `forcingColumn`): `x_j`, with zero cost and unbounded in
+    /// direction `dir` (`-1` down, `+1` up), was removed with all its rows, each of
+    /// which moving `x_j` that way only relaxes. Postsolve moves `x_j` from its finite
+    /// bound (or 0) just far enough to satisfy every row, rounded outward when integral.
+    Forcing {
+        /// The column.
+        j: usize,
+        /// Direction it is unbounded in.
+        dir: f64,
+        /// Its finite bound on the other side (`dir = -1`: upper), or infinite.
+        bound: f64,
+        /// Integrality of `x_j`.
+        int: bool,
+        /// The removed rows as `(entries, finite side)`, entries including `x_j`.
+        rows: Vec<(Vec<(usize, f64)>, f64)>,
     },
     /// Parallel columns merged: column `j` carried `x' = x_j + s x_k`; split it back
     /// within the original bounds (`x_k` integral when `k_int`, `x_j` when `j_int`).
@@ -307,6 +327,40 @@ impl Presolved {
                     ref terms,
                 } => {
                     x[s] = (rhs - terms.iter().map(|&(k, v)| v * x[k]).sum::<f64>()) / a;
+                }
+                PostOp::Forcing {
+                    j,
+                    dir,
+                    bound,
+                    int,
+                    ref rows,
+                } => {
+                    // Start at the finite bound (or 0) and move by `dir` while a row
+                    // needs it: every row is `a x_j + rest <= side` read in the
+                    // direction that relaxes it.
+                    let mut v = if bound.is_finite() { bound } else { 0.0 };
+                    for (terms, side) in rows {
+                        let (mut a, mut rest) = (0.0, 0.0);
+                        for &(k, c) in terms {
+                            if k == j {
+                                a += c;
+                            } else {
+                                rest += c * x[k];
+                            }
+                        }
+                        // The row's value at `x_j` must lie on the side's good half:
+                        // `t = (side - rest) / a`, and `v` moves past it in `dir`.
+                        let t = (side - rest) / a;
+                        if dir < 0.0 {
+                            v = v.min(t);
+                        } else {
+                            v = v.max(t);
+                        }
+                    }
+                    if int {
+                        v = if dir < 0.0 { (v + 1e-9).floor() } else { (v - 1e-9).ceil() };
+                    }
+                    x[j] = v;
                 }
                 PostOp::Split {
                     j,
@@ -542,6 +596,8 @@ struct Work {
     /// Presolve probing also runs HiGHS 1.16's dual-fix probing
     /// (`DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`).
     probing_dual_fix: bool,
+    /// Run [`Work::forcing_cols`] in every pass.
+    forcing_cols_on: bool,
     /// Run [`Work::dual_implied_equations`] when the fast rules stall, and let
     /// [`Work::dominated_cols`] take dual constraints from implied column bounds.
     dual_implied_eq: bool,
@@ -600,6 +656,7 @@ impl Work {
             cache_implied_free: true,
             probing_dual_fix: false,
             dual_implied_eq: false,
+            forcing_cols_on: false,
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
         }
@@ -2913,6 +2970,84 @@ impl Work {
         changed
     }
 
+    /// Forcing columns (HiGHS `detectDominatedCol`'s forcing-column branch, after
+    /// Andersen and Andersen 1995): a column with zero cost whose lower (upper) bound
+    /// is infinite, where every row it is in is one-sided and moving the column down
+    /// (up) only relaxes that row (`a > 0` in a `<=` row or `a < 0` in a `>=` row for
+    /// down). Whatever the other columns are, the column can then satisfy all its rows
+    /// at no cost, so it is removed with them; postsolve picks its value
+    /// ([`PostOp::Forcing`]). HiGHS reads the same condition off the column dual's bound
+    /// from the rows' sign bounds being zero. Integrality is kept: the column is
+    /// unbounded in that direction, so an integral value past every row exists.
+    fn forcing_cols(&mut self) -> bool {
+        let mut changed = false;
+        for j in 0..self.n {
+            if j % 256 == 0 && self.out_of_time() {
+                break;
+            }
+            if !self.col_alive[j] || self.c[j] != 0.0 {
+                continue;
+            }
+            for dir in [-1.0f64, 1.0] {
+                let unbounded = if dir < 0.0 { self.l[j] == -INF } else { self.u[j] == INF };
+                if !unbounded {
+                    continue;
+                }
+                let rows = self.rows_of(j);
+                if rows.is_empty() {
+                    break;
+                }
+                let mut ok = true;
+                for &q in &rows {
+                    let p = self.rows[q].0.iter().position(|&k| k == j).unwrap();
+                    let a = self.rows[q].1[p];
+                    // Moving x_j by dir changes the activity by dir * a: it must move
+                    // toward the row's infinite side, and that side must be infinite.
+                    let toward_down = dir * a < 0.0;
+                    let good = if toward_down {
+                        self.lo[q] == -INF && self.up[q] < INF
+                    } else {
+                        self.up[q] == INF && self.lo[q] > -INF
+                    };
+                    if !good || a == 0.0 || self.is_noise(q, a) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                // Each removed row as `a' x <= side'` in its relaxing orientation.
+                let mut saved = Vec::with_capacity(rows.len());
+                for &q in &rows {
+                    let (ri, rv) = &self.rows[q];
+                    let terms: Vec<(usize, f64)> = ri.iter().copied().zip(rv.iter().copied()).collect();
+                    if self.up[q] < INF {
+                        saved.push((terms, self.up[q]));
+                    } else {
+                        let neg: Vec<(usize, f64)> = terms.iter().map(|&(k, v)| (k, -v)).collect();
+                        saved.push((neg, -self.lo[q]));
+                    }
+                    self.row_alive[q] = false;
+                }
+                self.stats.forcing_col_rows += rows.len();
+                self.ops.push(PostOp::Forcing {
+                    j,
+                    dir,
+                    bound: if dir < 0.0 { self.u[j] } else { self.l[j] },
+                    int: self.is_int[j],
+                    rows: saved,
+                });
+                self.col_alive[j] = false;
+                self.stats.forcing_cols += 1;
+                self.epoch += 1;
+                changed = true;
+                break;
+            }
+        }
+        changed
+    }
+
     /// Alive nonzeros per column (HiGHS `colsize`).
     fn col_sizes(&self) -> Vec<usize> {
         let mut cs = vec![0usize; self.n];
@@ -3385,6 +3520,9 @@ impl Work {
         if self.dominated_cols() {
             changed = true;
         }
+        if self.forcing_cols_on && self.forcing_cols() {
+            changed = true;
+        }
         if self.out_of_time() {
             return changed;
         }
@@ -3575,6 +3713,20 @@ fn presolve_dual_fix_probing_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_PRESOLVE_FORCING_COLS`: HiGHS's forcing columns
+/// ([`Work::forcing_cols`]). Default OFF until its §5 panel. Read per presolve,
+/// refusing garbage.
+fn presolve_forcing_cols_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_FORCING_COLS") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_FORCING_COLS={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
 /// `DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`: turn inequality rows whose row-dual sign
 /// is implied into equations ([`Work::dual_implied_equations`], HiGHS's
 /// `isDualImpliedFree` / `isImpliedEquationAt*` feeding its aggregator). Default OFF
@@ -3588,6 +3740,12 @@ fn presolve_dual_implied_eq_enabled() -> bool {
             other => panic!("DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ={other:?}: expected 0 or 1"),
         },
     }
+}
+
+thread_local! {
+    /// Test override of `DISCOPT_MILP_PRESOLVE_FORCING_COLS` (env vars race between
+    /// parallel tests).
+    static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3605,6 +3763,7 @@ fn presolve_impl(
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
     w.dual_implied_eq = dual_implied_eq;
+    w.forcing_cols_on = FORCING_COLS_TEST.with(|t| t.get()).unwrap_or_else(presolve_forcing_cols_enabled);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
     w.probing_dual_fix = probing_dual_fix;
@@ -4847,6 +5006,144 @@ mod tests {
         assert!(
             checked > 5000 && converted > 300 && fired > 300 && smaller > 50 && dom_on > dom_off + 200,
             "dual implied equations fired too little: checked {checked} converted {converted} fired {fired} smaller {smaller}"
+        );
+    }
+
+    /// [`Work::forcing_cols`] keeps the optimum and postsolves feasibly: small integer
+    /// programs plus a zero-cost column `z` (last) unbounded in one direction, placed in
+    /// rows that mostly relax in that direction. Oracle: the same problem with `z`
+    /// infinite bound replaced by `-1e6` / `1e6`, solved exactly
+    /// ([`exact_min_one_continuous`]) when `z` is continuous, enumerated over `[-60, 60]`
+    /// when it is integral; every row end lies well inside, so the replaced bound
+    /// changes nothing. `XSEED`
+    /// reseeds.
+    #[test]
+    fn forcing_columns_preserve_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let (mut checked, mut forced, mut rows_removed, mut smaller) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..20000 {
+            let ni = r.int(1, 3) as usize;
+            let n = ni + 1;
+            let mut l: Vec<f64> = (0..ni).map(|_| r.int(-2, 1) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + r.int(0, 3) as f64).collect();
+            let down = r.int(0, 1) == 0;
+            let other = if r.int(0, 2) == 0 { INF } else { r.int(-3, 3) as f64 };
+            let (lz, uz) = if down { (-INF, other) } else { (if other.is_finite() { other } else { -INF }, INF) };
+            l.push(lz);
+            u.push(uz);
+            let mut c: Vec<f64> = (0..ni).map(|_| r.int(-4, 4) as f64).collect();
+            c.push(if r.int(0, 5) == 0 { 1.0 } else { 0.0 });
+            let m = r.int(1, 4) as usize;
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..m {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ni {
+                    if r.int(0, 2) > 0 {
+                        let v = r.int(-3, 3) as f64;
+                        if v != 0.0 {
+                            ri.push(j);
+                            rv.push(v);
+                        }
+                    }
+                }
+                let with_z = r.int(0, 3) > 0;
+                let leq = r.int(0, 1) == 0;
+                let base = r.int(-4, 4) as f64;
+                if with_z {
+                    // Relaxing orientation, sometimes broken on purpose.
+                    let mag = [1.0, 2.0, 0.5][r.int(0, 2) as usize];
+                    let relax = r.int(0, 7) > 0;
+                    // down & leq: a > 0 relaxes; flip per orientation.
+                    let mut a = if down == leq { mag } else { -mag };
+                    if !relax {
+                        a = -a;
+                    }
+                    ri.push(ni);
+                    rv.push(a);
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                match (r.int(0, 9), leq) {
+                    (0, _) => {
+                        lo.push(base);
+                        up.push(base);
+                    }
+                    (_, true) => {
+                        lo.push(-INF);
+                        up.push(base);
+                    }
+                    (_, false) => {
+                        lo.push(base);
+                        up.push(INF);
+                    }
+                }
+                rows.push((ri, rv));
+            }
+            let mut is_int = vec![true; n];
+            is_int[ni] = r.int(0, 1) == 0;
+            let f = RowForm { n, rows, lo, up, c, l, u, is_int };
+            let mut oracle = f.clone();
+            let want = if f.is_int[ni] {
+                // Enumerate z over a box wide enough for every row end (|t| <= ~40).
+                oracle.l[ni] = oracle.l[ni].max(-60.0);
+                oracle.u[ni] = oracle.u[ni].min(60.0);
+                brute_min(&oracle).map(|(v, _)| v)
+            } else {
+                oracle.l[ni] = oracle.l[ni].max(-1e6);
+                oracle.u[ni] = oracle.u[ni].min(1e6);
+                exact_min_one_continuous(&oracle)
+            };
+            if want.is_some_and(|v| v.abs() > 1e5) || (f.is_int[ni] && f.c[ni] != 0.0) {
+                continue; // z's cost drives it to the replaced bound: unbounded
+            }
+            let run = |on: bool| {
+                FORCING_COLS_TEST.with(|t| t.set(Some(on)));
+                let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+                FORCING_COLS_TEST.with(|t| t.set(None));
+                p
+            };
+            let base = run(false);
+            let p = run(true);
+            forced += p.stats.forcing_cols;
+            rows_removed += p.stats.forcing_col_rows;
+            if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
+                smaller += 1;
+            }
+            if p.infeasible {
+                assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                continue;
+            }
+            if p.form.l.iter().chain(&p.form.u).any(|v| !v.is_finite()) || p.form.is_int.iter().any(|&b| !b) {
+                continue; // z survived (another rule or refused): not enumerable
+            }
+            let got = brute_min(&p.form);
+            match (want, &got) {
+                (None, None) => {}
+                (Some(wv), Some((gv, gx))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-9,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    let x = p.postsolve(gx, f.n);
+                    assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                    assert!(x.iter().zip(&f.l).zip(&f.u).all(|((x, l), u)| *x >= l - 1e-9 && *x <= u + 1e-9));
+                    assert!(!f.is_int[ni] || x[ni] == x[ni].round(), "integral z postsolved fractional: {x:?}");
+                    let v: f64 = f.c.iter().zip(&x).map(|(c, x)| c * x).sum();
+                    assert!((v - wv).abs() <= 1e-9, "postsolved value {v} vs {wv} for {f:?}");
+                }
+                _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
+            }
+        }
+        eprintln!("forcing cols: checked {checked} forced {forced} rows {rows_removed} smaller {smaller}");
+        assert!(
+            checked > 3000 && forced > 1000 && rows_removed > 1500 && smaller > 500,
+            "forcing columns fired too little: checked {checked} forced {forced} rows {rows_removed} smaller {smaller}"
         );
     }
 
