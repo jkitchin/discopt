@@ -135,6 +135,17 @@ pub struct PresolveStats {
     /// Sparsify: additions HiGHS would make that were refused because they leave a
     /// round-off entry that cannot be removed soundly (see `Work::sparsify`).
     pub sparsify_refused_roundoff: usize,
+    /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
+    /// merged cliques.
+    pub probing_rows: usize,
+    /// Presolve probing: clique-extension entries added to rows.
+    pub probing_lifted: usize,
+    /// Presolve probing: columns fixed.
+    pub probing_fixed: usize,
+    /// Presolve probing: bounds tightened (columns left unfixed).
+    pub probing_bounds: usize,
+    /// Presolve probing: columns substituted out.
+    pub probing_substituted: usize,
     /// Passes over the rule set.
     pub passes: usize,
     /// Aggregator implied-free tests answered from [`Work::implied_free_rejected`]
@@ -807,10 +818,18 @@ impl Work {
             return false;
         }
         self.ops.push(PostOp::Subst { s, t, a, b, rhs });
-        self.col_alive[s] = false;
         self.row_alive[r] = false;
         // x_s = rhs/a + f x_t, f = -b/a.
-        let (c0, f) = (rhs / a, -b / a);
+        self.substitute_col(s, t, rhs / a, -b / a);
+        self.stats.doubleton_eqs += 1;
+        true
+    }
+
+    /// Replace column `s` by `c0 + f x_t` in every alive row and the objective, and
+    /// mark `s` removed. The caller records the postsolve step and has made `x_t`'s
+    /// bounds imply `x_s`'s.
+    fn substitute_col(&mut self, s: usize, t: usize, c0: f64, f: f64) {
+        self.col_alive[s] = false;
         self.offset += self.c[s] * c0;
         self.c[t] += self.c[s] * f;
         let srows = self.col_rows[s].clone();
@@ -841,8 +860,267 @@ impl Work {
                 self.col_rows[t].push(q);
             }
         }
-        self.stats.doubleton_eqs += 1;
-        true
+    }
+
+    /// HiGHS `HPresolve::runProbing` with `finaliseProbing`'s edits of the problem
+    /// (`DISCOPT_MILP_PRESOLVE_PROBING`): build the domain and clique table over the
+    /// alive rows (`prepareProbing`: propagate, `extractCliques`), probe every binary
+    /// on HiGHS's schedule ([`Prober::presolve_probing`], which ends with
+    /// `cleanupFixed` and `runCliqueMerging`), then apply what it found, in
+    /// `finaliseProbing`'s order:
+    ///
+    /// 1. rows whose clique merging subsumed (`getDeletedRows`) are removed: each is a
+    ///    set-packing row implied by a merged clique that is itself a row after step 2;
+    /// 2. clique extensions (`getCliqueExtensions`) are added to their rows: literal
+    ///    `x` as `+x`, literal `1 - x` as `-x` with both sides lowered by 1;
+    /// 3. the domain's bounds are applied, fixed columns removed;
+    /// 4. substitutions (`applyConflictGraphSubstitutions`): probing's
+    ///    `substcol = offset + scale * staycol`, then the clique table's `x_s = x_r` /
+    ///    `x_s = 1 - x_r`, each skipped when either column is gone already.
+    ///
+    /// Every conclusion holds at every feasible point of the problem as it stands (no
+    /// objective cutoff is used), so the result has the same feasible set projected on
+    /// the kept columns. Not ported yet: `liftingForProbing`, `dualFixProbing`.
+    /// Returns whether anything changed.
+    fn probing(&mut self) -> bool {
+        use crate::lp::highs_cutgen::clique::{CliqueRows, CliqueTable, GlobalDomainView};
+        use crate::lp::highs_cutgen::domain::{Domain, DomainModel};
+        use crate::lp::highs_cutgen::probing::{Implications, Prober};
+        use std::sync::Arc;
+        let alive_rows: Vec<usize> = (0..self.rows.len())
+            .filter(|&r| self.row_alive[r])
+            .collect();
+        let n = self.n;
+        if !(0..n)
+            .any(|j| self.col_alive[j] && self.is_int[j] && self.l[j] == 0.0 && self.u[j] == 1.0)
+        {
+            return false;
+        }
+        let rows: Vec<(Vec<usize>, Vec<f64>)> =
+            alive_rows.iter().map(|&r| self.rows[r].clone()).collect();
+        let lo: Vec<f64> = alive_rows.iter().map(|&r| self.lo[r]).collect();
+        let up: Vec<f64> = alive_rows.iter().map(|&r| self.up[r]).collect();
+        // Removed columns appear in no alive row; pinning them keeps probing off them.
+        let lb: Vec<f64> = (0..n)
+            .map(|j| if self.col_alive[j] { self.l[j] } else { 0.0 })
+            .collect();
+        let ub: Vec<f64> = (0..n)
+            .map(|j| if self.col_alive[j] { self.u[j] } else { 0.0 })
+            .collect();
+        let model = Arc::new(DomainModel::from_rows(
+            n,
+            &rows,
+            lo.clone(),
+            up.clone(),
+            self.is_int.clone(),
+        ));
+        let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
+        let mut dom = Domain::new(Arc::clone(&model), &lb, &ub, self.feastol, 1e-9);
+        dom.propagate();
+        if dom.infeasible() {
+            self.infeasible = true;
+            return false;
+        }
+        if !dom.domain_change_stack().is_empty() {
+            dom.commit_as_global();
+        }
+        let mut table = CliqueTable::new(n);
+        table.set_max_entries(nnz as i32);
+        {
+            let cr = CliqueRows {
+                ar_start: &model.ar_start,
+                ar_index: &model.ar_index,
+                ar_value: &model.ar_value,
+                row_lower: &lo,
+                row_upper: &up,
+                num_orig_rows: lo.len(),
+                feastol: self.feastol,
+                epsilon: 1e-9,
+            };
+            let mut v = GlobalDomainView {
+                dom: &mut dom,
+                is_int: &self.is_int,
+                feastol: self.feastol,
+                num_model_nonzeros: nnz,
+            };
+            table.extract_cliques(&mut v, &cr, None, true);
+        }
+        if dom.infeasible() {
+            self.infeasible = true;
+            return false;
+        }
+        if !dom.domain_change_stack().is_empty() {
+            dom.commit_as_global();
+        }
+        let mut implics = Implications::new(n);
+        let st = {
+            let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+            p.presolve_probing(false, 0, alive_rows.len(), nnz as i64)
+        };
+        crate::profile::incr_by(crate::profile::Ctr::MilpPresolveProbed, st.probed as u64);
+        if dom.infeasible() {
+            self.infeasible = true;
+            return false;
+        }
+        let mut changed = false;
+        let deleted: Vec<usize> = table
+            .deleted_rows()
+            .iter()
+            .map(|&d| alive_rows[d as usize])
+            .collect();
+        // 1. Clique extensions (HiGHS deletes subsumed rows first; here deletion is
+        // verified on the final rows, step 4).
+        for &(row, v) in table.clique_extensions() {
+            let r = alive_rows[row as usize];
+            if !self.row_alive[r] {
+                continue;
+            }
+            let (j, a) = (v.c(), if v.val == 1 { 1.0 } else { -1.0 });
+            if a < 0.0 {
+                if self.lo[r].is_finite() {
+                    self.lo[r] -= 1.0;
+                }
+                if self.up[r].is_finite() {
+                    self.up[r] -= 1.0;
+                }
+            }
+            if let Some(p) = self.rows[r].0.iter().position(|&k| k == j) {
+                self.rows[r].1[p] += a;
+                self.cancel_entry(r, p);
+            } else {
+                self.rows[r].0.push(j);
+                self.rows[r].1.push(a);
+                self.col_rows[j].push(r);
+            }
+            self.stats.probing_lifted += 1;
+            changed = true;
+        }
+        // 2. Bounds and fixings.
+        for j in 0..n {
+            if !self.col_alive[j] {
+                continue;
+            }
+            let (dl, du) = (dom.col_lower[j], dom.col_upper[j]);
+            if dl > self.l[j] || du < self.u[j] {
+                self.tighten(j, dl, du);
+                if self.infeasible {
+                    return false;
+                }
+                changed = true;
+                if self.l[j] == self.u[j] {
+                    let v = self.l[j];
+                    self.fix_col(j, v);
+                    self.stats.probing_fixed += 1;
+                } else {
+                    self.stats.probing_bounds += 1;
+                }
+            }
+        }
+        // 3. Substitutions.
+        let mut subs: Vec<(usize, usize, f64, f64)> = implics
+            .substitutions
+            .iter()
+            .map(|s| (s.substcol, s.staycol, s.offset, s.scale))
+            .collect();
+        for s in table.substitutions() {
+            let (off, sc) = if s.replace.val == 0 {
+                (1.0, -1.0)
+            } else {
+                (0.0, 1.0)
+            };
+            subs.push((s.substcol, s.replace.c(), off, sc));
+        }
+        for (sc, t, c0, f) in subs {
+            if sc == t || !self.col_alive[sc] || !self.col_alive[t] {
+                continue;
+            }
+            // x_t's range from x_s's bounds: l_s <= c0 + f x_t <= u_s.
+            let (a1, a2) = ((self.l[sc] - c0) / f, (self.u[sc] - c0) / f);
+            let (tlo, tup) = if f > 0.0 { (a1, a2) } else { (a2, a1) };
+            self.tighten(
+                t,
+                if tlo.is_nan() { -INF } else { tlo },
+                if tup.is_nan() { INF } else { tup },
+            );
+            if self.infeasible {
+                return false;
+            }
+            self.ops.push(PostOp::Subst {
+                s: sc,
+                t,
+                a: 1.0,
+                b: -f,
+                rhs: c0,
+            });
+            self.substitute_col(sc, t, c0, f);
+            self.stats.probing_substituted += 1;
+            changed = true;
+        }
+        // 4. Rows clique merging found subsumed. The table's verdict can rest on cliques
+        // that are no row (probing's), which the search, rebuilding its table from the
+        // reduced rows, would not have: a row goes only when another alive row's clique
+        // contains all its literals and its lower side is redundant.
+        for r in deleted {
+            if self.row_alive[r] && self.clique_row_subsumed(r) {
+                self.row_alive[r] = false;
+                self.stats.probing_rows += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.epoch += 1;
+        }
+        changed
+    }
+
+    /// Row `r` as a clique `sum of literals <= 1`: every entry exactly `+-1` on an
+    /// alive binary (`+1`: `x`, `-1`: `1 - x`) and `up - #negatives == 1`. Returns the
+    /// literals sorted, and whether the lower side is redundant (at most the minimum
+    /// activity `-#negatives`).
+    fn clique_literals(&self, r: usize) -> Option<(Vec<(usize, u8)>, bool)> {
+        let (ri, rv) = &self.rows[r];
+        if ri.is_empty() || !self.up[r].is_finite() {
+            return None;
+        }
+        let mut lits = Vec::with_capacity(ri.len());
+        let mut neg = 0.0;
+        for (&j, &a) in ri.iter().zip(rv) {
+            if !(self.col_alive[j] && self.is_int[j] && self.l[j] == 0.0 && self.u[j] == 1.0) {
+                return None;
+            }
+            if a == 1.0 {
+                lits.push((j, 1u8));
+            } else if a == -1.0 {
+                lits.push((j, 0u8));
+                neg += 1.0;
+            } else {
+                return None;
+            }
+        }
+        if self.up[r] - neg != 1.0 {
+            return None;
+        }
+        lits.sort_unstable();
+        Some((lits, self.lo[r] <= -neg))
+    }
+
+    /// Whether clique row `r` is implied by another alive clique row whose literals
+    /// contain all of `r`'s, with `r`'s lower side redundant.
+    fn clique_row_subsumed(&self, r: usize) -> bool {
+        let Some((lits, lo_free)) = self.clique_literals(r) else {
+            return false;
+        };
+        if !lo_free {
+            return false;
+        }
+        let j0 = lits[0].0;
+        self.col_rows[j0].iter().any(|&q| {
+            q != r
+                && self.row_alive[q]
+                && self
+                    .clique_literals(q)
+                    .is_some_and(|(big, _)| lits.iter().all(|l| big.binary_search(l).is_ok()))
+        })
     }
 
     /// HiGHS `aggregator` on equality row `r`: substitute out an implied-free column.
@@ -3102,7 +3380,22 @@ pub fn presolve_until(
         sparsify,
         deadline,
         true,
+        presolve_probing_enabled(),
     )
+}
+
+/// `DISCOPT_MILP_PRESOLVE_PROBING`: HiGHS's presolve probing with `finaliseProbing`'s
+/// problem edits ([`Work::probing`]). Default OFF until its §5 panel. Read per presolve,
+/// refusing garbage.
+fn presolve_probing_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_PROBING") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_PROBING={other:?}: expected 0 or 1"),
+        },
+    }
 }
 
 fn presolve_impl(
@@ -3113,6 +3406,7 @@ fn presolve_impl(
     sparsify: bool,
     deadline: Option<std::time::Instant>,
     cache_implied_free: bool,
+    probing: bool,
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
     w.deadline = deadline;
@@ -3130,6 +3424,7 @@ fn presolve_impl(
         )
     };
     let mut try_sparsify = sparsify;
+    let mut probed = false;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
@@ -3153,6 +3448,14 @@ fn presolve_impl(
             }
         }
         if !changed {
+            // HiGHS probes once the fast rules stall (`HPresolve::presolve`), then
+            // resumes them on what probing left.
+            if probing && !probed && !w.infeasible && !w.out_of_time() {
+                probed = true;
+                if w.probing() {
+                    continue;
+                }
+            }
             break;
         }
     }
@@ -3335,8 +3638,8 @@ mod tests {
         let check = |f: &RowForm| {
             let (mut n, mut h, mut hi) = (0usize, 0usize, 0usize);
             for (ii, sp) in [(false, false), (true, false), (true, true)] {
-                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true);
-                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false);
+                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false);
+                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false);
                 assert_eq!(b.stats.implied_free_cached, 0);
                 assert_eq!(b.stats.implied_integral_cached, 0);
                 assert_eq!(b.stats.implied_free_screened, 0);
@@ -3732,6 +4035,9 @@ mod tests {
         fn int(&mut self, lo: i64, hi: i64) -> i64 {
             lo + (self.next() % ((hi - lo + 1) as u64)) as i64
         }
+        fn below(&mut self, k: u64) -> u64 {
+            self.next() % k
+        }
     }
 
     /// Minimum of `f` by enumeration over its (integer, bounded) box.
@@ -3951,6 +4257,133 @@ mod tests {
                 && pairs > 100
                 && par_cols > 20,
             "probe fired too little: reduced {reduced} infeasible {infeasible} feasible {feasible} doubletons {doubletons} aggregated {aggregated} propagated {propagated} dominated pairs {pairs} parallel cols {par_cols}"
+        );
+    }
+
+    /// Random pure-binary program with clique structure, for presolve probing: a few
+    /// set-packing rows (some equalities, some overlapping so clique merging extends
+    /// and subsumes them), knapsack rows, and couplings `x_a - x_b <= 0` /
+    /// `x_a + x_b >= 1` that make probing find equal and complementary columns.
+    fn random_clique_ip(r: &mut Lcg) -> RowForm {
+        let n = 4 + r.below(6) as usize;
+        let mut rows = Vec::new();
+        let (mut lo, mut up) = (Vec::new(), Vec::new());
+        for _ in 0..(1 + r.below(4)) {
+            let k = 2 + r.below(3) as usize;
+            let mut cols: Vec<usize> = (0..n).collect();
+            for i in 0..k.min(n) {
+                let j = i + r.below((n - i) as u64) as usize;
+                cols.swap(i, j);
+            }
+            cols.truncate(k.min(n));
+            let mut vals = vec![1.0; cols.len()];
+            let mut rhs = 1.0;
+            // Complement one literal now and then: -x with the side lowered by 1.
+            if r.below(4) == 0 {
+                vals[0] = -1.0;
+                rhs -= 1.0;
+            }
+            rows.push((cols, vals));
+            lo.push(if r.below(5) == 0 { rhs } else { -INF });
+            up.push(rhs);
+        }
+        for _ in 0..r.below(3) {
+            let a = r.below(n as u64) as usize;
+            let mut b = r.below(n as u64) as usize;
+            if b == a {
+                b = (a + 1) % n;
+            }
+            if r.below(2) == 0 {
+                rows.push((vec![a, b], vec![1.0, -1.0]));
+                lo.push(-INF);
+                up.push(0.0);
+            } else {
+                rows.push((vec![a, b], vec![1.0, 1.0]));
+                lo.push(1.0);
+                up.push(INF);
+            }
+        }
+        for _ in 0..r.below(2) {
+            let cols: Vec<usize> = (0..n).filter(|_| r.below(2) == 0).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let vals: Vec<f64> = cols.iter().map(|_| 1.0 + r.below(5) as f64).collect();
+            let tot: f64 = vals.iter().sum();
+            rows.push((cols, vals));
+            lo.push(-INF);
+            up.push((tot * 0.5).floor());
+        }
+        let c = (0..n).map(|_| r.below(11) as f64 - 5.0).collect();
+        RowForm {
+            n,
+            rows,
+            lo,
+            up,
+            c,
+            l: vec![0.0; n],
+            u: vec![1.0; n],
+            is_int: vec![true; n],
+        }
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_PROBING` ([`Work::probing`]) keeps the optimum and every
+    /// postsolved optimum feasible, over 4,000 random clique programs checked by
+    /// enumeration against the original; and each of its reductions fires (CLAUDE.md
+    /// §6). The arm without probing runs alongside as the control.
+    #[test]
+    fn presolve_probing_preserves_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let (mut checked, mut infeasible) = (0usize, 0usize);
+        let (mut rows_del, mut lifted, mut fixed, mut subst) = (0usize, 0usize, 0usize, 0usize);
+        let mut smaller = 0usize;
+        for _ in 0..4000 {
+            let f = random_clique_ip(&mut r);
+            let want = brute_min(&f);
+            let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false);
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true);
+            rows_del += p.stats.probing_rows;
+            lifted += p.stats.probing_lifted;
+            fixed += p.stats.probing_fixed;
+            subst += p.stats.probing_substituted;
+            if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
+                smaller += 1;
+            }
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "probing declared a feasible problem infeasible: {f:?}"
+                );
+                infeasible += 1;
+                continue;
+            }
+            let got = brute_min(&p.form);
+            match (&want, &got) {
+                (None, None) => {}
+                (Some((wv, _)), Some((gv, gx))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-9,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    let x = p.postsolve(gx, f.n);
+                    assert!(
+                        row_form_feasible(&f, &x, 1e-9),
+                        "postsolved {x:?} infeasible for {f:?}"
+                    );
+                    let v: f64 = f.c.iter().zip(&x).map(|(c, x)| c * x).sum();
+                    assert!((v - wv).abs() <= 1e-9);
+                }
+                _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
+            }
+        }
+        assert!(
+            checked > 1500 && infeasible > 20 && rows_del > 20 && lifted > 5 && fixed > 50 && subst > 50 && smaller > 200,
+            "probe fired too little: checked {checked} infeasible {infeasible} rows {rows_del} lifted {lifted} fixed {fixed} substituted {subst} smaller {smaller}"
         );
     }
 

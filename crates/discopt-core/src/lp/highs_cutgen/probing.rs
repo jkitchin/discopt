@@ -53,6 +53,25 @@ pub struct Implications {
     pub num_implications: i64,
     /// `nextCleanupCall`: entries probing may add before `runCliqueMerging`.
     pub next_cleanup_call: i64,
+    /// `substitutions`: a column both probes of a binary fixed, to different values,
+    /// is `substcol = offset + scale * staycol` at every feasible point. The search
+    /// cannot substitute a column and ignores these; the MILP presolve applies them
+    /// (`HPresolve::applyConflictGraphSubstitutions`). Recording one changes nothing
+    /// else probing does (HiGHS also sets `colsubstituted`; see `run_probing`).
+    pub substitutions: Vec<ImplSubstitution>,
+}
+
+/// `HighsSubstitution`: `substcol = offset + scale * staycol`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImplSubstitution {
+    /// The column to substitute out.
+    pub substcol: usize,
+    /// The probed binary.
+    pub staycol: usize,
+    /// `offset`.
+    pub offset: f64,
+    /// `scale`.
+    pub scale: f64,
 }
 
 /// What a probing pass did.
@@ -76,6 +95,7 @@ impl Implications {
             implications_down: Vec::new(),
             num_implications: 0,
             next_cleanup_call: 0,
+            substitutions: Vec::new(),
         }
     }
 
@@ -414,7 +434,17 @@ impl<'a> Prober<'a> {
                     && (lb_down - lb_up).abs() > self.dom.feastol()
                 {
                     // `implcol = lb_down + (lb_up - lb_down) * col`: HiGHS substitutes
-                    // the column out; the search keeps it (see the module docs).
+                    // the column out; the search keeps it (see the module docs) and
+                    // only the MILP presolve applies the record. HiGHS also marks
+                    // `colsubstituted[implcol]`, so later probes skip the column; not
+                    // done here, which keeps the search's probing unchanged (a
+                    // substituted column's hull tightenings are still valid).
+                    self.implics.substitutions.push(ImplSubstitution {
+                        substcol: implcol,
+                        staycol: col,
+                        offset: lb_down,
+                        scale: lb_up - lb_down,
+                    });
                     continue;
                 }
                 let lb = lb_down.min(lb_up);

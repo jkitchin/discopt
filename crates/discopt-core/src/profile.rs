@@ -571,6 +571,8 @@ counters!(
     MilpPresolveEmptyBoxWidened,
     MilpPresolveColsRemoved,
     MilpPresolveRowsRemoved,
+    // Binaries presolve probing probed (`DISCOPT_MILP_PRESOLVE_PROBING`).
+    MilpPresolveProbed,
     MilpPresolveInfeasibleFallback,
     MilpPresolveVerifyFallback,
     // #2354: postsolved points that failed verification and went to the fixed-integer
