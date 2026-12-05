@@ -38,6 +38,12 @@ def test_min_of_a_tiny_concave_square_counts_the_square():
     assert nbt._min_univariate_quadratic(4e-13, 1.0, -1e6, 2e6) == -1e6
 
 
+@pytest.mark.parametrize("b, lb, ub", [(0.0, 0.0, np.inf), (1.0, 0.0, np.inf), (0.0, -np.inf, 0.0)])
+def test_min_of_a_tiny_concave_square_on_an_open_box_is_minus_infinity(b, lb, ub):
+    # Before the guard: 0.0, 0.0 and nan (``0 * inf``), where the minimum is -inf.
+    assert nbt._min_univariate_quadratic(-4e-13, b, lb, ub) == -np.inf
+
+
 def test_tighten_with_a_tiny_concave_square_keeps_the_feasible_points():
     # -4e-13 x^2 + 0 x <= -1 holds at |x| >= ~1.58e6, so x = 2e6 must survive; the
     # dropped form read it as 0 <= -1 and declared the row infeasible.
