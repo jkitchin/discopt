@@ -138,6 +138,8 @@ pub struct PresolveStats {
     /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
     /// merged cliques.
     pub probing_rows: usize,
+    /// Coefficients changed by `Work::strengthen_inequalities`.
+    pub strengthened_coefs: usize,
     /// Zero-cost singleton columns projected out of their ranged row.
     pub zero_cost_singletons: usize,
     /// Probing calls (more than one with `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`).
@@ -638,6 +640,8 @@ struct Work {
     forcing_cols_on: bool,
     /// Run [`Work::zero_cost_singletons`] in every pass.
     zero_cost_singletons_on: bool,
+    /// Run [`Work::strengthen_inequalities`] in every pass.
+    strengthen_ineq_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -701,6 +705,7 @@ impl Work {
             dual_implied_eq: false,
             forcing_cols_on: false,
             zero_cost_singletons_on: false,
+            strengthen_ineq_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -3078,6 +3083,202 @@ impl Work {
         changed
     }
 
+    /// HiGHS 1.16 `strengthenInequalities` (`HPresolveStrengthenIneq.cpp`), ported
+    /// line by line with `CDouble` for `HighsCDouble`: on each one-sided row whose columns
+    /// all have finite bounds, the row is decomposed into covers over its integer
+    /// columns (complemented to `[0, u - l]`), and the coefficients whose reduced weight
+    /// exceeds the remaining maximum violation are reduced to it, with the side moved
+    /// to match. The strengthened row has the same integer-feasible points in the box
+    /// (Achterberg et al.'s coefficient strengthening), so no postsolve is needed.
+    /// Departure: a row HiGHS would hand to `rowPresolve` as redundant is left to this
+    /// pass's own redundancy test. Returns whether a coefficient changed.
+    fn strengthen_inequalities(&mut self) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        let feastol = self.feastol;
+        let cmax = |a: CDouble, b: CDouble| if a < b { b } else { a };
+        let cmin = |a: CDouble, b: CDouble| if b < a { b } else { a };
+        let alive_cols = self.col_alive.iter().filter(|&&a| a).count();
+        let size_limit = 1000usize.max(alive_cols / 20);
+        let mut changed = false;
+        for row in 0..self.rows.len() {
+            if !self.row_alive[row] || self.rows[row].0.len() <= 1 {
+                continue;
+            }
+            let (rlo, rup) = (self.lo[row], self.up[row]);
+            if rlo.is_finite() && rup.is_finite() {
+                continue;
+            }
+            if !rlo.is_finite() && !rup.is_finite() {
+                continue;
+            }
+            if self.rows[row].0.len() > size_limit {
+                continue;
+            }
+            let (mut maxviolation, scale) = if rlo.is_finite() {
+                (CDouble::new(rlo), -1.0)
+            } else {
+                (CDouble::new(-rup), 1.0)
+            };
+            let mut continuous = CDouble::new(0.0);
+            let mut small = CDouble::new(0.0);
+            let mut complementation: Vec<i8> = Vec::new();
+            let mut reducedcost: Vec<CDouble> = Vec::new();
+            let mut upper: Vec<CDouble> = Vec::new();
+            let mut indices: Vec<usize> = Vec::new();
+            let mut positions: Vec<usize> = Vec::new();
+            let mut skiprow = false;
+            for pos in 0..self.rows[row].0.len() {
+                let col = self.rows[row].0[pos];
+                if !self.l[col].is_finite() || !self.u[col].is_finite() {
+                    skiprow = true;
+                    break;
+                }
+                let mut weight = self.rows[row].1[pos] * scale;
+                let ub = CDouble::new(self.u[col]) - CDouble::new(self.l[col]);
+                let comp: i8;
+                if weight > 0.0 {
+                    comp = 1;
+                    maxviolation += CDouble::new(self.u[col]) * weight;
+                } else {
+                    comp = -1;
+                    maxviolation += CDouble::new(self.l[col]) * weight;
+                    weight = -weight;
+                }
+                if !self.is_int[col] {
+                    continuous += ub * weight;
+                    continue;
+                }
+                if ub * weight <= feastol {
+                    small += ub * weight;
+                    continue;
+                }
+                indices.push(reducedcost.len());
+                positions.push(pos);
+                reducedcost.push(CDouble::new(weight));
+                complementation.push(comp);
+                upper.push(ub);
+            }
+            if skiprow || maxviolation <= feastol {
+                continue;
+            }
+            let small_val = (100.0 * feastol).max(feastol * maxviolation.to_f64());
+            loop {
+                if maxviolation - continuous - small <= small_val || indices.is_empty() {
+                    break;
+                }
+                // Descending by (reduced cost, index).
+                indices.sort_by(|&i1, &i2| {
+                    (reducedcost[i2], i2)
+                        .partial_cmp(&(reducedcost[i1], i1))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut lambda = maxviolation - continuous - small;
+                let mut cover: Vec<usize> = Vec::new();
+                for k in (0..indices.len()).rev() {
+                    let index = indices[k];
+                    let delta = upper[index] * reducedcost[index];
+                    if upper[index] <= 1000.0
+                        && reducedcost[index] > small_val
+                        && lambda - delta <= small_val
+                    {
+                        cover.push(index);
+                    } else {
+                        lambda -= delta;
+                    }
+                }
+                if cover.is_empty() || lambda <= small_val {
+                    break;
+                }
+                // `std::min_element` with HiGHS's comparator.
+                let less = |i1: usize, i2: usize| {
+                    if reducedcost[i1] <= 1e-3 || reducedcost[i2] <= 1e-3 {
+                        reducedcost[i1] > reducedcost[i2]
+                    } else {
+                        reducedcost[i1] < reducedcost[i2]
+                    }
+                };
+                let mut alpos = cover[0];
+                for &c in &cover[1..] {
+                    if less(c, alpos) {
+                        alpos = c;
+                    }
+                }
+                let al = reducedcost[alpos];
+                let coverrhs = cmax((lambda / al - feastol).ceil(), CDouble::new(1.0));
+                let mut slackupper = -coverrhs;
+                let mut step = CDouble::new(f64::INFINITY);
+                let mut coefs = vec![0.0f64; cover.len()];
+                for (k, &c) in cover.iter().enumerate() {
+                    coefs[k] = (cmin(reducedcost[c], lambda) / al - SMALL_MATRIX_VALUE)
+                        .ceil()
+                        .to_f64();
+                    slackupper += upper[c] * coefs[k];
+                    step = cmin(step, reducedcost[c] / coefs[k]);
+                }
+                step = cmin(step, maxviolation / coverrhs);
+                maxviolation -= step * coverrhs;
+                for (k, &c) in cover.iter().enumerate() {
+                    reducedcost[c] -= step * coefs[k];
+                    if reducedcost[c] * upper[c] <= feastol {
+                        if reducedcost[c] > 0.0 {
+                            small += reducedcost[c] * upper[c];
+                        }
+                        reducedcost[c] = CDouble::new(0.0);
+                    }
+                }
+                indices.retain(|&i| reducedcost[i] > 0.0);
+                if step * slackupper <= feastol {
+                    small += step * slackupper;
+                } else {
+                    indices.push(reducedcost.len());
+                    reducedcost.push(step);
+                    upper.push(slackupper);
+                }
+            }
+            let threshold = (maxviolation + feastol).to_f64();
+            indices.retain(|&i| i < positions.len() && reducedcost[i].abs() > threshold);
+            if indices.is_empty() {
+                continue;
+            }
+            let direction = if scale < 0.0 { -1.0 } else { 1.0 };
+            let mut side = CDouble::new(if scale < 0.0 { rlo } else { rup });
+            for &i in &indices {
+                let coefdelta = (reducedcost[i] - maxviolation) * direction;
+                let pos = positions[i];
+                let col = self.rows[row].0[pos];
+                if complementation[i] == -1 {
+                    side += coefdelta * self.l[col];
+                    self.rows[row].1[pos] += coefdelta.to_f64();
+                } else {
+                    side -= coefdelta * self.u[col];
+                    self.rows[row].1[pos] -= coefdelta.to_f64();
+                }
+            }
+            if scale < 0.0 {
+                self.lo[row] = side.to_f64();
+            } else {
+                self.up[row] = side.to_f64();
+            }
+            // Exact zeros leave the row (HiGHS `addToMatrix` drops them).
+            let (ri, rv) = &mut self.rows[row];
+            let mut k = 0;
+            while k < ri.len() {
+                if rv[k] == 0.0 {
+                    ri.swap_remove(k);
+                    rv.swap_remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+            self.stats.strengthened_coefs += indices.len();
+            changed = true;
+        }
+        if changed {
+            self.epoch += 1;
+        }
+        changed
+    }
+
     fn forcing_cols(&mut self) -> bool {
         let mut changed = false;
         for j in 0..self.n {
@@ -3625,6 +3826,9 @@ impl Work {
         if self.zero_cost_singletons_on && self.zero_cost_singletons() {
             changed = true;
         }
+        if self.strengthen_ineq_on && !self.out_of_time() && self.strengthen_inequalities() {
+            changed = true;
+        }
         if self.out_of_time() {
             return changed;
         }
@@ -3816,11 +4020,12 @@ fn presolve_dual_fix_probing_enabled() -> bool {
 }
 
 /// `DISCOPT_MILP_PRESOLVE_FORCING_COLS`: HiGHS's forcing columns
-/// ([`Work::forcing_cols`]). Default OFF until its §5 panel. Read per presolve,
+/// ([`Work::forcing_cols`]). Default ON since its §5 panel (2026-12-05); `=0` opt-out.
+/// Read per presolve,
 /// refusing garbage.
 fn presolve_forcing_cols_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_FORCING_COLS") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -3831,11 +4036,11 @@ fn presolve_forcing_cols_enabled() -> bool {
 
 /// `DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`: turn inequality rows whose row-dual sign
 /// is implied into equations ([`Work::dual_implied_equations`], HiGHS's
-/// `isDualImpliedFree` / `isImpliedEquationAt*` feeding its aggregator). Default OFF
-/// until its §5 panel. Read per presolve, refusing garbage.
+/// `isDualImpliedFree` / `isImpliedEquationAt*` feeding its aggregator). Default ON since
+/// its §5 panel (2026-12-05); `=0` opt-out. Read per presolve, refusing garbage.
 fn presolve_dual_implied_eq_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -3850,6 +4055,8 @@ thread_local! {
     static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`.
     static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`.
+    static STRENGTHEN_INEQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -3867,13 +4074,27 @@ fn presolve_zero_cost_singleton_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT` (default OFF, pending a panel): probe again,
+/// `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ` (default OFF, pending a panel): HiGHS's
+/// `strengthenInequalities` ([`Work::strengthen_inequalities`]) in every pass.
+fn presolve_strengthen_ineq_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT` (default ON since its §5 panel, 2026-12-05;
+/// `=0` opt-out): probe again,
 /// as HiGHS 1.16 `HPresolve::presolve` does, while the last probing call shrank the
 /// problem by more than 1% (rows or columns) or stopped early on its deletion limit, and
 /// the probing contingent is not used up. Off: probe once.
 fn presolve_probing_repeat_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_PROBING_REPEAT") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -3901,6 +4122,9 @@ fn presolve_impl(
     w.zero_cost_singletons_on = ZERO_COST_SINGLETON_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_zero_cost_singleton_enabled);
+    w.strengthen_ineq_on = STRENGTHEN_INEQ_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_strengthen_ineq_enabled);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
     w.probing_dual_fix = probing_dual_fix;
@@ -4850,7 +5074,11 @@ mod tests {
     /// §6). The arm without probing runs alongside as the control.
     #[test]
     fn presolve_probing_preserves_the_optimum() {
-        assert_eq!(presolve_probing_preserves_the_optimum_with(false), 0);
+        // One probing call (the repeated arm is its own test).
+        PROBING_REPEAT_TEST.with(|t| t.set(Some(false)));
+        let repeats = std::panic::catch_unwind(|| presolve_probing_preserves_the_optimum_with(false));
+        PROBING_REPEAT_TEST.with(|t| t.set(None));
+        assert_eq!(repeats.unwrap(), 0);
     }
 
     /// The same with HiGHS 1.16's dual-fix probing on: its conclusions hold for some
@@ -4858,7 +5086,11 @@ mod tests {
     /// feasible set).
     #[test]
     fn presolve_dual_fix_probing_preserves_the_optimum() {
-        assert_eq!(presolve_probing_preserves_the_optimum_with(true), 0);
+        // One probing call (the repeated arm is its own test).
+        PROBING_REPEAT_TEST.with(|t| t.set(Some(false)));
+        let repeats = std::panic::catch_unwind(|| presolve_probing_preserves_the_optimum_with(true));
+        PROBING_REPEAT_TEST.with(|t| t.set(None));
+        assert_eq!(repeats.unwrap(), 0);
     }
 
     /// The same with HiGHS's repeated probing (`DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`):
@@ -5442,6 +5674,98 @@ mod tests {
         );
     }
 
+    /// `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ` ([`Work::strengthen_inequalities`]):
+    /// (1) on 20,000 random one-sided rows over integer columns with small boxes (some
+    /// with negative bounds, some with a fractional side), every integer point of the
+    /// box satisfies the strengthened row exactly when it satisfies the original (to
+    /// 1e-9); (2) on 4,000 random programs the full presolve keeps the optimum and the
+    /// postsolve feasible. Each part must fire (CLAUDE.md §6). `XSEED` reseeds.
+    #[test]
+    fn strengthened_inequalities_keep_the_integer_points() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let (mut rows_checked, mut points, mut strengthened) = (0usize, 0usize, 0usize);
+        for _ in 0..20000 {
+            let n = r.int(2, 4) as usize;
+            let l: Vec<f64> = (0..n).map(|_| r.int(-1, 0) as f64).collect();
+            let u: Vec<f64> = l.iter().map(|&v| v + r.int(1, 3) as f64).collect();
+            let vals: Vec<f64> = (0..n)
+                .map(|_| {
+                    let v = r.int(1, 9) as f64 * if r.int(0, 3) == 0 { -1.0 } else { 1.0 };
+                    if r.int(0, 4) == 0 { v * 0.5 } else { v }
+                })
+                .collect();
+            let base = r.int(-3, 12) as f64 + if r.int(0, 3) == 0 { 0.5 } else { 0.0 };
+            let leq = r.int(0, 1) == 0;
+            let (lo, up) = if leq { (-INF, base) } else { (base, INF) };
+            let f = RowForm {
+                n,
+                rows: vec![((0..n).collect(), vals.clone())],
+                lo: vec![lo],
+                up: vec![up],
+                c: vec![0.0; n],
+                l: l.clone(),
+                u: u.clone(),
+                is_int: vec![true; n],
+            };
+            let mut w = Work::new(&f, 1e-9);
+            if !w.strengthen_inequalities() {
+                continue;
+            }
+            strengthened += w.stats.strengthened_coefs;
+            rows_checked += 1;
+            let (ri, rv) = &w.rows[0];
+            let mut x = l.clone();
+            loop {
+                let orig: f64 = vals.iter().zip(&x).map(|(a, x)| a * x).sum();
+                let new: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                let ok0 = orig >= lo - 1e-9 && orig <= up + 1e-9;
+                let ok1 = new >= w.lo[0] - 1e-9 && new <= w.up[0] + 1e-9;
+                assert_eq!(ok0, ok1, "point {x:?}: original {vals:?} [{lo}, {up}] vs {ri:?} {rv:?} [{}, {}]", w.lo[0], w.up[0]);
+                points += 1;
+                let mut k = 0;
+                while k < n && x[k] == u[k] {
+                    x[k] = l[k];
+                    k += 1;
+                }
+                if k == n {
+                    break;
+                }
+                x[k] += 1.0;
+            }
+        }
+        eprintln!("strengthen ineq: rows {rows_checked} points {points} coefficients {strengthened}");
+        assert!(rows_checked > 2000 && strengthened > 2000, "fired too little: rows {rows_checked} coefficients {strengthened}");
+        // (2) Through the whole presolve.
+        let (mut checked, mut fired) = (0usize, 0usize);
+        for _ in 0..4000 {
+            let f = random_ip(&mut r);
+            let want = brute_min(&f);
+            STRENGTHEN_INEQ_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            STRENGTHEN_INEQ_TEST.with(|t| t.set(None));
+            fired += p.stats.strengthened_coefs;
+            if p.infeasible {
+                assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                continue;
+            }
+            match (&want, &brute_min(&p.form)) {
+                (None, None) => {}
+                (Some((wv, _)), Some((gv, gx))) => {
+                    checked += 1;
+                    assert!((wv - (gv + p.offset)).abs() <= 1e-9, "optimum changed: {wv} vs {} for {f:?}", gv + p.offset);
+                    let x = p.postsolve(gx, f.n);
+                    assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                }
+                (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
+            }
+        }
+        eprintln!("strengthen ineq presolve: checked {checked} fired {fired}");
+        assert!(checked > 1000 && fired > 50, "presolve arm fired too little: checked {checked} fired {fired}");
+    }
+
     #[test]
     fn implied_integer_marking_preserves_the_optimum() {
         let mut r = Lcg(77);
@@ -5575,7 +5899,9 @@ mod tests {
                 && primal > 100
                 && dual > 100
                 && refused > 300
-                && checked > 250
+                // 237 since forcing columns, dual-implied equations and repeated probing
+                // became default (2026-12-05): they solve more cases outright.
+                && checked > 200
                 && listed > 200,
             "probe fired too little: primal {primal} dual {dual} refused {refused} checked {checked}"
         );

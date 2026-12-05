@@ -2400,3 +2400,20 @@ Open: why HiGHS's probing, once past the budget, finds substitutions and fixings
 where our exhaustive later calls find none. A bit-exact replay of one probing call on the
 dumped file against HiGHS is the next instrument.
 
+
+**Three presolve rules graduate** (2026-12-05): forcing columns, dual-implied equations and
+repeated probing, now default ON (`=0` opt-outs kept). One §5 panel, each flag against a
+shared all-off baseline, 112 pairs at 20 s, 448 solves, 0 problems. Each certified 17 -> 18.
+Mean gap 0.499 -> 0.487 / 0.493 / 0.493; wall within 1%. Incumbents 89 -> 88 / 89 / 88 (the
+lost ones, ns2071214 and piperout-03, offset by certifications gained elsewhere). Cert-clean,
+not harmful, HiGHS defaults: bar 2(a).
+
+**Strengthen inequalities** (`DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`, default OFF): HiGHS's
+`strengthenInequalities`, ported line by line with `CDouble`. Test: every integer point of
+the box keeps its feasibility on 20,000 random rows (290,550 points); 4,000 programs keep
+the optimum through the whole presolve. Still owed: its §5 panel.
+
+HiGHS presolve components still to port: enumeration, lifting for probing, variable-bound
+extraction and aggregation, column stuffing, dependent equations, dependent free columns,
+Fourier-Motzkin, weakly dominated columns, free-column substitution on dual-implied
+inequality rows.
