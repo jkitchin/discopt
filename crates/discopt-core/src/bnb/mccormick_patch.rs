@@ -2006,7 +2006,10 @@ mod tests {
             for a in 0..=40 {
                 let t = 4.0 * (a as f64) / 40.0;
                 let lhs = r.coeffs[0] * t + r.coeffs[1] * t.sqrt();
-                assert!(lhs <= r.rhs + 1e-12, "row {r:?} cuts (t, sqrt t) at t = {t}");
+                assert!(
+                    lhs <= r.rhs + 1e-12,
+                    "row {r:?} cuts (t, sqrt t) at t = {t}"
+                );
             }
         }
     }
