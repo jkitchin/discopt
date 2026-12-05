@@ -369,6 +369,78 @@ def _uni_branch_through_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_UNI_BRANCH_THROUGH", default=True)
 
 
+def _sqrt_zero_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_SQRT_ZERO`` -- admit a single-column ``sqrt`` atom
+    (``univariate_atom_specs``, the kernel's ``EnvTerm::Sqrt``) whose argument
+    reaches exactly 0 on the root box.
+
+    ``f'(t) = 0.5/sqrt(t)`` diverges at ``t = 0``, so the tangent at that endpoint
+    does not exist. The build drops it and, under ``keep_tangent_shape``, holds its
+    slot; the kernel used to regenerate it unconditionally, an infinite coefficient
+    with a NaN rhs (#1111), so the producer declined any root box with
+    ``t_lo <= 0`` (kall_ellipsoids_tc02b, kriging_peaks-full010/020/030). The
+    kernel now makes that slot vacuous (``mccormick_patch::univariate_rows_t``), so
+    under the flag only ``t_lo < 0`` (``sqrt`` undefined) declines; sub-boxes keep
+    ``t_lo >= 0``. Only the one held slot is let through the placeholder check.
+    Under ``singular_tangent`` (default off) the cold build puts the #1111 recovered
+    facet in that slot, which the kernel does not reproduce, so the box declines
+    there. Admits kall_ellipsoids_tc02b and kriging_peaks-full010/020/030.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SQRT_ZERO", default=True)
+
+
+def _pinned_monomial_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_PINNED_MONOMIAL`` -- claim a monomial ``w = x**p`` of an
+    original pinned in the real box (``lb == ub``) by the 4 slots the build held for
+    it.
+
+    A column pinned by a single-variable model equality is collapsed by the build
+    itself (``_fix_single_var_equalities``), in the PROBE build too, so ``x0**2``
+    with ``x0 == 1`` (orth_d3m6) takes ``_emit_1d``'s degenerate fixed-base branch:
+    4 empty held slots (``skip_tangent_row``) and no envelope row, and the ``want=4``
+    support claim found none. The build now records those slots
+    (``fixed_base_slots``); under the flag a monomial whose operand is pinned and
+    whose slots are the same 4 rows in both builds claims them. The kernel's
+    ``monomial_rows`` on the pinned box are valid wherever ``w == x**p`` and the aux
+    bounds already pin ``w``, so nothing is dropped from the node LP. Any other
+    shape still declines. Admits orth_d3m6 (neutral there: the bound stays at 0 on
+    both routes); graduated under bar 2(b) as the prerequisite of its kernel route.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PINNED_MONOMIAL", default=True)
+
+
+def _square_rows_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_SQUARE_ROWS`` -- claim a multi-column square's envelope
+    by the build's record (``square_emit_rows``) when more than 4 rows share its
+    support.
+
+    A model constraint on the square alone (hs62: ``20*(x0+x1+x2-1)**2 == 0``) lifts
+    to rows over ``{w}``, which pass the support-containment claim next to the 4
+    ``_emit_1d`` rows, so the count is 6 and the spec declines (the #861 rule). The
+    build records which 4 rows it emitted for the square; under the flag those are
+    the term's, and the others are left to the fixed rows, validated
+    box-independent like every other. The ``DISCOPT_KERNEL_BLF_ROWS`` rule, for a
+    square instead of a product. Admits hs62 (certifies in 11 s; the Python tree
+    does not at 60 s). Read at call time.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SQUARE_ROWS", default=True)
+
+
 def _ratio_enabled() -> bool:
     """``DISCOPT_KERNEL_RATIO`` -- admit a model whose relaxation records a quotient
     of bare originals (``ratio_map``, ``w = x / y``). The cold build lowers it as
@@ -757,6 +829,9 @@ def build_spatial_kernel_spec(
     # #2421: real-exponent power atoms (kind 4 with ``term_pexp``). Needs the
     # #2142 placeholders too: the kind-4 term is that machinery.
     _real_pow = _affine_pow and _real_pow_enabled()
+    # #2423: ``sqrt`` reaching 0 (needs the tangent placeholders) and pinned monomials.
+    _sqrt_zero = _real_pow and _sqrt_zero_enabled()
+    _pinned_monomial = _pinned_monomial_enabled()
     # #2421: 1-D atoms over an affine form of any columns (``UniTerm``).
     _linform_uni = _real_pow and _linform_uni_enabled()
     _wide_floor = _wide_floor_enabled()
@@ -937,7 +1012,12 @@ def build_spatial_kernel_spec(
             ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
             tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
             if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
-                return None
+                # #2423: under the flag t = 0 is admitted (the kernel's tangent slot
+                # there is vacuous, as is the build's); t < 0 is outside the domain.
+                # ``singular_tangent`` re-anchors that tangent at an interior point
+                # the kernel does not reproduce: decline, as the real-power path does.
+                if not (_sqrt_zero and min(ta, tb) == 0.0 and not bool(_tuning().singular_tangent)):
+                    return None
         # #2142: a negative power has a pole at t = 0. A real box whose base touches
         # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
         # open on at least one side, which the infinite-bound check above already
@@ -1164,10 +1244,33 @@ def build_spatial_kernel_spec(
             if _linform_uni and 0 <= col < n_orig and float(lb[col]) == float(ub[col]):
                 fixed_base_rows.update(rows)
 
+        # #2423: a monomial whose operand both builds pin (a model equality
+        # ``x0 == 1``, collapsed by ``_fix_single_var_equalities`` on the probe box
+        # too) has no envelope row there, only the 4 slots ``_emit_1d`` held for its
+        # fixed base (``fixed_base_slots``). Under ``DISCOPT_KERNEL_PINNED_MONOMIAL``
+        # it claims exactly those slots; the kernel's ``monomial_rows`` at a fixed
+        # box are valid (the tangent at the point, which the bounds imply).
+        _real_col_box = np.asarray(rel_real.model._bounds, dtype=np.float64)
+        pinned_rows: set[int] = set()
+
+        def _claim_monomial(w: int, i: int) -> Optional[list[int]]:
+            slots = tuple(getattr(rel, "fixed_base_slots", {}).get(int(w), ()))
+            if (
+                _pinned_monomial
+                and len(slots) == 4
+                and 0 <= int(i) < n_orig
+                and float(_real_col_box[int(i), 0]) == float(_real_col_box[int(i), 1])
+                and slots == tuple(getattr(rel_real, "fixed_base_slots", {}).get(int(w), ()))
+                and not _claim(w, (i,), None)
+            ):
+                pinned_rows.update(int(r) for r in slots)
+                return [int(r) for r in slots]
+            return _claim(w, (i,), 4)
+
         for (i, p), w in rel.monomial_map.items():
             if int(w) in claimed_aux:
                 continue
-            rows = _claim(w, (i,), 4)
+            rows = _claim_monomial(w, i)
             if rows is None:
                 return None
             _push(1, i, -1, w, p, 0.0, 0.0, rows)
@@ -1183,7 +1286,7 @@ def build_spatial_kernel_spec(
             # for the same aux column — claim it once.
             if int(w) in claimed_aux:
                 continue
-            rows = _claim(w, (i,), 4)
+            rows = _claim_monomial(w, i)
             if rows is None:
                 return None
             _push(1, i, -1, w, int(p), 0.0, 0.0, rows)
@@ -1213,7 +1316,21 @@ def build_spatial_kernel_spec(
                 if int(w) in claimed_aux:
                     continue
                 items = sorted((int(k), float(v)) for k, v in form.items())
-                rows = _claim(int(w), tuple(k for k, _ in items), 4)
+                _cols = tuple(k for k, _ in items)
+                _all = _claim(int(w), _cols, None) or []
+                _emit = tuple(rel.square_emit_rows.get(int(w), ()))
+                if (
+                    len(_all) != 4
+                    and _square_rows_enabled()
+                    and len(_emit) == 4
+                    and _emit == tuple(rel_real.square_emit_rows.get(int(w), ()))
+                    and set(_emit) <= set(_all)
+                ):
+                    # ``DISCOPT_KERNEL_SQUARE_ROWS``: the recorded 4 are the square's
+                    # envelope; the rest over its support are lifted model rows.
+                    rows = list(_emit)
+                else:
+                    rows = _claim(int(w), _cols, 4)
                 if rows is None:
                     return None
                 # A square whose rows hold a dropped-tangent placeholder in either
@@ -1234,6 +1351,10 @@ def build_spatial_kernel_spec(
                     coeffs.extend(v for _, v in items)
                     ptr.append(len(cols))
                     const.append(float(cst))
+        # #2423: rows of the single-column ``sqrt`` terms whose argument reaches 0.
+        # Under ``_sqrt_zero`` the real build holds the vertical tangent's slot there
+        # and the kernel's ``univariate_rows`` leaves the same slot vacuous.
+        sqrt_rows: set[int] = set()
         for fname, w, var, coeff, cst in rel.univariate_atom_specs:
             if int(w) in claimed_aux or fname != "sqrt":
                 continue
@@ -1244,6 +1365,13 @@ def build_spatial_kernel_spec(
                 return None
             _push(3, var, -1, w, 0, coeff, cst, rows)
             _note_fixed_base(int(var), rows)
+            # Only the vertical tangent's slot: the argument's real-box range starts
+            # at 0 and exactly one of the term's rows is a held placeholder in the
+            # real build. A placeholder anywhere else (a pinned argument) declines.
+            _tr = [coeff * float(_real_col_box[int(var), k]) + cst for k in (0, 1)]
+            _held = set(rows) & set(int(r) for r in rel_real.tangent_placeholder_rows)
+            if min(_tr) == 0.0 and max(_tr) > 0.0 and len(_held) == 1:
+                sqrt_rows.update(_held)
         # #2142: negative integer powers of an affine single-column base (kind 4). The
         # build registered only atoms whose 4 ``_emit_1d`` rows it emitted on the probe
         # box; the kernel regenerates them per box (``Univariate::Pow``). Every one of
@@ -1387,7 +1515,7 @@ def build_spatial_kernel_spec(
         # emit its row, and a fixed row there is a row the cold build dropped. So
         # every one must sit in an ``AffinePow`` term's claimed rows, or the model
         # declines.
-        if not probe_tph <= uni_rows | blf_held:
+        if not probe_tph <= uni_rows | blf_held | pinned_rows:
             why.append("probe")
             return None
         # ``DISCOPT_KERNEL_POLE_AUX``: a real-box McCormick slot is held only over a
@@ -1396,6 +1524,9 @@ def build_spatial_kernel_spec(
         _ph_ok = pow_rows | odd_mono_rows | fixed_base_rows | blf_held
         if _blf_hold:
             _ph_ok = _ph_ok | blf_rows | mono_rows
+        if _sqrt_zero:
+            _ph_ok = _ph_ok | sqrt_rows
+        _ph_ok = _ph_ok | pinned_rows
         if any(int(r) not in _ph_ok for r in getattr(rel_real, "tangent_placeholder_rows", ())):
             return None
         if _cost_on_pole:
