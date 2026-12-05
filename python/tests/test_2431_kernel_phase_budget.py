@@ -1,0 +1,152 @@
+"""#2431: the native kernel's root probe and capped trial share ONE slice of the budget.
+
+On an integer model with no verified seed, the #2421 route gave the seed half of what
+was left and then the capped trial half of what was left after the seed, so the Python
+tree the trial hands off to got about a quarter of the budget (hand-off at a median
+25.3 s of 30 on 49 MINLPLib instances). The root probe and the trial now share one
+half, fixed when the route starts; the seed keeps its own cap, and a seed that
+outlasts the slice leaves no trial to run.
+
+The seed also ran past its own cap: each ``subnlp`` candidate's node-FBBT refutation
+was bounded only by the solve's deadline, not by ``subnlp``'s ``time_budget``
+(autocorr_bern35-18: 2228 LP range solves, 13 s, and the seed ran 16.6 s against a
+12 s cap). The seed now asks ``subnlp`` to bound that pass too (``bound_refutation``);
+every other caller keeps the solve's deadline.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.smoke
+
+
+def _ex1221():
+    from discopt.modeling.core import from_nl
+
+    return from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
+
+
+def _route_kernel_without_seed(monkeypatch, seed_s):
+    """Seed stub that spends ``seed_s`` and finds nothing; a kernel wrapper that
+    records the trial's grant and strips the trial's incumbent so the Python tree
+    takes over."""
+    import discopt.solver as S
+    from discopt import _rust
+
+    seen: dict = {"grants": []}
+
+    def seed(*a, **k):
+        t0 = time.perf_counter()
+        time.sleep(seed_s)
+        seen["seed_start"], seen["seed_end"] = t0, time.perf_counter()
+        return None, None
+
+    orig = _rust.solve_spatial_tree_py
+
+    def kernel(**kw):
+        if kw.get("max_nodes", 0) > 1:
+            seen["grants"].append((time.perf_counter(), float(kw["time_limit_s"])))
+            res = orig(**kw)
+            res.update(status="time_limit", incumbent=None, incumbent_x=[])
+            return res
+        return orig(**kw)
+
+    monkeypatch.setattr(S, "_native_kernel_seed", seed)
+    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
+    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
+    monkeypatch.setattr(_rust, "solve_spatial_tree_py", kernel)
+    return seen
+
+
+def test_seed_and_trial_share_one_half_of_the_budget(monkeypatch):
+    """A seed that takes 4 s of a 20 s budget leaves the trial what is left of ONE
+    half, not half of what is left after it (the parent commit granted ~7.5 s, so
+    seed plus trial took ~11.5 s of a 10 s half)."""
+    import discopt.solver as S
+
+    budget = 20.0
+    seen = _route_kernel_without_seed(monkeypatch, seed_s=4.0)
+    before = dict(S.KERNEL_SEED_GATE_STATS)
+    r = _ex1221().solve(time_limit=budget)
+    assert len(seen["grants"]) == 1, seen["grants"]
+    _, grant = seen["grants"][0]
+    seed_s = seen["seed_end"] - seen["seed_start"]
+    assert seed_s >= 3.9  # the stub really spent the seed time
+    # Seed and trial together fit in one half of the budget.
+    assert seed_s + grant <= S._KERNEL_SEED_BUDGET_FRAC * budget + 0.05, (seed_s, grant)
+    assert S.KERNEL_SEED_GATE_STATS["declined"] == before.get("declined", 0) + 1
+    assert not r.algorithm_route.startswith("native-spatial")
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
+
+
+def test_seed_that_spends_the_slice_skips_the_trial(monkeypatch):
+    """A seed that outlasts the shared slice (here 4.5 s of an 8 s budget, whose
+    half is at most 4 s) runs no kernel trial at all: the Python tree gets the rest
+    of the budget. The parent commit still granted a trial (~1.7 s)."""
+    import discopt.solver as S
+
+    seen = _route_kernel_without_seed(monkeypatch, seed_s=4.5)
+    before = dict(S.KERNEL_SEED_GATE_STATS)
+    r = _ex1221().solve(time_limit=8.0)
+    assert seen["seed_end"] - seen["seed_start"] >= 4.4
+    assert seen["grants"] == []
+    assert S.KERNEL_SEED_GATE_STATS["trial_skipped"] == before.get("trial_skipped", 0) + 1
+    assert S.KERNEL_SEED_GATE_STATS["declined"] == before.get("declined", 0) + 1
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
+
+
+def test_subnlp_budget_bounds_its_fbbt_refutation_on_request(monkeypatch):
+    """With ``bound_refutation`` (the kernel seed's calls), ``subnlp``'s
+    ``time_budget`` reaches the node-FBBT pass as a deadline; without it the pass
+    keeps the solve's deadline, as before."""
+    import discopt.solver as S
+    from discopt._relax.primal_heuristics import subnlp
+
+    calls: list = []
+    orig = S._tighten_node_bounds_with_status
+
+    def spy(*a, **k):
+        calls.append(k.get("deadline"))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(S, "_tighten_node_bounds_with_status", spy)
+    m = _ex1221()
+    n = sum(int(v.size) for v in m._variables)
+    subnlp(m, np.full(n, 0.5), time_budget=2.0)
+    assert calls == [None], "the default call must keep the solve's deadline"
+    t0 = time.perf_counter()
+    subnlp(m, np.full(n, 0.5), time_budget=2.0, bound_refutation=True)
+    assert len(calls) == 2, "subnlp ran no FBBT refutation; the test proves nothing"
+    assert calls[1] is not None
+    assert t0 < calls[1] <= t0 + 2.0 + 0.5
+
+
+def test_nonlinear_pass_takes_the_earlier_deadline(monkeypatch):
+    """The node pass uses the earlier of the solve's deadline and the caller's."""
+    import discopt._relax.nonlinear_bound_tightening as NBT
+    import discopt.solver as S
+
+    got: list = []
+
+    def fake(model, lb, ub, deadline=None):
+        got.append(deadline)
+        return lb, ub, NBT.NonlinearBoundTighteningStats(0, ())
+
+    monkeypatch.setattr(NBT, "tighten_nonlinear_bounds", fake)
+    m = _ex1221()
+    lb = np.zeros(5)
+    ub = np.ones(5)
+    m._solve_deadline = 100.0
+    S._apply_nonlinear_tightening_with_status(m, lb, ub, 50.0)
+    S._apply_nonlinear_tightening_with_status(m, lb, ub, 150.0)
+    S._apply_nonlinear_tightening_with_status(m, lb, ub)
+    m._solve_deadline = None
+    S._apply_nonlinear_tightening_with_status(m, lb, ub, 50.0)
+    assert got == [50.0, 100.0, 100.0, 50.0]

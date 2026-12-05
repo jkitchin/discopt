@@ -17118,3 +17118,60 @@ admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,44
 nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
 The open question for this class is a kernel exit when no node has produced a bound
 after a fixed amount of work, as the Python tree in effect does. Not attempted here.
+
+### 123.13 The unseeded integer route's budget: one slice for probe and trial; the seed held to its cap (#2431, 2026-12-05)
+
+**Measured first (c16b234, 30 s, single thread, 3 jobs).** On #2431's 49 MINLPLib
+instances, 48 hand an unseeded integer model from the native kernel to the Python tree,
+at a median 25.3 s of 30, and none of the 48 then finds a point (1/49 has a point:
+`oil`, whose seed finds it). A per-phase timeline on six of them showed three losses,
+not the one the issue named:
+- the capped trial took half of what the seed left, which had taken half itself
+  (`kport40`: 13.0 s of trial after a 1.4 s seed);
+- the root probe was capped only by the setup deadline (`autocorr_bern35-26`: 18.5 s);
+- the seed overran its own cap (`autocorr_bern35-18`: 16.6 s from 13.5 s against a
+  12 s cap; `transswitch0039r` 16.1 s). Profiled: 2228 `linprog` range solves (13 s)
+  from `subnlp`'s node-FBBT refutation (`_implied_box` ->
+  `BilinearProductEqualityRule`'s LP sign test), bounded only by the solve's deadline.
+
+**Shipped.** `_try_native_spatial_kernel` fixes one slice, half of what is left when the
+route starts. The root probe and the trial run inside it, and a trial with nothing left
+is skipped (`KERNEL_SEED_GATE_STATS["trial_skipped"]`). The seed keeps its #2421 cap. Its
+`subnlp` calls pass `bound_refutation=True`, so their `time_budget` bounds the FBBT pass
+too. That pass, `_apply_nonlinear_tightening_with_status`, now takes the earlier of the
+solve's deadline and the caller's. A stopped pass is a valid prefix, so the box is only
+looser.
+
+**Two variants falsified on the way.**
+- *The seed inside the shared slice too* (the issue's option A as written). `oil` lost
+  its point in 2/2 runs: its seed finds the point 7.5 s in, after the slice closes.
+- *`time_budget` bounding every `subnlp` caller's refutation.* First variant: the
+  refutation and the NLP shared the one budget. `oil` again lost its point in 2/2 runs:
+  the seed's sub-NLPs all failed on what the refutation left. Second variant: the NLP
+  keeps its whole budget. Then `tspn10` (Python tree, gate untouched) grew from 505-537
+  nodes (3 base runs) to 631 (3/3 runs), and its wall from 21.6-24.5 s to 26.3-27.6 s.
+  Scoped to the seed's calls instead: `tspn10` read 529 and 537 against base 537 and
+  537.
+
+**After (same 49, 30 s).** 6/49 find a point (base 1/49): `autocorr_bern35-18`,
+`autocorr_bern50-13`, `blend480`, `crossdock_15x7`, `oil` and `qapw`. A second run of
+the final code found 7, adding `autocorr_bern35-26`. The median hand-off is 20.2 s
+(46 hand off), and 27 of them skip the trial. All objectives are on the right side of
+`minlplib.solu` (`blend480` maximizes). On #2431's kernel-off list,
+`p_ball_30b_5p_2d_h` still finds none. `autocorr_bern35-18` and `autocorr_bern50-13`
+now get their point from the seed, which no longer overruns. Most of the 49 still
+spend 3-19 s before the route starts (`spec` build and Python presolve). That cost is
+outside this change.
+
+**Corpus panel (76 instances: the 74 in-repo `.nl`, `batch_nc`, `batch0812_nc` and
+`casctanks`; base and fix interleaved, 30 s).**
+- 0 soundness issues in 240 checks against `minlplib.solu`.
+- Certified 62 in each arm; none gained or lost; no objective drift on an `optimal`.
+- Total wall 566.6 s base, 563.6 s fix.
+- `batch_nc` and `batch0812_nc`, where the trial certifies, are unchanged: same
+  objective and node count, 2.7 s and 7.0 s.
+
+Node counts moved on `cvxnonsep_{n,p}sig30`, `heatexch_gen1`, `wallfix` and `tspn08`.
+These moves are inside a base-vs-base spread measured the same way (for example
+`cvxnonsep_nsig30` base 2287-3241 nodes, `wallfix` base 207-363). The only one
+systematic before the scoping above was `tspn10`.

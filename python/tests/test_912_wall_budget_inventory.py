@@ -904,6 +904,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "t_end = _now() + max(0.0, float(time_budget))",
         "legacy",
     ),
+    # #2431: with ``bound_refutation`` (the native kernel seed's calls only),
+    # ``subnlp``'s ``time_budget`` -- the caller's slice -- bounds the node-FBBT
+    # refutation as well as the NLP it already capped (that pass alone ran 13 s
+    # inside a 3 s slice in the seed). The clock answers "when does this stage
+    # stop", over the caller's own value.
+    (
+        "_relax/primal_heuristics.py",
+        "_now() + float(time_budget)",
+        "contract",
+    ),
     (
         "_relax/root_reduce.py",
         "obbt_deadline = None if obbt_budget is None else time.perf_counter() + obbt_budget",

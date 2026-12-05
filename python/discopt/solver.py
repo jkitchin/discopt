@@ -2362,7 +2362,10 @@ def _kernel_seed_gate_enabled() -> bool:
     search). The seed is held to half of the remaining budget too, so that tree has
     time. Measured: casctanks is the only kernel-route instance of the 117-instance
     #2421 panel whose seed fails, and on the kernel it ended with no incumbent where
-    the Python tree finds one. The first version declined before the kernel ran; on
+    the Python tree finds one. #2431: the root probe and the trial share ONE such
+    half, fixed when the route starts (the trial used to take half of what the seed
+    left, so the Python tree got about a quarter). The first version declined before
+    the kernel ran; on
     batch_nc and batch0812_nc the seed fails too, but the kernel finds its own
     incumbent and certifies (batch_nc 3.0 s on the kernel; no incumbent in 30 s on
     the Python tree), so the decline waits for the kernel's answer
@@ -3098,6 +3101,7 @@ def _native_kernel_seed_candidates(
                         x0,
                         evaluator=ev,
                         backend=backend,
+                        bound_refutation=True,  # #2431: the seed stops at its cap
                         nlp_options=_kernel_nlp_options(nlp_options, {}, _sub_budget),
                         time_budget=_sub_budget,
                     )
@@ -3152,6 +3156,7 @@ def _native_kernel_seed_candidates(
                         xr,
                         evaluator=ev,
                         backend=backend,
+                        bound_refutation=True,  # #2431: the seed stops at its cap
                         time_budget=_role2_budget(
                             max(1e-3, min(4.0, deadline - time.perf_counter()))
                         ),
@@ -3252,6 +3257,10 @@ def _native_kernel_seed(
         if _kernel_seed_gate_enabled():
             # #2421: at most half of what is left, so a seed that finds nothing
             # leaves the Python tree (which the caller then routes to) time to run.
+            # #2431: deliberately NOT the probe-and-trial slice the caller fixes
+            # (``_kernel_phase_deadline``): on oil at ``time_limit=30`` the seed finds
+            # its point 7.5 s in, after that slice has closed, and a seeded kernel
+            # needs no trial. A seed past the slice leaves no trial to run.
             now = time.perf_counter()
             deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))
     if time.perf_counter() >= deadline:
@@ -3696,7 +3705,9 @@ KERNEL_CLAMP_SLAB_STATS: "collections.Counter[str]" = collections.Counter()
 #: #2421: an integer model with no verified seed on the kernel route. ``trial`` (the
 #: kernel ran capped), ``trial_kept`` (it certified or found an incumbent), ``declined``
 #: (it found neither: handed to the Python tree), ``trial_handed_on`` (it stopped on
-#: its time cap uncertified: its incumbent warm-starts the Python tree).
+#: its time cap uncertified: its incumbent warm-starts the Python tree),
+#: ``trial_skipped`` (#2431: the probe and seed outlasted the kernel phases' shared
+#: slice, so no trial ran; counted in ``declined`` too).
 KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
 
 
@@ -3954,6 +3965,19 @@ def _try_native_spatial_kernel(
     if outer_deadline is not None and rr_reserve_s > 0.0:
         _setup_left = max(0.0, outer_deadline - time.perf_counter())
         _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+    # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
+    # probe and, on an unseeded integer model, the capped trial), fixed here. The
+    # trial used to take half of what was left after the seed, which had taken half
+    # itself, so the Python tree it hands off to got about a quarter of the budget:
+    # the hand-off came at a median 25.3 s of 30 on 49 MINLPLib instances, and 0 of
+    # the 48 that handed off then found a point. The seed keeps its own cap (see
+    # ``_native_kernel_seed``); the trial gets what is left of this slice, if any.
+    _kernel_phase_deadline = None
+    if _setup_deadline is not None and _kernel_seed_gate_enabled():
+        _now = time.perf_counter()
+        _kernel_phase_deadline = _now + _KERNEL_SEED_BUDGET_FRAC * max(
+            0.0, float(_setup_deadline) - _now
+        )
     # #2421: the root node first, so the seed can stop once it has closed the gap
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
@@ -3974,7 +3998,11 @@ def _try_native_spatial_kernel(
                         model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
                     )
                 )
-        _probe = _kernel_root_probe(spec, _setup_deadline, _probe_hooks)
+        _probe = _kernel_root_probe(
+            spec,
+            _setup_deadline if _kernel_phase_deadline is None else _kernel_phase_deadline,
+            _probe_hooks,
+        )
         _native_rust_s += time.perf_counter() - _t_phase
         if _probe is not None:
             KERNEL_SEED_PROBE_STATS["probed"] += 1
@@ -4259,13 +4287,22 @@ def _try_native_spatial_kernel(
     # it (-1149.20 -> -1100.40).
     if _incumbent_extension > 0.0:
         solve_kwargs["incumbent_time_extension_s"] = float(_incumbent_extension)
-    if _unseeded_trial and outer_deadline is not None:
-        # Half of what is left; no reserve may stretch it past that, so a trial
-        # that finds nothing leaves the Python tree the other half.
-        _left = max(0.0, float(outer_deadline) - time.perf_counter())
+    if _unseeded_trial and _kernel_phase_deadline is not None:
+        # #2431: what is left of the kernel phases' shared slice; no reserve may
+        # stretch it past that, so a trial that finds nothing leaves the Python tree
+        # the rest of the budget.
+        _left = max(0.0, float(_kernel_phase_deadline) - time.perf_counter())
+        if _left <= 0.0:
+            KERNEL_SEED_GATE_STATS["declined"] += 1
+            KERNEL_SEED_GATE_STATS["trial_skipped"] += 1
+            logger.info(
+                "Native kernel: no verified seed on an integer model and the kernel "
+                "phases' budget is spent; Python tree"
+            )
+            return None
         solve_kwargs["time_limit_s"] = min(
             solve_kwargs["time_limit_s"] if solve_kwargs["time_limit_s"] is not None else _left,
-            _KERNEL_SEED_BUDGET_FRAC * _left,
+            _left,
         )
         solve_kwargs.pop("bound_time_extension_s", None)
         solve_kwargs.pop("incumbent_time_extension_s", None)
@@ -7513,14 +7550,16 @@ def _round_integer_bounds(
     return lb, ub, crossed
 
 
-def _tighten_node_bounds_with_status(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
+def _tighten_node_bounds_with_status(
+    evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, deadline=None
+):
     """FBBT for a single B&B node (``_fbbt_node_box``), integer bounds rounded (#2081).
 
     Same parameters and returns as :func:`_fbbt_node_box`. A box whose integer
     column holds no integer after rounding is reported infeasible.
     """
     lb, ub, infeasible = _fbbt_node_box(
-        evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=max_rounds
+        evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=max_rounds, deadline=deadline
     )
     if infeasible:
         return lb, ub, True
@@ -7528,7 +7567,7 @@ def _tighten_node_bounds_with_status(evaluator, node_lb, node_ub, cl_list, cu_li
     return lb, ub, crossed
 
 
-def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
+def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, deadline=None):
     """Constraint-based bound tightening (FBBT) for a single B&B node.
 
     Uses the constraint Jacobian to propagate implied variable bounds.
@@ -7546,6 +7585,9 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
         Constraint bounds.
     max_rounds : int
         Maximum propagation rounds.
+    deadline : float, optional
+        Absolute ``perf_counter`` time for the nonlinear pass, on top of the
+        solve's own (#2431; see :func:`_apply_nonlinear_tightening_with_status`).
 
     Returns
     -------
@@ -7558,7 +7600,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
     ub = node_ub.copy()
 
     if evaluator.n_constraints == 0 or not cl_list:
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
 
     n = len(lb)
     m = len(cl_list)
@@ -7574,7 +7616,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
     # constraint is detected linear) — it needs no monolithic Jacobian compile,
     # so it only forgoes an optimization and never changes a bound unsoundly.
     if n * m > _MAX_DENSE_JACOBIAN_ELEMS:
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
 
     # Detect which constraints are linear by checking if the Jacobian
     # changes between two distinct evaluation points.  FBBT via Jacobian
@@ -7599,7 +7641,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
         _warn_fallback_once(
             "linear-row FBBT: constraint Jacobian", exc, "using interval tightening only"
         )
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
     is_linear = np.all(np.abs(J_a - J_b) < 1e-8, axis=1)  # (m,) bool
 
     # The two-point Jacobian test is fooled by saturating nonlinearities
@@ -7616,13 +7658,13 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3):
         is_linear = is_linear & _structural
 
     if not np.any(is_linear):
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
 
     for _ in range(max_rounds):
         changed = False
 
         tightened_lb, tightened_ub, infeasible = _apply_nonlinear_tightening_with_status(
-            evaluator._model, lb, ub
+            evaluator._model, lb, ub, deadline
         )
         if infeasible:
             return tightened_lb, tightened_ub, True
@@ -7704,6 +7746,7 @@ def _apply_nonlinear_tightening_with_status(
     model: Model,
     lb: np.ndarray,
     ub: np.ndarray,
+    deadline: Optional[float] = None,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     """Apply opportunistic nonlinear bound tightening without aborting node processing.
 
@@ -7731,7 +7774,18 @@ def _apply_nonlinear_tightening_with_status(
     # helper is called per node as well as at the root, so a fraction here would
     # compound the same way. ``None`` (no time limit) keeps the unbounded pass,
     # which is the current behavior for an untimed solve.
+    #
+    # #2431: a caller with a budget of its own (``subnlp``'s ``time_budget``) passes
+    # ``deadline`` and the earlier of the two applies. The pass stops on a valid
+    # prefix, so a looser box is all an earlier stop can produce. Measured on
+    # autocorr_bern35-18 at ``time_limit=30``: inside the native kernel's seed, these
+    # passes made 2228 LP range solves (13 s) and the seed ran 16.6 s against a
+    # 12 s cap.
     _nbt_deadline = getattr(model, "_solve_deadline", None)
+    if deadline is not None:
+        _nbt_deadline = (
+            float(deadline) if _nbt_deadline is None else min(float(_nbt_deadline), float(deadline))
+        )
     tightened_lb, tightened_ub, stats = tighten_nonlinear_bounds(
         model, lb, ub, deadline=_nbt_deadline
     )
