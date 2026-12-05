@@ -381,13 +381,13 @@ def _sqrt_zero_enabled() -> bool:
     ``t_lo <= 0`` (kall_ellipsoids_tc02b, kriging_peaks-full010/020/030). The
     kernel now makes that slot vacuous (``mccormick_patch::univariate_rows_t``), so
     under the flag only ``t_lo < 0`` (``sqrt`` undefined) declines; sub-boxes keep
-    ``t_lo >= 0``. Admits kall_ellipsoids_tc02b and kriging_peaks-full010/020/030.
-    **Graduated (default ON, 2026-12-05), with ``SQRT_ZERO``, ``PINNED_MONOMIAL`` and
-    ``SQUARE_ROWS`` as one bundle; ``=0`` restores the decline.** Panel
-    (``flag_onoff_corpus_panel.py``, the three flags, in-repo corpus plus the 22 #2423
-    instances, 91 instances, 20 s, 3 jobs): 0 problem rows, 166 incumbent feasibility
-    checks, certified 67 -> 71 (hs62, kriging_peaks-full010/020/030), none lost,
-    SGM(wall+1) 0.995 over the 67 both-certified, total wall 615 -> 558 s.
+    ``t_lo >= 0``. Only the one held slot is let through the placeholder check.
+    Under ``singular_tangent`` (default off) the cold build puts the #1111 recovered
+    facet in that slot, which the kernel does not reproduce, so the box declines
+    there. Admits kall_ellipsoids_tc02b and kriging_peaks-full010/020/030.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
@@ -410,12 +410,9 @@ def _pinned_monomial_enabled() -> bool:
     bounds already pin ``w``, so nothing is dropped from the node LP. Any other
     shape still declines. Admits orth_d3m6 (neutral there: the bound stays at 0 on
     both routes); graduated under bar 2(b) as the prerequisite of its kernel route.
-    **Graduated (default ON, 2026-12-05), with ``SQRT_ZERO``, ``PINNED_MONOMIAL`` and
-    ``SQUARE_ROWS`` as one bundle; ``=0`` restores the decline.** Panel
-    (``flag_onoff_corpus_panel.py``, the three flags, in-repo corpus plus the 22 #2423
-    instances, 91 instances, 20 s, 3 jobs): 0 problem rows, 166 incumbent feasibility
-    checks, certified 67 -> 71 (hs62, kriging_peaks-full010/020/030), none lost,
-    SGM(wall+1) 0.995 over the 67 both-certified, total wall 615 -> 558 s.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
@@ -435,12 +432,9 @@ def _square_rows_enabled() -> bool:
     box-independent like every other. The ``DISCOPT_KERNEL_BLF_ROWS`` rule, for a
     square instead of a product. Admits hs62 (certifies in 11 s; the Python tree
     does not at 60 s). Read at call time.
-    **Graduated (default ON, 2026-12-05), with ``SQRT_ZERO``, ``PINNED_MONOMIAL`` and
-    ``SQUARE_ROWS`` as one bundle; ``=0`` restores the decline.** Panel
-    (``flag_onoff_corpus_panel.py``, the three flags, in-repo corpus plus the 22 #2423
-    instances, 91 instances, 20 s, 3 jobs): 0 problem rows, 166 incumbent feasibility
-    checks, certified 67 -> 71 (hs62, kriging_peaks-full010/020/030), none lost,
-    SGM(wall+1) 0.995 over the 67 both-certified, total wall 615 -> 558 s.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
     """
     from discopt.solver_tuning import _env_flag
 
@@ -1371,11 +1365,13 @@ def build_spatial_kernel_spec(
                 return None
             _push(3, var, -1, w, 0, coeff, cst, rows)
             _note_fixed_base(int(var), rows)
-            # Only a vertical tangent: the argument's real-box range starts at 0. A
-            # placeholder in any other ``sqrt`` (a pinned argument) still declines.
+            # Only the vertical tangent's slot: the argument's real-box range starts
+            # at 0 and exactly one of the term's rows is a held placeholder in the
+            # real build. A placeholder anywhere else (a pinned argument) declines.
             _tr = [coeff * float(_real_col_box[int(var), k]) + cst for k in (0, 1)]
-            if min(_tr) == 0.0 and max(_tr) > 0.0:
-                sqrt_rows.update(rows)
+            _held = set(rows) & set(int(r) for r in rel_real.tangent_placeholder_rows)
+            if min(_tr) == 0.0 and max(_tr) > 0.0 and len(_held) == 1:
+                sqrt_rows.update(_held)
         # #2142: negative integer powers of an affine single-column base (kind 4). The
         # build registered only atoms whose 4 ``_emit_1d`` rows it emitted on the probe
         # box; the kernel regenerates them per box (``Univariate::Pow``). Every one of
