@@ -16774,3 +16774,111 @@ bracket enumeration over the free integers (`_native_kernel_seed_candidates`): o
 nvs09 it runs 431 sub-NLPs (9.7 s) before a kernel solve that closes at the root in
 0.01 s. Why it does not stop sooner is not yet traced; it applies to any integer
 model on the kernel route, not only to pole models.
+
+### 123.8 The rest of #2421's probe/real declines: nine admission flags; #2422 closes on its slab measurement (2026-12-05)
+
+**Question.** Section 123.7 left #2421's tail: models whose probe and real builds differ
+in row shape for reasons other than a pole column. What does each need, and what does
+the clamp-and-slab cover (section 123.1) leave of #2422?
+
+**Attribution.** Each of #2421's 84 instances was traced to the first row whose probe
+and real builds differ (`rowdiff`/`shapediff`, a 30 s capture for the 8 whose root probe
+needs it). Every reachable instance falls into one of these classes. Each class has its
+own flag, so each admission can be attributed (`test_2421_kernel_admission_flags.py`
+turns them on one at a time):
+
+| flag | class | mechanism | probe |
+|---|---|---|---|
+| `DISCOPT_KERNEL_RATIO` | a quotient of originals (`ratio_map`) | the cold build already lowers it to `y**-1` (a `UniTerm`/`AffinePow`) and a McCormick `BlfTerm`; the decline treated metadata as a row. Each registered output must be a claimed `BlfTerm` output in both builds | wallfix |
+| `DISCOPT_KERNEL_XLOGX` | `x*log(x)` (entropy) | new kernel atom `Univariate::XLogX` (code 9): convex, secant and tangents per box; the call builder records the presolved `entropy` node too | ex8_5_3 |
+| `DISCOPT_KERNEL_POLE_COST` | objective cost on a pole column (`free_cost`/`inf_floor` refusal) | the root LP may be unbounded; the tree already reads an unbounded node LP as `Undecided` and branches (`verdict_for`), and node propagation bounds the column once the operand leaves the pole | ex8_5_3 |
+| `DISCOPT_KERNEL_BLF_ROWS` | a model row over exactly a product's support (#861) | claim the 4 rows `_emit_mccormick` appended (`blf_emit_rows`), not every row on the support; the rest stay fixed rows and pass the box-independence check | contvar |
+| `DISCOPT_KERNEL_BLF_HOLD` | a McCormick row over an open factor bound; a monomial payload past `_BIG` | the build holds the slot (`blf_held_rows`); the kernel's `BlfTerm` emits nothing over an open bound (`open_box`), and `monomial_rows_dropping_big` drops what the cold build drops | heatexch_gen1/2, ex8_1_3 |
+| `DISCOPT_KERNEL_EXP_RANGE` | `exp` base past `t = 40` | the cap was a margin on the `_BIG` row drop, which the kernel applies per row; the admission test is now `|c| exp(t_hi) < 1e18` | contvar |
+| `DISCOPT_KERNEL_CURV_HOLD` | `sin`/`cos` over more than one curvature region | hold the 4 slots and record the `UniTerm`; the kernel emits no row until branching narrows the operand | mhw4d, ex8_1_2 |
+| `DISCOPT_KERNEL_ABS_FORM` | `|t|` of a multi-column affine form | new atom `Univariate::Abs` (code 10): the two tangents are box-independent fixed rows; the kernel regenerates the secant | primary |
+| `DISCOPT_VAR_POWER_ODD_HULL` | `x**n` (odd `n >= 3`) over a box straddling 0, reached through `_relax_var_power` | the two-piece hull `_build_power` already gives `x**3` written as a power; before, the same monomial got only the interval floor by this path (ex8_1_3: 18 atoms). Bound-changing: on `x**3*y`, `x in [-2, 1.5]`, floor -16.0 -> -10.5625 (true minimum -9.75) | ex8_1_3 |
+
+**A tenth flag, retired.** `DISCOPT_KERNEL_LIFT_ATOMS` claimed an atom the default build
+lifts to an exact convex OA aux (`lift_certified_cols`, `sqrt` of a sum of squares) as a
+plain `UniTerm`. The kernel's secant/tangent rows are looser than the lift: on the
+10-flag panel tspn05 lost its certificate on both reps (OFF optimal, 21 nodes, 2.1 s;
+ON `time_limit` at 20 s, 23,436 nodes, bound 191.089 vs 191.255). **Retraction:** an
+earlier note in this work said tspn05/tspn08 were unaffected by this flag; that was
+measured before `DISCOPT_KERNEL_BLF_ROWS` let tspn05 reach the check, and it is wrong
+with both on. The flag and its code were deleted (bar 1, a certification loss); the
+decline stands. The instances it admitted (nvs05, nvs22, eq6_1, ex8_6_2, maxmin, the tspn family, contvar's clamped box) need a
+kernel term for the convex lift itself, not the generic atom.
+
+**A defect found on the panel and fixed.** With `CURV_HOLD`, ex8_1_2 hit the 100,000-node
+limit at bound -1.553 (OFF: optimal, -1.07093). The `cos` term was
+held while its operand box spans more than one curvature region, so the kernel emitted no row for it and its aux kept the `[-1, 1]` enclosure; the branching rules scored the term by its gap at the LP point and kept splitting other columns, never the operand that would give the term rows. `spatial_tree.rs` `uni_branch_gap` now scores a `Sin`/`Cos`
+`UniTerm` with no curvature on the node box as an infinite gap, so its operand is split
+first (both in the legacy rule and in `spatial_score_pick`). ex8_1_2 with the flag:
+optimal, -1.07086, bound -1.07096, 2,065 nodes, 0.6 s.
+
+**A second defect, found by smoke after graduation, and fixed.** #2192's reproducer
+(`k ((x - 1)**2 / (k (1 + x**2))) + 0.5 x`, `k = 2**-1000`) hit `node_limit` at
+100,000 nodes, bound -1.5 vs optimum 0.1, under `BLF_HOLD`. The aux `1/(k (1 + x**2))`
+is >= 1.07e300 on every box: finite, but past the `1e20` sentinel, so the kernel reads
+it as open at every node, no envelope over it ever forms, and branching cannot change
+that. The producer now declines a spec with a column whose whole interval lies past the
+sentinel (`global_lo >= 1e20` or `global_hi <= -1e20`); a wide interval that only reaches
+past it (`x**8` over `[-1e3, 1e3]`) still admits, since branching narrows it. The
+reproducer certifies 0.1 in 3 nodes on the Python tree again
+(`test_a_column_wholly_past_the_sentinel_declines`). The other five smoke failures were
+the opt-out arms of earlier tests that a new flag now also admits by a second route; each
+now pins that flag off too: nvs14 (`BLF_HOLD`, 3 -> 1 node, same certified objective),
+the straddling odd power with `ODD_POW_HULL=0` (`BLF_HOLD` holds the hull's slots; 16
+box/exponent variants solved on both engines, all agree, bounds valid), `x*y == 2` with
+`BLF_FULL_SUPPORT=0` (`BLF_ROWS`), and two pole-in-box models (`POLE_COST`).
+
+**Build-only scan** (484 instances, the in-repo corpus and MINLPLib, every flag off vs on,
+60 s cap per build, the second run after the retirement and the sentinel decline): 247
+never reach the producer (another route takes them, or the capture times out); of the
+237 that do, 169 are admitted either way, 53 are newly admitted, 15 still decline with
+every flag on, and 0 are lost (admitted with the flags off, declined with them on). A first scan with
+`LIFT_ATOMS` also on admitted 66; the 13 it alone admitted (nvs05, nvs22, eq6_1,
+ex8_6_2, maxmin, contvar on its clamped box, tspn05/08/10/12/15 and two that timed out at
+capture on the second run) went with the retirement.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag <the nine>`, in-repo corpus plus the 55
+admitted instances outside it, 129 instances x 2 reps, 20 s, jobs 3): 0 problem rows, 476 incumbent
+feasibility checks, no certificate lost on any row. Certified rows 154 -> 174:
+
+| instance | OFF (rep 0 / rep 1) | ON |
+|---|---|---|
+| ex6_1_1, ex6_1_3, ex6_2_6, ex6_2_8 | uncertified at 20 s | native kernel, optimal in 1.2-5.4 s |
+| ex8_5_2, ex8_5_5, ex8_5_6 | uncertified at 20 s | native kernel, optimal in 0.9-7.0 s |
+| inscribedsquare01, inscribedsquare02 | uncertified at 20 s | native kernel, optimal in 1.4-6.3 s |
+| ex6_1_4, ex8_5_4 | optimal at 15.0 / 16.6 s on one rep, uncertified on the other | optimal in 0.5-1.7 s |
+| parallel | incumbent 924.2956, bound -57,563 | incumbent 924.3811, bound 924.125, uncertified at 20 s (it certified on the 10-flag run) |
+| ex8_1_2 | optimal, 1.5 / 2.1 s | optimal, 0.6 / 0.9 s (the `uni_branch_gap` fix) |
+| minlphi | optimal, 0.9 / 1.3 s | optimal, 3.6 / 5.1 s (kernel route) |
+
+Over the 154 rows certified in both arms, SGM((ON wall + 1)/(OFF wall + 1)) 0.882
+(sd of the log ratio 0.436); total wall 2407 -> 1895 s; load 0.1-7.4 (4 cores, jobs 3).
+The run was cut by a container restart at row 152; the 106 instances without a second
+repetition were re-run as their own panel, so every instance has 2 rows. heatexch_gen1/2,
+mhw4d and wallfix are open-box models: the producer now builds their clamped spec, and
+the run still ends on the Python tree, so the #2422 slab cover did not accept it (mhw4d:
+none of its 10 slab LPs gives a floor; the others not traced here). contvar is admitted
+on its full box but declines on its clamped one (the `lift_certified_cols` decline, see
+`LIFT_ATOMS` below).
+
+**Graduated default ON**, all nine (bar 1 clean; bar 2 measurably helpful: 9 instances
+gain a certificate on both reps, none lost, no broad slowdown; minlphi is the one slower
+row, 4x on both reps, still certified). Each keeps its `=0` opt-out, which restores the
+decline.
+
+**#2422.** Section 123.1's cover accepts a clamped kernel bound only when every slab's LP
+floor beats it. Measured on the 24 open-box instances the cover still declines (one
+relaxation LP per open side, 339 slab LPs, 20 s each, against the MINLPLib optimum):
+3 pass the slab test (ex9_1_1, ex9_1_5, ex9_1_8; what declines them is elsewhere and
+not traced here), 8 can never (the slab floor is below the optimum, so no single-LP slab
+rule closes them: ex7_3_4, ex7_3_5, ex9_1_2, ex9_2_5, hybriddynamic_fixedcc, prob07,
+water4, waterx), and 13 have at least one slab whose LP gives no floor (unbounded or
+undefined: demo7, ex4_1_5, ex8_1_4, ex8_1_5, ex8_1_3, feedtray2, hybriddynamic_varcc,
+launch, mhw4d, prolog, shiporig, water, waterz). The issue's kill criterion is met: no
+root-bound inference over slabs admits the remainder; what remains needs branching on
+the open sides, which the Python tree already does. #2422 closes on this measurement.
