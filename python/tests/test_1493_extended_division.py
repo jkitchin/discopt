@@ -135,11 +135,13 @@ def test_min_reciprocal_on_a_pole_touching_box_is_uncertified(monkeypatch):
 
 def test_min_reciprocal_on_a_pole_touching_box_kernel_bound_is_valid():
     """#2421: the native kernel (``DISCOPT_KERNEL_LINFORM_UNI``) admits the model and
-    certifies the true optimum 0.2. Whatever the route, a bound never exceeds it."""
+    certifies the true optimum 0.2 at its root (measured: 1 node, 0.1 s), with a bound
+    that never exceeds it."""
     r = _min_reciprocal().solve(time_limit=20)
-    assert r.bound is None or r.bound <= 0.2 + 1e-9
-    if r.gap_certified:
-        assert r.objective == pytest.approx(0.2, abs=1e-6)
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.2, abs=1e-6)
+    assert r.bound is not None and r.bound <= 0.2 + 1e-9
 
 
 @pytest.mark.parametrize(

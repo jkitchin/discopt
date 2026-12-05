@@ -24,7 +24,9 @@ The release procedure that produces these entries is documented in
   Measurements in `docs/dev/flag-retirement-audit.md`. Merged with #2421, which built
   the same `UniTerm` in parallel: both flags are retired as entry points, and the atoms
   are `DISCOPT_KERNEL_LINFORM_UNI` terms (`=0` opts out). The split-through rule is
-  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON, `=0` opts out).
+  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON, `=0` opts out). **If you set
+  `DISCOPT_KERNEL_UNIVARIATE_ATOMS=0` or `DISCOPT_KERNEL_COMPOSED_ATOMS=0`, they are now
+  ignored; use `DISCOPT_KERNEL_LINFORM_UNI=0`.**
 - **Solve-free structural sweep in the MILP IIS engine.** Between filter phases and on
   the final answer, `compute_iis` drops the integrality and bounds of columns no kept row
   touches, rows that hold over the column boxes, and rows a monotone (pure-literal)
