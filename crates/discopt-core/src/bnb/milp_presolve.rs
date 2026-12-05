@@ -138,6 +138,8 @@ pub struct PresolveStats {
     /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
     /// merged cliques.
     pub probing_rows: usize,
+    /// Zero-cost singleton columns projected out of their ranged row.
+    pub zero_cost_singletons: usize,
     /// Probing calls (more than one with `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`).
     pub probing_calls: usize,
     /// Presolve probing: clique-extension entries added to rows.
@@ -219,6 +221,26 @@ pub enum PostOp {
         int: bool,
         /// The removed rows as `(entries, finite side)`, entries including `x_j`.
         rows: Vec<(Vec<(usize, f64)>, f64)>,
+    },
+    /// Zero-cost singleton (HiGHS `zeroCostSingleton`): continuous `x_j`, zero cost,
+    /// was the only column of row `lo <= a x_j + terms <= up` outside `terms` and was
+    /// projected out into the row's sides. Postsolve puts `x_j` in `[l, u]` where the
+    /// row holds, nearest 0.
+    Slack {
+        /// The column.
+        j: usize,
+        /// Its coefficient.
+        a: f64,
+        /// The row's sides before the projection.
+        lo: f64,
+        /// Upper side.
+        up: f64,
+        /// The column's bounds.
+        l: f64,
+        /// Upper bound.
+        u: f64,
+        /// The row's other entries.
+        terms: Vec<(usize, f64)>,
     },
     /// Parallel columns merged: column `j` carried `x' = x_j + s x_k`; split it back
     /// within the original bounds (`x_k` integral when `k_int`, `x_j` when `j_int`).
@@ -363,6 +385,20 @@ impl Presolved {
                         v = if dir < 0.0 { (v + 1e-9).floor() } else { (v - 1e-9).ceil() };
                     }
                     x[j] = v;
+                }
+                PostOp::Slack {
+                    j,
+                    a,
+                    lo,
+                    up,
+                    l,
+                    u,
+                    ref terms,
+                } => {
+                    let rest: f64 = terms.iter().map(|&(k, v)| v * x[k]).sum();
+                    let (t1, t2) = ((lo - rest) / a, (up - rest) / a);
+                    let (tlo, tup) = if a > 0.0 { (t1, t2) } else { (t2, t1) };
+                    x[j] = 0.0f64.max(tlo.max(l)).min(tup.min(u)).max(l).min(u);
                 }
                 PostOp::Split {
                     j,
@@ -600,6 +636,8 @@ struct Work {
     probing_dual_fix: bool,
     /// Run [`Work::forcing_cols`] in every pass.
     forcing_cols_on: bool,
+    /// Run [`Work::zero_cost_singletons`] in every pass.
+    zero_cost_singletons_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -662,6 +700,7 @@ impl Work {
             probing_dual_fix: false,
             dual_implied_eq: false,
             forcing_cols_on: false,
+            zero_cost_singletons_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -2985,6 +3024,60 @@ impl Work {
     /// ([`PostOp::Forcing`]). HiGHS reads the same condition off the column dual's bound
     /// from the rows' sign bounds being zero. Integrality is kept: the column is
     /// unbounded in that direction, so an integral value past every row exists.
+    /// HiGHS 1.16 `zeroCostSingleton` (`HPresolveZeroCostSingleton.cpp`): a continuous
+    /// column with zero cost and a single row whose sides are both finite is projected
+    /// out. With `a x_j` ranging over `[m, M]` on `[l_j, u_j]`, the row
+    /// `lo <= a x_j + rest <= up` holds for some `x_j` exactly when
+    /// `lo - M <= rest <= up - m`, so the reduced problem has the original feasible set
+    /// projected off `x_j`, and the objective does not see `x_j`. `PostOp::Slack` picks
+    /// `x_j`. A noise coefficient is refused (`is_noise`). Returns whether it removed
+    /// anything.
+    fn zero_cost_singletons(&mut self) -> bool {
+        let mut changed = false;
+        for j in 0..self.n {
+            if !self.col_alive[j] || self.is_int[j] || self.c[j] != 0.0 {
+                continue;
+            }
+            let mut it = self.col_rows[j]
+                .iter()
+                .copied()
+                .filter(|&r| self.row_alive[r] && self.rows[r].0.contains(&j));
+            let (Some(r), None) = (it.next(), it.next()) else {
+                continue;
+            };
+            let (lo, up) = (self.lo[r], self.up[r]);
+            if !lo.is_finite() || !up.is_finite() {
+                continue;
+            }
+            let p = self.rows[r].0.iter().position(|&k| k == j).unwrap();
+            let a = self.rows[r].1[p];
+            if self.is_noise(r, a) || self.rows[r].0.iter().filter(|&&k| k == j).count() > 1 {
+                continue;
+            }
+            let (l, u) = (self.l[j], self.u[j]);
+            let (m, mm) = if a > 0.0 { (a * l, a * u) } else { (a * u, a * l) };
+            let terms: Vec<(usize, f64)> = self.rows[r]
+                .0
+                .iter()
+                .zip(&self.rows[r].1)
+                .filter(|&(&k, _)| k != j)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            self.ops.push(PostOp::Slack { j, a, lo, up, l, u, terms });
+            self.lo[r] = lo - mm;
+            self.up[r] = up - m;
+            self.rows[r].0.swap_remove(p);
+            self.rows[r].1.swap_remove(p);
+            self.col_alive[j] = false;
+            self.stats.zero_cost_singletons += 1;
+            changed = true;
+        }
+        if changed {
+            self.epoch += 1;
+        }
+        changed
+    }
+
     fn forcing_cols(&mut self) -> bool {
         let mut changed = false;
         for j in 0..self.n {
@@ -3529,6 +3622,9 @@ impl Work {
         if self.forcing_cols_on && self.forcing_cols() {
             changed = true;
         }
+        if self.zero_cost_singletons_on && self.zero_cost_singletons() {
+            changed = true;
+        }
         if self.out_of_time() {
             return changed;
         }
@@ -3752,8 +3848,23 @@ thread_local! {
     /// Test override of `DISCOPT_MILP_PRESOLVE_FORCING_COLS` (env vars race between
     /// parallel tests).
     static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`.
+    static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` (default OFF, pending a panel): HiGHS's
+/// zero-cost singleton rule ([`Work::zero_cost_singletons`]) in every pass.
+fn presolve_zero_cost_singleton_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON={other:?}: expected 0 or 1"),
+        },
+    }
 }
 
 /// `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT` (default OFF, pending a panel): probe again,
@@ -3787,6 +3898,9 @@ fn presolve_impl(
     let mut w = Work::new(f, feastol);
     w.dual_implied_eq = dual_implied_eq;
     w.forcing_cols_on = FORCING_COLS_TEST.with(|t| t.get()).unwrap_or_else(presolve_forcing_cols_enabled);
+    w.zero_cost_singletons_on = ZERO_COST_SINGLETON_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_zero_cost_singleton_enabled);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
     w.probing_dual_fix = probing_dual_fix;
@@ -5205,6 +5319,126 @@ mod tests {
         assert!(
             checked > 3000 && forced > 1000 && rows_removed > 1500 && smaller > 500,
             "forcing columns fired too little: checked {checked} forced {forced} rows {rows_removed} smaller {smaller}"
+        );
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` ([`Work::zero_cost_singletons`]) keeps
+    /// the optimum and the postsolve feasible: 20,000 programs with integer columns and
+    /// one continuous `z` (cost usually 0, sometimes not; usually in one row, sometimes
+    /// two; ranged, equation or one-sided rows; finite or infinite bounds), checked
+    /// against the exact optimum (`exact_min_one_continuous`). `XSEED` reseeds.
+    #[test]
+    fn zero_cost_singletons_preserve_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let (mut checked, mut fired, mut smaller) = (0usize, 0usize, 0usize);
+        for _ in 0..20000 {
+            let ni = r.int(1, 3) as usize;
+            let n = ni + 1;
+            let mut l: Vec<f64> = (0..ni).map(|_| r.int(-2, 1) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + r.int(0, 3) as f64).collect();
+            let lz = if r.int(0, 3) == 0 { -INF } else { r.int(-3, 1) as f64 };
+            let uz = if r.int(0, 3) == 0 { INF } else { lz.max(-3.0) + r.int(0, 3) as f64 };
+            l.push(lz);
+            u.push(uz);
+            let mut c: Vec<f64> = (0..ni).map(|_| r.int(-4, 4) as f64).collect();
+            c.push(if r.int(0, 7) == 0 { 1.0 } else { 0.0 });
+            let m = r.int(1, 3) as usize;
+            let z_rows = if r.int(0, 5) == 0 { 2 } else { 1 };
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for k in 0..m {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ni {
+                    if r.int(0, 2) > 0 {
+                        let v = r.int(-3, 3) as f64;
+                        if v != 0.0 {
+                            ri.push(j);
+                            rv.push(v);
+                        }
+                    }
+                }
+                if k < z_rows {
+                    ri.push(ni);
+                    rv.push([1.0, -2.0, 0.5, -1.0][r.int(0, 3) as usize]);
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                let base = r.int(-4, 4) as f64;
+                match r.int(0, 5) {
+                    0 => {
+                        lo.push(base);
+                        up.push(base);
+                    }
+                    1 => {
+                        lo.push(-INF);
+                        up.push(base);
+                    }
+                    2 => {
+                        lo.push(base);
+                        up.push(INF);
+                    }
+                    _ => {
+                        lo.push(base);
+                        up.push(base + r.int(1, 4) as f64);
+                    }
+                }
+                rows.push((ri, rv));
+            }
+            let mut is_int = vec![true; n];
+            is_int[ni] = false;
+            let f = RowForm { n, rows, lo, up, c, l, u, is_int };
+            let mut oracle = f.clone();
+            oracle.l[ni] = oracle.l[ni].max(-1e6);
+            oracle.u[ni] = oracle.u[ni].min(1e6);
+            let want = exact_min_one_continuous(&oracle);
+            if want.is_some_and(|v| v.abs() > 1e5) {
+                continue; // z's cost drives it to the replaced bound: unbounded
+            }
+            let run = |on: bool| {
+                ZERO_COST_SINGLETON_TEST.with(|t| t.set(Some(on)));
+                let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+                ZERO_COST_SINGLETON_TEST.with(|t| t.set(None));
+                p
+            };
+            let base = run(false);
+            let p = run(true);
+            fired += p.stats.zero_cost_singletons;
+            if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
+                smaller += 1;
+            }
+            if p.infeasible {
+                assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                continue;
+            }
+            if p.form.l.iter().chain(&p.form.u).any(|v| !v.is_finite()) || p.form.is_int.iter().any(|&b| !b) {
+                continue; // z survived: not enumerable
+            }
+            let got = brute_min(&p.form);
+            match (want, &got) {
+                (None, None) => {}
+                (Some(wv), Some((gv, gx))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-9,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    let x = p.postsolve(gx, f.n);
+                    assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                    assert!(x.iter().zip(&f.l).zip(&f.u).all(|((x, l), u)| *x >= l - 1e-9 && *x <= u + 1e-9));
+                    let v: f64 = f.c.iter().zip(&x).map(|(c, x)| c * x).sum();
+                    assert!((v - wv).abs() <= 1e-9, "postsolved value {v} vs {wv} for {f:?}");
+                }
+                _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
+            }
+        }
+        eprintln!("zero-cost singletons: checked {checked} fired {fired} smaller {smaller}");
+        assert!(
+            checked > 5000 && fired > 2000 && smaller > 500,
+            "zero-cost singletons fired too little: checked {checked} fired {fired} smaller {smaller}"
         );
     }
 

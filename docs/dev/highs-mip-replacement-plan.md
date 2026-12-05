@@ -2358,3 +2358,11 @@ values better on 9, worse on 5; bounds better 13 / worse 16, inside the run spre
 dual-fix probing panel's was 16 / 11); mean gap 0.488 -> 0.484; total wall 2,112 -> 2,134 s.
 Cert-clean, not harmful, and a HiGHS default, so it graduates under bar 2(a). Open as an
 improvement: HiGHS's pump cost signs are the reverse of the textbook pump's.
+
+**Zero-cost singletons** (`DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`, default OFF).
+HiGHS's `zeroCostSingleton`: a continuous zero-cost column alone in a row with both sides
+finite is projected into the row's sides (exact for a continuous column), recovered in
+postsolve. HiGHS credited it with 214 rows / 176 columns on our presolved neos-799711; ours
+removes 59 columns there and nothing on mzzv11 or piperout-d27, so the rest of HiGHS's
+credit is downstream of rules we order differently. Brute-force test: 20,000 programs,
+2,307 removals; admitting a column with cost fails it. Still owed: its §5 panel.
