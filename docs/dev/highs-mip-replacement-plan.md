@@ -2425,3 +2425,8 @@ signatures HiGHS uses to skip overlap tests are dropped; per its own comment the
 change which rows are removed. Test: 4,000 random clique programs keep the optimum and the
 postsolve; always adding the row clique fails it. Still owed: its §5 panel.
 
+**Column stuffing** (`DISCOPT_MILP_PRESOLVE_COL_STUFFING`, default OFF): HiGHS's
+`singletonColStuffing`, line by line, without HiGHS's presolve clique-table elimination
+(discopt's presolve keeps none). Test: 20,000 programs, 14,200 optima checked through
+postsolve, 2,254 fixings. Still owed: its §5 panel.
+

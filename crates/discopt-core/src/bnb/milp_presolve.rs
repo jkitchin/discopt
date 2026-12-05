@@ -138,6 +138,8 @@ pub struct PresolveStats {
     /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
     /// merged cliques.
     pub probing_rows: usize,
+    /// Singleton columns fixed by `Work::col_stuffing`.
+    pub col_stuffed: usize,
     /// Rows `Prober::presolve_enumeration` enumerated.
     pub enum_rows: usize,
     /// Cliques it added.
@@ -650,6 +652,8 @@ struct Work {
     strengthen_ineq_on: bool,
     /// Run HiGHS's enumeration before each probing call.
     enumeration_on: bool,
+    /// Run [`Work::col_stuffing`] in every pass.
+    col_stuffing_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -715,6 +719,7 @@ impl Work {
             zero_cost_singletons_on: false,
             strengthen_ineq_on: false,
             enumeration_on: false,
+            col_stuffing_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -3295,6 +3300,167 @@ impl Work {
         changed
     }
 
+    /// HiGHS 1.16 `singletonColStuffing` (`HPresolveColStuffing.cpp`; Gamrath, Koch,
+    /// Martin et al. 2015): in a one-sided row, singleton columns whose cost pushes them
+    /// against the row are "stuffed" in order of cost per unit of row activity; a
+    /// candidate is fixed at its favourable bound when its whole range fits in the
+    /// row's remaining slack, or at its other bound when the row cannot be met without
+    /// it. Integer candidates take part only when all candidates are integer with one
+    /// weight; otherwise they are left out. An optimality argument: an optimum
+    /// survives, and the postsolved point is optimal. Departure: HiGHS first removes the
+    /// column from its presolve clique table (#3628), which discopt's presolve does not
+    /// keep. Returns whether a column was fixed.
+    fn col_stuffing(&mut self) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        #[derive(Clone, Copy)]
+        struct Cand {
+            col: usize,
+            val: f64,
+            mult: f64,
+        }
+        let feastol = self.feastol;
+        let mut changed = false;
+        let alive_count = |w: &Work, j: usize| -> (usize, usize) {
+            let mut cnt = 0;
+            let mut row = usize::MAX;
+            for &r in &w.col_rows[j] {
+                if w.row_alive[r] && w.rows[r].0.contains(&j) {
+                    if r != row {
+                        cnt += 1;
+                        row = r;
+                    }
+                }
+            }
+            (cnt, row)
+        };
+        let is_singleton = |w: &Work, j: usize| -> bool {
+            w.col_alive[j] && w.l[j] != w.u[j] && alive_count(w, j).0 == 1
+        };
+        // computeCandidates.
+        let compute = |w: &Work, row: usize, dir: f64, allow_int: bool| -> Option<(Vec<Cand>, CDouble, CDouble, bool, bool, usize, f64, f64)> {
+            let mut cands = Vec::new();
+            let (mut sl, mut su) = (CDouble::new(0.0), CDouble::new(0.0));
+            let (mut slf, mut suf) = (true, true);
+            let (mut nint, mut minw, mut maxw) = (0usize, INF, -INF);
+            for (&j, &v) in w.rows[row].0.iter().zip(&w.rows[row].1) {
+                let aj = dir * v;
+                let cj = w.c[j];
+                let (mut lb, mut ub) = (w.l[j], w.u[j]);
+                let is_cand = allow_int || !w.is_int[j];
+                if is_singleton(w, j) {
+                    let mut add = |m: f64| {
+                        if w.is_int[j] {
+                            nint += 1;
+                        }
+                        minw = minw.min(m * aj);
+                        maxw = maxw.max(m * aj);
+                        cands.push(Cand { col: j, val: aj, mult: m });
+                    };
+                    if aj > 0.0 {
+                        if cj >= 0.0 {
+                            ub = lb;
+                        } else if is_cand {
+                            ub = lb;
+                            add(1.0);
+                        }
+                    } else if cj <= 0.0 {
+                        lb = ub;
+                    } else if is_cand {
+                        lb = ub;
+                        add(-1.0);
+                    }
+                }
+                if aj < 0.0 {
+                    std::mem::swap(&mut lb, &mut ub);
+                }
+                slf = slf && lb.abs() != INF;
+                suf = suf && ub.abs() != INF;
+                if slf {
+                    sl += CDouble::new(lb) * aj;
+                }
+                if suf {
+                    su += CDouble::new(ub) * aj;
+                }
+                if !slf && !suf {
+                    return None;
+                }
+            }
+            Some((cands, sl, su, slf, suf, nint, minw, maxw))
+        };
+        for col in 0..self.n {
+            if self.out_of_time() {
+                break;
+            }
+            if !is_singleton(self, col) {
+                continue;
+            }
+            let row = alive_count(self, col).1;
+            let len = self.rows[row].0.len();
+            if len <= 1 || len > 1000 || (self.lo[row].is_finite() && self.up[row].is_finite()) {
+                continue;
+            }
+            for dir in [1.0f64, -1.0] {
+                if !self.row_alive[row] {
+                    break;
+                }
+                let rhs = if dir > 0.0 { self.up[row] } else { self.lo[row] };
+                if dir * rhs == INF {
+                    continue;
+                }
+                // checkCandidates.
+                let mut got = None;
+                let first = compute(self, row, dir, true);
+                let mut nint = 0;
+                if let Some(t) = first {
+                    nint = t.5;
+                    if t.5 == 0 || (t.5 == t.0.len() && t.6 == t.7) {
+                        got = Some(t);
+                    } else if t.5 == t.0.len() {
+                        continue;
+                    }
+                }
+                if got.is_none() && nint > 0 {
+                    got = compute(self, row, dir, false);
+                }
+                let Some((mut cands, mut sl, mut su, slf, suf, _, _, _)) = got else { continue };
+                cands.sort_by(|a, b| {
+                    (self.c[a.col] / a.val)
+                        .partial_cmp(&(self.c[b.col] / b.val))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for t in cands {
+                    if !self.l[t.col].is_finite() || !self.u[t.col].is_finite() {
+                        break;
+                    }
+                    let delta = (CDouble::new(self.u[t.col]) - CDouble::new(self.l[t.col])) * (t.mult * t.val);
+                    let fix = if suf && delta - (CDouble::new(dir * rhs) - su) <= feastol {
+                        Some(t.mult)
+                    } else if slf && delta - (sl - dir * rhs) <= feastol {
+                        Some(-t.mult)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = fix {
+                        let v = if m < 0.0 { self.l[t.col] } else { self.u[t.col] };
+                        self.fix_col(t.col, v);
+                        self.stats.col_stuffed += 1;
+                        changed = true;
+                    }
+                    if slf {
+                        sl += delta;
+                    }
+                    if suf {
+                        su += delta;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.epoch += 1;
+        }
+        changed
+    }
+
     fn forcing_cols(&mut self) -> bool {
         let mut changed = false;
         for j in 0..self.n {
@@ -3845,6 +4011,9 @@ impl Work {
         if self.strengthen_ineq_on && !self.out_of_time() && self.strengthen_inequalities() {
             changed = true;
         }
+        if self.col_stuffing_on && !self.out_of_time() && self.col_stuffing() {
+            changed = true;
+        }
         if self.out_of_time() {
             return changed;
         }
@@ -4073,6 +4242,8 @@ thread_local! {
     static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`.
     static STRENGTHEN_INEQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_COL_STUFFING`.
+    static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
     static ENUMERATION_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
@@ -4101,6 +4272,19 @@ fn presolve_strengthen_ineq_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_COL_STUFFING` (default OFF, pending a panel): HiGHS's
+/// singleton column stuffing ([`Work::col_stuffing`]) in every pass.
+fn presolve_col_stuffing_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_COL_STUFFING") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_COL_STUFFING={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -4157,6 +4341,7 @@ fn presolve_impl(
     w.strengthen_ineq_on = STRENGTHEN_INEQ_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_strengthen_ineq_enabled);
+    w.col_stuffing_on = COL_STUFFING_TEST.with(|t| t.get()).unwrap_or_else(presolve_col_stuffing_enabled);
     w.enumeration_on = ENUMERATION_TEST.with(|t| t.get()).unwrap_or_else(presolve_enumeration_enabled);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
@@ -5838,6 +6023,91 @@ mod tests {
         }
         eprintln!("strengthen ineq presolve: checked {checked} fired {fired}");
         assert!(checked > 1000 && fired > 50, "presolve arm fired too little: checked {checked} fired {fired}");
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_COL_STUFFING` ([`Work::col_stuffing`]) keeps the optimum
+    /// value and postsolves to an optimal point: 20,000 programs of integer columns plus
+    /// an optional continuous last column, with one-sided rows holding several singleton
+    /// columns of mixed cost signs; exact optimum by enumeration
+    /// (`exact_min_one_continuous` with a continuous column). `XSEED` reseeds.
+    #[test]
+    fn col_stuffing_preserves_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(77));
+        let (mut checked, mut fired) = (0usize, 0usize);
+        for _ in 0..20000 {
+            let cont = r.int(0, 1) == 0;
+            let ni = r.int(2, 4) as usize;
+            let n = ni + usize::from(cont);
+            let mut l: Vec<f64> = (0..n).map(|_| r.int(-1, 0) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + r.int(1, 3) as f64).collect();
+            if cont {
+                l[ni] = 0.0;
+                u[ni] = [1.5, 2.0, 3.0][r.int(0, 2) as usize];
+            }
+            let c: Vec<f64> = (0..n).map(|_| r.int(-4, 4) as f64).collect();
+            let m = r.int(1, 3) as usize;
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            // Row 0 holds every column; the others hold a few non-candidates, so many
+            // columns are singletons of row 0.
+            for k in 0..m {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..n {
+                    if k == 0 || (j < ni && r.int(0, 3) == 0) {
+                        let v = r.int(1, 4) as f64 * if r.int(0, 2) == 0 { -1.0 } else { 1.0 };
+                        ri.push(j);
+                        rv.push(if r.int(0, 3) == 0 { v * 0.5 } else { v });
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                let base = r.int(-4, 6) as f64;
+                if r.int(0, 1) == 0 {
+                    lo.push(-INF);
+                    up.push(base);
+                } else {
+                    lo.push(base);
+                    up.push(INF);
+                }
+                rows.push((ri, rv));
+            }
+            let mut is_int = vec![true; n];
+            if cont {
+                is_int[ni] = false;
+            }
+            let f = RowForm { n, rows, lo, up, c, l, u, is_int };
+            let want = if cont { exact_min_one_continuous(&f) } else { brute_min(&f).map(|(v, _)| v) };
+            COL_STUFFING_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            COL_STUFFING_TEST.with(|t| t.set(None));
+            fired += p.stats.col_stuffed;
+            if p.infeasible {
+                assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                continue;
+            }
+            let red_cont = p.form.is_int.iter().filter(|&&b| !b).count();
+            let got = if red_cont == 0 {
+                brute_min(&p.form).map(|(v, x)| (v, p.postsolve(&x, f.n)))
+            } else {
+                continue; // the continuous column survived: no exact reduced oracle
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(wv), Some((gv, x))) => {
+                    checked += 1;
+                    assert!((wv - (gv + p.offset)).abs() <= 1e-9, "optimum changed: {wv} vs {} for {f:?}", gv + p.offset);
+                    assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                    let v: f64 = f.c.iter().zip(&x).map(|(c, x)| c * x).sum();
+                    assert!((v - wv).abs() <= 1e-9, "postsolved value {v} vs {wv} for {f:?}");
+                }
+                (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
+            }
+        }
+        eprintln!("col stuffing: checked {checked} fixed {fired}");
+        assert!(checked > 5000 && fired > 1000, "fired too little: checked {checked} fixed {fired}");
     }
 
     #[test]
