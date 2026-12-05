@@ -409,6 +409,11 @@ pub struct SpatialTreeConfig {
     pub cut_rounds_node: usize,
     /// #1962: most cuts one round adds (the most violated first).
     pub max_cuts_per_round: usize,
+    /// #2421 (`DISCOPT_KERNEL_NORM_OA`): separation rounds at every node for the
+    /// spec's Euclidean norms (`NormTerm::separate`, the tangent at the LP point),
+    /// with the quadratic forms when those are configured too. `0` (the default)
+    /// leaves the loop as `cut_rounds_root` / `cut_rounds_node` set it.
+    pub norm_cut_rounds: usize,
     /// #1962: the integral-point probe. When a node's LP point is integral on every
     /// integer column but some lifted term is not tight, re-solve the node LP with
     /// the integer original columns fixed at their LP values (once per assignment)
@@ -505,6 +510,7 @@ impl Default for SpatialTreeConfig {
             cut_rounds_root: 0,
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
+            norm_cut_rounds: 0,
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
@@ -1314,8 +1320,13 @@ pub fn solve_spatial_tree_observed(
         } else {
             config.cut_rounds_node
         };
+        let rounds = if spec.norm_terms.is_empty() {
+            rounds
+        } else {
+            rounds.max(config.norm_cut_rounds)
+        };
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
-        if rounds > 0 && !cut_forms.is_empty() {
+        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty()) {
             let (cuts, rounds_done, added) = separation_loop(
                 spec,
                 (&lo, &hi),
@@ -2555,7 +2566,23 @@ fn separation_loop(
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let new = separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round);
+        let new = if spec.norm_terms.is_empty() {
+            separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
+        } else {
+            // #2421: the norms' tangents at the LP point, ranked with the quadratic
+            // forms' cuts by violation.
+            let mut all: Vec<(FixedRow, f64)> =
+                forms
+                    .iter()
+                    .filter_map(|f| f.separate(&node.x, 1e-6))
+                    .chain(spec.norm_terms.iter().filter_map(|t| {
+                        t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
+                    }))
+                    .collect();
+            all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            all.truncate(config.max_cuts_per_round);
+            all.into_iter().map(|(r, _)| r).collect()
+        };
         if new.is_empty() {
             break;
         }
@@ -2846,6 +2873,7 @@ mod tests {
                 rhs: -3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -3062,6 +3090,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -3135,6 +3164,7 @@ mod tests {
             global_hi: vec![2.0],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3163,6 +3193,7 @@ mod tests {
             global_hi: vec![5.0; 4],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3221,6 +3252,7 @@ mod tests {
                 })
                 .collect(),
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3257,6 +3289,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 2, w: 6 },
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3398,6 +3431,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3885,6 +3919,7 @@ mod gap_criterion_tests {
                 rhs: 3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -3983,6 +4018,7 @@ mod gap_criterion_tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4161,6 +4197,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4358,6 +4395,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4386,6 +4424,7 @@ mod gap_criterion_tests {
                 EnvTerm::Monomial { i: 0, s: 2, p: 2 },
                 EnvTerm::Monomial { i: 1, s: 3, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],

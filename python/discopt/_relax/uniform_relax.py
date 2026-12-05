@@ -476,6 +476,9 @@ class UniformRelaxation:
     # native kernel relaxes such a node by its atoms instead (looser): the producer
     # declines a ``UniTerm`` on one of these columns.
     lift_certified_cols: frozenset = frozenset()
+    # #2421: ``w -> [(coeffs, const), ...]``, the forms ``u_i`` with ``w = ||u||_2``,
+    # for the lift-certified Euclidean norms (``DISCOPT_KERNEL_NORM_OA``).
+    norm_specs: dict = dataclasses.field(default_factory=dict)
     # Affine-form product envelopes `w = A*B` emitted by `_emit_mccormick` — entries
     # `(w, dict(A.coeffs), A.const, dict(B.coeffs), B.const)`. Exposed so the
     # native-kernel producer (#764) can emit a `BlfTerm` per product (bilinear and the
@@ -1091,6 +1094,8 @@ class _Builder:
         # (see ``UniformRelaxation.lift_certified_cols``).
         self.record_lift_cols = bool(record_lift_cols)
         self.lift_certified_cols: set[int] = set()
+        # #2421: ``w -> forms`` for a lift-certified Euclidean norm (``_norm_forms``).
+        self.norm_specs: dict[int, list] = {}
         # #2421: the box ``_emit_logspace_band`` decides on (original columns), when
         # it is not the build box. See ``build_uniform_relaxation``.
         self.logspace_box = logspace_box
@@ -2038,8 +2043,45 @@ class _Builder:
             ((j, cj),) = out.coeffs.items()
             if cj == 1.0:
                 self.lift_certified_cols.add(int(j))
+                forms = self._norm_forms(node)
+                if forms is not None:
+                    self.norm_specs[int(j)] = forms
         self._rep[id(node)] = out
         return out
+
+    def _norm_forms(self, node: CNode) -> Optional[list]:
+        """#2421 (``DISCOPT_KERNEL_NORM_OA``): the forms ``u_i`` of a Euclidean norm.
+
+        ``node`` is ``sqrt(sum_i c_i L_i**2 + c_0)`` with every ``c_i > 0`` and
+        ``c_0 >= 0``, ``L_i`` the representation of the squared operand: then the
+        node equals ``||u||`` with ``u_i = sqrt(c_i) L_i`` (and ``sqrt(c_0)`` as a
+        constant form). Anything else is ``None``. ``L_i`` is exact at every true
+        lifted point (an aux column equals its node there), which is all the
+        kernel's ``w >= g . u`` rows need.
+        """
+        if node.kind != "call" or node.payload != "sqrt" or len(node.children) != 1:
+            return None
+        arg = node.children[0]
+        if arg.kind != "sum":
+            return None
+        coeffs, const = arg.payload
+        if not (math.isfinite(float(const)) and float(const) >= 0.0):
+            return None
+        forms = []
+        for c, ch in zip(coeffs, arg.children):
+            c = float(c)
+            if not (c > 0.0 and math.isfinite(c)):
+                return None
+            if ch.kind != "pow" or float(ch.payload) != 2.0 or len(ch.children) != 1:
+                return None
+            lf = self.rep(ch.children[0])
+            r = math.sqrt(c)
+            forms.append(
+                ({int(k): r * float(v) for k, v in lf.coeffs.items()}, r * float(lf.const))
+            )
+        if float(const) > 0.0:
+            forms.append(({}, math.sqrt(float(const))))
+        return forms or None
 
     # -- composite convex/concave lift (issue #632 P2) ---------------------- #
     def _lift_eligible(self, node: CNode) -> bool:
@@ -6108,6 +6150,7 @@ def build_uniform_relaxation(
         blf_held_rows=dict(ctx.blf_held_rows),
         blf_emit_rows=dict(ctx.blf_emit_rows),
         lift_certified_cols=frozenset(ctx.lift_certified_cols),
+        norm_specs=dict(ctx.norm_specs),
         bilinear_linform_specs=list(ctx.bilinear_linform_specs),
         nonenvelope_rows=list(ctx.nonenvelope_rows),
         root_box_rows=list(ctx.root_box_rows),

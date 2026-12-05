@@ -16,6 +16,7 @@ The flags, and the class each admits:
 * ``DISCOPT_KERNEL_CURV_HOLD``: an atom with no single curvature on the root box.
 * ``DISCOPT_VAR_POWER_ODD_HULL``: the two-piece hull for ``x**n`` (odd) in a product.
 * ``DISCOPT_KERNEL_ABS_FORM``: ``|t|`` of an affine form over several columns.
+* ``DISCOPT_KERNEL_NORM_OA``: a Euclidean norm the default build lifts to an OA aux.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ FLAGS = (
     "DISCOPT_KERNEL_CURV_HOLD",
     "DISCOPT_VAR_POWER_ODD_HULL",
     "DISCOPT_KERNEL_ABS_FORM",
+    "DISCOPT_KERNEL_NORM_OA",
 )
 
 DATA = Path(__file__).parent / "data"
@@ -104,6 +106,16 @@ def _abs_form():
     return m
 
 
+def _norm():
+    # ``sqrt(0.25 (x + z)**2 + 0.0625 y**2)``: a Euclidean norm of two forms.
+    m = dm.Model("norm")
+    x = m.continuous("x", lb=0.5, ub=3.0)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    z = m.continuous("z", lb=0.0, ub=2.0)
+    m.minimize(dm.sqrt(0.25 * (x + z) ** 2 + 0.0625 * y**2) - x * y + z)
+    return m
+
+
 def _odd_product():
     # ``x**3 * y`` with ``x`` straddling 0 reaches ``_relax_var_power``; the true
     # minimum is -9.75 at (-2, 2).
@@ -131,6 +143,7 @@ def _odd_product():
             lambda: from_nl(str(DATA / "issue_2421" / "mhw4d.nl")),
             ("DISCOPT_KERNEL_CURV_HOLD",),
         ),
+        (_norm, ("DISCOPT_KERNEL_NORM_OA",)),
     ],
     ids=[
         "xlogx",
@@ -141,6 +154,7 @@ def _odd_product():
         "blf_hold",
         "exp_range",
         "curv",
+        "norm_oa",
     ],
 )
 def test_each_flag_admits_its_class(flags_off, make, flags):
@@ -193,6 +207,37 @@ def test_kernel_route_certifies_soundly(flags_off, make, flags, opt):
         assert r.bound <= opt + 1e-6
 
 
+def test_norm_spec_packs_the_forms_of_the_lift(flags_off):
+    """``sqrt(0.25 (x0 + x2)**2 + 0.0625 x1**2)``: two forms, scaled by ``sqrt(c_i)``."""
+    from discopt._relax.spatial_producer import _pack_norms
+
+    m = _norm()
+    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "1")
+    spec = build_spatial_kernel_spec(m, bounds=_box(m))
+    assert spec is not None and "norm_spec" in spec
+    packed = spec["norm_spec"]
+    assert packed[0] == 1.0 and packed[2] == 2.0
+    # Round trip on a hand-built term.
+    assert list(_pack_norms([(5, [({0: 0.5, 2: 0.5}, 0.0), ({1: 0.25}, 0.1)])])) == [
+        1.0, 5.0, 2.0, 2.0, 0.0, 2.0, 0.5, 0.5, 0.0, 1.0, 1.0, 0.25, 0.1,
+    ]  # fmt: skip
+    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "0")
+    assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
+
+
+def test_norm_oa_certifies_nvs05(flags_off):
+    """nvs05: uncertified at 30 s on the Python tree (bound 5.4546); the kernel with
+    its norm rows certifies the MINLPLib optimum 5.47093411."""
+    for f in FLAGS:
+        flags_off.delenv(f, raising=False)
+    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "1")
+    r = from_nl(str(CORPUS / "nvs05.nl")).solve(time_limit=30)
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(5.470934108, abs=1e-5)
+    assert r.bound <= 5.470934108 + 1e-6
+
+
 def test_a_column_wholly_past_the_sentinel_declines(monkeypatch):
     """#2192's reproducer: ``1/(k (1 + x**2))`` with ``k = 2**-1000`` is >= 1e300 on
     every box, so the kernel reads it as open at every node and no envelope over it
@@ -227,6 +272,7 @@ def test_defaults_are_on(monkeypatch):
         sp._curv_hold_enabled,
         ur._var_power_odd_hull_enabled,
         sp._abs_form_enabled,
+        sp._norm_oa_enabled,
     )
     assert len(readers) == len(FLAGS)
     assert all(r() for r in readers)

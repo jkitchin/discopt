@@ -281,6 +281,197 @@ impl UniTerm {
     }
 }
 
+/// #2421 (`DISCOPT_KERNEL_NORM_OA`): `w = ||u(x)||_2`, the Euclidean norm of affine
+/// forms `u_i = a_i . x + b_i` (a lifted `sqrt(sum c_i L_i**2)` with `c_i > 0`,
+/// `u_i = sqrt(c_i) L_i`). The default build lifts it to an exact convex OA aux;
+/// the kernel's atom rows (`sqrt` secant over the sum of squares) are looser.
+///
+/// Rows, regenerated per box: `w >= g . u(x)` for unit directions `g`. Each is valid
+/// on every point, by Cauchy-Schwarz (`g . u <= ||g|| ||u|| <= ||u||`), so no
+/// function value enters it and the box only chooses where it is tight: the
+/// direction of `u` at the box center, and at each corner of the box of `u`
+/// (`d <= 3`), else `+-e_i`. The count is fixed per term (an undefined direction
+/// pushes an empty row), so the row layout does not depend on the box.
+#[derive(Clone, Debug)]
+pub struct NormTerm {
+    /// Output column `w`.
+    pub w: usize,
+    /// The forms `u_i`: `(cols, coeffs, cst)`.
+    pub forms: Vec<(Vec<usize>, Vec<f64>, f64)>,
+}
+
+/// Directions past which a term uses `+-e_i` instead of the corners of the `u` box.
+const NORM_CORNER_MAX_DIM: usize = 3;
+
+impl NormTerm {
+    /// Rows this term pushes per box (constant).
+    pub fn n_rows(&self) -> usize {
+        let d = self.forms.len();
+        if d <= NORM_CORNER_MAX_DIM {
+            1 + (1usize << d)
+        } else {
+            1 + 2 * d
+        }
+    }
+
+    fn u_at(&self, x: &[f64]) -> Vec<f64> {
+        self.forms
+            .iter()
+            .map(|(c, a, b)| b + c.iter().zip(a).map(|(&j, &v)| v * x[j]).sum::<f64>())
+            .collect()
+    }
+
+    /// `||u(x)||` at a point; `None` where it is not finite.
+    pub fn true_value(&self, x: &[f64]) -> Option<f64> {
+        let v = self.u_at(x).iter().map(|t| t * t).sum::<f64>().sqrt();
+        v.is_finite().then_some(v)
+    }
+
+    /// Outward enclosure of `||u||` over the box: per form, the smallest and largest
+    /// `|u_i|` on its interval.
+    pub fn aux_bounds(&self, lo: &[f64], hi: &[f64]) -> (f64, f64) {
+        let (mut s_lo, mut s_hi) = (0.0f64, 0.0f64);
+        for (c, a, b) in &self.forms {
+            let (l, h) = mc::affine_form_interval(c, a, *b, lo, hi);
+            let near = if l > 0.0 {
+                l
+            } else if h < 0.0 {
+                -h
+            } else {
+                0.0
+            };
+            let far = l.abs().max(h.abs());
+            s_lo += near * near;
+            s_hi += far * far;
+        }
+        let w_lo = s_lo.sqrt() * (1.0 - 1e-12);
+        let w_hi = s_hi.sqrt() * (1.0 + 1e-12);
+        (
+            if w_lo.is_finite() { w_lo.max(0.0) } else { 0.0 },
+            if w_hi.is_finite() {
+                w_hi
+            } else {
+                f64::INFINITY
+            },
+        )
+    }
+
+    /// One row `-w + g . u(x) <= 0` per direction, with the rounding of its
+    /// coefficients relaxed outward over the box; empty where the direction or the
+    /// slack is not finite.
+    pub fn push_rows(&self, lo: &[f64], hi: &[f64], out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>) {
+        let d = self.forms.len();
+        let mut dirs: Vec<Vec<f64>> = Vec::with_capacity(self.n_rows());
+        let center: Option<Vec<f64>> = {
+            let mut xc = lo.to_vec();
+            let mut ok = true;
+            for (c, _, _) in &self.forms {
+                for &j in c {
+                    let m = 0.5 * (lo[j] + hi[j]);
+                    ok &= m.is_finite();
+                    xc[j] = m;
+                }
+            }
+            ok.then(|| self.u_at(&xc))
+        };
+        dirs.push(center.unwrap_or_else(|| vec![f64::NAN; d]));
+        if d <= NORM_CORNER_MAX_DIM {
+            let iv: Vec<(f64, f64)> = self
+                .forms
+                .iter()
+                .map(|(c, a, b)| mc::affine_form_interval(c, a, *b, lo, hi))
+                .collect();
+            for mask in 0..(1usize << d) {
+                dirs.push(
+                    (0..d)
+                        .map(|i| if mask >> i & 1 == 1 { iv[i].1 } else { iv[i].0 })
+                        .collect(),
+                );
+            }
+        } else {
+            for i in 0..d {
+                for s in [1.0, -1.0] {
+                    let mut e = vec![0.0; d];
+                    e[i] = s;
+                    dirs.push(e);
+                }
+            }
+        }
+        for v in dirs {
+            out.push(
+                self.direction_row(&v, lo, hi)
+                    .unwrap_or((Vec::new(), Vec::new(), 0.0)),
+            );
+        }
+    }
+
+    /// The tangent at the LP point `x`: `w >= g . u` with `g = u(x)/||u(x)||`, when
+    /// `x` violates it by more than `tol (1 + ||u(x)||)`. Its rounding slack is
+    /// sized over `(glo, ghi)`, the spec's global bounds, so the row is valid on
+    /// every box (a cut may be handed to any descendant and aggregated by dual
+    /// proofs). Returns the row and its violation.
+    pub fn separate(
+        &self,
+        x: &[f64],
+        glo: &[f64],
+        ghi: &[f64],
+        tol: f64,
+    ) -> Option<(FixedRow, f64)> {
+        let u = self.u_at(x);
+        let n = u.iter().map(|t| t * t).sum::<f64>().sqrt();
+        if !n.is_finite() || x[self.w] >= n - tol * (1.0 + n) {
+            return None;
+        }
+        let (cols, coeffs, rhs) = self.direction_row(&u, glo, ghi)?;
+        let act: f64 = cols.iter().zip(&coeffs).map(|(&j, &c)| c * x[j]).sum();
+        let viol = act - rhs;
+        (viol > tol * (1.0 + n)).then_some((FixedRow { cols, coeffs, rhs }, viol))
+    }
+
+    fn direction_row(
+        &self,
+        v: &[f64],
+        lo: &[f64],
+        hi: &[f64],
+    ) -> Option<(Vec<usize>, Vec<f64>, f64)> {
+        let n = v.iter().map(|t| t * t).sum::<f64>().sqrt();
+        if !(n.is_finite() && n > 0.0) {
+            return None;
+        }
+        // `||g|| <= 1` after rounding: the computed norm and each quotient are within
+        // a few ulps, so a 1e-12 shrink leaves the direction strictly inside the ball.
+        let shrink = (1.0 - 1e-12) / n;
+        let g: Vec<f64> = v.iter().map(|t| t * shrink).collect();
+        let mut cols: Vec<usize> = vec![self.w];
+        let mut coeffs: Vec<f64> = vec![-1.0];
+        let mut rhs = 0.0f64;
+        let mut mag = 0.0f64;
+        for (gi, (c, a, b)) in g.iter().zip(&self.forms) {
+            rhs -= gi * b;
+            mag += (gi * b).abs();
+            for (&j, &aj) in c.iter().zip(a) {
+                let v = gi * aj;
+                match cols.iter().position(|&k| k == j) {
+                    Some(p) => coeffs[p] += v,
+                    None => {
+                        cols.push(j);
+                        coeffs.push(v);
+                    }
+                }
+            }
+        }
+        for (&j, &v) in cols.iter().zip(&coeffs).skip(1) {
+            mag += v.abs() * lo[j].abs().max(hi[j].abs());
+        }
+        // Each coefficient and the constant carry at most a few roundings per term;
+        // relax the right-hand side by a margin far above that (sound: it only
+        // loosens the row).
+        let slack = 1e-12 * (1.0 + mag);
+        let rhs = rhs + slack;
+        (rhs.is_finite() && coeffs.iter().all(|c| c.is_finite())).then_some((cols, coeffs, rhs))
+    }
+}
+
 /// The box-independent structure Python hands to the native kernel once per solve.
 #[derive(Clone, Debug)]
 pub struct SpatialKernelSpec {
@@ -304,6 +495,8 @@ pub struct SpatialKernelSpec {
     pub blf_terms: Vec<BlfTerm>,
     /// #2421: univariate atoms of an affine form (variable-width envelopes).
     pub uni_terms: Vec<UniTerm>,
+    /// #2421: Euclidean norms of affine forms (rows regenerated per box).
+    pub norm_terms: Vec<NormTerm>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
 }
@@ -491,6 +684,14 @@ fn assemble_lp_rows(
         }
     }
 
+    for t in &spec.norm_terms {
+        let (alo, ahi) = t.aux_bounds(lo, hi);
+        l[t.w] = l[t.w].max(alo);
+        if ahi.is_finite() {
+            u[t.w] = u[t.w].min(ahi);
+        }
+    }
+
     // Rows: fixed rows, then per-term envelope rows (fixed-width, then affine-form).
     let mut rows: Vec<(Vec<usize>, Vec<f64>, f64)> =
         Vec::with_capacity(spec.fixed_rows.len() + spec.terms.len() * 4 + spec.blf_terms.len() * 4);
@@ -519,6 +720,9 @@ fn assemble_lp_rows(
         mc::univariate_form_rows(
             &t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, &mut rows,
         );
+    }
+    for t in spec.norm_terms.iter().filter(|_| envelopes) {
+        t.push_rows(lo, hi, &mut rows);
     }
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
@@ -991,6 +1195,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -1046,6 +1251,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -1172,6 +1378,7 @@ mod tests {
             global_hi: vec![2.0, 2.0, 1e20],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
@@ -1258,6 +1465,7 @@ mod tests {
                 rhs: -ui,
             }],
             terms: vec![EnvTerm::Monomial { i: 0, s: 1, p: 3 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -1584,6 +1792,7 @@ mod tests {
                 b_const: 0.0,
                 w: 4,
             }],
+            norm_terms: vec![],
             uni_terms: vec![UniTerm {
                 cols: vec![0, 1],
                 coeffs: vec![1.0, 1.0],
@@ -1699,5 +1908,62 @@ mod tests {
             n_pole_boxes > 20 && n_clear_boxes > 20,
             "{n_pole_boxes} / {n_clear_boxes}"
         );
+    }
+
+    /// #2421 `NormTerm`: on random sub-boxes (2-D and 5-D forms, so both the corner
+    /// and the `+-e_i` direction sets run), every row holds at every true point
+    /// `(x, ||u(x)||)` in the box, and the aux enclosure contains `||u(x)||`.
+    #[test]
+    fn norm_rows_and_bounds_contain_every_true_point() {
+        let mut seed: u64 = 0x2421_0a0a;
+        let mut r = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let mut checked = 0usize;
+        for &d in &[2usize, 5] {
+            let n_x = 4usize;
+            let w = n_x;
+            let forms: Vec<(Vec<usize>, Vec<f64>, f64)> = (0..d)
+                .map(|i| {
+                    let cols = vec![i % n_x, (i + 1) % n_x];
+                    let coeffs = vec![1.0 - 2.0 * (i as f64 % 2.0), 0.5 + i as f64];
+                    (cols, coeffs, -0.3 * i as f64)
+                })
+                .collect();
+            let t = NormTerm { w, forms };
+            for _ in 0..200 {
+                let mut lo = vec![0.0; n_x + 1];
+                let mut hi = vec![0.0; n_x + 1];
+                for j in 0..n_x {
+                    let a = -50.0 + 100.0 * r();
+                    let b = a + 1e-3 + 20.0 * r();
+                    lo[j] = a;
+                    hi[j] = b;
+                }
+                lo[w] = 0.0;
+                hi[w] = 1e9;
+                let mut rows = Vec::new();
+                t.push_rows(&lo, &hi, &mut rows);
+                assert_eq!(rows.len(), t.n_rows());
+                let (alo, ahi) = t.aux_bounds(&lo, &hi);
+                for _ in 0..50 {
+                    let mut x = vec![0.0; n_x + 1];
+                    for j in 0..n_x {
+                        x[j] = lo[j] + (hi[j] - lo[j]) * r();
+                    }
+                    x[w] = t.true_value(&x).unwrap();
+                    assert!(alo <= x[w] && x[w] <= ahi, "aux {alo} {} {ahi}", x[w]);
+                    for (cols, coeffs, rhs) in &rows {
+                        let act: f64 = cols.iter().zip(coeffs).map(|(&j, &c)| c * x[j]).sum();
+                        assert!(act <= *rhs, "row cuts a true point: {act} > {rhs}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "checked {checked}");
     }
 }

@@ -359,6 +359,42 @@ def _xlogx_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_XLOGX", default=True)
 
 
+def _norm_oa_enabled() -> bool:
+    """``DISCOPT_KERNEL_NORM_OA`` -- admit a column the default build lifts to an exact
+    convex OA aux when it is a Euclidean norm ``sqrt(sum c_i L_i**2)`` (``c_i > 0``),
+    and give the kernel a ``NormTerm`` for it: per box, ``w >= g . u(x)`` for unit
+    directions ``g`` (the box center's and the corners of the box of ``u``), each
+    valid everywhere by Cauchy-Schwarz. The atom rows stay; these only add. Retires
+    the class ``DISCOPT_KERNEL_LIFT_ATOMS`` admitted too loose (tspn05). With it,
+    the node loop separates the tangent at the LP point (``_NORM_CUT_ROUNDS``).
+    ``performance-plan.md`` section 123.9. Default ON since its section-5 panel;
+    ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_NORM_OA", default=True)
+
+
+#: Separation rounds per node for the norm terms' tangents at the LP point
+#: (``SpatialTreeConfig::norm_cut_rounds``); performance-plan section 123.9.
+_NORM_CUT_ROUNDS = 5
+
+
+def _pack_norms(terms: list) -> np.ndarray:
+    """The kernel's packed norm encoding: ``[n, then per term: w, d, then per form:
+    k, k columns, k coefficients, constant]`` (``build_norm_terms``)."""
+    out: list[float] = [float(len(terms))]
+    for w, forms in terms:
+        out += [float(w), float(len(forms))]
+        for coeffs, const in forms:
+            items = sorted((int(k), float(v)) for k, v in coeffs.items())
+            out.append(float(len(items)))
+            out += [float(k) for k, _ in items]
+            out += [v for _, v in items]
+            out.append(float(const))
+    return np.asarray(out, dtype=np.float64)
+
+
 def _curv_hold_enabled() -> bool:
     """``DISCOPT_KERNEL_CURV_HOLD`` -- with ``DISCOPT_KERNEL_POLE_AUX``, admit a
     ``sin``/``cos`` atom whose root operand box spans more than one curvature region
@@ -1196,6 +1232,8 @@ def build_spatial_kernel_spec(
         uni_meta: list[float] = []
         _xlogx_on = _xlogx_enabled()
         _abs_form_on = _abs_form_enabled()
+        _norm_oa_on = _norm_oa_enabled()
+        norm_terms: list[tuple[int, list]] = []
         for w, ucoeffs, ucst, uatom, up, urows in (
             rel.linform_uni_kernel_specs if _linform_uni else ()
         ):
@@ -1206,9 +1244,14 @@ def build_spatial_kernel_spec(
             # The default build lifts this atom to an exact convex/concave OA aux
             # (``sqrt`` of a sum of squares, a Euclidean norm); the kernel's secant /
             # tangent rows are looser there and its bound can stall where the
-            # Python tree certifies (tspn05: 21 nodes vs no certificate). Decline.
+            # Python tree certifies (tspn05: 21 nodes vs no certificate). Decline,
+            # unless the column is a Euclidean norm the kernel's ``NormTerm`` relaxes
+            # by its own tangent rows (``DISCOPT_KERNEL_NORM_OA``).
             if int(w) in rel_real.lift_certified_cols:
-                return None
+                _forms = rel_real.norm_specs.get(int(w)) if _norm_oa_on else None
+                if _forms is None:
+                    return None
+                norm_terms.append((int(w), _forms))
             items = sorted((int(k), float(v)) for k, v in ucoeffs.items())
             allowed = {k for k, _ in items} | {int(w)}
             full = [int(r) for r in urows]
@@ -1450,6 +1493,12 @@ def build_spatial_kernel_spec(
                     "uni_meta": np.asarray(uni_meta, dtype=np.float64),
                 }
                 if _linform_uni
+                else {}
+            ),
+            # #2421: emitted only when a norm term was admitted (``_pack_norms``).
+            **(
+                {"norm_spec": _pack_norms(norm_terms), "norm_cut_rounds": _NORM_CUT_ROUNDS}
+                if norm_terms
                 else {}
             ),
             term_coeff=np.asarray(tcoeff, dtype=np.float64),

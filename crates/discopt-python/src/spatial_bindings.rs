@@ -28,8 +28,8 @@
 
 use discopt_core::bnb::mccormick_patch::Univariate;
 use discopt_core::bnb::spatial_kernel::{
-    assemble_node_lp, solve_spatial_node_with_cuts, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
-    UniTerm,
+    assemble_node_lp, solve_spatial_node_with_cuts, BlfTerm, EnvTerm, FixedRow, NormTerm,
+    SpatialKernelSpec, UniTerm,
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
@@ -66,11 +66,11 @@ use std::time::{Duration, Instant};
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
-    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
+    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None,
+    uni_meta=None, norm_spec=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -134,6 +134,8 @@ pub fn solve_spatial_tree_py<'py>(
     cut_rounds_root: usize,
     cut_rounds_node: usize,
     max_cuts_per_round: usize,
+    // #2421: separation rounds for the norm terms (`SpatialTreeConfig::norm_cut_rounds`).
+    norm_cut_rounds: usize,
     int_fix_probe: bool,
     spatial_score: bool,
     spatial_pscost_weight: f64,
@@ -154,6 +156,8 @@ pub fn solve_spatial_tree_py<'py>(
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -189,6 +193,7 @@ pub fn solve_spatial_tree_py<'py>(
             cols: uni_cols.as_ref(),
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
         },
     )?;
 
@@ -288,6 +293,7 @@ pub fn solve_spatial_tree_py<'py>(
         cut_rounds_root,
         cut_rounds_node,
         max_cuts_per_round,
+        norm_cut_rounds,
         int_fix_probe,
         spatial_score,
         spatial_pscost_weight,
@@ -577,7 +583,7 @@ pub fn solve_spatial_tree_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None,
+    uni_meta=None, norm_spec=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -620,6 +626,8 @@ pub fn propagate_spec_py<'py>(
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -655,6 +663,7 @@ pub fn propagate_spec_py<'py>(
             cols: uni_cols.as_ref(),
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
         },
     )?;
     let mut lo = lo.as_slice()?.to_vec();
@@ -686,7 +695,7 @@ pub fn propagate_spec_py<'py>(
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
     cold_dual_start=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None,
+    uni_meta=None, norm_spec=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -732,6 +741,8 @@ pub fn solve_spatial_node_py<'py>(
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -767,6 +778,7 @@ pub fn solve_spatial_node_py<'py>(
             cols: uni_cols.as_ref(),
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
         },
     )?;
     let lo = lo.as_slice()?;
@@ -829,6 +841,7 @@ struct UniArrays<'a, 'py> {
     cols: Option<&'a PyReadonlyArray1<'py, i64>>,
     coeffs: Option<&'a PyReadonlyArray1<'py, f64>>,
     meta: Option<&'a PyReadonlyArray1<'py, f64>>,
+    norm: Option<&'a PyReadonlyArray1<'py, f64>>,
 }
 
 fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTerm>> {
@@ -895,6 +908,67 @@ fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTe
             w: w as usize,
             atom,
         });
+    }
+    Ok(out)
+}
+
+/// #2421: decode the packed norm terms: `[n, then per term: w, d, then per form:
+/// k, k columns, k coefficients, constant]`. `None` means no such terms.
+fn build_norm_terms(
+    spec: Option<&PyReadonlyArray1<'_, f64>>,
+    n_cols: usize,
+) -> PyResult<Vec<NormTerm>> {
+    let Some(a) = spec else { return Ok(Vec::new()) };
+    let a = a.as_slice()?;
+    let bad = |m: &str| PyValueError::new_err(format!("norm_spec: {m}"));
+    let mut pos = 0usize;
+    let mut next = |what: &str| -> PyResult<f64> {
+        let v = *a
+            .get(pos)
+            .ok_or_else(|| bad(&format!("truncated at {what}")))?;
+        pos += 1;
+        Ok(v)
+    };
+    let idx = |v: f64, lim: usize, what: &str| -> PyResult<usize> {
+        if v >= 0.0 && v.fract() == 0.0 && (v as usize) < lim {
+            Ok(v as usize)
+        } else {
+            Err(bad(&format!("bad {what} {v}")))
+        }
+    };
+    let n = idx(next("count")?, usize::MAX, "count")?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let w = idx(next("w")?, n_cols, "column")?;
+        let d = idx(next("d")?, 1 << 16, "dimension")?;
+        if d == 0 {
+            return Err(bad("empty norm"));
+        }
+        let mut forms = Vec::with_capacity(d);
+        for _ in 0..d {
+            let k = idx(next("k")?, n_cols + 1, "form length")?;
+            let mut cols = Vec::with_capacity(k);
+            for _ in 0..k {
+                cols.push(idx(next("col")?, n_cols, "column")?);
+            }
+            let mut coeffs = Vec::with_capacity(k);
+            for _ in 0..k {
+                let c = next("coeff")?;
+                if !c.is_finite() {
+                    return Err(bad("non-finite coefficient"));
+                }
+                coeffs.push(c);
+            }
+            let cst = next("cst")?;
+            if !cst.is_finite() {
+                return Err(bad("non-finite constant"));
+            }
+            forms.push((cols, coeffs, cst));
+        }
+        out.push(NormTerm { w, forms });
+    }
+    if pos != a.len() {
+        return Err(bad("trailing entries"));
     }
     Ok(out)
 }
@@ -1109,6 +1183,7 @@ fn build_spec(
         fixed_rows,
         terms,
         blf_terms,
+        norm_terms: build_norm_terms(uni.norm, n_cols)?,
         uni_terms: build_uni_terms(&uni, n_cols)?,
         obbt_candidates: obbt_candidates
             .as_slice()?

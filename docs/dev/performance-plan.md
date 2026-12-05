@@ -16808,7 +16808,7 @@ earlier note in this work said tspn05/tspn08 were unaffected by this flag; that 
 measured before `DISCOPT_KERNEL_BLF_ROWS` let tspn05 reach the check, and it is wrong
 with both on. The flag and its code were deleted (bar 1, a certification loss); the
 decline stands. The instances it admitted (nvs05, nvs22, eq6_1, ex8_6_2, maxmin, the tspn family, contvar's clamped box) need a
-kernel term for the convex lift itself, not the generic atom.
+kernel term for the convex lift itself, not the generic atom (built for the norms in section 123.9).
 
 **A defect found on the panel and fixed.** With `CURV_HOLD`, ex8_1_2 hit the 100,000-node
 limit at bound -1.553 (OFF: optimal, -1.07093). The `cos` term was
@@ -16882,3 +16882,68 @@ undefined: demo7, ex4_1_5, ex8_1_4, ex8_1_5, ex8_1_3, feedtray2, hybriddynamic_v
 launch, mhw4d, prolog, shiporig, water, waterz). The issue's kill criterion is met: no
 root-bound inference over slabs admits the remainder; what remains needs branching on
 the open sides, which the Python tree already does. #2422 closes on this measurement.
+
+### 123.9 Euclidean norms reach the native kernel; nvs05 and tspn08 certify (2026-12-05)
+
+**Question.** Section 123.8 retired `DISCOPT_KERNEL_LIFT_ATOMS`: it handed the kernel a
+column the default build lifts to an exact convex OA aux as a plain `UniTerm`, and the
+kernel's atom rows were too loose (tspn05 lost its certificate). Six of #2421's
+instances still decline at that check. What do they lift, and can the kernel carry it?
+
+**Attribution.** Every lifted column in nvs05, nvs22, eq6_1, maxmin and the tspn family
+is a Euclidean norm, `sqrt(sum_i c_i L_i**2)` with `c_i > 0`
+(counted over the captured root boxes: eq6_1 28, maxmin 78, tspn05 10, tspn08 28,
+nvs05 1). ex8_6_2 lifts powers of a sum of squares inside `exp` (a Lennard-Jones
+energy), and contvar `log(0.05 / (x y))`: neither is a norm, and both still decline.
+
+**Implementation** (`DISCOPT_KERNEL_NORM_OA`):
+- `uniform_relax._norm_forms` records, at a lift-certified `sqrt` node of that shape,
+  the forms `u_i = sqrt(c_i) L_i` (`norm_specs`); the producer admits the column only
+  when that record exists, and passes the forms packed (`norm_spec`).
+- `spatial_kernel.rs` `NormTerm`: per node box, `w >= g . u(x)` for unit directions
+  `g`: the direction of `u` at the box center and at each corner of the box of `u`
+  (`d <= 3`), else `+-e_i`. Each row is valid at every point by Cauchy-Schwarz
+  (`g . u <= ||u||`), so no function value enters it; `g` is shrunk by `1e-12` so
+  `||g|| <= 1` after rounding, and the right-hand side is relaxed by `1e-12 (1 + mag)`
+  over the box. The atom rows stay; these only add. The aux enclosure is the norm of the
+  nearest and farthest points of the box of `u`.
+- The same tangent at the LP point, `g = u(x*)/||u(x*)||`, is separated by the node
+  loop (`NormTerm::separate`, `SpatialTreeConfig::norm_cut_rounds`, 5 rounds, set
+  only when a norm term was admitted), with its slack sized over the spec's global
+  bounds so the cut is valid on every box (cuts reach dual proofs).
+- Rust test `norm_rows_and_bounds_contain_every_true_point` (over 100,000 row checks at
+  true points on random 2-D and 5-D boxes); Python tests in
+  `test_2421_kernel_admission_flags.py` (`_norm` admission, the packing, nvs05
+  certifying on the kernel).
+
+**Measured.** Build-only scan, 484 instances, only this flag toggled: 8 newly admitted
+(nvs05, nvs22, eq6_1, maxmin, tspn05/08/10/15), 0 lost. Without the LP-point cuts (box
+rows only), panel on those plus tspn12, 2 reps, 20 s: certified rows 4 -> 6 (nvs05),
+tspn08 bound 260.9 -> 289.5. With them (the shipped version), same panel, load 0.9-5.3:
+0 problem rows, 36 incumbent feasibility checks, certified rows 4 -> 8, none lost.
+
+| instance | OFF (Python tree) | ON (kernel) |
+|---|---|---|
+| nvs05 | uncertified at 20 s, bound 4.32 / 4.80 | optimal, 6.5 / 7.0 s |
+| tspn08 | uncertified, bound 260.86 | optimal, 5.6 s |
+| tspn05 | optimal, 3.1 / 2.8 s | optimal, 0.9 / 0.8 s |
+| nvs22 | optimal, 10.7 / 11.2 s | optimal, 2.0 / 2.5 s |
+| tspn10 | uncertified, bound 165.12 | uncertified, bound 219.9 / 221.1 |
+| tspn12 | uncertified, bound 199.38 | uncertified, bound 214.4 / 216.0 |
+| maxmin | uncertified, bound -1.04 / -1.01 | uncertified, bound -0.908 / -0.915 |
+| eq6_1 | uncertified, bound -0.497 | uncertified, bound -48.5 / -47.0 (incumbent 797.11 both) |
+| tspn15 | uncertified, bound 254.03, incumbent 327.14 | uncertified, bound 253.85, incumbent 334.29 (2 kernel nodes in 20 s) |
+
+**Graduated default ON** (bar 1 clean; bar 2 measurably helpful: two certificates
+gained on both reps, two certified instances 3-5x faster, three bounds tighter). Two
+instances are worse and are recorded, not hidden: eq6_1's bound, which is not the
+norms (with or without the LP-point cuts it stays near -48; the uniform relaxation's
+root LP on its box is -2757.6 with or without the separable floor and the lift rows, so
+the Python tree's -0.497 comes from its OA separation of the other lifted nodes, the
+convex quadratics and the `-sqrt` sums, which the kernel does not separate), and
+tspn15, where the kernel completes 2 nodes in 20 s (not traced). `=0` restores the
+decline.
+
+**Not done here.** ex8_6_2 and contvar still decline at the lift check: their lifted
+nodes are not norms, and the kernel has no general convex-composite term (it would need
+value and gradient of an arbitrary expression per cut).
