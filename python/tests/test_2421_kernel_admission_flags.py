@@ -116,6 +116,16 @@ def _norm():
     return m
 
 
+def _norm_half():
+    # The same norm written ``(...)**0.5`` (ex8_6_2's pairwise distances).
+    m = dm.Model("norm_half")
+    x = m.continuous("x", lb=0.5, ub=3.0)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    z = m.continuous("z", lb=0.0, ub=2.0)
+    m.minimize((0.25 * (x + z) ** 2 + 0.0625 * y**2) ** 0.5 - x * y + z)
+    return m
+
+
 def _odd_product():
     # ``x**3 * y`` with ``x`` straddling 0 reaches ``_relax_var_power``; the true
     # minimum is -9.75 at (-2, 2).
@@ -144,6 +154,7 @@ def _odd_product():
             ("DISCOPT_KERNEL_CURV_HOLD",),
         ),
         (_norm, ("DISCOPT_KERNEL_NORM_OA",)),
+        (_norm_half, ("DISCOPT_KERNEL_NORM_OA",)),
     ],
     ids=[
         "xlogx",
@@ -155,6 +166,7 @@ def _odd_product():
         "exp_range",
         "curv",
         "norm_oa",
+        "norm_oa_pow_half",
     ],
 )
 def test_each_flag_admits_its_class(flags_off, make, flags):

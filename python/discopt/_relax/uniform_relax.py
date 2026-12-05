@@ -2052,14 +2052,17 @@ class _Builder:
     def _norm_forms(self, node: CNode) -> Optional[list]:
         """#2421 (``DISCOPT_KERNEL_NORM_OA``): the forms ``u_i`` of a Euclidean norm.
 
-        ``node`` is ``sqrt(sum_i c_i L_i**2 + c_0)`` with every ``c_i > 0`` and
-        ``c_0 >= 0``, ``L_i`` the representation of the squared operand: then the
-        node equals ``||u||`` with ``u_i = sqrt(c_i) L_i`` (and ``sqrt(c_0)`` as a
-        constant form). Anything else is ``None``. ``L_i`` is exact at every true
-        lifted point (an aux column equals its node there), which is all the
-        kernel's ``w >= g . u`` rows need.
+        ``node`` is ``sqrt(sum_i c_i L_i**2 + c_0)``, or the same written
+        ``(...)**0.5``, with every ``c_i > 0`` and ``c_0 >= 0``, ``L_i`` the
+        representation of the squared operand: then the node equals ``||u||`` with
+        ``u_i = sqrt(c_i) L_i`` (and ``sqrt(c_0)`` as a constant form). Anything else
+        is ``None``. ``L_i`` is exact at every true lifted point (an aux column equals
+        its node there), which is all the kernel's ``w >= g . u`` rows need.
         """
-        if node.kind != "call" or node.payload != "sqrt" or len(node.children) != 1:
+        is_sqrt = node.kind == "call" and node.payload == "sqrt"
+        # ``(...)**0.5`` is the same node (ex8_6_2's pairwise distances).
+        is_half = node.kind == "pow" and float(node.payload) == 0.5
+        if not (is_sqrt or is_half) or len(node.children) != 1:
             return None
         arg = node.children[0]
         if arg.kind != "sum":

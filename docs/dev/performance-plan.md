@@ -16895,6 +16895,8 @@ is a Euclidean norm, `sqrt(sum_i c_i L_i**2)` with `c_i > 0`
 (counted over the captured root boxes: eq6_1 28, maxmin 78, tspn05 10, tspn08 28,
 nvs05 1). ex8_6_2 lifts powers of a sum of squares inside `exp` (a Lennard-Jones
 energy), and contvar `log(0.05 / (x y))`: neither is a norm, and both still decline.
+(**Retracted in section 123.10:** ex8_6_2's lifted columns are norms, written
+`(...)**0.5`, which this attribution's `sqrt`-only match missed.)
 
 **Implementation** (`DISCOPT_KERNEL_NORM_OA`):
 - `uniform_relax._norm_forms` records, at a lift-certified `sqrt` node of that shape,
@@ -16947,3 +16949,56 @@ decline.
 **Not done here.** ex8_6_2 and contvar still decline at the lift check: their lifted
 nodes are not norms, and the kernel has no general convex-composite term (it would need
 value and gradient of an arbitrary expression per cut).
+
+### 123.10 ex8_6_2's distances are norms; contvar's convex monomial stays declined (2026-12-05)
+
+**Question.** After section 123.9, two of #2421's 84 instances still decline at the
+lift check: ex8_6_2 and contvar. What do their lifted columns hold?
+
+**Attribution** (the declined `UniTerm`, its lifted node, on the captured root box):
+- ex8_6_2: 45 lifted columns, each a pairwise distance
+  `((x_i - x_j)**2 + (y_i - y_j)**2 + (z_i - z_j)**2)**0.5`. That is a Euclidean norm.
+  Section 123.9 called it "not a norm" because `_norm_forms` matched only a `sqrt`
+  call; the canonical tree keeps `**0.5` as a `pow` node. Retracted there.
+- contvar: column 473, `log(0.15 w)` with `w = 1/(x93 x94)`. This equals
+  `log 0.15 - ln x93 - ln x94`, convex on the positive box. The inner `1/(x y)` columns
+  (448, 474) are lift-certified too, but they are not `UniTerm` outputs.
+
+**ex8_6_2: the norm match accepts `(...)**0.5`** (`uniform_relax._norm_forms`). This is
+under the graduated `DISCOPT_KERNEL_NORM_OA`; the `NormTerm` is unchanged. Build-only
+scan, 484 instances, `NORM_OA` off vs on with the extension: newly admitted, the 8 of
+section 123.9 plus ex8_6_2 and tspn12 (tspn12 was in section 123.9's panel; it did
+not reach the producer in that scan), 0 lost. Panel (`--flag DISCOPT_KERNEL_NORM_OA
+--only ex8_6_2`, 2 reps, 20 s): 0 problem rows, 4 incumbent feasibility checks.
+Neither arm certifies. The bound goes from -451.92 (Python tree) to -426.19 / -424.93
+(kernel), with the same incumbent -31.8886 (MINLPLib best, dual bound -45). At 60 s:
+-451.92 -> -418.11. Test: `_norm_half` in `test_2421_kernel_admission_flags.py`.
+
+**contvar: a convex-monomial kernel term, built, measured, retired.**
+`DISCOPT_KERNEL_MONO_OA` gave the kernel a `MonoTerm`. It held `w = c prod x_j**e_j`
+(every `e_j < 0`), or with a log flag `log c + sum e_j ln x_j`. Its rows were tangent
+planes of the joint function at the box center and corners, plus the tangent at the LP
+point separated by the node loop. Each row is valid at every positive point.
+The Rust test (rows, aux bounds and global cuts at true points, both forms, 1 to 5
+factors) passed. Build-only scan, 484 instances, this flag alone: contvar newly
+admitted, nothing else changed, 0 lost.
+
+Panel (`--only contvar`, 2 reps, 20 s): 0 problem rows, neither arm certifies. The
+bound fell from 171,259.7 (Python tree) to 98,924.5 (kernel) on both reps.
+At 60 s the kernel's incumbent was 813,745.1 against the Python tree's 809,149.8 (the
+MINLPLib optimum). The kernel spends about 2.4 s per node on contvar. Its bound moved
+between 98,924.5 and 170,413.0 with the separation round count (0, 1, 2, 5 at 20 s
+and 60 s) and never reached the Python tree's. The Python tree's root bound comes from
+its OA of the other lifted nodes, which the kernel does not separate (the same gap as
+eq6_1 in section 123.9).
+
+**Retired** (section 5: measurably harmful on the one instance it admits). The flag
+and the implementation (Rust `MonoTerm`, its binding, the Python recording and the
+producer admission) were deleted in the same PR that introduced them, so they never
+reached `main`. contvar's decline stands as the measured outcome: on this kernel the
+Python tree is the better route for it.
+
+**#2421 tally.** Of the 84 instances, 83 are now admitted by flags that graduated
+(sections 123.7-123.10: 82 before this section, plus ex8_6_2). contvar declines because a
+kernel term was built for its class and measured worse (above). The issue's plan
+(diagnose every row difference, fix by emitter class) is complete.
