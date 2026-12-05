@@ -1642,6 +1642,30 @@ class SolverTuning:
     ex1252a, which neither flag does alone.
     """
 
+    kernel_presolve: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_PRESOLVE", default=False)
+    )
+    """Column-eliminating, compacting presolve of the native spatial kernel's spec
+    (``DISCOPT_KERNEL_PRESOLVE``, default **OFF** pending its section 5 panel; #2168,
+    reopened by #2430).
+
+    ``_relax/spatial_presolve.py``: the kernel's own root propagation fixes columns;
+    a fixed factor turns a product into a linear equality (a fixed term input fixes
+    its output); a doubleton equality ``a_p x_p + a_q x_q = b`` eliminates one column
+    into the other everywhere; and the dead and fixed columns are then removed from
+    the index space, so the node LP no longer carries them. Iterated to closure. The
+    reduced spec goes to the MAIN kernel call only; every point it hands back is
+    expanded to the original columns and verified on the model as before.
+
+    Bound-changing in the §5 sense: the reduced problem is the same problem, but the
+    node LPs differ, so the tree does. Measured on orth_d3m6's kernel spec (#2429
+    head, 1,500 nodes, deterministic): columns 489 -> 165, fixed rows 707 -> 139,
+    node-LP time 34.5 -> 15.6 s, the same bound. The #2168 version (retired
+    2026-11-05) kept the removed columns at box ``[0, 0]``; on that spec it took
+    20.8 s. ``docs/dev/performance-plan.md`` section 125; audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+
     # --- determinism (#1116) --------------------------------------------------
     deterministic: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_DETERMINISTIC", default=False)

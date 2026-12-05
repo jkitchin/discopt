@@ -17208,3 +17208,64 @@ detector could ship, and this measurement does not justify building one.
 **Not done.** No relaxation flag or default changed. The Python tree's 15 nodes in 30 s
 on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
 3.4 s to 19.0 s before the first incumbent. The kernel replaces that route once #2429 lands.
+
+## 125. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6 (2026-12-05)
+
+§124 put orth_d3m6's bound down to the native kernel's node rate (about 30 nodes/s;
+SCIP's is about 5x that). This section records the first throughput lever.
+
+**Profile.** `perf` on a replay of the main kernel call (orth_d3m6, #2429's head) puts
+the node LP at about 90% of tree time. ftran, btran and hyper-sparse solves take about
+30%, and `run_dual` pricing takes 11%. The LP is larger than the problem: of 489 kernel
+columns, 223 are split-product columns. Each is tied to the kernel's own lift of the
+same product by an equality written as a pair of opposite rows. Many more are fixed at
+the root. Every node LP carries all of them.
+
+**Hypothesis.** Removing columns the root already decides (eliminated, fixed, dead)
+shrinks every node LP and cuts node-LP time without changing the bound sequence much.
+Kill criterion: node-LP time at a fixed node budget improves by less than 20%.
+
+**What was built.** `_relax/spatial_presolve.py` (#2168, retired 2026-11-05) does root
+propagation, linearises fixed factors, and aggregates doubletons. On its own it left
+every column in the index space, so the LP did not shrink much. #2430 adds:
+
+- **Compaction.** Eliminated and dead columns, and fixed columns that no row, term or
+  BLF references and that have zero cost, leave the index space.
+- **Spec fields.** `term_pexp` (real powers) and `blf_square` are carried. The archived
+  module fed the current kernel neither, and it raised.
+- **Declining.** A spec with univariate or norm terms, or an unknown key, declines with
+  a counted reason.
+
+`expand` maps the kernel's points back. The incumbent is re-verified on the model as
+before. The flag is `DISCOPT_KERNEL_PRESOLVE` (`SolverTuning.kernel_presolve`), default
+OFF. Its audit row is reopened.
+
+**Replay** (`scripts/issue2430_kernel_presolve_replay.py`, 1,500 deterministic nodes,
+same initial incumbent, idle 4-core Linux):
+
+| instance | columns | fixed rows | node-LP s | pivots | bound |
+|---|---|---|---|---|---|
+| orth_d3m6 (#2429 head), base | 489 | 707 | 34.5 | 203,456 | 0 |
+| orth_d3m6, #2168 module, no compaction | | | 20.8 | | 0 |
+| orth_d3m6, presolve + compaction | 165 | 139 | 15.6 | 112,192 | 0 |
+| orth_d4m6_pl (main), base | 237 | 302 | 12.0 | 96,345 | 0.1009 |
+| orth_d4m6_pl, presolve + compaction | 172 | 172 | 8.9 | 80,257 | 0.1040 |
+
+The kill criterion does not fire: node-LP time falls by 55% and 26%.
+
+**Full 60 s solves** (`Model.solve(time_limit=60)`, flag OFF vs ON, two runs each):
+
+| instance | nodes OFF | nodes ON | bound OFF | bound ON |
+|---|---|---|---|---|
+| orth_d3m6 (#2429 head) | 1,530 / 1,573 | 2,828 / 3,297 | 0 / 0 | 0 / 0 |
+| orth_d4m6_pl | 3,896 / 4,100 | 4,752 / 5,294 | 0.125 / 0.126 | 0.154 / 0.155 |
+
+SCIP 10 reaches 0.158 on orth_d4m6_pl in 60 s (§124). orth_d3m6 is still at 0: about
+2x more nodes is not the 6-12x §124 asks for.
+
+**Not done.**
+- The §5 corpus panel has not been run. The flag stays OFF until it has.
+- Other per-solve costs in a 60 s orth_d3m6 solve were measured but not changed:
+  - the pre-tree `continuous_multistart` seed takes 8-12 s;
+  - the in-tree primal hook takes about 6 s over 13 calls, with no improvement.
+- The per-pivot LP cost (ftran/btran, pricing) is the remaining lever.
