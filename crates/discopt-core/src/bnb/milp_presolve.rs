@@ -138,6 +138,8 @@ pub struct PresolveStats {
     /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
     /// merged cliques.
     pub probing_rows: usize,
+    /// Probing calls (more than one with `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`).
+    pub probing_calls: usize,
     /// Presolve probing: clique-extension entries added to rows.
     pub probing_lifted: usize,
     /// Presolve probing: columns fixed.
@@ -598,6 +600,9 @@ struct Work {
     probing_dual_fix: bool,
     /// Run [`Work::forcing_cols`] in every pass.
     forcing_cols_on: bool,
+    /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
+    /// counts, the last call's early abort). Columns keep their original indices.
+    probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
     /// Run [`Work::dual_implied_equations`] when the fast rules stall, and let
     /// [`Work::dominated_cols`] take dual constraints from implied column bounds.
     dual_implied_eq: bool,
@@ -657,6 +662,7 @@ impl Work {
             probing_dual_fix: false,
             dual_implied_eq: false,
             forcing_cols_on: false,
+            probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
         }
@@ -1152,7 +1158,7 @@ impl Work {
         let mut implics = Implications::new(n);
         let st = {
             let mut p = Prober::new(&mut dom, &mut table, &mut implics);
-            p.presolve_probing(false, 0, alive_rows.len(), nnz as i64)
+            p.presolve_probing_carry(false, 0, alive_rows.len(), nnz as i64, &mut self.probe_carry)
         };
         self.stats.probing_dual_fixed += dom.dfp_fixings();
         crate::profile::incr_by(crate::profile::Ctr::MilpPresolveDualFixings, dom.dfp_fixings() as u64);
@@ -3746,6 +3752,23 @@ thread_local! {
     /// Test override of `DISCOPT_MILP_PRESOLVE_FORCING_COLS` (env vars race between
     /// parallel tests).
     static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
+    static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT` (default OFF, pending a panel): probe again,
+/// as HiGHS 1.16 `HPresolve::presolve` does, while the last probing call shrank the
+/// problem by more than 1% (rows or columns) or stopped early on its deletion limit, and
+/// the probing contingent is not used up. Off: probe once.
+fn presolve_probing_repeat_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_PROBING_REPEAT") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_PROBING_REPEAT={other:?}: expected 0 or 1"),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3780,7 +3803,11 @@ fn presolve_impl(
         )
     };
     let mut try_sparsify = sparsify;
-    let mut probed = false;
+    let probing_repeat = PROBING_REPEAT_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_probing_repeat_enabled);
+    // HiGHS `tryProbing`.
+    let mut try_probing = probing;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
@@ -3810,9 +3837,25 @@ fn presolve_impl(
         if !changed {
             // HiGHS probes once the fast rules stall (`HPresolve::presolve`), then
             // resumes them on what probing left.
-            if probing && !probed && !w.infeasible && !w.out_of_time() {
-                probed = true;
-                if w.probing() {
+            if try_probing && !w.infeasible && !w.out_of_time() {
+                let (r0, c0) = alive(&w);
+                let changed = w.probing();
+                w.stats.probing_calls += 1;
+                // HiGHS: `tryProbing = probingContingent > numProbed &&
+                // (problemSizeReduction() > 1.0 || probingEarlyAbort)`.
+                let (r1, c1) = alive(&w);
+                let pct = |a: usize, b: usize| {
+                    if a == 0 {
+                        0.0
+                    } else {
+                        100.0 * (a - b) as f64 / a as f64
+                    }
+                };
+                let carry = &w.probe_carry;
+                try_probing = probing_repeat
+                    && carry.contingent > carry.num_probed
+                    && (pct(r0, r1).max(pct(c0, c1)) > 1.0 || carry.early_abort);
+                if changed || try_probing {
                     continue;
                 }
             }
@@ -4693,7 +4736,7 @@ mod tests {
     /// §6). The arm without probing runs alongside as the control.
     #[test]
     fn presolve_probing_preserves_the_optimum() {
-        presolve_probing_preserves_the_optimum_with(false);
+        assert_eq!(presolve_probing_preserves_the_optimum_with(false), 0);
     }
 
     /// The same with HiGHS 1.16's dual-fix probing on: its conclusions hold for some
@@ -4701,10 +4744,23 @@ mod tests {
     /// feasible set).
     #[test]
     fn presolve_dual_fix_probing_preserves_the_optimum() {
-        presolve_probing_preserves_the_optimum_with(true);
+        assert_eq!(presolve_probing_preserves_the_optimum_with(true), 0);
     }
 
-    fn presolve_probing_preserves_the_optimum_with(dual_fix: bool) {
+    /// The same with HiGHS's repeated probing (`DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`):
+    /// later calls run on what earlier ones left, with the carried contingent and probe
+    /// counts, and must keep the optimum and the postsolve too.
+    #[test]
+    fn presolve_repeated_probing_preserves_the_optimum() {
+        PROBING_REPEAT_TEST.with(|t| t.set(Some(true)));
+        let repeats = std::panic::catch_unwind(|| presolve_probing_preserves_the_optimum_with(true));
+        PROBING_REPEAT_TEST.with(|t| t.set(None));
+        let repeats = repeats.unwrap();
+        assert!(repeats > 300, "repeated probing fired on only {repeats} programs");
+    }
+
+    /// Returns the number of programs probed more than once.
+    fn presolve_probing_preserves_the_optimum_with(dual_fix: bool) -> usize {
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -4713,6 +4769,7 @@ mod tests {
         let (mut rows_del, mut lifted, mut fixed, mut subst) = (0usize, 0usize, 0usize, 0usize);
         let mut smaller = 0usize;
         let (mut dual_fixed, mut dual_concluded) = (0usize, 0usize);
+        let mut repeats = 0usize;
         for _ in 0..4000 {
             let f = random_clique_ip(&mut r);
             let want = brute_min(&f);
@@ -4724,6 +4781,9 @@ mod tests {
             subst += p.stats.probing_substituted;
             dual_fixed += p.stats.probing_dual_fixed;
             dual_concluded += p.stats.probing_dual_concluded;
+            if p.stats.probing_calls > 1 {
+                repeats += 1;
+            }
             if p.form.rows.len() + p.keep_cols.len() < base.form.rows.len() + base.keep_cols.len() {
                 smaller += 1;
             }
@@ -4765,7 +4825,8 @@ mod tests {
             "dual-fix probing fired too little: dual fixings {dual_fixed} conclusions {dual_concluded}"
         );
         assert!(dual_fix || dual_fixed + dual_concluded == 0);
-        eprintln!("dual_fix={dual_fix}: dual fixings {dual_fixed} conclusions {dual_concluded} fixed {fixed} subst {subst}");
+        eprintln!("dual_fix={dual_fix}: dual fixings {dual_fixed} conclusions {dual_concluded} fixed {fixed} subst {subst} repeats {repeats}");
+        repeats
     }
 
     /// Exact optimum of a problem whose last column (`h`) is continuous and all others

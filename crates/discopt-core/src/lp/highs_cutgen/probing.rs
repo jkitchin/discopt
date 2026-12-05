@@ -94,6 +94,36 @@ pub struct ProbeStats {
     pub new_entries: i64,
 }
 
+/// HiGHS presolve state that persists between `runProbing` calls (`HPresolve`'s
+/// `probingContingent`, `numProbed`, `numProbes`, `probingNumDelCol`, and the
+/// `probingEarlyAbort` the last call left). A fresh value is the first call's state.
+#[derive(Clone, Debug)]
+pub struct ProbingCarry {
+    /// `probingContingent` (starts at 1000).
+    pub contingent: i64,
+    /// `numProbed` over all calls.
+    pub num_probed: i64,
+    /// `numProbes[col]`: times each column was probed.
+    pub num_probes: Vec<u32>,
+    /// `probingNumDelCol` over all calls (this port: the deletions of earlier calls).
+    pub num_del_cum: i64,
+    /// `probingEarlyAbort` of the last call.
+    pub early_abort: bool,
+}
+
+impl ProbingCarry {
+    /// The state before the first call.
+    pub fn new(ncols: usize) -> Self {
+        ProbingCarry {
+            contingent: 1000,
+            num_probed: 0,
+            num_probes: vec![0; ncols],
+            num_del_cum: 0,
+            early_abort: false,
+        }
+    }
+}
+
 impl Implications {
     /// `HighsImplications(ncols)`.
     pub fn new(ncols: usize) -> Self {
@@ -719,8 +749,27 @@ impl Prober<'_> {
         nrows: usize,
         nnz: i64,
     ) -> ProbeStats {
+        let mut carry = ProbingCarry::new(self.dom.col_lower.len());
+        self.presolve_probing_carry(submip, random_seed, nrows, nnz, &mut carry)
+    }
+
+    /// [`Self::presolve_probing`] as one of several `runProbing` calls, with the state
+    /// HiGHS keeps between them in `carry` (a fresh carry is the first call).
+    pub fn presolve_probing_carry(
+        &mut self,
+        submip: bool,
+        random_seed: u32,
+        nrows: usize,
+        nnz: i64,
+        carry: &mut ProbingCarry,
+    ) -> ProbeStats {
         let mut st = ProbeStats::default();
         let ncols = self.dom.col_lower.len();
+        carry.early_abort = false;
+        if carry.num_probes.len() < ncols {
+            carry.num_probes.resize(ncols, 0);
+        }
+        let old_num_probed = carry.num_probed;
         // `PresolveProbingScope`.
         let old_flag = self.table.presolve_flag();
         self.table.set_presolve_flag(true);
@@ -740,8 +789,7 @@ impl Prober<'_> {
                 if self.is_binary(i) {
                     let up = self.table.num_implications_val(i, true) as i64;
                     let down = self.table.num_implications_val(i, false) as i64;
-                    // `numProbes[i]` is 0 on the first call.
-                    let s1 = (up * down).min(5000);
+                    let s1 = (up * down).min(5000) / (1 + carry.num_probes[i] as i64);
                     let s2 = (up + down).min(100);
                     binaries.push((-s1, -s2, random.integer(), i));
                 }
@@ -756,11 +804,9 @@ impl Prober<'_> {
         let num_cliques_start = self.table.num_cliques() as i64;
         let num_implics_start = self.implics.num_implications;
         let mut num_del = calc_num_del(self);
-        let num_del_start = 0i64;
+        let num_del_start = carry.num_del_cum;
         let mut splay_contingent =
             self.table.num_neighbourhood_queries + (if submip { 0 } else { 100_000 }).max(10 * nnz);
-        let mut probing_contingent: i64 = 1000;
-        let mut num_probed: i64 = 0;
         let mut num_fail: i64 = 0;
         let cap = 1_000_000i64.max(2 * nnz);
         let del_lim = (nrows + ncols) as i64 / 20;
@@ -768,18 +814,19 @@ impl Prober<'_> {
             if self.table.substitution(i).is_some() || !self.is_binary(i) {
                 continue;
             }
-            let tighten_limits = num_probed >= 2500;
+            let tighten_limits = carry.num_probed - old_num_probed >= 2500;
             let early_abort = if tighten_limits {
                 num_del > del_lim.min(1000)
             } else {
                 num_del > del_lim.max(1000)
             };
+            carry.early_abort = early_abort;
             if early_abort
                 || self.table.is_full()
                 || self.table.num_cliques() as i64 - num_cliques_start > cap
                 || self.implics.num_implications - num_implics_start > cap
                 || self.table.num_neighbourhood_queries > splay_contingent
-                || probing_contingent - num_probed < 0
+                || carry.contingent - carry.num_probed < 0
             {
                 break;
             }
@@ -795,11 +842,11 @@ impl Prober<'_> {
             }
             st.probed += 1;
             st.reductions += num_bound_chgs;
-            probing_contingent += num_bound_chgs as i64;
+            carry.contingent += num_bound_chgs as i64;
             let num_new_cliques = (self.table.num_cliques() as i64 - cliques_before).max(0);
             let new_num_del = calc_num_del(self);
             if new_num_del > num_del {
-                probing_contingent += num_del;
+                carry.contingent += num_del;
                 if !submip {
                     splay_contingent += 100 * (new_num_del + num_del_start);
                     splay_contingent += 1000 * num_new_cliques;
@@ -813,11 +860,13 @@ impl Prober<'_> {
                 splay_contingent += 1000 * num_new_cliques;
                 num_fail = 0;
             }
-            num_probed += 1;
+            carry.num_probed += 1;
+            carry.num_probes[i] += 1;
             if self.dom.infeasible() {
                 break;
             }
         }
+        carry.num_del_cum += num_del;
         // `finaliseProbing`: `cleanupFixed`, then `runCliqueMerging`.
         if !self.dom.infeasible() {
             let mut v = view(self.dom, &self.is_int);

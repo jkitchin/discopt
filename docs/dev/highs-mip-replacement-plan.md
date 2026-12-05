@@ -2337,3 +2337,16 @@ fails it. neos-799711 root presolve (`examples/milp_presolve_size.rs`): 18,142 -
 rows, 15,709 -> 14,283 columns; HiGHS reaches 12,479 / 11,599. Still owed: its §5 panel,
 and the dominated-column gap HiGHS keeps beyond this (forcing columns are not ported).
 
+
+**Repeated presolve probing** (`DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`, default OFF). HiGHS
+on our presolved mzzv42z still removed 2,536 rows / 2,702 columns more, nearly all by
+probing: HiGHS probes again (`HPresolve.cpp` 4311-4318) while the last `runProbing` call
+shrank the problem by more than 1% or stopped on its deletion limit, with
+`probingContingent`, `numProbed`, `numProbes[col]` (the score divisor) and
+`probingNumDelCol` persisting between calls. Ported as `ProbingCarry`; we probed once.
+Root presolve, off -> on (`examples/milp_presolve_size.rs`, timed under panel load):
+mzzv42z 9,380x10,148 -> 8,003x9,122 (HiGHS on the original: 8,228x9,004), mzzv11
+7,977x8,225 -> 6,115x6,915, piperout-d27 11,817x8,525 -> 9,305x7,093; reblock420 and
+neos-799711 unchanged. Presolve time 1.1-3x (mzzv42z 4.5 -> 14.6 s); the on arm hits the
+20-pass cap on three of them. Brute-force test: 729 of 4,000 programs probed more than once,
+optimum and postsolve checked. Still owed: its §5 panel.
