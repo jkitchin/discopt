@@ -4722,6 +4722,7 @@ mod tests {
             }
         };
         let (mut checked, mut converted, mut fired, mut smaller) = (0usize, 0usize, 0usize, 0usize);
+        let (mut dom_on, mut dom_off) = (0usize, 0usize);
         for _ in 0..20000 {
             let ni = r.int(1, 3) as usize;
             let n = ni + 1;
@@ -4792,6 +4793,8 @@ mod tests {
             let base = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
             let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, true);
             converted += p.stats.dual_implied_eqs;
+            dom_on += p.stats.dominated_cols;
+            dom_off += base.stats.dominated_cols;
             if p.stats.dual_implied_eqs > 0 {
                 fired += 1;
             }
@@ -4837,9 +4840,9 @@ mod tests {
                 _ => panic!("feasibility changed: {want:?} vs {got:?} for {f:?}"),
             }
         }
-        eprintln!("dual implied eqs: checked {checked} converted {converted} fired {fired} smaller {smaller}");
+        eprintln!("dual implied eqs: checked {checked} converted {converted} fired {fired} smaller {smaller} dominated {dom_off} -> {dom_on}");
         assert!(
-            checked > 5000 && converted > 300 && fired > 300 && smaller > 50,
+            checked > 5000 && converted > 300 && fired > 300 && smaller > 50 && dom_on > dom_off + 200,
             "dual implied equations fired too little: checked {checked} converted {converted} fired {fired} smaller {smaller}"
         );
     }
