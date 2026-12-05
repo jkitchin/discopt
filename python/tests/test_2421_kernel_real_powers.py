@@ -127,8 +127,13 @@ def test_kernel_solve_matches_python_tree(build, p, monkeypatch):
     assert r_k.bound <= r_p.objective + 1e-6 * max(1.0, abs(r_p.objective))
 
 
-def test_pole_in_box_still_declines():
-    """A negative power whose base straddles 0 has a pole in the box: no envelope."""
+def test_pole_in_box_still_declines(monkeypatch):
+    """A negative power whose base straddles 0 has a pole in the box: no envelope.
+
+    The objective puts cost on that pole column, which ``DISCOPT_KERNEL_POLE_COST``
+    (default ON, ``performance-plan.md`` section 123.8) admits; its opt-out restores
+    the decline pinned here."""
+    monkeypatch.setenv("DISCOPT_KERNEL_POLE_COST", "0")
     m = dm.Model("pole")
     x = m.continuous("x", lb=-1.0, ub=2.0)
     y = m.continuous("y", lb=0.0, ub=3.0)

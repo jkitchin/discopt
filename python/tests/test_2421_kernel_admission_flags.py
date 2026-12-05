@@ -1,8 +1,9 @@
 """#2421: the native-kernel admission flags of ``performance-plan.md`` 123.8.
 
-Each flag (default ON since its section-5 panel) admits one class of model the kernel producer declined on a probe/real-box
-mismatch. Every test pins all of them off, then turns on only the flag under test, so
-each admission is attributed to exactly the flags it needs.
+Each flag (default ON since its section-5 panel) admits one class of model the kernel
+producer declined on a probe/real-box mismatch. Every test pins all of them off, then
+turns on only the flag under test, so each admission is attributed to exactly the
+flags it needs.
 
 The flags, and the class each admits:
 
@@ -190,6 +191,24 @@ def test_kernel_route_certifies_soundly(flags_off, make, flags, opt):
     if opt is not None:
         assert r.objective == pytest.approx(opt, abs=1e-6)
         assert r.bound <= opt + 1e-6
+
+
+def test_a_column_wholly_past_the_sentinel_declines(monkeypatch):
+    """#2192's reproducer: ``1/(k (1 + x**2))`` with ``k = 2**-1000`` is >= 1e300 on
+    every box, so the kernel reads it as open at every node and no envelope over it
+    ever forms. ``DISCOPT_KERNEL_BLF_HOLD`` admitted it and the kernel spun to
+    100,000 nodes at bound -1.5; it must decline, and the solve certify 0.1."""
+    for f in FLAGS:
+        monkeypatch.delenv(f, raising=False)
+    k = 2.0**-1000
+    m = dm.Model("tiny_denominator")
+    x = m.continuous("x", lb=-3.0, ub=3.0)
+    m.minimize(k * ((x - 1.0) ** 2 / (k * (1.0 + x**2))) + 0.5 * x)
+    assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(0.1, abs=1e-3)
+    assert r.bound <= 0.1 + 1e-4
 
 
 def test_defaults_are_on(monkeypatch):

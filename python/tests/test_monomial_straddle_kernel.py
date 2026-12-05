@@ -157,6 +157,9 @@ def test_odd_power_on_a_straddling_root_never_reaches_the_kernel(monkeypatch):
     assert r.bound <= -13.0 + 1e-6
 
     monkeypatch.setenv("DISCOPT_KERNEL_ODD_POW_HULL", "0")
+    # DISCOPT_KERNEL_BLF_HOLD (section 123.8) is a second route for the same class:
+    # it holds the hull's slots and the kernel regenerates them. Pin it off too.
+    monkeypatch.setenv("DISCOPT_KERNEL_BLF_HOLD", "0")
 
     straddling = Model()
     x = straddling.continuous("x", lb=-2.0, ub=3.0)

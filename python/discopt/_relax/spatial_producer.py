@@ -1389,6 +1389,15 @@ def build_spatial_kernel_spec(
                 global_lo[k] = -_LP_INF
             if not np.isfinite(global_hi[k]):
                 global_hi[k] = _LP_INF
+        # A column whose whole interval lies past the sentinel (``1/(k (1 + x**2))``
+        # with ``k = 2**-1000`` is >= 1e300 on every box) reads as open to the kernel
+        # on every node box, so no envelope over it ever forms and branching cannot
+        # change that; the tree would spin at the root floor (100,000 nodes, bound
+        # -1.5 vs 0.1 on #2192's reproducer under ``DISCOPT_KERNEL_BLF_HOLD``).
+        # A wide interval that reaches past it (``x**8`` over ``[-1e3, 1e3]``) is
+        # different: branching narrows it.
+        if np.any(global_lo >= _LP_INF) or np.any(global_hi <= -_LP_INF):
+            return None
 
         if c.shape[0] != ncol:
             return None
