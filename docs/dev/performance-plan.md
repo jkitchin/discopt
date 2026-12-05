@@ -17183,6 +17183,21 @@ So "bound > 0 at 60 s" needs about 6-12x fewer nodes, or about 6-12x the node ra
 30 nodes/s here). For comparison, MINLPLib lists SCIP 0.361, BARON 0.293 and LINDO 0.256
 as dual bounds.
 
+**SCIP does not solve them either.** SCIP 10.0 (PySCIPOpt 6.3.0, default settings) read
+the same `.nl` files. The 60 s runs were sequential on an idle machine; the 600 s runs
+were three in parallel on 4 cores:
+
+| instance | 60 s: dual / nodes | 600 s: dual / nodes | primal |
+|---|---|---|---|
+| orth_d3m6 | 0 / 8,535 | 0.190 / 87,768 | 0.70711 |
+| orth_d3m6_pl | 0 / 15,843 | 0.106 / 141,634 | 1 |
+| orth_d4m6_pl | 0.158 / 15,446 | 0.283 / 131,361 | 0.64952 |
+
+On orth_d3m6, SCIP is also at 0 after 60 s. It leaves 0 because it runs about 5x more
+nodes per second (87,768 vs 17,351 in 600 s) and reaches a higher bound sooner (0.190
+vs 0.030). This supports the throughput reading above. It does not point to a missing
+relaxation.
+
 **Symmetry, measured and not adopted.** Reflecting every vector's y (or z) component
 maps the model onto itself, because `u_1` and `u_2` have pinned zeros there. So
 `x11 >= 0` and `x13 >= 0` are valid for this instance. With both, the Knuth estimate is
