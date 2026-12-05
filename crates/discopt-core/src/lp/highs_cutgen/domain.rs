@@ -1981,6 +1981,31 @@ impl Domain {
         &self.changedcols
     }
 
+    /// `isChangedCol(col)`.
+    pub fn is_changed_col(&self, col: usize) -> bool {
+        self.changedcolsflags[col]
+    }
+
+    /// Rows of the model.
+    pub fn num_rows(&self) -> usize {
+        self.model.row_lower.len()
+    }
+
+    /// Row `row`'s entries (`ARstart_`/`ARindex_`/`ARvalue_`).
+    pub fn row_entries(&self, row: usize) -> (&[usize], &[f64]) {
+        let (a, b) = (self.model.ar_start[row], self.model.ar_start[row + 1]);
+        (&self.model.ar_index[a..b], &self.model.ar_value[a..b])
+    }
+
+    /// `isRedundantRow(row)`: the activity bounds imply both sides (within feastol).
+    pub fn is_redundant_row(&self, row: usize) -> bool {
+        let (rl, ru) = (self.model.row_lower[row], self.model.row_upper[row]);
+        let ft = self.feastol();
+        (rl == -INF || (self.activitymininf[row] == 0 && self.activitymin[row].to_f64() >= rl - ft))
+            && (ru == INF
+                || (self.activitymaxinf[row] == 0 && self.activitymax[row].to_f64() <= ru + ft))
+    }
+
     /// `clearChangedCols()`.
     pub fn clear_changed_cols(&mut self) {
         for &c in &self.changedcols {

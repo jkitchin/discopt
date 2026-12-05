@@ -30,6 +30,8 @@ use std::sync::Arc;
 use super::clique::{CliqueTable, CliqueVar, GlobalDomainView, K_HIGHS_IINF};
 use super::domain::{BoundType, Domain, DomainChange, Reason};
 
+const INF: f64 = f64::INFINITY;
+
 /// `HighsImplications::Implication`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Implication {
@@ -92,6 +94,17 @@ pub struct ProbeStats {
     pub reductions: usize,
     /// Clique entries the probes added.
     pub new_entries: i64,
+}
+
+/// What [`Prober::presolve_enumeration`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnumStats {
+    /// Candidate rows enumerated.
+    pub rows: usize,
+    /// Cliques added (row cliques and identical/complementary pairs).
+    pub cliques: usize,
+    /// Global bound tightenings from worst-case bounds.
+    pub bounds: usize,
 }
 
 /// HiGHS presolve state that persists between `runProbing` calls (`HPresolve`'s
@@ -751,6 +764,315 @@ impl Prober<'_> {
     ) -> ProbeStats {
         let mut carry = ProbingCarry::new(self.dom.col_lower.len());
         self.presolve_probing_carry(submip, random_seed, nrows, nnz, &mut carry)
+    }
+
+    /// HiGHS 1.16 `HPresolve::enumerateSolutions` (`HPresolveEnumeration.cpp`), on the
+    /// global domain: for up to 400 rows of at most 8 unfixed binaries (and no other
+    /// unfixed column), ranked by probing score and thinned of rows overlapping a
+    /// better one by more than 50%, enumerate all fixings of the row's binaries by
+    /// depth-first branching with propagation at the leaves. No feasible leaf: the
+    /// domain is marked infeasible. Otherwise: the binaries form a clique when every
+    /// feasible leaf has at most one at 1 (or at most one at 0), pairs that are equal or
+    /// complementary on every leaf become size-2 equality cliques, and a column every
+    /// leaf bounds tighter than its global bound takes the hull of those bounds. Each
+    /// conclusion holds at every feasible point of the global box. Stops after 7
+    /// consecutive rows that changed nothing. `num_probes` is `HPresolve::numProbes`
+    /// (the score divisor). The results are left on the domain and the clique table
+    /// for the probing finalisation that follows (HiGHS runs its own
+    /// `finaliseProbing` here; the caller's single finalisation covers both).
+    ///
+    /// Departure: the 64-bit row signatures HiGHS uses to skip overlap computations
+    /// are dropped. HiGHS's own comment: the check "never rejects similar rows", so the
+    /// rows removed are the same.
+    pub fn presolve_enumeration(&mut self, random_seed: u32, num_probes: &[u32]) -> EnumStats {
+        const MAX_ROW_SIZE: usize = 8;
+        const MAX_NUM_ROWS_CHECKED: usize = 400;
+        const MAX_PERCENTAGE_ROW_OVERLAP: usize = 50;
+        const MAX_NUM_FAILS: i64 = 6;
+        let mut st = EnumStats::default();
+        let old_flag = self.table.presolve_flag();
+        self.table.set_presolve_flag(true);
+        self.dom.propagate();
+        self.commit();
+        if self.dom.infeasible() {
+            self.table.set_presolve_flag(old_flag);
+            return st;
+        }
+        let ncols = self.dom.col_lower.len();
+        let nrows = self.dom.num_rows();
+        // `getBinaryRow`: the row's unfixed columns, all binary, at most 8, sorted.
+        let binary_row = |dom: &Domain, row: usize| -> Option<Vec<usize>> {
+            let (idx, _) = dom.row_entries(row);
+            let mut v = Vec::new();
+            for &col in idx {
+                if dom.col_lower[col] == dom.col_upper[col] {
+                    continue;
+                }
+                if !dom.is_binary(col) || v.len() >= MAX_ROW_SIZE {
+                    return None;
+                }
+                v.push(col);
+            }
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_unstable();
+            Some(v)
+        };
+        // compileRows.
+        let mut random = super::random::HighsRandom::new(random_seed);
+        let mut rows: Vec<(f64, f64, i32, usize)> = Vec::new();
+        for i in 0..nrows {
+            if self.dom.is_redundant_row(i) {
+                continue;
+            }
+            let Some(b) = binary_row(self.dom, i) else { continue };
+            let (mut s1, mut s2) = (0i64, 0i64);
+            for &c in &b {
+                let up = self.table.num_implications_val(c, true) as i64;
+                let down = self.table.num_implications_val(c, false) as i64;
+                let np = num_probes.get(c).copied().unwrap_or(0) as i64;
+                s1 += (up * down).min(5000) / (1 + np);
+                s2 += (up + down).min(100);
+            }
+            let k = b.len() as f64;
+            rows.push((-(s1 as f64 / k), -(s2 as f64 / k), random.integer(), i));
+        }
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // removeSimilarRows.
+        let mut keep: Vec<Option<usize>> = rows.iter().map(|r| Some(r.3)).collect();
+        if keep.len() > 1 {
+            let mut accepted = 0usize;
+            let mut removed = 0i64;
+            for i in 0..keep.len() - 1 {
+                let Some(r) = keep[i] else { continue };
+                accepted += 1;
+                if accepted >= MAX_NUM_ROWS_CHECKED {
+                    break;
+                }
+                let b1 = binary_row(self.dom, r).unwrap_or_default();
+                let mut active = 0i64;
+                let old_removed = removed;
+                for ii in i + 1..keep.len() {
+                    let Some(r2) = keep[ii] else { continue };
+                    active += 1;
+                    let b2 = binary_row(self.dom, r2).unwrap_or_default();
+                    let (mut a, mut c, mut overlap) = (0, 0, 0usize);
+                    while a < b1.len() && c < b2.len() {
+                        if b1[a] < b2[c] {
+                            a += 1;
+                        } else if b1[a] > b2[c] {
+                            c += 1;
+                        } else {
+                            a += 1;
+                            c += 1;
+                            overlap += 1;
+                        }
+                    }
+                    let m = b1.len().min(b2.len());
+                    if m > 0 && 100 * overlap / m > MAX_PERCENTAGE_ROW_OVERLAP {
+                        removed += 1;
+                        keep[ii] = None;
+                    }
+                }
+                if active - removed + old_removed <= 1 {
+                    break;
+                }
+            }
+        }
+        let mut cand: Vec<usize> = keep.into_iter().flatten().collect();
+        cand.truncate(MAX_NUM_ROWS_CHECKED);
+
+        let mut col_lower = self.dom.col_lower.clone();
+        let mut col_upper = self.dom.col_upper.clone();
+        let mut wc_lo = vec![INF; ncols];
+        let mut wc_up = vec![-INF; ncols];
+        let mut num_fails = 0i64;
+        self.dom.clear_changed_cols();
+        for &row in &cand {
+            if self.dom.is_redundant_row(row) {
+                continue;
+            }
+            let Some(vars) = binary_row(self.dom, row) else { continue };
+            let nv = vars.len();
+            st.rows += 1;
+            // Depth-first enumeration: `branches[k]` = (stack position, changed cols).
+            let mut branches: Vec<(usize, usize)> = Vec::new();
+            let mut wc_cols: Vec<usize> = Vec::new();
+            let mut sols: Vec<Vec<u8>> = vec![Vec::new(); nv];
+            let mut nsol = 0usize;
+            let (mut min_active, mut max_active) = (nv, 0usize);
+            loop {
+                let mut backtrack = self.dom.infeasible();
+                if !backtrack {
+                    let bv = vars.iter().copied().find(|&v| self.dom.col_lower[v] != self.dom.col_upper[v]);
+                    match bv {
+                        Some(v) => {
+                            branches.push((self.dom.domain_change_stack().len(), self.dom.changed_cols().len()));
+                            self.dom.change_bound(
+                                DomainChange { boundval: 0.0, column: v, boundtype: BoundType::Upper },
+                                Reason::Branching,
+                            );
+                        }
+                        None => {
+                            backtrack = true;
+                            // handleSolution.
+                            self.dom.propagate();
+                            if !self.dom.infeasible() {
+                                let upd = |c: usize, lo: &mut [f64], up: &mut [f64], d: &Domain| {
+                                    lo[c] = lo[c].min(d.col_lower[c]);
+                                    up[c] = up[c].max(d.col_upper[c]);
+                                    lo[c] <= col_lower[c] && up[c] >= col_upper[c]
+                                };
+                                if nsol == 0 {
+                                    for &c in self.dom.changed_cols() {
+                                        wc_cols.push(c);
+                                        upd(c, &mut wc_lo, &mut wc_up, self.dom);
+                                    }
+                                } else {
+                                    let mut i = 0;
+                                    while i < wc_cols.len() {
+                                        let c = wc_cols[i];
+                                        let drop = !self.dom.is_changed_col(c)
+                                            || upd(c, &mut wc_lo, &mut wc_up, self.dom);
+                                        if drop {
+                                            wc_lo[c] = INF;
+                                            wc_up[c] = -INF;
+                                            wc_cols.swap_remove(i);
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                                let mut active = 0;
+                                for (k, &v) in vars.iter().enumerate() {
+                                    let val = if self.dom.col_lower[v] == 0.0 { 0 } else { 1 };
+                                    sols[k].push(val);
+                                    active += val as usize;
+                                }
+                                min_active = min_active.min(active);
+                                max_active = max_active.max(active);
+                                nsol += 1;
+                            }
+                        }
+                    }
+                    if !backtrack {
+                        continue;
+                    }
+                }
+                // doBacktrack.
+                let mut more = false;
+                while let Some(&(pos, nchanged)) = branches.last() {
+                    let chg = self.dom.domain_change_stack()[pos];
+                    self.dom.backtrack();
+                    self.dom.clear_changed_cols_from(nchanged);
+                    if chg.boundtype == BoundType::Upper {
+                        self.dom.change_bound(
+                            DomainChange { boundval: 1.0, column: chg.column, boundtype: BoundType::Lower },
+                            Reason::Branching,
+                        );
+                        more = true;
+                        break;
+                    }
+                    branches.pop();
+                }
+                if !more {
+                    break;
+                }
+            }
+            if nsol == 0 {
+                // Every fixing of the row's binaries is infeasible.
+                self.dom.change_bound(
+                    DomainChange { boundval: 1.0, column: vars[0], boundtype: BoundType::Lower },
+                    Reason::Unspecified,
+                );
+                self.dom.change_bound(
+                    DomainChange { boundval: 0.0, column: vars[0], boundtype: BoundType::Upper },
+                    Reason::Unspecified,
+                );
+                break;
+            }
+            let old_changed = self.dom.changed_cols().len();
+            let old_cliques = self.table.num_cliques();
+            let old_subst = self.table.substitutions().len();
+            if max_active == 1 || min_active + 1 == nv {
+                st.cliques += 1;
+                let val = if max_active == 1 { 1 } else { 0 };
+                let clique: Vec<CliqueVar> = vars.iter().map(|&v| CliqueVar::new(v, val)).collect();
+                let mut v = view(self.dom, &self.is_int);
+                self.table.add_clique(&mut v, &clique, min_active == max_active, K_HIGHS_IINF);
+                if self.dom.infeasible() {
+                    break;
+                }
+            }
+            for &c in &wc_cols {
+                if wc_lo[c] > self.dom.col_lower[c] {
+                    self.dom.change_bound(
+                        DomainChange { boundval: wc_lo[c], column: c, boundtype: BoundType::Lower },
+                        Reason::Unspecified,
+                    );
+                    st.bounds += 1;
+                }
+                if !self.dom.infeasible() && wc_up[c] < self.dom.col_upper[c] {
+                    self.dom.change_bound(
+                        DomainChange { boundval: wc_up[c], column: c, boundtype: BoundType::Upper },
+                        Reason::Unspecified,
+                    );
+                    st.bounds += 1;
+                }
+                wc_lo[c] = INF;
+                wc_up[c] = -INF;
+                if self.dom.infeasible() {
+                    break;
+                }
+            }
+            if self.dom.infeasible() {
+                break;
+            }
+            'pairs: for i in 0..nv.saturating_sub(1) {
+                for ii in i + 1..nv {
+                    let ident = sols[i] == sols[ii];
+                    let comp = !ident && sols[i].iter().zip(&sols[ii]).all(|(a, b)| *a == 1 - *b);
+                    if ident || comp {
+                        st.cliques += 1;
+                        let clique = [
+                            CliqueVar::new(vars[i], 0),
+                            CliqueVar::new(vars[ii], if ident { 1 } else { 0 }),
+                        ];
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(&mut v, &clique, true, K_HIGHS_IINF);
+                        if self.dom.infeasible() {
+                            break 'pairs;
+                        }
+                    }
+                }
+            }
+            if self.dom.infeasible() {
+                break;
+            }
+            let nchanged = self.dom.changed_cols().len();
+            for &c in self.dom.changed_cols() {
+                col_lower[c] = self.dom.col_lower[c];
+                col_upper[c] = self.dom.col_upper[c];
+            }
+            self.dom.clear_changed_cols();
+            self.commit();
+            if nchanged != old_changed
+                || self.table.num_cliques() != old_cliques
+                || self.table.substitutions().len() != old_subst
+            {
+                num_fails = 0;
+            } else {
+                num_fails += 1;
+                if num_fails > MAX_NUM_FAILS {
+                    break;
+                }
+            }
+        }
+        self.dom.propagate();
+        self.commit();
+        self.table.set_presolve_flag(old_flag);
+        st
     }
 
     /// [`Self::presolve_probing`] as one of several `runProbing` calls, with the state

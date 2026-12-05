@@ -138,6 +138,12 @@ pub struct PresolveStats {
     /// Presolve probing (`Work::probing`): set-packing rows removed as subsumed by
     /// merged cliques.
     pub probing_rows: usize,
+    /// Rows `Prober::presolve_enumeration` enumerated.
+    pub enum_rows: usize,
+    /// Cliques it added.
+    pub enum_cliques: usize,
+    /// Bounds it tightened.
+    pub enum_bounds: usize,
     /// Coefficients changed by `Work::strengthen_inequalities`.
     pub strengthened_coefs: usize,
     /// Zero-cost singleton columns projected out of their ranged row.
@@ -642,6 +648,8 @@ struct Work {
     zero_cost_singletons_on: bool,
     /// Run [`Work::strengthen_inequalities`] in every pass.
     strengthen_ineq_on: bool,
+    /// Run HiGHS's enumeration before each probing call.
+    enumeration_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -706,6 +714,7 @@ impl Work {
             forcing_cols_on: false,
             zero_cost_singletons_on: false,
             strengthen_ineq_on: false,
+            enumeration_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -1202,6 +1211,13 @@ impl Work {
         let mut implics = Implications::new(n);
         let st = {
             let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+            if self.enumeration_on {
+                // HiGHS enumerates before it probes (`HPresolve::presolve`).
+                let es = p.presolve_enumeration(0, &self.probe_carry.num_probes);
+                self.stats.enum_rows += es.rows;
+                self.stats.enum_cliques += es.cliques;
+                self.stats.enum_bounds += es.bounds;
+            }
             p.presolve_probing_carry(false, 0, alive_rows.len(), nnz as i64, &mut self.probe_carry)
         };
         self.stats.probing_dual_fixed += dom.dfp_fixings();
@@ -4057,6 +4073,8 @@ thread_local! {
     static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`.
     static STRENGTHEN_INEQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
+    static ENUMERATION_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -4083,6 +4101,20 @@ fn presolve_strengthen_ineq_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_ENUMERATION` (default OFF, pending a panel): HiGHS's
+/// `enumerateSolutions` (`Prober::presolve_enumeration`) before each presolve probing
+/// call.
+fn presolve_enumeration_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_ENUMERATION") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_ENUMERATION={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -4125,6 +4157,7 @@ fn presolve_impl(
     w.strengthen_ineq_on = STRENGTHEN_INEQ_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_strengthen_ineq_enabled);
+    w.enumeration_on = ENUMERATION_TEST.with(|t| t.get()).unwrap_or_else(presolve_enumeration_enabled);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
     w.probing_dual_fix = probing_dual_fix;
@@ -5103,6 +5136,47 @@ mod tests {
         PROBING_REPEAT_TEST.with(|t| t.set(None));
         let repeats = repeats.unwrap();
         assert!(repeats > 300, "repeated probing fired on only {repeats} programs");
+    }
+
+    /// The same with HiGHS's enumeration before probing
+    /// (`DISCOPT_MILP_PRESOLVE_ENUMERATION`): its cliques and bounds hold at every
+    /// feasible point, so the feasible set survives; it must fire.
+    #[test]
+    fn presolve_enumeration_preserves_the_optimum() {
+        ENUMERATION_TEST.with(|t| t.set(Some(true)));
+        PROBING_REPEAT_TEST.with(|t| t.set(Some(false)));
+        let res = std::panic::catch_unwind(|| {
+            let mut r = Lcg(77);
+            let (mut checked, mut rows, mut cliques, mut bounds, mut infeas) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            for _ in 0..4000 {
+                let f = random_clique_ip(&mut r);
+                let want = brute_min(&f);
+                let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, false, false);
+                rows += p.stats.enum_rows;
+                cliques += p.stats.enum_cliques;
+                bounds += p.stats.enum_bounds;
+                if p.infeasible {
+                    assert!(want.is_none(), "declared a feasible problem infeasible: {f:?}");
+                    infeas += 1;
+                    continue;
+                }
+                match (&want, &brute_min(&p.form)) {
+                    (None, None) => {}
+                    (Some((wv, _)), Some((gv, gx))) => {
+                        checked += 1;
+                        assert!((wv - (gv + p.offset)).abs() <= 1e-9, "optimum changed: {wv} vs {} for {f:?}", gv + p.offset);
+                        let x = p.postsolve(gx, f.n);
+                        assert!(row_form_feasible(&f, &x, 1e-9), "postsolved {x:?} infeasible for {f:?}");
+                    }
+                    (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
+                }
+            }
+            eprintln!("enumeration: checked {checked} infeasible {infeas} rows {rows} cliques {cliques} bounds {bounds}");
+            assert!(checked > 1500 && rows > 800 && cliques > 500 && bounds > 50, "fired too little: rows {rows} cliques {cliques} bounds {bounds}");
+        });
+        ENUMERATION_TEST.with(|t| t.set(None));
+        PROBING_REPEAT_TEST.with(|t| t.set(None));
+        res.unwrap();
     }
 
     /// Returns the number of programs probed more than once.

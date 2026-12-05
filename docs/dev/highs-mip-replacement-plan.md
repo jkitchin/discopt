@@ -2413,7 +2413,15 @@ not harmful, HiGHS defaults: bar 2(a).
 the box keeps its feasibility on 20,000 random rows (290,550 points); 4,000 programs keep
 the optimum through the whole presolve. Still owed: its §5 panel.
 
-HiGHS presolve components still to port: enumeration, lifting for probing, variable-bound
+HiGHS presolve components still to port: lifting for probing, variable-bound
 extraction and aggregation, column stuffing, dependent equations, dependent free columns,
 Fourier-Motzkin, weakly dominated columns, free-column substitution on dual-implied
 inequality rows.
+
+**Enumeration** (`DISCOPT_MILP_PRESOLVE_ENUMERATION`, default OFF): HiGHS's
+`enumerateSolutions`, run before each presolve probing call on the same domain and clique
+table, so probing's finalisation applies both (HiGHS finalises each separately). The row
+signatures HiGHS uses to skip overlap tests are dropped; per its own comment they never
+change which rows are removed. Test: 4,000 random clique programs keep the optimum and the
+postsolve; always adding the row clique fails it. Still owed: its §5 panel.
+
