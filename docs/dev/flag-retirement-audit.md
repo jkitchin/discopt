@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 75 -->
+<!-- live-solver-math-gates: 76 -->
+
+_75 -> 76 (2026-12-06, #2432): `DISCOPT_HIGHS_SEARCH_LAZY` (lazy and node hooks on the HiGHS-design search) is a documented opt-in, default OFF; its row records why. `DISCOPT_LP_NLP_BB_CLAIM_BOUND` and `DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND` were added and graduated to default ON in the same PR on their section-5 panels, so they never counted here._
 
 _75 -> 75 (2026-12-05, #2423): `KERNEL_SQRT_ZERO`, `KERNEL_PINNED_MONOMIAL` and `KERNEL_SQUARE_ROWS` were added and graduated to default ON in the same PR on their section-5 panel, so they never counted here; rows under "Rows added 2026-12-05 (#2423 classes PR #2428 still declined)"._
 
