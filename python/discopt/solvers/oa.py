@@ -6100,7 +6100,11 @@ def _lp_nlp_bb_exit_status(
     if converged_early and has_incumbent:
         # Stopped on the certificate, not on the clock or the caller's option.
         termination_reason = "gap_tolerance"
-        status = "optimal" if gap is not None and gap <= gap_tolerance else "feasible"
+        status = (
+            "optimal"
+            if master_bound_valid and gap is not None and gap <= gap_tolerance
+            else "feasible"
+        )
     elif callback_terminated:
         # The clock and the hook both come back through the same callback, so name
         # whichever one it was rather than reporting a time limit that may not have
@@ -6117,7 +6121,13 @@ def _lp_nlp_bb_exit_status(
     elif master_status == SolveStatus.ITERATION_LIMIT:
         status = "iteration_limit" if not has_incumbent else "feasible"
     elif master_status == SolveStatus.OPTIMAL and has_incumbent:
-        status = "optimal" if gap is not None and gap <= gap_tolerance else "feasible"
+        # A finished master certifies only through a bound that is a proof: a
+        # heuristic no-good cut (#2432) leaves the bound reported but unproven.
+        status = (
+            "optimal"
+            if master_bound_valid and gap is not None and gap <= gap_tolerance
+            else "feasible"
+        )
     elif not has_incumbent:
         status = "no_feasible_point"
     if (
@@ -6509,6 +6519,40 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
         "",
         "false",
         "False",
+    )
+
+
+def _lp_nlp_bb_claim_bound_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_CLAIM_BOUND``: the LP/NLP-BB route marks its dual bound
+    ``bound_valid`` (``bound_source="bnb_tree"``) whenever the bound is proven, not only
+    when the gap is closed (#2432).
+
+    **Why.** ``SolveResult.__post_init__`` sets ``bound_valid`` only for a certified gap,
+    so every uncertified route exit carried a proven master bound with
+    ``bound_valid=False``, although the route's own trace said
+    ``bound_validity="global"``. ``solver._merge_route_and_fallback`` (#2271) installs a
+    side's bound only when it is claimed, so when the #1066 guard handed over and the
+    fallback won the incumbent, or neither side had one, the master's bound was
+    discarded for the fallback's. Measured on ``fo9`` (30 s): route bound 6.672, reported
+    bound -1.9e-12.
+
+    **What.** The bound is claimed exactly when the route already calls it global:
+    ``master_bound_valid`` (a relaxation with a valid objective model, no convexity
+    refutation, no inversion against the incumbent), no unconfirmed early exit (#1634),
+    and no heuristic no-good cut (an assignment excluded without a proof). It changes a
+    reported bound, never the search. ``solve_oa`` (multi-tree) is not covered: #2271
+    records an OA bound above a certified optimum on ``cvxnonsep_nsig30r``, so its
+    uncertified bound is not claimable without its own study.
+
+    Default OFF until its CLAUDE.md section 5 panel; read per call. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_LP_NLP_BB_CLAIM_BOUND", "0").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
     )
 
 
@@ -8497,7 +8541,7 @@ def solve_lp_nlp_bb(
     else:
         lazy_kwargs_offer = {}
 
-    # #2432: the no-incumbent master-point primal phase (default off). Armed here;
+    # #2432: the no-incumbent master-point primal phase (default on). Armed here;
     # it runs only if the tree reaches ``_MASTER_PRIMAL_TRIGGER_NODES`` with no
     # incumbent (see the check-in below and the restart after the master call).
     master_primal_armed = (
@@ -8531,7 +8575,16 @@ def solve_lp_nlp_bb(
 
     def _master_bound_internal(raw) -> Optional[float]:
         """The master's dual bound in the internal minimization sense, or None."""
-        if not master_bound_valid or raw is None or not np.isfinite(float(raw)):
+        # A heuristic no-good cut (an assignment excluded because its fixed NLP
+        # failed, not because it was proven infeasible) makes the master a
+        # relaxation of a *restricted* problem: its bound is no longer a proof
+        # (#2432). The count only grows, so a check-in after one is never certifying.
+        if (
+            not master_bound_valid
+            or heuristic_nogood_cuts[0] > 0
+            or raw is None
+            or not np.isfinite(float(raw))
+        ):
             return None
         value = float(raw)
         if decomp.obj_is_linear and decomp.obj_coeffs is not None:
@@ -8844,7 +8897,15 @@ def solve_lp_nlp_bb(
         if bound is not None and incumbent_obj is not None
         else None
     )
+    # #2432: the bound is a proof only when no heuristic no-good cut was added.
+    # Such a cut (``add_no_good_cuts=True``, the SHOT single-tree profile) excludes
+    # an assignment whose fixed NLP merely failed, so the master then bounds a
+    # restricted problem. The bound is still reported, labelled ``heuristic``; it
+    # no longer certifies a gap or an exit status. Before this the route labelled
+    # it ``global`` and could certify on it.
+    bound_proven = bool(master_bound_valid and heuristic_nogood_cuts[0] == 0)
     callback_stats = dict(master_result.callback_stats or {})
+    callback_stats["heuristic_nogood_cuts"] = int(heuristic_nogood_cuts[0])
     # How many times the caller's hook actually ran. Zero with a hook installed
     # means it never got a check-in -- a master that never separated -- and NOT
     # that it kept saying continue (CLAUDE.md §6).
@@ -8877,7 +8938,7 @@ def solve_lp_nlp_bb(
         callback_terminated=callback_terminated,
         master_status=master_result.status,
         has_incumbent=incumbent is not None,
-        master_bound_valid=bool(master_bound_valid),
+        master_bound_valid=bound_proven,
         gap=gap,
         gap_tolerance=gap_tolerance,
         hook_stopped_before_wall=(
@@ -8893,7 +8954,7 @@ def solve_lp_nlp_bb(
 
     trace_bound_validity = (
         "global"
-        if master_bound_valid and bound is not None
+        if bound_proven and bound is not None
         else ("heuristic" if bound is not None else "unavailable")
     )
     # ``gap_certified`` means the gap is CLOSED and rests on a valid bound -- not
@@ -8906,7 +8967,19 @@ def solve_lp_nlp_bb(
     # Bound validity keeps its own signal in ``master_bound_valid`` /
     # ``bound_validity``; this narrows ``gap_certified`` only, and only ever
     # from True to False.
-    gap_is_certified = bool(master_bound_valid and gap is not None and gap <= gap_tolerance)
+    gap_is_certified = bool(bound_proven and gap is not None and gap <= gap_tolerance)
+    # #2432 (``DISCOPT_LP_NLP_BB_CLAIM_BOUND``): claim the dual bound whenever it is
+    # proven, not only when the gap is closed, so the #1059 route merge keeps it.
+    # Exactly the conditions under which the trace says ``global``, minus a stop
+    # whose check-in bound the cross-solve did not confirm.
+    claim_bound = bool(
+        _lp_nlp_bb_claim_bound_enabled()
+        and bound_proven
+        and bound is not None
+        and np.isfinite(bound)
+        and inverted_master_bound is None
+        and not early_exit_unconfirmed
+    )
     # ``infeasible`` is a proof: :func:`_lp_nlp_bb_exit_status` sets it only on a
     # master proven infeasible with nothing but valid rows (#1673 B4) and no
     # incumbent. It was returned with ``gap_certified=False``, which the
@@ -9056,6 +9129,8 @@ def solve_lp_nlp_bb(
             mip_count=1,
             subnlp_calls=nlp_subproblem_count,
             gap_certified=gap_is_certified,
+            bound_valid=claim_bound,
+            bound_source=("bnb_tree" if claim_bound else None),
             mip_nlp_trace=single_tree_trace,
             solver_stats=route_stats or None,
         )
@@ -9071,6 +9146,8 @@ def solve_lp_nlp_bb(
         mip_count=1,
         subnlp_calls=nlp_subproblem_count,
         gap_certified=gap_is_certified,
+        bound_valid=claim_bound,
+        bound_source=("bnb_tree" if claim_bound else None),
         mip_nlp_trace=single_tree_trace,
         solver_stats=route_stats or None,
     )
