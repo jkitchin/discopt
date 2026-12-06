@@ -2983,3 +2983,31 @@ next thing to find.
 enclosing sub-MIP's `num_nodes`, so nested work counts against its `200 + nodes/20`
 limit. Ported. One run each at 20 s: obra 262 -> 261, amur 7.49 -> 10.88, gsvm2rl3 no
 change. Neutral; a reference-solver component (§5 bar 2(a)).
+
+### 8.45 HiGHS's restart is ported and harmful as it stands (2026-12-06)
+
+`DISCOPT_HIGHS_RESTART` (default OFF) ports `performRestart`:
+- the root trigger (`evaluateRootNode`: >= 2.5 % of the integer columns inactive, any on the first restart);
+- the in-tree trigger (`checkRestart` with one worker: the huge-tree estimate held at 10 consecutive checks, scaled by `(1 - inactive)^2` and `1.5^treeRestarts`);
+- `appendCutsToModel`: every LP row past the model's becomes a model row over the structurals, its slack substituted out through the rows that define the slacks it references; a cut the incumbent violates is dropped.
+
+The driver (`search_with_restarts`) presolves again on the search's global box with the incumbent's value as the objective cutoff and searches from a fresh root. The merged bound is the restarted bound capped by the incumbent.
+
+Panel (MIPLIB-38, R arm, 3 rounds, 20 s, `2bf475d` ON vs the `23b8d25` cutoff panel):
+- `incorrect_count=0`;
+- certified 105 -> 96, summed median wall 205.2 -> 236.5 s;
+- lost: mik-250-20-75-1, mik-250-20-75-5 and neos-911970 (all three rounds each);
+- gained none; blend2 6.3 -> 1.8 s.
+
+On the three open rows (one run each), amur ends at 10.88 (OFF 14.75), obra at 262/255 (OFF 256/254), gsvm2rl3 at 0.483/0.251 (OFF 0.372/0.238). The first version, which carried no cuts, made amur worse (25.0): a restart with nothing carried only throws the tree away.
+
+Why it loses, measured with `DISCOPT_MILP_PRESOLVE_LOG=1`:
+- neos-911970 restarts three times at the root (92, 42, 26 columns fixed; 183, 100, 68 cuts carried) and its last search reaches 109 nodes in the remaining time, where the unrestarted search certifies at 463 nodes in 8.4 s.
+- mik-250-20-75-5 restarts once (87 fixed, 81 cuts) and its bound ends at -51971 against -51537.
+
+Two pieces of HiGHS's restart are not ported, and both bear on that cost:
+- the restarted root's separation is capped at the first root's rounds (`if (stall != -1) maxSepaRounds = min(maxSepaRounds, nseparounds)`), where ours re-runs the whole root cut loop (8.6 s of 20 s on the hard rows, §8.44);
+- pseudocosts carry over (`HighsPseudocostInitialization`), where ours restart cold, so reliability branching pays its strong-branching warm-up again.
+
+The flag stays OFF (measurably harmful). Re-run the panel once both are ported.
+
