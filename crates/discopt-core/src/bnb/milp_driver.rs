@@ -3214,6 +3214,9 @@ fn try_stall_redive(
 /// 336 solves, certified 11 -> 12, incumbents 63 -> 83, dual gap better/worse 11/5,
 /// primal 7/9 at a median +0.2%. `=0` opts out; garbage is refused.
 fn trivial_heur_enabled() -> bool {
+    if let Some(on) = PRE_ROOT_OVERRIDE.with(|c| c.get()).0 {
+        return on;
+    }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_TRIVIAL_HEUR") {
         Err(_) => true,
@@ -3223,11 +3226,76 @@ fn trivial_heur_enabled() -> bool {
 
 /// `DISCOPT_MILP_FEAS_JUMP`: see [`trivial_heur_enabled`] (same panel, same default).
 fn feas_jump_enabled() -> bool {
+    if let Some(on) = PRE_ROOT_OVERRIDE.with(|c| c.get()).1 {
+        return on;
+    }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_FEAS_JUMP") {
         Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_FEAS_JUMP", &v),
     })
+}
+
+/// Per-thread totals of the pre-root heuristics (#2441 step 0: per-heuristic
+/// attribution). Accumulated over every top-level MILP-driver solve on the thread,
+/// so a caller reads the difference across its own solve. Bookkeeping only.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PreRootHeurStats {
+    /// Top-level solves on which the trivial-point heuristic ran.
+    pub trivial_calls: usize,
+    /// Trivial candidate points produced.
+    pub trivial_found: usize,
+    /// Trivial points that failed [`validate_seed_incumbent`].
+    pub trivial_rejected: usize,
+    /// Solves whose seed incumbent came from a trivial point.
+    pub trivial_improvements: usize,
+    /// Seconds spent producing and validating trivial points.
+    pub trivial_wall: f64,
+    /// Top-level solves on which Feasibility Jump ran.
+    pub fj_calls: usize,
+    /// Points Feasibility Jump returned.
+    pub fj_found: usize,
+    /// Feasibility Jump points that failed [`validate_seed_incumbent`].
+    pub fj_rejected: usize,
+    /// Solves whose seed incumbent came from Feasibility Jump.
+    pub fj_improvements: usize,
+    /// Seconds spent in Feasibility Jump and its validation.
+    pub fj_wall: f64,
+}
+
+thread_local! {
+    static PRE_ROOT_TOTALS: std::cell::Cell<PreRootHeurStats> =
+        const { std::cell::Cell::new(PreRootHeurStats {
+            trivial_calls: 0, trivial_found: 0, trivial_rejected: 0, trivial_improvements: 0,
+            trivial_wall: 0.0, fj_calls: 0, fj_found: 0, fj_rejected: 0, fj_improvements: 0,
+            fj_wall: 0.0,
+        }) };
+    /// `(trivial, feas_jump)` switches for this thread, over the env defaults; `None`
+    /// keeps the env default. Set by `Model.solve(heuristics=...)` (#2441).
+    static PRE_ROOT_OVERRIDE: std::cell::Cell<(Option<bool>, Option<bool>)> =
+        const { std::cell::Cell::new((None, None)) };
+}
+
+fn bump_pre_root(f: impl FnOnce(&mut PreRootHeurStats)) {
+    PRE_ROOT_TOTALS.with(|c| {
+        let mut s = c.get();
+        f(&mut s);
+        c.set(s);
+    });
+}
+
+/// This thread's pre-root heuristic totals (see [`PreRootHeurStats`]).
+pub fn pre_root_heur_totals() -> PreRootHeurStats {
+    PRE_ROOT_TOTALS.with(|c| c.get())
+}
+
+/// Set this thread's `(trivial, feas_jump)` switches; returns the previous pair so
+/// the caller can restore it. `None` means the `DISCOPT_MILP_*` env default.
+pub fn set_pre_root_heur_override(
+    trivial: Option<bool>,
+    feas_jump: Option<bool>,
+) -> (Option<bool>, Option<bool>) {
+    PRE_ROOT_OVERRIDE.with(|c| c.replace((trivial, feas_jump)))
 }
 
 /// A set `0`/`1` heuristic switch; garbage is refused.
@@ -3259,7 +3327,7 @@ fn pre_root_heuristic_seed(
     is_int_full: &[bool],
     heur_is_int: &[bool],
     deadline: Option<std::time::Instant>,
-) -> Option<Vec<f64>> {
+) -> Option<(Vec<f64>, &'static str)> {
     let (trivial_on, fj_on) = (trivial_heur_enabled(), feas_jump_enabled());
     if !(trivial_on || fj_on) || ns == 0 {
         return None;
@@ -3341,36 +3409,62 @@ fn pre_root_heuristic_seed(
         is_int: &is_int_full[..ns],
     };
     let validate = |x: &[f64]| validate_seed_incumbent(x, ns, heur_is_int, csc, b, c, l, u, m, n);
-    let mut best: Option<(Vec<f64>, f64)> = None;
-    let keep = |cand: (Vec<f64>, f64), best: &mut Option<(Vec<f64>, f64)>| {
-        if best.as_ref().is_none_or(|(_, v)| cand.1 < *v) {
-            *best = Some(cand);
+    let mut best: Option<(Vec<f64>, f64, &'static str)> = None;
+    let keep = |cand: (Vec<f64>, f64),
+                src: &'static str,
+                best: &mut Option<(Vec<f64>, f64, &'static str)>| {
+        if best.as_ref().is_none_or(|(_, v, _)| cand.1 < *v) {
+            *best = Some((cand.0, cand.1, src));
         }
     };
     if trivial_on {
+        let t0 = std::time::Instant::now();
+        let (mut found, mut rejected) = (0usize, 0usize);
         for p in crate::bnb::feas_jump::trivial_points(&model) {
             crate::profile::incr(crate::profile::Ctr::TrivialFound);
+            found += 1;
             if let Some(v) = validate(&p) {
                 crate::profile::incr(crate::profile::Ctr::TrivialAccepted);
-                keep(v, &mut best);
+                keep(v, "milp_trivial", &mut best);
+            } else {
+                rejected += 1;
             }
         }
+        let wall = t0.elapsed().as_secs_f64();
+        bump_pre_root(|s| {
+            s.trivial_calls += 1;
+            s.trivial_found += found;
+            s.trivial_rejected += rejected;
+            s.trivial_wall += wall;
+        });
     }
     if fj_on {
         crate::profile::incr(crate::profile::Ctr::FeasJumpRuns);
-        let start = best.as_ref().map(|(x, _)| x.clone());
+        let t0 = std::time::Instant::now();
+        let (mut found, mut rejected) = (0usize, 0usize);
+        let start = best.as_ref().map(|(x, _, _)| x.clone());
         let stop = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         if let Some((x, _effort)) =
             crate::bnb::feas_jump::feasibility_jump(&model, start.as_deref(), stop)
         {
             crate::profile::incr(crate::profile::Ctr::FeasJumpFound);
+            found += 1;
             if let Some(v) = validate(&x) {
                 crate::profile::incr(crate::profile::Ctr::FeasJumpAccepted);
-                keep(v, &mut best);
+                keep(v, "milp_feasibility_jump", &mut best);
+            } else {
+                rejected += 1;
             }
         }
+        let wall = t0.elapsed().as_secs_f64();
+        bump_pre_root(|s| {
+            s.fj_calls += 1;
+            s.fj_found += found;
+            s.fj_rejected += rejected;
+            s.fj_wall += wall;
+        });
     }
-    best.map(|(x, _)| x)
+    best.map(|(x, _, src)| (x, src))
 }
 
 /// `DISCOPT_MILP_RAND_ROUND`, read once. Default ON since the stage 1d-5 graduation panel (`docs/dev/flag-retirement-audit.md`); `0` opts out.
@@ -6864,7 +6958,7 @@ fn solve_milp_node_search(
     // `DISCOPT_MILP_FEAS_JUMP`): a top-level solve with no seed and no lazy
     // separator; the point goes through the same validation and separator as any
     // seed below.
-    let pre_root_seed: Option<Vec<f64>> = (milp_depth == 0
+    let pre_root_seed: Option<(Vec<f64>, &'static str)> = (milp_depth == 0
         && opts.heuristics
         && lazy.is_none()
         && opts.initial_incumbent.is_none()
@@ -6892,8 +6986,14 @@ fn solve_milp_node_search(
         .initial_incumbent
         .as_ref()
         .or(seed_file.as_ref())
-        .or(pre_root_seed.as_ref())
+        .or(pre_root_seed.as_ref().map(|(x, _)| x))
     {
+        // #2441: the seed is the pre-root heuristic's only when nothing outranked it.
+        let seed_src = if opts.initial_incumbent.is_none() && seed_file.is_none() {
+            pre_root_seed.as_ref().map(|(_, src)| *src)
+        } else {
+            None
+        };
         if let Some((sx, sobj)) = validate_seed_incumbent(
             seed,
             ns,
@@ -6937,7 +7037,13 @@ fn solve_milp_node_search(
                         sobj + obj_const
                     );
                 }
-                tm.inject_incumbent(sx, sobj + obj_const);
+                if tm.inject_incumbent(sx, sobj + obj_const) {
+                    match seed_src {
+                        Some("milp_trivial") => bump_pre_root(|s| s.trivial_improvements += 1),
+                        Some(_) => bump_pre_root(|s| s.fj_improvements += 1),
+                        None => {}
+                    }
+                }
             }
         }
     }

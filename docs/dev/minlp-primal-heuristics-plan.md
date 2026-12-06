@@ -88,6 +88,36 @@ Placement of the seven new heuristics:
 
 ## Step 0: infrastructure every heuristic uses
 
+**Status (2026-12-06): built.** What exists, and where:
+
+- `discopt.heuristics` (`python/discopt/heuristics.py`): `subnlp`,
+  `fractional_diving`, `objective_diving`, `rins`, `local_branching`,
+  `feasibility_pump`, `integer_local_search`, `continuous_multistart`,
+  `feasibility_jump`, `trivial_points`, all with the common signature, all
+  returning `HeuristicResult` through one `verify_point` gate (`_finish`).
+  `available()` lists them. The last two call the Rust code the MILP driver
+  runs (`feas_jump::feasibility_jump_rows` / `trivial_points_rows`) on a model's
+  own rows; on a model that is not an LP/MILP they decline, so "the
+  linearisation" variant is left to the heuristic that needs it (undercover).
+- Attribution: `discopt._heuristic_ledger`. `@attributed(key)` on each
+  `_relax.primal_heuristics` entry point counts `calls`/`wall`/`found` on every
+  route; `_inject_incumbent(..., source=)` counts `offered`/`rejected`/
+  `improvements` on the Python B&B; the native kernel's primal hook and the Rust
+  MILP driver's pre-root heuristics (`PreRootHeurStats`, per-thread totals read
+  as a difference across the solve) report into the same record.
+  `Model.solve` publishes it as `solver_stats["heuristics"]`, with
+  `incumbent_source` and `time_to_first_feasible`.
+- Control: `Model.solve(heuristics={key: True | False | "auto"})`,
+  `SolverTuning.heur_<key>`, `DISCOPT_HEUR_<KEY>`; keys in
+  `solver_tuning.HEURISTIC_KEYS`. The switch travels as the ambient tuning, not
+  as `tuning=`, because an explicit `tuning=` routes a solve off the native
+  kernel; switching a heuristic must not change the route.
+- Harnesses: `scripts/heuristic_panel.py` (SCIP `checkSol` on SCIP's own read
+  of the `.nl` as the independent oracle) and
+  `scripts/scip_heuristic_reference.py` (`--attribution`, `--heuristic NAME`).
+
+The section below is the specification it was built to.
+
 Today the heuristics live in the private `discopt._relax.primal_heuristics`
 (the `primal_heuristics.ipynb` notebook imports from there), each has its own
 signature and return shape, and a `SolveResult` does not say which heuristic
