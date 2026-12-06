@@ -17160,3 +17160,44 @@ admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,44
 nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
 The open question for this class is a kernel exit when no node has produced a bound
 after a fixed amount of work, as the Python tree in effect does. Not attempted here.
+
+## 124. #2436: first points on the 49 unseeded integer instances (2026-12-06)
+
+Measured on `b547772` (main; #2435 not merged), single thread, `time_limit=30`,
+instances from minlplib.org `minlplib_nl.zip`, references from `minlplib.solu`.
+
+**Step 1, trivial points: confirmed.** `DISCOPT_TRIVIAL_PRIMAL` (default ON, `=0`
+opts out) tries zero, the lower bounds and the upper bounds, each clipped to the box
+(`primal_heuristics.trivial_points`). The kernel tries them once, before its root
+probe, through `_native_kernel_verify_point`; the Python tree tries them after the
+warm start, through `_inject_incumbent`. On the 49, ON vs OFF, 3 jobs in parallel:
+a point on 8 vs 2, all six gains `autocorr_bern*` (the four the issue predicted, plus
+35-18 and 50-13), 0 wrong results over 54 oracle checks. Before, the kernel's root probe
+spent the setup budget and the seed phase returned without trying one candidate.
+In-repo corpus (74 instances), ON vs OFF: 0 problems over 344 oracle checks, 60/60
+certified in both arms, 66/66 points; the six rows that differ are timing races present
+in both arms on a rerun (`casctanks` bound -90.18 / 6.07, `tspn10` 17.97 ± 0.13 s OFF
+vs 18.19 ± 0.29 s ON, identical results, 3 interleaved reps each).
+`batch0812_nc` and `batch_nc` at 30/60/300 s: identical objective and bound per limit.
+
+**Step 2, the pump: the issue's kill criterion fires.** SCIP 10 (PySCIPOpt 6.3.0,
+30 s, 1 thread) names `feaspump` as first finder on 11 of the 16 `crudeoil_*`,
+`nuclear14*`, `waterno2_*`, `chp_shorttermplan*`. discopt's `feasibility_pump`, run
+alone with 30 s from the NLP relaxation and `max_rounds=1000`, finds a verified point
+on 2 of the 11 (`chp_shorttermplan2b`, `nuclear14a`, both in round 1). On the other 9,
+every one of its 1000 rounds is refuted by the fixing screen before an NLP runs:
+round-and-randomly-flip never reaches an assignment with a continuous completion,
+because nothing projects back toward the relaxation. A scratch prototype of the
+NLP-projection pump (Bonami et al. 2009: linear L1 distance over the relaxation's rows,
+re-round, flip the most fractional coordinates on a cycle, fix-and-solve below
+distance 1) finds 3 of the 11 (adds `crudeoil_pooling_ct1`, at 29.4 s). On the six
+`crudeoil_lee*` the NLP relaxation alone hits its 10 s cap, so any NLP-based
+projection is too slow there. SCIP projects on its LP outer approximation. The work for
+step 2 is therefore an LP-based pump on the McCormick relaxation, not wiring the
+existing pump in.
+
+`chp_shorttermplan2b` and `nuclear14a`, which the existing pump finds in round 1,
+are missed on the default route for a budget reason: the kernel seed starts 17-20 s
+into the solve, after setup and the root probe, and gets half of what is left, while
+the round-and-fix point needs a converged relaxation (3.8 s and 8.1 s). That is the
+budget split #2431 / PR #2435 changes; re-measure these two on top of it.
