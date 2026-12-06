@@ -485,6 +485,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2441 step 0: the public ``discopt.heuristics`` functions turn the caller's
+    # own ``time_limit=`` into a deadline (``_deadline``); every heuristic run
+    # stops when it is spent -- the ``contract`` role, like #1616. Their
+    # ``deterministic=True`` publishes ``SolverTuning(deterministic=True)`` for the
+    # run, so the heuristics with #912 operation-count budgets use those.
+    (
+        "heuristics.py",
+        "return time.perf_counter() + tl",
+        "contract",
+    ),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is

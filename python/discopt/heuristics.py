@@ -1,0 +1,798 @@
+"""Primal heuristics as standalone functions (#2441 step 0).
+
+Each function takes a :class:`~discopt.Model` and returns a
+:class:`HeuristicResult`, without running a branch-and-bound solve::
+
+    from discopt import heuristics
+
+    h = heuristics.fractional_diving(m, time_limit=10)
+    if h.status == "found":          # h.verified is True whenever status is "found"
+        r = m.solve(initial_solution=h.x)
+
+Common signature::
+
+    heuristic(model, *, start=None, incumbent=None, time_limit=None,
+              deterministic=False, seed=0, **options) -> HeuristicResult
+
+``start`` is the point the heuristic works from (for most of them, a relaxation
+point). When it is omitted, the NLP relaxation (integrality dropped) is solved
+from the box midpoint and its solution is used; if that solve fails, the clipped
+midpoint is. ``incumbent`` is a feasible point for the improvement heuristics
+(RINS, local branching); they decline without one. Both accept a flat array, a
+dict keyed by :class:`~discopt.modeling.core.Variable` or by variable name, a
+:class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so results compose:
+RINS from a diving point, a sub-NLP from a pump point. ``options`` pass through to
+the underlying implementation (``discopt._relax.primal_heuristics`` for the NLP
+heuristics, ``discopt._rust`` for the MILP ones).
+
+Soundness: the underlying functions verify their own points, but nothing they
+return is trusted here. A point is reported ``found`` only when
+:func:`discopt.validation.feasibility.verify_point` accepts it on the model as the
+caller declared it (bounds, integrality, every row, declared logic). A point that
+fails is reported ``not_found`` with the verifier's reason, never ``found``. No
+function here changes the model: bounds a heuristic tightens while it runs are
+restored before it returns.
+
+Inside :meth:`Model.solve` the same heuristics are switched with
+``heuristics={key: False | True | "auto"}`` (keys: :data:`SOLVE_KEYS`) and
+reported in ``result.solver_stats["heuristics"]``.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from discopt.solver_tuning import HEURISTIC_KEYS
+
+__all__ = [
+    "HeuristicResult",
+    "SOLVE_KEYS",
+    "available",
+    "continuous_multistart",
+    "feasibility_jump",
+    "feasibility_pump",
+    "fractional_diving",
+    "integer_local_search",
+    "local_branching",
+    "objective_diving",
+    "rins",
+    "subnlp",
+    "trivial_points",
+]
+
+#: The keys ``Model.solve(heuristics=...)`` accepts (``SolverTuning.heur_<key>``).
+SOLVE_KEYS: tuple[str, ...] = HEURISTIC_KEYS
+
+#: The statuses a :class:`HeuristicResult` can carry.
+STATUSES = ("found", "not_found", "infeasible_proven", "time_limit", "declined")
+
+
+@dataclass
+class HeuristicResult:
+    """What a standalone heuristic returned.
+
+    Attributes
+    ----------
+    heuristic : str
+        The function's name.
+    status : str
+        ``"found"`` (a verified point), ``"not_found"``, ``"infeasible_proven"``
+        (only where the heuristic proves it; none of the current ones does),
+        ``"time_limit"`` (stopped by ``time_limit`` with nothing verified), or
+        ``"declined"`` (not applicable to this model or these inputs; ``reason``
+        says why).
+    x : dict or None
+        The point keyed by :class:`~discopt.modeling.core.Variable`, each value an
+        array of the variable's shape; pass it as ``Model.solve(initial_solution=)``.
+        ``None`` unless ``status == "found"``.
+    x_flat : numpy.ndarray or None
+        The same point in the model's flat variable order.
+    objective : float or None
+        The point's objective in model units (a maximisation is not negated).
+    verified : bool
+        ``verify_point`` accepted ``x_flat`` on the declared model. Always ``True``
+        when ``status == "found"`` and ``False`` otherwise.
+    reason : str
+        Why the status is not ``"found"`` (for a rejected point, the verifier's
+        reason).
+    stats : dict
+        ``wall`` (seconds), ``start`` (where the start point came from), and
+        heuristic-specific counters (NLP/MILP solves, effort, candidates, ...).
+    """
+
+    heuristic: str
+    status: str
+    x: Optional[dict] = None
+    x_flat: Optional[np.ndarray] = None
+    objective: Optional[float] = None
+    verified: bool = False
+    reason: str = ""
+    stats: dict = field(default_factory=dict)
+
+    @property
+    def x_by_name(self) -> Optional[dict[str, np.ndarray]]:
+        """``x`` keyed by variable name (the layout of ``SolveResult.x``)."""
+        if self.x is None:
+            return None
+        return {v.name: val for v, val in self.x.items()}
+
+    def __bool__(self) -> bool:
+        return self.status == "found"
+
+
+# --------------------------------------------------------------------------- utils
+def _n_vars(model) -> int:
+    return int(sum(v.size for v in model._variables))
+
+
+def _box(model) -> tuple[np.ndarray, np.ndarray]:
+    from discopt._relax.primal_heuristics import _get_variable_bounds
+
+    lb, ub = _get_variable_bounds(model)
+    return np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
+
+
+def _int_mask(model) -> np.ndarray:
+    from discopt.validation.feasibility import model_integer_mask
+
+    return np.asarray(model_integer_mask(model), dtype=bool)
+
+
+def _to_flat(model, point: Any, what: str) -> np.ndarray:
+    """``point`` (array, Variable/name dict, HeuristicResult, SolveResult) -> flat."""
+    from discopt.modeling.core import SolveResult
+
+    if isinstance(point, HeuristicResult):
+        if point.x_flat is None:
+            raise ValueError(f"{what}: the HeuristicResult has no point (status {point.status})")
+        point = point.x_flat
+    elif isinstance(point, SolveResult):
+        if not point.x:
+            raise ValueError(f"{what}: the SolveResult has no point (status {point.status})")
+        point = point.x
+    n = _n_vars(model)
+    if isinstance(point, dict):
+        by_name = {(k if isinstance(k, str) else k.name): v for k, v in point.items()}
+        parts = []
+        for v in model._variables:
+            if v.name not in by_name:
+                raise ValueError(f"{what} has no value for variable {v.name!r}")
+            arr = np.asarray(by_name[v.name], dtype=np.float64).reshape(-1)
+            if arr.size != v.size:
+                raise ValueError(f"{what}[{v.name!r}] has {arr.size} values, expected {v.size}")
+            parts.append(arr)
+        flat = np.concatenate(parts) if parts else np.zeros(0)
+    else:
+        flat = np.asarray(point, dtype=np.float64).reshape(-1)
+    if flat.size != n:
+        raise ValueError(f"{what} has {flat.size} entries, the model has {n} variable slots")
+    return flat.copy()
+
+
+def _to_dict(model, flat: np.ndarray) -> dict:
+    out, off = {}, 0
+    for v in model._variables:
+        out[v] = flat[off : off + v.size].reshape(v.shape).copy()
+        off += v.size
+    return out
+
+
+def _clipped_midpoint(model) -> np.ndarray:
+    """The box midpoint where both bounds are finite, else 0 clipped into the box."""
+    lb, ub = _box(model)
+    both = np.isfinite(lb) & np.isfinite(ub)
+    mid = np.where(both, 0.5 * (np.where(both, lb, 0.0) + np.where(both, ub, 0.0)), 0.0)
+    return np.clip(mid, lb, ub)
+
+
+def _deadline(time_limit: Optional[float]) -> Optional[float]:
+    if time_limit is None:
+        return None
+    tl = float(time_limit)
+    if not tl >= 0.0:
+        raise ValueError(f"time_limit must be >= 0, got {time_limit!r}")
+    return time.perf_counter() + tl
+
+
+def _evaluator(model):
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    return make_evaluator(model)
+
+
+def _backend(options: dict) -> Callable:
+    from discopt._relax.primal_heuristics import _resolve_backend
+
+    return _resolve_backend(options.pop("backend", None))
+
+
+def _relaxation_start(model, evaluator, backend, deadline) -> tuple[np.ndarray, str]:
+    """The NLP relaxation's solution from the box midpoint, else the midpoint."""
+    from discopt._relax.primal_heuristics import _is_nlp_feasible
+
+    x0 = _clipped_midpoint(model)
+    opts: dict = {"print_level": 0}
+    if deadline is not None:
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            return x0, "midpoint"
+        opts["max_wall_time"] = max(left, 1e-3)
+    res = backend(evaluator, x0, options=opts)
+    if res is not None and _is_nlp_feasible(res) and np.all(np.isfinite(res.x)):
+        return np.asarray(res.x, dtype=np.float64).copy(), "nlp_relaxation"
+    return x0, "midpoint"
+
+
+def _finish(
+    model,
+    name: str,
+    x: Optional[np.ndarray],
+    t0: float,
+    stats: dict,
+    deadline: Optional[float],
+    reason_if_none: str = "the heuristic returned no point",
+) -> HeuristicResult:
+    """Verify ``x`` on the declared model and build the result (the shared gate)."""
+    from discopt.validation.feasibility import verify_point
+
+    stats = {**stats, "wall": time.perf_counter() - t0}
+    if x is None:
+        timed_out = deadline is not None and time.perf_counter() >= deadline
+        return HeuristicResult(
+            name,
+            "time_limit" if timed_out else "not_found",
+            reason="time limit reached" if timed_out else reason_if_none,
+            stats=stats,
+        )
+    flat = np.asarray(x, dtype=np.float64).reshape(-1)
+    if flat.size != _n_vars(model):
+        return HeuristicResult(
+            name,
+            "not_found",
+            reason=f"returned point has {flat.size} entries, expected {_n_vars(model)}",
+            stats=stats,
+        )
+    vr = verify_point(model, flat, with_objective=True)
+    if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
+        return HeuristicResult(
+            name,
+            "not_found",
+            reason=f"rejected by verify_point: {vr.reason or 'objective not finite'}",
+            stats={**stats, "rejected_by_verify_point": 1},
+        )
+    from discopt.validation.feasibility import snap_integers
+
+    flat = snap_integers(model, flat) + 0.0  # + 0.0 turns -0.0 into 0.0
+    return HeuristicResult(
+        name,
+        "found",
+        x=_to_dict(model, flat),
+        x_flat=flat,
+        objective=float(vr.objective),
+        verified=True,
+        stats=stats,
+    )
+
+
+class _Run:
+    """Shared prologue of an NLP-based heuristic: clock, evaluator, backend, start."""
+
+    def __init__(self, model, name, start, time_limit, deterministic, options, need_start=True):
+        if deterministic:
+            from discopt import solver_tuning
+
+            self._tok = solver_tuning.set_current(
+                solver_tuning.current().replace(deterministic=True)
+            )
+        else:
+            self._tok = None
+        self.model, self.name = model, name
+        self.t0 = time.perf_counter()
+        self.deadline = _deadline(time_limit)
+        self.options = dict(options)
+        self.evaluator = _evaluator(model)
+        self.backend = _backend(self.options)
+        self.stats: dict = {}
+        self.start: Optional[np.ndarray] = None
+        if need_start:
+            if start is not None:
+                self.start = _to_flat(model, start, "start")
+                self.stats["start"] = "given"
+            else:
+                self.start, self.stats["start"] = _relaxation_start(
+                    model, self.evaluator, self.backend, self.deadline
+                )
+
+    def x0(self) -> np.ndarray:
+        """The start point (only for heuristics built with ``need_start``)."""
+        if self.start is None:
+            raise RuntimeError(f"{self.name}: no start point was prepared")
+        return self.start
+
+    def remaining(self) -> Optional[float]:
+        if self.deadline is None:
+            return None
+        return max(0.0, float(self.deadline) - time.perf_counter())
+
+    def finish(self, x, reason_if_none="the heuristic returned no point") -> HeuristicResult:
+        try:
+            return _finish(
+                self.model, self.name, x, self.t0, self.stats, self.deadline, reason_if_none
+            )
+        finally:
+            self.close()
+
+    def declined(self, reason: str) -> HeuristicResult:
+        self.close()
+        return HeuristicResult(
+            self.name,
+            "declined",
+            reason=reason,
+            stats={**self.stats, "wall": time.perf_counter() - self.t0},
+        )
+
+    def close(self) -> None:
+        if self._tok is not None:
+            from discopt import solver_tuning
+
+            solver_tuning.reset_current(self._tok)
+            self._tok = None
+
+
+def _point(out) -> Optional[np.ndarray]:
+    """``(x, obj)`` or ``x`` or ``None`` -> ``x`` or ``None``."""
+    if out is None:
+        return None
+    if isinstance(out, tuple):
+        return np.asarray(out[0], dtype=np.float64)
+    return np.asarray(out, dtype=np.float64)
+
+
+# ------------------------------------------------------------------ NLP heuristics
+def subnlp(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Round the integers of ``start``, fix them, and solve the remaining NLP.
+
+    Wraps :func:`discopt._relax.primal_heuristics.subnlp` (SCIP's ``subnlp``
+    heuristic in spirit). ``incumbent`` and ``seed`` are unused.
+    """
+    run = _Run(model, "subnlp", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    out = ph.subnlp(
+        model,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        time_budget=run.remaining(),
+        **run.options,
+    )
+    return run.finish(_point(out))
+
+
+def _diving(mode: str, model, start, time_limit, deterministic, options) -> HeuristicResult:
+    run = _Run(model, f"{mode}_diving", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables to dive on")
+    out = ph.diving(
+        model,
+        run.x0(),
+        mode=mode,
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        **run.options,
+    )
+    return run.finish(_point(out))
+
+
+def fractional_diving(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """NLP diving that fixes the most fractional integer of ``start`` each step.
+
+    Wraps :func:`discopt._relax.primal_heuristics.diving` with
+    ``mode="fractional"``. Declines on a model without integers.
+    """
+    return _diving("fractional", model, start, time_limit, deterministic, options)
+
+
+def objective_diving(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """NLP diving that rounds toward the objective-preferred neighbour.
+
+    Wraps :func:`discopt._relax.primal_heuristics.diving` with
+    ``mode="objective"``. Declines on a model without integers.
+    """
+    return _diving("objective", model, start, time_limit, deterministic, options)
+
+
+def rins(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """RINS: fix the integers on which ``incumbent`` and ``start`` agree; solve the rest.
+
+    Wraps :func:`discopt._relax.primal_heuristics.rins`. Declines without an
+    ``incumbent`` or on a model without integers.
+    """
+    run = _Run(model, "rins", start, time_limit, deterministic, options)
+    if incumbent is None:
+        return run.declined("RINS needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    from discopt._relax import primal_heuristics as ph
+
+    x_inc = _to_flat(model, incumbent, "incumbent")
+    out = ph.rins(
+        model,
+        x_inc,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        **run.options,
+    )
+    return run.finish(_point(out))
+
+
+def local_branching(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Local branching: search the ``k``-Hamming ball of ``incumbent``'s binaries.
+
+    Wraps :func:`discopt._relax.primal_heuristics.local_branching` (``k`` and the
+    sub-MIP limits pass through ``options``). Declines without an ``incumbent``
+    or on a model without binaries. ``start`` and ``seed`` are unused.
+    """
+    run = _Run(model, "local_branching", start, time_limit, deterministic, options, False)
+    if incumbent is None:
+        return run.declined("local branching needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    from discopt._relax import primal_heuristics as ph
+
+    out = ph.local_branching(
+        model,
+        _to_flat(model, incumbent, "incumbent"),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        **run.options,
+    )
+    return run.finish(_point(out), "no improving point in the neighbourhood")
+
+
+def feasibility_pump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The current round-and-fix pump from ``start`` (``max_rounds`` in options).
+
+    Wraps :func:`discopt._relax.primal_heuristics.feasibility_pump`, which rounds
+    the integers, fixes them, re-solves the NLP and repeats. It is not yet the
+    D'Ambrosio et al. nonconvex pump; #2441 item 3 renames it to round-and-fix.
+    """
+    run = _Run(model, "feasibility_pump", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    pump_stats: dict = {}
+    out = ph.feasibility_pump(
+        model,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        stats=pump_stats,
+        **run.options,
+    )
+    run.stats.update(pump_stats)
+    return run.finish(_point(out))
+
+
+def integer_local_search(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Integer local search (moves of one or two integers, sub-NLP per move).
+
+    Wraps :func:`discopt._relax.primal_heuristics.integer_local_search`, started
+    from ``incumbent`` when given, else ``start``. Declines on a model without
+    integers.
+    """
+    run = _Run(model, "integer_local_search", start, time_limit, deterministic, options)
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    from discopt._relax import primal_heuristics as ph
+
+    x0 = run.x0() if incumbent is None else _to_flat(model, incumbent, "incumbent")
+    ils_stats: dict = {}
+    kwargs = dict(run.options)
+    rem = run.remaining()
+    if rem is not None:
+        kwargs.setdefault("time_budget", rem)
+    out = ph.integer_local_search(
+        model,
+        x0,
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        seed=seed,
+        stats=ils_stats,
+        **kwargs,
+    )
+    run.stats.update(ils_stats)
+    return run.finish(_point(out))
+
+
+def continuous_multistart(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Stratified multistart of the NLP over a model with no integer variables.
+
+    Wraps :func:`discopt._relax.primal_heuristics.continuous_multistart`
+    (``n_starts`` in options). Declines on a model with integers. ``start`` is
+    unused (the starts are sampled from the box with ``seed``).
+    """
+    run = _Run(model, "continuous_multistart", start, time_limit, deterministic, options, False)
+    if _int_mask(model).any():
+        return run.declined("continuous_multistart is for models without integer variables")
+    from discopt._relax import primal_heuristics as ph
+
+    out = ph.continuous_multistart(
+        model,
+        seed=seed,
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        **run.options,
+    )
+    return run.finish(_point(out))
+
+
+# ----------------------------------------------------------------- MILP heuristics
+def _row_form(model):
+    """``(row_ptr, row_idx, row_val, lo, up, l, u, c, is_int)`` of a linear model.
+
+    Read from the NLP evaluator: for a linear model the Jacobian is the constant
+    constraint matrix and ``g(0)`` the row offsets. Returns ``(None, reason)``
+    for a model that is not an LP/MILP.
+    """
+    import scipy.sparse as sp
+
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+    from discopt.solver import _infer_constraint_bounds
+
+    pc = classify_problem(model)
+    if pc not in (ProblemClass.LP, ProblemClass.MILP):
+        return None, (
+            f"the model is {pc.value.upper()}, not a MILP; the Rust MILP heuristics "
+            "run on linear models only"
+        )
+    ev = _evaluator(model)
+    n = _n_vars(model)
+    lb, ub = _box(model)
+    x0 = np.zeros(n)
+    # The evaluator's objective is in minimisation sense (a maximisation is
+    # negated), which is the sense Feasibility Jump minimises.
+    c = np.asarray(ev.evaluate_gradient(x0), dtype=np.float64).reshape(-1)
+    m = int(ev.n_constraints)
+    if m:
+        cl, cu = _infer_constraint_bounds(model, ev)
+        g0 = np.asarray(ev.evaluate_constraints(x0), dtype=np.float64).reshape(-1)
+        A = sp.csr_matrix(np.asarray(ev.evaluate_jacobian(x0), dtype=np.float64).reshape(m, n))
+        lo = np.asarray(cl, dtype=np.float64) - g0
+        up = np.asarray(cu, dtype=np.float64) - g0
+    else:
+        A = sp.csr_matrix((0, n))
+        lo = up = np.zeros(0)
+    A.eliminate_zeros()
+    big = 1e20  # the LP layer's infinity sentinel, mapped to f64 infinities
+    lo = np.where(lo <= -big, -np.inf, lo)
+    up = np.where(up >= big, np.inf, up)
+    lb = np.where(lb <= -big, -np.inf, lb)
+    ub = np.where(ub >= big, np.inf, ub)
+    return (
+        A.indptr.astype(np.int64),
+        A.indices.astype(np.int64),
+        A.data.astype(np.float64),
+        lo,
+        up,
+        lb,
+        ub,
+        c,
+        _int_mask(model),
+    ), ""
+
+
+def _maximize(model) -> bool:
+    from discopt.modeling.core import ObjectiveSense
+
+    return model._objective is not None and model._objective.sense == ObjectiveSense.MAXIMIZE
+
+
+def feasibility_jump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Feasibility Jump (Luteberget & Sartor 2023) on a linear model.
+
+    The Rust translation of HiGHS's implementation that the MILP driver runs
+    before its root LP (``crates/discopt-core/src/bnb/feas_jump.rs``), started
+    from ``incumbent`` (else ``start``, else each column's bound, as HiGHS does).
+    Declines on a model that is not an LP/MILP. Deterministic by construction;
+    ``seed`` is unused (HiGHS's fixed seed is replayed).
+    """
+    t0 = time.perf_counter()
+    deadline = _deadline(time_limit)
+    if options:
+        raise TypeError(f"feasibility_jump got unexpected options {sorted(options)}")
+    rows, why = _row_form(model)
+    if rows is None:
+        return HeuristicResult(
+            "feasibility_jump", "declined", reason=why, stats={"wall": time.perf_counter() - t0}
+        )
+    from discopt import _rust
+
+    rp, ri, rv, lo, up, lb, ub, c, is_int = rows
+    x0 = incumbent if incumbent is not None else start
+    x0f = None if x0 is None else _to_flat(model, x0, "start")
+    out = _rust.feasibility_jump_rows(
+        rp,
+        ri,
+        rv,
+        lo,
+        up,
+        lb,
+        ub,
+        np.ascontiguousarray(c),
+        np.ascontiguousarray(is_int),
+        start=x0f,
+        time_limit=None if deadline is None else max(0.0, deadline - time.perf_counter()),
+    )
+    stats: dict[str, Any] = {"start": "given" if x0f is not None else "bounds"}
+    if out is not None:
+        stats["effort"] = int(out[1])
+    return _finish(model, "feasibility_jump", None if out is None else out[0], t0, stats, deadline)
+
+
+def trivial_points(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """HiGHS's trivial points (zero, lower, upper, lock point) on a pure-integer model.
+
+    The MILP driver's pre-root ``trivialHeuristics`` translation. Returns the
+    best verified candidate. Declines on a model that is not a pure-integer
+    MILP. ``start``, ``incumbent`` and ``seed`` are unused.
+    """
+    t0 = time.perf_counter()
+    if options:
+        raise TypeError(f"trivial_points got unexpected options {sorted(options)}")
+    rows, why = _row_form(model)
+    if rows is None:
+        return HeuristicResult(
+            "trivial_points", "declined", reason=why, stats={"wall": time.perf_counter() - t0}
+        )
+    if not rows[-1].all():
+        return HeuristicResult(
+            "trivial_points",
+            "declined",
+            reason="trivial points apply to pure-integer models only",
+            stats={"wall": time.perf_counter() - t0},
+        )
+    from discopt import _rust
+
+    cands = _rust.trivial_points_rows(*rows[:-1], np.ascontiguousarray(rows[-1]))
+    best: Optional[HeuristicResult] = None
+    rejected = 0
+    sign = -1.0 if _maximize(model) else 1.0
+    for cand in cands:
+        r = _finish(model, "trivial_points", cand, t0, {}, None)
+        if r.status != "found":
+            rejected += 1
+            continue
+        if best is None or sign * r.objective < sign * best.objective:  # type: ignore[operator]
+            best = r
+    stats = {"candidates": len(cands), "rejected": rejected, "wall": time.perf_counter() - t0}
+    if best is None:
+        return HeuristicResult(
+            "trivial_points",
+            "not_found",
+            reason="no trivial point is feasible" if cands else "no trivial point applies",
+            stats=stats,
+        )
+    best.stats = stats
+    return best
+
+
+_REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
+    "subnlp": subnlp,
+    "fractional_diving": fractional_diving,
+    "objective_diving": objective_diving,
+    "rins": rins,
+    "local_branching": local_branching,
+    "feasibility_pump": feasibility_pump,
+    "integer_local_search": integer_local_search,
+    "continuous_multistart": continuous_multistart,
+    "feasibility_jump": feasibility_jump,
+    "trivial_points": trivial_points,
+}
+
+
+def available() -> dict[str, Callable[..., HeuristicResult]]:
+    """Name -> function for every standalone heuristic in this module."""
+    return dict(_REGISTRY)
