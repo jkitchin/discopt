@@ -15579,7 +15579,9 @@ mod tests {
             let l = vec![0.0; ns];
             let u: Vec<f64> = (0..ns).map(|_| rnd(3, 12) as f64).collect();
             // Maximise a positive profit (minimise its negative) under packing rows.
-            let c: Vec<f64> = (0..ns).map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64).collect();
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64)
+                .collect();
             let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
             let mut b = Vec::new();
             for i in 0..m {
@@ -15635,17 +15637,34 @@ mod tests {
             let (off, s_off) = solve(false);
             let (on, s_on) = solve(true);
             assert_eq!(off.status, MilpStatus::Optimal);
-            assert_eq!(on.status, MilpStatus::Optimal, "the reset lost the certificate");
+            assert_eq!(
+                on.status,
+                MilpStatus::Optimal,
+                "the reset lost the certificate"
+            );
             let tol = 1e-6 * (1.0 + off.obj.abs());
-            assert!((on.obj - off.obj).abs() <= tol, "optimum {} vs {}", on.obj, off.obj);
-            assert!(on.bound <= off.obj + tol, "bound {} above the optimum {}", on.bound, off.obj);
+            assert!(
+                (on.obj - off.obj).abs() <= tol,
+                "optimum {} vs {}",
+                on.obj,
+                off.obj
+            );
+            assert!(
+                on.bound <= off.obj + tol,
+                "bound {} above the optimum {}",
+                on.bound,
+                off.obj
+            );
             sb_off += s_off;
             sb_on += s_on;
             compared += 1;
         }
         eprintln!("compared {compared}: strong-branching LP iterations off {sb_off}, on {sb_on}");
         assert_eq!(compared, 40);
-        assert!(sb_off > 0, "no strong branching ran: the comparison is vacuous");
+        assert!(
+            sb_off > 0,
+            "no strong branching ran: the comparison is vacuous"
+        );
         assert!(
             sb_on > sb_off,
             "the dive reset did not re-open strong branching: off {sb_off}, on {sb_on}"
