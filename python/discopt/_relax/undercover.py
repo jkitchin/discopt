@@ -385,8 +385,13 @@ class _BoxPropagator:
         return True
 
     def _commit(self, lb: np.ndarray, ub: np.ndarray) -> None:
+        """Make ``[lb, ub]`` the committed box. The repr already holds the previous
+        committed box (and a trial's fixing), and ``tighten_var_bounds`` only
+        intersects, so only the columns FBBT moved are written: the cost of a
+        commit is what propagation changed, not the number of columns."""
+        moved = np.flatnonzero((lb != self.lb) | (ub != self.ub))
         self.lb, self.ub = lb, ub
-        for j in np.flatnonzero((lb > -np.inf) | (ub < np.inf)):
+        for j in moved:
             self.rep.tighten_var_bounds(int(j), [float(lb[j])], [float(ub[j])])
 
     def trial(self, j: int, val: float, deadline: Optional[float]) -> bool:
@@ -629,6 +634,9 @@ def run_undercover(
     lb, ub = (np.asarray(v, dtype=np.float64) for v in evaluator.variable_bounds)
     n = lb.shape[0]
     is_int = np.asarray(model_integer_mask(model), dtype=bool)
+    # The cover is chosen once per call, on the evaluator's own box: a column
+    # fixed there costs nothing. A node box would give a cheaper cover for that
+    # node only, and the in-solve call runs once, at the root's relaxation point.
     cost = np.where(lb == ub, 0.0, 1.0)
     cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
     if cov is None:
@@ -721,6 +729,11 @@ def undercover_candidates(
     (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`), and a
     candidate whose completion fails is dropped. Inside a solve it runs only when
     the ``undercover`` heuristic is on (default OFF); the caller verifies.
+
+    The in-solve path has one fixing alternative, the relaxation point: it runs in
+    the native kernel's seed stage, before any incumbent exists. SCIP's second
+    alternative (the incumbent) is the standalone :func:`discopt.heuristics.undercover`'s
+    ``incumbent=``.
     """
     from discopt._relax.primal_heuristics import complete_dependent_columns
 

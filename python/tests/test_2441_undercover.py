@@ -363,7 +363,11 @@ class TestInSolve:
 
     def test_default_off(self):
         r = self._model().solve(time_limit=30, max_nodes=5)
-        assert "undercover" not in ((r.solver_stats or {}).get("heuristics") or {})
+        h = (r.solver_stats or {}).get("heuristics") or {}
+        # The ledger is there and recorded the seed stage's other heuristics, so
+        # the absence below is a real "not called", not a missing ledger (§6).
+        assert "incumbent_source" in h and "linear_shift_repair" in h, sorted(h)
+        assert "undercover" not in h
 
     def test_on_is_called_and_attributed(self):
         r = self._model().solve(time_limit=30, max_nodes=5, heuristics={"undercover": True})
