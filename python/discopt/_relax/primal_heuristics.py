@@ -1535,23 +1535,33 @@ def linear_shift(
     grad = np.asarray(evaluator.evaluate_gradient(xs), dtype=np.float64)
     if not np.all(np.isfinite(grad)):
         grad = np.zeros(n)
-    out = _rust.linear_shift_repair(
-        np.asarray(jac.indptr, dtype=np.int64),
-        np.asarray(jac.indices, dtype=np.int64),
-        np.asarray(jac.data, dtype=np.float64),
-        linear_shift_eligible(model, evaluator),
-        is_int,
-        lb,
-        ub,
-        grad,
-        np.asarray(cl, dtype=np.float64),
-        np.asarray(cu, dtype=np.float64),
-        xs,
-        g,
-        float(feastol),
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    eligible = linear_shift_eligible(model, evaluator)
+
+    def _kernel(lo, up, x_in, g_in, tol):
+        return _rust.linear_shift_repair(
+            np.asarray(jac.indptr, dtype=np.int64),
+            np.asarray(jac.indices, dtype=np.int64),
+            np.asarray(jac.data, dtype=np.float64),
+            eligible,
+            is_int,
+            lb,
+            ub,
+            grad,
+            lo,
+            up,
+            x_in,
+            g_in,
+            float(tol),
+        )
+
+    out = _kernel(cl, cu, xs, g, feastol)
+    x_out = _polish_onto_bounds(
+        evaluator, _kernel, jac, cl, cu, np.asarray(out["x"], dtype=np.float64)
     )
     return LinearShift(
-        x=np.asarray(out["x"], dtype=np.float64),
+        x=x_out,
         complete=int(out["rows_repaired"]) == int(out["rows_violated"]),
         rows_violated=int(out["rows_violated"]),
         rows_repaired=int(out["rows_repaired"]),
@@ -1559,6 +1569,60 @@ def linear_shift(
         max_violation_before=float(out["max_violation_before"]),
         max_violation_after=float(out["max_violation_after"]),
     )
+
+
+def _raw_excess(g: np.ndarray, cl: np.ndarray, cu: np.ndarray) -> np.ndarray:
+    """Per-row distance outside ``[cl, cu]`` with no tolerance (``1e20`` = no bound)."""
+    up = np.where(cu < 1e20, g - cu, 0.0)
+    lo = np.where(cl > -1e20, cl - g, 0.0)
+    return np.maximum(np.maximum(up, lo), 0.0)
+
+
+def _polish_onto_bounds(evaluator, kernel, jac, cl, cu, x1: np.ndarray) -> np.ndarray:
+    """Move a shifted inequality row that rounding left just outside its bound back
+    inside it (#2441 item 1).
+
+    The kernel closes a row exactly at its bound, so the evaluated row can sit a few
+    ulp outside it: inside every tolerance, but above the float-noise floor of the
+    post-solve repair (:func:`discopt.validation.feasibility.repair_point`), which
+    then rewrites the published incumbent. Measured: ``ex14_1_9`` with rows x1e-3
+    left a row at +1.8e-14 and the repair fired. One more kernel pass aims each such
+    row inside its bound by twice its excess plus a 16-ulp noise margin. Every other
+    row is held at its current activity, so it still blocks a harmful move (the lock
+    rule) and is not itself shifted. The polished point is kept only if no row ends
+    further outside its bound and the largest excess falls; otherwise ``x1`` is
+    returned unchanged. Equality rows are left alone: no shift lands strictly
+    inside them.
+    """
+    g1 = np.asarray(evaluator.evaluate_constraints(x1), dtype=np.float64)
+    if not np.all(np.isfinite(g1)):
+        return x1
+    e1 = _raw_excess(g1, cl, cu)
+    eq = (cl > -1e20) & (cu < 1e20) & (cl == cu)
+    target = (e1 > 0.0) & ~eq
+    if not target.any():
+        return x1
+    eps = np.finfo(np.float64).eps
+    bnd = np.where(cu < 1e20, np.abs(cu), 0.0) + np.where(cl > -1e20, np.abs(cl), 0.0)
+    term = np.asarray(abs(jac) @ np.abs(x1), dtype=np.float64).ravel()
+    margin = 2.0 * e1 + 16.0 * eps * (term + np.abs(g1) + bnd)
+    over = target & (cu < 1e20) & (g1 > cu)
+    under = target & (cl > -1e20) & (g1 < cl)
+    # Hold every other row where it is (its activity, widened into its bounds), so
+    # the lock rule still sees its finite sides and feastol 0 shifts nothing else.
+    lo = np.where(cl > -1e20, np.minimum(cl, g1), cl)
+    up = np.where(cu < 1e20, np.maximum(cu, g1), cu)
+    up = np.where(over, cu - margin, up)
+    lo = np.where(under, cl + margin, lo)
+    out = kernel(lo, up, x1, g1, 0.0)
+    x2 = np.asarray(out["x"], dtype=np.float64)
+    g2 = np.asarray(evaluator.evaluate_constraints(x2), dtype=np.float64)
+    if not np.all(np.isfinite(g2)):
+        return x1
+    e2 = _raw_excess(g2, cl, cu)
+    if np.all(e2 <= e1) and float(e2.max()) < float(e1.max()):
+        return x2
+    return x1
 
 
 def complete_dependent_columns(

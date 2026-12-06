@@ -395,3 +395,21 @@ class TestCompleteDependentColumns:
         assert (
             ph.complete_dependent_columns(ev, np.array([1.0, 0.0]), np.array([False, True])) is None
         )
+
+
+def test_a_shifted_row_lands_inside_its_bound_not_on_it():
+    """The kernel closes a row exactly at its bound; rounding then leaves it a few
+    ulp outside, above ``repair_point``'s noise floor, and the post-solve repair
+    rewrote the published incumbent (``ex14_1_9`` rows x1e-3: +1.8e-14). The polish
+    pass lands it inside, so the shift's seed is published as found."""
+    import os
+
+    from _invariance import rescale_rows
+
+    nl = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "ex14_1_9.nl")
+    r = rescale_rows(dm.from_nl(nl), 1e-3).solve(
+        time_limit=20, heuristics={"linear_shift_repair": True}
+    )
+    stats = r.solver_stats or {}
+    assert stats["heuristics"]["incumbent_source"] == "linear_shift_repair"
+    assert "certificate/incumbent_repaired" not in stats
