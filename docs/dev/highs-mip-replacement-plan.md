@@ -2575,3 +2575,16 @@ Tests: 6,000 models of three or four binaries and a continuous column keep the f
 set at 787k points (2,322 lifted rows) and 4,443 presolve optima; dropping the
 complemented literal's side shift, and lifting all candidates without the clique check,
 each fail. Graduates only on a measured benefit (HiGHS ships it off).
+
+**Clique-row normalisation** (`DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS`, default
+OFF): HiGHS 1.16's `normaliseCliqueRows`, which its `prepareProbing` runs on the first
+probing call (a MIP default), so that clique extraction and merging see such rows as the
+cliques they are. An all-binary row with an integral scale of at most 1e3 (dynamism at
+most 1e5) and one non-redundant side (or an equation) is complemented to positive weights
+with its right-hand side rounded down; literals heavier than it are fixed to 0; if the two
+lightest remaining weights exceed it, the row becomes `sum l_j <= 1` (an equation only
+when every weight equals the right-hand side). Departures: weight ties keep row order
+(HiGHS's `pdqsort` is unstable); the new row is added fresh with the original removed.
+Tests: 6,000 models keep the integer solution set at 338k points (1,872 rows normalised,
+14,123 fixings) and 3,252 presolve optima; dropping the pair check, and the equation's
+equal-weights check, each fail. Still owed: its §5 panel.
