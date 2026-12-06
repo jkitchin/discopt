@@ -7600,7 +7600,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, 
     ub = node_ub.copy()
 
     if evaluator.n_constraints == 0 or not cl_list:
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline=deadline)
 
     n = len(lb)
     m = len(cl_list)
@@ -7616,7 +7616,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, 
     # constraint is detected linear) — it needs no monolithic Jacobian compile,
     # so it only forgoes an optimization and never changes a bound unsoundly.
     if n * m > _MAX_DENSE_JACOBIAN_ELEMS:
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline=deadline)
 
     # Detect which constraints are linear by checking if the Jacobian
     # changes between two distinct evaluation points.  FBBT via Jacobian
@@ -7641,7 +7641,7 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, 
         _warn_fallback_once(
             "linear-row FBBT: constraint Jacobian", exc, "using interval tightening only"
         )
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline=deadline)
     is_linear = np.all(np.abs(J_a - J_b) < 1e-8, axis=1)  # (m,) bool
 
     # The two-point Jacobian test is fooled by saturating nonlinearities
@@ -7658,13 +7658,13 @@ def _fbbt_node_box(evaluator, node_lb, node_ub, cl_list, cu_list, max_rounds=3, 
         is_linear = is_linear & _structural
 
     if not np.any(is_linear):
-        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline)
+        return _apply_nonlinear_tightening_with_status(evaluator._model, lb, ub, deadline=deadline)
 
     for _ in range(max_rounds):
         changed = False
 
         tightened_lb, tightened_ub, infeasible = _apply_nonlinear_tightening_with_status(
-            evaluator._model, lb, ub, deadline
+            evaluator._model, lb, ub, deadline=deadline
         )
         if infeasible:
             return tightened_lb, tightened_ub, True
