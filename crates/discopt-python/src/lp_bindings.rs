@@ -1883,7 +1883,7 @@ impl PyReluIdealSeparator {
                     node_propagation=true, reduced_cost_fixing=true,
                     sb_max_cands=6, sb_node_budget=48,
                     initial_incumbent=None, time_limit_s=None, root_cut_time_s=None,
-                    root_cut_prune=true,
+                    root_cut_noinc_time_s=None, root_cut_prune=true,
                     debug_hook=None, abs_gap_tol=None, max_open_nodes=None,
                     stall_time_s=None, node_selection=None, extend_no_incumbent_s=None,
                     branching_rule=None, rel_gap_max_abs=false))]
@@ -1933,6 +1933,7 @@ pub fn solve_milp_relu_csc_py<'py>(
     initial_incumbent: Option<PyReadonlyArray1<'py, f64>>,
     time_limit_s: Option<f64>,
     root_cut_time_s: Option<f64>,
+    root_cut_noinc_time_s: Option<f64>,
     root_cut_prune: bool,
     debug_hook: Option<Py<PyAny>>,
     abs_gap_tol: Option<f64>,
@@ -2049,7 +2050,7 @@ pub fn solve_milp_relu_csc_py<'py>(
         max_open_nodes,
         Some(&sep),
         MilpExtra {
-            root_cut_noinc_time_s: None,
+            root_cut_noinc_time_s,
             stall_time_s,
             extend_no_incumbent_s,
             selection: parse_node_selection(node_selection.as_deref())?,
@@ -2125,7 +2126,7 @@ pub fn solve_milp_relu_csc_py<'py>(
                     node_propagation=true, reduced_cost_fixing=true,
                     sb_max_cands=6, sb_node_budget=48,
                     initial_incumbent=None, time_limit_s=None, root_cut_time_s=None,
-                    root_cut_prune=true,
+                    root_cut_noinc_time_s=None, root_cut_prune=true,
                     debug_hook=None,
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
@@ -2166,6 +2167,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     initial_incumbent: Option<PyReadonlyArray1<'py, f64>>,
     time_limit_s: Option<f64>,
     root_cut_time_s: Option<f64>,
+    root_cut_noinc_time_s: Option<f64>,
     root_cut_prune: bool,
     debug_hook: Option<Py<PyAny>>,
     node_callback: Option<Py<PyAny>>,
@@ -2283,7 +2285,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
         None,
         None,
         MilpExtra {
-            root_cut_noinc_time_s: None,
+            root_cut_noinc_time_s,
             rel_gap_max_abs,
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
@@ -2296,7 +2298,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
 /// Driver options a Python entry passes beyond [`milp_options`]'s arguments.
 struct MilpExtra {
     stall_time_s: Option<f64>,
-    /// `MilpOptions::root_cut_noinc_time_s` (`solve_milp_csc_py` only).
+    /// `MilpOptions::root_cut_noinc_time_s` (`solve_milp_csc_py`, `solve_milp_relu_csc_py`, `solve_milp_lazy_csc_py`).
     root_cut_noinc_time_s: Option<f64>,
     extend_no_incumbent_s: Option<f64>,
     selection: Option<discopt_core::bnb::pool::SelectionStrategy>,

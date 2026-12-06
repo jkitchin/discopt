@@ -604,6 +604,11 @@ counters!(
     MilpPresolveRepairAttempts,
     MilpPresolveRepaired,
     MilpPresolveRepairSeeded,
+    // `DISCOPT_MILP_PRESOLVE_ABS_CHECK`: postsolved points the relative check accepted
+    // that miss an original row or bound by more than HiGHS's absolute
+    // `mip_feasibility_tolerance`, and those the fixed-integer repair replaced.
+    MilpPresolveAbsCheckFailed,
+    MilpPresolveAbsPolished,
     // Unbounded relaxations re-checked by a zero-objective feasibility solve, and the
     // verdicts that check overturned (`settle_unbounded`).
     MilpUnboundedSettle,

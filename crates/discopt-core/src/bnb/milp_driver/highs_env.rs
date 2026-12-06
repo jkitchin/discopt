@@ -274,11 +274,6 @@ pub(super) fn set_pscost_init(init: Option<PseudocostInitialization>) {
     PSCOST_INIT.with(|r| *r.borrow_mut() = init.map(|i| (i, None)));
 }
 
-/// Whether a pseudocost initialization waits for the next top-level search.
-pub(super) fn pscost_init_pending() -> bool {
-    PSCOST_INIT.with(|r| r.borrow().is_some())
-}
-
 /// The driver's presolve maps the pending initialization's columns: reduced column
 /// `q` is snapshot column `keep[q]` (composed with a map already set).
 pub(super) fn map_pscost_init(keep: &[usize]) {

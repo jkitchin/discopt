@@ -6796,6 +6796,23 @@ fn search_with_restarts(
     out
 }
 
+/// `DISCOPT_MILP_PRESOLVE_ABS_CHECK` (default OFF): also check a postsolved point that
+/// passes the relative verification at HiGHS's absolute tolerance, and replace it by
+/// its fixed-integer repair when that verifies absolutely and keeps the reduced verdict
+/// (see [`settle_postsolved`]). Bound-changing (the returned incumbent and, through
+/// `bound = min(bound, value)`, the bound can move), so gated per CLAUDE.md section 5.
+/// Read on every call; anything but the usual on/off spellings panics.
+fn abs_check_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_ABS_CHECK") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_ABS_CHECK={other:?} is not recognized"),
+        },
+    }
+}
+
 /// The tolerance [`settle_postsolved`] verifies a postsolved point at on the original
 /// rows (it predates #2354 as a literal; named so the repair LP can match it).
 const PRESOLVE_VERIFY_TOL: f64 = 1e-6;
@@ -6828,11 +6845,58 @@ fn settle_postsolved(
     res: &mut MilpResult,
     opts: &MilpOptions,
 ) -> Result<Vec<f64>, Option<Vec<f64>>> {
-    use crate::bnb::milp_presolve::row_form_feasible;
+    use crate::bnb::milp_presolve::{row_form_abs_feasible, row_form_feasible};
+    let log = std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok();
+    // The reduced verdict survives a repair at value `vr` only if `vr` is not below the
+    // reduced bound (beyond 1e-9 relative) and, for a certificate, still closes the gap.
+    let keeps_verdict = |vr: f64, res: &MilpResult| -> (bool, bool) {
+        let bound_ok = vr >= res.bound - 1e-9 * (1.0 + res.bound.abs());
+        let gap = (vr - res.bound).max(0.0);
+        let denom = if opts.rel_gap_max_abs {
+            vr.abs().max(res.bound.abs()).max(1e-10)
+        } else {
+            vr.abs().max(1.0)
+        };
+        let closes = gap / denom <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
+        (bound_ok, res.status != MilpStatus::Optimal || closes)
+    };
     if row_form_feasible(rf, &x, PRESOLVE_VERIFY_TOL) {
+        if !abs_check_enabled() || row_form_abs_feasible(rf, &x, PRESOLVE_VERIFY_TOL) {
+            return Ok(x);
+        }
+        // HiGHS checks the postsolved point on the original model at an absolute
+        // `mip_feasibility_tolerance` and repairs it with the fixed-integer LP when it
+        // misses. The relative check above admits `1e-6 * (1 + |activity|)`, so on a row
+        // with a large activity it keeps a point HiGHS would repair (measured on the
+        // clay0203 GDP master of `test_milp_default_box`: 7e-6 on a row of activity
+        // 7467, left by `strengthenInequalities`' tolerance; HiGHS returns that master's
+        // vertex at 1.4e-14). The point already passes this solver's verification, so
+        // the repair only replaces it when it verifies absolutely and keeps the verdict.
+        crate::profile::incr(crate::profile::Ctr::MilpPresolveAbsCheckFailed);
+        if let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) {
+            let (bound_ok, closes) = keeps_verdict(vr, res);
+            if bound_ok && closes && row_form_abs_feasible(rf, &xr, PRESOLVE_VERIFY_TOL) {
+                if log {
+                    eprintln!(
+                        "MILP presolve: postsolved point missed the absolute check; polished \
+                         by the fixed-integer LP (objective {vr}, reduced {})",
+                        res.obj
+                    );
+                }
+                crate::profile::incr(crate::profile::Ctr::MilpPresolveAbsPolished);
+                res.bound = res.bound.min(vr);
+                res.obj = vr;
+                return Ok(xr);
+            }
+        }
+        if log {
+            eprintln!(
+                "MILP presolve: postsolved point missed the absolute check and its repair \
+                 did not replace it; kept (it passes the relative check)"
+            );
+        }
         return Ok(x);
     }
-    let log = std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok();
     let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) else {
         if log {
             eprintln!(
@@ -6845,18 +6909,11 @@ fn settle_postsolved(
     };
     // The repair is a feasible point of the original, so its value is at least the
     // true optimum, which the reduced bound does not exceed. A value below the bound
-    // means the two disagree numerically, and neither is trusted.
-    let bound_ok = vr >= res.bound - 1e-9 * (1.0 + res.bound.abs());
-    // A certificate stays one only if the repair still closes the gap under the
-    // search's own stopping rule (`gap_closed`).
-    let gap = (vr - res.bound).max(0.0);
-    let denom = if opts.rel_gap_max_abs {
-        vr.abs().max(res.bound.abs()).max(1e-10)
-    } else {
-        vr.abs().max(1.0)
-    };
-    let closes = gap / denom <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
-    if !bound_ok || (res.status == MilpStatus::Optimal && !closes) {
+    // means the two disagree numerically, and neither is trusted. A certificate stays
+    // one only if the repair still closes the gap under the search's own stopping rule
+    // (`gap_closed`).
+    let (bound_ok, closes) = keeps_verdict(vr, res);
+    if !bound_ok || !closes {
         if log {
             eprintln!(
                 "MILP presolve: repaired point {vr} (reduced {}, bound {}) does not keep the \

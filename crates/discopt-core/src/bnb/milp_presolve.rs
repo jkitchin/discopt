@@ -7178,6 +7178,31 @@ pub fn to_free_mps(f: &RowForm) -> String {
     o
 }
 
+/// [`row_form_feasible`] at an absolute tolerance: every bound and row is met to
+/// within `tol`, whatever its magnitude. This is HiGHS's check of a postsolved point
+/// on the original model (`HighsMipSolverData::transformNewIntegerFeasibleSolution`,
+/// `feasibleInOriginalSpace` against `mip_feasibility_tolerance`; HiGHS is
+/// MIT-licensed, see `THIRD_PARTY_NOTICES.md`). Integrality is checked as in
+/// [`row_form_feasible`].
+#[allow(clippy::needless_range_loop)]
+pub fn row_form_abs_feasible(f: &RowForm, x: &[f64], tol: f64) -> bool {
+    for j in 0..f.n {
+        if x[j] < f.l[j] - tol || x[j] > f.u[j] + tol {
+            return false;
+        }
+        if f.is_int[j] && (x[j] - x[j].round()).abs() > 1e-5 {
+            return false;
+        }
+    }
+    for (r, (ri, rv)) in f.rows.iter().enumerate() {
+        let act: f64 = ri.iter().zip(rv).map(|(&j, &a)| a * x[j]).sum();
+        if act < f.lo[r] - tol || act > f.up[r] + tol {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `x` satisfies `f`'s rows, bounds and integrality within `tol` (relative).
 #[allow(clippy::needless_range_loop)]
 pub fn row_form_feasible(f: &RowForm, x: &[f64], tol: f64) -> bool {
