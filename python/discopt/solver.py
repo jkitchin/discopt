@@ -2911,6 +2911,13 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 #: deadline). The probe counter (CLAUDE.md section 6).
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2436: the LP feasibility pump in the native seed: ``fired`` (entered), its own
+#: ``built`` / ``rounds`` / ``subnlps`` / ``yielded`` counters, and ``found`` (a point
+#: was handed to the seed's verification).
+LP_PUMP_STATS: "collections.Counter[str]" = collections.Counter()
+#: #2436: the LP pump's share of the native seed window.
+_LP_PUMP_SEED_FRAC = 0.5
+
 #: #2436: trivial primal points (zero / lower / upper bound) verified on the native
 #: kernel's seed path: ``tried`` candidates, ``accepted`` ones that verified.
 TRIVIAL_PRIMAL_STATS: "collections.Counter[str]" = collections.Counter()
@@ -3044,6 +3051,49 @@ def _native_kernel_seed_candidates(
     backend = None
     xr = None
     _seed_yielded = 0
+
+    # #2436: too many free integers to enumerate -> the LP feasibility pump first,
+    # on at most ``_LP_PUMP_SEED_FRAC`` of the seed window, ending at its first
+    # point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear / waterno2 / chp
+    # instances it finds 9, where the rounding sub-NLP, GDP selection and integer
+    # local search below find none of them in the seed.
+    from discopt._relax.lp_feasibility_pump import (
+        lp_feasibility_pump,
+        lp_feasibility_pump_enabled,
+    )
+
+    if len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS and lp_feasibility_pump_enabled():
+        _now = time.perf_counter()
+        _pump_deadline = _now + _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now)
+        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
+        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
+        LP_PUMP_STATS["fired"] += 1
+        try:
+            from discopt.solvers.nlp_backend import get_nlp_solver
+
+            ev = _make_evaluator(model)
+            backend = get_nlp_solver("auto")
+            for _px in lp_feasibility_pump(
+                model,
+                lb,
+                ub,
+                _pump_mask,
+                _pump_deadline,
+                evaluator=ev,
+                backend=backend,
+                nlp_options=_kernel_heuristic_options(nlp_options),
+                stats=LP_PUMP_STATS,
+            ):
+                _seed_yielded += 1
+                LP_PUMP_STATS["found"] += 1
+                yield _px
+                break
+        except OpenMPRuntimeConflictError:
+            raise
+        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
+        if time.perf_counter() >= deadline:
+            return
+
     try:
         from discopt.solvers.nlp_backend import get_nlp_solver
 
