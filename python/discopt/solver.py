@@ -4311,6 +4311,10 @@ def _try_native_spatial_kernel(
     _presolve_expand = None
     if _tuning().kernel_presolve:
         _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+    # #2430: break the spec's verified sign-flip symmetries (default OFF). Returns a
+    # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
+    if _tuning().kernel_sign_symmetry:
+        _main_spec = _kernel_sign_symmetry_main(_main_spec)
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
@@ -14453,6 +14457,24 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
         return expand(arr)
 
     return reduced, _expand_result
+
+
+def _kernel_sign_symmetry_main(spec: dict) -> dict:
+    """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
+    with ``global_lo = 0`` on one private column of every verified sign-flip
+    generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
+    in the restricted half space, so nothing maps back; see that module for why the
+    optimal value is unchanged."""
+    from discopt._relax.spatial_symmetry import break_sign_symmetries
+
+    out, info = break_sign_symmetries(spec)
+    if info["generators"]:
+        logger.info(
+            "kernel sign symmetry: %d verified generator(s), private columns %s",
+            len(info["generators"]),
+            [f for f, _ in info["generators"]],
+        )
+    return out
 
 
 def _kernel_dual_proof_enabled() -> bool:

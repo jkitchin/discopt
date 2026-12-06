@@ -1676,6 +1676,28 @@ class SolverTuning:
     ``docs/dev/flag-retirement-audit.md``.
     """
 
+    kernel_sign_symmetry: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_SIGN_SYMMETRY", default=False)
+    )
+    """Break the sign-flip (reflection) symmetries of the native spatial kernel's spec
+    (``DISCOPT_KERNEL_SIGN_SYMMETRY``, default OFF, #2430).
+
+    ``_relax/spatial_symmetry.py`` finds the column sets whose negation maps the
+    kernel spec onto itself with the objective unchanged (GF(2) detection, then an
+    exact verification of every generator) and sets ``global_lo = 0`` on one private
+    column per generator, which keeps the optimal value (the orbit argument is in the
+    module docstring). MAIN kernel call only, after the kernel presolve.
+
+    Bound-changing in the section 5 sense, and it removes feasible points by design
+    (whole mirror images), so the cut-no-valid-point test is replaced by an orbit
+    test. Entry experiment (performance-plan section 130): a scan of the 69 MINLPLib
+    instances with a symmetric box finds verified generators on 12 of 61 kernel-routed
+    ones (orth_d3m6, the knp kissing-number family, kall_ellipsoids, ex14_1_6,
+    st_robot); at 30 s the knp bounds rise 17-24%, and orth_d3m6 reaches a positive
+    bound in 3,000-4,000 nodes instead of 12,000-24,000. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+
     # --- determinism (#1116) --------------------------------------------------
     deterministic: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_DETERMINISTIC", default=False)

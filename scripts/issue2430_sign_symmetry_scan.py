@@ -65,7 +65,9 @@ def _pin_sets(call: dict) -> set[int]:
 
 def detect(call: dict):
     """Return (generators, n_free, n_checks); each generator is
-    ``(verified, flipped_nonfixed_original_cols, any_integer)``."""
+    ``(verified, flipped_nonfixed_original_cols, any_integer, private_col)``, where
+    ``private_col`` is the free column of the echelon form, flipped by this generator
+    and by no other."""
     n = int(call["n_cols"])
     n_orig = int(call["n_orig"])
     lo = np.asarray(call["global_lo"], dtype=float)
@@ -216,7 +218,7 @@ def detect(call: dict):
             good &= not (min(sa) < 0 and call["blf_a_const"][k] != 0)
             good &= not (min(sb) < 0 and call["blf_b_const"][k] != 0)
         nonfixed = [int(j) for j in np.nonzero(g[:n_orig])[0] if hi[j] > lo[j]]
-        out.append((bool(good), nonfixed, bool(any(integ[j] for j in nonfixed))))
+        out.append((bool(good), nonfixed, bool(any(integ[j] for j in nonfixed)), int(f)))
     return out, len(free), n_checks
 
 
