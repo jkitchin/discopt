@@ -17229,3 +17229,84 @@ its separator rejects. The route's 15 s guard then hands over to NLP-BB. SCIP fi
 theirs by undercover, fractional diving, ALNS and adaptive diving; they need a
 different mechanism, and NLP-BB's one-level-per-batch descent above is the next lever
 for the last three.
+
+### 124.1 The lazy master on the HiGHS-design search: better incumbents, lower bounds (2026-12-06)
+
+**Why the layout instances do not certify.** With a lazy hook (the LP/NLP-BB master),
+the Rust driver ran the *batched* search only (`highs_route` required no lazy and no
+node hook). On the `fo7_ar25_1` master, given its optimum (21.5305) up front:
+
+| search | nodes | wall | result |
+|---|---|---|---|
+| HiGHS 1.15 CLI, presolve off | 7,444 | 8.4 s | certified |
+| discopt HiGHS-design search, plain MILP | 22,635 | 55 s | certified |
+| discopt batched search, plain MILP | 51,026 | 120 s | open at 19.63 |
+| lazy master (no-op separator), batched | 100,809 | 60 s | open at 18.39 |
+
+The lazy master's root is not the loss: after 50 rounds it reaches 13.07, against HiGHS's
+14.86. The loss is the tree. (The HiGHS source was read, not patched, to establish this.)
+
+**What shipped: `DISCOPT_HIGHS_SEARCH_LAZY`** (default OFF; audit row). The lazy and
+fractional-node hooks run on the HiGHS-design search, on the batched search's terms:
+- *Every adopted point is separated first:* an integral node LP (its realised point,
+  #1561), a strong-branching child, a rounding or sub-MIP point, and the driver's root
+  candidate.
+- *A vetoed point never becomes an incumbent and never lowers the cutoff.* Its node
+  stays open on its (valid) LP bound. The separator's own verified point (#2302) is
+  offered on the seed terms.
+- *The rows become permanent rows of the search LP.* They are exempt from ageing
+  deletion and from the cut-row budget, since dropping one readmits a point the separator
+  already answered. The node is then re-solved, up to 50 times; after that it is branched
+  on its point, which is sound.
+- *Node-hook rows join the same LP at a fractional node,* within `node_hook_rounds` and
+  `node_hook_cut_cap`.
+- *A failed separator stops the search as `HookFailed`, uncertified.*
+
+**Measured.** The master alone (no-op separator, 120 s): OFF open at bound 18.97 after
+180,089 nodes; ON certified in 45 s, 16,167 nodes. A first panel looked neutral (incumbents
+identical) because the route also passes a `node_callback` and the route gate still
+required `node.is_none()`. That was fixed before the panel below, which is on the fixed
+build. On the route (`Model.solve`, 30 s, OFF then ON, 2 at a time), the three sets:
+
+| set | arm | points | certified | incumbent better / worse | bound up / down | checks, problems |
+|---|---|---|---|---|---|---|
+| #2432 (27) | OFF | 18 | 1 | | | |
+| #2432 (27) | ON | 20 (+`tls6`, `tls7`) | 0 (-`m7_ar4_1`) | 9 / 3 | 4 / 18 | 149, 1 (the cert loss) |
+| corpus (77) | OFF | 69 | 63 | | | |
+| corpus (77) | ON | 69 | 63 | | | 459, 0 |
+
+At 120 s on 8 layout rows:
+- *Incumbents:* three reach the optimum ON (fo7_ar25_1 53.56 -> 23.12, no7_ar2_1
+  111.25 -> 107.82, o7_ar2_1 181.20 -> 140.41), and fo7 goes 40.26 -> 22.12 (opt 20.73).
+- *Certification:* `m7_ar2_1` certifies in 36.3 s instead of 54.5 s; `m7_ar4_1` in
+  22.9 s instead of 6.5 s.
+- *Bounds:* lower on 5 of 8 (o7_2 81.2 -> 57.1).
+
+Turning off the lazy master's restarts (`DISCOPT_MILP_LAZY_RESTARTS=0`, since the search
+now keeps the rows itself) does not recover the bound: 17.6 s on `m7_ar2_1`, bounds within
+the same spread.
+
+**Why the bound is lower: threads explain part of it (measured).** The batched search
+is best-first and solves its node batches on every core (about 3.4 of 4 measured). The
+HiGHS-design search plunges, on one core. Hypothesis: the bound gap is mostly the thread
+count. Kill criterion: the gap persists with both searches on one thread. Test:
+`RAYON_NUM_THREADS=1`, 30 s, 5 layout rows.
+
+| row | OFF bound (4 threads) | OFF bound (1 thread) | ON bound (1 thread) |
+|---|---|---|---|
+| fo7 | 11.28 | 8.89 | **9.96** |
+| o7_2 | 67.16 | 57.75 | 46.19 |
+| no7_ar4_1 | 63.00 | 56.82 | 41.30 |
+| fo8_ar5_1 | 15.73 | 13.36 | 11.70 |
+
+On one thread `m7_ar4_1` still certifies OFF (11.3 s) and not ON. The thread count is
+part of the gap (fo7 flips), but most of it persists, so the hypothesis is **partly
+falsified**. The rest is the plunging search's bound at a time limit. Its incumbent is
+better on 2 of these rows (fo7 40.26 -> 27.26, o7_2 153.03 -> 130.94) and worse on 1
+(no7_ar4_1 132.63 -> 139.35).
+
+**Status.** Kept as a documented opt-in. It fails bar 1 on `m7_ar4_1` at 30 s, where
+the master-point primal phase (§124) fires OFF but not ON, because the HiGHS-design
+search already holds a poor incumbent. It also fails bar 2 on the bound. It is the route
+to better incumbents on these instances, and the prerequisite for any further
+lazy-master work on this search.

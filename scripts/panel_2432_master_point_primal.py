@@ -1,4 +1,5 @@
-"""CLAUDE.md §5 panel for ``DISCOPT_LP_NLP_BB_MASTER_PRIMAL`` (#2432).
+"""CLAUDE.md §5 panel for a #2432 flag: ``DISCOPT_LP_NLP_BB_MASTER_PRIMAL`` by default,
+``--flag DISCOPT_HIGHS_SEARCH_LAZY`` for the lazy master on the HiGHS-design search.
 
 Runs every ``.nl`` instance under each directory given, flag OFF and ON, interleaved
 (OFF then ON per instance), one solve per subprocess, and judges both bars:
@@ -11,7 +12,7 @@ Runs every ``.nl`` instance under each directory given, flag OFF and ON, interle
 usage::
 
     python -u scripts/panel_2432_master_point_primal.py --solu minlplib.solu \\
-        --time-limit 30 --jobs 3 --out rows.jsonl DIR [DIR ...]
+        --time-limit 30 --jobs 3 --out rows.jsonl [--flag NAME] DIR [DIR ...]
 
 The reference file is MINLPLib's ``minlplib.solu``. Rows go to ``--out`` (keep it in a
 scratch directory: run data is not committed). Exits non-zero when no check executed
@@ -62,9 +63,9 @@ def _solu(path: str) -> dict[str, tuple[str, float]]:
     return out
 
 
-def _run(path: Path, arm: str, time_limit: float) -> dict:
+def _run(path: Path, arm: str, time_limit: float, flag: str = FLAG) -> dict:
     env = dict(os.environ)
-    env[FLAG] = "1" if arm == "on" else "0"
+    env[flag] = "1" if arm == "on" else "0"
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD, str(path), str(time_limit)],
         env=env,
@@ -85,6 +86,7 @@ def main() -> int:
     ap.add_argument("--time-limit", type=float, default=30.0)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--flag", default=FLAG)
     args = ap.parse_args()
     ref = _solu(args.solu)
     paths = sorted(p for d in args.dirs for p in Path(d).glob("*.nl"))
@@ -93,7 +95,7 @@ def main() -> int:
 
     def one(job):
         p, arm = job
-        row = _run(p, arm, args.time_limit)
+        row = _run(p, arm, args.time_limit, args.flag)
         row.update(name=p.stem, arm=arm)
         print(json.dumps(row), flush=True)
         return row
@@ -165,6 +167,12 @@ def main() -> int:
     ]
     print(f"points gained ON: {len(gained)} {gained}")
     print(f"points lost ON:   {len(lost)} {lost}")
+    cert = {
+        arm: {p.stem for p in paths if (by.get((p.stem, arm)) or {}).get("gap_certified")}
+        for arm in ("off", "on")
+    }
+    print(f"certified gained ON: {sorted(cert['on'] - cert['off'])}")
+    print(f"certified lost ON:   {sorted(cert['off'] - cert['on'])}")
     print(f"checks executed: {checks}; problems: {len(problems)}")
     for line in problems:
         print("  PROBLEM", line)
