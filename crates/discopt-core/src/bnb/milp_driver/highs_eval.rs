@@ -469,7 +469,13 @@ impl HighsEval {
             let (fl, fu) = self.lp_box(ctx);
             let nl = node_lp(
                 ctx,
-                fit_basis_to_box(self.basis.clone(), self.basis_d.as_deref(), &fl, &fu),
+                fit_basis_to_box(
+                    self.basis.clone(),
+                    self.basis_d.as_deref(),
+                    &fl,
+                    &fu,
+                    self.last_box.as_ref(),
+                ),
                 &fl,
                 &fu,
             );
@@ -483,6 +489,29 @@ impl HighsEval {
     }
 }
 
+/// Dual tolerance of [`fit_basis_to_box`] under `DISCOPT_HIGHS_BASIS_FIT_MOVE`
+/// (HiGHS's `dual_feasibility_tolerance` default).
+const FIT_DUAL_TOL: f64 = 1e-7;
+
+/// `DISCOPT_HIGHS_BASIS_FIT_MOVE`: [`fit_basis_to_box`] follows HiGHS's nonbasic-move
+/// rule for boxed columns (keep the side unless the reduced cost is beyond the dual
+/// tolerance; a column fixed in the basis's own box starts at lower) instead of the raw
+/// sign of a recomputed reduced cost, which roundoff decides for degenerate columns.
+/// Changes the start basis, hence the pivot path and the vertex reached, never an LP's
+/// optimum. Default OFF until its panel; `=1` turns it on.
+pub(super) fn basis_fit_move_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_BASIS_FIT_MOVE") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_BASIS_FIT_MOVE={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// A start basis for the LP over the box `l..u`, from a basis kept from another node
 /// and its reduced costs `d` (all working columns): every nonbasic column with both
 /// sides finite goes to the side its reduced cost makes dual feasible (`d > 0` lower,
@@ -491,13 +520,16 @@ impl HighsEval {
 /// A basis carried across nodes otherwise starts dual infeasible wherever a column
 /// fixed at the earlier node (`l = u`, any status) is boxed again, and the solve
 /// repairs that in dual phase 1. Only the start changes: the LP solved, and its
-/// safety layer, are the same.
+/// safety layer, are the same. `prev` is the box the basis was optimal over, when
+/// known.
 pub(super) fn fit_basis_to_box(
     basis: Option<Basis>,
     d: Option<&[f64]>,
     l: &[f64],
     u: &[f64],
+    prev: Option<&(Vec<f64>, Vec<f64>)>,
 ) -> Option<Basis> {
+    let keep_move = basis_fit_move_enabled();
     let mut b = basis?;
     let mut moved = 0u64;
     for (j, st) in b.col_status.iter_mut().enumerate() {
@@ -506,6 +538,20 @@ pub(super) fn fit_basis_to_box(
         }
         let (lo, hi) = (l[j] > -INF, u[j] < INF);
         let want = match (lo, hi) {
+            (true, true) if keep_move => {
+                // HiGHS's `initialiseNonbasicValueAndMove`: a boxed column keeps its
+                // side, and one that was fixed in the basis's own box starts at lower;
+                // the dual simplex flips any that are dual infeasible. Here a reduced
+                // cost beyond the dual tolerance still picks the feasible side, and
+                // one within it (degenerate, its sign roundoff) keeps the side.
+                let was_fixed = prev.is_some_and(|(pl, pu)| j < pl.len() && pl[j] == pu[j]);
+                match d.and_then(|d| d.get(j)) {
+                    Some(&dj) if dj > FIT_DUAL_TOL => AT_LOWER,
+                    Some(&dj) if dj < -FIT_DUAL_TOL => AT_UPPER,
+                    _ if was_fixed => AT_LOWER,
+                    _ => *st,
+                }
+            }
             (true, true) => match d.and_then(|d| d.get(j)) {
                 Some(&dj) if dj > 0.0 => AT_LOWER,
                 Some(&dj) if dj < 0.0 => AT_UPPER,

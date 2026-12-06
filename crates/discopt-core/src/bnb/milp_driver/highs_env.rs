@@ -1941,6 +1941,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             self.eval.basis_d.as_deref(),
             &fl,
             &fu,
+            self.eval.last_box.as_ref(),
         );
         let nl = node_lp(&ctx, start, &fl, &fu);
         self.eval.lp_iters += nl.sol.iters as i64;

@@ -924,6 +924,7 @@ impl HighsEval {
                     parent_basis_d.as_deref(),
                     &fl,
                     &fu,
+                    self.last_box.as_ref(),
                 ),
                 &fl,
                 &fu,

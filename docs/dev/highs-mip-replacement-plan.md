@@ -2832,3 +2832,27 @@ MIPLIB-38 panel (R arm, 3 rounds, 20 s) against the symmetry panel above:
 No other row moved beyond run-to-run spread. Applying the same reductions in
 strong-branching children (`DISCOPT_HIGHS_SYM_SB_CHILDREN`, HiGHS's `strongBranch`)
 was neutral on neos-911970 and obra, and stays OFF with its audit row.
+
+**Retractions (2026-12-06, later the same day; CLAUDE.md rule 11).** A review with HiGHS
+components toggled one at a time falsified three statements in this section.
+
+1. *"The gap lies in which LPs the tree asks for, not in the engine."* Wrong about where
+   the cost is. The per-node pivot gap is in the start basis. Our `fit_basis_to_box`
+   placed degenerate boxed columns by the roundoff sign of a recomputed reduced cost.
+   HiGHS re-solving our dumped node LPs from our start bases took 139.3 pivots per LP,
+   and 51.9 with only those columns moved to lower. HiGHS's rule
+   (`DISCOPT_HIGHS_BASIS_FIT_MOVE`) certifies neos-911970 in 10.6 s, against not
+   certified at 20 s.
+2. *"Restarts are the remaining HiGHS component the open rows exercise."* Not
+   supported. With 1 thread:
+   - neos-911970 is faster without restarts (198 nodes, 4.0 s, against 1,526 nodes,
+     7.7 s);
+   - gsvm2rl3 performs no restart at all.
+3. *"HiGHS certifies gsvm2rl3 and obra in 17-19 s."* That figure is one 1-thread
+   run on seed 0. On seeds 1 and 2, and with default threads, HiGHS fails both at
+   20-25 s on this machine.
+
+In addition, gsvm2rl3 is a regression of ours, not a missing component. It certified
+3/3 at `a769233`, and on the current head `DISCOPT_MILP_PRESOLVE_SCALE_MIP=0` certifies
+it in 5.2 s and 233 nodes (default: 0.497 / 0.223 at 20 s). The flag's graduation panel
+did not include this row.
