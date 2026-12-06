@@ -5929,7 +5929,11 @@ fn solve_presolved(
         return None;
     }
     let implied = p.stats.implied_int_primal + p.stats.implied_int_dual;
-    if p.keep_cols.len() == ns && p.form.rows.len() == m && implied == 0 {
+    if p.keep_cols.len() == ns
+        && p.form.rows.len() == m
+        && implied == 0
+        && p.stats.scaled_rows + p.stats.scaled_cols == 0
+    {
         return None;
     }
     // Rebuild in the ORIGINAL layout: each kept row keeps its own slack column (same
@@ -5952,7 +5956,9 @@ fn solve_presolved(
         .map(|r2| {
             let i = p.keep_rows[r2];
             if i < m {
-                b[i] - p.row_shift[r2]
+                // `Presolved::row_scale`: `scaleMIP` scaled the reduced row, sides
+                // included, by a power of 2 (exact).
+                p.row_scale[r2] * (b[i] - p.row_shift[r2])
             } else {
                 0.0
             }
@@ -6014,7 +6020,18 @@ fn solve_presolved(
         // taken as is: that bound belongs to the original coefficients, and imposing it
         // on the rewritten row cuts feasible points off. Every other side keeps the
         // intersection, which then only undoes the widening above.
-        let (ol, ou) = (fin(l[j]), fin(u[j]));
+        // The original slack's bounds, in the units of the rebuilt row: `scaleMIP`
+        // multiplied the row by `t` (`Presolved::row_scale`), so its slack is `t s`.
+        let t = p.row_scale[r2];
+        let (ol, ou) = if t > 0.0 {
+            (t * fin(l[j]), t * fin(u[j]))
+        } else {
+            (t * fin(u[j]), t * fin(l[j]))
+        };
+        let (lj, uj) = (
+            if ol.is_finite() { ol } else { -INF },
+            if ou.is_finite() { ou } else { INF },
+        );
         let past = |reduced: f64, orig: f64, below: bool| {
             orig.is_finite()
                 && (if below {
@@ -6040,7 +6057,7 @@ fn solve_presolved(
         } else if sl.is_finite() {
             sl.max(ol)
         } else {
-            l[j]
+            lj
         });
         u2.push(if keep_hi {
             if su.is_finite() {
@@ -6051,7 +6068,7 @@ fn solve_presolved(
         } else if su.is_finite() {
             su.min(ou)
         } else {
-            u[j]
+            uj
         });
     }
     // Rows presolve added: `a x + s = 0` with `s` in `[-up, -lo]`, widened as above.
@@ -6134,10 +6151,13 @@ fn solve_presolved(
                 || (f.is_int[q] && caller_implied[p.keep_cols[q]])
         })
         .collect();
-    o2.initial_incumbent = opts
-        .initial_incumbent
-        .as_ref()
-        .map(|x| p.keep_cols.iter().map(|&j| x[j]).collect());
+    o2.initial_incumbent = opts.initial_incumbent.as_ref().map(|x| {
+        p.keep_cols
+            .iter()
+            .zip(&p.col_scale)
+            .map(|(&j, &s)| x[j] / s)
+            .collect()
+    });
     let res2 = solve_milp_node_search_sym(
         csc2,
         m2,
@@ -17912,6 +17932,184 @@ mod tests {
         assert!(
             optimal > 100 && fired > 30 && added > 30,
             "probe fired too little: optimal {optimal} fired {fired} added {added}"
+        );
+    }
+
+    /// `scaleMIP` (`DISCOPT_MILP_PRESOLVE_SCALE_MIP`) through [`solve_presolved`]: rows
+    /// with continuous columns scaled (`>=` rows negated), continuous columns scaled.
+    /// The rebuild must carry `row_scale` into the right-hand side and the original
+    /// slack's bounds, and postsolve must undo the column scales: the certified optimum
+    /// and a point feasible on the original rows, on `<=`, `>=`, equality and ranged rows.
+    #[test]
+    fn scale_mip_keeps_the_driver_optimum() {
+        use crate::bnb::milp_presolve::{presolve, RowForm, SCALE_MIP_TEST};
+        let mut seed = 11u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut optimal, mut srows, mut scols, mut flipped) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..3000 {
+            let ns = rnd(4, 7) as usize;
+            let is_int: Vec<bool> = (0..ns).map(|j| j < 2 || rnd(0, 2) == 0).collect();
+            let l: Vec<f64> = (0..ns).map(|_| rnd(-2, 0) as f64).collect();
+            let u: Vec<f64> = l.iter().map(|&v| v + rnd(1, 4) as f64).collect();
+            let c: Vec<f64> = (0..ns).map(|_| rnd(-4, 4) as f64 * 0.7).collect();
+            let mut rows: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+            let mut b = Vec::new();
+            for _ in 0..rnd(3, 6) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ns {
+                    if rnd(0, 2) > usize::from(is_int[j]) as i64 {
+                        let v = rnd(-3, 3);
+                        if v != 0 {
+                            ri.push(j);
+                            // Continuous entries far from 1, so scaleMIP has work.
+                            let mag = if is_int[j] {
+                                1.0
+                            } else {
+                                [0.013, 0.07, 7.0, 45.0, 0.2, 300.0][rnd(0, 5) as usize]
+                            };
+                            rv.push(v as f64 * mag);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                rows.push((ri, rv));
+                b.push(rnd(-2, 6) as f64);
+            }
+            let m = rows.len();
+            if m == 0 {
+                continue;
+            }
+            // Row kind via the slack: `<=` (+s, s >= 0), `>=` (-s, s >= 0), `=`
+            // (s = 0) or ranged (+s in [0, 3]).
+            let kind: Vec<i64> = (0..m).map(|_| rnd(0, 3)).collect();
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            for (i, (ri, rv)) in rows.iter().enumerate() {
+                for (&j, &v) in ri.iter().zip(rv) {
+                    cols[j].push((i, v));
+                }
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            let (mut rlo, mut rup) = (Vec::new(), Vec::new());
+            for i in 0..m {
+                let (sg, sl, su) = match kind[i] {
+                    0 => (1.0, 0.0, INF),
+                    1 => (-1.0, 0.0, INF),
+                    2 => (1.0, 0.0, 0.0),
+                    _ => (1.0, 0.0, 3.0),
+                };
+                cols.push(vec![(i, sg)]);
+                cf.push(0.0);
+                lf.push(sl);
+                uf.push(su);
+                // a x = b - sg s.
+                let (x1, x2) = (
+                    b[i] - sg * sl,
+                    if su >= INF { sg * -INF } else { b[i] - sg * su },
+                );
+                let (lo, hi) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+                rlo.push(if lo <= -INF { f64::NEG_INFINITY } else { lo });
+                rup.push(if hi >= INF { f64::INFINITY } else { hi });
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+            let o = opts(ns, ints);
+            let base = solve_milp_node_search(
+                csc.clone(),
+                m,
+                n,
+                &cf,
+                &lf,
+                &uf,
+                &b,
+                0.0,
+                &o,
+                None,
+                None,
+                None,
+            );
+            SCALE_MIP_TEST.with(|t| t.set(Some(true)));
+            let rf = RowForm {
+                n: ns,
+                rows: rows.clone(),
+                lo: rlo.clone(),
+                up: rup.clone(),
+                c: c.clone(),
+                l: l.clone(),
+                u: u.clone(),
+                is_int: is_int.clone(),
+            };
+            let pr = presolve(&rf, 1e-9, 20);
+            srows += pr.stats.scaled_rows;
+            scols += pr.stats.scaled_cols;
+            flipped += pr.row_scale.iter().filter(|&&t| t < 0.0).count();
+            let t0 = std::time::Instant::now();
+            let pre = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None);
+            SCALE_MIP_TEST.with(|t| t.set(None));
+            let Some(pre) = pre else { continue };
+            if base.status == MilpStatus::Optimal {
+                optimal += 1;
+                assert_eq!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "presolve lost the certificate"
+                );
+                // Not 1e-6: the rows carry coefficients down to 0.013, so a point
+                // inside the LP's feasibility tolerance moves the objective by
+                // `feastol / |a| * |c|`. Measured (seed 11, scaling on and off alike):
+                // the unpresolved point violates `-x0 + 0.026 x4 + 0.026 x5 >= 0` by
+                // 1.3e-7 and gains 1.4e-5 on cost 2.8, where the presolved one holds
+                // the row exactly. The rows themselves are checked to 1e-6 below.
+                assert!(
+                    (pre.obj - base.obj).abs() <= 1e-4 * (1.0 + base.obj.abs()),
+                    "optimum changed: {} vs {}",
+                    pre.obj,
+                    base.obj
+                );
+                for (i, (ri, rv)) in rows.iter().enumerate() {
+                    let act: f64 = ri.iter().zip(rv).map(|(&j, &v)| v * pre.x[j]).sum();
+                    let tol = 1e-6 * (1.0 + act.abs());
+                    assert!(
+                        act >= rlo[i] - tol && act <= rup[i] + tol,
+                        "row {i} violated: {act} not in [{}, {}]",
+                        rlo[i],
+                        rup[i]
+                    );
+                }
+                for j in 0..ns {
+                    assert!(pre.x[j] >= l[j] - 1e-6 && pre.x[j] <= u[j] + 1e-6, "bound");
+                }
+            } else if base.status == MilpStatus::Infeasible {
+                assert_ne!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "a point in an infeasible problem"
+                );
+            }
+        }
+        eprintln!(
+            "scale mip driver: optimal {optimal} scaled rows {srows} cols {scols} \
+             flipped {flipped}"
+        );
+        assert!(
+            optimal > 500 && srows > 400 && scols > 60 && flipped > 60,
+            "probe fired too little: optimal {optimal} rows {srows} cols {scols} flipped {flipped}"
         );
     }
 

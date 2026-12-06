@@ -2601,3 +2601,20 @@ and any remaining difference widens the sides by its reach (or stays as an entry
 unbounded column); each row takes part in one addition per call. Tests: 1.1M integer
 points keep the solution set (1,643 additions), 2,416 presolve optima; two mutations
 fail. Still owed: its §5 panel.
+
+**scaleMIP** (`DISCOPT_MILP_PRESOLVE_SCALE_MIP`, default OFF): HiGHS 1.16 scales the
+reduced MIP on its way out of presolve. Rows with a continuous column are multiplied by
+the power of 2 nearest `1 / max |a|` over their continuous entries (negated for a row
+with no upper side), then continuous columns by the power of 2 nearest `1 / max |a|`
+over their scaled entries. Integer and implied-integer columns are never scaled. Here
+the driver rebuilds each kept row on its original slack, so `Presolved::row_scale`
+scales that row's right-hand side and the original slack's bounds; `Presolved::col_scale`
+maps the initial incumbent in, and `PostOp::Scale` maps the solution out. Tests:
+309k row checks at random points, and 745 certified optima through the driver. The
+driver test first failed at 1e-6 on an instance where the *unpresolved* solve's point
+violates `-x0 + 0.026 x4 + 0.026 x5 >= 0` by 1.3e-7 (inside the LP tolerance) and gains
+1.4e-5 on the objective, scaling on and off alike: the small-coefficient row is the case
+scaleMIP is for, and the objective comparison is now 1e-4 with the rows held to 1e-6.
+Same edit: the probing-repeat `pct` in `presolve_impl` used unsigned `a - b`, which
+underflows once probing leaves more rows than it found (var-bound aggregation writes
+clique rows); now signed, as the Fourier-Motzkin one was. Still owed: its §5 panel.

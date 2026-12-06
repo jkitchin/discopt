@@ -108,6 +108,10 @@ pub struct PresolveStats {
     /// Near-parallel rows (parallel but for singleton columns) where an equation was
     /// added to the other row (HiGHS `equalityRowAddition` in `detectParallelRowsAndCols`).
     pub parallel_eq_added: usize,
+    /// Rows `scaleMIP` scaled.
+    pub scaled_rows: usize,
+    /// Continuous columns `scaleMIP` scaled.
+    pub scaled_cols: usize,
     /// Doubleton equations substituted out.
     pub doubleton_eqs: usize,
     /// Implied-free columns aggregated out of equality rows.
@@ -284,6 +288,15 @@ pub enum PostOp {
         /// The row's other entries.
         terms: Vec<(usize, f64)>,
     },
+    /// Continuous column `j` scaled (HiGHS `scaleMIP`): the reduced problem holds
+    /// `x' = x_j / s`, so `x_j = s x'`. Made after every other reduction (HiGHS scales on
+    /// its way out of presolve), so it is undone first.
+    Scale {
+        /// The column.
+        j: usize,
+        /// Its scale (a power of 2).
+        s: f64,
+    },
     /// Parallel columns merged: column `j` carried `x' = x_j + s x_k`; split it back
     /// within the original bounds (`x_k` integral when `k_int`, `x_j` when `j_int`).
     Split {
@@ -366,6 +379,13 @@ pub struct Presolved {
     /// coefficients, which can cut feasible points off (measured 2026-12-05: false
     /// certificates on neos-1067731 and supportcase25 with zero-cost singletons on).
     pub row_rewritten: Vec<bool>,
+    /// Per reduced row, the factor `scaleMIP` multiplied it by (a power of 2, negative
+    /// for a `>=` row it turned into a `<=` row; 1 when unscaled): the reduced row is
+    /// `row_scale` times (the original row minus `row_shift`), sides included.
+    pub row_scale: Vec<f64>,
+    /// Per reduced column, its `scaleMIP` scale (`PostOp::Scale`; 1 when unscaled): a
+    /// value `x_j` of the original column is `x_j / col_scale` in the reduced problem.
+    pub col_scale: Vec<f64>,
     /// Postsolve steps, in the order they were made.
     pub ops: Vec<PostOp>,
     /// Objective constant of the removed columns.
@@ -485,6 +505,7 @@ impl Presolved {
                     let (tlo, tup) = if a > 0.0 { (t1, t2) } else { (t2, t1) };
                     x[j] = 0.0f64.max(tlo.max(l)).min(tup.min(u)).max(l).min(u);
                 }
+                PostOp::Scale { j, s } => x[j] *= s,
                 PostOp::Split {
                     j,
                     k,
@@ -857,6 +878,7 @@ struct Work {
     /// Run [`Work::normalise_clique_rows`] at the first probing call.
     normalise_clique_rows_on: bool,
     parallel_eq_add_on: bool,
+    scale_mip_on: bool,
     /// HiGHS `cliquesExtracted`: a probing call has run.
     probing_called: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
@@ -936,6 +958,7 @@ impl Work {
             lifting_for_probing: -1,
             normalise_clique_rows_on: false,
             parallel_eq_add_on: false,
+            scale_mip_on: false,
             probing_called: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
@@ -5941,6 +5964,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_SCALE_MIP`.
+    pub(crate) static SCALE_MIP_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD`.
     pub(crate) static PARALLEL_EQ_ADD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS`.
@@ -6010,9 +6035,19 @@ fn presolve_fm_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS` (default OFF, pending a panel): HiGHS
-/// 1.16's `normaliseCliqueRows` ([`Work::normalise_clique_rows`]) at the first probing
-/// call, as HiGHS's `prepareProbing` runs it (on for a MIP).
+/// `DISCOPT_MILP_PRESOLVE_SCALE_MIP` (default OFF): HiGHS 1.16's `scaleMIP`
+/// ([`scale_mip`]), which HiGHS runs on every MIP presolve. Open: its section 5 panel.
+fn presolve_scale_mip_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_SCALE_MIP") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_SCALE_MIP={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
 /// `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD` (default OFF): HiGHS 1.16's nearly-parallel
 /// rows case ([`Work::near_parallel_eq_addition`]), which HiGHS runs by default inside
 /// `detectParallelRowsAndCols`. Open: its section 5 panel.
@@ -6029,6 +6064,9 @@ fn presolve_parallel_eq_add_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS` (default OFF, pending a panel): HiGHS
+/// 1.16's `normaliseCliqueRows` ([`Work::normalise_clique_rows`]) at the first probing
+/// call, as HiGHS's `prepareProbing` runs it (on for a MIP).
 fn presolve_normalise_clique_rows_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS") {
         Err(_) => false,
@@ -6157,6 +6195,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.scale_mip_on = SCALE_MIP_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_scale_mip_enabled);
     w.parallel_eq_add_on = PARALLEL_EQ_ADD_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_parallel_eq_add_enabled);
@@ -6251,7 +6292,9 @@ fn presolve_impl(
                     if a == 0 {
                         0.0
                     } else {
-                        100.0 * (a - b) as f64 / a as f64
+                        // Signed: probing can leave more rows alive than before
+                        // (var-bound aggregation writes clique rows).
+                        100.0 * (a as f64 - b as f64) / a as f64
                     }
                 };
                 let carry = &w.probe_carry;
@@ -6300,26 +6343,115 @@ fn presolve_impl(
     let mut implied_int_cols: Vec<usize> = w.implied_int.iter().map(|&j| newidx[j]).collect();
     assert!(implied_int_cols.iter().all(|&k| k != usize::MAX));
     implied_int_cols.sort_unstable();
+    let mut form = RowForm {
+        n: keep_cols.len(),
+        rows,
+        lo,
+        up,
+        c: pick(&w.c),
+        l: pick(&w.l),
+        u: pick(&w.u),
+        is_int: keep_cols.iter().map(|&j| w.is_int[j]).collect(),
+    };
+    let mut row_scale = vec![1.0; form.rows.len()];
+    let mut col_scale = vec![1.0; form.n];
+    let mut ops = w.ops;
+    if w.scale_mip_on && !w.infeasible {
+        scale_mip(
+            &mut form,
+            &keep_cols,
+            &mut row_scale,
+            &mut col_scale,
+            &mut ops,
+            &mut w.stats,
+        );
+    }
     Presolved {
-        form: RowForm {
-            n: keep_cols.len(),
-            rows,
-            lo,
-            up,
-            c: pick(&w.c),
-            l: pick(&w.l),
-            u: pick(&w.u),
-            is_int: keep_cols.iter().map(|&j| w.is_int[j]).collect(),
-        },
+        form,
         keep_cols,
         keep_rows,
         row_shift,
         row_rewritten,
-        ops: w.ops,
+        row_scale,
+        col_scale,
+        ops,
         offset: w.offset,
         infeasible: w.infeasible,
         stats: w.stats,
         implied_int_cols,
+    }
+}
+
+/// HiGHS 1.16 `HPresolve::scaleMIP`, run as HiGHS does on its way out of presolve on a
+/// MIP: every row with a continuous column is multiplied by the power of 2 nearest to
+/// `1 / max |a_ij|` over its continuous entries (negated for a row with no upper side,
+/// so a `>=` row becomes a `<=` row; a row whose scale is 1 is left, `>=` or not); then
+/// every continuous column with entries is scaled by the power of 2 nearest to `1 / max
+/// |a_ij|` over its (scaled) entries, `x_j = s x'` (cost times `s`, bounds over `s`).
+/// Integer columns, implied integers included, are never scaled. Powers of 2 make every
+/// product exact, so the feasible set and the objective are unchanged.
+fn scale_mip(
+    f: &mut RowForm,
+    keep_cols: &[usize],
+    row_scale: &mut [f64],
+    col_scale: &mut [f64],
+    ops: &mut Vec<PostOp>,
+    stats: &mut PresolveStats,
+) {
+    let p2 = |m: f64| (-m.log2()).round().exp2();
+    for r in 0..f.rows.len() {
+        let (ri, rv) = &f.rows[r];
+        let mut maxabs = 0.0f64;
+        for (&j, &a) in ri.iter().zip(rv) {
+            if !f.is_int[j] {
+                maxabs = maxabs.max(a.abs());
+            }
+        }
+        if maxabs == 0.0 || !maxabs.is_finite() {
+            continue;
+        }
+        let mut t = p2(maxabs);
+        if t == 1.0 || !t.is_finite() || t == 0.0 {
+            continue;
+        }
+        if f.up[r] == INF {
+            t = -t;
+        }
+        for a in f.rows[r].1.iter_mut() {
+            *a *= t;
+        }
+        let (a, b) = (f.lo[r] * t, f.up[r] * t);
+        (f.lo[r], f.up[r]) = if t > 0.0 { (a, b) } else { (b, a) };
+        row_scale[r] = t;
+        stats.scaled_rows += 1;
+    }
+    let mut colmax = vec![0.0f64; f.n];
+    for (ri, rv) in &f.rows {
+        for (&j, &a) in ri.iter().zip(rv) {
+            colmax[j] = colmax[j].max(a.abs());
+        }
+    }
+    let mut sc = vec![1.0f64; f.n];
+    for j in 0..f.n {
+        if f.is_int[j] || colmax[j] == 0.0 || !colmax[j].is_finite() {
+            continue;
+        }
+        let s = p2(colmax[j]);
+        if s == 1.0 || !s.is_finite() || s == 0.0 {
+            continue;
+        }
+        sc[j] = s;
+        f.c[j] *= s;
+        f.l[j] /= s;
+        f.u[j] /= s;
+        col_scale[j] = s;
+        ops.push(PostOp::Scale { j: keep_cols[j], s });
+        stats.scaled_cols += 1;
+    }
+    for (ri, rv) in f.rows.iter_mut() {
+        for (&j, a) in ri.iter().zip(rv.iter_mut()) {
+            *a *= sc[j];
+        }
     }
 }
 
@@ -8328,6 +8460,151 @@ mod tests {
     /// [`Work::normalise_clique_rows`] alone must keep the set of integer points of the
     /// box exactly (enumerated), and the whole presolve with it on must keep the optimum
     /// and return a feasible postsolved point. `XSEED` reseeds.
+    /// `scale_mip` (HiGHS `scaleMIP`) on its own: at random points (integers on their
+    /// grid, continuous columns anywhere in their box), the original rows hold exactly
+    /// when the scaled rows hold at `x' = x / col_scale`, the objective is unchanged,
+    /// integer columns are never scaled, every scale is a power of 2, and postsolve's
+    /// `PostOp::Scale` maps `x'` back to `x`.
+    #[test]
+    fn scale_mip_keeps_rows_objective_and_postsolve() {
+        let mut r = Lcg(5);
+        let (mut rows_scaled, mut cols_scaled, mut flipped, mut checked) = (0usize, 0, 0, 0);
+        for _ in 0..3000 {
+            let n = r.int(2, 6) as usize;
+            let is_int: Vec<bool> = (0..n).map(|_| r.int(0, 2) == 0).collect();
+            let l: Vec<f64> = (0..n).map(|_| r.int(-3, 0) as f64).collect();
+            let u: Vec<f64> = l.iter().map(|&v| v + r.int(1, 4) as f64).collect();
+            let c: Vec<f64> = (0..n).map(|_| r.int(-5, 5) as f64 * 0.37).collect();
+            let mags = [0.011, 0.3, 1.0, 9.0, 130.0];
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(1, 5) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..n {
+                    if r.int(0, 1) == 0 {
+                        let v = r.int(-3, 3);
+                        if v != 0 {
+                            ri.push(j);
+                            rv.push(v as f64 * mags[r.int(0, 4) as usize]);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                let b = r.int(-4, 4) as f64 * 0.9;
+                let (a, z) = match r.int(0, 3) {
+                    0 => (b, b),
+                    1 => (b, INF),
+                    2 => (-INF, b),
+                    _ => (b - 2.5, b),
+                };
+                rows.push((ri, rv));
+                lo.push(a);
+                up.push(z);
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int: is_int.clone(),
+            };
+            let mut g = f.clone();
+            let keep: Vec<usize> = (0..n).collect();
+            let mut row_scale = vec![1.0; g.rows.len()];
+            let mut col_scale = vec![1.0; n];
+            let mut ops = Vec::new();
+            let mut stats = PresolveStats::default();
+            scale_mip(
+                &mut g,
+                &keep,
+                &mut row_scale,
+                &mut col_scale,
+                &mut ops,
+                &mut stats,
+            );
+            rows_scaled += stats.scaled_rows;
+            cols_scaled += stats.scaled_cols;
+            flipped += row_scale.iter().filter(|&&t| t < 0.0).count();
+            for (j, &s) in col_scale.iter().enumerate() {
+                assert!(
+                    s > 0.0 && s.log2().fract() == 0.0,
+                    "scale {s} not a power of 2"
+                );
+                assert!(s == 1.0 || !is_int[j], "integer column {j} scaled");
+            }
+            for &t in &row_scale {
+                assert!(
+                    t.abs().log2().fract() == 0.0,
+                    "row scale {t} not a power of 2"
+                );
+            }
+            let p = Presolved {
+                form: g.clone(),
+                keep_cols: keep.clone(),
+                keep_rows: (0..g.rows.len()).collect(),
+                row_shift: vec![0.0; g.rows.len()],
+                row_rewritten: vec![false; g.rows.len()],
+                row_scale: row_scale.clone(),
+                col_scale: col_scale.clone(),
+                ops,
+                offset: 0.0,
+                infeasible: false,
+                stats,
+                implied_int_cols: Vec::new(),
+            };
+            for _ in 0..40 {
+                let x: Vec<f64> = (0..n)
+                    .map(|j| {
+                        if is_int[j] {
+                            r.int(f.l[j] as i64, f.u[j] as i64) as f64
+                        } else {
+                            f.l[j] + (f.u[j] - f.l[j]) * r.int(0, 1000) as f64 / 1000.0
+                        }
+                    })
+                    .collect();
+                let xs: Vec<f64> = (0..n).map(|j| x[j] / col_scale[j]).collect();
+                let back = p.postsolve(&xs, n);
+                for j in 0..n {
+                    assert!(
+                        (back[j] - x[j]).abs() <= 1e-12 * (1.0 + x[j].abs()),
+                        "postsolve"
+                    );
+                    assert!(xs[j] >= g.l[j] - 1e-12 && xs[j] <= g.u[j] + 1e-12, "box");
+                }
+                let o1: f64 = (0..n).map(|j| f.c[j] * x[j]).sum();
+                let o2: f64 = (0..n).map(|j| g.c[j] * xs[j]).sum();
+                assert!((o1 - o2).abs() <= 1e-9 * (1.0 + o1.abs()), "objective");
+                for k in 0..f.rows.len() {
+                    let act = |h: &RowForm, y: &[f64]| -> f64 {
+                        h.rows[k]
+                            .0
+                            .iter()
+                            .zip(&h.rows[k].1)
+                            .map(|(&j, a)| a * y[j])
+                            .sum()
+                    };
+                    let (a1, a2) = (act(&f, &x), act(&g, &xs));
+                    let t = row_scale[k];
+                    // Activity scales by `t` (powers of 2: exactly, up to summation order).
+                    assert!((a2 - t * a1).abs() <= 1e-9 * (1.0 + a2.abs()), "activity");
+                    let (lo1, up1) = (f.lo[k] * t, f.up[k] * t);
+                    let (wl, wu) = if t > 0.0 { (lo1, up1) } else { (up1, lo1) };
+                    assert_eq!((g.lo[k], g.up[k]), (wl, wu), "sides");
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!(
+            "scale mip: rows scaled {rows_scaled} cols scaled {cols_scaled} flipped {flipped} \
+             row checks {checked}"
+        );
+        assert!(rows_scaled > 1000 && cols_scaled > 300 && flipped > 200 && checked > 100_000);
+    }
+
     #[test]
     fn near_parallel_eq_addition_keeps_the_solution_set() {
         let mut r = Lcg(std::env::var("XSEED")
