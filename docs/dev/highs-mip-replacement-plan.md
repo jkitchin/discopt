@@ -2374,6 +2374,24 @@ the parallel pairs were also counted directly: none). Their credit in the leave-
 attribution is downstream of probing and this rule. Brute-force test: 20,000 programs,
 2,307 removals; admitting a column with cost fails it. Still owed: its §5 panel.
 
+*Panel and a soundness bug (2026-12-05/06).* Its first §5 panel (B2 vs ZC1, 112 pairs,
+20 s, Rust engine) was **not cert-clean**: false certificates on neos-1067731 (certified
+10,019,167, optimum 1,025,102) and supportcase25 (131,623.7 vs 0.0483), and a bound past
+the optimum on neos-4971100-bodrog. The rule itself was right: the reduced supportcase25
+dumped from the root presolve solves to bound 0.0421 <= 0.0483. The bug was in the driver's
+rebuild (`solve_presolved`), which intersected each reduced row's slack range with the
+*original* slack's bounds. That is a no-op while a row equals its original minus its shift,
+which every rule before this one kept. Projecting a column out widens the row's sides, and
+the intersection put the projected column's row back on the other columns. The brute-force
+test checked `presolve_impl` alone and never the rebuild, so it could not see it. Fix:
+`Presolved::row_rewritten` marks rows a rule rewrote past their shift (this projection,
+coefficient strengthening, clique extensions), and the rebuild takes their reduced range as
+is. Regression test `zero_cost_singleton_rows_keep_the_driver_optimum` (600 driver solves
+with ranged rows, 335 certified optima, 278 with the rule firing) fails without the fix
+(`optimum changed: 3 vs -3`). After it, all three instances are sound (bounds 0.0419,
+747,948 and 0.0 against optima 0.0483, 1,025,102 and -1.2e-7). The flag stays OFF until a
+re-run panel passes.
+
 **Where mzzv42z's presolve gap is (all five flags on).** Ours: 8,003x9,122; HiGHS on the
 original: 6,291x7,015; mzzv11 6,115x6,915 vs 5,511x5,751. HiGHS's full presolve on our
 reduced mzzv42z reaches 6,222x7,072. Leave-one-out there: probing +1,712 rows / +2,043

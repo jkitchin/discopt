@@ -344,6 +344,15 @@ pub struct Presolved {
     /// substitutions): reduced `lo/up` = original `lo/up` minus this, unless a merge or
     /// tightening also changed the range.
     pub row_shift: Vec<f64>,
+    /// Per reduced row: the row no longer equals the original row minus its shift
+    /// (`row_shift`), because a rule rewrote its coefficients or sides in a way the
+    /// shift does not carry: a zero-cost singleton projected out of it (sides widened),
+    /// coefficient strengthening, or a clique extension. Its range must then be taken
+    /// as is: intersecting it with the original row's range (as the driver's rebuild
+    /// does with the original slack's bounds) imposes the original sides on different
+    /// coefficients, which can cut feasible points off (measured 2026-12-05: false
+    /// certificates on neos-1067731 and supportcase25 with zero-cost singletons on).
+    pub row_rewritten: Vec<bool>,
     /// Postsolve steps, in the order they were made.
     pub ops: Vec<PostOp>,
     /// Objective constant of the removed columns.
@@ -844,6 +853,8 @@ struct Work {
     /// Per row: aggregates for the implied-free screen ([`Work::implied_free_screen`]),
     /// valid at the epoch they were built (`None` before first use).
     row_agg: Vec<Option<RowAgg>>,
+    /// Per row: rewritten past its shift ([`Presolved::row_rewritten`]).
+    row_rewritten: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -899,6 +910,7 @@ impl Work {
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
+            row_rewritten: vec![false; f.rows.len()],
         }
     }
 
@@ -1270,6 +1282,7 @@ impl Work {
         self.row_alive.push(true);
         self.row_relax.push(0.0);
         self.row_agg.push(None);
+        self.row_rewritten.push(false);
         r
     }
 
@@ -1887,6 +1900,7 @@ impl Work {
                     self.up[r] -= 1.0;
                 }
             }
+            self.row_rewritten[r] = true;
             if let Some(p) = self.rows[r].0.iter().position(|&k| k == j) {
                 self.rows[r].1[p] += a;
                 self.cancel_entry(r, p);
@@ -3734,6 +3748,7 @@ impl Work {
             });
             self.lo[r] = lo - mm;
             self.up[r] = up - m;
+            self.row_rewritten[r] = true;
             self.rows[r].0.swap_remove(p);
             self.rows[r].1.swap_remove(p);
             self.col_alive[j] = false;
@@ -3922,6 +3937,7 @@ impl Work {
             } else {
                 self.up[row] = side.to_f64();
             }
+            self.row_rewritten[row] = true;
             // Exact zeros leave the row (HiGHS `addToMatrix` drops them).
             let (ri, rv) = &mut self.rows[row];
             let mut k = 0;
@@ -4906,7 +4922,7 @@ thread_local! {
     /// parallel tests).
     static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`.
-    static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static ZERO_COST_SINGLETON_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`.
     static STRENGTHEN_INEQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_COL_STUFFING`.
@@ -5160,11 +5176,13 @@ fn presolve_impl(
     let mut rows = Vec::new();
     let (mut lo, mut up) = (Vec::new(), Vec::new());
     let (mut keep_rows, mut row_shift) = (Vec::new(), Vec::new());
+    let mut row_rewritten = Vec::new();
     for r in 0..w.rows.len() {
         if !w.row_alive[r] {
             continue;
         }
         keep_rows.push(r);
+        row_rewritten.push(w.row_rewritten[r]);
         row_shift.push(w.shift[r]);
         let (ri, rv) = &w.rows[r];
         rows.push((ri.iter().map(|&j| newidx[j]).collect(), rv.clone()));
@@ -5190,6 +5208,7 @@ fn presolve_impl(
         keep_cols,
         keep_rows,
         row_shift,
+        row_rewritten,
         ops: w.ops,
         offset: w.offset,
         infeasible: w.infeasible,

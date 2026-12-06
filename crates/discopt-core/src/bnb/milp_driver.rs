@@ -5974,6 +5974,8 @@ fn solve_presolved(
             .map(|&v| if v.is_finite() { v } else { INF })
             .collect();
     let mut has_slack = vec![false; m2];
+    // Recorded after the search (its `begin_solve` resets the counters).
+    let mut rewritten_kept = 0u64;
     for j in ns..n {
         let (ri, rv) = csc.col(j);
         let (i, sigma) = ri
@@ -6006,6 +6008,22 @@ fn solve_presolved(
         su += 1e-9 * (1.0 + su.abs());
         cols.push(vec![(r2, sigma)]);
         c2.push(0.0);
+        if p.row_rewritten[r2] {
+            // Presolve rewrote this row past its shift (`Presolved::row_rewritten`):
+            // the reduced range is the row; the original slack's bounds belong to the
+            // original coefficients.
+            let (ol, ou) = (fin(l[j]), fin(u[j]));
+            if (sl.is_finite() && ol > sl)
+                || (!sl.is_finite() && ol.is_finite())
+                || (su.is_finite() && ou < su)
+                || (!su.is_finite() && ou.is_finite())
+            {
+                rewritten_kept += 1;
+            }
+            l2.push(if sl.is_finite() { sl } else { -INF });
+            u2.push(if su.is_finite() { su } else { INF });
+            continue;
+        }
         l2.push(if sl.is_finite() {
             sl.max(fin(l[j]))
         } else {
@@ -6118,6 +6136,10 @@ fn solve_presolved(
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
+    crate::profile::incr_by(
+        crate::profile::Ctr::MilpPresolveRewrittenRowKept,
+        rewritten_kept,
+    );
     crate::profile::incr_by(crate::profile::Ctr::PresolveImpliedInt, implied as u64);
     crate::profile::incr_by(
         crate::profile::Ctr::MilpPresolveColsRemoved,
@@ -17574,6 +17596,153 @@ mod tests {
         eprintln!("compared {compared} optimal {optimal} aggregations {aggregations} dominated(derived) {dominated} fallbacks {fallbacks} presolve_infeasible {presolve_infeasible} redundant-by-implied {red_implied}");
         assert!(compared > 50 && optimal > 30 && aggregations > 20 && dominated > 10 && red_implied > 10,
             "probe fired too little: compared {compared} optimal {optimal} aggregations {aggregations} dominated by derived dual bounds {dominated}");
+    }
+
+    /// Zero-cost singletons through the driver (panel 2026-12-05: false certificates on
+    /// neos-1067731 and supportcase25). The rule widens a ranged row's sides when it
+    /// projects a column out; the rebuild used to intersect the widened range with the
+    /// original slack's bounds, which put the projected column's row back on the other
+    /// columns and cut the optimum off. Mixed problems with ranged rows (slacks bounded
+    /// on both sides), each with a zero-cost continuous column found in it alone, solved
+    /// with the rule on through [`solve_presolved`], must certify the unpresolved optimum.
+    #[test]
+    fn zero_cost_singleton_rows_keep_the_driver_optimum() {
+        use crate::bnb::milp_presolve::{presolve, RowForm, ZERO_COST_SINGLETON_TEST};
+        let mut seed = 11u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut optimal, mut fired) = (0usize, 0usize);
+        for _ in 0..600 {
+            let ni = rnd(2, 4) as usize;
+            let mut rows: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+            let (mut b, mut width) = (Vec::new(), Vec::new());
+            let mut ns = ni;
+            let mut l: Vec<f64> = (0..ni).map(|_| rnd(-2, 0) as f64).collect();
+            let mut u: Vec<f64> = l.iter().map(|&v| v + rnd(1, 3) as f64).collect();
+            let mut c: Vec<f64> = (0..ni).map(|_| rnd(-4, 4) as f64).collect();
+            let mut is_int = vec![true; ni];
+            for _ in 0..rnd(2, 4) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ni {
+                    if rnd(0, 1) == 0 {
+                        let v = rnd(-3, 3);
+                        if v != 0 {
+                            ri.push(j);
+                            rv.push(v as f64);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                if rnd(0, 2) > 0 {
+                    // The row's own zero-cost continuous column.
+                    ri.push(ns);
+                    rv.push(rnd(1, 2) as f64 * if rnd(0, 1) == 0 { -1.0 } else { 1.0 });
+                    l.push(rnd(-2, 0) as f64);
+                    u.push(rnd(1, 3) as f64);
+                    c.push(0.0);
+                    is_int.push(false);
+                    ns += 1;
+                }
+                rows.push((ri, rv));
+                b.push(rnd(-2, 5) as f64);
+                width.push(rnd(0, 3) as f64);
+            }
+            let m = rows.len();
+            if m == 0 {
+                continue;
+            }
+            // `a x + s = b`, `s` in `[0, width]`: `b - width <= a x <= b`.
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            for (i, (ri, rv)) in rows.iter().enumerate() {
+                for (&j, &v) in ri.iter().zip(rv) {
+                    cols[j].push((i, v));
+                }
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for (i, &w) in width.iter().enumerate() {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(w);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+            let o = opts(ns, ints);
+            let base = solve_milp_node_search(
+                csc.clone(),
+                m,
+                n,
+                &cf,
+                &lf,
+                &uf,
+                &b,
+                0.0,
+                &o,
+                None,
+                None,
+                None,
+            );
+            ZERO_COST_SINGLETON_TEST.with(|t| t.set(Some(true)));
+            let rf = RowForm {
+                n: ns,
+                rows: rows.clone(),
+                lo: b.iter().zip(&width).map(|(b, w)| b - w).collect(),
+                up: b.clone(),
+                c: c.clone(),
+                l: l.clone(),
+                u: u.clone(),
+                is_int: is_int.clone(),
+            };
+            let st = presolve(&rf, 1e-9, 20).stats;
+            let t0 = std::time::Instant::now();
+            let pre = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None);
+            ZERO_COST_SINGLETON_TEST.with(|t| t.set(None));
+            let Some(pre) = pre else { continue };
+            if st.zero_cost_singletons > 0 {
+                fired += 1;
+            }
+            if base.status == MilpStatus::Optimal {
+                optimal += 1;
+                assert_eq!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "presolve lost the certificate"
+                );
+                assert!(
+                    (pre.obj - base.obj).abs() <= 1e-6 * (1.0 + base.obj.abs()),
+                    "optimum changed: {} vs {}",
+                    pre.obj,
+                    base.obj
+                );
+            } else if base.status == MilpStatus::Infeasible {
+                assert_ne!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "a point in an infeasible problem"
+                );
+            }
+        }
+        eprintln!("zero-cost singleton driver: optimal {optimal} fired {fired}");
+        assert!(
+            optimal > 200 && fired > 100,
+            "probe fired too little: optimal {optimal} fired {fired}"
+        );
     }
 
     /// Fourier-Motzkin through the driver: the rule adds rows past the original `m`,

@@ -576,6 +576,9 @@ counters!(
     MilpPresolveRuns,
     // Reduced slack boxes empty within rounding, widened to their ends.
     MilpPresolveEmptyBoxWidened,
+    // Rows presolve rewrote past their shift whose original slack bounds were tighter
+    // than the reduced range (the rebuild no longer imposes them; `row_rewritten`).
+    MilpPresolveRewrittenRowKept,
     MilpPresolveColsRemoved,
     MilpPresolveRowsRemoved,
     // Binaries presolve probing probed (`DISCOPT_MILP_PRESOLVE_PROBING`).
