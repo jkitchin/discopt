@@ -273,16 +273,19 @@ def test_a_milp_stopped_without_an_incumbent_returns_no_point():
     node cap stopped the search before any incumbent; a GDP master read it as a
     selection of no disjunct and raised (hda, med_term_purchasing, syngas).
 
-    The fixture is an 8-column equality knapsack built from a known integer point
+    The fixture is a 9-column equality knapsack built from a known integer point
     (so it is feasible, asserted below): its root heuristics find no incumbent, so
     ``max_nodes=0`` stops with none. The original 6-column fixture no longer does --
     the default root finds its optimum -- and now pins the companion contract below.
+    The 8-column one that replaced it stopped doing so when the MILP presolve's HiGHS
+    rules graduated (2026-12-06: its root then found 169.0); this one was drawn at
+    random among equality knapsacks until the root left it without a point.
     """
     from discopt.solvers import SolveStatus
     from discopt.solvers.milp_simplex import solve_milp
 
-    a = np.array([2701, 2273, 2022, 1539, 1615, 1081, 1150, 1033], dtype=float)
-    point = np.array([1, 4, 3, 5, 3, 3, 5, 4], dtype=float)
+    a = np.array([2023, 2510, 2900, 1069, 1288, 2645, 2897, 1498, 1623], dtype=float)
+    point = np.array([5, 2, 1, 4, 1, 2, 3, 3, 0], dtype=float)
     kw = dict(
         c=np.arange(1, a.size + 1, dtype=float),
         A_eq=a[None, :],
