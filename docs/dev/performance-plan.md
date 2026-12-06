@@ -17246,8 +17246,10 @@ instances from minlplib.org `minlplib_nl.zip`, references from `minlplib.solu`.
 **Step 1, trivial points: confirmed.** `DISCOPT_TRIVIAL_PRIMAL` (default ON, `=0`
 opts out) tries zero, the lower bounds and the upper bounds, each clipped to the box
 (`primal_heuristics.trivial_points`). The kernel tries them once, before its root
-probe, through `_native_kernel_verify_point`; the Python tree tries them after the
-warm start, through `_inject_incumbent`. On the 49, ON vs OFF, 3 jobs in parallel:
+probe, through `_native_kernel_verify_point`; the Python tree tries them through
+`_inject_incumbent` at the end of the root, only if its heuristics found no point
+(injected up front, a weak point turns every root finder into a budget-gated improver:
+`test_1284[binary]` went from 7 nodes to 2175). On the 49, ON vs OFF, 3 jobs in parallel:
 a point on 8 vs 2, all six gains `autocorr_bern*` (the four the issue predicted, plus
 35-18 and 50-13), 0 wrong results over 54 oracle checks. Before, the kernel's root probe
 spent the setup budget and the seed phase returned without trying one candidate.
