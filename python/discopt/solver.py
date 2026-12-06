@@ -3057,48 +3057,6 @@ def _native_kernel_seed_candidates(
     xr = None
     _seed_yielded = 0
 
-    # #2436: too many free integers to enumerate -> the LP feasibility pump first,
-    # on at most ``_LP_PUMP_SEED_FRAC`` of the seed window, ending at its first
-    # point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear / waterno2 / chp
-    # instances it finds 9, where the rounding sub-NLP, GDP selection and integer
-    # local search below find none of them in the seed.
-    from discopt._relax.lp_feasibility_pump import (
-        lp_feasibility_pump,
-        lp_feasibility_pump_enabled,
-    )
-
-    if len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS and lp_feasibility_pump_enabled():
-        _now = time.perf_counter()
-        _pump_deadline = _now + _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now)
-        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
-        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
-        LP_PUMP_STATS["fired"] += 1
-        try:
-            from discopt.solvers.nlp_backend import get_nlp_solver
-
-            ev = _make_evaluator(model)
-            backend = get_nlp_solver("auto")
-            for _px in lp_feasibility_pump(
-                model,
-                lb,
-                ub,
-                _pump_mask,
-                _pump_deadline,
-                evaluator=ev,
-                backend=backend,
-                nlp_options=_kernel_heuristic_options(nlp_options),
-                stats=LP_PUMP_STATS,
-            ):
-                _seed_yielded += 1
-                LP_PUMP_STATS["found"] += 1
-                yield _px
-                break
-        except OpenMPRuntimeConflictError:
-            raise
-        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
-        if time.perf_counter() >= deadline:
-            return
-
     try:
         from discopt.solvers.nlp_backend import get_nlp_solver
 
@@ -3224,6 +3182,54 @@ def _native_kernel_seed_candidates(
                     yield np.asarray(cand[0], dtype=np.float64)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
+
+    # #2436: too many free integers to enumerate and nothing above verified -> the LP
+    # feasibility pump, on ``_LP_PUMP_SEED_FRAC`` of what is left, ending at its first
+    # point; integer local search keeps the rest. After the sources above, not before:
+    # first it took half the window and ``oil`` (whose rounding sub-NLP finds -0.851)
+    # lost its point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear /
+    # waterno2 / chp instances the pump finds 9; this seed's other sources find none.
+    from discopt._relax.lp_feasibility_pump import (
+        lp_feasibility_pump,
+        lp_feasibility_pump_enabled,
+    )
+
+    if (
+        _seed_yielded == 0
+        and len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS
+        and lp_feasibility_pump_enabled()
+        and time.perf_counter() < deadline
+    ):
+        _now = time.perf_counter()
+        _pump_deadline = _now + _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now)
+        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
+        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
+        LP_PUMP_STATS["fired"] += 1
+        try:
+            from discopt.solvers.nlp_backend import get_nlp_solver
+
+            if ev is None:
+                ev = _make_evaluator(model)
+            if backend is None:
+                backend = get_nlp_solver("auto")
+            for _px in lp_feasibility_pump(
+                model,
+                lb,
+                ub,
+                _pump_mask,
+                _pump_deadline,
+                evaluator=ev,
+                backend=backend,
+                nlp_options=_kernel_heuristic_options(nlp_options),
+                stats=LP_PUMP_STATS,
+            ):
+                _seed_yielded += 1
+                LP_PUMP_STATS["found"] += 1
+                yield _px
+                break
+        except OpenMPRuntimeConflictError:
+            raise
+        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
