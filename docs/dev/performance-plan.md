@@ -17362,3 +17362,45 @@ Exporting the restricted sub-models found a writer bug: a two-term `SumOver` was
 written as a two-operand `o54` sumlist, which AMPL requires to have 3 or more
 operands and SCIP's reader rejects. Both writers now emit `o0` (fixed in this PR,
 with round-trip and SCIP-read tests).
+
+*Step 4 entry experiment: clique, shiftandpropagate, undercover (2026-12-06).* SCIP's
+first point on 5 of the 36 instances still without one comes from these heuristics:
+clique on `crudeoil_lee3_05`, `carton9` and `super3t`, shiftandpropagate on `carton7`,
+undercover on `kan_r3_h1_n9`. SCIP was re-run with every heuristic off except the
+one named (30 s):
+- clique alone does not reproduce the point on `crudeoil_lee3_05` (first point from
+  the tree's LP at node 73) or `super3t` (none). On `carton9` it does (8.4 s), but
+  SCIP's tree alone finds one at 9.2 s with no heuristic at all. `carton7` likewise
+  (1.8 s with none). SCIP's first root LP is 120.4 / 157.9 on `carton7` / `carton9`;
+  discopt's root bound is 36 / 30, and it spends 10 s at the Python tree root. On the
+  carton pair the gap is the relaxation and tree throughput, not a heuristic.
+- undercover alone finds `kan_r3_h1_n9`'s point (7.1 s); with no heuristic SCIP finds
+  none. So undercover is the one real heuristic dependency here.
+
+A prototype undercover took the AMP term classifier's nonlinear terms and
+`_min_vertex_cover` (plus the variables of `general_nl` terms), and fixed the cover at
+a reference point, then solved the rest. Fixing all of it at once at the root
+McCormick-LP point (`build_milp_relaxation`, the pump's LP) is infeasible on
+`kan_r3_h1_n9` (SCIP agrees). Fixing in sequence, FBBT after each fix and the value
+clipped into the propagated domain (SCIP's scheme), with the domain's bounds and
+midpoint as backtrack values, gives a point on 3 of the 36: `kan_r3_h1_n9` (13.28),
+`carton7` (349.3) and `unitcommit2` (655548.5), all verified on a fresh model.
+Fixing runs out of values on 26, and the fixed sub-model is infeasible or times out
+on 7. Fixing 16 at a time, one at a time inside a chunk that fails, cuts
+`unitcommit2`'s fixing from 43 s to 7.7 s with the same 3 points. SCIP solves the
+fixed `kan` sub-model (a MILP) in 0.04 s; discopt's solve of it is a 15 s spatial B&B
+because the fixed products stay nonlinear.
+
+The reference point decides it, and only one reference works:
+- the Python McCormick LP point: 3/3, but building that LP takes 10.8 s on
+  `kan_r3_h1_n9`, and the pump that builds it never runs there (the kernel's seed
+  phase starts at 20 s);
+- the continuous NLP relaxation `xr` the seed already solves: 1/3 (`unitcommit2`;
+  it stops at its iteration limit on the other two);
+- the native kernel's own root LP point (exposed for the test, then reverted): 0/3
+  (`kan`'s root never bounds in its window, `carton7`'s fixed sub-model is
+  infeasible, `unitcommit2`'s fixing fails).
+
+So undercover reaches at most `carton7` and `unitcommit2` in 30 s, through the pump's
+LP point, and only from that one LP vertex. Not built: a gain of at most 2 instances
+(15/49), resting on one LP vertex, does not clear §4.
