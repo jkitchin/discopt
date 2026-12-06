@@ -2805,3 +2805,30 @@ in which LPs the tree asks for, not in the engine.
   (`performRestart`: re-presolve the LP's rows and cuts over the global domain once at
   least 10% of integer columns are inactive) are the remaining HiGHS component that
   all three open rows exercise and that discopt does not have.
+
+**Global orbital fixing (2026-12-06, same day).** Only 86 orbital fixings happened in
+a 20 s neos-911970 run. Root reduced-cost fixing had left 96 columns in orbits with
+unequal bounds in the starting box, and the "broken" check drops every generator that
+moves one. HiGHS instead runs `globalOrbits->orbitalFixing` on the global domain.
+That shrinks each orbit to the intersection of its bounds, which is valid for every
+improving point, and keeps the generators.
+
+Ported, at the search's root after probing:
+
+| measure | before | after |
+|---|---|---|
+| broken columns | 96 | 0 |
+| node orbital fixings | 86 | 2,241 |
+| 60 s run | not certified | certified at 22.2 s, 1,615 nodes |
+
+MIPLIB-38 panel (R arm, 3 rounds, 20 s) against the symmetry panel above:
+
+| measure | before | after |
+|---|---|---|
+| `incorrect_count` | - | 0 |
+| certified | 102 | 102 |
+| neos-911970 bound | 54.700 | 54.725 |
+
+No other row moved beyond run-to-run spread. Applying the same reductions in
+strong-branching children (`DISCOPT_HIGHS_SYM_SB_CHILDREN`, HiGHS's `strongBranch`)
+was neutral on neos-911970 and obra, and stays OFF with its audit row.
