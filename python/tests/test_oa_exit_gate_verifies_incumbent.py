@@ -91,6 +91,10 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # (row 5 violated by 2.7e-6 / 1.8e-6). The control therefore also runs the previous
 # engine. That switch is read once per process, so the control's arms run in a child
 # process with both variables set (`_control`), never by `monkeypatch.setenv`.
+#
+# Re-measured at the `DISCOPT_HIGHS_BASIS_FIT_MOVE` graduation (2026-12-06): with it
+# on, budgets 4 and 5 hand the gate no rejected point (the start basis, hence the
+# masters' vertices, change); `=0` reproduces them. The control pins it off too.
 _BUDGET = 6
 _CONTROL_BUDGETS = (4, 5)
 _TL = 300.0  # deliberately non-binding; see above
@@ -199,7 +203,12 @@ def _control(budget):
     import subprocess
     import sys
 
-    env = dict(os.environ, DISCOPT_MILP_PRESOLVE="0", DISCOPT_HIGHS_CONFIG="0")
+    env = dict(
+        os.environ,
+        DISCOPT_MILP_PRESOLVE="0",
+        DISCOPT_HIGHS_CONFIG="0",
+        DISCOPT_HIGHS_BASIS_FIT_MOVE="0",
+    )
     p = subprocess.run(
         [sys.executable, "-c", _CONTROL_SCRIPT, _NL, str(budget), str(_TL)],
         capture_output=True,

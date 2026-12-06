@@ -2856,3 +2856,16 @@ In addition, gsvm2rl3 is a regression of ours, not a missing component. It certi
 3/3 at `a769233`, and on the current head `DISCOPT_MILP_PRESOLVE_SCALE_MIP=0` certifies
 it in 5.2 s and 233 nodes (default: 0.497 / 0.223 at 20 s). The flag's graduation panel
 did not include this row.
+
+**`DISCOPT_HIGHS_BASIS_FIT_MOVE` graduates.** MIPLIB-38 panel (R arm, 3 rounds, 20 s),
+flag on against the then default:
+
+| measure | before | after |
+|---|---|---|
+| `incorrect_count` | - | 0 |
+| certified | 102 | 105 |
+| neos-911970 | 0/3 | 3/3, 10.1 s |
+| summed median wall | 211 s | 209 s |
+
+No row lost a certification. Three certified rows run slower: blend2, iskar and
+enlight_hard.

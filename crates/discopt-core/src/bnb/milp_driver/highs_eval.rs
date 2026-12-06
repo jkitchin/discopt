@@ -498,10 +498,12 @@ const FIT_DUAL_TOL: f64 = 1e-7;
 /// tolerance; a column fixed in the basis's own box starts at lower) instead of the raw
 /// sign of a recomputed reduced cost, which roundoff decides for degenerate columns.
 /// Changes the start basis, hence the pivot path and the vertex reached, never an LP's
-/// optimum. Default OFF until its panel; `=1` turns it on.
+/// optimum. Default ON since 2026-12-06 (`=0` restores the sign rule): MIPLIB-38 panel,
+/// R arm, 3 rounds, 20 s, cert-clean, certified 102 -> 105 (neos-911970 0/3 -> 3/3 in
+/// 10.1 s), summed median wall 211 -> 209 s.
 pub(super) fn basis_fit_move_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_BASIS_FIT_MOVE") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
