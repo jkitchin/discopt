@@ -2385,8 +2385,15 @@ which every rule before this one kept. Projecting a column out widens the row's 
 the intersection put the projected column's row back on the other columns. The brute-force
 test checked `presolve_impl` alone and never the rebuild, so it could not see it. Fix:
 `Presolved::row_rewritten` marks rows a rule rewrote past their shift (this projection,
-coefficient strengthening, clique extensions), and the rebuild takes their reduced range as
-is. Regression test `zero_cost_singleton_rows_keep_the_driver_optimum` (600 driver solves
+coefficient strengthening, clique extensions), and the rebuild takes a side of such a row as
+is when it moved past the original slack's bound by more than the 1e-9 rounding allowance;
+every other side keeps the old intersection, which then only undoes that allowance. On the
+default path (both flags off, clique extensions on) this changes the rebuild on 2 of 110
+parsed instances of the 120-instance population (counter `MilpPresolveRewrittenRowKept`,
+5 s solves): ns2071214 (1 row) and gmu-35-40 (5 rows over its presolve calls), both sound
+before and after (gmu-35-40 bound -2,406,885 vs -2,406,889 in the earlier B2 arm, optimum
+-2,406,733). A first version that skipped the intersection on every rewritten row changed
+20 instances, nearly all by the 1e-9 allowance alone, and was replaced. Regression test `zero_cost_singleton_rows_keep_the_driver_optimum` (600 driver solves
 with ranged rows, 335 certified optima, 278 with the rule firing) fails without the fix
 (`optimum changed: 3 vs -3`). After it, all three instances are sound (bounds 0.0419,
 747,948 and 0.0 against optima 0.0483, 1,025,102 and -1.2e-7). The flag stays OFF until a

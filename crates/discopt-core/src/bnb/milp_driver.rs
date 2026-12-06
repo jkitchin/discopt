@@ -6004,33 +6004,52 @@ fn solve_presolved(
         // The range carries the rounding of the shifted right-hand side: widen it by a
         // relative 1e-9 so the rebuilt row is a relaxation of the reduced one, not a
         // hair tighter (as `domain_lp_box` does for activity-implied slack ranges).
+        let (sl0, su0) = (sl, su);
         sl -= 1e-9 * (1.0 + sl.abs());
         su += 1e-9 * (1.0 + su.abs());
         cols.push(vec![(r2, sigma)]);
         c2.push(0.0);
-        if p.row_rewritten[r2] {
-            // Presolve rewrote this row past its shift (`Presolved::row_rewritten`):
-            // the reduced range is the row; the original slack's bounds belong to the
-            // original coefficients.
-            let (ol, ou) = (fin(l[j]), fin(u[j]));
-            if (sl.is_finite() && ol > sl)
-                || (!sl.is_finite() && ol.is_finite())
-                || (su.is_finite() && ou < su)
-                || (!su.is_finite() && ou.is_finite())
-            {
-                rewritten_kept += 1;
-            }
-            l2.push(if sl.is_finite() { sl } else { -INF });
-            u2.push(if su.is_finite() { su } else { INF });
-            continue;
+        // A side of a row presolve rewrote past its shift (`Presolved::row_rewritten`)
+        // that moved past the original slack's bound (beyond the rounding allowance) is
+        // taken as is: that bound belongs to the original coefficients, and imposing it
+        // on the rewritten row cuts feasible points off. Every other side keeps the
+        // intersection, which then only undoes the widening above.
+        let (ol, ou) = (fin(l[j]), fin(u[j]));
+        let past = |reduced: f64, orig: f64, below: bool| {
+            orig.is_finite()
+                && (if below {
+                    reduced < orig - 1e-9 * (1.0 + orig.abs())
+                } else {
+                    reduced > orig + 1e-9 * (1.0 + orig.abs())
+                })
+        };
+        let (keep_lo, keep_hi) = if p.row_rewritten[r2] {
+            (past(sl0, ol, true), past(su0, ou, false))
+        } else {
+            (false, false)
+        };
+        if keep_lo || keep_hi {
+            rewritten_kept += 1;
         }
-        l2.push(if sl.is_finite() {
-            sl.max(fin(l[j]))
+        l2.push(if keep_lo {
+            if sl.is_finite() {
+                sl
+            } else {
+                -INF
+            }
+        } else if sl.is_finite() {
+            sl.max(ol)
         } else {
             l[j]
         });
-        u2.push(if su.is_finite() {
-            su.min(fin(u[j]))
+        u2.push(if keep_hi {
+            if su.is_finite() {
+                su
+            } else {
+                INF
+            }
+        } else if su.is_finite() {
+            su.min(ou)
         } else {
             u[j]
         });
