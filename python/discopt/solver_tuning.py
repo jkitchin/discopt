@@ -28,7 +28,7 @@ import math
 import os
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
-from typing import Optional
+from typing import Mapping, Optional, Union
 
 
 def _env_flag(name: str, *, default: bool) -> bool:
@@ -61,6 +61,43 @@ def _env_cut_inherit(name: str) -> Optional[bool]:
     if low in ("gated", "auto"):
         return None
     return raw != "0"
+
+
+#: The heuristics ``Model.solve(heuristics=...)`` switches (#2441 step 0). Each has a
+#: ``SolverTuning.heur_<key>`` field and a ``DISCOPT_HEUR_<KEY>`` env default.
+HEURISTIC_KEYS: tuple[str, ...] = (
+    "subnlp",
+    "fractional_diving",
+    "objective_diving",
+    "rins",
+    "rens",
+    "local_branching",
+    "feasibility_pump",
+    "integer_local_search",
+    "continuous_multistart",
+    "enumerate_binary_seeds",
+    "integer_box_search",
+    "one_hot_config",
+    "one_hot_swap",
+    "milp_feasibility_jump",
+    "milp_trivial",
+)
+_HEUR_MODES = ("auto", "on", "off")
+
+
+def _env_heur(name: str) -> str:
+    """``DISCOPT_HEUR_<NAME>`` as a heuristic mode (#2441): unset is ``"auto"``."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return "auto"
+    low = raw.strip().lower()
+    if low in ("0", "off", "false"):
+        return "off"
+    if low in ("1", "on", "true"):
+        return "on"
+    if low == "auto":
+        return "auto"
+    raise ValueError(f"{name}={raw!r}: expected 0/off, 1/on or auto")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1672,7 +1709,7 @@ class SolverTuning:
     presolve's median higher. Graduation panel on the fixed build (134 instances,
     30 s): 0 problem instances, 114 -> 114 certified, SGM wall 0.993, every changed
     uncertified bound higher ON (st_e35 50,783 -> 60,957, orth_d4m6_pl 0.098 ->
-    0.123). ``docs/dev/performance-plan.md`` section 125; audit row in
+    0.123). ``docs/dev/performance-plan.md`` section 126; audit row in
     ``docs/dev/flag-retirement-audit.md``.
     """
 
@@ -1691,7 +1728,7 @@ class SolverTuning:
 
     Bound-changing in the section 5 sense, and it removes feasible points by design
     (whole mirror images), so the cut-no-valid-point test is replaced by an orbit
-    test. Entry experiment (performance-plan section 130): a scan of the 69 MINLPLib
+    test. Entry experiment (performance-plan section 131): a scan of the 69 MINLPLib
     instances with a symmetric box finds verified generators on 12 of 61 kernel-routed
     ones (orth_d3m6, the knp kissing-number family, kall_ellipsoids, ex14_1_6,
     st_robot); at 30 s the knp bounds rise 17-24%, and orth_d3m6 reaches a positive
@@ -2529,7 +2566,74 @@ class SolverTuning:
     # ``discopt._relax.node_reduce`` module) is byte-identical to the shipped
     # default path (which never entered it).
 
+    # --- #2441 step 0: per-heuristic switches (``Model.solve(heuristics=...)``) ----
+    # Each is ``"auto"`` (the default schedule), ``"on"`` or ``"off"``, defaulting to
+    # ``DISCOPT_HEUR_<NAME>`` (unset: auto; ``0``/``off``: off; ``1``/``on``: on). These
+    # are opt-outs of shipped heuristics, not gates over solver math: a primal
+    # heuristic only ever offers a point to the verified incumbent gate. ``"on"`` is
+    # the same as ``"auto"`` for a heuristic in the default schedule; it exists so a
+    # default-off heuristic added later can be forced on with the same key.
+    heur_subnlp: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_SUBNLP"))
+    """Sub-NLP with the integers fixed at a rounded point: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_fractional_diving: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_FRACTIONAL_DIVING")
+    )
+    """NLP diving on the most fractional integer: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_objective_diving: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_OBJECTIVE_DIVING")
+    )
+    """NLP diving in objective-gradient order: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_rins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RINS"))
+    """RINS sub-NLP: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_rens: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RENS"))
+    """RENS sub-MINLP: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_local_branching: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCAL_BRANCHING")
+    )
+    """Local-branching sub-MINLP around the incumbent: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_feasibility_pump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_FEASIBILITY_PUMP")
+    )
+    """Round-and-fix ``feasibility_pump`` (#2441 item 3): ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_integer_local_search: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_INTEGER_LOCAL_SEARCH")
+    )
+    """Integer local search: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_continuous_multistart: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_CONTINUOUS_MULTISTART")
+    )
+    """Continuous multistart (also ``continuous_multistart``): ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_enumerate_binary_seeds: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_ENUMERATE_BINARY_SEEDS")
+    )
+    """Sub-NLP from enumerated binary seeds: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_integer_box_search: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_INTEGER_BOX_SEARCH")
+    )
+    """Integer box search / polish: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_one_hot_config: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_ONE_HOT_CONFIG")
+    )
+    """One-hot (GDP) configuration sub-NLP, dive, fallback: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_one_hot_swap: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_ONE_HOT_SWAP"))
+    """One-hot swap search: ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_milp_feasibility_jump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_MILP_FEASIBILITY_JUMP")
+    )
+    """Feasibility Jump on a pure MILP: ``"auto"``, ``"on"`` or ``"off"``. The Rust MILP
+    driver's pre-root run; on the HiGHS MILP route (the default engine) forwarded as
+    HiGHS's ``mip_heuristic_run_feasibility_jump``."""
+    heur_milp_trivial: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MILP_TRIVIAL"))
+    """The Rust MILP driver's HiGHS trivial points (pre-root): ``"auto"``, ``"on"`` or
+    ``"off"``. HiGHS has no option to disable its own, so ``"off"`` is refused
+    (``ValueError``) when the pure MILP runs on the HiGHS route (the default engine);
+    use ``DISCOPT_LP_ENGINE=rust`` to honour it."""
+
     def __post_init__(self) -> None:
+        for _hk in HEURISTIC_KEYS:
+            _hv = getattr(self, f"heur_{_hk}")
+            if _hv not in _HEUR_MODES:
+                raise ValueError(f"heur_{_hk} must be one of {_HEUR_MODES}, got {_hv!r}")
         if self.rlt_quad_max < 1:
             raise ValueError(f"rlt_quad_max must be >= 1, got {self.rlt_quad_max}")
         if self.distribute_affine_products_max < 0:
@@ -2570,6 +2674,44 @@ class SolverTuning:
             raise ValueError(
                 f"singular_tangent_kappa must be finite and > 0, got {self.singular_tangent_kappa}"
             )
+
+    def heuristic_mode(self, name: str) -> str:
+        """``"auto"``, ``"on"`` or ``"off"`` for heuristic ``name`` (#2441).
+
+        A name outside :data:`HEURISTIC_KEYS` (an attribution-only source such as
+        ``"tree"`` or ``"warm_start"``) is ``"auto"``: it has no switch.
+        """
+        if name not in HEURISTIC_KEYS:
+            return "auto"
+        return str(getattr(self, f"heur_{name}"))
+
+    def with_heuristics(self, heuristics: Mapping[str, Union[bool, str]]) -> SolverTuning:
+        """A copy with the ``Model.solve(heuristics=...)`` switches applied.
+
+        Keys are :data:`HEURISTIC_KEYS`; values ``True``/``"on"``, ``False``/``"off"``
+        or ``"auto"``. An unknown key or value raises ``ValueError``, naming the
+        valid ones, rather than being ignored.
+        """
+        if not isinstance(heuristics, Mapping):
+            raise TypeError(f"heuristics must be a dict, got {type(heuristics).__name__}")
+        changes = {}
+        for key, val in heuristics.items():
+            if key not in HEURISTIC_KEYS:
+                raise ValueError(
+                    f"unknown heuristic {key!r}; valid names: {', '.join(HEURISTIC_KEYS)}"
+                )
+            if val is True:
+                mode = "on"
+            elif val is False:
+                mode = "off"
+            elif isinstance(val, str) and val in _HEUR_MODES:
+                mode = val
+            else:
+                raise ValueError(
+                    f"heuristics[{key!r}] must be True, False or one of {_HEUR_MODES}, got {val!r}"
+                )
+            changes[f"heur_{key}"] = mode
+        return self.replace(**changes)
 
     def replace(self, **changes) -> SolverTuning:
         """Return a copy with ``changes`` applied (validated)."""

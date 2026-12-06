@@ -4,7 +4,7 @@ Captures the MAIN ``solve_spatial_tree_py`` call of a default solve of an
 ``.nl`` instance, then replays it twice to a fixed node budget: once as given
 and once after ``presolve_spec`` (propagation, doubleton aggregation and the
 #2430 compaction).  It prints node-LP time and pivots for each arm, which is
-the throughput measurement in performance-plan section 125.
+the throughput measurement in performance-plan section 126.
 
     python -u scripts/issue2430_kernel_presolve_replay.py orth_d3m6.nl \
         --capture-time 20 --nodes 1500

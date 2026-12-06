@@ -899,7 +899,7 @@ pub(crate) fn node_lp_dual_retry_enabled() -> bool {
 ///
 /// Panel (134 in-repo instances, 30 s, OFF vs ON): 0 problem instances, 114 -> 114
 /// certified, SGM wall 0.994; orth_d3m6_pl 0.021 -> 0.065 (599 -> 1,488 nodes), the
-/// other changed rows within run-to-run spread (performance-plan section 127).
+/// other changed rows within run-to-run spread (performance-plan section 128).
 ///
 /// Sound: NS is a valid bound for every `y`, and the repair only changes `y`.
 pub(crate) fn kernel_ns_repair_enabled() -> bool {

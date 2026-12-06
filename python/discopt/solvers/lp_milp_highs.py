@@ -1912,6 +1912,10 @@ def _new_highs(highspy, opts: list[tuple[str, Any]]):
     _set_options(h, highspy, [("output_flag", False), ("random_seed", 0)])
     # #1620: ``Model.solve(highs_options=...)``, checked by validate_user_options.
     _set_options(h, highspy, list(_USER_OPTIONS.get()))
+    # #2441: ``Model.solve(heuristics={"milp_feasibility_jump": ...})``.
+    from discopt._heuristic_ledger import highs_milp_heuristic_options
+
+    _set_options(h, highspy, highs_milp_heuristic_options())
     _set_options(h, highspy, opts)
     return h
 

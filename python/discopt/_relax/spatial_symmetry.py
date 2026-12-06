@@ -6,7 +6,7 @@ every feasible point has a mirror image of equal value, and the tree explores bo
 halves of each orbit. Kissing-number models (MINLPLib ``knp*``) and frames of unit
 vectors (``orth_d3m6``) carry several such flips that their symmetry-breaking rows do
 not remove; breaking them shrinks the tree by a large factor (performance-plan
-section 130).
+section 131).
 
 **Detection.** One sign bit per column, solved over GF(2):
 

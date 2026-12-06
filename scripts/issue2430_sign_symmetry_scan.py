@@ -1,6 +1,6 @@
 """#2430 generality gate: sign-flip (reflection) symmetries of native-kernel specs.
 
-Entry experiment for performance-plan section 130, Task 1: does a reflection symmetry
+Entry experiment for performance-plan section 131, Task 1: does a reflection symmetry
 with unbroken symmetric boxes occur in a class of kernel-admitted MINLPLib models, or
 only in ``orth_d3m6``? Usage::
 

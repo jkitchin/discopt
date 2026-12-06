@@ -59,7 +59,7 @@ performance-plan section 119.
    space: the kept columns are renumbered in order (originals stay below the new
    ``n_orig``). The #2168 version kept them at box ``[0, 0]``, so the node LP still
    carried them; on orth_d3m6 324 of 489 columns were such dead weight, and dropping
-   them is what turns the reductions into faster pivots (performance-plan section 125).
+   them is what turns the reductions into faster pivots (performance-plan section 126).
    A fixed column with a nonzero objective coefficient is kept, so the kernel's
    internal objective ``c'x`` stays the caller's, with no offset to carry.
 

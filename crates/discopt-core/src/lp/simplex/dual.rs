@@ -473,7 +473,7 @@ pub fn milp_lp_members(s: &mut SimplexOptions) {
 /// orth_d4m6_pl (3,000 nodes) 20.0 -> 17.1 s. Verdict-neutral by construction (the
 /// answer is always the true-cost clean-up), but the optimal vertex the tree branches
 /// on can differ, so it is gated. Held OFF: its panel is cert-clean but loses on the orth
-/// class through numerical trouble on the perturbed path (performance-plan section 126).
+/// class through numerical trouble on the perturbed path (performance-plan section 127).
 pub fn kernel_perturb_first_default() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_PERTURB_FIRST") {
@@ -503,7 +503,7 @@ pub fn kernel_perturb_first_default() -> bool {
 /// the tree path differs. Panel (134 instances, 30 s): cert-clean, 114 -> 114, SGM
 /// wall 0.985; the cost is ex1233, about 1% lower bound at 30-50 s from unit weights'
 /// ill-conditioned row choices (pivot-trouble refactors 33 -> 779). Performance-plan
-/// section 128.
+/// section 129.
 pub fn kernel_dse_exact_start() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let devex_warm = *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_DEVEX_WARM") {
