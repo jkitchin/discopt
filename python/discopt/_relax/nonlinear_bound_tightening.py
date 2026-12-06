@@ -3341,7 +3341,9 @@ class _LpRowsForSign:
     def range(self, coeffs: dict, const: float, lb: np.ndarray, ub: np.ndarray):
         """``(lo, hi)`` of ``coeffs . x + const`` over the rows and box, widened
         outward by ``_LP_SIGN_MARGIN``; ``None`` when no finite side is shown."""
-        if self.rows is None:
+        if self.rows is None or not self.rows.has_rows:
+            # #2431: with no linear rows the LP is the box, whose interval the
+            # caller already has and found straddling 0.
             return None
         self.rows.lb = np.asarray(lb, dtype=np.float64)
         self.rows.ub = np.asarray(ub, dtype=np.float64)
