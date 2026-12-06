@@ -76,6 +76,12 @@ def _solve_and_capture(m, caplog):
 @pytest.mark.parametrize("kind", ["recip", "ratio", "recip_max", "excluded_by_constraint"])
 def test_pole_solve_is_uncertified_and_names_the_pole(kind, caplog, monkeypatch):
     # The default exit (``DISCOPT_POLE_BRANCHING`` was retired, #1493).
+    # Trivial points off (#2436): on ``excluded_by_constraint`` the lower-bound point
+    # x = -5 is feasible, its cutoff 1/x <= -0.2 confines x to [-5, -1], and the solve
+    # then certifies the true optimum -1 with the pole excluded. That certificate is
+    # sound and pinned by test_1493_pole_branching's incumbent-cutoff test; this test
+    # is about the exit when nothing excludes the pole.
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
     m, x = _one_var()
     if kind == "recip":
         m.minimize(1 / x)

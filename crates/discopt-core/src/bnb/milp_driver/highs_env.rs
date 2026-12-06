@@ -213,6 +213,8 @@ pub(super) enum Stop {
     Leaves,
     /// `MilpOptions::max_work` work units.
     Work,
+    /// #2432: the lazy-constraint separator failed.
+    HookFailed,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
@@ -234,17 +236,17 @@ pub(super) enum Stop {
 /// separation rounds at the first root's (`maxSepaRounds`). Not ported: the root
 /// basis. Bound-changing. **ON** by default since its panel (2026-12-06, MIPLIB-38, R
 /// arm, 3 rounds, 20 s: certified 105 -> 114, `incorrect_count=0`; plan §8.46);
-/// `=0` opts out. Garbage refused.
+/// `=0` opts out. Garbage refused. Read on every call (once per search), not cached,
+/// so a test that pins it in-process is not overridden by an earlier read.
 pub(super) fn restart_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RESTART") {
+    match std::env::var("DISCOPT_HIGHS_RESTART") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
             other => panic!("DISCOPT_HIGHS_RESTART={other:?} is not recognized"),
         },
-    })
+    }
 }
 
 /// What the restarting driver tells the search: the structural count of the model it
@@ -427,6 +429,12 @@ pub(super) struct Outcome {
     /// `DISCOPT_MILP_CONFLICT`: (conflict cuts `generateConflict` added to the cut
     /// pool, pool cuts the search's domains propagate).
     pub conflict_cuts: (u64, u64),
+    /// #2432: lazy separator calls in the search, and node re-solves after a veto.
+    pub lazy_calls: usize,
+    pub lazy_reevals: usize,
+    /// #2432: fractional-node separator calls, and the rows they added to the LP.
+    pub node_calls: usize,
+    pub node_cuts_added: usize,
 }
 
 /// The relative and absolute gap test the driver uses (`gap_closed`).
@@ -1433,6 +1441,12 @@ fn highs_age_rows(
 /// New cut rows one node's separation may add.
 const SEARCH_CUTS_PER_NODE: usize = 20;
 
+/// #2432: re-solves of one node evaluation after its integral point was vetoed (each
+/// adds the separator's new rows); past it the node is branched on its point, as the
+/// batched search does past `LAZY_REQUEUE_CAP`, but without dropping the certificate:
+/// branching an open node is sound.
+const LAZY_REEVAL_CAP: usize = 50;
+
 /// The search's own copy of the working LP once it carries cut rows (step 2.1): the
 /// driver's root working LP plus managed cut rows `a·x - s = rhs`, `s >= 0`. Every
 /// cut row's coefficients are over the base columns (the driver's working columns):
@@ -1652,6 +1666,16 @@ pub(super) struct HighsEnv<'a, 'b> {
     /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL` (top-level search
     /// only).
     shadow: Option<SymShadow>,
+    /// #2432: signatures of the search-LP rows the lazy separator returned. They stay
+    /// in the LP for good (exempt from ageing deletion and from the cut-row budget):
+    /// dropping one would readmit the point it cut off, which the separator has
+    /// already answered once and the search would then re-solve forever.
+    lazy_rows: std::collections::HashSet<Vec<(u32, i64)>>,
+    /// Node re-solves after a vetoed integral point.
+    lazy_reevals: usize,
+    /// Fractional-node separator calls and the rows they added (`MilpNodeHook`).
+    node_calls: usize,
+    node_cuts_added: usize,
 }
 
 /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL`: the model's verified
@@ -1890,7 +1914,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let base = self.ctx;
         let n0 = base.n_w;
         let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let room = search_cut_cap(base.m_w).saturating_sub(lp.rows.len());
+        let room = search_cut_cap(base.m_w)
+            .saturating_sub(lp.rows.len().saturating_sub(self.lazy_rows.len()));
         let mut add: Vec<GomoryCut> = Vec::new();
         let mut released: Vec<i32> = Vec::new();
         let mut refused: Vec<i32> = Vec::new();
@@ -1929,9 +1954,16 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 hs.lp_cut_removed(id);
             }
         }
+        self.push_rows(add);
+    }
+
+    /// Append `add` (over the base columns, none in the LP yet) as cut rows.
+    fn push_rows(&mut self, add: Vec<GomoryCut>) {
         if add.is_empty() {
             return;
         }
+        let base = self.ctx;
+        let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
         let (m0, n0w) = (lp.m, lp.n);
         let (csc, m, n) = augment_csc_with_cuts(
             &lp.csc,
@@ -1970,6 +2002,94 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             d.resize(n, 0.0);
         }
         self.clear_lp_caches();
+    }
+
+    /// #2432: append the rows the lazy separator returned since the last call, for
+    /// good. A lazy row is over the structural columns (`coeffs . x >= rhs`), so it is
+    /// already a base-column row; one the LP carries as an ordinary cut row is only
+    /// marked permanent. How many rows were appended.
+    fn flush_lazy_rows(&mut self) -> usize {
+        let cuts = std::mem::take(&mut self.eval.lazy_pending);
+        if cuts.is_empty() {
+            return 0;
+        }
+        let n0 = self.ctx.n_w;
+        let mut add: Vec<GomoryCut> = Vec::new();
+        for mut cut in cuts {
+            debug_assert!(cut.coeffs.len() <= self.ctx.ns);
+            cut.coeffs.resize(n0, 0.0);
+            let sig = cut_signature(&cut);
+            self.lazy_rows.insert(sig.clone());
+            if self.in_lp.insert(sig) {
+                add.push(cut);
+            }
+        }
+        let k = add.len();
+        self.push_rows(add);
+        k
+    }
+
+    /// An integer-feasible point from a heuristic: [`Self::accept`] once the lazy
+    /// separator (#2432), if any, accepts it.
+    fn accept_checked(&mut self, x: Vec<f64>, v: f64) {
+        if let Some(h) = self.ctx.lazy {
+            if !self.eval.lazy_accepts(self.ctx, h, &x) {
+                self.sync();
+                self.note_lazy_failed();
+                return;
+            }
+        }
+        self.accept(x, v);
+    }
+
+    /// One round of the fractional-node separator at `node` (just evaluated to `r`, at
+    /// its `round`-th round): whether it added rows to the LP (the node must then be
+    /// re-solved). See [`Self::evaluate`].
+    fn node_hook_round(&mut self, node: &NodeData, r: SearchResult, round: usize) -> bool {
+        let Some(h) = self.ctx.node_hook else {
+            return false;
+        };
+        let opts = self.ctx.opts;
+        if r != SearchResult::Open
+            || round >= opts.node_hook_rounds
+            || self.node_cuts_added >= opts.node_hook_cut_cap
+            || self.best.as_ref().is_some_and(|b| node.lower_bound >= b.1)
+        {
+            return false;
+        }
+        let ns = self.ctx.ns;
+        let Some(x) = self.eval.point.as_ref().filter(|x| x.len() >= ns) else {
+            return false;
+        };
+        let fractional = (0..ns).any(|j| self.ctx.is_int[j] && (x[j] - x[j].round()).abs() > 1e-6);
+        if !fractional {
+            return false;
+        }
+        self.node_calls += 1;
+        match h.separate_node(&x[..ns]) {
+            MilpNodeVerdict::None => false,
+            MilpNodeVerdict::Cuts(cuts) => {
+                let room = opts.node_hook_cut_cap - self.node_cuts_added;
+                let staged = self.eval.stage_lazy(cuts.into_iter().take(room).collect());
+                if staged == 0 {
+                    return false;
+                }
+                let added = self.flush_lazy_rows();
+                self.node_cuts_added += added;
+                added > 0
+            }
+            MilpNodeVerdict::Failed => {
+                self.eval.lazy_failed = true;
+                false
+            }
+        }
+    }
+
+    /// A failed separator stops the search, uncertified (CLAUDE.md §7).
+    fn note_lazy_failed(&mut self) {
+        if self.eval.lazy_failed && self.stop.is_none() {
+            self.stop = Some(Stop::HookFailed);
+        }
     }
 
     /// `HighsSeparation::separate` at a node (`DISCOPT_HIGHS_SEARCH_SEPA`): rounds of
@@ -2198,7 +2318,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         };
         let (mut gone, mut kept): (Vec<CutLpRow>, Vec<CutLpRow>) =
             lp.rows.drain(..).partition(|r| {
-                r.age > limit && basis.col_status.get(r.col).is_some_and(|&s| s == BASIC)
+                r.age > limit
+                    && basis.col_status.get(r.col).is_some_and(|&s| s == BASIC)
+                    && (self.lazy_rows.is_empty()
+                        || !self.lazy_rows.contains(&cut_signature(&r.cut)))
             });
         if gone.is_empty() {
             lp.rows = kept;
@@ -2416,6 +2539,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     }
 
     fn check_limits(&mut self) -> bool {
+        // #2432: a lazy separator that failed anywhere (node, branching, heuristic).
+        self.note_lazy_failed();
         if self.stop.is_some() {
             return true;
         }
@@ -2782,19 +2907,29 @@ impl SearchEnv for HighsEnv<'_, '_> {
             o
         });
         #[cfg(test)]
-        let ctx = make_ctx(
-            self.ctx,
-            &self.lp,
-            if stalled.is_some() {
-                &stalled
-            } else {
-                &self.node_simplex
-            },
-        );
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(
+                    self.ctx,
+                    &self.lp,
+                    if stalled.is_some() {
+                        &stalled
+                    } else {
+                        &self.node_simplex
+                    },
+                )
+            };
+        }
         #[cfg(not(test))]
-        let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
-        #[cfg(test)]
-        NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(self.ctx, &self.lp, &self.node_simplex)
+            };
+        }
+        // #2432: rows the lazy separator returned since the last evaluation (a vetoed
+        // strong-branching child or heuristic point) join the LP first.
+        self.flush_lazy_rows();
+        self.eval.lazy_vetoed = false;
         let ns = self.ctx.ns;
         let ref_in = self.refp.as_ref().map(|rc| {
             rc.contains(
@@ -2809,21 +2944,61 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
         // instead of the basis the LP last ended on, which belongs to another subtree.
         if node_basis_enabled() && node.ident.parent != self.last_eval {
+            let n_w = node_ctx!().n_w;
             if let Some((b, d)) = node.ident.parent.and_then(|p| self.node_bases.get(&p)) {
-                if b.col_status.len() <= ctx.n_w {
-                    self.eval.basis = Some(super::extend_basis(b.clone(), ctx.n_w));
+                if b.col_status.len() <= n_w {
+                    self.eval.basis = Some(super::extend_basis(b.clone(), n_w));
                     self.eval.basis_d = d.as_ref().map(|d| {
                         let mut d = d.clone();
-                        d.resize(ctx.n_w, 0.0);
+                        d.resize(n_w, 0.0);
                         d
                     });
                     crate::profile::incr(crate::profile::Ctr::HighsNodeBasisRecovered);
                 }
             }
         }
-        let r = self
-            .eval
-            .evaluate(&ctx, node, parent, &mut self.pc, false, limit);
+        let mut r = {
+            let ctx = node_ctx!();
+            #[cfg(test)]
+            NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
+            self.eval
+                .evaluate(&ctx, node, parent, &mut self.pc, false, limit)
+        };
+        // #2432: the separator vetoed the node's own integral point. Its rows join the
+        // LP for good and the node is solved again (on the same box, so the bound it
+        // already has stays valid; no pseudocost observation is taken twice), while
+        // that adds rows. A point the rows do not move leaves the node open on it, and
+        // branching splits it.
+        //
+        // The fractional-node separator (`MilpNodeHook`) runs here too, on the batched
+        // search's terms: at an open node with a fractional point that the incumbent
+        // does not already prune, up to `node_hook_rounds` rounds per node evaluation
+        // and `node_hook_cut_cap` rows per solve; its rows (globally valid by the
+        // hook's contract) join the LP for good and the node is re-solved.
+        let mut reevals = 0usize;
+        let mut node_rounds = 0usize;
+        loop {
+            if self.eval.lazy_failed {
+                break;
+            }
+            if std::mem::take(&mut self.eval.lazy_vetoed) {
+                if reevals >= LAZY_REEVAL_CAP || self.flush_lazy_rows() == 0 {
+                    break;
+                }
+                reevals += 1;
+                self.lazy_reevals += 1;
+            } else if !self.node_hook_round(node, r, node_rounds) {
+                break;
+            } else {
+                node_rounds += 1;
+            }
+            let ctx = node_ctx!();
+            r = self
+                .eval
+                .evaluate(&ctx, node, None, &mut self.pc, false, limit);
+        }
+        self.eval.lazy_vetoed = false;
+        self.note_lazy_failed();
         if !in_sub_mip() {
             // Node-LP iterations split by whether the LP started from this node's
             // parent's basis (the previous evaluation was the parent: a plunge) or
@@ -2840,6 +3015,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             }
         }
         self.last_eval = Some(node.ident.id);
+        let ctx = node_ctx!();
         self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
         if node_basis_enabled() && self.dual_fresh {
             // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
@@ -3440,7 +3616,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             ctx.obj_const,
         ) {
             self.heuristic_hits += 1;
-            self.accept(cand, v);
+            self.accept_checked(cand, v);
         }
         // RENS / RINS (HiGHS's `runHeuristics`: RENS without an incumbent, RINS
         // with one), on the driver's schedule.
@@ -3457,7 +3633,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.nodes += super::take_sub_node_charge_here();
             if let Some((cand, v)) = found {
                 self.sub_mip_hits += 1;
-                self.accept(cand, v);
+                self.accept_checked(cand, v);
             }
         }
     }
@@ -3480,7 +3656,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
                     self.stall_redive_done = true;
                     if let Some(sm) = self.sub_mip.as_mut() {
                         if let Some((cand, v)) = sm(HeurCall::StallRedive { inc: (&bx, bv) }) {
-                            self.accept(cand, v);
+                            self.accept_checked(cand, v);
                         }
                     }
                 }
@@ -3615,6 +3791,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                     }
                 })
             },
+            lazy_rows: std::collections::HashSet::new(),
+            lazy_reevals: 0,
+            node_calls: 0,
+            node_cuts_added: 0,
         })
     }
 
@@ -4161,6 +4341,7 @@ pub(super) fn run<'a>(
         Option<crate::lp::highs_cutgen::probing::RootProbed>,
     )>,
     mut hsep: Option<&'a mut crate::lp::highs_cutgen::bridge::RootSeparation>,
+    lazy_rows: Vec<GomoryCut>,
 ) -> Option<Outcome> {
     #[cfg(test)]
     RUNS.with(|r| r.set(r.get() + 1));
@@ -4283,6 +4464,12 @@ pub(super) fn run<'a>(
         env.enable_conflicts();
     }
     env.seed_pool(seed_pool);
+    // #2432: the rows the separator returned before the search start in its LP.
+    if !lazy_rows.is_empty() {
+        debug_assert!(ctx.lazy.is_some());
+        env.eval.stage_lazy(lazy_rows);
+        env.flush_lazy_rows();
+    }
     let root_id = env.dbg.as_ref().map_or(0, |d| d.root_id);
     if let Some(d) = env.dbg.as_mut() {
         d.bound = root_bound;
@@ -4455,6 +4642,10 @@ pub(super) fn run<'a>(
             .conf
             .as_ref()
             .map_or((0, 0), |c| (c.conflict_cuts, c.pool_cuts)),
+        lazy_calls: env.eval.lazy_calls,
+        lazy_reevals: env.lazy_reevals,
+        node_calls: env.node_calls,
+        node_cuts_added: env.node_cuts_added,
     })
 }
 

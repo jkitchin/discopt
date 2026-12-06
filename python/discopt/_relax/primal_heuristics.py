@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
 
 import numpy as np
 
+from discopt._heuristic_ledger import attributed
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
+from discopt.constants import DEFAULT_VARIABLE_BOUND
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # #75: annotation only. ``cached_evaluator`` above is now the backend
@@ -69,6 +71,11 @@ def _stops_at_solve_deadline(fn: _F) -> _F:
             return fn(*args, **kwargs)
 
     return cast(_F, wrapper)
+
+
+def _diving_key(args: tuple, kwargs: dict) -> str:
+    """Ledger key of a :func:`diving` call: ``fractional_diving`` or ``objective_diving``."""
+    return f"{kwargs.get('mode', 'fractional')}_diving"
 
 
 def _now() -> float:
@@ -467,6 +474,56 @@ class MultiStartNLP:
         return result
 
 
+def trivial_primal_enabled() -> bool:
+    """``DISCOPT_TRIVIAL_PRIMAL`` gate (#2436), read at call time. Default ON; ``=0``
+    opts out. See :func:`trivial_points`."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL", "1").strip() != "0"
+
+
+def trivial_points(
+    lb: np.ndarray, ub: np.ndarray, int_mask: Optional[np.ndarray] = None
+) -> list[np.ndarray]:
+    """Candidate points that cost nothing to try (#2436): zero, the lower bounds and
+    the upper bounds, each clipped to the box ``[lb, ub]``.
+
+    This is the point set of SCIP's ``trivial`` heuristic without its lock points
+    (:cite:t:`Achterberg2007`): on the 43 integer instances of #2436 where discopt found
+    no point in 30 s, ``trivial`` was SCIP's first finder on 4 (``autocorr_bern*``), all
+    with the zero point, and the zero/lower/upper probe on all 43 passed only those 4.
+
+    Per coordinate: zero is clipped to the box; an infinite lower (upper) bound falls
+    back to the finite other bound, else zero, as SCIP does; a bound at or beyond
+    ``DEFAULT_VARIABLE_BOUND`` counts as infinite. Integer coordinates are
+    rounded into ``[ceil(lb), floor(ub)]``. Duplicates are dropped, so a nonnegative box
+    yields zero and the lower-bound point once. These are only CANDIDATES: every caller
+    verifies a point against the model before it may become an incumbent.
+    """
+    lb = np.asarray(lb, dtype=np.float64).ravel()
+    ub = np.asarray(ub, dtype=np.float64).ravel()
+    # The default box ``DEFAULT_VARIABLE_BOUND = 9.999e19`` (and the LP layer's 1e20
+    # sentinel) means "no bound": a point on it is not a candidate (#1678's
+    # ``max_free`` put ``x = 9.999e19`` on the corner and the false-primal guard
+    # withheld it as an error).
+    fin_lb = np.isfinite(lb) & (lb > -DEFAULT_VARIABLE_BOUND)
+    fin_ub = np.isfinite(ub) & (ub < DEFAULT_VARIABLE_BOUND)
+    zero = np.zeros_like(lb)
+    lo = np.where(fin_lb, lb, np.where(fin_ub, ub, 0.0))
+    hi = np.where(fin_ub, ub, np.where(fin_lb, lb, 0.0))
+    out: list[np.ndarray] = []
+    for p in (zero, lo, hi):
+        x = np.where(fin_lb, np.maximum(p, lb), p)
+        x = np.where(fin_ub, np.minimum(x, ub), x)
+        if int_mask is not None and int_mask.shape == x.shape and int_mask.any():
+            xi = np.round(x[int_mask])
+            ilo = np.where(fin_lb[int_mask], np.ceil(lb[int_mask] - 1e-9), -np.inf)
+            ihi = np.where(fin_ub[int_mask], np.floor(ub[int_mask] + 1e-9), np.inf)
+            x[int_mask] = np.minimum(np.maximum(xi, ilo), ihi)
+        if not any(np.array_equal(x, q) for q in out):
+            out.append(x)
+    return out
+
+
+@attributed("feasibility_pump")
 @_stops_at_solve_deadline
 def feasibility_pump(
     model: Model,
@@ -1733,6 +1790,7 @@ def _subnlp_start(
     return x0 + 0.0
 
 
+@attributed("subnlp")
 @_stops_at_solve_deadline
 def subnlp(
     model: Model,
@@ -1934,6 +1992,7 @@ def subnlp(
     return x_out, obj
 
 
+@attributed("continuous_multistart")
 @_stops_at_solve_deadline
 def continuous_multistart(
     model: Model,
@@ -2059,6 +2118,7 @@ def continuous_multistart(
     return best_x, best_obj
 
 
+@attributed("integer_local_search")
 @_stops_at_solve_deadline
 def integer_local_search(
     model: Model,
@@ -2570,6 +2630,7 @@ def _box_cells_by_distance(
     return [tuple(row) for row in grid[order].tolist()]
 
 
+@attributed("integer_box_search")
 @_stops_at_solve_deadline
 def integer_box_search(
     model: Model,
@@ -2817,6 +2878,7 @@ def integer_box_search(
     return best
 
 
+@attributed("enumerate_binary_seeds", declined=list)
 @_stops_at_solve_deadline
 def enumerate_binary_seeds_subnlp(
     model: Model,
@@ -3196,6 +3258,7 @@ def _one_hot_feasibility_samples(
     return results
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_feasibility_fallback(
     model: Model,
@@ -3270,6 +3333,7 @@ def one_hot_config_feasibility_fallback(
     )
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_subnlp(
     model: Model,
@@ -3658,6 +3722,7 @@ def one_hot_config_subnlp(
     return results
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_dive(
     model: Model,
@@ -4040,6 +4105,7 @@ def _finalize_candidate(
     return x_out, obj
 
 
+@attributed(_diving_key)
 @_stops_at_solve_deadline
 def diving(
     model: Model,
@@ -4169,6 +4235,7 @@ def objective_diving(
     return diving(model, x_relax, mode="objective", **kwargs)
 
 
+@attributed("rins")
 @_stops_at_solve_deadline
 def rins(
     model: Model,
@@ -4251,6 +4318,7 @@ def _restrict_slot(v: object, local: int, lo: float, hi: float) -> None:
     v.ub = new_ub  # type: ignore[attr-defined]
 
 
+@attributed("rens")
 @_stops_at_solve_deadline
 def rens(
     model: Model,
@@ -4456,6 +4524,7 @@ _SWAP_BUDGET_RATIO = 0.2  # 1 s / 5 s
 _LB_SUBMIP_MIN_BUDGET_S = 2.5
 
 
+@attributed("local_branching")
 @_stops_at_solve_deadline
 def local_branching(
     model: Model,
@@ -4988,6 +5057,7 @@ def _detect_one_hot_groups(model: Model, binary_mask: np.ndarray, n_vars: int) -
     return groups
 
 
+@attributed("one_hot_swap")
 @_stops_at_solve_deadline
 def one_hot_swap_search(
     model: Model,

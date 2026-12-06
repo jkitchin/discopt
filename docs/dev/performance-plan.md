@@ -17237,3 +17237,669 @@ HiGHS did. The first version without that check made the Rust simplex exit `ERRO
 Remaining `linprog` sites: the two in `_relax/mccormick_subgradient.py`, which are off
 this path. A tighter `safe_range` on a non-optimal LP (fall through to the `y = 0` box
 bound instead of no claim) is bound-changing and was left out.
+
+## 124. #2432: no incumbent on 27 MINLPLib instances; the in-house LP/NLP-BB master never reaches an integral node; a master-point primal phase (2026-12-05)
+
+#2432 listed 27 instances where discopt searches for 30 s (127 to 51,326 nodes) and
+returns no point, while SCIP finds one on each, mostly inside its tree. 20 are convex
+big-M layout models (`fo*`, `o7*`, `m7*`, `no7*`). Measured on `c16b234`, Linux, 4
+cores, `time_limit=30`, single solve per process.
+
+**Where the 30 s goes.** On the 20 layout instances the convex-MINLP route
+(`mip-nlp/lp_nlp_bb`, in-house `simplex` master) runs 15 s, then falls back to NLP-BB
+for the other 15 s. Both halves find nothing, for the same reason.
+
+- *The lazy master never calls its separator.* Counting `lazy_callback` calls on
+  `o7_ar5_1` (direct `solve_lp_nlp_bb`, 15 s): 13,379 master nodes, **0** lazy calls,
+  187 fractional-node calls. With a lazy hook the Rust driver is held on its *batched*
+  search (`highs_route` requires `lazy.is_none()`), which on these masters never
+  reaches an integral LP point. The same initial master of `fo7` (114 columns, 225
+  rows, 42 binaries), solved as a plain MILP for 20 s: HiGHS 19.37, the Rust
+  HiGHS-design search 23.51, the batched search (`DISCOPT_HIGHS_MIP_SEARCH=0`)
+  **no point** in 8,874 nodes, batched plus plunging (`DISCOPT_HIGHS_DIVE=1`) 26.47.
+- *NLP-BB advances one level per batch.* Recording the fixed-integer count of every
+  exported node and the fractional count of every imported one on `fo7`
+  (`DISCOPT_CONVEX_MINLP_ROUTE=0`, `strategy="depth_first"`, 20 s): 383 node NLPs,
+  deepest node 26 of 42 binaries fixed, **every** node relaxation at least 14
+  fractional, 0 integral. With `batch_size=16` each batch holds 16 siblings at the
+  same depth, so even depth-first gains one level per batch.
+
+**Falsified (recorded so they are not re-tried).**
+
+- *H2, node selection in NLP-BB.* `best_first` / `depth_first` / `best_estimate` at
+  `batch_size=16`, NLP-BB only, 30 s: 0/7, 0/7, 0/7 on the first seven layout
+  instances (run stopped there; the mechanism above explains it). `depth_first` at
+  `batch_size=1` takes the serial node path, ~10x slower per node: 97 nodes on `fo7`
+  in 30 s, no point.
+- *H1, in-tree diving.* A `node_callback` running `fractional_diving` from the best
+  batch node every 50 nodes, and a variant with one-level backtracking: no point on
+  `fo7` (10 dives, 319 sub-NLPs, 15 backtracks). The failing sub-NLPs are genuine
+  local infeasibility (Ipopt code 2, 8/8 sampled), not solver failures: on these
+  layout models most roundings of the disjunction binaries are infeasible, and a
+  one-path dive dead-ends.
+- *Plunging in the lazy master.* `DISCOPT_HIGHS_DIVE=1` on the default route: 4/27
+  (`fo7_ar25_1`, `m7_ar2_1`, `m7_ar4_1`, `o7_ar5_1`). `DISCOPT_MILP_DIVE_STRIDE=10`:
+  0/2 on `fo7`, `o7_ar5_1`. `init_strategy="fp"` (the route's MILP-projection pump):
+  no point on `fo7` in 15 s.
+
+**Entry experiment for what shipped.** Dump the route's initial master, solve it as a
+plain MILP (2 s rounds), fix the integers of its point, solve the NLP, and on failure
+add a no-good and repeat: a verified point on **16/20** layout instances within 15 s
+(kill criterion: fewer than 5). The two `fo9` misses are masters that return no point
+in a round.
+
+**What shipped: `DISCOPT_LP_NLP_BB_MASTER_PRIMAL`** (`solvers/oa.py`,
+`_run_master_point_primal`, `_merge_master_runs`; graduated on introduction, see the
+audit row). When the in-house lazy tree has processed 1,000 nodes with no incumbent
+(read at the driver's check-in, which now carries `nodes`), the route stops it, solves
+a private copy of the master as a plain MILP under a 1,000-node budget (doubled after a
+round with no point), passes its point to the route's **own** `lazy_callback` (fixed
+NLP, verified `accept_incumbent`, only the rows the single tree would add at that
+point), adds those rows and a private no-good over the binary columns to the copy, and
+repeats for up to 12 rounds or 40% of the route's `time_limit`. A fresh tree then
+searches the rest of the budget with the incumbent as `mip_start`; the larger of the
+two trees' valid bounds is reported (clamped to the second tree's incumbent). A node
+budget, not a wall cap, so which points the phase proposes does not depend on machine
+speed. The trigger fires only within the first 25% of the route's `time_limit`
+(`_MASTER_PRIMAL_TRIGGER_LATEST_SHARE`).
+
+*Late trigger (found while checking this section, fixed before merge).* The first
+trigger version had no window. Run directly, `solve_lp_nlp_bb` on `tls6` with
+`time_limit=15` reached 1,019 nodes at 14.32 s. The phase then ran 1 round (0.33 s,
+no point) and the restarted tree got `time_limit=0`: 1 node, `iteration_limit`. The
+merge took that empty tree's bound and discarded the first tree's. That is sound,
+because a weaker lower bound is still valid, but it throws away proven work. Both
+problems are fixed: the window, and the merge keeping the larger bound
+(`test_late_trigger_does_not_fire`, `test_merge_keeps_the_larger_valid_bound`). In
+the 27-instance rerun below, every trigger fired between 1.9 and 4.1 s of the 30 s
+budget, so the window removes none of them.
+
+*Why a trigger, not a pre-pass (measured, then changed).* The first version ran the
+phase before the tree. On the in-repo corpus it fired on 20 of the 22 route
+instances, found a point on all 20, and cost the ones whose tree finds a point
+unaided: `clay0303hfsg` 3.24 -> 6.02 s, `m3` 0.44 -> 1.01 s, `tls2` 2.22 -> 2.56 s
+(3 serial interleaved reps, sd <= 0.21 s), same certified optima. 2.2 of
+`clay0303hfsg`'s 2.8 s were fixed NLPs on master optima the tree never visits. With
+the trigger the phase fires on **none** of the 22, and those three are identical to OFF.
+
+Panel, 30 s, OFF then ON interleaved, 3 solves at a time,
+`scripts/panel_2432_master_point_primal.py` / `probe.py`-equivalent on the 27:
+
+| set | arm | points | verified | past `.solu` opt | bound past opt | certified | nodes | wall |
+|---|---|---|---|---|---|---|---|---|
+| #2432 (27) | OFF | 0 | - | 0 | 0 | 0 | | |
+| #2432 (27) | ON | **18** | 18/18 | 0 | 0 | 1 (`m7_ar4_1`, 106.7569 in 11 s) | | |
+| #2432 (27), with the window | ON | **18** | 18/18 | 0 | 0 | 1 (`m7_ar4_1`, 9.3 s) | | |
+| corpus (74) | OFF | 66 | 66/66 | 0 | 0 | 59 | 7,722 | 591.0 s |
+| corpus (74) | ON | 66 | 66/66 | 0 | 0 | 60 | 7,235 | 590.7 s |
+
+Corpus: 438 executed checks, 0 problems; every row that differs is run-to-run noise
+(the trigger fired nowhere; `cvxnonsep_nsig30` OFF alone varies 4,995 / 5,051 nodes,
+and `tspn10` certifies at 28.3 s vs times out at 30.1 s, off the route). On the 27 the
+phase fires on 20 (all layout), finds a point on 18 in 1.5 to 12.1 s (1 to 4 rounds),
+and the reported bound rises wherever it does, since the restarted tree prunes
+(`o7_2` 0.0 -> 66.1, `m7_ar2_1` 90.9 -> 152.0). `fo9` and `fo9_ar5_1` trigger but get
+no master point in 3 rounds. Untouched: the 3 nonconvex QCPs on the native spatial
+route (`kall_diffcircles_7`, `pooling_sppa0stp`, `wastewater15m2`), `sfacloc2_3_95`
+(spatial B&B), and `pedigree_ex485`, `tls6`, `tls7`. These three run on the route,
+but their trees are slow, so the trigger never fires: `tls6` reaches 1,019 nodes only
+at 14.3 s, and `pedigree_ex485` runs 266 nodes in 15 s, with 11 integral points that
+its separator rejects. The route's 15 s guard then hands over to NLP-BB. SCIP finds
+theirs by undercover, fractional diving, ALNS and adaptive diving; they need a
+different mechanism, and NLP-BB's one-level-per-batch descent above is the next lever
+for the last three.
+
+### 124.1 The lazy master on the HiGHS-design search: better incumbents, lower bounds (2026-12-06)
+
+**Why the layout instances do not certify.** With a lazy hook (the LP/NLP-BB master),
+the Rust driver ran the *batched* search only (`highs_route` required no lazy and no
+node hook). On the `fo7_ar25_1` master, given its optimum (21.5305) up front:
+
+| search | nodes | wall | result |
+|---|---|---|---|
+| HiGHS 1.15 CLI, presolve off | 7,444 | 8.4 s | certified |
+| discopt HiGHS-design search, plain MILP | 22,635 | 55 s | certified |
+| discopt batched search, plain MILP | 51,026 | 120 s | open at 19.63 |
+| lazy master (no-op separator), batched | 100,809 | 60 s | open at 18.39 |
+
+The lazy master's root is not the loss: after 50 rounds it reaches 13.07, against HiGHS's
+14.86. The loss is the tree. (The HiGHS source was read, not patched, to establish this.)
+
+**What shipped: `DISCOPT_HIGHS_SEARCH_LAZY`** (default OFF; audit row). The lazy and
+fractional-node hooks run on the HiGHS-design search, on the batched search's terms:
+- *Every adopted point is separated first:* an integral node LP (its realised point,
+  #1561), a strong-branching child, a rounding or sub-MIP point, and the driver's root
+  candidate.
+- *A vetoed point never becomes an incumbent and never lowers the cutoff.* Its node
+  stays open on its (valid) LP bound. The separator's own verified point (#2302) is
+  offered on the seed terms.
+- *The rows become permanent rows of the search LP.* They are exempt from ageing
+  deletion and from the cut-row budget, since dropping one readmits a point the separator
+  already answered. The node is then re-solved, up to 50 times; after that it is branched
+  on its point, which is sound.
+- *Node-hook rows join the same LP at a fractional node,* within `node_hook_rounds` and
+  `node_hook_cut_cap`.
+- *A failed separator stops the search as `HookFailed`, uncertified.*
+
+**Measured.** The master alone (no-op separator, 120 s): OFF open at bound 18.97 after
+180,089 nodes; ON certified in 45 s, 16,167 nodes. A first panel looked neutral (incumbents
+identical) because the route also passes a `node_callback` and the route gate still
+required `node.is_none()`. That was fixed before the panel below, which is on the fixed
+build. On the route (`Model.solve`, 30 s, OFF then ON, 2 at a time), the three sets:
+
+| set | arm | points | certified | incumbent better / worse | bound up / down | checks, problems |
+|---|---|---|---|---|---|---|
+| #2432 (27) | OFF | 18 | 1 | | | |
+| #2432 (27) | ON | 20 (+`tls6`, `tls7`) | 0 (-`m7_ar4_1`) | 9 / 3 | 4 / 18 | 149, 1 (the cert loss) |
+| corpus (77) | OFF | 69 | 63 | | | |
+| corpus (77) | ON | 69 | 63 | | | 459, 0 |
+
+At 120 s on 8 layout rows:
+- *Incumbents:* three reach the optimum ON (fo7_ar25_1 53.56 -> 23.12, no7_ar2_1
+  111.25 -> 107.82, o7_ar2_1 181.20 -> 140.41), and fo7 goes 40.26 -> 22.12 (opt 20.73).
+- *Certification:* `m7_ar2_1` certifies in 36.3 s instead of 54.5 s; `m7_ar4_1` in
+  22.9 s instead of 6.5 s.
+- *Bounds:* lower on 5 of 8 (o7_2 81.2 -> 57.1).
+
+Turning off the lazy master's restarts (`DISCOPT_MILP_LAZY_RESTARTS=0`, since the search
+now keeps the rows itself) does not recover the bound: 17.6 s on `m7_ar2_1`, bounds within
+the same spread.
+
+**Why the bound is lower: threads explain part of it (measured).** The batched search
+is best-first and solves its node batches on every core (about 3.4 of 4 measured). The
+HiGHS-design search plunges, on one core. Hypothesis: the bound gap is mostly the thread
+count. Kill criterion: the gap persists with both searches on one thread. Test:
+`RAYON_NUM_THREADS=1`, 30 s, 5 layout rows.
+
+| row | OFF bound (4 threads) | OFF bound (1 thread) | ON bound (1 thread) |
+|---|---|---|---|
+| fo7 | 11.28 | 8.89 | **9.96** |
+| o7_2 | 67.16 | 57.75 | 46.19 |
+| no7_ar4_1 | 63.00 | 56.82 | 41.30 |
+| fo8_ar5_1 | 15.73 | 13.36 | 11.70 |
+
+On one thread `m7_ar4_1` still certifies OFF (11.3 s) and not ON. The thread count is
+part of the gap (fo7 flips), but most of it persists, so the hypothesis is **partly
+falsified**. The rest is the plunging search's bound at a time limit. Its incumbent is
+better on 2 of these rows (fo7 40.26 -> 27.26, o7_2 153.03 -> 130.94) and worse on 1
+(no7_ar4_1 132.63 -> 139.35).
+
+**Status.** Kept as a documented opt-in. It fails bar 1 on `m7_ar4_1` at 30 s, where
+the master-point primal phase (§124) fires OFF but not ON, because the HiGHS-design
+search already holds a poor incumbent. It also fails bar 2 on the bound. It is the route
+to better incumbents on these instances, and the prerequisite for any further
+lazy-master work on this search.
+
+### 124.2 A best-first bound beside the plunging search: two cheap forms, both falsified (2026-12-06)
+
+The aim: keep `DISCOPT_HIGHS_SEARCH_LAZY`'s better incumbents and get back the batched
+search's best-first bound (and `m7_ar4_1`'s certificate). A trace at the end of each ON
+tree shows the route's bound is the queue minimum of the HiGHS-design search alone
+(o7_2: 43.87 at 6,125 nodes, 1,165 open; no unresolved floor below it). Two cheap forms
+were measured on the same 6 rows at 30 s, 2 at a time, both with temporary knobs that
+were then removed.
+
+**Form 1: install the best-bound node more often.** `MainLoop::install` takes the
+best-bound node every 10 leaves (`num_queue_leaves - last_lb_leave >= 10`, as HiGHS).
+Hypothesis: a shorter cadence recovers the bound. Kill criterion: the bound does not
+rise above the ON baseline.
+
+| row | OFF obj / bound | ON (k=10) | k=3 | k=1 |
+|---|---|---|---|---|
+| fo7 | 40.26 / 11.28 | 30.17 / 9.08 | 30.21 / 9.08 | 25.60 / 10.97 |
+| o7_2 | 153.03 / 67.16 | 130.94 / 43.88 | 130.94 / 43.87 | 130.94 / 39.57 |
+| no7_ar4_1 | 132.63 / 63.00 | 139.35 / 41.30 | 123.96 / 44.05 | 121.61 / 46.13 |
+| m7_ar4_1 | optimal 7.0 s | 123.96 / open | optimal 12.8 s | optimal 18.1 s |
+| fo8_ar5_1 | 36.08 / 15.73 | 36.08 / 11.58 | 36.08 / 11.63 | 28.27 / 11.48 |
+| o7_ar2_1 | 181.20 / 94.24 | 150.30 / 74.80 | 155.86 / 71.57 | 158.22 / 66.77 |
+
+**Falsified for the bound**: it moves up on 2 rows and down on 2, and stays far below
+OFF on all. Each install still plunges up to 100 nodes, so the install rule does not
+decide the bound. (The incumbents moved, mostly for the better, and `m7_ar4_1`
+certified at k=1 and k=3; at 30 s that is within the spread seen at 120 s.)
+
+**Form 2: hand off to the batched search.** The lazy master already restarts its tree
+from Python (`DISCOPT_MILP_LAZY_RESTARTS`). Prototype: run the HiGHS-design trees up to
+a share `f` of the master's time limit, then one more tree on the batched search, seeded
+with the best accepted point and every carried row. Hypothesis: the first trees find the
+incumbents and the batched tree restores the bound. Kill criterion: an incumbent worse
+than both arms, or a bound below OFF on most rows.
+
+| row | f=0.1 | f=0.15 | f=0.3 |
+|---|---|---|---|
+| fo7 | 31.83 / 10.27 | 30.21 / 9.08 | 30.21 / 13.25 |
+| o7_2 | 130.94 / 62.64 | 130.94 / 61.97 | 130.94 / 63.79 |
+| no7_ar4_1 | **151.01** / 61.47 | **151.01** / 59.62 | **146.61** / 64.22 |
+| m7_ar4_1 | 195.48 / open | optimal 10.7 s | 170.76 / open |
+| fo8_ar5_1 | 36.08 / 15.18 | 36.08 / 15.00 | 36.08 / 11.57 |
+| o7_ar2_1 | 166.60 / 94.55 | 164.03 / 95.11 | 164.03 / 95.00 |
+
+**Falsified**: the hand-off interpolates between the arms rather than combining them.
+`no7_ar4_1`'s incumbent is worse than both arms at every share (OFF 132.63, ON 139.35).
+The bound is below OFF on 4 to 5 of 6 rows (above it on o7_ar2_1 and, at f=0.3, fo7 and
+no7_ar4_1). `m7_ar4_1` certifies at 1 of 3 shares.
+
+The `m7_ar4_1` trace explains that row. OFF, the first tree stops at 1,011 nodes with no
+incumbent, the §124 master-point primal phase fires, and the next tree certifies 106.757
+in 2,791 nodes. With the hand-off, the HiGHS-design trees find 335, 291, 195 and 171,
+so the primal phase never fires. The batched tree then reaches a bound of 102.06 in
+12,881 nodes but never finds 106.757, and the route's #1066 guard hands over at 18.5 s.
+(Retracted in §124.3: the conclusion first drawn here, "that row's loss is primal,
+not bound", is wrong. The phase finds the same point in both arms; the search after
+it decides the row.) (The route gets about 15 s of a 30 s solve before the guard
+decides, so `f` is a share of the master's nominal limit, not of the route's window.
+At f=0.5 several rows never handed off.)
+
+**What is left.** A bound that holds needs a best-first search running *at the same
+time* as the plunging one, sharing incumbents and lazy rows, not one after the other.
+The separator is a Python callback, so the two would share the GIL at every veto. That
+is a much larger change, and on this evidence it is not yet justified. The flag stays a
+documented opt-in, default OFF.
+
+### 124.3 A stall trigger for the master-point primal phase: falsified, and a retraction (2026-12-06)
+
+**Hypothesis** (from §124.2's `m7_ar4_1` trace): ON loses the certificate because the
+HiGHS-design search's poor early incumbent (170.76; optimum 106.757) disarms the §124
+phase, which fires only with no incumbent. Letting it also fire when the incumbent has
+not improved for `_MASTER_PRIMAL_TRIGGER_NODES` nodes (counted across the lazy master's
+restarted trees) would restore it. **Kill criterion:** `m7_ar4_1` still does not certify
+ON at 30 s when the stall trigger fires.
+
+**Result, 3 reps per arm, flag ON, 30 s, 2 at a time** (deterministic across reps):
+
+| arm | trigger | phase | final obj / bound |
+|---|---|---|---|
+| ON, no stall trigger | - | - | 123.96 / 103.9 to 105.0 |
+| ON, stall trigger | 7.1 to 7.4 s | 1 round, 170.76 -> 148.62 | 147.42 / 83.3 |
+| OFF (for reference) | 1.3 s, no incumbent | 1 round, -> 148.62 | optimal 106.757, 3,802 nodes |
+
+**Falsified.** The phase finds the same point (148.62) in both arms. OFF certifies
+because the *batched* search, seeded with 148.62, closes to 106.757 in about 2,800
+more nodes. The HiGHS-design search seeded with the same point ends at 147.42, below
+plain ON. Running every phase round instead of stopping at the first improvement did
+not change it. The trigger also lands just inside the phase's latest-start share (25%
+of 30 s = 7.5 s), so on another run it did not fire at all. Not shipped.
+
+**Retraction.** §124.2 said `m7_ar4_1`'s loss "is primal, not bound: a poor early
+incumbent disarms the no-incumbent primal phase". The phase is disarmed, but that is
+not the cause: given the phase's point, the batched search certifies and the
+HiGHS-design search does not. The row's loss is the HiGHS-design search on this
+master, the same node-efficiency gap as §124.1's fo7_ar25_1 table (HiGHS 7,444 nodes,
+discopt's HiGHS-design search 22,635), which is where the work goes next.
+
+### 124.4 Where the HiGHS-design search loses to HiGHS on the fo7_ar25_1 master (2026-12-06)
+
+Setup: the route's first master for `fo7_ar25_1` (283 rows, 112 columns, 42 general
+integers in [0, 100]), its optimum given up front, one thread, HiGHS 1.16.1 through
+the unmodified `highspy` wheel (presolve off, heuristics effort 0), discopt through
+`solve_milp` with a `debug` hook reading `nodes` and `bound`. HiGHS was not patched:
+its curve comes from `cbMipInterrupt`, its root cuts from `cbMipGetCutPool`.
+
+**1. `solve_milp` is two searches.** The #1066 escalation runs a 5,000-node probe on
+the legacy cut budget (16 cuts, 1 round; root bound 0.524), then restarts on the
+strong budget. The "22,635 nodes" in §124.1 is 5,000 + 17,635, and the reported bound
+"dropping" from 17.37 to 15.94 at node 5,000 is that restart, not a falling bound. The
+strong tree alone: root 10.21, 17,636 nodes. With 50 rounds the root loop stalls on its
+own at 12.56 (200 rounds and c-MIR on top give the same 12.56): 10,764 nodes.
+
+**2. Root separation: 12.56 against HiGHS's 14.86.** HiGHS's 78 root cuts, added to
+the plain LP relaxation, reproduce its 14.8628 exactly (LP 0.0). Ours give 12.56, ours
+plus HiGHS's give 14.86, and 18 of HiGHS's cuts cut off our final root point (several
+of them two-variable cuts `a*c + b*y <= 0` between a free continuous column and an
+integer, from big-M disjunction rows). By integer box (the rows imply every integer is
+below 2: LP maxima 1.24 to 1.93; single-row propagation gives [0, 2]):
+
+| integer box | HiGHS root | discopt root | discopt root, `DISCOPT_HIGHS_SEPA_VBOUNDS=0` |
+|---|---|---|---|
+| [0, 100] (as given) | 14.8628 | 12.56 | |
+| [0, 2] | 14.8628 | 13.58 | 13.58 |
+| [0, 1] | 14.8628 | 14.81 | 13.56 |
+
+HiGHS's root does not depend on the box, nor on having an incumbent (14.8628 with no
+start). Ours does, through our variable-bound substitution, which (like HiGHS's
+`addVUB` callers) accepts only binary partners: at [0, 1] it lifts our root to 14.81, at
+[0, 2] it does not fire. With it off, our root is 13.56 to 13.58 in every box. So the
+base separation gap is 13.58 against 14.86 (about 1.3), and at [0, 100] a further 1.0
+because our root separates before the box reaches [0, 2]. Our cut generator is
+bit-exact against HiGHS on recorded inputs (`replay.rs`), so the gap is in what reaches
+it: the aggregations, the LP points, or the root loop's rounds.
+
+**3. The tree, at the same root.** On the [0, 1] box (roots 14.81 vs 14.86) HiGHS
+certifies in 5,058 nodes and discopt in 14,296. Both curves are flat to ~2,000 nodes
+(14.91 vs 14.92 at 2,000; 15.09 vs 15.28 at 3,000); then HiGHS's bound jumps (17.97 at
+4,000, 19.95 at 5,000) and ours creeps (16.05 at 5,000, 20.62 at 12,500). Node counts
+on this one master are chaotic under any perturbation, HiGHS's included (7,444 at
+[0, 100], 12,401 at [0, 2], 5,058 at [0, 1]); ablating our components moves ours from
+12,398 to 26,820 in both directions (conflict analysis off is the clear loss, 26,820).
+HiGHS option ablations: no single component explains a 3x (node separation off 9,536,
+`mip_pscost_minreliable=0` 6,486, symmetry/restart off 7,444).
+
+**What this does not settle.** Localising the base separation gap further needs the
+per-round inputs of HiGHS's separators (LP point, basis, aggregations), and the
+tree-phase gap needs HiGHS's per-node decisions. Neither is exposed by HiGHS's public
+API; the repo's replay harness (`highs_cutgen/replay*.rs`) consumes exactly such dumps.
+
+### 124.5 Review: two levers falsified, a dropped dual bound, and the route keeps its budget (2026-12-06)
+
+An independent review of §124 to §124.4 ran three experiments and found one defect.
+All review runs are single-rep at 30 s with two solves at a time; bound differences
+under ~5% are treated as noise.
+
+**Scope note on §124.4.** It measured `solve_milp`, the plain-MILP entry, whose #1066
+escalation runs a 5,000-node probe on the legacy cut budget and then the strong
+restart. The route's lazy master goes through `solve_milp_with_lazy_cuts` with
+`_lazy_root_cut_kwargs` (500 cuts, 50 rounds) and never runs that probe: the primal
+phase's 1,000 / 2,000 / 4,000-node rounds sit below `_PROBE_MAX_NODES`. §124.4's "with 50
+rounds ... 12.56" row is the one that matches the route; its headline node counts are
+not route numbers.
+
+**Falsified: tighten the layout integers to [0, 1].** 15 of the 20 layout instances
+declare their disjunction variables as general integers in [0, 100]; the rows imply
+they are binary, and §124.4 showed the master root moves 12.56 -> 14.81 at [0, 1].
+Experiment: clamp integer upper bounds to 1 on the parsed model, 8 `_ar` rows, flag
+`DISCOPT_HIGHS_SEARCH_LAZY` OFF and ON (32 of 32 runs executed, commit `1a30a05`).
+Kill criterion: no clear majority better.
+
+| arm | incumbent better / worse / equal | bound up / down |
+|---|---|---|
+| batched search | 3 / 2 / 2 | 3 / 4 |
+| HiGHS-design search | 3 / 4 / 0 | 4 / 2 |
+
+`m7_ar4_1` certifies in 23.4 s at [0, 1] instead of 8.2 s. This agrees with the #1867
+record on `_route_tightened_box_enabled` (a narrower box reshapes the search, with
+losses and gains). So the root separation gap is not what limits the route at 30 s.
+
+**Falsified: an earlier primal trigger.** `_MASTER_PRIMAL_TRIGGER_NODES` 1,000 -> 100
+on `tls6`, `tls7`, `pedigree_ex485`, `fo9`, `fo9_ar5_1` (10 of 10 executed). The phase
+now fires on `tls6` / `tls7` / `pedigree_ex485` (6.4 to 7.3 s) and separates 4 / 4 / 12
+master points; none becomes an incumbent. On `fo9` / `fo9_ar5_1` it fires either way,
+and three plain-MILP rounds (7,000 nodes, 12 s) return no integral point. 0 of 5 gain a
+point.
+
+**Defect: the route's proven bound was dropped at the merge.** `SolveResult` raises
+`bound_valid` on its own only for a certified gap, so an uncertified LP/NLP-BB exit
+carried its proven master bound unclaimed, while its trace said
+`bound_validity="global"`. The #1059 merge (#2271 rule) installs a side's bound only
+when claimed, so when the fallback won the incumbent, or neither side had one, the
+fallback's bound replaced the master's: `fo9` reported -1.9e-12 against a route bound
+of 6.672. Fixed by `DISCOPT_LP_NLP_BB_CLAIM_BOUND` (graduated default-ON; panel in the
+audit row). The same review found a second defect in the class: with
+`add_no_good_cuts=True` (the SHOT single-tree profile) a no-good cut on an assignment
+whose fixed NLP failed without a proof made the master bound a bound on a restricted
+problem, yet the route labelled it `global`, could certify a gap on it and could exit
+`optimal` from a finished master. That bound is now reported as `heuristic`, and the
+exit status requires a proven bound (unconditional fix, `test_2432_route_bound_claim.py`).
+
+**The fallback is dead time on this class.** The #1066 guard handed the route to the
+NLP-BB fallback at 15 to 17 s of 30 when the relative gap shrank less than 25% in the
+trailing window. Explicit `lp_nlp_bb` with the whole 30 s, against the default:
+
+| row | default, batched | full route, batched | default, lazy | full route, lazy |
+|---|---|---|---|---|
+| fo7_ar25_1 | 53.56 / 16.75 | 53.56 / 17.07 | 25.65 / 14.55 | 25.65 / 14.63 |
+| m7_ar4_1 | optimal 8.2 s | optimal 6.3 s | 123.96 / 103.62 | **optimal 24.3 s** |
+| no7_ar4_1 | 132.63 / 63.28 | 132.63 / 67.50 | 139.35 / 41.30 | 130.22 / 46.03 |
+| o7_ar2_1 | 181.20 / 94.24 | 181.20 / 97.94 | 155.86 / 74.09 | **140.41** / 81.12 (opt 140.41) |
+| fo8_ar5_1 | 36.08 / 15.48 | 36.08 / 16.91 | 36.08 / 11.67 | 36.08 / 12.23 |
+| m7_ar2_1 | 190.24 / 158.63 | 190.24 / 171.84 | 190.24 / 149.92 | 190.24 / 153.15 |
+| no7_ar2_1 | 111.25 / 80.17 | 111.25 / 84.15 | 111.25 / 63.55 | 107.87 / 63.70 (opt 107.82) |
+
+The fallback improved no incumbent in either arm, and the bound is higher with the
+full route on every row. `DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND` (graduated
+default-ON; entry experiment and panel in the audit row) keeps the 25% rule for OA
+and judges `lp_nlp_bb` by the #2013 bound-stall test alone, with the checkpoint and
+the fallback reserve unchanged; the reserve is what keeps `squfl015-060`'s fallback
+certificate, and the new rule gains its certificate at 30 s as well.
+
+**Correction to §124.3.** Its last sentence puts `m7_ar4_1`'s loss under the
+HiGHS-design search on the search alone. At 30 s it is the search's slower closure
+*plus* the guard's hand-over at about 15 s ("relative gap 0.3635 vs 0.4816 over the
+trailing 7.5 s", a 24.5% shrink against the 25% rule): with the route holding the
+whole budget the lazy master certifies `m7_ar4_1` in 24.3 s.
+
+**`DISCOPT_HIGHS_SEARCH_LAZY` on the new baseline.** §124.1's panel compared the arms
+through the dropped bound and the 15 s hand-over. Re-run with both fixes in (same
+script, 30 s, OFF/ON interleaved): **#2432's 27:** points 18 -> 20 (`tls6`, `tls7`),
+incumbent better on 10 / worse on 3, bound looser ON on 24 of 27, certified 1 -> 0
+(`m7_ar4_1`: OFF optimal in 6.6 s, ON 123.96 / 103.3; with the route now keeping its
+budget the fallback reserve hands over at 24 s, just short of the 24.3 s the lazy
+master needs). **In-repo corpus:** 438 checks, 0 problems, certified 60 = 60. 0 bounds
+above `=opt=`. It still fails bar 1 (one certificate) and bar 2 (the bound), so it
+stays a documented opt-in; the follow-up issue carries the certification work.
+
+## 125. #2436: first points on the 49 unseeded integer instances (2026-12-06)
+
+Measured on `b547772` (main; #2435 not merged), single thread, `time_limit=30`,
+instances from minlplib.org `minlplib_nl.zip`, references from `minlplib.solu`.
+
+**Step 1, trivial points: confirmed.** `DISCOPT_TRIVIAL_PRIMAL` (default ON, `=0`
+opts out) tries zero, the lower bounds and the upper bounds, each clipped to the box
+(`primal_heuristics.trivial_points`). The kernel tries them once, before its root
+probe, through `_native_kernel_verify_point`; the Python tree tries them through
+`_inject_incumbent` at the end of the root, only if its heuristics found no point
+(injected up front, a weak point turns every root finder into a budget-gated improver:
+`test_1284[binary]` went from 7 nodes to 2175). On the 49, ON vs OFF, 3 jobs in parallel:
+a point on 8 vs 2, all six gains `autocorr_bern*` (the four the issue predicted, plus
+35-18 and 50-13), 0 wrong results over 54 oracle checks. Before, the kernel's root probe
+spent the setup budget and the seed phase returned without trying one candidate.
+In-repo corpus (74 instances), ON vs OFF: 0 problems over 344 oracle checks, 60/60
+certified in both arms, 66/66 points; the six rows that differ are timing races present
+in both arms on a rerun (`casctanks` bound -90.18 / 6.07, `tspn10` 17.97 ± 0.13 s OFF
+vs 18.19 ± 0.29 s ON, identical results, 3 interleaved reps each).
+`batch0812_nc` and `batch_nc` at 30/60/300 s: identical objective and bound per limit.
+
+**Step 2, the pump: the issue's kill criterion fires.** SCIP 10 (PySCIPOpt 6.3.0,
+30 s, 1 thread) names `feaspump` as first finder on 11 of the 16 `crudeoil_*`,
+`nuclear14*`, `waterno2_*`, `chp_shorttermplan*`. discopt's `feasibility_pump`, run
+alone with 30 s from the NLP relaxation and `max_rounds=1000`, finds a verified point
+on 2 of the 11 (`chp_shorttermplan2b`, `nuclear14a`, both in round 1). On the other 9,
+every one of its 1000 rounds is refuted by the fixing screen before an NLP runs:
+round-and-randomly-flip never reaches an assignment with a continuous completion,
+because nothing projects back toward the relaxation. A scratch prototype of the
+NLP-projection pump (Bonami et al. 2009: linear L1 distance over the relaxation's rows,
+re-round, flip the most fractional coordinates on a cycle, fix-and-solve below
+distance 1) finds 3 of the 11 (adds `crudeoil_pooling_ct1`, at 29.4 s). On the six
+`crudeoil_lee*` the NLP relaxation alone hits its 10 s cap, so any NLP-based
+projection is too slow there. SCIP projects on its LP outer approximation. The work for
+step 2 is therefore an LP-based pump on the McCormick relaxation, not wiring the
+existing pump in.
+
+`chp_shorttermplan2b` and `nuclear14a`, which the existing pump finds in round 1,
+are missed on the default route for a budget reason: the kernel seed starts 17-20 s
+into the solve, after setup and the root probe, and gets half of what is left, while
+the round-and-fix point needs a converged relaxation (3.8 s and 8.1 s). That is the
+budget split #2431 / PR #2435 changes; re-measure these two on top of it.
+
+**Step 2, built: the LP feasibility pump.** `_relax/lp_feasibility_pump.py`
+(`DISCOPT_LP_FEASIBILITY_PUMP`, default ON, `=0` opts out). The projection is an LP on
+the uniform McCormick relaxation (`build_milp_relaxation`), not an NLP: L1 distance to
+the rounded target (+1 / -1 at a bound, `sign(x - target)` inside), re-round, flip the
+most fractional coordinates on a cycle and random ones on a revisited target, and a
+fixed-integer sub-NLP once the distance falls below 1 (Fischetti et al. 2005; Bonami et
+al. 2009). No objective blend: with one the prototype found 7 of the 16, without 9.
+Rounds are capped at 2000, so a deterministic solve with no clock still ends. Alone at
+30 s on the 16 `crudeoil_*` / `nuclear14*` / `waterno2_*` / `chp_shorttermplan*`, the
+prototype found 9.
+
+*Where it runs.* In the native kernel's seed phase, on a model with more than
+`_NATIVE_SEED_MAX_FREE_INTEGERS` free integers, only after the seed's other sources
+yielded nothing, on half of what is left of the seed window (at most 6 s), stopping at
+its first point. Two other placements were measured and rejected:
+- *First in the seed phase*: `oil` lost its point (-0.8514). The pump took the seed
+  window to 19.4 s (3 rounds, 2 sub-NLPs, nothing), and the capped kernel trial that
+  finds `oil`'s point was skipped for lack of time.
+- *After the capped kernel trial*, reseeding a second kernel pass with its point
+  (built on `21bf138`, reverted): `batch0812_nc` stayed at 6.2 s and `crudeoil_lee1_06`
+  got a point, but the pump's time now came out of the Python tree's budget.
+  `blend480`, one of the instances that already found a point, lost it (the tree's
+  integer local search finds -0.308 at 30.27 s; 2/2 interleaved reps each arm), and
+  `carton7`'s bound fell from 36 to 26 (2/2). Net 13/49 either way.
+
+The cost of the chosen placement: when the pump finds nothing and the trial then
+certifies, the pump's slice is added wall. `batch0812_nc` certifies the same optimum in
+12.0 s instead of 6.2 s at 30, 60 and 300 s (objective and bound identical; `batch_nc`
+unchanged at 2.1 s). The panels show no broad wall change: the SGM of the per-instance
+wall ratio (+1 s shift) is 1.004 on the 49 and 1.000 on the corpus.
+
+*Trivial points in the Python tree are a root-end fallback.* An incumbent turns every
+root finder into a budget-gated improver (`_improver_within_contingent`), so a weak
+trivial point injected up front switched off `test_1284[binary]`'s sub-NLP enumeration
+(7 nodes and 0.9 s became 2175 nodes and 10 s). The tree now tries the points at the
+end of the root, only without an incumbent. A bound at `DEFAULT_VARIABLE_BOUND`
+counts as no bound (#1678's `max_free` put x on 9.999e19).
+
+*Panels on `2511e93`* (#2435 merged; 30 s, 1 thread, flags ON vs OFF from a frozen
+worktree with module path and marker asserted, 3 jobs in parallel, every point
+re-verified on a fresh `from_nl` model, references from `minlplib.solu`):
+- The 49: a point on **13 vs 7**, 0 wrong results over 44 oracle checks. Gains:
+  `autocorr_bern45-23`, `45-34`, `55-28` (trivial points); `crudeoil_pooling_ct1`,
+  `sfacloc2_3_95`, `supplychainr1_022020` (pump). The 7 that find a point without the
+  flags keep it.
+- In-repo corpus (74): 0 wrong results over 344 oracle checks, 60/60 certified in both
+  arms, 66 vs 67 points. The one lost point (`casctanks`) is a load race: 2
+  interleaved reps unloaded give no point and bound 6.068 in both arms.
+
+13/49 is short of the issue's 20. The remaining families are #2436's steps 3 (ALNS,
+`gastrans`) and 4 (`clique`, `shiftandpropagate`, `undercover`), plus the 7 of the 16
+pump instances it does not reach in 30 s on the default route.
+
+*Step 3 entry experiment: RENS on discopt's LP point (falsified for `gastrans`/`blend146`,
+2026-12-06).* The hypothesis was that ALNS's first points come from RENS, so RENS
+around discopt's relaxation point would give the same points. Two measurements:
+- SCIP with ALNS limited to one neighbourhood reproduces ALNS's first point with `rens`
+  alone on `blend146` (100 nodes, 2.9 s), `gastrans582_cool12` (40), `mild11` (49) and
+  `p_ball_30b_5p_2d_h` (101). `zeroobjective` alone finds none. So these are RENS points
+  at tree nodes, from SCIP's LP points.
+- discopt's RENS neighbourhoods, built from its root and integral-node McCormick-LP
+  points (`DISCOPT_HOOK_INTEGRAL_POINTS=0`), were exported with `to_nl` and given to
+  SCIP for 30 s as an oracle. SCIP **proves them infeasible** on `blend146`,
+  `gastrans582_cold17_95`, `gastrans582_cool12`, `freezing30_95`, `mild11` and
+  `kport40` (all 10 node points). They are feasible only on `beuster` (6 of 52 integers
+  fractional; SCIP finds 42 points) and the two `p_ball_30b_5p_*_h` instances, where
+  all 150 integers are fractional and RENS fixes nothing. discopt's own nested
+  sub-solve (8 s) finds no point on any of them, and the kernel trial reaches only its
+  root on these instances (`trial_skipped`).
+
+So RENS on discopt's LP point does not reach the `gastrans` class: its relaxation
+point lies in a different, infeasible rounding region from SCIP's. Kill criterion
+met for that class; ALNS is not built. The lever is upstream: a node LP point that
+rounds into a feasible region (a tighter relaxation, or a deeper dive), not a
+neighbourhood search over the current one. `beuster` is the one instance where a
+root RENS would work, given a sub-solver far faster than the nested `solve_model`.
+
+Exporting the restricted sub-models found a writer bug: a two-term `SumOver` was
+written as a two-operand `o54` sumlist, which AMPL requires to have 3 or more
+operands and SCIP's reader rejects. Both writers now emit `o0` (fixed in this PR,
+with round-trip and SCIP-read tests).
+
+*Step 4 entry experiment: clique, shiftandpropagate, undercover (2026-12-06).* SCIP's
+first point on 5 of the 36 instances still without one comes from these heuristics:
+clique on `crudeoil_lee3_05`, `carton9` and `super3t`, shiftandpropagate on `carton7`,
+undercover on `kan_r3_h1_n9`. SCIP was re-run with every heuristic off except the
+one named (30 s):
+- clique alone does not reproduce the point on `crudeoil_lee3_05` (first point from
+  the tree's LP at node 73) or `super3t` (none). On `carton9` it does (8.4 s), but
+  SCIP's tree alone finds one at 9.2 s with no heuristic at all. `carton7` likewise
+  (1.8 s with none). SCIP's first root LP is 120.4 / 157.9 on `carton7` / `carton9`;
+  discopt's root bound is 36 / 30, and it spends 10 s at the Python tree root. On the
+  carton pair the gap is the relaxation and tree throughput, not a heuristic.
+- undercover alone finds `kan_r3_h1_n9`'s point (7.1 s); with no heuristic SCIP finds
+  none. So undercover is the one real heuristic dependency here.
+
+A prototype undercover took the AMP term classifier's nonlinear terms and
+`_min_vertex_cover` (plus the variables of `general_nl` terms), and fixed the cover at
+a reference point, then solved the rest. Fixing all of it at once at the root
+McCormick-LP point (`build_milp_relaxation`, the pump's LP) is infeasible on
+`kan_r3_h1_n9` (SCIP agrees). Fixing in sequence, FBBT after each fix and the value
+clipped into the propagated domain (SCIP's scheme), with the domain's bounds and
+midpoint as backtrack values, gives a point on 3 of the 36: `kan_r3_h1_n9` (13.28),
+`carton7` (349.3) and `unitcommit2` (655548.5), all verified on a fresh model.
+Fixing runs out of values on 26, and the fixed sub-model is infeasible or times out
+on 7. Fixing 16 at a time, one at a time inside a chunk that fails, cuts
+`unitcommit2`'s fixing from 43 s to 7.7 s with the same 3 points. SCIP solves the
+fixed `kan` sub-model (a MILP) in 0.04 s; discopt's solve of it is a 15 s spatial B&B
+because the fixed products stay nonlinear.
+
+The reference point decides it, and only one reference works:
+- the Python McCormick LP point: 3/3, but building that LP takes 10.8 s on
+  `kan_r3_h1_n9`, and the pump that builds it never runs there (the kernel's seed
+  phase starts at 20 s);
+- the continuous NLP relaxation `xr` the seed already solves: 1/3 (`unitcommit2`;
+  it stops at its iteration limit on the other two);
+- the native kernel's own root LP point (exposed for the test, then reverted): 0/3
+  (`kan`'s root never bounds in its window, `carton7`'s fixed sub-model is
+  infeasible, `unitcommit2`'s fixing fails).
+
+So undercover reaches at most `carton7` and `unitcommit2` in 30 s, through the pump's
+LP point, and only from that one LP vertex. Not built: a gain of at most 2 instances
+(15/49), resting on one LP vertex, does not clear §4.
+
+*Independent review and the levers it proposed (2026-12-06).* A second-opinion review
+of this section found that the merged pump, run alone for 25 s on the declared box,
+reaches 9 of the 36 instances without a point, while on the 30 s route it gets 2-15
+rounds and none. It proposed fixing the pump's defects, giving it budget from the
+root presolve's probing, and running it earlier. Measured here (30 s, 1 thread,
+3 jobs in parallel, every point re-verified on a fresh `from_nl` model, 0 wrong
+results in every run):
+- *Projection engine.* `MilpRelaxationModel.solve(backend="auto")` is the Rust MILP
+  B&B entry. Alone, 12 instances x 3 seeds: `auto` 19 points, HiGHS first 17, Rust
+  simplex first 12. Route, 26 instances: 12 vs 12. The engine changes which LP vertex
+  the pump starts from more than its speed. Shipped: `auto` stays first and HiGHS is
+  a fallback when it returns no point; a first LP with no optimum restarts from a zero
+  objective; pump sub-NLPs pass `bound_refutation=True` (one `crudeoil_pooling_ct4`
+  sub-NLP ran 12.1 s of a 5 s cap).
+- *Root presolve cap 1.5 s instead of 25% of the limit* (probing is 7.3 of 7.5 s on
+  `crudeoil_lee3_05`). 49 + 74-instance corpus, interleaved: 13 vs 13 points, 60/60
+  certified in both arms, bound worse on 1 and better on 4, SGM wall ratio 0.998.
+  Sound and neutral; it frees ~6 s that does not reach a heuristic. Not shipped.
+- *Pump before the root probe*, `min(10 s, 0.3 x remaining)` with the cap above
+  (monkeypatch of the trivial seed; the seed-phase pump turned off). Three arms, two
+  reps: baseline 14/13, HiGHS-first pump 14/14, `auto`-then-HiGHS pump 14/14. The
+  split pump gains `ghg_3veh` and `nuclear14b` 2/2 and loses `crossdock_15x7` 2/2,
+  whose point a later source finds in the time the pump now takes; `batch0812_nc`
+  certifies in 15 s instead of 12 s. Kill criterion (+2 net) not met; not shipped.
+
+Retraction (section 11): this section said time is not the lever. It is, for the
+pump alone, but on the route every second given to the pump is taken from a source
+that finds a different instance, so the count moves by swapping, not adding. Neither
+is SCIP's first-finder name a predictor: three "ALNS" instances are pump-reachable.
+
+The reachable set measured over every arm in this section is the 13 plus
+`ghg_3veh`, `nuclear14b`, `blend146` and `qapw` (17), no single configuration
+holding more than 15. The other 32 need work outside a primal heuristic: a root
+relaxation that solves in seconds on `gastrans`/`waterno2` (the first pump LP takes
+30-53 s), a stronger relaxation on the `carton` pair (root bound 36/30 vs SCIP's
+first LP 120/158), and a MILP-speed solve of fixed-product sub-models
+(`kan_r3_h1_n9`: SCIP 0.04 s, discopt 15 s).
+
+### 125.1 An early root-relaxation stop for a bound-less kernel: falsified at entry (2026-12-06)
+
+Hypothesis: when the kernel's root is undecided (no finite tree bound), the #933
+root-relaxation fallback, run before the tree instead of after it, would often
+certify the seed and save the search. Evidence for it: `min x*exp(x) + cos(y) +
+z^3 - z^2` with `x`, `y` free (`test_issue1043_incumbent_crossover.py`) branches to
+the 100k-node cap in ~3 s. The fallback then certifies the bound it already reaches
+by node 1000, and the result at 1k, 10k, 50k and 99k nodes is identical. On a loaded
+CI runner that solve took 18.7 s, over the fast-lane budget. Kill criterion: no
+corpus or test-suite solve outside that model would stop early.
+
+Entry experiment, two instruments that wrap `_try_native_spatial_kernel`, the probe
+and `_root_relaxation_lower_bound` and record every call:
+
+- 125 instances (the 74-file in-repo corpus plus 51 MINLPLib files: the 49 of section 125 and two panel probes) at 30 s.
+  The kernel returned on 42: 32 certified by their own tree, 10 at `time_limit`.
+  None reached the node cap. 11 probes gave a non-finite root bound, and none of
+  them was certified by the fallback. The five kernel exits that called it
+  (`autocorr_bern*`, 13 s in total) got bounds of -2.0e6 to -7.0e6 against
+  incumbents of 0 and -5.5e4.
+- The fast lane of `python/tests` (`-m "not slow"`, 7075 tests passed before
+  `-x` stopped on two unrelated failures: the wrapper broke one, the other needs
+  `sympy`). 651 kernel calls, 466 returned: 446 certified by the tree, 16 at
+  `node_limit`, 4 at `time_limit`. None was certified by the fallback. The six
+  node-cap exits are the pole tests (#1493, #1678, #2012), where the refusal is the
+  point.
+
+The class has one member, the synthetic model that motivated it. §2 rejects a
+change confined to one instance, so nothing is built. The test caps that model with
+`max_nodes=1000` (deterministic work, the result proven identical), which removes
+the CI cost.

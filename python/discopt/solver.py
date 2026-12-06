@@ -43,7 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
-from discopt import _timing
+from discopt import _heuristic_ledger, _timing
 from discopt._relax import _fallback
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.problem_classifier import _sp_issparse
@@ -2576,9 +2576,15 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
         if outer_deadline is not None and time.perf_counter() >= outer_deadline:
             return None
         x0 = np.asarray(x, dtype=np.float64)[:n_orig]
+        _led = _heuristic_ledger.current()
+        _t_hook = time.perf_counter()
         out = _native_kernel_repair_point(
             model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S, nlp_options=nlp_options
         )
+        if _led is not None:
+            # #2441: the hook's own work, charged to it; ``improvements`` come from
+            # the kernel's ``n_primal_hook_improvements`` after the tree returns.
+            _led.record_call("native_nlp_primal", time.perf_counter() - _t_hook)
         if out is None:
             return None
         x_new, model_obj = out
@@ -2588,6 +2594,8 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
         if incumbent is not None and not internal < float(incumbent) - 1e-12:
             return None
         counts["verified"] += 1
+        if _led is not None:
+            _led.record_found("native_nlp_primal", sign * float(model_obj))
         return internal, [float(v) for v in x_new]
 
     hook.counts = counts  # type: ignore[attr-defined]
@@ -2916,6 +2924,19 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 #: deadline). The probe counter (CLAUDE.md section 6).
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2436: the LP feasibility pump in the native seed: ``fired`` (entered), its own
+#: ``built`` / ``rounds`` / ``subnlps`` / ``yielded`` counters, and ``found`` (a point
+#: was handed to the seed's verification).
+LP_PUMP_STATS: "collections.Counter[str]" = collections.Counter()
+#: #2436: the LP pump's share of the native seed window.
+_LP_PUMP_SEED_FRAC = 0.5
+#: Constant ceiling on the pump's share of the seed window, in seconds (#1153).
+_LP_PUMP_SEED_MAX_S = 6.0
+
+#: #2436: trivial primal points (zero / lower / upper bound) verified on the native
+#: kernel's seed path: ``tried`` candidates, ``accepted`` ones that verified.
+TRIVIAL_PRIMAL_STATS: "collections.Counter[str]" = collections.Counter()
+
 
 def _kernel_probe_hook_enabled() -> bool:
     """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default ON since its section-5 panel, ``=0``
@@ -2995,6 +3016,12 @@ def _kernel_root_probe(
         out: dict = _rust.solve_spatial_tree_py(
             **spec, max_nodes=1, time_limit_s=remaining, **(hooks or {})
         )
+    _led = _heuristic_ledger.current()
+    if _led is not None and out and out.get("n_primal_hook_improvements"):
+        # #2441: the probe's hook adoptions (the full solve's are added at its exit).
+        _led.record_counts(
+            "native_nlp_primal", improvements=int(out.get("n_primal_hook_improvements") or 0)
+        )
     return out
 
 
@@ -3045,6 +3072,7 @@ def _native_kernel_seed_candidates(
     backend = None
     xr = None
     _seed_yielded = 0
+
     try:
         from discopt.solvers.nlp_backend import get_nlp_solver
 
@@ -3171,6 +3199,50 @@ def _native_kernel_seed_candidates(
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
 
+    # #2436: too many free integers to enumerate and nothing above verified -> the LP
+    # feasibility pump, on ``_LP_PUMP_SEED_FRAC`` of what is left, ending at its first
+    # point; integer local search keeps the rest. After the sources above, not before:
+    # first it took half the window and ``oil`` (whose rounding sub-NLP finds -0.851)
+    # lost its point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear /
+    # waterno2 / chp instances the pump finds 9; this seed's other sources find none.
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump_enabled
+
+    if (
+        _seed_yielded == 0
+        and len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS
+        and lp_feasibility_pump_enabled()
+        and time.perf_counter() < deadline
+    ):
+        _now = time.perf_counter()
+        # Capped by a constant too (#1153): the seed window is already held to
+        # ``_NATIVE_SEED_HEURISTIC_S``, so the cap only matters if that changes.
+        _pump_budget = min(_LP_PUMP_SEED_MAX_S, _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now))
+        # Deterministic mode leaves the seed window unclocked; the pump is then held
+        # by its round cap, not a wall slice that would make the run clock-dependent.
+        _pump_deadline = _now + _pump_budget if math.isfinite(deadline) else deadline
+        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
+        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
+        from discopt.solvers.nlp_backend import get_nlp_solver
+
+        if ev is None:
+            ev = _make_evaluator(model)
+        if backend is None:
+            backend = get_nlp_solver("auto")
+        _px = _lp_pump_first_point(
+            model,
+            lb,
+            ub,
+            _pump_mask,
+            _pump_deadline,
+            evaluator=ev,
+            backend=backend,
+            nlp_options=_kernel_heuristic_options(nlp_options),
+        )
+        if _px is not None:
+            _seed_yielded += 1
+            yield _px
+        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3215,6 +3287,133 @@ def _native_kernel_seed_candidates(
                 yield np.asarray(cand[0], dtype=np.float64)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
+
+
+@_heuristic_ledger.attributed("lp_feasibility_pump")
+def _lp_pump_first_point(model, lb, ub, int_mask, deadline, *, evaluator, backend, nlp_options):
+    """#2436: the LP feasibility pump's first candidate point, or ``None``. Charged to
+    ``lp_feasibility_pump`` in the solve's heuristic ledger and switched by
+    ``Model.solve(heuristics={"lp_feasibility_pump": False})``."""
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump
+
+    LP_PUMP_STATS["fired"] += 1
+    for px in lp_feasibility_pump(
+        model,
+        lb,
+        ub,
+        int_mask,
+        deadline,
+        evaluator=evaluator,
+        backend=backend,
+        nlp_options=nlp_options,
+        stats=LP_PUMP_STATS,
+    ):
+        LP_PUMP_STATS["found"] += 1
+        return px
+    return None
+
+
+def _tree_trivial_fallback(
+    tree, evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> int:
+    """#2436: try the trivial points in the Python tree when it has no incumbent.
+
+    Called at the end of the root, after its heuristics: a point injected earlier makes
+    every root finder a budget-gated improver (``_improver_within_contingent``), and a
+    weak trivial point then cost test_1284 its optimum-finding sub-NLP enumeration.
+    Each point passes ``_check_constraint_feasibility`` and then ``inject`` (the tree's
+    ``_inject_incumbent``, with its box and integral-realisation checks). Returns the
+    number of points accepted.
+    """
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+
+    if not trivial_primal_enabled() or tree.incumbent() is not None:
+        return 0
+    return len(
+        _tree_trivial_points_injected(
+            evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+        )
+    )
+
+
+@_heuristic_ledger.attributed("trivial", declined=list)
+def _tree_trivial_points_injected(
+    evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> list:
+    """The trivial points :func:`_tree_trivial_fallback` got accepted, as ``(x, obj)``.
+    Charged to ``trivial`` in the heuristic ledger; each offer goes through ``inject``
+    under ``source="trivial"``."""
+    from discopt._relax.primal_heuristics import trivial_points
+
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    mask = np.zeros(lb.shape[0], dtype=bool)
+    for off, sz in zip(int_offsets, int_sizes):
+        mask[off : off + sz] = True
+    accepted: list = []
+    for pt in trivial_points(lb, ub, mask):
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        obj = float(evaluator.evaluate_objective(pt))
+        if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+            continue
+        if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+            continue
+        if inject(pt, obj, source="trivial"):
+            TRIVIAL_PRIMAL_STATS["accepted"] += 1
+            accepted.append((pt, obj))
+            logger.info("trivial primal point injected (#2436): obj=%.6g", obj)
+    return accepted
+
+
+def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
+    """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
+    :func:`~discopt._relax.primal_heuristics.trivial_points`) as
+    ``(internal_value, point)``, or ``(None, None)``. Same verification and unit
+    mapping as :func:`_native_kernel_seed`; one ``verify_point`` per point, at most
+    three. ``DISCOPT_TRIVIAL_PRIMAL=0`` opts out."""
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+
+    if not trivial_primal_enabled():
+        return None, None
+    best = _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source)
+    return (None, None) if best is None else best
+
+
+@_heuristic_ledger.attributed("trivial")
+def _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source):
+    """:func:`_native_kernel_trivial_seed`'s search: ``(internal_value, point)`` of the
+    best verified trivial point, or ``None``. Charged to ``trivial`` in the heuristic
+    ledger and switched by ``Model.solve(heuristics={"trivial": False})``."""
+    from discopt._relax.primal_heuristics import trivial_points
+
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    int_mask = np.zeros(lb.shape[0], dtype=bool)
+    for i, v in enumerate(model._variables[: lb.shape[0]]):
+        int_mask[i] = v.var_type in (VarType.INTEGER, VarType.BINARY)
+    best_internal: Optional[float] = None
+    best_point = None
+    for x in trivial_points(lb, ub, int_mask):
+        if x.shape[0] < n_orig:
+            continue
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        ok, model_obj = _native_kernel_verify_point(model, x[:n_orig], source=source)
+        if not ok or model_obj is None:
+            continue
+        internal = sign * float(model_obj) - off
+        if not math.isfinite(internal):
+            continue
+        TRIVIAL_PRIMAL_STATS["accepted"] += 1
+        if best_internal is None or internal < best_internal:
+            best_internal = internal
+            best_point = x[:n_orig].copy()
+    if best_internal is not None:
+        logger.info(
+            "native kernel: trivial primal point verified (#2436): obj=%.6g",
+            sign * (best_internal + off),
+        )
+        return best_internal, best_point
+    return None
 
 
 def _native_kernel_seed(
@@ -3967,6 +4166,22 @@ def _try_native_spatial_kernel(
     if outer_deadline is not None and rr_reserve_s > 0.0:
         _setup_left = max(0.0, outer_deadline - time.perf_counter())
         _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+    # #2436: the trivial points first, while the setup budget remains: at most three
+    # verifications. On autocorr_bern* x = 0 is feasible, and the root probe below
+    # spent the whole setup budget before the seed phase could try a candidate.
+    _trivial_seed: tuple = (None, None)
+    if _setup_deadline is None or time.perf_counter() < _setup_deadline:
+        _t_phase = time.perf_counter()
+        _trivial_seed = _native_kernel_trivial_seed(
+            model,
+            np.asarray(lb, dtype=np.float64)[:n_vars],
+            np.asarray(ub, dtype=np.float64)[:n_vars],
+            sign,
+            off,
+            n_orig,
+            source=source,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
     # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
     # probe and, on an unseeded integer model, the capped trial), fixed here. The
     # trial used to take half of what was left after the seed, which had taken half
@@ -4036,6 +4251,16 @@ def _try_native_spatial_kernel(
                         ):
                             _probe_seed = (_pint, _pt)
                             KERNEL_SEED_PROBE_STATS["probe_seed"] += 1
+                # #2436: a trivial point that attains the root bound ends the seed
+                # search the same way.
+                _tv = _trivial_seed[0]
+                if (
+                    _probe_seed is None
+                    and _tv is not None
+                    and _tv - _seed_stop_at[0] <= _seed_stop_at[1](_tv)
+                ):
+                    _probe_seed = _trivial_seed
+                    KERNEL_SEED_PROBE_STATS["early_stop"] += 1
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
@@ -4054,6 +4279,11 @@ def _try_native_spatial_kernel(
             nlp_options=nlp_options,
             stop_at=_seed_stop_at,
         )
+    # #2436: the trivial point when the seed found nothing better.
+    if _trivial_seed[0] is not None and (
+        initial_incumbent is None or _trivial_seed[0] < initial_incumbent
+    ):
+        initial_incumbent, seed_point = _trivial_seed
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -4734,6 +4964,11 @@ def _try_native_spatial_kernel(
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )
+    _hook_led = _heuristic_ledger.current()
+    if _hook_led is not None and res.get("n_primal_hook_improvements"):
+        _hook_led.record_counts(
+            "native_nlp_primal", improvements=int(res.get("n_primal_hook_improvements") or 0)
+        )
     # #1656: how many accepted LP points were priced, and how many were priced
     # above their lifted ``c'x`` (an optimistic incumbent the old test would keep).
     _native_stats["tree/incumbent_value_calls"] = float(
@@ -12574,6 +12809,46 @@ def _convex_route_progress_guard_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_GUARD", "1") != "0"
 
 
+def _convex_route_single_tree_trend_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND``: the #1066 guard judges the
+    ``lp_nlp_bb`` route by its DUAL BOUND alone, not by the 25% gap-shrink rule (#2432).
+
+    **Why.** The trend rule requires the relative gap to shrink by
+    :data:`_CONVEX_ROUTE_MIN_GAP_IMPROVEMENT` across the trailing window. A single
+    tree that is still proving bound on a weak big-M relaxation moves its gap slowly
+    (the gap's denominator is the incumbent, and the bound climbs a few percent per
+    window), so the rule handed such routes to the NLP-BB fallback at the
+    checkpoint, and on that class the fallback contributed nothing: no incumbent in
+    either arm of the #2432 review, and a lower bound on every row
+    (``performance-plan.md`` section 124.5).
+
+    **What.** With this on and the #2013 bound-stall test on, an ``lp_nlp_bb`` guard
+    that has passed its checkpoint, its two-observation test and the fallback
+    reserve returns the #2013 verdict instead: it keeps the budget while the dual
+    bound moved by more than :data:`_CONVEX_ROUTE_BOUND_STALL_FRACTION` of the
+    absolute gap in the trailing window, and hands over when it did not. The
+    reserve still leaves the fallback its share, which is what keeps
+    ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
+    untouched: the measurement is on the single-tree route only.
+
+    **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
+    interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
+    corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
+    relative; certified 68 -> 69 (``squfl015-060``), none lost; no point lost and no
+    incumbent worse; bound tighter on 24 rows, looser on 3 (two on the native spatial
+    route, which this flag never reaches, and ``tls6``, which has no incumbent).
+    ``=0`` restores the 25% gap rule. Read per call. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _convex_route_bound_stall_enabled() -> bool:
     """Does the #1066 guard also require the DUAL BOUND to move (#2013)?
 
@@ -12721,6 +12996,7 @@ class _RouteProgressGuard:
         min_improvement: Optional[float] = None,
         window_fraction: Optional[float] = None,
         decision_point_eligible: bool = True,
+        single_tree_trend: bool = False,
     ) -> None:
         self.time_limit = float(time_limit)
         limit = self.time_limit
@@ -12773,6 +13049,9 @@ class _RouteProgressGuard:
         #: ``(elapsed, dual_bound, primal_bound)`` alongside ``history`` (#2013).
         self.bound_history: list[tuple[float, float, float]] = []
         self.bound_stall = _convex_route_bound_stall_enabled()
+        #: #2432: judge by the dual bound alone (``lp_nlp_bb`` only; see
+        #: `_convex_route_single_tree_trend_enabled`). Inert without ``bound_stall``.
+        self.single_tree_trend = bool(single_tree_trend)
         self.fallback_reserve = (
             limit * _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION
             if _convex_route_fallback_reserve_enabled()
@@ -12850,6 +13129,10 @@ class _RouteProgressGuard:
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
             return True, f"no gap observation inside the trailing {self.window:.1f}s window"
+        if self.single_tree_trend and self.bound_stall:
+            # #2432: a single tree still proving bound keeps the budget whatever
+            # the gap's percentage trend; one whose bound stalled hands over.
+            return self._bound_stall_verdict(cutoff)
         reference = max(earlier)
         if latest_gap <= (1.0 - self.min_improvement) * reference:
             if self.bound_stall:
@@ -12898,7 +13181,11 @@ def _route_progress_guard_options(
     if mip_nlp_options is not None and mip_nlp_options.get("termination_hook") is not None:
         return mip_nlp_options, None
     # #1143 applies to the OA route only -- see `_RouteProgressGuard.decision_point`.
-    guard = _RouteProgressGuard(time_limit, decision_point_eligible=(method_key == "oa"))
+    guard = _RouteProgressGuard(
+        time_limit,
+        decision_point_eligible=(method_key == "oa"),
+        single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+    )
     options = dict(mip_nlp_options or {})
     options["termination_hook"] = guard
     if method_key == "lp_nlp_bb":
@@ -21743,7 +22030,22 @@ def solve_model(
     # A1 taint gate exactly like the batch path.
     _inj_arb: list = [None]  # the #1659 row arbiter, built on first injection
 
-    def _inject_incumbent(x_cand, obj_cand):
+    def _inject_incumbent(x_cand, obj_cand, *, source="unattributed"):
+        # #2441 step 0: attribute the offer to ``source`` in the solve's heuristic
+        # ledger. Bookkeeping only; the gate below decides exactly as before.
+        _led = _heuristic_ledger.current()
+        accepted = _inject_incumbent_gate(x_cand, obj_cand)
+        if _led is not None:
+            _led.record_offer(
+                source,
+                accepted is not None,
+                bool(accepted and accepted[0]),
+                obj=accepted and accepted[1],
+            )
+        return bool(accepted and accepted[0])
+
+    def _inject_incumbent_gate(x_cand, obj_cand):
+        """``None`` when the gate refuses; else ``(improved, injected objective)``."""
         # #1316: box feasibility, before anything else. Every non-batch injection
         # on this path funnels through here, so one check covers the warm start,
         # every primal heuristic and every completeness guard — and the Rust tree
@@ -21757,7 +22059,7 @@ def solve_model(
                 "usual cause; the search continues without it.",
                 obj_cand,
             )
-            return False
+            return None
         # #2252 follow-up: the rows, under the search's own arbiter -- the test the
         # #1659 exit gate holds the published point to, #1254 cap included. Without
         # it a heuristic's sub-NLP tolerance decided what became the incumbent:
@@ -21784,7 +22086,7 @@ def solve_model(
             # #2257).
             _obj_int = float(evaluator.evaluate_objective(_x_int))
             if not np.isfinite(_obj_int):
-                return False
+                return None
             x_cand, obj_cand = _x_int, _obj_int
         # The rows judged are the exit gate's own (:func:`_spatial_row_arbiter`): the
         # PRE-LIFT model's when the factorable lift ran. The lifted aux rows are a
@@ -21804,7 +22106,7 @@ def solve_model(
                 "row arbiter (#1254 cap); the search continues without it.",
                 obj_cand,
             )
-            return False
+            return None
         if (lazy_constraints is not None or incumbent_callback is not None) and (
             not _screen_heuristic_incumbent(
                 model=model,
@@ -21820,8 +22122,8 @@ def solve_model(
                 tree_bound_valid=_gap_certified,
             )
         ):
-            return False
-        return tree.inject_incumbent(x_cand, obj_cand)
+            return None
+        return bool(tree.inject_incumbent(x_cand, obj_cand)), float(obj_cand)
 
     # --- B2-FIX (task #89): per-node taint accounting for the reported dual bound.
     # A non-rigorous sentinel fathom (a node whose local NLP merely failed and that
@@ -22753,7 +23055,7 @@ def solve_model(
             if ws_con_feas:
                 # #1316: the log line used to fire unconditionally, whatever the
                 # injection returned — so a rejected point read as an accepted one.
-                if _inject_incumbent(initial_point, ws_obj):
+                if _inject_incumbent(initial_point, ws_obj, source="warm_start"):
                     logger.info("Warm-start incumbent injected: obj=%.6g", ws_obj)
                 else:
                     logger.info(
@@ -22820,7 +23122,7 @@ def solve_model(
             if _ir_sn is not None and (_ir_best is None or _ir_sn[1] < _ir_best[1]):
                 _ir_best = _ir_sn
         if _ir_best is not None:
-            _inject_incumbent(_ir_best[0], float(_ir_best[1]))
+            _inject_incumbent(_ir_best[0], float(_ir_best[1]), source="integer_ratio_witness")
             logger.info("integer-ratio witness incumbent injected: obj=%.6g", _ir_best[1])
 
     # --- Feasibility pump at root ---
@@ -23538,7 +23840,10 @@ def solve_model(
         for _x_pr, _obj_pr in _pr_results:
             _subnlp_feasible += 1
             if np.isfinite(_obj_pr) and _obj_pr < _SENTINEL_THRESHOLD:
-                if _inject_incumbent(np.asarray(_x_pr).copy(), float(_obj_pr)):
+                _adopted = _inject_incumbent(
+                    np.asarray(_x_pr).copy(), float(_obj_pr), source="one_hot_config"
+                )
+                if _adopted:
                     _subnlp_incumbent_updates += 1
                     logger.info("GDP config subNLP incumbent (pre-root): obj=%.6g", _obj_pr)
         _pr_inc = tree.incumbent()
@@ -23639,7 +23944,10 @@ def solve_model(
                 for _x_gd, _obj_gd in _gdd_results:
                     _subnlp_feasible += 1
                     if np.isfinite(_obj_gd) and _obj_gd < _SENTINEL_THRESHOLD:
-                        if _inject_incumbent(np.asarray(_x_gd).copy(), float(_obj_gd)):
+                        _adopted = _inject_incumbent(
+                            np.asarray(_x_gd).copy(), float(_obj_gd), source="one_hot_config"
+                        )
+                        if _adopted:
                             _subnlp_incumbent_updates += 1
                             _gdd_improved += 1
                 logger.info(
@@ -23680,7 +23988,10 @@ def solve_model(
             for _x_gf, _obj_gf in _gfb_results:
                 _subnlp_feasible += 1
                 if np.isfinite(_obj_gf) and _obj_gf < _SENTINEL_THRESHOLD:
-                    if _inject_incumbent(np.asarray(_x_gf).copy(), float(_obj_gf)):
+                    _adopted = _inject_incumbent(
+                        np.asarray(_x_gf).copy(), float(_obj_gf), source="one_hot_config"
+                    )
+                    if _adopted:
                         _subnlp_incumbent_updates += 1
             logger.info(
                 "GDP config feasibility fallback (iteration %d): %d sub-NLP solve(s), "
@@ -24094,7 +24405,8 @@ def solve_model(
                                 int_sizes,
                                 _sp_cl,
                                 _sp_cu,
-                            )
+                            ),
+                            source="tree",
                         )
             # For nonconvex problems, NLP objective is NOT a valid lower
             # bound (local minima can exceed the global optimum).  Reset ALL
@@ -24115,7 +24427,7 @@ def solve_model(
                             # objective improves on the current best.
                             nlp_obj = float(_nlp_obj_backup[i])
                             if np.isfinite(nlp_obj):
-                                _inject_incumbent(result_sols[i].copy(), nlp_obj)
+                                _inject_incumbent(result_sols[i].copy(), nlp_obj, source="tree")
                         # Reset ALL nonconvex nodes to -inf; convex bounds
                         # computed below will provide valid lower bounds.
                         result_lbs[i] = -np.inf
@@ -24545,7 +24857,8 @@ def solve_model(
                                     int_sizes,
                                     _sp_cl,
                                     _sp_cu,
-                                )
+                                ),
+                                source="tree",
                             )
                         nlp_lb = float(_one[0])
                         _sp_points[i] = _pt[0]
@@ -24603,7 +24916,9 @@ def solve_model(
                     elif not _model_is_convex:
                         if _is_integer_feasible_solution(nlp_result.x, int_offsets, int_sizes):
                             if np.isfinite(nlp_obj) and nlp_obj < _SENTINEL_THRESHOLD:
-                                _inject_incumbent(np.asarray(nlp_result.x).copy(), float(nlp_obj))
+                                _inject_incumbent(
+                                    np.asarray(nlp_result.x).copy(), float(nlp_obj), source="tree"
+                                )
                         nlp_lb = convex_lb if convex_lb > -np.inf else -np.inf
 
                     # Guard: NaN and +inf lower bounds corrupt the Rust B&B
@@ -25300,7 +25615,10 @@ def solve_model(
             for _x_cf, _obj_cf in _cfg_results:
                 _subnlp_feasible += 1
                 if np.isfinite(_obj_cf) and _obj_cf < _SENTINEL_THRESHOLD:
-                    if _inject_incumbent(np.asarray(_x_cf).copy(), float(_obj_cf)):
+                    _adopted = _inject_incumbent(
+                        np.asarray(_x_cf).copy(), float(_obj_cf), source="gdp_loa_proposer"
+                    )
+                    if _adopted:
                         _subnlp_incumbent_updates += 1
                         logger.info("GDP config subNLP incumbent: obj=%.6g", _obj_cf)
             if _loa_bound_pending is not None:
@@ -25353,7 +25671,7 @@ def solve_model(
                 _x_sn, _obj_sn = _sn
                 _subnlp_feasible += 1
                 if np.isfinite(_obj_sn) and _obj_sn < _SENTINEL_THRESHOLD:
-                    if _inject_incumbent(_x_sn.copy(), float(_obj_sn)):
+                    if _inject_incumbent(_x_sn.copy(), float(_obj_sn), source="subnlp"):
                         _subnlp_incumbent_updates += 1
                         logger.info("SubNLP incumbent (gams seed): obj=%.6g", _obj_sn)
 
@@ -25423,7 +25741,7 @@ def solve_model(
                             evaluator, fp_sol, cl_list, cu_list
                         )
                         if np.isfinite(fp_obj) and fp_obj < _SENTINEL_THRESHOLD and fp_feas:
-                            _inject_incumbent(fp_sol, fp_obj)
+                            _inject_incumbent(fp_sol, fp_obj, source="feasibility_pump")
                             logger.info("Feasibility pump found incumbent: obj=%.6g", fp_obj)
                 except OpenMPRuntimeConflictError:
                     # #2205: an NLP backend that cannot load here refuses the solve; it is
@@ -25516,7 +25834,7 @@ def solve_model(
                                     and fp_obj2 < _SENTINEL_THRESHOLD
                                     and fp_feas2
                                 ):
-                                    _inject_incumbent(fp_sol2, fp_obj2)
+                                    _inject_incumbent(fp_sol2, fp_obj2, source="feasibility_pump")
                                     logger.info(
                                         "NLP-relaxation feasibility pump found incumbent: obj=%.6g",
                                         fp_obj2,
@@ -25579,7 +25897,9 @@ def solve_model(
                         if ils is not None:
                             _x_ils, _obj_ils = ils
                             if np.isfinite(_obj_ils) and _obj_ils < _SENTINEL_THRESHOLD:
-                                _inject_incumbent(_x_ils.copy(), float(_obj_ils))
+                                _inject_incumbent(
+                                    _x_ils.copy(), float(_obj_ils), source="integer_local_search"
+                                )
                                 logger.info(
                                     "Integer local search found incumbent: obj=%.6g",
                                     _obj_ils,
@@ -25625,7 +25945,9 @@ def solve_model(
                                 evaluator, _x_dv, cl_list, cu_list
                             )
                             if np.isfinite(_obj_dv) and _obj_dv < _SENTINEL_THRESHOLD and _dv_feas:
-                                _inject_incumbent(np.asarray(_x_dv).copy(), _obj_dv)
+                                _inject_incumbent(
+                                    np.asarray(_x_dv).copy(), _obj_dv, source="fractional_diving"
+                                )
                                 logger.info("Fractional diving found incumbent: obj=%.6g", _obj_dv)
                     except OpenMPRuntimeConflictError:
                         # #2205: an NLP backend that cannot load here refuses the solve; it is
@@ -25688,7 +26010,11 @@ def solve_model(
                             evaluator, _x_cms, cl_list, cu_list
                         )
                         if np.isfinite(_obj_cms) and _obj_cms < _SENTINEL_THRESHOLD and _cms_feas:
-                            _inject_incumbent(np.asarray(_x_cms).copy(), float(_obj_cms))
+                            _inject_incumbent(
+                                np.asarray(_x_cms).copy(),
+                                float(_obj_cms),
+                                source="continuous_multistart",
+                            )
                             logger.info("Continuous multistart found incumbent: obj=%.6g", _obj_cms)
                 except OpenMPRuntimeConflictError:
                     # #2205: an NLP backend that cannot load here refuses the solve; it is
@@ -25772,7 +26098,7 @@ def solve_model(
                     _x_sn, _obj_sn = _sn
                     _subnlp_feasible += 1
                     if np.isfinite(_obj_sn) and _obj_sn < _SENTINEL_THRESHOLD:
-                        if _inject_incumbent(_x_sn.copy(), float(_obj_sn)):
+                        if _inject_incumbent(_x_sn.copy(), float(_obj_sn), source="subnlp"):
                             _subnlp_incumbent_updates += 1
                             logger.info("SubNLP incumbent (seed): obj=%.6g", _obj_sn)
             else:
@@ -25829,7 +26155,7 @@ def solve_model(
                     _x_sn, _obj_sn = _sn
                     _subnlp_feasible += 1
                     if np.isfinite(_obj_sn) and _obj_sn < _SENTINEL_THRESHOLD:
-                        if _inject_incumbent(_x_sn.copy(), float(_obj_sn)):
+                        if _inject_incumbent(_x_sn.copy(), float(_obj_sn), source="subnlp"):
                             _subnlp_incumbent_updates += 1
                             logger.info("SubNLP incumbent: obj=%.6g (iter=%d)", _obj_sn, iteration)
 
@@ -25893,7 +26219,10 @@ def solve_model(
             for _x_en, _obj_en in _enum_results:
                 _subnlp_feasible += 1
                 if np.isfinite(_obj_en) and _obj_en < _SENTINEL_THRESHOLD:
-                    if _inject_incumbent(_x_en.copy(), float(_obj_en)):
+                    _adopted = _inject_incumbent(
+                        _x_en.copy(), float(_obj_en), source="enumerate_binary_seeds"
+                    )
+                    if _adopted:
                         _subnlp_incumbent_updates += 1
                         logger.info("SubNLP enum incumbent: obj=%.6g", _obj_en)
             if _enum_had_inc:
@@ -25955,7 +26284,7 @@ def solve_model(
                     logger.debug("integer_box_search raised: %s", _e)
                     _bx = None
                 if _bx is not None and np.isfinite(_bx[1]) and _bx[1] < _inc_box[1] - 1e-9:
-                    if _inject_incumbent(_bx[0].copy(), float(_bx[1])):
+                    if _inject_incumbent(_bx[0].copy(), float(_bx[1]), source="integer_box_search"):
                         _subnlp_incumbent_updates += 1
                     _last_box_inc_obj = float(_bx[1])
                     logger.info("Box-search incumbent: obj=%.6g (iter=%d)", _bx[1], iteration)
@@ -26043,7 +26372,9 @@ def solve_model(
                                 evaluator, _x_dv, cl_list, cu_list
                             )
                             if np.isfinite(_obj_dv) and _obj_dv < _SENTINEL_THRESHOLD and _dv_feas:
-                                _inject_incumbent(np.asarray(_x_dv).copy(), _obj_dv)
+                                _inject_incumbent(
+                                    np.asarray(_x_dv).copy(), _obj_dv, source="fractional_diving"
+                                )
                                 logger.info("LNS node-diving incumbent: obj=%.6g", _obj_dv)
                     except Exception as _e:
                         logger.debug("LNS node-diving failed: %s", _e)
@@ -26079,7 +26410,7 @@ def solve_model(
                                 evaluator, _x_ri, cl_list, cu_list
                             )
                             if np.isfinite(_obj_ri) and _obj_ri < _SENTINEL_THRESHOLD and _ri_feas:
-                                _inject_incumbent(np.asarray(_x_ri).copy(), _obj_ri)
+                                _inject_incumbent(np.asarray(_x_ri).copy(), _obj_ri, source="rins")
                                 _rins_improved = _obj_ri < _rins_obj0 - 1e-9
                                 logger.info("LNS RINS incumbent: obj=%.6g", _obj_ri)
                     except Exception as _e:
@@ -26120,7 +26451,9 @@ def solve_model(
                                 evaluator, _x_sw, cl_list, cu_list
                             )
                             if np.isfinite(_obj_sw) and _obj_sw < _SENTINEL_THRESHOLD and _sw_feas:
-                                _inject_incumbent(np.asarray(_x_sw).copy(), _obj_sw)
+                                _inject_incumbent(
+                                    np.asarray(_x_sw).copy(), _obj_sw, source="one_hot_swap"
+                                )
                                 _swap_improved = _obj_sw < float(_lns_inc[1]) - 1e-9
                                 logger.info("LNS one-hot swap incumbent: obj=%.6g", _obj_sw)
                     except Exception as _e:
@@ -26175,7 +26508,9 @@ def solve_model(
                                 evaluator, _x_lb, cl_list, cu_list
                             )
                             if np.isfinite(_obj_lb) and _obj_lb < _SENTINEL_THRESHOLD and _lb_feas:
-                                _inject_incumbent(np.asarray(_x_lb).copy(), _obj_lb)
+                                _inject_incumbent(
+                                    np.asarray(_x_lb).copy(), _obj_lb, source="local_branching"
+                                )
                                 _lb_improved = _obj_lb < _lb_obj0 - 1e-9
                                 logger.info(
                                     "LNS local-branching incumbent: obj=%.6g (k=%d)",
@@ -26426,7 +26761,7 @@ def solve_model(
                         continue
                     _obj_i = float(evaluator.evaluate_objective(_xk))
                     if np.isfinite(_obj_i) and _obj_i < _SENTINEL_THRESHOLD:
-                        _inject_incumbent(_xk, _obj_i)
+                        _inject_incumbent(_xk, _obj_i, source="relaxation_point")
 
         # Interactive debugger: steer point — relaxations solved, results not
         # yet imported. Safe-steer (inject incumbent / branch hint) applies here;
@@ -26768,6 +27103,32 @@ def solve_model(
             if _root_glb_snap is not None and np.isfinite(_root_glb_snap):
                 _root_glb_internal = float(_root_glb_snap)
 
+        # --- #2436: trivial primal points (zero / lower / upper bound) ---
+        # A FALLBACK, at the end of the root once its heuristics have run and only if
+        # none found a point. Not before them: any incumbent turns the root finders
+        # into budget-gated improvers (``_improver_within_contingent``), so a weak
+        # trivial point injected up front switched off the sub-NLP enumeration that
+        # finds test_1284's optimum (7 nodes -> 2175, 0.9 s -> 10 s).
+        # Three evaluations, through the same arbiter every heuristic's point passes
+        # (``_check_constraint_feasibility`` here, the box and integral-realisation
+        # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
+        # this covers a model the kernel never sees or hands back.
+        # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
+        # callables the JAX evaluator cannot trace, and that route evaluates them
+        # through its own engine (test_1112's ``np.exp`` raised here).
+        if iteration == 0 and not _force_reduced_space:
+            _tree_trivial_fallback(
+                tree,
+                evaluator,
+                np.asarray(lb)[:n_vars],
+                np.asarray(ub)[:n_vars],
+                int_offsets,
+                int_sizes,
+                cl_list,
+                cu_list,
+                _inject_incumbent,
+            )
+
         # --- Root branch-and-reduce fixpoint (cert:T2.3, flag default OFF) ---
         # At the END of iteration 0 the root heuristics have run, so an incumbent
         # cutoff may exist. Iterate the R1 reduce stages {S2 cutoff-FBBT, S3
@@ -26913,7 +27274,7 @@ def solve_model(
                         _remaining_budget(),
                     )
                     if _eg is not None and _eg[1] < _endgame_polished_obj:
-                        if _inject_incumbent(_eg[0].copy(), float(_eg[1])):
+                        if _inject_incumbent(_eg[0].copy(), float(_eg[1]), source="endgame_polish"):
                             ENDGAME_POLISH_STATS["adopted"] += 1
                             _endgame_polished_obj = float(_eg[1])
                             logger.info(
@@ -42274,6 +42635,9 @@ def _solve_milp_highs(
 
     if not _milp_is_exactly_linear(model):
         return None
+    # #2441: name this search for attribution, and refuse a heuristics= switch
+    # HiGHS cannot honour before solving rather than ignore it.
+    _heuristic_ledger.enter_milp_route("highs")
     lp_data, n_orig, sf = _highs_std_form(model)
     sf_milp = sf
     relu_stats: dict = {}
@@ -43209,6 +43573,8 @@ def _solve_milp_simplex(
         if deferred is not None:
             deferred["reason"] = "nonlinear_terms"
         return None
+    # #2441: this search's own incumbents are attributed to "tree".
+    _heuristic_ledger.enter_milp_route("rust")
 
     lp_data = extract_lp_data(model)
     # The Rust driver is fully sparse: ``solve_milp_py`` immediately rebuilds a CSC

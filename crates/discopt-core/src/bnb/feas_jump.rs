@@ -872,3 +872,113 @@ mod tests {
         assert!(trivial_points(&m2).is_empty());
     }
 }
+
+/// Public entry for a row-form MILP given as CSR slices (#2441 step 0:
+/// `discopt.heuristics.feasibility_jump` / `trivial_points`). Bounds and row
+/// ranges use `f64` infinities (not the LP layer's `1e20` sentinel). Runs the
+/// same [`feasibility_jump`] the MILP driver runs before its root LP, started from
+/// `start` when given, and stops early when `deadline` passes. Nothing returned
+/// is trusted: the caller verifies the point on the declared model.
+///
+/// Panics when the slices are inconsistent (lengths, CSR pointers, indices).
+#[allow(clippy::too_many_arguments)]
+pub fn feasibility_jump_rows(
+    row_ptr: &[usize],
+    row_idx: &[usize],
+    row_val: &[f64],
+    lo: &[f64],
+    up: &[f64],
+    l: &[f64],
+    u: &[f64],
+    c: &[f64],
+    is_int: &[bool],
+    start: Option<&[f64]>,
+    deadline: Option<std::time::Instant>,
+) -> Option<(Vec<f64>, usize)> {
+    check_rows(row_ptr, row_idx, row_val, lo, up, l, u, c, is_int);
+    if let Some(s) = start {
+        assert_eq!(
+            s.len(),
+            l.len(),
+            "start has {} entries, expected {}",
+            s.len(),
+            l.len()
+        );
+    }
+    let model = RowModel {
+        row_ptr,
+        row_idx,
+        row_val,
+        lo,
+        up,
+        l,
+        u,
+        c,
+        is_int,
+    };
+    let stop = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    feasibility_jump(&model, start, stop)
+}
+
+/// Public entry for [`trivial_points`] over CSR slices (see
+/// [`feasibility_jump_rows`] for the conventions).
+#[allow(clippy::too_many_arguments)]
+pub fn trivial_points_rows(
+    row_ptr: &[usize],
+    row_idx: &[usize],
+    row_val: &[f64],
+    lo: &[f64],
+    up: &[f64],
+    l: &[f64],
+    u: &[f64],
+    c: &[f64],
+    is_int: &[bool],
+) -> Vec<Vec<f64>> {
+    check_rows(row_ptr, row_idx, row_val, lo, up, l, u, c, is_int);
+    trivial_points(&RowModel {
+        row_ptr,
+        row_idx,
+        row_val,
+        lo,
+        up,
+        l,
+        u,
+        c,
+        is_int,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_rows(
+    row_ptr: &[usize],
+    row_idx: &[usize],
+    row_val: &[f64],
+    lo: &[f64],
+    up: &[f64],
+    l: &[f64],
+    u: &[f64],
+    c: &[f64],
+    is_int: &[bool],
+) {
+    let (m, n) = (lo.len(), l.len());
+    assert_eq!(up.len(), m, "row bounds differ in length");
+    assert_eq!(row_ptr.len(), m + 1, "row_ptr must have rows + 1 entries");
+    assert_eq!(u.len(), n, "column bounds differ in length");
+    assert_eq!(c.len(), n, "objective length differs from columns");
+    assert_eq!(is_int.len(), n, "integrality length differs from columns");
+    assert_eq!(
+        row_idx.len(),
+        row_val.len(),
+        "row_idx and row_val differ in length"
+    );
+    assert_eq!(row_ptr[0], 0, "row_ptr must start at 0");
+    assert_eq!(row_ptr[m], row_idx.len(), "row_ptr must end at nnz");
+    assert!(
+        row_ptr.windows(2).all(|w| w[0] <= w[1]),
+        "row_ptr must be non-decreasing"
+    );
+    assert!(
+        row_idx.iter().all(|&j| j < n),
+        "a column index is out of range"
+    );
+}
