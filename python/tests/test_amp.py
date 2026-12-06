@@ -691,12 +691,14 @@ def test_recover_pure_continuous_solution_uses_best_start_and_maximize_sign(monk
 
     result = amp_mod._recover_pure_continuous_solution(
         m,
-        evaluator=object(),
+        evaluator=SimpleNamespace(n_constraints=0),
         flat_lb=np.array([0.0], dtype=np.float64),
         flat_ub=np.array([2.0], dtype=np.float64),
         nlp_solver="ipm",
         t_start=amp_mod.time.perf_counter(),
         time_limit=10.0,
+        constraint_lb=np.zeros(0),
+        constraint_ub=np.zeros(0),
     )
 
     assert result is not None
@@ -3911,3 +3913,63 @@ def test_amp_max_iter_without_gap_certificate_returns_feasible():
     assert result.objective is not None
     assert result.gap is not None
     assert result.gap > 1e-3
+
+
+def _make_issue_2438_model(coef: float) -> Model:
+    # Minimum by construction: the objective is nondecreasing in every variable and
+    # both constraints hold with every variable at its lower bound, so the optimum
+    # is x = 0, z = 1e-3, objective 1e-3.
+    m = dm.Model("issue_2438")
+    x = m.continuous("x", shape=4, lb=0, ub=1)
+    z = m.continuous("z", lb=0.001, ub=1)
+    m.subject_to(x[0] * x[1] - x[2] * z >= -0.5)
+    m.subject_to(z * x[3] + x[0] >= 0)
+    m.minimize(coef * (x[0] + x[1] + x[2] + x[3]) + z)
+    return m
+
+
+@pytest.mark.parametrize("coef", [10.0, 1000.0])
+def test_amp_incumbent_stays_in_declared_box_2438(coef):
+    """#2438: the NLP backend returned x ~ -1e-8 below lb=0; AMP evaluated the
+    objective there and certified 9.996e-4 < true min 1e-3 (coef=10). At
+    coef=1000 the same point tripped the bound-ordering guard instead."""
+    result = _make_issue_2438_model(coef).solve(solver="amp", time_limit=30)
+
+    xs = np.ravel(result.x["x"])
+    z = float(np.ravel(result.x["z"])[0])
+    assert np.all(xs >= 0.0) and np.all(xs <= 1.0)
+    assert 1e-3 <= z <= 1.0
+    assert result.objective >= 1e-3
+    assert result.status == "optimal" and result.gap_certified
+    assert result.bound <= 1e-3 <= result.objective
+    assert result.objective == pytest.approx(1e-3, rel=1e-4)
+
+
+def test_amp_nlp_subproblem_projects_onto_box_2438(monkeypatch):
+    """The objective must be evaluated at the box-projected point, not the raw one."""
+    from discopt.solvers import SolveStatus, nlp_pounce
+    from discopt.solvers import amp as amp_mod
+
+    raw = np.array([-1e-8, 0.5, 2.0 + 1e-8])
+    monkeypatch.setattr(
+        nlp_pounce,
+        "solve_nlp",
+        lambda evaluator, x0, options=None: SimpleNamespace(status=SolveStatus.OPTIMAL, x=raw),
+    )
+    seen = []
+
+    class _Eval:
+        n_constraints = 0
+
+        def evaluate_objective(self, x):
+            seen.append(np.array(x))
+            return float(np.sum(x))
+
+    lb = np.array([0.0, 0.0, 0.0])
+    ub = np.array([1.0, 1.0, 2.0])
+    x, obj = amp_mod._solve_nlp_subproblem(_Eval(), np.zeros(3), lb, ub, "ipm")
+
+    np.testing.assert_array_equal(x, [0.0, 0.5, 2.0])
+    assert obj == pytest.approx(2.5)
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], [0.0, 0.5, 2.0])

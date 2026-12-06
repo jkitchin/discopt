@@ -586,6 +586,15 @@ def _solve_nlp_subproblem(
             if not np.all(np.isfinite(x_opt)):
                 logger.debug("AMP NLP subproblem returned a non-finite solution; rejecting it")
                 return None, None
+            # #2438: interior-point backends relax variable bounds internally
+            # (``bound_relax_factor``) and can return a point ~1e-8 outside the
+            # box. The objective is evaluated at, and the incumbent published as,
+            # that point, so an out-of-box point undercuts the true minimum (by
+            # 4e-4 relative on the issue's example) and AMP certified it. Project
+            # onto the box this NLP was given -- a subset of the declared box --
+            # and evaluate there; callers re-verify constraints at the projected
+            # point.
+            x_opt = np.clip(x_opt, lb, ub)
             obj = float(evaluator.evaluate_objective(x_opt))
             if not np.isfinite(obj):
                 logger.debug("AMP NLP subproblem returned a non-finite objective; rejecting it")
@@ -609,6 +618,8 @@ def _recover_pure_continuous_solution(
     nlp_solver: str,
     t_start: float,
     time_limit: float,
+    constraint_lb: np.ndarray,
+    constraint_ub: np.ndarray,
     initial_point: Optional[np.ndarray] = None,
 ) -> Optional[SolveResult]:
     """Try an AMP-local NLP solve to recover a feasible incumbent.
@@ -646,6 +657,12 @@ def _recover_pure_continuous_solution(
                 time_limit=remaining_opt,
             )
             if recovered_x is None or recovered_obj is None:
+                continue
+            # #2438: the point is the box-projected NLP solution; it becomes
+            # AMP's incumbent (and UB), so verify it like every other candidate.
+            if not _check_constraints_with_evaluator(
+                evaluator, recovered_x, constraint_lb, constraint_ub
+            ):
                 continue
             if best_obj is None or recovered_obj < best_obj:
                 best_x = recovered_x
@@ -3002,6 +3019,8 @@ def _solve_amp_impl(
                             t_start=t_start,
                             time_limit=time_limit,
                             initial_point=initial_point_arr,
+                            constraint_lb=constraint_lb,
+                            constraint_ub=constraint_ub,
                         )
                         if recovered is not None:
                             recovered_x = None
@@ -3543,6 +3562,8 @@ def _solve_amp_impl(
             t_start=t_start,
             time_limit=time_limit,
             initial_point=initial_point_arr,
+            constraint_lb=constraint_lb,
+            constraint_ub=constraint_ub,
         )
         if recovered is not None:
             recovered.mip_count = mip_count
