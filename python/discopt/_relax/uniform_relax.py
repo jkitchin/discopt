@@ -2652,7 +2652,7 @@ def _implied_denominator_enabled() -> bool:
     at the root with ``bound_unresolved``. When the base is an affine form whose
     sign the linear rows fix (minlphi: ``x0 - x26 >= 10`` while the box gives
     ``[-69, inf)``), the pole is not in the feasible set. The range is proved by
-    weak duality on HiGHS's duals (``poles._LinearRows.safe_range``), so a solver
+    weak duality on the LP's duals (``poles._LinearRows.safe_range``), so a solver
     tolerance can only loosen it. Read at call time.
 
     **Graduated (default ON, 2026-10-27); ``=0`` opts out.** Census
