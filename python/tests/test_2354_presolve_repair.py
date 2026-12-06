@@ -56,6 +56,7 @@ print("COUNTERS", ctr["MilpPresolveRepairAttempts"], ctr["MilpPresolveRepaired"]
 # the lot rows are substituted before the budget row is aggregated, the reduced budget
 # row keeps its own scale, and the reduced search's point passes the check directly.
 # The repair arm pins the aggregation order the fixture was captured under.
+# Retiring that flag's ``=0`` therefore needs a new repair fixture first.
 _ARMS = {
     "repair": {
         "DISCOPT_MILP_CONFLICT": "0",

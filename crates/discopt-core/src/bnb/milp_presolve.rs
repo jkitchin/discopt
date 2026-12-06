@@ -3102,6 +3102,16 @@ impl Work {
 /// were reachable: RENS proved its neighbourhoods empty and one master ran 239,407
 /// nodes. With the doubletons first each `x_i = z_i / L_i` is substituted and the sum
 /// row keeps its own scale, as in HiGHS's presolve. Garbage is refused.
+///
+/// Panels (#2434): OA route, 59 instances at 30 s, certified 15 -> 16 and total wall
+/// 254 -> 218 s; MIPLIB-38 at 20 s on the in-house driver, certified 29 = 29. The one
+/// incumbent that moved the wrong way there is `neos-2624317-amur`: 10.88 -> 25.00 at
+/// 20 s (2 of 2 runs), 11.17 at 60 s, uncertified in both arms (oracle 3.52, bound 0).
+/// It is a trajectory change, not a lost certificate; do not rediscover it as one.
+///
+/// Retiring `=0` needs a new fixture for `test_2354_presolve_repair.py`: under this
+/// order its captured master no longer reaches the postsolve repair path, so that
+/// test's "repair" arm pins `=0` and would lose its only route to the repair.
 fn doubletons_first_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST") {
         Err(_) => true,
