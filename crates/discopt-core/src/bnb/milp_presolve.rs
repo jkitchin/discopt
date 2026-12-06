@@ -172,8 +172,6 @@ pub struct PresolveStats {
     pub probing_rows: usize,
     /// Singleton columns fixed by `Work::col_stuffing`.
     pub col_stuffed: usize,
-    /// Equations removed as linearly dependent ([`Work::dependent_equations`]).
-    pub dependent_eqs: usize,
     /// Columns eliminated by Fourier-Motzkin ([`Work::fourier_motzkin`]).
     pub fm_cols: usize,
     /// Rows Fourier-Motzkin added.
@@ -907,8 +905,6 @@ struct Work {
     enumeration_on: bool,
     /// Run [`Work::col_stuffing`] in every pass.
     col_stuffing_on: bool,
-    /// Run [`Work::dependent_equations`] once, when the passes stall.
-    dependent_eq_on: bool,
     /// Run [`Work::fourier_motzkin`] once, after the first pass.
     fm_on: bool,
     /// Run [`Work::aggregate_var_bounds`] at the end of each probing call.
@@ -1003,7 +999,6 @@ impl Work {
             strengthen_ineq_on: false,
             enumeration_on: false,
             col_stuffing_on: false,
-            dependent_eq_on: false,
             fm_on: false,
             var_bound_agg_on: false,
             lifting_for_probing: -1,
@@ -1303,75 +1298,6 @@ impl Work {
                 self.col_rows[t].push(q);
             }
         }
-    }
-
-    /// HiGHS 1.16 `removeDependentEquations` (`HPresolveDependent.cpp`): factor the
-    /// equations as the columns of a matrix whose rows are the problem's columns plus
-    /// one artificial row holding each equation's right-hand side, and drop every
-    /// equation `HFactor::build` leaves without a pivot. Because the right-hand side is
-    /// a row of that matrix, an equation is dropped only when it is a linear combination
-    /// of the others *including* its right-hand side, so the system keeps its solution
-    /// set: an inconsistent equation is independent and stays (the other rules then
-    /// find the conflict). Equations are ordered as HiGHS's `equations` set orders them,
-    /// by (row length, row index), which decides which of a dependent set goes.
-    ///
-    /// HiGHS also bounds the factorization by a wall-clock limit
-    /// (`max(1, min(0.01 time_limit, 100))` s); the port has none, as the port of
-    /// `HFactor::build` has none (a deterministic build is preferred to a
-    /// non-deterministic cut-off).
-    fn dependent_equations(&mut self) -> bool {
-        use crate::lp::hfactor::{
-            ColMatrix, HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE,
-        };
-        let mut eqs: Vec<(usize, usize)> = (0..self.rows.len())
-            .filter(|&r| self.row_alive[r] && self.lo[r] == self.up[r])
-            .map(|r| (self.rows[r].0.len(), r))
-            .collect();
-        if eqs.is_empty() {
-            return false;
-        }
-        eqs.sort_unstable();
-        let mut start = vec![0i32];
-        let (mut index, mut value) = (Vec::new(), Vec::new());
-        for &(_, r) in &eqs {
-            let (ri, rv) = &self.rows[r];
-            for (&j, &a) in ri.iter().zip(rv) {
-                index.push(j as i32);
-                value.push(a);
-            }
-            if self.lo[r] != 0.0 {
-                index.push(self.n as i32);
-                value.push(self.lo[r]);
-            }
-            start.push(index.len() as i32);
-        }
-        let neq = eqs.len();
-        let a = ColMatrix {
-            num_col: neq as i32,
-            num_row: self.n as i32 + 1,
-            start,
-            index,
-            value,
-        };
-        let mut f = HFactor::setup(
-            &a,
-            neq as i32,
-            DEFAULT_PIVOT_THRESHOLD,
-            DEFAULT_PIVOT_TOLERANCE,
-        );
-        let mut basic: Vec<i32> = (0..neq as i32).collect();
-        let rank_deficiency = f.build(&a, &mut basic);
-        let mut changed = false;
-        for k in 0..rank_deficiency.max(0) as usize {
-            let v = f.var_with_no_pivot[k];
-            if v >= 0 {
-                let r = eqs[v as usize].1;
-                self.row_alive[r] = false;
-                self.stats.dependent_eqs += 1;
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Alive entries of column `k`: `(row, coefficient)`, each row once.
@@ -6621,19 +6547,18 @@ thread_local! {
     pub(crate) static LIFTING_TEST: std::cell::Cell<Option<i8>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG`.
     pub(crate) static VAR_BOUND_AGG_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// Test override of `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`.
-    static DEPENDENT_EQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
     static ENUMERATION_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` (default OFF, pending a panel): HiGHS's
+/// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS's
 /// zero-cost singleton rule ([`Work::zero_cost_singletons`]) in every pass.
 fn presolve_zero_cost_singleton_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6642,11 +6567,12 @@ fn presolve_zero_cost_singleton_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ` (default OFF, pending a panel): HiGHS's
+/// `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS's
 /// `strengthenInequalities` ([`Work::strengthen_inequalities`]) in every pass.
 fn presolve_strengthen_ineq_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6655,11 +6581,12 @@ fn presolve_strengthen_ineq_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_COL_STUFFING` (default OFF, pending a panel): HiGHS's
+/// `DISCOPT_MILP_PRESOLVE_COL_STUFFING` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS's
 /// singleton column stuffing ([`Work::col_stuffing`]) in every pass.
 fn presolve_col_stuffing_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_COL_STUFFING") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6668,12 +6595,13 @@ fn presolve_col_stuffing_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN` (default OFF, pending a panel): HiGHS 1.16's
+/// `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS 1.16's
 /// `fourierMotzkin` ([`Work::fourier_motzkin`]), once, after the first pass (HiGHS runs
 /// it once per MIP presolve, after its first fast presolve loop).
 fn presolve_fm_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6809,29 +6737,13 @@ fn presolve_var_bound_agg_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ` (default OFF, pending a panel): HiGHS's
-/// `removeDependentEquations` ([`Work::dependent_equations`]), once, when the presolve
-/// passes and probing stall (where HiGHS 1.16 `HPresolve::presolve` calls it for an LP).
-/// HiGHS's MIP presolve never calls it (`dependentEquationsCalled = mipsolver !=
-/// nullptr`), so here it is an addition beyond HiGHS: it graduates only on a measured
-/// benefit, not as a reference-solver default.
-fn presolve_dependent_eq_enabled() -> bool {
-    match std::env::var("DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ") {
-        Err(_) => false,
-        Ok(v) => match v.trim() {
-            "1" => true,
-            "0" => false,
-            other => panic!("DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ={other:?}: expected 0 or 1"),
-        },
-    }
-}
-
-/// `DISCOPT_MILP_PRESOLVE_ENUMERATION` (default OFF, pending a panel): HiGHS's
+/// `DISCOPT_MILP_PRESOLVE_ENUMERATION` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS's
 /// `enumerateSolutions` (`Prober::presolve_enumeration`) before each presolve probing
 /// call.
 fn presolve_enumeration_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_ENUMERATION") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6912,9 +6824,6 @@ fn presolve_impl(
     w.var_bound_agg_on = VAR_BOUND_AGG_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_var_bound_agg_enabled);
-    w.dependent_eq_on = DEPENDENT_EQ_TEST
-        .with(|t| t.get())
-        .unwrap_or_else(presolve_dependent_eq_enabled);
     w.enumeration_on = ENUMERATION_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_enumeration_enabled);
@@ -6943,7 +6852,6 @@ fn presolve_impl(
     // HiGHS `tryProbing`.
     let mut try_probing = probing;
     // HiGHS `dependentEquationsCalled`.
-    let mut dependent_eq_called = false;
     let mut domcol_after_probing = false;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
@@ -7020,12 +6928,6 @@ fn presolve_impl(
             {
                 domcol_after_probing = true;
                 if w.dominated_pairs() {
-                    continue;
-                }
-            }
-            if w.dependent_eq_on && !dependent_eq_called && !w.infeasible && !w.out_of_time() {
-                dependent_eq_called = true;
-                if w.dependent_equations() {
                     continue;
                 }
             }
@@ -8724,6 +8626,19 @@ mod tests {
         );
     }
 
+    /// Pin the rules graduated on 2026-12-06 OFF (`zc`: zero-cost singletons too) for a
+    /// probe that measures how often an older rule fires: with them on they take some of
+    /// its cases first. `None` restores the defaults.
+    fn pin_graduated_2026_12_06(v: Option<bool>, zc: bool) {
+        STRENGTHEN_INEQ_TEST.with(|t| t.set(v));
+        COL_STUFFING_TEST.with(|t| t.set(v));
+        FM_TEST.with(|t| t.set(v));
+        ENUMERATION_TEST.with(|t| t.set(v));
+        if zc {
+            ZERO_COST_SINGLETON_TEST.with(|t| t.set(v));
+        }
+    }
+
     /// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` ([`Work::zero_cost_singletons`]) keeps
     /// the optimum and the postsolve feasible: 20,000 programs with integer columns and
     /// one continuous `z` (cost usually 0, sometimes not; usually in one row, sometimes
@@ -8731,6 +8646,7 @@ mod tests {
     /// against the exact optimum (`exact_min_one_continuous`). `XSEED` reseeds.
     #[test]
     fn zero_cost_singletons_preserve_the_optimum() {
+        pin_graduated_2026_12_06(Some(false), false);
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -8876,6 +8792,7 @@ mod tests {
             checked > 5000 && fired > 2000 && smaller > 500,
             "zero-cost singletons fired too little: checked {checked} fired {fired} smaller {smaller}"
         );
+        pin_graduated_2026_12_06(None, false);
     }
 
     /// `DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ` ([`Work::strengthen_inequalities`]):
@@ -10795,154 +10712,6 @@ mod tests {
         assert!(checked > 3000, "too few presolve optima checked: {checked}");
     }
 
-    /// Random integer equation systems with planted dependent equations (integer
-    /// combinations of two or three others, with the combined right-hand side) and
-    /// planted inconsistent ones (the same left-hand side, right-hand side off by one).
-    /// [`Work::dependent_equations`] alone must keep the set of integer points of the
-    /// box exactly (enumerated), and the whole presolve with the rule on must keep the
-    /// optimum and return a feasible postsolved point. `XSEED` reseeds.
-    #[test]
-    fn dependent_equations_keep_the_solution_set() {
-        let mut r = Lcg(std::env::var("XSEED")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(91));
-        let (mut points, mut removed, mut checked) = (0usize, 0usize, 0usize);
-        for _ in 0..4000 {
-            let n = r.int(3, 5) as usize;
-            let l: Vec<f64> = (0..n).map(|_| r.int(-1, 0) as f64).collect();
-            let u: Vec<f64> = l.iter().map(|&v| v + r.int(1, 3) as f64).collect();
-            let c: Vec<f64> = (0..n).map(|_| r.int(-4, 4) as f64).collect();
-            // A random point in the box keeps the base system consistent.
-            let x0: Vec<f64> = (0..n)
-                .map(|j| r.int(l[j] as i64, u[j] as i64) as f64)
-                .collect();
-            let mut dense: Vec<Vec<f64>> = Vec::new();
-            let mut rhs: Vec<f64> = Vec::new();
-            for _ in 0..r.int(1, 3) {
-                let row: Vec<f64> = (0..n)
-                    .map(|_| {
-                        if r.int(0, 2) == 0 {
-                            0.0
-                        } else {
-                            r.int(-3, 3) as f64
-                        }
-                    })
-                    .collect();
-                let b = row.iter().zip(&x0).map(|(a, x)| a * x).sum::<f64>()
-                    + if r.int(0, 5) == 0 { 1.0 } else { 0.0 };
-                dense.push(row);
-                rhs.push(b);
-            }
-            for _ in 0..r.int(1, 3) {
-                let k = dense.len();
-                let mut row = vec![0.0; n];
-                let mut b = 0.0;
-                for _ in 0..r.int(2, 3) {
-                    let i = r.int(0, k as i64 - 1) as usize;
-                    let m = [-2.0, -1.0, 1.0, 2.0, 0.5][r.int(0, 4) as usize];
-                    for j in 0..n {
-                        row[j] += m * dense[i][j];
-                    }
-                    b += m * rhs[i];
-                }
-                if r.int(0, 4) == 0 {
-                    b += 1.0; // inconsistent
-                }
-                if row.iter().all(|&a| a == 0.0) {
-                    continue;
-                }
-                dense.push(row);
-                rhs.push(b);
-            }
-            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
-            for (row, &b) in dense.iter().zip(&rhs) {
-                let (ri, rv): (Vec<usize>, Vec<f64>) = row
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &a)| a != 0.0)
-                    .map(|(j, &a)| (j, a))
-                    .unzip();
-                if ri.is_empty() {
-                    continue;
-                }
-                rows.push((ri, rv));
-                lo.push(b);
-                up.push(b);
-            }
-            let f = RowForm {
-                n,
-                rows,
-                lo,
-                up,
-                c,
-                l,
-                u,
-                is_int: vec![true; n],
-            };
-            // The rule alone: same integer points.
-            let mut w = Work::new(&f, 1e-9);
-            w.dependent_equations();
-            removed += w.stats.dependent_eqs;
-            let mut x = f.l.clone();
-            loop {
-                points += 1;
-                let orig = row_form_feasible(&f, &x, 1e-9);
-                let kept = (0..f.rows.len()).filter(|&k| w.row_alive[k]).all(|k| {
-                    let (ri, rv) = &f.rows[k];
-                    let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
-                    v >= f.lo[k] - 1e-9 && v <= f.up[k] + 1e-9
-                });
-                assert_eq!(orig, kept, "point {x:?} changed feasibility for {f:?}");
-                let mut j = 0;
-                while j < n && x[j] >= f.u[j] {
-                    x[j] = f.l[j];
-                    j += 1;
-                }
-                if j == n {
-                    break;
-                }
-                x[j] += 1.0;
-            }
-            // The whole presolve with the rule on.
-            let want = brute_min(&f).map(|(v, _)| v);
-            DEPENDENT_EQ_TEST.with(|t| t.set(Some(true)));
-            let p = presolve_impl(
-                &f, 1e-9, 20, false, false, None, true, false, false, false, None,
-            );
-            DEPENDENT_EQ_TEST.with(|t| t.set(None));
-            if p.infeasible {
-                assert!(
-                    want.is_none(),
-                    "declared a feasible problem infeasible: {f:?}"
-                );
-                continue;
-            }
-            match (
-                want,
-                brute_min(&p.form).map(|(v, x)| (v, p.postsolve(&x, f.n))),
-            ) {
-                (None, None) => {}
-                (Some(wv), Some((gv, x))) => {
-                    checked += 1;
-                    assert!(
-                        (wv - (gv + p.offset)).abs() <= 1e-9,
-                        "optimum changed for {f:?}"
-                    );
-                    assert!(
-                        row_form_feasible(&f, &x, 1e-9),
-                        "postsolved {x:?} infeasible for {f:?}"
-                    );
-                }
-                (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
-            }
-        }
-        eprintln!("dependent equations: points {points} removed {removed} checked {checked}");
-        assert!(points > 100_000, "too few points enumerated: {points}");
-        assert!(removed > 1000, "the rule fired too rarely: {removed}");
-        assert!(checked > 1000, "too few presolve optima checked: {checked}");
-    }
-
     #[test]
     fn col_stuffing_preserves_the_optimum() {
         let mut r = Lcg(std::env::var("XSEED")
@@ -11056,6 +10825,7 @@ mod tests {
 
     #[test]
     fn implied_integer_marking_preserves_the_optimum() {
+        pin_graduated_2026_12_06(Some(false), true);
         let mut r = Lcg(77);
         let pick = |r: &mut Lcg| -> f64 {
             match r.int(0, 9) {
@@ -11193,6 +10963,7 @@ mod tests {
                 && listed > 200,
             "probe fired too little: primal {primal} dual {dual} refused {refused} checked {checked}"
         );
+        pin_graduated_2026_12_06(None, true);
     }
 
     /// Presolve on integer programs with FRACTIONAL row coefficients (thirds): the

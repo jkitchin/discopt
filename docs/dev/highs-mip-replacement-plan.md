@@ -2666,3 +2666,29 @@ from inequalities, the row widened by the term's reach and marked rewritten. Tes
 grid points both ways, 1,886 transforms, 1,805 fixings, 1,048 implied integers, 2,278
 presolve optima, 1,170 driver optima (581 seeded); three mutations fail. Still owed: its
 §5 panel.
+
+**Panel and graduation (2026-12-06).** One shared §5 panel over the population (112
+pairs at 20 s; each flag `=1` against one baseline with zero-cost singletons, inequality
+strengthening, Fourier-Motzkin, dependent equations, enumeration and column stuffing all
+off; 0 problems: no false bound, no bound past a reference optimum):
+
+| flag | certified | incumbents | mean gap | wall (s) |
+|---|---|---|---|---|
+| baseline | 20 | 90 | 0.470 | 2,119 |
+| ZERO_COST_SINGLETON | 18 | 88 | 0.491 | 2,114 |
+| STRENGTHEN_INEQ | 19 | 90 | 0.463 | 2,129 |
+| FOURIER_MOTZKIN | 20 | 89 | 0.483 | 2,108 |
+| DEPENDENT_EQ | 16 | 88 | 0.499 | 2,154 |
+| ENUMERATION | 20 | 89 | 0.493 | 2,108 |
+| COL_STUFFING | 20 | 90 | 0.476 | 2,111 |
+
+Every certification the five HiGHS MIP defaults lost was one the baseline made at the
+limit (piperout-03 at 22.4 s, neos-498623 at 20.6 s, neos-827175 at 20.5 s), and
+inequality strengthening gained app1-1 at 15.7 s: not harmful, so zero-cost singletons,
+inequality strengthening, Fourier-Motzkin, enumeration and column stuffing graduate
+default ON (bar 2(a)). Dependent equations lost decisively (disctom at a baseline 1.7 s,
+acc-tight2 at 1.8 s, 10teams at 6.2 s) and is not a HiGHS MIP default, so it is retired:
+flag and `Work::dependent_equations` deleted (the pure-LP presolve's
+`DISCOPT_LP_PRESOLVE_DEPENDENT_EQ` is separate and stays). Command: the population panel
+driver with arms B2, SI1, ZC1, FM1, DQ1, EN1, CS1 (run data in the scratchpad, not the
+repo).
