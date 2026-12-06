@@ -3042,3 +3042,19 @@ What §8.45 measured is the cost of the missing pieces:
 - with a cold pseudocost, branching repaid its warm-up.
 
 The root basis is still not carried.
+
+### 8.47 A restart whose presolve reduces nothing kept its cuts as model rows (2026-12-06)
+
+§8.46's cut stripping ran after `solve_presolved`'s "presolve reduced nothing" test. A restart whose presolve removed nothing therefore returned `None`, and `search_with_restarts` searched the model with every carried cut as a model row; each later restart appended its cuts on top. HiGHS runs `moveCutsToPool` on every restart (`HPresolve::run`, `if (numRestarts != 0)`), whatever else presolve did. The stripping now runs before that test.
+
+Measured on the 4-row, 30-binary market split of `test_issue_1066_milp_cut_budget` (`max_nodes = 60000`, probe 5,000 nodes then strong 55,001):
+- before: six tree restarts in the strong solve, restart presolve inputs 4 -> 19 -> 36 -> ... -> 95 rows, carried cuts pooled 27 of 123;
+- after: the same six restarts at nearly the same node counts, every restart presolve input is 4 rows plus that restart's cuts, all carried cuts pooled (131 of 131);
+- wall, interleaved, 3 rounds, load 4.8-6.3 on 4 cores: main 7.89 / 6.19 / 5.92 s, before 13.12 / 12.49 / 12.53 s, after 6.38 / 5.85 / 6.08 s;
+- node counts are equal in all three arms (59,999).
+
+HiGHS 1.16.1 on the same model (`mip_max_nodes = 55001`, one thread) restarts six times in the tree, at nodes 1,067, 2,675, 5,480, 9,780, 16,705 and 28,456, and logs "Model after restart has 4 rows" each time. Ours restarts after 1,394, 1,797, 3,494, 4,881, 8,577 and 14,818 nodes of each restarted search, so the restart frequency was not the cause.
+
+The new counter `HighsRestartModelRowsMax` is the most model rows any restarted search started from; `test_highs_restart.py::test_restarted_model_keeps_its_rows_and_pools_every_carried_cut` pins it at the model's 4 rows. This is bound-changing on default settings wherever a restart's presolve reduced nothing: such a search now has the cuts in its pool instead of its rows. Not re-run on MIPLIB-38 here.
+
+Carried pseudocosts are not rescaled by `col_scale`: HiGHS's `HighsPseudocostInitialization` copies them by original column index with no factor.

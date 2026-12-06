@@ -83,3 +83,51 @@ def test_restart_switch_refuses_garbage():
     out = _solve("sometimes")
     assert out.returncode != 0
     assert "DISCOPT_HIGHS_RESTART" in out.stderr
+
+
+_SPLIT_SCRIPT = """
+import json
+import numpy as np
+from discopt._rust import profile_counters_py, profile_reset_py
+from discopt.solvers import milp_simplex
+rng = np.random.default_rng(20260828)
+a = rng.integers(0, 100, size=(4, 30)).astype(float)
+b = np.floor(a.sum(axis=1) / 2.0)
+profile_reset_py()
+r = milp_simplex.solve_milp(c=np.zeros(30), A_eq=a, b_eq=b, bounds=[(0.0, 1.0)] * 30,
+                            integrality=np.ones(30, dtype=int), max_nodes=5000)
+c = {k: int(v) for k, v in profile_counters_py().items() if "Restart" in k}
+print("@@" + json.dumps({"status": str(r.status), "nodes": int(r.node_count), "ctr": c}))
+"""
+
+
+def test_restarted_model_keeps_its_rows_and_pools_every_carried_cut():
+    """`HPresolve::moveCutsToPool` runs on every restart, whatever else presolve does.
+
+    A 4-row Cornuejols-Dawande market split (the instance of
+    `test_issue_1066_milp_cut_budget`) restarts in the tree, and the restart's presolve
+    reduces nothing. The carried cuts used to stay in the restarted model as rows when
+    presolve reduced nothing, and every later restart appended its cuts on top: 4 -> 19
+    -> 36 -> ... -> 95 model rows over six restarts, which doubled the wall time of the
+    node-capped solve at equal node counts. HiGHS 1.16.1 restarts the same instance six
+    times in 55001 nodes and reports "Model after restart has 4 rows" each time.
+    """
+    env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_MILP_CUT_BUDGET="0")
+    env.pop("DISCOPT_HIGHS_RESTART", None)
+    out = subprocess.run(
+        [sys.executable, "-c", _SPLIT_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    r = _result(out)
+    ctr = r["ctr"]
+    # The probe fired: at least two restarts, so a restarted model was restarted again.
+    assert ctr.get("HighsRestartsTree", 0) >= 2, r
+    assert ctr.get("HighsRestartCutsCarried", 0) > 0, r
+    # The carried cuts reached the cut pool, and no restarted search started from more
+    # than the model's 4 rows (the cuts are not model rows).
+    assert ctr.get("HighsRestartCutsPooled", 0) > 0, r
+    assert 1 <= ctr.get("HighsRestartModelRowsMax", 0) <= 4, r
+    assert r["nodes"] <= 5000, r

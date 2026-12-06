@@ -1099,6 +1099,9 @@ counters!(
     // `DISCOPT_HIGHS_RESTART`: carried cuts that survived the restart's presolve and
     // entered the root's cut pool (`moveCutsToPool`).
     HighsRestartCutsPooled,
+    // `DISCOPT_HIGHS_RESTART`: the most model rows a restarted search started from
+    // (a maximum, not a sum; carried cuts belong in the cut pool, not the model).
+    HighsRestartModelRowsMax,
     // `DISCOPT_MILP_SYM_LEX`: verified formulation automorphisms, candidates
     // checked, and the lexicographic-leader rows appended.
     MilpSymLexGenerators,

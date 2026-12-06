@@ -6210,23 +6210,17 @@ fn solve_presolved(
         // Never trusted as a certificate: the original is solved instead.
         return None;
     }
-    let implied = p.stats.implied_int_primal + p.stats.implied_int_dual + p.stats.eq_implied_int;
-    if p.keep_cols.len() == ns
-        && p.form.rows.len() == m
-        && implied == 0
-        && p.stats.scaled_rows + p.stats.scaled_cols == 0
-        && p.stats.eq_gcd_cols == 0
-    {
-        return None;
-    }
-    // Rebuild in the ORIGINAL layout: each kept row keeps its own slack column (same
-    // orientation, same column order) and its right-hand side shifted by the constants
-    // presolve moved out; the slack's bounds follow from the row's new range. The engine
-    // relies on that layout (aligned slacks): a rebuild with re-oriented slacks alone
-    // cost supportcase14 0.7 -> 4.0 s and beavma 0.9 -> 11 s (gap plan §12.35).
     // `HPresolve::moveCutsToPool`: the carried cut rows (a restart's, input rows from
     // `RESTART_CUT_ROWS_FROM` on) took part in presolve; what is left of them leaves
-    // the model for the root's cut pool.
+    // the model for the root's cut pool. HiGHS does this on every restart, whatever
+    // else presolve reduced, so it runs before the "presolve reduced nothing" test
+    // below: a restart whose presolve removes nothing still hands back a model with its
+    // original rows. Done after that test, such a restart fell back to searching the
+    // model with every carried cut as a model row, and each later restart appended its
+    // cuts on top (measured on the 4-row market split of
+    // `test_issue_1066_milp_cut_budget`: 4 -> 19 -> 36 -> ... -> 95 model rows over six
+    // restarts, the node-capped solve 6.0 -> 12.1 s at equal node counts; HiGHS 1.16.1
+    // reports "Model after restart has 4 rows" after each of its six restarts).
     let cut_from = if !in_sub_mip() && MILP_DEPTH.with(|d| d.get()) == 0 {
         RESTART_CUT_ROWS_FROM.with(|c| c.take())
     } else {
@@ -6272,7 +6266,22 @@ fn solve_presolved(
         let mut it = keep.iter();
         p.row_scale.retain(|_| *it.next().unwrap());
         RESTART_POOL_SEED.with(|r| *r.borrow_mut() = Some(seeds));
+        RESTART_MODEL_ROWS.with(|r| r.set(r.get().max(p.form.rows.len())));
     }
+    let implied = p.stats.implied_int_primal + p.stats.implied_int_dual + p.stats.eq_implied_int;
+    if p.keep_cols.len() == ns
+        && p.form.rows.len() == m
+        && implied == 0
+        && p.stats.scaled_rows + p.stats.scaled_cols == 0
+        && p.stats.eq_gcd_cols == 0
+    {
+        return None;
+    }
+    // Rebuild in the ORIGINAL layout: each kept row keeps its own slack column (same
+    // orientation, same column order) and its right-hand side shifted by the constants
+    // presolve moved out; the slack's bounds follow from the row's new range. The engine
+    // relies on that layout (aligned slacks): a rebuild with re-oriented slacks alone
+    // cost supportcase14 0.7 -> 4.0 s and beavma 0.9 -> 11 s (gap plan §12.35).
     let f = &p.form;
     let k = f.n;
     let m2 = f.rows.len();
@@ -6491,7 +6500,15 @@ fn solve_presolved(
             .collect()
     });
     if !in_sub_mip() && MILP_DEPTH.with(|d| d.get()) == 0 {
-        // A restart's pseudocosts are over this presolve's input columns.
+        // A restart's pseudocosts are over this presolve's input columns. They are
+        // carried per unit of the input column, not rescaled by `p.col_scale` /
+        // `p.col_offset`, as HiGHS 1.16.1 does: `HighsPseudocostInitialization(pscost,
+        // maxCount, postSolveStack)` copies `pseudocostup[i]` to
+        // `getOrigColIndex(i)` and `HighsPseudocost`'s constructor copies it back by
+        // the same index, with no factor, although `HPresolve::transformColumn` can
+        // scale an integer column (`x = d z + b`, the equation-gcd reduction) and
+        // negate one. Continuous columns (the only ones `scaleMIP` scales) carry no
+        // branching pseudocost, so this matters only for those integer transforms.
         highs_env::map_pscost_init(&p.keep_cols);
     }
     let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
@@ -6604,6 +6621,10 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static RESTART_POOL_SEED: std::cell::RefCell<Option<Vec<(Vec<i32>, Vec<f64>, f64, bool)>>> =
         const { std::cell::RefCell::new(None) };
+    /// The most model rows any restarted search of the current top-level solve started
+    /// from (`HighsRestartModelRowsMax`): HiGHS's restarted model has the rows presolve
+    /// left of the model, never the carried cuts, which go to the cut pool.
+    static RESTART_MODEL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The presolved model's search, with HiGHS's restarts (`DISCOPT_HIGHS_RESTART`,
@@ -6637,6 +6658,7 @@ fn search_with_restarts(
     }
     if RESTART_NEST.with(|d| d.get()) == 0 {
         highs_env::reset_restarts();
+        RESTART_MODEL_ROWS.with(|r| r.set(0));
     }
     let csc_keep = csc.clone();
     let t_s = std::time::Instant::now();
@@ -6740,8 +6762,12 @@ fn search_with_restarts(
     );
     let r = match r {
         Some(r) => r,
-        // Presolve reduced nothing more (or declined): search the box as it is.
-        None => search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3),
+        // Presolve declined (claimed infeasibility, or the reduced verdict did not
+        // verify): search the box as it is, carried cuts as model rows.
+        None => {
+            RESTART_MODEL_ROWS.with(|r| r.set(r.get().max(m3)));
+            search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3)
+        }
     };
     highs_env::set_pscost_init(None);
     RESTART_CUT_ROWS_FROM.with(|c| c.set(None));
@@ -6790,6 +6816,10 @@ fn search_with_restarts(
         let (nr, nt) = highs_env::restarts();
         crate::profile::incr_by(crate::profile::Ctr::HighsRestartsRoot, nr as u64);
         crate::profile::incr_by(crate::profile::Ctr::HighsRestartsTree, nt as u64);
+        crate::profile::record_max(
+            crate::profile::Ctr::HighsRestartModelRowsMax,
+            RESTART_MODEL_ROWS.with(|r| r.get()) as u64,
+        );
     }
     out
 }
