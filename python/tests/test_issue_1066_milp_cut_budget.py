@@ -359,12 +359,12 @@ def test_hard_master_is_closed_only_because_of_the_escalation(monkeypatch):
     needs 29 278 at the legacy budget, so under a cap between the two only the
     escalating arm proves it.
 
-    This test used ``rsyn0830m_master0``, which needed 529 573 nodes at the legacy
-    budget when #1066 was measured. The driver has since improved, and it now closes at
-    the legacy budget in 822 nodes, inside the probe's cap, so it no longer escalated
-    and the test failed on its own premise. A sweep of the 1 221 OA masters met on the
-    59 in-repo OA-route instances (30 s each) found two that still escalate, both on
-    ``portfol_roundlot``. This is the one where the escalation pays.
+    This test used ``rsyn0830m_master0``, which no longer escalates (see
+    ``test_former_hard_master_is_closed_by_the_probe_alone``), so it failed on its own
+    premise. A sweep of the 1 221 OA masters met in whole solves of the 59 in-repo
+    OA-route instances (30 s each) found two that still escalate, both on
+    ``portfol_roundlot``; this is the one where the escalation pays most.
+    ``docs/dev/performance-plan.md`` §23.7.
     """
     problem = _load_master("portfol_roundlot_master20_1066.npz")
 
@@ -393,3 +393,40 @@ def test_hard_master_is_closed_only_because_of_the_escalation(monkeypatch):
     # beyond round-off (both are ~0.0282902116 here; they differ by 1.6e-12).
     if legacy.bound is not None:
         assert policy.bound >= legacy.bound - 1e-9, "escalation must not loosen the bound"
+
+
+@pytest.mark.slow
+def test_former_hard_master_is_closed_by_the_probe_alone(monkeypatch):
+    """``rsyn0830m_master0`` was the escalation's witness: 529 573 nodes / 49.2 s at
+    the legacy budget, 1 197 nodes / 0.3 s at the raised one (2026-08-29).
+
+    Re-measured 2026-12-06 on 1246e14, identical with
+    ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0`` (so not caused by #2433):
+    the legacy budget closes it in 822 nodes / 0.56 s, inside the probe's
+    ``_PROBE_MAX_NODES`` cap, so the probe answers it and the escalation never runs
+    (both flag values give the same 822 nodes). The master stays as a regression
+    fixture for that answer: the probe alone proves the optimum, with one driver call,
+    and the opt-out agrees with it. The escalation's win is pinned on another master by
+    ``test_hard_master_is_closed_only_because_of_the_escalation``; see
+    ``docs/dev/performance-plan.md`` §23.7.
+    """
+    problem = _load_master("rsyn0830m_master0.npz")
+
+    monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "0")
+    legacy = milp_simplex.solve_milp(
+        max_nodes=milp_simplex._PROBE_MAX_NODES, time_limit=60.0, **problem
+    )
+    monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "1")
+    policy, seen = _capture(monkeypatch, max_nodes=500_000, time_limit=60.0, **problem)
+
+    assert legacy.status == SolveStatus.OPTIMAL, (
+        "the legacy budget no longer closes this master inside the probe's node cap: "
+        "it may be the hard class again, re-measure the escalation against it"
+    )
+    assert policy.status == SolveStatus.OPTIMAL
+    assert len(seen) == 1, f"the probe proved it, so nothing may escalate: {seen}"
+    assert {k: seen[0][k] for k in CUT_KEYS} == LEGACY
+    assert policy.objective == pytest.approx(legacy.objective, abs=1e-6)
+    # The certificate is sound: the bound never crosses the optimum it proved.
+    assert policy.bound <= policy.objective + 1e-6
+    assert policy.bound == pytest.approx(policy.objective, rel=1e-6)

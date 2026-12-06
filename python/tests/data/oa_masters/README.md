@@ -14,15 +14,14 @@ distinguishing structure is the OA cuts the loop had already accumulated:
 | `tls2_master0.npz` | 52 x 37 | **optimal in 241 nodes, 0.0 s** | feasible only, still open at 60 s |
 | `rsyn0830m_master0.npz` | 915 x 250 | optimal in 529 573 nodes, 49.2 s | **optimal in 1 197 nodes, 0.3 s** |
 
-The driver has since moved on (re-measured 2026-12-06 on the #2434 branch):
-`tls2_master0` closes in 10 nodes and `rsyn0830m_master0` in 822 nodes at the
-legacy budget, so neither escalates any more. `rsyn0830m_master0` is kept for the
-master-parity panels; the escalation test uses `portfol_roundlot_master20_1066.npz`
-below.
-
 Neither budget dominates: that measurement is what killed the "just raise the
 budget" fix and produced the probe-then-escalate policy instead. See
 `docs/dev/performance-plan.md` §23.
+
+Both rows are the 2026-08-29 measurement. Re-measured 2026-12-06: the legacy budget
+closes `rsyn0830m_master0` in 822 nodes / 0.56 s and `tls2_master0` in 10 nodes, so
+the probe answers both and neither escalates (`performance-plan.md` §23.7). The
+escalation's win is now pinned on `portfol_roundlot_master20_1066.npz` (below).
 
 
 ## `fac2_master0.npz` (#1236)
