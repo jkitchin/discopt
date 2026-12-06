@@ -17433,3 +17433,63 @@ opts out. Four mechanism tests that build a specific node-LP sliver pin it off.
   - the pre-tree `continuous_multistart` seed takes 8-12 s;
   - the in-tree primal hook takes about 6 s over 13 calls, with no improvement.
 - The per-pivot LP cost (ftran/btran, pricing) is the remaining lever.
+
+## 126. #2430 throughput: where the kernel's node-LP time goes; perturb-first is held OFF on numerical trouble (2026-12-06)
+
+Measured on orth_d3m6's presolved kernel spec (165 columns; the node LP is 715 rows by
+880 columns with slacks, 2,873 nonzeros), 1,500 deterministic nodes, idle machine.
+
+**Cost model.** 2,042 node LP solves, all but one warm. Median 44 pivots and 7.7 ms per
+solve; a least-squares fit gives about 2.0 ms fixed per solve and 72 us per pivot, so
+per-pivot work is about 76% of node-LP time. 72 us is high for m = 715: the profile
+(`py-spy --native` on a `CARGO_PROFILE_RELEASE_DEBUG=1` build) puts FTRAN at about 30%
+(`ftran_call`, `ftran_u`), the hyper-sparse solves at 9%, BTRAN at 11%, `re_index` and
+`gather_sorted` at 11%, and allocation (`malloc`, `realloc`, `Vec` growth) at about 9%.
+
+**Dual degeneracy.** `DISCOPT_PROFILE` counters on the same run: 115k of 294k dual
+pivots are degenerate (runs of up to 2,161), and 1,628 of 3,693 warm solves reach the
+64-pivot degenerate run that arms the #1013 cost perturbation after the fact.
+
+**Hypothesis.** Perturbing from the first pivot, as HiGHS does by default
+(`DISCOPT_LP_DUAL_PERTURB_FIRST`, already ported and ON in the MILP engine), removes the
+degenerate pivots and cuts node-LP time. Kill criterion: no node-LP gain at a fixed
+node budget.
+
+**Replay** (no primal hook, fixed node budget, two runs each, bit-identical):
+
+| instance, nodes | node-LP s OFF | ON | degenerate pivots OFF | ON | bound OFF | ON |
+|---|---|---|---|---|---|---|
+| orth_d3m6, 1,500 | 18.9 | 11.6 | 114,733 | 5,796 | 0 | 0 |
+| orth_d4m6_pl, 3,000 | 20.0 | 17.1 | 209,484 | 325 | 0.1398 | 0.1394 |
+
+With a 12 s deadline and still no hook, orth_d4m6_pl does 1,770 -> 2,000 nodes at an
+equal bound. Built as a kernel-scoped gate, `DISCOPT_KERNEL_PERTURB_FIRST` (default OFF;
+`DISCOPT_LP_DUAL_PERTURB_FIRST`, when set, still decides).
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep): cert-clean (0 problem instances,
+114 -> 114 certified, 248 feasibility checks), SGM wall 0.999. But the target class
+loses: orth_d4m6_pl ends at 0.109 against 0.128 (1,025 nodes against 1,772) and
+orth_d3m6_pl does 334 nodes against 618. Reproducible: three full 30 s solves of
+orth_d4m6_pl ON stop at exactly 1,025 nodes and 0.109; OFF does 1,428-1,608 nodes and
+0.123-0.127.
+
+**Why the full solve contradicts the replay.** Two causes, measured on orth_d4m6_pl:
+
+- The primal hook is called 11 times in both arms but takes 7.1 s ON against 4.9 s
+  OFF: more calls reach the hook's 1 s cap from the vertices the perturbed tree hands
+  it.
+- Numerical trouble in the node LPs rises sharply ON: `RefacFtFail` 8 -> 80,
+  `LuHFactorNumericalTrouble` 26 -> 79, `LpVerdictNumerical` 9 -> 38,
+  `FarkasRejectMargin` 72 -> 221. Each ends in a cold two-phase primal (a scratch
+  backtrace on phase 1 counts 139 cold starts ON against 81 OFF, mostly
+  `PreparedDual::reoptimize` falling back), so phase-1 pivots rise from 9 to 40 per
+  node.
+
+The perturbation size does not explain it. On orth_d4m6_pl ON, nodes in 30 s are
+1,614 at 1e-7, 861 at 1e-6, 1,024 at 1e-5 (the default) and 1,226 at 1e-4, with
+`RefacFtFail` 0 / 63 / 80 / 13: the trouble follows the pivot path, not the size.
+Tuning the size would mask it (CLAUDE.md section 3).
+
+**Status.** The gate stays OFF (audit row). It graduates when the numerical trouble
+on the perturbed path is root-caused and fixed and a panel then passes. That is the
+next item, together with the per-pivot cost above.

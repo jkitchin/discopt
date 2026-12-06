@@ -472,19 +472,19 @@ pub fn milp_lp_members(s: &mut SimplexOptions) {
 /// to 5.8k and node-LP time 18.9 -> 11.6 s at the same node count and bound;
 /// orth_d4m6_pl (3,000 nodes) 20.0 -> 17.1 s. Verdict-neutral by construction (the
 /// answer is always the true-cost clean-up), but the optimal vertex the tree branches
-/// on can differ, so it is gated (performance-plan section 126).
+/// on can differ, so it is gated. Held OFF: its panel is cert-clean but loses on the orth
+/// class through numerical trouble on the perturbed path (performance-plan section 126).
 pub fn kernel_perturb_first_default() -> bool {
-    member_env("DISCOPT_LP_DUAL_PERTURB_FIRST").unwrap_or_else(|| {
-        static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_PERTURB_FIRST") {
-            Err(_) => false,
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "" | "0" | "false" | "no" | "off" => false,
-                "1" | "true" | "yes" | "on" => true,
-                other => panic!("DISCOPT_KERNEL_PERTURB_FIRST={other:?} is not recognized"),
-            },
-        })
-    })
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_PERTURB_FIRST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            other => panic!("DISCOPT_KERNEL_PERTURB_FIRST={other:?} is not recognized"),
+        },
+    });
+    member_env("DISCOPT_LP_DUAL_PERTURB_FIRST").unwrap_or(on)
 }
 
 /// Default for [`SimplexOptions::dual_phase1`] outside the MILP engine.
