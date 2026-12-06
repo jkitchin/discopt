@@ -1614,6 +1614,12 @@ class _NLWriter:
                     buf.write("n0\n")
                 elif len(node.terms) == 1:
                     stack.append(node.terms[0])
+                elif len(node.terms) == 2:
+                    # ``o54`` takes three or more operands: SCIP's AMPL/MP reader
+                    # rejects a two-operand sumlist ("too few arguments"), so two
+                    # terms are a binary ``o0``. Mirrors ``nl_writer.rs``.
+                    buf.write(f"o{_OP_ADD}\n")
+                    stack.extend(reversed(node.terms))
                 else:
                     buf.write(f"o{_OP_SUMLIST}\n")
                     buf.write(f"{len(node.terms)}\n")
