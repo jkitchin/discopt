@@ -461,7 +461,7 @@ RINS (when an incumbent exists and the gap is open, rationed by
 constraint linear (or, optionally, convex). Fix them to values taken from
 a reference point and solve the remaining sub-MIP. The cover is the
 solution of a set-covering problem over the nonlinearity graph
-citep:berthold-undercover-2014.
+citep:berthold-gleixner-undercover-2014.
 
 *Algorithm sketch.*
 1. Build the covering problem: for each nonlinear term, at least one of
@@ -494,7 +494,7 @@ lets NLP diving reuse the cover (see above).
 any feasible point is feasible for the original up to tolerances, and it
 is re-checked on transfer.
 
-*Literature.* citet:berthold-undercover-2014 report that the heuristic is
+*Literature.* citet:berthold-gleixner-undercover-2014 report that the heuristic is
 strongest on MIQCPs, where a small cover often leaves a large sub-MIP. The
 per-class success rates were not re-read for this article.
 
