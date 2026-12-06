@@ -2198,6 +2198,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             // upper limit): with lattice spacing g a better point is at least g
             // below the incumbent.
             self.eval.cutoff = self.ctx.tm.cutoff_for(v);
+            // HiGHS's `upper_limit` stays at `objective_bound` when that is tighter.
+            if let Some(c) = self.ctx.opts.objective_cutoff {
+                self.eval.cutoff = self.eval.cutoff.min(self.ctx.tm.cutoff_for(c));
+            }
             if self.dbg.as_ref().is_some_and(|d| v < d.last_inc - 1e-9) {
                 self.dbg.as_mut().unwrap().last_inc = v;
                 self.fire(MilpCheckpoint::IncumbentFound, None, None, None, None);
@@ -3899,6 +3903,11 @@ pub(super) fn run<'a>(
     if let Some((x, v)) = initial {
         // `IncumbentFound` when it improves on the last one the driver reported.
         env.accept(x, v);
+    }
+    // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
+    // incumbent of that value, which this search does not hold.
+    if let Some(c) = ctx.opts.objective_cutoff {
+        env.eval.cutoff = env.eval.cutoff.min(ctx.tm.cutoff_for(c));
     }
     // Probing proved the global box holds no (improving) point: the queue starts
     // empty, as when conflict propagation empties the global domain.

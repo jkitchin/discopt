@@ -2504,6 +2504,11 @@ pub struct MilpOptions {
     /// an infeasible incumbent would prune the true optimum — a false
     /// certificate.
     pub initial_incumbent: Option<Vec<f64>>,
+    /// Objective cutoff (the full objective, `obj_const` included): only points
+    /// strictly below it are wanted, and the HiGHS-design search prunes on it as on
+    /// an incumbent value with no point (HiGHS's `objective_bound`, which
+    /// `solveSubMip` sets to the caller's upper limit). `None`: no cutoff.
+    pub objective_cutoff: Option<f64>,
     /// Max separation rounds one node may run against an attached
     /// [`MilpNodeHook`] before its LP result is imported as-is. `0` disables
     /// fractional separation entirely (the default, and what makes an attached
@@ -2906,6 +2911,37 @@ fn sub_solve_options(opts: &MilpOptions, max_nodes: usize, seed: Option<Vec<f64>
     sub
 }
 
+/// The tighter of two optional objective cutoffs.
+fn cutoff_min(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// `DISCOPT_HIGHS_SUBMIP_CUTOFF`: a heuristic sub-MIP (RENS, RINS) gets the caller's
+/// incumbent value as an objective cutoff ([`MilpOptions::objective_cutoff`]) and no
+/// start point, as HiGHS's `solveSubMip` does (`objective_bound = upper_limit`, an
+/// empty solution). Seeded, the sub-MIP skipped presolve (a seed lives in the original
+/// columns), so its nested RENS fixed a share of columns most of which were already
+/// fixed. Measured on neos-3118745-obra seeded with 263: the dumped RINS
+/// neighbourhoods hold 256 and 255, which our solver finds standalone in 199 nodes,
+/// while the seeded sub-MIPs returned nothing below 263. Primal only: a sub-MIP's point
+/// is re-validated and must improve strictly before it is injected. Default ON (a
+/// faithful port of HiGHS's sub-MIP set-up); `=0` restores the seed. Garbage refused.
+fn submip_cutoff_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_CUTOFF") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_SUBMIP_CUTOFF={other:?} is not recognized"),
+        },
+    })
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_LIMITS`: heuristic sub-MIPs stop on HiGHS's work limits --
 /// 500 leaves and 12 stall nodes (consecutive queue installs whose estimate is at or
 /// above the cutoff), `HighsPrimalHeuristics.cpp:627-632` / `HighsMipSolver.cpp:641-650`
@@ -3019,7 +3055,14 @@ fn try_sub_mip(
     };
     // The RINS seed lies in the sub-box by construction (every fixed column is fixed
     // to its own value). FBBT only removes points violating a row, so it keeps it.
-    let mut sub = sub_solve_options(opts, node_budget, seed);
+    let mut sub = if submip_cutoff_enabled() {
+        // As in `try_rens_highs`: HiGHS passes the upper limit, not the point.
+        let mut o = sub_solve_options(opts, node_budget, None);
+        o.objective_cutoff = cutoff_min(opts.objective_cutoff, cutoff);
+        o
+    } else {
+        sub_solve_options(opts, node_budget, seed)
+    };
     let mut work = None;
     if let Some(d) = deadline {
         let left = d.saturating_duration_since(std::time::Instant::now());
@@ -4721,7 +4764,15 @@ fn try_rens_highs(
             .all(|j| ix[j] >= l[j] - 1e-9 && ix[j] <= u[j] + 1e-9)
             .then(|| ix[..ns].to_vec())
     });
-    let mut base_sub = sub_solve_options(opts, sub_nodes, seed);
+    let mut base_sub = if submip_cutoff_enabled() {
+        // HiGHS's `solveSubMip`: no start point, the caller's upper limit as
+        // `objective_bound`; unseeded, the sub-MIP is presolved.
+        let mut o = sub_solve_options(opts, sub_nodes, None);
+        o.objective_cutoff = cutoff_min(opts.objective_cutoff, inc.map(|(_, v)| v));
+        o
+    } else {
+        sub_solve_options(opts, sub_nodes, seed)
+    };
     base_sub.cut_rounds = base_sub.cut_rounds.min(5);
     base_sub.strong_branch = false;
     // Work phase: bounded by its iteration cap, its rounds and the parent's deadline.
@@ -14798,6 +14849,7 @@ mod tests {
             sb_max_cands: 8,
             sb_node_budget: 1000,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -16248,6 +16300,7 @@ mod tests {
             sb_max_cands: 8,
             sb_node_budget: 1024,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -19699,6 +19752,7 @@ mod tests {
             sb_max_cands: 0,
             sb_node_budget: 0,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -19852,6 +19906,7 @@ pub(crate) mod sparse_milp_diff {
                 sb_max_cands: 8,
                 sb_node_budget: 1024,
                 initial_incumbent: None,
+                objective_cutoff: None,
                 node_hook_rounds: 0,
                 node_hook_cut_cap: 0,
                 root_cut_time_s: None,
@@ -20205,6 +20260,7 @@ pub(crate) mod sparse_milp_diff {
             sb_max_cands: 8,
             sb_node_budget: 1024,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -20535,6 +20591,7 @@ mod lazy_separation {
                 sb_max_cands: 8,
                 sb_node_budget: 1024,
                 initial_incumbent: None,
+                objective_cutoff: None,
                 node_hook_rounds: 0,
                 node_hook_cut_cap: 0,
                 root_cut_time_s: None,
@@ -20918,6 +20975,7 @@ mod node_separation {
                 sb_max_cands: 6,
                 sb_node_budget: 48,
                 initial_incumbent: None,
+                objective_cutoff: None,
                 node_hook_rounds: rounds,
                 node_hook_cut_cap: cap,
                 root_cut_time_s: None,
@@ -21217,6 +21275,7 @@ mod lazy_infeasible_node {
             sb_max_cands: 6,
             sb_node_budget: 48,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -21372,6 +21431,7 @@ mod root_cut_budget_tests {
             sb_max_cands: 8,
             sb_node_budget: 1024,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s,
@@ -22225,6 +22285,7 @@ mod tiny_entry_tests {
             sb_max_cands: 8,
             sb_node_budget: 1000,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -23420,6 +23481,7 @@ mod hook_stop_2223 {
             sb_max_cands: 8,
             sb_node_budget: 1024,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,
@@ -23818,6 +23880,7 @@ mod relaxable_rows_2223 {
             sb_max_cands: 8,
             sb_node_budget: 1000,
             initial_incumbent: None,
+            objective_cutoff: None,
             node_hook_rounds: 0,
             node_hook_cut_cap: 0,
             root_cut_time_s: None,

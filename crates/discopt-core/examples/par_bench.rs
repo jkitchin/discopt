@@ -142,6 +142,7 @@ fn opts(inst: &Instance) -> MilpOptions {
         sb_max_cands: 8,
         sb_node_budget: 4096,
         initial_incumbent: None,
+        objective_cutoff: None,
         node_hook_rounds: 0,
         node_hook_cut_cap: 0,
         root_cut_time_s: None,

@@ -363,6 +363,7 @@ fn run() -> Result<(), String> {
         sb_max_cands: args.sb_max_cands,
         sb_node_budget: args.sb_node_budget,
         initial_incumbent: None,
+        objective_cutoff: None,
         node_hook_rounds: 0,
         node_hook_cut_cap: 0,
         root_cut_time_s: Some(args.time_limit * 0.5),

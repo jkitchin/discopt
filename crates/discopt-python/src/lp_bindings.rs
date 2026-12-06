@@ -2482,6 +2482,7 @@ pub(crate) fn milp_options(
         root_cut_prune,
         relaxable_rows: None,
         batched_search: false,
+        objective_cutoff: None,
         simplex: SimplexOptions {
             tol,
             max_iter: 100_000,
