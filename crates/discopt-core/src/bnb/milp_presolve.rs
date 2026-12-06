@@ -126,6 +126,10 @@ pub struct PresolveStats {
     pub int_scaled_rows: usize,
     /// One-sided all-integer rows replaced by a Chvatal-Gomory rounding (section 3.4).
     pub cg_rows: usize,
+    /// Chvatal-Gomory roundings refused by the total-slack test
+    /// (`DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`): each coefficient passed, but the
+    /// rounding admits more than `1e-9 * (1 + |rhs|)` of violation of the original row.
+    pub cg_rows_refused_slack: usize,
     /// Continuous columns `scaleMIP` scaled.
     pub scaled_cols: usize,
     /// Integer columns of an all-integer equation substituted by `x = d z + b`
@@ -445,6 +449,47 @@ pub struct Presolved {
 }
 
 impl Presolved {
+    /// Whether presolve left `f` exactly as it was: every column and row kept in place,
+    /// no shift, scale or offset, and the same objective, bounds, integrality, row sides
+    /// and row entries (compared as sets per row, so a reordering of a row's entries is
+    /// no change). Exact comparison: any coefficient, side or bound a rule moved, by
+    /// however little, counts as a change. The driver's early exit
+    /// (`DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`) uses it to keep coefficient-only
+    /// reductions that leave the row and column counts unchanged.
+    pub fn changes_nothing(&self, f: &RowForm) -> bool {
+        let identity =
+            |v: &[usize], n: usize| v.len() == n && v.iter().enumerate().all(|(i, &j)| i == j);
+        if self.form.n != f.n
+            || !identity(&self.keep_cols, f.n)
+            || !identity(&self.keep_rows, f.rows.len())
+            || self.form.rows.len() != f.rows.len()
+            || self.offset != 0.0
+            || !self.implied_int_cols.is_empty()
+            || self.row_shift.iter().any(|&s| s != 0.0)
+            || self.row_scale.iter().any(|&s| s != 1.0)
+            || self.col_scale.iter().any(|&s| s != 1.0)
+            || self.col_offset.iter().any(|&s| s != 0.0)
+            || self.form.c != f.c
+            || self.form.l != f.l
+            || self.form.u != f.u
+            || self.form.is_int != f.is_int
+            || self.form.lo != f.lo
+            || self.form.up != f.up
+        {
+            return false;
+        }
+        let sorted = |r: &(Vec<usize>, Vec<f64>)| {
+            let mut e: Vec<(usize, f64)> = r.0.iter().copied().zip(r.1.iter().copied()).collect();
+            e.sort_by_key(|p| p.0);
+            e
+        };
+        self.form
+            .rows
+            .iter()
+            .zip(&f.rows)
+            .all(|(a, b)| sorted(a) == sorted(b))
+    }
+
     /// Original-space point from a reduced-space point.
     pub fn postsolve(&self, x_red: &[f64], n_orig: usize) -> Vec<f64> {
         let mut x = vec![0.0; n_orig];
@@ -902,6 +947,9 @@ struct Work {
     forcing_cols_on: bool,
     /// Run [`Work::zero_cost_singletons`] in every pass.
     zero_cost_singletons_on: bool,
+    /// `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`: the Chvatal-Gomory total-slack test in
+    /// [`Self::int_rows`] (see [`keep_coef_only_enabled`]).
+    cg_total_check: bool,
     /// Run [`Work::strengthen_inequalities`] in every pass.
     strengthen_ineq_on: bool,
     /// Run HiGHS's enumeration before each probing call.
@@ -999,6 +1047,7 @@ impl Work {
             dual_implied_eq: false,
             forcing_cols_on: false,
             zero_cost_singletons_on: false,
+            cg_total_check: false,
             strengthen_ineq_on: false,
             enumeration_on: false,
             col_stuffing_on: false,
@@ -5954,6 +6003,7 @@ impl Work {
         use crate::lp::highs_cutgen::integers::integral_scale;
         const SMALL: f64 = 1e-9;
         let ft = self.feastol;
+        let cg_total_check = self.cg_total_check;
         let mut changed = false;
         let nrows = self.rows.len();
         for r in 0..nrows {
@@ -6162,6 +6212,8 @@ impl Work {
                 let ratio = rhs / rr;
                 let (mut better, mut worse) = (false, false);
                 let mut deficit = 0.0f64;
+                // `max_j (c_j ratio - |a_j|)^+ / c_j`: see `cg_violation_bound`.
+                let mut excess = 0.0f64;
                 let mut cs = Vec::with_capacity(len);
                 for (p, &a) in rv.iter().enumerate() {
                     let v = a.abs() * sc;
@@ -6176,12 +6228,28 @@ impl Work {
                         worse = true;
                         break;
                     }
+                    if a.abs() < th {
+                        excess = excess.max((th - a.abs()) / c);
+                    }
                     if a.abs() > th + SMALL {
                         better = true;
                     }
                     cs.push(c);
                 }
                 if worse || !better || !deficit.is_finite() || deficit > SMALL {
+                    continue;
+                }
+                // PR #2448 review, nit 5: the test above admits each coefficient up to
+                // an absolute `SMALL` below `c_j ratio`. The rounded row then admits
+                // points that violate the original by up to `rr * excess`
+                // (`cg_violation_bound`; not by `SMALL` times the columns' ranges: every
+                // `c_j > 0` and `y >= 0`, so a point far out has more slack, not less),
+                // which grows with the scalar. With `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`
+                // on, that total must stay within `SMALL * (1 + |rhs|)` (the relative
+                // form the integral-scaling test above uses).
+                let viol = cg_violation_bound(rr, excess);
+                if cg_total_check && (!viol.is_finite() || viol > SMALL * (1.0 + rhs.abs())) {
+                    self.stats.cg_rows_refused_slack += 1;
                     continue;
                 }
                 found = Some((cs, rr));
@@ -6450,6 +6518,49 @@ fn doubletons_first_enabled() -> bool {
     }
 }
 
+/// How far a Chvatal-Gomory rounding `sum_j c_j y_j >= rr` (every `c_j > 0`, `y >= 0`)
+/// can let the original row `sum_j |a_j| y_j >= ratio * rr` be violated, given
+/// `excess = max_j (c_j ratio - |a_j|)^+ / c_j`: at a point of the rounding,
+/// `sum |a_j| y_j >= min_j (|a_j| / c_j) * sum c_j y_j >= (ratio - excess) * rr`, so the
+/// violation is at most `rr * excess` (attained with all weight on the worst column).
+fn cg_violation_bound(rr: f64, excess: f64) -> f64 {
+    rr * excess
+}
+
+/// `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY` (default OFF, `=1` opts in; PR #2448 review,
+/// nits 1 and 5). Two changes, panelled together:
+///
+/// 1. the driver's "presolve reduced nothing" exit (`milp_driver::solve_presolved`)
+///    fires only when presolve changed nothing at all ([`Presolved::changes_nothing`]);
+///    OFF it fires whenever the row and column counts are unchanged, which throws away
+///    coefficient-, side- and bound-only reductions (`strengthenInequalities`, the
+///    Chvatal-Gomory and integral-row strengthening, dual-implied equations, clique
+///    extensions, probing's tightenings);
+/// 2. the Chvatal-Gomory strengthening in `Work::int_rows` accepts a rounded row only
+///    when the most it lets the original row be violated ([`cg_violation_bound`]) is at
+///    most `1e-9 * (1 + |rhs|)`; OFF each coefficient may be up to an absolute 1e-9
+///    below its threshold, whose total grows with the rounding's scalar (the review's
+///    "adds up over wide integer ranges" does not hold: the rounding's coefficients are
+///    positive on nonnegative shifted columns, so a far point has more slack). Refusals
+///    count in `PresolveStats::cg_rows_refused_slack`.
+///
+/// Bound-changing (§5): (1) runs the search on reduced problems it used to discard, (2)
+/// refuses some roundings. Read on every call; anything but the usual on/off spellings
+/// panics.
+pub fn keep_coef_only_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!(
+                "DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY={other:?} is not recognized \
+                 (expected 1 or 0). Refusing rather than silently picking an arm."
+            ),
+        },
+    }
+}
+
 /// Presolve `f` with feasibility tolerance `feastol`, running the rule set to a
 /// fixpoint (at most `max_passes` passes).
 pub fn presolve(f: &RowForm, feastol: f64, max_passes: usize) -> Presolved {
@@ -6594,6 +6705,16 @@ thread_local! {
     static ENUMERATION_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY` (both halves: the
+    /// driver's early exit and the Chvatal-Gomory total-slack test).
+    pub(crate) static KEEP_COEF_ONLY_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`keep_coef_only_enabled`] behind its test override.
+pub(crate) fn keep_coef_only() -> bool {
+    KEEP_COEF_ONLY_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(keep_coef_only_enabled)
 }
 
 /// `DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON` (default ON since its section 5 panel, 2026-12-06;
@@ -6837,6 +6958,7 @@ fn presolve_impl(
     w.forcing_cols_on = FORCING_COLS_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_forcing_cols_enabled);
+    w.cg_total_check = keep_coef_only();
     w.zero_cost_singletons_on = ZERO_COST_SINGLETON_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_zero_cost_singleton_enabled);
@@ -9384,6 +9506,17 @@ mod tests {
     /// (integral scaling), and rows with irrational coefficients (Chvatal-Gomory).
     #[test]
     fn int_rows_keep_the_solution_set() {
+        int_rows_keep_the_solution_set_with(false);
+    }
+
+    /// The same with `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`'s Chvatal-Gomory total-slack
+    /// test on: it only refuses roundings, so every property must still hold.
+    #[test]
+    fn int_rows_keep_the_solution_set_with_the_total_slack_test() {
+        int_rows_keep_the_solution_set_with(true);
+    }
+
+    fn int_rows_keep_the_solution_set_with(total: bool) {
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -9493,6 +9626,7 @@ mod tests {
             };
             if !cont {
                 let mut w = Work::new(&f, 1e-9);
+                w.cg_total_check = total;
                 w.int_rows();
                 probed += w.stats.eq_probed_rows;
                 scaled += w.stats.int_scaled_rows;
@@ -9561,10 +9695,12 @@ mod tests {
                 brute_min(&f).map(|(v, _)| v)
             };
             INT_ROWS_TEST.with(|t| t.set(Some(true)));
+            KEEP_COEF_ONLY_TEST.with(|t| t.set(Some(total)));
             let p = presolve_impl(
                 &f, 1e-9, 20, false, false, None, true, true, false, false, None,
             );
             INT_ROWS_TEST.with(|t| t.set(None));
+            KEEP_COEF_ONLY_TEST.with(|t| t.set(None));
             if p.infeasible {
                 assert!(
                     want.is_none(),
@@ -9597,6 +9733,203 @@ mod tests {
         );
         assert!(probed > 200 && scaled > 500 && cg > 200, "fired too little");
         assert!(points > 100_000 && checked > 2500, "too few checks");
+    }
+
+    /// Nit 5 of the PR #2448 review: the Chvatal-Gomory test accepts each coefficient up
+    /// to an absolute 1e-9 below its threshold `c_j ratio`, and the rounding then admits
+    /// points that violate the original row by up to `rr * max_j (c_j ratio - |a_j|) /
+    /// c_j` ([`cg_violation_bound`]), which grows with the scalar. Row
+    /// `(0.035 - 9e-10) x0 + 0.0211111120 x1 >= 0.49` (`x` integer in `[0, 1000]`): the
+    /// per-coefficient test (OFF) replaces it by `5 x0 + 3 x1 >= 70` (`ratio = 0.007`,
+    /// `x0`'s threshold 0.035), which admits `x = (14, 0)`, where the original row is
+    /// short by `14 * 9e-10 = 1.26e-8`. The total-slack test (ON) refuses that
+    /// rounding, counts the refusal and keeps a row that cuts the point. Found by a
+    /// random search over rational rows with +-9e-10 perturbations; both arms run on
+    /// the same row and every assertion executes (CLAUDE.md §6).
+    #[test]
+    fn cg_rounding_is_refused_when_its_total_violation_is_too_wide() {
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![0.034999999100000005, 0.021111112011111113])],
+            lo: vec![0.49],
+            up: vec![INF],
+            c: vec![1.0, 1.0],
+            l: vec![0.0, 0.0],
+            u: vec![1e3, 1e3],
+            is_int: vec![true, true],
+        };
+        let x = [14.0, 0.0];
+        assert!(
+            !row_form_feasible(&f, &x, 1e-9),
+            "the original row must cut {x:?}"
+        );
+        let admits = |w: &Work| {
+            (0..w.rows.len()).filter(|&q| w.row_alive[q]).all(|q| {
+                let (ri, rv) = &w.rows[q];
+                let act: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                act >= w.lo[q] - 1e-9 && act <= w.up[q] + 1e-9
+            })
+        };
+        let mut off = Work::new(&f, 1e-9);
+        off.int_rows();
+        assert_eq!(
+            off.stats.cg_rows, 1,
+            "the OFF arm did not round: {:?}",
+            off.stats
+        );
+        assert_eq!(off.stats.cg_rows_refused_slack, 0);
+        assert!(admits(&off), "the OFF arm's rounding does not admit {x:?}");
+        let mut on = Work::new(&f, 1e-9);
+        on.cg_total_check = true;
+        on.int_rows();
+        assert_eq!(on.stats.cg_rows, 0, "the ON arm rounded: {:?}", on.stats);
+        assert!(on.stats.cg_rows_refused_slack >= 1, "{:?}", on.stats);
+        assert!(on.row_alive[0], "the original row must stay");
+        assert!(!admits(&on), "the ON arm admits {x:?}");
+    }
+
+    /// [`cg_violation_bound`] bounds the original row's violation at every point of
+    /// the rounding: random positive `c`, `|a|` within 1e-3 of `c ratio`, integer
+    /// boxes, checked by enumeration (and attained, up to round-off, on some draws).
+    #[test]
+    fn cg_violation_bound_holds_by_enumeration() {
+        let mut r = Lcg(31);
+        let (mut points, mut attained) = (0usize, 0usize);
+        for _ in 0..2000 {
+            let n = r.int(1, 3) as usize;
+            let rr = r.int(1, 12) as f64;
+            let ratio = r.int(1, 9) as f64 / r.int(1, 9) as f64;
+            let c: Vec<f64> = (0..n).map(|_| r.int(1, 5) as f64).collect();
+            let a: Vec<f64> = c
+                .iter()
+                .map(|&cj| cj * ratio + (r.int(-3, 3) as f64) * 1e-3)
+                .map(|v: f64| v.max(1e-3))
+                .collect();
+            let excess = (0..n)
+                .map(|j| ((c[j] * ratio - a[j]) / c[j]).max(0.0))
+                .fold(0.0, f64::max);
+            let bound = cg_violation_bound(rr, excess);
+            let ub: Vec<i64> = (0..n).map(|_| r.int(1, 15)).collect();
+            let mut y = vec![0i64; n];
+            let mut worst = f64::NEG_INFINITY;
+            loop {
+                let cy: f64 = (0..n).map(|j| c[j] * y[j] as f64).sum();
+                if cy >= rr {
+                    points += 1;
+                    let ay: f64 = (0..n).map(|j| a[j] * y[j] as f64).sum();
+                    let viol = ratio * rr - ay;
+                    worst = worst.max(viol);
+                    assert!(
+                        viol <= bound + 1e-12,
+                        "violation {viol} past the bound {bound}: a {a:?} c {c:?} rr {rr} \
+                         ratio {ratio} y {y:?}"
+                    );
+                }
+                let mut j = 0;
+                while j < n && y[j] >= ub[j] {
+                    y[j] = 0;
+                    j += 1;
+                }
+                if j == n {
+                    break;
+                }
+                y[j] += 1;
+            }
+            if bound > 0.0 && (worst - bound).abs() <= 1e-12 {
+                attained += 1;
+            }
+        }
+        eprintln!("cg violation bound: points {points} attained {attained}");
+        assert!(
+            points > 10_000 && attained > 50,
+            "points {points} attained {attained}"
+        );
+    }
+
+    /// [`Presolved::changes_nothing`], the test the driver's early exit uses under
+    /// `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY`: false for a presolve that only rewrote a
+    /// row (a Chvatal-Gomory rounding, row and column counts unchanged), true for a
+    /// problem presolve cannot reduce, and false again for any single coefficient,
+    /// side or bound moved by one ulp, or a row's entries in another order read as no
+    /// change (CLAUDE.md §6: every arm asserted).
+    #[test]
+    fn changes_nothing_sees_coefficient_only_reductions() {
+        INT_ROWS_TEST.with(|t| t.set(Some(true)));
+        let cg = RowForm {
+            n: 2,
+            rows: vec![(
+                vec![0, 1],
+                vec![0.7071067811865476, 1.4142135623730951 * 2.0],
+            )],
+            lo: vec![1.3],
+            up: vec![INF],
+            c: vec![1.0, 1.5],
+            l: vec![0.0, 0.0],
+            u: vec![5.0, 5.0],
+            is_int: vec![true, true],
+        };
+        let p = presolve(&cg, 1e-9, 20);
+        assert!(!p.infeasible);
+        assert_eq!(
+            (p.keep_cols.len(), p.form.rows.len()),
+            (2, 1),
+            "{:?}",
+            p.stats
+        );
+        assert!(
+            !p.changes_nothing(&cg),
+            "a rewritten row read as no change: {:?} -> {:?}",
+            cg.rows,
+            p.form.rows
+        );
+        // Nothing to reduce: two general integers in a box no row tightens, both rows
+        // binding on both sides of the objective.
+        let fixed = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![1.0, 1.0]), (vec![0, 1], vec![1.0, -1.0])],
+            lo: vec![-INF, -2.0],
+            up: vec![4.0, INF],
+            c: vec![-1.0, -2.0],
+            l: vec![0.0, 0.0],
+            u: vec![3.0, 3.0],
+            is_int: vec![true, true],
+        };
+        let q = presolve(&fixed, 1e-9, 20);
+        INT_ROWS_TEST.with(|t| t.set(None));
+        assert!(
+            q.changes_nothing(&fixed),
+            "presolve changed {fixed:?} into {:?} ({:?})",
+            q.form,
+            q.stats
+        );
+        // One ulp anywhere is a change; a reordered row is not.
+        let bump = |v: f64| f64::from_bits(v.to_bits() + 1);
+        let mut variants: Vec<RowForm> = Vec::new();
+        let mut g = fixed.clone();
+        g.rows[0].1[1] = bump(g.rows[0].1[1]);
+        variants.push(g);
+        let mut g = fixed.clone();
+        g.up[0] = bump(g.up[0]);
+        variants.push(g);
+        let mut g = fixed.clone();
+        g.u[1] = bump(g.u[1]);
+        variants.push(g);
+        let mut g = fixed.clone();
+        g.c[0] = bump(g.c[0]);
+        variants.push(g);
+        let mut g = fixed.clone();
+        g.is_int[0] = false;
+        variants.push(g);
+        for g in &variants {
+            assert!(
+                !q.changes_nothing(g),
+                "a one-ulp change read as none: {g:?}"
+            );
+        }
+        let mut g = fixed.clone();
+        g.rows[1].0.reverse();
+        g.rows[1].1.reverse();
+        assert!(q.changes_nothing(&g), "a reordered row read as a change");
     }
 
     /// `DISCOPT_MILP_PRESOLVE_EQ_GCD` ([`Work::eq_gcd`]). On models with planted
