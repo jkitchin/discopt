@@ -103,7 +103,8 @@ pub(super) struct HighsEval {
     /// `subrootsol`: the LP solution at the subtree root (cleared at `installNode`).
     pub subrootsol: Vec<f64>,
     /// `reliableatnode`: per column, `1` up reliable, `2` down reliable; HiGHS clears
-    /// it when a dive starts (`diveImpl`), which the search does.
+    /// it when a dive starts (`HighsSearch::dive`), and so does
+    /// `HighsEnv::dive_started` (#2445; before it, nothing cleared it).
     pub reliable_at_node: std::collections::HashMap<usize, u8>,
     /// Nodes that could be neither branched nor resolved: the smallest bound among
     /// them (the certified dual bound must stay at or below it; HiGHS declares such

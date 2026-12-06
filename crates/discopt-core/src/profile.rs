@@ -1004,6 +1004,9 @@ counters!(
     // separation subsystem, and the cut rows they added to the search LP.
     HighsMipSearchSepaRounds,
     HighsMipSearchSepaRows,
+    // `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445): dives that started with a
+    // non-empty `reliable_at_node` and cleared it, as `HighsSearch::dive` does.
+    HighsMipSearchDiveReliabilityResets,
     // `DISCOPT_HIGHS_NODE_ITER_LIMIT`: node iteration limits set, and search LP
     // solves that ended at an iteration limit.
     HighsMipSearchIterLimitSet,

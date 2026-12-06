@@ -15555,6 +15555,103 @@ mod tests {
         );
     }
 
+    /// #2445 (`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`): HiGHS clears the strong-branching
+    /// "reliable at node" marks at the start of every dive (`HighsSearch::dive`); the
+    /// port never cleared them, so a column strong-branched once was skipped by strong
+    /// branching for the rest of the search. Random pure-integer MILPs through the
+    /// HiGHS-design search, the reset forced off and on: both arms must reach the same
+    /// status and optimum (branching changes only which nodes are searched), and the
+    /// reset must spend more strong-branching LP iterations over the set. Without the
+    /// clear the two arms are identical and the last assertion fails.
+    #[test]
+    fn highs_search_dive_clears_reliable_at_node_2445() {
+        let mut seed = 2445u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut sb_off, mut sb_on, mut compared) = (0i64, 0i64, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(14, 22) as usize;
+            let m = rnd(8, 14) as usize;
+            let l = vec![0.0; ns];
+            let u: Vec<f64> = (0..ns).map(|_| rnd(3, 12) as f64).collect();
+            // Maximise a positive profit (minimise its negative) under packing rows.
+            let c: Vec<f64> = (0..ns).map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64).collect();
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            let mut b = Vec::new();
+            for i in 0..m {
+                for col in cols.iter_mut() {
+                    if rnd(0, 2) != 0 {
+                        col.push((i, rnd(1, 9) as f64));
+                    }
+                }
+                b.push(rnd(20, 60) as f64);
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for i in 0..m {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(INF);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let o = opts(ns, (0..ns).collect());
+            let solve = |reset: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                super::highs_env::FORCE_DIVE_RELIABILITY_RESET.with(|f| f.set(Some(reset)));
+                let sb0 = super::highs_env::SB_ITERS.with(|c| c.get());
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                let sb = super::highs_env::SB_ITERS.with(|c| c.get()) - sb0;
+                super::highs_env::FORCE_DIVE_RELIABILITY_RESET.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                (r, sb)
+            };
+            let (off, s_off) = solve(false);
+            let (on, s_on) = solve(true);
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(on.status, MilpStatus::Optimal, "the reset lost the certificate");
+            let tol = 1e-6 * (1.0 + off.obj.abs());
+            assert!((on.obj - off.obj).abs() <= tol, "optimum {} vs {}", on.obj, off.obj);
+            assert!(on.bound <= off.obj + tol, "bound {} above the optimum {}", on.bound, off.obj);
+            sb_off += s_off;
+            sb_on += s_on;
+            compared += 1;
+        }
+        eprintln!("compared {compared}: strong-branching LP iterations off {sb_off}, on {sb_on}");
+        assert_eq!(compared, 40);
+        assert!(sb_off > 0, "no strong branching ran: the comparison is vacuous");
+        assert!(
+            sb_on > sb_off,
+            "the dive reset did not re-open strong branching: off {sb_off}, on {sb_on}"
+        );
+    }
+
     /// Stage 1d-5 gate: through the driver's entry point with `DISCOPT_HIGHS_MIP_SEARCH`
     /// on, the HiGHS-design search returns the batched search's status and optimum
     /// with a closed, valid gap; proves infeasible problems infeasible; and under a

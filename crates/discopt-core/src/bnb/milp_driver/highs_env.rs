@@ -69,6 +69,12 @@ thread_local! {
     /// deadline falls on the search's first node (neos-3703351-marne at 20 s,
     /// highs-mip-replacement-plan 8.29).
     pub(super) static NODE_LP_STOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Strong-branching LP iterations of the searches run on this thread (#2445's
+    /// regression test).
+    pub(super) static SB_ITERS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// Overrides `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` for this thread (#2445).
+    pub(super) static FORCE_DIVE_RELIABILITY_RESET: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Limits and tolerances for [`run`].
@@ -1928,6 +1934,31 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     }
 }
 
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445, default ON; `=0` opts out): clear the
+/// strong-branching "reliable at node" marks when a dive starts, as HiGHS does
+/// (`reliableatnode.clear()` in `HighsSearch::dive`, 1.15.1 and 1.16). The port never
+/// cleared them, so a column strong-branched once was treated as reliable for the rest
+/// of the search: on the `m7_ar4_1` LP/NLP-BB master the search ran 60 strong-branching
+/// probes in 1,867 nodes, against HiGHS's 6,684 strong-branching LP iterations in 130
+/// nodes. The opt-out is the legacy path, kept so the fix can be A/B'd
+/// (`docs/dev/performance-plan.md` §125). Read per call, refusing garbage.
+fn dive_reliability_reset() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_DIVE_RELIABILITY_RESET.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_DIVE_RELIABILITY_RESET") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_DIVE_RELIABILITY_RESET={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
 impl SearchEnv for HighsEnv<'_, '_> {
     fn queue_emplace(
         &mut self,
@@ -2425,6 +2456,15 @@ impl SearchEnv for HighsEnv<'_, '_> {
         let r = self.apply_bound_hook(node, r);
         self.sync();
         r
+    }
+    fn dive_started(&mut self) {
+        // #2445: HiGHS clears `reliableatnode` here (`HighsSearch::dive`). Without the
+        // clear a column strong-branched once stayed "reliable at node" for the rest of
+        // the search, and strong branching stopped after the first few dives.
+        if dive_reliability_reset() && !self.eval.reliable_at_node.is_empty() {
+            self.eval.reliable_at_node.clear();
+            crate::profile::incr(crate::profile::Ctr::HighsMipSearchDiveReliabilityResets);
+        }
     }
     fn branch(&mut self, top: &NodeData, parent: Option<&NodeData>, _depth: i32) -> BranchOutcome {
         let optlim = self.optlim();
@@ -3720,6 +3760,8 @@ pub(super) fn run<'a>(
         env.node_closed(root_id, NodeFate::Pruned);
     }
     env.fire(MilpCheckpoint::Terminated, None, None, None, None);
+    #[cfg(test)]
+    SB_ITERS.with(|c| c.set(c.get() + env.eval.sb_iters));
     Some(Outcome {
         best: env.best.clone(),
         bound,
