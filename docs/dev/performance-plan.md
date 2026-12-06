@@ -17240,12 +17240,25 @@ nodes per second (87,768 vs 17,351 in 600 s) and reaches a higher bound sooner (
 vs 0.030). This supports the throughput reading above. It does not point to a missing
 relaxation.
 
+*Corrected 2026-12-06 (section 130):* the 5x was measured before sections 125-128. On
+one container in one hour at `1a9eccba`, SCIP 10 does 5,974 and 6,076 nodes in 60 s and
+13,267 in 120 s; discopt's default does 7,102 in 120 s with about 16 s spent before the
+tree, about 1.6x fewer nodes per tree second. The "throughput reading" was also the
+wrong inference: the bound is a function of the tree size, and section 130 measures
+what that size is.
+
 **Symmetry, measured and not adopted.** Reflecting every vector's y (or z) component
 maps the model onto itself, because `u_1` and `u_2` have pinned zeros there. So
 `x11 >= 0` and `x13 >= 0` are valid for this instance. With both, the Knuth estimate is
 mean 8.1e5 / median 2.3e5 (seed 0) and 5.9e5 / 3.3e4 (seed 1): no better than the noise
 of 60 dives. Imposing them is also instance-specific (§2). Only a general sign-symmetry
 detector could ship, and this measurement does not justify building one.
+
+*Retracted 2026-12-06:* the 60-dive Knuth estimate could not resolve a 4x effect (its
+mean and median differ by 25x within one seed). The kernel replay at fixed node counts
+measures 3x to 8x fewer nodes to a positive bound with the two bounds (section 130).
+The conclusion that only a general detector could ship stands; whether one should be
+built is decided there.
 
 **Not done.** No relaxation flag or default changed. The Python tree's 15 nodes in 30 s
 on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
