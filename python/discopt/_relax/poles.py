@@ -172,34 +172,65 @@ class _LinearRows:
             ptr.append(len(idx))
         return sp.csr_matrix((data, idx, ptr), shape=(len(rows), self.n))
 
+    @property
+    def has_rows(self) -> bool:
+        """Whether any linear row was kept. With none, a range is the box's."""
+        return self.A_ub is not None or self.A_eq is not None
+
+    def _lp(self, c: np.ndarray, bounds: list):
+        """``min c.x`` over the rows and ``bounds`` on discopt's Rust simplex.
+
+        #2431: this used ``scipy.optimize.linprog(method="highs")``, which validates
+        and loads the whole problem on every call and bypasses discopt's own LP
+        engines. On the native seed's node FBBT (``BilinearProductEqualityRule``'s
+        #1981 sign test, autocorr_bern35-18 at 30 s) the same 200 LPs took 6.9 ms
+        each there and 1.5 ms here, with equal objectives; on 40x60 LPs with rows,
+        2.2 ms and 0.6 ms. The simplex returns the exact vertex optimum and its row
+        duals in HiGHS's order and sign convention (``<=`` rows first).
+        """
+        from discopt.solvers.lp_simplex import solve_lp
+
+        return solve_lp(
+            c,
+            A_ub=self.A_ub,
+            b_ub=self.b_ub if self.A_ub is not None else None,
+            A_eq=self.A_eq,
+            b_eq=self.b_eq if self.A_eq is not None else None,
+            bounds=bounds,
+        )
+
     def range(self, terms: dict[int, float], const: float) -> tuple[float, float]:
         """``(min, max)`` of ``terms . x + const`` over the rows and the box.
 
         An endpoint the LP does not solve to optimality is reported as the
         corresponding infinity, so the result never claims more than was shown.
+        With no rows (#2431) the LP is the box itself: its optimum is the interval
+        sum, computed here without one.
         """
-        from scipy.optimize import linprog
-
+        big = 1e20
+        if not self.has_rows:
+            lo = hi = float(const)
+            for i, a in terms.items():
+                if a == 0.0:
+                    continue
+                lb_i, ub_i = float(self.lb[i]), float(self.ub[i])
+                lo_b = -np.inf if lb_i <= -big else lb_i
+                hi_b = np.inf if ub_i >= big else ub_i
+                lo += a * lo_b if a > 0 else a * hi_b
+                hi += a * hi_b if a > 0 else a * lo_b
+            return lo, hi
         c = np.zeros(self.n)
         for i, a in terms.items():
             c[i] = a
-        big = 1e20
         bounds = [
             (None if lo <= -big else lo, None if hi >= big else hi)
             for lo, hi in zip(self.lb, self.ub)
         ]
         ends = []
         for sgn in (1.0, -1.0):
-            res = linprog(
-                sgn * c,
-                A_ub=self.A_ub,
-                b_ub=self.b_ub if self.A_ub is not None else None,
-                A_eq=self.A_eq,
-                b_eq=self.b_eq if self.A_eq is not None else None,
-                bounds=bounds,
-                method="highs",
-            )
-            ends.append(sgn * float(res.fun) + const if res.status == 0 else -sgn * np.inf)
+            res = self._lp(sgn * c, bounds)
+            ok = res.objective is not None and np.isfinite(res.objective)
+            ends.append(sgn * float(res.objective) + const if ok else -sgn * np.inf)
         return ends[0], ends[1]
 
     def safe_range(self, terms: dict[int, float], const: float) -> tuple[float, float]:
@@ -209,57 +240,57 @@ class _LinearRows:
         For ``min c.x`` over ``A_ub x <= b_ub``, ``A_eq x == b_eq``, ``l <= x <= u``,
         every ``y_ub <= 0`` and ``y_eq`` give ``c.x >= y_ub.b_ub + y_eq.b_eq +
         sum_j min(r_j l_j, r_j u_j)`` with ``r = c - A_ubᵀ y_ub - A_eqᵀ y_eq``, at
-        every feasible ``x``. The duals come from HiGHS; any ``y`` is valid, so a
+        every feasible ``x``. The duals come from the LP; any ``y`` is valid, so a
         solver tolerance can only make the bound weaker, never wrong. A reduced cost
         that meets an infinite bound gives ``-inf`` (no claim); the result is widened
-        outward by a margin scaled to the magnitude of the summed terms.
+        outward by a margin scaled to the magnitude of the summed terms. With no
+        rows, or no finite duals, ``y = 0``: the bound is the box's, and no LP is
+        solved for it (#2431).
         """
-        from scipy.optimize import linprog
-
         c = np.zeros(self.n)
         for i, a in terms.items():
             c[i] += a
         big = 1e20
         lb = np.where(self.lb <= -big, -np.inf, self.lb)
         ub = np.where(self.ub >= big, np.inf, self.ub)
-        bounds = [
-            (None if not np.isfinite(lo) else lo, None if not np.isfinite(hi) else hi)
-            for lo, hi in zip(lb, ub)
-        ]
+        bounds = None
+        if self.has_rows:
+            bounds = [
+                (None if not np.isfinite(lo) else lo, None if not np.isfinite(hi) else hi)
+                for lo, hi in zip(lb, ub)
+            ]
+        m_ub = 0 if self.A_ub is None else self.A_ub.shape[0]
         ends = []
         for sgn in (1.0, -1.0):
             cs = sgn * c
-            res = linprog(
-                cs,
-                A_ub=self.A_ub,
-                b_ub=self.b_ub if self.A_ub is not None else None,
-                A_eq=self.A_eq,
-                b_eq=self.b_eq if self.A_eq is not None else None,
-                bounds=bounds,
-                method="highs",
-            )
             val = -np.inf
-            if res.status == 0:
-                r = cs.copy()
-                terms_mag = 0.0
-                tot = 0.0
+            y_all = None
+            if bounds is not None:
+                res = self._lp(cs, bounds)
+                if res.objective is None:
+                    ends.append(-sgn * np.inf)
+                    continue
+                y_all = res.dual_values
+            r = cs.copy()
+            terms_mag = 0.0
+            tot = 0.0
+            if y_all is not None:
                 if self.A_ub is not None:
-                    y = np.minimum(np.asarray(res.ineqlin.marginals, dtype=np.float64), 0.0)
+                    y = np.minimum(np.asarray(y_all[:m_ub], dtype=np.float64), 0.0)
                     r -= self.A_ub.T @ y
-                    t = float(y @ self.b_ub)
-                    tot += t
+                    tot += float(y @ self.b_ub)
                     terms_mag += float(np.abs(y) @ np.abs(self.b_ub))
                 if self.A_eq is not None:
-                    y = np.asarray(res.eqlin.marginals, dtype=np.float64)
+                    y = np.asarray(y_all[m_ub:], dtype=np.float64)
                     r -= self.A_eq.T @ y
                     tot += float(y @ self.b_eq)
                     terms_mag += float(np.abs(y) @ np.abs(self.b_eq))
-                with np.errstate(invalid="ignore"):
-                    box = np.where(r > 0.0, r * lb, np.where(r < 0.0, r * ub, 0.0))
-                if np.all(np.isfinite(box)):
-                    tot += float(box.sum())
-                    terms_mag += float(np.abs(box).sum())
-                    val = tot - 1e-9 * (1.0 + terms_mag)
+            with np.errstate(invalid="ignore"):
+                box = np.where(r > 0.0, r * lb, np.where(r < 0.0, r * ub, 0.0))
+            if np.all(np.isfinite(box)):
+                tot += float(box.sum())
+                terms_mag += float(np.abs(box).sum())
+                val = tot - 1e-9 * (1.0 + terms_mag)
             ends.append(sgn * val + const if np.isfinite(val) else -sgn * np.inf)
         return float(ends[0]), float(ends[1])
 

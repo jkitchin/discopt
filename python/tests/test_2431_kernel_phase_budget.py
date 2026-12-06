@@ -150,3 +150,91 @@ def test_nonlinear_pass_takes_the_earlier_deadline(monkeypatch):
     m._solve_deadline = None
     S._apply_nonlinear_tightening_with_status(m, lb, ub, 50.0)
     assert got == [50.0, 100.0, 100.0, 50.0]
+
+
+def _rows_model(with_rows: bool):
+    import discopt.modeling as dm
+
+    m = dm.Model("rows")
+    x = m.continuous("x", lb=-2.0, ub=5.0)
+    y = m.continuous("y", lb=0.0, ub=4.0)
+    z = m.continuous("z", lb=-1e30, ub=3.0)
+    m.minimize(x * y + z)
+    m.subject_to(x * y <= 6.0)  # nonlinear: never a row
+    if with_rows:
+        m.subject_to(x + y <= 3.0)
+        m.subject_to(x - z == 1.0)
+    return m
+
+
+def test_linear_rows_range_runs_on_the_rust_simplex(monkeypatch):
+    """``poles._LinearRows`` solves its LPs on discopt's Rust simplex, not on
+    ``scipy.optimize.linprog`` (6.9 ms vs 1.5 ms per LP on the native seed's), and
+    both ``range`` and the weak-duality ``safe_range`` agree with scipy's answer."""
+    import scipy.optimize as so
+    from discopt._relax.poles import _LinearRows
+
+    rows = _LinearRows(_rows_model(with_rows=True))
+    assert rows.has_rows
+    cases = [({0: 1.0}, 0.0), ({0: 1.0, 1: -2.0}, 0.5), ({2: 1.0}, 0.0), ({0: 1.0, 2: 1.0}, -1.0)]
+    ref = []
+    for terms, const in cases:  # scipy's answer, before it is forbidden
+        c = np.zeros(rows.n)
+        for i, a in terms.items():
+            c[i] = a
+        bnds = [
+            (None if lo <= -1e20 else lo, None if hi >= 1e20 else hi)
+            for lo, hi in zip(rows.lb, rows.ub)
+        ]
+        ends = []
+        for sgn in (1.0, -1.0):
+            r = so.linprog(
+                sgn * c,
+                A_ub=rows.A_ub,
+                b_ub=rows.b_ub,
+                A_eq=rows.A_eq,
+                b_eq=rows.b_eq,
+                bounds=bnds,
+                method="highs",
+            )
+            ends.append(sgn * r.fun + const if r.status == 0 else -sgn * np.inf)
+        ref.append(tuple(ends))
+
+    def forbidden(*a, **k):
+        raise AssertionError("scipy linprog called")
+
+    monkeypatch.setattr(so, "linprog", forbidden)
+    n_cmp = 0
+    for (terms, const), (lo_ref, hi_ref) in zip(cases, ref):
+        lo, hi = rows.range(terms, const)
+        slo, shi = rows.safe_range(terms, const)
+        for got, want in ((lo, lo_ref), (hi, hi_ref)):
+            if np.isfinite(want):
+                assert got == pytest.approx(want, abs=1e-8)
+            else:
+                assert got == want
+            n_cmp += 1
+        # the proved range encloses the LP's, within its stated outward margin
+        assert slo <= lo + 1e-12 and shi >= hi - 1e-12
+        assert slo == pytest.approx(lo, abs=1e-6) or not np.isfinite(lo)
+        assert shi == pytest.approx(hi, abs=1e-6) or not np.isfinite(hi)
+    assert n_cmp == 8
+
+
+def test_linear_rows_without_rows_solves_no_lp(monkeypatch):
+    """With no linear rows the LP is the box: ``range`` and ``safe_range`` return its
+    interval without solving one (the native seed's 2228 row-less LPs, #2431)."""
+    from discopt._relax.poles import _LinearRows
+
+    rows = _LinearRows(_rows_model(with_rows=False))
+    assert not rows.has_rows
+
+    def forbidden(*a, **k):
+        raise AssertionError("an LP was solved")
+
+    monkeypatch.setattr(rows, "_lp", forbidden)
+    assert rows.range({0: 1.0, 1: -2.0}, 0.5) == (-2.0 - 8.0 + 0.5, 5.0 + 0.5)
+    assert rows.range({2: 1.0}, 0.0) == (-np.inf, 3.0)
+    slo, shi = rows.safe_range({0: 1.0, 1: -2.0}, 0.5)
+    assert -9.5 - 1e-6 < slo <= -9.5 and 5.5 <= shi < 5.5 + 1e-6
+    assert rows.safe_range({2: -1.0}, 0.0) == (-3.0 - 1e-9 * 4.0, np.inf)
