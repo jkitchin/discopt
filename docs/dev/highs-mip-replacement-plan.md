@@ -2726,3 +2726,42 @@ certified 20 -> 19 (nu25-pr12, the dominated-column-fixing cost recorded above),
 incumbents 89 -> 91, mean gap 0.477 -> 0.464, wall 2,054 -> 2,183 s. On the 19 rows both
 arms certify, 135.8 -> 139.0 s; the largest moves are neos-913984 6.1 -> 9.2 s and
 neos-498623 20.6 -> 18.3 s. Arms B7 and BN of the population panel driver.
+
+### 8.40 Bound-exceeding conflicts: 87 -> 102 of 114 certified (2026-12-06)
+
+The Rust engine's HiGHS-design search made no conflicts on the mik rows (0 on
+mik-250-20-75-2, where HiGHS 1.16 made 3,788 in 666 nodes). It ran conflict analysis
+on infeasible domains and Farkas-infeasible LPs only. HiGHS's
+`addBoundExceedingConflict` was missing (`computeDualProof`: the node LP's row duals
+aggregated with the objective row `c.x <= cutoff` into a globally valid proof row).
+So were all the conflict calls `selectBranchingCandidate` makes on its local domain:
+infeasible probes and `analyzeSolution` checks, strong-branching Farkas and
+bound-exceeding children, and the node evaluated after a commitment. Both are ported
+(`bound_proof_row`, `ConflictCtx`, `BranchPseudocost::conflict`) under
+`DISCOPT_HIGHS_BOUND_CONFLICT`, which is now graduated default ON.
+
+Panel: `lp_milp_panel.py run --arms R --rounds 3 --time-limit 20`, MIPLIB-38, Rust
+engine, against the `6b9b846` baseline (87/114).
+
+| build | certified | incorrect | total wall |
+|---|---|---|---|
+| `6b9b846` baseline | 87 | 0 | 751 s |
+| + node-evaluation sites (flag ON) | 102 | 0 | 638 s |
+| + branching sites, defaults (`152a9ef`) | 102 | 0 | 649 s |
+
+The newly certified rows are mik-250-20-75-1/2/3/5 and neos17 (3 of 3 each, objectives
+equal to the `.solu` optima). No row was lost. The branching sites are neutral on this
+panel and are kept as the HiGHS default they port.
+
+Still open at 20 s: neos-911970, neos-2624317-amur, gsvm2rl3, neos-3118745-obra.
+HiGHS 1.16 (1 thread, 20 s) certifies all but amur, at 7.8 s, 19.1 s and 17.2 s.
+
+* **neos-911970.** Our root bound (52.17) matches HiGHS's without restart (52.31). The
+  difference is the tree. Seeded with the optimum, HiGHS needs 3,347 nodes and 10.4 s;
+  we do not certify in 60 s (7,205 nodes, bound 54.21). We spend about 80-120 LP
+  iterations per node where HiGHS spends about 35. Per-iteration cost is not the gap.
+* **gsvm2rl3.** We evaluate as many nodes as HiGHS (5,826 vs 6,285) with fewer
+  iterations, but end at incumbent 0.497 against the 0.3365 optimum.
+* **neos-3118745-obra.** We evaluate twice HiGHS's nodes but end at incumbent 256-257
+  against the 255 optimum. The objective is integral, so a 255 incumbent certifies
+  against our 254 bound.
