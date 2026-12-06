@@ -80,6 +80,8 @@ pub struct LpPresolveStats {
     pub doubleton_eqs: usize,
     /// Implied-free columns substituted out of equations.
     pub free_substitutions: usize,
+    /// Equations removed as linearly dependent ([`Work::dependent_equations`]).
+    pub dependent_eqs: usize,
     /// Passes run.
     pub passes: usize,
 }
@@ -95,6 +97,8 @@ enum Op {
     },
     /// Row `r` emptied.
     EmptyRow { r: usize },
+    /// Equation `r` removed as a linear combination of the alive equations.
+    Dependent { r: usize },
     /// Row `r`, `lo <= a x_j <= up`, moved into `x_j`'s bounds `(ol, ou)` -> `(nl, nu)`.
     Singleton {
         r: usize,
@@ -322,6 +326,42 @@ impl Work {
         }
     }
 
+    /// Entry `pos` of row `q` has just been updated by a substitution and may have
+    /// cancelled to round-off. An exact zero is removed. A nonzero `|v| <= 1e-12` on a
+    /// column with a finite box is removed too, with the row's sides relaxed by the
+    /// term's reach `|v| max(|l_k|, |u_k|)` (an equation becomes that narrow range), so
+    /// the reduced LP is a relaxation of the row; on an unbounded column it is kept.
+    /// The MILP presolve's `cancel_entry` rule, which keeps equations exact for its
+    /// rebuild; this LP has no such constraint.
+    ///
+    /// Leaving the residue in was a bug: a substitution left `-3.3e-16 x_3 = -4.4e-16`
+    /// as the only row of a reduced LP, the solve took it at face value
+    /// (`x_3 = 4/3`), and the reduced optimum was -32.33 against the original's -32.5
+    /// (`dependent_equations_keep_the_lp_answer`'s instance). The route re-solves the
+    /// original warm, which hid it.
+    fn cancel_entry(&mut self, q: usize, pos: usize) {
+        let (k, v) = self.rows[q][pos];
+        if v != 0.0 {
+            if v.abs() > 1e-12 {
+                return;
+            }
+            let reach = self.l[k].abs().max(self.u[k].abs());
+            if !reach.is_finite() {
+                return;
+            }
+            let slack = v.abs() * reach * (1.0 + 1e-12) + f64::MIN_POSITIVE;
+            if self.lo[q].is_finite() {
+                self.lo[q] -= slack;
+            }
+            if self.up[q].is_finite() {
+                self.up[q] += slack;
+            }
+        }
+        self.rows[q].swap_remove(pos);
+        self.col_count[k] -= 1;
+        self.act_ok[q] = false;
+    }
+
     fn is_noise(&self, r: usize, a: f64) -> bool {
         let mx = self.rows[r].iter().fold(0.0f64, |m, e| m.max(e.1.abs()));
         a.abs() <= TINY || a.abs() <= NOISE_REL * mx
@@ -457,10 +497,7 @@ impl Work {
                 let add = coef * fk;
                 if let Some(p) = self.rows[q].iter().position(|e| e.0 == k) {
                     self.rows[q][p].1 += add;
-                    if self.rows[q][p].1 == 0.0 {
-                        self.rows[q].swap_remove(p);
-                        self.col_count[k] -= 1;
-                    }
+                    self.cancel_entry(q, p);
                 } else if add != 0.0 {
                     self.rows[q].push((k, add));
                     self.col_rows[k].push(q);
@@ -663,6 +700,71 @@ impl Work {
         false
     }
 
+    /// HiGHS 1.16 `removeDependentEquations` (`HPresolveDependent.cpp`), which its LP
+    /// presolve runs once when the reduction loop stalls: factor the alive equations as
+    /// the columns of a matrix whose rows are the columns plus one artificial row
+    /// holding each equation's right-hand side, and drop every equation
+    /// `HFactor::build` leaves without a pivot. With the right-hand side as a row, an
+    /// equation goes only when it is a combination of the others *including* the
+    /// right-hand side, so the solution set is kept (an inconsistent equation is
+    /// independent and stays; the solve proves the infeasibility). Equations are taken
+    /// in HiGHS's `equations` set order, (row length, row index). As in the MILP
+    /// presolve's port, there is no factorization time limit.
+    fn dependent_equations(&mut self) -> bool {
+        use crate::lp::hfactor::{
+            ColMatrix, HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE,
+        };
+        let mut eqs: Vec<(usize, usize)> = (0..self.rows.len())
+            .filter(|&r| self.row_alive[r] && self.lo[r] == self.up[r])
+            .map(|r| (self.rows[r].len(), r))
+            .collect();
+        if eqs.is_empty() {
+            return false;
+        }
+        eqs.sort_unstable();
+        let mut start = vec![0i32];
+        let (mut index, mut value) = (Vec::new(), Vec::new());
+        for &(_, r) in &eqs {
+            for &(j, a) in &self.rows[r] {
+                index.push(j as i32);
+                value.push(a);
+            }
+            if self.lo[r] != 0.0 {
+                index.push(self.n as i32);
+                value.push(self.lo[r]);
+            }
+            start.push(index.len() as i32);
+        }
+        let neq = eqs.len();
+        let a = ColMatrix {
+            num_col: neq as i32,
+            num_row: self.n as i32 + 1,
+            start,
+            index,
+            value,
+        };
+        let mut f = HFactor::setup(
+            &a,
+            neq as i32,
+            DEFAULT_PIVOT_THRESHOLD,
+            DEFAULT_PIVOT_TOLERANCE,
+        );
+        let mut basic: Vec<i32> = (0..neq as i32).collect();
+        let rank_deficiency = f.build(&a, &mut basic);
+        let mut changed = false;
+        for k in 0..rank_deficiency.max(0) as usize {
+            let v = f.var_with_no_pivot[k];
+            if v >= 0 {
+                let r = eqs[v as usize].1;
+                self.ops.push(Op::Dependent { r });
+                self.kill_row(r);
+                self.stats.dependent_eqs += 1;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn pass(&mut self) -> bool {
         // Drop dead and repeated rows from the column lists once per pass.
         for j in 0..self.n {
@@ -749,11 +851,20 @@ impl Work {
 /// caller solves the original, whose solve proves it).
 pub fn presolve(lp: &RowLp, tol: f64, max_passes: usize) -> Option<LpPresolved> {
     let mut w = Work::new(lp, tol);
+    let dependent_eq = DEPENDENT_EQ_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(lp_presolve_dependent_eq_enabled);
+    // HiGHS `dependentEquationsCalled`: once, when the passes first stall.
+    let mut dependent_eq_called = !dependent_eq;
     while w.stats.passes < max_passes {
         w.stats.passes += 1;
-        let changed = w.pass();
+        let mut changed = w.pass();
         if w.give_up {
             return None;
+        }
+        if !changed && !dependent_eq_called {
+            dependent_eq_called = true;
+            changed = w.dependent_equations();
         }
         if !changed {
             break;
@@ -788,6 +899,26 @@ pub fn presolve(lp: &RowLp, tol: f64, max_passes: usize) -> Option<LpPresolved> 
         n_orig: lp.n,
         m_orig: lp.rows.len(),
     })
+}
+
+thread_local! {
+    /// Test override of `DISCOPT_LP_PRESOLVE_DEPENDENT_EQ`.
+    static DEPENDENT_EQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_LP_PRESOLVE_DEPENDENT_EQ` (default OFF, pending a panel): HiGHS 1.16's
+/// `removeDependentEquations` ([`Work::dependent_equations`]) in the pure-LP presolve,
+/// once, when the passes stall. A faithful HiGHS LP default
+/// (`dependentEquationsCalled = mipsolver != nullptr` leaves it on for an LP).
+fn lp_presolve_dependent_eq_enabled() -> bool {
+    match std::env::var("DISCOPT_LP_PRESOLVE_DEPENDENT_EQ") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_LP_PRESOLVE_DEPENDENT_EQ={other:?}: expected 0 or 1"),
+        },
+    }
 }
 
 /// [`equality_form`]'s output: `(columns, m, n_total, c, l, u, b)`.
@@ -864,6 +995,7 @@ impl LpPresolved {
             .map(|op| match op {
                 Op::Fix { j, .. } => ('F', Some(*j), None),
                 Op::EmptyRow { r } => ('E', None, Some(*r)),
+                Op::Dependent { r } => ('Q', None, Some(*r)),
                 Op::Singleton { r, j, .. } => ('S', Some(*j), Some(*r)),
                 Op::Doubleton { r, s, .. } => ('D', Some(*s), Some(*r)),
                 Op::Free { r, s, .. } => ('A', Some(*s), Some(*r)),
@@ -912,7 +1044,9 @@ impl LpPresolved {
         };
         for op in self.ops.iter().rev() {
             match op {
-                Op::EmptyRow { r } => {
+                // A dependent equation holds at every point of the others: its logical
+                // is basic with a zero dual (the basis stays square and nonsingular).
+                Op::EmptyRow { r } | Op::Dependent { r } => {
                     y[*r] = 0.0;
                     rs[*r] = BASIC;
                 }
@@ -1562,6 +1696,19 @@ mod tests {
         for _ in 0..600 {
             let lp = random_lp(&mut r);
             let (cs, co) = cold(&lp);
+            // The reduced LP alone keeps the answer (the route re-solves the original,
+            // which would hide a wrong reduction).
+            if let Some(p) = presolve(&lp, 1e-9, 100) {
+                let (rs, ro) = cold(&p.lp);
+                assert_eq!(rs, cs, "reduced status: {lp:?}");
+                if cs == LpStatus::Optimal {
+                    assert!(
+                        (ro + p.offset - co).abs() <= 1e-7 * (1.0 + co.abs()),
+                        "reduced objective {} vs cold {co}: {lp:?}",
+                        ro + p.offset
+                    );
+                }
+            }
             let Some((sol, run)) = solve_presolved(&lp, &opts()) else {
                 continue;
             };
@@ -1599,6 +1746,137 @@ mod tests {
         );
         // The basis postsolve is the point of the module: the start must be optimal
         // as given almost always.
+        assert!(
+            zero_cleanup * 100 >= compared * 95,
+            "{zero_cleanup} of {compared}"
+        );
+    }
+
+    /// Random LPs with planted dependent equations (combinations of two or three of
+    /// their equations, right-hand side combined) and sometimes an inconsistent copy
+    /// (right-hand side off by one). With [`Work::dependent_equations`] on, the
+    /// presolved route must give the cold status and objective, the postsolved start
+    /// must be optimal as given on nearly all, and the rule must fire. Removing an
+    /// equation together with an inconsistent one would turn an infeasible LP feasible,
+    /// so the status check covers that.
+    #[test]
+    fn dependent_equations_keep_the_lp_answer() {
+        let mut r = Lcg(0xdeb1_7e55);
+        let (mut compared, mut zero_cleanup, mut removed, mut infeasible) = (0, 0, 0, 0);
+        for it in 0..1500 {
+            // Half the models are `random_lp`; half have equations of three to five
+            // entries over narrow boxes, which the other rules leave alone.
+            let mut lp = if it % 2 == 0 {
+                random_lp(&mut r)
+            } else {
+                let n = 5 + r.below(5) as usize;
+                let x0: Vec<f64> = (0..n).map(|_| r.below(7) as f64 - 3.0).collect();
+                let l: Vec<f64> = x0.iter().map(|&v| v - 1.0 - r.below(2) as f64).collect();
+                let u: Vec<f64> = x0.iter().map(|&v| v + 1.0 + r.below(2) as f64).collect();
+                let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+                for q in 0..3 + r.below(3) {
+                    let mut row: Vec<(usize, f64)> = Vec::new();
+                    for _ in 0..3 + r.below(3) {
+                        let j = r.below(n as u64) as usize;
+                        let a = r.below(7) as f64 - 3.0;
+                        if a != 0.0 && !row.iter().any(|e| e.0 == j) {
+                            row.push((j, a));
+                        }
+                    }
+                    let act: f64 = row.iter().map(|&(j, a)| a * x0[j]).sum();
+                    lo.push(if q % 3 == 2 { act - 1.0 } else { act });
+                    up.push(act);
+                    rows.push(row);
+                }
+                let c = (0..n).map(|_| r.below(7) as f64 - 3.0).collect();
+                RowLp {
+                    n,
+                    rows,
+                    lo,
+                    up,
+                    c,
+                    l,
+                    u,
+                }
+            };
+            let eqs: Vec<usize> = (0..lp.rows.len())
+                .filter(|&q| lp.lo[q] == lp.up[q])
+                .collect();
+            if eqs.len() < 2 {
+                continue;
+            }
+            for _ in 0..1 + r.below(2) {
+                let k = 2 + r.below(2) as usize;
+                let mut row: Vec<(usize, f64)> = Vec::new();
+                let mut rhs = 0.0;
+                for _ in 0..k {
+                    let q = eqs[r.below(eqs.len() as u64) as usize];
+                    let m = r.below(5) as f64 - 2.0;
+                    if m == 0.0 {
+                        continue;
+                    }
+                    rhs += m * lp.lo[q];
+                    for &(j, a) in &lp.rows[q] {
+                        match row.iter_mut().find(|e| e.0 == j) {
+                            Some(e) => e.1 += m * a,
+                            None => row.push((j, m * a)),
+                        }
+                    }
+                }
+                row.retain(|e| e.1 != 0.0);
+                if row.is_empty() {
+                    continue;
+                }
+                let off = if r.below(6) == 0 { 1.0 } else { 0.0 };
+                lp.rows.push(row);
+                lp.lo.push(rhs + off);
+                lp.up.push(rhs + off);
+            }
+            let (cs, co) = cold(&lp);
+            DEPENDENT_EQ_TEST.with(|t| t.set(Some(true)));
+            let p = presolve(&lp, 1e-9, 100);
+            let run = solve_presolved(&lp, &opts());
+            DEPENDENT_EQ_TEST.with(|t| t.set(None));
+            if let Some(p) = &p {
+                removed += p.stats.dependent_eqs;
+                // The reduced LP alone must keep the answer (the route below re-solves
+                // the original, which would hide a wrong reduction).
+                let (rs, ro) = cold(&p.lp);
+                assert_eq!(rs, cs, "reduced status: {lp:?}");
+                if cs == LpStatus::Optimal {
+                    assert!(
+                        (ro + p.offset - co).abs() <= 1e-7 * (1.0 + co.abs()),
+                        "reduced objective {} vs cold {co}: {lp:?}",
+                        ro + p.offset
+                    );
+                }
+            }
+            let Some((sol, run)) = run else {
+                if cs != LpStatus::Optimal {
+                    infeasible += 1;
+                }
+                continue;
+            };
+            assert_eq!(sol.status, cs, "status: {lp:?}");
+            if cs == LpStatus::Optimal {
+                assert!(
+                    (sol.obj - co).abs() <= 1e-7 * (1.0 + co.abs()),
+                    "objective {} vs cold {co}: {lp:?}",
+                    sol.obj
+                );
+                compared += 1;
+                if run.cleanup_iters == 0 {
+                    zero_cleanup += 1;
+                }
+            }
+        }
+        eprintln!(
+            "dependent equations: compared {compared}, zero cleanup {zero_cleanup}, removed \
+             {removed}, infeasible {infeasible}"
+        );
+        assert!(compared >= 400, "only {compared} compared");
+        assert!(removed >= 200, "the rule fired too rarely: {removed}");
+        assert!(infeasible >= 20, "too few inconsistent LPs: {infeasible}");
         assert!(
             zero_cleanup * 100 >= compared * 95,
             "{zero_cleanup} of {compared}"

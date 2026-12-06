@@ -2525,3 +2525,26 @@ in debug), a release build wrapped to a huge percentage and so never triggered s
 after such a pass. It is now the signed percentage HiGHS computes. Only runs with
 Fourier-Motzkin on can differ, so the FM1 arm of the 2026-12-06 combined panel measured
 the pre-fix behaviour.
+
+**Dependent equations in the LP presolve** (`DISCOPT_LP_PRESOLVE_DEPENDENT_EQ`, default
+OFF): the HiGHS LP default noted as missing above, now in `lp/simplex/lp_presolve.rs`
+(`Work::dependent_equations`, the MILP port's factorization with the right-hand side as an
+extra row), once, when the passes first stall. A removed equation's logical is basic with a
+zero dual in postsolve (`Op::Dependent`), so the basis stays square and the start optimal.
+Tests: 1,500 LPs with planted dependent and inconsistent equations, 375 removals; the
+reduced LP's status and objective equal the cold solve's on every presolved LP, the route
+matches on 982 optima, and all 982 postsolved starts are optimal as given. Dropping the
+right-hand-side row fails it. Still owed: its §5 panel.
+
+*A bug in the default LP presolve, found by that test (2026-12-06).* The existing
+random-LP test checked only the route's final answer, which re-solves the original LP warm
+from the postsolved basis and so corrects a wrong reduced LP. Checking the reduced LP
+directly found one: `substitute` dropped only exact zeros, and a cancellation left
+`-3.3e-16 x_3 = -4.4e-16` as the reduced LP's only row; the solve took it at face value
+(`x_3 = 4/3`) and the reduced optimum was -32.33 against the original's -32.5. The
+`DISCOPT_LP_PRESOLVE` route's reported answers were not wrong (the warm re-solve of the
+original decides them), but its start was. Fixed with the MILP presolve's `cancel_entry`
+rule (a residue `|v| <= 1e-12` on a bounded column is dropped and the row relaxed by its
+reach; here equations too, which become that narrow range). Both random-LP tests now
+assert the reduced LP's status and objective. The 50-instance LP presolve panel was not
+re-run for this; the change touches only rows with such residues.
