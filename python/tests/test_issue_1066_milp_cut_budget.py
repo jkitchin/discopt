@@ -319,26 +319,36 @@ def test_easy_master_is_not_derailed_by_the_raised_budget(monkeypatch):
 
 
 @pytest.mark.slow
-def test_hard_master_is_closed_only_because_of_the_escalation(monkeypatch):
-    """The win, pinned. ``rsyn0830m_master0`` needs 529 573 nodes / 49.2 s at the
-    legacy budget and 1 197 nodes / 0.3 s at the raised one. Under a budget
-    between the two, only the escalating arm closes it — which is exactly why
-    ``rsyn0830m`` cannot certify at default settings without this change."""
+def test_former_hard_master_is_closed_by_the_probe_alone(monkeypatch):
+    """``rsyn0830m_master0`` was the escalation's witness: 529 573 nodes / 49.2 s at
+    the legacy budget, 1 197 nodes / 0.3 s at the raised one (2026-08-29).
+
+    Re-measured 2026-12-06 on 1246e14, identical with
+    ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0`` (so not caused by #2433):
+    the legacy budget closes it in 822 nodes / 0.56 s, inside the probe's
+    ``_PROBE_MAX_NODES`` cap, so the probe answers it and the escalation never runs
+    (both flag values give the same 822 nodes). The master stays as a regression
+    fixture for that answer: the probe alone proves the optimum, with one driver call,
+    and the opt-out agrees with it. No in-repo master now needs the escalation; see
+    ``docs/dev/performance-plan.md`` §23.7.
+    """
     problem = _load_master("rsyn0830m_master0.npz")
 
     monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "0")
-    legacy = milp_simplex.solve_milp(max_nodes=500_000, time_limit=20.0, **problem)
+    legacy = milp_simplex.solve_milp(
+        max_nodes=milp_simplex._PROBE_MAX_NODES, time_limit=60.0, **problem
+    )
     monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "1")
-    policy = milp_simplex.solve_milp(max_nodes=500_000, time_limit=20.0, **problem)
+    policy, seen = _capture(monkeypatch, max_nodes=500_000, time_limit=60.0, **problem)
 
-    assert policy.status == SolveStatus.OPTIMAL, (
-        "the escalation must close the master the legacy budget cannot"
+    assert legacy.status == SolveStatus.OPTIMAL, (
+        "the legacy budget no longer closes this master inside the probe's node cap: "
+        "it may be the hard class again, re-measure the escalation against it"
     )
-    assert legacy.status != SolveStatus.OPTIMAL, (
-        "the legacy budget closing this in 20 s would mean the master is no longer "
-        "the hard class this test was built from — re-measure before relaxing it"
-    )
-    # The escalation's bound is sound: it never crosses the optimum it proved.
+    assert policy.status == SolveStatus.OPTIMAL
+    assert len(seen) == 1, f"the probe proved it, so nothing may escalate: {seen}"
+    assert {k: seen[0][k] for k in CUT_KEYS} == LEGACY
+    assert policy.objective == pytest.approx(legacy.objective, abs=1e-6)
+    # The certificate is sound: the bound never crosses the optimum it proved.
+    assert policy.bound <= policy.objective + 1e-6
     assert policy.bound == pytest.approx(policy.objective, rel=1e-6)
-    if legacy.bound is not None:
-        assert policy.bound >= legacy.bound - 1e-6, "escalation must not loosen the bound"

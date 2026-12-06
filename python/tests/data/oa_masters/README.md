@@ -18,6 +18,10 @@ Neither budget dominates: that measurement is what killed the "just raise the
 budget" fix and produced the probe-then-escalate policy instead. See
 `docs/dev/performance-plan.md` §23.
 
+Both rows are the 2026-08-29 measurement. Re-measured 2026-12-06: the legacy budget
+closes `rsyn0830m_master0` in 822 nodes / 0.56 s and `tls2_master0` in 10 nodes, so
+the probe answers both and neither escalates (`performance-plan.md` §23.7).
+
 
 ## `fac2_master0.npz` (#1236)
 

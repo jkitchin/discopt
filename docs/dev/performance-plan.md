@@ -4439,6 +4439,34 @@ The escalation is not exposed to it in any measurement here — the strong arm i
 entered only after a node-capped probe has already returned, and no panel row hit
 it — but the loop should honour the deadline regardless of who calls it.
 
+### 23.7 The hard-master witness is gone (2026-12-06)
+
+`test_hard_master_is_closed_only_because_of_the_escalation` asserted that the legacy
+budget cannot close `rsyn0830m_master0` in 20 s. It now does: 822 nodes / 0.56 s,
+inside the probe's 5,000-node cap, so the escalation never runs on it (both
+`DISCOPT_MILP_CUT_BUDGET` values give the same 822 nodes). Measured on 1246e14 (#2434's
+branch), identical with `DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0`, so the change
+predates #2433. The test now pins the current answer (one driver call, legacy
+profile, the opt-out agreeing) as `test_former_hard_master_is_closed_by_the_probe_alone`.
+
+Every in-repo master, 500k-node cap, 30 s, legacy (`=0`) vs escalation (`=1`):
+
+| master | `=0` | `=1` |
+|---|---|---|
+| `rsyn0830m_master0` | optimal, 822 nodes | optimal, 822 nodes |
+| `tls2_master0` | optimal, 10 | optimal, 10 |
+| `fac2_master0` | optimal, 16 | optimal, 16 |
+| `m6_final_master_2115` | optimal, 2,108 | optimal, 2,108 |
+| `portfol_roundlot_master13` | optimal, 1 | optimal, 1 |
+| `portfol_roundlot_oa_master_2433` | optimal, 6,821 / 0.25 s | optimal, 11,820 / 0.51 s |
+| market split m=3, 3 seeds | infeasible, 4,093 / 6,049 / 6,756 | infeasible, 4,093 / 10,523 / 11,900 |
+| market split m=4, 3 seeds | open at 20 s | open at 20 s |
+
+No in-repo instance now needs the escalation, and where it fires (probe over the cap)
+it costs the probe's nodes again. That is a question for the escalation's default,
+which needs the §23.5 whole-solve panel re-run, not a fixture replay; it is not
+decided here.
+
 ## 24. #1066 root cuts: the stage's time budget never covered the stage (2026-08-29)
 
 §23's probe-then-escalate fixed the OA *master*. It did not close `rsyn0830m`
