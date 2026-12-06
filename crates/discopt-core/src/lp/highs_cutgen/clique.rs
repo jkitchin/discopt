@@ -1424,6 +1424,78 @@ impl CliqueTable {
         partition_start
     }
 
+    /// HiGHS 1.16 `cliqueCover(clqVars, cover)`: covers `clq_vars` (reordered in place)
+    /// by cliques of the table. Each clique grows greedily from the remaining literal in
+    /// most cliques (`extendClique<Sort = true>`, re-sorting the candidates by
+    /// `numcliquesvar` before each pick), then takes in every earlier literal that shares
+    /// a clique with all its members, so a literal can sit in several cliques; a clique
+    /// whose every member appears in another clique is dropped. No shuffle.
+    pub fn clique_cover(&mut self, clq_vars: &mut [CliqueVar]) -> Vec<Vec<CliqueVar>> {
+        let mut cover: Vec<Vec<CliqueVar>> = Vec::new();
+        let n = clq_vars.len();
+        if n == 0 {
+            return cover;
+        }
+        let mut neighbourhood_inds = Vec::with_capacity(n);
+        let mut nq = self.num_neighbourhood_queries;
+        let mut pos = 0;
+        while pos < n {
+            let mut extension_end = n;
+            let mut i = pos;
+            while i < extension_end {
+                let nc = &self.numcliquesvar;
+                pdqsort_branchless(&mut clq_vars[i..extension_end], |a, b| {
+                    nc[a.index()] > nc[b.index()]
+                });
+                let v = clq_vars[i];
+                let extension_start = i + 1;
+                extension_end = self.partition_neighbourhood(
+                    &mut neighbourhood_inds,
+                    &mut nq,
+                    v,
+                    &mut clq_vars[extension_start..extension_end],
+                ) + extension_start;
+                i += 1;
+            }
+            let clique_end = extension_end;
+            let mut clique: Vec<CliqueVar> = clq_vars[pos..clique_end].to_vec();
+            for k in 0..pos {
+                let cand = clq_vars[k];
+                let mut all = true;
+                for m in 0..clique.len() {
+                    let w = clique[m];
+                    if !self.have_common_clique(cand, w) {
+                        all = false;
+                        break;
+                    }
+                }
+                if all {
+                    clique.push(cand);
+                }
+            }
+            cover.push(clique);
+            pos = clique_end;
+        }
+        self.num_neighbourhood_queries = nq;
+        let mut count: HashMap<usize, i32> = HashMap::new();
+        for clique in &cover {
+            for v in clique {
+                *count.entry(v.index()).or_insert(0) += 1;
+            }
+        }
+        let mut kept: Vec<Vec<CliqueVar>> = Vec::with_capacity(cover.len());
+        for clique in cover {
+            if clique.iter().all(|v| count[&v.index()] >= 2) {
+                for v in &clique {
+                    *count.get_mut(&v.index()).unwrap() -= 1;
+                }
+            } else {
+                kept.push(clique);
+            }
+        }
+        kept
+    }
+
     /// `cliquePartition(objective, clqVars, partitionStart)`: as
     /// [`Self::clique_partition`], greedily preferring literals with larger signed cost.
     pub fn clique_partition_objective(

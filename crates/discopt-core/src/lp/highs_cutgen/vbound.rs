@@ -58,7 +58,7 @@ impl Domain<'_> {
 }
 
 /// `HighsImplications::strengthenVarBound`.
-fn strengthen(vb: &mut VarBound, multiplier: f64) {
+pub(crate) fn strengthen(vb: &mut VarBound, multiplier: f64) {
     if vb.coef.abs() == INF || vb.constant.abs() == INF {
         return;
     }

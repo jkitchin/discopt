@@ -2493,3 +2493,35 @@ keep the projection on 37,421 integer points (2,088 eliminations) and 3,009 pres
 optima; 1,000 driver solves certify 837 optima with 73 added rows. Still owed: its §5
 panel.
 
+
+**Variable-bound aggregation** (`DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG`, default OFF):
+HiGHS 1.16's `extractVarBounds` + `aggregateVarBounds` (`HPresolveVarBndAggregation.cpp`),
+on by default in its MIP presolve, run at the end of each probing call as HiGHS does in
+`finaliseProbing`. A row with exactly one unfixed binary `x` gives its other columns
+variable bounds (`y >= coef x + constant` from a finite lower side, `<=` from an upper
+one), MIR-strengthened for integer `y`, the tighter kept per `(y, x)`; a two-entry
+one-sided row is the bound's origin. Per non-binary `y`, the bounds are tightened to the
+largest `minValue` (`tightenVlb`/`tightenVub`), standardized to `y >= lb + a l` with the
+activating literal `l`, and covered by cliques (`CliqueTable::clique_cover`, a port of
+`cliqueCover` with `extendClique<Sort = true>`: candidates re-sorted by clique count before
+each pick, earlier literals appended, cliques whose members all appear elsewhere dropped).
+Each clique of two or more becomes `y >= lb + sum a_i l_i` (or `y <= ub - sum a_i l_i`),
+which replaces its members' origin rows. Departures: bounds are extracted from the rows as
+they stand at that point, against the column bounds (HiGHS extracts during row presolve,
+against implied column bounds, and probing adds bounds with no row); literal order is
+extraction order (HiGHS's is hash-tree order); and the merged row is added as a new row
+with every origin row removed, where HiGHS rewrites one origin row in place, because a
+reused row keeps its original slack's bounds in the driver. Tests: 12,000 random models
+of one non-binary column (integer or continuous) and three or four binaries keep the
+feasible set at 1.2M points (binary points times a quarter grid of `y`), with 816 merged
+rows written and 1,609 rows removed, and 6,545 presolve optima unchanged with feasible
+postsolved points; dropping the complemented literal's right-hand-side shift, and merging
+all literals of a side without the clique cover, each fail. Still owed: its §5 panel.
+
+*Fixed in passing (2026-12-06):* the presolve loop's `problemSizeReduction` took
+`a - b` on `usize`, which underflows when Fourier-Motzkin leaves more rows than the pass
+began with: a debug build panicked (`fourier_motzkin_rows_keep_the_driver_optimum` failed
+in debug), a release build wrapped to a huge percentage and so never triggered sparsify
+after such a pass. It is now the signed percentage HiGHS computes. Only runs with
+Fourier-Motzkin on can differ, so the FM1 arm of the 2026-12-06 combined panel measured
+the pre-fix behaviour.

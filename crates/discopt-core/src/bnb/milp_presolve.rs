@@ -146,6 +146,10 @@ pub struct PresolveStats {
     pub fm_cols: usize,
     /// Rows Fourier-Motzkin added.
     pub fm_rows_added: usize,
+    /// Variable-bound rows [`Work::aggregate_var_bounds`] merged away.
+    pub vb_rows_removed: usize,
+    /// Aggregated variable-bound rows it wrote.
+    pub vb_rows_written: usize,
     /// Rows `Prober::presolve_enumeration` enumerated.
     pub enum_rows: usize,
     /// Cliques it added.
@@ -837,6 +841,8 @@ struct Work {
     dependent_eq_on: bool,
     /// Run [`Work::fourier_motzkin`] once, after the first pass.
     fm_on: bool,
+    /// Run [`Work::aggregate_var_bounds`] at the end of each probing call.
+    var_bound_agg_on: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -907,6 +913,7 @@ impl Work {
             col_stuffing_on: false,
             dependent_eq_on: false,
             fm_on: false,
+            var_bound_agg_on: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -1984,8 +1991,376 @@ impl Work {
                 changed = true;
             }
         }
+        // 5. HiGHS aggregates variable bounds at the end of probing (`finaliseProbing`).
+        if self.var_bound_agg_on && !self.infeasible && self.aggregate_var_bounds(&mut table) {
+            changed = true;
+        }
         if changed {
             self.epoch += 1;
+        }
+        changed
+    }
+
+    /// HiGHS 1.16 `HPresolve::extractVarBounds` + `aggregateVarBounds`
+    /// (`HPresolveVarBndAggregation.cpp`). A row holding exactly one unfixed binary `x`
+    /// gives each of its other columns `y` a variable bound `y >= coef x + constant`
+    /// (VLB, from a finite lower side) or `y <= coef x + constant` (VUB), with the rest
+    /// of the row at its activity bound and `x` at 0; integer `y` get HiGHS's MIR
+    /// strengthening, and per `(y, x)` the tighter bound is kept. A bound remembers its
+    /// row (`origin`) only when the row has two entries and one finite side.
+    ///
+    /// Then, per non-binary column `y`: `lb` is raised to the largest `minValue` of its
+    /// VLBs (`ub` likewise), each VLB is tightened to `y >= lb + a l` with `a > 0` and the
+    /// literal `l` (`x` or `1 - x`) that activates it, and a clique cover of those
+    /// literals is taken from the clique table. At most one literal of a clique is 1, so
+    /// `y >= lb + sum a_i l_i` is valid; it implies each member's VLB, so it replaces the
+    /// members' origin rows (the first unconsumed one is rewritten, the others removed).
+    /// VUBs give `y <= ub - sum a_i l_i`. The feasible set is unchanged: the new row
+    /// holds at every feasible point (the cliques and bounds are implied by the model),
+    /// and the rows it replaces are implied by it.
+    ///
+    /// Departures, recorded: the bounds are extracted here from the rows as they stand
+    /// (HiGHS extracts them during row presolve, and probing adds bounds with no row)
+    /// and use the column bounds, not HiGHS's implied column bounds; the literal order
+    /// is extraction order, not HiGHS's hash-tree order; and the aggregated row is added
+    /// as a new row with the origin rows removed (HiGHS reuses one of them in place),
+    /// because a reused row would keep its original slack's bounds in the driver.
+    fn aggregate_var_bounds(
+        &mut self,
+        table: &mut crate::lp::highs_cutgen::clique::CliqueTable,
+    ) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        use crate::lp::highs_cutgen::clique::CliqueVar;
+        use crate::lp::highs_cutgen::transformed_lp::VarBound;
+        use crate::lp::highs_cutgen::vbound::strengthen;
+        type Vb = (usize, VarBound, Option<usize>);
+        let n = self.n;
+        let feastol = self.feastol;
+        let is_bin =
+            |w: &Work, j: usize| w.col_alive[j] && w.is_int[j] && w.l[j] == 0.0 && w.u[j] == 1.0;
+        let mut vlbs: Vec<Vec<Vb>> = vec![Vec::new(); n];
+        let mut vubs: Vec<Vec<Vb>> = vec![Vec::new(); n];
+        // `addVLB` / `addVUB` with origin.
+        let add = |list: &mut Vec<Vb>,
+                   bin: usize,
+                   mut vb: VarBound,
+                   origin: Option<usize>,
+                   colbound: f64,
+                   integral: bool,
+                   upper: bool| {
+            if integral {
+                strengthen(&mut vb, if upper { 1.0 } else { -1.0 });
+                if vb.coef == 0.0 {
+                    return;
+                }
+            }
+            if upper {
+                if vb.min_value() >= colbound - feastol {
+                    return;
+                }
+            } else if vb.max_value() <= colbound + feastol {
+                return;
+            }
+            match list.iter_mut().find(|e| e.0 == bin) {
+                Some(cur) => {
+                    let better = if upper {
+                        vb.min_value() < cur.1.min_value() - feastol
+                    } else {
+                        vb.max_value() > cur.1.max_value() + feastol
+                    };
+                    if better {
+                        *cur = (bin, vb, origin);
+                    }
+                }
+                None => list.push((bin, vb, origin)),
+            }
+        };
+        // `extractVarBounds` on every alive row.
+        for r in 0..self.rows.len() {
+            if !self.row_alive[r] {
+                continue;
+            }
+            let (ri, rv) = &self.rows[r];
+            if ri.len() <= 1 || !ri.iter().any(|&j| self.is_int[j]) {
+                continue;
+            }
+            // Activity bounds: finite parts and infinite counts.
+            let contrib = |j: usize, a: f64| {
+                if a > 0.0 {
+                    (a * self.l[j], a * self.u[j])
+                } else {
+                    (a * self.u[j], a * self.l[j])
+                }
+            };
+            let (mut smin, mut smax) = (CDouble::from(0.0), CDouble::from(0.0));
+            let (mut ninf_lo, mut ninf_up) = (0usize, 0usize);
+            for (&j, &a) in ri.iter().zip(rv) {
+                let (cl, cu) = contrib(j, a);
+                if cl.is_finite() {
+                    smin += cl;
+                } else {
+                    ninf_lo += 1;
+                }
+                if cu.is_finite() {
+                    smax += cu;
+                } else {
+                    ninf_up += 1;
+                }
+            }
+            let (lo, up) = (self.lo[r], self.up[r]);
+            let mut use_lhs = lo.is_finite() && ninf_up <= 1;
+            let mut use_rhs = up.is_finite() && ninf_lo <= 1;
+            if !use_lhs && !use_rhs {
+                continue;
+            }
+            let mut bin: Option<(usize, f64)> = None;
+            let mut several = false;
+            for (&j, &a) in ri.iter().zip(rv) {
+                if self.l[j] == self.u[j] {
+                    continue;
+                }
+                if self.is_int[j] && self.l[j] == 0.0 && self.u[j] == 1.0 {
+                    if bin.is_some() {
+                        several = true;
+                        break;
+                    }
+                    bin = Some((j, a));
+                }
+            }
+            let Some((bc, ba)) = bin else { continue };
+            if several {
+                continue;
+            }
+            let origin = if ri.len() == 2 && !(lo.is_finite() && up.is_finite()) {
+                Some(r)
+            } else {
+                None
+            };
+            let (bin_lo, bin_up) = (ba.min(0.0), ba.max(0.0));
+            for (&j, &a) in ri.iter().zip(rv) {
+                if self.l[j] == self.u[j] || j == bc {
+                    continue;
+                }
+                let (cl, cu) = contrib(j, a);
+                let mut vlb_c = -INF;
+                if use_lhs {
+                    let ninf = ninf_up - usize::from(!cu.is_finite());
+                    if ninf == 0 {
+                        let mut res = smax - bin_up;
+                        if cu.is_finite() {
+                            res -= cu;
+                        }
+                        vlb_c = ((CDouble::from(lo) - res) / a.abs()).to_f64();
+                        use_lhs = ninf_up == 0;
+                    }
+                }
+                let mut vub_c = INF;
+                if use_rhs {
+                    let ninf = ninf_lo - usize::from(!cl.is_finite());
+                    if ninf == 0 {
+                        let mut res = smin - bin_lo;
+                        if cl.is_finite() {
+                            res -= cl;
+                        }
+                        vub_c = ((CDouble::from(up) - res) / a.abs()).to_f64();
+                        use_rhs = ninf_lo == 0;
+                    }
+                }
+                if a < 0.0 {
+                    let (x1, x2) = (-vlb_c, -vub_c);
+                    vlb_c = x2;
+                    vub_c = x1;
+                }
+                let coef = -ba / a;
+                let integral = self.is_int[j];
+                if vlb_c != -INF {
+                    let vb = VarBound {
+                        coef,
+                        constant: vlb_c,
+                    };
+                    add(&mut vlbs[j], bc, vb, origin, self.l[j], integral, false);
+                }
+                if vub_c != INF {
+                    let vb = VarBound {
+                        coef,
+                        constant: vub_c,
+                    };
+                    add(&mut vubs[j], bc, vb, origin, self.u[j], integral, true);
+                }
+                if !use_lhs && !use_rhs {
+                    break;
+                }
+            }
+        }
+        // `aggregateVarBounds`.
+        let mut consumed = vec![false; self.rows.len()];
+        let mut changed = false;
+        for col in 0..n {
+            if !self.col_alive[col] || is_bin(self, col) {
+                continue;
+            }
+            if vlbs[col].is_empty() && vubs[col].is_empty() {
+                continue;
+            }
+            let (mut lb, mut ub) = (self.l[col], self.u[col]);
+            for e in &vlbs[col] {
+                lb = lb.max(e.1.min_value());
+            }
+            for e in &vubs[col] {
+                ub = ub.min(e.1.max_value());
+            }
+            if self.is_int[col] {
+                lb = (lb - feastol).ceil();
+                ub = (ub + feastol).floor();
+            }
+            if lb == -INF && ub == INF {
+                continue;
+            }
+            if lb >= ub {
+                continue;
+            }
+            let range = if lb > -INF && ub < INF {
+                (CDouble::from(ub) - lb).to_f64()
+            } else {
+                INF
+            };
+            // (binary, tightened bound, standardized coefficient, origin)
+            let mut vl: Vec<(usize, VarBound, f64, Option<usize>)> = Vec::new();
+            let mut vu: Vec<(usize, VarBound, f64, Option<usize>)> = Vec::new();
+            if lb > -INF {
+                for &(b, vb, o) in &vlbs[col] {
+                    if vb.max_value() <= lb + feastol {
+                        continue;
+                    }
+                    let mut v = vb;
+                    // `tightenVlb`
+                    if v.min_value() < lb - 1e-9 {
+                        let nc = (CDouble::from(lb) - v.max_value()).to_f64();
+                        if v.coef < 0.0 {
+                            v.coef = nc;
+                        } else {
+                            v.constant = lb;
+                            v.coef = -nc;
+                        }
+                    }
+                    let mut a = CDouble::from(v.constant) - lb;
+                    if v.coef > 0.0 {
+                        a += v.coef;
+                    }
+                    let a = a.to_f64();
+                    if a > range + feastol {
+                        continue;
+                    }
+                    vl.push((b, v, a, o));
+                }
+            }
+            if ub < INF {
+                for &(b, vb, o) in &vubs[col] {
+                    if vb.min_value() >= ub - feastol {
+                        continue;
+                    }
+                    let mut v = vb;
+                    // `tightenVub`
+                    if v.max_value() > ub + 1e-9 {
+                        let nc = (CDouble::from(ub) - v.min_value()).to_f64();
+                        if v.coef > 0.0 {
+                            v.coef = nc;
+                        } else {
+                            v.constant = ub;
+                            v.coef = -nc;
+                        }
+                    }
+                    let mut a = CDouble::from(ub) - v.constant;
+                    if v.coef < 0.0 {
+                        a -= v.coef;
+                    }
+                    let a = a.to_f64();
+                    if a > range + feastol {
+                        continue;
+                    }
+                    vu.push((b, v, a, o));
+                }
+            }
+            let nvl = vl.iter().filter(|e| e.3.is_some()).count();
+            let nvu = vu.iter().filter(|e| e.3.is_some()).count();
+            if nvl == 0 && nvu == 0 {
+                continue;
+            }
+            for (side, dir) in [(&vl, 1.0f64), (&vu, -1.0f64)] {
+                let norig = if dir > 0.0 { nvl } else { nvu };
+                if norig == 0 {
+                    continue;
+                }
+                let base = if dir > 0.0 { lb } else { ub };
+                // The literal that activates the bound: `x` when the bound rises with it.
+                let mut lits: Vec<CliqueVar> = side
+                    .iter()
+                    .map(|e| {
+                        let rises = if dir > 0.0 {
+                            e.1.coef > 0.0
+                        } else {
+                            e.1.coef < 0.0
+                        };
+                        CliqueVar::new(e.0, u8::from(rises))
+                    })
+                    .collect();
+                let cover = table.clique_cover(&mut lits);
+                for clique in cover {
+                    if clique.len() < 2 {
+                        continue;
+                    }
+                    let find = |c: usize| side.iter().find(|e| e.0 == c).unwrap();
+                    let mut first: Option<usize> = None;
+                    for v in &clique {
+                        let Some(o) = find(v.c()).3 else { continue };
+                        if consumed[o] {
+                            continue;
+                        }
+                        consumed[o] = true;
+                        if first.is_none() {
+                            first = Some(o);
+                        } else {
+                            self.row_alive[o] = false;
+                            self.stats.vb_rows_removed += 1;
+                        }
+                    }
+                    let Some(o) = first else { continue };
+                    self.row_alive[o] = false;
+                    self.stats.vb_rows_removed += 1;
+                    let mut ri = vec![col];
+                    let mut rv = vec![1.0];
+                    let mut bound = CDouble::from(base);
+                    for v in &clique {
+                        let a = find(v.c()).2;
+                        ri.push(v.c());
+                        if v.val == 1 {
+                            rv.push(-dir * a);
+                        } else {
+                            rv.push(dir * a);
+                            bound += dir * a;
+                        }
+                    }
+                    let bound = bound.to_f64();
+                    let (rlo, rup) = if dir > 0.0 {
+                        (bound, INF)
+                    } else {
+                        (-INF, bound)
+                    };
+                    self.push_row(ri, rv, rlo, rup);
+                    self.stats.vb_rows_written += 1;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            for k in 0..self.n {
+                if self.impl_l[k].1 != usize::MAX && !self.row_alive[self.impl_l[k].1] {
+                    self.impl_l[k] = (-INF, usize::MAX);
+                }
+                if self.impl_u[k].1 != usize::MAX && !self.row_alive[self.impl_u[k].1] {
+                    self.impl_u[k] = (INF, usize::MAX);
+                }
+            }
         }
         changed
     }
@@ -4929,6 +5304,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG`.
+    pub(crate) static VAR_BOUND_AGG_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`.
     static DEPENDENT_EQ_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
@@ -4986,6 +5363,21 @@ fn presolve_fm_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG` (default OFF, pending a panel): HiGHS 1.16's
+/// variable-bound extraction and aggregation (`extractVarBounds` +
+/// `aggregateVarBounds`, [`Work::aggregate_var_bounds`]) at the end of each probing call,
+/// as HiGHS runs it (on by default for a MIP).
+fn presolve_var_bound_agg_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -5067,6 +5459,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.var_bound_agg_on = VAR_BOUND_AGG_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_var_bound_agg_enabled);
     w.dependent_eq_on = DEPENDENT_EQ_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_dependent_eq_enabled);
@@ -5111,13 +5506,14 @@ fn presolve_impl(
         }
         if try_sparsify && !w.infeasible && !w.out_of_time() {
             // HiGHS `problemSizeReduction`: the larger of the row and column reductions,
-            // in percent.
+            // in percent, negative when rows grew (Fourier-Motzkin can add more than it
+            // removes; an unsigned difference underflowed there).
             let (r1, c1) = alive(&w);
             let pct = |a: usize, b: usize| {
                 if a == 0 {
                     0.0
                 } else {
-                    100.0 * (a - b) as f64 / a as f64
+                    100.0 * (a as f64 - b as f64) / a as f64
                 }
             };
             if pct(r0, r1).max(pct(c0, c1)) <= 0.05 {
@@ -7094,6 +7490,210 @@ mod tests {
         assert!(elim > 500, "the rule fired too rarely: {elim}");
         assert!(points > 5000, "too few points checked: {points}");
         assert!(checked > 500, "too few presolve optima checked: {checked}");
+    }
+
+    /// Random models of one non-binary column `y` (integer or continuous) and three or
+    /// four binaries: two-entry rows bounding `y` by one binary each (either side,
+    /// either sign), clique rows over the binaries, and sometimes a wider row. Probing
+    /// with [`Work::aggregate_var_bounds`] on must keep the feasible set exactly:
+    /// checked at every binary point and every `y` on a quarter grid (the rows'
+    /// breakpoints lie on it). The whole presolve with the rule on must keep the optimum
+    /// of the all-integer models and return a feasible postsolved point. `XSEED` reseeds.
+    #[test]
+    fn var_bound_aggregation_keeps_the_feasible_set() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(67));
+        let (mut points, mut written, mut removed, mut checked) = (0usize, 0, 0, 0);
+        for _ in 0..12000 {
+            let nb = r.int(3, 4) as usize;
+            let n = nb + 1;
+            let y_int = r.int(0, 2) > 0;
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            l[0] = r.int(-2, 0) as f64;
+            u[0] = l[0] + r.int(4, 7) as f64;
+            let c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(3, 6) {
+                let x = r.int(1, nb as i64) as usize;
+                // `y >= base + k l` (VLB) or `y <= base - k l` (VUB) for a literal `l`,
+                // `k` within or just past y's range (sometimes fractional), written as a
+                // two-entry row scaled by `s` (sides swapped when `s < 0`); one in four
+                // rows is a random one instead.
+                let (ay, ax, mut rlo, mut rup) = if r.int(0, 5) == 0 {
+                    let ay = [1.0, -1.0, 2.0, -2.0, 4.0][r.int(0, 4) as usize];
+                    let ax = r.int(1, 4) as f64 * if r.int(0, 1) == 0 { -1.0 } else { 1.0 };
+                    let rhs = r.int(-3, 3) as f64;
+                    if r.int(0, 1) == 0 {
+                        (ay, ax, rhs, INF)
+                    } else {
+                        (ay, ax, -INF, rhs)
+                    }
+                } else {
+                    let span = u[0] - l[0];
+                    let k = r.int(1, (span / 2.0) as i64 + 1) as f64
+                        - if r.int(0, 3) == 0 { 0.5 } else { 0.0 };
+                    let pos = r.int(0, 1) == 0;
+                    if r.int(0, 1) == 0 {
+                        let base = l[0];
+                        // y - k x >= base, or y + k x >= base + k (literal 1 - x).
+                        if pos {
+                            (1.0, -k, base, INF)
+                        } else {
+                            (1.0, k, base + k, INF)
+                        }
+                    } else {
+                        let base = u[0];
+                        // y + k x <= base, or y - k x <= base - k.
+                        if pos {
+                            (1.0, k, -INF, base)
+                        } else {
+                            (1.0, -k, -INF, base - k)
+                        }
+                    }
+                };
+                let sc = [1.0, -1.0, 2.0, -0.5][r.int(0, 3) as usize];
+                let (a0, a1) = (ay * sc, ax * sc);
+                let (l1, u1) = (rlo * sc, rup * sc);
+                if sc > 0.0 {
+                    rlo = l1;
+                    rup = u1;
+                } else {
+                    rlo = u1;
+                    rup = l1;
+                }
+                rows.push((vec![0, x], vec![a0, a1]));
+                lo.push(if rlo.is_nan() { -INF } else { rlo });
+                up.push(if rup.is_nan() { INF } else { rup });
+            }
+            for _ in 0..2 {
+                // A clique of two or three literals: sum of literals <= 1.
+                let k = r.int(2, nb.min(3) as i64) as usize;
+                let mut cols: Vec<usize> = (1..=nb).collect();
+                for i in 0..cols.len() {
+                    let j = r.int(i as i64, cols.len() as i64 - 1) as usize;
+                    cols.swap(i, j);
+                }
+                let (mut ri, mut rv, mut neg) = (Vec::new(), Vec::new(), 0.0);
+                for &j in &cols[..k] {
+                    ri.push(j);
+                    if r.int(0, 1) == 0 {
+                        rv.push(-1.0);
+                        neg += 1.0;
+                    } else {
+                        rv.push(1.0);
+                    }
+                }
+                rows.push((ri, rv));
+                lo.push(-INF);
+                up.push(1.0 - neg);
+            }
+            if r.int(0, 2) == 0 {
+                rows.push((vec![0, 1, 2], vec![1.0, r.int(-2, 2) as f64, 1.0]));
+                lo.push(-INF);
+                up.push(r.int(1, 5) as f64);
+            }
+            let mut is_int = vec![true; n];
+            is_int[0] = y_int;
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int,
+            };
+            let feasible = |rows: &[(Vec<usize>, Vec<f64>)],
+                            lo: &[f64],
+                            up: &[f64],
+                            alive: &dyn Fn(usize) -> bool,
+                            x: &[f64]| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|&(k, _)| alive(k))
+                    .all(|(k, (ri, rv))| {
+                        let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                        v >= lo[k] - 1e-7 && v <= up[k] + 1e-7
+                    })
+            };
+            // Probing with the rule on.
+            let mut w = Work::new(&f, 1e-9);
+            w.var_bound_agg_on = true;
+            w.probing();
+            if !w.infeasible && w.stats.probing_substituted == 0 {
+                written += w.stats.vb_rows_written;
+                removed += w.stats.vb_rows_removed;
+                let mut x = vec![0.0; n];
+                for bits in 0..(1u32 << nb) {
+                    for j in 0..nb {
+                        x[j + 1] = f64::from((bits >> j) & 1);
+                    }
+                    let steps = ((f.u[0] - f.l[0]) * 4.0) as i64;
+                    for s in 0..=steps {
+                        x[0] = f.l[0] + 0.25 * s as f64;
+                        if y_int && x[0].fract() != 0.0 {
+                            continue;
+                        }
+                        points += 1;
+                        let orig = feasible(&f.rows, &f.lo, &f.up, &|_| true, &x);
+                        let in_box = (0..n).all(|j| x[j] >= w.l[j] - 1e-9 && x[j] <= w.u[j] + 1e-9);
+                        let red =
+                            in_box && feasible(&w.rows, &w.lo, &w.up, &|k| w.row_alive[k], &x);
+                        assert_eq!(orig, red, "feasible set differs at {x:?} for {f:?}");
+                    }
+                }
+            } else if w.infeasible {
+                assert!(
+                    brute_min(&f).is_none() || !y_int,
+                    "declared infeasible: {f:?}"
+                );
+            }
+            if !y_int {
+                continue;
+            }
+            // The whole presolve with the rule on.
+            let want = brute_min(&f);
+            VAR_BOUND_AGG_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, false, false);
+            VAR_BOUND_AGG_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            match (
+                want.map(|w| w.0),
+                brute_min(&p.form).map(|(v, x)| (v, p.postsolve(&x, f.n))),
+            ) {
+                (None, None) => {}
+                (Some(wv), Some((gv, x))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    assert!(
+                        row_form_feasible(&f, &x, 1e-7),
+                        "postsolved {x:?} infeasible for {f:?}"
+                    );
+                }
+                (w, g) => panic!("feasibility changed: {w:?} vs {g:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "var-bound aggregation: points {points} rows written {written} removed {removed} \
+             optima checked {checked}"
+        );
+        assert!(written > 500, "the rule fired too rarely: {written}");
+        assert!(points > 200_000, "too few points checked: {points}");
+        assert!(checked > 3000, "too few presolve optima checked: {checked}");
     }
 
     /// Random integer equation systems with planted dependent equations (integer
