@@ -17404,3 +17404,41 @@ The reference point decides it, and only one reference works:
 So undercover reaches at most `carton7` and `unitcommit2` in 30 s, through the pump's
 LP point, and only from that one LP vertex. Not built: a gain of at most 2 instances
 (15/49), resting on one LP vertex, does not clear §4.
+
+*Independent review and the levers it proposed (2026-12-06).* A second-opinion review
+of this section found that the merged pump, run alone for 25 s on the declared box,
+reaches 9 of the 36 instances without a point, while on the 30 s route it gets 2-15
+rounds and none. It proposed fixing the pump's defects, giving it budget from the
+root presolve's probing, and running it earlier. Measured here (30 s, 1 thread,
+3 jobs in parallel, every point re-verified on a fresh `from_nl` model, 0 wrong
+results in every run):
+- *Projection engine.* `MilpRelaxationModel.solve(backend="auto")` is the Rust MILP
+  B&B entry. Alone, 12 instances x 3 seeds: `auto` 19 points, HiGHS first 17, Rust
+  simplex first 12. Route, 26 instances: 12 vs 12. The engine changes which LP vertex
+  the pump starts from more than its speed. Shipped: `auto` stays first and HiGHS is
+  a fallback when it returns no point; a first LP with no optimum restarts from a zero
+  objective; pump sub-NLPs pass `bound_refutation=True` (one `crudeoil_pooling_ct4`
+  sub-NLP ran 12.1 s of a 5 s cap).
+- *Root presolve cap 1.5 s instead of 25% of the limit* (probing is 7.3 of 7.5 s on
+  `crudeoil_lee3_05`). 49 + 74-instance corpus, interleaved: 13 vs 13 points, 60/60
+  certified in both arms, bound worse on 1 and better on 4, SGM wall ratio 0.998.
+  Sound and neutral; it frees ~6 s that does not reach a heuristic. Not shipped.
+- *Pump before the root probe*, `min(10 s, 0.3 x remaining)` with the cap above
+  (monkeypatch of the trivial seed; the seed-phase pump turned off). Three arms, two
+  reps: baseline 14/13, HiGHS-first pump 14/14, `auto`-then-HiGHS pump 14/14. The
+  split pump gains `ghg_3veh` and `nuclear14b` 2/2 and loses `crossdock_15x7` 2/2,
+  whose point a later source finds in the time the pump now takes; `batch0812_nc`
+  certifies in 15 s instead of 12 s. Kill criterion (+2 net) not met; not shipped.
+
+Retraction (section 11): this section said time is not the lever. It is, for the
+pump alone, but on the route every second given to the pump is taken from a source
+that finds a different instance, so the count moves by swapping, not adding. Neither
+is SCIP's first-finder name a predictor: three "ALNS" instances are pump-reachable.
+
+The reachable set measured over every arm in this section is the 13 plus
+`ghg_3veh`, `nuclear14b`, `blend146` and `qapw` (17), no single configuration
+holding more than 15. The other 32 need work outside a primal heuristic: a root
+relaxation that solves in seconds on `gastrans`/`waterno2` (the first pump LP takes
+30-53 s), a stronger relaxation on the `carton` pair (root bound 36/30 vs SCIP's
+first LP 120/158), and a MILP-speed solve of fixed-product sub-models
+(`kan_r3_h1_n9`: SCIP 0.04 s, discopt 15 s).
