@@ -119,15 +119,28 @@ pub fn sym_dynamic_enabled() -> bool {
     on
 }
 
-/// `DISCOPT_MILP_SYM_ORBITAL` (default OFF): orbital reduction (orbital branching and
-/// orbital fixing) in the search's branching order, over the same verified
+const SYM_ORBITAL_VAR: &str = "DISCOPT_MILP_SYM_ORBITAL";
+const ORBITOPAL_VAR: &str = "DISCOPT_MILP_ORBITOPAL";
+
+/// Whether the variable `name` is present in the environment at all, whatever its
+/// value: a default-ON gate uses it to tell an explicit request from its default.
+fn set_explicitly(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+/// `DISCOPT_MILP_SYM_ORBITAL` (default ON since 2026-12-06; `=0` opts out): orbital
+/// reduction (orbital branching and orbital fixing) in the search's branching order, over the same verified
 /// automorphisms (`lp::highs_cutgen::sym_orbital`). Compatible with
 /// `DISCOPT_MILP_SYM_DYNAMIC` (both keep representatives in the branching order);
 /// refuses loudly when combined with the static-order methods `DISCOPT_MILP_SYM_LEX`
-/// or `DISCOPT_MILP_ORBITOPE`.
+/// or `DISCOPT_MILP_ORBITOPE` when set explicitly; left unset, it stands aside for
+/// them. HiGHS runs orbital fixing by default. MIPLIB-38 panel (R arm, 3 rounds, 20 s,
+/// with `DISCOPT_MILP_ORBITOPAL`): cert-clean, certified 102 -> 102, wall 649 -> 624 s,
+/// neos-911970 bound 52.51 -> 54.70 and incumbent 55.62 -> 54.76 (the optimum).
 pub fn sym_orbital_enabled() -> bool {
+    let explicit = set_explicitly(SYM_ORBITAL_VAR);
     let on = match std::env::var("DISCOPT_MILP_SYM_ORBITAL") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -136,6 +149,11 @@ pub fn sym_orbital_enabled() -> bool {
             }
         },
     };
+    // Default ON (graduated 2026-12-06): left unset, it stands aside, instead of
+    // refusing, when a static-order method was asked for explicitly.
+    if on && !explicit && (sym_lex_enabled() || orbitope_enabled()) {
+        return false;
+    }
     if on {
         assert!(
             !sym_lex_enabled() && !orbitope_enabled(),
@@ -148,15 +166,18 @@ pub fn sym_orbital_enabled() -> bool {
     on
 }
 
-/// `DISCOPT_MILP_ORBITOPAL` (default OFF): dynamic orbitopal fixing of the verified
-/// full integer orbitopes, with rows in the search's branching order
+/// `DISCOPT_MILP_ORBITOPAL` (default ON since 2026-12-06; `=0` opts out): dynamic
+/// orbitopal fixing of the verified full integer orbitopes, with rows in the search's branching order
 /// (`lp::highs_cutgen::sym_orbitopal`). Combines with `DISCOPT_MILP_SYM_DYNAMIC` and
 /// `DISCOPT_MILP_SYM_ORBITAL`, which then get only the generators that move no
 /// orbitope entry; refuses loudly when combined with the static-order methods
-/// `DISCOPT_MILP_SYM_LEX` or `DISCOPT_MILP_ORBITOPE`.
+/// `DISCOPT_MILP_SYM_LEX` or `DISCOPT_MILP_ORBITOPE` when set explicitly; left unset,
+/// it stands aside for them. HiGHS runs orbitope handling by default; graduated on the
+/// same panel as `DISCOPT_MILP_SYM_ORBITAL`.
 pub fn orbitopal_enabled() -> bool {
+    let explicit = set_explicitly(ORBITOPAL_VAR);
     let on = match std::env::var("DISCOPT_MILP_ORBITOPAL") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -165,6 +186,11 @@ pub fn orbitopal_enabled() -> bool {
             }
         },
     };
+    // Default ON (graduated 2026-12-06): left unset, it stands aside, instead of
+    // refusing, when a static-order method was asked for explicitly.
+    if on && !explicit && (sym_lex_enabled() || orbitope_enabled()) {
+        return false;
+    }
     if on {
         assert!(
             !sym_lex_enabled() && !orbitope_enabled(),

@@ -2765,3 +2765,43 @@ HiGHS 1.16 (1 thread, 20 s) certifies all but amur, at 7.8 s, 19.1 s and 17.2 s.
 * **neos-3118745-obra.** We evaluate twice HiGHS's nodes but end at incumbent 256-257
   against the 255 optimum. The objective is integral, so a 255 incumbent certifies
   against our 254 bound.
+
+### 8.41 Node-LP iterations are a tree effect; symmetry graduates (2026-12-06)
+
+On neos-911970 the search spent about 167 node-LP pivots per node (291,873 top-level
+iterations over 1,292 nodes, strong branching 71,769, separation 4,098) against HiGHS's
+about 17 (77,761 total, of which strong branching 29,050, separation 12,857 and
+heuristics 10,412, over 1,526 nodes). The hypothesis that our dual simplex is slower per
+re-solve was falsified directly. 301 node LPs were dumped from our search (matrix, box,
+start basis, our pivot count) and re-solved in HiGHS 1.16.1 from the same start basis
+(presolve off, simplex). HiGHS took 136.2 pivots per LP and we took 111.5. The gap lies
+in which LPs the tree asks for, not in the engine.
+
+- **Node basis storage** (`DISCOPT_HIGHS_NODE_BASIS`, default OFF). A backtrack or
+  queue pick starts from the parent's stored basis. On the three open rows it cut
+  jump-LP pivots per evaluation (neos-911970 178 -> 143, obra 30 -> 24, gsvm2rl3
+  31 -> 19), but no outcome improved.
+- **What HiGHS's own run of neos-911970 does.** HiGHS (default settings, 4 threads)
+  detects symmetry (13 generators). It restarts twice at the root, which raises the
+  root bound from 52.12 to 53.00, and it finishes in 275 nodes and 4.6 s.
+- **Symmetry graduates.** `DISCOPT_MILP_SYM_ORBITAL` with `DISCOPT_MILP_ORBITOPAL` was
+  panelled: MIPLIB-38, R arm, 3 rounds, 20 s.
+
+  | measure | before | after |
+  |---|---|---|
+  | `incorrect_count` | - | 0 |
+  | certified | 102 | 102 |
+  | wall | 649 s | 624 s |
+  | neos-911970 bound | 52.51 | 54.70 |
+  | neos-911970 incumbent | 55.62 | 54.76 (the optimum) |
+  | neos-911970 bound at 60 s | - | 54.736 (still uncertified) |
+  | p0201 nodes | 52 | 40 |
+  | obra incumbent (uncertified in both) | 256 | 266 |
+
+  HiGHS runs both by default, so both graduated (bar 2, reference component).
+- **Open rows and the 4-thread reference.** With 4 threads, HiGHS does not solve
+  gsvm2rl3 or neos-3118745-obra within 30 s either. On both it restarts the search
+  repeatedly, and on obra it finds 9 full orbitopes. Root and in-search restarts
+  (`performRestart`: re-presolve the LP's rows and cuts over the global domain once at
+  least 10% of integer columns are inactive) are the remaining HiGHS component that
+  all three open rows exercise and that discopt does not have.
