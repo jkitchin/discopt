@@ -343,7 +343,7 @@ def test_unaligned_structural_mask_forgoes_linear_fbbt(monkeypatch):
     monkeypatch.setattr(
         solver,
         "_apply_nonlinear_tightening_with_status",
-        lambda _m, lo, hi: (np.asarray(lo, float), np.asarray(hi, float), False),
+        lambda _m, lo, hi, deadline=None: (np.asarray(lo, float), np.asarray(hi, float), False),
     )
 
     t_lb, t_ub, _ = solver._tighten_node_bounds_with_status(ev, lb, ub, [0.0], [0.0])

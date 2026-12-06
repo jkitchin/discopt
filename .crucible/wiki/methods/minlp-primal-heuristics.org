@@ -1,0 +1,851 @@
+#+TITLE: MINLP Primal Heuristics
+#+FILETAGS: :method:primal-heuristic:minlp:nonconvex:sub-nlp:feasibility-pump:lns:undercover:
+
+* MINLP Primal Heuristics
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: dambrosio2010 geissler2017 nannicini2008 belotti2017
+:STATUS: draft
+:CREATED: 2026-12-05
+:UPDATED: 2026-12-05
+:MODIFIED: 2026-12-05
+:END:
+
+A primal heuristic for a mixed-integer nonlinear program (MINLP) tries to
+produce a point that satisfies every constraint, integrality included,
+without proving anything about optimality. This article is the MINLP
+companion to [[file:mip-primal-heuristics.org][MIP primal heuristics]] and [[file:large-neighborhood-search.org][large neighborhood search]]. Those
+two articles cover the MIP machinery: rounding, shifting, diving on an LP,
+and LP-based neighbourhoods. This one covers what changes once the
+constraints are nonlinear and possibly nonconvex. It describes the
+heuristics that exist only because of that change: sub-NLP, NLP diving,
+nonconvex feasibility pumps, undercover, the MPEC heuristic, PADM, and
+constraint-consensus multistart. It also says where each one lives in
+[[file:../concepts/scip-solver.org][SCIP]] 10.0.2 and in [[file:../concepts/couenne-solver.org][Couenne]], what the literature measured, and what discopt
+has today.
+
+Every SCIP claim below cites a file and line under
+=ref/scipoptsuite-10.0.2/scip/src/scip/= (abbreviated =scip/=). Every Couenne
+claim cites =ref/Couenne/src/=. Algorithm descriptions of SCIP heuristics
+whose source was not read past the header (padm, dps, dks, ofins,
+completesol, lpface, the diving variants) are kept to what the header
+says.
+
+** Why MINLP Heuristics Differ from MIP Heuristics
+
+Four things change when the constraints become nonlinear.
+
+- Feasibility is no longer combinatorial :: In a MIP, fixing every integer
+  leaves an LP. The LP is either infeasible or solved exactly, and rounding
+  an LP vertex is the whole problem. In an MINLP, fixing every integer
+  leaves an NLP. A local NLP solver may fail on it, converge to an
+  infeasible stationary point, or stop at a point that violates a
+  constraint by more than the tolerance. A heuristic must therefore verify
+  its own output; "the sub-solver said optimal" is not evidence of
+  feasibility.
+- Nonconvexity breaks the local-equals-global shortcut :: For a convex
+  MINLP (see [[file:../concepts/convex-minlp-solvers.org][convex MINLP solvers]]) a fixed-integer NLP solved to a KKT
+  point is solved globally, so sub-NLP gives the best continuous
+  completion of an integer assignment. For a nonconvex one, the same
+  sub-NLP gives /a/ completion, and a different start may give a better or
+  a feasible one where the first failed. Multistart and global sub-solves
+  exist to address this.
+- The relaxation point is a poor rounding target :: The point a spatial
+  B&B node produces comes from a convex underestimator or an LP outer
+  approximation (see [[file:spatial-branch-and-bound.org][spatial branch-and-bound]]). It can be far from the
+  feasible set of the original nonconvex constraints even when its integer
+  values are integral. Rounding it therefore fixes integers well but
+  leaves the continuous variables to be repaired by an NLP.
+- The incumbent drives the dual side too :: In spatial B&B the incumbent
+  value is the cutoff that prunes nodes, and it is also the objective
+  cutoff row that [[file:bound-tightening.org][OBBT and FBBT]] propagate. A good incumbent early
+  shrinks variable domains, which tightens every McCormick and secant
+  relaxation built on them. Domain reduction is a larger lever in
+  nonconvex MINLP than in MIP, so a heuristic's value is larger as well.
+  citet:berthold-computational-2018 measured this effect inside SCIP on 983
+  instances in six test sets: the harder the instance, the more the
+  primal heuristics contributed to overall performance.
+
+A heuristic is never a correctness component. A sound global solver must
+still certify every point it reports against the original model, and a
+heuristic that injects an unverified point corrupts the cutoff and
+therefore the certificate. The soundness notes below say how SCIP and
+discopt guard this boundary.
+
+** Taxonomy
+
+The heuristics fall into seven groups. Several belong to two of them; each
+is listed once, under its main mechanism.
+
+- NLP-based local solves :: Fix integers and solve the remaining NLP
+  (sub-NLP). Seed a local NLP solver from a relaxation point (BARON's
+  local search, Couenne's rounding NLP).
+- Rounding and diving on a relaxation :: Round or fix integers one at a
+  time and re-solve an NLP (NLP diving) or a QP (QP diving). Includes
+  Couenne's iterative rounding.
+- Feasibility pumps :: Alternate between an integer-feasible point (a MILP
+  projection) and a constraint-feasible point (an NLP projection) until
+  they meet. Convex and nonconvex variants exist.
+- LNS / sub-MINLP :: Fix a large part of the problem around a reference
+  point and solve the rest as a smaller MINLP (RENS, RINS, DINS, GINS,
+  crossover, local branching, proximity, ALNS).
+- Reformulation-based :: Change the problem into one an existing
+  algorithm can solve: fix a cover so the rest is a MIP (undercover),
+  relax binaries to complementarity constraints (MPEC), or split the
+  variables into blocks and penalise the coupling (PADM).
+- Multistart and metaheuristics :: Sample starts, push them toward
+  feasibility (constraint consensus), cluster them, and hand each cluster
+  centre to a local solver. Includes scatter search, basin hopping and
+  variable neighbourhood search.
+- Polishing and repair :: Shift linear variables to repair a nearly
+  feasible point (SCIP's trysol path), re-solve an NLP from an incumbent,
+  or run a small integer neighbourhood search around it.
+
+** NLP-Based Local Solves
+
+*** Sub-NLP (fix integers, solve the rest)
+
+*Idea.* Take a reference point whose integer variables are integral (or
+round them). Fix the integers to those values. Solve the resulting NLP
+with a local solver started at the reference point. If the solution is
+feasible for the original model, it is a candidate incumbent.
+
+*Algorithm sketch.*
+1. Pick a start: an LP or NLP relaxation point with no fractional
+   integers, or a candidate submitted by another component.
+2. Round and fix the integer variables; presolve the copy.
+3. Solve the NLP with a local solver, warm-started at the reference
+   point, with an iteration limit.
+4. Re-check the result against the original constraints. If it is
+   rejected, re-solve once with a tighter tolerance.
+5. Optionally add a no-good so the same fixing is not tried again.
+
+*Where in SCIP.* =scip/heur_subnlp.c=. The defines (lines 69-77) are:
+- priority -2000010, frequency 1, frequency offset 0, maximum depth -1
+- timing =AFTERNODE=
+- =USESSUBSCIP= FALSE. The header explains why: subnlp builds its own
+  sub-SCIP, yet it is flagged as not using one so that it stays active
+  inside other heuristics' sub-SCIPs.
+
+At =INITSOL= (lines 1469-1490) it adds =DURINGLPLOOP= to its timing when
+the frequency offset is 0, so it can also run at the root LP loop. The
+=EXEC= callback (lines 1527-1657) runs only when there is an optimal LP
+with no fractional candidates, or a stored startpoint. It also runs only
+when =SCIPhasNLPContinuousNonlinearity= holds; a MIP needs no sub-NLP.
+Its iteration budget grows and shrinks with the observed success rate
+(lines 1609-1620).
+
+The parameters (lines 1698-1756) are:
+- =nodesoffset= 1600, =nodesfactor= 0.3, =successrateexp= 1.0
+- =iterinit= 300, =ninitsolves= 2, =itermin= 20
+- =feastolfactor= 0.1, presolve emphasis FAST, =setcutoff= TRUE
+- =forbidfixings= FALSE, =keepcopy= TRUE, =expectinfeas= 0.0
+
+=createSubSCIP= (from line 189) copies constraint handlers, presolvers,
+propagators, expression handlers and NLP interfaces. It gives up if no NLP
+interface was copied (line 246). =SCIPapplyHeurSubNlp= (lines 1762-1935)
+fixes the integers to their rounded values. =solveSubNLP= (from line 772)
+starts Ipopt at the reference point (lines 1083-1088). If SCIP rejects the
+result, it re-solves once with a tighter feasibility tolerance (lines
+1148-1230). It can forbid the fixing with a no-good (lines 1233 and 1903).
+
+*The startpoint funnel.* Sub-NLP is the end point of most other MINLP
+heuristics in SCIP. =SCIPupdateStartpointHeurSubNlp= (from line 1937)
+stores a candidate start and keeps whichever has the lower maximum
+violation or the better objective (lines 1986-1987). Three heuristics call
+=SCIPapplyHeurSubNlp= directly: =heur_multistart.c:746=, =heur_mpec.c:435= and
+=heur_undercover.c:2721=. The nonlinear constraint handler calls the
+startpoint update for any solution it rejects (see Polishing and Repair).
+Any rounding or LNS heuristic that produces a point violating only
+nonlinear rows therefore feeds sub-NLP automatically.
+
+*Soundness.* The sub-NLP result goes through =SCIPtrySol=, which runs the
+full constraint check. A local solver's "optimal" status is never trusted
+on its own.
+
+*Literature.* citet:bonami-heuristics-2012 evaluate sub-NLP-based diving,
+a feasibility pump and RINS inside Bonmin for convex MINLP. The sub-NLP
+step is also the NLP half of every convex FP (see [[file:feasibility-pump.org][feasibility pump]]).
+
+*discopt status.* Present. =subnlp= in
+=python/discopt/_relax/primal_heuristics.py:1732= rounds the integers,
+fixes them, solves the continuous NLP warm-started from the relaxation
+point, and re-verifies. Supporting pieces:
+- A reduced pose (=_reduce_subnlp=, line 905) drops rows fixed by the
+  integer assignment; =DISCOPT_SUBNLP_REDUCED= is default ON (line 762).
+- =DISCOPT_SUBNLP_VERIFY_ANY_STATUS= (default ON, line 698, #1760) verifies
+  the returned point whatever status the NLP solver reports. Feasibility
+  is judged by discopt's own check, not by the solver status.
+- The NLP backend is POUNCE-preferred with a cyipopt fallback (the
+  =backend= argument resolves through =get_nlp_solver("auto")=).
+- =enumerate_binary_seeds_subnlp= (line 2794) runs a sub-NLP for every 0/1
+  assignment when there are at most four binaries.
+
+There is no startpoint funnel. discopt has no shared "best rejected
+candidate" slot that a later sub-NLP consumes. **Host: Python** (the cost
+is the NLP solve).
+
+*** Local search from the relaxation (Couenne rounding NLP, BARON)
+
+*Idea.* Round the relaxation's integer values, fix them, and let a local
+NLP solver polish the continuous part. This is sub-NLP called
+probabilistically down the tree.
+
+*Where in Couenne.* =heuristics/BonNlpHeuristic.cpp=, class
+=NlpSolveHeuristic= ("Couenne Rounding NLP"). It rounds with
+=floor(v+0.5)= (line 213), uses random rounding when that gives no integer
+point (lines 262-270), fixes bounds, and calls =initialSolve= (lines
+308-315). The call probability depends on depth (lines 146-155). The
+option =local_optimization_heuristic= defaults to "yes" (lines 435-441) and
+=log_num_local_optimization_per_level= defaults to 2 (lines 444-448). It is
+registered in =main/BonCouenneSetup.cpp= (lines 524 and 560-571). An
+=InitHeuristic= injects the root NLP solution when one exists (lines
+534-546).
+
+*BARON (from published documentation only).* The GAMS BARON manual
+citep:gams-baron-docs documents the following:
+- =DoLocal= (default 1) turns on local search during the tree search;
+  =NumLoc= (default -2) sets the number of local searches at preprocessing.
+- =NLPSol= selects the local NLP solver: -1 auto, 0 function evaluations
+  only, 2 MINOS, 4 SNOPT, 6 a GAMS NLP solver, 9 IPOPT, 10 FILTERSD, 14
+  FILTERSQP. =ExtNLPsolver= defaults to CONOPT4.
+- BARON "first tests feasibility of the user-supplied starting point" and
+  then "performs a randomized local search procedure".
+- A section of the manual describes using BARON as a multistart heuristic
+  solver (=NumSol=, =FirstFeas=, =FirstLoc=).
+
+citet:kilinc-exploiting-2018 describe how BARON uses MILP relaxations to
+seed its primal heuristics. BARON's internals are not public; nothing here
+comes from source.
+
+*discopt status.* The root seed =_native_kernel_seed_candidates=
+(=python/discopt/solver.py:2996=) plays this role. It solves the
+continuous NLP relaxation from the box midpoint, then:
+- enumerates the two bracketing integer values of up to
+  =_NATIVE_SEED_MAX_FREE_INTEGERS= = 10 free integers (line 2828, #902)
+  with a sub-NLP per combination;
+- otherwise runs the GDP one-hot constructor or a nearest-rounding
+  sub-NLP;
+- falls back to =integer_local_search= when nothing is found (#1871);
+- runs =continuous_multistart= for pure-continuous models.
+
+=_native_kernel_seed= (line 3213) re-verifies each candidate and keeps the
+best, within =_NATIVE_SEED_HEURISTIC_S= = 12 s (line 2347). Under
+=_kernel_seed_gate_enabled= (line 2354, #2421) the budget is capped at half
+the remaining time. **Host: Python.**
+
+** Rounding and Diving on a Relaxation
+
+*** NLP diving
+
+*Idea.* Diving on an NLP relaxation instead of an LP. At each step,
+pick fractional integers, fix (or bound) them, propagate, and re-solve
+the NLP relaxation. Backtrack once on infeasibility.
+
+*Where in SCIP.* =scip/heur_nlpdiving.c=. The defines (lines 68-76) are:
+priority -1003010, frequency 10, frequency offset 3, maximum depth -1,
+timing =AFTERLPPLUNGE=, =USESSUBSCIP= FALSE. The parameters (lines 87-110)
+are:
+- =maxnlpiterabs= 200, =maxnlpiterrel= 10, =maxfeasnlps= 10
+- =fixquot= 0.2: the share of variables fixed by the initial cover
+- =backtrack= TRUE; =lp= FALSE, so it dives on the NLP, not the LP
+- =prefercover= TRUE; =solvesubmip= FALSE; =nlpstart= 's'
+- =varselrule= 'd' (double rounding); =nlpfastfail= TRUE
+
+It is disabled when no NLP is constructed (line 1630). It solves the NLP
+(line 1781) and enters probing (line 1983). Optionally it computes an
+undercover cover with =SCIPcomputeCoverUndercover= (line 1946) and fixes
+those variables first. The dive loop fixes in probing, propagates and
+re-solves (line 2471). Backtracking starts at line 2521, and the solution
+is submitted through =SCIPtrySol= (about line 2616).
+
+*Soundness.* The dive works in probing mode and changes no global state.
+Its result goes through the full check.
+
+*Literature.* NLP diving for convex MINLP is studied by
+citet:bonami-heuristics-2012. citet:mahajan-qpdiving-2012 (preprint)
+replace the NLP solve at each dive step with a QP built from second-order
+information, so the dive can warm-start an active-set QP solver.
+
+*discopt status.* Present. =diving= (=primal_heuristics.py:4017=) fixes one
+fractional integer per step and re-solves the continuous NLP relaxation.
+Two rules exist: "fractional" fixes the most fractional variable to its
+nearest integer, and "objective" rounds in the direction the objective
+gradient favours (wrappers =fractional_diving=, line 4130, and
+=objective_diving=, line 4138). It does not backtrack, does not use
+propagation between steps, and has no cover-first rule. The root calls
+=fractional_diving=. The adaptive LNS layer calls it at non-root nodes
+every =subnlp_frequency= iterations (default 20, =solver.py:16490=).
+GDP-specific dives (=one_hot_config_dive=, line 3635, #993) fix one disjunct
+per one-hot group. **Host: Python** (each step is an NLP solve).
+
+*** Iterative rounding (Couenne)
+
+*Idea.* citet:nannicini-rounding-2012 propose rounding-based heuristics
+for nonconvex MINLP. Couenne's implementation alternates a MILP and an
+NLP. The MILP finds an integer point close to the current NLP point,
+constrained to a local-branching ball around earlier roundings. An NLP
+with the integers fixed then tries to complete it, and the next NLP is
+solved with a log-barrier to pull toward the interior.
+
+*Where in Couenne.* =heuristics/CouenneIterativeRounding.cpp=. The
+defaults are =maxRoundingIter= 10, =omega= 0.2 and =baseLbRhs= 15 (lines
+34-38). The barrier target is =mu_target = omega*(h+1)= (lines 669-677).
+The option =iterative_rounding_heuristic= defaults to "no" (lines
+1182-1184). It is registered in =main/BonCouenneSetup.cpp:574-580=.
+
+*discopt status.* Absent. **Host: Python** (MILP plus NLP per round).
+
+** Feasibility Pumps
+
+The MIP and convex-MINLP pumps are covered in [[file:feasibility-pump.org][feasibility pump]]. The
+summary here concerns what changes for nonconvex MINLP.
+
+*Idea.* Alternate between two sets: points that satisfy integrality
+(found by a MILP over a linear outer approximation) and points that
+satisfy the nonlinear constraints (found by an NLP). Each step projects
+onto one set by minimising the distance to the last point in the other.
+For a convex MINLP, the NLP projection is a convex problem and the method
+converges or cycles. For a nonconvex MINLP, the NLP projection is itself
+nonconvex, so the method is a heuristic twice over.
+
+*Nonconvex variants.*
+- citet:dambrosio2010 solve the NLP step with a global
+  solver, add a tabu list to the MILP step, and use no-good cuts to
+  escape cycles.
+- citet:dambrosio2012 study a "storm" of variants: different distance
+  norms, MILP solvers, NLP solvers and cycling remedies.
+- citet:belotti2017 propose three changes to a nonconvex pump. The
+  Couenne pump files (=heuristics/CouenneFeasPump*.cpp=) name Belotti and
+  Berthold as authors, and the pump can use SCIP for its MILP step
+  (=feas_pump_usescip=), so this is Couenne's pump, default off. The paper
+  itself could not be accessed for this article; see [[file:feasibility-pump.org][feasibility pump]].
+- citet:geissler2017 show that feasibility pumps are alternating
+  direction methods (ADMs). They replace random perturbation with a
+  penalty update, which gives the PADM framework described below.
+- citet:bernal-dicopt-2020 add a convex FP to the outer-approximation
+  solver DICOPT for convex MINLP (their measured gains were not re-read
+  here).
+
+*Where in SCIP.* =scip/heur_feaspump.c= is the MIP Objective FP 2.0
+(header lines 31-38; defines at lines 65-73: priority -1000000, frequency
+20, timing =AFTERLPPLUNGE=). Its parameters (lines 75-99) include
+=maxloops= 10000, =stage3= FALSE and =neighborhoodsize= 18. It contains **no
+NLP code**: SCIP 10.0.2 has no NLP-based pump. In an MINLP it pumps on
+the LP relaxation and submits a point with =SCIPtrySol= (line 1266), which
+checks the nonlinear constraints. A point that satisfies the linear rows
+but violates a nonlinear one becomes a sub-NLP startpoint through the
+nonlinear constraint handler. (That route is inferred from
+=cons_nonlinear.c=; it was not traced through a run.) Stage 3 is a
+local-branching sub-MIP (line 1285).
+
+*Where in Couenne.* =heuristics/CouenneFeasPump*.cpp=, class
+=CouenneFeasPump=. The option =feas_pump_heuristic= defaults to "no"
+(values no, yes, once, only; =CouenneFeasPumpConstructors.cpp:474-482=).
+The other defaults are:
+- =feas_pump_level= 3 (line 491); =feas_pump_iter= 10 (line 503)
+- the six =feas_pump_mult_{dist,hess,objf}_{nlp,milp}= weights 0 (lines
+  516-526)
+- =feas_pump_vardist= "integer"; =feas_pump_convcuts= "none"
+- =feas_pump_nseprounds= 4; =feas_pump_tabumgt= "pool"
+- =feas_pump_usescip= yes when SCIP is available
+- =feas_pump_milpmethod= 0, which means automatic. The other codes are 1
+  aggressive, 2 default, 3 RENS, 4 objective FP, 5 MINLP rounding, 6
+  rounding, and -1 full MILP.
+- =feas_pump_poolcomp= 4
+
+It is registered in =main/BonCouenneSetup.cpp:584-600=.
+
+*discopt status.* There is no distance-minimising pump. The function
+named =feasibility_pump= (=primal_heuristics.py:471=) is randomised
+round-and-fix. It rounds every integer to nearest, fixes the integers,
+and re-solves the continuous NLP. On later rounds it perturbs about 30%
+of the integers by ±1 (seed 42), for at most =max_rounds= = 5 rounds.
+Rounds ending =OPTIMAL= or =TIME_LIMIT= are accepted
+(=_PUMP_ACCEPT_STATUSES=, line 376) and then verified. Two safeguards are
+default ON:
+- =DISCOPT_PUMP_REPAIR= (line 729, #1435): when no round yields a point,
+  one min-norm feasibility repair runs (=_repair_to_feasible=,
+  =_PUMP_REPAIR_ATTEMPTS= = 1, line 671).
+- =DISCOPT_HEUR_FIXING_SCREEN= (line 1619, #2143, graduated 2026-11-05):
+  each round's fixing is first screened with the integer-row and
+  implied-box refutations that sub-NLP uses. A refuted round solves
+  nothing.
+
+The #2143 docstring records why the screen exists. On GDPlib =syngas=
+under hull, all five pump rounds were FBBT-refuted, and the pump spent
+29.1 s on five capped NLPs and a 12.7 s repair. The root runs the pump
+with =max_rounds=5= and skips it when the gap is already closed
+(=_root_pump_skip_enabled=, =solver.py:4881=, #2170).
+=docs/dev/miqp-incumbent-latency.md= records a 2.7 s pump producing an
+incumbent 0.4% off optimal on =smallinvDAX=. **Host: Python** for a real
+pump. The MILP step would reuse the Rust MILP engine, and the NLP step
+the existing backend.
+
+** LNS and Sub-MINLP Heuristics
+
+In SCIP, LNS heuristics apply to MINLP without modification. The reason
+is how the sub-problem is copied. =SCIPcopyLargeNeighborhoodSearch=
+(=scip/heuristics.c:953-1022=) has two modes:
+- =uselprows= TRUE copies only the LP rows (an outer approximation);
+- =uselprows= FALSE copies the constraints through
+  =SCIPcopyConsCompression=.
+
+The copy brings the NLP interfaces and expression handlers
+(=scip/scip_copy.c:2687-2688=). The nonlinear constraint handler copies its
+constraints with their expressions (=conshdlrCopyNonlinear=,
+=cons_nonlinear.c:11037=; =consCopyNonlinear=, line 12087; =SCIPcopyExpr=,
+line 12101). Copied with =uselprows= FALSE, an LNS sub-SCIP therefore solves
+a smaller MINLP by full spatial B&B, including its own sub-NLP calls.
+citet:berthold-lns-2011 describe this design ("LNS beyond MIP") for
+constraint integer programs.
+
+The neighbourhoods themselves are described in [[file:large-neighborhood-search.org][large neighborhood search]].
+Their SCIP defines (priority / frequency / timing) are:
+- RENS =heur_rens.c:65-73= :: -1100000 / 0 / =AFTERLPNODE=. Parameters
+  (lines 76-101): =minfixingrate= 0.5, =maxnodes= 5000, =startsol= 'l'. With
+  =startsol= 'n', RENS solves the NLP relaxation (iteration limit 3000,
+  lines 170-219) and fixes around its point. Without an NLP it falls back
+  to 'l'. citet:berthold-rens-2014 is the reference.
+- RINS =heur_rins.c:60-68= :: -1101000 / 15 / =AFTERLPNODE=; =minfixingrate=
+  0.3.
+- GINS =heur_gins.c:81-89= :: -1103000 / 10 (offset 8) / =AFTERNODE=.
+- Crossover =heur_crossover.c:62-70= :: -1104000 / 15 / =AFTERNODE=.
+- DINS =heur_dins.c:62-70= :: -1105000 / -1 (off).
+- Local branching =heur_localbranching.c:61-69= :: -1102000 / -1 (off);
+  =neighborhoodsize= 18, and it skips problems with fewer than 36
+  binaries.
+- Proximity =heur_proximity.c:67-75= :: -2000000 / -1 (off). Proximity
+  returns early when an NLP is constructed (lines 165-167). A TODO there
+  says it should "rather solve the NLP instead of the LP"; in SCIP 10.0.2
+  it does not run on MINLP.
+
+*Soundness.* A sub-SCIP solution is transferred back and checked by the
+main SCIP. The neighbourhood restricts the search but not the check.
+
+*Literature.* citet:nannicini2008 (preprint) adapt local branching
+to MINLP by iterating MILPs and NLPs. citet:liberti-recipe-2011 combine
+variable neighbourhood search, local branching, a local NLP solver and
+B&B into one MINLP heuristic. citet:bonami-heuristics-2012 include RINS
+for convex MINLP.
+
+*discopt status.* Present as sub-NLP or nested-solve variants:
+- =rins= (=primal_heuristics.py:4146=) fixes the integers on which the
+  incumbent and the relaxation agree, then dives on the rest.
+- =rens= (line 4228) fixes near-integral integers and restricts each
+  fractional integer to its floor and ceiling. The sub-MINLP is solved
+  exactly by =sub_solver=. RENS declines when more than =max_free= = 24
+  integers are fractional. =_solve_nlp_bb= (=solver.py:32334=) calls it as
+  a nested =solve_model(rens=False)=; =rens: bool = True= is the solve
+  default (=solver.py:16497=).
+- =local_branching= (line 4433) enumerates every flip of up to =k=
+  binaries with a sub-NLP each, when there are at most =max_binaries= = 12.
+  Above that, =_local_branching_submip= (line 4307) adds the Hamming
+  constraint as one linear row and solves a bounded sub-problem. The
+  docstring records why it now honours a hard deadline: on =fac2=,
+  enumeration once issued 1665 sub-NLPs (84% of wall time).
+- =one_hot_swap_search= (line 4965, #280) performs swap moves for one-hot
+  MIQPs.
+
+The adaptive LNS layer (issue #267, from =solver.py:25907=) runs at
+non-root nodes on nonconvex models with integers. It runs node dives,
+RINS (when an incumbent exists and the gap is open, rationed by
+=_improver_allowed=), the one-hot swap and local branching with growing
+=k=. DINS, GINS, crossover and proximity are absent. **Host: Python.**
+
+** Reformulation-Based Heuristics
+
+*** Undercover
+
+*Idea.* Find a smallest set of variables whose fixing makes every
+constraint linear (or, optionally, convex). Fix them to values taken from
+a reference point and solve the remaining sub-MIP. The cover is the
+solution of a set-covering problem over the nonlinearity graph
+citep:berthold-gleixner-undercover-2014.
+
+*Algorithm sketch.*
+1. Build the covering problem: for each nonlinear term, at least one of
+   its variables must be fixed (bilinear terms give a vertex cover).
+2. Solve it, weighting variables by an objective such as "minimise the
+   number fixed" or "prefer variables with small domains".
+3. Fix the cover variables to a reference value (LP, NLP or incumbent;
+   several alternatives are tried in order).
+4. Solve the remaining sub-MIP with a node limit. Backtrack on the fixing
+   values if it is infeasible.
+5. Polish the result with sub-NLP.
+
+*Where in SCIP.* =scip/heur_undercover.c=. The header (lines 31-34) states
+the cover goal. The defines (lines 87-95) are: priority -1110000,
+frequency 0 (root only), timing =AFTERNODE=, =USESSUBSCIP= TRUE. The
+parameters (lines 98-135) are:
+- =fixingalts= "li": try LP values, then incumbent values
+- =coveringobj= 'u': unit weights
+- =maxnodes= 500, =mincoveredrel= 0.15, =mincoveredabs= 5
+- =maxbacktracks= 6, =beforecuts= TRUE
+- =onlyconvexify= FALSE: cover to linear, not just to convex
+- =postnlp= TRUE, =covernl= TRUE, =coverand= TRUE
+
+=EXEC= (from line 2976) needs nonlinear constraints (lines 3058-3070) and
+enough coverage (line 2465). =createCoveringProblem= starts at line 2501;
+the sub-NLP polish is at lines 2707-2727. =SCIPcomputeCoverUndercover=
+lets NLP diving reuse the cover (see above).
+
+*Soundness.* The sub-MIP is a restriction of the original problem, so
+any feasible point is feasible for the original up to tolerances, and it
+is re-checked on transfer.
+
+*Literature.* citet:berthold-gleixner-undercover-2014 report that the heuristic is
+strongest on MIQCPs, where a small cover often leaves a large sub-MIP. The
+per-class success rates were not re-read for this article.
+
+*discopt status.* Absent (no occurrence of "undercover" in
+=python/discopt/=). discopt has what it needs to build the cover: the
+expression DAG gives the nonlinear terms, and the Rust MILP engine can
+solve both the covering problem and the sub-MIP. **Host: Python**
+orchestration, with the covering MIP and the sub-MIP on the Rust MILP
+engine. (The existing article's suggestion to reuse "the JAX DAG"
+predates #1873: JAX is now an optional extra, so a default heuristic
+should walk the modeling DAG instead.)
+
+*** MPEC heuristic for binary MINLP
+
+*Idea.* Replace each binary x in {0,1} by a continuous x in [0,1] with the
+complementarity constraint x(1-x) = 0. Then regularise it as
+x(1-x) <= theta (Scholtes regularisation) and solve a sequence of NLPs
+while driving theta toward 0. When the binaries are nearly integral, round
+them and polish with sub-NLP citep:schewe-computing-2019.
+
+*Where in SCIP.* =scip/heur_mpec.c=. The defines (lines 63-71) are:
+priority -2050000, frequency 50, timing =AFTERLPNODE=, =USESSUBSCIP= TRUE.
+The heuristic builds no sub-SCIP; the flag is set so that it stays off
+inside sub-SCIPs. The parameters (lines 73-81) are:
+- =inittheta= 0.125, =sigma= 0.5 (the theta reduction factor)
+- =maxiter= 100, =maxnlpiter= 500
+- =mingapleft= 0.05, =subnlptrigger= 1e-3, =maxnunsucc= 10
+
+It builds the NLP from the NLP rows (line 155) and calls sub-NLP once the
+binary violation is below the trigger (lines 419-435). It skips problems
+with general integers, problems without binaries, and problems with SOS
+constraints (lines 655-666).
+
+*discopt status.* Absent. =python/discopt/mpec.py= models complementarity
+constraints; it is not this heuristic, though it could supply the
+regularised constraints. **Host: Python** (an NLP sequence).
+
+*** PADM (penalty alternating direction method)
+
+*Idea.* Split the variables into blocks so that each block subproblem is
+easy (often a MIP or a convex problem). Move the coupling constraints into
+a weighted penalty. Then alternate block solves until a partial minimum is
+reached, and raise the penalty weights if the coupling is still violated.
+citet:geissler2017 show that the classic feasibility pump is a
+special case, with the integrality and constraint sets as the two blocks.
+The penalty update replaces the pump's random perturbations.
+
+*Where in SCIP.* =scip/heur_padm.c= (defines at lines 84-92: priority
+70000, frequency 0, timing =BEFORENODE|AFTERNODE=). Its header cites
+Schmidt, Schewe and Weninger. Only the defines and header were read. How
+it chooses blocks (SCIP has a decomposition structure that can supply
+them) is not described here.
+
+*discopt status.* Absent. discopt's decomposition code
+(=DISCOPT_DECOMP_MASTER=) is a dual-side decomposition, not this
+heuristic. **Host: Python.**
+
+*** Dual-value heuristic (off by default)
+
+=scip/heur_dualval.c= (defines at lines 77-85: priority -10, frequency -1,
+off) rounds the LP or NLP solution and ranks the variables to switch by
+the dual values of a feasibility-transformed problem. Its defaults are at
+lines 92-109, and it needs an NLP interface (line 2069). It is listed for
+completeness; SCIP does not run it by default.
+
+** Multistart and Metaheuristics
+
+*** Constraint-consensus multistart (SCIP)
+
+*Idea.* Sample many random points in the box. Push each toward
+feasibility with constraint-consensus steps citep:chinneck-constraint-2004.
+Each violated constraint proposes a move to its own linearised feasible
+set, and the moves are averaged. Cluster the resulting points
+citep:smith-concentration-2013, since clusters tend to identify separate
+feasible regions. Average each cluster into one start, round it, and
+solve a sub-NLP from it.
+
+*Where in SCIP.* =scip/heur_multistart.c=. The header (=heur_multistart.h=,
+lines 30-77) describes the pipeline above. The defines (lines 59-67) are:
+priority -2100000, frequency 0, timing =AFTERNODE=, =USESSUBSCIP= TRUE. The
+parameters (lines 69-78) are:
+- =nrndpoints= 100, =maxboundsize= 2e4, =maxiter= 300
+- =maxreldist= 0.15, =gradlimit= 5e6, =maxncluster= 3
+- =onlynlps= TRUE: skip any problem with integer variables (line 1017)
+
+It rounds the cluster point with =SCIProundSol= (line 719) and calls
+sub-NLP (line 746).
+
+*Literature.* citet:ugray-scatter-2007 (OQNLP) generate starts with
+scatter search and filter them before calling a local NLP solver. On 155
+test problems they found the best known solution for almost all, often in
+one or two local solver calls. Monotonic basin hopping
+citep:leary-funneling-2000 and the broader multistart literature are
+surveyed by citet:locatelli-global-2013.
+
+*discopt status.* Partly present. =continuous_multistart=
+(=primal_heuristics.py:1911=, #188) runs a stratified multistart (32
+starts, seed 42) on pure-continuous nonconvex models. It has no
+consensus step and no clustering; it solves the NLP from every start. The
+=MultiStartNLP= class (line 391) is not used outside its file.
+**Host: Python** driver. A consensus step is a batch of
+Jacobian-vector products over many points, which is a natural vectorised
+kernel. It belongs in numpy or Rust on the default path; JAX or Warp is
+possible as an optional accelerator, since JAX is no longer a core
+dependency.
+
+*** Variable neighbourhood search and the recipe
+
+citet:liberti-recipe-2011 combine a VNS outer loop with local branching
+neighbourhoods, local NLP solves and a B&B sub-solver. It is a standalone
+heuristic, not a plugin inside a B&B, so it has no SCIP counterpart.
+discopt has no VNS loop.
+
+** Polishing and Repair
+
+*** Linear-shift repair and the trysol path (SCIP)
+
+=cons_nonlinear.c= includes =heur_subnlp.h= and =heur_trysol.h= (lines 70-71)
+and finds both heuristics at init (lines 11152-11153). When
+=consCheckNonlinear= (from line 11556) rejects a point, it does two
+things:
+1. =proposeFeasibleSolution= (from line 1810) tries to repair the point by
+   shifting variables that appear linearly in the violated constraints.
+   On success it passes the point to =heur_trysol= with
+   =SCIPheurPassSolTrySol= (line 1943).
+2. Otherwise it calls =SCIPupdateStartpointHeurSubNlp= (lines 11664-11666),
+   so the rejected point may become the next sub-NLP start.
+
+=heur_trysol.c= (defines at lines 50-58: priority -3000010, frequency 1,
+timing =DURINGLPLOOP|BEFOREPRESOL|BEFORENODE=) submits the stored point
+through the normal check.
+
+The same handler can also linearise the constraints at every new
+heuristic solution (=processNewSolutionEvent=, lines 2059-2094). The
+parameter =constraints/nonlinear/linearizeheursol= defaults to 'o' (off;
+lines 12682-12684).
+
+This funnel is why many MIP heuristics produce MINLP incumbents in SCIP.
+A rounding or LNS heuristic that ignores the nonlinear rows still
+produces a useful point, which is repaired or used as a start.
+
+*discopt status.* Partly present. =_repair_to_feasible= performs a min-norm
+feasibility repair, but only inside the pump. A rejected candidate from
+any other heuristic is dropped. There is no shift-the-linear-variables
+repair and no shared startpoint slot.
+
+*** Integer neighbourhood polish
+
+discopt has three integer-space improvers that SCIP has no direct
+counterpart for:
+- =integer_local_search= (=primal_heuristics.py:2036=) :: a
+  constraint-violation-guided 1-opt and 2-opt on the integer lattice,
+  with a sub-NLP per move. It keeps a memo of fixings already refuted
+  (=_FixingMemo=, under =DISCOPT_HEUR_FIXING_SCREEN=). The #2143 docstring
+  records the cost it removed: on =syngas=, the root search once posed
+  seven sub-NLPs on one fixing (30.2 s).
+- =integer_box_search= (line 2547) :: an objective-improving search over
+  integer boxes around the incumbent, default ON via
+  =DISCOPT_INTEGER_BOX_POLISH= (line 2485, #1193).
+- GDP constructors :: =one_hot_config_subnlp= (line 3247, #823) picks one
+  disjunct per one-hot group in Hamming waves.
+  =one_hot_config_feasibility_fallback= (line 3173, #2144) is a
+  last-resort feasibility-first constructor. Its docstring records that on
+  the =gdp_parity= panel it fired on two =batch_processing= cells, both of
+  which gained their first incumbent.
+
+At kernel exit, =_native_exit_vertex_crossover= (=solver.py:3426=) re-solves
+the KKT system and performs a crossover to polish the final point.
+
+** Soundness Boundary
+
+Each system draws the line between "proposed point" and "incumbent" in
+one place:
+- SCIP :: every heuristic calls =SCIPtrySol= or =SCIPtrySolFree=. These
+  run every constraint handler's check with the global feasibility
+  tolerance. A sub-SCIP's solution is re-checked in the main problem.
+- Couenne :: how Couenne re-checks a heuristic point against the
+  original problem was not traced for this article.
+- discopt :: =_check_constraint_feasibility=
+  (=primal_heuristics.py:1296=), =combined_tolerance=, =scaled_violation_ratio=
+  and =passes_false_primal_screen= are the shared checks. Every candidate
+  is re-verified before =_inject_incumbent=. The native seed adds its own
+  rigorous re-check (=_native_kernel_verify_point=).
+
+The rule that follows from the project's correctness policy: a new
+heuristic may use any solver and any tolerance internally, but its output
+reaches the incumbent only through the shared verification. It must also
+never touch a bound. Several docstrings in =primal_heuristics.py= state
+"the dual bound is never touched" for this reason.
+
+** Scheduling and Orchestration
+
+*** Timing masks and frequency
+
+SCIP decides when to call a heuristic from two settings.
+
+The timing mask (=scip/type_timing.h:79-101=) is a bit set:
+- =BEFORENODE= 0x001, =DURINGLPLOOP= 0x002, =AFTERLPLOOP= 0x004
+- =AFTERLPNODE= 0x008, =AFTERPSEUDONODE= 0x010
+- =AFTERLPPLUNGE= 0x020, =AFTERPSEUDOPLUNGE= 0x040
+- =DURINGPRICINGLOOP= 0x080, =BEFOREPRESOL= 0x100
+- =DURINGPRESOLLOOP= 0x200, =AFTERPROPLOOP= 0x400
+- =AFTERNODE= is LP-node or pseudo-node (line 98); =AFTERPLUNGE= is the
+  plunge pair (line 101)
+
+The frequency rule (=scip/heur.c:1202-1238=) is: run at depth d if
+(d - freqofs) mod freq = 0 and d <= maxdepth. A frequency of 0 means "only
+at depth freqofs" (usually the root); -1 means never. The parameters are
+registered at =heur.c:974-984=. =SCIPprimalHeuristics= is called from
+=solve.c= at lines 228, 2301, 2735, 4121, 4542 and 5516. Within one call,
+heuristics run in priority order.
+
+*** Emphasis settings
+
+=scip/paramset.c= changes many heuristics together:
+- aggressive (from line 2886) :: halves frequencies, turns frequency -1
+  or 0 into 20, leaves dualval off, and activates all ALNS
+  neighbourhoods.
+- fast (from line 3020) :: turns off every heuristic that uses a
+  sub-SCIP, plus an expensive list (lines 3033-3045) that includes
+  nlpdiving and subnlp.
+- off (from line 3075) :: turns all heuristics off.
+
+=scipdefplugins.c= includes 61 heuristics (sub-NLP is registered at line
+218, followed by mpec, multistart and trysol). Being included is not being
+active: the frequency -1 heuristics listed above never run by default.
+
+*** ALNS (on by default)
+
+=scip/heur_alns.c= (defines at lines 73-81: priority -1100500, frequency
+20, timing =AFTERNODE|DURINGLPLOOP=) treats nine neighbourhoods as arms of
+a bandit (lines 3722-3779): rens, rins, mutation, localbranching,
+crossover, proximity, zeroobjective, dins and trustregion. The default
+bandit is Exp3-IX ('i', line 117), with =nodesquot= 0.1, =minimprove= 0.01
+and fixing rates between 0.3 and 0.9. Its sub-SCIPs are built with
+=uselprows= FALSE (line 2569), so nonlinear constraints are copied and ALNS
+runs on MINLP. The zeroobjective neighbourhood has no nonlinear guard
+(lines 3368-3400). citet:hendel-alns-2022 is the reference. That paper
+evaluates ALNS on MIP; whether it reports MINLP results was not verified.
+
+*** Scheduler (off by default)
+
+=scip/heur_scheduler.c= (defines at lines 76-84: priority -30000,
+frequency -1) generalises ALNS. Its bandit chooses among both LNS
+neighbourhoods and diving heuristics (lines 2455-2482). The defaults are
+=initlnsnodelimit= 50 and =initdivingnodelimit= 500, with rewards weighted
+0.2 effort, 0.3 solution, 0.3 quality and 0.2 conflict (lines 130-133).
+Its zeroobjective neighbourhood refuses to run when nonlinear constraints
+are active (lines 3775-3780, citing SCIP issue 3273).
+citet:chmiela-learn-schedule-2021 learn such schedules; the online bandit
+version is evaluated on MIP only.
+
+*** discopt's orchestration today
+
+discopt has no timing mask and no bandit. The order is fixed:
+1. Native-kernel seed (root, budgeted, see above).
+2. Python B&B root (around =solver.py:25330-26100=): feasibility pump,
+   =integer_local_search=, =fractional_diving=, =continuous_multistart=,
+   =enumerate_binary_seeds_subnlp= and =integer_box_search=, each behind its
+   own gate.
+3. Non-root adaptive LNS (#267), if enabled: dives every
+   =subnlp_frequency= iterations, RINS, one-hot swap and local branching.
+4. =_solve_nlp_bb= runs its own pump, dive, RINS, local branching and RENS
+   (=solver.py:33392=), throttled by a "G2 governor".
+
+Budgets are wall-clock slices and solve counts rather than SCIP's
+node-and-success-rate scaling. The =_improver_allowed= closures
+(=solver.py:22861= and =32755=) ration improvement heuristics by cost.
+
+** What SCIP, Couenne and BARON Run by Default
+
+- SCIP 10.0.2 (default settings, MINLP-relevant) :: subnlp (every node
+  with a usable start), nlpdiving (frequency 10), undercover (root), mpec
+  (frequency 50), rens (root), rins (15), gins (10), crossover (15), alns
+  (20), trysol (every node) and feaspump (20, LP-based). Multistart is
+  included but skips models with integers. Off: dualval, dins,
+  localbranching, proximity, scheduler, fixandinfer. Shift-and-propagate
+  stops when there are nonlinearities (=heur_shiftandpropagate.c:1557-1564=).
+- Couenne (default options) :: the rounding-NLP local search
+  (=local_optimization_heuristic= yes), plus the initial NLP heuristic when
+  a root NLP solution exists. Off: the nonconvex feasibility pump
+  (=feas_pump_heuristic= no) and iterative rounding
+  (=iterative_rounding_heuristic= no). Couenne runs on Cbc, which brings
+  its own MIP heuristics; which of those act on Couenne's linearisation
+  was not checked.
+- BARON (documentation only) :: local search with a configurable NLP
+  solver (=DoLocal= 1, =NumLoc= -2, =NLPSol= auto), a feasibility test of
+  the user start, and a randomised local search citep:gams-baron-docs.
+  citet:kilinc-exploiting-2018 describe MILP-relaxation-seeded
+  heuristics. Nothing more specific is public.
+
+Recent competition work on nonconvex MIQCP heuristics points to the same
+ingredients. A Frank-Wolfe heuristic built on Boscia
+citep:mexi-frankwolfe-2025 (preprint) and an alternating heuristic with
+dynamic convexification and parallel local branching
+citep:dai-alternating-2026 (preprint) took first and second place in the
+2025 Land-Doig MIP Competition. Both claims are as stated by the
+preprints.
+
+** Gaps for discopt
+
+Ordered by expected value per unit of effort. Each item still needs an
+entry experiment on real corpus instances before it is built (CLAUDE.md
+§4). None of the rankings below rests on a discopt measurement.
+
+1. Startpoint funnel plus linear-shift repair :: Keep a single "best
+   rejected candidate" slot fed by every heuristic and by the final
+   feasibility check. Add a =proposeFeasibleSolution=-style repair that
+   shifts linearly appearing variables. This is cheap and lets every
+   existing heuristic produce more incumbents. *Host: Python*, with the
+   shift computed over the sparse Jacobian.
+2. Undercover :: Root only, one covering MIP plus one sub-MIP, built on
+   the existing MILP engine. Strongest expected effect on MIQCP and
+   bilinear models (pooling, QPLIB). *Host: Python* orchestration, *Rust*
+   MILP.
+3. A true nonconvex feasibility pump :: An MILP projection over the
+   existing McCormick/OA linearisation alternating with an NLP distance
+   projection, with no-good or tabu cycling control
+   citep:dambrosio2010, or a PADM penalty update
+   citep:geissler2017. Rename or document the current
+   =feasibility_pump= as round-and-fix so the two are not confused. *Host:
+   Python*.
+4. NLP diving improvements :: Propagation between dive steps, one-level
+   backtracking, and a cover-first variable order, matching
+   =heur_nlpdiving.c=. *Host: Python*, with FBBT on the Rust side.
+5. MPEC heuristic for binary MINLP :: A regularisation sequence over
+   existing NLP machinery citep:schewe-computing-2019. *Host: Python*.
+6. Constraint-consensus multistart with clustering :: Replace the
+   solve-from-every-start loop in =continuous_multistart= with consensus
+   steps and clustering, so fewer NLPs are solved. *Host: Python* driver;
+   the consensus step is a vectorisable numpy or Rust kernel.
+7. Missing LNS neighbourhoods and a bandit :: DINS, GINS, crossover, and
+   an ALNS-style bandit over the existing RINS/RENS/local-branching arms
+   citep:hendel-alns-2022. Wait until the arms above exist; a bandit over
+   three arms has little to learn. *Host: Python*.
+8. Node-and-success-rate budgets :: Replace fixed wall-clock slices with
+   SCIP-style budgets that scale with past success (=heur_subnlp.c:1609-1620=).
+   This is bound-neutral and makes runs more reproducible. *Host: Python*.
+
+Not recommended: porting =heur_shiftandpropagate= or =heur_fixandinfer= to
+nonlinear models. SCIP itself stops shift-and-propagate on
+nonlinearities and calls fix-and-infer "useless" in its comment (frequency
+-1).
+
+** See Also
+
+- [[file:mip-primal-heuristics.org][MIP primal heuristics]]: rounding, shifting and LP diving
+- [[file:large-neighborhood-search.org][Large neighborhood search]]: RINS, RENS, DINS, local branching, ALNS
+- [[file:feasibility-pump.org][Feasibility pump]]: MIP, convex and nonconvex pumps
+- [[file:matheuristics.org][Matheuristics]]: sub-solver-driven heuristics
+- [[file:spatial-branch-and-bound.org][Spatial branch-and-bound]] and [[file:bound-tightening.org][bound tightening]]: where the incumbent is
+  consumed
+- [[file:../concepts/minlp-survey.org][MINLP survey]]: problem class and solvers; for surveys of MINLP tools
+  see also citet:dambrosio-updated-2013 and citet:bestuzheva2025
