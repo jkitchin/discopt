@@ -3261,6 +3261,11 @@ pub struct PreRootHeurStats {
     pub fj_improvements: usize,
     /// Seconds spent in Feasibility Jump and its validation.
     pub fj_wall: f64,
+    /// Top-level solves that read the pre-root switches, whether or not either
+    /// heuristic then ran (a seed, a lazy separator or `heuristics=false` skips them).
+    /// Lets `Model.solve(heuristics=...)` tell that its `milp_*` switches reached
+    /// the engine that reads them.
+    pub driver_solves: usize,
 }
 
 thread_local! {
@@ -3268,7 +3273,7 @@ thread_local! {
         const { std::cell::Cell::new(PreRootHeurStats {
             trivial_calls: 0, trivial_found: 0, trivial_rejected: 0, trivial_improvements: 0,
             trivial_wall: 0.0, fj_calls: 0, fj_found: 0, fj_rejected: 0, fj_improvements: 0,
-            fj_wall: 0.0,
+            fj_wall: 0.0, driver_solves: 0,
         }) };
     /// `(trivial, feas_jump)` switches for this thread, over the env defaults; `None`
     /// keeps the env default. Set by `Model.solve(heuristics=...)` (#2441).
@@ -6954,6 +6959,9 @@ fn solve_milp_node_search(
     } else {
         None
     };
+    if milp_depth == 0 {
+        bump_pre_root(|s| s.driver_solves += 1);
+    }
     // HiGHS's pre-root heuristics (`DISCOPT_MILP_TRIVIAL_HEUR`,
     // `DISCOPT_MILP_FEAS_JUMP`): a top-level solve with no seed and no lazy
     // separator; the point goes through the same validation and separator as any

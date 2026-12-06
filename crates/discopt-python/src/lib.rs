@@ -65,6 +65,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(
+        heuristics_bindings::milp_driver_top_level_solves_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
         heuristics_bindings::set_milp_pre_root_heuristics_py,
         m
     )?)?;

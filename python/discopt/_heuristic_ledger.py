@@ -29,11 +29,33 @@ Per heuristic the record holds:
     offered points that became the incumbent.
 
 Top level: ``incumbent_source`` -- the heuristic whose accepted point carries the
-solve's final objective, ``"tree"`` when the final incumbent came from the search
-itself, or ``None`` with no incumbent -- and ``time_to_first_feasible`` (seconds
-from the start of the solve to the first accepted incumbent of any origin the
-ledger saw, ``None`` if it saw none -- an incumbent installed by a search that
-does not report it here is not given a fabricated time).
+solve's final objective, the search's name when the final incumbent came from the
+search itself (``"tree"`` for discopt's own trees, ``"highs"`` for the HiGHS MILP
+route, whose own heuristics and tree are one opaque search to the ledger), or
+``None`` with no incumbent -- and ``time_to_first_feasible`` (seconds from the start
+of the solve to the first accepted incumbent of any origin the ledger saw, ``None``
+if it saw none -- an incumbent installed by a search that does not report it here
+is not given a fabricated time).
+
+Known limit: the Rust MILP driver reports its pre-root heuristics (``milp_trivial``,
+``milp_feasibility_jump``) as totals only (:meth:`HeuristicLedger.record_counts`),
+with neither the objective nor the time of the seed it installed. So a
+pre-root seed that survives as the final incumbent is still reported as
+``incumbent_source = "tree"``, and does not set ``time_to_first_feasible``; its
+``improvements`` count is exact.
+
+``Model.solve(heuristics=...)`` switches for ``milp_trivial`` and
+``milp_feasibility_jump`` act on the engine that runs the pure MILP: the Rust MILP
+driver reads both; the HiGHS MILP route (the default under
+``DISCOPT_LP_ENGINE=auto``) receives ``milp_feasibility_jump`` as HiGHS's own
+``mip_heuristic_run_feasibility_jump`` and refuses ``milp_trivial="off"`` (HiGHS has
+no option for it). A non-``auto`` switch that no engine of the solve read is
+named in ``solver_stats["heuristics"]["switches_not_applied"]`` with a warning.
+
+The switches and the ledger travel on context variables (:mod:`contextvars`), which
+a thread-pool worker does not inherit: a heuristic ever scheduled on an executor
+must be submitted under ``contextvars.copy_context().run`` or it is neither
+switched nor counted.
 """
 
 from __future__ import annotations
@@ -41,6 +63,7 @@ from __future__ import annotations
 import functools
 import math
 import time
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator, Optional, TypeVar, Union, cast
@@ -62,6 +85,8 @@ class HeuristicLedger:
         # become the incumbent; compared with the final objective at publication.
         self._last_accept: Optional[tuple[str, float]] = None
         self._first_feasible: Optional[float] = None
+        # Name of the search whose own incumbents are not reported point by point.
+        self.search = "tree"
 
     def _row(self, name: str) -> dict[str, float]:
         row = self.per.get(name)
@@ -144,7 +169,7 @@ class HeuristicLedger:
                 tol = 1e-9 * max(1.0, abs(val))
                 if abs(val - final_internal_obj) <= tol:
                     return name
-        return "tree"
+        return self.search
 
     def as_stats(self, final_internal_obj: Optional[float] = None) -> dict[str, Any]:
         out: dict[str, Any] = {name: dict(row) for name, row in sorted(self.per.items())}
@@ -238,6 +263,68 @@ def attributed(
 
 _MODE_TO_SWITCH = {"auto": None, "on": True, "off": False}
 
+#: The ``heuristics=`` keys read by a pure-MILP engine rather than by a Python
+#: heuristic function.
+MILP_ENGINE_KEYS = ("milp_trivial", "milp_feasibility_jump")
+
+
+class _MilpSwitchRequest:
+    """The non-``auto`` MILP-engine switches of one solve, and which were read."""
+
+    def __init__(self, modes: dict[str, str], applied: set[str]) -> None:
+        self.modes = modes
+        self.applied = applied
+
+
+_milp_request: ContextVar[Optional[_MilpSwitchRequest]] = ContextVar(
+    "discopt_milp_switch_request", default=None
+)
+
+
+def highs_milp_heuristic_options() -> list[tuple[str, Any]]:
+    """HiGHS options carrying this solve's ``milp_feasibility_jump`` switch.
+
+    Empty unless the switch is non-``auto``. Read by every HiGHS instance the solve
+    builds (``lp_milp_highs._new_highs``); harmless on an LP.
+    """
+    req = _milp_request.get()
+    if req is None:
+        return []
+    mode = req.modes.get("milp_feasibility_jump")
+    if mode is None:
+        return []
+    return [("mip_heuristic_run_feasibility_jump", mode == "on")]
+
+
+def enter_milp_route(engine: str) -> None:
+    """A pure-MILP route (``"highs"`` or ``"rust"``) is about to solve the model.
+
+    Names the route's search for ``incumbent_source`` and records which MILP-engine
+    switches it honours. On ``"highs"``, ``milp_trivial="off"`` is refused: HiGHS has
+    no option to disable its trivial-point heuristic, and accepting the switch would
+    make it a silent no-op.
+    """
+    if engine not in ("highs", "rust"):
+        raise ValueError(f"unknown MILP engine {engine!r}")
+    led = _current.get()
+    if led is not None:
+        led.search = "highs" if engine == "highs" else "tree"
+    req = _milp_request.get()
+    if req is None:
+        return
+    if engine == "highs":
+        if req.modes.get("milp_trivial") == "off":
+            raise ValueError(
+                "heuristics={'milp_trivial': False} cannot be applied on the HiGHS MILP "
+                "route (the default under DISCOPT_LP_ENGINE=auto): HiGHS has no option "
+                "to disable its trivial-point heuristic. Use DISCOPT_LP_ENGINE=rust (or "
+                "milp_backend='rust') to run the pure MILP on the Rust driver, which "
+                "honours it, or leave the key at 'auto'."
+            )
+        # milp_feasibility_jump: forwarded by highs_milp_heuristic_options();
+        # milp_trivial="on" is HiGHS's own default.
+    req.applied.update(req.modes)
+
 
 def publishes_heuristic_stats(solve: _F) -> _F:
     """Wrap ``Model.solve``: open a ledger for the call and publish it on the result.
@@ -291,13 +378,26 @@ def publishes_heuristic_stats(solve: _F) -> _F:
             _MODE_TO_SWITCH[eff.heuristic_mode("milp_feasibility_jump")],
         )
         milp_before = _rust.milp_pre_root_heuristic_totals()
+        driver_before = _rust.milp_driver_top_level_solves()
+        # Which engine reads the MILP switches is decided inside the solve; record
+        # what reached one, so a switch no engine read is reported, not silent. A
+        # nested solve (the #1537 recentring) shares its parent's record.
+        outer = _milp_request.get()
+        req = _MilpSwitchRequest(
+            {k: eff.heuristic_mode(k) for k in MILP_ENGINE_KEYS if eff.heuristic_mode(k) != "auto"},
+            outer.applied if outer is not None else set(),
+        )
+        req_token = _milp_request.set(req)
         try:
             with scope() as led:
                 result = solve(self, *args, **kwargs)
         finally:
+            _milp_request.reset(req_token)
             _rust.set_milp_pre_root_heuristics(*prev)
             if ambient_token is not None:
                 _st.reset_current(ambient_token)
+        if _rust.milp_driver_top_level_solves() > driver_before:
+            req.applied.update(req.modes)  # the Rust driver read both switches
         for name, after in _rust.milp_pre_root_heuristic_totals().items():
             delta = {k: after[k] - milp_before[name][k] for k in after}
             if delta["calls"]:
@@ -316,11 +416,25 @@ def publishes_heuristic_stats(solve: _F) -> _F:
                 final = -float(obj) if is_max else float(obj)
             except (TypeError, ValueError):
                 final = None
+        not_applied = sorted(k for k in req.modes if k not in req.applied)
+        if not_applied and outer is None:
+            warnings.warn(
+                f"heuristics= switches {not_applied} were not applied: no pure-MILP "
+                "engine ran in this solve (they act only on the Rust MILP driver and "
+                "the HiGHS MILP route)",
+                UserWarning,
+                stacklevel=2,
+            )
         if stats and "heuristics" in stats and not led.per and led._last_accept is None:
             # The route solved a twin through a nested ``Model.solve`` (the #1537
             # recentring) whose own ledger saw the heuristics; keep its record.
+            if not_applied:
+                stats["heuristics"]["switches_not_applied"] = not_applied
             return result
-        result.solver_stats = {**(stats or {}), "heuristics": led.as_stats(final)}
+        published = led.as_stats(final)
+        if not_applied:
+            published["switches_not_applied"] = not_applied
+        result.solver_stats = {**(stats or {}), "heuristics": published}
         return result
 
     return cast(_F, wrapper)

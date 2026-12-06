@@ -297,6 +297,48 @@ class TestSolveSwitches:
         # The per-thread switch is restored after the solve.
         assert _rust.set_milp_pre_root_heuristics() == (None, None)
 
+    @pytest.mark.requires_highs
+    def test_milp_switches_on_the_default_highs_route(self, monkeypatch):
+        """Review of #2443: on the default engine (HiGHS for pure MILP) the switches
+        used to be accepted and ignored. ``milp_feasibility_jump`` now reaches HiGHS
+        as ``mip_heuristic_run_feasibility_jump``; ``milp_trivial=False``, which
+        HiGHS cannot honour, is refused before solving."""
+        pytest.importorskip("highspy")
+        from discopt.solvers import lp_milp_highs as lpmh
+
+        monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
+        monkeypatch.delenv("DISCOPT_LP_MILP_BACKEND", raising=False)
+        seen = []
+        real = lpmh._new_highs
+
+        def spy(highspy, opts):
+            h = real(highspy, opts)
+            seen.append(h.getOptionValue("mip_heuristic_run_feasibility_jump")[1])
+            return h
+
+        monkeypatch.setattr(lpmh, "_new_highs", spy)
+        base = _cover().solve(time_limit=30)
+        assert base.algorithm_route.startswith("highs-milp")
+        assert seen and all(v is True for v in seen)
+        seen.clear()
+        off = _cover().solve(time_limit=30, heuristics={"milp_feasibility_jump": False})
+        assert off.algorithm_route.startswith("highs-milp")
+        assert seen and all(v is False for v in seen)
+        assert off.objective == pytest.approx(base.objective)
+        h = off.solver_stats["heuristics"]
+        assert "switches_not_applied" not in h
+        # HiGHS's search is opaque to the ledger: named, not claimed as "tree".
+        assert h["incumbent_source"] == "highs"
+        with pytest.raises(ValueError, match="milp_trivial"):
+            _cover().solve(time_limit=30, heuristics={"milp_trivial": False})
+
+    def test_milp_switch_no_engine_read_is_reported(self):
+        """A MILP-engine switch on a model no pure-MILP engine solves is named in
+        the stats and warned about, not silently dropped."""
+        with pytest.warns(UserWarning, match="not applied"):
+            r = _minlp().solve(time_limit=30, heuristics={"milp_feasibility_jump": False})
+        assert r.solver_stats["heuristics"]["switches_not_applied"] == ["milp_feasibility_jump"]
+
 
 # ----------------------------------------------------------------- attribution
 class TestLedger:

@@ -10718,7 +10718,16 @@ class Model:
             ``ValueError``. What ran is reported in
             ``result.solver_stats["heuristics"]``: per heuristic ``calls``, ``wall``,
             ``found``, ``rejected`` and ``improvements``, plus ``incumbent_source``
-            and ``time_to_first_feasible``.
+            and ``time_to_first_feasible``. ``"on"`` currently equals ``"auto"`` for
+            every key (it does not make a heuristic run more often). The two
+            MILP-engine keys act on the engine that solves a pure MILP: the Rust MILP
+            driver honours both; on the HiGHS route (the default,
+            ``DISCOPT_LP_ENGINE=auto``) ``milp_feasibility_jump`` is passed as HiGHS's
+            ``mip_heuristic_run_feasibility_jump`` and ``milp_trivial=False`` raises
+            ``ValueError`` (HiGHS has no such option). A MILP-engine switch that no
+            engine read (e.g. on an MINLP) is listed under
+            ``solver_stats["heuristics"]["switches_not_applied"]`` with a
+            ``UserWarning``.
         gauss_newton : bool, default False
             If True and the objective is a non-negative-weighted sum of squares
             (e.g. ``dm.sum((C @ S - D) ** 2)`` or an explicit

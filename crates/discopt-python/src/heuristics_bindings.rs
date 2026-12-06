@@ -148,6 +148,15 @@ fn check(
     Ok(())
 }
 
+/// Top-level Rust MILP-driver solves on this thread so far (accumulated; read the
+/// difference across a solve). Nonzero means the `milp_*` switches of
+/// `Model.solve(heuristics=...)` reached the engine that reads them (#2441).
+#[pyfunction]
+#[pyo3(name = "milp_driver_top_level_solves")]
+pub fn milp_driver_top_level_solves_py() -> usize {
+    pre_root_heur_totals().driver_solves
+}
+
 /// This thread's MILP-driver pre-root heuristic totals, as a dict (accumulated;
 /// read the difference across a solve).
 #[pyfunction]

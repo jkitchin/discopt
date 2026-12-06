@@ -2560,9 +2560,14 @@ class SolverTuning:
     heur_milp_feasibility_jump: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_MILP_FEASIBILITY_JUMP")
     )
-    """The Rust MILP driver's Feasibility Jump (pre-root): ``"auto"``, ``"on"`` or ``"off"``."""
+    """Feasibility Jump on a pure MILP: ``"auto"``, ``"on"`` or ``"off"``. The Rust MILP
+    driver's pre-root run; on the HiGHS MILP route (the default engine) forwarded as
+    HiGHS's ``mip_heuristic_run_feasibility_jump``."""
     heur_milp_trivial: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MILP_TRIVIAL"))
-    """The Rust MILP driver's HiGHS trivial points (pre-root): ``"auto"``, ``"on"`` or ``"off"``."""
+    """The Rust MILP driver's HiGHS trivial points (pre-root): ``"auto"``, ``"on"`` or
+    ``"off"``. HiGHS has no option to disable its own, so ``"off"`` is refused
+    (``ValueError``) when the pure MILP runs on the HiGHS route (the default engine);
+    use ``DISCOPT_LP_ENGINE=rust`` to honour it."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

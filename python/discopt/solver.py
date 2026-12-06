@@ -42341,6 +42341,9 @@ def _solve_milp_highs(
 
     if not _milp_is_exactly_linear(model):
         return None
+    # #2441: name this search for attribution, and refuse a heuristics= switch
+    # HiGHS cannot honour before solving rather than ignore it.
+    _heuristic_ledger.enter_milp_route("highs")
     lp_data, n_orig, sf = _highs_std_form(model)
     sf_milp = sf
     relu_stats: dict = {}
@@ -43243,6 +43246,8 @@ def _solve_milp_simplex(
         if deferred is not None:
             deferred["reason"] = "nonlinear_terms"
         return None
+    # #2441: this search's own incumbents are attributed to "tree".
+    _heuristic_ledger.enter_milp_route("rust")
 
     lp_data = extract_lp_data(model)
     # The Rust driver is fully sparse: ``solve_milp_py`` immediately rebuilds a CSC
