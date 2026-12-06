@@ -116,6 +116,16 @@ pub struct PresolveStats {
     /// Dominated columns fixed through a common clique (HiGHS `haveCommonClique` in
     /// `dominatedColumns`).
     pub dominated_fixed_clique: usize,
+    /// Equations removed by simple probing (Achterberg et al. 2020, section 3.6): a
+    /// unit-range integer column fixes all the others at a bound, which are then
+    /// substituted by it.
+    pub eq_probed_rows: usize,
+    /// Columns substituted by simple probing on an equation.
+    pub eq_probed_cols: usize,
+    /// All-integer rows replaced by an integral-coefficient row with rounded sides.
+    pub int_scaled_rows: usize,
+    /// One-sided all-integer rows replaced by a Chvatal-Gomory rounding (section 3.4).
+    pub cg_rows: usize,
     /// Continuous columns `scaleMIP` scaled.
     pub scaled_cols: usize,
     /// Doubleton equations substituted out.
@@ -886,6 +896,7 @@ struct Work {
     parallel_eq_add_on: bool,
     scale_mip_on: bool,
     domcol_fix_on: bool,
+    int_rows_on: bool,
     /// The clique table of the last probing call, with `stats.dominated_pairs_relaxed`
     /// when it was built: valid while no domination has relaxed a row since.
     probe_cliques: Option<(crate::lp::highs_cutgen::clique::CliqueTable, usize)>,
@@ -970,6 +981,7 @@ impl Work {
             parallel_eq_add_on: false,
             scale_mip_on: false,
             domcol_fix_on: false,
+            int_rows_on: false,
             probe_cliques: None,
             probing_called: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
@@ -5590,6 +5602,12 @@ impl Work {
         if self.col_stuffing_on && !self.out_of_time() && self.col_stuffing() {
             changed = true;
         }
+        if self.int_rows_on && !self.out_of_time() && self.int_rows() {
+            changed = true;
+        }
+        if self.infeasible {
+            return false;
+        }
         if self.out_of_time() {
             return changed;
         }
@@ -5697,6 +5715,307 @@ impl Work {
         }
         if self.parallel_eq_add_on && !self.out_of_time() && self.near_parallel_eq_addition() {
             changed = true;
+        }
+        changed
+    }
+
+    /// HiGHS 1.16 `rowPresolve`'s single-row MIP steps (`HPresolve.cpp`, after the
+    /// doubleton equation case), on every alive row with an integer column:
+    ///
+    /// - **Simple probing on an equation** (Achterberg et al. 2020, section 3.6): an
+    ///   equation of at least three columns with finite activity bounds `[m, M]`,
+    ///   `m + M = 2 rhs`, and an integer column `x_b` of unit range whose coefficient
+    ///   is `(M - m) / 2`: `x_b` at one bound puts every other column at the bound
+    ///   that gives the minimal activity, at the other at the maximal one, so each
+    ///   other column is an affine function of `x_b` and is substituted by it; the
+    ///   row is then implied and removed.
+    /// - **Integral scaling** of a row whose columns are all integer, not an equation:
+    ///   `integral_scale` makes the coefficients integral, and the sides are rounded.
+    ///   The row is replaced when the rounding tightens its finite side (both, for a
+    ///   ranged row), scaled back by `1 / scale` when HiGHS would not keep the
+    ///   integral values (`max |a| > 1000` and scale `> 100`).
+    /// - **Chvatal-Gomory strengthening** (section 3.4) of a one-sided all-integer row
+    ///   with no integral scale: bounds shifted or complemented to 0, for the scalars
+    ///   `t / max|a|`, `t / min|a|`, `(2t - 1) / (2 min|a|)` (`t = 1..5`, when the
+    ///   dynamism is at most 1e5) and 1, the first rounding `sum ceil(s a_j) y_j >=
+    ///   ceil(s rhs)` whose coefficients relative to its side are nowhere larger and
+    ///   somewhere smaller replaces the row.
+    ///
+    /// Departures, recorded: HiGHS reads activity bounds that include implied column
+    /// bounds; here the column bounds only (fewer equations qualify). HiGHS rounds
+    /// coefficients within `1e-9` of an integer and widens a side by `u_j` times the
+    /// difference (or asks the rounding to exceed it); here every coefficient
+    /// difference `d_j` widens the sides by `d_j`'s range over the box (a nonzero
+    /// difference on an unbounded column refuses the row), and the rounded row
+    /// replaces the original only when it implies it, checked with those same ranges.
+    /// The new rows are added and the originals removed.
+    fn int_rows(&mut self) -> bool {
+        use crate::lp::highs_cutgen::integers::integral_scale;
+        const SMALL: f64 = 1e-9;
+        let ft = self.feastol;
+        let mut changed = false;
+        let nrows = self.rows.len();
+        for r in 0..nrows {
+            if r % 256 == 0 && self.out_of_time() {
+                break;
+            }
+            if !self.row_alive[r] || self.infeasible {
+                continue;
+            }
+            let (ri, rv) = (self.rows[r].0.clone(), self.rows[r].1.clone());
+            let len = ri.len();
+            if len < 2 || !ri.iter().any(|&j| self.is_int[j]) {
+                continue;
+            }
+            let (lo, up) = (self.lo[r], self.up[r]);
+            if lo == up {
+                if len < 3 || !lo.is_finite() {
+                    continue;
+                }
+                // Simple probing on the equation.
+                let (mut mn, mut mx) = (0.0f64, 0.0f64);
+                let mut finite = true;
+                for (&j, &a) in ri.iter().zip(&rv) {
+                    let (l, u) = (self.l[j], self.u[j]);
+                    if !l.is_finite() || !u.is_finite() {
+                        finite = false;
+                        break;
+                    }
+                    mn += (a * l).min(a * u);
+                    mx += (a * l).max(a * u);
+                }
+                if !finite || (mn + mx - 2.0 * up).abs() > SMALL {
+                    continue;
+                }
+                let half = mx - up;
+                let Some(pb) = (0..len).find(|&p| {
+                    let j = ri[p];
+                    self.is_int[j]
+                        && (self.u[j] - self.l[j] - 1.0).abs() <= ft
+                        && (rv[p].abs() - half).abs() <= SMALL
+                }) else {
+                    continue;
+                };
+                let (b, ab, lb) = (ri[pb], rv[pb], self.l[ri[pb]]);
+                // x_i = c0 + f x_b for every other column, from the bounds as they are.
+                let subs: Vec<(usize, f64, f64)> = (0..len)
+                    .filter(|&p| p != pb && self.l[ri[p]] != self.u[ri[p]])
+                    .map(|p| {
+                        let (j, a) = (ri[p], rv[p]);
+                        let (l, u) = (self.l[j], self.u[j]);
+                        // Same sign as a_b: x_b at its upper bound puts x_j where it
+                        // lowers the activity's distance the same way (HiGHS
+                        // `remDoubletonEq`, direction 1: x_j = u + (l - u)(x_b - l_b)).
+                        let f = if (a > 0.0) == (ab > 0.0) {
+                            l - u
+                        } else {
+                            u - l
+                        };
+                        let bound = if (a > 0.0) == (ab > 0.0) { u } else { l };
+                        (j, bound - f * lb, f)
+                    })
+                    .collect();
+                self.row_alive[r] = false;
+                for (j, c0, f) in subs {
+                    if !self.col_alive[j] {
+                        continue;
+                    }
+                    self.ops.push(PostOp::Subst {
+                        s: j,
+                        t: b,
+                        a: 1.0,
+                        b: -f,
+                        rhs: c0,
+                    });
+                    self.substitute_col(j, b, c0, f);
+                    self.stats.eq_probed_cols += 1;
+                }
+                self.stats.eq_probed_rows += 1;
+                changed = true;
+                continue;
+            }
+            if !ri.iter().all(|&j| self.is_int[j]) {
+                continue;
+            }
+            let s = integral_scale(
+                &rv,
+                if lo == -INF { ft } else { SMALL },
+                if up == INF { ft } else { SMALL },
+            );
+            if s != 0.0 && s.is_finite() {
+                // sum ic x = sum s a x + sum d x, d = ic - s a: sum d x in [dlo, dhi].
+                let mut ic = Vec::with_capacity(len);
+                let (mut dlo, mut dhi, mut maxv) = (0.0f64, 0.0f64, 0.0f64);
+                let mut ok = true;
+                for (&j, &a) in ri.iter().zip(&rv) {
+                    let sa = s * a;
+                    let c = sa.round();
+                    let d = c - sa;
+                    if d != 0.0 {
+                        let (l, u) = (self.l[j], self.u[j]);
+                        if !l.is_finite() || !u.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        dlo += (d * l).min(d * u);
+                        dhi += (d * l).max(d * u);
+                    }
+                    maxv = maxv.max(c.abs());
+                    ic.push(c);
+                }
+                if !ok || ic.iter().any(|&c| c == 0.0) {
+                    continue;
+                }
+                // Valid: lo s + dlo <= sum ic x <= up s + dhi, rounded inward.
+                let rup = if up < INF {
+                    (up * s + dhi + ft).floor()
+                } else {
+                    INF
+                };
+                let rlo = if lo > -INF {
+                    (lo * s + dlo - ft).ceil()
+                } else {
+                    -INF
+                };
+                if rlo > rup + 0.5 {
+                    self.infeasible = true;
+                    return false;
+                }
+                // It implies the original when s a x = ic x - d x stays in [lo s, up s]:
+                // rup - dlo <= up s and rlo - dhi >= lo s (each side must also have moved).
+                let up_t = up < INF && rup - dlo <= up * s - SMALL * (1.0 + (up * s).abs());
+                let lo_t = lo > -INF && rlo - dhi >= lo * s + SMALL * (1.0 + (lo * s).abs());
+                let up_ok = up == INF || rup - dlo <= up * s;
+                let lo_ok = lo == -INF || rlo - dhi >= lo * s;
+                let accept = up_ok
+                    && lo_ok
+                    && if lo > -INF && up < INF {
+                        up_t && lo_t
+                    } else {
+                        up_t || lo_t
+                    };
+                if !accept {
+                    continue;
+                }
+                let back = if maxv > 1000.0 && s > 100.0 {
+                    1.0 / s
+                } else {
+                    1.0
+                };
+                let nrv: Vec<f64> = ic.iter().map(|&c| c * back).collect();
+                self.row_alive[r] = false;
+                self.push_row(ri, nrv, rlo * back, rup * back);
+                self.stats.int_scaled_rows += 1;
+                changed = true;
+                continue;
+            }
+            if lo > -INF && up < INF {
+                continue; // ranged: HiGHS's `!isRanged(row)`
+            }
+            // Chvatal-Gomory: as `dir * row >= rhs`, columns shifted / complemented so
+            // that `y_j >= 0`, coefficients `|a_j|`.
+            let dir = if up < INF { -1.0 } else { 1.0 };
+            let mut rhs = if dir < 0.0 { -up } else { lo };
+            let (mut mn, mut mx) = (INF, 0.0f64);
+            let mut ok = true;
+            let mut ymax = Vec::with_capacity(len);
+            for (&j, &a) in ri.iter().zip(&rv) {
+                let v = dir * a;
+                mn = mn.min(v.abs());
+                mx = mx.max(v.abs());
+                let (l, u) = (self.l[j], self.u[j]);
+                if v < 0.0 && u.is_finite() {
+                    rhs -= v * u;
+                } else if v > 0.0 && l.is_finite() {
+                    rhs -= v * l;
+                } else {
+                    ok = false;
+                    break;
+                }
+                ymax.push(u - l);
+            }
+            if !ok {
+                continue;
+            }
+            let mut scalars = vec![1.0f64];
+            if mx / mn <= 1e5 {
+                for t in 1..=5 {
+                    let t = t as f64;
+                    scalars.extend([t / mx, t / mn, (2.0 * t - 1.0) / (2.0 * mn)]);
+                }
+            }
+            scalars.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            scalars.dedup();
+            let mut found: Option<(Vec<f64>, f64)> = None;
+            for &sc in &scalars {
+                let rr = (rhs * sc - ft).ceil();
+                if rr <= ft {
+                    continue;
+                }
+                let ratio = rhs / rr;
+                let (mut better, mut worse) = (false, false);
+                let mut deficit = 0.0f64;
+                let mut cs = Vec::with_capacity(len);
+                for (p, &a) in rv.iter().enumerate() {
+                    let v = a.abs() * sc;
+                    let c = (v - 1e-14).ceil();
+                    if c < v {
+                        // A coefficient rounded down by noise: its shortfall over y's
+                        // range must stay negligible (HiGHS's kHighsTiny).
+                        deficit += (v - c) * ymax[p];
+                    }
+                    let th = c * ratio;
+                    if a.abs() < th - SMALL {
+                        worse = true;
+                        break;
+                    }
+                    if a.abs() > th + SMALL {
+                        better = true;
+                    }
+                    cs.push(c);
+                }
+                if worse || !better || !deficit.is_finite() || deficit > SMALL {
+                    continue;
+                }
+                found = Some((cs, rr));
+                break;
+            }
+            let Some((cs, rr)) = found else { continue };
+            // Undo: complemented y = u - x has coefficient -c on x and moves c u off the
+            // side, shifted y = x - l moves c l onto it; then back to the row's sense.
+            let mut side = rr;
+            let mut nrv = Vec::with_capacity(len);
+            for (p, (&j, &a)) in ri.iter().zip(&rv).enumerate() {
+                let v = dir * a;
+                let mut c = cs[p];
+                if v < 0.0 {
+                    c = -c;
+                    side += c * self.u[j];
+                } else {
+                    side += c * self.l[j];
+                }
+                nrv.push(dir * c);
+            }
+            let side = dir * side;
+            self.row_alive[r] = false;
+            if dir < 0.0 {
+                self.push_row(ri, nrv, -INF, side);
+            } else {
+                self.push_row(ri, nrv, side, INF);
+            }
+            self.stats.cg_rows += 1;
+            changed = true;
+        }
+        if changed {
+            for k in 0..self.n {
+                if self.impl_l[k].1 != usize::MAX && !self.row_alive[self.impl_l[k].1] {
+                    self.impl_l[k] = (-INF, usize::MAX);
+                }
+                if self.impl_u[k].1 != usize::MAX && !self.row_alive[self.impl_u[k].1] {
+                    self.impl_u[k] = (INF, usize::MAX);
+                }
+            }
+            self.epoch += 1;
         }
         changed
     }
@@ -6048,6 +6367,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_INT_ROWS`.
+    pub(crate) static INT_ROWS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`.
     pub(crate) static DOMCOL_FIX_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_SCALE_MIP`.
@@ -6117,6 +6438,21 @@ fn presolve_fm_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_INT_ROWS` (default OFF): HiGHS 1.16 `rowPresolve`'s
+/// single-row MIP steps ([`Work::int_rows`]: simple probing on an equation, integral
+/// scaling with rounded sides, Chvatal-Gomory strengthening), which HiGHS runs on every
+/// row it presolves. Open: its section 5 panel.
+fn presolve_int_rows_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_INT_ROWS") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_INT_ROWS={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -6296,6 +6632,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.int_rows_on = INT_ROWS_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_int_rows_enabled);
     w.domcol_fix_on = DOMCOL_FIX_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_domcol_fix_enabled);
@@ -8731,6 +9070,230 @@ mod tests {
     /// and `<=`-row coefficients no better, sometimes a clique row holding both,
     /// sometimes a row `x_j - x_m <= 0` (with `u_m <= u_j`) implying `x_j`'s upper bound;
     /// the last column is continuous in half the models (exact optimum over it).
+    /// `DISCOPT_MILP_PRESOLVE_INT_ROWS` ([`Work::int_rows`]): on all-integer models
+    /// every grid point keeps its status (an original point satisfies the reduced rows
+    /// with the substituted columns equal to their formulas; a reduced point postsolves
+    /// to an original one), and through the whole presolve the optimum is kept, with
+    /// one continuous column in a third of the models. Planted: equations for simple
+    /// probing (a unit-range integer column whose coefficient is half the activity
+    /// range), rows with fractional coefficients of a small common denominator
+    /// (integral scaling), and rows with irrational coefficients (Chvatal-Gomory).
+    #[test]
+    fn int_rows_keep_the_solution_set() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(61));
+        let (mut points, mut probed, mut scaled, mut cg, mut checked) = (0usize, 0, 0, 0, 0);
+        let irr = [
+            0.7071067811865476,
+            1.4142135623730951,
+            2.718281828459045,
+            0.5772156649015329,
+        ];
+        for _ in 0..5000 {
+            let n = r.int(3, 5) as usize;
+            let cont = r.int(0, 2) == 0;
+            let mut is_int = vec![true; n];
+            if cont {
+                is_int[n - 1] = false;
+            }
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            for j in 0..n {
+                if r.int(0, 2) == 0 {
+                    l[j] = r.int(-1, 0) as f64;
+                    u[j] = l[j] + r.int(1, 3) as f64;
+                }
+            }
+            let c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(1, 3) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                let kind = r.int(0, 2);
+                for j in 0..n {
+                    if r.int(0, 2) > 0 {
+                        let sg = if r.int(0, 1) == 0 { 1.0 } else { -1.0 };
+                        let a = match kind {
+                            0 => r.int(1, 4) as f64 * 0.5,
+                            1 => r.int(1, 5) as f64 / 3.0,
+                            _ => irr[r.int(0, 3) as usize] * r.int(1, 2) as f64,
+                        };
+                        ri.push(j);
+                        rv.push(sg * a);
+                    }
+                }
+                if ri.len() < 2 {
+                    continue;
+                }
+                let b = r.int(-3, 5) as f64 * 0.37;
+                match r.int(0, 2) {
+                    0 => {
+                        lo.push(-INF);
+                        up.push(b);
+                    }
+                    1 => {
+                        lo.push(b);
+                        up.push(INF);
+                    }
+                    _ => {
+                        lo.push(b - r.int(1, 4) as f64 * 0.6);
+                        up.push(b);
+                    }
+                }
+                rows.push((ri, rv));
+            }
+            if r.int(0, 1) == 0 {
+                // A probing equation: x_b (unit range) with |a_b| = sum |a_i| (u_i - l_i).
+                let bcol = r.int(0, n as i64 - 1) as usize;
+                if is_int[bcol] && u[bcol] - l[bcol] == 1.0 {
+                    let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                    let mut tot = 0.0;
+                    for j in 0..n {
+                        if j != bcol && r.int(0, 2) > 0 {
+                            let a = r.int(1, 3) as f64 * if r.int(0, 1) == 0 { 1.0 } else { -1.0 };
+                            tot += a.abs() * (u[j] - l[j]);
+                            ri.push(j);
+                            rv.push(a);
+                        }
+                    }
+                    if ri.len() >= 2 {
+                        let ab = if r.int(0, 1) == 0 { tot } else { -tot };
+                        ri.push(bcol);
+                        rv.push(ab);
+                        let (mut mn, mut mx) = (0.0, 0.0);
+                        for (&j, &a) in ri.iter().zip(&rv) {
+                            let (p, q): (f64, f64) = (a * l[j], a * u[j]);
+                            mn += p.min(q);
+                            mx += p.max(q);
+                        }
+                        let rhs = 0.5 * (mn + mx);
+                        rows.push((ri, rv));
+                        lo.push(rhs);
+                        up.push(rhs);
+                    }
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int: is_int.clone(),
+            };
+            if !cont {
+                let mut w = Work::new(&f, 1e-9);
+                w.int_rows();
+                probed += w.stats.eq_probed_rows;
+                scaled += w.stats.int_scaled_rows;
+                cg += w.stats.cg_rows;
+                let p = Presolved {
+                    form: f.clone(),
+                    keep_cols: (0..n).collect(),
+                    keep_rows: Vec::new(),
+                    row_shift: Vec::new(),
+                    row_rewritten: Vec::new(),
+                    row_scale: Vec::new(),
+                    col_scale: vec![1.0; n],
+                    ops: w.ops.clone(),
+                    offset: 0.0,
+                    infeasible: w.infeasible,
+                    stats: PresolveStats::default(),
+                    implied_int_cols: Vec::new(),
+                };
+                let red = |x: &[f64]| -> bool {
+                    (0..n).all(|j| {
+                        !w.col_alive[j] || (x[j] >= w.l[j] - 1e-9 && x[j] <= w.u[j] + 1e-9)
+                    }) && (0..w.rows.len()).filter(|&q| w.row_alive[q]).all(|q| {
+                        let (ri, rv) = &w.rows[q];
+                        let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                        v >= w.lo[q] - 1e-9 && v <= w.up[q] + 1e-9
+                    })
+                };
+                let mut x = f.l.clone();
+                loop {
+                    points += 1;
+                    let o = row_form_feasible(&f, &x, 1e-9);
+                    if o {
+                        assert!(
+                            !w.infeasible,
+                            "declared infeasible with {x:?} feasible: {f:?}"
+                        );
+                        assert!(red(&x), "feasible {x:?} cut off: {f:?}");
+                        let y = p.postsolve(&x, n);
+                        assert!(
+                            (0..n).all(|j| (y[j] - x[j]).abs() <= 1e-9),
+                            "substituted columns of feasible {x:?} differ: {y:?} for {f:?}"
+                        );
+                    }
+                    if !w.infeasible && red(&x) {
+                        let y = p.postsolve(&x, n);
+                        assert!(
+                            row_form_feasible(&f, &y, 1e-9),
+                            "reduced point {x:?} postsolves to infeasible {y:?} for {f:?}"
+                        );
+                    }
+                    let mut j = 0;
+                    while j < n && x[j] >= f.u[j] {
+                        x[j] = f.l[j];
+                        j += 1;
+                    }
+                    if j == n {
+                        break;
+                    }
+                    x[j] += 1.0;
+                }
+            }
+            let want = if cont {
+                exact_min_one_continuous(&f)
+            } else {
+                brute_min(&f).map(|(v, _)| v)
+            };
+            INT_ROWS_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(
+                &f, 1e-9, 20, false, false, None, true, true, false, false, None,
+            );
+            INT_ROWS_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            let got = if p.form.is_int.iter().any(|&b| !b) {
+                assert!(p.form.is_int[..p.form.n - 1].iter().all(|&b| b));
+                exact_min_one_continuous(&p.form)
+            } else {
+                brute_min(&p.form).map(|(v, _)| v)
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    checked += 1;
+                    assert!(
+                        (a - (b + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {a} vs {} for {f:?}",
+                        b + p.offset
+                    );
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "int rows: points {points} probed eqs {probed} scaled {scaled} cg {cg} \
+             optima checked {checked}"
+        );
+        assert!(probed > 200 && scaled > 500 && cg > 200, "fired too little");
+        assert!(points > 100_000 && checked > 2500, "too few checks");
+    }
+
     /// The clique route of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` on its own (whole-presolve
     /// runs on small models settle these pairs by probing or dual fixing first): a
     /// planted gadget makes `{x_j = 1, x_k = 1}` infeasible through three rows, no one

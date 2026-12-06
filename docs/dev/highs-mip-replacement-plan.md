@@ -2636,3 +2636,17 @@ optima unchanged). `removeDependentFreeCols` needs no port: HiGHS 1.16 returns b
 its body, which is commented out ("the postsolve step does not work properly").
 `initialRowAndColPresolve` is a full row sweep then a full column sweep, which the pass
 here already does. Still owed: its §5 panel.
+
+**Single-row MIP steps** (`DISCOPT_MILP_PRESOLVE_INT_ROWS`, default OFF): the MIP block
+of HiGHS 1.16's `rowPresolve` had no counterpart here. Ported: simple probing on an
+equation (Achterberg et al. 2020 §3.6), integral scaling of all-integer rows with
+rounded sides, and Chvatal-Gomory strengthening (§3.4). Departures: activity bounds
+from the column bounds only (HiGHS includes implied bounds); coefficient rounding
+residues widen the sides by their range over the box, and a rounded row replaces the
+original only when it provably implies it (HiGHS widens by `u_j` times the residue or
+asks the rounding to exceed it). Tests: 119k grid points checked both ways, 857
+equations probed, 3,259 rows scaled, 852 CG rows, 3,163 presolve optima; four mutations
+fail. Not yet ported from the same block: the gcd substitution `x = d z + b` on integer
+equations and scaling a continuous column of an otherwise integral equation into an
+implicit integer; both transform a column mid-presolve and need an affine postsolve op
+and the driver's incumbent map to carry it. Still owed: its §5 panel.
