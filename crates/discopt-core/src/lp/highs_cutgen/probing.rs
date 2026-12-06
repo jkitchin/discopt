@@ -16,8 +16,12 @@
 //!
 //! Every conclusion is model-implied over the global box at the time of the probe, so it
 //! holds for every point of that box satisfying the rows (and, with an objective cutoff
-//! on the domain, for every improving one, as in HiGHS). What is *not* translated:
-//! `dualFixProbing` (presolve only), the variable bounds
+//! on the domain, for every improving one, as in HiGHS). The exception is HiGHS 1.16's
+//! dual-fix probing, which only the MILP presolve's own domain runs (it needs the
+//! locks of [`Domain::dfp_recompute_locks`]): there a stored implication holds at every
+//! optimum, and what a probe derives after a zero-cost fixing (some optimum only) is
+//! never stored (see `compute_implications`). What is *not* translated: the variable
+//! bounds
 //! `addVLB`/`addVUB` derive from the implications (discopt's search keeps its own
 //! `VarBoundStore`), and the substitution `runProbing` records when a column is fixed
 //! to different values by the two probes (the search cannot substitute a column; the
@@ -456,15 +460,33 @@ impl<'a> Prober<'a> {
                     }
                 }
             }
-            if safe_end < implics.len() {
-                // Unsafe implications on binaries are dropped (they became tentative
-                // fixings above); unsafe ones on other columns are kept, as in HiGHS.
-                let tail = implics.split_off(safe_end);
-                implics.extend(tail.into_iter().filter(|a| !self.is_binary(a.column)));
-            }
         }
+        // Changes before the first zero-cost fixing hold at every optimum with
+        // `col = val` (a dual fixing of a column with nonzero cost strictly improves);
+        // changes from it on (`implics[safe_end..]`) hold only for *some* optimum, as a
+        // zero-cost column is moved to a bound by choice. HiGHS 1.16 (`HighsImplications.cpp:130-203`) drops the
+        // unsafe ones on binaries (they became tentative fixings above), turns only the
+        // safe binary ones into cliques, and stores only the safe non-binary ones
+        // (`addImplication`, `addVLB`/`addVUB`, all over
+        // `[begin, begin + safeImplicsEnd)`). The unsafe non-binary ones stay in
+        // `implicationsUp/Down`, read by `runProbing`'s hull tightening and
+        // substitution only: presolve edits of the model that keep some optimum, as
+        // every dual reduction does. A stored implication is re-applied by
+        // `applyImplications` whenever its literal is fixed, at every node of a search
+        // the domain is attached to, so a some-optimum one there could cut off every
+        // optimum of a subproblem; it is never stored (regression test
+        // `dual_fix_probing_stores_only_implications_valid_at_every_point`). Dual-fix
+        // probing itself only runs in the MILP presolve's own domain (`Work::probing`;
+        // HiGHS: `HPresolveProbing.cpp:234`), whose clique table and implications are
+        // dropped at its end; a search domain never has the locks
+        // (`probe_and_attach_with` asserts).
+        let unsafe_nonbin: Vec<DomainChange> = implics
+            .split_off(safe_end)
+            .into_iter()
+            .filter(|a| !self.is_binary(a.column))
+            .collect();
 
-        // Implications on binaries become size-2 cliques; `partition` keeps the
+        // Safe implications on binaries become size-2 cliques; `partition` keeps the
         // non-binary ones first.
         let (mut nonbin, bin): (Vec<DomainChange>, Vec<DomainChange>) =
             implics.into_iter().partition(|a| !self.is_binary(a.column));
@@ -501,6 +523,8 @@ impl<'a> Prober<'a> {
             };
             self.implics.add_implication(idx, i.column, implication);
         }
+        // The unsafe non-binary changes join for `runProbing` only (see above).
+        nonbin.extend(unsafe_nonbin);
         // `pdqsort` by column; stable here, so equal columns keep stack order.
         nonbin.sort_by_key(|a| a.column);
         if val == 1 {
@@ -1330,6 +1354,14 @@ pub fn probe_and_attach_with(
     presolve: Option<PresolveProbing>,
     prior: Option<RootProbed>,
 ) -> ProbeStats {
+    // Dual-fix probing's conclusions hold for some optimum only; it belongs to the
+    // MILP presolve's own domain, never to one a search keeps (HiGHS runs it only in
+    // `HPresolve::runProbing`).
+    assert!(
+        !dom.has_dfp(),
+        "dual-fix-probing locks on a search domain: its probing conclusions would hold \
+         for some optimum only"
+    );
     let n = dom.col_lower.len();
     let nnz = dom.num_model_nonzeros() as i64;
     let had_prior = prior.is_some();
@@ -1887,6 +1919,149 @@ mod tests {
             "the hook fixed too little: {hook_fixings}"
         );
         assert!(reductions > 0, "probing never reduced the global box");
+    }
+
+    /// Presolve probing with HiGHS 1.16's dual-fix probing on stores only implications
+    /// that hold at every optimum (HiGHS `computeImplications` stores
+    /// `[implics.begin(), implics.begin() + safeImplicsEnd)` only,
+    /// `HighsImplications.cpp:130-203`). What a probe derives after its first
+    /// zero-cost fixing holds for some optimum only; stored, it would be re-applied by
+    /// `applyImplications` every time the literal is fixed, so it must not be stored.
+    ///
+    /// Checked by enumeration on the random small programs (6000 drawn) with a general
+    /// integer column and zero-cost columns:
+    /// every stored implication of `col = val` holds at every optimal point with
+    /// `x[col] = val` inside the box probing leaves (probing's own hull tightenings may
+    /// use unsafe implications, as in HiGHS, and remove optima; an implication only
+    /// has to hold on what is left). The box must keep an optimum (CLAUDE.md §6: the
+    /// executed-check counts and the dual fixings are asserted).
+    #[test]
+    fn dual_fix_probing_stores_only_implications_valid_at_every_point() {
+        let mut rng = HighsRandom::new(9191);
+        let (mut instances, mut impl_checks, mut dual_fixings) = (0usize, 0usize, 0usize);
+        let mut optimum_checks = 0usize;
+        for _ in 0..6000 {
+            let (nb, is_int, lb0, ub0, rows, lo, up) = random_instance(&mut rng);
+            let n = is_int.len();
+            if n == nb || !is_int[nb] {
+                // No non-binary column: every unsafe implication would be on a binary,
+                // which never gets stored. A continuous one is enumerated on a grid,
+                // which can miss the optimum; only an integer one is exact.
+                continue;
+            }
+            let points = feasible_points(nb, &is_int, &ub0, &rows, &lo, &up);
+            if points.is_empty() {
+                continue;
+            }
+            // Costs: about half zero (dual fixing needs zero-cost columns).
+            let cost: Vec<f64> = (0..n)
+                .map(|_| {
+                    if rng.bit() {
+                        0.0
+                    } else {
+                        let a = 1.0 + rng.integer_below(3) as f64;
+                        if rng.bit() {
+                            a
+                        } else {
+                            -a
+                        }
+                    }
+                })
+                .collect();
+            let obj = |x: &Vec<f64>| -> f64 { (0..n).map(|j| cost[j] * x[j]).sum() };
+            let best = points.iter().map(obj).fold(INF, f64::min);
+            let model = Arc::new(DomainModel::from_rows(
+                n,
+                &rows,
+                lo.clone(),
+                up.clone(),
+                is_int.clone(),
+            ));
+            let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
+            let mut dom = Domain::new(Arc::clone(&model), &lb0, &ub0, 1e-6, 1e-9);
+            dom.propagate();
+            assert!(!dom.infeasible(), "propagation cut every feasible point");
+            if !dom.domain_change_stack().is_empty() {
+                dom.commit_as_global();
+            }
+            let mut table = CliqueTable::new(n);
+            table.set_max_entries(nnz as i32);
+            {
+                let cr = CliqueRows {
+                    ar_start: &model.ar_start,
+                    ar_index: &model.ar_index,
+                    ar_value: &model.ar_value,
+                    row_lower: &lo,
+                    row_upper: &up,
+                    num_orig_rows: lo.len(),
+                    feastol: 1e-6,
+                    epsilon: 1e-9,
+                };
+                let mut v = GlobalDomainView {
+                    dom: &mut dom,
+                    is_int: &is_int,
+                    feastol: 1e-6,
+                    num_model_nonzeros: nnz,
+                };
+                table.extract_cliques(&mut v, &cr, None, true);
+            }
+            assert!(!dom.infeasible(), "clique extraction cut every point");
+            if !dom.domain_change_stack().is_empty() {
+                dom.commit_as_global();
+            }
+            dom.dfp_recompute_locks(&cost);
+            let mut implics = Implications::new(n);
+            {
+                let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+                p.presolve_probing(false, 0, lo.len(), nnz as i64);
+            }
+            dual_fixings += dom.dfp_fixings();
+            assert!(
+                !dom.infeasible(),
+                "dual-fix probing declared a feasible program infeasible"
+            );
+            instances += 1;
+            let inside: Vec<&Vec<f64>> = points
+                .iter()
+                .filter(|x| {
+                    (0..n)
+                        .all(|j| x[j] >= dom.col_lower[j] - 1e-9 && x[j] <= dom.col_upper[j] + 1e-9)
+                })
+                .collect();
+            let left = inside.iter().map(|x| obj(x)).fold(INF, f64::min);
+            assert!(
+                (left - best).abs() <= 1e-9,
+                "dual-fix probing lost the optimum: {best} -> {left}"
+            );
+            optimum_checks += 1;
+            // A dual fixing of a column with a nonzero cost inside a probe is safe in
+            // HiGHS's sense: it holds at every optimum with `x[col] = val` (moving the
+            // column to its bound keeps every row and strictly improves), not at every
+            // feasible point, so the check is over the optimal points.
+            for x in inside.iter().filter(|x| (obj(x) - best).abs() <= 1e-9) {
+                for col in 0..nb {
+                    let val = x[col] as u8;
+                    for (&ic, im) in implics.implications_of(col, val) {
+                        assert!(
+                            x[ic] >= im.lb - 1e-6 && x[ic] <= im.ub + 1e-6,
+                            "stored implication of x{col}={val} on x{ic} {im:?} cuts \
+                             optimal point {x:?} (cost {cost:?})"
+                        );
+                        impl_checks += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "instances={instances} impl_checks={impl_checks} dual_fixings={dual_fixings} \
+             optimum_checks={optimum_checks}"
+        );
+        assert!(instances > 500, "too few instances: {instances}");
+        assert!(impl_checks > 1000, "implication checks: {impl_checks}");
+        assert!(
+            dual_fixings > 100,
+            "dual fixing fired too little: {dual_fixings}"
+        );
     }
 
     /// `separate_implied_bounds` (node separation's `separateImpliedBounds`): on random
