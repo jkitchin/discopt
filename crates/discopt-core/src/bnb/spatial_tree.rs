@@ -818,6 +818,46 @@ pub enum IncumbentPrice {
 /// True value of a lifted term at the point `x` (structural columns), for the
 /// McCormick-exactness feasibility test. `None` for a sqrt of a negative argument
 /// (infeasible point — never accepted).
+/// #2430: the band within which an affine argument below a domain boundary of 0
+/// (sqrt, a fractional power) is read as the boundary itself: the node LP's primal
+/// feasibility tolerance (`SimplexOptions::tol`, 1e-9) scaled by the affine map.
+/// An LP point with its operand at the box bound 0 can come back at `-1e-15`; read
+/// as "outside the domain" that made the term's gap infinite, which outranks every
+/// branching candidate and rejects the point as an incumbent, and a split of the
+/// operand leaves 0 in a child, so the next LP returns the same point (st_e35: one
+/// column split 3,456 times, 79% with no bound gain, and the dual bound stalled).
+const DOMAIN_EDGE_TOL: f64 = 1e-9;
+
+/// `DISCOPT_KERNEL_DOMAIN_EDGE_SNAP` (#2430): default ON; `=0` restores the
+/// unsnapped evaluation (an opt-out for the shipped default, kept so the default can
+/// be A/B'd; read once per process).
+fn domain_edge_snap_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_KERNEL_DOMAIN_EDGE_SNAP")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| !matches!(v.trim(), "0" | "false" | "False"))
+            .unwrap_or(true)
+    })
+}
+
+/// `t`, or `0.0` when `t` is negative within [`DOMAIN_EDGE_TOL`] of 0 (scaled by
+/// `1 + |coeff| + |cst|`); a larger violation is returned unchanged. Applied only
+/// where the term is not finite at `t` itself, so every point that evaluated before
+/// evaluates exactly as before.
+pub(crate) fn snap_domain_edge(t: f64, coeff: f64, cst: f64) -> f64 {
+    if !domain_edge_snap_enabled() {
+        return t;
+    }
+    if t < 0.0 && t >= -DOMAIN_EDGE_TOL * (1.0 + coeff.abs() + cst.abs()) {
+        0.0
+    } else {
+        t
+    }
+}
+
 fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
     Some(match *t {
         EnvTerm::Bilinear { i, j, .. } => x[i] * x[j],
@@ -829,7 +869,7 @@ fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
         EnvTerm::Sqrt {
             x: xc, coeff, cst, ..
         } => {
-            let arg = coeff * x[xc] + cst;
+            let arg = snap_domain_edge(coeff * x[xc] + cst, coeff, cst);
             if arg < 0.0 {
                 return None;
             }
@@ -843,7 +883,10 @@ fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
             ..
         } => {
             let t = coeff * x[xc] + cst;
-            let v = t.powf(p);
+            let mut v = t.powf(p);
+            if !v.is_finite() {
+                v = snap_domain_edge(t, coeff, cst).powf(p);
+            }
             if !v.is_finite() {
                 return None;
             }
@@ -2882,6 +2925,47 @@ fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
+
+    /// #2430: an operand a rounding error below a domain edge of 0 is read at the
+    /// edge, so the term's gap is finite (it was infinite, which outranked every
+    /// branching candidate and rejected the point as an incumbent). A real domain
+    /// violation still evaluates to `None`, and a finite evaluation is unchanged.
+    /// (Assumes `DISCOPT_KERNEL_DOMAIN_EDGE_SNAP` is unset, the default.)
+    #[test]
+    fn domain_edge_rounding_is_read_at_the_edge() {
+        let pow = EnvTerm::AffinePow {
+            x: 0,
+            w: 1,
+            coeff: 1.0,
+            cst: 0.0,
+            p: 0.83,
+        };
+        let sqrt = EnvTerm::Sqrt {
+            x: 0,
+            w: 1,
+            coeff: 2.0,
+            cst: 0.0,
+        };
+        for t in [&pow, &sqrt] {
+            assert_eq!(term_true_value(t, &[-1e-15, 0.0]), Some(0.0));
+            assert_eq!(term_true_value(t, &[-1e-6, 0.0]), None);
+            let (gap, col) = term_gap_and_branch_col(t, &[-1e-15, 0.25], &|_| 1.0);
+            assert_eq!((gap, col), (0.25, 0));
+        }
+        // finite values are untouched: an integer power at a slightly negative base
+        let cube = EnvTerm::AffinePow {
+            x: 0,
+            w: 1,
+            coeff: 1.0,
+            cst: 0.0,
+            p: 3.0,
+        };
+        assert_eq!(
+            term_true_value(&cube, &[-1e-5, 0.0]),
+            Some((-1e-5f64).powf(3.0))
+        );
+        assert_eq!(term_true_value(&pow, &[4.0, 0.0]), Some(4.0f64.powf(0.83)));
+    }
 
     fn drain_boxes(heap: &mut BinaryHeap<QNode>) -> Vec<(Vec<f64>, Vec<f64>)> {
         let mut out = Vec::new();

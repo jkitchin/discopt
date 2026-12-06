@@ -87,6 +87,9 @@ def _root(model, box, incumbent, retry):
 
 
 def test_the_lowered_either_or_certifies_with_the_retry(monkeypatch, request):
+    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
+    # and neither retry is reached; it is pinned off to test THIS mechanism.
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     if rerun_with_lp_rescue_off(request):  # #2212: the engine decides it by itself now
         return
     monkeypatch.delenv(FLAG, raising=False)  # the default
@@ -112,6 +115,9 @@ def test_the_retry_is_on_by_default_and_zero_opts_out(monkeypatch):
 
 def test_the_opt_out_is_the_tree_before_the_retry(monkeypatch, request):
     """``=0`` reproduces the stall (the legacy path stays intact) and reports 0."""
+    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
+    # and neither retry is reached; it is pinned off to test THIS mechanism.
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     if rerun_with_lp_rescue_off(request):
         return
     monkeypatch.setenv(FLAG, "0")

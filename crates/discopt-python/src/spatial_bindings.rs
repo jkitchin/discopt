@@ -324,9 +324,15 @@ pub fn solve_spatial_tree_py<'py>(
     // #1935: `warm_flip_boxed` repairs a dual-infeasible inherited basis by bound
     // flips (see `SimplexOptions::warm_flip_boxed`); it only matters when a node LP
     // is warm-started, i.e. with `warm_start_children`.
+    // #2430: the node LPs' cost perturbation from the first pivot
+    // (`dual::kernel_perturb_first_default`, `DISCOPT_KERNEL_PERTURB_FIRST`).
     let opts = SimplexOptions {
         cold_dual_start,
         warm_flip_boxed,
+        dual_perturb_first: discopt_core::lp::simplex::dual::kernel_perturb_first_default(),
+        // #2430: Devex weights at a warm start by default (`dual::kernel_dse_exact_start`;
+        // `DISCOPT_KERNEL_DEVEX_WARM=0` restores the exact start).
+        dual_dse_exact_start: discopt_core::lp::simplex::dual::kernel_dse_exact_start(),
         ..SimplexOptions::default()
     };
 
