@@ -2947,14 +2947,21 @@ fn submip_cutoff_enabled() -> bool {
 /// (`HighsMipSolver.cpp`, the `runHeuristics` lambda: no node stride, no node budget;
 /// the sub-MIP's LP iterations are charged to the effort). Off, the batched search's
 /// schedule applies on top: due every `SUB_MIP_BATCH_STRIDE * 64` nodes, doubling on
-/// failure, within [`sub_mip_node_budget`]. Measured on neos-2624317-amur at 20 s:
-/// the effort gate admitted 137 plunges and the schedule let 5 RINS through, where
-/// HiGHS ran 52 sub-MIPs and found the optimum. Primal only. Default ON (a faithful
-/// port of HiGHS's heuristic schedule); `=0` restores the stride. Garbage refused.
+/// failure, within [`sub_mip_node_budget`]. Primal only.
+///
+/// **Default OFF, kept as a documented opt-in.** It is HiGHS's schedule, but our
+/// sub-MIPs cost far more wall time per LP iteration than HiGHS's (on
+/// neos-3118745-obra about 180 ms per call against HiGHS's 30 ms), so the effort gate,
+/// which counts LP iterations, admits sub-MIPs that crowd out the tree. Panel
+/// (MIPLIB-38, R arm, 3 rounds, 20 s, ON vs OFF): `incorrect_count` 0, certified
+/// 105 -> 105, summed median wall 205.2 -> 212.7 s, neos-911970 8.4 -> 14.5 s;
+/// amur 14.75 -> 10.88 but obra 256 -> 258 and gsvm2rl3 0.372 -> 0.409. What would
+/// change that: sub-MIPs whose wall cost per charged iteration matches the top level's
+/// (`highs-mip-replacement-plan.md` §8.44). `=1` opts in. Garbage refused.
 fn submip_effort_schedule_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_SCHEDULE") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "" => true,
             "0" | "false" | "no" | "off" => false,
@@ -5079,7 +5086,9 @@ pub(super) fn take_sub_node_charge_here() -> i64 {
 /// when the caller is a sub-MIP), so its node limit (`200 + nodes/20`) covers the
 /// nested work. Measured on neos-3118745-obra at 20 s with the effort-only schedule:
 /// depth-1 sub-MIPs ran 199-250 nodes each and spent 10.7 of their 16.1 s in 74 nested
-/// sub-MIPs. Primal only. Default ON (a faithful port); `=0` counts own nodes only.
+/// sub-MIPs. With the stride schedule it changed obra 262 -> 261 and amur
+/// 7.49 -> 10.88 at 20 s (one run each): neutral. Primal only. Default ON (a faithful
+/// port, bar 2(a)); `=0` counts own nodes only.
 /// Garbage refused.
 fn submip_node_charge_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

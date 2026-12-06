@@ -95,6 +95,11 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # Re-measured at the `DISCOPT_HIGHS_BASIS_FIT_MOVE` graduation (2026-12-06): with it
 # on, budgets 4 and 5 hand the gate no rejected point (the start basis, hence the
 # masters' vertices, change); `=0` reproduces them. The control pins it off too.
+#
+# Re-measured at `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE` (2026-12-06, default ON: a nested
+# sub-MIP's nodes count against the enclosing sub-MIP's node limit, as in HiGHS): with
+# it on, budgets 4 and 5 hand the gate no rejected point; `=0` reproduces them. The
+# control pins it off too.
 _BUDGET = 6
 _CONTROL_BUDGETS = (4, 5)
 _TL = 300.0  # deliberately non-binding; see above
@@ -208,6 +213,7 @@ def _control(budget):
         DISCOPT_MILP_PRESOLVE="0",
         DISCOPT_HIGHS_CONFIG="0",
         DISCOPT_HIGHS_BASIS_FIT_MOVE="0",
+        DISCOPT_HIGHS_SUBMIP_NODE_CHARGE="0",
     )
     p = subprocess.run(
         [sys.executable, "-c", _CONTROL_SCRIPT, _NL, str(budget), str(_TL)],

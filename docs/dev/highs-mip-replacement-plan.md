@@ -2938,3 +2938,48 @@ than 25 % (4.8 -> 6.3 s, certified in all rounds). On obra it does not close the
 4 orderings 256/260/264/262 against 263/256/263/261, and seeded with 263 the RINS
 sub-MIPs still find nothing below it within their 199-508 nodes. Why the in-RINS solve
 misses what the standalone solve finds is open.
+
+### 8.44 HiGHS's sub-MIP schedule is an opt-in until sub-MIPs are cheaper (2026-12-06)
+
+**Rows still open.** neos-2624317-amur, gsvm2rl3 and neos-3118745-obra (0/3 each; 105 of
+114). HiGHS is not reliable on them on this machine either:
+- obra: default threads, 256 with bound 254 at 30 s; 1 thread, 255 certified in 20 s.
+- amur: certified in 2 of 9 runs at 20 s across seeds 0-2, restarts on/off and 1 or 4
+  threads, and found 3.52 in 8.
+- Our obra at 60 s finds 255 at node 25,951 and certifies at once (46 s). It is
+  primal-only, as §8.43 says.
+
+**`DISCOPT_HIGHS_SUBMIP_SCHEDULE` (default OFF, documented opt-in).** HiGHS runs
+RENS/RINS at every plunge start its effort gate admits. Ours also waited 1,024-4,096
+nodes between attempts within a cumulative node budget, so on amur the gate admitted 137
+plunges and 15 sub-MIPs ran (HiGHS: 52, and 3.52). §8.43 falsified this schedule on obra
+before the cutoff change; retested with it, MIPLIB-38 (R arm, 3 rounds, 20 s):
+
+| measure | stride schedule | HiGHS schedule |
+|---|---|---|
+| `incorrect_count` | 0 | 0 |
+| certified | 105 | 105 |
+| summed median wall | 205.2 s | 212.7 s |
+| neos-911970 | 8.4 s | 14.5 s |
+| amur incumbent | 14.75 | 10.88 |
+| obra incumbent | 256 | 258 |
+| gsvm2rl3 incumbent | 0.372 | 0.409 |
+
+The cause is sub-MIP cost, not the schedule. On obra:
+- our sub-MIPs average about 180 ms per call, HiGHS's 30 ms (282 calls, 8.55 s, with
+  1 thread);
+- the sub-MIPs' root cut loops take 8.6 of the 20 s, and two-thirds of a depth-1
+  sub-MIP's time is in its nested sub-MIPs;
+- with zero sub-MIP cut rounds each call still costs about 110 ms, and no incumbent
+  improves.
+
+HiGHS run on our dumped RINS neighbourhoods with its own sub-MIP settings is no faster
+(0.9-2.9 s for 200 nodes, finding 258-264). So its cheap sub-MIPs come from smaller or
+easier neighbourhoods than ours, not from a faster sub-search. That difference is the
+next thing to find.
+
+**`DISCOPT_HIGHS_SUBMIP_NODE_CHARGE` (default ON, faithful port).** HiGHS's
+`solveSubMip` adds `max(1, adjustmentfactor * node_count)` of a nested sub-MIP to the
+enclosing sub-MIP's `num_nodes`, so nested work counts against its `200 + nodes/20`
+limit. Ported. One run each at 20 s: obra 262 -> 261, amur 7.49 -> 10.88, gsvm2rl3 no
+change. Neutral; a reference-solver component (§5 bar 2(a)).
