@@ -474,3 +474,55 @@ def test_a_model_with_no_starting_point_writes_no_x_section():
     assert rust is not None
     assert not [ln for ln in rust.splitlines() if ln.startswith("x") and ln[1:].isdigit()]
     assert rust == _python_nl(m)
+
+
+def _two_term_sum_model():
+    m = dm.Model("two_term_sum")
+    x = m.continuous("x", lb=0, ub=2)
+    y = m.continuous("y", lb=0, ub=2)
+    m.subject_to(dm.sum([x * x, y * y]) <= 3)
+    m.minimize(dm.sum([(x - 1) ** 2, (y - 0.5) ** 2]))
+    return m
+
+
+def test_a_two_term_sum_is_a_binary_plus_not_a_sumlist(monkeypatch):
+    """``o54`` takes three or more operands. A two-term ``dm.sum`` was written as
+    ``o54`` with a count of 2 by BOTH writers, and SCIP's reader refused the file
+    ("too few arguments"); found exporting a RENS sub-model of ``kport40`` (#2436)."""
+    m = _two_term_sum_model()
+    rust = _rust_nl_text(m)
+    monkeypatch.setenv("DISCOPT_RUST_NL", "0")
+    python = to_nl(m)
+    assert "o54\n2\n" not in rust and "o54\n2\n" not in python
+    assert "o0\n" in python
+    assert python == rust
+
+
+def test_a_two_term_sum_round_trips():
+    import tempfile
+
+    from discopt.modeling.core import from_nl
+
+    m = _two_term_sum_model()
+    ref = m.solve(time_limit=30)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "m.nl")
+        to_nl(m, p)
+        r = from_nl(p).solve(time_limit=30)
+    assert ref.status == r.status == "optimal"
+    assert r.objective == pytest.approx(ref.objective, abs=1e-6)
+
+
+def test_scip_reads_a_two_term_sum():
+    pyscipopt = pytest.importorskip("pyscipopt")
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "m.nl")
+        to_nl(_two_term_sum_model(), p)
+        s = pyscipopt.Model()
+        s.hideOutput()
+        s.readProblem(p)  # raised "SCIP: read error!" before the fix
+        s.optimize()
+        assert s.getStatus() == "optimal"
+        assert s.getObjVal() == pytest.approx(0.0, abs=1e-6)

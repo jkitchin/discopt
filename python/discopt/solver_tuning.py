@@ -81,6 +81,8 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "one_hot_swap",
     "milp_feasibility_jump",
     "milp_trivial",
+    "trivial",
+    "lp_feasibility_pump",
     "linear_shift_repair",
 )
 _HEUR_MODES = ("auto", "on", "off")
@@ -2576,6 +2578,15 @@ class SolverTuning:
     ``"off"``. HiGHS has no option to disable its own, so ``"off"`` is refused
     (``ValueError``) when the pure MILP runs on the HiGHS route (the default engine);
     use ``DISCOPT_LP_ENGINE=rust`` to honour it."""
+    heur_trivial: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_TRIVIAL"))
+    """Trivial primal points of an MINLP (#2436: zero, lower bounds, upper bounds), in
+    the native kernel's seed and as the Python tree's end-of-root fallback:
+    ``"auto"``, ``"on"`` or ``"off"``. ``DISCOPT_TRIVIAL_PRIMAL=0`` also opts out."""
+    heur_lp_feasibility_pump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_FEASIBILITY_PUMP")
+    )
+    """LP-projection feasibility pump in the native kernel's seed (#2436): ``"auto"``,
+    ``"on"`` or ``"off"``. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` also opts out."""
     heur_linear_shift_repair: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_SHIFT_REPAIR")
     )

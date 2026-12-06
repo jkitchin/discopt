@@ -402,6 +402,14 @@ fn write_expr(
                 match args.len() {
                     0 => out.push_str("n0\n"),
                     1 => stack.push(Emit::Node(args[0])),
+                    // `o54` takes three or more operands: SCIP's AMPL/MP reader
+                    // rejects a two-operand sumlist ("too few arguments"), so two
+                    // terms are a binary `o0`. Mirrors the Python writer.
+                    2 => {
+                        out.push_str(&format!("o{NL_ADD}\n"));
+                        stack.push(Emit::Node(args[1]));
+                        stack.push(Emit::Node(args[0]));
+                    }
                     n => {
                         out.push_str(&format!("o{NL_SUMLIST}\n{n}\n"));
                         for t in args.iter().rev() {

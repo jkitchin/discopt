@@ -321,6 +321,21 @@ class TestInSolve:
         )
         assert "linear_shift_repair" not in r.solver_stats["heuristics"]
 
+    def test_default_off_mechanism(self, monkeypatch):
+        """``DEFAULT_OFF_HEURISTICS`` ships empty; a member's ``"auto"`` declines
+        and ``"on"`` runs, so the next new heuristic can start off."""
+        from discopt import solver_tuning
+
+        monkeypatch.setattr(
+            solver_tuning, "DEFAULT_OFF_HEURISTICS", frozenset({"linear_shift_repair"})
+        )
+        r = _rounding_model().solve(max_nodes=0, deterministic=True)
+        assert "linear_shift_repair" not in r.solver_stats["heuristics"]
+        r = _rounding_model().solve(
+            max_nodes=0, deterministic=True, heuristics={"linear_shift_repair": True}
+        )
+        assert r.solver_stats["heuristics"]["linear_shift_repair"]["calls"] == 1
+
 
 class TestCompleteDependentColumns:
     def test_fills_the_lift_auxes_of_a_source_point(self):

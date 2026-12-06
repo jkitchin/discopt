@@ -41,10 +41,30 @@ CASES = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
-def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case):
+def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch):
+    # #2436: with the trivial points on, ``min 1/x`` starts from x = -3 (obj -1/3), and
+    # the cutoff FBBT ``1/x <= -1/3`` moves the box to [-3, -1], away from the pole:
+    # the solve then certifies the true optimum (see the test below) and never reaches
+    # the exit this test pins.
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
     _, form, sense = case
     r = _model(form, sense=sense).solve(time_limit=60.0)
     assert r.status != "optimal" and not r.gap_certified and r.bound is None
+
+
+def test_an_incumbent_cutoff_that_excludes_the_pole_finds_the_optimum_uncertified(monkeypatch):
+    """``min 1/x`` s.t. ``x^2 >= 1`` on [-3, 3]: optimum -1 at x = -1. The solve finds
+    it, and reports it without a certificate: a negative incumbent does force
+    ``x < 0``, but the bound is still refused because the *variable box* holds the
+    pole (measured 2026-12-06: ``feasible``, ``gap_certified=False``, ``bound=None``).
+    Certifying through the cutoff-tightened box would be an improvement; when it lands,
+    this test changes to ``status == "optimal" and gap_certified`` with
+    ``bound <= -1``. Until then it pins that no false certificate is issued."""
+    monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL", raising=False)
+    r = _model(lambda x, y: 1 / x).solve(time_limit=60.0)
+    assert r.objective == pytest.approx(-1.0, abs=1e-6)
+    assert r.status == "feasible" and not r.gap_certified
+    assert r.bound is None
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
