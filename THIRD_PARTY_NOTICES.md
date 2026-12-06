@@ -95,6 +95,12 @@ enters a violated row linearly. It is an independent implementation written from
 description, not a translation of the source; its header says what it shares with and how it
 differs from SCIP's.
 
+`python/discopt/_relax/undercover.py` implements the published undercover method (Berthold
+and Gleixner, Math. Program. 144, 2014) that SCIP's `src/scip/heur_undercover.c` also
+implements: a covering MIP picks the variables to fix, then the sub-MIP left is solved. It is
+written from the paper, not translated from SCIP's source; its module docstring lists how it
+differs from SCIP's heuristic.
+
 ```
 
                                  Apache License

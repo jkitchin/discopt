@@ -84,15 +84,16 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "trivial",
     "lp_feasibility_pump",
     "linear_shift_repair",
+    "undercover",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
 #: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
-#: ``docs/dev/flag-retirement-audit.md``. Empty since ``linear_shift_repair``
-#: graduated (#2441 item 1).
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
+#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` graduated (#2441
+#: item 1); ``undercover`` (item 2) is here until its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"undercover"})
 
 
 def _env_heur(name: str) -> str:
@@ -2653,6 +2654,10 @@ class SolverTuning:
     """Linear-shift repair of rejected points plus the sub-NLP start-point slot (#2441
     item 1): ``"auto"`` (ON since its §5 panel; see
     ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
+    heur_undercover: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_UNDERCOVER"))
+    """Undercover (#2441 item 2): fix a smallest cover of the nonlinear variables and
+    solve the sub-MIP on the Rust MILP engine. ``"auto"`` (OFF until its §5 panel,
+    :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

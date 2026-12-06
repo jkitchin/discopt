@@ -1,0 +1,741 @@
+"""Undercover: fix a cover of the nonlinear variables, solve the remaining MIP (#2441 item 2).
+
+The idea is SCIP's ``heur_undercover.c`` (Berthold and Gleixner, "Undercover: a
+primal MINLP heuristic exploring a largest sub-MIP", Math. Program. 144, 2014):
+
+1. **Cover.** Choose a smallest set of variables whose fixing makes every
+   constraint and the objective affine in the remaining ones. It is the solution
+   of a covering MIP built from the expression DAG (:func:`cover_requirements`,
+   :func:`compute_cover`).
+2. **Fix.** Fix the cover to the values of a reference point (a relaxation
+   solution, integers rounded; then the incumbent, if there is one), one column at
+   a time with bound propagation in between (:func:`fix_and_propagate`).
+3. **Sub-MIP.** With the cover fixed, every row is affine in the free columns, so
+   the remaining problem IS its linearisation at the fixed point: an exact MILP,
+   solved on discopt's Rust MILP engine (:func:`discopt.solvers.milp_simplex.solve_milp`).
+4. **Post-NLP.** The sub-MIP's integer assignment seeds a sub-NLP with those
+   integers fixed and every continuous column free again, as SCIP's ``postnlp``.
+
+This is an independent implementation of the published method; no SCIP source was
+translated. Differences from SCIP: the cover is read from discopt's expression
+DAG rather than from SCIP's constraint handlers (so a product of two
+variable-bearing sums is covered by fixing either whole factor, a sufficient
+condition that can be larger than SCIP's term-by-term cover); a refuted
+fixing value is replaced by the next of a short list (the other rounding, the
+box bounds) rather than by SCIP's multi-level backtracking; the propagation is
+discopt's node FBBT.
+
+Soundness: nothing here is trusted. A point leaves only through the caller's
+``verify_point``. The sub-MIP's rows are exact only if the cover is a valid cover;
+:func:`cover_is_valid` re-checks that on the DAG, and every point is re-evaluated
+on the original model anyway.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import numpy as np
+import scipy.sparse as sp
+
+from discopt._heuristic_ledger import attributed
+from discopt._relax.sparsity import _variable_indices_iterative
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    Constraint,
+    CustomCall,
+    Expression,
+    FunctionCall,
+    IndexExpression,
+    MatMulExpression,
+    Model,
+    Parameter,
+    SumExpression,
+    SumOverExpression,
+    UnaryOp,
+    Variable,
+)
+
+#: A covering requirement: at least one of these column sets must be fixed
+#: entirely. A one-set clause means "fix every column of this set".
+Clause = tuple[frozenset[int], ...]
+
+
+def _expression_requirements(expr: Expression, model: Model, out: list[Clause]) -> None:
+    """Append the clauses that make ``expr`` affine once they hold.
+
+    The rules (each sufficient; together the walk over-approximates, which only
+    makes the cover larger, never invalid):
+
+    * ``+``, ``-``, negation, summation, indexing, a product or quotient with a
+      variable-free factor: affine, no clause; both operands are walked.
+    * a product of two variable-bearing factors: fix one factor entirely
+      (``(vars(L),) or (vars(R),)``), and walk both, since the other must itself
+      be affine (a fixed factor satisfies its own clauses trivially).
+    * a quotient with a variable-bearing divisor: fix the divisor, walk the
+      numerator.
+    * a power with a variable base or exponent, any intrinsic, any other unary
+      operator, a custom call: fix every variable in it.
+
+    Raises ``TypeError`` on an expression type it does not know rather than
+    calling it affine.
+    """
+    stack: list = [expr]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, (Variable, Constant, Parameter)):
+            continue
+        if isinstance(e, IndexExpression):
+            if not isinstance(e.base, Variable):
+                stack.append(e.base)
+            continue
+        if isinstance(e, BinaryOp):
+            op = e.op
+            if op in ("+", "-"):
+                stack.append(e.left)
+                stack.append(e.right)
+                continue
+            lv = frozenset(_variable_indices_iterative(e.left, model))
+            rv = frozenset(_variable_indices_iterative(e.right, model))
+            if op == "*":
+                if lv and rv:
+                    out.append((lv, rv))
+                stack.append(e.left)
+                stack.append(e.right)
+                continue
+            if op == "/":
+                if rv:
+                    out.append((rv,))
+                stack.append(e.left)
+                continue
+            if lv | rv:
+                out.append((lv | rv,))
+            continue
+        if isinstance(e, UnaryOp):
+            if e.op == "neg":
+                stack.append(e.operand)
+            else:
+                uv = frozenset(_variable_indices_iterative(e.operand, model))
+                if uv:
+                    out.append((uv,))
+            continue
+        if isinstance(e, (FunctionCall, CustomCall)):
+            v: frozenset[int] = frozenset()
+            for arg in e.args:
+                v = v | frozenset(_variable_indices_iterative(arg, model))
+            if v:
+                out.append((v,))
+            continue
+        if isinstance(e, MatMulExpression):
+            lv = frozenset(_variable_indices_iterative(e.left, model))
+            rv = frozenset(_variable_indices_iterative(e.right, model))
+            if lv and rv:
+                out.append((lv, rv))
+            stack.append(e.left)
+            stack.append(e.right)
+            continue
+        if isinstance(e, SumExpression):
+            stack.append(e.operand)
+            continue
+        if isinstance(e, SumOverExpression):
+            stack.extend(e.terms)
+            continue
+        raise TypeError(
+            f"undercover: unhandled expression type {type(e).__name__}; refusing to call it affine"
+        )
+
+
+def cover_requirements(model: Model) -> list[Clause]:
+    """Every clause the objective and the algebraic rows impose, deduplicated.
+
+    Raises ``ValueError`` on a non-algebraic row (a disjunction, an indicator, a
+    logical constraint): a sub-MIP built from the algebraic rows alone could
+    violate it.
+    """
+    out: list[Clause] = []
+    if model._objective is not None:
+        _expression_requirements(model._objective.expression, model, out)
+    for c in model._constraints:
+        if type(c) is not Constraint:
+            raise ValueError(f"undercover: non-algebraic constraint {type(c).__name__}")
+        _expression_requirements(c.body, model, out)
+    seen: set[Clause] = set()
+    uniq: list[Clause] = []
+    for cl in out:
+        key = tuple(sorted(cl, key=lambda s: sorted(s)))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(cl)
+    return uniq
+
+
+def cover_is_valid(clauses: list[Clause], cover: set[int]) -> bool:
+    """Every clause has a set entirely inside ``cover``."""
+    return all(any(s <= cover for s in cl) for cl in clauses)
+
+
+@dataclass
+class Cover:
+    """A cover and how it was found."""
+
+    columns: frozenset[int]
+    #: Number of columns that enter some clause (the cover is chosen among them).
+    candidates: int
+    #: The covering MIP's status (``"trivial"`` when no clause needs a choice).
+    status: str
+    clauses: list[Clause] = field(default_factory=list)
+
+
+def compute_cover(
+    clauses: list[Clause],
+    n: int,
+    *,
+    free_cost: Optional[np.ndarray] = None,
+    time_limit: Optional[float] = None,
+) -> Optional[Cover]:
+    """The smallest cover: a binary ``y_j`` per candidate column, minimise
+    ``sum cost_j y_j`` subject to each clause having one set with every ``y = 1``.
+
+    A clause with several sets gets one continuous ``z_t <= y_j`` (all ``j`` in set
+    ``t``) per set and ``sum_t z_t >= 1``; with ``y`` binary, ``z_t > 0`` only when
+    its whole set is fixed, so a feasible ``y`` is a cover. One-set clauses fix
+    their columns outright and enter no row. ``free_cost`` (default 1 per column)
+    lets a caller make an already-fixed column (``lb == ub``) cost nothing. Solved on
+    the Rust MILP engine. ``None`` when that solve finds no feasible cover (it
+    always exists: fixing everything is one), which is reported, not hidden.
+    """
+    from discopt.solvers.milp_simplex import solve_milp
+
+    forced: set[int] = set()
+    choice: list[Clause] = []
+    for cl in clauses:
+        if len(cl) == 1:
+            forced |= cl[0]
+        else:
+            choice.append(cl)
+    # A clause already satisfied by the forced columns needs no choice.
+    choice = [cl for cl in choice if not any(s <= forced for s in cl)]
+    cand = sorted({j for cl in clauses for s in cl for j in s})
+    if not choice:
+        return Cover(frozenset(forced), len(cand), "trivial", clauses)
+    cols = sorted({j for cl in choice for s in cl for j in s} - forced)
+    pos = {j: k for k, j in enumerate(cols)}
+    ny = len(cols)
+    cost = np.ones(n) if free_cost is None else np.asarray(free_cost, dtype=np.float64)
+    c_y = np.array([cost[j] for j in cols], dtype=np.float64)
+    # z variables follow the y block.
+    rows_r: list[int] = []
+    rows_c: list[int] = []
+    rows_v: list[float] = []
+    b: list[float] = []
+    nz = 0
+    r = 0
+    for cl in choice:
+        zs = []
+        for s in cl:
+            rest = [j for j in s if j not in forced]
+            zcol = ny + nz
+            nz += 1
+            zs.append(zcol)
+            for j in rest:  # z - y_j <= 0
+                rows_r += [r, r]
+                rows_c += [zcol, pos[j]]
+                rows_v += [1.0, -1.0]
+                b.append(0.0)
+                r += 1
+        for zcol in zs:  # -sum z <= -1
+            rows_r.append(r)
+            rows_c.append(zcol)
+            rows_v.append(-1.0)
+        b.append(-1.0)
+        r += 1
+    ntot = ny + nz
+    A = sp.csr_matrix((rows_v, (rows_r, rows_c)), shape=(r, ntot))
+    c = np.concatenate([c_y, np.zeros(nz)])
+    integrality = np.concatenate([np.ones(ny, dtype=np.int64), np.zeros(nz, dtype=np.int64)])
+    bounds = [(0.0, 1.0)] * ntot
+    res = solve_milp(
+        c,
+        A_ub=A,
+        b_ub=np.asarray(b, dtype=np.float64),
+        bounds=bounds,
+        integrality=integrality,
+        time_limit=time_limit,
+    )
+    x = getattr(res, "x", None)
+    if x is None:
+        return None
+    y = np.asarray(x, dtype=np.float64)[:ny]
+    chosen = {cols[k] for k in range(ny) if y[k] > 0.5}
+    cover = frozenset(forced | chosen)
+    if not cover_is_valid(clauses, set(cover)):
+        # The engine's point violates its own rows: refuse loudly rather than
+        # build a sub-MIP whose rows are not exact.
+        raise RuntimeError("undercover: the covering MIP returned a non-cover")
+    return Cover(cover, len(cand), str(getattr(res, "status", "")), clauses)
+
+
+@dataclass
+class Fixing:
+    """The cover's values after fix-and-propagate, and the propagated box."""
+
+    x: np.ndarray
+    lb: np.ndarray
+    ub: np.ndarray
+    #: Cover columns whose first-choice value propagation refuted (another was used).
+    changed: int
+    #: FBBT calls run.
+    propagations: int
+    #: Whether propagation ran (``False``: no usable Rust repr, fixed without it).
+    propagated: bool = True
+
+
+def _value_choices(v: float, lo: float, hi: float, integer: bool) -> list[float]:
+    """The values to try for one cover column, first choice first: the reference
+    value clipped into the current box (rounded, for an integer), then the other
+    rounding, then the box's bounds. Duplicates and values outside the box drop."""
+    if integer:
+        lo, hi = math.ceil(lo - 1e-9), math.floor(hi + 1e-9)
+        c = min(max(v, lo), hi)
+        first = float(np.round(c))
+        other = float(math.floor(c) if first > c else math.ceil(c))
+        raw = [first, other, float(lo), float(hi)]
+    else:
+        raw = [float(min(max(v, lo), hi)), float(lo), float(hi)]
+    out: list[float] = []
+    for r in raw:
+        if math.isfinite(r) and lo - 1e-12 <= r <= hi + 1e-12 and r not in out:
+            out.append(r)
+    return out
+
+
+class _BoxPropagator:
+    """Interval FBBT over a caller's box on discopt's Rust FBBT (``fbbt_until``).
+
+    One ``ModelRepr`` holds the committed box; :meth:`trial` runs FBBT with one
+    more column fixed and commits the result when it is not empty. The repr only
+    tightens (``tighten_var_bounds`` intersects), so a refuted trial is undone by
+    rebuilding it at the committed box; refutations are rare, so that is cheap.
+    ``usable`` is ``False`` when the model has no Rust repr or the repr's columns
+    are not the flat columns (array blocks): the caller then fixes without
+    propagation, which is sound, only weaker (every point is verified anyway).
+    """
+
+    def __init__(self, model: Model, lb: np.ndarray, ub: np.ndarray, is_int: np.ndarray):
+        from discopt._relax.problem_classifier import MODEL_TO_REPR_DECLINES
+        from discopt._rust import model_to_repr
+
+        self.model = model
+        self.is_int = is_int
+        self.lb = np.asarray(lb, dtype=np.float64).copy()
+        self.ub = np.asarray(ub, dtype=np.float64).copy()
+        self.calls = 0
+        self.timed_out = False
+        self.usable = all(int(v.size) == 1 for v in model._variables) and len(
+            model._variables
+        ) == len(self.lb)
+        self._make = model_to_repr
+        self._declines = MODEL_TO_REPR_DECLINES
+        self.rep: Any = self._build(self.lb, self.ub) if self.usable else None
+        if self.rep is None:
+            self.usable = False
+
+    def _build(self, lb: np.ndarray, ub: np.ndarray):
+        try:
+            rep = self._make(self.model, getattr(self.model, "_builder", None))
+        except self._declines:
+            return None
+        if int(rep.n_var_blocks) != len(lb):
+            return None
+        for j in range(len(lb)):
+            rep.tighten_var_bounds(j, [float(lb[j])], [float(ub[j])])
+        return rep
+
+    def _run(self, deadline: Optional[float]) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """FBBT from the repr's box; ``None`` when it proves the box empty."""
+        ms = None
+        if deadline is not None:
+            ms = int(max(1.0, (deadline - time.perf_counter()) * 1000.0))
+        self.calls += 1
+        fl, fu = self.rep.fbbt(max_iter=20, tol=1e-9, time_limit_ms=ms)
+        tl = np.asarray(fl, dtype=np.float64).ravel()
+        tu = np.asarray(fu, dtype=np.float64).ravel()
+        if tl.shape != self.lb.shape:
+            raise RuntimeError("undercover: FBBT returned a box of the wrong length")
+        tl = np.maximum(tl, self.lb)
+        tu = np.minimum(tu, self.ub)
+        tl[self.is_int] = np.ceil(tl[self.is_int] - 1e-9)
+        tu[self.is_int] = np.floor(tu[self.is_int] + 1e-9)
+        if np.any(tl > tu + 1e-9) or np.any(np.isnan(tl)) or np.any(np.isnan(tu)):
+            return None
+        return np.minimum(tl, tu), tu
+
+    def start(self, deadline: Optional[float]) -> bool:
+        """Propagate the initial box; ``False`` when FBBT refutes it."""
+        if not self.usable:
+            return True
+        out = self._run(deadline)
+        if out is None:
+            return False
+        self._commit(*out)
+        return True
+
+    def _commit(self, lb: np.ndarray, ub: np.ndarray) -> None:
+        self.lb, self.ub = lb, ub
+        for j in np.flatnonzero((lb > -np.inf) | (ub < np.inf)):
+            self.rep.tighten_var_bounds(int(j), [float(lb[j])], [float(ub[j])])
+
+    def trial(self, j: int, val: float, deadline: Optional[float]) -> bool:
+        """Fix column ``j`` at ``val``; commit and return ``True`` unless refuted."""
+        if not self.usable:
+            self.lb[j] = self.ub[j] = val
+            return True
+        self.rep.tighten_var_bounds(j, [val], [val])
+        lo, hi = self.lb.copy(), self.ub.copy()
+        self.lb[j] = self.ub[j] = val
+        out = self._run(deadline)
+        if out is None:
+            self.lb, self.ub = lo, hi
+            self.rep = self._build(lo, hi)
+            if self.rep is None:  # the repr built once; a rebuild that declines is a defect
+                raise RuntimeError("undercover: model_to_repr declined on a rebuild")
+            return False
+        self._commit(*out)
+        return True
+
+
+def fix_and_propagate(
+    model: Model,
+    ref: np.ndarray,
+    cover: frozenset[int],
+    *,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    is_int: np.ndarray,
+    deadline: Optional[float] = None,
+) -> Fixing | str:
+    """Fix the cover one column at a time, propagating after each fixing.
+
+    SCIP's undercover fixes the cover variables in sequence with domain
+    propagation in between, so a later column is fixed inside the box the earlier
+    fixings imply instead of at a reference value they have already ruled out.
+    Here the propagation is discopt's Rust interval FBBT over the current box
+    (:class:`_BoxPropagator`). A fixing it refutes is replaced by the next value of
+    :func:`_value_choices`; when every value is refuted the alternative fails, with
+    no deeper backtracking (SCIP's ``maxbacktracks`` allows 6 single-step
+    backtracks; one level is what this does). Integers are fixed first, then
+    continuous columns, each in column order.
+
+    Returns the :class:`Fixing`, or a string saying why there is none
+    (``"refuted by propagation"``, ``"time limit"``). The returned box is a subset
+    of ``[lb, ub]`` that keeps every feasible point of the fixing, so a sub-MIP over
+    it loses nothing; no point is trusted anyway.
+    """
+    prop = _BoxPropagator(model, lb, ub, is_int)
+    if not prop.start(deadline):
+        return "refuted by propagation"
+    order = sorted(cover, key=lambda j: (not bool(is_int[j]), j))
+    changed = 0
+    for j in order:
+        if prop.lb[j] == prop.ub[j]:
+            continue
+        choices = _value_choices(float(ref[j]), prop.lb[j], prop.ub[j], bool(is_int[j]))
+        for k, val in enumerate(choices):
+            if deadline is not None and time.perf_counter() > deadline:
+                return "time limit"
+            if prop.trial(j, val, deadline):
+                changed += k > 0
+                break
+        else:
+            return "refuted by propagation"
+    clb, cub = prop.lb, prop.ub
+    x = np.clip(np.asarray(ref, dtype=np.float64), clb, cub)
+    x[is_int] = np.clip(np.round(x[is_int]), clb[is_int], cub[is_int])
+    return Fixing(x, clb, cub, changed, prop.calls, prop.usable)
+
+
+@dataclass
+class SubMipOutcome:
+    """One fixing alternative's sub-MIP."""
+
+    x: Optional[np.ndarray]
+    status: str
+    n_free: int
+    n_rows: int
+    wall: float
+
+
+def solve_sub_mip(
+    evaluator,
+    model: Model,
+    x_fix: np.ndarray,
+    cover: frozenset[int],
+    *,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    is_int: np.ndarray,
+    time_limit: Optional[float] = None,
+    max_nodes: int = 1_000_000,
+) -> SubMipOutcome:
+    """Fix ``cover`` at ``x_fix`` and solve the remaining problem as an exact MILP.
+
+    With the cover fixed every row and the objective are affine in the free
+    columns ``U``, so ``g(x) = g(x0) + J_U(x0) (x_U - x0_U)`` holds exactly at the
+    point ``x0`` (``x_fix`` with ``U`` clipped into its box); the MILP is those rows,
+    the objective gradient on ``U``, ``U``'s box and its integrality. Rows that do
+    not depend on ``U`` must already hold at ``x0`` (else the alternative is
+    infeasible and no MILP is solved).
+    """
+    from discopt.solvers.milp_simplex import solve_milp
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
+
+    t0 = time.perf_counter()
+    n = lb.shape[0]
+    x0 = np.clip(np.asarray(x_fix, dtype=np.float64), lb, ub)
+    x0[is_int] = np.round(x0[is_int])
+    x0 = np.clip(x0, lb, ub)
+    free = np.ones(n, dtype=bool)
+    free[list(cover)] = False
+    free &= lb < ub
+    U = np.flatnonzero(free)
+    g0 = np.asarray(evaluator.evaluate_constraints(x0), dtype=np.float64)
+    grad = np.asarray(evaluator.evaluate_gradient(x0), dtype=np.float64)
+    if not (np.all(np.isfinite(g0)) and np.all(np.isfinite(grad))):
+        return SubMipOutcome(None, "non-finite at the fixed point", len(U), 0, 0.0)
+    cl, cu = (np.asarray(v, dtype=np.float64) for v in _infer_constraint_bounds(evaluator))
+    J = evaluator.evaluate_sparse_jacobian(x0)
+    J = J.tocsr() if sp.issparse(J) else sp.csr_matrix(np.asarray(J, dtype=np.float64))
+    JU = J[:, U]
+    # Row activity in terms of x_U: g0 - JU x0_U + JU x_U.
+    const = g0 - JU @ x0[U]
+    has_lo = cl > -1e20
+    has_up = cu < 1e20
+    eq = has_lo & has_up & (cl == cu)
+    touches = np.asarray(abs(JU).sum(axis=1)).ravel() > 0.0
+    # A row the free columns do not reach is decided at x0. The test uses the
+    # verifier's absolute tolerance (``ABS_TOL``, scaled by the bound) because it
+    # only screens: the verifier decides. A stricter one rejected relaxation points
+    # sitting 1e-8 outside a row (tspn05).
+    from discopt.validation.feasibility import ABS_TOL
+
+    tol = ABS_TOL * np.maximum(
+        1.0, np.maximum(np.abs(np.where(has_lo, cl, 0)), np.abs(np.where(has_up, cu, 0)))
+    )
+    dead_bad = ~touches & ((has_lo & (g0 < cl - tol)) | (has_up & (g0 > cu + tol)))
+    if dead_bad.any():
+        return SubMipOutcome(
+            None,
+            f"{int(dead_bad.sum())} row(s) violated by the fixing",
+            len(U),
+            0,
+            time.perf_counter() - t0,
+        )
+    if U.size == 0:
+        # The cover is every free column: the fixing is the whole point.
+        return SubMipOutcome(x0, "fixed point", 0, 0, time.perf_counter() - t0)
+    live = touches
+    up_rows = np.flatnonzero(live & has_up & ~eq)
+    lo_rows = np.flatnonzero(live & has_lo & ~eq)
+    eq_rows = np.flatnonzero(live & eq)
+    A_ub = sp.vstack([JU[up_rows], -JU[lo_rows]]).tocsr()
+    b_ub = np.concatenate([cu[up_rows] - const[up_rows], -(cl[lo_rows] - const[lo_rows])])
+    A_eq = JU[eq_rows].tocsr()
+    b_eq = cl[eq_rows] - const[eq_rows]
+    res = solve_milp(
+        grad[U],
+        A_ub=A_ub if A_ub.shape[0] else None,
+        b_ub=b_ub if A_ub.shape[0] else None,
+        A_eq=A_eq if A_eq.shape[0] else None,
+        b_eq=b_eq if A_eq.shape[0] else None,
+        bounds=list(zip(lb[U].tolist(), ub[U].tolist())),
+        integrality=is_int[U].astype(np.int64),
+        time_limit=time_limit,
+        max_nodes=max_nodes,
+    )
+    wall = time.perf_counter() - t0
+    xu = getattr(res, "x", None)
+    status = str(getattr(res, "status", ""))
+    if xu is None:
+        return SubMipOutcome(None, status, len(U), int(A_ub.shape[0] + A_eq.shape[0]), wall)
+    x = x0.copy()
+    x[U] = np.asarray(xu, dtype=np.float64)[: len(U)]
+    x[is_int] = np.round(x[is_int])
+    return SubMipOutcome(x, status, len(U), int(A_ub.shape[0] + A_eq.shape[0]), wall)
+
+
+@dataclass
+class UndercoverResult:
+    """Undercover's points, best objective first, all unverified, and what it did.
+
+    ``candidates`` holds the sub-MIP point and, when the post-NLP found a better
+    one, that point first: the caller verifies them in order and keeps the first
+    that passes, so a post-NLP point that fails verification never costs the
+    sub-MIP's."""
+
+    candidates: list[np.ndarray]
+    stats: dict
+
+    @property
+    def x(self) -> Optional[np.ndarray]:
+        return self.candidates[0] if self.candidates else None
+
+
+def run_undercover(
+    model: Model,
+    evaluator,
+    references: list[tuple[str, np.ndarray]],
+    *,
+    backend=None,
+    time_budget: Optional[float] = None,
+    post_nlp: bool = True,
+    max_nodes: int = 1_000_000,
+) -> UndercoverResult:
+    """Cover, then for each reference point in turn (SCIP's fixing alternatives:
+    the relaxation solution, then the incumbent): fix the cover there and solve
+    the sub-MIP; the first alternative whose sub-MIP has a point wins. The
+    sub-MIP's integers then seed a sub-NLP (``post_nlp``), and the better of the
+    two by objective is returned, unverified: the caller verifies.
+
+    Each fixing is made by :func:`fix_and_propagate`. When the cover is every
+    free column the propagated fixing is itself the candidate (SCIP checks it the
+    same way).
+
+    Declines (``x=None``, ``stats["declined"]``) when the model has a row the
+    cover analysis refuses (non-algebraic, an unknown node) or when nothing is
+    nonlinear (the model is already a MILP; undercover has nothing to add).
+    """
+    from discopt._relax import primal_heuristics as ph
+    from discopt.validation.feasibility import model_integer_mask
+
+    t0 = time.perf_counter()
+    deadline = None if time_budget is None else t0 + float(time_budget)
+
+    def left() -> Optional[float]:
+        return None if deadline is None else max(0.0, deadline - time.perf_counter())
+
+    stats: dict = {}
+    try:
+        clauses = cover_requirements(model)
+    except (TypeError, ValueError) as exc:
+        stats["declined"] = str(exc)
+        return UndercoverResult([], stats)
+    if not clauses:
+        stats["declined"] = "nothing is nonlinear: the model is already a MILP"
+        return UndercoverResult([], stats)
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in evaluator.variable_bounds)
+    n = lb.shape[0]
+    is_int = np.asarray(model_integer_mask(model), dtype=bool)
+    cost = np.where(lb == ub, 0.0, 1.0)
+    cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
+    if cov is None:
+        stats["declined"] = "the covering MIP found no cover"
+        return UndercoverResult([], stats)
+    stats.update(
+        cover_size=len(cov.columns),
+        cover_candidates=cov.candidates,
+        n_columns=n,
+        cover_status=cov.status,
+    )
+    best: Optional[np.ndarray] = None
+    tried: list[dict] = []
+    for tag, ref in references:
+        rem = left()
+        if rem is not None and rem <= 0.0:
+            break
+        ref = np.asarray(ref, dtype=np.float64)
+        if ref.shape[0] != n or not np.all(np.isfinite(ref)):
+            continue
+        fx = fix_and_propagate(
+            model, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline
+        )
+        if isinstance(fx, str):
+            tried.append({"fixing": tag, "status": fx})
+            continue
+        out = solve_sub_mip(
+            evaluator,
+            model,
+            fx.x,
+            cov.columns,
+            lb=fx.lb,
+            ub=fx.ub,
+            is_int=is_int,
+            time_limit=left(),
+            max_nodes=max_nodes,
+        )
+        tried.append(
+            {
+                "fixing": tag,
+                "status": out.status,
+                "free": out.n_free,
+                "rows": out.n_rows,
+                "values_changed": fx.changed,
+                "propagations": fx.propagations,
+                "propagated": fx.propagated,
+            }
+        )
+        if out.x is not None:
+            best = out.x
+            stats["fixing"] = tag
+            break
+    stats["sub_mips"] = tried
+    if best is None:
+        return UndercoverResult([], stats)
+    cands = [best]
+    stats["sub_mip_objective"] = float(evaluator.evaluate_objective(best))
+    rem = left()
+    if post_nlp and (rem is None or rem > 0.0):
+        polished = ph.subnlp(model, best, backend=backend, evaluator=evaluator, time_budget=rem)
+        if polished is not None:
+            pt = np.asarray(polished[0], dtype=np.float64)
+            fo = float(evaluator.evaluate_objective(pt))
+            stats["post_nlp_objective"] = fo
+            if np.isfinite(fo) and fo < stats["sub_mip_objective"]:
+                cands.insert(0, pt)
+    return UndercoverResult(cands, stats)
+
+
+def _declined_list() -> list:
+    return []
+
+
+@attributed("undercover", declined=_declined_list)
+def undercover_candidates(
+    evaluator,
+    x: np.ndarray,
+    *,
+    model: Model,
+    lift=None,
+    backend=None,
+    time_budget: Optional[float] = None,
+) -> list[np.ndarray]:
+    """In-solve undercover (#2441 item 2): candidate points, best first, unverified.
+
+    ``x`` is the reference point (the relaxation solution); ``evaluator`` and
+    ``model`` are the source model's. ``lift=(lift_evaluator, lift_x)`` is for a
+    solve on a factorable lift whose first ``len(x)`` columns are the source
+    model: each candidate's aux columns are recomputed from their defining rows
+    (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`), and a
+    candidate whose completion fails is dropped. Inside a solve it runs only when
+    the ``undercover`` heuristic is on (default OFF); the caller verifies.
+    """
+    from discopt._relax.primal_heuristics import complete_dependent_columns
+
+    out = run_undercover(
+        model, evaluator, [("relaxation", x)], backend=backend, time_budget=time_budget
+    )
+    if lift is None:
+        return out.candidates
+    lift_ev, lift_x = lift
+    lifted = []
+    for cand in out.candidates:
+        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
+        n = cand.shape[0]
+        full[:n] = cand
+        pt = complete_dependent_columns(lift_ev, full, np.arange(full.shape[0]) >= n)
+        if pt is not None:
+            lifted.append(pt)
+    return lifted
