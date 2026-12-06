@@ -2922,6 +2922,8 @@ KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 LP_PUMP_STATS: "collections.Counter[str]" = collections.Counter()
 #: #2436: the LP pump's share of the native seed window.
 _LP_PUMP_SEED_FRAC = 0.5
+#: Constant ceiling on the pump's share of the seed window, in seconds (#1153).
+_LP_PUMP_SEED_MAX_S = 6.0
 
 #: #2436: trivial primal points (zero / lower / upper bound) verified on the native
 #: kernel's seed path: ``tried`` candidates, ``accepted`` ones that verified.
@@ -3201,7 +3203,12 @@ def _native_kernel_seed_candidates(
         and time.perf_counter() < deadline
     ):
         _now = time.perf_counter()
-        _pump_deadline = _now + _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now)
+        # Capped by a constant too (#1153): the seed window is already held to
+        # ``_NATIVE_SEED_HEURISTIC_S``, so the cap only matters if that changes.
+        _pump_budget = min(_LP_PUMP_SEED_MAX_S, _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now))
+        # Deterministic mode leaves the seed window unclocked; the pump is then held
+        # by its round cap, not a wall slice that would make the run clock-dependent.
+        _pump_deadline = _now + _pump_budget if math.isfinite(deadline) else deadline
         _pump_mask = np.zeros(lb.shape[0], dtype=bool)
         _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
         LP_PUMP_STATS["fired"] += 1
@@ -3275,6 +3282,42 @@ def _native_kernel_seed_candidates(
                 yield np.asarray(cand[0], dtype=np.float64)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
+
+
+def _tree_trivial_fallback(
+    tree, evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> int:
+    """#2436: try the trivial points in the Python tree when it has no incumbent.
+
+    Called at the end of the root, after its heuristics: a point injected earlier makes
+    every root finder a budget-gated improver (``_improver_within_contingent``), and a
+    weak trivial point then cost test_1284 its optimum-finding sub-NLP enumeration.
+    Each point passes ``_check_constraint_feasibility`` and then ``inject`` (the tree's
+    ``_inject_incumbent``, with its box and integral-realisation checks). Returns the
+    number of points accepted.
+    """
+    from discopt._relax.primal_heuristics import trivial_points, trivial_primal_enabled
+
+    if not trivial_primal_enabled() or tree.incumbent() is not None:
+        return 0
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    mask = np.zeros(lb.shape[0], dtype=bool)
+    for off, sz in zip(int_offsets, int_sizes):
+        mask[off : off + sz] = True
+    accepted = 0
+    for pt in trivial_points(lb, ub, mask):
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        obj = float(evaluator.evaluate_objective(pt))
+        if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+            continue
+        if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+            continue
+        if inject(pt, obj):
+            TRIVIAL_PRIMAL_STATS["accepted"] += 1
+            accepted += 1
+            logger.info("trivial primal point injected (#2436): obj=%.6g", obj)
+    return accepted
 
 
 def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
@@ -22901,31 +22944,6 @@ def solve_model(
                 "Warm-start point is not integer-feasible, using as NLP starting point only"
             )
 
-    # --- #2436: trivial primal points (zero / lower / upper bound) ---
-    # Three evaluations, through the same arbiter every heuristic's point passes
-    # (``_check_constraint_feasibility`` here, the box and integral-realisation
-    # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
-    # this covers a model the kernel never sees or hands back.
-    # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
-    # callables the JAX evaluator cannot trace, and that route evaluates them
-    # through its own engine (test_1112's ``np.exp`` raised here).
-    from discopt._relax.primal_heuristics import trivial_points, trivial_primal_enabled
-
-    if trivial_primal_enabled() and not _force_reduced_space:
-        _tp_mask = np.zeros(n_vars, dtype=bool)
-        for _tp_off, _tp_sz in zip(int_offsets, int_sizes):
-            _tp_mask[_tp_off : _tp_off + _tp_sz] = True
-        for _tp in trivial_points(np.asarray(lb)[:n_vars], np.asarray(ub)[:n_vars], _tp_mask):
-            TRIVIAL_PRIMAL_STATS["tried"] += 1
-            _tp_obj = float(evaluator.evaluate_objective(_tp))
-            if not (np.isfinite(_tp_obj) and _tp_obj < _SENTINEL_THRESHOLD):
-                continue
-            if cl_list and not _check_constraint_feasibility(evaluator, _tp, cl_list, cu_list):
-                continue
-            if _inject_incumbent(_tp, _tp_obj):
-                TRIVIAL_PRIMAL_STATS["accepted"] += 1
-                logger.info("trivial primal point injected (#2436): obj=%.6g", _tp_obj)
-
     # --- #309 primal witness injection (integer-ratio partition, flag-gated) ---
     # The same enumeration that proves the ratio holes *empty* also knows which
     # ratios ARE achievable. Complete the few nearest-achievable factor
@@ -26922,6 +26940,32 @@ def solve_model(
             _root_glb_snap = tree.stats().get("global_lower_bound")
             if _root_glb_snap is not None and np.isfinite(_root_glb_snap):
                 _root_glb_internal = float(_root_glb_snap)
+
+        # --- #2436: trivial primal points (zero / lower / upper bound) ---
+        # A FALLBACK, at the end of the root once its heuristics have run and only if
+        # none found a point. Not before them: any incumbent turns the root finders
+        # into budget-gated improvers (``_improver_within_contingent``), so a weak
+        # trivial point injected up front switched off the sub-NLP enumeration that
+        # finds test_1284's optimum (7 nodes -> 2175, 0.9 s -> 10 s).
+        # Three evaluations, through the same arbiter every heuristic's point passes
+        # (``_check_constraint_feasibility`` here, the box and integral-realisation
+        # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
+        # this covers a model the kernel never sees or hands back.
+        # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
+        # callables the JAX evaluator cannot trace, and that route evaluates them
+        # through its own engine (test_1112's ``np.exp`` raised here).
+        if iteration == 0 and not _force_reduced_space:
+            _tree_trivial_fallback(
+                tree,
+                evaluator,
+                np.asarray(lb)[:n_vars],
+                np.asarray(ub)[:n_vars],
+                int_offsets,
+                int_sizes,
+                cl_list,
+                cu_list,
+                _inject_incumbent,
+            )
 
         # --- Root branch-and-reduce fixpoint (cert:T2.3, flag default OFF) ---
         # At the END of iteration 0 the root heuristics have run, so an incumbent

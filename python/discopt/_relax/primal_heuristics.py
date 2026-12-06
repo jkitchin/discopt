@@ -22,6 +22,7 @@ import numpy as np
 
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
+from discopt.constants import DEFAULT_VARIABLE_BOUND
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # #75: annotation only. ``cached_evaluator`` above is now the backend
@@ -485,15 +486,20 @@ def trivial_points(
     with the zero point, and the zero/lower/upper probe on all 43 passed only those 4.
 
     Per coordinate: zero is clipped to the box; an infinite lower (upper) bound falls
-    back to the finite other bound, else zero, as SCIP does. Integer coordinates are
+    back to the finite other bound, else zero, as SCIP does; a bound at or beyond
+    ``DEFAULT_VARIABLE_BOUND`` counts as infinite. Integer coordinates are
     rounded into ``[ceil(lb), floor(ub)]``. Duplicates are dropped, so a nonnegative box
     yields zero and the lower-bound point once. These are only CANDIDATES: every caller
     verifies a point against the model before it may become an incumbent.
     """
     lb = np.asarray(lb, dtype=np.float64).ravel()
     ub = np.asarray(ub, dtype=np.float64).ravel()
-    fin_lb = np.isfinite(lb) & (lb > -1e20)
-    fin_ub = np.isfinite(ub) & (ub < 1e20)
+    # The default box ``DEFAULT_VARIABLE_BOUND = 9.999e19`` (and the LP layer's 1e20
+    # sentinel) means "no bound": a point on it is not a candidate (#1678's
+    # ``max_free`` put ``x = 9.999e19`` on the corner and the false-primal guard
+    # withheld it as an error).
+    fin_lb = np.isfinite(lb) & (lb > -DEFAULT_VARIABLE_BOUND)
+    fin_ub = np.isfinite(ub) & (ub < DEFAULT_VARIABLE_BOUND)
     zero = np.zeros_like(lb)
     lo = np.where(fin_lb, lb, np.where(fin_ub, ub, 0.0))
     hi = np.where(fin_ub, ub, np.where(fin_lb, lb, 0.0))

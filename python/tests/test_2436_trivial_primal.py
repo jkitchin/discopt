@@ -1,5 +1,5 @@
 """#2436: trivial primal points (zero, lower bounds, upper bounds) before the NLP-based
-heuristics, on the native kernel's seed path and in the Python tree.
+heuristics on the native kernel's seed path, and as a root-end fallback in the Python tree.
 
 Measured before the change on ``main`` (b547772), 30 s: on ``autocorr_bern35-26``
 x = 0 passes the model's constraints, SCIP's ``trivial`` heuristic finds it in under
@@ -129,14 +129,45 @@ def test_kernel_seeds_from_the_trivial_point_when_the_seed_finds_nothing(monkeyp
     assert r.status == "optimal" and r.objective <= 1e-9
 
 
+class _Tree:
+    def __init__(self, inc):
+        self._inc = inc
+
+    def incumbent(self):
+        return self._inc
+
+
 @pytest.mark.smoke
-def test_python_tree_injects_the_trivial_point(monkeypatch):
-    """The Python tree (kernel off) tries the same points through ``_inject_incumbent``."""
+def test_python_tree_fallback_injects_only_without_an_incumbent(monkeypatch):
+    """The Python tree tries the trivial points at the END of the root, and only when
+    its heuristics found nothing: an incumbent injected earlier turns every root finder
+    into a budget-gated improver, and test_1284 lost its 7-node solve to 2175 nodes."""
     monkeypatch.delenv(FLAG, raising=False)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    m = _nonlinear_zero_feasible_model()
+    from discopt.solver import _tree_trivial_fallback
+
+    ev = S._make_evaluator(m)
+    lb, ub = np.array([-2.0, -2.0, -2.0, -1.0]), np.array([2.0, 2.0, 2.0, 1.0])
+    cl, cu = S._infer_constraint_bounds(m, ev)
+    got = []
+
+    def inject(x, obj):
+        got.append((x.copy(), obj))
+        return True
+
+    # an incumbent already exists: nothing tried
     S.TRIVIAL_PRIMAL_STATS.clear()
-    r = _nonlinear_zero_feasible_model().solve(time_limit=30)
-    assert S.TRIVIAL_PRIMAL_STATS["accepted"] >= 1
-    assert r.status == "optimal"
-    # The optimum is below the trivial point's 0; the incumbent only seeds the search.
-    assert r.objective <= 0.0 + 1e-9
+    assert (
+        _tree_trivial_fallback(_Tree((np.zeros(4), -4.0)), ev, lb, ub, [0], [3], cl, cu, inject)
+        == 0
+    )
+    assert S.TRIVIAL_PRIMAL_STATS["tried"] == 0 and not got
+    # none: zero passes, the corners violate sum(x) <= 0 and are rejected before inject
+    assert _tree_trivial_fallback(_Tree(None), ev, lb, ub, [0], [3], cl, cu, inject) >= 1
+    assert S.TRIVIAL_PRIMAL_STATS["tried"] == 3
+    np.testing.assert_array_equal(got[0][0], np.zeros(4))
+    # opt-out
+    monkeypatch.setenv(FLAG, "0")
+    S.TRIVIAL_PRIMAL_STATS.clear()
+    assert _tree_trivial_fallback(_Tree(None), ev, lb, ub, [0], [3], cl, cu, inject) == 0
+    assert S.TRIVIAL_PRIMAL_STATS["tried"] == 0
