@@ -41,7 +41,7 @@ use super::*;
 use crate::bnb::highs_search::node_queue::NodeIdent;
 use crate::bnb::highs_search::node_queue::{DomainChange as QDomainChange, NodeQueue, OpenNode};
 use crate::bnb::highs_search::pseudocost::{
-    Pseudocost, DEFAULT_MIN_RELIABLE, HIGHS_FEASIBILITY_WEIGHT,
+    Pseudocost, PseudocostInitialization, DEFAULT_MIN_RELIABLE, HIGHS_FEASIBILITY_WEIGHT,
 };
 use crate::bnb::highs_search::search::{
     BranchOutcome, BranchStep, MainLoop, NodeData, NodeFate, NodeResult as SearchResult, Search,
@@ -255,6 +255,34 @@ thread_local! {
     static RESTART_REQ: std::cell::RefCell<Option<RestartRequest>> = const { std::cell::RefCell::new(None) };
     /// `(numRestartsRoot, numRestarts - numRestartsRoot)` of the current top-level solve.
     static RESTARTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// `mipsolver.pscostinit` for the next top-level search: the snapshot and, once
+    /// the driver's presolve ran, the map from that search's structurals to the
+    /// snapshot's columns (`postSolveStack.getOrigColIndex`; `None` = identity).
+    static PSCOST_INIT: std::cell::RefCell<Option<(PseudocostInitialization, Option<Vec<usize>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the restarted top-level search its pseudocost initialization (or clears it).
+pub(super) fn set_pscost_init(init: Option<PseudocostInitialization>) {
+    PSCOST_INIT.with(|r| *r.borrow_mut() = init.map(|i| (i, None)));
+}
+
+/// Whether a pseudocost initialization waits for the next top-level search.
+pub(super) fn pscost_init_pending() -> bool {
+    PSCOST_INIT.with(|r| r.borrow().is_some())
+}
+
+/// The driver's presolve maps the pending initialization's columns: reduced column
+/// `q` is snapshot column `keep[q]` (composed with a map already set).
+pub(super) fn map_pscost_init(keep: &[usize]) {
+    PSCOST_INIT.with(|r| {
+        if let Some((_, map)) = r.borrow_mut().as_mut() {
+            *map = Some(match map.take() {
+                None => keep.to_vec(),
+                Some(m) => keep.iter().map(|&q| m[q]).collect(),
+            });
+        }
+    });
 }
 
 /// Arms the next top-level search for a restart; disarmed on drop.
@@ -334,6 +362,11 @@ pub(super) struct RestartRequest {
     pub cuts: Vec<RestartCut>,
     /// Cut rows left out because the incumbent violates them.
     pub dropped: usize,
+    /// A root restart (`evaluateRootNode`), not an in-tree one (`checkRestart`).
+    pub root: bool,
+    /// `HighsPseudocostInitialization(pscost, mip_pscost_minreliable)` over the
+    /// search's structurals, for the restarted search ([`set_pscost_init`]).
+    pub pscost: PseudocostInitialization,
 }
 
 /// `HighsMipSolver.cpp` `checkRestart`'s state (one worker).
@@ -4149,6 +4182,25 @@ pub(super) fn run<'a>(
     // the first `processNodes` sets the node limit.
     let root_limit = 10_000usize.max((10.0 * env.avg_root_iters) as usize);
     env.set_iteration_limit(root_limit);
+    // `mipsolver.pscostinit` after a restart: the pseudocost starts from the restarted
+    // search's statistics, mapped through the driver's presolve.
+    if top_level && !in_sub_mip() {
+        if let Some((init, map)) = PSCOST_INIT.with(|r| r.borrow_mut().take()) {
+            let map = map.unwrap_or_else(|| (0..ctx.ns).collect());
+            if map.len() == ctx.ns && map.iter().all(|&o| o < init.pseudocostup.len()) {
+                let minreliable = if lim.strong_branch {
+                    DEFAULT_MIN_RELIABLE
+                } else {
+                    0
+                };
+                env.pc = Pseudocost::with_initialization(ctx.ns, minreliable, &init, &map);
+                if env.preinc_score {
+                    env.pc.set_feasibility_weight(PREINC_FEASIBILITY_WEIGHT);
+                }
+                crate::profile::incr(crate::profile::Ctr::HighsRestartPscostCarried);
+            }
+        }
+    }
     if !top_level {
         // `DISCOPT_MILP_PREINC_SCORE` acts on the top-level search only.
         env.preinc_score = false;
@@ -4332,12 +4384,17 @@ pub(super) fn run<'a>(
         // search's `begin_solve` resets the counters).
         count_restart(restart_root);
         let (cuts, dropped) = env.lp_cut_rows();
+        // `performRestart`: `HighsPseudocostInitialization pscostinit(getPseudoCost(),
+        // mip_pscost_minreliable, postSolveStack)`.
+        let pscost = PseudocostInitialization::new(&env.pc, DEFAULT_MIN_RELIABLE);
         RESTART_REQ.with(|r| {
             *r.borrow_mut() = Some(RestartRequest {
                 gl,
                 gu,
                 cuts,
                 dropped,
+                root: restart_root,
+                pscost,
             })
         });
         env.stop = Some(Stop::Restart);

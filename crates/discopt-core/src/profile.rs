@@ -1083,6 +1083,13 @@ counters!(
     // those left out because the incumbent violates them.
     HighsRestartCutsCarried,
     HighsRestartCutsDropped,
+    // `DISCOPT_HIGHS_RESTART`: restarted searches seeded with the earlier search's
+    // pseudocosts, and restarted roots whose separation rounds were capped.
+    HighsRestartPscostCarried,
+    HighsRestartRoundsCapped,
+    // `DISCOPT_HIGHS_RESTART`: carried cuts that survived the restart's presolve and
+    // entered the root's cut pool (`moveCutsToPool`).
+    HighsRestartCutsPooled,
     // `DISCOPT_MILP_SYM_LEX`: verified formulation automorphisms, candidates
     // checked, and the lexicographic-leader rows appended.
     MilpSymLexGenerators,

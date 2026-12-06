@@ -6031,7 +6031,7 @@ fn solve_presolved(
     // reset zeroed a phase recorded here, so a presolve that spent the whole budget
     // read as 0 ms in `DISCOPT_PROFILE` (measured: nsrand-ipx, 17 s of presolve, no
     // `MilpPresolve` line). Recorded after the search, with the presolve counters.
-    let p = {
+    let mut p = {
         presolve_until(
             &rf,
             1e-9,
@@ -6082,6 +6082,55 @@ fn solve_presolved(
     // presolve moved out; the slack's bounds follow from the row's new range. The engine
     // relies on that layout (aligned slacks): a rebuild with re-oriented slacks alone
     // cost supportcase14 0.7 -> 4.0 s and beavma 0.9 -> 11 s (gap plan §12.35).
+    // `HPresolve::moveCutsToPool`: the carried cut rows (a restart's, input rows from
+    // `RESTART_CUT_ROWS_FROM` on) took part in presolve; what is left of them leaves
+    // the model for the root's cut pool.
+    let cut_from = if !in_sub_mip() && MILP_DEPTH.with(|d| d.get()) == 0 {
+        RESTART_CUT_ROWS_FROM.with(|c| c.take())
+    } else {
+        None
+    };
+    if let Some(from) = cut_from {
+        let mut seeds = Vec::new();
+        let mut keep = Vec::with_capacity(p.keep_rows.len());
+        for r2 in 0..p.keep_rows.len() {
+            let i = p.keep_rows[r2];
+            let is_cut = i >= from && i < m;
+            keep.push(!is_cut);
+            if !is_cut {
+                continue;
+            }
+            let (ri, rv) = &p.form.rows[r2];
+            if ri.is_empty() {
+                continue;
+            }
+            let integral =
+                ri.iter().all(|&q| p.form.is_int[q]) && rv.iter().all(|&v| v == v.round());
+            let inds: Vec<i32> = ri.iter().map(|&q| q as i32).collect();
+            if p.form.up[r2].is_finite() && p.form.up[r2] < INF {
+                seeds.push((inds.clone(), rv.clone(), p.form.up[r2], integral));
+            }
+            if p.form.lo[r2].is_finite() && p.form.lo[r2] > -INF {
+                let neg: Vec<f64> = rv.iter().map(|v| -v).collect();
+                seeds.push((inds, neg, -p.form.lo[r2], integral));
+            }
+        }
+        let mut it = keep.iter();
+        p.form.rows.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.form.lo.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.form.up.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.keep_rows.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.row_shift.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.row_rewritten.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        p.row_scale.retain(|_| *it.next().unwrap());
+        RESTART_POOL_SEED.with(|r| *r.borrow_mut() = Some(seeds));
+    }
     let f = &p.form;
     let k = f.n;
     let m2 = f.rows.len();
@@ -6299,6 +6348,10 @@ fn solve_presolved(
             .map(|(&j, (&s, &o))| (x[j] - o) / s)
             .collect()
     });
+    if !in_sub_mip() && MILP_DEPTH.with(|d| d.get()) == 0 {
+        // A restart's pseudocosts are over this presolve's input columns.
+        highs_env::map_pscost_init(&p.keep_cols);
+    }
     let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
@@ -6398,6 +6451,17 @@ thread_local! {
     /// How many [`search_with_restarts`] calls enclose this one (0: the outermost, which
     /// starts the solve's restart count).
     static RESTART_NEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// HiGHS's `nseparounds` of the last top-level root: the separation rounds its root
+    /// cut loop ran.
+    static TOP_ROOT_SEPA_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The first input row of the next top-level presolve that is a carried cut
+    /// (`OrigRowType::kCut`), set by [`search_with_restarts`].
+    static RESTART_CUT_ROWS_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The carried cuts that survived that presolve, as `vals . y <= rhs` over its
+    /// reduced columns (with integrality), for the next top-level root's cut pool.
+    #[allow(clippy::type_complexity)]
+    static RESTART_POOL_SEED: std::cell::RefCell<Option<Vec<(Vec<i32>, Vec<f64>, f64, bool)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The presolved model's search, with HiGHS's restarts (`DISCOPT_HIGHS_RESTART`,
@@ -6434,6 +6498,7 @@ fn search_with_restarts(
     }
     let csc_keep = csc.clone();
     let t_s = std::time::Instant::now();
+    TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(0));
     let pre = {
         let _g = highs_env::RestartArmGuard::arm(highs_env::RestartArm {
             ns: k,
@@ -6502,6 +6567,20 @@ fn search_with_restarts(
     let mut o3 = clock_from(opts, t_s);
     o3.max_nodes = opts.max_nodes.saturating_sub(pre.nodes);
     o3.objective_cutoff = cutoff_min(opts.objective_cutoff, has_inc.then_some(pre.obj));
+    // `evaluateRootNode` before a root restart: `if (stall != -1) maxSepaRounds =
+    // std::min(maxSepaRounds, nseparounds)`; the cap stays for later restarts (the
+    // options carry it). An in-tree restart (`checkRestart`) leaves it.
+    if req.root {
+        let rounds = TOP_ROOT_SEPA_ROUNDS.with(|r| r.get());
+        if rounds < o3.cut_rounds {
+            o3.cut_rounds = rounds;
+            crate::profile::incr(crate::profile::Ctr::HighsRestartRoundsCapped);
+        }
+    }
+    // `mipsolver.pscostinit`: the restarted search starts from these pseudocosts.
+    highs_env::set_pscost_init(Some(req.pscost.clone()));
+    // `appendCutsToModel` / `moveCutsToPool`: rows `m..` are the carried cuts.
+    RESTART_CUT_ROWS_FROM.with(|c| c.set(Some(m)));
     let mut seed = None;
     RESTART_NEST.with(|d| d.set(d.get() + 1));
     let r = solve_presolved(
@@ -6522,6 +6601,9 @@ fn search_with_restarts(
         // Presolve reduced nothing more (or declined): search the box as it is.
         None => search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3),
     };
+    highs_env::set_pscost_init(None);
+    RESTART_CUT_ROWS_FROM.with(|c| c.set(None));
+    RESTART_POOL_SEED.with(|r| *r.borrow_mut() = None);
     let nest = RESTART_NEST.with(|d| {
         d.set(d.get() - 1);
         d.get()
@@ -7859,6 +7941,15 @@ fn solve_milp_node_search(
         } else {
             None
         };
+    // A restart's carried cuts (`moveCutsToPool`) enter the top-level root's pool.
+    if milp_depth == 0 && !in_sub_mip() {
+        if let Some(seeds) = RESTART_POOL_SEED.with(|r| r.borrow_mut().take()) {
+            if let Some(hs) = highs_sep.as_mut() {
+                let n_in = hs.seed_cuts(&seeds);
+                crate::profile::incr_by(crate::profile::Ctr::HighsRestartCutsPooled, n_in as u64);
+            }
+        }
+    }
     // Bumped whenever the working matrix changes (fold, cut-row deletion): part of the
     // sequential search domain's rebuild key with the size and every bound (§12.31).
     let mut lp_version: u64 = 0;
@@ -8000,6 +8091,9 @@ fn solve_milp_node_search(
                     }
                 }
                 crate::profile::incr(crate::profile::Ctr::RootCutRounds);
+                if milp_depth == 0 && !in_sub_mip() {
+                    TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round + 1));
+                }
                 let root = {
                     let _t = crate::profile::Timer::new(crate::profile::Phase::RootSolve);
                     // Re-optimize from the PREVIOUS round's optimal basis instead of
