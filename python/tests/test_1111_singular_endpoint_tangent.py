@@ -315,17 +315,66 @@ def test_no_divide_by_zero_warning(flag, label, atom, fnp, lo, hi, state):
 # 6. Native-kernel guard
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("state", ["0", "1"])
-def test_native_kernel_declines_zero_touching_sqrt(flag, state):
-    """``mccormick_patch::univariate_rows`` regenerates the tangent at ``t_lo``
-    unconditionally, so at ``t_lo == 0`` it would write ``f'(0) = inf`` and
-    ``intercept = NaN`` into the node LP. The producer must decline that box in
-    both flag states — and must still ADMIT an equivalent box away from zero, or
-    the guard is over-broad."""
-    m0 = _atom_model(dm.sqrt, 0.0, 4.0)
+def test_native_kernel_zero_touching_sqrt(flag, state, monkeypatch):
+    """The #1111 hazard: at ``t_lo == 0`` the ``sqrt`` tangent is vertical, and a
+    kernel that regenerated it would write ``f'(0) = inf`` and ``intercept = NaN``
+    into the node LP. Since #2423 ``mccormick_patch::univariate_rows`` leaves that
+    slot vacuous (the cold build holds it empty), and ``DISCOPT_KERNEL_SQRT_ZERO``
+    (default ON) admits the box:
+
+    * ``DISCOPT_KERNEL_SQRT_ZERO=0``: the ``[0, 4]`` box declines in both
+      ``DISCOPT_SINGULAR_TANGENT`` states (the pre-#2423 guard);
+    * default, ``singular_tangent`` off: admitted, and the kernel's root LP is the
+      cold build's LP (finite, the ``t = 0`` slot vacuous in both);
+    * default, ``singular_tangent`` on: declines, because the build puts the
+      recovered facet in that slot and the kernel does not reproduce it;
+    * the ``[1, 4]`` box is admitted in every state, or the guard is over-broad.
+    """
+    from discopt import _rust
+
+    m0 = _atom_model(dm.sqrt, 0.0, 4.0, obj_coeffs=(0.5, -1.0))
     m1 = _atom_model(dm.sqrt, 1.0, 4.0)
     flag(state)
+    monkeypatch.setenv("DISCOPT_KERNEL_SQRT_ZERO", "0")
     assert build_spatial_kernel_spec(m0) is None, "zero-touching sqrt box must decline"
     assert build_spatial_kernel_spec(m1) is not None, "guard must not reject a regular box"
+    monkeypatch.delenv("DISCOPT_KERNEL_SQRT_ZERO")
+    assert build_spatial_kernel_spec(m1) is not None, "guard must not reject a regular box"
+    spec = build_spatial_kernel_spec(m0)
+    if state == "1":
+        assert spec is None, "re-anchored tangent: the kernel does not reproduce it"
+        return
+    assert spec is not None, "vacuous t = 0 slot is admitted"
+    for k in [k for k in spec if k.startswith("meta_")]:
+        spec.pop(k)
+    res = _rust.solve_spatial_tree_py(
+        **spec, max_nodes=1, run_propagation=False, run_obbt=False, time_limit_s=30.0
+    )
+    rel = build_uniform_relaxation(
+        m0,
+        rlt_lineq=bool(solver_tuning.current().rlt_lineq),
+        rlt_ineq=bool(solver_tuning.current().rlt_ineq),
+        skip_separable_floor=True,
+        skip_convex_lift=True,
+        keep_tangent_shape=True,
+    )
+    lp = rel.model
+    b_ub = np.asarray(lp._b_ub, dtype=float).ravel()
+    assert np.all(np.isfinite(b_ub)) and np.all(np.isfinite(lp._A_ub.data))
+    bnds = np.asarray(lp._bounds, dtype=float)
+    r = linprog(
+        np.asarray(lp._c, dtype=float).ravel(),
+        A_ub=sp.csr_matrix(lp._A_ub),
+        b_ub=b_ub,
+        bounds=list(zip(bnds[:, 0], bnds[:, 1])),
+        method="highs",
+    )
+    assert r.status == 0
+    assert np.isfinite(res["root_bound"]), res["root_bound"]
+    assert res["root_bound"] == pytest.approx(r.fun, abs=1e-6, rel=1e-7)
+    # The relaxation is not tight here (true optimum -0.5 at x = 1), so the bound
+    # comparison sees the tangent rows.
+    assert r.fun < -0.5 - 1e-3
 
 
 # --------------------------------------------------------------------------- #
