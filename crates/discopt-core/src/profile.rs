@@ -1050,6 +1050,21 @@ counters!(
     // Farkas-proof conflicts run inside branching (strong-branching probes and the
     // node evaluated after a commitment), `DISCOPT_HIGHS_BOUND_CONFLICT`.
     HighsMipBranchConflictFarkas,
+    // The top-level HiGHS-design search only (sub-MIPs excluded): its LP iterations
+    // (everything `lp_iters` counts), the strong-branching share, the separation
+    // re-solves' share, and its nodes. HiGHS reports the same split.
+    HighsTopLpIters,
+    HighsTopSbIters,
+    HighsTopSepIters,
+    HighsTopNodes,
+    // Top-level node evaluations whose parent was the previous evaluation (a plunge)
+    // and the others (backtracks, queue picks), with their node-LP iterations.
+    HighsTopEvalPlunge,
+    HighsTopEvalPlungeIters,
+    HighsTopEvalJump,
+    HighsTopEvalJumpIters,
+    // `DISCOPT_HIGHS_NODE_BASIS`: node LPs started from the parent's stored basis.
+    HighsNodeBasisRecovered,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's
     // separation subsystem, and the cut rows they added to the search LP.
     HighsMipSearchSepaRounds,

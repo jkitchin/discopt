@@ -1019,6 +1019,29 @@ fn farkas_proof_row(
     proof_row_from_dual(ctx.csc_rc, m, n, ns, ctx.b_w, ctx.l_w, ctx.u_w, y, None)
 }
 
+/// Stored node bases kept at once (`DISCOPT_HIGHS_NODE_BASIS`); the oldest node ids
+/// go first. HiGHS shares one basis among a node's descendants and frees it with them;
+/// a cap bounds the memory without tracking that.
+const NODE_BASIS_CAP: usize = 4096;
+
+/// `DISCOPT_HIGHS_NODE_BASIS`: HiGHS's node basis storage in the HiGHS-design search
+/// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
+/// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
+/// only (every node LP is still solved to its own optimum). Default OFF until its
+/// panel; `=1` turns it on.
+fn node_basis_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_NODE_BASIS={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// `DISCOPT_HIGHS_BOUND_CONFLICT`: HiGHS's `addBoundExceedingConflict` in the
 /// HiGHS-design search (a node pruned by its LP bound yields a dual proof row for
 /// conflict analysis), plus the conflict calls HiGHS makes inside branching. Default
@@ -1397,6 +1420,14 @@ pub(super) struct HighsEnv<'a, 'b> {
     stall_nodes: usize,
     /// `DISCOPT_MILP_CONFLICT`.
     conf: Option<Conflicts>,
+    /// The id of the node evaluated last (profile split of node-LP iterations).
+    last_eval: Option<u64>,
+    /// `NodeData::nodeBasis` (`DISCOPT_HIGHS_NODE_BASIS`): each evaluated node's
+    /// optimal LP basis and reduced costs, keyed by node id, for its children to start
+    /// from when the search reaches them by a backtrack or a queue pick. Cleared when
+    /// cut rows are deleted (HiGHS drops a stored basis whose row count no longer
+    /// matches); the oldest ids are evicted past [`NODE_BASIS_CAP`].
+    node_bases: std::collections::BTreeMap<u64, (Basis, Option<Vec<f64>>)>,
     /// `DISCOPT_HIGHS_SEARCH_SEPA`: the root's separation subsystem (separators,
     /// clique table, variable bounds and cut pool), carried into the search as HiGHS
     /// carries `mipdata.cutpool` and the `HighsSeparation` separators; node separation
@@ -1802,6 +1833,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         );
         let nl = node_lp(&ctx, start, &fl, &fu);
         self.eval.lp_iters += nl.sol.iters as i64;
+        if !in_sub_mip() {
+            crate::profile::incr_by(crate::profile::Ctr::HighsTopSepIters, nl.sol.iters as u64);
+        }
         self.eval.note_solve(&nl.sol);
         self.resolved_untrusted = true;
         if let NodeLpVerdict::Bound { .. } = nl.verdict {
@@ -1940,6 +1974,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             rc.lp("delete", self.nodes, lp);
         }
         self.cut_rows_deleted += gone.len();
+        self.node_bases.clear();
         self.eval.basis = self
             .eval
             .basis
@@ -2484,10 +2519,54 @@ impl SearchEnv for HighsEnv<'_, '_> {
         });
         let lb_in = node.lower_bound;
         let dual_epoch0 = self.eval.dual_epoch;
+        let iters0 = self.eval.lp_iters;
+        // HiGHS installs a node reached by a backtrack or from the queue with its
+        // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
+        // instead of the basis the LP last ended on, which belongs to another subtree.
+        if node_basis_enabled() && node.ident.parent != self.last_eval {
+            if let Some((b, d)) = node.ident.parent.and_then(|p| self.node_bases.get(&p)) {
+                if b.col_status.len() <= ctx.n_w {
+                    self.eval.basis = Some(super::extend_basis(b.clone(), ctx.n_w));
+                    self.eval.basis_d = d.as_ref().map(|d| {
+                        let mut d = d.clone();
+                        d.resize(ctx.n_w, 0.0);
+                        d
+                    });
+                    crate::profile::incr(crate::profile::Ctr::HighsNodeBasisRecovered);
+                }
+            }
+        }
         let r = self
             .eval
             .evaluate(&ctx, node, parent, &mut self.pc, false, limit);
+        if !in_sub_mip() {
+            // Node-LP iterations split by whether the LP started from this node's
+            // parent's basis (the previous evaluation was the parent: a plunge) or
+            // from an unrelated node's (a backtrack or a queue pick).
+            use crate::profile::{incr, incr_by, Ctr};
+            let it = (self.eval.lp_iters - iters0).max(0) as u64;
+            let plunge = node.ident.parent.is_some() && node.ident.parent == self.last_eval;
+            if plunge {
+                incr(Ctr::HighsTopEvalPlunge);
+                incr_by(Ctr::HighsTopEvalPlungeIters, it);
+            } else {
+                incr(Ctr::HighsTopEvalJump);
+                incr_by(Ctr::HighsTopEvalJumpIters, it);
+            }
+        }
+        self.last_eval = Some(node.ident.id);
         self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
+        if node_basis_enabled() && self.dual_fresh {
+            // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
+            // optimal node LP.
+            if let Some(b) = self.eval.basis.as_ref() {
+                self.node_bases
+                    .insert(node.ident.id, (b.clone(), self.eval.basis_d.clone()));
+                while self.node_bases.len() > NODE_BASIS_CAP {
+                    self.node_bases.pop_first();
+                }
+            }
+        }
         self.last_lp_obj = node.lp_objective;
         match r {
             SearchResult::DomainInfeasible => self.analyse_conflict(),
@@ -2910,6 +2989,9 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.best.as_ref().map(|b| b.1),
         );
         self.eval.lp_iters += lg.pivots as i64;
+        if !in_sub_mip() {
+            crate::profile::incr_by(crate::profile::Ctr::HighsTopSepIters, lg.pivots as u64);
+        }
         if let (Some(rc), Some(xc)) = (self.refp.as_mut(), ref_cur.as_ref()) {
             for c in &lg.new_cuts {
                 rc.cut("node-new", self.nodes, c, xc);
@@ -3194,6 +3276,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             progress: (0.0, 0, 0),
             stall_nodes: 0,
             conf: None,
+            last_eval: None,
+            node_bases: std::collections::BTreeMap::new(),
             hsep: None,
             node_simplex: None,
             avg_root_iters: if lim.root_solves > 0 {
@@ -3776,6 +3860,12 @@ pub(super) fn run<'a>(
         env.node_closed(root_id, NodeFate::Pruned);
     }
     env.fire(MilpCheckpoint::Terminated, None, None, None, None);
+    if !in_sub_mip() {
+        use crate::profile::{incr_by, Ctr};
+        incr_by(Ctr::HighsTopLpIters, env.eval.lp_iters.max(0) as u64);
+        incr_by(Ctr::HighsTopSbIters, env.eval.sb_iters.max(0) as u64);
+        incr_by(Ctr::HighsTopNodes, env.nodes as u64);
+    }
     Some(Outcome {
         best: env.best.clone(),
         bound,
