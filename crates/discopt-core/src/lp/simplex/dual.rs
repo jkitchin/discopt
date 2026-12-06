@@ -487,6 +487,22 @@ pub fn kernel_perturb_first_default() -> bool {
     member_env("DISCOPT_LP_DUAL_PERTURB_FIRST").unwrap_or(on)
 }
 
+/// Whether the native spatial kernel's Devex warm starts seed the rows the start leaves
+/// primal infeasible with their exact steepest-edge norms
+/// (`SimplexOptions::devex_seed_infeasible`, `DISCOPT_KERNEL_DEVEX_SEED`, default
+/// OFF, #2430). Pricing only: verdicts are unchanged, the tree path can differ.
+pub fn kernel_devex_seed_default() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_DEVEX_SEED") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            other => panic!("DISCOPT_KERNEL_DEVEX_SEED={other:?} is not recognized"),
+        },
+    })
+}
+
 /// Whether the native spatial kernel's warm node LPs start dual steepest-edge pricing
 /// from exact weights (#2430). Default: no, they start from Devex (unit) weights;
 /// `DISCOPT_KERNEL_DEVEX_WARM=0` restores the exact start (HiGHS's rule, the general
@@ -3072,6 +3088,13 @@ impl<'a> PreparedDual<'a> {
         if use_dse {
             crate::profile::incr(crate::profile::Ctr::DualDseSolves);
         }
+        if !use_dse && !logical_start && opts.devex_seed_infeasible {
+            // #2430: Devex from unit weights, but the rows this start leaves primal
+            // infeasible -- the first leaving candidates -- priced by their exact
+            // steepest-edge norms (`seed_devex_infeasible_rows`).
+            let seeded = seed_devex_infeasible_rows(&mut lu, m, &basis, &xb, l, u, tol, &mut gamma);
+            crate::profile::incr_by(crate::profile::Ctr::DualDevexSeededRows, seeded as u64);
+        }
         // HiGHS's `choose` strategy (`dse_switch.rs`): DSE until it stops paying for
         // itself, then Devex for the rest of this solve. Fresh state per solve, as
         // `HEkk::initialiseControl` at the start of `HEkk::solve`.
@@ -4413,6 +4436,37 @@ fn exact_dse_weights(
         }
     }
     true
+}
+
+/// Seed Devex weights on the slots `xb` leaves primal infeasible (beyond `tol`) with
+/// their exact dual steepest-edge norms `||e_i^T B^-1||^2`, floored at Devex's 1
+/// (#2430, `SimplexOptions::devex_seed_infeasible`); other slots keep their weight.
+/// One BTRAN per infeasible row instead of `m`: those rows are the first leaving
+/// candidates, and an ill-conditioned one priced at weight 1 is picked first.
+/// Returns the number of rows seeded; a failed solve leaves that row's weight.
+#[allow(clippy::too_many_arguments)]
+fn seed_devex_infeasible_rows(
+    lu: &mut FeralLU,
+    m: usize,
+    basis: &[usize],
+    xb: &[f64],
+    l: &[f64],
+    u: &[f64],
+    tol: f64,
+    gamma: &mut [f64],
+) -> usize {
+    let mut out: Vec<(usize, f64)> = Vec::new();
+    let mut seeded = 0usize;
+    for i in 0..m {
+        let j = basis[i];
+        if (xb[i] < l[j] - tol || xb[i] > u[j] + tol)
+            && lu.btran_sparse(m, &[(i, 1.0)], &mut out).is_ok()
+        {
+            gamma[i] = out.iter().map(|&(_, v)| v * v).sum::<f64>().max(1.0);
+            seeded += 1;
+        }
+    }
+    seeded
 }
 
 fn recompute_reduced_costs(
@@ -7942,6 +7996,57 @@ mod tests {
             }
         }
         assert!(checked > 300, "only {checked} weights checked");
+    }
+
+    /// #2430: `seed_devex_infeasible_rows` gives each primal-infeasible slot its exact
+    /// steepest-edge norm (floored at Devex's 1) and leaves every other slot alone.
+    #[test]
+    fn devex_seed_prices_exactly_the_infeasible_rows_2430() {
+        let (mut seeded_total, mut kept_total) = (0usize, 0usize);
+        for p in slack_basis_lps(20) {
+            let (m, k) = (p.m, p.n - p.m);
+            let mut basis: Vec<usize> = (k..p.n).collect();
+            for j in 0..k.min(m) {
+                let mut trial = basis.clone();
+                trial[j] = j;
+                if dense_solve_t(&p.sp, &trial, m, 0).is_some() {
+                    basis = trial;
+                }
+            }
+            let mut lu = node_feral_lu();
+            lu.factorize_basis(m, &p.sp, &basis).expect("factorize");
+            // Every column boxed in [0, 1]; basic values alternate inside / outside.
+            let (l, u) = (vec![0.0; p.n], vec![1.0; p.n]);
+            let xb: Vec<f64> = (0..m)
+                .map(|i| match i % 3 {
+                    0 => 0.5,
+                    1 => -0.25,
+                    _ => 1.75,
+                })
+                .collect();
+            let mut gamma = vec![7.0; m];
+            let seeded =
+                seed_devex_infeasible_rows(&mut lu, m, &basis, &xb, &l, &u, 1e-9, &mut gamma);
+            assert_eq!(seeded, (0..m).filter(|i| i % 3 != 0).count());
+            for (i, &g) in gamma.iter().enumerate() {
+                if i % 3 == 0 {
+                    assert_eq!(g, 7.0, "feasible slot {i} was touched");
+                    kept_total += 1;
+                } else {
+                    let y = dense_solve_t(&p.sp, &basis, m, i).expect("nonsingular");
+                    let want = y.iter().map(|v| v * v).sum::<f64>().max(1.0);
+                    assert!(
+                        (g - want).abs() <= 1e-9 * (1.0 + want),
+                        "slot {i}: {g} vs {want}"
+                    );
+                    seeded_total += 1;
+                }
+            }
+        }
+        assert!(
+            seeded_total > 100 && kept_total > 50,
+            "{seeded_total} / {kept_total}"
+        );
     }
 
     /// Solve `Bᵀ y = e_r` densely by Gaussian elimination with partial pivoting, `B`

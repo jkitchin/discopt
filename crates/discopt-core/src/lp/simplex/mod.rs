@@ -275,6 +275,10 @@ pub struct SimplexOptions {
     /// solve, as HiGHS does, instead of after a degenerate run of `PERTURB_ARM_RUN`
     /// pivots. Default from `DISCOPT_LP_DUAL_PERTURB_FIRST` (OFF).
     pub dual_perturb_first: bool,
+    /// A Devex warm start (no exact DSE weights) seeds the rows it leaves primal
+    /// infeasible with their exact steepest-edge norms (#2430). Default OFF; the
+    /// native kernel sets it from [`dual::kernel_devex_seed_default`].
+    pub devex_seed_infeasible: bool,
     /// Let the #1953 sub-tolerance check certify a vertex through the cheap rigorous
     /// rungs of the node-bound ladder (implied slack bounds, open-column dual
     /// repair) before handing it to a primal repair. Default from
@@ -393,6 +397,7 @@ impl Default for SimplexOptions {
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),
             dual_perturb_first: dual::perturb_first_default(),
+            devex_seed_infeasible: false,
             subtol_ladder: dual::subtol_ladder_default(),
             cold_dual_start: false,
             warm_flip_boxed: dual::warm_flip_boxed_default(),
