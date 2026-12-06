@@ -17407,3 +17407,55 @@ not the cause: given the phase's point, the batched search certifies and the
 HiGHS-design search does not. The row's loss is the HiGHS-design search on this
 master, the same node-efficiency gap as §124.1's fo7_ar25_1 table (HiGHS 7,444 nodes,
 discopt's HiGHS-design search 22,635), which is where the work goes next.
+
+### 124.4 Where the HiGHS-design search loses to HiGHS on the fo7_ar25_1 master (2026-12-06)
+
+Setup: the route's first master for `fo7_ar25_1` (283 rows, 112 columns, 42 general
+integers in [0, 100]), its optimum given up front, one thread, HiGHS 1.16.1 through
+the unmodified `highspy` wheel (presolve off, heuristics effort 0), discopt through
+`solve_milp` with a `debug` hook reading `nodes` and `bound`. HiGHS was not patched:
+its curve comes from `cbMipInterrupt`, its root cuts from `cbMipGetCutPool`.
+
+**1. `solve_milp` is two searches.** The #1066 escalation runs a 5,000-node probe on
+the legacy cut budget (16 cuts, 1 round; root bound 0.524), then restarts on the
+strong budget. The "22,635 nodes" in §124.1 is 5,000 + 17,635, and the reported bound
+"dropping" from 17.37 to 15.94 at node 5,000 is that restart, not a falling bound. The
+strong tree alone: root 10.21, 17,636 nodes. With 50 rounds the root loop stalls on its
+own at 12.56 (200 rounds and c-MIR on top give the same 12.56): 10,764 nodes.
+
+**2. Root separation: 12.56 against HiGHS's 14.86.** HiGHS's 78 root cuts, added to
+the plain LP relaxation, reproduce its 14.8628 exactly (LP 0.0). Ours give 12.56, ours
+plus HiGHS's give 14.86, and 18 of HiGHS's cuts cut off our final root point (several
+of them two-variable cuts `a*c + b*y <= 0` between a free continuous column and an
+integer, from big-M disjunction rows). By integer box (the rows imply every integer is
+below 2: LP maxima 1.24 to 1.93; single-row propagation gives [0, 2]):
+
+| integer box | HiGHS root | discopt root | discopt root, `DISCOPT_HIGHS_SEPA_VBOUNDS=0` |
+|---|---|---|---|
+| [0, 100] (as given) | 14.8628 | 12.56 | |
+| [0, 2] | 14.8628 | 13.58 | 13.58 |
+| [0, 1] | 14.8628 | 14.81 | 13.56 |
+
+HiGHS's root does not depend on the box, nor on having an incumbent (14.8628 with no
+start). Ours does, through our variable-bound substitution, which (like HiGHS's
+`addVUB` callers) accepts only binary partners: at [0, 1] it lifts our root to 14.81, at
+[0, 2] it does not fire. With it off, our root is 13.56 to 13.58 in every box. So the
+base separation gap is 13.58 against 14.86 (about 1.3), and at [0, 100] a further 1.0
+because our root separates before the box reaches [0, 2]. Our cut generator is
+bit-exact against HiGHS on recorded inputs (`replay.rs`), so the gap is in what reaches
+it: the aggregations, the LP points, or the root loop's rounds.
+
+**3. The tree, at the same root.** On the [0, 1] box (roots 14.81 vs 14.86) HiGHS
+certifies in 5,058 nodes and discopt in 14,296. Both curves are flat to ~2,000 nodes
+(14.91 vs 14.92 at 2,000; 15.09 vs 15.28 at 3,000); then HiGHS's bound jumps (17.97 at
+4,000, 19.95 at 5,000) and ours creeps (16.05 at 5,000, 20.62 at 12,500). Node counts
+on this one master are chaotic under any perturbation, HiGHS's included (7,444 at
+[0, 100], 12,401 at [0, 2], 5,058 at [0, 1]); ablating our components moves ours from
+12,398 to 26,820 in both directions (conflict analysis off is the clear loss, 26,820).
+HiGHS option ablations: no single component explains a 3x (node separation off 9,536,
+`mip_pscost_minreliable=0` 6,486, symmetry/restart off 7,444).
+
+**What this does not settle.** Localising the base separation gap further needs the
+per-round inputs of HiGHS's separators (LP point, basis, aggregations), and the
+tree-phase gap needs HiGHS's per-node decisions. Neither is exposed by HiGHS's public
+API; the repo's replay harness (`highs_cutgen/replay*.rs`) consumes exactly such dumps.
