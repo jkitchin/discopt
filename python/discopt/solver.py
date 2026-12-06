@@ -2393,9 +2393,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
     kernel reported an incumbent that ``warm_start.check_feasibility`` rejects at its
     default ``tol=1e-4``. Each lifted row's residual also composes through the aux
     definitions into the source row, so a point can sit inside tolerance on every
-    lifted row and outside it on the source. The returned objective stays the lift's
-    (the kernel's own objective, in the same units), so callers that compare it with
-    the kernel's value are unchanged.
+    lifted row and outside it on the source. The returned objective is the lift's (the
+    kernel's own objective, in the same units), or the source's at the same point when
+    that is worse in the objective's sense (#2430): the solve publishes the source
+    value, so a seed or incumbent below it lets the kernel close a gap the published
+    pair does not.
 
     Soundness (#764 Task 1): this gates whether a value may seed the native kernel's
     incumbent cutoff. An unverified seed would poison every downstream certificate.
@@ -2417,10 +2419,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
             "native verification declined (seed, priced point or final incumbent): %s", res.reason
         )
         return False, None
+    obj = res.objective
     if source is not None:
         src_model, src_nvars = source
         x_src = np.asarray(x_flat, dtype=np.float64)[: int(src_nvars)]
-        src_res = verify_point(src_model, x_src)
+        src_res = verify_point(src_model, x_src, with_objective=True)
         if not src_res.ok:
             logger.debug(
                 "native verification declined: point verifies on the factorable lift "
@@ -2428,7 +2431,21 @@ def _native_kernel_verify_point(model, x_flat, source=None):
                 src_res.reason,
             )
             return False, None
-    return True, res.objective
+        # #2430: the lift's objective reads the aux columns, which satisfy their
+        # definitions only to tolerance, so it can sit below the source objective the
+        # solve reports for this same point (measured 1.6e-8 on the #1656 least
+        # squares, where the kernel then closed its gap by 7e-10 against the lift's
+        # value and the published pair missed rel 1e-4). Return the worse of the two
+        # in the objective's sense: both are values of a verified feasible point, so
+        # either is a sound cutoff, and this one is never better than what is
+        # published.
+        if obj is not None and src_res.objective is not None:
+            from discopt.modeling.core import objective_sense_sign
+
+            sg = objective_sense_sign(model)
+            if sg * float(src_res.objective) > sg * float(obj):
+                obj = src_res.objective
+    return True, obj
 
 
 #: Wall-clock cap on the one local re-solve :func:`_native_kernel_repair_point` makes.

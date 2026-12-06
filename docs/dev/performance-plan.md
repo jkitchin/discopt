@@ -17493,3 +17493,49 @@ Tuning the size would mask it (CLAUDE.md section 3).
 **Status.** The gate stays OFF (audit row). It graduates when the numerical trouble
 on the perturbed path is root-caused and fixed and a panel then passes. That is the
 next item, together with the per-pivot cost above.
+
+## 127. #2430: kernel node bounds abstained on rounding noise; the MILP driver's open-column repair graduated (2026-12-06)
+
+Found while following section 126's cold phase-1 work to its callers. On orth_d3m6_pl
+(30 s) the node LP is dominated by cold two-phase primal solves even with
+perturb-first off: 543 phase-1 pivots per node. Their source is
+`DISCOPT_NODE_LP_DUAL_RETRY`, the cold re-solve of a warm node LP whose certified
+bound trails its objective. It fired on 280 of 618 nodes, and 274 of those were not
+weak bounds but **no bound**: the warm solve ended `Optimal` and Neumaier-Shcherbina
+returned `-inf`. The cold re-solve recovered a finite bound on 116 of them, at 266k
+phase-1 pivots in all.
+
+**Mechanism.** NS abstains as soon as the enclosure of an open column's reduced cost
+reaches the open side. A basic `<=` slack (or a one-sided lifted column) has reduced
+cost zero only up to the rounding in `y`, so an ordinary optimal node LP certifies
+nothing. The MILP driver met the same defect and repairs `y` before giving up
+(#1953: zero the multiplier of a logical column on the wrong side, then scale `y`;
+`refine::scaled_dual_for_open_columns_csc`). The kernel's `node_safe_bound` never got
+that step.
+
+**Entry experiment** (scratch build, orth_d3m6_pl, 30 s): 505 node LPs abstained, the
+repair recovered all 505, the cold retries stopped, and the tree did 1,379 nodes to a
+bound of 0.061 against 618 nodes and 0.021. orth_d3m6 and orth_d4m6_pl rarely abstain
+and are unchanged (60 s: 0 / 0 and 0.156 / 0.156; SCIP 10 reaches 0.158 on
+orth_d4m6_pl in 60 s).
+
+**Built** as `DISCOPT_KERNEL_NS_REPAIR` (`spatial_kernel::ns_bound_with_repair`,
+counter `NodeLpNsRepair`): NS from `y`, then from the repaired `y`. Sound for any `y`.
+Unit test `ns_repair_recovers_an_abstaining_bound_2430`: a basic slack carrying 1e-17
+of noise on its open side makes NS abstain; the repair recovers a bound within 1e-9 of
+the optimum and never above it; a clean dual is bit-identical either way.
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep, 931 s): 0 problem instances,
+114 -> 114 certified, 248 feasibility checks, SGM wall (+1 s) 0.994. orth_d3m6_pl
+0.0211 -> 0.0651 (599 -> 1,488 nodes). Every other changed row is within spread
+(contvar never reaches the kernel tree; both arms give 180,802 in four reruns).
+**Graduated default ON**; `DISCOPT_KERNEL_NS_REPAIR=0` opts out.
+
+**Section 126 revisited.** Its perturb-first "reproducible" orth_d4m6_pl loss (1,025
+nodes, 0.109, three runs) moved to 1,540 nodes and 0.120 under scratch
+instrumentation that only added timing overhead, so it is one path of a
+timing-sensitive tree. Over five time limits (26-34 s) the medians are: orth_d4m6_pl
+0.1218 OFF vs 0.1155 ON (ranges overlap); orth_d3m6_pl 0.0212 vs 0.0218 (ON with half
+the nodes). The perturb-first gate stays OFF on that evidence, and its numerical-trouble
+counts stand. A re-measurement on top of this repair is owed: section 126's
+orth_d3m6_pl per-node cost was largely the cold retries this section removes.

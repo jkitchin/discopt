@@ -886,7 +886,7 @@ pub(crate) fn node_lp_dual_retry_enabled() -> bool {
 /// `DISCOPT_KERNEL_NS_REPAIR` (#2430): when a node LP's Neumaier-Shcherbina bound
 /// abstains, retry it from the open-column dual repair
 /// (`refine::scaled_dual_for_open_columns_csc`), as the MILP driver's node bound has
-/// since #1953. Default OFF while its panel is pending; `1` turns it on.
+/// since #1953. Default ON (graduated on its panel, #2430); `0` opts out.
 ///
 /// NS abstains as soon as the enclosure of an open column's reduced cost reaches the
 /// open side. A basic `<=` slack, or a lifted column with an open side, has reduced
@@ -897,14 +897,18 @@ pub(crate) fn node_lp_dual_retry_enabled() -> bool {
 /// phase-1 pivots, 116 recovered), and the tree did 618 nodes to a bound of 0.021
 /// against 1,379 nodes and 0.061 with it.
 ///
+/// Panel (134 in-repo instances, 30 s, OFF vs ON): 0 problem instances, 114 -> 114
+/// certified, SGM wall 0.994; orth_d3m6_pl 0.021 -> 0.065 (599 -> 1,488 nodes), the
+/// other changed rows within run-to-run spread (performance-plan section 127).
+///
 /// Sound: NS is a valid bound for every `y`, and the repair only changes `y`.
 pub(crate) fn kernel_ns_repair_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_NS_REPAIR") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
-            "" | "0" => false,
-            "1" => true,
+            "" | "1" => true,
+            "0" => false,
             other => panic!("DISCOPT_KERNEL_NS_REPAIR={other:?} is not recognized (0|1)"),
         },
     })
