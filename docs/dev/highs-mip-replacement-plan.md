@@ -2588,3 +2588,16 @@ when every weight equals the right-hand side). Departures: weight ties keep row 
 Tests: 6,000 models keep the integer solution set at 338k points (1,872 rows normalised,
 14,123 fixings) and 3,252 presolve optima; dropping the pair check, and the equation's
 equal-weights check, each fail. Still owed: its §5 panel.
+
+**Nearly-parallel rows** (`DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD`, default OFF): the
+case of HiGHS 1.16's `detectParallelRowsAndCols` that the parallel-rows rule here
+lacked. Two rows parallel on their non-singleton columns, one an equation, at least
+one with singleton columns: the equation times the ratio is subtracted from the other
+row (`equalityRowAddition`), which keeps only singletons and so becomes a singleton
+row, a doubleton equation or a row of singletons for the rules that follow. HiGHS's
+singleton-count conditions are kept. Departures: HiGHS drops a common coefficient
+within `1e-9` absolute of parallel; here the closeness test is the parallel-rows one
+and any remaining difference widens the sides by its reach (or stays as an entry on an
+unbounded column); each row takes part in one addition per call. Tests: 1.1M integer
+points keep the solution set (1,643 additions), 2,416 presolve optima; two mutations
+fail. Still owed: its §5 panel.

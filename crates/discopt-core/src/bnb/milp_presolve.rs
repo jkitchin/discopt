@@ -105,6 +105,9 @@ pub struct PresolveStats {
     pub dual_fixed: usize,
     /// Parallel rows merged.
     pub parallel_rows: usize,
+    /// Near-parallel rows (parallel but for singleton columns) where an equation was
+    /// added to the other row (HiGHS `equalityRowAddition` in `detectParallelRowsAndCols`).
+    pub parallel_eq_added: usize,
     /// Doubleton equations substituted out.
     pub doubleton_eqs: usize,
     /// Implied-free columns aggregated out of equality rows.
@@ -853,6 +856,7 @@ struct Work {
     lifting_for_probing: i8,
     /// Run [`Work::normalise_clique_rows`] at the first probing call.
     normalise_clique_rows_on: bool,
+    parallel_eq_add_on: bool,
     /// HiGHS `cliquesExtracted`: a probing call has run.
     probing_called: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
@@ -928,6 +932,7 @@ impl Work {
             var_bound_agg_on: false,
             lifting_for_probing: -1,
             normalise_clique_rows_on: false,
+            parallel_eq_add_on: false,
             probing_called: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
@@ -5558,6 +5563,190 @@ impl Work {
                 seen.insert(key, r);
             }
         }
+        if self.parallel_eq_add_on && !self.out_of_time() && self.near_parallel_eq_addition() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// HiGHS 1.16 `detectParallelRowsAndCols`'s nearly-parallel case
+    /// (`HPresolveParallelRowsAndCols.cpp`, `equalityRowAddition`): two rows parallel on
+    /// their columns that are not singletons, one of them an equation and at least one
+    /// holding singleton columns. The equation, times the ratio, is subtracted from the
+    /// other row, which keeps only the singletons (its own and the equation's), so it
+    /// becomes a singleton row, a doubleton equation or a row of singletons for the rules
+    /// that follow. HiGHS's conditions: if either row has more than one singleton, the
+    /// row with none must be an equation; else, if their singleton counts differ, one
+    /// must be an equation; two inequalities with one singleton each are left (HiGHS's
+    /// own `todo`). The row of `i` (the later row) is the one added when it is an
+    /// equation, as in HiGHS. Adding a multiple of an equation keeps the feasible set.
+    ///
+    /// Departures, recorded: HiGHS accepts a common coefficient within `1e-9`
+    /// (absolute) of parallel and drops the difference; here the test is the
+    /// parallel-rows one (`1e-12`, relative with a floor of 1) and a nonzero difference
+    /// `d_j` either widens the sides by its reach `|d_j| max(|l_j|, |u_j|)` (bounded
+    /// column) or stays as an entry (unbounded), so nothing is lost. Each row takes
+    /// part in at most one addition per call (singleton counts are taken at the start;
+    /// the next pass sees the new rows). The rewritten row is a new row with the old
+    /// one removed.
+    fn near_parallel_eq_addition(&mut self) -> bool {
+        let nrows = self.rows.len();
+        let mut cnt = vec![0usize; self.n];
+        for r in 0..nrows {
+            if self.row_alive[r] {
+                for &j in &self.rows[r].0 {
+                    cnt[j] += 1;
+                }
+            }
+        }
+        let single = |w: &Work, j: usize| cnt[j] == 1 && w.col_alive[j] && w.l[j] != w.u[j];
+        let mut used = vec![false; nrows];
+        let mut seen: HashMap<Vec<(usize, i64)>, Vec<usize>> = HashMap::new();
+        let mut changed = false;
+        for i in 0..nrows {
+            if !self.row_alive[i] || self.rows[i].0.len() < 2 {
+                continue;
+            }
+            let mut core: Vec<(usize, f64)> = Vec::new();
+            let mut ns_i = 0usize;
+            for (&j, &a) in self.rows[i].0.iter().zip(&self.rows[i].1) {
+                if single(self, j) {
+                    ns_i += 1;
+                } else {
+                    core.push((j, a));
+                }
+            }
+            if core.is_empty() {
+                continue;
+            }
+            core.sort_by_key(|e| e.0);
+            let s0 = core[0].1;
+            let key: Vec<(usize, i64)> = core
+                .iter()
+                .map(|&(j, a)| (j, ((a / s0) * 1e9).round() as i64))
+                .collect();
+            let eq = |w: &Work, r: usize| w.lo[r] == w.up[r] && w.lo[r].abs() < INF;
+            let cands = seen.get(&key).cloned().unwrap_or_default();
+            let mut done = false;
+            for c in cands {
+                if used[c] || !self.row_alive[c] {
+                    continue;
+                }
+                let mut core_c: Vec<(usize, f64)> = Vec::new();
+                let mut ns_c = 0usize;
+                for (&j, &a) in self.rows[c].0.iter().zip(&self.rows[c].1) {
+                    if single(self, j) {
+                        ns_c += 1;
+                    } else {
+                        core_c.push((j, a));
+                    }
+                }
+                if ns_i == 0 && ns_c == 0 {
+                    continue; // exactly parallel: the parallel-rows rule's case
+                }
+                if ns_i > 1 || ns_c > 1 {
+                    if !((ns_i == 0 && eq(self, i)) || (ns_c == 0 && eq(self, c))) {
+                        continue;
+                    }
+                } else if ns_i != ns_c {
+                    if !eq(self, i) && !eq(self, c) {
+                        continue;
+                    }
+                } else {
+                    continue; // one singleton each: HiGHS's `todo`
+                }
+                core_c.sort_by_key(|e| e.0);
+                if core_c.len() != core.len() {
+                    continue;
+                }
+                // a_c = lam a_i on the core.
+                let lam = core_c[0].1 / core[0].1;
+                let close = core.iter().zip(&core_c).all(|(&(j0, a0), &(j1, a1))| {
+                    j0 == j1 && (a1 - lam * a0).abs() <= 1e-12 * a1.abs().max(1.0)
+                });
+                if !close {
+                    continue;
+                }
+                // stay: the equation added; rem: the row it is added to, as rem - s stay.
+                let (stay, rem, s) = if eq(self, i) {
+                    (i, c, lam)
+                } else {
+                    (c, i, 1.0 / lam)
+                };
+                let rhs = self.lo[stay];
+                let stay_core: HashMap<usize, f64> = if stay == i {
+                    core.iter().copied().collect()
+                } else {
+                    core_c.iter().copied().collect()
+                };
+                let (mut nri, mut nrv) = (Vec::new(), Vec::new());
+                let mut delta = 0.0f64;
+                for (&j, &a) in self.rows[rem].0.iter().zip(&self.rows[rem].1) {
+                    match stay_core.get(&j) {
+                        None => {
+                            nri.push(j);
+                            nrv.push(a);
+                        }
+                        Some(&b) => {
+                            let d = a - s * b;
+                            if d == 0.0 {
+                                continue;
+                            }
+                            let reach = self.l[j].abs().max(self.u[j].abs());
+                            if reach.is_finite() && reach < INF {
+                                delta += d.abs() * reach;
+                            } else {
+                                nri.push(j);
+                                nrv.push(d);
+                            }
+                        }
+                    }
+                }
+                for (&j, &b) in self.rows[stay].0.iter().zip(&self.rows[stay].1) {
+                    if !stay_core.contains_key(&j) {
+                        nri.push(j);
+                        nrv.push(-s * b);
+                    }
+                }
+                let delta = if delta > 0.0 {
+                    delta * (1.0 + 1e-12) + f64::MIN_POSITIVE
+                } else {
+                    0.0
+                };
+                let nlo = if self.lo[rem] > -INF {
+                    self.lo[rem] - s * rhs - delta
+                } else {
+                    -INF
+                };
+                let nup = if self.up[rem] < INF {
+                    self.up[rem] - s * rhs + delta
+                } else {
+                    INF
+                };
+                self.row_alive[rem] = false;
+                self.push_row(nri, nrv, nlo, nup);
+                used[stay] = true;
+                used[rem] = true;
+                self.stats.parallel_eq_added += 1;
+                changed = true;
+                done = true;
+                break;
+            }
+            if !done {
+                seen.entry(key).or_default().push(i);
+            }
+        }
+        if changed {
+            for k in 0..self.n {
+                if self.impl_l[k].1 != usize::MAX && !self.row_alive[self.impl_l[k].1] {
+                    self.impl_l[k] = (-INF, usize::MAX);
+                }
+                if self.impl_u[k].1 != usize::MAX && !self.row_alive[self.impl_u[k].1] {
+                    self.impl_u[k] = (INF, usize::MAX);
+                }
+            }
+            self.epoch += 1;
+        }
         changed
     }
 }
@@ -5685,6 +5874,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD`.
+    pub(crate) static PARALLEL_EQ_ADD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS`.
     pub(crate) static NORMALISE_CLIQUE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING`.
@@ -5755,6 +5946,22 @@ fn presolve_fm_enabled() -> bool {
 /// `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS` (default OFF, pending a panel): HiGHS
 /// 1.16's `normaliseCliqueRows` ([`Work::normalise_clique_rows`]) at the first probing
 /// call, as HiGHS's `prepareProbing` runs it (on for a MIP).
+/// `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD` (default OFF): HiGHS 1.16's nearly-parallel
+/// rows case ([`Work::near_parallel_eq_addition`]), which HiGHS runs by default inside
+/// `detectParallelRowsAndCols`. Open: its section 5 panel.
+fn presolve_parallel_eq_add_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => {
+                panic!("DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD={other:?}: expected 0 or 1")
+            }
+        },
+    }
+}
+
 fn presolve_normalise_clique_rows_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS") {
         Err(_) => false,
@@ -5881,6 +6088,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.parallel_eq_add_on = PARALLEL_EQ_ADD_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_parallel_eq_add_enabled);
     w.normalise_clique_rows_on = NORMALISE_CLIQUE_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_normalise_clique_rows_enabled);
@@ -7925,6 +8135,145 @@ mod tests {
     /// [`Work::normalise_clique_rows`] alone must keep the set of integer points of the
     /// box exactly (enumerated), and the whole presolve with it on must keep the optimum
     /// and return a feasible postsolved point. `XSEED` reseeds.
+    #[test]
+    fn near_parallel_eq_addition_keeps_the_solution_set() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(91));
+        let (mut points, mut added, mut checked, mut perturbed) = (0usize, 0, 0, 0);
+        for _ in 0..5000 {
+            let k = r.int(2, 3) as usize;
+            let (si, sc) = (r.int(0, 3) as usize, r.int(0, 2) as usize);
+            let n = k + si + sc;
+            let mut l = vec![0.0; n];
+            let mut u = vec![0.0; n];
+            for j in 0..n {
+                l[j] = r.int(-1, 0) as f64;
+                u[j] = l[j] + r.int(1, 2) as f64;
+            }
+            let c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let a: Vec<f64> = (0..k)
+                .map(|_| {
+                    let v = r.int(1, 4) as f64 * 0.5;
+                    if r.int(0, 2) == 0 {
+                        -v
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let lam = [2.0, -1.0, 1.5, -0.5, 1.0][r.int(0, 4) as usize];
+            let (mut ri0, mut rv0): (Vec<usize>, Vec<f64>) = ((0..k).collect(), a.clone());
+            for t in 0..si {
+                ri0.push(k + t);
+                rv0.push(r.int(1, 3) as f64 * if r.int(0, 1) == 0 { 1.0 } else { -1.0 });
+            }
+            let (mut ri1, mut rv1): (Vec<usize>, Vec<f64>) =
+                ((0..k).collect(), a.iter().map(|&v| lam * v).collect());
+            if r.int(0, 4) == 0 {
+                rv1[0] += 4e-13;
+                perturbed += 1;
+            }
+            for t in 0..sc {
+                ri1.push(k + si + t);
+                rv1.push(r.int(1, 3) as f64 * if r.int(0, 1) == 0 { 1.0 } else { -1.0 });
+            }
+            let side = |r: &mut Lcg, eq: bool| -> (f64, f64) {
+                let b = r.int(-2, 2) as f64 * 0.5;
+                if eq {
+                    (b, b)
+                } else {
+                    match r.int(0, 2) {
+                        0 => (-INF, b),
+                        1 => (b, INF),
+                        _ => (b - r.int(1, 3) as f64 * 0.5, b),
+                    }
+                }
+            };
+            let which = r.int(0, 2);
+            let (lo0, up0) = side(&mut r, which != 1);
+            let (lo1, up1) = side(&mut r, which != 0);
+            let mut rows = vec![(ri0, rv0), (ri1, rv1)];
+            let (mut lo, mut up) = (vec![lo0, lo1], vec![up0, up1]);
+            if r.int(0, 1) == 0 {
+                rows.swap(0, 1);
+                lo.swap(0, 1);
+                up.swap(0, 1);
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int: vec![true; n],
+            };
+            let mut w = Work::new(&f, 1e-9);
+            w.near_parallel_eq_addition();
+            added += w.stats.parallel_eq_added;
+            let mut x = f.l.clone();
+            loop {
+                points += 1;
+                let orig = row_form_feasible(&f, &x, 1e-9);
+                let red = (0..w.rows.len()).filter(|&q| w.row_alive[q]).all(|q| {
+                    let (ri, rv) = &w.rows[q];
+                    let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                    v >= w.lo[q] - 1e-9 && v <= w.up[q] + 1e-9
+                });
+                assert_eq!(orig, red, "solution set differs at {x:?} for {f:?}");
+                let mut j = 0;
+                while j < n && x[j] >= f.u[j] {
+                    x[j] = f.l[j];
+                    j += 1;
+                }
+                if j == n {
+                    break;
+                }
+                x[j] += 1.0;
+            }
+            let want = brute_min(&f);
+            PARALLEL_EQ_ADD_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, false, false, false);
+            PARALLEL_EQ_ADD_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            match (
+                want,
+                brute_min(&p.form).map(|(v, x)| (v, p.postsolve(&x, f.n))),
+            ) {
+                (None, None) => {}
+                (Some((wv, _)), Some((gv, x))) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                    assert!(
+                        row_form_feasible(&f, &x, 1e-7),
+                        "postsolved {x:?} infeasible for {f:?}"
+                    );
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "near-parallel eq addition: points {points} added {added} perturbed {perturbed} \
+             optima checked {checked}"
+        );
+        assert!(added > 1500, "the rule fired too rarely: {added}");
+        assert!(points > 100_000, "too few points checked: {points}");
+        assert!(checked > 1500, "too few presolve optima checked: {checked}");
+    }
+
     #[test]
     fn normalise_clique_rows_keeps_the_solution_set() {
         let mut r = Lcg(std::env::var("XSEED")
