@@ -1085,6 +1085,11 @@ def test_tda_nvs09_root_bound_tightens(monkeypatch):
     if not nl.exists():
         pytest.skip("nvs09.nl not vendored")
     oracle = -43.1343369200
+    # #2436: one of nvs09's trivial points (a box corner) IS the optimum. Seeded with
+    # it the kernel certifies at node 1 in both arms, and the incumbent cutoff closes
+    # the reported root bound to the optimum (OFF -58.02 -> -43.13), so the bound no
+    # longer measures the relaxation this test is about.
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
 
     monkeypatch.setenv("DISCOPT_LIFT_LOOSE_PRODUCTS", "1")
     with warnings.catch_warnings():
