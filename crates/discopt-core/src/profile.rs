@@ -581,6 +581,15 @@ counters!(
     MilpPresolveRewrittenRowKept,
     MilpPresolveColsRemoved,
     MilpPresolveRowsRemoved,
+    // Sizes into and out of the top-level pure-MILP presolve (structural columns, rows,
+    // nonzeros), to compare its reductions with HiGHS's presolve on the same instance.
+    MilpPresolveTopRuns,
+    MilpPresolveColsIn,
+    MilpPresolveColsOut,
+    MilpPresolveRowsIn,
+    MilpPresolveRowsOut,
+    MilpPresolveNnzIn,
+    MilpPresolveNnzOut,
     // Binaries presolve probing probed (`DISCOPT_MILP_PRESOLVE_PROBING`).
     MilpPresolveProbed,
     // Dual fixings and two-probe conclusions of dual-fix probing in presolve.

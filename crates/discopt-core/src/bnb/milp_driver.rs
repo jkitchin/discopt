@@ -5886,6 +5886,7 @@ fn solve_presolved(
         u: u[..ns].iter().map(|&v| fin(v)).collect(),
         is_int,
     };
+    let nnz_in: usize = rf.rows.iter().map(|r| r.0.len()).sum();
     let presolve_t0 = std::time::Instant::now();
     // Not an RAII `Timer`: the search below starts with `profile::begin_solve`, whose
     // reset zeroed a phase recorded here, so a presolve that spent the whole budget
@@ -6189,6 +6190,20 @@ fn solve_presolved(
         crate::profile::Ctr::MilpPresolveRowsRemoved,
         m.saturating_sub(p.form.rows.len()) as u64,
     );
+    // Sizes of the top-level presolve only (sub-MIP heuristics presolve again).
+    if !in_sub_mip() {
+        use crate::profile::{incr_by, Ctr};
+        crate::profile::incr(Ctr::MilpPresolveTopRuns);
+        incr_by(Ctr::MilpPresolveColsIn, ns as u64);
+        incr_by(Ctr::MilpPresolveColsOut, p.keep_cols.len() as u64);
+        incr_by(Ctr::MilpPresolveRowsIn, m as u64);
+        incr_by(Ctr::MilpPresolveRowsOut, p.form.rows.len() as u64);
+        incr_by(Ctr::MilpPresolveNnzIn, nnz_in as u64);
+        incr_by(
+            Ctr::MilpPresolveNnzOut,
+            p.form.rows.iter().map(|r| r.0.len()).sum::<usize>() as u64,
+        );
+    }
     // The reduced problem's verdict is not a certificate for the original: an
     // unbounded one may be a relaxation that dropped implied bounds (aggregator), and
     // an infeasible one rests on a rebuild whose right-hand sides carry the rounding of
