@@ -2869,3 +2869,35 @@ flag on against the then default:
 
 No row lost a certification. Three certified rows run slower: blend2, iskar and
 enlight_hard.
+
+### 8.42 gsvm2rl3 is not a scaling regression (2026-12-06)
+
+**Retraction of §8.41's "gsvm2rl3 is a regression of ours".** The 5.2 s certification
+with `DISCOPT_MILP_PRESOLVE_SCALE_MIP=0` is a lucky pivot path, not a property of the
+unscaled model. Measured on the instance and 4 random row/column permutations of it
+(same model, numpy `default_rng(1..4)`), R arm, 20 s, scaling on and off:
+
+| instance | scale on: bound at 20 s | scale off: bound at 20 s |
+|---|---|---|
+| original | 0.243 | certified, 4.7 s |
+| perm 1 | 0.276 | 0.237 |
+| perm 2 | 0.236 | 0.260 |
+| perm 3 | 0.244 | 0.233 |
+| perm 4 | 0.272 | 0.249 |
+
+(Optimum 0.33653.) On every permutation both arms fail. Scaling is also what HiGHS
+does here: its MIP presolve returns `kReduced` on gsvm2rl3 and the presolved matrix's
+largest coefficient falls from 102.7 to 25 (`HPresolve::scaleMIP`, which runs even with
+presolve off), so the default matches the reference. Splitting the scaling showed the
+root-bound loss comes from coefficient magnitude in both rows and columns; negating `>=`
+rows changes nothing (root 0.179 with and without it).
+
+Primal is not the limit either. Seeded with the optimum, the 4 permutations reach only
+0.179 to 0.263 at 20 s. The row is bound-limited. Per node we track HiGHS (HiGHS 0.229
+at 3,305 nodes; we 0.24 to 0.27 at 4,000 to 5,800), but HiGHS's tree runs about 600
+nodes/s and ours 220 to 290. Our node LP costs about 2 ms: 5.9 s of 11.6 s is pivoting
+(about 20 pivots per node at about 50 us each), and 3.2 s is exact DSE weights at the
+start of each solve. The existing `DISCOPT_LP_DUAL_DSE_CARRY` hits 85% and cuts the
+weight time to 0.6 s, but its updated weights price worse than fresh ones (pivot loop
+5.9 -> 7.4 s), so node-LP time falls only 11.6 -> 11.0 s. The lever on this row is
+per-pivot cost and tree throughput, not presolve.
