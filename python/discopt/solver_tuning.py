@@ -1643,11 +1643,11 @@ class SolverTuning:
     """
 
     kernel_presolve: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_KERNEL_PRESOLVE", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_PRESOLVE", default=True)
     )
     """Column-eliminating, compacting presolve of the native spatial kernel's spec
-    (``DISCOPT_KERNEL_PRESOLVE``, default **OFF**; #2168, retired 2026-11-05,
-    reopened by #2430).
+    (``DISCOPT_KERNEL_PRESOLVE``, default **ON** since #2430, ``=0`` opts out;
+    #2168, retired 2026-11-05, reopened and graduated by #2430).
 
     ``_relax/spatial_presolve.py``: the kernel's own root propagation fixes columns;
     a fixed factor turns a product into a linear equality (a fixed term input fixes
@@ -1665,11 +1665,15 @@ class SolverTuning:
     head, 1,500 nodes, deterministic): columns 489 -> 165, fixed rows 707 -> 139,
     node-LP time 34.5 -> 15.6 s, the same bound. Its §5 panel (134 in-repo
     instances, 30 s) is cert-clean and not broadly harmful, with orth_d4m6_pl's bound
-    0.095 -> 0.122. **Why it is still OFF:** st_e35 reproducibly ends its 30 s solve
-    at a worse dual bound (47,348 ON against 58,500-61,400 OFF; the optimum is
-    64,868), with a mechanism not yet found. A root cause and fix for that, followed
-    by a passing panel, graduates it. ``docs/dev/performance-plan.md`` section 125;
-    audit row in ``docs/dev/flag-retirement-audit.md``.
+    0.095 -> 0.122. It was held OFF on st_e35 (47,348 ON vs 58,500-61,400 OFF at
+    30 s). The cause was a kernel bug in both arms (a -1e-15 LP value at a sqrt /
+    fractional-power domain edge read as an infinite gap), fixed by #2430; a row
+    permutation then shows st_e35's 30 s bound spans 36k-65k either way, with the
+    presolve's median higher. Graduation panel on the fixed build (134 instances,
+    30 s): 0 problem instances, 114 -> 114 certified, SGM wall 0.993, every changed
+    uncertified bound higher ON (st_e35 50,783 -> 60,957, orth_d4m6_pl 0.098 ->
+    0.123). ``docs/dev/performance-plan.md`` section 125; audit row in
+    ``docs/dev/flag-retirement-audit.md``.
     """
 
     # --- determinism (#1116) --------------------------------------------------

@@ -931,3 +931,13 @@ def test_solver_flag_on_a_univariate_atom_instance_reaches_the_same_optimum(monk
     assert off.status == on.status == "optimal"
     assert on.objective == pytest.approx(off.objective, abs=1e-6)
     assert on.objective == pytest.approx(31.0, abs=1e-4)  # MINLPLib optimum
+
+
+def test_kernel_presolve_is_on_by_default_with_an_opt_out(monkeypatch):
+    """#2430 graduated the presolve (performance-plan section 125); ``=0`` opts out."""
+    from discopt.solver_tuning import SolverTuning
+
+    monkeypatch.delenv("DISCOPT_KERNEL_PRESOLVE", raising=False)
+    assert SolverTuning().kernel_presolve is True
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    assert SolverTuning().kernel_presolve is False

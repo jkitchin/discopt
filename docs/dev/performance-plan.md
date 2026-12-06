@@ -17251,7 +17251,7 @@ detector could ship, and this measurement does not justify building one.
 on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
 3.4 s to 19.0 s before the first incumbent. The kernel replaces that route once #2429 lands.
 
-## 125. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6; held OFF on st_e35 (2026-12-05)
+## 125. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6; graduated after a kernel domain-edge fix (2026-12-05/06)
 
 §124 put orth_d3m6's bound down to the native kernel's node rate (about 30 nodes/s;
 SCIP's is about 5x that). This section records the first throughput lever.
@@ -17366,8 +17366,8 @@ an original column into a lifted one. Measured hypotheses:
   `DISCOPT_NATIVE_NLP_PRIMAL=0` ON still ends at 49,727.96 (OFF 58,496).
 
 Replays of st_e35 are not monotone in the node budget even unreduced (51,265 at 8,000
-and 15,000 nodes, 33,704 at 30,000), so they could not isolate it. **The flag stays
-OFF** until this is root-caused. The audit row says what graduates it.
+and 15,000 nodes, 33,704 at 30,000), so they could not isolate it. **The flag stayed
+OFF** until this was root-caused (below). The audit row says what graduates it.
 
 **A lead from the reverted refusal, retracted.** This section first read the 3x as
 "node-LP time follows `n_orig`". Retracted 2026-12-06: the kernel uses `n_orig` only
@@ -17409,6 +17409,23 @@ six seeds, 12,000 nodes, incumbent fixed at 64,868.08) gives:
 The presolve's median is higher, its minimum is higher, and its node LP is faster.
 The 47,348 vs 58,500-61,400 difference is inside a 36k-65k spread, which one
 fixed row order hides. **st_e35 is reclassified as spread, not a regression.**
+
+**Graduated** (2026-12-06). Panel on the build with the domain-edge fix
+(presolve OFF vs ON, 134 instances, 30 s, 2 jobs, one rep, 949 s): 0 problem
+instances, 114 -> 114 certified, 248 incumbent feasibility checks, SGM wall (+1 s)
+0.993 over the 114 both-certified. 23 trees changed; every uncertified bound that
+moved is higher ON:
+
+| instance | bound OFF | bound ON |
+|---|---|---|
+| st_e35 | 50,783 | 60,957 |
+| ex1233 | 133,162 | 134,458 |
+| orth_d4m6_pl | 0.0978 | 0.1234 |
+| orth_d3m6_pl | 0.0198 | 0.0211 |
+
+Certified instances that moved stay within spread (st_e31 5.8 -> 4.2 s, ex1252a
+16.7 -> 14.5 s, tspn05 0.9 -> 1.2 s). Default ON; `DISCOPT_KERNEL_PRESOLVE=0`
+opts out. Four mechanism tests that build a specific node-LP sliver pin it off.
 
 **Not done.**
 - Why renaming the surviving column of each pair costs 3x in node-LP time (above).
