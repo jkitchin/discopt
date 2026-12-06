@@ -2618,3 +2618,21 @@ scaleMIP is for, and the objective comparison is now 1e-4 with the rows held to 
 Same edit: the probing-repeat `pct` in `presolve_impl` used unsigned `a - b`, which
 underflows once probing leaves more rows than it found (var-bound aggregation writes
 clique rows); now signed, as the Fourier-Motzkin one was. Still owed: its §5 panel.
+
+**Dominated-column fixing** (`DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`, default OFF): HiGHS
+1.16's `dominatedColumns` fixes the dominated column `x_k = K` not only when the
+dominating bound `J` is infinite (ported earlier) but also when `J` is implied by the
+rows or `x_j = J` and `x_k != K` share a clique; on those routes it also takes pairs of
+different types, except an integer column dominating a continuous one. It also runs once
+more after probing has found cliques (`domcolAfterProbing`). Here the last probing
+call's clique table is kept on `Work` and used only while no domination has relaxed a
+row since it was built (a relaxation enlarges the set the cliques were proven on). The
+first version missed HiGHS's integer-over-continuous guard, because the rule here had
+only taken same-type pairs before; its test caught it at once (an integer `x0` with an
+implied upper bound fixed a continuous `x5` at 0.5, optimum -2 -> -1). Whole-presolve
+runs on small models settle clique pairs by probing or dual fixing first (4 clique
+fixes in 3,716 models), so the clique route has its own test (2,081 fixes, 3,000
+optima unchanged). `removeDependentFreeCols` needs no port: HiGHS 1.16 returns before
+its body, which is commented out ("the postsolve step does not work properly").
+`initialRowAndColPresolve` is a full row sweep then a full column sweep, which the pass
+here already does. Still owed: its §5 panel.

@@ -110,6 +110,12 @@ pub struct PresolveStats {
     pub parallel_eq_added: usize,
     /// Rows `scaleMIP` scaled.
     pub scaled_rows: usize,
+    /// Dominated columns fixed because the dominating column's bound is implied by the
+    /// rows (HiGHS `isUpperImplied` / `isLowerImplied` in `dominatedColumns`).
+    pub dominated_fixed_implied: usize,
+    /// Dominated columns fixed through a common clique (HiGHS `haveCommonClique` in
+    /// `dominatedColumns`).
+    pub dominated_fixed_clique: usize,
     /// Continuous columns `scaleMIP` scaled.
     pub scaled_cols: usize,
     /// Doubleton equations substituted out.
@@ -879,6 +885,10 @@ struct Work {
     normalise_clique_rows_on: bool,
     parallel_eq_add_on: bool,
     scale_mip_on: bool,
+    domcol_fix_on: bool,
+    /// The clique table of the last probing call, with `stats.dominated_pairs_relaxed`
+    /// when it was built: valid while no domination has relaxed a row since.
+    probe_cliques: Option<(crate::lp::highs_cutgen::clique::CliqueTable, usize)>,
     /// HiGHS `cliquesExtracted`: a probing call has run.
     probing_called: bool,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
@@ -959,6 +969,8 @@ impl Work {
             normalise_clique_rows_on: false,
             parallel_eq_add_on: false,
             scale_mip_on: false,
+            domcol_fix_on: false,
+            probe_cliques: None,
             probing_called: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
@@ -2084,6 +2096,9 @@ impl Work {
         }
         if changed {
             self.epoch += 1;
+        }
+        if self.domcol_fix_on {
+            self.probe_cliques = Some((table, self.stats.dominated_pairs_relaxed));
         }
         changed
     }
@@ -3925,7 +3940,14 @@ impl Work {
                 if k == j || !self.col_alive[k] || !self.col_alive[j] {
                     continue;
                 }
-                if self.is_int[j] != self.is_int[k] {
+                // HiGHS `varsHaveSameType`: mixed pairs only for the fixing routes below.
+                let mixed = self.is_int[j] != self.is_int[k];
+                // HiGHS `checkDomination` rules out an integer column dominating a
+                // continuous one: moving `x_k` to `K` is compensated by moving `x_j` the
+                // same amount, which an integer `x_j` cannot do for a fractional move.
+                // (Measured without it: `x0` integer with an implied upper bound fixed a
+                // continuous `x5` at 0.5 and lost the optimum, -2 -> -1.)
+                if mixed && (!self.domcol_fix_on || self.is_int[j]) {
                     continue;
                 }
                 for &(sj, sk) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
@@ -3937,6 +3959,30 @@ impl Work {
                     }
                     if !self.col_alive[k] || self.l[k] == self.u[k] || self.l[j] == self.u[j] {
                         break;
+                    }
+                    // HiGHS's filter `!boundImplied && !hasCliques && !sameVarType`.
+                    let lit = |c: usize, up: bool| {
+                        crate::lp::highs_cutgen::clique::CliqueVar::new(c, u8::from(up))
+                    };
+                    let binary = |w: &Self, c: usize| w.is_int[c] && w.l[c] == 0.0 && w.u[c] == 1.0;
+                    let cliques_usable = self.domcol_fix_on
+                        && binary(self, j)
+                        && binary(self, k)
+                        && self.probe_cliques.as_ref().is_some_and(|(t, rel)| {
+                            *rel == self.stats.dominated_pairs_relaxed
+                                && t.num_cliques_of(lit(j, sj > 0.0)) > 0
+                                && t.num_cliques_of(lit(k, sk > 0.0)) > 0
+                        });
+                    let implied_pre = self.domcol_fix_on && {
+                        let (il, iu) = self.col_range_cached(j);
+                        if sj > 0.0 {
+                            self.u[j].is_finite() && iu <= self.u[j] + self.feastol
+                        } else {
+                            self.l[j].is_finite() && il >= self.l[j] - self.feastol
+                        }
+                    };
+                    if mixed && !cliques_usable && !implied_pre {
+                        continue;
                     }
                     if !self.dominates_indexed(idx, j, sj, k, sk, relax) {
                         continue;
@@ -3975,6 +4021,44 @@ impl Work {
                         continue;
                     }
                     if !kstar.is_finite() {
+                        undo(self);
+                        continue;
+                    }
+                    // HiGHS `checkCols`'s fixing case with a finite `J`: `J` implied by the
+                    // rows (it can be dropped, the infinite case above) or `x_j = J` and
+                    // `x_k != K` in a common clique (so `x_j = J` forces `x_k = K` too).
+                    // Implied: read fresh, on the rows as relaxed for this pair. Clique:
+                    // the table holds for the problem probing saw, so only while no row
+                    // has been relaxed since (`probe_cliques`), this pair included.
+                    if self.domcol_fix_on {
+                        let implied = implied_pre && {
+                            let (il, iu) = self.col_range(j, None, false);
+                            if sj > 0.0 {
+                                iu <= self.u[j] + self.feastol
+                            } else {
+                                il >= self.l[j] - self.feastol
+                            }
+                        };
+                        let clique = !implied
+                            && cliques_usable
+                            && relax.is_empty()
+                            && self.probe_cliques.as_mut().is_some_and(|(t, _)| {
+                                t.have_common_clique(lit(j, sj > 0.0), lit(k, sk > 0.0))
+                            });
+                        if implied || clique {
+                            self.l[k] = kstar;
+                            self.u[k] = kstar;
+                            self.stats.dominated_pairs += 1;
+                            if implied {
+                                self.stats.dominated_fixed_implied += 1;
+                            } else {
+                                self.stats.dominated_fixed_clique += 1;
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    if mixed {
                         undo(self);
                         continue;
                     }
@@ -5964,6 +6048,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`.
+    pub(crate) static DOMCOL_FIX_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_SCALE_MIP`.
     pub(crate) static SCALE_MIP_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD`.
@@ -6031,6 +6117,21 @@ fn presolve_fm_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` (default OFF): the fixing cases of HiGHS 1.16's
+/// `dominatedColumns` the pairwise rule lacked (a dominating bound implied by the rows,
+/// a common clique, either for columns of different types) and its rerun after probing
+/// found cliques (`domcolAfterProbing`). Open: its section 5 panel.
+fn presolve_domcol_fix_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_DOMCOL_FIX") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_DOMCOL_FIX={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -6195,6 +6296,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.domcol_fix_on = DOMCOL_FIX_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_domcol_fix_enabled);
     w.scale_mip_on = SCALE_MIP_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_scale_mip_enabled);
@@ -6242,6 +6346,7 @@ fn presolve_impl(
     let mut try_probing = probing;
     // HiGHS `dependentEquationsCalled`.
     let mut dependent_eq_called = false;
+    let mut domcol_after_probing = false;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
@@ -6302,6 +6407,21 @@ fn presolve_impl(
                     && carry.contingent > carry.num_probed
                     && (pct(r0, r1).max(pct(c0, c1)) > 1.0 || carry.early_abort);
                 if changed || try_probing {
+                    continue;
+                }
+            }
+            // HiGHS `domcolAfterProbing`: once probing has found cliques, dominated
+            // columns once more (they can now fix through a common clique).
+            if w.domcol_fix_on
+                && !domcol_after_probing
+                && !w.infeasible
+                && !w.out_of_time()
+                && w.probe_cliques
+                    .as_ref()
+                    .is_some_and(|(t, _)| t.num_cliques() > 0)
+            {
+                domcol_after_probing = true;
+                if w.dominated_pairs() {
                     continue;
                 }
             }
@@ -8603,6 +8723,335 @@ mod tests {
              row checks {checked}"
         );
         assert!(rows_scaled > 1000 && cols_scaled > 300 && flipped > 200 && checked > 100_000);
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`: the pairwise dominated-column rule's fixing
+    /// routes (dominating bound implied by the rows, common clique after probing, mixed
+    /// column types) keep the optimum. Planted: a column `k` copied from `j` with a cost
+    /// and `<=`-row coefficients no better, sometimes a clique row holding both,
+    /// sometimes a row `x_j - x_m <= 0` (with `u_m <= u_j`) implying `x_j`'s upper bound;
+    /// the last column is continuous in half the models (exact optimum over it).
+    /// The clique route of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` on its own (whole-presolve
+    /// runs on small models settle these pairs by probing or dual fixing first): a
+    /// planted gadget makes `{x_j = 1, x_k = 1}` infeasible through three rows, no one
+    /// of which bounds `x_k` given `x_j = 1`; the clique is put in the table from an
+    /// auxiliary row `x_j + x_k <= 1` that is not in the model, and `dominated_pairs`
+    /// then runs on the model. The optimum over the remaining problem must not move.
+    #[test]
+    fn dominated_column_clique_route_keeps_the_optimum() {
+        use crate::lp::highs_cutgen::clique::{CliqueRows, CliqueTable, GlobalDomainView};
+        use crate::lp::highs_cutgen::domain::{Domain, DomainModel};
+        use std::sync::Arc;
+        let mut r = Lcg(41);
+        let (mut fired, mut checked) = (0usize, 0usize);
+        for _ in 0..3000 {
+            let n = r.int(4, 6) as usize;
+            let (j, k, m, t) = (0usize, 1usize, 2usize, 3usize);
+            let l = vec![0.0; n];
+            let u = vec![1.0; n];
+            let mut c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            c[k] = c[j] + r.int(0, 1) as f64;
+            let mut rows = vec![
+                (vec![j, k, m, t], vec![1.0, 1.0, -1.0, -1.0]),
+                (vec![m, k], vec![1.0, 1.0]),
+                (vec![t, k], vec![1.0, 1.0]),
+            ];
+            let mut up = vec![0.0, 1.0, 1.0];
+            // Random rows over the other columns, with k at least as large as j (`<=`).
+            for _ in 0..r.int(0, 2) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for q in 2..n {
+                    if r.int(0, 1) == 0 {
+                        ri.push(q);
+                        rv.push(r.int(-2, 2) as f64);
+                    }
+                }
+                let aj = r.int(-1, 2) as f64;
+                let ak = aj + r.int(0, 1) as f64;
+                if aj != 0.0 {
+                    ri.push(j);
+                    rv.push(aj);
+                }
+                if ak != 0.0 {
+                    ri.push(k);
+                    rv.push(ak);
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                rows.push((ri, rv));
+                up.push(r.int(0, 3) as f64);
+            }
+            let f = RowForm {
+                n,
+                lo: vec![-INF; rows.len()],
+                rows,
+                up,
+                c,
+                l: l.clone(),
+                u: u.clone(),
+                is_int: vec![true; n],
+            };
+            // The clique table, from the auxiliary row alone.
+            let aux = vec![(vec![j, k], vec![1.0, 1.0])];
+            let (alo, aup) = (vec![-INF], vec![1.0]);
+            let model = Arc::new(DomainModel::from_rows(
+                n,
+                &aux,
+                alo.clone(),
+                aup.clone(),
+                vec![true; n],
+            ));
+            let mut dom = Domain::new(Arc::clone(&model), &l, &u, 1e-9, 1e-9);
+            let mut table = CliqueTable::new(n);
+            table.set_max_entries(100);
+            {
+                let cr = CliqueRows {
+                    ar_start: &model.ar_start,
+                    ar_index: &model.ar_index,
+                    ar_value: &model.ar_value,
+                    row_lower: &alo,
+                    row_upper: &aup,
+                    num_orig_rows: 1,
+                    feastol: 1e-9,
+                    epsilon: 1e-9,
+                };
+                let is_int = vec![true; n];
+                let mut v = GlobalDomainView {
+                    dom: &mut dom,
+                    is_int: &is_int,
+                    feastol: 1e-9,
+                    num_model_nonzeros: 2,
+                };
+                table.extract_cliques(&mut v, &cr, None, true);
+            }
+            assert!(table.num_cliques() > 0);
+            let mut w = Work::new(&f, 1e-9);
+            w.domcol_fix_on = true;
+            w.probe_cliques = Some((table, 0));
+            w.dominated_pairs();
+            fired += w.stats.dominated_fixed_clique;
+            // The optimum over what is left: the alive rows and the current bounds.
+            let g = RowForm {
+                n,
+                rows: (0..w.rows.len())
+                    .filter(|&q| w.row_alive[q])
+                    .map(|q| w.rows[q].clone())
+                    .collect(),
+                lo: (0..w.rows.len())
+                    .filter(|&q| w.row_alive[q])
+                    .map(|q| w.lo[q])
+                    .collect(),
+                up: (0..w.rows.len())
+                    .filter(|&q| w.row_alive[q])
+                    .map(|q| w.up[q])
+                    .collect(),
+                c: f.c.clone(),
+                l: w.l.clone(),
+                u: w.u.clone(),
+                is_int: vec![true; n],
+            };
+            let want = brute_min(&f).map(|(v, _)| v);
+            let got = if w.infeasible {
+                None
+            } else {
+                brute_min(&g).map(|(v, _)| v)
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    checked += 1;
+                    assert!(
+                        (a - b).abs() <= 1e-9,
+                        "optimum changed: {a} vs {b} for {f:?}"
+                    );
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!("domcol clique route: fired {fired} optima checked {checked}");
+        assert!(fired > 300, "the clique route fired too rarely: {fired}");
+        assert!(checked > 2000, "too few optima: {checked}");
+    }
+
+    #[test]
+    fn dominated_column_fixing_routes_keep_the_optimum() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(29));
+        let (mut implied, mut clique, mut checked, mut cont) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..4000 {
+            let n = r.int(4, 6) as usize;
+            let last_cont = r.int(0, 1) == 0;
+            let mut is_int = vec![true; n];
+            if last_cont {
+                is_int[n - 1] = false;
+            }
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            for j in 0..n {
+                if r.int(0, 3) == 0 || !is_int[j] {
+                    l[j] = r.int(-1, 0) as f64;
+                    u[j] = l[j] + r.int(1, 3) as f64;
+                }
+            }
+            let mut c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(1, 3) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..n {
+                    if r.int(0, 2) > 0 {
+                        let v = r.int(-3, 3);
+                        if v != 0 {
+                            ri.push(j);
+                            rv.push(v as f64);
+                        }
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                rows.push((ri, rv));
+                lo.push(-INF);
+                up.push(r.int(-1, 4) as f64);
+            }
+            // Plant k dominated by j (both among the first n-1 or any).
+            let j = r.int(0, n as i64 - 1) as usize;
+            let mut k = r.int(0, n as i64 - 1) as usize;
+            if k == j {
+                k = (j + 1) % n;
+            }
+            if r.int(0, 2) > 0 {
+                // Same type usually; mixed types when one of them is the continuous one.
+                l[k] = l[j];
+                u[k] = u[j];
+            }
+            c[k] = c[j] + r.int(0, 1) as f64;
+            for (ri, rv) in rows.iter_mut() {
+                let pj = ri.iter().position(|&q| q == j);
+                let pk = ri.iter().position(|&q| q == k);
+                let aj = pj.map_or(0.0, |p| rv[p]);
+                let ak = aj + r.int(0, 1) as f64;
+                match pk {
+                    Some(p) => rv[p] = ak,
+                    None if ak != 0.0 => {
+                        ri.push(k);
+                        rv.push(ak);
+                    }
+                    None => {}
+                }
+            }
+            let m = (j + 2) % n;
+            let binary = |q: usize| is_int[q] && l[q] == 0.0 && u[q] == 1.0;
+            let t = (j + 3) % n;
+            if r.int(0, 1) == 0
+                && [j, k, m, t].iter().all(|&q| binary(q))
+                && m != k
+                && t != k
+                && t != j
+            {
+                // A clique {x_j, x_k} no single row gives: `x_j + x_k - x_m - x_t <= 0`,
+                // `x_m + x_k <= 1`, `x_t + x_k <= 1`. Probing `x_k = 1` forces `x_m = x_t
+                // = 0` and then `x_j = 0`; with `x_j = 1` alone no row bounds `x_k` below
+                // 1, and `x_j`'s upper bound is not implied (2).
+                rows.push((vec![j, k, m, t], vec![1.0, 1.0, -1.0, -1.0]));
+                lo.push(-INF);
+                up.push(0.0);
+                for q in [m, t] {
+                    rows.push((vec![q, k], vec![1.0, 1.0]));
+                    lo.push(-INF);
+                    up.push(1.0);
+                }
+            } else if r.int(0, 1) == 0 && is_int[j] && is_int[k] && u[j] == 1.0 && u[k] == 1.0 {
+                // A clique row holding both (and maybe a third binary).
+                let (mut ri, mut rv) = (vec![j, k], vec![1.0, 1.0]);
+                let t = (k + 1) % n;
+                if t != j && is_int[t] && l[t] == 0.0 && u[t] == 1.0 && r.int(0, 1) == 0 {
+                    ri.push(t);
+                    rv.push(1.0);
+                }
+                rows.push((ri, rv));
+                lo.push(-INF);
+                up.push(1.0);
+            }
+            if r.int(0, 1) == 0 {
+                if m != j && m != k && u[m] <= u[j] && l[m] >= l[j] {
+                    rows.push((vec![j, m], vec![1.0, -1.0]));
+                    lo.push(-INF);
+                    up.push(0.0);
+                }
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int,
+            };
+            let want = if last_cont {
+                exact_min_one_continuous(&f)
+            } else {
+                brute_min(&f).map(|(v, _)| v)
+            };
+            DOMCOL_FIX_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(
+                &f, 1e-9, 20, false, false, None, true, true, false, false, None,
+            );
+            DOMCOL_FIX_TEST.with(|t| t.set(None));
+            implied += p.stats.dominated_fixed_implied;
+            clique += p.stats.dominated_fixed_clique;
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            let got = if last_cont && p.form.is_int.iter().any(|&b| !b) {
+                // The continuous column survived: it is the reduced problem's last one.
+                assert!(p.form.is_int[..p.form.n - 1].iter().all(|&b| b));
+                exact_min_one_continuous(&p.form).map(|v| (v, None))
+            } else {
+                brute_min(&p.form).map(|(v, x)| (v, Some(p.postsolve(&x, f.n))))
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(wv), Some((gv, x))) => {
+                    checked += 1;
+                    if last_cont {
+                        cont += 1;
+                    }
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {wv} vs {} for {f:?} ({:?})",
+                        gv + p.offset,
+                        p.stats
+                    );
+                    if let Some(x) = x {
+                        if !last_cont {
+                            assert!(
+                                row_form_feasible(&f, &x, 1e-7),
+                                "postsolved {x:?} infeasible"
+                            );
+                        }
+                    }
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "domcol fixing: implied {implied} clique {clique} optima checked {checked} \
+             (with a continuous column {cont})"
+        );
+        assert!(implied > 50, "implied route fired too rarely: {implied}");
+        assert!(
+            checked > 2500 && cont > 800,
+            "too few optima: {checked} / {cont}"
+        );
     }
 
     #[test]
