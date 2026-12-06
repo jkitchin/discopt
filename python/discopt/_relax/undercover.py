@@ -597,6 +597,7 @@ def run_undercover(
     backend=None,
     time_budget: Optional[float] = None,
     post_nlp: bool = True,
+    nlp_options: Optional[dict] = None,
     max_nodes: int = 1_000_000,
 ) -> UndercoverResult:
     """Cover, then for each reference point in turn (SCIP's fixing alternatives:
@@ -696,7 +697,14 @@ def run_undercover(
     stats["sub_mip_objective"] = float(evaluator.evaluate_objective(best))
     rem = left()
     if post_nlp and (rem is None or rem > 0.0):
-        polished = ph.subnlp(model, best, backend=backend, evaluator=evaluator, time_budget=rem)
+        polished = ph.subnlp(
+            model,
+            best,
+            backend=backend,
+            evaluator=evaluator,
+            time_budget=rem,
+            nlp_options=nlp_options,
+        )
         if polished is not None:
             pt = np.asarray(polished[0], dtype=np.float64)
             fo = float(evaluator.evaluate_objective(pt))
@@ -719,6 +727,7 @@ def undercover_candidates(
     lift=None,
     backend=None,
     time_budget: Optional[float] = None,
+    nlp_options: Optional[dict] = None,
 ) -> list[np.ndarray]:
     """In-solve undercover (#2441 item 2): candidate points, best first, unverified.
 
@@ -739,7 +748,12 @@ def undercover_candidates(
     from discopt._relax.primal_heuristics import complete_dependent_columns
 
     out = run_undercover(
-        model, evaluator, [("relaxation", x)], backend=backend, time_budget=time_budget
+        model,
+        evaluator,
+        [("relaxation", x)],
+        backend=backend,
+        time_budget=time_budget,
+        nlp_options=nlp_options,
     )
     if lift is None:
         return out.candidates

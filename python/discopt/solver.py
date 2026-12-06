@@ -3183,6 +3183,8 @@ def _native_kernel_seed_candidates(
             # dropped for the role-1 time left, so the sub-MIP's node cap and the
             # FBBT iteration cap decide the work, not machine speed.
             _uc_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            # The post-NLP takes the caller's NLP options like every seed sub-NLP.
+            _uc_nlp = _kernel_nlp_options(nlp_options, {}, _uc_budget)
             if source is not None:
                 _src_model, _src_n = source
                 _uc = undercover_candidates(
@@ -3192,10 +3194,16 @@ def _native_kernel_seed_candidates(
                     lift=(ev, xr),
                     backend=backend,
                     time_budget=_uc_budget,
+                    nlp_options=_uc_nlp,
                 )
             else:
                 _uc = undercover_candidates(
-                    ev, xr[: ev.n_variables], model=model, backend=backend, time_budget=_uc_budget
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_uc_budget,
+                    nlp_options=_uc_nlp,
                 )
             for _pt in _uc:
                 _seed_yielded += 1
