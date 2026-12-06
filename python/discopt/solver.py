@@ -3043,7 +3043,7 @@ def _kernel_root_probe(
 
 
 def _native_kernel_seed_candidates(
-    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None
+    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
 ):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
@@ -3120,6 +3120,52 @@ def _native_kernel_seed_candidates(
     for i in int_pos:
         if i < base.shape[0] and i not in free_int:
             base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
+
+    if xr is not None and ev is not None:
+        # #2441 item 1 (``heuristics={"linear_shift_repair": ...}``, default ON
+        # since its §5 panel): the relaxation point itself, integers snapped and violated rows
+        # closed by linear shifts, as a candidate before any sub-NLP. SCIP's trysol
+        # path on the relaxation solution. A no-op returning ``None`` when switched
+        # off; the caller verifies whatever it yields.
+        from discopt._relax.primal_heuristics import linear_shift_candidate
+        from discopt.solver_tuning import current as _current_tuning
+
+        _shifted = None
+        # The ``@attributed`` decorator on ``linear_shift_candidate`` is the
+        # authoritative switch (it declines when off). This check only avoids
+        # building the source model's evaluator for a call that would decline.
+        if _current_tuning().heuristic_runs("linear_shift_repair"):
+            if source is not None:
+                # ``model`` is the factorable lift: shift on the source model's
+                # columns, then recompute the aux columns (see the function).
+                _src_model, _src_n = source
+                _shifted = linear_shift_candidate(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                )
+            else:
+                _shifted = linear_shift_candidate(ev, xr[: ev.n_variables], model=model)
+        if _shifted is not None:
+            _seed_yielded += 1
+            if origin is not None:
+                origin.append("linear_shift_repair")
+            yield np.asarray(_shifted, dtype=np.float64)
+            if origin is not None:
+                origin.pop()
+        else:
+            # A partly repaired point went to the start-point slot: it is the
+            # continuous base the sub-NLPs below start from (SCIP's sub-NLP start
+            # point). Only the shift fills the slot, so with it off this is a no-op.
+            from discopt._relax.primal_heuristics import current_startpoint_slot
+
+            _slot = current_startpoint_slot()
+            if _slot is not None and _slot.x is not None and _slot.x.shape == base.shape:
+                base = _slot.take()
+                for i in int_pos:
+                    if i < base.shape[0] and i not in free_int:
+                        base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
 
     try:
         from discopt._relax.primal_heuristics import subnlp
@@ -3500,6 +3546,7 @@ def _native_kernel_seed(
         v = sign * float(obj_s) - off
         return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
 
+    _origin: list = []
     candidates = _native_kernel_seed_candidates(
         model,
         lb,
@@ -3508,20 +3555,27 @@ def _native_kernel_seed(
         deadline,
         nlp_options=nlp_options,
         stop_when=_attains_root_bound if stop_at is not None else None,
+        source=source,
+        origin=_origin,
     )
+    _led = _heuristic_ledger.current()
     for x_cand in candidates:
+        # The candidate's attributed heuristic, if its source names one (#2441).
+        _from = _origin[-1] if _origin else None
         if x_cand.shape[0] < n_orig:
             continue
         point = x_cand[:n_orig].copy()
         ok, model_obj = _native_kernel_verify_point(model, point, source=source)
-        if not ok:
+        internal = sign * float(model_obj) - off if ok else math.nan
+        improved = math.isfinite(internal) and (best_internal is None or internal < best_internal)
+        if _from is not None and _led is not None:
+            _led.record_offer(
+                _from, accepted=math.isfinite(internal), improved=improved, obj=internal
+            )
+        if not improved:
             continue
-        internal = sign * float(model_obj) - off
-        if not math.isfinite(internal):
-            continue
-        if best_internal is None or internal < best_internal:
-            best_internal = internal
-            best_point = point
+        best_internal = internal
+        best_point = point
         if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
             KERNEL_SEED_PROBE_STATS["early_stop"] += 1
             candidates.close()

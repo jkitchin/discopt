@@ -779,6 +779,59 @@ def trivial_points(
     return best
 
 
+# ---------------------------------------------------------------- repair heuristics
+def linear_shift_repair(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Repair ``start`` by shifting variables that enter its violated rows linearly.
+
+    SCIP's ``proposeFeasibleSolution`` (``cons_nonlinear.c``), the repair behind its
+    ``trysol`` heuristic: integers are snapped, then for each violated row a
+    column that enters that row affinely, and every other row only on a side with
+    no finite bound, moves by exactly the amount that closes the row
+    (:func:`discopt._relax.primal_heuristics.linear_shift`; the arithmetic runs in
+    Rust). No NLP is solved, so it is cheap; it succeeds only when every violated
+    row has such a column. ``stats`` reports ``rows_violated``,
+    ``rows_repaired``, ``shifts`` and the largest row violation before and after.
+
+    ``start`` is the point to repair, typically a candidate another heuristic or a
+    rounding rejected; without one the rounded NLP relaxation point is used.
+    ``incumbent``, ``seed`` and ``time_limit`` are unused (one pass, no search).
+    Option ``feastol`` (default ``1e-9``) is the kernel's row tolerance; the result
+    is still judged by ``verify_point``.
+    """
+    run = _Run(model, "linear_shift_repair", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    feastol = float(run.options.pop("feastol", 1e-9))
+    if run.options:
+        run.close()
+        raise TypeError(f"linear_shift_repair: unknown options {sorted(run.options)}")
+    sh = ph.linear_shift(run.evaluator, run.x0(), model=model, feastol=feastol)
+    if sh is None:
+        return run.declined("the model has no rows, or the start point is not finite")
+    run.stats.update(
+        rows_violated=sh.rows_violated,
+        rows_repaired=sh.rows_repaired,
+        shifts=sh.shifts,
+        max_violation_before=sh.max_violation_before,
+        max_violation_after=sh.max_violation_after,
+    )
+    if not sh.complete:
+        return run.finish(
+            None,
+            f"{sh.rows_violated - sh.rows_repaired} violated row(s) have no column that can shift",
+        )
+    return run.finish(sh.x)
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -790,6 +843,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "continuous_multistart": continuous_multistart,
     "feasibility_jump": feasibility_jump,
     "trivial_points": trivial_points,
+    "linear_shift_repair": linear_shift_repair,
 }
 
 

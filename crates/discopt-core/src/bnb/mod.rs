@@ -7,6 +7,7 @@ pub mod dual_proof;
 pub mod feas_jump;
 pub mod highs_search;
 pub mod in_tree_presolve;
+pub mod linear_shift;
 pub mod mccormick_patch;
 pub mod milp_driver;
 pub mod milp_handle;
