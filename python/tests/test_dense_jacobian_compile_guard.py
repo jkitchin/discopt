@@ -62,7 +62,7 @@ def test_large_model_skips_dense_jacobian_and_falls_back(monkeypatch):
 
     called = {"fallback": False}
 
-    def _fake_fallback(model, lb, ub):
+    def _fake_fallback(model, lb, ub, deadline=None):
         called["fallback"] = True
         return sentinel_lb, sentinel_ub, False
 
@@ -100,7 +100,7 @@ def test_small_model_still_attempts_jacobian_test(monkeypatch):
             entered["jac"] = True
             raise RuntimeError("force fallback after the dense path is entered")
 
-    def _fake_fallback(model, lb, ub):
+    def _fake_fallback(model, lb, ub, deadline=None):
         entered["fallback"] = True
         return np.zeros(n), np.ones(n), False
 
