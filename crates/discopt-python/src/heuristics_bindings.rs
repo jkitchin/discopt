@@ -206,3 +206,96 @@ pub fn set_milp_pre_root_heuristics_py(
 ) -> (Option<bool>, Option<bool>) {
     set_pre_root_heur_override(trivial, feas_jump)
 }
+
+/// Linear-shift repair (#2441 item 1, `discopt_core::bnb::linear_shift`): shift
+/// columns that enter violated rows affinely so those rows close. The Jacobian is
+/// given column-wise (`col_ptr`, `row_idx`, `val`, CSC at `x`), `g` the row
+/// activities at `x`, `lo`/`up` the row bounds (infinities or `|v| >= 1e20` mean
+/// none). Returns a dict with the shifted `x` and `g` and the counters. Shapes and
+/// indices are checked here and raise `ValueError`; the returned point is a
+/// candidate only.
+#[pyfunction]
+#[pyo3(name = "linear_shift_repair")]
+#[allow(clippy::too_many_arguments)]
+pub fn linear_shift_repair_py<'py>(
+    py: Python<'py>,
+    col_ptr: PyReadonlyArray1<'py, i64>,
+    row_idx: PyReadonlyArray1<'py, i64>,
+    val: PyReadonlyArray1<'py, f64>,
+    eligible: PyReadonlyArray1<'py, bool>,
+    is_int: PyReadonlyArray1<'py, bool>,
+    lb: PyReadonlyArray1<'py, f64>,
+    ub: PyReadonlyArray1<'py, f64>,
+    obj_grad: PyReadonlyArray1<'py, f64>,
+    lo: PyReadonlyArray1<'py, f64>,
+    up: PyReadonlyArray1<'py, f64>,
+    x: PyReadonlyArray1<'py, f64>,
+    g: PyReadonlyArray1<'py, f64>,
+    feastol: f64,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    use discopt_core::bnb::linear_shift::{linear_shift_repair, ShiftProblem};
+    let cp = as_usize("col_ptr", &col_ptr)?;
+    let ri = as_usize("row_idx", &row_idx)?;
+    let (v, el, ii, lb, ub, og, lo, up, x, g) = (
+        val.as_slice()?,
+        eligible.as_slice()?,
+        is_int.as_slice()?,
+        lb.as_slice()?,
+        ub.as_slice()?,
+        obj_grad.as_slice()?,
+        lo.as_slice()?,
+        up.as_slice()?,
+        x.as_slice()?,
+        g.as_slice()?,
+    );
+    let (n, m) = (x.len(), g.len());
+    if cp.len() != n + 1 || cp[0] != 0 || cp.windows(2).any(|w| w[0] > w[1]) {
+        return Err(PyValueError::new_err("col_ptr must be n + 1 non-decreasing offsets from 0"));
+    }
+    if ri.len() != v.len() || cp[n] != ri.len() {
+        return Err(PyValueError::new_err("row_idx/val must hold col_ptr[n] entries"));
+    }
+    if ri.iter().any(|&r| r >= m) {
+        return Err(PyValueError::new_err("row_idx entry out of range"));
+    }
+    for (name, len) in [
+        ("eligible", el.len()),
+        ("is_int", ii.len()),
+        ("lb", lb.len()),
+        ("ub", ub.len()),
+        ("obj_grad", og.len()),
+    ] {
+        if len != n {
+            return Err(PyValueError::new_err(format!("{name} must have one entry per column")));
+        }
+    }
+    if lo.len() != m || up.len() != m {
+        return Err(PyValueError::new_err("lo/up must have one entry per row"));
+    }
+    if !(feastol >= 0.0 && feastol.is_finite()) {
+        return Err(PyValueError::new_err("feastol must be finite and >= 0"));
+    }
+    let p = ShiftProblem {
+        col_ptr: &cp,
+        row_idx: &ri,
+        val: v,
+        eligible: el,
+        is_int: ii,
+        lb,
+        ub,
+        obj_grad: og,
+        lo,
+        up,
+        feastol,
+    };
+    let out = linear_shift_repair(&p, x, g);
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("x", PyArray1::from_vec(py, out.x))?;
+    d.set_item("g", PyArray1::from_vec(py, out.g))?;
+    d.set_item("rows_violated", out.rows_violated)?;
+    d.set_item("rows_repaired", out.rows_repaired)?;
+    d.set_item("shifts", out.shifts)?;
+    d.set_item("max_violation_before", out.max_violation_before)?;
+    d.set_item("max_violation_after", out.max_violation_after)?;
+    Ok(d)
+}
