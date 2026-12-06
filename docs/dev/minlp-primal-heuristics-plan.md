@@ -36,6 +36,56 @@ certificate, and can be used on its own. That is the rest of this document.
 Out: shift-and-propagate and fix-and-infer (SCIP disables both on nonlinear
 models).
 
+## Where each heuristic lives: Rust or Python
+
+Heuristics exist in both languages today:
+
+- **Rust, pure MILP.** `crates/discopt-core/src/bnb/milp_driver.rs` (RENS/RINS,
+  randomised and central rounding, diving) and `bnb/feas_jump.rs` (HiGHS trivial
+  points, Feasibility Jump), mostly HiGHS translations that run inside the Rust
+  MILP search.
+- **Python, MINLP.** `python/discopt/_relax/primal_heuristics.py` (sub-NLP,
+  diving, RINS, RENS, local branching, multistart, round-and-fix pump, integer box
+  search): each one fixes or restricts something, solves an NLP through POUNCE,
+  and verifies the point, all of which is reached from Python.
+- **The bridge.** The native spatial kernel calls a Python heuristic at a node
+  through `PrimalHook` (`bnb/spatial_tree.rs`, #1522) and counts
+  `n_primal_hook_calls` / `n_primal_hook_improvements`.
+
+RINS and RENS on both sides are not duplicates: one builds a sub-MIP, the other a
+sub-NLP or sub-MINLP.
+
+The split is kept, by this rule:
+
+1. **Rust: inner loops whose cost scales with nodes or iterations.** Rounding,
+   propagation, Feasibility Jump, the shift arithmetic of a repair, consensus
+   steps, covering problems. Every sub-MIP goes to the Rust MILP engine, which then
+   applies its own Rust heuristics to that sub-MIP.
+2. **Python: orchestration around NLP solves.** What to fix, when to call the
+   sub-NLP, budgets, and assembling the result. A Python heuristic makes a few NLP
+   calls, each far more expensive than the Python around it.
+3. **Moving Python to Rust needs a measurement:** a profile on the native kernel
+   route showing the hook crossing or the Python orchestration as a real share of
+   the solve. Without one the code stays where it is.
+
+What is unified is the **interface**, not the location: step 0's
+`discopt.heuristics`, `HeuristicResult`, `heuristics=` keys and attribution cover
+heuristics in both languages, and every point from either side goes through the
+same `verify_point` gate before it is accepted.
+
+Placement of the seven new heuristics:
+
+- Rejected-point reuse :: Python decides and keeps the start-point slot; Rust
+  computes the linear shift over the sparse Jacobian.
+- Undercover :: Python orchestrates; Rust solves the covering MIP and the sub-MIP.
+- Nonconvex feasibility pump :: Python alternates the projections; Rust solves
+  the MILP projection; POUNCE the NLP projection.
+- NLP diving :: Python runs the dive; Rust FBBT propagates between steps.
+- MPEC :: Python only (a sequence of NLPs).
+- Consensus multistart :: Python driver; the consensus step is a Rust or
+  vectorised numpy kernel.
+- DINS, GINS, crossover, ALNS :: Python, on the existing MINLP neighbourhoods.
+
 ## Step 0: infrastructure every heuristic uses
 
 Today the heuristics live in the private `discopt._relax.primal_heuristics`
@@ -48,6 +98,11 @@ found the incumbent. Step 0 fixes all three before any new heuristic lands.
   deterministic=False, seed=0, **options) -> HeuristicResult`. Existing
   heuristics (sub-NLP, diving, RINS, RENS, local branching, multistart, pump) are
   exposed through it as thin wrappers; the private functions keep working.
+  The Rust MILP heuristics (Feasibility Jump, trivial points, rounding, RENS/RINS
+  sub-MIPs) are exposed the same way through the Python bindings, applied to a
+  model's MILP (or to the linearisation, where that is what the solve runs them
+  on), so `heuristics.feasibility_jump(m)` and `heuristics.undercover(m)` have the
+  same shape.
 - **`HeuristicResult`:** `x` (dict by variable, plus flat), `objective`,
   `status` (`found` / `not_found` / `infeasible_proven` only where the
   heuristic actually proves it / `time_limit` / `declined` with a reason),
@@ -57,7 +112,11 @@ found the incumbent. Step 0 fixes all three before any new heuristic lands.
 - **Attribution in `SolveResult.solver_stats["heuristics"]`:** per heuristic,
   calls, wall time, points found, points rejected by verification, incumbent
   improvements, and `incumbent_source` (the heuristic that produced the final
-  incumbent) plus the time of the first feasible point. This is both a user
+  incumbent) plus the time of the first feasible point. Rust heuristics report
+  into the same record. The spatial tree already counts primal-hook calls and
+  improvements; the MILP driver has only an on/off `heuristics` option and no
+  per-heuristic counters, so step 0 adds them there and returns both through the
+  bindings, so the attribution covers both languages. This is both a user
   feature and the instrument for every panel below.
 - **In-solve control:** `Model.solve(heuristics=...)` taking a dict
   `{"undercover": True | False | "auto", ...}`, mirrored as `SolverTuning`
