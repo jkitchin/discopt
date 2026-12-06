@@ -17280,3 +17280,56 @@ are missed on the default route for a budget reason: the kernel seed starts 17-2
 into the solve, after setup and the root probe, and gets half of what is left, while
 the round-and-fix point needs a converged relaxation (3.8 s and 8.1 s). That is the
 budget split #2431 / PR #2435 changes; re-measure these two on top of it.
+
+**Step 2, built: the LP feasibility pump.** `_relax/lp_feasibility_pump.py`
+(`DISCOPT_LP_FEASIBILITY_PUMP`, default ON, `=0` opts out). The projection is an LP on
+the uniform McCormick relaxation (`build_milp_relaxation`), not an NLP: L1 distance to
+the rounded target (+1 / -1 at a bound, `sign(x - target)` inside), re-round, flip the
+most fractional coordinates on a cycle and random ones on a revisited target, and a
+fixed-integer sub-NLP once the distance falls below 1 (Fischetti et al. 2005; Bonami et
+al. 2009). No objective blend: with one the prototype found 7 of the 16, without 9.
+Rounds are capped at 2000, so a deterministic solve with no clock still ends. Alone at
+30 s on the 16 `crudeoil_*` / `nuclear14*` / `waterno2_*` / `chp_shorttermplan*`, the
+prototype found 9.
+
+*Where it runs.* In the native kernel's seed phase, on a model with more than
+`_NATIVE_SEED_MAX_FREE_INTEGERS` free integers, only after the seed's other sources
+yielded nothing, on half of what is left of the seed window (at most 6 s), stopping at
+its first point. Two other placements were measured and rejected:
+- *First in the seed phase*: `oil` lost its point (-0.8514). The pump took the seed
+  window to 19.4 s (3 rounds, 2 sub-NLPs, nothing), and the capped kernel trial that
+  finds `oil`'s point was skipped for lack of time.
+- *After the capped kernel trial*, reseeding a second kernel pass with its point
+  (built on `21bf138`, reverted): `batch0812_nc` stayed at 6.2 s and `crudeoil_lee1_06`
+  got a point, but the pump's time now came out of the Python tree's budget.
+  `blend480`, one of the instances that already found a point, lost it (the tree's
+  integer local search finds -0.308 at 30.27 s; 2/2 interleaved reps each arm), and
+  `carton7`'s bound fell from 36 to 26 (2/2). Net 13/49 either way.
+
+The cost of the chosen placement: when the pump finds nothing and the trial then
+certifies, the pump's slice is added wall. `batch0812_nc` certifies the same optimum in
+12.0 s instead of 6.2 s at 30, 60 and 300 s (objective and bound identical; `batch_nc`
+unchanged at 2.1 s). The panels show no broad wall change: the SGM of the per-instance
+wall ratio (+1 s shift) is 1.004 on the 49 and 1.000 on the corpus.
+
+*Trivial points in the Python tree are a root-end fallback.* An incumbent turns every
+root finder into a budget-gated improver (`_improver_within_contingent`), so a weak
+trivial point injected up front switched off `test_1284[binary]`'s sub-NLP enumeration
+(7 nodes and 0.9 s became 2175 nodes and 10 s). The tree now tries the points at the
+end of the root, only without an incumbent. A bound at `DEFAULT_VARIABLE_BOUND`
+counts as no bound (#1678's `max_free` put x on 9.999e19).
+
+*Panels on `2511e93`* (#2435 merged; 30 s, 1 thread, flags ON vs OFF from a frozen
+worktree with module path and marker asserted, 3 jobs in parallel, every point
+re-verified on a fresh `from_nl` model, references from `minlplib.solu`):
+- The 49: a point on **13 vs 7**, 0 wrong results over 44 oracle checks. Gains:
+  `autocorr_bern45-23`, `45-34`, `55-28` (trivial points); `crudeoil_pooling_ct1`,
+  `sfacloc2_3_95`, `supplychainr1_022020` (pump). The 7 that find a point without the
+  flags keep it.
+- In-repo corpus (74): 0 wrong results over 344 oracle checks, 60/60 certified in both
+  arms, 66 vs 67 points. The one lost point (`casctanks`) is a load race: 2
+  interleaved reps unloaded give no point and bound 6.068 in both arms.
+
+13/49 is short of the issue's 20. The remaining families are #2436's steps 3 (ALNS,
+`gastrans`) and 4 (`clique`, `shiftandpropagate`, `undercover`), plus the 7 of the 16
+pump instances it does not reach in 30 s on the default route.
