@@ -22,7 +22,7 @@
 
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{obbt_probe_sweep, ObbtSweepResult};
-use crate::lp::simplex::refine::ns_safe_bound_csc;
+use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     dual::solve_lp_warm_csc, primal::solve_lp_cols_scaled, LpStatus, SimplexOptions,
@@ -883,6 +883,33 @@ pub(crate) fn node_lp_dual_retry_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_KERNEL_NS_REPAIR` (#2430): when a node LP's Neumaier-Shcherbina bound
+/// abstains, retry it from the open-column dual repair
+/// (`refine::scaled_dual_for_open_columns_csc`), as the MILP driver's node bound has
+/// since #1953. Default OFF while its panel is pending; `1` turns it on.
+///
+/// NS abstains as soon as the enclosure of an open column's reduced cost reaches the
+/// open side. A basic `<=` slack, or a lifted column with an open side, has reduced
+/// cost zero only up to the rounding in `y`, so a node LP that ends `Optimal` comes
+/// back with no bound at all. Measured on orth_d3m6_pl (30 s, #2430): 505 node LPs
+/// abstained, every one recovered by the repair; without it 274 of 280
+/// `DISCOPT_NODE_LP_DUAL_RETRY` cold re-solves were these abstentions (266k cold
+/// phase-1 pivots, 116 recovered), and the tree did 618 nodes to a bound of 0.021
+/// against 1,379 nodes and 0.061 with it.
+///
+/// Sound: NS is a valid bound for every `y`, and the repair only changes `y`.
+pub(crate) fn kernel_ns_repair_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_NS_REPAIR") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "" | "0" => false,
+            "1" => true,
+            other => panic!("DISCOPT_KERNEL_NS_REPAIR={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// The safe bound of an `Optimal` node solve (`-inf` otherwise or when uncertifiable).
 #[allow(clippy::too_many_arguments)]
 fn node_safe_bound(
@@ -898,8 +925,44 @@ fn node_safe_bound(
     if sol.status != LpStatus::Optimal {
         return f64::NEG_INFINITY;
     }
+    ns_bound_with_repair(
+        &sol.dual,
+        sp,
+        m,
+        n_total,
+        c,
+        l,
+        u,
+        b,
+        kernel_ns_repair_enabled(),
+    )
+}
+
+/// The NS bound of the node LP from the dual `y`, then (with `repair`) from its
+/// open-column repair; `-inf` when neither certifies. See [`kernel_ns_repair_enabled`].
+#[allow(clippy::too_many_arguments)]
+fn ns_bound_with_repair(
+    y: &[f64],
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    repair: bool,
+) -> f64 {
     let (col_ptr, row_idx, vals) = sp.raw();
-    ns_safe_bound_csc(&sol.dual, c, col_ptr, row_idx, vals, m, n_total, b, l, u)
+    ns_safe_bound_csc(y, c, col_ptr, row_idx, vals, m, n_total, b, l, u)
+        .or_else(|| {
+            if !repair {
+                return None;
+            }
+            let y2 = scaled_dual_for_open_columns_csc(y, c, col_ptr, row_idx, vals, n_total, l, u)?;
+            let g = ns_safe_bound_csc(&y2, c, col_ptr, row_idx, vals, m, n_total, b, l, u)?;
+            crate::profile::incr(crate::profile::Ctr::NodeLpNsRepair);
+            Some(g)
+        })
         .unwrap_or(f64::NEG_INFINITY)
 }
 
@@ -1237,6 +1300,40 @@ mod tests {
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
+    }
+
+    /// #2430: a basic `<=` slack whose reduced cost is rounding noise on its open
+    /// side makes NS abstain on an LP that is optimal; the open-column repair
+    /// recovers a bound, and it never exceeds the LP optimum.
+    ///
+    /// LP: min x s.t. -x + s1 = -1 (x >= 1), x + s2 = 5 (x <= 5), x in [0, 10],
+    /// s1, s2 in [0, inf). Optimum 1 with y = (-1, 0); here y2 carries +1e-17 of
+    /// noise, so s2's reduced cost -y2 sits on its open (upper) side.
+    #[test]
+    fn ns_repair_recovers_an_abstaining_bound_2430() {
+        let (m, n_total) = (2usize, 3usize);
+        let dense = vec![-1.0, 1.0, 0.0, 1.0, 0.0, 1.0]; // row-major 2 x 3
+        let sp = SparseCols::from_dense(&dense, m, n_total);
+        let c = [1.0, 0.0, 0.0];
+        let l = [0.0, 0.0, 0.0];
+        let u = [10.0, 1e20, 1e20];
+        let b = [-1.0, 5.0];
+        let y = [-1.0, 1e-17];
+        let off = ns_bound_with_repair(&y, &sp, m, n_total, &c, &l, &u, &b, false);
+        assert_eq!(
+            off,
+            f64::NEG_INFINITY,
+            "NS should abstain on the noisy slack"
+        );
+        let on = ns_bound_with_repair(&y, &sp, m, n_total, &c, &l, &u, &b, true);
+        assert!(on.is_finite(), "repair recovered no bound");
+        assert!(on <= 1.0, "repaired bound {on} above the LP optimum 1");
+        assert!(on > 1.0 - 1e-9, "repaired bound {on} far below the optimum");
+        // A clean dual is unchanged by the repair path.
+        let clean = [-1.0, 0.0];
+        let a = ns_bound_with_repair(&clean, &sp, m, n_total, &c, &l, &u, &b, false);
+        let b2 = ns_bound_with_repair(&clean, &sp, m, n_total, &c, &l, &u, &b, true);
+        assert_eq!(a.to_bits(), b2.to_bits());
     }
 
     #[test]
