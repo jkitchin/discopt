@@ -1326,7 +1326,14 @@ impl Work {
         self.col_aff[j] = (s0 * s, s0 * b + b0);
         self.offset += self.c[j] * b;
         self.c[j] *= s;
-        for q in self.col_rows[j].clone() {
+        // `col_rows` can list a row more than once (the aggregator appends the rows it
+        // fills into without checking); each row is transformed once. Measured: a
+        // duplicate entry applied the transform to one row twice and presolve called a
+        // feasible program infeasible (`sparsify_presolve_keeps_the_driver_contract`).
+        let mut qs = self.col_rows[j].clone();
+        qs.sort_unstable();
+        qs.dedup();
+        for q in qs {
             if !self.row_alive[q] {
                 continue;
             }
@@ -1364,9 +1371,9 @@ impl Work {
     ///   scale is not 1, as HiGHS does);
     /// * all integer: with integral scale `t <= 1e3` (a fractional `t rhs` proves the
     ///   row infeasible), if exactly one column `x_1` makes the running gcd of the scaled
-    ///   coefficients 1, the others' gcd `d` divides `t a_1 x_1 - t rhs`, so `x_1 = d z
-    ///   + b` with `z` integral and `b = (t a_1)^-1 t rhs mod d` (0 when `d` divides `t
-    ///   rhs`). When the rounded bounds of `z` coincide `x_1` is fixed instead.
+    ///   coefficients 1, the others' gcd `d` divides `t a_1 x_1 - t rhs`, so
+    ///   `x_1 = d z + b` with `z` integral and `b = (t a_1)^-1 t rhs mod d` (0 when `d`
+    ///   divides `t rhs`). When the rounded bounds of `z` coincide `x_1` is fixed instead.
     ///
     /// Departures, recorded: HiGHS then scales the stored row by `t / d` (an exact
     /// multiple of the row; numerics only) and is not done here; HiGHS re-presolves a
@@ -5027,11 +5034,9 @@ impl Work {
             let mut cnt = 0;
             let mut row = usize::MAX;
             for &r in &w.col_rows[j] {
-                if w.row_alive[r] && w.rows[r].0.contains(&j) {
-                    if r != row {
-                        cnt += 1;
-                        row = r;
-                    }
+                if w.row_alive[r] && w.rows[r].0.contains(&j) && r != row {
+                    cnt += 1;
+                    row = r;
                 }
             }
             (cnt, row)
@@ -5941,7 +5946,13 @@ impl Work {
                 let mut finite = true;
                 for (&j, &a) in ri.iter().zip(&rv) {
                     let (l, u) = (self.l[j], self.u[j]);
-                    if !l.is_finite() || !u.is_finite() {
+                    // A free column whose reach `|a| (u - l)` is round-off is not pushed
+                    // to a bound by the equation, but the substitution below would pin
+                    // it to one: measured, a 4.4e-16 entry made presolve report -8
+                    // against a true -11 (`presolve_never_divides_by_a_noise_coefficient`).
+                    // Such a row is left alone.
+                    if !l.is_finite() || !u.is_finite() || (l != u && (a * (u - l)).abs() <= SMALL)
+                    {
                         finite = false;
                         break;
                     }
@@ -6027,7 +6038,7 @@ impl Work {
                     maxv = maxv.max(c.abs());
                     ic.push(c);
                 }
-                if !ok || ic.iter().any(|&c| c == 0.0) {
+                if !ok || ic.contains(&0.0) {
                     continue;
                 }
                 // Valid: lo s + dlo <= sum ic x <= up s + dhi, rounded inward.
@@ -6610,14 +6621,13 @@ fn presolve_fm_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_EQ_GCD` (default OFF): HiGHS 1.16 `rowPresolve`'s column
-/// transforms on a (nearly) all-integer equation ([`Work::eq_gcd`]: the gcd
-/// substitution `x = d z + b`, and a lone continuous column scaled into an implied
-/// integer), which HiGHS runs on every equation it presolves. Open: its section 5
-/// panel.
+/// `DISCOPT_MILP_PRESOLVE_EQ_GCD` (default ON since its section 5 panel, 2026-12-06; `=0`
+/// opt-out): HiGHS 1.16 `rowPresolve`'s column transforms on a (nearly) all-integer
+/// equation ([`Work::eq_gcd`]: the gcd substitution `x = d z + b`, and a lone continuous
+/// column scaled into an implied integer), which HiGHS runs on every equation it presolves.
 fn presolve_eq_gcd_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_EQ_GCD") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6626,13 +6636,13 @@ fn presolve_eq_gcd_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_INT_ROWS` (default OFF): HiGHS 1.16 `rowPresolve`'s
-/// single-row MIP steps ([`Work::int_rows`]: simple probing on an equation, integral
-/// scaling with rounded sides, Chvatal-Gomory strengthening), which HiGHS runs on every
-/// row it presolves. Open: its section 5 panel.
+/// `DISCOPT_MILP_PRESOLVE_INT_ROWS` (default ON since its section 5 panel, 2026-12-06; `=0`
+/// opt-out): HiGHS 1.16 `rowPresolve`'s single-row MIP steps ([`Work::int_rows`]: simple
+/// probing on an equation, integral scaling with rounded sides, Chvatal-Gomory
+/// strengthening), which HiGHS runs on every row it presolves.
 fn presolve_int_rows_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_INT_ROWS") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6641,13 +6651,15 @@ fn presolve_int_rows_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` (default OFF): the fixing cases of HiGHS 1.16's
-/// `dominatedColumns` the pairwise rule lacked (a dominating bound implied by the rows,
-/// a common clique, either for columns of different types) and its rerun after probing
-/// found cliques (`domcolAfterProbing`). Open: its section 5 panel.
+/// `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): the fixing cases of HiGHS 1.16's `dominatedColumns` the pairwise rule
+/// lacked (a dominating bound implied by the rows, a common clique, either for columns of
+/// different types) and its rerun after probing found cliques (`domcolAfterProbing`).
+/// Measured cost: nu25-pr12 certifies in 31.9 s against 11.8 s without it (244 nodes
+/// against 49); kept on as a HiGHS default.
 fn presolve_domcol_fix_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_DOMCOL_FIX") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6656,11 +6668,12 @@ fn presolve_domcol_fix_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_SCALE_MIP` (default OFF): HiGHS 1.16's `scaleMIP`
-/// ([`scale_mip`]), which HiGHS runs on every MIP presolve. Open: its section 5 panel.
+/// `DISCOPT_MILP_PRESOLVE_SCALE_MIP` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS 1.16's `scaleMIP` ([`scale_mip`]), which HiGHS runs on every MIP
+/// presolve.
 fn presolve_scale_mip_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_SCALE_MIP") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6669,12 +6682,13 @@ fn presolve_scale_mip_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD` (default OFF): HiGHS 1.16's nearly-parallel
-/// rows case ([`Work::near_parallel_eq_addition`]), which HiGHS runs by default inside
-/// `detectParallelRowsAndCols`. Open: its section 5 panel.
+/// `DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD` (default ON since its section 5 panel,
+/// 2026-12-06; `=0` opt-out): HiGHS 1.16's nearly-parallel rows case
+/// ([`Work::near_parallel_eq_addition`]), which HiGHS runs by default inside
+/// `detectParallelRowsAndCols`.
 fn presolve_parallel_eq_add_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6685,12 +6699,13 @@ fn presolve_parallel_eq_add_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS` (default OFF, pending a panel): HiGHS
-/// 1.16's `normaliseCliqueRows` ([`Work::normalise_clique_rows`]) at the first probing
-/// call, as HiGHS's `prepareProbing` runs it (on for a MIP).
+/// `DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS` (default ON since its section 5 panel,
+/// 2026-12-06; `=0` opt-out): HiGHS 1.16's `normaliseCliqueRows`
+/// ([`Work::normalise_clique_rows`]) at the first probing call, as HiGHS's `prepareProbing`
+/// runs it (on for a MIP).
 fn presolve_normalise_clique_rows_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -6704,8 +6719,10 @@ fn presolve_normalise_clique_rows_enabled() -> bool {
 /// `DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING` (default OFF, as in HiGHS): HiGHS 1.16's
 /// lifting for probing ([`Work::lifting_for_probing_apply`]) at `mip_lifting_for_probing
 /// = 1` (fill-in allowed). Level `0` (existing entries only) is `Work::lifting_for_probing
-/// = 0`, reachable from code and tests. HiGHS ships it off, so it graduates only on a
-/// measured benefit.
+/// = 0`, reachable from code and tests. Kept as a documented opt-in: HiGHS ships it off,
+/// and its section 5 panel (2026-12-06, 112 MIPLIB pairs at 20 s) showed no benefit (21
+/// certified either way, mean gap 0.449 -> 0.455, incumbents +2/-9). A measured gain
+/// would change that.
 fn presolve_lifting_for_probing() -> i8 {
     let on = match std::env::var("DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING") {
         Err(_) => false,
@@ -6722,13 +6739,13 @@ fn presolve_lifting_for_probing() -> i8 {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG` (default OFF, pending a panel): HiGHS 1.16's
-/// variable-bound extraction and aggregation (`extractVarBounds` +
-/// `aggregateVarBounds`, [`Work::aggregate_var_bounds`]) at the end of each probing call,
-/// as HiGHS runs it (on by default for a MIP).
+/// `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG` (default ON since its section 5 panel, 2026-12-06;
+/// `=0` opt-out): HiGHS 1.16's variable-bound extraction and aggregation
+/// (`extractVarBounds` + `aggregateVarBounds`, [`Work::aggregate_var_bounds`]) at the end
+/// of each probing call, as HiGHS runs it (on by default for a MIP).
 fn presolve_var_bound_agg_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,
@@ -10826,6 +10843,11 @@ mod tests {
     #[test]
     fn implied_integer_marking_preserves_the_optimum() {
         pin_graduated_2026_12_06(Some(false), true);
+        // The equation transforms mark implied integers of their own (and the
+        // single-row steps remove rows first); off here, this test counts the
+        // primal/dual marking.
+        EQ_GCD_TEST.with(|t| t.set(Some(false)));
+        INT_ROWS_TEST.with(|t| t.set(Some(false)));
         let mut r = Lcg(77);
         let pick = |r: &mut Lcg| -> f64 {
             match r.int(0, 9) {
@@ -10906,7 +10928,7 @@ mod tests {
             if !p.infeasible {
                 assert_eq!(
                     p.implied_int_cols.len(),
-                    p.stats.implied_int_primal + p.stats.implied_int_dual,
+                    p.stats.implied_int_primal + p.stats.implied_int_dual + p.stats.eq_implied_int,
                     "implied_int_cols out of step with the stats for {f:?}"
                 );
                 for &q in &p.implied_int_cols {
@@ -11038,6 +11060,55 @@ mod tests {
             cases == 3000 && feasible > 300 && reduced > 1000,
             "probe fired too little: feasible {feasible} reduced {reduced}"
         );
+    }
+
+    /// `Work::transform_col` on a column the aggregator listed twice in `col_rows`
+    /// (found by `sparsify_presolve_keeps_the_driver_contract` when the equation
+    /// transforms graduated): after two aggregations `x_3 + 2 x_0 = 5` gives `x_3 =
+    /// 2 z + 1`, and the row `-x_0 - 3 x_4 + x_3 = -1`, listed twice for `x_3`, was
+    /// transformed twice (`4 z`, side `-4`), so presolve called this feasible program
+    /// (optimum -16) infeasible.
+    #[test]
+    fn transform_col_touches_each_row_once() {
+        EQ_GCD_TEST.with(|t| t.set(Some(true)));
+        let f = RowForm {
+            n: 5,
+            rows: vec![
+                (vec![1, 3, 4], vec![1.0, 1.0, -2.0]),
+                (vec![1, 3, 4, 0, 2], vec![4.0, 4.0, -8.0, 1.0, -1.0]),
+                (vec![1, 3, 4, 2], vec![-1.0, -1.0, 2.0, -2.0]),
+                (vec![1, 3, 4, 0, 2], vec![-2.0, -2.0, 4.0, -1.0, -1.0]),
+                (vec![2, 4, 1], vec![2.0, -2.0, -2.0]),
+                (vec![2, 4, 1, 3, 0], vec![8.0, -8.0, -8.0, 1.0, 2.0]),
+                (vec![2, 0, 4, 3], vec![-2.0, -2.0, 1.0, -2.0]),
+                (vec![4, 2, 3, 1], vec![1.0, 1.0, 2.0, -1.0]),
+            ],
+            lo: vec![0.0, -INF, -INF, -1.0, 0.0, 5.0, -INF, -INF],
+            up: vec![0.0, 3.0, 2.0, -1.0, 0.0, 5.0, -3.0, 2.0],
+            c: vec![-3.0, 3.0, 4.0, -3.0, 0.0],
+            l: vec![0.0, -1.0, -1.0, -1.0, -1.0],
+            u: vec![2.0, 1.0, 1.0, 1.0, 0.0],
+            is_int: vec![true; 5],
+        };
+        let (want, _) = brute_min(&f).expect("feasible");
+        assert_eq!(want, -16.0);
+        let p = presolve(&f, 1e-9, 20);
+        assert!(
+            p.stats.eq_gcd_cols + p.stats.eq_gcd_fixed > 0,
+            "no transform: {:?}",
+            p.stats
+        );
+        assert!(
+            !p.infeasible,
+            "presolve called a feasible program infeasible"
+        );
+        let (gv, gx) = brute_min(&p.form).expect("reduced problem feasible");
+        assert!(
+            (gv + p.offset - want).abs() < 1e-9,
+            "reduced optimum {}",
+            gv + p.offset
+        );
+        assert!(row_form_feasible(&f, &p.postsolve(&gx, f.n), 1e-9));
     }
 
     /// Presolve never divides by a noise coefficient (`Work::is_noise`). Random
@@ -11440,6 +11511,9 @@ mod tests {
     /// 60-seed census is now clean (`XSEED` reruns any seed).
     #[test]
     fn sparsify_presolve_keeps_the_driver_contract() {
+        // The equation transforms rewrite the equations this generator plants before
+        // sparsify sees them (sparsified rows 1,522 -> 805); this test counts sparsify.
+        EQ_GCD_TEST.with(|t| t.set(Some(false)));
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())

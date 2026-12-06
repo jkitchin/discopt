@@ -2692,3 +2692,30 @@ flag and `Work::dependent_equations` deleted (the pure-LP presolve's
 `DISCOPT_LP_PRESOLVE_DEPENDENT_EQ` is separate and stays). Command: the population panel
 driver with arms B2, SI1, ZC1, FM1, DQ1, EN1, CS1 (run data in the scratchpad, not the
 repo).
+
+**Second panel and graduation (2026-12-06).** The eight remaining presolve flags, each
+`=1` against the new defaults (112 pairs at 20 s, 1,008 solves, 0 problems):
+
+| flag | certified | incumbents | mean gap | wall (s) |
+|---|---|---|---|---|
+| baseline | 21 | 91 | 0.449 | 2,041 |
+| VAR_BOUND_AGG | 21 | 93 | 0.448 | 2,141 |
+| LIFTING_FOR_PROBING | 21 | 91 | 0.455 | 2,045 |
+| NORMALISE_CLIQUE_ROWS | 20 | 90 | 0.461 | 2,034 |
+| PARALLEL_EQ_ADD | 20 | 92 | 0.455 | 2,137 |
+| SCALE_MIP | 21 | 92 | 0.446 | 2,151 |
+| DOMCOL_FIX | 19 | 91 | 0.450 | 2,055 |
+| INT_ROWS | 21 | 91 | 0.444 | 2,040 |
+| EQ_GCD | 21 | 91 | 0.449 | 2,049 |
+
+Losses at the limit: piperout-03 (normalised clique rows; baseline 21.6 s) and
+neos-595904 (parallel-equation addition, dominated-column fixing; baseline 21.7 s). One
+real loss: dominated-column fixing takes nu25-pr12 from 11.8 s / 49 nodes to 31.9 s /
+244 nodes (re-measured at 40 s). The seven HiGHS MIP defaults graduate default ON (bar
+2(a)), with the nu25-pr12 cost recorded on the flag. Lifting for probing is off in HiGHS
+and showed no benefit, so it stays off as a documented opt-in. Turning the flags on in
+the unit tests found two bugs, fixed in the graduating change: simple probing (INT_ROWS)
+pinned a round-off-coefficient column to a bound (-8 reported against a true -11), and
+`transform_col` (EQ_GCD) transformed a row twice when `col_rows` listed it twice (a
+feasible program called infeasible). Command: the population panel driver with arms B4,
+VB1, LF1, NC1, PE1, SM1, DF1, IR1, EG1.
