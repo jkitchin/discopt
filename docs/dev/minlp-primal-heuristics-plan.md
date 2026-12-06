@@ -367,3 +367,39 @@ Open, recorded for #2431 rather than fixed here: on autocorr_bern35-26 the seed
 stage starts 18.8 s into a 30 s solve, and the relaxation NLP on the lift takes
 another 10 s. On the source model the same relaxation solves in 0.7 s
 (bern35-18). The shift's point therefore arrives at 28.5 s.
+
+### Item 2: Undercover (graduated 2026-12-06)
+
+What landed:
+- `python/discopt/_relax/undercover.py`, written from Berthold and Gleixner (Math. Program. 144, 2014; no SCIP source translated). It has four parts:
+  - **The covering MIP** is read from the expression DAG and solved on the Rust MILP engine.
+  - **Fix-and-propagate** fixes the cover one column at a time. The Rust interval FBBT (`fbbt_until` on a per-box `ModelRepr`) runs after each fixing. A refuted value is replaced by the other rounding, then by a box bound (one backtracking level).
+  - **The exact sub-MIP** is solved on the Rust engine. A cover that fixes every column makes the propagated fixing itself the candidate.
+  - **A post-NLP** is solved from the sub-MIP's integers.
+- `discopt.heuristics.undercover` is the standalone function. Its fixing alternatives are the start point, then `incumbent=`.
+- In the solve, the native kernel's seed stage offers its candidates after the linear-shift repair. It runs on the source model, with lift completion, and has one fixing alternative: the relaxation point, since no incumbent exists yet.
+
+Measurements (commit `9989795`; `bd210ad` gives identical results on 7 instances checked; 30 s per instance, scripts in the scratchpad, not the repo):
+- **Layer 1 (SCIP `checkSol` oracle, `scripts/heuristic_panel.py undercover`):**
+  - In-repo corpus: 53 of 74 found, 53 checked, 0 disagreements.
+  - #2431 49-instance set: 7 of 49 found, 7 checked, 0 disagreements.
+  - Before fix-and-propagate the corpus count was 22. tspn05, tspn08, tspn10 and tspn12 failed there on degree rows that only the fixed binaries reach. Before the all-fixed-cover change, nvs12 and nvs13 declined.
+- **Layer 3 (SCIP running undercover alone, `scripts/scip_heuristic_reference.py --heuristic undercover`):**
+  - SCIP's undercover found 7 of 74 on the corpus and 9 of 49 on the 49-instance set.
+  - Every corpus instance SCIP's undercover finds, ours finds too, except **casctanks**. There our fixing is refuted by propagation in 0.6 s. The cover is 140 of 300 candidate columns; SCIP allows 6 backtracks.
+  - Not like for like: SCIP runs undercover inside its tree, and we run the standalone heuristic.
+- **Layer 4 (§5 panel):** 122 instances (the in-repo corpus plus the #2431 set), ON vs OFF, interleaved per instance, two at a time.
+  - **Coverage.** 240 runs had a result. autocorr_bern45-34 and autocorr_bern55-28 hit the harness's 300 s process timeout in **both** arms.
+  - **Cert-clean.** No bound past a known optimum, no false optimal, no unverified incumbent.
+  - **Certification.** 60 certified ON vs 59 OFF (tspn10 gained, none lost).
+  - **Incumbents.** One gained (qapw), none lost.
+  - **When it fired.** Undercover ran on 63 instances, and its point improved the incumbent on 25. It was the final incumbent's source on 7: tspn05, tspn08, st_e13, st_e38, nvs09, sfacloc2_3_95 and crossdock_15x7.
+  - **Better incumbents ON:** autocorr_bern35-26, crossdock_15x7, sfacloc2_3_95 and tspn10.
+  - **Worse incumbents ON:** autocorr_bern45-23, blend480 and heatexch_gen2.
+    - On autocorr_bern45-23 and heatexch_gen2, undercover was never called.
+    - On blend480 it ran 0.12 s and found nothing. Two interleaved low-load re-runs gave −0.31 and −0.86 OFF, and −0.86 and −1.81 ON. That is run-to-run spread, not the heuristic.
+  - **Wall.** 2248.6 s ON vs 2243.9 s OFF, a mean per-instance difference of +0.04 s (sd 4.25).
+
+Open, recorded for graduation follow-up rather than fixed here:
+- **Deterministic budget.** The in-solve budget is `min(3 s, remaining)` of wall clock, which feeds the covering MIP's and sub-MIP's `time_limit` and the FBBT `time_limit_ms`. Under `deterministic=True`, work caps (the sub-MIP's `max_nodes`, an FBBT iteration cap) should be the binding limit, with the wall clock as a backstop. This is the same wall-clock seed deadline the other seed heuristics use (review of #2449).
+- **Backtracking depth.** casctanks is the one corpus instance SCIP's undercover finds and ours does not. Deeper backtracking (SCIP's `maxbacktracks`) is the next step there.

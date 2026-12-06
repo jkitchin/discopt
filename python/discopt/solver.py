@@ -3168,7 +3168,8 @@ def _native_kernel_seed_candidates(
                         base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
 
     if xr is not None and ev is not None and time.perf_counter() < deadline:
-        # #2441 item 2 (``heuristics={"undercover": ...}``, default OFF): fix a
+        # #2441 item 2 (``heuristics={"undercover": ...}``, default ON since its §5
+        # panel): fix a
         # smallest cover of the nonlinear columns at the relaxation point and solve
         # the exact sub-MIP left, then a post-NLP. The ``@attributed`` decorator on
         # ``undercover_candidates`` is the authoritative switch; this check only

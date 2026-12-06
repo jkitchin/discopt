@@ -728,7 +728,8 @@ def undercover_candidates(
     model: each candidate's aux columns are recomputed from their defining rows
     (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`), and a
     candidate whose completion fails is dropped. Inside a solve it runs only when
-    the ``undercover`` heuristic is on (default OFF); the caller verifies.
+    the ``undercover`` heuristic is on (the default since its §5 panel; ``off`` opts
+    out); the caller verifies.
 
     The in-solve path has one fixing alternative, the relaxation point: it runs in
     the native kernel's seed stage, before any incumbent exists. SCIP's second

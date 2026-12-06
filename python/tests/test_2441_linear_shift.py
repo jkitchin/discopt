@@ -344,8 +344,9 @@ class TestInSolve:
         assert "linear_shift_repair" not in r.solver_stats["heuristics"]
 
     def test_default_off_mechanism(self, monkeypatch):
-        """``DEFAULT_OFF_HEURISTICS`` ships empty; a member's ``"auto"`` declines
-        and ``"on"`` runs, so the next new heuristic can start off."""
+        """``DEFAULT_OFF_HEURISTICS`` ships empty (items 1 and 2 graduated); a
+        member's ``"auto"`` declines and ``"on"`` runs, so the next new heuristic
+        can start off."""
         from discopt import solver_tuning
 
         monkeypatch.setattr(
@@ -408,7 +409,10 @@ def test_a_shifted_row_lands_inside_its_bound_not_on_it():
 
     nl = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "ex14_1_9.nl")
     r = rescale_rows(dm.from_nl(nl), 1e-3).solve(
-        time_limit=20, heuristics={"linear_shift_repair": True}
+        # Undercover off: it is a later seed candidate that can win the incumbent;
+        # this test isolates the shift's point.
+        time_limit=20,
+        heuristics={"linear_shift_repair": True, "undercover": False},
     )
     stats = r.solver_stats or {}
     assert stats["heuristics"]["incumbent_source"] == "linear_shift_repair"
