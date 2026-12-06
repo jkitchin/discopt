@@ -74,6 +74,10 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # And DISCOPT_KERNEL_BLF_HOLD (#2421, section 123.8), whose monomial row drop past
     # ``_BIG`` closes nvs14 at the root (1 node), same certified objective.
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_HOLD", "0")
+    # And DISCOPT_MILP_PRESOLVE_SCALE_MIP (graduated 2026-12-06): the lifted model's MILP
+    # presolve then certifies nvs14 at the root (273 -> 1 node, same objective
+    # -40358.1547693), so the gate no longer wins there.
+    monkeypatch.setenv("DISCOPT_MILP_PRESOLVE_SCALE_MIP", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 
