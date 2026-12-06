@@ -296,10 +296,11 @@ def _load_master(name):
 def test_easy_master_is_not_derailed_by_the_raised_budget(monkeypatch):
     """The regression that killed the static profile, pinned.
 
-    ``tls2_master0`` closes in 241 nodes at the legacy budget. Handing it the
-    raised budget unconditionally leaves it *unsolved* at 60 s — the extra rows
-    derail a search that was already nearly done. The escalation must decline to
-    escalate here, so the flag being on costs it nothing.
+    ``tls2_master0`` closed in 241 nodes at the legacy budget when #1066 was
+    measured (10 nodes on the current driver). Handing it the raised budget
+    unconditionally left it *unsolved* at 60 s — the extra rows derail a search
+    that was already nearly done. The escalation must decline to escalate here, so
+    the flag being on costs it nothing.
     """
     problem = _load_master("tls2_master0.npz")
 
@@ -318,27 +319,77 @@ def test_easy_master_is_not_derailed_by_the_raised_budget(monkeypatch):
     assert policy.node_count <= legacy.node_count + 1
 
 
+# Nodes the escalating class needs at each budget, measured on the fixture below
+# (deterministic: identical at RAYON_NUM_THREADS=1 and 4, and across repeats).
+HARD_LEGACY_NODES = 29_278
+HARD_POLICY_NODES = 11_619
+# A node budget between the two: 1.7x above what the escalation needs, 1.5x below
+# what the legacy budget needs, and the probe's 5 000 nodes come off it.
+HARD_NODE_CAP = 20_000
+
+
+def _max_row_violation(problem, x):
+    """Largest violation of ``x`` on the master's rows, box and integrality, each
+    scaled as the driver's own original-row check scales it (1e-6 * (1 + |rhs|))."""
+    worst, checked = 0.0, 0
+    for mat, rhs, eq in (("A_ub", "b_ub", False), ("A_eq", "b_eq", True)):
+        if mat not in problem:
+            continue
+        act = problem[mat] @ x
+        b = problem[rhs]
+        r = (act - b) / (1.0 + np.abs(b))
+        worst = max(worst, float(np.max(np.abs(r) if eq else r)))
+        checked += len(b)
+    lb = np.array([lo for lo, _ in problem["bounds"]])
+    ub = np.array([hi for _, hi in problem["bounds"]])
+    worst = max(worst, float(np.max(lb - x)), float(np.max(x - ub)))
+    ints = np.flatnonzero(problem["integrality"])
+    worst = max(worst, float(np.max(np.abs(x[ints] - np.round(x[ints])))))
+    checked += len(x) + len(ints)
+    assert checked > 0, "the feasibility check checked nothing"
+    return worst
+
+
 @pytest.mark.slow
 def test_hard_master_is_closed_only_because_of_the_escalation(monkeypatch):
-    """The win, pinned. ``rsyn0830m_master0`` needs 529 573 nodes / 49.2 s at the
-    legacy budget and 1 197 nodes / 0.3 s at the raised one. Under a budget
-    between the two, only the escalating arm closes it — which is exactly why
-    ``rsyn0830m`` cannot certify at default settings without this change."""
-    problem = _load_master("rsyn0830m_master0.npz")
+    """The win, pinned, on a deterministic node budget.
 
+    ``portfol_roundlot_master20_1066`` (an OA master of MINLPLib ``portfol_roundlot``,
+    see ``data/oa_masters/README.md``) closes in 11 619 nodes with the escalation and
+    needs 29 278 at the legacy budget, so under a cap between the two only the
+    escalating arm proves it.
+
+    This test used ``rsyn0830m_master0``, which needed 529 573 nodes at the legacy
+    budget when #1066 was measured. The driver has since improved, and it now closes at
+    the legacy budget in 822 nodes, inside the probe's cap, so it no longer escalated
+    and the test failed on its own premise. A sweep of the 1 221 OA masters met on the
+    59 in-repo OA-route instances (30 s each) found two that still escalate, both on
+    ``portfol_roundlot``. This is the one where the escalation pays.
+    """
+    problem = _load_master("portfol_roundlot_master20_1066.npz")
+
+    # time_limit is a backstop only; the node cap is the bar (measured ~2 s per arm).
     monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "0")
-    legacy = milp_simplex.solve_milp(max_nodes=500_000, time_limit=20.0, **problem)
+    legacy = milp_simplex.solve_milp(max_nodes=HARD_NODE_CAP, time_limit=120.0, **problem)
     monkeypatch.setenv("DISCOPT_MILP_CUT_BUDGET", "1")
-    policy = milp_simplex.solve_milp(max_nodes=500_000, time_limit=20.0, **problem)
+    policy = milp_simplex.solve_milp(max_nodes=HARD_NODE_CAP, time_limit=120.0, **problem)
 
-    assert policy.status == SolveStatus.OPTIMAL, (
-        "the escalation must close the master the legacy budget cannot"
-    )
     assert legacy.status != SolveStatus.OPTIMAL, (
-        "the legacy budget closing this in 20 s would mean the master is no longer "
-        "the hard class this test was built from — re-measure before relaxing it"
+        f"the legacy budget closed this master in {legacy.node_count} nodes (measured "
+        f"{HARD_LEGACY_NODES}): it is no longer the hard class this test pins. "
+        "Re-measure and re-capture before relaxing it"
     )
-    # The escalation's bound is sound: it never crosses the optimum it proved.
-    assert policy.bound == pytest.approx(policy.objective, rel=1e-6)
+    assert policy.status == SolveStatus.OPTIMAL, (
+        f"the escalation must close the master the legacy budget cannot "
+        f"({policy.status}, {policy.node_count} nodes; measured {HARD_POLICY_NODES})"
+    )
+    assert policy.node_count < HARD_NODE_CAP
+    # The certificate is sound: its point is feasible for the master, and the bound
+    # sits below that point within the default relative gap (1e-4).
+    assert _max_row_violation(problem, np.asarray(policy.x)) <= 1e-6
+    assert policy.bound <= policy.objective + 1e-12
+    assert policy.objective - policy.bound <= 1e-4 * max(1.0, abs(policy.objective))
+    # The two arms bound the same master: the escalation must not loosen the bound
+    # beyond round-off (both are ~0.0282902116 here; they differ by 1.6e-12).
     if legacy.bound is not None:
-        assert policy.bound >= legacy.bound - 1e-6, "escalation must not loosen the bound"
+        assert policy.bound >= legacy.bound - 1e-9, "escalation must not loosen the bound"

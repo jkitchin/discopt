@@ -14,6 +14,12 @@ distinguishing structure is the OA cuts the loop had already accumulated:
 | `tls2_master0.npz` | 52 x 37 | **optimal in 241 nodes, 0.0 s** | feasible only, still open at 60 s |
 | `rsyn0830m_master0.npz` | 915 x 250 | optimal in 529 573 nodes, 49.2 s | **optimal in 1 197 nodes, 0.3 s** |
 
+The driver has since moved on (re-measured 2026-12-06 on the #2434 branch):
+`tls2_master0` closes in 10 nodes and `rsyn0830m_master0` in 822 nodes at the
+legacy budget, so neither escalates any more. `rsyn0830m_master0` is kept for the
+master-parity panels; the escalation test uses `portfol_roundlot_master20_1066.npz`
+below.
+
 Neither budget dominates: that measurement is what killed the "just raise the
 budget" fix and produced the probe-then-escalate policy instead. See
 `docs/dev/performance-plan.md` §23.
@@ -102,3 +108,23 @@ OA run on top never closed (300 s, against 4.3 s before presolve was on).
 part solved exactly (rows met to 2.3e-13). `test_presolve_cancellation_bound.py`
 re-verifies it before use. The test's slack, 1e-8, is absolute and measured: the
 fixed solve lands 2.4e-10 below `z_star_objective`.
+
+
+## `portfol_roundlot_master20_1066.npz` (#1066, re-captured)
+
+The 20th `solve_milp` call (1-based) of a default-settings OA solve of
+`portfol_roundlot.nl` (`solver="mip-nlp", mip_nlp_method="oa", time_limit=30`) on the
+#2434 branch, i.e. with the MILP presolve substituting doubleton equations first.
+
+| file | rows x cols | integers | legacy budget (16/1) | escalation (probe, then 200/10/select) |
+|---|---|---|---|---|
+| `portfol_roundlot_master20_1066.npz` | 40+9 x 17 | 8 | optimal in 29 278 nodes, 2.0 s | **optimal in 11 619 nodes, 0.84 s** |
+
+Node counts are deterministic (identical at `RAYON_NUM_THREADS=1` and 4). It replaced
+`rsyn0830m_master0` in `test_issue_1066_milp_cut_budget.py` when that master stopped
+escalating. A sweep of the 1 221 OA masters met on the 59 in-repo OA-route instances
+found two that still escalate, both on `portfol_roundlot`; this is the one where the
+escalation pays most (the other, call 18, takes 7 959 nodes at the legacy budget
+and 5 000 with the escalation). The `.npz` carries the
+call's `gap_tolerance` and `time_limit` too, but the test's loader passes neither,
+and the numbers above are at the default 1e-4 gap.
