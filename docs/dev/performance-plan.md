@@ -17539,3 +17539,51 @@ timing-sensitive tree. Over five time limits (26-34 s) the medians are: orth_d4m
 the nodes). The perturb-first gate stays OFF on that evidence, and its numerical-trouble
 counts stand. A re-measurement on top of this repair is owed: section 126's
 orth_d3m6_pl per-node cost was largely the cold retries this section removes.
+
+## 128. #2430: the kernel's warm node LPs price by Devex; exact DSE weights cost more than they save (2026-12-06)
+
+**Hypothesis.** Section 126's cost model puts `DualDseExactWeights` at 4.0 of 18.7 s
+of orth_d3m6's node-LP time: every warm solve that is not near-optimal pays one BTRAN
+per row (715) to start DSE from exact weights. HiGHS amortizes that by keeping the
+weights while the matrix is unchanged, but the kernel's matrix changes at every node
+(envelope coefficients follow the box). **Kill criterion:** Devex warm starts adding
+enough pivots to eat the saving, or a panel regression.
+
+**Carry falsified first.** Keying the carried weights on the exact basis matrix
+(`DISCOPT_LP_DUAL_DSE_CARRY`) hit 2 of 3,679 solves on orth_d3m6. Keying on the basic
+set only (scratch, reverted) hit 26% / 12% and made orth_d4m6_pl worse: stale weights
+are not exact weights.
+
+**Entry experiment** (replay, deterministic nodes, no hook): Devex at warm starts,
+orth_d3m6 node-LP 18.9 -> 12.7 s at 1,500 nodes (dual pivots 143,076 -> 154,482);
+orth_d4m6_pl 19.8 -> 12.9 s at 3,000 (bound 0.1398 -> 0.1383 at equal nodes).
+
+**Built** as `DISCOPT_KERNEL_DEVEX_WARM` (`dual::kernel_dse_exact_start`, set in
+`solve_spatial_tree_py`); `DISCOPT_LP_DUAL_DSE_EXACT_START`, when set, still decides,
+and the general LP default keeps HiGHS's exact start.
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep, 953 s): 0 problem instances,
+114 -> 114 certified, 248 feasibility checks, SGM wall (+1 s) 0.985. orth_d3m6_pl
+0.059 -> 0.077, orth_d4m6_pl 0.124 -> 0.128. **Sweep** (time limits 26-34 s, five
+points each): ON ahead at every point; medians orth_d4m6_pl 0.1234 -> 0.1285,
+orth_d3m6_pl 0.0593 -> 0.0799; orth_d3m6 stays at 0 in both arms.
+
+**The cost: ex1233.** Its panel bound fell 133,115 -> 133,043. Reruns: 30 s, OFF
+134,410-134,592 (four runs) vs ON 132,757-132,986 (four runs); 50 s 135,777 vs 134,271;
+15 s tied. ON does 40-45% more nodes and ends lower. Counters at 30 s (per node, OFF
+-> ON): dual pivot-trouble refactors 0.002 -> 0.037, unstable-pivot bails 1 -> 194 in
+all, LU numerical trouble 0.004 -> 0.041, phase-1 pivots 1.6 -> 2.7, dual-proof
+tightenings 1.57 -> 0.73. Unit weights do not see row norms of `B^-1`, so CHUZR picks
+ill-conditioned rows the exact weights would have discounted. st_e35's panel row
+(60,957 -> 56,683) reversed on rerun (OFF 49,188 / 49,270, ON 62,305 / 62,036):
+spread.
+
+**Graduated default ON** (bar 2: one instance about 1% behind against the target class
+ahead at every point and the population SGM ahead); `DISCOPT_KERNEL_DEVEX_WARM=0`
+restores the exact start. Open: an exact-weight start that is cheap enough here (for
+example, exact weights only for the rows the start leaves primal infeasible) would
+keep ex1233's conditioning without the 715 BTRANs.
+
+**Section 126/127 follow-up (perturb-first on top of the NS repair).** Sweep 26-34 s,
+medians OFF -> ON: orth_d4m6_pl 0.1256 -> 0.1121, orth_d3m6_pl 0.0638 -> 0.0699.
+Mixed, so `DISCOPT_KERNEL_PERTURB_FIRST` stays OFF.

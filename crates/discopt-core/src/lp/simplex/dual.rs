@@ -488,9 +488,9 @@ pub fn kernel_perturb_first_default() -> bool {
 }
 
 /// Whether the native spatial kernel's warm node LPs start dual steepest-edge pricing
-/// from exact weights (#2430): `DISCOPT_KERNEL_DEVEX_WARM` (default OFF) starts them
-/// from Devex weights instead; `DISCOPT_LP_DUAL_DSE_EXACT_START`, when set, still
-/// decides.
+/// from exact weights (#2430). Default: no, they start from Devex (unit) weights;
+/// `DISCOPT_KERNEL_DEVEX_WARM=0` restores the exact start (HiGHS's rule, the general
+/// LP default); `DISCOPT_LP_DUAL_DSE_EXACT_START`, when set, still decides.
 ///
 /// HiGHS computes exact weights for a non-logical start and then keeps them across
 /// bound changes, recomputing only when the matrix changes. In the kernel the matrix
@@ -498,16 +498,19 @@ pub fn kernel_perturb_first_default() -> bool {
 /// be carried (the exact-key `DISCOPT_LP_DUAL_DSE_CARRY` hits 2 of 3,679 solves on
 /// orth_d3m6) and every warm solve pays `m` BTRANs: 21% of node-LP time on orth_d3m6's
 /// kernel spec (715 rows, 1.4 ms a solve). Devex warm starts, 1,500 / 3,000
-/// deterministic nodes: orth_d3m6 node-LP 19.2 -> 12.4 s (dual pivots +11%),
-/// orth_d4m6_pl 19.8 -> 12.9 s (+26%). Pricing only: verdicts are unchanged, the tree
-/// can differ, so it is gated (performance-plan section 128).
+/// deterministic nodes: orth_d3m6 node-LP 18.9 -> 12.7 s (dual pivots +8%),
+/// orth_d4m6_pl 19.8 -> 12.9 s. Pricing only: verdicts and safe bounds are unchanged,
+/// the tree path differs. Panel (134 instances, 30 s): cert-clean, 114 -> 114, SGM
+/// wall 0.985; the cost is ex1233, about 1% lower bound at 30-50 s from unit weights'
+/// ill-conditioned row choices (pivot-trouble refactors 33 -> 779). Performance-plan
+/// section 128.
 pub fn kernel_dse_exact_start() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let devex_warm = *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_DEVEX_WARM") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "false" | "no" | "off" => false,
-            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            "" | "1" | "true" | "yes" | "on" => true,
             other => panic!("DISCOPT_KERNEL_DEVEX_WARM={other:?} is not recognized"),
         },
     });
@@ -7851,6 +7854,20 @@ mod tests {
     /// `DISCOPT_LP_DUAL_DSE`: steepest-edge pricing from a slack basis reaches the same
     /// verdict and optimum as Devex on random bounded LPs (`slack_basis_lps`), with the
     /// DSE counter proving the steepest-edge loop ran.
+    #[test]
+    fn kernel_warm_starts_price_by_devex_by_default_2430() {
+        // #2430: graduated default; `DISCOPT_KERNEL_DEVEX_WARM=0` is the opt-out.
+        if std::env::var_os("DISCOPT_KERNEL_DEVEX_WARM").is_none()
+            && std::env::var_os("DISCOPT_LP_DUAL_DSE_EXACT_START").is_none()
+        {
+            assert!(!kernel_dse_exact_start());
+        }
+        // The general LP default keeps HiGHS's exact start.
+        if std::env::var_os("DISCOPT_LP_DUAL_DSE_EXACT_START").is_none() {
+            assert!(dual_dse_exact_start_enabled());
+        }
+    }
+
     #[test]
     fn dual_steepest_edge_matches_devex_from_a_slack_basis() {
         let _guard = crate::profile::test_guard();
