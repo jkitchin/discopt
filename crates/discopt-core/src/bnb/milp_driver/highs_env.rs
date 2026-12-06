@@ -1021,10 +1021,12 @@ fn farkas_proof_row(
 
 /// `DISCOPT_HIGHS_BOUND_CONFLICT`: HiGHS's `addBoundExceedingConflict` in the
 /// HiGHS-design search (a node pruned by its LP bound yields a dual proof row for
-/// conflict analysis). Default OFF until its panel; `=1` turns it on.
+/// conflict analysis), plus the conflict calls HiGHS makes inside branching. Default
+/// ON (graduated 2026-12-06: MIPLIB-38 x 3 at 20 s, 87 -> 102 certified, 0
+/// incorrect, no row lost); `=0` opts out.
 fn bound_conflict_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_BOUND_CONFLICT") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
