@@ -213,6 +213,137 @@ pub(super) enum Stop {
     Leaves,
     /// `MilpOptions::max_work` work units.
     Work,
+    /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
+    /// global box this search leaves in [`take_restart_request`] and searches again.
+    Restart,
+}
+
+/// `DISCOPT_HIGHS_RESTART`: HiGHS's restarts (`HighsMipSolverData::performRestart`).
+/// When the top-level search's global domain has fixed integer columns (at the root:
+/// `percentageInactiveIntegers() >= 2.5`, or any on the first restart,
+/// `HighsMipSolverData.cpp` `evaluateRootNode`), or its tree-size estimate says the
+/// tree is huge for 10 consecutive checks (`HighsMipSolver.cpp` `checkRestart`), the
+/// search stops and the driver presolves the reduced model again on that global box,
+/// with the incumbent's value as the objective cutoff, and runs a fresh root and search
+/// on what is left ([`super::solve_presolved`]). The box is valid for every point
+/// better than the incumbent (its fixings rest on the cutoff), so the restarted
+/// search's bound, capped by the incumbent, is a bound for the whole problem.
+/// Not ported yet: the LP's cuts appended as model rows, and the pseudocosts carried
+/// across. Bound-changing. Default OFF until its panel; garbage refused.
+pub(super) fn restart_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RESTART") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_RESTART={other:?} is not recognized"),
+        },
+    })
+}
+
+/// What the restarting driver tells the search: the structural count of the model it
+/// will re-presolve and the box it started from (fixings are counted against it).
+pub(super) struct RestartArm {
+    pub ns: usize,
+    pub base_l: Vec<f64>,
+    pub base_u: Vec<f64>,
+}
+
+thread_local! {
+    static RESTART_ARM: std::cell::RefCell<Option<RestartArm>> = const { std::cell::RefCell::new(None) };
+    static RESTART_REQ: std::cell::RefCell<Option<RestartRequest>> = const { std::cell::RefCell::new(None) };
+    /// `(numRestartsRoot, numRestarts - numRestartsRoot)` of the current top-level solve.
+    static RESTARTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Arms the next top-level search for a restart; disarmed on drop.
+pub(super) struct RestartArmGuard;
+
+impl RestartArmGuard {
+    pub(super) fn arm(a: RestartArm) -> Self {
+        RESTART_ARM.with(|r| *r.borrow_mut() = Some(a));
+        RESTART_REQ.with(|r| *r.borrow_mut() = None);
+        RestartArmGuard
+    }
+}
+
+impl Drop for RestartArmGuard {
+    fn drop(&mut self) {
+        RESTART_ARM.with(|r| *r.borrow_mut() = None);
+    }
+}
+
+/// The global box `(lower, upper)` over the armed structurals a search stopped for a
+/// restart left, drained.
+pub(super) fn take_restart_request() -> Option<RestartRequest> {
+    RESTART_REQ.with(|r| r.borrow_mut().take())
+}
+
+/// The restarts of the current top-level solve so far.
+pub(super) fn restarts() -> (u32, u32) {
+    RESTARTS.with(|c| c.get())
+}
+
+/// Starts a top-level solve's restart count from zero.
+pub(super) fn reset_restarts() {
+    RESTARTS.with(|c| c.set((0, 0)));
+}
+
+/// Counts one restart (`root`: at the root, else in the tree).
+pub(super) fn count_restart(root: bool) {
+    RESTARTS.with(|c| {
+        let (r, t) = c.get();
+        c.set(if root { (r + 1, t) } else { (r, t + 1) });
+    });
+}
+
+/// `percentageInactiveIntegers()` of the global box `(gl, gu)` against the armed base:
+/// the share of the integer columns free in the base that the box fixes, in percent.
+fn inactive_integer_pct(a: &RestartArm, is_int: &[bool], gl: &[f64], gu: &[f64]) -> f64 {
+    let (mut free, mut fixed) = (0usize, 0usize);
+    for j in 0..a.ns {
+        if !is_int[j] || a.base_u[j] - a.base_l[j] < 0.5 {
+            continue;
+        }
+        free += 1;
+        if gu[j] - gl[j] < 0.5 {
+            fixed += 1;
+        }
+    }
+    if free == 0 {
+        0.0
+    } else {
+        100.0 * fixed as f64 / free as f64
+    }
+}
+
+/// A cut row carried across a restart: `lo <= g x <= hi` over the structurals.
+pub(super) struct RestartCut {
+    pub g: Vec<(usize, f64)>,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+/// What a search stopped for a restart leaves the driver.
+pub(super) struct RestartRequest {
+    /// The global box over the structurals.
+    pub gl: Vec<f64>,
+    pub gu: Vec<f64>,
+    /// The LP's cut rows (`appendCutsToModel`).
+    pub cuts: Vec<RestartCut>,
+    /// Cut rows left out because the incumbent violates them.
+    pub dropped: usize,
+}
+
+/// `HighsMipSolver.cpp` `checkRestart`'s state (one worker).
+struct TreeRestart {
+    next_check: i64,
+    nodes_last_check: i64,
+    treeweight_last_check: f64,
+    upper_lim_last_check: f64,
+    lower_bound_last_check: f64,
+    huge_tree_estim: i64,
 }
 
 /// The outcome of [`run`].
@@ -3685,6 +3816,201 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// The baseline then equals the global domain's bounds, the condition conflict
     /// analysis rests on: a baseline bound has no stack position, so explanations
     /// treat it as globally valid.
+    /// The global box over the structurals: the conflict machinery's global domain
+    /// when it runs, else the local domain's global baseline.
+    fn global_box(&mut self) -> (Vec<f64>, Vec<f64>) {
+        let ns = self.ctx.ns;
+        if let Some(cf) = self.conf.as_ref() {
+            return (
+                cf.gdom.col_lower[..ns].to_vec(),
+                cf.gdom.col_upper[..ns].to_vec(),
+            );
+        }
+        self.eval.dom.backtrack_to_global();
+        (
+            self.eval.dom.col_lower[..ns].to_vec(),
+            self.eval.dom.col_upper[..ns].to_vec(),
+        )
+    }
+
+    /// `postSolveStack.appendCutsToModel`: the cut rows of the LP (every row past the
+    /// model's: the root cuts and the search's own), each as `g x in [lo, hi]` over the
+    /// structural columns. A cut row's slack is substituted out through the rows that
+    /// define the slacks it references (the model rows' first), so the row needs no
+    /// column of this LP. A row the incumbent violates is left out (counted).
+    fn lp_cut_rows(&self) -> (Vec<RestartCut>, usize) {
+        let ns = self.ctx.ns;
+        let base_n = self.ctx.n_w;
+        let (csc, b, m, n, lu): (&SparseCols, &[f64], usize, usize, (&[f64], &[f64])) =
+            match self.lp.as_ref() {
+                Some(lp) => (&lp.csc, &lp.b, lp.m, lp.n, (&lp.l, &lp.u)),
+                None => (
+                    self.ctx.csc_rc,
+                    self.ctx.b_w,
+                    self.ctx.m_w,
+                    self.ctx.n_w,
+                    (self.ctx.l_w, self.ctx.u_w),
+                ),
+            };
+        let col_bounds = |j: usize| -> (f64, f64) {
+            if j < base_n {
+                (self.ctx.l_w[j], self.ctx.u_w[j])
+            } else {
+                (lu.0[j], lu.1[j])
+            }
+        };
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        for j in 0..n {
+            let (ri, rv) = csc.col(j);
+            for (&i, &v) in ri.iter().zip(rv) {
+                if v != 0.0 && i < m {
+                    rows[i].push((j, v));
+                }
+            }
+        }
+        // `expr[j - ns]`: slack column `j` as `g x + g0` over the structurals.
+        let mut expr: Vec<Option<(Vec<(usize, f64)>, f64)>> = vec![None; n - ns];
+        let mut defines: Vec<Option<usize>> = vec![None; m];
+        let mut acc = vec![0.0f64; ns];
+        let mut touched: Vec<usize> = Vec::new();
+        loop {
+            let mut progress = false;
+            for i in 0..m {
+                if defines[i].is_some() {
+                    continue;
+                }
+                let mut unknown = rows[i]
+                    .iter()
+                    .filter(|&&(j, _)| j >= ns && expr[j - ns].is_none());
+                let Some(&(k, a)) = unknown.next() else {
+                    continue;
+                };
+                if unknown.next().is_some() {
+                    continue;
+                }
+                // a s_k = b_i - sum_{j != k} a_ij x_j
+                let mut g0 = b[i];
+                for &(j, v) in &rows[i] {
+                    if j == k {
+                        continue;
+                    }
+                    if j < ns {
+                        if acc[j] == 0.0 {
+                            touched.push(j);
+                        }
+                        acc[j] -= v;
+                    } else {
+                        let (g, c0) = expr[j - ns].as_ref().unwrap();
+                        g0 -= v * c0;
+                        for &(q, w) in g {
+                            if acc[q] == 0.0 {
+                                touched.push(q);
+                            }
+                            acc[q] -= v * w;
+                        }
+                    }
+                }
+                touched.sort_unstable();
+                touched.dedup();
+                let g: Vec<(usize, f64)> = touched
+                    .iter()
+                    .filter_map(|&q| {
+                        let w = std::mem::take(&mut acc[q]) / a;
+                        (w != 0.0).then_some((q, w))
+                    })
+                    .collect();
+                touched.clear();
+                expr[k - ns] = Some((g, g0 / a));
+                defines[i] = Some(k);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        let inc = self.best.as_ref().map(|b| &b.0);
+        let mut out = Vec::new();
+        let mut dropped = 0usize;
+        for i in self.ctx.n_orig_rows.min(m)..m {
+            let Some(k) = defines[i] else { continue };
+            let (g, g0) = expr[k - ns].as_ref().unwrap();
+            let (sl, su) = col_bounds(k);
+            let lo = if sl > -INF {
+                sl - g0
+            } else {
+                f64::NEG_INFINITY
+            };
+            let hi = if su < INF { su - g0 } else { f64::INFINITY };
+            if g.is_empty() || (lo.is_infinite() && hi.is_infinite()) {
+                continue;
+            }
+            if let Some(x) = inc {
+                let act: f64 = g.iter().map(|&(q, w)| w * x[q]).sum();
+                let tol = 1e-6 * (1.0 + act.abs());
+                if act < lo - tol || act > hi + tol {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            out.push(RestartCut {
+                g: g.clone(),
+                lo,
+                hi,
+            });
+        }
+        (out, dropped)
+    }
+
+    /// `HighsMipSolver.cpp` `checkRestart` with one worker (its vote counts 1), and the
+    /// bookkeeping of `checkWorkerRestartVotes`. `true`: restart now.
+    fn check_tree_restart(&mut self, a: &RestartArm, tr: &mut TreeRestart) -> bool {
+        let nnodes = self.nodes.max(0);
+        if nnodes < tr.next_check {
+            return false;
+        }
+        let (_, ntree) = restarts();
+        let tree_weight = self.progress.0 + self.queue_pruned;
+        let pruned = tree_weight;
+        let eps = 1e-9;
+        let curr_node_estim = tr.nodes_last_check as f64
+            + (nnodes - tr.nodes_last_check) as f64 * (1.0 - tree_weight)
+                / (tree_weight - tr.treeweight_last_check).max(eps);
+        let (gl, gu) = self.global_box();
+        let mut ratio = 1.0 - inactive_integer_pct(a, self.ctx.is_int, &gl, &gu) / 100.0;
+        ratio *= ratio;
+        let upper_limit = self.eval.cutoff;
+        let inc = self.best.as_ref().map_or(f64::INFINITY, |b| b.1);
+        let lower_bound = self.dual_bound(inc);
+        let gap_reduction = if upper_limit.is_finite() {
+            (tr.upper_lim_last_check - tr.lower_bound_last_check) / (upper_limit - lower_bound)
+        } else {
+            1.0
+        };
+        let mut votes: i64 = 1;
+        let huge =
+            gap_reduction < 1.0 + 0.05 / ratio && curr_node_estim >= ratio * 20.0 * nnodes as f64;
+        if !huge {
+            votes = i64::MIN / 2;
+        }
+        let leaves = self.progress.1.max(0);
+        let offset = leaves / 1000;
+        let min_estim = (ratio * (10 + offset) as f64 * 1.5f64.powi(ntree as i32)).round() as i64;
+        if tr.huge_tree_estim + votes >= min_estim {
+            return true;
+        }
+        if huge {
+            tr.next_check = nnodes + 100;
+            tr.huge_tree_estim += 1;
+        } else {
+            tr.huge_tree_estim = 0;
+            tr.treeweight_last_check = pruned;
+            tr.nodes_last_check = nnodes;
+            tr.upper_lim_last_check = upper_limit;
+            tr.lower_bound_last_check = lower_bound;
+        }
+        false
+    }
+
     fn sync_global(&mut self) {
         let lim = self.eval.cutoff - self.ctx.obj_const;
         let Some(cf) = self.conf.as_mut() else {
@@ -3913,6 +4239,22 @@ pub(super) fn run<'a>(
     if let Some(c) = ctx.opts.objective_cutoff {
         env.eval.cutoff = env.eval.cutoff.min(ctx.tm.cutoff_for(c));
     }
+    // `DISCOPT_HIGHS_RESTART`: armed by the driver for the top-level search only.
+    let arm = (top_level && !in_sub_mip() && restart_enabled())
+        .then(|| RESTART_ARM.with(|r| r.borrow_mut().take()))
+        .flatten()
+        .filter(|a| a.ns == ctx.ns && a.base_l.len() == ctx.ns);
+    let mut restart_root = false;
+    if let Some(a) = arm.as_ref() {
+        // `evaluateRootNode`: after the root's fixings, restart when at least 2.5 % of
+        // the integer columns are inactive, or any are on the first restart.
+        let (gl, gu) = env.global_box();
+        let pct = inactive_integer_pct(a, ctx.is_int, &gl, &gu);
+        let (nr, nt) = restarts();
+        if !probe_infeasible && (pct >= 2.5 || (pct > 0.0 && nr + nt == 0)) {
+            restart_root = true;
+        }
+    }
     // Probing proved the global box holds no (improving) point: the queue starts
     // empty, as when conflict propagation empties the global domain.
     if !probe_infeasible {
@@ -3950,7 +4292,16 @@ pub(super) fn run<'a>(
     };
     let mut ml = MainLoop::default();
     let mut root = true;
-    while !env.queue_is_empty() {
+    let mut tr = TreeRestart {
+        next_check: 0,
+        nodes_last_check: 0,
+        treeweight_last_check: 0.0,
+        upper_lim_last_check: env.eval.cutoff,
+        lower_bound_last_check: env.dual_bound(f64::INFINITY),
+        huge_tree_estim: 0,
+    };
+    let mut restart = restart_root;
+    while !restart && !env.queue_is_empty() {
         env.age_conflicts();
         let stop = ml.round(&mut env, &mut search, root, NO_NODE_LIMIT);
         if env.global_infeasible() {
@@ -3969,6 +4320,27 @@ pub(super) fn run<'a>(
         if stop {
             break;
         }
+        if let Some(a) = arm.as_ref() {
+            if !env.queue_is_empty() && env.check_tree_restart(a, &mut tr) {
+                restart = true;
+            }
+        }
+    }
+    if restart {
+        let (gl, gu) = env.global_box();
+        // Counted into the profile by the driver once the solve ends (each restarted
+        // search's `begin_solve` resets the counters).
+        count_restart(restart_root);
+        let (cuts, dropped) = env.lp_cut_rows();
+        RESTART_REQ.with(|r| {
+            *r.borrow_mut() = Some(RestartRequest {
+                gl,
+                gu,
+                cuts,
+                dropped,
+            })
+        });
+        env.stop = Some(Stop::Restart);
     }
     let inc = env.best.as_ref().map_or(f64::INFINITY, |b| b.1);
     let bound = env.dual_bound(inc);

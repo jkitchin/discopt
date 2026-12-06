@@ -1073,6 +1073,16 @@ counters!(
     // solves that ended at an iteration limit.
     HighsMipSearchIterLimitSet,
     HighsMipSearchIterLimitHits,
+    // `DISCOPT_HIGHS_RESTART`: HiGHS's `performRestart` at the root (after the root's
+    // fixings) and in the tree (the huge-tree estimate), and restarted solves that
+    // improved on the incumbent.
+    HighsRestartsRoot,
+    HighsRestartsTree,
+    HighsRestartImproved,
+    // `DISCOPT_HIGHS_RESTART`: LP cut rows carried across restarts as model rows, and
+    // those left out because the incumbent violates them.
+    HighsRestartCutsCarried,
+    HighsRestartCutsDropped,
     // `DISCOPT_MILP_SYM_LEX`: verified formulation automorphisms, candidates
     // checked, and the lexicographic-leader rows appended.
     MilpSymLexGenerators,

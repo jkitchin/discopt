@@ -6299,20 +6299,7 @@ fn solve_presolved(
             .map(|(&j, (&s, &o))| (x[j] - o) / s)
             .collect()
     });
-    let res2 = solve_milp_node_search_sym(
-        csc2,
-        m2,
-        n2,
-        &c2,
-        &l2,
-        &u2,
-        &b2,
-        obj_const + p.offset,
-        &o2,
-        None,
-        None,
-        None,
-    );
+    let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
@@ -6405,6 +6392,182 @@ fn solve_presolved(
         res.x = vec![0.0; ns];
     }
     Some(res)
+}
+
+thread_local! {
+    /// How many [`search_with_restarts`] calls enclose this one (0: the outermost, which
+    /// starts the solve's restart count).
+    static RESTART_NEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The presolved model's search, with HiGHS's restarts (`DISCOPT_HIGHS_RESTART`,
+/// [`highs_env::restart_enabled`]): when the top-level search stops for a restart,
+/// the model is presolved again on the global box it left (`performRestart` ->
+/// `runMipPresolve`), with the incumbent's value as the objective cutoff, and searched
+/// from a fresh root. That box holds every feasible point better than the incumbent,
+/// so the merged result keeps the better incumbent and the restarted bound capped by
+/// it. Off, or below the top level, this is the plain search.
+#[allow(clippy::too_many_arguments)]
+fn search_with_restarts(
+    csc: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+) -> MilpResult {
+    let k = opts.n_struct;
+    if !(highs_env::restart_enabled()
+        && !in_sub_mip()
+        && MILP_DEPTH.with(|d| d.get()) == 0
+        && opts.initial_incumbent.is_none())
+    {
+        return solve_milp_node_search_sym(
+            csc, m, n, c, l, u, b, obj_const, opts, None, None, None,
+        );
+    }
+    if RESTART_NEST.with(|d| d.get()) == 0 {
+        highs_env::reset_restarts();
+    }
+    let csc_keep = csc.clone();
+    let t_s = std::time::Instant::now();
+    let pre = {
+        let _g = highs_env::RestartArmGuard::arm(highs_env::RestartArm {
+            ns: k,
+            base_l: l[..k].to_vec(),
+            base_u: u[..k].to_vec(),
+        });
+        solve_milp_node_search_sym(csc, m, n, c, l, u, b, obj_const, opts, None, None, None)
+    };
+    let Some(req) = highs_env::take_restart_request() else {
+        return pre;
+    };
+    let (gl, gu) = (&req.gl, &req.gu);
+    // `appendCutsToModel`: each carried cut `lo <= g x <= hi` becomes the row
+    // `g x - t = 0` with a fresh slack `t` in `[lo, hi]`, after the model's rows and
+    // columns (the layout `solve_presolved` reads: one singleton slack per row).
+    let nc = req.cuts.len();
+    let (m3, n3) = (m + nc, n + nc);
+    let mut cp = Vec::with_capacity(n3 + 1);
+    let (mut ri, mut rv) = (Vec::new(), Vec::new());
+    let mut extra: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
+    for (r, cut) in req.cuts.iter().enumerate() {
+        for &(j, w) in &cut.g {
+            extra[j].push((m + r, w));
+        }
+    }
+    cp.push(0);
+    for j in 0..n {
+        let (ci, cv) = csc_keep.col(j);
+        ri.extend_from_slice(ci);
+        rv.extend_from_slice(cv);
+        if j < k {
+            for &(i, w) in &extra[j] {
+                ri.push(i);
+                rv.push(w);
+            }
+        }
+        cp.push(ri.len());
+    }
+    for r in 0..nc {
+        ri.push(m + r);
+        rv.push(-1.0);
+        cp.push(ri.len());
+    }
+    let csc3 = SparseCols::from_csc(cp, ri, rv);
+    let mut c3 = c.to_vec();
+    c3.resize(n3, 0.0);
+    let mut b3 = b.to_vec();
+    b3.resize(m3, 0.0);
+    // The restart box: the search's global domain, inside the box it started from.
+    let mut l3 = l.to_vec();
+    let mut u3 = u.to_vec();
+    for j in 0..k {
+        l3[j] = l3[j].max(gl[j]);
+        u3[j] = u3[j].min(gu[j]);
+    }
+    for cut in &req.cuts {
+        l3.push(if cut.lo.is_finite() { cut.lo } else { -INF });
+        u3.push(if cut.hi.is_finite() { cut.hi } else { INF });
+    }
+    crate::profile::incr_by(crate::profile::Ctr::HighsRestartCutsCarried, nc as u64);
+    crate::profile::incr_by(
+        crate::profile::Ctr::HighsRestartCutsDropped,
+        req.dropped as u64,
+    );
+    let has_inc = pre.obj.is_finite();
+    let mut o3 = clock_from(opts, t_s);
+    o3.max_nodes = opts.max_nodes.saturating_sub(pre.nodes);
+    o3.objective_cutoff = cutoff_min(opts.objective_cutoff, has_inc.then_some(pre.obj));
+    let mut seed = None;
+    RESTART_NEST.with(|d| d.set(d.get() + 1));
+    let r = solve_presolved(
+        &csc3,
+        m3,
+        n3,
+        &c3,
+        &l3,
+        &u3,
+        &b3,
+        obj_const,
+        &o3,
+        std::time::Instant::now(),
+        &mut seed,
+    );
+    let r = match r {
+        Some(r) => r,
+        // Presolve reduced nothing more (or declined): search the box as it is.
+        None => search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3),
+    };
+    let nest = RESTART_NEST.with(|d| {
+        d.set(d.get() - 1);
+        d.get()
+    });
+    if std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok() {
+        let fixed = (0..k)
+            .filter(|&j| u3[j] - l3[j] < 0.5 && u[j] - l[j] >= 0.5)
+            .count();
+        eprintln!(
+            "HiGHS restart (nest {nest}): {fixed} cols fixed, {nc} cuts carried ({} dropped); before obj {} bound {} nodes {}; after {:?} obj {} bound {} nodes {}",
+            req.dropped, pre.obj, pre.bound, pre.nodes, r.status, r.obj, r.bound, r.nodes
+        );
+    }
+    let improved = r.obj.is_finite() && (!has_inc || r.obj < pre.obj);
+    if improved && has_inc {
+        crate::profile::incr(crate::profile::Ctr::HighsRestartImproved);
+    }
+    let mut out = r.clone();
+    out.nodes = pre.nodes + r.nodes;
+    out.lp_iters = pre.lp_iters + r.lp_iters;
+    if !improved {
+        out.x = pre.x.clone();
+        out.obj = pre.obj;
+    }
+    out.x.truncate(k);
+    let inc = if out.obj.is_finite() {
+        out.obj
+    } else {
+        f64::INFINITY
+    };
+    out.bound = r.bound.min(inc);
+    out.status = match r.status {
+        MilpStatus::Optimal => MilpStatus::Optimal,
+        // No point better than the incumbent: it is optimal.
+        MilpStatus::Infeasible if has_inc => MilpStatus::Optimal,
+        st => st,
+    };
+    if out.status == MilpStatus::Optimal {
+        out.stop = MilpStop::None;
+    }
+    if nest == 0 {
+        let (nr, nt) = highs_env::restarts();
+        crate::profile::incr_by(crate::profile::Ctr::HighsRestartsRoot, nr as u64);
+        crate::profile::incr_by(crate::profile::Ctr::HighsRestartsTree, nt as u64);
+    }
+    out
 }
 
 /// The tolerance [`settle_postsolved`] verifies a postsolved point at on the original
@@ -10928,6 +11091,7 @@ fn highs_search_result(
                     | highs_env::Stop::StallNodes
                     | highs_env::Stop::Leaves
                     | highs_env::Stop::Work
+                    | highs_env::Stop::Restart
             )
         ),
     );
@@ -10940,6 +11104,9 @@ fn highs_search_result(
             Some(highs_env::Stop::Time) => MilpStop::Time,
             Some(highs_env::Stop::Stall) => MilpStop::Stall,
             Some(highs_env::Stop::Debugger) => MilpStop::Interrupted,
+            // The caller (`solve_presolved`) consumes the restart request and
+            // re-solves; this result is only the pre-restart half.
+            Some(highs_env::Stop::Restart) => MilpStop::Work,
             Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
                 MilpStop::Work
             }
