@@ -54,6 +54,9 @@ def test_probe_incumbent_replaces_the_seed_search(monkeypatch):
 
 def test_opt_out_runs_the_seed_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
+    # #2436: the presolved box's upper bound, x = e^-709, is the optimum, so the
+    # trivial points would attain the root bound and end the seed search first.
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
     calls = _seed_calls(monkeypatch)
     before = S.KERNEL_SEED_PROBE_STATS["probe_seed"]
     # The seed search is what costs the time; stub it so this arm stays cheap.

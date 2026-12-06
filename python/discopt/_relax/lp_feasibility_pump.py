@@ -1,0 +1,240 @@
+"""LP-based feasibility pump on the McCormick relaxation (#2436 step 2).
+
+The feasibility pump of :cite:t:`Fischetti2005` alternates two points: a rounding
+``x~`` of the integer columns, and a projection, the point of a relaxation nearest to
+``x~`` in the L1 norm. For a MINLP the projection can be taken over the NLP
+relaxation (:cite:t:`Bonami2009fp`) or over a linear outer approximation, as SCIP's
+``feaspump`` does on its LP. Here it is the uniform McCormick relaxation
+(:func:`~discopt._relax.milp_relaxation.build_milp_relaxation`, the same LP the
+spatial tree bounds with), solved without integrality. Whenever the projection lands
+within L1 distance 1 of a new rounding, that rounding's integers are fixed and the
+continuous columns completed by a sub-NLP (:func:`~discopt._relax.primal_heuristics.subnlp`).
+
+Measured on #2436's 16 ``crudeoil_*`` / ``nuclear14*`` / ``waterno2_*`` /
+``chp_shorttermplan*`` instances, run alone with 30 s: this pump finds a verified
+point on 9, :func:`~discopt._relax.primal_heuristics.feasibility_pump` (round, perturb
+at random, fix and solve, with no projection) on 2, and an NLP-projection pump on 3:
+on the six ``crudeoil_lee*`` one NLP relaxation solve alone takes over 10 s, while one
+projection LP here takes ~20 ms. ``docs/dev/performance-plan.md`` section 124.
+
+Only the projection uses the relaxation. Every point this module yields is a sub-NLP
+solution of the ORIGINAL model with its integers fixed, and it is still only a
+candidate: the caller verifies it against the model before it may become an
+incumbent. The pump therefore cannot change a bound.
+
+The distance objective is linear in the integer columns because each target is at a
+bound of its column: ``x_j - lb_j`` or ``ub_j - x_j``. A general integer whose target is
+interior to its box is pulled toward the target from the side the projection is on,
+``sign(x_j - x~_j) * x_j``, the usual linearization of ``|x_j - x~_j|`` at the
+current point.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import time
+from collections.abc import Iterator
+from typing import Callable, Optional
+
+import numpy as np
+
+from discopt.modeling.core import Model
+
+logger = logging.getLogger(__name__)
+
+#: Cycle perturbation: flip this many of the most fractional integer columns, drawn
+#: uniformly from the range (SCIP's ``heuristics/feaspump/minflips`` is 10; the upper
+#: end is its random spread).
+_FLIPS = (10, 30)
+#: Fix and solve once the projection is within this L1 distance of a rounding that
+#: has not been tried. ``1e-6`` (integral projections only) found 8 of the 16
+#: instances, ``1.0`` found 9 (#2436, section 124).
+_SUBNLP_DISTANCE = 1.0
+#: Per sub-NLP wall cap (seconds), a role-2 budget (``solver._role2_budget``).
+_SUBNLP_MAX_S = 5.0
+#: Projection rounds before the pump gives up, so it ends under ``deterministic=True``
+#: (where its deadline can be infinite) and does the same work on any machine. The
+#: prototype's points on #2436's 16 instances came by round 453 (SCIP's
+#: ``heuristics/feaspump/maxloops`` is 10000).
+MAX_ROUNDS = 2000
+
+
+def _projection_engines() -> tuple[str, ...]:
+    """The ``MilpRelaxationModel.solve`` backends a projection tries, in order.
+
+    ``"auto"`` first, as before #2436 step 0, then HiGHS when the first returns no
+    point. ``"auto"`` is the Rust MILP branch-and-bound entry run on an LP; on
+    ``nuclear14a``'s root projection over the kernel's presolved box it stopped at its
+    iteration limit after 20.1 s with no point, where HiGHS took 0.77 s to the same
+    optimum the warm-started Rust simplex reached in 1.8 s.
+
+    HiGHS first was measured and not adopted. Run alone for 25 s on the declared box,
+    12 instances x 3 seeds: ``auto`` 19 points, HiGHS first 17, the Rust simplex first
+    12; on the 30 s route over 26 instances, 12 points either way, with HiGHS running
+    fewer rounds on the small ``crudeoil`` LPs (14 vs 51 on ``crudeoil_lee1_06``). The
+    engine changes which vertex the pump starts from more than its speed (section
+    124). ``DISCOPT_LP_ENGINE=rust`` or a missing ``highspy`` leaves no fallback.
+    """
+    from discopt._optional_highs import highs_available
+    from discopt.solver import _lp_engine
+
+    if _lp_engine() == "rust" or not highs_available():
+        return ("auto",)
+    return ("auto", "highs")
+
+
+def lp_feasibility_pump_enabled() -> bool:
+    """``DISCOPT_LP_FEASIBILITY_PUMP`` (#2436), read at call time. Default ON;
+    ``=0`` opts out. See the module docstring."""
+    return os.environ.get("DISCOPT_LP_FEASIBILITY_PUMP", "1").strip() != "0"
+
+
+def lp_feasibility_pump(
+    model: Model,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    int_mask: np.ndarray,
+    deadline: float,
+    *,
+    evaluator=None,
+    backend: Optional[Callable] = None,
+    nlp_options: Optional[dict] = None,
+    seed: int = 0,
+    max_rounds: int = MAX_ROUNDS,
+    stats: Optional[dict] = None,
+) -> Iterator[np.ndarray]:
+    """Yield candidate points (flat, the model's columns) until ``deadline``.
+
+    ``lb`` / ``ub`` are the box to relax over (the presolved root box), ``int_mask``
+    the integer columns of ``model``'s flat vector. The pump stops after
+    ``max_rounds`` projections whatever the clock says. ``stats`` (optional) counts
+    ``built`` relaxations, ``rounds`` (projection LPs), ``subnlps`` and ``yielded``
+    points. The generator ends when the deadline passes, the relaxation cannot be
+    built, or a projection LP returns no point.
+    """
+    from discopt._relax.discretization import DiscretizationState
+    from discopt._relax.milp_relaxation import MilpRelaxationModel, build_milp_relaxation
+    from discopt._relax.primal_heuristics import subnlp
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+    from discopt._relax.uniform_relax import RelaxationBuildAborted
+    from discopt.solver import _role2_budget
+
+    st = stats if stats is not None else {}
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    n = lb.shape[0]
+    idx = np.flatnonzero(np.asarray(int_mask, dtype=bool)[:n])
+    if idx.size == 0 or time.perf_counter() >= deadline:
+        return
+    # A relaxation that cannot be built in the budget gives no projection:
+    # RelaxationBuildAborted is that documented decline (see lp_spatial_bb).
+    try:
+        relax, _varmap = build_milp_relaxation(
+            model,
+            classify_nonlinear_terms(model),
+            DiscretizationState(),
+            bound_override=(lb, ub),
+            build_deadline=deadline,
+            abort_deadline=deadline,
+        )
+    except RelaxationBuildAborted:
+        return
+    st["built"] = st.get("built", 0) + 1
+    A, b, bounds = relax._A_ub, relax._b_ub, relax._bounds
+    n_cols = len(bounds)
+    if n_cols < n:
+        logger.debug("LP pump: relaxation has %d columns for %d variables", n_cols, n)
+        return
+
+    engines = _projection_engines()
+
+    def _project(c: np.ndarray) -> Optional[np.ndarray]:
+        st["rounds"] = st.get("rounds", 0) + 1
+        for k, engine in enumerate(engines):
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return None
+            if k > 0:
+                st["engine_fallbacks"] = st.get("engine_fallbacks", 0) + 1
+            res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
+                time_limit=left if math.isfinite(left) else None, backend=engine
+            )
+            if res.x is not None and np.ndim(res.x) == 1:
+                return np.asarray(res.x, dtype=np.float64)
+        return None
+
+    x_lp = _project(np.asarray(relax._c, dtype=np.float64))
+    if x_lp is None:
+        # The relaxation has no optimum for the model's objective (unbounded on a
+        # declared box, or the engine stopped): any point of it starts the pump.
+        x_lp = _project(np.zeros(n_cols, dtype=np.float64))
+    if x_lp is None:
+        return
+
+    lo_i = np.ceil(lb[idx] - 1e-9)
+    hi_i = np.floor(ub[idx] + 1e-9)
+    rng = np.random.default_rng(seed)
+    seen: set[bytes] = set()
+    solved: set[bytes] = set()
+    prev: Optional[np.ndarray] = None
+    for _round in range(max_rounds):
+        if time.perf_counter() >= deadline:
+            return
+        target = np.clip(np.round(x_lp[idx]), lo_i, hi_i)
+        dist = float(np.sum(np.abs(x_lp[idx] - target)))
+        key = target.tobytes()
+        if (prev is not None and np.array_equal(target, prev)) or key in seen:
+            # A cycle. Length one: flip the most fractional columns, as the pump
+            # prescribes; a rounding seen before: flip at random.
+            n_flip = min(idx.size, int(rng.integers(_FLIPS[0], _FLIPS[1] + 1)))
+            if key in seen:
+                flip = rng.choice(idx.size, size=n_flip, replace=False)
+            else:
+                flip = np.argsort(-np.abs(x_lp[idx] - target), kind="stable")[:n_flip]
+            up = target[flip] < hi_i[flip] - 0.5
+            target[flip] = np.where(up, target[flip] + 1.0, target[flip] - 1.0)
+            target = np.clip(target, lo_i, hi_i)
+            key = target.tobytes()
+        seen.add(key)
+        prev = target.copy()
+
+        if dist < _SUBNLP_DISTANCE and key not in solved:
+            solved.add(key)
+            st["subnlps"] = st.get("subnlps", 0) + 1
+            x0 = np.clip(x_lp[:n], lb, ub)
+            x0[idx] = target
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return
+            budget = _role2_budget(min(_SUBNLP_MAX_S, left))
+            cand = subnlp(
+                model,
+                x0,
+                evaluator=evaluator,
+                backend=backend,
+                nlp_options=nlp_options,
+                time_budget=budget,
+                # The cap must hold the refutation pass too, as in the kernel seed
+                # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
+                # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
+                bound_refutation=True,
+            )
+            if cand is not None and cand[0] is not None:
+                st["yielded"] = st.get("yielded", 0) + 1
+                yield np.asarray(cand[0], dtype=np.float64)
+
+        # Projection: min sum |x_j - target_j| over the relaxation, linear because
+        # each 0/1-span target sits at a bound (see the module docstring).
+        c = np.zeros(n_cols, dtype=np.float64)
+        cur = x_lp[idx]
+        c[idx] = np.where(
+            target <= lo_i + 0.5,
+            1.0,
+            np.where(target >= hi_i - 0.5, -1.0, np.sign(cur - target)),
+        )
+        nxt = _project(c)
+        if nxt is None:
+            return
+        x_lp = nxt

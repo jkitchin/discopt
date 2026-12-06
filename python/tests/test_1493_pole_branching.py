@@ -41,10 +41,27 @@ CASES = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
-def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case):
+def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch):
+    # #2436: with the trivial points on, ``min 1/x`` starts from x = -3 (obj -1/3), and
+    # the cutoff FBBT ``1/x <= -1/3`` moves the box to [-3, -1], away from the pole:
+    # the solve then certifies the true optimum (see the test below) and never reaches
+    # the exit this test pins.
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
     _, form, sense = case
     r = _model(form, sense=sense).solve(time_limit=60.0)
     assert r.status != "optimal" and not r.gap_certified and r.bound is None
+
+
+def test_an_incumbent_cutoff_that_excludes_the_pole_certifies_the_true_optimum(monkeypatch):
+    """``min 1/x`` s.t. ``x^2 >= 1`` on [-3, 3]: optimum -1 at x = -1. A negative
+    incumbent forces ``x < 0``, so the cutoff-tightened box no longer holds the pole
+    and the bound is rigorous. A certificate is allowed only at the true optimum."""
+    monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL", raising=False)
+    r = _model(lambda x, y: 1 / x).solve(time_limit=60.0)
+    if r.status == "optimal":
+        assert r.objective == pytest.approx(-1.0, abs=1e-6)
+        assert r.bound <= -1.0 + 1e-6
+    assert r.objective == pytest.approx(-1.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])

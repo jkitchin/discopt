@@ -17237,3 +17237,208 @@ HiGHS did. The first version without that check made the Rust simplex exit `ERRO
 Remaining `linprog` sites: the two in `_relax/mccormick_subgradient.py`, which are off
 this path. A tighter `safe_range` on a non-optimal LP (fall through to the `y = 0` box
 bound instead of no claim) is bound-changing and was left out.
+
+## 124. #2436: first points on the 49 unseeded integer instances (2026-12-06)
+
+Measured on `b547772` (main; #2435 not merged), single thread, `time_limit=30`,
+instances from minlplib.org `minlplib_nl.zip`, references from `minlplib.solu`.
+
+**Step 1, trivial points: confirmed.** `DISCOPT_TRIVIAL_PRIMAL` (default ON, `=0`
+opts out) tries zero, the lower bounds and the upper bounds, each clipped to the box
+(`primal_heuristics.trivial_points`). The kernel tries them once, before its root
+probe, through `_native_kernel_verify_point`; the Python tree tries them through
+`_inject_incumbent` at the end of the root, only if its heuristics found no point
+(injected up front, a weak point turns every root finder into a budget-gated improver:
+`test_1284[binary]` went from 7 nodes to 2175). On the 49, ON vs OFF, 3 jobs in parallel:
+a point on 8 vs 2, all six gains `autocorr_bern*` (the four the issue predicted, plus
+35-18 and 50-13), 0 wrong results over 54 oracle checks. Before, the kernel's root probe
+spent the setup budget and the seed phase returned without trying one candidate.
+In-repo corpus (74 instances), ON vs OFF: 0 problems over 344 oracle checks, 60/60
+certified in both arms, 66/66 points; the six rows that differ are timing races present
+in both arms on a rerun (`casctanks` bound -90.18 / 6.07, `tspn10` 17.97 ± 0.13 s OFF
+vs 18.19 ± 0.29 s ON, identical results, 3 interleaved reps each).
+`batch0812_nc` and `batch_nc` at 30/60/300 s: identical objective and bound per limit.
+
+**Step 2, the pump: the issue's kill criterion fires.** SCIP 10 (PySCIPOpt 6.3.0,
+30 s, 1 thread) names `feaspump` as first finder on 11 of the 16 `crudeoil_*`,
+`nuclear14*`, `waterno2_*`, `chp_shorttermplan*`. discopt's `feasibility_pump`, run
+alone with 30 s from the NLP relaxation and `max_rounds=1000`, finds a verified point
+on 2 of the 11 (`chp_shorttermplan2b`, `nuclear14a`, both in round 1). On the other 9,
+every one of its 1000 rounds is refuted by the fixing screen before an NLP runs:
+round-and-randomly-flip never reaches an assignment with a continuous completion,
+because nothing projects back toward the relaxation. A scratch prototype of the
+NLP-projection pump (Bonami et al. 2009: linear L1 distance over the relaxation's rows,
+re-round, flip the most fractional coordinates on a cycle, fix-and-solve below
+distance 1) finds 3 of the 11 (adds `crudeoil_pooling_ct1`, at 29.4 s). On the six
+`crudeoil_lee*` the NLP relaxation alone hits its 10 s cap, so any NLP-based
+projection is too slow there. SCIP projects on its LP outer approximation. The work for
+step 2 is therefore an LP-based pump on the McCormick relaxation, not wiring the
+existing pump in.
+
+`chp_shorttermplan2b` and `nuclear14a`, which the existing pump finds in round 1,
+are missed on the default route for a budget reason: the kernel seed starts 17-20 s
+into the solve, after setup and the root probe, and gets half of what is left, while
+the round-and-fix point needs a converged relaxation (3.8 s and 8.1 s). That is the
+budget split #2431 / PR #2435 changes; re-measure these two on top of it.
+
+**Step 2, built: the LP feasibility pump.** `_relax/lp_feasibility_pump.py`
+(`DISCOPT_LP_FEASIBILITY_PUMP`, default ON, `=0` opts out). The projection is an LP on
+the uniform McCormick relaxation (`build_milp_relaxation`), not an NLP: L1 distance to
+the rounded target (+1 / -1 at a bound, `sign(x - target)` inside), re-round, flip the
+most fractional coordinates on a cycle and random ones on a revisited target, and a
+fixed-integer sub-NLP once the distance falls below 1 (Fischetti et al. 2005; Bonami et
+al. 2009). No objective blend: with one the prototype found 7 of the 16, without 9.
+Rounds are capped at 2000, so a deterministic solve with no clock still ends. Alone at
+30 s on the 16 `crudeoil_*` / `nuclear14*` / `waterno2_*` / `chp_shorttermplan*`, the
+prototype found 9.
+
+*Where it runs.* In the native kernel's seed phase, on a model with more than
+`_NATIVE_SEED_MAX_FREE_INTEGERS` free integers, only after the seed's other sources
+yielded nothing, on half of what is left of the seed window (at most 6 s), stopping at
+its first point. Two other placements were measured and rejected:
+- *First in the seed phase*: `oil` lost its point (-0.8514). The pump took the seed
+  window to 19.4 s (3 rounds, 2 sub-NLPs, nothing), and the capped kernel trial that
+  finds `oil`'s point was skipped for lack of time.
+- *After the capped kernel trial*, reseeding a second kernel pass with its point
+  (built on `21bf138`, reverted): `batch0812_nc` stayed at 6.2 s and `crudeoil_lee1_06`
+  got a point, but the pump's time now came out of the Python tree's budget.
+  `blend480`, one of the instances that already found a point, lost it (the tree's
+  integer local search finds -0.308 at 30.27 s; 2/2 interleaved reps each arm), and
+  `carton7`'s bound fell from 36 to 26 (2/2). Net 13/49 either way.
+
+The cost of the chosen placement: when the pump finds nothing and the trial then
+certifies, the pump's slice is added wall. `batch0812_nc` certifies the same optimum in
+12.0 s instead of 6.2 s at 30, 60 and 300 s (objective and bound identical; `batch_nc`
+unchanged at 2.1 s). The panels show no broad wall change: the SGM of the per-instance
+wall ratio (+1 s shift) is 1.004 on the 49 and 1.000 on the corpus.
+
+*Trivial points in the Python tree are a root-end fallback.* An incumbent turns every
+root finder into a budget-gated improver (`_improver_within_contingent`), so a weak
+trivial point injected up front switched off `test_1284[binary]`'s sub-NLP enumeration
+(7 nodes and 0.9 s became 2175 nodes and 10 s). The tree now tries the points at the
+end of the root, only without an incumbent. A bound at `DEFAULT_VARIABLE_BOUND`
+counts as no bound (#1678's `max_free` put x on 9.999e19).
+
+*Panels on `2511e93`* (#2435 merged; 30 s, 1 thread, flags ON vs OFF from a frozen
+worktree with module path and marker asserted, 3 jobs in parallel, every point
+re-verified on a fresh `from_nl` model, references from `minlplib.solu`):
+- The 49: a point on **13 vs 7**, 0 wrong results over 44 oracle checks. Gains:
+  `autocorr_bern45-23`, `45-34`, `55-28` (trivial points); `crudeoil_pooling_ct1`,
+  `sfacloc2_3_95`, `supplychainr1_022020` (pump). The 7 that find a point without the
+  flags keep it.
+- In-repo corpus (74): 0 wrong results over 344 oracle checks, 60/60 certified in both
+  arms, 66 vs 67 points. The one lost point (`casctanks`) is a load race: 2
+  interleaved reps unloaded give no point and bound 6.068 in both arms.
+
+13/49 is short of the issue's 20. The remaining families are #2436's steps 3 (ALNS,
+`gastrans`) and 4 (`clique`, `shiftandpropagate`, `undercover`), plus the 7 of the 16
+pump instances it does not reach in 30 s on the default route.
+
+*Step 3 entry experiment: RENS on discopt's LP point (falsified for `gastrans`/`blend146`,
+2026-12-06).* The hypothesis was that ALNS's first points come from RENS, so RENS
+around discopt's relaxation point would give the same points. Two measurements:
+- SCIP with ALNS limited to one neighbourhood reproduces ALNS's first point with `rens`
+  alone on `blend146` (100 nodes, 2.9 s), `gastrans582_cool12` (40), `mild11` (49) and
+  `p_ball_30b_5p_2d_h` (101). `zeroobjective` alone finds none. So these are RENS points
+  at tree nodes, from SCIP's LP points.
+- discopt's RENS neighbourhoods, built from its root and integral-node McCormick-LP
+  points (`DISCOPT_HOOK_INTEGRAL_POINTS=0`), were exported with `to_nl` and given to
+  SCIP for 30 s as an oracle. SCIP **proves them infeasible** on `blend146`,
+  `gastrans582_cold17_95`, `gastrans582_cool12`, `freezing30_95`, `mild11` and
+  `kport40` (all 10 node points). They are feasible only on `beuster` (6 of 52 integers
+  fractional; SCIP finds 42 points) and the two `p_ball_30b_5p_*_h` instances, where
+  all 150 integers are fractional and RENS fixes nothing. discopt's own nested
+  sub-solve (8 s) finds no point on any of them, and the kernel trial reaches only its
+  root on these instances (`trial_skipped`).
+
+So RENS on discopt's LP point does not reach the `gastrans` class: its relaxation
+point lies in a different, infeasible rounding region from SCIP's. Kill criterion
+met for that class; ALNS is not built. The lever is upstream: a node LP point that
+rounds into a feasible region (a tighter relaxation, or a deeper dive), not a
+neighbourhood search over the current one. `beuster` is the one instance where a
+root RENS would work, given a sub-solver far faster than the nested `solve_model`.
+
+Exporting the restricted sub-models found a writer bug: a two-term `SumOver` was
+written as a two-operand `o54` sumlist, which AMPL requires to have 3 or more
+operands and SCIP's reader rejects. Both writers now emit `o0` (fixed in this PR,
+with round-trip and SCIP-read tests).
+
+*Step 4 entry experiment: clique, shiftandpropagate, undercover (2026-12-06).* SCIP's
+first point on 5 of the 36 instances still without one comes from these heuristics:
+clique on `crudeoil_lee3_05`, `carton9` and `super3t`, shiftandpropagate on `carton7`,
+undercover on `kan_r3_h1_n9`. SCIP was re-run with every heuristic off except the
+one named (30 s):
+- clique alone does not reproduce the point on `crudeoil_lee3_05` (first point from
+  the tree's LP at node 73) or `super3t` (none). On `carton9` it does (8.4 s), but
+  SCIP's tree alone finds one at 9.2 s with no heuristic at all. `carton7` likewise
+  (1.8 s with none). SCIP's first root LP is 120.4 / 157.9 on `carton7` / `carton9`;
+  discopt's root bound is 36 / 30, and it spends 10 s at the Python tree root. On the
+  carton pair the gap is the relaxation and tree throughput, not a heuristic.
+- undercover alone finds `kan_r3_h1_n9`'s point (7.1 s); with no heuristic SCIP finds
+  none. So undercover is the one real heuristic dependency here.
+
+A prototype undercover took the AMP term classifier's nonlinear terms and
+`_min_vertex_cover` (plus the variables of `general_nl` terms), and fixed the cover at
+a reference point, then solved the rest. Fixing all of it at once at the root
+McCormick-LP point (`build_milp_relaxation`, the pump's LP) is infeasible on
+`kan_r3_h1_n9` (SCIP agrees). Fixing in sequence, FBBT after each fix and the value
+clipped into the propagated domain (SCIP's scheme), with the domain's bounds and
+midpoint as backtrack values, gives a point on 3 of the 36: `kan_r3_h1_n9` (13.28),
+`carton7` (349.3) and `unitcommit2` (655548.5), all verified on a fresh model.
+Fixing runs out of values on 26, and the fixed sub-model is infeasible or times out
+on 7. Fixing 16 at a time, one at a time inside a chunk that fails, cuts
+`unitcommit2`'s fixing from 43 s to 7.7 s with the same 3 points. SCIP solves the
+fixed `kan` sub-model (a MILP) in 0.04 s; discopt's solve of it is a 15 s spatial B&B
+because the fixed products stay nonlinear.
+
+The reference point decides it, and only one reference works:
+- the Python McCormick LP point: 3/3, but building that LP takes 10.8 s on
+  `kan_r3_h1_n9`, and the pump that builds it never runs there (the kernel's seed
+  phase starts at 20 s);
+- the continuous NLP relaxation `xr` the seed already solves: 1/3 (`unitcommit2`;
+  it stops at its iteration limit on the other two);
+- the native kernel's own root LP point (exposed for the test, then reverted): 0/3
+  (`kan`'s root never bounds in its window, `carton7`'s fixed sub-model is
+  infeasible, `unitcommit2`'s fixing fails).
+
+So undercover reaches at most `carton7` and `unitcommit2` in 30 s, through the pump's
+LP point, and only from that one LP vertex. Not built: a gain of at most 2 instances
+(15/49), resting on one LP vertex, does not clear §4.
+
+*Independent review and the levers it proposed (2026-12-06).* A second-opinion review
+of this section found that the merged pump, run alone for 25 s on the declared box,
+reaches 9 of the 36 instances without a point, while on the 30 s route it gets 2-15
+rounds and none. It proposed fixing the pump's defects, giving it budget from the
+root presolve's probing, and running it earlier. Measured here (30 s, 1 thread,
+3 jobs in parallel, every point re-verified on a fresh `from_nl` model, 0 wrong
+results in every run):
+- *Projection engine.* `MilpRelaxationModel.solve(backend="auto")` is the Rust MILP
+  B&B entry. Alone, 12 instances x 3 seeds: `auto` 19 points, HiGHS first 17, Rust
+  simplex first 12. Route, 26 instances: 12 vs 12. The engine changes which LP vertex
+  the pump starts from more than its speed. Shipped: `auto` stays first and HiGHS is
+  a fallback when it returns no point; a first LP with no optimum restarts from a zero
+  objective; pump sub-NLPs pass `bound_refutation=True` (one `crudeoil_pooling_ct4`
+  sub-NLP ran 12.1 s of a 5 s cap).
+- *Root presolve cap 1.5 s instead of 25% of the limit* (probing is 7.3 of 7.5 s on
+  `crudeoil_lee3_05`). 49 + 74-instance corpus, interleaved: 13 vs 13 points, 60/60
+  certified in both arms, bound worse on 1 and better on 4, SGM wall ratio 0.998.
+  Sound and neutral; it frees ~6 s that does not reach a heuristic. Not shipped.
+- *Pump before the root probe*, `min(10 s, 0.3 x remaining)` with the cap above
+  (monkeypatch of the trivial seed; the seed-phase pump turned off). Three arms, two
+  reps: baseline 14/13, HiGHS-first pump 14/14, `auto`-then-HiGHS pump 14/14. The
+  split pump gains `ghg_3veh` and `nuclear14b` 2/2 and loses `crossdock_15x7` 2/2,
+  whose point a later source finds in the time the pump now takes; `batch0812_nc`
+  certifies in 15 s instead of 12 s. Kill criterion (+2 net) not met; not shipped.
+
+Retraction (section 11): this section said time is not the lever. It is, for the
+pump alone, but on the route every second given to the pump is taken from a source
+that finds a different instance, so the count moves by swapping, not adding. Neither
+is SCIP's first-finder name a predictor: three "ALNS" instances are pump-reachable.
+
+The reachable set measured over every arm in this section is the 13 plus
+`ghg_3veh`, `nuclear14b`, `blend146` and `qapw` (17), no single configuration
+holding more than 15. The other 32 need work outside a primal heuristic: a root
+relaxation that solves in seconds on `gastrans`/`waterno2` (the first pump LP takes
+30-53 s), a stronger relaxation on the `carton` pair (root bound 36/30 vs SCIP's
+first LP 120/158), and a MILP-speed solve of fixed-product sub-models
+(`kan_r3_h1_n9`: SCIP 0.04 s, discopt 15 s).
