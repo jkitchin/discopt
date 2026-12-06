@@ -485,6 +485,14 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2436: the native kernel's own stop time (the caller's time_limit less the
+    # #933 / #1870 reserves), kept so that a second, pump-seeded kernel pass after an
+    # empty capped trial stops where the first pass would have. ``contract``.
+    (
+        "solver.py",
+        "_kernel_end = None if remaining is None else time.perf_counter() + remaining",
+        "contract",
+    ),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is

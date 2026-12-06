@@ -2916,13 +2916,14 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 #: deadline). The probe counter (CLAUDE.md section 6).
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
-#: #2436: the LP feasibility pump in the native seed: ``fired`` (entered), its own
-#: ``built`` / ``rounds`` / ``subnlps`` / ``yielded`` counters, and ``found`` (a point
-#: was handed to the seed's verification).
+#: #2436: the LP feasibility pump after the native kernel's capped trial: ``fired``
+#: (entered), its own ``built`` / ``rounds`` / ``subnlps`` / ``yielded`` counters, and
+#: ``found`` (a yielded point verified and seeds the kernel's re-run).
 LP_PUMP_STATS: "collections.Counter[str]" = collections.Counter()
-#: #2436: the LP pump's share of the native seed window.
+#: #2436: the LP pump's share of what is left of the kernel's clock after the trial;
+#: the rest is the seeded re-run's (or the Python tree's, if the pump finds nothing).
 _LP_PUMP_SEED_FRAC = 0.5
-#: Constant ceiling on the pump's share of the seed window, in seconds (#1153).
+#: Constant ceiling on that share, in seconds (#1153).
 _LP_PUMP_SEED_MAX_S = 6.0
 
 #: #2436: trivial primal points (zero / lower / upper bound) verified on the native
@@ -3185,59 +3186,6 @@ def _native_kernel_seed_candidates(
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
 
-    # #2436: too many free integers to enumerate and nothing above verified -> the LP
-    # feasibility pump, on ``_LP_PUMP_SEED_FRAC`` of what is left, ending at its first
-    # point; integer local search keeps the rest. After the sources above, not before:
-    # first it took half the window and ``oil`` (whose rounding sub-NLP finds -0.851)
-    # lost its point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear /
-    # waterno2 / chp instances the pump finds 9; this seed's other sources find none.
-    from discopt._relax.lp_feasibility_pump import (
-        lp_feasibility_pump,
-        lp_feasibility_pump_enabled,
-    )
-
-    if (
-        _seed_yielded == 0
-        and len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS
-        and lp_feasibility_pump_enabled()
-        and time.perf_counter() < deadline
-    ):
-        _now = time.perf_counter()
-        # Capped by a constant too (#1153): the seed window is already held to
-        # ``_NATIVE_SEED_HEURISTIC_S``, so the cap only matters if that changes.
-        _pump_budget = min(_LP_PUMP_SEED_MAX_S, _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now))
-        # Deterministic mode leaves the seed window unclocked; the pump is then held
-        # by its round cap, not a wall slice that would make the run clock-dependent.
-        _pump_deadline = _now + _pump_budget if math.isfinite(deadline) else deadline
-        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
-        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
-        LP_PUMP_STATS["fired"] += 1
-        try:
-            from discopt.solvers.nlp_backend import get_nlp_solver
-
-            if ev is None:
-                ev = _make_evaluator(model)
-            if backend is None:
-                backend = get_nlp_solver("auto")
-            for _px in lp_feasibility_pump(
-                model,
-                lb,
-                ub,
-                _pump_mask,
-                _pump_deadline,
-                evaluator=ev,
-                backend=backend,
-                nlp_options=_kernel_heuristic_options(nlp_options),
-                stats=LP_PUMP_STATS,
-            ):
-                _seed_yielded += 1
-                LP_PUMP_STATS["found"] += 1
-                yield _px
-                break
-        except OpenMPRuntimeConflictError:
-            raise
-        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
-
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3357,6 +3305,75 @@ def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
             sign * (best_internal + off),
         )
     return best_internal, best_point
+
+
+def _native_kernel_lp_pump_seed(
+    model, lb, ub, sign, off, n_orig, kernel_end, source=None, nlp_options=None
+):
+    """#2436: the LP feasibility pump's first verified point as ``(internal, point)``,
+    or ``(None, None)``. Called after the kernel's capped trial found no incumbent, on
+    a model with more than ``_NATIVE_SEED_MAX_FREE_INTEGERS`` free integers (the seed's
+    enumeration covers the rest). Budget: ``_LP_PUMP_SEED_FRAC`` of what is left of the
+    kernel's clock, at most ``_LP_PUMP_SEED_MAX_S``; with no clock (deterministic) the
+    pump's round cap holds it. Same verification and unit mapping as
+    :func:`_native_kernel_trivial_seed`. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` opts out.
+
+    Measured alone at 30 s on #2436's 16 crudeoil / nuclear / waterno2 / chp instances
+    the pump finds 9; the seed's other sources find none. It runs last because it is
+    the costly source: ahead of the trial it took 6 s on ``batch0812_nc`` for nothing
+    (the trial then certifies) and cost ``oil`` the point its trial finds.
+    """
+    from discopt._relax.lp_feasibility_pump import (
+        lp_feasibility_pump,
+        lp_feasibility_pump_enabled,
+    )
+
+    if not lp_feasibility_pump_enabled():
+        return None, None
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    int_mask = np.zeros(lb.shape[0], dtype=bool)
+    for i, v in enumerate(model._variables[: lb.shape[0]]):
+        int_mask[i] = v.var_type in (VarType.INTEGER, VarType.BINARY)
+    if int(np.count_nonzero(int_mask & (ub > lb))) <= _NATIVE_SEED_MAX_FREE_INTEGERS:
+        return None, None
+    now = time.perf_counter()
+    if kernel_end is None:
+        deadline = math.inf
+    else:
+        if now >= kernel_end:
+            return None, None
+        budget = min(_LP_PUMP_SEED_MAX_S, _LP_PUMP_SEED_FRAC * (kernel_end - now))
+        # Role 2 (#912): under ``deterministic`` the solve's own deadline, and the
+        # pump's round cap bounds the work.
+        deadline = _role2_deadline_inf(now + budget)
+    LP_PUMP_STATS["fired"] += 1
+    from discopt.solvers.nlp_backend import get_nlp_solver
+
+    found: tuple = (None, None)
+    for x in lp_feasibility_pump(
+        model,
+        lb,
+        ub,
+        int_mask,
+        deadline,
+        evaluator=_make_evaluator(model),
+        backend=get_nlp_solver("auto"),
+        nlp_options=_kernel_heuristic_options(nlp_options),
+        stats=LP_PUMP_STATS,
+    ):
+        if x.shape[0] < n_orig:
+            continue
+        ok, model_obj = _native_kernel_verify_point(model, x[:n_orig], source=source)
+        if not ok or model_obj is None:
+            continue
+        internal = sign * float(model_obj) - off
+        if math.isfinite(internal):
+            LP_PUMP_STATS["found"] += 1
+            found = (internal, x[:n_orig].copy())
+            break
+    logger.info("LP feasibility pump (after the kernel trial, #2436): %s", dict(LP_PUMP_STATS))
+    return found
 
 
 def _native_kernel_seed(
@@ -4332,6 +4349,8 @@ def _try_native_spatial_kernel(
         if outer_deadline is None
         else outer_deadline + max(0.0, float(incumbent_time_extension))
     )
+    # #2436: when the kernel's own clock ends, for a seeded re-run after the trial.
+    _kernel_end = None if remaining is None else time.perf_counter() + remaining
     # #1243. The kernel's ``gap_tol`` has always been applied ABSOLUTELY
     # (``bound >= inc - gap_tol``), so this route's established absolute
     # tolerance *is* the caller's ``gap_tolerance``: the default below is
@@ -4462,6 +4481,7 @@ def _try_native_spatial_kernel(
     # it (-1149.20 -> -1100.40).
     if _incumbent_extension > 0.0:
         solve_kwargs["incumbent_time_extension_s"] = float(_incumbent_extension)
+    _trial_popped: dict = {}
     if _unseeded_trial and _kernel_phase_deadline is not None:
         # #2431: what is left of the kernel phases' shared slice; no reserve may
         # stretch it past that, so a trial that finds nothing leaves the Python tree
@@ -4479,8 +4499,11 @@ def _try_native_spatial_kernel(
             solve_kwargs["time_limit_s"] if solve_kwargs["time_limit_s"] is not None else _left,
             _left,
         )
-        solve_kwargs.pop("bound_time_extension_s", None)
-        solve_kwargs.pop("incumbent_time_extension_s", None)
+        _trial_popped = {
+            k: solve_kwargs.pop(k)
+            for k in ("bound_time_extension_s", "incumbent_time_extension_s")
+            if k in solve_kwargs
+        }
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective.
@@ -4498,53 +4521,82 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
-    _t_phase = time.perf_counter()
-    with _timing.charge("rust"):
-        res = _rust.solve_spatial_tree_py(**spec, **solve_kwargs)
-    _native_rust_s += time.perf_counter() - _t_phase
-    res.update(meta)
-    if res is None:
-        return None  # model outside the covered subset -> Python path
-    native_status = res.get("status")
-    # #1153: ``node_limit`` belongs on this list for exactly the reason ``time_limit``
-    # does — it is a *budgeted* exit that still carries a feasible incumbent and a
-    # rigorous global bound over the unexplored tree; it simply cannot claim
-    # optimality. Omitting it discarded a complete, sound kernel result and restarted
-    # the Python spatial fallback from scratch with the wall budget already spent,
-    # which is strictly worse on all three axes and overruns ``time_limit``.
-    #
-    # It presented as "more budget makes the solve worse", because which exit the
-    # kernel takes is budget-dependent: on ``nvs19`` at ``time_limit=30`` the kernel
-    # runs out of *clock* first (``time_limit`` -> accepted, obj -1098.2), while at
-    # ``time_limit=60`` the larger grant lets it reach ``max_nodes=100_000`` first
-    # (``node_limit`` -> discarded). Measured before/after on nvs19 @60 s:
-    # kernel returned obj=-1098.2 bound=-1472.35 at 100k nodes and was thrown away;
-    # the fallback then reported obj=-1001.2 bound=-7363.4 in 78.3 s of a 60 s budget.
-    # ``solver.py``'s #764 note had already observed that ``node_limit`` "sends the
-    # kernel back to the Python path" — as a nuisance for a benchmark panel, without
-    # recognizing it as a live defect on the default solve path.
-    if native_status == "declined":
-        # #1656: the pricing callback found a tight point whose lifted objective
-        # disagrees with the model's -- the lift is not this problem.
-        logger.info(
-            "native spatial kernel declined after %d nodes: lifted and model objectives "
-            "disagree at a McCormick-tight point (#1656); solving on the Python path",
-            int(res.get("node_count") or 0),
-        )
-        return None
-    if native_status not in ("optimal", "time_limit", "node_limit"):
-        return None  # other incomplete exits retain the established Python fallback
-    if native_status == "optimal" and res.get("incumbent") is None:
-        return None  # an optimal result must carry a feasible incumbent
-    if _unseeded_trial:
-        if native_status != "optimal" and res.get("incumbent") is None:
-            KERNEL_SEED_GATE_STATS["declined"] += 1
+    # #2436: at most two passes; the second is a seeded run after the LP pump.
+    while True:
+        _t_phase = time.perf_counter()
+        with _timing.charge("rust"):
+            res = _rust.solve_spatial_tree_py(**spec, **solve_kwargs)
+        _native_rust_s += time.perf_counter() - _t_phase
+        res.update(meta)
+        if res is None:
+            return None  # model outside the covered subset -> Python path
+        native_status = res.get("status")
+        # #1153: ``node_limit`` belongs on this list for exactly the reason ``time_limit``
+        # does — it is a *budgeted* exit that still carries a feasible incumbent and a
+        # rigorous global bound over the unexplored tree; it simply cannot claim
+        # optimality. Omitting it discarded a complete, sound kernel result and restarted
+        # the Python spatial fallback from scratch with the wall budget already spent,
+        # which is strictly worse on all three axes and overruns ``time_limit``.
+        #
+        # It presented as "more budget makes the solve worse", because which exit the
+        # kernel takes is budget-dependent: on ``nvs19`` at ``time_limit=30`` the kernel
+        # runs out of *clock* first (``time_limit`` -> accepted, obj -1098.2), while at
+        # ``time_limit=60`` the larger grant lets it reach ``max_nodes=100_000`` first
+        # (``node_limit`` -> discarded). Measured before/after on nvs19 @60 s:
+        # kernel returned obj=-1098.2 bound=-1472.35 at 100k nodes and was thrown away;
+        # the fallback then reported obj=-1001.2 bound=-7363.4 in 78.3 s of a 60 s budget.
+        # ``solver.py``'s #764 note had already observed that ``node_limit`` "sends the
+        # kernel back to the Python path" — as a nuisance for a benchmark panel, without
+        # recognizing it as a live defect on the default solve path.
+        if native_status == "declined":
+            # #1656: the pricing callback found a tight point whose lifted objective
+            # disagrees with the model's -- the lift is not this problem.
             logger.info(
-                "Native kernel: no verified seed and no incumbent on an integer model "
-                "after a capped trial; Python tree"
+                "native spatial kernel declined after %d nodes: lifted and model objectives "
+                "disagree at a McCormick-tight point (#1656); solving on the Python path",
+                int(res.get("node_count") or 0),
             )
             return None
-        KERNEL_SEED_GATE_STATS["trial_kept"] += 1
+        if native_status not in ("optimal", "time_limit", "node_limit"):
+            return None  # other incomplete exits retain the established Python fallback
+        if native_status == "optimal" and res.get("incumbent") is None:
+            return None  # an optimal result must carry a feasible incumbent
+        if _unseeded_trial:
+            if native_status != "optimal" and res.get("incumbent") is None:
+                KERNEL_SEED_GATE_STATS["declined"] += 1
+                # #2436: the LP feasibility pump, last and only now: it is the costly
+                # source (batch0812_nc: 6 s for nothing ahead of a trial that certifies),
+                # and it never starves the trial (oil lost its point when it ran first).
+                _ps = _native_kernel_lp_pump_seed(
+                    model,
+                    np.asarray(lb, dtype=np.float64)[:n_vars],
+                    np.asarray(ub, dtype=np.float64)[:n_vars],
+                    sign,
+                    off,
+                    n_orig,
+                    _kernel_end,
+                    source=source,
+                    nlp_options=nlp_options,
+                )
+                if _ps[0] is not None and (
+                    _kernel_end is None or time.perf_counter() < _kernel_end
+                ):
+                    initial_incumbent, seed_point = _ps
+                    _unseeded_trial = False
+                    solve_kwargs.update(_trial_popped)
+                    solve_kwargs["initial_incumbent"] = float(initial_incumbent)
+                    solve_kwargs["time_limit_s"] = (
+                        None if _kernel_end is None else max(0.0, _kernel_end - time.perf_counter())
+                    )
+                    KERNEL_SEED_GATE_STATS["pump_seeded"] += 1
+                    continue
+                logger.info(
+                    "Native kernel: no verified seed and no incumbent on an integer model "
+                    "after a capped trial; Python tree"
+                )
+                return None
+            KERNEL_SEED_GATE_STATS["trial_kept"] += 1
+        break
 
     sign = float(res["meta_obj_sense_sign"])
     off = float(res["meta_obj_offset"])
