@@ -407,7 +407,9 @@ pub struct Presolved {
     /// Per reduced row: the row no longer equals the original row minus its shift
     /// (`row_shift`), because a rule rewrote its coefficients or sides in a way the
     /// shift does not carry: a zero-cost singleton projected out of it (sides widened),
-    /// coefficient strengthening, or a clique extension. Its range must then be taken
+    /// coefficient strengthening, a clique extension, a near-miss domination's
+    /// relaxation (`dominated_pairs`), or a near-parallel column merge's widening
+    /// (`parallel_cols`). Its range must then be taken
     /// as is: intersecting it with the original row's range (as the driver's rebuild
     /// does with the original slack's bounds) imposes the original sides on different
     /// coefficients, which can cut feasible points off (measured 2026-12-05: false
@@ -4177,20 +4179,39 @@ impl Work {
                     // Relax first: every reduction below holds for the relaxed problem.
                     // Undone when nothing is reduced, so a domination left unused costs
                     // no slack.
-                    let saved: Vec<(usize, f64, f64, f64)> = relax
+                    // A relaxed row is rewritten past its shift
+                    // (`Presolved::row_rewritten`): the reductions below hold for the
+                    // relaxed side only, so the driver's rebuild keeps that side rather
+                    // than intersect it with the original slack's bound. The relaxation
+                    // is at most `DOM_RELAX_BUDGET` (a tenth of the driver's row
+                    // tolerance), so the original side cut at most a tolerance-sized
+                    // sliver; marking the row makes the rebuilt problem the one the
+                    // reduction was proved on. Restored by `undo`.
+                    #[allow(clippy::type_complexity)]
+                    let saved: Vec<(usize, f64, f64, f64, bool)> = relax
                         .iter()
-                        .map(|&(r, _, _)| (r, self.lo[r], self.up[r], self.row_relax[r]))
+                        .map(|&(r, _, _)| {
+                            (
+                                r,
+                                self.lo[r],
+                                self.up[r],
+                                self.row_relax[r],
+                                self.row_rewritten[r],
+                            )
+                        })
                         .collect();
                     for &(r, add_up, sub_lo) in relax.iter() {
                         self.up[r] += add_up;
                         self.lo[r] -= sub_lo;
                         self.row_relax[r] += add_up.max(sub_lo);
+                        self.row_rewritten[r] = true;
                     }
                     let undo = |w: &mut Self| {
-                        for &(r, lo, up, rr) in saved.iter().rev() {
+                        for &(r, lo, up, rr, rw) in saved.iter().rev() {
                             w.lo[r] = lo;
                             w.up[r] = up;
                             w.row_relax[r] = rr;
+                            w.row_rewritten[r] = rw;
                         }
                     };
                     let jstar = if sj > 0.0 { self.u[j] } else { self.l[j] };
@@ -4439,6 +4460,9 @@ impl Work {
                 if refuse {
                     continue;
                 }
+                // A widened row is rewritten past its shift (`Presolved::row_rewritten`):
+                // its dropped term `d_r x_k` lives in the widening, which the driver's
+                // rebuild must keep rather than intersect away with the original side.
                 for (r, w) in widen {
                     if self.lo[r].is_finite() {
                         self.lo[r] -= w;
@@ -4446,6 +4470,7 @@ impl Work {
                     if self.up[r].is_finite() {
                         self.up[r] += w;
                     }
+                    self.row_rewritten[r] = true;
                 }
                 self.ops.push(PostOp::Split {
                     j,
@@ -7526,6 +7551,48 @@ mod tests {
         assert!(
             w.up[1] - f.up[1] <= 1e-7 * (1.0 + f.up[1].abs()),
             "row relaxed past budget"
+        );
+        // The relaxed row is rewritten past its shift, so the driver's rebuild keeps
+        // the relaxed side (`Presolved::row_rewritten`) instead of intersecting it with
+        // the original slack's bound; the untouched row is not.
+        assert!(w.up[1] > f.up[1], "row 1 was not relaxed");
+        assert!(w.row_rewritten[1], "relaxed row 1 not marked rewritten");
+        assert!(!w.row_rewritten[0], "row 0 marked rewritten");
+    }
+
+    /// `parallel_cols` on columns that are only close to parallel drops `d_r x_k` from
+    /// each row and widens it by the term's reach; that row is rewritten past its shift
+    /// (`Presolved::row_rewritten`), so the driver's rebuild keeps the widened side.
+    /// A row on which the columns are exactly parallel is not rewritten.
+    #[test]
+    fn a_near_parallel_merge_marks_its_widened_row_rewritten() {
+        let f = RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 1, 2], vec![1.0, 1.0 + 1e-13, 1.0]),
+                (vec![0, 1, 2], vec![2.0, 2.0, -1.0]),
+            ],
+            lo: vec![-INF, 0.0],
+            up: vec![10.0, 8.0],
+            c: vec![0.0, 0.0, -1.0],
+            l: vec![0.0, 0.0, 0.0],
+            u: vec![4.0, 4.0, 5.0],
+            is_int: vec![false, false, false],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.parallel_cols(), "the near-parallel pair was not merged");
+        assert_eq!(w.stats.parallel_cols, 1, "{:?}", w.stats);
+        // `s = a_k0 / a_j0` from row 0, so row 0 is exactly parallel and row 1 carries
+        // the drift `2 - 2 s`.
+        assert!(
+            w.lo[1] < f.lo[1] && w.up[1] > f.up[1],
+            "row 1 was not widened"
+        );
+        assert!(w.row_rewritten[1], "widened row 1 not marked rewritten");
+        assert_eq!((w.lo[0], w.up[0]), (f.lo[0], f.up[0]));
+        assert!(
+            !w.row_rewritten[0],
+            "exactly parallel row 0 marked rewritten"
         );
     }
 
