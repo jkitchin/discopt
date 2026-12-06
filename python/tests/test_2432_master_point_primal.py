@@ -73,6 +73,10 @@ def test_flag_defaults_on_with_an_opt_out(monkeypatch):
     assert _lp_nlp_bb_master_primal_enabled() is True
     monkeypatch.setenv(FLAG, "0")
     assert _lp_nlp_bb_master_primal_enabled() is False
+    # Review of #2444: every opt-out spelling the sibling #2432 flags accept.
+    for off in ("off", "OFF", "no", "FALSE", " false ", ""):
+        monkeypatch.setenv(FLAG, off)
+        assert _lp_nlp_bb_master_primal_enabled() is False, off
 
 
 @pytest.mark.smoke
@@ -129,6 +133,56 @@ def test_infeasible_master_ends_the_phase():
     )
     assert stats["rounds"] == 1 and stats["separator_calls"] == 0
     assert stats["found"] is False
+
+
+class _NoPointMILP:
+    """Stands in for ``solve_milp``: every round ends with ``status`` and no point."""
+
+    def __init__(self, status):
+        self.status = status
+        self.node_caps: list[int] = []
+
+    def __call__(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.node_caps.append(int(kwargs["max_nodes"]))
+        return SimpleNamespace(x=None, status=self.status)
+
+
+@pytest.mark.smoke
+def test_failed_milp_round_stops_the_phase_and_is_counted_apart(monkeypatch):
+    # Review of #2444: an ERROR round is a broken solve, not a hard instance, so it
+    # must not read as ``milp_without_point`` and double the node budget.
+    from discopt.solvers import milp_simplex
+
+    fake = _NoPointMILP(SolveStatus.ERROR)
+    monkeypatch.setattr(milp_simplex, "solve_milp", fake)
+    sep = _Separator(rejected=[])
+    stats = _run_master_point_primal(
+        _master([-1.0, -1.0]), sep, has_incumbent=lambda: False, deadline=1e18
+    )
+    assert len(fake.node_caps) == 1 == stats["rounds"]
+    assert stats["milp_failed"] == 1 and stats["milp_failed_status"] == "error"
+    assert stats["milp_without_point"] == 0 and stats["separator_calls"] == 0
+
+
+@pytest.mark.smoke
+def test_budget_stopped_round_doubles_the_node_budget(monkeypatch):
+    import discopt.solvers.oa as oa
+    from discopt.solvers import milp_simplex
+
+    fake = _NoPointMILP(SolveStatus.ITERATION_LIMIT)
+    monkeypatch.setattr(milp_simplex, "solve_milp", fake)
+    monkeypatch.setattr(oa, "_MASTER_PRIMAL_MAX_ROUNDS", 3)
+    stats = _run_master_point_primal(
+        _master([-1.0, -1.0]),
+        _Separator(rejected=[]),
+        has_incumbent=lambda: False,
+        deadline=1e18,
+    )
+    base = oa._MASTER_PRIMAL_ROUND_NODES
+    assert fake.node_caps == [base, 2 * base, 4 * base]
+    assert stats["milp_without_point"] == 3 and stats["milp_failed"] == 0
 
 
 def _convex_layout_like(n: int = 6) -> Model:
