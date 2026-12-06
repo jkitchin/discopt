@@ -2960,7 +2960,10 @@ mod tests {
             cst: 0.0,
             p: 3.0,
         };
-        assert_eq!(term_true_value(&cube, &[-1e-5, 0.0]), Some((-1e-5f64).powf(3.0)));
+        assert_eq!(
+            term_true_value(&cube, &[-1e-5, 0.0]),
+            Some((-1e-5f64).powf(3.0))
+        );
         assert_eq!(term_true_value(&pow, &[4.0, 0.0]), Some(4.0f64.powf(0.83)));
     }
 

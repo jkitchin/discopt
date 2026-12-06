@@ -299,9 +299,9 @@ impl UniTerm {
         let mut v = self.atom.f(t);
         if !v.is_finite() {
             let scale: f64 = self.coeffs.iter().map(|a| a.abs()).sum();
-            v = self
-                .atom
-                .f(crate::bnb::spatial_tree::snap_domain_edge(t, scale, self.cst));
+            v = self.atom.f(crate::bnb::spatial_tree::snap_domain_edge(
+                t, scale, self.cst,
+            ));
         }
         v.is_finite().then_some(v)
     }
