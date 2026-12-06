@@ -17442,3 +17442,35 @@ relaxation that solves in seconds on `gastrans`/`waterno2` (the first pump LP ta
 30-53 s), a stronger relaxation on the `carton` pair (root bound 36/30 vs SCIP's
 first LP 120/158), and a MILP-speed solve of fixed-product sub-models
 (`kan_r3_h1_n9`: SCIP 0.04 s, discopt 15 s).
+
+### 124.1 An early root-relaxation stop for a bound-less kernel: falsified at entry (2026-12-06)
+
+Hypothesis: when the kernel's root is undecided (no finite tree bound), the #933
+root-relaxation fallback, run before the tree instead of after it, would often
+certify the seed and save the search. Evidence for it: `min x*exp(x) + cos(y) +
+z^3 - z^2` with `x`, `y` free (`test_issue1043_incumbent_crossover.py`) branches to
+the 100k-node cap in ~3 s. The fallback then certifies the bound it already reaches
+by node 1000, and the result at 1k, 10k, 50k and 99k nodes is identical. On a loaded
+CI runner that solve took 18.7 s, over the fast-lane budget. Kill criterion: no
+corpus or test-suite solve outside that model would stop early.
+
+Entry experiment, two instruments that wrap `_try_native_spatial_kernel`, the probe
+and `_root_relaxation_lower_bound` and record every call:
+
+- 125 instances (the 74-file in-repo corpus plus 51 MINLPLib files: the 49 of section 124 and two panel probes) at 30 s.
+  The kernel returned on 42: 32 certified by their own tree, 10 at `time_limit`.
+  None reached the node cap. 11 probes gave a non-finite root bound, and none of
+  them was certified by the fallback. The five kernel exits that called it
+  (`autocorr_bern*`, 13 s in total) got bounds of -2.0e6 to -7.0e6 against
+  incumbents of 0 and -5.5e4.
+- The fast lane of `python/tests` (`-m "not slow"`, 7075 tests passed before
+  `-x` stopped on two unrelated failures: the wrapper broke one, the other needs
+  `sympy`). 651 kernel calls, 466 returned: 446 certified by the tree, 16 at
+  `node_limit`, 4 at `time_limit`. None was certified by the fallback. The six
+  node-cap exits are the pole tests (#1493, #1678, #2012), where the refusal is the
+  point.
+
+The class has one member, the synthetic model that motivated it. §2 rejects a
+change confined to one instance, so nothing is built. The test caps that model with
+`max_nodes=1000` (deterministic work, the result proven identical), which removes
+the CI cost.
