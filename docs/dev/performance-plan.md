@@ -17327,15 +17327,17 @@ Replays of st_e35 are not monotone in the node budget even unreduced (51,265 at 
 and 15,000 nodes, 33,704 at 30,000), so they could not isolate it. **The flag stays
 OFF** until this is root-caused. The audit row says what graduates it.
 
-**A lead from the reverted refusal.** Node-LP time follows `n_orig` (the number of
-columns the kernel treats as model variables), not the LP's size: with columns and
-rows held equal, `n_orig` 22 vs 67 is 3x. Whatever the kernel does per node for each
-original column is a throughput lever in its own right, for every instance and not
-only presolved ones.
+**A lead from the reverted refusal, retracted.** This section first read the 3x as
+"node-LP time follows `n_orig`". Retracted 2026-12-06: the kernel uses `n_orig` only
+for integrality and the hook schedule, and on the same reduced orth_d4m6_pl spec with
+only `n_orig` changed (22 vs 67, two runs each) pivots are identical (80,257) and
+node-LP time is 8.0-8.9 s either way. The 3x comes from which column of each pair
+survives. The two LPs are the same up to a renaming of columns, so the simplex is
+sensitive to column order or naming here, which is unexplained.
 
 **Not done.**
 - st_e35's dual-bound regression (above); the flag graduates only once it is fixed.
-- The per-node cost that scales with `n_orig` (above) is not located yet.
+- Why renaming the surviving column of each pair costs 3x in node-LP time (above).
 - Other per-solve costs in a 60 s orth_d3m6 solve were measured but not changed:
   - the pre-tree `continuous_multistart` seed takes 8-12 s;
   - the in-tree primal hook takes about 6 s over 13 calls, with no improvement.

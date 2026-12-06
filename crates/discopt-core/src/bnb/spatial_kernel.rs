@@ -291,9 +291,18 @@ impl UniTerm {
         mc::affine_form_interval(&self.cols, &self.coeffs, self.cst, lo, hi)
     }
 
-    /// `atom(t)` at the point `x`; `None` where it is not finite.
+    /// `atom(t)` at the point `x`; `None` where it is not finite. A base form a
+    /// rounding error below a domain edge of 0 is read at the edge (#2430,
+    /// `spatial_tree::snap_domain_edge`).
     pub fn true_value(&self, x: &[f64]) -> Option<f64> {
-        let v = self.atom.f(self.arg(x));
+        let t = self.arg(x);
+        let mut v = self.atom.f(t);
+        if !v.is_finite() {
+            let scale: f64 = self.coeffs.iter().map(|a| a.abs()).sum();
+            v = self
+                .atom
+                .f(crate::bnb::spatial_tree::snap_domain_edge(t, scale, self.cst));
+        }
         v.is_finite().then_some(v)
     }
 }
