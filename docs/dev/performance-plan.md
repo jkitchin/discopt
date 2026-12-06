@@ -17333,3 +17333,32 @@ re-verified on a fresh `from_nl` model, references from `minlplib.solu`):
 13/49 is short of the issue's 20. The remaining families are #2436's steps 3 (ALNS,
 `gastrans`) and 4 (`clique`, `shiftandpropagate`, `undercover`), plus the 7 of the 16
 pump instances it does not reach in 30 s on the default route.
+
+*Step 3 entry experiment: RENS on discopt's LP point (falsified for `gastrans`/`blend146`,
+2026-12-06).* The hypothesis was that ALNS's first points come from RENS, so RENS
+around discopt's relaxation point would give the same points. Two measurements:
+- SCIP with ALNS limited to one neighbourhood reproduces ALNS's first point with `rens`
+  alone on `blend146` (100 nodes, 2.9 s), `gastrans582_cool12` (40), `mild11` (49) and
+  `p_ball_30b_5p_2d_h` (101). `zeroobjective` alone finds none. So these are RENS points
+  at tree nodes, from SCIP's LP points.
+- discopt's RENS neighbourhoods, built from its root and integral-node McCormick-LP
+  points (`DISCOPT_HOOK_INTEGRAL_POINTS=0`), were exported with `to_nl` and given to
+  SCIP for 30 s as an oracle. SCIP **proves them infeasible** on `blend146`,
+  `gastrans582_cold17_95`, `gastrans582_cool12`, `freezing30_95`, `mild11` and
+  `kport40` (all 10 node points). They are feasible only on `beuster` (6 of 52 integers
+  fractional; SCIP finds 42 points) and the two `p_ball_30b_5p_*_h` instances, where
+  all 150 integers are fractional and RENS fixes nothing. discopt's own nested
+  sub-solve (8 s) finds no point on any of them, and the kernel trial reaches only its
+  root on these instances (`trial_skipped`).
+
+So RENS on discopt's LP point does not reach the `gastrans` class: its relaxation
+point lies in a different, infeasible rounding region from SCIP's. Kill criterion
+met for that class; ALNS is not built. The lever is upstream: a node LP point that
+rounds into a feasible region (a tighter relaxation, or a deeper dive), not a
+neighbourhood search over the current one. `beuster` is the one instance where a
+root RENS would work, given a sub-solver far faster than the nested `solve_model`.
+
+Exporting the restricted sub-models found a writer bug: a two-term `SumOver` was
+written as a two-operand `o54` sumlist, which AMPL requires to have 3 or more
+operands and SCIP's reader rejects. Both writers now emit `o0` (fixed in this PR,
+with round-trip and SCIP-read tests).
