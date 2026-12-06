@@ -487,6 +487,33 @@ pub fn kernel_perturb_first_default() -> bool {
     member_env("DISCOPT_LP_DUAL_PERTURB_FIRST").unwrap_or(on)
 }
 
+/// Whether the native spatial kernel's warm node LPs start dual steepest-edge pricing
+/// from exact weights (#2430): `DISCOPT_KERNEL_DEVEX_WARM` (default OFF) starts them
+/// from Devex weights instead; `DISCOPT_LP_DUAL_DSE_EXACT_START`, when set, still
+/// decides.
+///
+/// HiGHS computes exact weights for a non-logical start and then keeps them across
+/// bound changes, recomputing only when the matrix changes. In the kernel the matrix
+/// changes at every node (envelope coefficients follow the box), so the weights cannot
+/// be carried (the exact-key `DISCOPT_LP_DUAL_DSE_CARRY` hits 2 of 3,679 solves on
+/// orth_d3m6) and every warm solve pays `m` BTRANs: 21% of node-LP time on orth_d3m6's
+/// kernel spec (715 rows, 1.4 ms a solve). Devex warm starts, 1,500 / 3,000
+/// deterministic nodes: orth_d3m6 node-LP 19.2 -> 12.4 s (dual pivots +11%),
+/// orth_d4m6_pl 19.8 -> 12.9 s (+26%). Pricing only: verdicts are unchanged, the tree
+/// can differ, so it is gated (performance-plan section 128).
+pub fn kernel_dse_exact_start() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let devex_warm = *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_DEVEX_WARM") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            other => panic!("DISCOPT_KERNEL_DEVEX_WARM={other:?} is not recognized"),
+        },
+    });
+    dual_dse_exact_start_env().unwrap_or(!devex_warm)
+}
+
 /// Default for [`SimplexOptions::dual_phase1`] outside the MILP engine.
 pub(super) fn dual_phase1_default() -> bool {
     member_env("DISCOPT_LP_DUAL_PHASE1").unwrap_or_else(crate::highs_config::lp_default)
@@ -544,12 +571,17 @@ pub(super) fn dual_dse_enabled() -> bool {
 /// BTRANs on every warm re-solve, where HiGHS keeps its weights across bound changes
 /// (`HEkk::updateStatus`, `kNewBounds`) and recomputes only after new rows.
 pub(super) fn dual_dse_exact_start_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    dual_dse_exact_start_env().unwrap_or(true)
+}
+
+/// `DISCOPT_LP_DUAL_DSE_EXACT_START` as set, `None` when unset.
+fn dual_dse_exact_start_env() -> Option<bool> {
+    static F: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_EXACT_START") {
-        Err(_) => true,
+        Err(_) => None,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" | "" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
             other => panic!("DISCOPT_LP_DUAL_DSE_EXACT_START={other:?} is not recognized"),
         },
     })
