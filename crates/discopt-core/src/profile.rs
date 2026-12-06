@@ -1041,6 +1041,15 @@ counters!(
     HighsMipSearchProofHits,
     HighsMipSearchDomConflictCalls,
     HighsMipSearchDomConflictHits,
+    // `DISCOPT_HIGHS_BOUND_CONFLICT`: bound-exceeding nodes reaching the dual proof
+    // (`addBoundExceedingConflict`), those with no proof row, and those that added a
+    // conflict.
+    HighsMipSearchBoundProofCalls,
+    HighsMipSearchBoundProofNoRow,
+    HighsMipSearchBoundProofHits,
+    // Farkas-proof conflicts run inside branching (strong-branching probes and the
+    // node evaluated after a commitment), `DISCOPT_HIGHS_BOUND_CONFLICT`.
+    HighsMipBranchConflictFarkas,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's
     // separation subsystem, and the cut rows they added to the search LP.
     HighsMipSearchSepaRounds,

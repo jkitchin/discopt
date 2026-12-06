@@ -35,7 +35,7 @@
 //! a selection other than best-first, `node_propagation = false`, and the off-root
 //! repair dive (`DISCOPT_MILP_DIVE_STRIDE`).
 
-use super::highs_branch::{BranchCtx, BranchPseudocost, ChildSelectionRule};
+use super::highs_branch::{BranchConflict, BranchCtx, BranchPseudocost, ChildSelectionRule};
 use super::highs_eval::HighsEval;
 use super::*;
 use crate::bnb::highs_search::node_queue::NodeIdent;
@@ -50,7 +50,9 @@ use crate::bnb::highs_search::search::{
 use crate::bnb::node::{BranchRecord, NodeStatus};
 use crate::lp::highs_cutgen::conflict_pool::{ConflictDomainObservers, ConflictPool};
 use crate::lp::highs_cutgen::core::{CutGenCore, CutGenParams};
-use crate::lp::highs_cutgen::domain::{BoundType, ConflictLinks, Domain, DomainChange, Reason};
+use crate::lp::highs_cutgen::domain::{
+    BoundType, ConflictLinks, ConflictScores, Domain, DomainChange, Reason,
+};
 use crate::lp::highs_cutgen::pool::{CutPool, DomainObservers};
 use crate::lp::highs_cutgen::separators::tighten_coefficients_with;
 
@@ -597,6 +599,272 @@ pub(super) struct Conflicts {
     pub pool_cuts: u64,
 }
 
+/// One conflict-analysis call's view of the environment: the pools, the queue's
+/// open-node counts, the cutoff (objective units without the constant) and the
+/// columns' integrality. Built by [`HighsEnv`] for its own node evaluation and handed
+/// to branching ([`BranchPseudocost::conflict`]) so the conflicts HiGHS derives
+/// inside `selectBranchingCandidate` run on the local domain as it stands there.
+pub(super) struct ConflictCtx<'a> {
+    cf: &'a mut Conflicts,
+    q: &'a NodeQueue,
+    lim: f64,
+    ns: usize,
+    is_int: &'a [bool],
+    lp_iters: i64,
+}
+
+impl ConflictCtx<'_> {
+    /// The conflicts the domains used while propagating (`resetAge`).
+    fn reset_ages(&mut self, dom: &mut Domain) {
+        let cf = &mut *self.cf;
+        let resets: Vec<(usize, usize)> = dom
+            .take_conflict_age_resets()
+            .into_iter()
+            .chain(cf.gdom.take_conflict_age_resets())
+            .collect();
+        for (pool, c) in resets {
+            if pool == cf.cp {
+                cf.pool.reset_age(c);
+            }
+        }
+        let cut_resets: Vec<(usize, usize)> = dom
+            .take_cut_age_resets()
+            .into_iter()
+            .chain(cf.gdom.take_cut_age_resets())
+            .collect();
+        for (pool, c) in cut_resets {
+            if pool == cf.cpi && cf.cutpool.is_live(c as i32) {
+                cf.cutpool.reset_age(c as i32);
+            }
+        }
+    }
+
+    /// `localdom.conflictAnalysis(conflictPool)` on an infeasible local domain.
+    pub(super) fn domain(&mut self, dom: &mut Domain, scores: &mut dyn ConflictScores) {
+        if !dom.infeasible() {
+            return;
+        }
+        let cf = &mut *self.cf;
+        cf.gdom.set_upper_limit(self.lim);
+        let links = ConflictLinks {
+            local: Some(cf.cp),
+            global: Some(cf.cp),
+        };
+        let added = dom.conflict_analysis(&mut cf.pool, links, &mut cf.gdom, scores, self.q);
+        cf.added += added.len() as u64;
+        crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictCalls);
+        if !added.is_empty() {
+            crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictHits);
+        }
+        self.reset_ages(dom);
+    }
+
+    /// Proof rows `vals . x[inds] <= rhs`, each explained by conflict analysis on the
+    /// local domain and offered to conflict cut generation, until one adds a conflict
+    /// (HiGHS `addInfeasibleConflict` / `addBoundExceedingConflict`). Whether one did.
+    pub(super) fn proofs(
+        &mut self,
+        dom: &mut Domain,
+        scores: &mut dyn ConflictScores,
+        proofs: Vec<(Vec<usize>, Vec<f64>, f64)>,
+    ) -> bool {
+        for (inds, vals, rhs) in proofs {
+            let cf = &mut *self.cf;
+            cf.gdom.set_upper_limit(self.lim);
+            let links = ConflictLinks {
+                local: Some(cf.cp),
+                global: Some(cf.cp),
+            };
+            let added = dom.conflict_analysis_proof(
+                &inds,
+                &vals,
+                rhs,
+                &mut cf.pool,
+                links,
+                &mut cf.gdom,
+                scores,
+                self.q,
+            );
+            cf.proof_added += added.len() as u64;
+            self.reset_ages(dom);
+            self.generate(dom, &inds, &vals, rhs);
+            if !added.is_empty() {
+                crate::profile::incr(crate::profile::Ctr::HighsMipSearchProofHits);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A branching-side event ([`BranchConflict`]) on the local domain `dom`.
+    pub(super) fn branch_event(
+        &mut self,
+        ctx: &NodeCtx<'_>,
+        dom: &mut Domain,
+        scores: &mut dyn ConflictScores,
+        ev: BranchConflict<'_>,
+    ) {
+        use crate::profile::{incr, Ctr};
+        match ev {
+            BranchConflict::Domain => self.domain(dom, scores),
+            BranchConflict::Farkas(ray) => {
+                let proofs: Vec<_> = [1.0, -1.0]
+                    .iter()
+                    .filter_map(|&sgn| farkas_proof_row(ctx, ray, sgn))
+                    .collect();
+                incr(Ctr::HighsMipBranchConflictFarkas);
+                self.proofs(dom, scores, proofs);
+            }
+            BranchConflict::Bound(y) => {
+                if !bound_conflict_enabled() || !self.lim.is_finite() {
+                    return;
+                }
+                incr(Ctr::HighsMipSearchBoundProofCalls);
+                let Some(proof) = bound_proof_row(ctx, y, self.lim) else {
+                    incr(Ctr::HighsMipSearchBoundProofNoRow);
+                    return;
+                };
+                if self.proofs(dom, scores, vec![proof]) {
+                    incr(Ctr::HighsMipSearchBoundProofHits);
+                }
+            }
+        }
+    }
+
+    /// HiGHS `HighsCutGeneration::generateConflict` on a dual proof `vals . x[inds]
+    /// <= rhs` of the current (infeasible) node: a lifted cover or c-MIR cut from the
+    /// proof complemented at the global bounds, post-processed, its coefficients
+    /// tightened on the global domain (`tightenCoefficients`) and added to the cut
+    /// pool, which both domains propagate (`HighsCutGeneration.cpp:1208-1299`). The
+    /// cut is valid wherever the proof is: it is a valid inequality of the proof row
+    /// over the global box.
+    fn generate(&mut self, dom: &mut Domain, inds: &[usize], vals: &[f64], rhs: f64) {
+        let (ns, is_int) = (self.ns, self.is_int);
+        let cf = &mut *self.cf;
+        if cf.gdom.infeasible() || inds.iter().any(|&j| j >= ns) {
+            return;
+        }
+        let pinds: Vec<i32> = inds.iter().map(|&j| j as i32).collect();
+        let glb: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_lower[j]).collect();
+        let gub: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_upper[j]).collect();
+        let llb: Vec<f64> = inds.iter().map(|&j| dom.col_lower[j]).collect();
+        let lub: Vec<f64> = inds.iter().map(|&j| dom.col_upper[j]).collect();
+        let col_integral: Vec<bool> = inds.iter().map(|&j| is_int[j]).collect();
+        let p = CutGenParams {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            num_cols: ns,
+        };
+        let mut gen = CutGenCore::seeded(p, 0, self.lp_iters, cf.cutpool.num_cuts() as i32);
+        let Some(core) = gen.generate_conflict_core(
+            &pinds,
+            vals,
+            rhs,
+            &glb,
+            &gub,
+            &llb,
+            &lub,
+            &col_integral,
+            self.q,
+        ) else {
+            return;
+        };
+        let gd = &cf.gdom;
+        let lb = |c: i32| gd.col_lower[c as usize];
+        let ub = |c: i32| gd.col_upper[c as usize];
+        let isi = |c: i32| is_int[c as usize];
+        let Some(cut) = gen.postprocess_cut(core, &lb, &ub, &isi) else {
+            return;
+        };
+        let integral = cut.integral_support && cut.integral_coefficients;
+        let (cinds, mut cvals, mut crhs) = (cut.inds, cut.vals, cut.rhs.to_f64());
+        tighten_coefficients_with(&lb, &ub, &isi, 1e-6, &cinds, &mut cvals, &mut crhs);
+        if cinds.is_empty() || !crhs.is_finite() {
+            return;
+        }
+        let mut obs = DomainObservers(vec![(&mut cf.gdom, cf.cpi), (dom, cf.cpi)]);
+        if cf
+            .cutpool
+            .add_cut(&mut obs, &cinds, &cvals, crhs, integral, true, true)
+            == -1
+        {
+            return;
+        }
+        cf.conflict_cuts += 1;
+        // Node separation reaches the cut through `cutpool.separate` (HiGHS
+        // `separationRound`), which ages it out once it stops being violated. It used
+        // to be copied into the never-pruned `pool` as well, whose per-node scan grew
+        // with the run (market split, 80k nodes: 5.2x the wall without conflicts).
+    }
+}
+
+/// The search's pseudocost with its conflict context, handed to branching: every
+/// pseudocost call goes to `pc`, and [`BranchPseudocost::conflict`] runs conflict
+/// analysis on the branching's local domain when `cx` is present.
+struct ConflictingPc<'a> {
+    pc: &'a mut Pseudocost,
+    cx: Option<ConflictCtx<'a>>,
+}
+
+impl BranchPseudocost for ConflictingPc<'_> {
+    fn min_reliable(&self) -> i64 {
+        BranchPseudocost::min_reliable(&*self.pc)
+    }
+    fn set_min_reliable(&mut self, v: i64) {
+        BranchPseudocost::set_min_reliable(&mut *self.pc, v)
+    }
+    fn set_degeneracy_factor(&mut self, f: f64) {
+        BranchPseudocost::set_degeneracy_factor(&mut *self.pc, f)
+    }
+    fn is_reliable(&self, col: usize) -> bool {
+        BranchPseudocost::is_reliable(&*self.pc, col)
+    }
+    fn pseudocost_up(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::pseudocost_up(&*self.pc, col, frac)
+    }
+    fn pseudocost_down(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::pseudocost_down(&*self.pc, col, frac)
+    }
+    fn pseudocost_up_offset(&self, col: usize, frac: f64, offset: f64) -> f64 {
+        BranchPseudocost::pseudocost_up_offset(&*self.pc, col, frac, offset)
+    }
+    fn pseudocost_down_offset(&self, col: usize, frac: f64, offset: f64) -> f64 {
+        BranchPseudocost::pseudocost_down_offset(&*self.pc, col, frac, offset)
+    }
+    fn score_costs(&self, col: usize, up: f64, down: f64) -> f64 {
+        BranchPseudocost::score_costs(&*self.pc, col, up, down)
+    }
+    fn score_frac(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_frac(&*self.pc, col, frac)
+    }
+    fn add_observation(&mut self, col: usize, delta: f64, objdelta: f64) {
+        BranchPseudocost::add_observation(&mut *self.pc, col, delta, objdelta)
+    }
+    fn add_inference_observation(&mut self, col: usize, inferences: i64, upbranch: bool) {
+        BranchPseudocost::add_inference_observation(&mut *self.pc, col, inferences, upbranch)
+    }
+    fn add_cutoff_observation(&mut self, col: usize, upbranch: bool) {
+        BranchPseudocost::add_cutoff_observation(&mut *self.pc, col, upbranch)
+    }
+    fn score_up(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_up(&*self.pc, col, frac)
+    }
+    fn score_down(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_down(&*self.pc, col, frac)
+    }
+    fn avg_inferences_up(&self, col: usize) -> f64 {
+        BranchPseudocost::avg_inferences_up(&*self.pc, col)
+    }
+    fn avg_inferences_down(&self, col: usize) -> f64 {
+        BranchPseudocost::avg_inferences_down(&*self.pc, col)
+    }
+    fn conflict(&mut self, ctx: &NodeCtx<'_>, dom: &mut Domain, ev: BranchConflict<'_>) {
+        if let Some(cx) = self.cx.as_mut() {
+            cx.branch_event(ctx, dom, &mut *self.pc, ev);
+        }
+    }
+}
+
 /// The working rows `A [x; s] = b` split into their structural part and their
 /// singleton slack, to rewrite a cut over working columns (slacks included) as a row
 /// over the structurals the domains propagate.
@@ -748,12 +1016,58 @@ fn farkas_proof_row(
     if let Some(sc) = ctx.scaling {
         sc.unscale_dual(&mut y);
     }
-    proof_row_from_dual(ctx.csc_rc, m, n, ns, ctx.b_w, ctx.l_w, ctx.u_w, y)
+    proof_row_from_dual(ctx.csc_rc, m, n, ns, ctx.b_w, ctx.l_w, ctx.u_w, y, None)
+}
+
+/// `DISCOPT_HIGHS_BOUND_CONFLICT`: HiGHS's `addBoundExceedingConflict` in the
+/// HiGHS-design search (a node pruned by its LP bound yields a dual proof row for
+/// conflict analysis). Default OFF until its panel; `=1` turns it on.
+fn bound_conflict_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_BOUND_CONFLICT") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_BOUND_CONFLICT={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// HiGHS `computeDualProof` (`HighsLpRelaxation.cpp:839-930`): the row duals `y` of a
+/// node LP whose objective passed the upper limit `upper` (objective units without the
+/// constant), aggregated with the objective row `c·x <= upper` into one globally valid
+/// row over the structurals that no improving solution in the conflict's box
+/// satisfies. `y` is the unscaled dual over `ctx.csc_rc` (`NodeLp::rc_dual`). Any `y`
+/// gives a valid row (`c·x = (c - Aᵀy)·x + yᵀb`), so the proof needs no optimality.
+fn bound_proof_row(
+    ctx: &NodeCtx<'_>,
+    y: &[f64],
+    upper: f64,
+) -> Option<(Vec<usize>, Vec<f64>, f64)> {
+    let (m, n, ns) = (ctx.m_w, ctx.n_w, ctx.ns);
+    if y.len() < m || !upper.is_finite() || ctx.c_w.len() < n {
+        return None;
+    }
+    proof_row_from_dual(
+        ctx.csc_rc,
+        m,
+        n,
+        ns,
+        ctx.b_w,
+        ctx.l_w,
+        ctx.u_w,
+        y[..m].to_vec(),
+        Some((ctx.c_w, upper)),
+    )
 }
 
 /// The body of [`farkas_proof_row`] once the ray `y` is in original units, over the
 /// unscaled working matrix `csc` (`m` rows, `n` columns, the first `ns` structural)
-/// with rhs `b` and the global box `l`/`u`.
+/// with rhs `b` and the global box `l`/`u`. With `obj = Some((c, upper))` the row
+/// `c·x <= upper` joins the aggregation (the bound-exceeding proof, [`bound_proof_row`]):
+/// every column's weight becomes `(Aᵀy)_j - c_j` and `upper` adds to the rhs.
 #[allow(clippy::too_many_arguments)]
 fn proof_row_from_dual(
     csc: &SparseCols,
@@ -764,15 +1078,18 @@ fn proof_row_from_dual(
     l: &[f64],
     u: &[f64],
     mut y: Vec<f64>,
+    obj: Option<(&[f64], f64)>,
 ) -> Option<(Vec<usize>, Vec<f64>, f64)> {
     let eps = row_tolerances(csc, m, n, b, l, u);
+    let cost = |j: usize| obj.map_or(0.0, |(c, _)| c[j]);
     let col_w = |j: usize, y: &[f64]| -> f64 {
         let (rows, vals) = csc.col(j);
         rows.iter()
             .zip(vals)
             .filter(|(i, _)| **i < m)
             .map(|(&i, &a)| a * y[i])
-            .sum()
+            .sum::<f64>()
+            - cost(j)
     };
     // HiGHS `storeDualInfProof` aggregates only the rows whose ray weight points at a
     // finite side (`if (lp.row_upper_[iRow] == kHighsInf) continue;` and the lower
@@ -789,12 +1106,12 @@ fn proof_row_from_dual(
         let (Some((&i, &sigma)), None) = (it.next(), it.next()) else {
             continue;
         };
-        let wj = sigma * y[i];
+        let wj = sigma * y[i] - cost(j);
         if wj == 0.0 {
             continue;
         }
         let side = if wj > 0.0 { u[j] } else { l[j] };
-        if side.abs() >= INF {
+        if side.abs() >= INF && cost(j) == 0.0 {
             y[i] = 0.0;
         }
     }
@@ -818,7 +1135,9 @@ fn proof_row_from_dual(
     if wmax == 0.0 {
         return None;
     }
-    let mut rhs = -beta + (0..m).map(|i| y[i].abs() * eps[i]).sum::<f64>();
+    let upper = obj.map_or(0.0, |(_, up)| up);
+    scale += upper.abs();
+    let mut rhs = upper - beta + (0..m).map(|i| y[i].abs() * eps[i]).sum::<f64>();
     let (mut inds, mut vals) = (Vec::new(), Vec::new());
     for j in 0..ns {
         let a = -w[j];
@@ -2191,6 +2510,23 @@ impl SearchEnv for HighsEnv<'_, '_> {
                 }
                 self.analyse_infeasible_lp(proofs)
             }
+            SearchResult::BoundExceeding if self.dual_fresh && bound_conflict_enabled() => {
+                let lim = self.eval.cutoff - self.ctx.obj_const;
+                let proof = match (self.conf.is_some() && lim.is_finite(), &self.eval.last_dual) {
+                    (true, Some(y)) => {
+                        crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofCalls);
+                        let p = bound_proof_row(&ctx, y, lim);
+                        if p.is_none() {
+                            crate::profile::incr(
+                                crate::profile::Ctr::HighsMipSearchBoundProofNoRow,
+                            );
+                        }
+                        p
+                    }
+                    _ => None,
+                };
+                self.analyse_bound_exceeding(proof)
+            }
             _ => {}
         }
         if !matches!(
@@ -2281,7 +2617,24 @@ impl SearchEnv for HighsEnv<'_, '_> {
             #[cfg(test)]
             PREINC_BRANCHINGS.with(|c| c.set(c.get() + 1));
         }
-        let out = self.eval.branch(&ctx, &mut self.pc, top, parent, &bc);
+        let lim = self.eval.cutoff - self.ctx.obj_const;
+        let lp_iters = self.eval.lp_iters;
+        let cx = match self.conf.as_mut() {
+            Some(cf) if bound_conflict_enabled() => Some(ConflictCtx {
+                cf,
+                q: &self.q,
+                lim,
+                ns: self.ctx.ns,
+                is_int: self.ctx.is_int_full,
+                lp_iters,
+            }),
+            _ => None,
+        };
+        let mut pcw = ConflictingPc {
+            pc: &mut self.pc,
+            cx,
+        };
+        let out = self.eval.branch(&ctx, &mut pcw, top, parent, &bc);
         if let (Some(rc), Some((mut lo, mut hi))) = (self.refp.as_mut(), ref_box) {
             if rc.contains(&lo, &hi) && rc.active(self.eval.cutoff) {
                 let cutoff = self.eval.cutoff;
@@ -3070,75 +3423,6 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
     }
 
-    /// HiGHS `HighsCutGeneration::generateConflict` on a dual proof `vals . x[inds]
-    /// <= rhs` of the current (infeasible) node: a lifted cover or c-MIR cut from the
-    /// proof complemented at the global bounds, post-processed, its coefficients
-    /// tightened on the global domain (`tightenCoefficients`) and added to the cut
-    /// pool, which both domains propagate (`HighsCutGeneration.cpp:1208-1299`). The
-    /// cut is valid wherever the proof is: it is a valid inequality of the proof row
-    /// over the global box.
-    fn generate_conflict(&mut self, inds: &[usize], vals: &[f64], rhs: f64) {
-        let ns = self.ctx.ns;
-        let is_int = self.ctx.is_int_full;
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        if cf.gdom.infeasible() || inds.iter().any(|&j| j >= ns) {
-            return;
-        }
-        let pinds: Vec<i32> = inds.iter().map(|&j| j as i32).collect();
-        let glb: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_lower[j]).collect();
-        let gub: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_upper[j]).collect();
-        let llb: Vec<f64> = inds.iter().map(|&j| self.eval.dom.col_lower[j]).collect();
-        let lub: Vec<f64> = inds.iter().map(|&j| self.eval.dom.col_upper[j]).collect();
-        let col_integral: Vec<bool> = inds.iter().map(|&j| is_int[j]).collect();
-        let p = CutGenParams {
-            feastol: 1e-6,
-            epsilon: 1e-9,
-            num_cols: ns,
-        };
-        let mut gen = CutGenCore::seeded(p, 0, self.eval.lp_iters, cf.cutpool.num_cuts() as i32);
-        let Some(core) = gen.generate_conflict_core(
-            &pinds,
-            vals,
-            rhs,
-            &glb,
-            &gub,
-            &llb,
-            &lub,
-            &col_integral,
-            &self.q,
-        ) else {
-            return;
-        };
-        let gd = &cf.gdom;
-        let lb = |c: i32| gd.col_lower[c as usize];
-        let ub = |c: i32| gd.col_upper[c as usize];
-        let isi = |c: i32| is_int[c as usize];
-        let Some(cut) = gen.postprocess_cut(core, &lb, &ub, &isi) else {
-            return;
-        };
-        let integral = cut.integral_support && cut.integral_coefficients;
-        let (cinds, mut cvals, mut crhs) = (cut.inds, cut.vals, cut.rhs.to_f64());
-        tighten_coefficients_with(&lb, &ub, &isi, 1e-6, &cinds, &mut cvals, &mut crhs);
-        if cinds.is_empty() || !crhs.is_finite() {
-            return;
-        }
-        let mut obs = DomainObservers(vec![(&mut cf.gdom, cf.cpi), (&mut self.eval.dom, cf.cpi)]);
-        if cf
-            .cutpool
-            .add_cut(&mut obs, &cinds, &cvals, crhs, integral, true, true)
-            == -1
-        {
-            return;
-        }
-        cf.conflict_cuts += 1;
-        // Node separation reaches the cut through `cutpool.separate` (HiGHS
-        // `separationRound`), which ages it out once it stops being violated. It used
-        // to be copied into the never-pruned `pool` as well, whose per-node scan grew
-        // with the run (market split, 80k nodes: 5.2x the wall without conflicts).
-    }
-
     /// HiGHS `conflictPool.performAging()` (before each dive).
     fn age_conflicts(&mut self) {
         let Some(cf) = self.conf.as_mut() else {
@@ -3151,97 +3435,53 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         cf.cutpool.perform_aging(&mut obs);
     }
 
-    /// The conflicts the domains used while propagating (`resetAge`).
-    fn reset_conflict_ages(&mut self) {
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        let resets: Vec<(usize, usize)> = self
-            .eval
-            .dom
-            .take_conflict_age_resets()
-            .into_iter()
-            .chain(cf.gdom.take_conflict_age_resets())
-            .collect();
-        for (pool, c) in resets {
-            if pool == cf.cp {
-                cf.pool.reset_age(c);
-            }
-        }
-        let cut_resets: Vec<(usize, usize)> = self
-            .eval
-            .dom
-            .take_cut_age_resets()
-            .into_iter()
-            .chain(cf.gdom.take_cut_age_resets())
-            .collect();
-        for (pool, c) in cut_resets {
-            if pool == cf.cpi && cf.cutpool.is_live(c as i32) {
-                cf.cutpool.reset_age(c as i32);
-            }
-        }
+    /// The conflict context over this environment's fields: the pool, the queue's open
+    /// node counts and the cutoff (`None` without conflicts).
+    fn conflict_ctx(&mut self) -> Option<(ConflictCtx<'_>, &mut Domain, &mut Pseudocost)> {
+        let lim = self.eval.cutoff - self.ctx.obj_const;
+        let cf = self.conf.as_mut()?;
+        Some((
+            ConflictCtx {
+                cf,
+                q: &self.q,
+                lim,
+                ns: self.ctx.ns,
+                is_int: self.ctx.is_int_full,
+                lp_iters: self.eval.lp_iters,
+            },
+            &mut self.eval.dom,
+            &mut self.pc,
+        ))
     }
 
     /// `localdom.conflictAnalysis(conflictPool)` on an infeasible local domain.
     fn analyse_conflict(&mut self) {
-        let lim = self.eval.cutoff - self.ctx.obj_const;
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        if !self.eval.dom.infeasible() {
-            return;
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            cx.domain(dom, pc);
         }
-        cf.gdom.set_upper_limit(lim);
-        let links = ConflictLinks {
-            local: Some(cf.cp),
-            global: Some(cf.cp),
-        };
-        let added = self.eval.dom.conflict_analysis(
-            &mut cf.pool,
-            links,
-            &mut cf.gdom,
-            &mut self.pc,
-            &self.q,
-        );
-        cf.added += added.len() as u64;
-        crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictCalls);
-        if !added.is_empty() {
-            crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictHits);
-        }
-        self.reset_conflict_ages();
     }
 
     /// `addInfeasibleConflict`: the verified Farkas ray of the infeasible node LP as
     /// a globally valid proof row over the structurals ([`farkas_proof_row`]),
     /// explained by conflict analysis.
     fn analyse_infeasible_lp(&mut self, proofs: Vec<(Vec<usize>, Vec<f64>, f64)>) {
-        if self.conf.is_none() {
-            return;
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            cx.proofs(dom, pc, proofs);
         }
-        let lim = self.eval.cutoff - self.ctx.obj_const;
-        for (inds, vals, rhs) in proofs {
-            let cf = self.conf.as_mut().expect("checked above");
-            cf.gdom.set_upper_limit(lim);
-            let links = ConflictLinks {
-                local: Some(cf.cp),
-                global: Some(cf.cp),
-            };
-            let added = self.eval.dom.conflict_analysis_proof(
-                &inds,
-                &vals,
-                rhs,
-                &mut cf.pool,
-                links,
-                &mut cf.gdom,
-                &mut self.pc,
-                &self.q,
-            );
-            cf.proof_added += added.len() as u64;
-            self.reset_conflict_ages();
-            self.generate_conflict(&inds, &vals, rhs);
-            if !added.is_empty() {
-                crate::profile::incr(crate::profile::Ctr::HighsMipSearchProofHits);
-                break;
+    }
+
+    /// HiGHS `addBoundExceedingConflict` (`HighsSearch.cpp:188-205`): the node LP's
+    /// objective passed the cutoff, so its duals aggregated with the objective row
+    /// ([`bound_proof_row`], built by the caller) give a globally valid proof row,
+    /// explained by conflict analysis and offered to conflict cut generation, as for
+    /// an infeasible LP.
+    fn analyse_bound_exceeding(&mut self, proof: Option<(Vec<usize>, Vec<f64>, f64)>) {
+        let Some(proof) = proof else {
+            return;
+        };
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            if cx.proofs(dom, pc, vec![proof]) {
+                crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofHits);
             }
         }
     }
@@ -3591,7 +3831,7 @@ mod proof_tests {
         let l = [0.0, 0.0, 3.0, -INF];
         let u = [1.0, 1.0, INF, 5.0];
         let (inds, vals, rhs) =
-            proof_row_from_dual(&csc, m, n, ns, &b, &l, &u, vec![1.0, 0.5]).expect("a proof");
+            proof_row_from_dual(&csc, m, n, ns, &b, &l, &u, vec![1.0, 0.5], None).expect("a proof");
         // The proof row is violated by every point of the structural box.
         let max_act = inds
             .iter()
@@ -3623,6 +3863,68 @@ mod proof_tests {
             }
         }
         assert!(checked > 100, "only {checked} row-feasible points checked");
+    }
+
+    /// HiGHS `computeDualProof` (`addBoundExceedingConflict`): any row multipliers `y`
+    /// aggregated with the objective row `c·x <= upper` give a row that every feasible
+    /// point with objective at most `upper` satisfies. Working form `A [x; s] = b`,
+    /// `x in {0..3}^3`: row 0 `x0 + x1 + x2 - s0 = 0`, `s0 >= 2`; row 1 `x0 - x1 - s1 =
+    /// 0`, `s1 <= 1`; cost `(-3, -2, -4)` on `x` and `0.5` on `s1` (a slack with a
+    /// cost), negative limits so the objective row binds.
+    /// Over a grid of multipliers and limits, every proof holds at every feasible
+    /// integer point within the limit, and some proof cuts off a box point.
+    #[test]
+    fn bound_proof_row_is_valid_for_every_improving_point() {
+        let (m, n, ns) = (2, 5, 3);
+        // columns x0 x1 x2 s0 s1
+        let a = [
+            1.0, 1.0, 1.0, -1.0, 0.0, //
+            1.0, -1.0, 0.0, 0.0, -1.0,
+        ];
+        let csc = SparseCols::from_dense(&a, m, n);
+        let b = [0.0, 0.0];
+        let l = [0.0, 0.0, 0.0, 2.0, -INF];
+        let u = [3.0, 3.0, 3.0, INF, 1.0];
+        let c = [-3.0, -2.0, -4.0, 0.0, 0.5];
+        let (mut checked, mut cutting) = (0, 0);
+        for y0 in [-1.0, 0.0, 1.5, 3.0] {
+            for y1 in [-2.0, 0.0, 0.5, 1.0] {
+                for upper in [-4.0, -10.0, -16.0] {
+                    let Some((inds, vals, rhs)) = proof_row_from_dual(
+                        &csc,
+                        m,
+                        n,
+                        ns,
+                        &b,
+                        &l,
+                        &u,
+                        vec![y0, y1],
+                        Some((&c, upper)),
+                    ) else {
+                        continue;
+                    };
+                    let mut cuts = false;
+                    for p in 0..64 {
+                        let x = [(p % 4) as f64, ((p / 4) % 4) as f64, (p / 16) as f64];
+                        let act: f64 = inds.iter().zip(&vals).map(|(&j, &v)| v * x[j]).sum();
+                        let (s0, s1) = (x[0] + x[1] + x[2], x[0] - x[1]);
+                        let obj = -3.0 * x[0] - 2.0 * x[1] - 4.0 * x[2] + 0.5 * s1;
+                        if s0 >= l[3] && s1 <= u[4] && obj <= upper {
+                            assert!(
+                                act <= rhs + 1e-9,
+                                "y=({y0},{y1}) upper={upper}: improving {x:?} violates the proof"
+                            );
+                            checked += 1;
+                        } else if act > rhs + 1e-9 {
+                            cuts = true;
+                        }
+                    }
+                    cutting += cuts as usize;
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} improving points checked");
+        assert!(cutting > 0, "no proof cut off any box point");
     }
 }
 
