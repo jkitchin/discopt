@@ -17365,14 +17365,45 @@ incumbent, the §124 master-point primal phase fires, and the next tree certifie
 in 2,791 nodes. With the hand-off, the HiGHS-design trees find 335, 291, 195 and 171,
 so the primal phase never fires. The batched tree then reaches a bound of 102.06 in
 12,881 nodes but never finds 106.757, and the route's #1066 guard hands over at 18.5 s.
-So that row's loss is primal, not bound: a poor early incumbent disarms the
-no-incumbent primal phase. (The route gets about 15 s of a 30 s solve before the guard
+(Retracted in §124.3: the conclusion first drawn here, "that row's loss is primal,
+not bound", is wrong. The phase finds the same point in both arms; the search after
+it decides the row.) (The route gets about 15 s of a 30 s solve before the guard
 decides, so `f` is a share of the master's nominal limit, not of the route's window.
 At f=0.5 several rows never handed off.)
 
 **What is left.** A bound that holds needs a best-first search running *at the same
 time* as the plunging one, sharing incumbents and lazy rows, not one after the other.
 The separator is a Python callback, so the two would share the GIL at every veto. That
-is a much larger change, and on this evidence it is not yet justified. Separately, the
-`m7_ar4_1` loss points at the primal phase's trigger ("no incumbent after 1,000 nodes"),
-which a poor incumbent disarms. The flag stays a documented opt-in, default OFF.
+is a much larger change, and on this evidence it is not yet justified. The flag stays a
+documented opt-in, default OFF.
+
+### 124.3 A stall trigger for the master-point primal phase: falsified, and a retraction (2026-12-06)
+
+**Hypothesis** (from §124.2's `m7_ar4_1` trace): ON loses the certificate because the
+HiGHS-design search's poor early incumbent (170.76; optimum 106.757) disarms the §124
+phase, which fires only with no incumbent. Letting it also fire when the incumbent has
+not improved for `_MASTER_PRIMAL_TRIGGER_NODES` nodes (counted across the lazy master's
+restarted trees) would restore it. **Kill criterion:** `m7_ar4_1` still does not certify
+ON at 30 s when the stall trigger fires.
+
+**Result, 3 reps per arm, flag ON, 30 s, 2 at a time** (deterministic across reps):
+
+| arm | trigger | phase | final obj / bound |
+|---|---|---|---|
+| ON, no stall trigger | - | - | 123.96 / 103.9 to 105.0 |
+| ON, stall trigger | 7.1 to 7.4 s | 1 round, 170.76 -> 148.62 | 147.42 / 83.3 |
+| OFF (for reference) | 1.3 s, no incumbent | 1 round, -> 148.62 | optimal 106.757, 3,802 nodes |
+
+**Falsified.** The phase finds the same point (148.62) in both arms. OFF certifies
+because the *batched* search, seeded with 148.62, closes to 106.757 in about 2,800
+more nodes. The HiGHS-design search seeded with the same point ends at 147.42, below
+plain ON. Running every phase round instead of stopping at the first improvement did
+not change it. The trigger also lands just inside the phase's latest-start share (25%
+of 30 s = 7.5 s), so on another run it did not fire at all. Not shipped.
+
+**Retraction.** §124.2 said `m7_ar4_1`'s loss "is primal, not bound: a poor early
+incumbent disarms the no-incumbent primal phase". The phase is disarmed, but that is
+not the cause: given the phase's point, the batched search certifies and the
+HiGHS-design search does not. The row's loss is the HiGHS-design search on this
+master, the same node-efficiency gap as §124.1's fo7_ar25_1 table (HiGHS 7,444 nodes,
+discopt's HiGHS-design search 22,635), which is where the work goes next.
