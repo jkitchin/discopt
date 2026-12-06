@@ -3210,7 +3210,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         };
         let ok = crate::bnb::highs_search::heur_effort::more_heuristics_allowed(
             &st,
-            crate::bnb::highs_search::heur_effort::HEURISTIC_EFFORT,
+            crate::bnb::highs_search::heur_effort::heuristic_effort(self.lim.submip),
         );
         crate::profile::incr(if ok {
             crate::profile::Ctr::HeurEffortAllowed

@@ -13,6 +13,36 @@
 /// HiGHS's `mip_heuristic_effort` default.
 pub const HEURISTIC_EFFORT: f64 = 0.05;
 
+/// The effort a heuristic sub-MIP runs with: `solveSubMip` sets
+/// `submipoptions.mip_heuristic_effort = 0.8` (`HighsPrimalHeuristics.cpp`).
+pub const SUBMIP_HEURISTIC_EFFORT: f64 = 0.8;
+
+/// `DISCOPT_HIGHS_SUBMIP_EFFORT`: a heuristic sub-MIP's own primal heuristics run at
+/// HiGHS's sub-MIP effort ([`SUBMIP_HEURISTIC_EFFORT`]) instead of the top level's
+/// [`HEURISTIC_EFFORT`]. Before it the sub-MIP inherited 0.05, which is not HiGHS's
+/// setting: a sub-MIP is a truncated search whose job is a primal point. Default ON (a
+/// faithful port of a HiGHS default); `=0` restores 0.05. Garbage is refused.
+pub fn submip_effort_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_EFFORT") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_SUBMIP_EFFORT={other:?} is not recognized"),
+        },
+    })
+}
+
+/// `mip_heuristic_effort` of a solve: the sub-MIP setting inside a heuristic sub-MIP.
+pub fn heuristic_effort(submip: bool) -> f64 {
+    if submip && submip_effort_enabled() {
+        SUBMIP_HEURISTIC_EFFORT
+    } else {
+        HEURISTIC_EFFORT
+    }
+}
+
 /// The search state `moreHeuristicsAllowed` reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EffortState {
