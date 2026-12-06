@@ -1525,7 +1525,12 @@ def linear_shift(
     if not np.all(np.isfinite(g)):
         return None
     cl, cu = _infer_constraint_bounds(evaluator)
-    jac = evaluator.evaluate_sparse_jacobian(xs).tocsc()
+    import scipy.sparse as _sp
+
+    # The evaluator contract allows a dense (m, n) array here (the JAX evaluator's
+    # fallback when its sparsity machinery is unavailable): accept both.
+    _j = evaluator.evaluate_sparse_jacobian(xs)
+    jac = _j.tocsc() if _sp.issparse(_j) else _sp.csc_matrix(np.asarray(_j, dtype=np.float64))
     jac.sort_indices()
     grad = np.asarray(evaluator.evaluate_gradient(xs), dtype=np.float64)
     if not np.all(np.isfinite(grad)):

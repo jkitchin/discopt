@@ -161,6 +161,28 @@ class TestInvariants:
         assert r.status == "found"
         assert float(r.x_by_name["y"]) in (1.0, 2.0)
 
+    def test_dense_jacobian_from_the_evaluator_is_accepted(self):
+        """The evaluator contract lets ``evaluate_sparse_jacobian`` return a dense
+        array (the JAX evaluator's fallback, the no-POUNCE solve path). Before the
+        fix ``linear_shift`` called ``.tocsc()`` on it and the solve crashed."""
+        m = _slack_model()
+        ev = make_evaluator(m)
+
+        class Dense:
+            def __init__(self, base):
+                self._base = base
+
+            def __getattr__(self, name):
+                return getattr(self._base, name)
+
+            def evaluate_sparse_jacobian(self, x):
+                return self._base.evaluate_sparse_jacobian(x).toarray()
+
+        x0 = np.array([1.0, 0.0, 1.0])
+        sh = ph.linear_shift(Dense(ev), x0, model=m)
+        assert sh is not None and sh.complete
+        assert sh.x[1] == pytest.approx(2.0)
+
 
 class TestStartpointSlot:
     def test_keeps_the_lower_violation_then_the_better_objective(self):
