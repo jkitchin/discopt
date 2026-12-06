@@ -115,3 +115,22 @@ def test_seed_skips_the_pump_when_enumeration_applies(monkeypatch):
     gen.close()
     assert S.LP_PUMP_STATS["fired"] == 0
     assert np.all(np.isfinite(lb))
+
+
+def test_pump_stops_at_its_round_cap_with_no_clock():
+    """Under ``deterministic=True`` the seed deadline can be infinite; the round cap
+    is what ends a pump that finds nothing."""
+    m = dm.Model("never")
+    y = [m.binary(f"y{i}") for i in range(12)]
+    m.subject_to(sum(y) == 6)
+    m.subject_to(sum(y[:6]) >= 7)  # infeasible: the pump can only cycle
+    m.minimize(sum(y))
+    lb, ub = _get_variable_bounds(m)
+    stats: dict = {}
+    pts = list(
+        lp_feasibility_pump(
+            m, lb, ub, _get_integer_mask(m), float("inf"), max_rounds=5, stats=stats
+        )
+    )
+    assert pts == []
+    assert stats.get("rounds", 0) <= 6  # the first LP plus at most 5 projections

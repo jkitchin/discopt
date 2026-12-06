@@ -22900,9 +22900,12 @@ def solve_model(
     # (``_check_constraint_feasibility`` here, the box and integral-realisation
     # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
     # this covers a model the kernel never sees or hands back.
+    # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
+    # callables the JAX evaluator cannot trace, and that route evaluates them
+    # through its own engine (test_1112's ``np.exp`` raised here).
     from discopt._relax.primal_heuristics import trivial_points, trivial_primal_enabled
 
-    if trivial_primal_enabled():
+    if trivial_primal_enabled() and not _force_reduced_space:
         _tp_mask = np.zeros(n_vars, dtype=bool)
         for _tp_off, _tp_sz in zip(int_offsets, int_sizes):
             _tp_mask[_tp_off : _tp_off + _tp_sz] = True

@@ -32,6 +32,7 @@ current point.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Iterator
@@ -51,8 +52,13 @@ _FLIPS = (10, 30)
 #: has not been tried. ``1e-6`` (integral projections only) found 8 of the 16
 #: instances, ``1.0`` found 9 (#2436, section 124).
 _SUBNLP_DISTANCE = 1.0
-#: Per sub-NLP wall cap (seconds).
+#: Per sub-NLP wall cap (seconds), a role-2 budget (``solver._role2_budget``).
 _SUBNLP_MAX_S = 5.0
+#: Projection rounds before the pump gives up, so it ends under ``deterministic=True``
+#: (where its deadline can be infinite) and does the same work on any machine. The
+#: prototype's points on #2436's 16 instances came by round 453 (SCIP's
+#: ``heuristics/feaspump/maxloops`` is 10000).
+MAX_ROUNDS = 2000
 
 
 def lp_feasibility_pump_enabled() -> bool:
@@ -72,12 +78,14 @@ def lp_feasibility_pump(
     backend: Optional[Callable] = None,
     nlp_options: Optional[dict] = None,
     seed: int = 0,
+    max_rounds: int = MAX_ROUNDS,
     stats: Optional[dict] = None,
 ) -> Iterator[np.ndarray]:
     """Yield candidate points (flat, the model's columns) until ``deadline``.
 
     ``lb`` / ``ub`` are the box to relax over (the presolved root box), ``int_mask``
-    the integer columns of ``model``'s flat vector. ``stats`` (optional) counts
+    the integer columns of ``model``'s flat vector. The pump stops after
+    ``max_rounds`` projections whatever the clock says. ``stats`` (optional) counts
     ``built`` relaxations, ``rounds`` (projection LPs), ``subnlps`` and ``yielded``
     points. The generator ends when the deadline passes, the relaxation cannot be
     built, or a projection LP returns no point.
@@ -87,6 +95,7 @@ def lp_feasibility_pump(
     from discopt._relax.primal_heuristics import subnlp
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
+    from discopt.solver import _role2_budget
 
     st = stats if stats is not None else {}
     lb = np.asarray(lb, dtype=np.float64)
@@ -120,7 +129,9 @@ def lp_feasibility_pump(
         if left <= 0.0:
             return None
         st["rounds"] = st.get("rounds", 0) + 1
-        res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(time_limit=left)
+        res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
+            time_limit=left if math.isfinite(left) else None
+        )
         if res.x is None:
             return None
         return np.asarray(res.x, dtype=np.float64)
@@ -135,7 +146,9 @@ def lp_feasibility_pump(
     seen: set[bytes] = set()
     solved: set[bytes] = set()
     prev: Optional[np.ndarray] = None
-    while time.perf_counter() < deadline:
+    for _round in range(max_rounds):
+        if time.perf_counter() >= deadline:
+            return
         target = np.clip(np.round(x_lp[idx]), lo_i, hi_i)
         dist = float(np.sum(np.abs(x_lp[idx] - target)))
         key = target.tobytes()
@@ -159,9 +172,10 @@ def lp_feasibility_pump(
             st["subnlps"] = st.get("subnlps", 0) + 1
             x0 = np.clip(x_lp[:n], lb, ub)
             x0[idx] = target
-            budget = min(_SUBNLP_MAX_S, deadline - time.perf_counter())
-            if budget <= 0.0:
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
                 return
+            budget = _role2_budget(min(_SUBNLP_MAX_S, left))
             cand = subnlp(
                 model,
                 x0,
