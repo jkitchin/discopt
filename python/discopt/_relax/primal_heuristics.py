@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
 
 import numpy as np
 
+from discopt._heuristic_ledger import attributed
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
 
@@ -69,6 +70,11 @@ def _stops_at_solve_deadline(fn: _F) -> _F:
             return fn(*args, **kwargs)
 
     return cast(_F, wrapper)
+
+
+def _diving_key(args: tuple, kwargs: dict) -> str:
+    """Ledger key of a :func:`diving` call: ``fractional_diving`` or ``objective_diving``."""
+    return f"{kwargs.get('mode', 'fractional')}_diving"
 
 
 def _now() -> float:
@@ -467,6 +473,7 @@ class MultiStartNLP:
         return result
 
 
+@attributed("feasibility_pump")
 @_stops_at_solve_deadline
 def feasibility_pump(
     model: Model,
@@ -1733,6 +1740,7 @@ def _subnlp_start(
     return x0 + 0.0
 
 
+@attributed("subnlp")
 @_stops_at_solve_deadline
 def subnlp(
     model: Model,
@@ -1934,6 +1942,7 @@ def subnlp(
     return x_out, obj
 
 
+@attributed("continuous_multistart")
 @_stops_at_solve_deadline
 def continuous_multistart(
     model: Model,
@@ -2059,6 +2068,7 @@ def continuous_multistart(
     return best_x, best_obj
 
 
+@attributed("integer_local_search")
 @_stops_at_solve_deadline
 def integer_local_search(
     model: Model,
@@ -2570,6 +2580,7 @@ def _box_cells_by_distance(
     return [tuple(row) for row in grid[order].tolist()]
 
 
+@attributed("integer_box_search")
 @_stops_at_solve_deadline
 def integer_box_search(
     model: Model,
@@ -2817,6 +2828,7 @@ def integer_box_search(
     return best
 
 
+@attributed("enumerate_binary_seeds", declined=list)
 @_stops_at_solve_deadline
 def enumerate_binary_seeds_subnlp(
     model: Model,
@@ -3196,6 +3208,7 @@ def _one_hot_feasibility_samples(
     return results
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_feasibility_fallback(
     model: Model,
@@ -3270,6 +3283,7 @@ def one_hot_config_feasibility_fallback(
     )
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_subnlp(
     model: Model,
@@ -3658,6 +3672,7 @@ def one_hot_config_subnlp(
     return results
 
 
+@attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_dive(
     model: Model,
@@ -4040,6 +4055,7 @@ def _finalize_candidate(
     return x_out, obj
 
 
+@attributed(_diving_key)
 @_stops_at_solve_deadline
 def diving(
     model: Model,
@@ -4169,6 +4185,7 @@ def objective_diving(
     return diving(model, x_relax, mode="objective", **kwargs)
 
 
+@attributed("rins")
 @_stops_at_solve_deadline
 def rins(
     model: Model,
@@ -4251,6 +4268,7 @@ def _restrict_slot(v: object, local: int, lo: float, hi: float) -> None:
     v.ub = new_ub  # type: ignore[attr-defined]
 
 
+@attributed("rens")
 @_stops_at_solve_deadline
 def rens(
     model: Model,
@@ -4456,6 +4474,7 @@ _SWAP_BUDGET_RATIO = 0.2  # 1 s / 5 s
 _LB_SUBMIP_MIN_BUDGET_S = 2.5
 
 
+@attributed("local_branching")
 @_stops_at_solve_deadline
 def local_branching(
     model: Model,
@@ -4988,6 +5007,7 @@ def _detect_one_hot_groups(model: Model, binary_mask: np.ndarray, n_vars: int) -
     return groups
 
 
+@attributed("one_hot_swap")
 @_stops_at_solve_deadline
 def one_hot_swap_search(
     model: Model,
