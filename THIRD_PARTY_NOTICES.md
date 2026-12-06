@@ -32,7 +32,14 @@ factorization in `crates/discopt-core/src/lp/hfactor/` (from HiGHS 1.15.1's
 `highs/presolve/HPresolve.cpp`, `HPresolveDependent.cpp` and `HighsPostsolveStack`;
 `removeDependentEquations` from HiGHS 1.16), are
 Rust translations
-of, or are derived from, HiGHS (https://github.com/ERGO-Code/HiGHS), modified for discopt. The
+of, or are derived from, HiGHS (https://github.com/ERGO-Code/HiGHS), modified for discopt.
+So are these modules, whose headers say so: the HiGHS-design search in
+`crates/discopt-core/src/bnb/highs_search/` (`mod`, `search`, `node_queue`, `pseudocost`,
+`heur_effort`), its node evaluation, branching and
+environment in `crates/discopt-core/src/bnb/milp_driver/` (`highs_env`, `highs_eval`,
+`highs_branch`), the rest of `crates/discopt-core/src/lp/highs_cutgen/` (`mod`, `bridge`,
+`clique`, `conflict_pool`, `objective`, `probing`) and the MPS reader in
+`crates/discopt-core/src/mps.rs`. The
 HiGHS patches under `docs/dev/data/highs-parity/gap-plan-p3/` are diffs of HiGHS source.
 
 ```
