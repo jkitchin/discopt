@@ -1,6 +1,6 @@
 # MINLP primal heuristics: build, validation and usage plan
 
-Status: plan, 2026-12-06. Design reference:
+Status: plan, 2026-12-06; tracked in #2441. Design reference:
 `.crucible/wiki/methods/minlp-primal-heuristics.org` (SCIP 10.0.2 and Couenne
 file:line citations, literature, discopt status per heuristic).
 
