@@ -177,6 +177,19 @@ class _LinearRows:
         """Whether any linear row was kept. With none, a range is the box's."""
         return self.A_ub is not None or self.A_eq is not None
 
+    def _box_unrepresentable(self) -> bool:
+        """A column whose lower bound is at or past ``+1e20`` (or upper at or past
+        ``-1e20``): the LP layer's infinity sentinel, so no LP can state this box.
+
+        Such a range is no claim (``(-inf, inf)``), as it was when HiGHS (through
+        scipy) read the column as empty. #2431, measured on wallfix at 60 s: node
+        boxes reach a lower bound of 2e20-1.5e54, the Rust simplex exits ``ERROR``
+        on 388 of 448 such LPs (18 ms each, an infeasibility-proof attempt) and
+        drops the bound on 32, and the node rate halved.
+        """
+        big = 1e20
+        return bool(np.any(self.lb >= big) or np.any(self.ub <= -big))
+
     def _lp(self, c: np.ndarray, bounds: list):
         """``min c.x`` over the rows and ``bounds`` on discopt's Rust simplex.
 
@@ -208,6 +221,8 @@ class _LinearRows:
         sum, computed here without one.
         """
         big = 1e20
+        if self._box_unrepresentable():
+            return -np.inf, np.inf
         if not self.has_rows:
             lo = hi = float(const)
             for i, a in terms.items():
@@ -247,6 +262,8 @@ class _LinearRows:
         rows, or no finite duals, ``y = 0``: the bound is the box's, and no LP is
         solved for it (#2431).
         """
+        if self._box_unrepresentable():
+            return -np.inf, np.inf
         c = np.zeros(self.n)
         for i, a in terms.items():
             c[i] += a

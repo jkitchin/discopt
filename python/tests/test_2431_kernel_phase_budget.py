@@ -238,3 +238,26 @@ def test_linear_rows_without_rows_solves_no_lp(monkeypatch):
     slo, shi = rows.safe_range({0: 1.0, 1: -2.0}, 0.5)
     assert -9.5 - 1e-6 < slo <= -9.5 and 5.5 <= shi < 5.5 + 1e-6
     assert rows.safe_range({2: -1.0}, 0.0) == (-3.0 - 1e-9 * 4.0, np.inf)
+
+
+@pytest.mark.parametrize("with_rows", [True, False])
+def test_linear_rows_unrepresentable_box_is_no_claim(monkeypatch, with_rows):
+    """A column bound past the LP layer's 1e20 sentinel (wallfix's node boxes reach
+    lower bounds of 2e20-1.5e54) is no claim, as it was when scipy's HiGHS read the
+    column as empty, and no LP is solved: the Rust simplex exits ``ERROR`` there at
+    18 ms a call, which halved wallfix's node rate."""
+    from discopt._relax.poles import _LinearRows
+
+    rows = _LinearRows(_rows_model(with_rows=with_rows))
+
+    def forbidden(*a, **k):
+        raise AssertionError("an LP was solved")
+
+    monkeypatch.setattr(rows, "_lp", forbidden)
+    rows.lb = rows.lb.copy()
+    rows.lb[0] = 2.0e20
+    assert rows.range({1: 1.0}, 0.0) == (-np.inf, np.inf)
+    assert rows.safe_range({1: 1.0}, 0.0) == (-np.inf, np.inf)
+    rows.lb[0], rows.ub[0] = -5.0, -3.0e20
+    assert rows.range({1: 1.0}, 0.0) == (-np.inf, np.inf)
+    assert rows.safe_range({1: 1.0}, 0.0) == (-np.inf, np.inf)
