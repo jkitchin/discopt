@@ -242,8 +242,8 @@ pub(super) fn restart_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_RESTART") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_RESTART={other:?} is not recognized"),
         },
     }
@@ -1251,8 +1251,8 @@ fn bound_conflict_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_BOUND_CONFLICT") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_HIGHS_BOUND_CONFLICT={other:?} is not recognized (expected 1 or 0)")
             }
@@ -1632,8 +1632,13 @@ pub(super) struct HighsEnv<'a, 'b> {
     /// optimal LP basis and reduced costs, keyed by node id, for its children to start
     /// from when the search reaches them by a backtrack or a queue pick. Cleared when
     /// cut rows are deleted (HiGHS drops a stored basis whose row count no longer
-    /// matches); the oldest ids are evicted past [`NODE_BASIS_CAP`].
-    node_bases: std::collections::BTreeMap<u64, (Basis, Option<Vec<f64>>)>,
+    /// matches); the oldest ids are evicted past [`NODE_BASIS_CAP`]. Each entry also
+    /// records `cut_rows_deleted` when it was stored, and is used only while that count
+    /// is unchanged: a basis is extended with basic slacks for rows appended since, which
+    /// is right only if no row before them was deleted (the delete path clears the map
+    /// too; the count guards any path that does not).
+    #[allow(clippy::type_complexity)]
+    node_bases: std::collections::BTreeMap<u64, (Basis, Option<Vec<f64>>, usize)>,
     /// `DISCOPT_HIGHS_SEARCH_SEPA`: the root's separation subsystem (separators,
     /// clique table, variable bounds and cut pool), carried into the search as HiGHS
     /// carries `mipdata.cutpool` and the `HighsSeparation` separators; node separation
@@ -2940,7 +2945,13 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // instead of the basis the LP last ended on, which belongs to another subtree.
         if node_basis_enabled() && node.ident.parent != self.last_eval {
             let n_w = node_ctx!().n_w;
-            if let Some((b, d)) = node.ident.parent.and_then(|p| self.node_bases.get(&p)) {
+            let deleted = self.cut_rows_deleted;
+            if let Some((b, d, _)) = node
+                .ident
+                .parent
+                .and_then(|p| self.node_bases.get(&p))
+                .filter(|e| e.2 == deleted)
+            {
                 if b.col_status.len() <= n_w {
                     self.eval.basis = Some(super::extend_basis(b.clone(), n_w));
                     self.eval.basis_d = d.as_ref().map(|d| {
@@ -3016,8 +3027,10 @@ impl SearchEnv for HighsEnv<'_, '_> {
             // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
             // optimal node LP.
             if let Some(b) = self.eval.basis.as_ref() {
-                self.node_bases
-                    .insert(node.ident.id, (b.clone(), self.eval.basis_d.clone()));
+                self.node_bases.insert(
+                    node.ident.id,
+                    (b.clone(), self.eval.basis_d.clone(), self.cut_rows_deleted),
+                );
                 while self.node_bases.len() > NODE_BASIS_CAP {
                     self.node_bases.pop_first();
                 }

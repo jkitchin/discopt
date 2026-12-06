@@ -604,8 +604,8 @@ pub(super) fn basis_fit_move_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_BASIS_FIT_MOVE") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_HIGHS_BASIS_FIT_MOVE={other:?} is not recognized (expected 1 or 0)")
             }

@@ -142,8 +142,8 @@ pub fn sym_orbital_enabled() -> bool {
     let on = match std::env::var("DISCOPT_MILP_SYM_ORBITAL") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_MILP_SYM_ORBITAL={other:?} is not recognized (expected 1 or 0)")
             }
@@ -179,8 +179,8 @@ pub fn orbitopal_enabled() -> bool {
     let on = match std::env::var("DISCOPT_MILP_ORBITOPAL") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_MILP_ORBITOPAL={other:?} is not recognized (expected 1 or 0)")
             }

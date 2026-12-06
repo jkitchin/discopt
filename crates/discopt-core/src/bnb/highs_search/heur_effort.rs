@@ -23,15 +23,14 @@ pub const SUBMIP_HEURISTIC_EFFORT: f64 = 0.8;
 /// setting: a sub-MIP is a truncated search whose job is a primal point. Default ON (a
 /// faithful port of a HiGHS default); `=0` restores 0.05. Garbage is refused.
 pub fn submip_effort_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_EFFORT") {
+    match std::env::var("DISCOPT_HIGHS_SUBMIP_EFFORT") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "" => true,
             "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_SUBMIP_EFFORT={other:?} is not recognized"),
         },
-    })
+    }
 }
 
 /// `mip_heuristic_effort` of a solve: the sub-MIP setting inside a heuristic sub-MIP.

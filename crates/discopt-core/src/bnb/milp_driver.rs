@@ -2976,15 +2976,14 @@ fn cutoff_min(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 /// is re-validated and must improve strictly before it is injected. Default ON (a
 /// faithful port of HiGHS's sub-MIP set-up); `=0` restores the seed. Garbage refused.
 fn submip_cutoff_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_CUTOFF") {
+    match std::env::var("DISCOPT_HIGHS_SUBMIP_CUTOFF") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "" => true,
             "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_SUBMIP_CUTOFF={other:?} is not recognized"),
         },
-    })
+    }
 }
 
 /// `DISCOPT_HIGHS_SUBMIP_SCHEDULE`: in the HiGHS-design search, RENS/RINS run at every
@@ -5235,15 +5234,14 @@ pub(super) fn take_sub_node_charge_here() -> i64 {
 /// port, bar 2(a)); `=0` counts own nodes only.
 /// Garbage refused.
 fn submip_node_charge_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_NODE_CHARGE") {
+    match std::env::var("DISCOPT_HIGHS_SUBMIP_NODE_CHARGE") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "" => true,
             "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_SUBMIP_NODE_CHARGE={other:?} is not recognized"),
         },
-    })
+    }
 }
 
 /// Start this depth's heuristic count from zero (a new solve at this depth), and its
@@ -6808,8 +6806,8 @@ fn abs_check_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_ABS_CHECK") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_ABS_CHECK={other:?} is not recognized"),
         },
     }
@@ -8492,6 +8490,12 @@ fn solve_milp_node_search(
                 // `optimality_limit`). The test is the tree's own (`gap_closed`, on the
                 // certified global bound the round bound just seeded), so the loop stops
                 // exactly when the tree would certify; further cuts cannot help (8.35).
+                // The break skips the refresh just below, so `root_basis`/`root_duals`
+                // keep the previous round's values. Harmless: `root_duals` feeds only the
+                // in-loop cut aging, which the break also skips, and `root_basis` is only
+                // a warm start, extended to the final matrix after the loop (any extended
+                // basis is a valid dual-repairable start), for a tree that certifies at
+                // its root since the gap is already closed.
                 if root_gap_exit_enabled() && gap_closed(&tm, opts) {
                     crate::profile::incr(crate::profile::Ctr::RootGapExit);
                     break;

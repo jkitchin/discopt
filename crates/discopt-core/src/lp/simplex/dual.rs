@@ -4660,10 +4660,6 @@ fn select_leaving_slots(
     r.map(|r| (r, to_lower, delta))
 }
 
-/// Eligible entering breakpoints for the bound-flipping dual ratio test, each
-/// `(j, |d_j/α_rj|, |α_rj|)`. `alpha_r[j] = ρ·A_j` (the pivot row) is precomputed
-/// for every nonbasic `j`; `dvec` supplies the reduced costs (maintained, not
-/// recomputed). Eligibility is the usual dual sign test against the leaving bound.
 /// The bound-flipping walk of the dual ratio test: breakpoints in increasing ratio
 /// (ties in candidate order, as a stable sort gives), flipping each finite-bounded one
 /// until the slope closes `delta`; the breakpoint where the walk stops enters. Returns
@@ -4722,6 +4718,10 @@ fn bfrt_walk(
     unreachable!("the last breakpoint always stops the walk");
 }
 
+/// Eligible entering breakpoints for the bound-flipping dual ratio test, each
+/// `(j, |d_j/α_rj|, |α_rj|)`. `alpha_r[j] = ρ·A_j` (the pivot row) is precomputed
+/// for every nonbasic `j`; `dvec` supplies the reduced costs (maintained, not
+/// recomputed). Eligibility is the usual dual sign test against the leaving bound.
 #[allow(clippy::too_many_arguments)]
 fn build_candidates(
     n: usize,
@@ -4885,10 +4885,6 @@ fn assemble(
 #[cfg(test)]
 mod tests {
 
-    /// `LeavingRows` (the incremental CHUZR list) must choose exactly the row the full
-    /// `select_leaving_slots` scan chooses, under any sequence of per-slot changes
-    /// that are touched and wholesale changes that are invalidated. The second half
-    /// checks the test can fail: a change applied without its `touch` is caught.
     /// `bfrt_walk` must give exactly what the full stable sort followed by the walk gave
     /// (the code it replaced): same entering column, same flips in the same order.
     /// Coarse ratios force ties and some gaps are infinite.
@@ -4963,6 +4959,10 @@ mod tests {
         assert_eq!(bfrt_walk(&cand, &l, &u, 10.0, 1e-9), (0, vec![2, 1]));
     }
 
+    /// `LeavingRows` (the incremental CHUZR list) must choose exactly the row the full
+    /// `select_leaving_slots` scan chooses, under any sequence of per-slot changes
+    /// that are touched and wholesale changes that are invalidated. The second half
+    /// checks the test can fail: a change applied without its `touch` is caught.
     #[test]
     fn leaving_rows_matches_full_scan() {
         let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
