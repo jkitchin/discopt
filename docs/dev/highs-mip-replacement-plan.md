@@ -2548,3 +2548,30 @@ rule (a residue `|v| <= 1e-12` on a bounded column is dropped and the row relaxe
 reach; here equations too, which become that narrow range). Both random-LP tests now
 assert the reduced LP's status and objective. The 50-instance LP presolve panel was not
 re-run for this; the change touches only rows with such residues.
+
+**Lifting for probing** (`DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING`, default OFF; ON is level 1):
+HiGHS 1.16's `liftingForProbing` (Achterberg et al. 2019), off by default in HiGHS
+(`mip_lifting_for_probing = -1`), with its `0` (no fill-in) and `1` (fill-in) modes. Each
+feasible probe `l = 1` records the one-sided rows its bound changes left redundant, with
+the surplus `d` (`Domain::lifting_rows_after`, the rows HiGHS's `updateRedundantRows`
+records); a row then takes `l` with coefficient `-d` (`>=` side) or `+|d|` (`<=` side),
+several literals of one clique together (`computeMaximalCliques`), the clique of largest
+coefficient change per row, rows ranked by HiGHS's score and lifted up to
+`max(10 rows, nnz / 100)` fill-in. HiGHS's gates kept: at least 2% continuous columns, at
+most `max(100000, 10 rows)` opportunities, and only when presolve has deleted nothing so
+far and probing lifted nothing. Departures: a probe that reached a dual-fix zero-cost
+fixing records nothing (HiGHS records at that moment from activities not reproduced
+here); rows go in index order (HiGHS: hash order; the ranking decides either way); the
+lifted row is added new with the original removed (fresh driver slack).
+
+*A HiGHS soundness bug, not ported.* HiGHS also removes a row when both probes of one
+column left it redundant (`isredundant` in `liftingForProbing`). A probe can leave a row
+redundant through that row's own propagation: `-4 x0 - 4 x1 <= -2` is redundant under
+`x0 = 1`, and under `x0 = 0` after propagating it fixed `x1 = 1`; removing it admits
+`x0 = x1 = 0`. The brute-force test failed on this at once with the removal ported. The
+lifting itself is sound (the lifted row implies the original, and every feasible point
+with `l = 1` lies in the probe's propagated domain), so such rows are lifted instead.
+Tests: 6,000 models of three or four binaries and a continuous column keep the feasible
+set at 787k points (2,322 lifted rows) and 4,443 presolve optima; dropping the
+complemented literal's side shift, and lifting all candidates without the clique check,
+each fail. Graduates only on a measured benefit (HiGHS ships it off).

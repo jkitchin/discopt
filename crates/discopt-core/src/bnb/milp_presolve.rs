@@ -150,6 +150,8 @@ pub struct PresolveStats {
     pub vb_rows_removed: usize,
     /// Aggregated variable-bound rows it wrote.
     pub vb_rows_written: usize,
+    /// Rows lifting for probing lifted ([`Work::lifting_for_probing_apply`]).
+    pub lift_rows_modified: usize,
     /// Rows `Prober::presolve_enumeration` enumerated.
     pub enum_rows: usize,
     /// Cliques it added.
@@ -843,6 +845,8 @@ struct Work {
     fm_on: bool,
     /// Run [`Work::aggregate_var_bounds`] at the end of each probing call.
     var_bound_agg_on: bool,
+    /// HiGHS `mip_lifting_for_probing`: -1 off, 0 lifting without fill-in, 1 with.
+    lifting_for_probing: i8,
     /// HiGHS's `runProbing` state carried between probing calls (contingent, probe
     /// counts, the last call's early abort). Columns keep their original indices.
     probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry,
@@ -914,6 +918,7 @@ impl Work {
             dependent_eq_on: false,
             fm_on: false,
             var_bound_agg_on: false,
+            lifting_for_probing: -1,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
@@ -1852,6 +1857,18 @@ impl Work {
             dom.dfp_recompute_locks(&cost);
         }
         let mut implics = Implications::new(n);
+        // HiGHS records lifting opportunities only when at least 2% of the columns are
+        // continuous, up to `max(100000, 10 * rows)` of them.
+        if self.lifting_for_probing != -1 {
+            let alive_cols = (0..n).filter(|&j| self.col_alive[j]).count();
+            let cont = (0..n)
+                .filter(|&j| self.col_alive[j] && !self.is_int[j])
+                .count();
+            if 100 * cont >= 2 * alive_cols {
+                let max = 100_000usize.max(10 * alive_rows.len());
+                implics.lifting = Some((std::collections::BTreeMap::new(), max));
+            }
+        }
         let st = {
             let mut p = Prober::new(&mut dom, &mut table, &mut implics);
             if self.enumeration_on {
@@ -1886,6 +1903,7 @@ impl Work {
             return false;
         }
         let mut changed = false;
+        let lifted_before = self.stats.probing_lifted;
         let deleted: Vec<usize> = table
             .deleted_rows()
             .iter()
@@ -1991,12 +2009,191 @@ impl Work {
                 changed = true;
             }
         }
-        // 5. HiGHS aggregates variable bounds at the end of probing (`finaliseProbing`).
+        // 5. HiGHS lifts for probing only when nothing has been deleted so far and
+        // `finaliseProbing` lifted no nonzeros.
+        if let Some((opps, _)) = implics.lifting.take() {
+            let nothing_deleted = self.row_alive.iter().all(|&a| a)
+                && self.col_alive.iter().all(|&a| a)
+                && self.stats.probing_lifted == lifted_before;
+            if nothing_deleted && !self.infeasible {
+                let opps: Vec<(usize, Vec<((usize, u8), f64)>)> = opps
+                    .into_iter()
+                    .map(|(row, m)| (alive_rows[row], m.into_iter().collect()))
+                    .collect();
+                if self.lifting_for_probing_apply(&mut table, opps) {
+                    changed = true;
+                }
+            }
+        }
+        // 6. HiGHS aggregates variable bounds at the end of probing (`finaliseProbing`).
         if self.var_bound_agg_on && !self.infeasible && self.aggregate_var_bounds(&mut table) {
             changed = true;
         }
         if changed {
             self.epoch += 1;
+        }
+        changed
+    }
+
+    /// HiGHS 1.16 `HPresolve::liftingForProbing` (Achterberg et al. 2019, "Presolve
+    /// Reductions in Mixed Integer Programming", lifting for probing), on the
+    /// opportunities probing recorded: a probe `l = 1` (`l` the literal `x` or `1 - x`)
+    /// that leaves a one-sided row redundant with surplus `d` (activity bound minus side)
+    /// lets the row take `l` with coefficient `-d` on a `>=` side (`+|d|` on `<=`): at
+    /// `l = 0` the row is unchanged, at `l = 1` it states what the probe proved. Several
+    /// literals in one clique of the clique table go in together (at most one is 1).
+    /// Per row the clique of largest total coefficient change is kept
+    /// (`computeMaximalCliques` over the candidates), rows are ranked by HiGHS's score
+    /// (half that change relative to the best, half the share of entries that are not
+    /// fill-in), and rows are lifted in that order up to `max(10 rows, nnz / 100)`
+    /// fill-in. With `lifting_for_probing = 0` only existing entries change. The feasible
+    /// set is kept: the lifted row is implied by the rows and the probes, and implies
+    /// the row it replaces.
+    ///
+    /// Departures, recorded: HiGHS also removes a row both of whose probes on one column
+    /// left it redundant, which is unsound (see the loop); here such a row is lifted.
+    /// HiGHS iterates its opportunities in hash-map order and the
+    /// candidates of a row in `(col, val)` order; here rows go in index order (the ranking
+    /// decides the lifting order either way, ties by row index as in HiGHS). The lifted
+    /// row is added as a new row with the original removed, as in
+    /// [`Self::aggregate_var_bounds`], so the driver gives it a fresh slack.
+    fn lifting_for_probing_apply(
+        &mut self,
+        table: &mut crate::lp::highs_cutgen::clique::CliqueTable,
+        opps: Vec<(usize, Vec<((usize, u8), f64)>)>,
+    ) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        use crate::lp::highs_cutgen::clique::CliqueVar;
+        use std::collections::BTreeMap;
+        let fill_allowed = self.lifting_for_probing > 0;
+        let alive_cols = (0..self.n).filter(|&j| self.col_alive[j]).count();
+        let mut changed = false;
+        // (row, clique with coefficients, score, fill-in)
+        let mut table_rows: Vec<(usize, Vec<(CliqueVar, f64)>, f64, usize)> = Vec::new();
+        let mut best_total = -INF;
+        for (row, entries) in opps {
+            if !self.row_alive[row] {
+                continue;
+            }
+            let dense = self.rows[row].0.len() > 1000usize.max(alive_cols / 20);
+            // HiGHS removes the row here when both probes of one column left it
+            // redundant. Not ported: a probe can leave a row redundant through the
+            // row's own propagation, so both probes doing so does not make it implied.
+            // `x0 + x1 >= 1` (as `-4 x0 - 4 x1 <= -2`) is redundant under `x0 = 1`, and
+            // under `x0 = 0` after it fixed `x1 = 1` itself; removing it admits
+            // `x0 = x1 = 0` (`lifting_for_probing_keeps_the_feasible_set` found it). The
+            // row is lifted like any other instead, which is sound: the lifted row
+            // still implies it.
+            // (literal) -> (coefficient, position in the row)
+            let mut coefs: BTreeMap<(usize, u8), (f64, Option<usize>)> = BTreeMap::new();
+            for &((c, v), coef) in &entries {
+                let pos = self.rows[row].0.iter().position(|&k| k == c);
+                if !dense
+                    && (fill_allowed || pos.is_some())
+                    && self.col_alive[c]
+                    && self.l[c] != self.u[c]
+                {
+                    coefs.insert((c, v), (coef, pos));
+                }
+            }
+            if coefs.is_empty() {
+                continue;
+            }
+            let diff = |w: &Work, nv: f64, pos: Option<usize>| {
+                (nv - pos.map_or(0.0, |p| w.rows[row].1[p])).abs()
+            };
+            let mut best: Vec<(CliqueVar, f64)> = Vec::new();
+            let mut best_score = -INF;
+            let mut best_fill = 0usize;
+            let mut cands: Vec<CliqueVar> = Vec::with_capacity(coefs.len());
+            for (&(c, v), &(coef, pos)) in &coefs {
+                cands.push(CliqueVar::new(c, v));
+                let sc = diff(self, coef, pos);
+                if sc > best_score {
+                    best_score = sc;
+                    best_fill = usize::from(pos.is_none());
+                    best = vec![(CliqueVar::new(c, v), coef)];
+                }
+            }
+            if cands.len() > 1 {
+                for clique in table.compute_maximal_cliques(&cands, self.feastol) {
+                    let mut sc = CDouble::from(0.0);
+                    let mut nfill = 0usize;
+                    for cv in &clique {
+                        let (coef, pos) = coefs[&(cv.c(), cv.val)];
+                        sc += diff(self, coef, pos);
+                        nfill += usize::from(pos.is_none());
+                    }
+                    let sc = sc.to_f64();
+                    if sc > best_score {
+                        best_score = sc;
+                        best_fill = nfill;
+                        best = clique
+                            .iter()
+                            .map(|cv| (*cv, coefs[&(cv.c(), cv.val)].0))
+                            .collect();
+                    }
+                }
+            }
+            best_total = best_total.max(best_score);
+            table_rows.push((row, best, best_score, best_fill));
+        }
+        let overall = |score: f64, nelms: usize, nfill: usize| {
+            0.5 * (score / best_total) + 0.5 * (nelms - nfill) as f64 / nelms as f64
+        };
+        table_rows.sort_by(|a, b| {
+            let (s1, s2) = (overall(a.2, a.1.len(), a.3), overall(b.2, b.1.len(), b.3));
+            if s1 == s2 {
+                a.0.cmp(&b.0)
+            } else {
+                s2.partial_cmp(&s1).unwrap_or(std::cmp::Ordering::Equal)
+            }
+        });
+        let nnz: usize = (0..self.rows.len())
+            .filter(|&r| self.row_alive[r])
+            .map(|r| self.rows[r].0.len())
+            .sum();
+        let max_fill = (10 * table_rows.len()).max(nnz / 100);
+        let mut nfill = 0usize;
+        for (row, clique, _, fill) in table_rows {
+            if nfill + fill > max_fill {
+                break;
+            }
+            nfill += fill;
+            let (mut ri, mut rv) = self.rows[row].clone();
+            let mut update = CDouble::from(0.0);
+            for (cv, coef) in clique {
+                let c = cv.c();
+                match ri.iter().position(|&k| k == c) {
+                    Some(p) => rv[p] += coef,
+                    None => {
+                        ri.push(c);
+                        rv.push(coef);
+                    }
+                }
+                if cv.val == 0 {
+                    update += coef;
+                }
+            }
+            let keep: Vec<usize> = (0..ri.len()).filter(|&k| rv[k] != 0.0).collect();
+            let ri: Vec<usize> = keep.iter().map(|&k| ri[k]).collect();
+            let rv: Vec<f64> = keep.iter().map(|&k| rv[k]).collect();
+            let u = update.to_f64();
+            let (lo, up) = (self.lo[row] + u, self.up[row] + u);
+            self.row_alive[row] = false;
+            self.push_row(ri, rv, lo, up);
+            self.stats.lift_rows_modified += 1;
+            changed = true;
+        }
+        if changed {
+            for k in 0..self.n {
+                if self.impl_l[k].1 != usize::MAX && !self.row_alive[self.impl_l[k].1] {
+                    self.impl_l[k] = (-INF, usize::MAX);
+                }
+                if self.impl_u[k].1 != usize::MAX && !self.row_alive[self.impl_u[k].1] {
+                    self.impl_u[k] = (INF, usize::MAX);
+                }
+            }
         }
         changed
     }
@@ -5304,6 +5501,8 @@ thread_local! {
     static COL_STUFFING_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`.
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING`.
+    pub(crate) static LIFTING_TEST: std::cell::Cell<Option<i8>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG`.
     pub(crate) static VAR_BOUND_AGG_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`.
@@ -5364,6 +5563,27 @@ fn presolve_fm_enabled() -> bool {
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
         },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING` (default OFF, as in HiGHS): HiGHS 1.16's
+/// lifting for probing ([`Work::lifting_for_probing_apply`]) at `mip_lifting_for_probing
+/// = 1` (fill-in allowed). Level `0` (existing entries only) is `Work::lifting_for_probing
+/// = 0`, reachable from code and tests. HiGHS ships it off, so it graduates only on a
+/// measured benefit.
+fn presolve_lifting_for_probing() -> i8 {
+    let on = match std::env::var("DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING={other:?}: expected 0 or 1"),
+        },
+    };
+    if on {
+        1
+    } else {
+        -1
     }
 }
 
@@ -5459,6 +5679,9 @@ fn presolve_impl(
     w.fm_on = FM_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_fm_enabled);
+    w.lifting_for_probing = LIFTING_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_lifting_for_probing);
     w.var_bound_agg_on = VAR_BOUND_AGG_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_var_bound_agg_enabled);
@@ -7490,6 +7713,160 @@ mod tests {
         assert!(elim > 500, "the rule fired too rarely: {elim}");
         assert!(points > 5000, "too few points checked: {points}");
         assert!(checked > 500, "too few presolve optima checked: {checked}");
+    }
+
+    /// Random models of three or four binaries and one continuous column `y` (last):
+    /// one-sided rows over `y` and one to three binaries (which probing can leave
+    /// redundant) and clique rows. Probing with lifting for probing on (with fill-in)
+    /// must keep the feasible set exactly, checked at every binary point and every `y`
+    /// on a quarter grid; the whole presolve with it on must keep the optimum (exact,
+    /// per binary point an interval of `y`). `XSEED` reseeds.
+    #[test]
+    fn lifting_for_probing_keeps_the_feasible_set() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(71));
+        let (mut points, mut lifted, mut checked) = (0usize, 0, 0);
+        for _ in 0..6000 {
+            let nb = r.int(3, 4) as usize;
+            let n = nb + 1;
+            let h = nb;
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            l[h] = r.int(-2, 0) as f64;
+            u[h] = l[h] + r.int(2, 5) as f64;
+            let c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(2, 5) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                if r.int(0, 3) > 0 {
+                    ri.push(h);
+                    rv.push([1.0, -1.0, 2.0, -2.0][r.int(0, 3) as usize]);
+                }
+                for j in 0..nb {
+                    if ri.len() < 4 && r.int(0, 2) == 0 {
+                        ri.push(j);
+                        rv.push(r.int(1, 4) as f64 * if r.int(0, 1) == 0 { -1.0 } else { 1.0 });
+                    }
+                }
+                if ri.len() < 2 {
+                    continue;
+                }
+                let rhs = r.int(-3, 3) as f64;
+                if r.int(0, 1) == 0 {
+                    lo.push(rhs);
+                    up.push(INF);
+                } else {
+                    lo.push(-INF);
+                    up.push(rhs);
+                }
+                rows.push((ri, rv));
+            }
+            if r.int(0, 1) == 0 {
+                let (a, b) = (
+                    r.int(0, nb as i64 - 1) as usize,
+                    r.int(0, nb as i64 - 1) as usize,
+                );
+                if a != b {
+                    rows.push((vec![a, b], vec![1.0, 1.0]));
+                    lo.push(-INF);
+                    up.push(1.0);
+                }
+            }
+            let mut is_int = vec![true; n];
+            is_int[h] = false;
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int,
+            };
+            let feasible = |rows: &[(Vec<usize>, Vec<f64>)],
+                            lo: &[f64],
+                            up: &[f64],
+                            alive: &dyn Fn(usize) -> bool,
+                            x: &[f64]| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|&(k, _)| alive(k))
+                    .all(|(k, (ri, rv))| {
+                        let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                        v >= lo[k] - 1e-7 && v <= up[k] + 1e-7
+                    })
+            };
+            let mut w = Work::new(&f, 1e-9);
+            w.lifting_for_probing = 1;
+            w.probing();
+            if !w.infeasible && w.stats.probing_substituted == 0 {
+                lifted += w.stats.lift_rows_modified;
+                let mut x = vec![0.0; n];
+                for bits in 0..(1u32 << nb) {
+                    for j in 0..nb {
+                        x[j] = f64::from((bits >> j) & 1);
+                    }
+                    let steps = ((f.u[h] - f.l[h]) * 4.0) as i64;
+                    for st in 0..=steps {
+                        x[h] = f.l[h] + 0.25 * st as f64;
+                        points += 1;
+                        let orig = feasible(&f.rows, &f.lo, &f.up, &|_| true, &x);
+                        let in_box = (0..n).all(|j| x[j] >= w.l[j] - 1e-9 && x[j] <= w.u[j] + 1e-9);
+                        let red =
+                            in_box && feasible(&w.rows, &w.lo, &w.up, &|k| w.row_alive[k], &x);
+                        assert_eq!(orig, red, "feasible set differs at {x:?} for {f:?}");
+                    }
+                }
+            }
+            // The whole presolve with it on.
+            let want = exact_min_one_continuous(&f);
+            LIFTING_TEST.with(|t| t.set(Some(1)));
+            let p = presolve_impl(&f, 1e-9, 20, false, false, None, true, true, false, false);
+            LIFTING_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            let ncont = p.form.is_int.iter().filter(|&&b| !b).count();
+            let got = if ncont == 0 {
+                brute_min(&p.form).map(|(v, x)| {
+                    let x = p.postsolve(&x, f.n);
+                    assert!(
+                        row_form_feasible(&f, &x, 1e-7),
+                        "postsolved {x:?} infeasible for {f:?}"
+                    );
+                    v
+                })
+            } else if ncont == 1 && !p.form.is_int[p.form.n - 1] {
+                exact_min_one_continuous(&p.form)
+            } else {
+                continue;
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(wv), Some(gv)) => {
+                    checked += 1;
+                    assert!(
+                        (wv - (gv + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {wv} vs {} for {f:?}",
+                        gv + p.offset
+                    );
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "lifting for probing: points {points} rows lifted {lifted} optima checked {checked}"
+        );
+        assert!(lifted > 300, "the rule fired too rarely: {lifted}");
+        assert!(points > 200_000, "too few points checked: {points}");
+        assert!(checked > 2000, "too few presolve optima checked: {checked}");
     }
 
     /// Random models of one non-binary column `y` (integer or continuous) and three or

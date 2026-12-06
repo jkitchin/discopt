@@ -2032,6 +2032,41 @@ impl Domain {
         &self.branch_pos
     }
 
+    /// The one-sided rows the bound changes from stack position `start` on touched in
+    /// the direction of their finite side and left redundant, with
+    /// `getRedundantRowValue` (`activitymin - lower` or `activitymax - upper`), each
+    /// once, in first-touch order: the rows HiGHS's `updateRedundantRows` records while
+    /// `recordRedundantRows_` is set (redundancy only grows while bounds tighten, so a
+    /// row redundant now was redundant after the change that last moved its finite
+    /// side's activity).
+    pub fn lifting_rows_after(&self, start: usize) -> Vec<(usize, f64)> {
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for ch in &self.domchgstack[start.min(self.domchgstack.len())..] {
+            let c = ch.column;
+            for k in self.model.a_start[c]..self.model.a_start[c + 1] {
+                let (row, a) = (self.model.a_index[k], self.model.a_value[k]);
+                let (rl, ru) = (self.model.row_lower[row], self.model.row_upper[row]);
+                let raises_min = (ch.boundtype == BoundType::Lower) == (a > 0.0);
+                let lower_side = rl != -INF && ru == INF && raises_min;
+                let upper_side = rl == -INF && ru != INF && !raises_min;
+                if !(lower_side || upper_side) || seen.contains(&row) {
+                    continue;
+                }
+                if self.is_redundant_row(row) {
+                    seen.insert(row);
+                    let v = if rl != -INF {
+                        (self.activitymin[row] - rl).to_f64()
+                    } else {
+                        (self.activitymax[row] - ru).to_f64()
+                    };
+                    out.push((row, v));
+                }
+            }
+        }
+        out
+    }
+
     /// Row activity bounds `(min, ninfmin, max, ninfmax)`.
     pub fn row_activity(&self, row: usize) -> (f64, i32, f64, i32) {
         (

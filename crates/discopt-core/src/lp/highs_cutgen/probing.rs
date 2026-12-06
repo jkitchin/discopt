@@ -17,7 +17,7 @@
 //! Every conclusion is model-implied over the global box at the time of the probe, so it
 //! holds for every point of that box satisfying the rows (and, with an objective cutoff
 //! on the domain, for every improving one, as in HiGHS). What is *not* translated:
-//! `dualFixProbing` (presolve only), lifting opportunities, the variable bounds
+//! `dualFixProbing` (presolve only), the variable bounds
 //! `addVLB`/`addVUB` derive from the implications (discopt's search keeps its own
 //! `VarBoundStore`), and the substitution `runProbing` records when a column is fixed
 //! to different values by the two probes (the search cannot substitute a column; the
@@ -70,6 +70,13 @@ pub struct Implications {
     dfp_bin_flags: Vec<(u8, u8)>,
     /// Global fixings and clique pairs the two probes' tentative fixings concluded.
     pub dfp_conclusions: usize,
+    /// HiGHS 1.16 `storeLiftingOpportunity` / `HPresolve::liftingOpportunities`: when
+    /// set, each feasible probe records the one-sided rows it made redundant, as
+    /// `row -> (col, val) -> coef` (`coef = (val ? -1 : 1) * surplus`), until `.1`
+    /// entries are stored (`maxNumLiftOpps`).
+    pub lifting: Option<(BTreeMap<usize, BTreeMap<(usize, u8), f64>>, usize)>,
+    /// Lifting opportunities recorded (`numLiftOpps`).
+    pub num_lift_opps: usize,
 }
 
 /// `HighsSubstitution`: `substcol = offset + scale * staycol`.
@@ -152,6 +159,8 @@ impl Implications {
             dfp_bin_inds: Vec::new(),
             dfp_bin_flags: vec![(0, 0); ncols],
             dfp_conclusions: 0,
+            lifting: None,
+            num_lift_opps: 0,
         }
     }
 
@@ -399,6 +408,28 @@ impl<'a> Prober<'a> {
                 implics.push(stack[i]);
                 if i < unsafe_start {
                     safe_end += 1;
+                }
+            }
+        }
+        // HiGHS stores the probe's lifting opportunities before it backtracks. With
+        // dual-fix probing it stores them when the first zero-cost fixing is about to
+        // apply, from the activities at that moment; those are not reproduced here, so a
+        // probe that reached a zero-cost fixing records none (a departure that only
+        // drops opportunities). An infeasible probe fixes `col`, whose opportunities
+        // lifting skips, so that path records none either.
+        let lift_room =
+            matches!(&self.implics.lifting, Some((_, max)) if self.implics.num_lift_opps < *max);
+        if lift_room && unsafe_start >= stackimplicend {
+            let rows = self.dom.lifting_rows_after(stackimplicstart - 1);
+            let sign = if val == 1 { -1.0 } else { 1.0 };
+            if let Some((map, _)) = self.implics.lifting.as_mut() {
+                for (row, value) in rows {
+                    let coef = sign * value;
+                    if coef == 0.0 {
+                        continue;
+                    }
+                    map.entry(row).or_default().insert((col, val), coef);
+                    self.implics.num_lift_opps += 1;
                 }
             }
         }
@@ -752,8 +783,10 @@ impl Prober<'_> {
     ///
     /// Not ported, all presolve-only model edits the search cannot make on a fixed
     /// column space: `dualFixProbing` (it needs the dual-fix-probing locks
-    /// propagation), the substitutions `runProbing` would apply, lifting for probing,
-    /// and `finaliseProbing`'s row deletions and clique extensions. A substitution
+    /// propagation), the substitutions `runProbing` would apply, the lifting itself
+    /// (the opportunities are recorded in [`Implications::lifting`] when it is set; the
+    /// MILP presolve applies them), and `finaliseProbing`'s row deletions and clique
+    /// extensions. A substitution
     /// still counts towards `numDel`, as in HiGHS. `nrows` / `nnz` are the model's.
     pub fn presolve_probing(
         &mut self,
