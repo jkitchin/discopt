@@ -17640,3 +17640,143 @@ learned; orth_d4m6_pl 0.07 s): not a lever.
 What remains is per-pivot cost inside the loop (FTRAN 3.0 s, BTRAN 1.9 s, update
 1.8 s, CHUZR 1.1 s over 325k pivots) and the factorizations (3.0 s); the native
 profile (py-spy) could not attribute allocations reliably, so no claim is made here.
+
+## 130. #2430: the bound is limited by tree size; sign-flip symmetry breaking graduated (2026-12-06)
+
+Sections 125-129 cut orth_d3m6's node-LP time by about half and left the bound at 0
+at 60 s. This section measures how many nodes the bound needs, finds the lever that
+changes that number, and ships it. Commits: replays and scan at `1a9eccba` and
+`ce04d953`, the flag at `e29a91f1`.
+
+**E1. Bound against node count, default tree.** The presolved MAIN kernel call of
+orth_d3m6 (165 columns, `n_orig` 21, initial incumbent 0.7698) replayed to a fixed node
+budget with no time limit:
+
+| nodes | bound | node-LP s | pivots |
+|---|---|---|---|
+| 3,000 | 0 | 33.4 | 339,811 |
+| 6,000 | 0 | 66.1 | 753,786 |
+| 12,000 | 0 | 151.9 | 1,649,981 |
+| 24,000 | 0.0358 | 300.7 | 3,867,226 |
+
+The bound leaves 0 between 12,000 and 24,000 nodes, after 150-300 s of node LP. A 60 s
+solve gives the tree about 44 s (the tree starts at 16.3 s: root OBBT 1.1 s, seed phase
+about 13 s). Closing that with throughput needs a 3.5x-7x faster node LP with every
+other cost at zero. **Throughput cannot close #2430**; sections 128-129 stand as
+throughput work, not as the fix.
+
+**E2. The same replay with the two reflections broken** (`lo = 0` on presolved columns
+5 and 7):
+
+| nodes | bound | node-LP s | pivots |
+|---|---|---|---|
+| 3,000 | 0 | 47.2 | 459,823 |
+| 4,000 | 0.0063 | 62.8 | 659,695 |
+| 5,000 | 0.0250 | 80.0 | 862,434 |
+| 6,000 | 0.0423 | 113.3 | 1,045,602 |
+| 12,000 | 0.1086 | 186.9 | 2,118,794 |
+
+Positive between 3,000 and 4,000 nodes, 4x-8x fewer than E1; at 6,000 nodes it is ahead
+of the default tree at 24,000. A node costs more (about 165 pivots against 125), so the
+time gain is about 3x-4x.
+
+**E3. Full solves, same container, two at a time.** discopt default: bound 0 at 60 s
+(2,338 nodes) and 120 s (7,102). With the two private columns bounded at 0 on the model: 0 at 60 s
+(2,940), 0.0251 at 90 s (5,439), 0.0752 at 120 s (8,962). SCIP 10.0 default: 0 at 60 s
+(5,974 nodes) and 120 s (13,267); with `propagating/symmetry/symtype=1` 0 at 60 s
+(6,076). SCIP reports "no symmetry present" in both settings, so the reference does not
+exploit this symmetry either. Per tree second SCIP does about 1.6x discopt's nodes, not
+section 124's 5x (corrected there).
+
+**E4. What the tree does** (node observer, 4,000 nodes): 3,706 optimal nodes, 2,210 of
+them with bound <= 1e-9; 275 infeasible; median depth 17. Branching is on the vector
+components (8 columns take 3,500 of 3,980 splits); per-node propagation shrinks the
+original box by a median 0.4%. Nothing points to a mis-ranked branching rule: the zero
+region has to be covered, and its mirror images double that cover per reflection.
+
+**E5. Detection.** One sign bit per kernel column over GF(2): `w = x^p` gives
+`bit_w = p * bit_x`, a bilinear `w = x y` gives `bit_w = bit_x + bit_y`, an affine-form
+product needs one bit per side and a zero constant on a flipped side; a column with a
+cost, a box other than `lo == -hi`, or one an atom, norm, sqrt or affine-square term
+touches is pinned; a linear row with no mirrored partner (same support, same absolute
+coefficients, same rhs) pins its columns. Each nullspace basis vector is then verified
+exactly and independently of the derivation: the flipped row multiset equals the row
+multiset and every term maps to itself. On orth_d3m6: 558 equations, 2 generators, 566
+checks, both verified ({5, 6, 8, 10, 12}, the y components, and {7, 9, 11, 13}, the z
+components). Each generator has a private column (flipped by it alone), and bounding
+that column at 0 keeps the optimal value: for any feasible point, applying the
+generators whose private column is negative gives a feasible point of equal objective
+with every private column >= 0.
+
+**E6. Generality gate** (`scripts/issue2430_sign_symmetry_scan.py`). The in-repo
+134-file corpus has no hit. Population chosen by property: the 69 MINLPLib instances
+(of 746 screened) with at least one variable boxed
+`lo == -hi`; 61 reach the kernel, 8 do not. Verified generators on non-fixed columns:
+**12 of 61** (148,208 executed checks, zero unverified generators): orth_d3m6,
+knp3-12, knp4-24, knp5-40..44 (the kissing-number family, one reflection per axis),
+kall_ellipsoids_tc02b/tc03c, ex14_1_6, st_robot. All continuous. The kill criterion
+(fewer than 5 hits outside `orth_d3m6*`) does not fire: 11.
+
+Replay of each hit's captured MAIN call at 30 s, OFF vs ON (internal minimization
+units, so a higher bound is better): knp3-12 -6.741 -> -5.605, knp4-24 -11.25 -> -8.50,
+knp5-40 -16.25 -> -12.62, knp5-41 -16.24 -> -13.14, knp5-42 -17.26 -> -13.17, knp5-43
+-16.66 -> -13.16, knp5-44 -17.22 -> -13.15; kall_ellipsoids tc02b/tc03c, orth_d3m6 equal
+at 30 s; ex14_1_6 and st_robot close at the root either way.
+
+**Shipped: `DISCOPT_KERNEL_SIGN_SYMMETRY`** (`_relax/spatial_symmetry.py`; wired after
+the kernel presolve on the MAIN call only; the probes, the pricer and the primal hook
+keep the unbroken spec). Tests (`test_kernel_sign_symmetry.py`): detection on kissing
+models, six near misses that must find nothing, an orbit test independent of the
+detector's verification (lift random points, compare slacks and objective under each
+flip), no mutation of the input spec, certified OFF/ON agreement on three small models,
+and a node-budget validity test (bound stays above the optimum).
+
+**Panel** (`flag_onoff_corpus_panel.py`, 146 instances: in-repo corpus plus 72 extras
+including the 12 hits, 30 s, 2 jobs): no instance with a problem, certified 116 -> 116,
+266 incumbent feasibility checks executed, SGM wall over the 116 certified 0.996.
+Changed bounds (maximize for knp, so lower is better): knp3-12 6.94 -> 5.87, knp4-24
+12.29 -> 9.07, knp5-40..44 17.6-20.0 -> 13.5-13.6; ex1233 132,082 -> 133,032;
+heatexch_gen1 38,184 -> 41,621; orth_d3m6_pl 0.0716 -> 0.0742, orth_d4m6_pl 0.1159 ->
+0.1127, st_e35 55,744 -> 50,406, tspn12 244.9 -> 243.8. Only the knp, kall, orth_d3m6,
+ex14_1_6 and st_robot rows have a generator; every other change is a different tree
+from the same spec. **Three reps** on the 17 changed instances (51 pairs, cert-clean, 78
+feasibility checks): every knp bound is tighter in every rep (knp3-12 6.99-7.00 ->
+5.85-5.90, knp4-24 12.14-12.26 -> 9.07, knp5-43 20.0 -> 13.36-13.48, knp5-44
+17.56-19.20 -> 14.48); ex1233, heatexch_gen1, orth_d3m6_pl, orth_d4m6_pl, st_e35, tspn10
+and tspn12 overlap across arms (st_e35 OFF 45,659-54,845, orth_d4m6_pl ON
+0.0966-0.1176), so their single-run changes are spread. **Graduated default ON**
+(measurably helpful on its class, cert-clean); `=0` restores the unbroken spec.
+
+**Known effect on knp5-40..44:** at 30 s the OFF arm holds the trivial t = 0 point as
+its incumbent (MINLPLib best 0.985) and the ON arm holds none; neither has a useful
+primal there. The bound is the gain.
+
+**Closing measurement, all of #2430 together.** Same container, idle apart from the
+pair, the two arms run side by side. Commit `e29a91f1` plus this graduation. "Legacy" is
+`DISCOPT_KERNEL_PRESOLVE=0 DISCOPT_KERNEL_NS_REPAIR=0 DISCOPT_KERNEL_DEVEX_WARM=0
+DISCOPT_KERNEL_SIGN_SYMMETRY=0` (the kernel before sections 125-130); "new" is the
+default. Bounds per rep (MINLPLib best dual: orth_d3m6 0.7071):
+
+| instance | time | legacy bound (nodes) | new bound (nodes) |
+|---|---|---|---|
+| orth_d3m6 | 60 s, 3 reps | 0 / 0 / 0 (1,028-1,212) | 0 / 0 / 0 (2,531-2,808) |
+| orth_d3m6 | 120 s, 2 reps | 0 / 0 (2,691-2,903) | 0.0475 / 0.0523 (7,053-7,393) |
+| orth_d3m6_pl | 60 s, 3 reps | 0.0211 / 0.0211 / 0.0209 (756-772) | 0.0847 / 0.0845 / 0.0842 (1,977-2,057) |
+| orth_d3m6_pl | 120 s, 2 reps | 0.0332 / 0.0332 | 0.1024 / 0.1028 |
+| orth_d4m6_pl | 60 s, 3 reps | 0.1197 / 0.1196 / 0.1187 (2,925-3,103) | 0.1563 / 0.1547 / 0.1550 (5,480-6,201) |
+| orth_d4m6_pl | 120 s, 2 reps | 0.1465 / 0.1467 | 0.1756 / 0.1754 |
+
+orth_d3m6's bound now leaves 0 between 60 and 120 s (E3 puts it near 90 s); the legacy
+kernel's stays at 0 to at least 120 s, and so does SCIP 10's (E3). The `_pl` instances
+have no sign generator, so their gains are sections 125-128 (presolve, open-column
+repair, Devex) alone.
+
+At 600 s, side by side on the same container: discopt (new) bound **0.2763**, 52,629
+nodes; SCIP 10.0 (pyscipopt 6.3, default) dual bound **0.1702**, 70,692 nodes. Both hold
+the 0.7071 incumbent.
+
+What is left is not a defect: the remaining gap (0.05 at 120 s, 0.28 at 600 s, to 0.7071) on orth_d3m6 is the
+size of the tree over the zero region, and the reference solver closes less of it
+in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
+condition) but is model knowledge, not a solver change.
+

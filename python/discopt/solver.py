@@ -4311,7 +4311,7 @@ def _try_native_spatial_kernel(
     _presolve_expand = None
     if _tuning().kernel_presolve:
         _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
-    # #2430: break the spec's verified sign-flip symmetries (default OFF). Returns a
+    # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
     # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
     if _tuning().kernel_sign_symmetry:
         _main_spec = _kernel_sign_symmetry_main(_main_spec)

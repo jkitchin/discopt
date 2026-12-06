@@ -1677,10 +1677,11 @@ class SolverTuning:
     """
 
     kernel_sign_symmetry: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_KERNEL_SIGN_SYMMETRY", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_SIGN_SYMMETRY", default=True)
     )
     """Break the sign-flip (reflection) symmetries of the native spatial kernel's spec
-    (``DISCOPT_KERNEL_SIGN_SYMMETRY``, default OFF, #2430).
+    (``DISCOPT_KERNEL_SIGN_SYMMETRY``, #2430). **Graduated (default ON, 2026-12-06);
+    ``=0`` opts out** and restores the unbroken spec.
 
     ``_relax/spatial_symmetry.py`` finds the column sets whose negation maps the
     kernel spec onto itself with the objective unchanged (GF(2) detection, then an
@@ -1694,7 +1695,10 @@ class SolverTuning:
     instances with a symmetric box finds verified generators on 12 of 61 kernel-routed
     ones (orth_d3m6, the knp kissing-number family, kall_ellipsoids, ex14_1_6,
     st_robot); at 30 s the knp bounds rise 17-24%, and orth_d3m6 reaches a positive
-    bound in 3,000-4,000 nodes instead of 12,000-24,000. Audit row in
+    bound in 3,000-4,000 nodes instead of 12,000-24,000. Section 5 panel (146
+    instances, 30 s): cert-clean, 116 -> 116 certified, SGM wall 0.996; three reps on
+    the 17 changed instances: every knp bound tighter in every rep (knp4-24 12.1-12.3
+    -> 9.07), the rest within spread. Audit row in
     ``docs/dev/flag-retirement-audit.md``.
     """
 
