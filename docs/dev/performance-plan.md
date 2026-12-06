@@ -17459,3 +17459,92 @@ HiGHS option ablations: no single component explains a 3x (node separation off 9
 per-round inputs of HiGHS's separators (LP point, basis, aggregations), and the
 tree-phase gap needs HiGHS's per-node decisions. Neither is exposed by HiGHS's public
 API; the repo's replay harness (`highs_cutgen/replay*.rs`) consumes exactly such dumps.
+
+### 124.5 Review: two levers falsified, a dropped dual bound, and the route keeps its budget (2026-12-06)
+
+An independent review of §124 to §124.4 ran three experiments and found one defect.
+All review runs are single-rep at 30 s with two solves at a time; bound differences
+under ~5% are treated as noise.
+
+**Scope note on §124.4.** It measured `solve_milp`, the plain-MILP entry, whose #1066
+escalation runs a 5,000-node probe on the legacy cut budget and then the strong
+restart. The route's lazy master goes through `solve_milp_with_lazy_cuts` with
+`_lazy_root_cut_kwargs` (500 cuts, 50 rounds) and never runs that probe: the primal
+phase's 1,000 / 2,000 / 4,000-node rounds sit below `_PROBE_MAX_NODES`. §124.4's "with 50
+rounds ... 12.56" row is the one that matches the route; its headline node counts are
+not route numbers.
+
+**Falsified: tighten the layout integers to [0, 1].** 15 of the 20 layout instances
+declare their disjunction variables as general integers in [0, 100]; the rows imply
+they are binary, and §124.4 showed the master root moves 12.56 -> 14.81 at [0, 1].
+Experiment: clamp integer upper bounds to 1 on the parsed model, 8 `_ar` rows, flag
+`DISCOPT_HIGHS_SEARCH_LAZY` OFF and ON (32 of 32 runs executed, commit `1a30a05`).
+Kill criterion: no clear majority better.
+
+| arm | incumbent better / worse / equal | bound up / down |
+|---|---|---|
+| batched search | 3 / 2 / 2 | 3 / 4 |
+| HiGHS-design search | 3 / 4 / 0 | 4 / 2 |
+
+`m7_ar4_1` certifies in 23.4 s at [0, 1] instead of 8.2 s. This agrees with the #1867
+record on `_route_tightened_box_enabled` (a narrower box reshapes the search, with
+losses and gains). So the root separation gap is not what limits the route at 30 s.
+
+**Falsified: an earlier primal trigger.** `_MASTER_PRIMAL_TRIGGER_NODES` 1,000 -> 100
+on `tls6`, `tls7`, `pedigree_ex485`, `fo9`, `fo9_ar5_1` (10 of 10 executed). The phase
+now fires on `tls6` / `tls7` / `pedigree_ex485` (6.4 to 7.3 s) and separates 4 / 4 / 12
+master points; none becomes an incumbent. On `fo9` / `fo9_ar5_1` it fires either way,
+and three plain-MILP rounds (7,000 nodes, 12 s) return no integral point. 0 of 5 gain a
+point.
+
+**Defect: the route's proven bound was dropped at the merge.** `SolveResult` raises
+`bound_valid` on its own only for a certified gap, so an uncertified LP/NLP-BB exit
+carried its proven master bound unclaimed, while its trace said
+`bound_validity="global"`. The #1059 merge (#2271 rule) installs a side's bound only
+when claimed, so when the fallback won the incumbent, or neither side had one, the
+fallback's bound replaced the master's: `fo9` reported -1.9e-12 against a route bound
+of 6.672. Fixed by `DISCOPT_LP_NLP_BB_CLAIM_BOUND` (graduated default-ON; panel in the
+audit row). The same review found a second defect in the class: with
+`add_no_good_cuts=True` (the SHOT single-tree profile) a no-good cut on an assignment
+whose fixed NLP failed without a proof made the master bound a bound on a restricted
+problem, yet the route labelled it `global`, could certify a gap on it and could exit
+`optimal` from a finished master. That bound is now reported as `heuristic`, and the
+exit status requires a proven bound (unconditional fix, `test_2432_route_bound_claim.py`).
+
+**The fallback is dead time on this class.** The #1066 guard handed the route to the
+NLP-BB fallback at 15 to 17 s of 30 when the relative gap shrank less than 25% in the
+trailing window. Explicit `lp_nlp_bb` with the whole 30 s, against the default:
+
+| row | default, batched | full route, batched | default, lazy | full route, lazy |
+|---|---|---|---|---|
+| fo7_ar25_1 | 53.56 / 16.75 | 53.56 / 17.07 | 25.65 / 14.55 | 25.65 / 14.63 |
+| m7_ar4_1 | optimal 8.2 s | optimal 6.3 s | 123.96 / 103.62 | **optimal 24.3 s** |
+| no7_ar4_1 | 132.63 / 63.28 | 132.63 / 67.50 | 139.35 / 41.30 | 130.22 / 46.03 |
+| o7_ar2_1 | 181.20 / 94.24 | 181.20 / 97.94 | 155.86 / 74.09 | **140.41** / 81.12 (opt 140.41) |
+| fo8_ar5_1 | 36.08 / 15.48 | 36.08 / 16.91 | 36.08 / 11.67 | 36.08 / 12.23 |
+| m7_ar2_1 | 190.24 / 158.63 | 190.24 / 171.84 | 190.24 / 149.92 | 190.24 / 153.15 |
+| no7_ar2_1 | 111.25 / 80.17 | 111.25 / 84.15 | 111.25 / 63.55 | 107.87 / 63.70 (opt 107.82) |
+
+The fallback improved no incumbent in either arm, and the bound is higher with the
+full route on every row. `DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND` (graduated
+default-ON; entry experiment and panel in the audit row) keeps the 25% rule for OA
+and judges `lp_nlp_bb` by the #2013 bound-stall test alone, with the checkpoint and
+the fallback reserve unchanged; the reserve is what keeps `squfl015-060`'s fallback
+certificate, and the new rule gains its certificate at 30 s as well.
+
+**Correction to §124.3.** Its last sentence puts `m7_ar4_1`'s loss under the
+HiGHS-design search on the search alone. At 30 s it is the search's slower closure
+*plus* the guard's hand-over at about 15 s ("relative gap 0.3635 vs 0.4816 over the
+trailing 7.5 s", a 24.5% shrink against the 25% rule): with the route holding the
+whole budget the lazy master certifies `m7_ar4_1` in 24.3 s.
+
+**`DISCOPT_HIGHS_SEARCH_LAZY` on the new baseline.** §124.1's panel compared the arms
+through the dropped bound and the 15 s hand-over. Re-run with both fixes in (same
+script, 30 s, OFF/ON interleaved): **#2432's 27:** points 18 -> 20 (`tls6`, `tls7`),
+incumbent better on 10 / worse on 3, bound looser ON on 24 of 27, certified 1 -> 0
+(`m7_ar4_1`: OFF optimal in 6.6 s, ON 123.96 / 103.3; with the route now keeping its
+budget the fallback reserve hands over at 24 s, just short of the 24.3 s the lazy
+master needs). **In-repo corpus:** 438 checks, 0 problems, certified 60 = 60. 0 bounds
+above `=opt=`. It still fails bar 1 (one certificate) and bar 2 (the bound), so it
+stays a documented opt-in; the follow-up issue carries the certification work.
+
