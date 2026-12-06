@@ -142,15 +142,15 @@ def test_pump_stops_at_its_round_cap_with_no_clock():
 @pytest.mark.parametrize(
     "engine, highs, expected",
     [
-        ("auto", True, ("highs", "simplex")),
-        ("highs", True, ("highs",)),
-        ("rust", True, ("simplex",)),
-        ("auto", False, ("simplex",)),
+        ("auto", True, ("auto", "highs")),
+        ("highs", True, ("auto", "highs")),
+        ("rust", True, ("auto",)),
+        ("auto", False, ("auto",)),
     ],
 )
 def test_projection_engines_follow_the_engine_switch(monkeypatch, engine, highs, expected):
-    """Never ``"auto"``: for ``MilpRelaxationModel.solve`` that is the Rust MILP B&B
-    entry, which stopped at its iteration limit after 20 s on nuclear14a's first LP."""
+    """The pre-step-0 engine first; HiGHS only as the fallback, and never under
+    ``DISCOPT_LP_ENGINE=rust`` or without ``highspy``."""
     import discopt._optional_highs as OH
     from discopt._relax.lp_feasibility_pump import _projection_engines
 
@@ -184,7 +184,6 @@ def test_projection_falls_back_to_the_other_engine(monkeypatch):
     x = next(pump, None)
     pump.close()
     assert x is not None and verify_point(m, x).ok
-    assert "auto" not in calls
     assert calls[:2] == ["first", "simplex"]
     assert stats["engine_fallbacks"] == stats["rounds"] >= 2
 

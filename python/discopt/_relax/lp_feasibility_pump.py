@@ -62,28 +62,27 @@ MAX_ROUNDS = 2000
 
 
 def _projection_engines() -> tuple[str, ...]:
-    """The LP engines a projection tries, in order, as ``MilpRelaxationModel.solve``
-    backends.
+    """The ``MilpRelaxationModel.solve`` backends a projection tries, in order.
 
-    Not ``"auto"``: for that method it is the Rust MILP branch-and-bound entry, not an
-    LP path. On ``nuclear14a``'s root projection (4890 x 1952) it stopped at its
-    iteration limit after 20.1 s with no point, where HiGHS took 0.77 s and the
-    warm-started Rust simplex 1.8 s, both to the same optimum; on ``nuclear14b`` the
-    Rust simplex failed the first LP that HiGHS solved in 0.32 s (#2436, section 124).
-    No engine wins everywhere, so the pump follows the solver's engine switch
-    (``DISCOPT_LP_ENGINE``) and, under its default ``auto``, retries a projection that
-    returned no point on the other engine. ``highs`` and ``rust`` name one engine
-    with no fallback, as everywhere else that switch is read.
+    ``"auto"`` first, as before #2436 step 0, then HiGHS when the first returns no
+    point. ``"auto"`` is the Rust MILP branch-and-bound entry run on an LP; on
+    ``nuclear14a``'s root projection over the kernel's presolved box it stopped at its
+    iteration limit after 20.1 s with no point, where HiGHS took 0.77 s to the same
+    optimum the warm-started Rust simplex reached in 1.8 s.
+
+    HiGHS first was measured and not adopted. Run alone for 25 s on the declared box,
+    12 instances x 3 seeds: ``auto`` 19 points, HiGHS first 17, the Rust simplex first
+    12; on the 30 s route over 26 instances, 12 points either way, with HiGHS running
+    fewer rounds on the small ``crudeoil`` LPs (14 vs 51 on ``crudeoil_lee1_06``). The
+    engine changes which vertex the pump starts from more than its speed (section
+    124). ``DISCOPT_LP_ENGINE=rust`` or a missing ``highspy`` leaves no fallback.
     """
     from discopt._optional_highs import highs_available
     from discopt.solver import _lp_engine
 
-    engine = _lp_engine()
-    if engine == "rust" or not highs_available():
-        return ("simplex",)
-    if engine == "highs":
-        return ("highs",)
-    return ("highs", "simplex")
+    if _lp_engine() == "rust" or not highs_available():
+        return ("auto",)
+    return ("auto", "highs")
 
 
 def lp_feasibility_pump_enabled() -> bool:
