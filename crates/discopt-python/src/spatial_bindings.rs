@@ -5,22 +5,24 @@
 //! spatial B&B with no Python boundary crossing.
 //!
 //! Term encoding (parallel arrays, one entry per lifted term):
-//! * `term_kind`: 0=Bilinear, 1=Monomial, 2=AffineSquare, 3=Sqrt, 4=AffinePow
+//! * `term_kind`: 0=Bilinear, 1=Monomial, 2=AffineSquare, 3=Sqrt, 4=AffinePow,
+//!   5=AffineAbs (#2421)
 //! * `term_i`  : operand column (`i` / `x` / `j`)
 //! * `term_j`  : second operand for Bilinear, else ignored (pass -1)
 //! * `term_out`: auxiliary output column (`w` / `s`)
 //! * `term_p`  : integer power for Monomial / AffinePow, else ignored (pass 0)
+//! * `term_pexp` (optional, #2421): real exponent per term; when given, AffinePow
+//!   reads its exponent here instead of `term_p` (other kinds ignore it)
 //! * `term_coeff`, `term_cst`: affine `coeff*x+cst` for AffineSquare/Sqrt/AffinePow,
 //!   else 0
 //!
-//! #2420: univariate atoms of an affine form (`UniTerm`) are passed CSR-style and
-//! optionally: `uni_w` (aux column), `uni_atom` (`Univariate::from_form_code`:
-//! 0=exp, 1=log, 2=xlogx/entropy, 3=tanh, 4=sin, 5=cos, 6=integer power, 7=sqrt),
-//! `uni_ptr` (len `n_uni+1`) into `uni_cols`/`uni_coeffs`, and `uni_const`; a
-//! form's columns may be lifted ones, never its own `w`. `uni_param` (len `n_uni`,
-//! optional; zeros when absent) carries the exponent of a power (code 6).
-//! `uni_branch_through` (bool, default false) sets every term's
-//! `UniTerm::branch_through`.
+//! Univariate atoms of an affine form (#2421, optional): `uni_ptr` (len `n_uni+1`)
+//! into `uni_cols`/`uni_coeffs` (the base form `t`), and `uni_meta`, 4 floats per
+//! term: `[w, atom, p, cst]` with `atom` 0=Pow(p), 1=Exp, 2=Log, 3=Log10, 4=Log2,
+//! 5=Sqrt, 6=ScaledExp(p) (`p * exp(t)`), 7=Sin, 8=Cos, 9=XLogX, 10=Abs, 11=Tanh;
+//! `p` is read for Pow and ScaledExp only. `uni_branch_through` (#2420) sets every
+//! term's `UniTerm::branch_through`.
+//! Omitted means no such terms.
 //!
 //! Fixed linear rows are passed CSR-style: `fixed_row_ptr` (len `n_fixed+1`) into
 //! `fixed_cols`/`fixed_coeffs`, plus `fixed_rhs` (each row is `<= rhs`).
@@ -28,8 +30,8 @@
 
 use discopt_core::bnb::mccormick_patch::Univariate;
 use discopt_core::bnb::spatial_kernel::{
-    assemble_node_lp, solve_spatial_node_with_cuts, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
-    UniTerm,
+    assemble_node_lp, solve_spatial_node_with_cuts, BlfTerm, EnvTerm, FixedRow, NormTerm,
+    SpatialKernelSpec, UniTerm,
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
@@ -66,12 +68,11 @@ use std::time::{Duration, Instant};
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
-    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
+    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false,
-    uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false, blf_square=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -135,6 +136,8 @@ pub fn solve_spatial_tree_py<'py>(
     cut_rounds_root: usize,
     cut_rounds_node: usize,
     max_cuts_per_round: usize,
+    // #2421: separation rounds for the norm terms (`SpatialTreeConfig::norm_cut_rounds`).
+    norm_cut_rounds: usize,
     int_fix_probe: bool,
     spatial_score: bool,
     spatial_pscost_weight: f64,
@@ -147,18 +150,18 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
-    // #2420: univariate atoms of an affine form (`UniTerm`), CSR-encoded; all
-    // six or none.
-    uni_w: Option<PyReadonlyArray1<'py, i64>>,
-    uni_atom: Option<PyReadonlyArray1<'py, i64>>,
+    // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
+    // `term_kind`; `None` reads the integer `term_p`.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: univariate atoms of an affine form (see the module docs).
     uni_ptr: Option<PyReadonlyArray1<'py, i64>>,
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
-    uni_const: Option<PyReadonlyArray1<'py, f64>>,
-    // #2420: per-term atom parameter (the exponent of `uni_atom` 6); optional.
-    uni_param: Option<PyReadonlyArray1<'py, f64>>,
+    uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
-    // (`UniTerm::branch_through`).
+    // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
@@ -192,10 +195,15 @@ pub fn solve_spatial_tree_py<'py>(
         &blf_b_const,
         blf_square.as_ref(),
         &obbt_candidates,
-        [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
-        [&uni_coeffs, &uni_const],
-        &uni_param,
-        uni_branch_through,
+        term_pexp.as_ref(),
+        UniArrays {
+            ptr: uni_ptr.as_ref(),
+            cols: uni_cols.as_ref(),
+            coeffs: uni_coeffs.as_ref(),
+            meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
+        },
     )?;
 
     // Budget semantics, deliberately explicit at the boundary rather than left to
@@ -294,6 +302,7 @@ pub fn solve_spatial_tree_py<'py>(
         cut_rounds_root,
         cut_rounds_node,
         max_cuts_per_round,
+        norm_cut_rounds,
         int_fix_probe,
         spatial_score,
         spatial_pscost_weight,
@@ -582,9 +591,8 @@ pub fn solve_spatial_tree_py<'py>(
     term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
-    obbt_candidates, lo, hi, cutoff=None, rounds=15,
-    uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false, blf_square=None,
+    obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -619,18 +627,18 @@ pub fn propagate_spec_py<'py>(
     hi: PyReadonlyArray1<'py, f64>,
     cutoff: Option<f64>,
     rounds: usize,
-    // #2420: univariate atoms of an affine form (`UniTerm`), CSR-encoded; all
-    // six or none.
-    uni_w: Option<PyReadonlyArray1<'py, i64>>,
-    uni_atom: Option<PyReadonlyArray1<'py, i64>>,
+    // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
+    // `term_kind`; `None` reads the integer `term_p`.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: univariate atoms of an affine form (see the module docs).
     uni_ptr: Option<PyReadonlyArray1<'py, i64>>,
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
-    uni_const: Option<PyReadonlyArray1<'py, f64>>,
-    // #2420: per-term atom parameter (the exponent of `uni_atom` 6); optional.
-    uni_param: Option<PyReadonlyArray1<'py, f64>>,
+    uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
-    // (`UniTerm::branch_through`).
+    // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
@@ -664,10 +672,15 @@ pub fn propagate_spec_py<'py>(
         &blf_b_const,
         blf_square.as_ref(),
         &obbt_candidates,
-        [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
-        [&uni_coeffs, &uni_const],
-        &uni_param,
-        uni_branch_through,
+        term_pexp.as_ref(),
+        UniArrays {
+            ptr: uni_ptr.as_ref(),
+            cols: uni_cols.as_ref(),
+            coeffs: uni_coeffs.as_ref(),
+            meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
+        },
     )?;
     let mut lo = lo.as_slice()?.to_vec();
     let mut hi = hi.as_slice()?.to_vec();
@@ -697,9 +710,8 @@ pub fn propagate_spec_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
-    cold_dual_start=false,
-    uni_w=None, uni_atom=None, uni_ptr=None, uni_cols=None, uni_coeffs=None, uni_const=None,
-    uni_param=None, uni_branch_through=false, blf_square=None,
+    cold_dual_start=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -737,18 +749,18 @@ pub fn solve_spatial_node_py<'py>(
     cut_coeffs: PyReadonlyArray1<'py, f64>,
     cut_rhs: PyReadonlyArray1<'py, f64>,
     cold_dual_start: bool,
-    // #2420: univariate atoms of an affine form (`UniTerm`), CSR-encoded; all
-    // six or none.
-    uni_w: Option<PyReadonlyArray1<'py, i64>>,
-    uni_atom: Option<PyReadonlyArray1<'py, i64>>,
+    // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
+    // `term_kind`; `None` reads the integer `term_p`.
+    term_pexp: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: univariate atoms of an affine form (see the module docs).
     uni_ptr: Option<PyReadonlyArray1<'py, i64>>,
     uni_cols: Option<PyReadonlyArray1<'py, i64>>,
     uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
-    uni_const: Option<PyReadonlyArray1<'py, f64>>,
-    // #2420: per-term atom parameter (the exponent of `uni_atom` 6); optional.
-    uni_param: Option<PyReadonlyArray1<'py, f64>>,
+    uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+    // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
+    norm_spec: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
-    // (`UniTerm::branch_through`).
+    // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
@@ -782,10 +794,15 @@ pub fn solve_spatial_node_py<'py>(
         &blf_b_const,
         blf_square.as_ref(),
         &obbt_candidates,
-        [&uni_w, &uni_atom, &uni_ptr, &uni_cols],
-        [&uni_coeffs, &uni_const],
-        &uni_param,
-        uni_branch_through,
+        term_pexp.as_ref(),
+        UniArrays {
+            ptr: uni_ptr.as_ref(),
+            cols: uni_cols.as_ref(),
+            coeffs: uni_coeffs.as_ref(),
+            meta: uni_meta.as_ref(),
+            norm: norm_spec.as_ref(),
+            branch_through: uni_branch_through,
+        },
     )?;
     let lo = lo.as_slice()?;
     let hi = hi.as_slice()?;
@@ -841,6 +858,147 @@ pub fn solve_spatial_node_py<'py>(
 /// Decode the flat-array spec encoding (module docs) into a [`SpatialKernelSpec`].
 /// Shared by [`solve_spatial_tree_py`] and [`propagate_spec_py`] so both read the
 /// same structure from the same arrays.
+/// #2421: the optional `uni_*` arrays, borrowed together.
+struct UniArrays<'a, 'py> {
+    ptr: Option<&'a PyReadonlyArray1<'py, i64>>,
+    cols: Option<&'a PyReadonlyArray1<'py, i64>>,
+    coeffs: Option<&'a PyReadonlyArray1<'py, f64>>,
+    meta: Option<&'a PyReadonlyArray1<'py, f64>>,
+    norm: Option<&'a PyReadonlyArray1<'py, f64>>,
+    branch_through: bool,
+}
+
+fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTerm>> {
+    let (ptr, cols, coeffs, meta) = match (uni.ptr, uni.cols, uni.coeffs, uni.meta) {
+        (None, None, None, None) => return Ok(Vec::new()),
+        (Some(p), Some(c), Some(k), Some(m)) => {
+            (p.as_slice()?, c.as_slice()?, k.as_slice()?, m.as_slice()?)
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "uni_ptr, uni_cols, uni_coeffs and uni_meta are given together or not at all",
+            ))
+        }
+    };
+    if ptr.is_empty() || meta.len() != 4 * (ptr.len() - 1) || cols.len() != coeffs.len() {
+        return Err(PyValueError::new_err(
+            "uni_ptr must have length n_uni+1, uni_meta 4*n_uni, uni_cols that of uni_coeffs",
+        ));
+    }
+    let n_uni = ptr.len() - 1;
+    let mut out = Vec::with_capacity(n_uni);
+    for t in 0..n_uni {
+        let (a, b) = (ptr[t], ptr[t + 1]);
+        if a < 0 || b < a || b as usize > cols.len() {
+            return Err(PyValueError::new_err("uni_ptr out of range"));
+        }
+        let (a, b) = (a as usize, b as usize);
+        let m = &meta[4 * t..4 * t + 4];
+        let w = m[0];
+        if !(w >= 0.0 && w.fract() == 0.0 && (w as usize) < n_cols) {
+            return Err(PyValueError::new_err(format!(
+                "bad uni output column at {t}"
+            )));
+        }
+        if !m[3].is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "non-finite uni constant at {t}"
+            )));
+        }
+        let atom = match m[1] as i64 {
+            0 if m[2].is_finite() => Univariate::Pow(m[2]),
+            1 => Univariate::Exp,
+            2 => Univariate::Log,
+            3 => Univariate::Log10,
+            4 => Univariate::Log2,
+            5 => Univariate::Sqrt,
+            6 if m[2].is_finite() && m[2] != 0.0 => Univariate::ScaledExp(m[2]),
+            7 => Univariate::Sin,
+            8 => Univariate::Cos,
+            9 => Univariate::XLogX,
+            10 => Univariate::Abs,
+            11 => Univariate::Tanh,
+            _ => return Err(PyValueError::new_err(format!("bad uni atom at {t}"))),
+        };
+        let tc: Vec<usize> = cols[a..b].iter().map(|&v| v as usize).collect();
+        if cols[a..b].iter().any(|&v| v < 0 || v as usize >= n_cols) {
+            return Err(PyValueError::new_err(format!(
+                "uni column out of range at {t}"
+            )));
+        }
+        out.push(UniTerm {
+            cols: tc,
+            coeffs: coeffs[a..b].to_vec(),
+            cst: m[3],
+            w: w as usize,
+            atom,
+            branch_through: uni.branch_through,
+        });
+    }
+    Ok(out)
+}
+
+/// #2421: decode the packed norm terms: `[n, then per term: w, d, then per form:
+/// k, k columns, k coefficients, constant]`. `None` means no such terms.
+fn build_norm_terms(
+    spec: Option<&PyReadonlyArray1<'_, f64>>,
+    n_cols: usize,
+) -> PyResult<Vec<NormTerm>> {
+    let Some(a) = spec else { return Ok(Vec::new()) };
+    let a = a.as_slice()?;
+    let bad = |m: &str| PyValueError::new_err(format!("norm_spec: {m}"));
+    let mut pos = 0usize;
+    let mut next = |what: &str| -> PyResult<f64> {
+        let v = *a
+            .get(pos)
+            .ok_or_else(|| bad(&format!("truncated at {what}")))?;
+        pos += 1;
+        Ok(v)
+    };
+    let idx = |v: f64, lim: usize, what: &str| -> PyResult<usize> {
+        if v >= 0.0 && v.fract() == 0.0 && (v as usize) < lim {
+            Ok(v as usize)
+        } else {
+            Err(bad(&format!("bad {what} {v}")))
+        }
+    };
+    let n = idx(next("count")?, usize::MAX, "count")?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let w = idx(next("w")?, n_cols, "column")?;
+        let d = idx(next("d")?, 1 << 16, "dimension")?;
+        if d == 0 {
+            return Err(bad("empty norm"));
+        }
+        let mut forms = Vec::with_capacity(d);
+        for _ in 0..d {
+            let k = idx(next("k")?, n_cols + 1, "form length")?;
+            let mut cols = Vec::with_capacity(k);
+            for _ in 0..k {
+                cols.push(idx(next("col")?, n_cols, "column")?);
+            }
+            let mut coeffs = Vec::with_capacity(k);
+            for _ in 0..k {
+                let c = next("coeff")?;
+                if !c.is_finite() {
+                    return Err(bad("non-finite coefficient"));
+                }
+                coeffs.push(c);
+            }
+            let cst = next("cst")?;
+            if !cst.is_finite() {
+                return Err(bad("non-finite constant"));
+            }
+            forms.push((cols, coeffs, cst));
+        }
+        out.push(NormTerm { w, forms });
+    }
+    if pos != a.len() {
+        return Err(bad("trailing entries"));
+    }
+    Ok(out)
+}
+
 fn build_spec(
     n_cols: usize,
     n_orig: usize,
@@ -870,10 +1028,8 @@ fn build_spec(
     blf_b_const: &PyReadonlyArray1<'_, f64>,
     blf_square: Option<&PyReadonlyArray1<'_, i64>>,
     obbt_candidates: &PyReadonlyArray1<'_, i64>,
-    uni_i64: [&Option<PyReadonlyArray1<'_, i64>>; 4],
-    uni_f64: [&Option<PyReadonlyArray1<'_, f64>>; 2],
-    uni_param: &Option<PyReadonlyArray1<'_, f64>>,
-    uni_branch_through: bool,
+    term_pexp: Option<&PyReadonlyArray1<'_, f64>>,
+    uni: UniArrays<'_, '_>,
 ) -> PyResult<SpatialKernelSpec> {
     let c = c.as_slice()?;
     let integrality = integrality.as_slice()?;
@@ -920,7 +1076,18 @@ fn build_spec(
     let tp = term_p.as_slice()?;
     let tcoeff = term_coeff.as_slice()?;
     let tcst = term_cst.as_slice()?;
+    let tpexp = match term_pexp {
+        Some(a) => Some(a.as_slice()?),
+        None => None,
+    };
     let nt = kind.len();
+    if let Some(pe) = tpexp {
+        if pe.len() != nt {
+            return Err(PyValueError::new_err(
+                "term_pexp must have the same length as term_kind",
+            ));
+        }
+    }
     if [
         ti.len(),
         tj.len(),
@@ -961,12 +1128,30 @@ fn build_spec(
                 coeff: tcoeff[k],
                 cst: tcst[k],
             },
-            4 => EnvTerm::AffinePow {
+            4 => {
+                let p = match tpexp {
+                    Some(pe) => pe[k],
+                    None => tp[k] as f64,
+                };
+                if !p.is_finite() {
+                    return Err(PyValueError::new_err(format!(
+                        "non-finite AffinePow exponent at index {k}"
+                    )));
+                }
+                EnvTerm::AffinePow {
+                    x: ti[k] as usize,
+                    w: tout[k] as usize,
+                    coeff: tcoeff[k],
+                    cst: tcst[k],
+                    p,
+                }
+            }
+            // #2421: `|coeff*x + cst|` (secant regenerated per box).
+            5 => EnvTerm::AffineAbs {
                 x: ti[k] as usize,
                 w: tout[k] as usize,
                 coeff: tcoeff[k],
                 cst: tcst[k],
-                p: tp[k] as i32,
             },
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -1029,82 +1214,6 @@ fn build_spec(
         });
     }
 
-    // #2420: univariate atoms of an affine form (CSR: `uni_ptr` into
-    // `uni_cols` / `uni_coeffs`; `uni_atom` is `Univariate::code`).
-    let [uw, ua, up, uc] = uni_i64;
-    let [uv, uk] = uni_f64;
-    let n_present = uni_i64.iter().filter(|a| a.is_some()).count()
-        + uni_f64.iter().filter(|a| a.is_some()).count();
-    let mut uni_terms = Vec::new();
-    if n_present == 0 && uni_param.is_some() {
-        return Err(PyValueError::new_err("uni_param without the uni_* arrays"));
-    }
-    if n_present != 0 && n_present != 6 {
-        return Err(PyValueError::new_err(
-            "uni_w, uni_atom, uni_ptr, uni_cols, uni_coeffs, uni_const: pass all six or none",
-        ));
-    }
-    if let (Some(uw), Some(ua), Some(up), Some(uc), Some(uv), Some(uk)) = (uw, ua, up, uc, uv, uk) {
-        let (uw, ua, up, uc, uv, uk) = (
-            uw.as_slice()?,
-            ua.as_slice()?,
-            up.as_slice()?,
-            uc.as_slice()?,
-            uv.as_slice()?,
-            uk.as_slice()?,
-        );
-        let n_uni = uw.len();
-        let up_slice = match uni_param {
-            Some(a) => Some(a.as_slice()?),
-            None => None,
-        };
-        if up_slice.is_some_and(|ps| ps.len() != n_uni) {
-            return Err(PyValueError::new_err("uni_param must have length n_uni"));
-        }
-        if ua.len() != n_uni || uk.len() != n_uni || up.len() != n_uni + 1 || uc.len() != uv.len() {
-            return Err(PyValueError::new_err(
-                "uni_ptr must have length n_uni+1, uni_atom/uni_const length n_uni, \
-                 uni_cols/uni_coeffs equal length",
-            ));
-        }
-        for t in 0..n_uni {
-            let (a, b) = (up[t], up[t + 1]);
-            if a < 0 || b < a || b as usize > uc.len() || a == b {
-                return Err(PyValueError::new_err(format!(
-                    "uni_ptr out of range or empty form at index {t}"
-                )));
-            }
-            let (a, b) = (a as usize, b as usize);
-            let cols: Vec<usize> = uc[a..b].iter().map(|&v| v as usize).collect();
-            let w = uw[t] as usize;
-            if uw[t] < 0 || w >= n_cols || cols.iter().any(|&c| c >= n_cols) {
-                return Err(PyValueError::new_err(format!(
-                    "uni term {t} references a column out of range"
-                )));
-            }
-            if cols.contains(&w) {
-                return Err(PyValueError::new_err(format!(
-                    "uni term {t}'s argument references its own output column"
-                )));
-            }
-            let param = up_slice.map_or(0.0, |ps| ps[t]);
-            let atom = Univariate::from_form_code(ua[t], param).ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "unknown univariate atom code {} (param {param}) at index {t}",
-                    ua[t]
-                ))
-            })?;
-            uni_terms.push(UniTerm {
-                cols,
-                coeffs: uv[a..b].to_vec(),
-                cst: uk[t],
-                w,
-                atom,
-                branch_through: uni_branch_through,
-            });
-        }
-    }
-
     Ok(SpatialKernelSpec {
         n_cols,
         n_orig,
@@ -1115,7 +1224,8 @@ fn build_spec(
         fixed_rows,
         terms,
         blf_terms,
-        uni_terms,
+        norm_terms: build_norm_terms(uni.norm, n_cols)?,
+        uni_terms: build_uni_terms(&uni, n_cols)?,
         obbt_candidates: obbt_candidates
             .as_slice()?
             .iter()

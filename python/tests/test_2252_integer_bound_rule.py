@@ -520,7 +520,7 @@ def _spatial_family(seed):
 def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
     # #2420 sends this family (exp/log of affine forms) to the native kernel; the
     # opt-out keeps it on the Python tree this test is about.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     m = _spatial_family(seed)
     r = m.solve(time_limit=30)
     # The probe reached the route under test.

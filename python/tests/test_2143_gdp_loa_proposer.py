@@ -32,6 +32,15 @@ from discopt.gdp.algorithms.loa import LOA  # noqa: E402
 from discopt.transformations import get as get_transformation  # noqa: E402
 from discopt.validation.feasibility import verify_point  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _pin_python_route(monkeypatch):
+    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
+    # exp/log vehicle models; the assertions here belong to the route they were
+    # measured on.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+
+
 FLAG = "DISCOPT_GDP_LOA_PROPOSER"
 #: The toy's optimum: x = 2 in the left disjunct (cost (2-3)^2 + 1).
 TOY_OPT = 2.0
@@ -192,9 +201,6 @@ def _solve_with_failed_wave(monkeypatch, flag: str):
 
 def test_failed_wave_gets_the_loa_point_injected(monkeypatch):
     """Fails without the proposer: the wave returns nothing and no LOA point exists."""
-    # #2420: the native kernel now takes this model; this test is about the Python
-    # tree, so keep it on the pre-#2420 route.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
     r, calls, records = _solve_with_failed_wave(monkeypatch, "1")
     assert len(calls) == 1 and calls[0] is not None
     assert any("GDP config subNLP incumbent" in m for m in records), records

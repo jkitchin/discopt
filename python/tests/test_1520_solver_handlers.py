@@ -111,7 +111,7 @@ def test_set_node_bounds_defect_fails_the_solve(monkeypatch):
     ``set_node_bounds`` at DEBUG and branch on the unreduced box."""
     # #2420: the native kernel now takes this model; this test is about the Python
     # tree, so keep it on the pre-#2420 route.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     monkeypatch.setenv("DISCOPT_PHASE2_DBBT", "1")
     staged: list[int] = []
     exported: list[int] = []
@@ -280,7 +280,7 @@ def test_convexity_refresh_import_failure_fails_the_solve(monkeypatch):
     """A broken in-tree import used to disable per-node convexity refresh silently."""
     # #2420: the native kernel now takes this model; this test is about the Python
     # tree, so keep it on the pre-#2420 route.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     import discopt._relax.convexity as conv
 
     monkeypatch.delattr(conv, "refresh_convex_mask")
@@ -292,7 +292,7 @@ def test_reduce_node_import_failure_fails_the_solve(monkeypatch):
     """A broken in-tree import used to switch Phase-2 DBBT off silently."""
     # #2420: the native kernel now takes this model; this test is about the Python
     # tree, so keep it on the pre-#2420 route.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     monkeypatch.setenv("DISCOPT_PHASE2_DBBT", "1")
     monkeypatch.delattr(nr, "reduce_node")
     with pytest.raises(ImportError, match="reduce_node"):

@@ -69,9 +69,11 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # The node counts above were measured before #2015's full-support claim let the
     # native kernel take prob03's un-lifted model; pin the engines they belong to.
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", "0")
-    # Likewise #2420's fixed row slots: they admit a cutoff re-spec the kernel used
-    # to decline, and nvs14 then certifies in 1 node (same objective) instead of 3.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNIVARIATE_ATOMS", "0")
+    # Likewise #2421's DISCOPT_KERNEL_LINFORM_UNI, which lets the kernel take nvs14.
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+    # And DISCOPT_KERNEL_BLF_HOLD (#2421, section 123.8), whose monomial row drop past
+    # ``_BIG`` closes nvs14 at the root (1 node), same certified objective.
+    monkeypatch.setenv("DISCOPT_KERNEL_BLF_HOLD", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

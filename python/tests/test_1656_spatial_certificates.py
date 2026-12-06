@@ -81,7 +81,7 @@ def test_kernel_declines_a_lift_looser_than_the_model(monkeypatch):
     ``test_2015_kernel_decline_exact.test_composition_makes_the_prob10_lift_exact``.)"""
     import pathlib
 
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
 
     from discopt.modeling.core import from_nl
 

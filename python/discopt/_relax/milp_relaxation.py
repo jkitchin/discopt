@@ -659,6 +659,8 @@ class MilpRelaxationModel:
         # Rigorous box-interval objective floor (#640 Bucket 2, nvs22); set by
         # ``build_uniform_relaxation``. ``None`` unless a finite floor was computed.
         self._objective_floor: Optional[float] = None
+        # Why ``build_uniform_relaxation`` refused the objective bound (or ``None``).
+        self._objective_bound_refusal: Optional[str] = None
         # #1351 defect 2: atoms the last partition-refinement pass could act on.
         # ``0`` => that pass was structurally inert. ``None`` => no partitions.
         self._partition_refinable_atoms: Optional[int] = None
@@ -1993,16 +1995,26 @@ def _linearize_affine_expr_sparse(
             raise ValueError(f"Array constant of shape {values.shape} is not a scalar: {c}")
         return float(values.reshape(-1)[0])
 
+    # Explicit stack, not recursion (#2421): a left-deep ``.nl`` sum of ~10^3
+    # terms (autocorr_bern*) recursed once per term and raised ``RecursionError``.
+    # Children are pushed in reverse so they pop left-first: the same pre-order as
+    # the recursive walk, hence the same accumulation order and the same floats.
+    stack: list[tuple[Expression, float]] = [(expr, 1.0)]
+
     def visit(e: Expression, scale: float) -> None:
+        stack.append((e, scale))
+
+    while stack:
+        e, scale = stack.pop()
         if isinstance(e, Constant):
             const_acc[0] += scale * scalar_value(e)
-            return
+            continue
 
         if isinstance(e, Variable):
             offset = _compute_var_offset(e, model)
             if e.size == 1:
                 coeff[offset] = coeff.get(offset, 0.0) + scale
-                return
+                continue
             raise ValueError(
                 f"Cannot use array variable as scalar affine argument: {_node_summary(e)}"
             )
@@ -2012,43 +2024,43 @@ def _linearize_affine_expr_sparse(
             if flat is None:
                 raise ValueError(f"Cannot linearize IndexExpression: {_node_summary(e)}")
             coeff[flat] = coeff.get(flat, 0.0) + scale
-            return
+            continue
 
         if isinstance(e, UnaryOp) and e.op == "neg":
             visit(e.operand, -scale)
-            return
+            continue
 
         if isinstance(e, BinaryOp):
             if e.op == "+":
-                visit(e.left, scale)
                 visit(e.right, scale)
-                return
-            if e.op == "-":
                 visit(e.left, scale)
+                continue
+            if e.op == "-":
                 visit(e.right, -scale)
-                return
+                visit(e.left, scale)
+                continue
             if e.op == "*":
                 if isinstance(e.left, Constant):
                     visit(e.right, scale * scalar_value(e.left))
-                    return
+                    continue
                 if isinstance(e.right, Constant):
                     visit(e.left, scale * scalar_value(e.right))
-                    return
+                    continue
                 raise ValueError(f"Non-affine product in univariate argument: {_node_summary(e)}")
             if e.op == "/":
                 if isinstance(e.right, Constant):
                     visit(e.left, scale / scalar_value(e.right))
-                    return
+                    continue
                 raise ValueError(f"Non-affine division in univariate argument: {_node_summary(e)}")
             if e.op == "**":
                 if isinstance(e.right, Constant):
                     exp = scalar_value(e.right)
                     if exp == 1.0:
                         visit(e.left, scale)
-                        return
+                        continue
                     if exp == 0.0:
                         const_acc[0] += scale
-                        return
+                        continue
                 raise ValueError(f"Non-affine power in univariate argument: {_node_summary(e)}")
 
         if isinstance(e, SumExpression):
@@ -2066,7 +2078,7 @@ def _linearize_affine_expr_sparse(
                 offset = _compute_var_offset(op, model)
                 for k in range(op.size):
                     coeff[offset + k] = coeff.get(offset + k, 0.0) + scale
-                return
+                continue
             # A full reduction of anything else (``sum(c * x)``) is the sum of its
             # scalar ELEMENTS. Visiting the array-valued operand as if it were one
             # scalar is what raised the #1502 ``TypeError``; ``None`` (shape not
@@ -2074,9 +2086,9 @@ def _linearize_affine_expr_sparse(
             elems = scalar_elements(op)
             if elems is None:
                 raise ValueError(f"Sum operand has no static scalar expansion: {_node_summary(e)}")
-            for elem in elems:
+            for elem in reversed(elems):
                 visit(elem, scale)
-            return
+            continue
 
         if isinstance(e, MatMulExpression):
             # ``c @ x`` with a scalar result is the contraction ``sum_k c_k x_k``.
@@ -2084,16 +2096,15 @@ def _linearize_affine_expr_sparse(
             if contraction is None:
                 raise ValueError(f"Matmul is not a scalar contraction: {_node_summary(e)}")
             visit(contraction, scale)
-            return
+            continue
 
         if isinstance(e, SumOverExpression):
-            for term in e.terms:
+            for term in reversed(e.terms):
                 visit(term, scale)
-            return
+            continue
 
         raise ValueError(f"Unsupported affine argument node: {_node_summary(e)}")
 
-    visit(expr, 1.0)
     return coeff, const_acc[0]
 
 

@@ -20,8 +20,9 @@
 
 use crate::bnb::convex_quad_cuts::{detect_convex_quad_forms, separate_round, ConvexQuadForm};
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
+use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult,
+    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -408,6 +409,11 @@ pub struct SpatialTreeConfig {
     pub cut_rounds_node: usize,
     /// #1962: most cuts one round adds (the most violated first).
     pub max_cuts_per_round: usize,
+    /// #2421 (`DISCOPT_KERNEL_NORM_OA`): separation rounds at every node for the
+    /// spec's Euclidean norms (`NormTerm::separate`, the tangent at the LP point),
+    /// with the quadratic forms when those are configured too. `0` (the default)
+    /// leaves the loop as `cut_rounds_root` / `cut_rounds_node` set it.
+    pub norm_cut_rounds: usize,
     /// #1962: the integral-point probe. When a node's LP point is integral on every
     /// integer column but some lifted term is not tight, re-solve the node LP with
     /// the integer original columns fixed at their LP values (once per assignment)
@@ -504,6 +510,7 @@ impl Default for SpatialTreeConfig {
             cut_rounds_root: 0,
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
+            norm_cut_rounds: 0,
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
@@ -836,12 +843,15 @@ fn term_true_value(t: &EnvTerm, x: &[f64]) -> Option<f64> {
             ..
         } => {
             let t = coeff * x[xc] + cst;
-            let v = t.powf(p as f64);
+            let v = t.powf(p);
             if !v.is_finite() {
                 return None;
             }
             v
         }
+        EnvTerm::AffineAbs {
+            x: xc, coeff, cst, ..
+        } => (coeff * x[xc] + cst).abs(),
     })
 }
 
@@ -868,6 +878,7 @@ fn term_gap_and_branch_col(t: &EnvTerm, x: &[f64], width: &dyn Fn(usize) -> f64)
         EnvTerm::AffineSquare { j, .. } => j,
         EnvTerm::Sqrt { x: xc, .. } => xc,
         EnvTerm::AffinePow { x: xc, .. } => xc,
+        EnvTerm::AffineAbs { x: xc, .. } => xc,
     };
     (gap, col)
 }
@@ -1309,8 +1320,13 @@ pub fn solve_spatial_tree_observed(
         } else {
             config.cut_rounds_node
         };
+        let rounds = if spec.norm_terms.is_empty() {
+            rounds
+        } else {
+            rounds.max(config.norm_cut_rounds)
+        };
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
-        if rounds > 0 && !cut_forms.is_empty() {
+        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty()) {
             let (cuts, rounds_done, added) = separation_loop(
                 spec,
                 (&lo, &hi),
@@ -1615,6 +1631,8 @@ pub fn solve_spatial_tree_observed(
         // the term to branch. They coincide unless `scale_free_branching`.
         let mut worst_gap = 0.0f64;
         let mut worst_score = 0.0f64;
+        // A held `UniTerm` (`uni_branch_gap`) outranks every term that is not.
+        let mut worst_held = false;
         let mut branch_col: Option<usize> = None;
         for t in &spec.terms {
             let (gap, col) = term_gap_and_branch_col(t, x, &choice_width);
@@ -1646,16 +1664,14 @@ pub fn solve_spatial_tree_observed(
                 branch_col = best;
             }
         }
-        // #2420: univariate atoms of an affine form; branch the widest column of
-        // the argument (an infinite gap -- a point outside the domain -- included).
+        // #2421: univariate atoms of an affine form -- branch the widest base column.
         for t in &spec.uni_terms {
-            let gap = t
-                .true_value(x)
-                .map_or(f64::INFINITY, |v| (x[t.w] - v).abs());
+            let (gap, held) = uni_branch_gap(t, x, &lo, &hi, config.mccormick_tol);
             worst_gap = worst_gap.max(gap);
             let score = choice_gap(gap, t.w);
-            if score > worst_score {
+            if (held && !worst_held) || (held == worst_held && score > worst_score) {
                 worst_score = score;
+                worst_held = held;
                 let mut best = None;
                 let mut best_w = -1.0f64;
                 for &c in &t.cols {
@@ -2250,6 +2266,44 @@ fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) ->
     clamp_interior(p, lo, hi)
 }
 
+/// `DISCOPT_KERNEL_CURV_HOLD` (#2421): the branching gap of a [`UniTerm`] at the LP
+/// point `x` over the node box. A `sin`/`cos` atom whose base box spans more than one
+/// curvature region emits no envelope row there, so only its operand's box ties the
+/// aux to `x`; a positive gap then reads as infinite, so the branch splits the
+/// atom's OWN operand. Ranking it by its finite gap let a downstream term's aux
+/// (the `cos` aux as the base of `(a cos + b)**-6`) win every pick, which never
+/// narrows the operand: ex8_1_2's two `cos` atoms stayed decoupled and the bound
+/// stalled at the sum of the per-term minima for 100,000 nodes.
+///
+/// Returns `(gap, held)`. A HELD term (no envelope on this box, gap above `tol`)
+/// outranks every term that is not, and held terms rank among themselves by their
+/// finite gap. The first version returned an infinite gap instead, which made every
+/// held term tie: the pick then went to the first term in spec order (the legacy
+/// rule) or the lowest column index (`spatial_score_pick`), whatever its violation.
+/// mathopt6 (nine nested `sin`/`exp` atoms, most held at once) kept splitting the
+/// same column: 100,000 nodes, bound -3.442 against the optimum -3.30687; ranked by
+/// gap, certified in 775 nodes (measured on the #2421 merge). `tanh` straddling its
+/// inflection is held the same way.
+fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (f64, bool) {
+    let gap = match t.true_value(x) {
+        Some(v) => (x[t.w] - v).abs(),
+        None => return (f64::INFINITY, false),
+    };
+    // Within the acceptance tolerance the point is already feasible for this atom.
+    if gap > tol
+        && matches!(
+            t.atom,
+            mc::Univariate::Sin | mc::Univariate::Cos | mc::Univariate::Tanh
+        )
+    {
+        let (t_lo, t_hi) = t.t_interval(lo, hi);
+        if t.atom.curvature(t_lo, t_hi).is_none() {
+            return (gap, true);
+        }
+    }
+    (gap, false)
+}
+
 /// The operand columns of a lifted term (a bilinear term's two, a 1-D term's one).
 fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
     match *t {
@@ -2258,6 +2312,7 @@ fn term_operands(t: &EnvTerm) -> [Option<usize>; 2] {
         EnvTerm::AffineSquare { j, .. } => [Some(j), None],
         EnvTerm::Sqrt { x: xc, .. } => [Some(xc), None],
         EnvTerm::AffinePow { x: xc, .. } => [Some(xc), None],
+        EnvTerm::AffineAbs { x: xc, .. } => [Some(xc), None],
     }
 }
 
@@ -2358,14 +2413,31 @@ fn spatial_score_pick(
             add(&mut cols.into_iter(), gap, t.w);
         }
     }
+    // Held `UniTerm`s (`uni_branch_gap`): their gaps, shared over their operands
+    // the way `add` shares, rank the candidates ahead of every other violation.
+    let mut held_viol = vec![0.0f64; spec.n_cols];
     for t in &spec.uni_terms {
-        let gap = t
-            .true_value(x)
-            .map_or(f64::INFINITY, |v| (x[t.w] - v).abs());
+        let (gap, held) = uni_branch_gap(t, x, lo, hi, config.mccormick_tol);
         if gap > 0.0 {
             let mut cols = t.cols.clone();
             cols.sort_unstable();
             cols.dedup();
+            if held {
+                let g = if config.scale_free_branching {
+                    gap / root_w[t.w]
+                } else {
+                    gap
+                };
+                let split: Vec<usize> = cols
+                    .iter()
+                    .copied()
+                    .filter(|&c| hi[c] - lo[c] > config.min_box_width)
+                    .collect();
+                let share = g / split.len().max(1) as f64;
+                for c in split {
+                    held_viol[c] += share;
+                }
+            }
             add(&mut cols.into_iter(), gap, t.w);
         }
     }
@@ -2376,6 +2448,16 @@ fn spatial_score_pick(
     // An infinite gap (an operand outside a term's domain) outranks everything.
     if let Some(&c) = cands.iter().find(|&&c| viol[c].is_infinite()) {
         return Some(c);
+    }
+    // Then the operand of a held term with the largest held gap.
+    let mut held_pick: Option<usize> = None;
+    for &c in &cands {
+        if held_viol[c] > 0.0 && held_pick.is_none_or(|b| held_viol[c] > held_viol[b]) {
+            held_pick = Some(c);
+        }
+    }
+    if held_pick.is_some() {
+        return held_pick;
     }
     let vmax = cands.iter().map(|&c| viol[c]).fold(0.0f64, f64::max);
     let w = config.spatial_pscost_weight;
@@ -2609,7 +2691,23 @@ fn separation_loop(
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let new = separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round);
+        let new = if spec.norm_terms.is_empty() {
+            separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
+        } else {
+            // #2421: the norms' tangents at the LP point, ranked with the quadratic
+            // forms' cuts by violation.
+            let mut all: Vec<(FixedRow, f64)> =
+                forms
+                    .iter()
+                    .filter_map(|f| f.separate(&node.x, 1e-6))
+                    .chain(spec.norm_terms.iter().filter_map(|t| {
+                        t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
+                    }))
+                    .collect();
+            all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            all.truncate(config.max_cuts_per_round);
+            all.into_iter().map(|(r, _)| r).collect()
+        };
         if new.is_empty() {
             break;
         }
@@ -2745,10 +2843,10 @@ fn max_term_gap(spec: &SpatialKernelSpec, x: &[f64]) -> f64 {
         worst = worst.max((x[t.w] - a_val * b_val).abs());
     }
     for t in &spec.uni_terms {
-        worst = worst.max(
-            t.true_value(x)
-                .map_or(f64::INFINITY, |v| (x[t.w] - v).abs()),
-        );
+        worst = worst.max(match t.true_value(x) {
+            Some(v) => (x[t.w] - v).abs(),
+            None => f64::INFINITY,
+        });
     }
     if worst.is_nan() {
         f64::INFINITY
@@ -2900,6 +2998,7 @@ mod tests {
                 rhs: -3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -2931,7 +3030,7 @@ mod tests {
                     coeffs: vec![-4.2],
                     cst: 10.8,
                     w: 4,
-                    atom: Univariate::Pow(6),
+                    atom: Univariate::Pow(6.0),
                     branch_through: bt,
                 },
                 UniTerm {
@@ -3179,6 +3278,7 @@ mod tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -3286,6 +3386,7 @@ mod tests {
             global_hi: vec![2.0],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3314,6 +3415,7 @@ mod tests {
             global_hi: vec![5.0; 4],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3372,6 +3474,7 @@ mod tests {
                 })
                 .collect(),
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3408,6 +3511,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 2, w: 6 },
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3456,6 +3560,61 @@ mod tests {
         let pick = spatial_score_pick(&spec, &x, (&lo, &hi2), &[1.0; 8], &cfg0, (&none, &zero));
         // Column 0's shares go to its partners: columns 1 and 2 score 1 each.
         assert_eq!(pick, Some(1));
+    }
+
+    /// #2421 merge: held `UniTerm`s (no envelope on the box) rank by their gap, in
+    /// both pick rules. Before, each returned an infinite gap and the pick went to
+    /// the first term (legacy) or the lowest column (`spatial_score`), whatever its
+    /// violation: mathopt6 stalled at 100,000 nodes. A held term still outranks an
+    /// unheld one with a larger gap.
+    #[test]
+    fn held_uni_terms_rank_by_their_gap() {
+        use crate::bnb::mccormick_patch::Univariate;
+        use crate::bnb::spatial_kernel::UniTerm;
+        // w2 = sin(x0), w3 = sin(x1), w4 = exp(x0): both sin over [0, 6] (no curvature).
+        let mut spec = xy_min_spec();
+        spec.n_cols = 5;
+        spec.integrality = vec![false; 5];
+        spec.global_lo = vec![0.0, 0.0, -1.0, -1.0, 1.0];
+        spec.global_hi = vec![6.0, 6.0, 1.0, 1.0, 500.0];
+        spec.terms = vec![];
+        let uni = |col: usize, w: usize, atom| UniTerm {
+            cols: vec![col],
+            coeffs: vec![1.0],
+            cst: 0.0,
+            w,
+            atom,
+            branch_through: false,
+        };
+        spec.uni_terms = vec![
+            uni(0, 2, Univariate::Sin),
+            uni(1, 3, Univariate::Sin),
+            uni(0, 4, Univariate::Exp),
+        ];
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        // x0 = x1 = 1: sin gaps 0.1 (w2) and 0.6 (w3); the exp gap is 10.
+        let x = [
+            1.0,
+            1.0,
+            1.0f64.sin() + 0.1,
+            1.0f64.sin() + 0.6,
+            1.0f64.exp() + 10.0,
+        ];
+        let tol = 1e-6;
+        let g = |k: usize| uni_branch_gap(&spec.uni_terms[k], &x, &lo, &hi, tol);
+        assert!(g(0).1 && g(1).1 && !g(2).1);
+        assert!((g(0).0 - 0.1).abs() < 1e-12 && (g(1).0 - 0.6).abs() < 1e-12);
+        let none = [vec![0.0; 5], vec![0.0; 5]];
+        let zero = [vec![0usize; 5], vec![0usize; 5]];
+        let cfg = SpatialTreeConfig {
+            spatial_score: true,
+            ..SpatialTreeConfig::default()
+        };
+        // x1 carries the larger held gap; x0 the larger total (0.1 + 10).
+        assert_eq!(
+            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 5], &cfg, (&none, &zero)),
+            Some(1)
+        );
     }
 
     #[test]
@@ -3549,6 +3708,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4036,6 +4196,7 @@ mod gap_criterion_tests {
                 rhs: 3.0,
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -4134,6 +4295,7 @@ mod gap_criterion_tests {
                 },
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4312,6 +4474,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4509,6 +4672,7 @@ mod gap_criterion_tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
                 EnvTerm::Monomial { i: 0, s: 5, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -4537,6 +4701,7 @@ mod gap_criterion_tests {
                 EnvTerm::Monomial { i: 0, s: 2, p: 2 },
                 EnvTerm::Monomial { i: 1, s: 3, p: 2 },
             ],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],

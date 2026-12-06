@@ -136,7 +136,7 @@ def _solve(monkeypatch, flag, method="hull"):
     # The perspective lift is a Python-tree node relaxation; since #2420's
     # composition the native kernel takes this witness, which builds no such
     # relaxation, so the probes here pin the Python tree.
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     return build_witness().solve(gdp_method=method, time_limit=120)
 
 

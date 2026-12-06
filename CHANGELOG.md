@@ -20,8 +20,13 @@ The release procedure that produces these entries is documented in
   A split picked on such a term's output moves to its argument. Two flags, both default
   ON on their section 5 panels: `DISCOPT_KERNEL_UNIVARIATE_ATOMS` (120 instances,
   certified 77 -> 84, none lost) and `DISCOPT_KERNEL_COMPOSED_ATOMS` (17 changed
-  instances, certified 10 -> 14 per rep, none lost, wall 231.5 -> 118.8 s per rep); `=0`
-  opts out of each. Measurements in `docs/dev/flag-retirement-audit.md`.
+  instances, certified 10 -> 14 per rep, none lost, wall 231.5 -> 118.8 s per rep).
+  Measurements in `docs/dev/flag-retirement-audit.md`. Merged with #2421, which built
+  the same `UniTerm` in parallel: both flags are retired as entry points, and the atoms
+  are `DISCOPT_KERNEL_LINFORM_UNI` terms (`=0` opts out). The split-through rule is
+  `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON, `=0` opts out). **If you set
+  `DISCOPT_KERNEL_UNIVARIATE_ATOMS=0` or `DISCOPT_KERNEL_COMPOSED_ATOMS=0`, they are now
+  ignored; use `DISCOPT_KERNEL_LINFORM_UNI=0`.**
 - **Solve-free structural sweep in the MILP IIS engine.** Between filter phases and on
   the final answer, `compute_iis` drops the integrality and bounds of columns no kept row
   touches, rows that hold over the column boxes, and rows a monotone (pure-literal)
@@ -51,8 +56,7 @@ The release procedure that produces these entries is documented in
 ### Changed
 
 - **Kernel route defaults outside the #2420 flags.** These apply to every model the
-  native spatial kernel takes, and `DISCOPT_KERNEL_UNIVARIATE_ATOMS=0` /
-  `DISCOPT_KERNEL_COMPOSED_ATOMS=0` do not undo them:
+  native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
   - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`
     now routes the solve to the Python tree, with the #1615 warning naming the option.
     The kernel's in-tree NLP always ran POUNCE with default options, so these requests
@@ -88,6 +92,33 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A kernel-routed solve reported a point a barrier distance off its active bound
+  (#2421).** The Python tree ends with a KKT re-solve of its incumbent in the declared box
+  and the #1043 crossover onto a weakly active bound; the native kernel route had
+  neither. On `min x exp(x) + cos(y) + z**3 - z**2` it certified `y = 3.1415369`
+  (examiner stationarity 5.6e-05, tolerance 1e-06). The kernel exit now runs the same
+  polish, adopting a point only when it verifies against the posed model, is no worse,
+  and does not cross the bound; the certificate is re-tested on the final pair.
+  `DISCOPT_KERNEL_EXIT_CROSSOVER=0` opts out.
+- **Bound tightening cut off the optimum on a tiny negative square (false certificate).**
+  `SeparableQuadraticUpperBoundRule` treats a square coefficient in `[-1e-12, 0)` as
+  convex and dropped it as zero, which is a relaxation only for a coefficient >= 0. On
+  `-4e-13*x**2 + y <= 1` over `x in [-1e6, 2e6]` the dropped term is worth -1.6: the
+  rule implied `y <= 1` where `y = 2.6` is feasible, and a solve seeded with a
+  feasible 1.41 certified 1.41 as the optimum (true 2.58). The minimum of a tiny
+  concave square is now taken at the box ends, and the interval tightening moves
+  `a*max(lb^2, ub^2)` into the right-hand side instead of dropping it. On main the bad
+  bound was hidden whenever the seed already sat past it; the #2421 probe hook seeded
+  below it and exposed it.
+- **The kernel seed ran to its 12 s deadline after it had its answer (#2421).** Two
+  cases. A seed whose NLPs all fail (`log(x) <= -709` on `[0, 1]`) found nothing in
+  12 s, while the kernel's root node finds the optimum; the root probe now runs with the
+  solve's pricer and primal hook, and a verified root incumbent that attains the root
+  bound replaces the seed search (`DISCOPT_KERNEL_PROBE_HOOK`, default ON, `=0` opts
+  out): 15.3 -> 2.0 s. And the pure-continuous multistart, a single seed candidate, ran
+  all its starts after one had attained the root bound; the stop rule now reaches inside
+  it (600-column `sin(sum(x)/100)*y + y`: 13.5 -> 3.0 s; `DISCOPT_KERNEL_SEED_ROOT_PROBE=0`
+  restores the full seed).
 - **Kernel spatial splits on integer columns (#2420).** A spatial split point on an
   integer column (a lifted term over an integer operand, or the widest-column fallback)
   could leave one child empty and the other equal to its parent, so the tree re-solved

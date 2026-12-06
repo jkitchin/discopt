@@ -55,7 +55,7 @@ def test_flag_off_keeps_the_1656_decline(monkeypatch):
 def test_a_lift_that_is_not_the_model_still_declines(monkeypatch):
     # #2420's composition lifts prob10's ``sin`` (see the test below); without it
     # the lift misses the ``sin`` and must still decline.
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     r = _solve("prob10", monkeypatch, "1", 30)
     assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified
@@ -63,10 +63,10 @@ def test_a_lift_that_is_not_the_model_still_declines(monkeypatch):
 
 
 def test_composition_makes_the_prob10_lift_exact(monkeypatch):
-    """#2420: with ``DISCOPT_KERNEL_COMPOSED_ATOMS`` (default) the ``sin`` is a
+    """#2420: with ``DISCOPT_KERNEL_LINFORM_UNI`` (default) the ``sin`` is a
     kernel ``UniTerm`` over a lifted column, the lift is the model, and the kernel
     certifies the value the Python tree does."""
-    monkeypatch.delenv("DISCOPT_KERNEL_COMPOSED_ATOMS", raising=False)
+    monkeypatch.delenv("DISCOPT_KERNEL_LINFORM_UNI", raising=False)
     r = _solve("prob10", monkeypatch, "1", 30)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified

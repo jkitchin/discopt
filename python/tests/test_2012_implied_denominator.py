@@ -38,9 +38,13 @@ def _model(row_lo: float):
 @pytest.mark.smoke
 def test_a_row_that_excludes_the_pole_gives_a_bound(monkeypatch):
     monkeypatch.setenv("DISCOPT_IMPLIED_DENOMINATOR", "0")
+    # DISCOPT_KERNEL_POLE_COST (section 123.8) bounds this model on the native kernel
+    # by branching off the pole; pin it off so the arm measures this flag alone.
+    monkeypatch.setenv("DISCOPT_KERNEL_POLE_COST", "0")
     off = _model(1.0).solve(time_limit=20)
     assert off.bound is None or not np.isfinite(off.bound), off.bound
     monkeypatch.setenv("DISCOPT_IMPLIED_DENOMINATOR", "1")
+    monkeypatch.delenv("DISCOPT_KERNEL_POLE_COST", raising=False)
     on = _model(1.0).solve(time_limit=20)
     assert on.status == "optimal" and on.gap_certified, on
     assert on.objective == pytest.approx(OPT, abs=1e-4)

@@ -210,6 +210,10 @@ def test_clock_limited_kernel_exit_leaves_the_polish_a_live_deadline(monkeypatch
 
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", clock_limited_kernel)
     monkeypatch.setattr(S, "_native_exit_primal_polish", recording_polish)
+    # Under load nvs13's seed can find no point; the kernel then runs as a capped
+    # #2421 trial, and a forced ``time_limit`` exit of a trial goes to the Python tree
+    # (the trial hand-off). This test is about the kernel exit's polish deadline.
+    monkeypatch.setattr(S, "_kernel_seed_gate_enabled", lambda: False)
 
     r = dm.from_nl(str(NVS13)).solve(time_limit=12.0)
     assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route

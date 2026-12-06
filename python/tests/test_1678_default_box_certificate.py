@@ -76,7 +76,10 @@ def test_no_certificate_on_the_default_box(build):
     assert not r.gap_certified
     assert r.bound is None and r.gap is None
     # The point is still published (it is feasible); only the claim is withdrawn.
-    assert r.status == "feasible" and r.x is not None
+    # The stop reason is the route's: the Python tree ends ``feasible``; the native
+    # kernel (#2421 admits ``_nlp_1678`` / ``_max_nlp``) runs to the default
+    # ``max_nodes`` and ends ``node_limit``.
+    assert r.status in ("feasible", "node_limit", "time_limit") and r.x is not None
     # Under load the tree can stop on the time limit before the incumbent reaches
     # the corner; that result is already uncertified and the guard has nothing to
     # withdraw. When the point does sit on the box, the guard must have fired.

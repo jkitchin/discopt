@@ -20,19 +20,20 @@ come from the relaxation's own interval propagation (finite), which the safe-bou
 evaluation requires.
 
 Covered term families: bilinear products, integer-power monomials, affine squares,
-univariate ``sqrt``, negative integer powers of an affine single-column base
-(``(c*x + k)**p``, #2142), and ``exp`` / ``log`` / ``entropy`` / ``tanh`` / ``sin`` /
-``cos`` of an affine form (#2420, ``UniTerm``; ``DISCOPT_KERNEL_UNIVARIATE_ATOMS=0``
-opts out) — the atoms the Rust kernel implements. A model using any other lifted
-family (trilinear / multilinear / ratio / composite convex / another univariate
-atom) returns ``None`` here, and the caller keeps the
-trusted Python path. Soundness: the produced spec drives the same uniform McCormick
-relaxation; the Rust patcher reproduces its envelope rows byte-for-byte (its
-differential fixtures), so the native relaxation is bound-neutral with the build.
+univariate ``sqrt``, and negative integer powers of an affine single-column base
+(``(c*x + k)**p``, #2142) — the atoms the Rust kernel implements (``EnvTerm``). A
+model using any other lifted family (multilinear / ratio / composite convex /
+non-``sqrt`` univariate; trilinear only under ``DISCOPT_KERNEL_TRILINEAR=0``, the
+default admitting it as the two ``BlfTerm``s the build lowers it to) returns ``None`` here,
+and the caller keeps the trusted Python path. Soundness: the produced spec drives
+the same uniform McCormick relaxation; the Rust patcher reproduces its envelope
+rows byte-for-byte (its differential fixtures), so the native relaxation is
+bound-neutral with the build.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -176,129 +177,157 @@ def _affine_pow_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_AFFINE_POW", default=True)
 
 
-def _univariate_atoms_enabled() -> bool:
-    """#2420: ``DISCOPT_KERNEL_UNIVARIATE_ATOMS`` -- route the univariate atoms
-    ``exp``, ``log``, ``entropy`` (``dm.xlogx``), ``tanh``, ``sin`` and ``cos`` whose
-    argument is an affine form over original columns (one, ``log(1 - x)``, or
-    several, ``log(x0 + x2)``) to the kernel's ``UniTerm`` (the ``uni_*`` spec
-    arrays). ``sin``/``cos`` verdicts come from ``mccormick_patch::sinusoid_enclosure``,
-    a port of the sound enclosure ``convexity.interval._sinusoid`` (#2190) that
-    ``_curv_sin``/``_curv_cos`` read.
-    **Default ON** since its §5 panel (2026-12-03, ``docs/dev/flag-retirement-audit.md``:
-    120 instances, 0 problems, certified 77 -> 84, none lost). ``=0`` opts out: every
-    model with such an atom then declines to the Python tree, as before #2420, and
-    so does every model only the fixed row slots below admit; every spec the
-    producer built before #2420 is byte-identical either way (measured below).
+def _real_pow_enabled() -> bool:
+    """#2421: ``DISCOPT_KERNEL_REAL_POW`` -- route ``_build_power`` atoms
+    ``w = (c*x + k)**p`` over an affine single-ORIGINAL base, with ``p`` a
+    non-integer (``x**0.6``, ``x**1.5``, ``x**(1/3)``) or a negative integer
+    (``x**-1``), to the kernel's ``AffinePow`` term (kind 4) with a real exponent
+    (``term_pexp``). Both producer builds then also hold a placeholder for every
+    ``_emit_1d`` tangent ``_tangent_row`` drops
+    (``build_uniform_relaxation(keep_tangent_shape=True)``), so a vertical tangent
+    at a real-box edge (``t**0.6`` at ``t = 0``) no longer changes the row count;
+    the kernel's ``univariate_rows`` emits a vacuous row in the same slot.
 
-    Fixed row slots (same flag). The producer reads structure off a sign-matched
-    probe box and compares every other row with a build at the real box, so a 1-D
-    block whose row count depends on the box shifted every later row index and
-    declined the model. Under this flag each power block (``_emit_1d`` or the
-    two-facet odd-power hull) and each non-kernel univariate call block is padded
-    to 4 slots too (``padded_1d_blocks``): a fixed column's power (``width <
-    _MIN_WIDTH``, no row), a ``sqrt`` tangent with an infinite slope, and an odd
-    power on a box straddling 0 (2 rows; ``monomial_rows`` now emits the same two
-    facets, bit for bit, where it used to emit vacuous rows). A placeholder in an
-    unclaimed block is compared like any fixed row and left out of the spec. And a
-    monomial column a later registration of the same power hid from
-    ``monomial_map`` (``shadowed_powers``) is claimed as the kernel term it is.
-    Measured 2026-12-04 over the 120-instance population: specs byte-identical on
-    119, mathopt5_1 newly admitted (certified on the kernel in 0.3 s and 3 nodes,
-    -0.9996118217 vs minlplib.solu -0.9996118219; the Python tree took 0.66 s and
-    5 nodes). The other declines it was aimed at (ramsey, st_e37, mathopt5_6,
-    inscribedsquare03) now pass the layout check and decline on a family the
-    kernel lacks: a fractional power, a power of a lifted sum, ``abs``.
+    Before #2421 every such atom's 4 rows fell to the fixed rows, differed between
+    the probe and the real box, and declined the whole model: 37 of the #2421
+    "site A" instances carry one, and the "site B" fractional-power instances lost
+    a vertical tangent or a fixed base's rows on the real box only.
 
-    Where the envelope rows live (the issue's first question): ported to Rust, like
-    ``sqrt`` and the #2142 powers -- ``mccormick_patch::univariate_form_rows``
-    mirrors ``_emit_1d`` (secant and tangents at both ends and the midpoint, the
-    ``_BIG`` drop rule) with ``f``/``f'`` and the curvature verdicts of
-    ``_UNIVARIATE_FN`` in ``Univariate``. Parity is pinned against the Python build
-    row for row (Rust fixtures printed from ``_emit_1d``) and on sub-boxes through
-    the kernel's node LP (``test_2420_kernel_univariate_atoms.py``). Not shared: the
-    kernel regenerates rows per node without a Python call, which is its point.
-    AMP (``solver="amp"``) does not diverge from either: its MILP relaxation is
-    ``build_uniform_relaxation`` (``milp_relaxation._uniform_relaxation_delegate``),
-    so it relaxes all six atoms with the same ``_emit_1d`` rows the kernel ports.
-
-    How the rows are found: not from a probe-box support pattern, which cannot see
-    an atom whose argument leaves its domain on the probe box (``log(1 - x)`` with
-    ``x`` probed on ``[1, 7]``) or saturates there (``tanh`` at ``t = 19`` has
-    ``f' = 0``). The build records each atom's row block
-    (``univariate_form_specs``) and, under this flag, pads it to the 4 slots
-    ``_emit_1d`` can fill, so both builds hold it at the same rows whatever each box
-    emitted; the kernel regenerates the block per node.
-
-    Where the two engines can differ, the kernel is looser, never tighter: a
-    ``DISCOPT_SINGULAR_TANGENT`` re-anchored tangent or the #1510 closed-edge clamp
-    cannot fire on a box whose argument stays in ``t > 0``, which the producer
-    requires of ``log``/``entropy`` at the root, and a block the build made longer
-    than 4 rows declines.
+    **Graduated (default ON, 2026-12-03, #2421); ``=0`` restores the decline.**
+    §5 panel (``flag_onoff_corpus_panel.py``, 30 s, interleaved, 155 instances:
+    the in-repo corpus plus every MINLPLib instance <= 300 vars/cons whose
+    relaxation records such an atom or that the flag admits at presolved bounds):
+    cert-clean (0 problems, 245 incumbent feasibility checks, no certificate
+    lost); certified 84 -> 90 (batch_nc, batch0812_nc, ex5_4_4, ex7_2_4,
+    gsg_0001, st_e41); tighter bounds at the limit on 7 of the 9 rerouted
+    uncertified instances, looser on synheat (-0.45%). Row in
+    ``docs/dev/flag-retirement-audit.md``.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_UNIVARIATE_ATOMS", default=True)
+    return _env_flag("DISCOPT_KERNEL_REAL_POW", default=True)
 
 
-def _composed_atoms_enabled() -> bool:
-    """``DISCOPT_KERNEL_COMPOSED_ATOMS`` (#2420) -- GRADUATED default-ON;
-    ``=0`` restores the pre-composition producer.
+def _linform_uni_enabled() -> bool:
+    """``DISCOPT_KERNEL_LINFORM_UNI`` (#2421) -- route 1-D atoms over an affine form
+    of ANY columns to the native kernel.
 
-    Admits as native-kernel ``UniTerm``s (1) the kernel univariate atoms whose
-    argument holds LIFTED columns (``sin(x - x*y)``, ``exp(x*y)``), not only
-    original ones, and (2) integer powers ``t**p`` (``|p| <= 64``, the odd S-hull
-    on a box straddling 0) and ``sqrt(t)`` of any affine form ``t`` the existing
-    families (monomial, affine square, kind-3 sqrt, affine negative power) do not
-    already claim -- ``(x + 2y - 1)**3``, ``(10.8 - 4.2 cos x)**-6``.
+    ``w = f(t)``, ``t = const + sum a_j col_j``, with ``f`` a power, ``exp``,
+    ``log``, ``log10``, ``log2``, ``sqrt``, ``sin`` or ``cos`` (``UniformRelaxation.
+    linform_uni_kernel_specs``): the ``_emit_1d`` envelope of an atom whose base is
+    several columns (``log(x0 + x1)``, ``(x0 - x1)**2``) or an auxiliary column
+    (``exp(aux)``, ``sqrt(aux)``). Before #2421 no kernel term covered those rows,
+    so they fell to the fixed rows, differed between the probe and the real box
+    and declined the whole model. The kernel regenerates them per box from the
+    form's column interval (``UniTerm``, ``mccormick_patch::univariate_form_rows``).
+    Also covers ``exp``/``log``/... of ONE original column, which declined outright.
+    Under the same flag:
 
-    Bound-changing. Off, such an atom's rows stay where they were: fixed rows,
-    admitted only when the probe and real builds agree on them (frozen at the root
-    box, sound but never refined) and declined otherwise. On, the kernel
-    regenerates them per node over the argument's node-box interval, whose lifted
-    columns are bounded by the kernel's propagation fixpoint (``spatial_propagate``).
-    The root checks read a lifted column's interval off the real-box build, and the
-    sub-box comparison narrows every finite original column, since the argument
-    depends on columns the atom does not name. A form the kernel cannot take (a
-    ``sqrt`` touching 0, a negative power's pole, a block longer than 4) is left as
-    fixed rows instead of declining the model.
+    * the log-space band (``w = coef*exp(s)``, ``z = ln x``) is a set of
+      ``UniTerm``s, and both builds decide whether to emit it on the real box
+      (``logspace_box``), so a factor whose real lower bound is 0 drops it from both;
+    * a repeated ``x**n`` (one aux per product, one ``monomial_map`` entry) is
+      claimed as a ``UniTerm``;
+    * a dropped vertical tangent on the probe box is admitted inside a ``UniTerm``'s
+      recorded rows;
+    * an atom the default build lifts to an exact convex/concave OA aux (a Euclidean
+      norm ``sqrt(sum of squares)``) declines: the kernel's secant/tangent rows are
+      looser there (tspn05: no certificate in 30 s and a bound of 187.6 after
+      10,000 kernel nodes, where the Python tree certifies 191.26 in 21 nodes).
 
-    It also sets ``uni_branch_through``: a split the tree picks on an atom's output
-    moves to its argument, down to an original column. Without it ex8_1_2 (whose
-    solve hands the producer ``_fr_k * t**6 = c`` with ``t = 10.8 - 4.2 cos x``)
-    kept splitting the wide power column, which nothing propagates back to ``x``:
-    bound -2.42 after 10,000 nodes, uncertified at 100,000; with it, certified in
-    83 nodes.
-
-    Panel 2026-12-04 (``flag_onoff_corpus_panel.py --time-limit 30 --jobs 2 --reps
-    3``) on the 17 of 120 corpus instances whose spec the flag changes (the other
-    103 are byte-identical in both states): 0 problem rows, 102 incumbent
-    feasibility checks, certified 10 -> 14 of 17 per rep (ex8_4_4, inscribedsquare02,
-    mathopt6, nvs05; none lost), wall 231.5 -> 118.8 s per rep.
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
+    Requires ``DISCOPT_KERNEL_REAL_POW`` (the tangent placeholders).
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_KERNEL_COMPOSED_ATOMS", default=True)
+    return _env_flag("DISCOPT_KERNEL_LINFORM_UNI", default=True)
 
 
-#: #2420: ``mccormick_patch::Univariate::code`` -- the kernel's univariate atoms and
-#: their ``uni_atom`` codes. Keep in step with ``Univariate::from_code`` and with
-#: ``uniform_relax._KERNEL_FORM_FNAMES``.
-_KERNEL_UNIVARIATE_CODES = {"exp": 0, "log": 1, "entropy": 2, "tanh": 3, "sin": 4, "cos": 5}
+def _wide_floor_enabled() -> bool:
+    """``DISCOPT_KERNEL_WIDE_FLOOR`` -- admit a relaxation whose objective bound was
+    refused only by the #248 garbage-floor cap.
 
-#: Atoms whose argument must stay strictly positive on the root box: ``log`` has
-#: its pole at 0, ``entropy`` its vertical tangent (and the #1510 closed-edge
-#: clamp, which the kernel does not mirror).
-_KERNEL_UNIVARIATE_POSITIVE = frozenset({"log", "entropy"})
+    ``uniform_relax`` refuses the objective bound when the box-interval floor of the
+    objective is below ``-_OBJ_BOX_FLOOR_GARBAGE_CAP`` (1e10). The floor is finite
+    and the LP is sound; the cap exists because on the Python tree such a root bound
+    anchored the search and never certified (nvs16, #248). The kernel regenerates
+    every row on each node box, so the floor tightens as the tree splits, and on an
+    open box the #2422 clamp cover keeps its run only when it certifies. Under this
+    flag the producer accepts ``_objective_bound_refusal == "garbage_floor"`` and
+    still declines the unsound refusals (``free_cost``, ``inf_floor``).
 
-#: #2420 composition: the ``UniTerm`` atoms recorded beside the ones above, with
-#: their ``uni_atom`` codes (``Univariate::from_form_code``): an integer power
-#: ``t**p`` (``uni_param`` = p) and ``sqrt``. They are the kernel's only under
-#: ``DISCOPT_KERNEL_COMPOSED_ATOMS``, and only where no other family claimed the
-#: output first (a bare monomial, an affine square, a kind-3 sqrt, an affine
-#: negative power keep their own terms). A form the kernel cannot take is left
-#: out -- its rows stay fixed rows, held to the probe/real comparison -- rather
-#: than declining the model.
-_KERNEL_FORM_EXTRA_CODES = {"pow": 6, "sqrt": 7}
+    Bound-changing (it routes models to the kernel). Build-only scan of 472
+    instances (214 reach the producer): 5 newly admitted (ex4_1_2, nvs16 on closed
+    boxes; ex4_1_5, ex8_1_4, ex8_1_5 on clamped open boxes), none lost. Graduated to
+    default ON on its CLAUDE.md section-5 panel (2026-12-04): cert-clean, certified
+    75 -> 75, ex4_1_2 3.45 -> 1.43 s and nvs16 0.89 -> 0.41 s on the kernel. ``=0``
+    restores the decline. ``performance-plan.md`` section 123.5; row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_WIDE_FLOOR", default=True)
+
+
+def _pole_aux_enabled() -> bool:
+    """``DISCOPT_KERNEL_POLE_AUX`` -- admit a lifted column whose bound is infinite
+    at the real box because its operand reaches a pole (``1/t``, ``log t``,
+    ``sqrt t`` with ``t`` spanning the singularity). The build holds the atom's 4
+    envelope slots and records it as a ``UniTerm``; the kernel emits its rows only on
+    a node box whose operand avoids the pole, and reads the column's ``1e20`` sentinel
+    bound as open. Graduated default ON 2026-12-04 on its section-5 panel
+    (``performance-plan.md`` section 123.7); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_POLE_AUX", default=True)
+
+
+def _pole_cost_enabled() -> bool:
+    """``DISCOPT_KERNEL_POLE_COST`` -- admit a real-box relaxation whose objective
+    bound is refused (``free_cost`` / ``inf_floor``) only because the objective puts
+    cost on a pole column (``DISCOPT_KERNEL_POLE_AUX``): a lifted column that is
+    open at the real box and owned by a term the kernel regenerates per node. The
+    root LP may then be unbounded below; the kernel tree reads an unbounded node LP
+    as undecided and branches with the parent's bound (``-inf`` at the root), and
+    node propagation bounds the column once branching moves its operand off the
+    pole. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_POLE_COST", default=True)
+
+
+def _bound_usable(milp, wide_floor: bool) -> bool:
+    """The relaxation's objective bound is valid, or (``wide_floor``) refused only
+    because its finite floor is wide."""
+    if getattr(milp, "_objective_bound_valid", False):
+        return True
+    return wide_floor and getattr(milp, "_objective_bound_refusal", None) == "garbage_floor"
+
+
+def _odd_pow_hull_enabled() -> bool:
+    """``DISCOPT_KERNEL_ODD_POW_HULL`` (#2421) -- admit an odd integer power whose
+    root base box straddles 0 (``x**3`` over ``[-1, 2]``).
+
+    The cold build relaxes it by the two-piece hull (``_emit_odd_power_hull``, 2
+    rows) where a sign-definite box gets ``_emit_1d``'s 4, so the probe (sign-
+    matched) and the real build differed in shape and the model declined (ex4_1_*,
+    ex8_1_7, ex8_4_2, mathopt5_4, ex14_1_1). The kernel now emits the same hull
+    (``mccormick_patch::odd_power_hull_facets``, in ``monomial_rows`` and
+    ``univariate_form_rows``) with the other two slots empty, and the cold build
+    holds tangent placeholders there.
+
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_ODD_POW_HULL", default=True)
 
 
 def _linform_square_enabled() -> bool:
@@ -318,6 +347,424 @@ def _linform_square_enabled() -> bool:
     from discopt.solver_tuning import _env_flag
 
     return _env_flag("DISCOPT_KERNEL_LINFORM_SQUARE", default=True)
+
+
+def _uni_branch_through_enabled() -> bool:
+    """``DISCOPT_KERNEL_UNI_BRANCH_THROUGH`` -- a documented opt-out (default ON).
+
+    Sets ``uni_branch_through`` on a spec with ``UniTerm``s: a spatial split the
+    tree picks on an atom's output column moves to the widest splittable column of
+    its argument, down a chain of atoms to an original column
+    (``spatial_tree::branch_through_uni``). Every column is a valid split, so this
+    changes which boxes the tree explores, never what a node proves. Ported from
+    #2420's ``DISCOPT_KERNEL_COMPOSED_ATOMS`` (retired by the #2421 merge, which
+    keeps its ``UniTerm`` core): without it ex8_1_2 (``t = 10.8 - 4.2 cos x``,
+    ``t**-6``) kept splitting the wide power column, which nothing propagates back
+    to ``x``: bound -2.42 after 10,000 nodes, uncertified at 100,000; with it,
+    certified in 83 nodes (#2420's measurement). ``=0`` keeps the split where the
+    pick put it, for A/B.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_UNI_BRANCH_THROUGH", default=True)
+
+
+def _sqrt_zero_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_SQRT_ZERO`` -- admit a single-column ``sqrt`` atom
+    (``univariate_atom_specs``, the kernel's ``EnvTerm::Sqrt``) whose argument
+    reaches exactly 0 on the root box.
+
+    ``f'(t) = 0.5/sqrt(t)`` diverges at ``t = 0``, so the tangent at that endpoint
+    does not exist. The build drops it and, under ``keep_tangent_shape``, holds its
+    slot; the kernel used to regenerate it unconditionally, an infinite coefficient
+    with a NaN rhs (#1111), so the producer declined any root box with
+    ``t_lo <= 0`` (kall_ellipsoids_tc02b, kriging_peaks-full010/020/030). The
+    kernel now makes that slot vacuous (``mccormick_patch::univariate_rows_t``), so
+    under the flag only ``t_lo < 0`` (``sqrt`` undefined) declines; sub-boxes keep
+    ``t_lo >= 0``. Only the one held slot is let through the placeholder check.
+    Under ``singular_tangent`` (default off) the cold build puts the #1111 recovered
+    facet in that slot, which the kernel does not reproduce, so the box declines
+    there. Admits kall_ellipsoids_tc02b and kriging_peaks-full010/020/030.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SQRT_ZERO", default=True)
+
+
+def _pinned_monomial_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_PINNED_MONOMIAL`` -- claim a monomial ``w = x**p`` of an
+    original pinned in the real box (``lb == ub``) by the 4 slots the build held for
+    it.
+
+    A column pinned by a single-variable model equality is collapsed by the build
+    itself (``_fix_single_var_equalities``), in the PROBE build too, so ``x0**2``
+    with ``x0 == 1`` (orth_d3m6) takes ``_emit_1d``'s degenerate fixed-base branch:
+    4 empty held slots (``skip_tangent_row``) and no envelope row, and the ``want=4``
+    support claim found none. The build now records those slots
+    (``fixed_base_slots``); under the flag a monomial whose operand is pinned and
+    whose slots are the same 4 rows in both builds claims them. The kernel's
+    ``monomial_rows`` on the pinned box are valid wherever ``w == x**p`` and the aux
+    bounds already pin ``w``, so nothing is dropped from the node LP. Any other
+    shape still declines. Admits orth_d3m6 (neutral there: the bound stays at 0 on
+    both routes); graduated under bar 2(b) as the prerequisite of its kernel route.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PINNED_MONOMIAL", default=True)
+
+
+def _square_rows_enabled() -> bool:
+    """#2423: ``DISCOPT_KERNEL_SQUARE_ROWS`` -- claim a multi-column square's envelope
+    by the build's record (``square_emit_rows``) when more than 4 rows share its
+    support.
+
+    A model constraint on the square alone (hs62: ``20*(x0+x1+x2-1)**2 == 0``) lifts
+    to rows over ``{w}``, which pass the support-containment claim next to the 4
+    ``_emit_1d`` rows, so the count is 6 and the spec declines (the #861 rule). The
+    build records which 4 rows it emitted for the square; under the flag those are
+    the term's, and the others are left to the fixed rows, validated
+    box-independent like every other. The ``DISCOPT_KERNEL_BLF_ROWS`` rule, for a
+    square instead of a product. Admits hs62 (certifies in 11 s; the Python tree
+    does not at 60 s). Read at call time.
+    **Graduated default ON 2026-12-05** on the #2423 bundle panel with ``SQRT_ZERO``,
+    ``PINNED_MONOMIAL`` and ``SQUARE_ROWS`` (measurement in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SQUARE_ROWS", default=True)
+
+
+def _ratio_enabled() -> bool:
+    """``DISCOPT_KERNEL_RATIO`` -- admit a model whose relaxation records a quotient
+    of bare originals (``ratio_map``, ``w = x / y``). The cold build lowers it as
+    every other quotient (``_build_ratio``): ``y**-1`` into a power aux
+    (``_factor_value``, a ``UniTerm`` or ``AffinePow``) and ``x * that`` by
+    McCormick (``_emit_mccormick``, a ``BlfTerm``), both regenerated per box, so
+    ``ratio_map`` is metadata (the #309 partition bound's index). Each registered
+    output must be a claimed ``BlfTerm`` output in both builds, or the model
+    declines. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_RATIO", default=True)
+
+
+def _xlogx_enabled() -> bool:
+    """``DISCOPT_KERNEL_XLOGX`` -- claim the entropy atom ``w = t ln t`` (``x*log(x)``,
+    ``_build_product``'s ``_emit_1d``) as a ``UniTerm`` with the kernel's ``XLogX``
+    atom (code 9), which regenerates the same secant and tangents per box. Off, its
+    rows stay unclaimed and the model declines as before. ``performance-plan.md``
+    section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_XLOGX", default=True)
+
+
+def _norm_oa_enabled() -> bool:
+    """``DISCOPT_KERNEL_NORM_OA`` -- admit a column the default build lifts to an exact
+    convex OA aux when it is a Euclidean norm ``sqrt(sum c_i L_i**2)`` (``c_i > 0``),
+    and give the kernel a ``NormTerm`` for it: per box, ``w >= g . u(x)`` for unit
+    directions ``g`` (the box center's and the corners of the box of ``u``), each
+    valid everywhere by Cauchy-Schwarz. The atom rows stay; these only add. Retires
+    the class ``DISCOPT_KERNEL_LIFT_ATOMS`` admitted too loose (tspn05). With it,
+    the node loop separates the tangent at the LP point (``_NORM_CUT_ROUNDS``).
+    ``performance-plan.md`` section 123.9. Default ON since its section-5 panel;
+    ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_NORM_OA", default=True)
+
+
+#: Separation rounds per node for the norm terms' tangents at the LP point
+#: (``SpatialTreeConfig::norm_cut_rounds``); performance-plan section 123.9.
+_NORM_CUT_ROUNDS = 5
+
+
+def _pack_norms(terms: list) -> np.ndarray:
+    """The kernel's packed norm encoding: ``[n, then per term: w, d, then per form:
+    k, k columns, k coefficients, constant]`` (``build_norm_terms``)."""
+    out: list[float] = [float(len(terms))]
+    for w, forms in terms:
+        out += [float(w), float(len(forms))]
+        for coeffs, const in forms:
+            items = sorted((int(k), float(v)) for k, v in coeffs.items())
+            out.append(float(len(items)))
+            out += [float(k) for k, _ in items]
+            out += [v for _, v in items]
+            out.append(float(const))
+    return np.asarray(out, dtype=np.float64)
+
+
+def _curv_hold_enabled() -> bool:
+    """``DISCOPT_KERNEL_CURV_HOLD`` -- with ``DISCOPT_KERNEL_POLE_AUX``, admit a
+    ``sin``/``cos`` atom whose root operand box spans more than one curvature region
+    (a multi-period box). The build holds its 4 slots and records the ``UniTerm``;
+    the kernel's ``univariate_form_rows`` emits no row on a box without a single
+    curvature, so the aux keeps its ``[-1, 1]`` enclosure until branching narrows
+    the operand. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_CURV_HOLD", default=True)
+
+
+def _abs_form_enabled() -> bool:
+    """``DISCOPT_KERNEL_ABS_FORM`` -- claim ``w = |t|`` for an affine form ``t`` over
+    several columns as an ``Abs`` ``UniTerm`` (atom 10). ``_build_abs`` emits the two
+    tangents ``w >= +-t``, box-independent fixed rows, and one secant row, which
+    the kernel regenerates per box (``univariate_form_rows``' ``Abs`` branch, the
+    same closed forms as ``_emit_abs_secant``). The one-column case is the existing
+    ``AffineAbs`` term. Measured: primary's ``|x40 - x42|``. ``performance-plan.md``
+    section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_ABS_FORM", default=True)
+
+
+def _blf_hold_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_HOLD`` -- with ``DISCOPT_KERNEL_POLE_AUX``, admit a model
+    whose real box leaves a product or monomial row without a finite payload.
+
+    * A McCormick row over a factor bound that is open at the real box (a pole
+      column): the build holds its slot (``_emit_mccormick``, ``blf_held_rows``) and
+      the kernel's ``BlfTerm`` emits no row there either (``open_box``), until a
+      node box bounds the factor (heatexch_gen1/2).
+    * A monomial row whose payload reaches ``_BIG`` (``x**8`` over ``[-1e3, 1e3]``):
+      the build drops it and ``monomial_rows`` now emits it empty too (ex8_1_3).
+
+    Each held slot is a row neither engine emits, so the relaxation only loosens
+    where both do. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_BLF_HOLD", default=True)
+
+
+def _blf_rows_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_ROWS`` -- claim a product's envelope rows by the build's
+    record (``blf_emit_rows``) when more than 4 rows share its support.
+
+    A lifted model row over exactly the product's columns (contvar's
+    ``w + x296 - 4.9 x113 == 0`` for ``w = x113*x296``) is indistinguishable from an
+    envelope row by support, so the producer declined such a model (#861). The build
+    knows which 4 rows ``_emit_mccormick`` appended; the others stay fixed rows, so
+    no model row is dropped, and the box-independence check validates them as for
+    every other fixed row. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_BLF_ROWS", default=True)
+
+
+def _exp_range_enabled() -> bool:
+    """``DISCOPT_KERNEL_EXP_RANGE`` -- admit an ``exp`` / scaled-``exp`` ``UniTerm``
+    whose root base reaches past ``t = 40`` while ``|c| exp(t_hi) < 1e18``.
+
+    The fixed cap ``t_hi <= 40`` kept every value far from the cold build's ``_BIG``
+    (1e19) row-drop test; the kernel applies the same test per row
+    (``univariate_form_rows`` pushes an empty row where the build skips one), so the
+    cap is a margin, not a soundness bound. Measured: contvar's ``10**(x - 4.25)``
+    reaches ``t_hi = 40.03`` and declined. ``performance-plan.md`` section 123.8.
+    Default ON since its section-5 panel; ``=0`` restores the decline.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_EXP_RANGE", default=True)
+
+
+def _trilinear_enabled() -> bool:
+    """``DISCOPT_KERNEL_TRILINEAR`` -- admit a model whose relaxation records a
+    trilinear product ``w = x*y*z`` of distinct finite columns (``trilinear_map``).
+
+    The cold build lowers such a product by recursive McCormick
+    (``uniform_relax._fold_product``, and ``_lift_pair`` for the RLT-lifted cubes):
+    an intermediate aux ``t = x*y`` and then ``w = t*z``, each through
+    ``_emit_mccormick``, which records a ``bilinear_linform_specs`` entry for it. So
+    both products are ordinary ``BlfTerm``s the kernel already regenerates per box
+    (``mccormick_patch::bilinear_linform_rows``, byte-for-byte the build's rows), with
+    ``t``'s enclosure from the kernel's own propagation, and ``trilinear_map`` is
+    metadata only (the Python tree's OBBT / separator families). The decline was
+    for a term family the kernel lacked; it has it. Under the flag a trilinear term
+    is admitted when its output column is a claimed ``BlfTerm`` output; any row of
+    its lowering that no term claims is still checked box-independent with every
+    other fixed row, so a box-dependent row outside a ``BlfTerm`` still declines.
+
+    Bound-changing (it routes models to the kernel). **Graduated (default ON,
+    2026-12-04) under CLAUDE.md section 5 bar 2(b), as a prerequisite; ``=0``
+    restores the decline.** Panel (``flag_onoff_corpus_panel.py``, 20 s, 97
+    instances: the in-repo corpus plus the 29 MINLPLib instances <= 300 vars/cons
+    whose relaxation records a trilinear but no higher-arity product): cert-clean,
+    0 problems, 169 incumbent feasibility checks, certified 60 -> 61, none lost,
+    SGM(wall+1) 0.995; no instance changes its final route at 20 s. The admitted
+    targets still end on the Python tree for other reasons: ex7_3_1 / ex7_3_4 on
+    the #2422 slab cover (the clamped kernel run is discarded; ex7_3_1's handed-on
+    incumbent makes it 1.1 -> 0.75 s), kport40 on the unseeded-integer trial,
+    ex8_4_8_bnd / transswitch* decline elsewhere at the presolved box, mathopt3 on
+    ``sin``/``cos`` over a multi-period box. ``performance-plan.md`` section 123.6.
+    Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_TRILINEAR", default=True)
+
+
+def _uni_root_ok(
+    atom: int,
+    p: float,
+    t_lo: float,
+    t_hi: float,
+    singular: bool,
+    odd_hull: bool = False,
+    pole: bool = False,
+    curv_hold: bool = False,
+) -> bool:
+    """#2421: the root base interval of a ``UniTerm`` on which the kernel emits the
+    cold build's rows at every sub-box: finite, inside the atom's domain with a
+    margin for the kernel's outward-rounded form interval, and of fixed
+    curvature. Sub-boxes only shrink ``[t_lo, t_hi]``, so a root that passes keeps
+    passing. A vertical tangent (``t**p``, ``0 < p < 1``, at ``t = 0``) is the one
+    domain edge admitted: both engines leave that row out (a tangent placeholder),
+    unless ``singular_tangent`` re-anchors it in the cold build only."""
+    big = 1e15
+    if not (np.isfinite(t_lo) and np.isfinite(t_hi)) or max(abs(t_lo), abs(t_hi)) >= big:
+        # ``pole``: a base over an open pole aux. The kernel emits no row and keeps
+        # the aux open until a node box makes the base finite.
+        return pole
+    eps = 1e-9 * (1.0 + max(abs(t_lo), abs(t_hi)))
+    if atom in (1, 6) and _exp_range_enabled():
+        # ``DISCOPT_KERNEL_EXP_RANGE``: the value at ``t_hi`` a decade under the cold
+        # build's ``_BIG`` (1e19). Both engines drop a row whose payload reaches
+        # ``_BIG`` by the same per-row test (an empty row in the kernel), so the
+        # cap is a margin for the shared arithmetic, not a soundness boundary.
+        scale = 1.0 if atom == 1 else abs(p)
+        return (atom == 1 or p != 0.0) and t_hi < 50.0 and scale * math.exp(t_hi) < 1e18
+    if atom == 1:  # exp: exp(t_hi) must stay below the cold build's _BIG (1e19)
+        return t_hi <= 40.0
+    if atom == 6:  # p * exp(t), the log-space band
+        return p != 0.0 and t_hi <= 40.0 and abs(p) * math.exp(min(t_hi, 40.0)) < big
+    if atom in (2, 3, 4, 5):  # log, log10, log2, sqrt
+        # ``pole``: a root base that reaches the domain edge is admitted; the kernel
+        # emits no row on a box where ``f`` is not finite at both ends.
+        return pole or t_lo > eps
+    if atom == 9:  # t ln t: finite on the closed edge t = 0, convex on t >= 0
+        return t_lo >= 0.0
+    if atom == 10:  # |t|: convex everywhere, one secant row
+        return True
+    if atom in (7, 8) and curv_hold:  # no single curvature: no row until branching
+        return bool(np.isfinite(t_lo) and np.isfinite(t_hi))
+    if atom in (7, 8):  # sin, cos: one curvature over the whole root box
+        from discopt._relax.uniform_relax import _curv_cos, _curv_sin
+
+        return (_curv_sin if atom == 7 else _curv_cos)(t_lo, t_hi) is not None
+    if atom == 11:  # tanh: concave on t >= 0, convex on t <= 0
+        # Straddling 0 has no verdict: held slots until branching, as for sin/cos.
+        return curv_hold or t_lo >= 0.0 or t_hi <= 0.0
+    if atom != 0:
+        return False
+    if float(p).is_integer():
+        e = int(p)
+        if e > 0 and e % 2 == 0:
+            return True
+        if e > 0:  # odd: sign-definite, or the two-piece hull under its flag
+            return odd_hull or t_lo >= 0.0 or t_hi <= 0.0
+        return pole or t_lo > eps or t_hi < -eps  # e <= 0: no pole in the box
+    if p < 0.0:
+        return pole or t_lo > eps
+    if t_lo < 0.0:
+        return pole
+    if singular and 0.0 < p < 1.0 and t_lo <= eps:
+        return False
+    return True
+
+
+def _subbox_probe_enabled() -> bool:
+    """``DISCOPT_KERNEL_SUBBOX_PROBE`` (#2421) -- retry a probe-dependent decline on a
+    probe box inside the real box (``_subbox_probe``).
+
+    The producer reads structure off a probe box ``[1, 7+k]`` (sign-matched) that
+    ignores the real box. Where the model's domain needs the real bounds, the probe
+    build is invalid although the real one is not (``log(x3 - x5)`` with ``x3 > x5``
+    only on the real box: ex4_1_2, ex8_1_3, ex8_5_*, minlphi, ...), and a variable
+    the real box fixes leaves placeholders. A sub-box of the real box has every
+    interval inside the real build's, so whatever the real build validated holds on
+    it. Only a decline the probe decides is retried, once, so a model admitted
+    without the flag gets the same spec with it.
+
+    Bound-changing (it routes models to the kernel). Graduated to default ON on its
+    CLAUDE.md section-5 panel (2026-12-04, bundled with the other #2421 flags); ``=0``
+    restores the decline. Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_SUBBOX_PROBE", default=True)
+
+
+#: Golden-ratio conjugate: ``(k * _PHI) % 1`` spreads the sub-box fractions so no
+#: two columns share a relative position (no coincidental row cancellation).
+_PHI = 0.6180339887498949
+
+
+def _subbox_probe(lb: np.ndarray, ub: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """#2421: a probe box inside the real box ``[lb, ub]``, sign-definite and with
+    distinct, nonzero bounds per column (what the structure read needs).
+
+    A sign-definite column keeps its side; a straddling one takes the wider side
+    of 0 (the default probe takes the positive side always). The fractions
+    ``a_k in [0.2, 0.3)``, ``b_k in (0.7, 0.8]`` of the chosen range differ per
+    column. An unbounded side is replaced by the default probe's span; a FIXED
+    column (presolve) cannot have width inside its box, so it gets the smallest
+    one beside it (``d = 1e-3 (1 + |x|)``), on its own side of 0: the only place
+    the probe leaves the real box, and its build is checked like any other.
+    """
+    n = lb.shape[0]
+    lo = np.empty(n)
+    hi = np.empty(n)
+    for k in range(n):
+        xl, xu = float(lb[k]), float(ub[k])
+        a = 0.2 + 0.1 * ((k * _PHI) % 1.0)
+        b = 0.8 - 0.1 * ((k * _PHI * _PHI) % 1.0)
+        if not math.isfinite(xu):
+            base = max(xl, 0.0) if math.isfinite(xl) else 0.0
+            xl, xu = base + 1.0, base + 7.0 + k
+        elif not math.isfinite(xl):
+            base = min(xu, 0.0)
+            xl, xu = base - 7.0 - k, base - 1.0
+        if xu > xl:
+            if xl < 0.0 < xu:
+                xl, xu = (0.0, xu) if xu >= -xl else (xl, 0.0)
+            w = xu - xl
+            lo[k], hi[k] = xl + a * w, xl + b * w
+            if xl >= 0.0 > lo[k] or xu <= 0.0 < hi[k]:
+                return None
+        else:
+            d = 1e-3 * (1.0 + abs(xl))
+            if xl > 0.0:
+                lo[k], hi[k] = xl, xl + d
+            elif xl < 0.0:
+                lo[k], hi[k] = xl - d, xl
+            else:
+                lo[k], hi[k] = d, 2.0 * d
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all() and (hi > lo).all()):
+        return None
+    if ((lo <= 0.0) & (hi >= 0.0)).any():
+        return None
+    return lo, hi
 
 
 #: The Rust LP layer's infinite bound. ``f64::INFINITY`` is never passed there.
@@ -349,8 +796,15 @@ def build_spatial_kernel_spec(
     from discopt._relax.incremental_mccormick import row_support_within
     from discopt._relax.model_utils import flat_variable_bounds
     from discopt._relax.uniform_relax import RelaxationBuildAborted, build_uniform_relaxation
-    from discopt.modeling.core import VarType
+    from discopt.modeling.core import Constraint, VarType
     from discopt.solver_tuning import current as _tuning
+
+    # The kernel enforces algebraic rows only. An SOS, indicator, disjunctive or
+    # logical constraint has no ``body``: the relaxation build used to raise
+    # ``AttributeError`` on it (water3, waters, watersbp at declared bounds), and
+    # dropping it instead would certify points that violate it. Decline (#2421).
+    if any(not isinstance(c, Constraint) for c in model._constraints):
+        return None
 
     # Columns 0..n_orig-1 of the relaxation are the model's variables flattened in
     # C order, one per scalar ELEMENT. Without the flag a model with any array
@@ -372,11 +826,22 @@ def build_spatial_kernel_spec(
     # dropped, so their row indices correspond even when the real box's
     # partial-product enclosures reach ``_BIG`` and drop rows the probe keeps.
     _affine_pow = _affine_pow_enabled()
-    # #2420: with the flag on, both builds pad each kernel univariate atom's row
-    # block to 4 slots, so it sits at the same indices whatever each box emitted.
-    _uni_atoms = _univariate_atoms_enabled()
+    # #2421: real-exponent power atoms (kind 4 with ``term_pexp``). Needs the
+    # #2142 placeholders too: the kind-4 term is that machinery.
+    _real_pow = _affine_pow and _real_pow_enabled()
+    # #2423: ``sqrt`` reaching 0 (needs the tangent placeholders) and pinned monomials.
+    _sqrt_zero = _real_pow and _sqrt_zero_enabled()
+    _pinned_monomial = _pinned_monomial_enabled()
+    # #2421: 1-D atoms over an affine form of any columns (``UniTerm``).
+    _linform_uni = _real_pow and _linform_uni_enabled()
+    _wide_floor = _wide_floor_enabled()
+    _pole_aux = _pole_aux_enabled()
+    _curv_hold = _pole_aux and _curv_hold_enabled()
+    _blf_hold = _pole_aux and _blf_hold_enabled()
+    # #2421: odd powers over a straddling root base (two-piece hull).
+    _odd_hull = _real_pow and _odd_pow_hull_enabled()
 
-    def _build(box_lb, box_ub):
+    def _build(box_lb, box_ub, record_lift_cols=False):
         # Skip the separable objective floor and convex-lift OA rows: both are
         # box-dependent rows the closed-form kernel patcher does NOT regenerate (the
         # floor is an objective row; the lift adds extra tangents beyond the
@@ -398,7 +863,15 @@ def build_spatial_kernel_spec(
             skip_convex_lift=True,
             abort_deadline=deadline,
             keep_row_shape=_affine_pow,
-            pad_univariate_forms=_uni_atoms,
+            keep_tangent_shape=_real_pow,
+            keep_pole_shape=_pole_aux and _real_pow,
+            keep_curv_shape=_curv_hold,
+            keep_blf_hold=_blf_hold,
+            # #2421: a log-space band over a factor whose real-box lower bound is 0
+            # is emitted on the positive probe box only (a shape decline). Decide it
+            # on the real box in both builds; the kernel then has no band there.
+            logspace_box=(lb, ub) if _linform_uni else None,
+            record_lift_cols=record_lift_cols,
         )
 
     # STRUCTURE is identified on a PROBE box with distinct, strictly sign-matched
@@ -418,619 +891,867 @@ def build_spatial_kernel_spec(
         else:
             lb_p[k], ub_p[k] = 1.0, 7.0 + k
 
-    # Out of time is the same decline as out of scope: the caller keeps the
-    # Python path, which polls the same deadline.
-    try:
-        rel = _build(lb_p, ub_p)
-        milp = rel.model
-        if milp._A_ub is None or not getattr(milp, "_objective_bound_valid", True):
-            return None
-        # #2142: the PROBE box is where structure is read, so it must have every
-        # row. A placeholder there is a row the probe build dropped: no term can
-        # claim it, and its real-box counterpart would be compared against an
-        # empty row. Decline rather than reason about which.
-        # #2420: a placeholder inside a kernel univariate atom's padded block is
-        # the kernel's to regenerate, not a dropped row; any other still declines.
-        # The same holds for a padded power / univariate-call block
-        # (``padded_1d_blocks``): its placeholder is compared with the real build's
-        # row at the same index like every fixed row, and a placeholder in both is
-        # no constraint, so it is left out of the fixed rows below.
-        _uni_blocks: set[int] = set()
-        if _uni_atoms:
-            for _f, _w, _cf, _k, _r0, _n, *_p in rel.univariate_form_specs:
-                if _n == 4:
-                    _uni_blocks.update(range(int(_r0), int(_r0) + 4))
-            for _r0 in getattr(rel, "padded_1d_blocks", ()):
-                _uni_blocks.update(range(int(_r0), int(_r0) + 4))
-        if any(int(r) not in _uni_blocks for r in rel.shape_placeholder_rows):
-            return None
-        rel_real = _build(lb, ub)
-    except RelaxationBuildAborted:
-        return None
-    if rel_real.model._A_ub is None:
-        return None
-    # Soundness guard: if the relaxation has no valid objective bound at the real box
-    # — e.g. an unbounded original variable makes a bilinear/monomial aux range
-    # infinite, so the McCormick envelope is degenerate — decline rather than emit a
-    # spec whose node LP is invalid. (tanksize hits this: its raw .nl box is
-    # unbounded and the trusted solver first runs FBBT/presolve to finite bounds;
-    # feeding the native kernel presolved bounds is the follow-up. #764.)
-    if not getattr(rel_real.model, "_objective_bound_valid", False):
-        return None
-    # #2011: an infinite bound on a LIFTED column, or with the flag off on any
-    # column, declines. Under the flag a free ORIGINAL column passes here and is
-    # checked below to be no lifted term's factor.
-    _real_inf = np.isinf(np.asarray(rel_real.model._bounds, dtype=np.float64)).any(axis=1)
-    free_cols: list[int] = []
-    if _real_inf.any():
-        if not _free_linear_enabled() or _real_inf[n_orig:].any():
-            return None
-        free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
+    def _attempt(lb_p, ub_p, why: list[str]) -> Optional[dict]:
+        """One spec attempt with structure read off the probe box ``(lb_p, ub_p)``."""
 
-    # Decline lifted families the Rust kernel does not implement yet.
-    if rel.trilinear_map or rel.multilinear_map or rel.ratio_map or rel.composite_multivar_specs:
-        return None
-    # #2420: under the flag the kernel atoms are taken as ``UniTerm``s, read off
-    # ``univariate_form_specs`` (which covers one-column arguments too); every
-    # single-column registration of such an atom must have its form spec.
-    uni_specs = list(rel.univariate_form_specs) if _uni_atoms else []
-    # A composed atom (argument over lifted columns) is the kernel's only under
-    # ``DISCOPT_KERNEL_COMPOSED_ATOMS``; otherwise its rows stay fixed rows.
-    if not _composed_atoms_enabled():
-        uni_specs = [
-            u
-            for u in uni_specs
-            if u[0] not in _KERNEL_FORM_EXTRA_CODES and all(int(j) < n_orig for j in u[2])
-        ]
-    _uni_ws = {int(_w) for _f, _w, *_r in uni_specs}
-    for fname, _w, *_rest in rel.univariate_atom_specs:
-        if fname == "sqrt":
-            continue
-        if fname not in _KERNEL_UNIVARIATE_CODES or int(_w) not in _uni_ws:
-            return None
-    # VERTICAL TANGENT (#1111): the Rust kernel's ``mccormick_patch::univariate_rows``
-    # regenerates the 4-row sqrt envelope UNCONDITIONALLY — it guards ``f`` on the
-    # box but not ``f'``, so at ``t_lo == 0`` its tangent-at-``t_lo`` row is
-    # ``f'(0) = +inf`` and ``intercept = 0 - inf*0 = NaN``: an LP row with an
-    # infinite coefficient and a NaN rhs. The Python build does NOT emit that row
-    # (``_emit_1d`` drops the facet, or — under ``DISCOPT_SINGULAR_TANGENT`` —
-    # re-anchors it at an interior point the kernel knows nothing about), so the two
-    # engines disagree there in BOTH flag states.
-    #
-    # Today that disagreement is caught only incidentally: the dropped row makes the
-    # real-box build one row shorter than the probe build and the shape check below
-    # declines. Under the #1111 flag the row counts match again and the incidental
-    # guard evaporates, so make the condition EXPLICIT and decline here. Sub-boxes
-    # can only raise ``t_lo`` (branching and FBBT tighten), so a spec admitted with
-    # ``t_lo > 0`` stays NaN-free at every node.
-    for _fname, _w, _var, _coeff, _cst in rel.univariate_atom_specs:
-        if _fname != "sqrt":
-            continue
-        ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
-        tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
-        if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
-            return None
-    # #2420: the argument's interval over the real root box must be finite, and
-    # strictly positive for ``log`` (pole) and ``entropy`` (vertical tangent, and
-    # the #1510 closed-edge clamp, which the kernel does not mirror). Sub-boxes can
-    # only shrink it. The block must hold exactly ``_emit_1d``'s 4 slots in BOTH
-    # builds at the same rows (a #1111 re-anchored tangent makes it longer).
-    # Composition: ``sqrt`` likewise needs a strictly positive argument (its
-    # vertical tangent at 0) and a negative power one that excludes its pole; a
-    # ``_KERNEL_FORM_EXTRA_CODES`` form that fails a check is left out instead.
-    _real_forms = {
-        int(_w): (_r0, _n) for _f, _w, _cf, _k, _r0, _n, *_p in rel_real.univariate_form_specs
-    }
-    # A lifted argument column's interval is the real-box build's.
-    _real_bounds = np.asarray(rel_real.model._bounds, dtype=np.float64)
-    _kept_specs = []
-    for _spec in uni_specs:
-        _fname, _w, _cf, _k, _r0, _n, _param = _spec
-        _extra = _fname in _KERNEL_FORM_EXTRA_CODES
-        if _n != 4 or _real_forms.get(int(_w)) != (_r0, _n):
-            if _extra:
-                continue
-            return None
-        t_lo = t_hi = float(_k)
-        for _j, _a in _cf.items():
-            if int(_j) < n_orig:
-                lo_j, hi_j = float(lb[int(_j)]), float(ub[int(_j)])
-            else:
-                lo_j, hi_j = (float(v) for v in _real_bounds[int(_j)])
-            t_lo += min(_a * lo_j, _a * hi_j)
-            t_hi += max(_a * lo_j, _a * hi_j)
-        _ok = bool(np.isfinite(t_lo) and np.isfinite(t_hi))
-        if _fname in _KERNEL_UNIVARIATE_POSITIVE or _fname == "sqrt":
-            _ok = _ok and t_lo > 0.0
-        if _fname == "pow" and _param < 0.0:
-            _ok = _ok and not (t_lo <= 0.0 <= t_hi)
-        if not _ok:
-            if _extra:
-                continue
-            return None
-        _kept_specs.append(_spec)
-    uni_specs = _kept_specs
-    # #2142: a negative power has a pole at t = 0. A real box whose base touches
-    # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
-    # open on at least one side, which the infinite-bound check above already
-    # declines; say so explicitly rather than lean on it. Sub-boxes cannot reach
-    # the pole from a root box that excludes it.
-    affine_pow_specs = list(rel.affine_pow_kernel_specs) if _affine_pow else []
-    for _w, _var, _coeff, _cst, _p in affine_pow_specs:
-        ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
-        tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
-        if not (np.isfinite(ta) and np.isfinite(tb)) or min(ta, tb) <= 0.0 <= max(ta, tb):
-            return None
-
-    A = sp.csr_matrix(milp._A_ub, dtype=np.float64)
-    A.sort_indices()
-    b = np.asarray(milp._b_ub, dtype=np.float64).ravel()
-    c = np.asarray(milp._c, dtype=np.float64).ravel()
-    ncol = int(c.shape[0])
-    csc = A.tocsc()
-    indptr, indices, data = A.indptr, A.indices, A.data
-
-    _support_within = row_support_within(A, _TOL)
-
-    # #1944: rows the build declares are no term's envelope (constraint-factor RLT)
-    # are never claimed, however their support looks; they are fixed rows, checked
-    # for box-independence below like every other one.
-    _nonenvelope = frozenset(int(r) for r in getattr(rel, "nonenvelope_rows", ()))
-
-    def rows_with_col(cc: int):
-        rows = csc.indices[csc.indptr[cc] : csc.indptr[cc + 1]]
-        if not _nonenvelope:
-            return rows
-        return [r for r in rows if int(r) not in _nonenvelope]
-
-    env_rows: set[int] = set()
-    # term arrays
-    tk: list[int] = []
-    ti: list[int] = []
-    tj: list[int] = []
-    tout: list[int] = []
-    tp: list[int] = []
-    tcoeff: list[float] = []
-    tcst: list[float] = []
-
-    def _row_support(r: int) -> set[int]:
-        p0, p1 = indptr[r], indptr[r + 1]
-        return {int(cc) for cc, v in zip(indices[p0:p1], data[p0:p1]) if v != 0.0}
-
-    def _claim(aux: int, operands: tuple, want: Optional[int]) -> Optional[list[int]]:
-        """Rows owned by this term = rows touching ``aux`` whose support ⊆ operands∪aux.
-        Returns the row list, or None if ``want`` is set and the count differs."""
-        allowed = set(operands) | {aux}
-        rows = [int(r) for r in rows_with_col(aux) if _support_within(int(r), allowed)]
-        if want is not None and len(rows) != want:
-            return None
-        return rows
-
-    claimed_aux: set[int] = set()
-
-    def _push(kind, i, j, out, p, coeff, cst, rows):
-        tk.append(kind)
-        ti.append(int(i))
-        tj.append(int(j))
-        tout.append(int(out))
-        tp.append(int(p))
-        tcoeff.append(float(coeff))
-        tcst.append(float(cst))
-        env_rows.update(rows)
-        claimed_aux.add(int(out))
-
-    # Affine-form products w = A*B (bilinear x_i*x_j AND variable × linear-form / form
-    # × form) — every McCormick product the factorable engine emitted, from the
-    # relaxer's bilinear_linform_specs. These generalize the single-column bilinear
-    # path and cover the multi-column products (tanksize's `x_i·(Σ aₖxₖ)`) that the
-    # bilinear_map alone misses. Each becomes a BlfTerm; the kernel regenerates the
-    # 4 McCormick rows per box.
-    blf_w: list[int] = []
-    blf_a_ptr: list[int] = [0]
-    blf_a_cols: list[int] = []
-    blf_a_coeffs: list[float] = []
-    blf_a_const: list[float] = []
-    blf_b_ptr: list[int] = [0]
-    blf_b_cols: list[int] = []
-    blf_b_coeffs: list[float] = []
-    blf_b_const: list[float] = []
-    for w, a_dict, a_const, b_dict, b_const in rel.bilinear_linform_specs:
-        if int(w) in claimed_aux:
-            continue
-        a_items = sorted((int(k), float(v)) for k, v in a_dict.items())
-        b_items = sorted((int(k), float(v)) for k, v in b_dict.items())
-        a_cols_t = [k for k, _ in a_items]
-        b_cols_t = [k for k, _ in b_items]
-        allowed = set(a_cols_t) | set(b_cols_t) | {int(w)}
-        rows: Optional[list[int]] = [
-            int(r) for r in rows_with_col(int(w)) if _support_within(int(r), allowed)
-        ]
-        if rows and _blf_full_support_enabled():
-            # #2015: on the probe box every McCormick row of ``w = A*B`` carries a
-            # nonzero coefficient on EVERY column of A and B (each is scaled by the
-            # other factor's strictly sign-matched, distinct bounds), so a row with
-            # a smaller support is a lifted model constraint, not an envelope row
-            # (ex8_1_7: ``x0*x3 == 2`` becomes ``w <= 2``, ``-w <= -2``). Leaving it
-            # to the fixed rows keeps it in every node LP, and the box-independence
-            # check below still validates it row for row.
-            rows = [r for r in rows if _row_support(r) == allowed]
-        # EXACTLY the 4 McCormick rows the kernel regenerates for this BlfTerm —
-        # support containment alone does not identify them (#861). A lifted MODEL
-        # CONSTRAINT over the same variables has the same support (``x0*x1 >= 60``
-        # becomes ``{aux: -1} <= -60``), and claiming it here excludes it from the
-        # fixed rows while the kernel emits only the 4 envelope rows, so the
-        # constraint is DROPPED from every node LP. That direction is sound — a
-        # dropped relaxation row gives a superset feasible region, hence a weaker
-        # but still valid dual bound, and the 6 reachable corpus instances all still
-        # certify against ``minlplib.solu`` — but it is a silent tightness loss on a
-        # path whose premise is byte-for-byte reproduction of the build.
-        #
-        # Decline instead, which is what the ``_claim(..., want=4)`` paths below
-        # already do for monomials / affine squares; the caller keeps the trusted
-        # Python path (whose incremental structure now admits these models, #861 T3).
-        # Measured over the corpus: 986 BLF terms claim exactly 4 rows, 38 claim more
-        # (13 instances, 6 of them reachable), and NONE claims fewer — so this
-        # predicate declines exactly the misclassified terms and no working ones.
-        if rows is not None and len(rows) != 4:
-            return None
-        if not rows:
-            return None
-        env_rows.update(rows)
-        claimed_aux.add(int(w))
-        blf_w.append(int(w))
-        blf_a_cols.extend(a_cols_t)
-        blf_a_coeffs.extend(v for _, v in a_items)
-        blf_a_ptr.append(len(blf_a_cols))
-        blf_a_const.append(float(a_const))
-        blf_b_cols.extend(b_cols_t)
-        blf_b_coeffs.extend(v for _, v in b_items)
-        blf_b_ptr.append(len(blf_b_cols))
-        blf_b_const.append(float(b_const))
-    # #2420: a monomial column a later registration of the same power shadowed
-    # in the map is the same kernel term (under the flag; off, it declines as
-    # before when its rows turn out box-dependent).
-    _monomials = list(rel.monomial_map.items())
-    if _uni_atoms:
-        _monomials += [((i, p), w) for i, p, w in getattr(rel, "shadowed_powers", ())]
-    for (i, p), w in _monomials:
-        if int(w) in claimed_aux:
-            continue
-        rows = _claim(w, (i,), 4)
-        if rows is None:
-            return None
-        _push(1, i, -1, w, p, 0.0, 0.0, rows)
-    for (i, p), w in rel.univariate_square_map.items():
-        # x_i**2 is often registered in BOTH monomial_map and univariate_square_map
-        # for the same aux column — claim it once.
-        if int(w) in claimed_aux:
-            continue
-        rows = _claim(w, (i,), 4)
-        if rows is None:
-            return None
-        _push(1, i, -1, w, int(p), 0.0, 0.0, rows)
-    for (j, w), (coeff, cst) in rel.affine_square_map.items():
-        if int(w) in claimed_aux:
-            continue
-        rows = _claim(w, (j,), 4)
-        if rows is None:
-            return None
-        _push(2, j, -1, w, 0, coeff, cst, rows)
-    # Squares of a multi-column affine form: a ``BlfTerm`` with ``A == B`` and
-    # ``blf_square = 1``, whose kernel rows are the square's exact 1-D envelope
-    # (``mccormick_patch::linform_square_rows``), not McCormick. Exactly the 4
-    # ``_emit_1d`` rows, each with support inside the form's columns and ``w``; a
-    # lifted model constraint on ``w`` alone (``(x0-x2)**2 <= 4`` -> ``{w} <= 4``)
-    # would make it 5 and decline, the #861 rule the single-column path follows.
-    blf_square: list[int] = [0] * len(blf_w)
-    if _linform_square_enabled():
-        for w, form, cst in rel.linform_square_specs:
-            if int(w) in claimed_aux:
-                continue
-            items = sorted((int(k), float(v)) for k, v in form.items())
-            rows = _claim(int(w), tuple(k for k, _ in items), 4)
-            if rows is None:
-                return None
-            env_rows.update(rows)
-            claimed_aux.add(int(w))
-            blf_w.append(int(w))
-            blf_square.append(1)
-            for cols, coeffs, ptr, const in (
-                (blf_a_cols, blf_a_coeffs, blf_a_ptr, blf_a_const),
-                (blf_b_cols, blf_b_coeffs, blf_b_ptr, blf_b_const),
-            ):
-                cols.extend(k for k, _ in items)
-                coeffs.extend(v for _, v in items)
-                ptr.append(len(cols))
-                const.append(float(cst))
-    for fname, w, var, coeff, cst in rel.univariate_atom_specs:
-        if int(w) in claimed_aux:
-            continue
-        if fname != "sqrt":
-            continue  # #2420: a ``UniTerm``, claimed below
-        # sqrt: its concave envelope is up to 4 rows; accept whatever the build
-        # emitted for this box (>=1), the kernel regenerates them.
-        rows = _claim(w, (var,), None)
-        if not rows:
-            return None
-        _push(3, var, -1, w, 0, coeff, cst, rows)
-    # #2142: negative integer powers of an affine single-column base (kind 4). The
-    # build registered only atoms whose 4 ``_emit_1d`` rows it emitted on the probe
-    # box; the kernel regenerates them per box (``Univariate::Pow``). Every one of
-    # those rows has a nonzero coefficient on BOTH ``var`` and ``w`` (the base is
-    # strictly monotone there), so a row on ``w`` alone is a lifted model
-    # constraint, not an envelope row: it stays a fixed row, and anything other
-    # than exactly 4 full-support rows declines (the #861 / #2015 rule).
-    for w, var, coeff, cst, p in affine_pow_specs:
-        if int(w) in claimed_aux:
-            continue
-        rows = _claim(w, (var,), None)
-        if rows is None:
-            return None
-        rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
-        if len(rows) != 4:
-            return None
-        _push(4, var, -1, w, int(p), coeff, cst, rows)
-
-    # #2420: kernel univariate atoms of an affine form. Their 4-slot blocks were
-    # checked above to sit at the same rows in both builds; the kernel
-    # regenerates every one of them per box (``mccormick_patch::univariate_form_rows``).
-    uni_w: list[int] = []
-    uni_atom: list[int] = []
-    uni_ptr: list[int] = [0]
-    uni_cols: list[int] = []
-    uni_coeffs: list[float] = []
-    uni_const: list[float] = []
-    uni_param: list[float] = []
-    for _fname, _w, _cf, _k, _r0, _n, _param in uni_specs:
-        if int(_w) in claimed_aux:
-            if _fname in _KERNEL_FORM_EXTRA_CODES:
-                continue  # an earlier family's term
-            return None
-        env_rows.update(range(int(_r0), int(_r0) + 4))
-        claimed_aux.add(int(_w))
-        uni_w.append(int(_w))
-        uni_atom.append({**_KERNEL_UNIVARIATE_CODES, **_KERNEL_FORM_EXTRA_CODES}[_fname])
-        uni_param.append(float(_param))
-        for _j, _a in sorted(_cf.items()):
-            uni_cols.append(int(_j))
-            uni_coeffs.append(float(_a))
-        uni_ptr.append(len(uni_cols))
-        uni_const.append(float(_k))
-
-    # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
-    # the whole premise of passing it through as a fixed row while the kernel
-    # regenerates only the term envelopes per box. Verify by comparing the probe build
-    # against the real-box build row-for-row: the lifted structure (and thus row
-    # order) is identical across boxes, so a fixed row whose coefficients or rhs differ
-    # between the two boxes is actually a box-DEPENDENT envelope the term maps did not
-    # capture (e.g. a factorable-intermediate product tanksize lifts beyond its 9
-    # bilinear + 3 sqrt terms). Freezing such a row would produce an unsound / infeasible
-    # relaxation, so DECLINE — the caller keeps the trusted Python path.
-    Ar = sp.csr_matrix(rel_real.model._A_ub, dtype=np.float64)
-    Ar.sort_indices()
-    br = np.asarray(rel_real.model._b_ub, dtype=np.float64).ravel()
-    if Ar.shape != A.shape or br.shape[0] != b.shape[0]:
-        return None
-    if free_cols:
-        # #2011: only purely linear free columns. A free factor of any lifted term
-        # (or an infinite coefficient the real-box build derived from its bound)
-        # declines, as before.
-        factors = set(int(i) for i in ti) | set(int(j) for j in tj if int(j) >= 0)
-        factors |= set(blf_a_cols) | set(blf_b_cols) | set(uni_cols)
-        if any(k in factors or k in claimed_aux for k in free_cols):
-            return None
-        if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
-            return None
-        if any(int(r) in env_rows for k in free_cols for r in rows_with_col(k)):
-            return None
-    rp_indptr, rp_indices, rp_data = Ar.indptr, Ar.indices, Ar.data
-    # #1944: bound-factor RLT rows carry the box they were built at. The probe
-    # build's copies are valid only in the probe box, so they are never used; the
-    # real-box build's copies are valid in every sub-box of ``[lb, ub]``, which is
-    # every box the kernel visits (it only ever shrinks the root box). The two
-    # builds must agree on WHICH rows these are, or the row correspondence the
-    # check below relies on is gone.
-    _root_box = frozenset(int(r) for r in getattr(rel, "root_box_rows", ()))
-    if _root_box != frozenset(int(r) for r in getattr(rel_real, "root_box_rows", ())):
-        return None
-    for r in range(A.shape[0]):
-        if r in env_rows or r in _root_box:
-            continue
-        # Same nonzero pattern + values + rhs at both boxes?
-        p0, p1 = indptr[r], indptr[r + 1]
-        q0, q1 = rp_indptr[r], rp_indptr[r + 1]
-        if (p1 - p0) != (q1 - q0):
-            return None
-        if not np.array_equal(indices[p0:p1], rp_indices[q0:q1]):
-            return None
-        if not np.allclose(data[p0:p1], rp_data[q0:q1], rtol=1e-9, atol=1e-9):
-            return None
-        if abs(float(b[r]) - float(br[r])) > 1e-6 * (1.0 + abs(float(br[r]))):
-            return None
-
-    # #2420: the probe/real comparison above sees a box-dependent row only when the
-    # two boxes give its inputs different bounds. A ``UniTerm`` output's enclosure can
-    # coincide on both (``cos(x)`` is ``[-1, 1]`` on the probe box and on a real box
-    # wider than its period), so a row built over it -- ex8_1_2's
-    # ``(10.8 - 4.2 cos x)**-6`` envelope -- reads as fixed and is frozen at its root
-    # value: sound, but never refined (ex8_1_2 went from certified in 73 nodes to
-    # 100,000 nodes at a bound 6x the optimum). Compare against a third build on a
-    # narrow sub-box of the atoms' argument columns, where those enclosures move.
-    if uni_w:
-        _arg_cols = sorted(set(uni_cols))
-        integrality_orig = np.zeros(n_orig, dtype=bool)
-        _off = 0
-        for v, sz in zip(model._variables, sizes):
-            integrality_orig[_off : _off + sz] = v.var_type in (VarType.INTEGER, VarType.BINARY)
-            _off += sz
-        sub_lb, sub_ub = lb.copy(), ub.copy()
-        # A composed atom's argument moves with original columns it does not name:
-        # narrow every finite original column instead.
-        if any(k >= n_orig for k in _arg_cols):
-            _arg_cols = [k for k in range(n_orig) if np.isfinite(lb[k]) and np.isfinite(ub[k])]
-        for k in _arg_cols:
-            if not (k < n_orig and np.isfinite(lb[k]) and np.isfinite(ub[k])):
-                return None
-            mid = 0.5 * (lb[k] + ub[k])
-            if integrality_orig[k]:
-                lo_k = max(lb[k], float(np.floor(mid)))
-                sub_lb[k], sub_ub[k] = lo_k, min(ub[k], lo_k + 1.0)
-            else:
-                half = min(0.0625 * (ub[k] - lb[k]), 0.25)
-                sub_lb[k], sub_ub[k] = mid - half, mid + half
+        # Out of time is the same decline as out of scope: the caller keeps the
+        # Python path, which polls the same deadline.
         try:
-            rel_sub = _build(sub_lb, sub_ub)
+            rel = _build(lb_p, ub_p)
+            milp = rel.model
+            if milp._A_ub is None or not (
+                _bound_usable(milp, _wide_floor)
+                or (
+                    # The probe box only supplies structure; the real-box build
+                    # decides validity and checks the cost columns
+                    # (``DISCOPT_KERNEL_POLE_COST``).
+                    _pole_aux
+                    and _pole_cost_enabled()
+                    and getattr(milp, "_objective_bound_refusal", None)
+                    in ("free_cost", "inf_floor")
+                )
+            ):
+                why.append("probe")
+                return None
+            # #2142: the PROBE box is where structure is read, so it must have every
+            # row. A placeholder there is a row the probe build dropped: no term can
+            # claim it, and its real-box counterpart would be compared against an
+            # empty row. Decline rather than reason about which.
+            # #2421 (``_linform_uni``): a dropped ``_emit_1d`` TANGENT on the probe box
+            # (``sqrt`` of a sum of squares at ``t = 0``) is the one exception, when it
+            # lies in a ``UniTerm``'s recorded rows: that term is claimed by the rows
+            # its build recorded, not by reading their support, and the kernel
+            # regenerates them per box. Checked after the claims below.
+            probe_tph = set(int(r) for r in getattr(rel, "tangent_placeholder_rows", ()))
+            if any(int(r) not in probe_tph for r in rel.shape_placeholder_rows) or (
+                probe_tph and not _linform_uni
+            ):
+                why.append("probe")
+                return None
+            rel_real = _build(lb, ub, record_lift_cols=_linform_uni)
         except RelaxationBuildAborted:
             return None
-        if rel_sub.model._A_ub is None:
+        if rel_real.model._A_ub is None:
             return None
-        As = sp.csr_matrix(rel_sub.model._A_ub, dtype=np.float64)
-        As.sort_indices()
-        bs = np.asarray(rel_sub.model._b_ub, dtype=np.float64).ravel()
-        if As.shape != Ar.shape or bs.shape != br.shape:
+        # Soundness guard: if the relaxation has no valid objective bound at the real box
+        # — e.g. an unbounded original variable makes a bilinear/monomial aux range
+        # infinite, so the McCormick envelope is degenerate — decline rather than emit a
+        # spec whose node LP is invalid. (tanksize hits this: its raw .nl box is
+        # unbounded and the trusted solver first runs FBBT/presolve to finite bounds;
+        # feeding the native kernel presolved bounds is the follow-up. #764.)
+        # ``_pole_cost``: a ``free_cost`` / ``inf_floor`` refusal is checked after the
+        # pole columns are known (below): it passes only when every column that the
+        # objective can drive to ``-inf`` is a claimed pole column.
+        _cost_on_pole = False
+        if not _bound_usable(rel_real.model, _wide_floor):
+            if not (
+                _pole_aux
+                and _pole_cost_enabled()
+                and getattr(rel_real.model, "_objective_bound_refusal", None)
+                in ("free_cost", "inf_floor")
+            ):
+                return None
+            _cost_on_pole = True
+        # #2011: an infinite bound on a LIFTED column, or with the flag off on any
+        # column, declines. Under the flag a free ORIGINAL column passes here and is
+        # checked below to be no lifted term's factor.
+        _real_inf = np.isinf(np.asarray(rel_real.model._bounds, dtype=np.float64)).any(axis=1)
+        free_cols: list[int] = []
+        pole_cols: list[int] = []
+        if _real_inf.any():
+            if not _free_linear_enabled():
+                return None
+            if _real_inf[n_orig:].any():
+                if not _pole_aux:
+                    return None
+                pole_cols = [n_orig + int(k) for k in np.flatnonzero(_real_inf[n_orig:])]
+            free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
+
+        # Decline lifted families the Rust kernel does not implement yet. A trilinear
+        # product is two ``BlfTerm``s (``_trilinear_enabled``); checked after the claims.
+        if (
+            (rel.trilinear_map and not _trilinear_enabled())
+            or rel.multilinear_map
+            or (rel.ratio_map and not _ratio_enabled())
+            or rel.composite_multivar_specs
+        ):
             return None
-        for r in range(Ar.shape[0]):
+        # #2421: under ``_linform_uni`` an ``exp``/``log``/... atom of one original is a
+        # ``UniTerm`` when its envelope was recorded; any other is still out of scope.
+        from discopt._relax.uniform_relax import _KERNEL_UNI_ATOMS
+
+        _uni_ws = {int(spec[0]) for spec in rel.linform_uni_kernel_specs} if _linform_uni else set()
+        _ent_ok = _xlogx_enabled()
+        if any(
+            fname != "sqrt"
+            and not (
+                (fname in _KERNEL_UNI_ATOMS or (_ent_ok and fname == "entropy"))
+                and int(_w) in _uni_ws
+            )
+            for (fname, _w, *_rest) in rel.univariate_atom_specs
+        ):
+            return None
+        # VERTICAL TANGENT (#1111): the Rust kernel's ``mccormick_patch::univariate_rows``
+        # regenerates the 4-row sqrt envelope UNCONDITIONALLY — it guards ``f`` on the
+        # box but not ``f'``, so at ``t_lo == 0`` its tangent-at-``t_lo`` row is
+        # ``f'(0) = +inf`` and ``intercept = 0 - inf*0 = NaN``: an LP row with an
+        # infinite coefficient and a NaN rhs. The Python build does NOT emit that row
+        # (``_emit_1d`` drops the facet, or — under ``DISCOPT_SINGULAR_TANGENT`` —
+        # re-anchors it at an interior point the kernel knows nothing about), so the two
+        # engines disagree there in BOTH flag states.
+        #
+        # Today that disagreement is caught only incidentally: the dropped row makes the
+        # real-box build one row shorter than the probe build and the shape check below
+        # declines. Under the #1111 flag the row counts match again and the incidental
+        # guard evaporates, so make the condition EXPLICIT and decline here. Sub-boxes
+        # can only raise ``t_lo`` (branching and FBBT tighten), so a spec admitted with
+        # ``t_lo > 0`` stays NaN-free at every node.
+        for _fname, _w, _var, _coeff, _cst in rel.univariate_atom_specs:
+            if _fname != "sqrt":
+                continue  # a ``UniTerm`` (#2421): its own root guard below
+            ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
+            tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
+            if min(ta, tb) <= 0.0:  # sqrt: f'(t) = 0.5/sqrt(t) diverges at t = 0
+                # #2423: under the flag t = 0 is admitted (the kernel's tangent slot
+                # there is vacuous, as is the build's); t < 0 is outside the domain.
+                # ``singular_tangent`` re-anchors that tangent at an interior point
+                # the kernel does not reproduce: decline, as the real-power path does.
+                if not (_sqrt_zero and min(ta, tb) == 0.0 and not bool(_tuning().singular_tangent)):
+                    return None
+        # #2142: a negative power has a pole at t = 0. A real box whose base touches
+        # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
+        # open on at least one side, which the infinite-bound check above already
+        # declines; say so explicitly rather than lean on it. Sub-boxes cannot reach
+        # the pole from a root box that excludes it.
+        affine_pow_specs = list(rel.affine_pow_kernel_specs) if _affine_pow else []
+        for _w, _var, _coeff, _cst, _p in affine_pow_specs:
+            ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
+            tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
+            if not (np.isfinite(ta) and np.isfinite(tb)):
+                return None
+            if min(ta, tb) <= 0.0 <= max(ta, tb) and not _pole_aux:
+                return None
+        # #2421: ``_build_power`` atoms with a real exponent. A negative ``p`` has the
+        # pole guard above. A non-integer ``p`` is real only for ``t >= 0``: a root
+        # base box reaching below 0 has no envelope and an open aux (already declined
+        # by the infinite-bound check; said explicitly here). At ``t_lo == 0`` with
+        # ``0 < p < 1`` the tangent there is vertical: the cold build drops it (a
+        # tangent placeholder) and the kernel emits a vacuous row in the same slot --
+        # unless ``singular_tangent`` re-anchors it at an interior point the kernel
+        # knows nothing about, which declines, as for ``sqrt`` above.
+        real_pow_specs = list(rel.affine_real_pow_kernel_specs) if _real_pow else []
+        if real_pow_specs:
+            _singular = bool(_tuning().singular_tangent)
+            for _w, _var, _coeff, _cst, _p in real_pow_specs:
+                ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
+                tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
+                if not (np.isfinite(ta) and np.isfinite(tb)):
+                    return None
+                t_lo, t_hi = min(ta, tb), max(ta, tb)
+                if _p < 0.0 and t_lo <= 0.0 <= t_hi and not _pole_aux:
+                    return None
+                if not float(_p).is_integer() and t_lo < 0.0 and not _pole_aux:
+                    return None
+                if _singular and 0.0 < _p < 1.0 and t_lo <= 0.0:
+                    return None
+
+        A = sp.csr_matrix(milp._A_ub, dtype=np.float64)
+        A.sort_indices()
+        b = np.asarray(milp._b_ub, dtype=np.float64).ravel()
+        c = np.asarray(milp._c, dtype=np.float64).ravel()
+        ncol = int(c.shape[0])
+        csc = A.tocsc()
+        indptr, indices, data = A.indptr, A.indices, A.data
+
+        _support_within = row_support_within(A, _TOL)
+
+        # #1944: rows the build declares are no term's envelope (constraint-factor RLT)
+        # are never claimed, however their support looks; they are fixed rows, checked
+        # for box-independence below like every other one.
+        _nonenvelope = frozenset(int(r) for r in getattr(rel, "nonenvelope_rows", ()))
+
+        def rows_with_col(cc: int):
+            rows = csc.indices[csc.indptr[cc] : csc.indptr[cc + 1]]
+            if not _nonenvelope:
+                return rows
+            return [r for r in rows if int(r) not in _nonenvelope]
+
+        env_rows: set[int] = set()
+        # term arrays
+        tk: list[int] = []
+        ti: list[int] = []
+        tj: list[int] = []
+        tout: list[int] = []
+        tp: list[int] = []
+        tcoeff: list[float] = []
+        tcst: list[float] = []
+
+        def _row_support(r: int) -> set[int]:
+            p0, p1 = indptr[r], indptr[r + 1]
+            return {int(cc) for cc, v in zip(indices[p0:p1], data[p0:p1]) if v != 0.0}
+
+        def _claim(aux: int, operands: tuple, want: Optional[int]) -> Optional[list[int]]:
+            """Rows owned by this term = rows touching ``aux`` whose support ⊆ operands∪aux.
+            Returns the row list, or None if ``want`` is set and the count differs."""
+            allowed = set(operands) | {aux}
+            rows = [int(r) for r in rows_with_col(aux) if _support_within(int(r), allowed)]
+            if want is not None and len(rows) != want:
+                # A short count because the PROBE build held some of this term's rows
+                # as placeholders is decided by the probe box: say so, so the
+                # sub-box probe retry (``_subbox_probe``) gets its chance.
+                # Placeholder rows are empty, so they cannot be tied to one term; any
+                # held row in the probe build marks the decline. The retry is a
+                # full attempt with every check of its own, so this costs a build at
+                # most and never admits anything by itself.
+                if rel.shape_placeholder_rows:
+                    why.append("probe-claim")
+                return None
+            return rows
+
+        claimed_aux: set[int] = set()
+
+        def _push(kind, i, j, out, p, coeff, cst, rows):
+            tk.append(kind)
+            ti.append(int(i))
+            tj.append(int(j))
+            tout.append(int(out))
+            tp.append(int(p))
+            tcoeff.append(float(coeff))
+            tcst.append(float(cst))
+            env_rows.update(rows)
+            claimed_aux.add(int(out))
+
+        # Affine-form products w = A*B (bilinear x_i*x_j AND variable × linear-form / form
+        # × form) — every McCormick product the factorable engine emitted, from the
+        # relaxer's bilinear_linform_specs. These generalize the single-column bilinear
+        # path and cover the multi-column products (tanksize's `x_i·(Σ aₖxₖ)`) that the
+        # bilinear_map alone misses. Each becomes a BlfTerm; the kernel regenerates the
+        # 4 McCormick rows per box.
+        blf_w: list[int] = []
+        blf_a_ptr: list[int] = [0]
+        blf_a_cols: list[int] = []
+        blf_a_coeffs: list[float] = []
+        blf_a_const: list[float] = []
+        blf_b_ptr: list[int] = [0]
+        blf_b_cols: list[int] = []
+        blf_b_coeffs: list[float] = []
+        blf_b_const: list[float] = []
+        blf_held: set[int] = set()
+        blf_rows: set[int] = set()
+        for w, a_dict, a_const, b_dict, b_const in rel.bilinear_linform_specs:
+            if int(w) in claimed_aux:
+                continue
+            a_items = sorted((int(k), float(v)) for k, v in a_dict.items())
+            b_items = sorted((int(k), float(v)) for k, v in b_dict.items())
+            a_cols_t = [k for k, _ in a_items]
+            b_cols_t = [k for k, _ in b_items]
+            allowed = set(a_cols_t) | set(b_cols_t) | {int(w)}
+            held_rows = rel.blf_held_rows.get(int(w)) if _blf_hold else None
+            rows: Optional[list[int]] = [
+                int(r) for r in rows_with_col(int(w)) if _support_within(int(r), allowed)
+            ]
+            if held_rows is not None:
+                # ``DISCOPT_KERNEL_POLE_AUX``: the build recorded the product's 4 rows
+                # (some held empty over an open factor bound). Claim exactly those,
+                # when every non-empty one lies within the product's support.
+                if not all(_support_within(int(r), allowed) for r in held_rows):
+                    return None
+                rows = [int(r) for r in held_rows]
+                blf_held.update(rows)
+            elif rows and _blf_full_support_enabled():
+                # #2015: on the probe box every McCormick row of ``w = A*B`` carries a
+                # nonzero coefficient on EVERY column of A and B (each is scaled by the
+                # other factor's strictly sign-matched, distinct bounds), so a row with
+                # a smaller support is a lifted model constraint, not an envelope row
+                # (ex8_1_7: ``x0*x3 == 2`` becomes ``w <= 2``, ``-w <= -2``). Leaving it
+                # to the fixed rows keeps it in every node LP, and the box-independence
+                # check below still validates it row for row.
+                rows = [r for r in rows if _row_support(r) == allowed]
+            # EXACTLY the 4 McCormick rows the kernel regenerates for this BlfTerm —
+            # support containment alone does not identify them (#861). A lifted MODEL
+            # CONSTRAINT over the same variables has the same support (``x0*x1 >= 60``
+            # becomes ``{aux: -1} <= -60``), and claiming it here excludes it from the
+            # fixed rows while the kernel emits only the 4 envelope rows, so the
+            # constraint is DROPPED from every node LP. That direction is sound — a
+            # dropped relaxation row gives a superset feasible region, hence a weaker
+            # but still valid dual bound, and the 6 reachable corpus instances all still
+            # certify against ``minlplib.solu`` — but it is a silent tightness loss on a
+            # path whose premise is byte-for-byte reproduction of the build.
+            #
+            # Decline instead, which is what the ``_claim(..., want=4)`` paths below
+            # already do for monomials / affine squares; the caller keeps the trusted
+            # Python path (whose incremental structure now admits these models, #861 T3).
+            # Measured over the corpus: 986 BLF terms claim exactly 4 rows, 38 claim more
+            # (13 instances, 6 of them reachable), and NONE claims fewer — so this
+            # predicate declines exactly the misclassified terms and no working ones.
+            if rows is not None and len(rows) != 4 and _blf_rows_enabled():
+                # ``DISCOPT_KERNEL_BLF_ROWS``: the build recorded which 4 rows are the
+                # product's envelope; the others over the same support are lifted
+                # model rows, left to the fixed rows (contvar: ``w + x - 4.9 y == 0``).
+                # The record also restores an envelope row the #2015 full-support
+                # filter dropped because a factor bound is 0 on the probe box, so one
+                # of its coefficients is (st_e32: ``w = x8 * v`` with ``v`` in
+                # ``[0, ...]``).
+                _emit = rel.blf_emit_rows.get(int(w))
+                if _emit is not None and all(_support_within(int(r), allowed) for r in _emit):
+                    rows = [int(r) for r in _emit]
+            if rows is not None and len(rows) != 4:
+                return None
+            if not rows:
+                return None
+            env_rows.update(rows)
+            blf_rows.update(rows)
+            claimed_aux.add(int(w))
+            blf_w.append(int(w))
+            blf_a_cols.extend(a_cols_t)
+            blf_a_coeffs.extend(v for _, v in a_items)
+            blf_a_ptr.append(len(blf_a_cols))
+            blf_a_const.append(float(a_const))
+            blf_b_cols.extend(b_cols_t)
+            blf_b_coeffs.extend(v for _, v in b_items)
+            blf_b_ptr.append(len(blf_b_cols))
+            blf_b_const.append(float(b_const))
+        # ``DISCOPT_KERNEL_TRILINEAR``: each trilinear product's output must be a
+        # ``BlfTerm`` just claimed (the last McCormick of its recursive lowering), in
+        # both builds; anything else is a lowering the kernel does not reproduce.
+        if _trilinear_enabled() and (rel.trilinear_map or rel_real.trilinear_map):
+            _blf_out = set(blf_w)
+            if any(
+                int(w) not in _blf_out
+                for w in (*rel.trilinear_map.values(), *rel_real.trilinear_map.values())
+            ):
+                return None
+        # ``DISCOPT_KERNEL_RATIO``: the same for a registered quotient of originals.
+        if _ratio_enabled() and (rel.ratio_map or rel_real.ratio_map):
+            _blf_out = set(blf_w)
+            if any(
+                int(w) not in _blf_out
+                for w in (*rel.ratio_map.values(), *rel_real.ratio_map.values())
+            ):
+                return None
+        # #2421: rows of odd monomials, which hold the two-piece hull's tangent
+        # placeholders on a straddling real box (``_odd_hull``).
+        odd_mono_rows: set[int] = set()
+        mono_rows: set[int] = set()
+        # #2421 (``_linform_uni``): rows of a 1-D term whose base column the real box
+        # FIXES (presolve). The cold build holds 4 tangent placeholders there; the
+        # kernel emits either no rows (``univariate_rows``) or the exact ones at the
+        # fixed point (``monomial_rows`` / ``affine_square_rows`` fall back to the
+        # tangent): valid either way, and the column stays fixed at every node.
+        fixed_base_rows: set[int] = set()
+
+        def _note_fixed_base(col: int, rows: list[int]) -> None:
+            if _linform_uni and 0 <= col < n_orig and float(lb[col]) == float(ub[col]):
+                fixed_base_rows.update(rows)
+
+        # #2423: a monomial whose operand both builds pin (a model equality
+        # ``x0 == 1``, collapsed by ``_fix_single_var_equalities`` on the probe box
+        # too) has no envelope row there, only the 4 slots ``_emit_1d`` held for its
+        # fixed base (``fixed_base_slots``). Under ``DISCOPT_KERNEL_PINNED_MONOMIAL``
+        # it claims exactly those slots; the kernel's ``monomial_rows`` at a fixed
+        # box are valid (the tangent at the point, which the bounds imply).
+        _real_col_box = np.asarray(rel_real.model._bounds, dtype=np.float64)
+        pinned_rows: set[int] = set()
+
+        def _claim_monomial(w: int, i: int) -> Optional[list[int]]:
+            slots = tuple(getattr(rel, "fixed_base_slots", {}).get(int(w), ()))
+            if (
+                _pinned_monomial
+                and len(slots) == 4
+                and 0 <= int(i) < n_orig
+                and float(_real_col_box[int(i), 0]) == float(_real_col_box[int(i), 1])
+                and slots == tuple(getattr(rel_real, "fixed_base_slots", {}).get(int(w), ()))
+                and not _claim(w, (i,), None)
+            ):
+                pinned_rows.update(int(r) for r in slots)
+                return [int(r) for r in slots]
+            return _claim(w, (i,), 4)
+
+        for (i, p), w in rel.monomial_map.items():
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim_monomial(w, i)
+            if rows is None:
+                return None
+            _push(1, i, -1, w, p, 0.0, 0.0, rows)
+            _note_fixed_base(int(i), rows)
+            if _odd_hull and int(p) % 2 == 1:
+                odd_mono_rows.update(rows)
+            if _blf_hold:
+                # A slot the real build held over a payload past ``_BIG`` (``x**8``
+                # over ``[-1e3, 1e3]``): ``monomial_rows`` leaves it empty too.
+                mono_rows.update(rows)
+        for (i, p), w in rel.univariate_square_map.items():
+            # x_i**2 is often registered in BOTH monomial_map and univariate_square_map
+            # for the same aux column — claim it once.
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim_monomial(w, i)
+            if rows is None:
+                return None
+            _push(1, i, -1, w, int(p), 0.0, 0.0, rows)
+            _note_fixed_base(int(i), rows)
+        for (j, w), (coeff, cst) in rel.affine_square_map.items():
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim(w, (j,), 4)
+            if rows is None:
+                return None
+            _push(2, j, -1, w, 0, coeff, cst, rows)
+            _note_fixed_base(int(j), rows)
+        # Squares of a multi-column affine form: a ``BlfTerm`` with ``A == B`` and
+        # ``blf_square = 1``, whose kernel rows are the square's exact 1-D envelope
+        # (``mccormick_patch::linform_square_rows``), not McCormick. Exactly the 4
+        # ``_emit_1d`` rows, each with support inside the form's columns and ``w``; a
+        # lifted model constraint on ``w`` alone (``(x0-x2)**2 <= 4`` -> ``{w} <= 4``)
+        # would make it 5 and decline, the #861 rule the single-column path follows.
+        # Claimed before the ``_linform_uni`` loop below, which then leaves the square
+        # here (its 4 rows are already claimed).
+        blf_square: list[int] = [0] * len(blf_w)
+        _sq_tph = {
+            int(r) for b in (rel, rel_real) for r in getattr(b, "tangent_placeholder_rows", ())
+        }
+        if _linform_square_enabled():
+            for w, form, cst in rel.linform_square_specs:
+                if int(w) in claimed_aux:
+                    continue
+                items = sorted((int(k), float(v)) for k, v in form.items())
+                _cols = tuple(k for k, _ in items)
+                _all = _claim(int(w), _cols, None) or []
+                _emit = tuple(rel.square_emit_rows.get(int(w), ()))
+                if (
+                    len(_all) != 4
+                    and _square_rows_enabled()
+                    and len(_emit) == 4
+                    and _emit == tuple(rel_real.square_emit_rows.get(int(w), ()))
+                    and set(_emit) <= set(_all)
+                ):
+                    # ``DISCOPT_KERNEL_SQUARE_ROWS``: the recorded 4 are the square's
+                    # envelope; the rest over its support are lifted model rows.
+                    rows = list(_emit)
+                else:
+                    rows = _claim(int(w), _cols, 4)
+                if rows is None:
+                    return None
+                # A square whose rows hold a dropped-tangent placeholder in either
+                # build is left to the ``_linform_uni`` loop: its ``UniTerm`` mirrors
+                # the placeholder (checked below), the square ``BlfTerm`` does not
+                # (measured: ex8_6_2's squared distances, declined otherwise).
+                if _linform_uni and _sq_tph.intersection(rows):
+                    continue
+                env_rows.update(rows)
+                claimed_aux.add(int(w))
+                blf_w.append(int(w))
+                blf_square.append(1)
+                for cols, coeffs, ptr, const in (
+                    (blf_a_cols, blf_a_coeffs, blf_a_ptr, blf_a_const),
+                    (blf_b_cols, blf_b_coeffs, blf_b_ptr, blf_b_const),
+                ):
+                    cols.extend(k for k, _ in items)
+                    coeffs.extend(v for _, v in items)
+                    ptr.append(len(cols))
+                    const.append(float(cst))
+        # #2423: rows of the single-column ``sqrt`` terms whose argument reaches 0.
+        # Under ``_sqrt_zero`` the real build holds the vertical tangent's slot there
+        # and the kernel's ``univariate_rows`` leaves the same slot vacuous.
+        sqrt_rows: set[int] = set()
+        for fname, w, var, coeff, cst in rel.univariate_atom_specs:
+            if int(w) in claimed_aux or fname != "sqrt":
+                continue
+            # sqrt only (guarded above). Its concave envelope is up to 4 rows; accept
+            # whatever the build emitted for this box (>=1), the kernel regenerates them.
+            rows = _claim(w, (var,), None)
+            if not rows:
+                return None
+            _push(3, var, -1, w, 0, coeff, cst, rows)
+            _note_fixed_base(int(var), rows)
+            # Only the vertical tangent's slot: the argument's real-box range starts
+            # at 0 and exactly one of the term's rows is a held placeholder in the
+            # real build. A placeholder anywhere else (a pinned argument) declines.
+            _tr = [coeff * float(_real_col_box[int(var), k]) + cst for k in (0, 1)]
+            _held = set(rows) & set(int(r) for r in rel_real.tangent_placeholder_rows)
+            if min(_tr) == 0.0 and max(_tr) > 0.0 and len(_held) == 1:
+                sqrt_rows.update(_held)
+        # #2142: negative integer powers of an affine single-column base (kind 4). The
+        # build registered only atoms whose 4 ``_emit_1d`` rows it emitted on the probe
+        # box; the kernel regenerates them per box (``Univariate::Pow``). Every one of
+        # those rows has a nonzero coefficient on BOTH ``var`` and ``w`` (the base is
+        # strictly monotone there), so a row on ``w`` alone is a lifted model
+        # constraint, not an envelope row: it stays a fixed row, and anything other
+        # than exactly 4 full-support rows declines (the #861 / #2015 rule).
+        # ``tpexp`` carries each term's real exponent when ``term_pexp`` is emitted
+        # (#2421); it stays aligned with ``tk`` (``nan`` for the non-power kinds).
+        tpexp: list[float] = [float("nan")] * len(tk)
+        # The 4 envelope rows of every ``AffinePow`` term: the only rows the kernel
+        # leaves vacuous where the cold build dropped a tangent (#2421 guard below).
+        pow_rows: set[int] = set()
+        for w, var, coeff, cst, p in affine_pow_specs:
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim(w, (var,), None)
+            if rows is None:
+                return None
+            rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
+            if len(rows) != 4:
+                return None
+            _push(4, var, -1, w, int(p), coeff, cst, rows)
+            tpexp.append(float(p))
+            pow_rows.update(rows)
+        # #2421: the same claim for ``_build_power``'s real-exponent atoms.
+        for w, var, coeff, cst, p in real_pow_specs:
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim(w, (var,), None)
+            if rows is None:
+                return None
+            rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
+            if len(rows) != 4:
+                return None
+            _push(4, var, -1, w, int(p) if float(p).is_integer() else 0, coeff, cst, rows)
+            tpexp.append(float(p))
+            pow_rows.update(rows)
+        # #2421: |coeff*x + cst| (kind 5, ``AffineAbs``). Its hull is ``w >= +-t`` (box-
+        # independent: fixed rows, still checked below) and ONE secant, the only row
+        # the kernel regenerates. The builder recorded the secant's row slot; claim
+        # exactly that row, and decline unless it is the sole claimable row there with a
+        # positive ``w`` coefficient (or the held placeholder): a lifted model row on
+        # ``w`` alone must stay fixed.
+
+        def _coef(r: int, col: int) -> float:
+            p0, p1 = indptr[r], indptr[r + 1]
+            for cc, v in zip(indices[p0:p1], data[p0:p1]):
+                if int(cc) == col:
+                    return float(v)
+            return 0.0
+
+        for w, var, coeff, cst, srow in rel.abs_kernel_specs if _real_pow else ():
+            if int(w) in claimed_aux:
+                continue
+            rows = _claim(w, (var,), None)
+            if rows is None:
+                return None
+            upper = [r for r in rows if _coef(r, int(w)) > 0.0]
+            if upper not in ([int(srow)], []) or (not upper and _row_support(int(srow))):
+                return None
+            _push(5, var, -1, w, 0, coeff, cst, [int(srow)])
+            tpexp.append(float("nan"))
+        # #2421: 1-D atoms over an affine form of any columns, after every other family
+        # (an atom one of them claimed stays with it). The build recorded the rows
+        # ``_emit_1d`` wrote for each atom; claim exactly those: 4 rows whose support
+        # lies in ``cols | {w}``, or decline. Containment, not equality: a tangent with
+        # zero slope (``(x - 1)**2`` at ``t = 0``) has ``w`` alone. A model constraint
+        # over the same columns (``exp(t) <= 5``) is not among the recorded rows, so it
+        # stays a fixed row (#861).
+        uni_ptr: list[int] = [0]
+        uni_rows: set[int] = set()
+        uni_cols: list[int] = []
+        uni_coeffs: list[float] = []
+        uni_meta: list[float] = []
+        _xlogx_on = _xlogx_enabled()
+        _abs_form_on = _abs_form_enabled()
+        _norm_oa_on = _norm_oa_enabled()
+        norm_terms: list[tuple[int, list]] = []
+        for w, ucoeffs, ucst, uatom, up, urows in (
+            rel.linform_uni_kernel_specs if _linform_uni else ()
+        ):
+            if int(uatom) == 9 and not _xlogx_on:
+                continue  # unclaimed: the legacy decline stands
+            if int(uatom) == 10 and not _abs_form_on:
+                continue
+            # The default build lifts this atom to an exact convex/concave OA aux
+            # (``sqrt`` of a sum of squares, a Euclidean norm); the kernel's secant /
+            # tangent rows are looser there and its bound can stall where the
+            # Python tree certifies (tspn05: 21 nodes vs no certificate). Decline,
+            # unless the column is a Euclidean norm the kernel's ``NormTerm`` relaxes
+            # by its own tangent rows (``DISCOPT_KERNEL_NORM_OA``).
+            if int(w) in rel_real.lift_certified_cols:
+                _forms = rel_real.norm_specs.get(int(w)) if _norm_oa_on else None
+                if _forms is None:
+                    return None
+                norm_terms.append((int(w), _forms))
+            items = sorted((int(k), float(v)) for k, v in ucoeffs.items())
+            allowed = {k for k, _ in items} | {int(w)}
+            full = [int(r) for r in urows]
+            # ``Abs`` owns its one secant row; every other atom its 4 ``_emit_1d`` rows.
+            _want = 1 if int(uatom) == 10 else 4
+            if len(full) != _want or not all(_support_within(r, allowed) for r in full):
+                return None
+            # All 4 already claimed is the same atom under another family (``x**3``
+            # is a monomial too): leave it there. A partial overlap declines.
+            claimed = [r for r in full if r in env_rows]
+            if len(claimed) == _want:
+                continue
+            if claimed:
+                return None
+            rows = full
+            env_rows.update(rows)
+            claimed_aux.add(int(w))
+            pow_rows.update(rows)
+            uni_rows.update(rows)
+            uni_cols.extend(k for k, _ in items)
+            uni_coeffs.extend(v for _, v in items)
+            uni_ptr.append(len(uni_cols))
+            uni_meta.extend((float(w), float(uatom), float(up), float(ucst)))
+
+        # SOUNDNESS VALIDATION: every non-envelope row MUST be box-independent — that is
+        # the whole premise of passing it through as a fixed row while the kernel
+        # regenerates only the term envelopes per box. Verify by comparing the probe build
+        # against the real-box build row-for-row: the lifted structure (and thus row
+        # order) is identical across boxes, so a fixed row whose coefficients or rhs differ
+        # between the two boxes is actually a box-DEPENDENT envelope the term maps did not
+        # capture (e.g. a factorable-intermediate product tanksize lifts beyond its 9
+        # bilinear + 3 sqrt terms). Freezing such a row would produce an unsound / infeasible
+        # relaxation, so DECLINE — the caller keeps the trusted Python path.
+        Ar = sp.csr_matrix(rel_real.model._A_ub, dtype=np.float64)
+        Ar.sort_indices()
+        br = np.asarray(rel_real.model._b_ub, dtype=np.float64).ravel()
+        if Ar.shape != A.shape or br.shape[0] != b.shape[0]:
+            why.append("shape")
+            return None
+        # #2421: a real-box ``_emit_1d`` placeholder stands for a row the kernel must
+        # also leave out: a dropped tangent (``univariate_rows``' guarded path emits a
+        # vacuous row) or a degenerate base box (``univariate_rows`` returns no rows).
+        # Only ``AffinePow`` is known to mirror both; any other term's generator might
+        # emit its row, and a fixed row there is a row the cold build dropped. So
+        # every one must sit in an ``AffinePow`` term's claimed rows, or the model
+        # declines.
+        if not probe_tph <= uni_rows | blf_held | pinned_rows:
+            why.append("probe")
+            return None
+        # ``DISCOPT_KERNEL_POLE_AUX``: a real-box McCormick slot is held only over a
+        # non-finite factor bound, where the kernel's ``BlfTerm`` (``open_box``) emits
+        # no row either.
+        _ph_ok = pow_rows | odd_mono_rows | fixed_base_rows | blf_held
+        if _blf_hold:
+            _ph_ok = _ph_ok | blf_rows | mono_rows
+        if _sqrt_zero:
+            _ph_ok = _ph_ok | sqrt_rows
+        _ph_ok = _ph_ok | pinned_rows
+        if any(int(r) not in _ph_ok for r in getattr(rel_real, "tangent_placeholder_rows", ())):
+            return None
+        if _cost_on_pole:
+            # Every column whose cost can descend along an open bound must be a pole
+            # column: a free original column (or any other open column) with such a
+            # cost is a genuinely unbounded LP, which this flag does not admit.
+            _c = np.asarray(rel_real.model._c, dtype=np.float64).ravel()
+            _bd = np.asarray(rel_real.model._bounds, dtype=np.float64)
+            _pole_set = set(pole_cols)
+            for j in np.flatnonzero(_c != 0.0):
+                down = _c[j] > 0.0 and not np.isfinite(_bd[j, 0])
+                up = _c[j] < 0.0 and not np.isfinite(_bd[j, 1])
+                if (down or up) and int(j) not in _pole_set:
+                    return None
+            if not pole_cols:
+                return None
+        if pole_cols:
+            # A lifted column unbounded at the real box: only the output of a term the
+            # kernel regenerates per node box, so its bound is recomputed (and finite
+            # once the operand box avoids the pole) at every node.
+            if any(k not in claimed_aux for k in pole_cols):
+                return None
+            if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
+                return None
+        if free_cols:
+            # #2011: only purely linear free columns. A free factor of any lifted term
+            # (or an infinite coefficient the real-box build derived from its bound)
+            # declines, as before.
+            factors = set(int(i) for i in ti) | set(int(j) for j in tj if int(j) >= 0)
+            factors |= set(blf_a_cols) | set(blf_b_cols) | set(uni_cols)
+            if any(k in factors or k in claimed_aux for k in free_cols):
+                return None
+            if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
+                return None
+            if any(int(r) in env_rows for k in free_cols for r in rows_with_col(k)):
+                return None
+        rp_indptr, rp_indices, rp_data = Ar.indptr, Ar.indices, Ar.data
+        # #1944: bound-factor RLT rows carry the box they were built at. The probe
+        # build's copies are valid only in the probe box, so they are never used; the
+        # real-box build's copies are valid in every sub-box of ``[lb, ub]``, which is
+        # every box the kernel visits (it only ever shrinks the root box). The two
+        # builds must agree on WHICH rows these are, or the row correspondence the
+        # check below relies on is gone.
+        _root_box = frozenset(int(r) for r in getattr(rel, "root_box_rows", ()))
+        if _root_box != frozenset(int(r) for r in getattr(rel_real, "root_box_rows", ())):
+            return None
+        for r in range(A.shape[0]):
             if r in env_rows or r in _root_box:
                 continue
+            # Same nonzero pattern + values + rhs at both boxes?
+            p0, p1 = indptr[r], indptr[r + 1]
             q0, q1 = rp_indptr[r], rp_indptr[r + 1]
-            s0, s1 = As.indptr[r], As.indptr[r + 1]
-            if not np.array_equal(rp_indices[q0:q1], As.indices[s0:s1]):
-                return None
-            if not np.allclose(rp_data[q0:q1], As.data[s0:s1], rtol=1e-9, atol=1e-9):
-                return None
-            if abs(float(br[r]) - float(bs[r])) > 1e-6 * (1.0 + abs(float(br[r]))):
+            if (
+                (p1 - p0) != (q1 - q0)
+                or not np.array_equal(indices[p0:p1], rp_indices[q0:q1])
+                or not np.allclose(data[p0:p1], rp_data[q0:q1], rtol=1e-9, atol=1e-9)
+                or abs(float(b[r]) - float(br[r])) > 1e-6 * (1.0 + abs(float(br[r])))
+            ):
+                why.append("fixed")
                 return None
 
-    # Fixed (box-independent) rows: everything not owned by a term envelope.
-    fixed_row_ptr = [0]
-    fixed_cols: list[int] = []
-    fixed_coeffs: list[float] = []
-    fixed_rhs: list[float] = []
-    # #2420: a padded block's placeholder that no term claimed was checked above to
-    # be a placeholder in the real build too; ``0 <= 0`` is not a row.
-    _probe_placeholders = frozenset(int(r) for r in rel.shape_placeholder_rows)
-    for r in range(A.shape[0]):
-        if r in env_rows or r in _probe_placeholders:
-            continue
-        if r in _root_box:
-            row = Ar.getrow(r)
+        # Fixed (box-independent) rows: everything not owned by a term envelope.
+        fixed_row_ptr = [0]
+        fixed_cols: list[int] = []
+        fixed_coeffs: list[float] = []
+        fixed_rhs: list[float] = []
+        for r in range(A.shape[0]):
+            if r in env_rows:
+                continue
+            if r in _root_box:
+                row = Ar.getrow(r)
+                fixed_cols.extend(int(cc) for cc in row.indices)
+                fixed_coeffs.extend(float(v) for v in row.data)
+                fixed_row_ptr.append(len(fixed_cols))
+                fixed_rhs.append(float(br[r]))
+                continue
+            row = A.getrow(r)
             fixed_cols.extend(int(cc) for cc in row.indices)
             fixed_coeffs.extend(float(v) for v in row.data)
             fixed_row_ptr.append(len(fixed_cols))
-            fixed_rhs.append(float(br[r]))
-            continue
-        row = A.getrow(r)
-        fixed_cols.extend(int(cc) for cc in row.indices)
-        fixed_coeffs.extend(float(v) for v in row.data)
-        fixed_row_ptr.append(len(fixed_cols))
-        fixed_rhs.append(float(b[r]))
+            fixed_rhs.append(float(b[r]))
 
-    # Bounds come from the REAL-box build's interval propagation (finite) — the
-    # safe-bound evaluation needs finite bounds on any column with a nonzero reduced
-    # cost, and the factorable intermediate aux are only bounded by these. The column
-    # layout is identical to the probe build (structure is box-independent).
-    if int(np.size(rel_real.model._c)) != ncol:
-        return None
-    bnds = np.asarray(rel_real.model._bounds, dtype=np.float64)
-    if bnds.shape != (ncol, 2):
-        return None
-    global_lo = bnds[:, 0].copy()
-    global_hi = bnds[:, 1].copy()
-    # Original columns take the (possibly presolved) branchable box.
-    global_lo[:n_orig] = lb
-    global_hi[:n_orig] = ub
+        # Bounds come from the REAL-box build's interval propagation (finite) — the
+        # safe-bound evaluation needs finite bounds on any column with a nonzero reduced
+        # cost, and the factorable intermediate aux are only bounded by these. The column
+        # layout is identical to the probe build (structure is box-independent).
+        if int(np.size(rel_real.model._c)) != ncol:
+            return None
+        bnds = np.asarray(rel_real.model._bounds, dtype=np.float64)
+        if bnds.shape != (ncol, 2):
+            return None
+        global_lo = bnds[:, 0].copy()
+        global_hi = bnds[:, 1].copy()
+        # Original columns take the (possibly presolved) branchable box.
+        global_lo[:n_orig] = lb
+        global_hi[:n_orig] = ub
 
-    integrality = np.zeros(ncol, dtype=np.int64)
-    off = 0
-    for v, sz in zip(model._variables, sizes):
-        if v.var_type in (VarType.INTEGER, VarType.BINARY):
-            integrality[off : off + sz] = 1
-        off += sz
-    milp_int = getattr(milp, "_integrality", None)
-    if milp_int is not None:
-        mi = np.asarray(milp_int).ravel()
-        if mi.shape[0] == ncol:
-            integrality = np.maximum(integrality, (mi != 0).astype(np.int64))
+        integrality = np.zeros(ncol, dtype=np.int64)
+        off = 0
+        for v, sz in zip(model._variables, sizes):
+            if v.var_type in (VarType.INTEGER, VarType.BINARY):
+                integrality[off : off + sz] = 1
+            off += sz
+        milp_int = getattr(milp, "_integrality", None)
+        if milp_int is not None:
+            mi = np.asarray(milp_int).ravel()
+            if mi.shape[0] == ncol:
+                integrality = np.maximum(integrality, (mi != 0).astype(np.int64))
 
-    obbt_candidates = [
-        k for k in range(n_orig) if np.isfinite(global_lo[k]) and np.isfinite(global_hi[k])
-    ]
-    # #2011: an admitted free column carries the LP layer's sentinel, never ``inf``.
-    # Under the flag, any other non-finite original bound was not checked above, so
-    # it declines (with the flag off this is the legacy path).
-    if free_cols or _free_linear_enabled():
-        _admitted = set(free_cols)
-        for col in np.flatnonzero(~(np.isfinite(global_lo) & np.isfinite(global_hi))):
-            if int(col) not in _admitted:
-                return None
-    for k in free_cols:
-        if not np.isfinite(global_lo[k]):
-            global_lo[k] = -_LP_INF
-        if not np.isfinite(global_hi[k]):
-            global_hi[k] = _LP_INF
+        obbt_candidates = [
+            k for k in range(n_orig) if np.isfinite(global_lo[k]) and np.isfinite(global_hi[k])
+        ]
+        # #2011: an admitted free column carries the LP layer's sentinel, never ``inf``.
+        # Under the flag, any other non-finite original bound was not checked above, so
+        # it declines (with the flag off this is the legacy path).
+        _admitted = set(free_cols) | set(pole_cols)
+        if free_cols or _free_linear_enabled():
+            for col in np.flatnonzero(~(np.isfinite(global_lo) & np.isfinite(global_hi))):
+                if int(col) not in _admitted:
+                    return None
+        for k in [*free_cols, *pole_cols]:
+            if not np.isfinite(global_lo[k]):
+                global_lo[k] = -_LP_INF
+            if not np.isfinite(global_hi[k]):
+                global_hi[k] = _LP_INF
+        # A column whose whole interval lies past the sentinel (``1/(k (1 + x**2))``
+        # with ``k = 2**-1000`` is >= 1e300 on every box) reads as open to the kernel
+        # on every node box, so no envelope over it ever forms and branching cannot
+        # change that; the tree would spin at the root floor (100,000 nodes, bound
+        # -1.5 vs 0.1 on #2192's reproducer under ``DISCOPT_KERNEL_BLF_HOLD``).
+        # A wide interval that reaches past it (``x**8`` over ``[-1e3, 1e3]``) is
+        # different: branching narrows it.
+        if np.any(global_lo >= _LP_INF) or np.any(global_hi <= -_LP_INF):
+            return None
 
-    if c.shape[0] != ncol:
-        return None
+        if c.shape[0] != ncol:
+            return None
+        # #2421: each ``UniTerm``'s root base interval, over the box the kernel starts
+        # from (the same column interval it computes at every node).
+        if len(uni_ptr) > 1:
+            _singular = bool(_tuning().singular_tangent)
+            for t in range(len(uni_ptr) - 1):
+                a0, a1 = uni_ptr[t], uni_ptr[t + 1]
+                t_lo = t_hi = uni_meta[4 * t + 3]
+                for ucol, a in zip(uni_cols[a0:a1], uni_coeffs[a0:a1]):
+                    lo_c, hi_c = float(global_lo[ucol]), float(global_hi[ucol])
+                    t_lo += a * (lo_c if a >= 0.0 else hi_c)
+                    t_hi += a * (hi_c if a >= 0.0 else lo_c)
+                atom, p = int(uni_meta[4 * t + 1]), float(uni_meta[4 * t + 2])
+                if not _uni_root_ok(
+                    atom, p, t_lo, t_hi, _singular, _odd_hull, _pole_aux, _curv_hold
+                ):
+                    return None
+        if len(tpexp) != len(tk):
+            # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a
+            # producer defect, and a dropped exponent would be read as ``p = 0``.
+            raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
 
-    # #2420: only a spec with kernel univariate atoms carries the ``uni_*`` arrays
-    # (the binding reads their absence as none), so every other spec is
-    # byte-identical with the flag off and on.
-    uni_kw: dict[str, object] = {}
-    if uni_w:
-        uni_kw = dict(
-            uni_w=np.asarray(uni_w, dtype=np.int64),
-            uni_atom=np.asarray(uni_atom, dtype=np.int64),
-            uni_ptr=np.asarray(uni_ptr, dtype=np.int64),
-            uni_cols=np.asarray(uni_cols, dtype=np.int64),
-            uni_coeffs=np.asarray(uni_coeffs, dtype=np.float64),
-            uni_const=np.asarray(uni_const, dtype=np.float64),
+        return dict(
+            n_cols=ncol,
+            n_orig=n_orig,
+            c=c,
+            integrality=integrality,
+            global_lo=global_lo,
+            global_hi=global_hi,
+            fixed_row_ptr=np.asarray(fixed_row_ptr, dtype=np.int64),
+            fixed_cols=np.asarray(fixed_cols, dtype=np.int64),
+            fixed_coeffs=np.asarray(fixed_coeffs, dtype=np.float64),
+            fixed_rhs=np.asarray(fixed_rhs, dtype=np.float64),
+            term_kind=np.asarray(tk, dtype=np.int64),
+            term_i=np.asarray(ti, dtype=np.int64),
+            term_j=np.asarray(tj, dtype=np.int64),
+            term_out=np.asarray(tout, dtype=np.int64),
+            term_p=np.asarray(tp, dtype=np.int64),
+            # #2421: emitted only under the flag, so the OFF spec is unchanged. Without
+            # it the kernel reads ``term_p`` (0 for a non-integer exponent).
+            **({"term_pexp": np.asarray(tpexp, dtype=np.float64)} if _real_pow else {}),
+            # #2421: emitted only under the flag, so the OFF spec is unchanged.
+            **(
+                {
+                    "uni_ptr": np.asarray(uni_ptr, dtype=np.int64),
+                    "uni_cols": np.asarray(uni_cols, dtype=np.int64),
+                    "uni_coeffs": np.asarray(uni_coeffs, dtype=np.float64),
+                    "uni_meta": np.asarray(uni_meta, dtype=np.float64),
+                    "uni_branch_through": _uni_branch_through_enabled(),
+                }
+                if _linform_uni
+                else {}
+            ),
+            # #2421: emitted only when a norm term was admitted (``_pack_norms``).
+            **(
+                {"norm_spec": _pack_norms(norm_terms), "norm_cut_rounds": _NORM_CUT_ROUNDS}
+                if norm_terms
+                else {}
+            ),
+            term_coeff=np.asarray(tcoeff, dtype=np.float64),
+            term_cst=np.asarray(tcst, dtype=np.float64),
+            blf_w=np.asarray(blf_w, dtype=np.int64),
+            blf_a_ptr=np.asarray(blf_a_ptr, dtype=np.int64),
+            blf_a_cols=np.asarray(blf_a_cols, dtype=np.int64),
+            blf_a_coeffs=np.asarray(blf_a_coeffs, dtype=np.float64),
+            blf_a_const=np.asarray(blf_a_const, dtype=np.float64),
+            blf_b_ptr=np.asarray(blf_b_ptr, dtype=np.int64),
+            blf_b_cols=np.asarray(blf_b_cols, dtype=np.int64),
+            blf_b_coeffs=np.asarray(blf_b_coeffs, dtype=np.float64),
+            blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
+            blf_square=np.asarray(blf_square, dtype=np.int64),
+            obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
+            # Metadata (stripped before the kernel call): map the kernel's internal
+            # minimize-convention value back to model units — model = sign*(internal+off).
+            meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
+            meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
         )
-        # Only a power carries a parameter; without one the spec is as before.
-        # ``any`` is the right test because every other atom records 0.0 and a
-        # power's exponent is never 0 (``uniform_relax._is_form_power`` excludes
-        # 0 and 1), so a spec with a power always has a nonzero entry.
-        if any(uni_param):
-            uni_kw["uni_param"] = np.asarray(uni_param, dtype=np.float64)
-        # Composition: a split the tree picks on an atom's output goes to its
-        # argument (``UniTerm::branch_through``); with the flag off, as before.
-        if _composed_atoms_enabled():
-            uni_kw["uni_branch_through"] = True
 
-    return dict(
-        n_cols=ncol,
-        n_orig=n_orig,
-        c=c,
-        integrality=integrality,
-        global_lo=global_lo,
-        global_hi=global_hi,
-        fixed_row_ptr=np.asarray(fixed_row_ptr, dtype=np.int64),
-        fixed_cols=np.asarray(fixed_cols, dtype=np.int64),
-        fixed_coeffs=np.asarray(fixed_coeffs, dtype=np.float64),
-        fixed_rhs=np.asarray(fixed_rhs, dtype=np.float64),
-        term_kind=np.asarray(tk, dtype=np.int64),
-        term_i=np.asarray(ti, dtype=np.int64),
-        term_j=np.asarray(tj, dtype=np.int64),
-        term_out=np.asarray(tout, dtype=np.int64),
-        term_p=np.asarray(tp, dtype=np.int64),
-        term_coeff=np.asarray(tcoeff, dtype=np.float64),
-        term_cst=np.asarray(tcst, dtype=np.float64),
-        blf_w=np.asarray(blf_w, dtype=np.int64),
-        blf_a_ptr=np.asarray(blf_a_ptr, dtype=np.int64),
-        blf_a_cols=np.asarray(blf_a_cols, dtype=np.int64),
-        blf_a_coeffs=np.asarray(blf_a_coeffs, dtype=np.float64),
-        blf_a_const=np.asarray(blf_a_const, dtype=np.float64),
-        blf_b_ptr=np.asarray(blf_b_ptr, dtype=np.int64),
-        blf_b_cols=np.asarray(blf_b_cols, dtype=np.int64),
-        blf_b_coeffs=np.asarray(blf_b_coeffs, dtype=np.float64),
-        blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
-        blf_square=np.asarray(blf_square, dtype=np.int64),
-        obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
-        **uni_kw,
-        # Metadata (stripped before the kernel call): map the kernel's internal
-        # minimize-convention value back to model units — model = sign*(internal+off).
-        meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
-        meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
-    )
+    # #2421: a decline at a check the PROBE box decides (its build has no valid
+    # bound or holds a placeholder, or the two builds differ in shape or in a fixed
+    # row) is retried once on a probe inside the real box (``_subbox_probe``),
+    # under ``DISCOPT_KERNEL_SUBBOX_PROBE``. Every other decline is final.
+    why: list[str] = []
+    spec = _attempt(lb_p, ub_p, why)
+    if spec is None and why and _subbox_probe_enabled():
+        sub = _subbox_probe(lb, ub)
+        if sub is not None:
+            spec = _attempt(sub[0], sub[1], [])
+    return spec
 
 
 def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):

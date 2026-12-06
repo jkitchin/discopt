@@ -485,6 +485,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
+    # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
+    # instead of dropping it. The clock decides only whether the relaxer is
+    # dropped on a timeout; before the flag the same timeout dropped it, so the
+    # gate makes the bound source LESS machine-dependent (demo7 under load).
+    (
+        "solver.py",
+        "and time.perf_counter() - _probe_t0 >= float(_probe_budget)",
+        "residual",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -1035,8 +1045,11 @@ def test_residual_count_is_visible():
     # solves with no work metric that spans them, and the cap only decides whether
     # a partial's result exists (one cut short is discarded whole). Uncapped, it
     # cost enlight11 ~800 s for nothing; see its KNOWN entry.
-    assert len(residual) == 25, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 25). "
+    # 25 -> 26: the #2421 root-probe timeout verdict (``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``).
+    # Not a new budget: the probe's grant already existed and a timeout already dropped
+    # the relaxer; the gate now keeps it on a timeout instead. See its KNOWN entry.
+    assert len(residual) == 26, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 26). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

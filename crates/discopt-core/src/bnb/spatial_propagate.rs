@@ -437,6 +437,21 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
                 return None;
             }
         }
+        EnvTerm::AffineAbs {
+            x, w, coeff, cst, ..
+        } => {
+            // #2421: FORWARD only, as for AffinePow -- the outward-widened image of
+            // the base box. The fixed rows `w >= +-t` carry the reverse direction.
+            let (flo, fhi) =
+                crate::bnb::mccormick_patch::affine_abs_aux_bounds(coeff, cst, lo[x], hi[x]);
+            changed |= raise_lo(lo, w, flo);
+            if fhi.is_finite() {
+                changed |= cap_hi(hi, w, fhi);
+            }
+            if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
+                return None;
+            }
+        }
     }
     Some(changed)
 }
@@ -607,26 +622,27 @@ fn propagate_fixpoint_rounds(
                 Some(c) => changed |= c,
             }
         }
+        // 3b. #2421 univariate atoms of an affine form: FORWARD only, the closed-form
+        //     aux enclosure `assemble_node_lp` also intersects (as for `AffinePow`).
+        for t in &spec.uni_terms {
+            let (t_lo, t_hi) = t.t_interval(lo, hi);
+            let (flo, fhi) =
+                crate::bnb::mccormick_patch::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
+            if flo.is_finite() {
+                changed |= raise_lo(lo, t.w, flo);
+            }
+            if fhi.is_finite() {
+                changed |= cap_hi(hi, t.w, fhi);
+            }
+            if lo[t.w] > hi[t.w] + INFEAS_TOL * rel(hi[t.w]) {
+                return false;
+            }
+        }
         // 4. fixed-width terms.
         for t in &spec.terms {
             match propagate_env_term(t, lo, hi) {
                 None => return false,
                 Some(c) => changed |= c,
-            }
-        }
-        // 4b. #2420: univariate atoms of an affine form -- FORWARD only, as for
-        // `AffinePow`: the closed-form aux enclosure `assemble_node_lp` also
-        // intersects. No reverse step; the envelope rows carry the w -> t
-        // direction into the LP. Omitting it is sound.
-        for t in &spec.uni_terms {
-            if let Some((flo, fhi)) = crate::bnb::mccormick_patch::univariate_form_aux_bounds(
-                t.atom, &t.cols, &t.coeffs, t.cst, lo, hi,
-            ) {
-                changed |= raise_lo(lo, t.w, flo);
-                changed |= cap_hi(hi, t.w, fhi);
-                if lo[t.w] > hi[t.w] + INFEAS_TOL * rel(hi[t.w]) {
-                    return false;
-                }
             }
         }
         // 5. integer rounding.
@@ -723,6 +739,7 @@ mod tests {
             global_hi: vec![2.0, y],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -753,6 +770,7 @@ mod tests {
             global_hi: vec![10.0; n_cols],
             fixed_rows: vec![],
             terms: vec![],
+            norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

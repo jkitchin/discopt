@@ -117,6 +117,12 @@ def static_shape(expr: Expression) -> Optional[tuple[int, ...]]:
     cached = getattr(expr, "_scalarize_shape", _MISS)
     if cached is not _MISS:
         return cast(Optional[tuple[int, ...]], cached)
+    # Memoize the children bottom-up with an explicit stack first, so the
+    # recursive ``_static_shape_uncached`` below only ever reads memos one level
+    # down. A long left-deep chain (an ``.nl`` objective of ~10^4 summed terms:
+    # autocorr_bern*, sporttournament*, hadamard_6) otherwise recursed once per
+    # term and raised ``RecursionError`` (#2421).
+    _memoize_children(expr)
     shape = _static_shape_uncached(expr)
     try:
         expr._scalarize_shape = shape  # type: ignore[attr-defined]
@@ -125,6 +131,40 @@ def static_shape(expr: Expression) -> Optional[tuple[int, ...]]:
         # only the walk is slower. Narrow on purpose — any other failure escapes.
         pass
     return shape
+
+
+def _shape_children(expr: Expression) -> tuple[Expression, ...]:
+    """The operands :func:`_static_shape_uncached` reads ``static_shape`` of."""
+    if isinstance(expr, IndexExpression):
+        return (expr.base,)
+    if isinstance(expr, (UnaryOp, SumExpression)):
+        return (expr.operand,)
+    if isinstance(expr, BinaryOp):
+        return (expr.left, expr.right) if expr.op in _ELEMENTWISE_BINOPS else ()
+    if isinstance(expr, MatMulExpression):
+        return (expr.left, expr.right)
+    if isinstance(expr, FunctionCall):
+        return tuple(expr.args)
+    return ()
+
+
+def _memoize_children(root: Expression) -> None:
+    """Post-order, non-recursive: memoize :func:`static_shape` on every
+    unmemoized descendant of ``root`` (not ``root`` itself)."""
+    stack: list[tuple[Expression, bool]] = [(c, False) for c in _shape_children(root)]
+    while stack:
+        node, expanded = stack.pop()
+        if getattr(node, "_scalarize_shape", _MISS) is not _MISS:
+            continue
+        if expanded:
+            shape = _static_shape_uncached(node)
+            try:
+                node._scalarize_shape = shape  # type: ignore[attr-defined]
+            except AttributeError:
+                pass  # ``__slots__`` node: see ``static_shape``
+            continue
+        stack.append((node, True))
+        stack.extend((c, False) for c in _shape_children(node))
 
 
 def scalar_leaf_value(expr: Constant | Parameter) -> Optional[float]:

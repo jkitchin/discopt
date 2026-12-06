@@ -77,10 +77,12 @@ def test_producer_declines_off_and_emits_square_terms_on(monkeypatch):
     # when this family is off; with both off the decline is back.
     off = build_spatial_kernel_spec(_spread())
     assert off is not None and 1 not in off["blf_square"].tolist()
-    assert sorted(off["uni_param"].tolist()) == [2.0, 2.0, 2.0]
-    monkeypatch.setenv("DISCOPT_KERNEL_COMPOSED_ATOMS", "0")
+    # ``uni_meta`` holds ``[w, atom, p, cst]`` per term: three ``t**2`` (atom 0).
+    meta = off["uni_meta"].reshape(-1, 4)
+    assert meta[:, 1].tolist() == [0.0] * 3 and meta[:, 2].tolist() == [2.0] * 3
+    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
     assert build_spatial_kernel_spec(_spread()) is None, "OFF keeps the decline"
-    monkeypatch.delenv("DISCOPT_KERNEL_COMPOSED_ATOMS")
+    monkeypatch.delenv("DISCOPT_KERNEL_LINFORM_UNI")
     monkeypatch.setenv(FLAG, "1")
     spec = build_spatial_kernel_spec(_spread())
     assert spec is not None

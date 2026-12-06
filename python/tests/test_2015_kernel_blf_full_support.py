@@ -32,8 +32,12 @@ def _model():
 @pytest.mark.smoke
 def test_the_constraint_rows_stay_fixed_rows(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", "0")
+    # DISCOPT_KERNEL_BLF_ROWS (section 123.8) also admits it, by the build's record of
+    # the product's own rows; the #861 decline needs both off.
+    monkeypatch.setenv("DISCOPT_KERNEL_BLF_ROWS", "0")
     assert build_spatial_kernel_spec(_model()) is None, "the #861 decline is the opt-out"
     monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
+    monkeypatch.setenv("DISCOPT_KERNEL_BLF_ROWS", "0")
     spec = build_spatial_kernel_spec(_model())
     assert spec is not None
     w = int(spec["blf_w"][0])

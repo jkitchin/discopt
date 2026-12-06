@@ -88,6 +88,12 @@ def test_predicate_is_the_convergence_test():
 # timing. Pinning OA keeps this test on the certifier it covers. The NLP-BB
 # fallback used to raise at its exit gate here; test_nlpbb_unscaled_refine.py
 # covers that.
+#
+# Its master runs on the default in-house engine. A HiGHS pin (#2429) covered for
+# #2433: the presolve aggregated `sum x = 1` before the round-lot doubletons, the
+# masters' equality came out 78,000 times its scale, and the solve took 33-35 s
+# against this 60 s limit. With the doubletons first it is 3.9-4.1 s on a dev
+# machine (HiGHS master: 3.2 s), so the limit is a backstop again.
 @pytest.mark.parametrize(
     "name, opt, kwargs",
     [
