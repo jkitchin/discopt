@@ -3942,7 +3942,8 @@ def test_amp_incumbent_stays_in_declared_box_2438(coef):
     assert result.objective >= 1e-3
     assert result.status == "optimal" and result.gap_certified
     assert result.bound <= 1e-3 <= result.objective
-    assert result.objective == pytest.approx(1e-3, rel=1e-4)
+    # AMP's certificate contract: abs_tol=1e-6 OR rel_gap=1e-4.
+    assert result.objective - 1e-3 <= max(1e-6, 1e-4 * 1e-3)
 
 
 def test_amp_nlp_subproblem_projects_onto_box_2438(monkeypatch):
@@ -3973,3 +3974,56 @@ def test_amp_nlp_subproblem_projects_onto_box_2438(monkeypatch):
     assert obj == pytest.approx(2.5)
     assert len(seen) == 1
     np.testing.assert_array_equal(seen[0], [0.0, 0.5, 2.0])
+
+
+def test_amp_incumbent_not_relaxed_past_active_row_2438():
+    """#2440 review: Ipopt's default ``bound_relax_factor`` also relaxes ROWS, which
+    the box projection cannot undo. With multiplier 1e3 on an active row, AMP's
+    incumbent undercut the true minimum 1e-3 by 1e-5 and AMP certified it; the
+    #1537 E publication repair then withdrew the certificate (``feasible``).
+    """
+    R = 10.0
+    m = dm.Model("issue_2438_row")
+    x = m.continuous("x", shape=2, lb=0, ub=4 * R)
+    m.subject_to(x[0] + x[1] >= R)
+    m.subject_to(x[0] * x[1] >= -1.0)  # inactive nonconvex row: keeps AMP off the convex path
+    m.minimize(1000.0 * (x[0] + x[1] - R) + 1e-3)
+
+    result = m.solve(solver="amp", time_limit=30)
+
+    stats = result.solver_stats or {}
+    assert "certificate/incumbent_repaired" not in stats  # AMP's own point was feasible
+    assert result.status == "optimal" and result.gap_certified
+    assert result.bound <= 1e-3 <= result.objective
+    # AMP's certificate contract: abs_tol=1e-6 OR rel_gap=1e-4.
+    assert result.objective - 1e-3 <= max(1e-6, 1e-4 * 1e-3)
+
+
+@pytest.mark.parametrize("backend", ["pounce", "ipopt"])
+def test_amp_nlp_subproblem_requests_unrelaxed_point_2438(monkeypatch, backend):
+    """Both AMP NLP backends are asked for the point unrelaxed (#945 options)."""
+    import sys
+
+    from discopt.solvers import SolveStatus, pounce_incumbent_options
+    from discopt.solvers import amp as amp_mod
+
+    seen = {}
+
+    def _fake_solve_nlp(evaluator, x0, options=None):
+        seen.update(options or {})
+        return SimpleNamespace(status=SolveStatus.OPTIMAL, x=np.asarray(x0))
+
+    module_name = f"discopt.solvers.nlp_{backend}"
+    monkeypatch.setitem(sys.modules, module_name, SimpleNamespace(solve_nlp=_fake_solve_nlp))
+
+    class _Eval:
+        n_constraints = 0
+
+        def evaluate_objective(self, x):
+            return float(np.sum(x))
+
+    solver = "ipopt" if backend == "ipopt" else "ipm"
+    amp_mod._solve_nlp_subproblem(_Eval(), np.zeros(2), np.zeros(2), np.ones(2), solver)
+
+    for key, value in pounce_incumbent_options().items():
+        assert seen.get(key) == value

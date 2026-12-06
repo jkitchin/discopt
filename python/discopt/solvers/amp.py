@@ -548,6 +548,15 @@ def _solve_nlp_subproblem(
             if remaining is not None and remaining <= 0.0:
                 break
             options: dict[str, float | int] = {"print_level": 0, "max_iter": 300}
+            # #2438 / #945: this point is AMP's incumbent (and its OA cut point),
+            # never a multiplier source, so request it unrelaxed. Ipopt's default
+            # ``bound_relax_factor`` also relaxes inequality ROWS, which the box
+            # projection below cannot undo: AMP certified an incumbent 1e-5 under
+            # the true minimum on a row with multiplier 1e3, and only the #1537 E
+            # publication repair caught it (downgrading a certifiable solve).
+            from discopt.solvers import pounce_incumbent_options
+
+            options.update(pounce_incumbent_options())
             if remaining is not None:
                 options["max_wall_time"] = max(remaining, 0.05)
             try:
@@ -629,6 +638,10 @@ def _recover_pure_continuous_solution(
     NLP solve is treated as a local feasibility heuristic within AMP, not as
     a global solution certificate, so successful recovery is reported as
     ``"feasible"``.
+
+    ``constraint_lb``/``constraint_ub`` are the model's row bounds; a recovered
+    point (box-projected by :func:`_solve_nlp_subproblem`) that fails them is
+    rejected, since it becomes AMP's incumbent and UB (#2438).
     """
     remaining = max(0.0, time_limit - (time.perf_counter() - t_start))
     if remaining <= 0.0:
