@@ -2911,6 +2911,10 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 #: deadline). The probe counter (CLAUDE.md section 6).
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2436: trivial primal points (zero / lower / upper bound) verified on the native
+#: kernel's seed path: ``tried`` candidates, ``accepted`` ones that verified.
+TRIVIAL_PRIMAL_STATS: "collections.Counter[str]" = collections.Counter()
+
 
 def _kernel_probe_hook_enabled() -> bool:
     """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default ON since its section-5 panel, ``=0``
@@ -3208,6 +3212,45 @@ def _native_kernel_seed_candidates(
                 yield np.asarray(cand[0], dtype=np.float64)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
+
+
+def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
+    """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
+    :func:`~discopt._relax.primal_heuristics.trivial_points`) as
+    ``(internal_value, point)``, or ``(None, None)``. Same verification and unit
+    mapping as :func:`_native_kernel_seed`; one ``verify_point`` per point, at most
+    three. ``DISCOPT_TRIVIAL_PRIMAL=0`` opts out."""
+    from discopt._relax.primal_heuristics import trivial_points, trivial_primal_enabled
+
+    if not trivial_primal_enabled():
+        return None, None
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    int_mask = np.zeros(lb.shape[0], dtype=bool)
+    for i, v in enumerate(model._variables[: lb.shape[0]]):
+        int_mask[i] = v.var_type in (VarType.INTEGER, VarType.BINARY)
+    best_internal: Optional[float] = None
+    best_point = None
+    for x in trivial_points(lb, ub, int_mask):
+        if x.shape[0] < n_orig:
+            continue
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        ok, model_obj = _native_kernel_verify_point(model, x[:n_orig], source=source)
+        if not ok or model_obj is None:
+            continue
+        internal = sign * float(model_obj) - off
+        if not math.isfinite(internal):
+            continue
+        TRIVIAL_PRIMAL_STATS["accepted"] += 1
+        if best_internal is None or internal < best_internal:
+            best_internal = internal
+            best_point = x[:n_orig].copy()
+    if best_internal is not None:
+        logger.info(
+            "native kernel: trivial primal point verified (#2436): obj=%.6g",
+            sign * (best_internal + off),
+        )
+    return best_internal, best_point
 
 
 def _native_kernel_seed(
@@ -3954,6 +3997,22 @@ def _try_native_spatial_kernel(
     if outer_deadline is not None and rr_reserve_s > 0.0:
         _setup_left = max(0.0, outer_deadline - time.perf_counter())
         _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+    # #2436: the trivial points first, while the setup budget remains: at most three
+    # verifications. On autocorr_bern* x = 0 is feasible, and the root probe below
+    # spent the whole setup budget before the seed phase could try a candidate.
+    _trivial_seed: tuple = (None, None)
+    if _setup_deadline is None or time.perf_counter() < _setup_deadline:
+        _t_phase = time.perf_counter()
+        _trivial_seed = _native_kernel_trivial_seed(
+            model,
+            np.asarray(lb, dtype=np.float64)[:n_vars],
+            np.asarray(ub, dtype=np.float64)[:n_vars],
+            sign,
+            off,
+            n_orig,
+            source=source,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
     # #2421: the root node first, so the seed can stop once it has closed the gap
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
@@ -4006,6 +4065,16 @@ def _try_native_spatial_kernel(
                         ):
                             _probe_seed = (_pint, _pt)
                             KERNEL_SEED_PROBE_STATS["probe_seed"] += 1
+                # #2436: a trivial point that attains the root bound ends the seed
+                # search the same way.
+                _tv = _trivial_seed[0]
+                if (
+                    _probe_seed is None
+                    and _tv is not None
+                    and _tv - _seed_stop_at[0] <= _seed_stop_at[1](_tv)
+                ):
+                    _probe_seed = _trivial_seed
+                    KERNEL_SEED_PROBE_STATS["early_stop"] += 1
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
@@ -4024,6 +4093,11 @@ def _try_native_spatial_kernel(
             nlp_options=nlp_options,
             stop_at=_seed_stop_at,
         )
+    # #2436: the trivial point when the seed found nothing better.
+    if _trivial_seed[0] is not None and (
+        initial_incumbent is None or _trivial_seed[0] < initial_incumbent
+    ):
+        initial_incumbent, seed_point = _trivial_seed
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -22714,6 +22788,28 @@ def solve_model(
             logger.info(
                 "Warm-start point is not integer-feasible, using as NLP starting point only"
             )
+
+    # --- #2436: trivial primal points (zero / lower / upper bound) ---
+    # Three evaluations, through the same arbiter every heuristic's point passes
+    # (``_check_constraint_feasibility`` here, the box and integral-realisation
+    # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
+    # this covers a model the kernel never sees or hands back.
+    from discopt._relax.primal_heuristics import trivial_points, trivial_primal_enabled
+
+    if trivial_primal_enabled():
+        _tp_mask = np.zeros(n_vars, dtype=bool)
+        for _tp_off, _tp_sz in zip(int_offsets, int_sizes):
+            _tp_mask[_tp_off : _tp_off + _tp_sz] = True
+        for _tp in trivial_points(np.asarray(lb)[:n_vars], np.asarray(ub)[:n_vars], _tp_mask):
+            TRIVIAL_PRIMAL_STATS["tried"] += 1
+            _tp_obj = float(evaluator.evaluate_objective(_tp))
+            if not (np.isfinite(_tp_obj) and _tp_obj < _SENTINEL_THRESHOLD):
+                continue
+            if cl_list and not _check_constraint_feasibility(evaluator, _tp, cl_list, cu_list):
+                continue
+            if _inject_incumbent(_tp, _tp_obj):
+                TRIVIAL_PRIMAL_STATS["accepted"] += 1
+                logger.info("trivial primal point injected (#2436): obj=%.6g", _tp_obj)
 
     # --- #309 primal witness injection (integer-ratio partition, flag-gated) ---
     # The same enumeration that proves the ratio holes *empty* also knows which

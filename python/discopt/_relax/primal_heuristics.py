@@ -467,6 +467,50 @@ class MultiStartNLP:
         return result
 
 
+def trivial_primal_enabled() -> bool:
+    """``DISCOPT_TRIVIAL_PRIMAL`` gate (#2436), read at call time. Default ON; ``=0``
+    opts out. See :func:`trivial_points`."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL", "1").strip() != "0"
+
+
+def trivial_points(
+    lb: np.ndarray, ub: np.ndarray, int_mask: Optional[np.ndarray] = None
+) -> list[np.ndarray]:
+    """Candidate points that cost nothing to try (#2436): zero, the lower bounds and
+    the upper bounds, each clipped to the box ``[lb, ub]``.
+
+    This is the point set of SCIP's ``trivial`` heuristic without its lock points
+    (:cite:t:`Achterberg2007`): on the 43 integer instances of #2436 where discopt found
+    no point in 30 s, ``trivial`` was SCIP's first finder on 4 (``autocorr_bern*``), all
+    with the zero point, and the zero/lower/upper probe on all 43 passed only those 4.
+
+    Per coordinate: zero is clipped to the box; an infinite lower (upper) bound falls
+    back to the finite other bound, else zero, as SCIP does. Integer coordinates are
+    rounded into ``[ceil(lb), floor(ub)]``. Duplicates are dropped, so a nonnegative box
+    yields zero and the lower-bound point once. These are only CANDIDATES: every caller
+    verifies a point against the model before it may become an incumbent.
+    """
+    lb = np.asarray(lb, dtype=np.float64).ravel()
+    ub = np.asarray(ub, dtype=np.float64).ravel()
+    fin_lb = np.isfinite(lb) & (lb > -1e20)
+    fin_ub = np.isfinite(ub) & (ub < 1e20)
+    zero = np.zeros_like(lb)
+    lo = np.where(fin_lb, lb, np.where(fin_ub, ub, 0.0))
+    hi = np.where(fin_ub, ub, np.where(fin_lb, lb, 0.0))
+    out: list[np.ndarray] = []
+    for p in (zero, lo, hi):
+        x = np.where(fin_lb, np.maximum(p, lb), p)
+        x = np.where(fin_ub, np.minimum(x, ub), x)
+        if int_mask is not None and int_mask.shape == x.shape and int_mask.any():
+            xi = np.round(x[int_mask])
+            ilo = np.where(fin_lb[int_mask], np.ceil(lb[int_mask] - 1e-9), -np.inf)
+            ihi = np.where(fin_ub[int_mask], np.floor(ub[int_mask] + 1e-9), np.inf)
+            x[int_mask] = np.minimum(np.maximum(xi, ilo), ihi)
+        if not any(np.array_equal(x, q) for q in out):
+            out.append(x)
+    return out
+
+
 @_stops_at_solve_deadline
 def feasibility_pump(
     model: Model,
