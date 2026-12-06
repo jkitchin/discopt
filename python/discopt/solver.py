@@ -12574,6 +12574,46 @@ def _convex_route_progress_guard_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_GUARD", "1") != "0"
 
 
+def _convex_route_single_tree_trend_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND``: the #1066 guard judges the
+    ``lp_nlp_bb`` route by its DUAL BOUND alone, not by the 25% gap-shrink rule (#2432).
+
+    **Why.** The trend rule requires the relative gap to shrink by
+    :data:`_CONVEX_ROUTE_MIN_GAP_IMPROVEMENT` across the trailing window. A single
+    tree that is still proving bound on a weak big-M relaxation moves its gap slowly
+    (the gap's denominator is the incumbent, and the bound climbs a few percent per
+    window), so the rule handed such routes to the NLP-BB fallback at the
+    checkpoint, and on that class the fallback contributed nothing: no incumbent in
+    either arm of the #2432 review, and a lower bound on every row
+    (``performance-plan.md`` section 124.5).
+
+    **What.** With this on and the #2013 bound-stall test on, an ``lp_nlp_bb`` guard
+    that has passed its checkpoint, its two-observation test and the fallback
+    reserve returns the #2013 verdict instead: it keeps the budget while the dual
+    bound moved by more than :data:`_CONVEX_ROUTE_BOUND_STALL_FRACTION` of the
+    absolute gap in the trailing window, and hands over when it did not. The
+    reserve still leaves the fallback its share, which is what keeps
+    ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
+    untouched: the measurement is on the single-tree route only.
+
+    **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
+    interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
+    corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
+    relative; certified 68 -> 69 (``squfl015-060``), none lost; no point lost and no
+    incumbent worse; bound tighter on 24 rows, looser on 3 (two on the native spatial
+    route, which this flag never reaches, and ``tls6``, which has no incumbent).
+    ``=0`` restores the 25% gap rule. Read per call. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _convex_route_bound_stall_enabled() -> bool:
     """Does the #1066 guard also require the DUAL BOUND to move (#2013)?
 
@@ -12721,6 +12761,7 @@ class _RouteProgressGuard:
         min_improvement: Optional[float] = None,
         window_fraction: Optional[float] = None,
         decision_point_eligible: bool = True,
+        single_tree_trend: bool = False,
     ) -> None:
         self.time_limit = float(time_limit)
         limit = self.time_limit
@@ -12773,6 +12814,9 @@ class _RouteProgressGuard:
         #: ``(elapsed, dual_bound, primal_bound)`` alongside ``history`` (#2013).
         self.bound_history: list[tuple[float, float, float]] = []
         self.bound_stall = _convex_route_bound_stall_enabled()
+        #: #2432: judge by the dual bound alone (``lp_nlp_bb`` only; see
+        #: `_convex_route_single_tree_trend_enabled`). Inert without ``bound_stall``.
+        self.single_tree_trend = bool(single_tree_trend)
         self.fallback_reserve = (
             limit * _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION
             if _convex_route_fallback_reserve_enabled()
@@ -12850,6 +12894,10 @@ class _RouteProgressGuard:
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
             return True, f"no gap observation inside the trailing {self.window:.1f}s window"
+        if self.single_tree_trend and self.bound_stall:
+            # #2432: a single tree still proving bound keeps the budget whatever
+            # the gap's percentage trend; one whose bound stalled hands over.
+            return self._bound_stall_verdict(cutoff)
         reference = max(earlier)
         if latest_gap <= (1.0 - self.min_improvement) * reference:
             if self.bound_stall:
@@ -12898,7 +12946,11 @@ def _route_progress_guard_options(
     if mip_nlp_options is not None and mip_nlp_options.get("termination_hook") is not None:
         return mip_nlp_options, None
     # #1143 applies to the OA route only -- see `_RouteProgressGuard.decision_point`.
-    guard = _RouteProgressGuard(time_limit, decision_point_eligible=(method_key == "oa"))
+    guard = _RouteProgressGuard(
+        time_limit,
+        decision_point_eligible=(method_key == "oa"),
+        single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+    )
     options = dict(mip_nlp_options or {})
     options["termination_hook"] = guard
     if method_key == "lp_nlp_bb":
