@@ -3,7 +3,7 @@ native kernel's first seed source on a model with too many free integers to enum
 
 Measured alone at 30 s on #2436's 16 crudeoil / nuclear14 / waterno2 / chp instances:
 9 verified points, against 2 for ``primal_heuristics.feasibility_pump`` (performance
-plan section 124).
+plan section 125).
 """
 
 from __future__ import annotations

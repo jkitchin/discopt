@@ -15,7 +15,7 @@ Measured on #2436's 16 ``crudeoil_*`` / ``nuclear14*`` / ``waterno2_*`` /
 point on 9, :func:`~discopt._relax.primal_heuristics.feasibility_pump` (round, perturb
 at random, fix and solve, with no projection) on 2, and an NLP-projection pump on 3:
 on the six ``crudeoil_lee*`` one NLP relaxation solve alone takes over 10 s, while one
-projection LP here takes ~20 ms. ``docs/dev/performance-plan.md`` section 124.
+projection LP here takes ~20 ms. ``docs/dev/performance-plan.md`` section 125.
 
 Only the projection uses the relaxation. Every point this module yields is a sub-NLP
 solution of the ORIGINAL model with its integers fixed, and it is still only a
@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 _FLIPS = (10, 30)
 #: Fix and solve once the projection is within this L1 distance of a rounding that
 #: has not been tried. ``1e-6`` (integral projections only) found 8 of the 16
-#: instances, ``1.0`` found 9 (#2436, section 124).
+#: instances, ``1.0`` found 9 (#2436, section 125).
 _SUBNLP_DISTANCE = 1.0
 #: Per sub-NLP wall cap (seconds), a role-2 budget (``solver._role2_budget``).
 _SUBNLP_MAX_S = 5.0
