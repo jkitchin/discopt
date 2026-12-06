@@ -2398,9 +2398,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
     kernel reported an incumbent that ``warm_start.check_feasibility`` rejects at its
     default ``tol=1e-4``. Each lifted row's residual also composes through the aux
     definitions into the source row, so a point can sit inside tolerance on every
-    lifted row and outside it on the source. The returned objective stays the lift's
-    (the kernel's own objective, in the same units), so callers that compare it with
-    the kernel's value are unchanged.
+    lifted row and outside it on the source. The returned objective is the lift's (the
+    kernel's own objective, in the same units), or the source's at the same point when
+    that is worse in the objective's sense (#2430): the solve publishes the source
+    value, so a seed or incumbent below it lets the kernel close a gap the published
+    pair does not.
 
     Soundness (#764 Task 1): this gates whether a value may seed the native kernel's
     incumbent cutoff. An unverified seed would poison every downstream certificate.
@@ -2422,10 +2424,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
             "native verification declined (seed, priced point or final incumbent): %s", res.reason
         )
         return False, None
+    obj = res.objective
     if source is not None:
         src_model, src_nvars = source
         x_src = np.asarray(x_flat, dtype=np.float64)[: int(src_nvars)]
-        src_res = verify_point(src_model, x_src)
+        src_res = verify_point(src_model, x_src, with_objective=True)
         if not src_res.ok:
             logger.debug(
                 "native verification declined: point verifies on the factorable lift "
@@ -2433,7 +2436,21 @@ def _native_kernel_verify_point(model, x_flat, source=None):
                 src_res.reason,
             )
             return False, None
-    return True, res.objective
+        # #2430: the lift's objective reads the aux columns, which satisfy their
+        # definitions only to tolerance, so it can sit below the source objective the
+        # solve reports for this same point (measured 1.6e-8 on the #1656 least
+        # squares, where the kernel then closed its gap by 7e-10 against the lift's
+        # value and the published pair missed rel 1e-4). Return the worse of the two
+        # in the objective's sense: both are values of a verified feasible point, so
+        # either is a sound cutoff, and this one is never better than what is
+        # published.
+        if obj is not None and src_res.objective is not None:
+            from discopt.modeling.core import objective_sense_sign
+
+            sg = objective_sense_sign(model)
+            if sg * float(src_res.objective) > sg * float(obj):
+                obj = src_res.objective
+    return True, obj
 
 
 #: Wall-clock cap on the one local re-solve :func:`_native_kernel_repair_point` makes.
@@ -4555,13 +4572,27 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
+    # #2168/#2430: the MAIN call may see a reduced, compacted spec (default OFF).
+    # ``spec`` itself stays the original for the pricer's exact-lift check and every
+    # probe call; the callbacks and the returned point are mapped back by
+    # ``_kernel_presolve_main``.
+    _main_spec = spec
+    _presolve_expand = None
+    if _tuning().kernel_presolve:
+        _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+    # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
+    # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
+    if _tuning().kernel_sign_symmetry:
+        _main_spec = _kernel_sign_symmetry_main(_main_spec)
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
-        res = _rust.solve_spatial_tree_py(**spec, **solve_kwargs)
+        res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
     _native_rust_s += time.perf_counter() - _t_phase
-    res.update(meta)
     if res is None:
         return None  # model outside the covered subset -> Python path
+    if _presolve_expand is not None:
+        res["incumbent_x"] = _presolve_expand(res)
+    res.update(meta)
     native_status = res.get("status")
     # #1153: ``node_limit`` belongs on this list for exactly the reason ``time_limit``
     # does — it is a *budgeted* exit that still carries a feasible incumbent and a
@@ -14689,6 +14720,112 @@ def _kernel_node_lp_slack_retry_enabled() -> bool:
         "no",
         "off",
     )
+
+
+#: #2168/#2430: how often the kernel presolve ran on the main kernel call, and what it
+#: did (CLAUDE.md section 6 probe counter; the per-reduction counts are
+#: ``discopt._relax.spatial_presolve.PRESOLVE_STATS``).
+KERNEL_PRESOLVE_STATS: "collections.Counter[str]" = collections.Counter()
+
+
+def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
+    """``(main_spec, expand_result)`` for the main kernel call under ``kernel_presolve``.
+
+    Runs :func:`~discopt._relax.spatial_presolve.presolve_spec` (#2168, reopened by
+    #2430 with column compaction). When it declines, returns ``(spec, None)`` and
+    leaves ``solve_kwargs`` alone. Otherwise the ``incumbent_value`` and
+    ``primal_hook`` callbacks in ``solve_kwargs`` are rewrapped IN PLACE to see
+    original-space points, and ``expand_result(res)`` maps the kernel's
+    ``incumbent_x`` back: a kernel LP point is expanded, a point the primal hook
+    produced (already a model point) is returned as it is. The two are told apart by
+    the incumbent VALUE: the kernel adopts a hook point together with the internal
+    objective the hook returned for it (``spatial_tree.rs``, ``incumbent = Some(v);
+    incumbent_x = xp``), so a result whose incumbent equals a value the hook returned
+    AND the kernel adopted (the same strict-improvement test, mirrored here) carries
+    that hook's point. The kernel stores a hook point without reading it, so
+    its original-space length does not matter there.
+
+    The presolve keeps every column with a nonzero objective coefficient, so the
+    kernel's internal objective, the incumbent values and ``initial_incumbent`` keep
+    their meaning unchanged.
+    """
+    from discopt._relax.spatial_presolve import presolve_spec
+
+    KERNEL_PRESOLVE_STATS["calls"] += 1
+    out = presolve_spec(spec)
+    if out is None:
+        KERNEL_PRESOLVE_STATS["declined"] += 1
+        return spec, None
+    reduced, expand, info = out
+    KERNEL_PRESOLVE_STATS["applied"] += 1
+    KERNEL_PRESOLVE_STATS["eliminated"] += int(info["n_eliminated"])
+    KERNEL_PRESOLVE_STATS["fixed"] += int(info["n_fixed"])
+    KERNEL_PRESOLVE_STATS["removed"] += int(info["n_removed"])
+    logger.info(
+        "kernel presolve: columns %d -> %d, fixed rows %d -> %d (%d fixed, %d aggregated)",
+        info["n_cols_before"],
+        info["n_cols_after"],
+        info["n_rows_before"],
+        info["n_rows_after"],
+        info["n_fixed"],
+        info["n_eliminated"],
+    )
+    hook_values: set[float] = set()
+
+    price = solve_kwargs.get("incumbent_value")
+    if price is not None:
+
+        def _price(x, lp_obj):
+            return price(expand(x), lp_obj)
+
+        solve_kwargs["incumbent_value"] = _timing.as_interpreted(_price)
+    hook = solve_kwargs.get("primal_hook")
+    if hook is not None:
+
+        def _hook(x, incumbent):
+            got = hook(expand(x), incumbent)
+            # Record only a value the kernel will adopt: its rule is ``v`` finite and
+            # ``v < incumbent - 1e-12`` (``spatial_tree.rs``, the primal-hook block).
+            # A value it rejects could equal a later LP incumbent's bit for bit, which
+            # would then pass through unexpanded. Adopted values strictly decrease, so
+            # every recorded value names exactly one incumbent.
+            if got is not None:
+                v = float(got[0])
+                if np.isfinite(v) and (incumbent is None or v < float(incumbent) - 1e-12):
+                    hook_values.add(v)
+            return got
+
+        solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+
+    def _expand_result(res):
+        x = res.get("incumbent_x")
+        if x is None:
+            return x
+        arr = np.asarray(x, dtype=np.float64)
+        inc = res.get("incumbent")
+        if arr.size == 0 or (inc is not None and float(inc) in hook_values):
+            return x
+        return expand(arr)
+
+    return reduced, _expand_result
+
+
+def _kernel_sign_symmetry_main(spec: dict) -> dict:
+    """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
+    with ``global_lo = 0`` on one private column of every verified sign-flip
+    generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
+    in the restricted half space, so nothing maps back; see that module for why the
+    optimal value is unchanged."""
+    from discopt._relax.spatial_symmetry import break_sign_symmetries
+
+    out, info = break_sign_symmetries(spec)
+    if info["generators"]:
+        logger.info(
+            "kernel sign symmetry: %d verified generator(s), private columns %s",
+            len(info["generators"]),
+            [f for f, _ in info["generators"]],
+        )
+    return out
 
 
 def _kernel_dual_proof_enabled() -> bool:

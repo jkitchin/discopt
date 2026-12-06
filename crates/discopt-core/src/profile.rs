@@ -646,6 +646,10 @@ counters!(
     // the cold solve's bound improved.
     NodeLpDualRetry,
     NodeLpDualRetryImproved,
+    // #2430: spatial-kernel node LPs whose Neumaier-Shcherbina bound abstained on an
+    // open column and was recovered from the open-column dual repair
+    // (`DISCOPT_KERNEL_NS_REPAIR`).
+    NodeLpNsRepair,
     // Degeneracy-stall detection in the warm dual loop (#1013). `DualStallTrips`
     // above fires only when the F2 *cap* is reached, so an LP that grinds below
     // the cap reads 0 there while 43% of its pivots take a zero-length step —

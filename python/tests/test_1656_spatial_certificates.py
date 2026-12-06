@@ -41,14 +41,23 @@ def _lsq():
     return m
 
 
+@pytest.mark.parametrize("presolve", ["1", "0"])
 @pytest.mark.parametrize("scale_free", ["1", "0"])
-def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free):
+def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, presolve):
     # #1619 D-11: under the (opt-in) scale-free branching rule the kernel closes
     # this gap in 1153 nodes without ever accepting a McCormick-tight LP
     # point as its incumbent, so there is no ``c'x`` to price. The pricing
     # witness (32 calls, all raised, 3495 nodes) lives on the legacy rule, which
     # ``=0`` keeps; both arms must certify the published pair.
+    #
+    # #2430: with the kernel presolve (default ON) the legacy rule reaches the same
+    # certificate without accepting an LP point, so the pricing witness is asserted
+    # with it pinned off. With it on, this pair was first lost by 7e-10 to a seed
+    # priced on the lift's aux columns (1.6e-8 below the published objective);
+    # `_native_kernel_verify_point` now returns the worse of the lift's and the
+    # source's objective, and the certificate is asserted in every arm.
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", scale_free)
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", presolve)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _lsq().solve(time_limit=60)
@@ -66,7 +75,7 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free):
     # this model at least one lifted ``c'x`` was optimistic.
     stats = r.solver_stats or {}
     assert "tree/incumbent_value_calls" in stats  # the callback was installed
-    if scale_free == "0":
+    if scale_free == "0" and presolve == "0":
         assert stats["tree/incumbent_value_calls"] >= 1
         assert stats["tree/incumbent_value_raised"] >= 1
 
