@@ -3179,7 +3179,10 @@ def _native_kernel_seed_candidates(
         if _current_tuning().heuristic_runs("undercover"):
             from discopt._relax.undercover import undercover_candidates
 
-            _uc_budget = max(1e-3, min(3.0, deadline - time.perf_counter()))
+            # A role-2 slice (#912/#1187): under ``deterministic`` the 3 s carve is
+            # dropped for the role-1 time left, so the sub-MIP's node cap and the
+            # FBBT iteration cap decide the work, not machine speed.
+            _uc_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
             if source is not None:
                 _src_model, _src_n = source
                 _uc = undercover_candidates(

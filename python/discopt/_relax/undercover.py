@@ -357,9 +357,9 @@ class _BoxPropagator:
 
     def _run(self, deadline: Optional[float]) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """FBBT from the repr's box; ``None`` when it proves the box empty."""
-        ms = None
-        if deadline is not None:
-            ms = int(max(1.0, (deadline - time.perf_counter()) * 1000.0))
+        from discopt.solvers._root_presolve import fbbt_budget_ms
+
+        ms = fbbt_budget_ms(deadline)
         self.calls += 1
         fl, fu = self.rep.fbbt(max_iter=20, tol=1e-9, time_limit_ms=ms)
         tl = np.asarray(fl, dtype=np.float64).ravel()
