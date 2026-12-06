@@ -6544,10 +6544,15 @@ def _lp_nlp_bb_claim_bound_enabled() -> bool:
     records an OA bound above a certified optimum on ``cvxnonsep_nsig30r``, so its
     uncertified bound is not claimable without its own study.
 
-    Default OFF until its CLAUDE.md section 5 panel; read per call. Audit row in
+    **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
+    interleaved): #2432's 27 and the in-repo corpus, 585 checks, 0 problems, 0 of 164
+    bounds above a ``.solu`` optimum at 1e-6 relative, no point or certificate changed.
+    ON raised the reported bound on ``fo9`` (-1.9e-12 -> 6.672), ``tls7``
+    (0.81 -> 1.00) and ``pedigree_ex485`` (-22,863 -> -22,502) at identical node
+    counts. ``=0`` restores the unclaimed bound. Read per call. Audit row in
     ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_LP_NLP_BB_CLAIM_BOUND", "0").strip().lower() not in (
+    return os.environ.get("DISCOPT_LP_NLP_BB_CLAIM_BOUND", "1").strip().lower() not in (
         "0",
         "",
         "false",

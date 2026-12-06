@@ -8,10 +8,10 @@ that side claims it, so a hand-over to the NLP-BB fallback discarded the master'
 bound for the fallback's weaker one: ``fo9`` at 30 s had route bound 6.672 and
 reported -1.9e-12.
 
-``DISCOPT_LP_NLP_BB_CLAIM_BOUND`` makes the route claim the bound exactly when its
-trace calls it ``global``. The same change stops a *heuristic* no-good cut (an
-assignment excluded because its fixed NLP failed, not because it was proven
-infeasible) from leaving the bound labelled ``global`` and certifying a gap.
+``DISCOPT_LP_NLP_BB_CLAIM_BOUND`` (default ON, ``=0`` opts out) makes the route claim
+the bound exactly when its trace calls it ``global``. The same change stops a
+*heuristic* no-good cut (an assignment excluded because its fixed NLP failed, not
+because it was proven infeasible) from leaving the bound labelled ``global`` and certifying a gap.
 
 Every test asserts the path it is about actually ran (CLAUDE.md §6).
 """
@@ -71,9 +71,11 @@ def _route_stopped_early(monkeypatch, flag: str):
 
 
 @pytest.mark.smoke
-def test_flag_reads_per_call_with_an_opt_out(monkeypatch):
+def test_flag_defaults_on_and_reads_per_call_with_an_opt_out(monkeypatch):
     from discopt.solvers.oa import _lp_nlp_bb_claim_bound_enabled
 
+    monkeypatch.delenv(FLAG, raising=False)
+    assert _lp_nlp_bb_claim_bound_enabled() is True
     monkeypatch.setenv(FLAG, "0")
     assert _lp_nlp_bb_claim_bound_enabled() is False
     monkeypatch.setenv(FLAG, "1")
