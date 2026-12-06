@@ -5,7 +5,7 @@
 :PROPERTIES:
 :ARTICLE_TYPE: method
 :SOURCE_KEYS: fischetti-lodi-2003 danna2005rins berthold-rens-2014 ghosh2007dins rothberg-crossover-2007 fischetti-monaci-proximity-2014 chmiela-learn-schedule-2021
-:STATUS: active
+:STATUS: reviewed
 :CREATED: 2026-04-21
 :UPDATED: 2026-04-21
 :END:
@@ -135,6 +135,10 @@ update and an arm choice per call. For discopt, implementing ALNS requires
 only (1) a common interface for LNS arms (each a Python function
 =(model, incumbent, budget) -> Optional[Solution]=) and (2) a bandit
 controller that updates arm weights from solve outcomes.
+
+How these neighbourhoods behave on MINLP (SCIP copies nonlinear
+constraints into the LNS sub-SCIP, so each sub-problem is a smaller
+MINLP) is covered in [[file:minlp-primal-heuristics.org][MINLP primal heuristics]].
 
 ** Port-Order Recommendation
 

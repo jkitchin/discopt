@@ -5,7 +5,7 @@
 :PROPERTIES:
 :ARTICLE_TYPE: method
 :SOURCE_KEYS: fischetti-matheuristics-2016 codato-fischetti-2006 helber-sahling-2010 angelelli-mansini-speranza-2010 pochet-wolsey-2006 ortools-cpsat-2024
-:STATUS: active
+:STATUS: reviewed
 :CREATED: 2026-04-21
 :UPDATED: 2026-04-21
 :END:
@@ -143,6 +143,9 @@ over the residual. For discopt, the combination of matheuristics with the
 JAX DAG is particularly powerful: the matheuristic's sub-problem
 formulation can be generated symbolically from the parent DAG, ensuring
 consistency between the heuristic and the exact solver.
+
+A full survey of MINLP heuristics, with SCIP and Couenne source
+locations and discopt's status, is in [[file:minlp-primal-heuristics.org][MINLP primal heuristics]].
 
 ** Port-Order Recommendation
 
