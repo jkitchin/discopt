@@ -4439,6 +4439,48 @@ The escalation is not exposed to it in any measurement here — the strong arm i
 entered only after a node-capped probe has already returned, and no panel row hit
 it — but the loop should honour the deadline regardless of who calls it.
 
+### 23.7 The hard-master witness is gone (2026-12-06)
+
+`test_hard_master_is_closed_only_because_of_the_escalation` asserted that the legacy
+budget cannot close `rsyn0830m_master0` in 20 s. It now does: 822 nodes / 0.56 s,
+inside the probe's 5,000-node cap, so the escalation never runs on it (both
+`DISCOPT_MILP_CUT_BUDGET` values give the same 822 nodes). Measured on 1246e14 (#2434's
+branch), identical with `DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0`, so the change
+predates #2433. The test now pins the current answer (one driver call, legacy
+profile, the opt-out agreeing) as `test_former_hard_master_is_closed_by_the_probe_alone`.
+
+Every in-repo master, 500k-node cap, 30 s, legacy (`=0`) vs escalation (`=1`):
+
+| master | `=0` | `=1` |
+|---|---|---|
+| `rsyn0830m_master0` | optimal, 822 nodes | optimal, 822 nodes |
+| `tls2_master0` | optimal, 10 | optimal, 10 |
+| `fac2_master0` | optimal, 16 | optimal, 16 |
+| `m6_final_master_2115` | optimal, 2,108 | optimal, 2,108 |
+| `portfol_roundlot_master13` | optimal, 1 | optimal, 1 |
+| `portfol_roundlot_oa_master_2433` | optimal, 6,821 / 0.25 s | optimal, 11,820 / 0.51 s |
+| market split m=3, 3 seeds | infeasible, 4,093 / 6,049 / 6,756 | infeasible, 4,093 / 10,523 / 11,900 |
+| market split m=4, 3 seeds | open at 20 s | open at 20 s |
+
+No in-repo instance now needs the escalation, and where it fires (probe over the cap)
+it costs the probe's nodes again. That is a question for the escalation's default,
+which needs the §23.5 whole-solve panel re-run, not a fixture replay; it is not
+decided here.
+
+**Correction, same day: a whole-solve master still needs it.** The table above covers
+the stored fixtures only. Wrapping `solve_milp` in whole OA solves of the 59 in-repo
+OA-route instances (`solver="mip-nlp", mip_nlp_method="oa"`, 30 s each, #2434's branch)
+met 1,221 masters. Two escalated, both on `portfol_roundlot`, and the escalation won on
+both: call 20 closes in 11,619 nodes / 0.84 s against 29,278 / 2.0 s at the legacy
+budget, and call 18 in 5,000 against 7,959. Node counts are deterministic (identical at
+`RAYON_NUM_THREADS=1` and 4). Call 20 is now the fixture
+`oa_masters/portfol_roundlot_master20_1066.npz`, and
+`test_hard_master_is_closed_only_because_of_the_escalation` pins the win on it under a
+20,000-node cap. So "no in-repo instance needs the escalation" is retracted: no stored
+fixture needs it, but the class it was built for still occurs, rarely (2 of 1,221
+masters on this panel), and on that class it roughly halves the master's nodes. On the
+#2433 master (`portfol_roundlot_oa_master_2433`) it costs nodes instead, as tabulated.
+
 ## 24. #1066 root cuts: the stage's time budget never covered the stage (2026-08-29)
 
 §23's probe-then-escalate fixed the OA *master*. It did not close `rsyn0830m`
@@ -17118,6 +17160,83 @@ admits the model through `POLE_COST`, searches to the time limit: 27 s and 51,44
 nodes, with no bound. The test caps the solve at `max_nodes=200`, which hides this.
 The open question for this class is a kernel exit when no node has produced a bound
 after a fixed amount of work, as the Python tree in effect does. Not attempted here.
+
+### 123.13 The unseeded integer route's budget: one slice for probe and trial; the seed held to its cap (#2431, 2026-12-05)
+
+**Measured first (c16b234, 30 s, single thread, 3 jobs).** On #2431's 49 MINLPLib
+instances, 48 hand an unseeded integer model from the native kernel to the Python tree,
+at a median 25.3 s of 30, and none of the 48 then finds a point (1/49 has a point:
+`oil`, whose seed finds it). A per-phase timeline on six of them showed three losses,
+not the one the issue named:
+- the capped trial took half of what the seed left, which had taken half itself
+  (`kport40`: 13.0 s of trial after a 1.4 s seed);
+- the root probe was capped only by the setup deadline (`autocorr_bern35-26`: 18.5 s);
+- the seed overran its own cap (`autocorr_bern35-18`: 16.6 s from 13.5 s against a
+  12 s cap; `transswitch0039r` 16.1 s). Profiled: 2228 `linprog` range solves (13 s)
+  from `subnlp`'s node-FBBT refutation (`_implied_box` ->
+  `BilinearProductEqualityRule`'s LP sign test), bounded only by the solve's deadline.
+
+**Shipped.** `_try_native_spatial_kernel` fixes one slice, half of what is left when the
+route starts. The root probe and the trial run inside it, and a trial with nothing left
+is skipped (`KERNEL_SEED_GATE_STATS["trial_skipped"]`). The seed keeps its #2421 cap. Its
+`subnlp` calls pass `bound_refutation=True`, so their `time_budget` bounds the FBBT pass
+too. That pass, `_apply_nonlinear_tightening_with_status`, now takes the earlier of the
+solve's deadline and the caller's. A stopped pass is a valid prefix, so the box is only
+looser.
+
+**Two variants falsified on the way.**
+- *The seed inside the shared slice too* (the issue's option A as written). `oil` lost
+  its point in 2/2 runs: its seed finds the point 7.5 s in, after the slice closes.
+- *`time_budget` bounding every `subnlp` caller's refutation.* First variant: the
+  refutation and the NLP shared the one budget. `oil` again lost its point in 2/2 runs:
+  the seed's sub-NLPs all failed on what the refutation left. Second variant: the NLP
+  keeps its whole budget. Then `tspn10` (Python tree, gate untouched) grew from 505-537
+  nodes (3 base runs) to 631 (3/3 runs), and its wall from 21.6-24.5 s to 26.3-27.6 s.
+  Scoped to the seed's calls instead: `tspn10` read 529 and 537 against base 537 and
+  537.
+
+**After (same 49, 30 s).** 6/49 find a point (base 1/49): `autocorr_bern35-18`,
+`autocorr_bern50-13`, `blend480`, `crossdock_15x7`, `oil` and `qapw`. A second run of
+the final code found 7, adding `autocorr_bern35-26`. The median hand-off is 20.2 s
+(46 hand off), and 27 of them skip the trial. All objectives are on the right side of
+`minlplib.solu` (`blend480` maximizes). On #2431's kernel-off list,
+`p_ball_30b_5p_2d_h` still finds none. `autocorr_bern35-18` and `autocorr_bern50-13`
+now get their point from the seed, which no longer overruns. Most of the 49 still
+spend 3-19 s before the route starts (`spec` build and Python presolve). That cost is
+outside this change.
+
+**Corpus panel (76 instances: the 74 in-repo `.nl`, `batch_nc`, `batch0812_nc` and
+`casctanks`; base and fix interleaved, 30 s).**
+- 0 soundness issues in 240 checks against `minlplib.solu`.
+- Certified 62 in each arm; none gained or lost; no objective drift on an `optimal`.
+- Total wall 566.6 s base, 563.6 s fix.
+- `batch_nc` and `batch0812_nc`, where the trial certifies, are unchanged: same
+  objective and node count, 2.7 s and 7.0 s.
+
+Node counts moved on `cvxnonsep_{n,p}sig30`, `heatexch_gen1`, `wallfix` and `tspn08`.
+These moves are inside a base-vs-base spread measured the same way (for example
+`cvxnonsep_nsig30` base 2287-3241 nodes, `wallfix` base 207-363). The only one
+systematic before the scoping above was `tspn10`.
+
+**`_LinearRows` on the Rust simplex (#2431, same PR).** The profile above put 13 s of
+`transswitch0039r`'s seed in 2228 `scipy.optimize.linprog` calls from
+`poles._LinearRows.range`, about 6.9 ms each against 1.5 ms on discopt's own simplex
+(`lp_simplex.solve_lp`). `range` and `safe_range` now run on the Rust simplex. A model
+with no linear rows uses the closed-form interval sum and solves no LP. A box with a
+bound past the LP layer's 1e20 sentinel returns no claim without solving, as scipy's
+HiGHS did. The first version without that check made the Rust simplex exit `ERROR` on
+388 of 448 such LPs on `wallfix` and halved its node rate. Bound-neutral panel
+(`deterministic=True`, 60 s, 76 instances, `fb77993` vs `556d9ff`):
+- 71/76 identical, and 60/60 certified in both arms.
+- `casctanks` and `heatexch_gen2` (time-limited) differ in objective only because more
+  range calls fit in 60 s. An in-run comparison with the old scipy computation showed
+  0 differences over 3490 and 2246 calls.
+- The `tspn08/10/12` node drift is base-vs-base nondeterminism. These instances make 0
+  `_LinearRows` calls.
+
+Remaining `linprog` sites: the two in `_relax/mccormick_subgradient.py`, which are off
+this path. A tighter `safe_range` on a non-optimal LP (fall through to the `y = 0` box
+bound instead of no claim) is bound-changing and was left out.
 
 ## 124. #2432: no incumbent on 27 MINLPLib instances; the in-house LP/NLP-BB master never reaches an integral node; a master-point primal phase (2026-12-05)
 

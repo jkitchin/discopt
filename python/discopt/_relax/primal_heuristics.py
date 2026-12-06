@@ -741,12 +741,15 @@ def _pump_repair_enabled() -> bool:
     )
 
 
-def _implied_box(evaluator) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+def _implied_box(
+    evaluator, deadline: Optional[float] = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
     """``(lb, ub, t_lb, t_ub, infeasible)``: the evaluator's box and its node-FBBT box.
 
     The tightening is :func:`discopt.solver._tighten_node_bounds_with_status`, the
     pass every B&B node box goes through, and ``infeasible`` is the proof B&B
-    prunes a node on.
+    prunes a node on. ``deadline`` (absolute ``perf_counter``) bounds its nonlinear
+    pass on top of the solve's own (#2431); a pass stopped early is a looser box.
     """
     from discopt.solver import _tighten_node_bounds_with_status
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
@@ -755,7 +758,9 @@ def _implied_box(evaluator) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     lb = np.asarray(lb, dtype=np.float64)
     ub = np.asarray(ub, dtype=np.float64)
     cl, cu = _infer_constraint_bounds(evaluator)
-    t_lb, t_ub, infeasible = _tighten_node_bounds_with_status(evaluator, lb, ub, list(cl), list(cu))
+    t_lb, t_ub, infeasible = _tighten_node_bounds_with_status(
+        evaluator, lb, ub, list(cl), list(cu), deadline=deadline
+    )
     return lb, ub, t_lb, t_ub, bool(infeasible)
 
 
@@ -1739,6 +1744,7 @@ def subnlp(
     evaluator: Optional[NLPEvaluator] = None,
     time_budget: Optional[float] = None,
     outcome: Optional[dict] = None,
+    bound_refutation: bool = False,
 ) -> Optional[tuple[np.ndarray, float]]:
     """SubNLP-style primal heuristic: fix integers, re-solve continuous NLP.
 
@@ -1772,6 +1778,13 @@ def subnlp(
             to admit no point (a proof over the fixed box, independent of the
             start), and ``"nlp_status"`` to the backend's :class:`SolveStatus`
             when an NLP was solved (``"nlp_raised"`` when it raised).
+        bound_refutation: When true (and ``time_budget`` is set), ``time_budget``
+            also bounds the node-FBBT refutation's nonlinear pass, which otherwise
+            runs to the solve's deadline (#2431). The native kernel's seed sets it:
+            there that pass alone ran 13 s inside a 3 s budget (autocorr_bern35-18
+            at ``time_limit=30``) and carried the seed 4.6 s past its own cap. It is
+            not the default because, measured on tspn10 at ``time_limit=30``, the
+            Python tree's sub-NLPs then grew its tree from 505-537 nodes to 631.
 
     Returns:
         ``(x, obj)`` if the heuristic produced a usable integer- and
@@ -1789,6 +1802,11 @@ def subnlp(
     lb_orig, ub_orig = _get_variable_bounds(model)
 
     x0 = _subnlp_start(x_relax, int_mask, lb_orig, ub_orig)
+    _budget_deadline = (
+        _now() + float(time_budget)
+        if bound_refutation and time_budget is not None and time_budget > 0.0
+        else None
+    )
     if outcome is None:
         outcome = {}
 
@@ -1827,7 +1845,13 @@ def subnlp(
         # the root.
         implied = None
         if np.any(int_mask) and evaluator.n_constraints > 0:
-            implied = _implied_box(evaluator)
+            # #2431: ``bound_refutation`` puts this pass inside ``time_budget`` too;
+            # every other call is the legacy one.
+            implied = (
+                _implied_box(evaluator)
+                if _budget_deadline is None
+                else _implied_box(evaluator, deadline=_budget_deadline)
+            )
             if implied[4]:
                 outcome["refuted"] = "fbbt"
                 return None
@@ -1846,6 +1870,9 @@ def subnlp(
 
         opts = _heuristic_nlp_options(nlp_options)
         if time_budget is not None and time_budget > 0.0:
+            # #2431: the whole budget even after a bounded refutation above, not
+            # what it left (measured on oil at ``time_limit=30``: the native seed's
+            # sub-NLPs then all failed, and the seed lost the point it finds).
             opts.setdefault("max_wall_time", float(time_budget))
 
         try:

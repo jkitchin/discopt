@@ -471,6 +471,9 @@ class UniformRelaxation:
     # McCormick product that held a slot for a row dropped over an open factor bound.
     blf_held_rows: dict = dataclasses.field(default_factory=dict)
     blf_emit_rows: dict = dataclasses.field(default_factory=dict)
+    # #2423: ``w -> (r0..r3)``, the 4 ``_emit_1d`` rows of a multi-column square
+    # recorded in ``linform_square_specs`` (``DISCOPT_KERNEL_SQUARE_ROWS``).
+    square_emit_rows: dict = dataclasses.field(default_factory=dict)
     # #2421: under ``record_lift_cols`` (with ``skip_convex_lift``), the columns of
     # every node the default build lifts to an exact convex/concave OA aux. The
     # native kernel relaxes such a node by its atoms instead (looser): the producer
@@ -516,6 +519,11 @@ class UniformRelaxation:
     # all 4 rows on a base fixed to a point. Only a
     # ``keep_tangent_shape=True`` build records any.
     tangent_placeholder_rows: list = dataclasses.field(default_factory=list)
+    # #2423: ``{w: (r0, r1, r2, r3)}`` -- the 4 slots ``_emit_1d`` held for ``w``
+    # over a FIXED base (``keep_tangent_shape``). A column pinned by a model
+    # equality is fixed on the producer's probe box too, so the producer needs to
+    # know whose slots they are.
+    fixed_base_slots: dict = dataclasses.field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -1207,6 +1215,7 @@ class _Builder:
         # ``keep_pole_shape``: a McCormick product's rows when one was held.
         self.blf_held_rows: dict[int, tuple[int, ...]] = {}
         self.blf_emit_rows: dict[int, tuple[int, ...]] = {}
+        self.square_emit_rows: dict[int, tuple[int, ...]] = {}
         # #2421 (see ``UniformRelaxation.abs_kernel_specs``).
         self.abs_kernel_specs: list[tuple[int, int, float, float, int]] = []
         self.linform_square_specs: list[tuple[int, dict, float]] = []
@@ -1256,6 +1265,7 @@ class _Builder:
         # ``DISCOPT_KERNEL_REAL_POW``; the LP is unchanged.
         self.keep_tangent_shape = keep_tangent_shape
         self.tangent_placeholder_rows: list[int] = []
+        self.fixed_base_slots: dict[int, tuple[int, ...]] = {}
         self.aux_expr: dict[int, object] = {}
 
     # -- columns / rows ----------------------------------------------------- #
@@ -2642,7 +2652,7 @@ def _implied_denominator_enabled() -> bool:
     at the root with ``bound_unresolved``. When the base is an affine form whose
     sign the linear rows fix (minlphi: ``x0 - x26 >= 10`` while the box gives
     ``[-69, inf)``), the pole is not in the feasible set. The range is proved by
-    weak duality on HiGHS's duals (``poles._LinearRows.safe_range``), so a solver
+    weak duality on the LP's duals (``poles._LinearRows.safe_range``), so a solver
     tolerance can only loosen it. Read at call time.
 
     **Graduated (default ON, 2026-10-27); ``=0`` opts out.** Census
@@ -2779,8 +2789,11 @@ def _emit_1d(
         # degenerate on every box and an unbounded one leaves the aux open, so
         # neither gets a placeholder (one on the probe box would decline).
         if _finite(lo, hi) and any(c != 0.0 for c in lt.coeffs.values()):
+            _first = len(ctx.rows)
             for _ in range(4):
                 ctx.skip_tangent_row()
+            if len(ctx.rows) == _first + 4:
+                ctx.fixed_base_slots[int(w)] = tuple(range(_first, _first + 4))
         return False
     try:
         # An endpoint on an open domain edge (``atanh(1.0)``) evaluates to inf;
@@ -3853,6 +3866,7 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     fp = _pow_deriv(p)
     n0 = len(ctx.rows)
     tight = _emit_1d(ctx, w, lt, lo, hi, f, fp, curv, pole=p < 0.0 and lo <= 0.0 <= hi)
+    _emitted = tuple(range(n0, n0 + 4)) if len(ctx.rows) == n0 + 4 else None
     if tight or ctx.held_pole_at(n0):
         _record_linform_uni(ctx, w, lt, 0, p, n0)
     # #2421: a non-integer or negative-integer power of an affine single-original
@@ -3903,6 +3917,8 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
             # enclosure the Rust kernel recomputes per box; otherwise its rows
             # would be built over a different ``[lo, hi]`` and not reproduce these.
             ctx.linform_square_specs.append((w, dict(items), float(lt.const)))
+            if _emitted is not None:
+                ctx.square_emit_rows[int(w)] = _emitted
     # #1351: an integer power over a base that is affine in ONE original but NOT the
     # bare ``x_i`` (``(x_i - c)**p``) gets no ``monomial_map`` entry -- that key
     # *means* ``x_i**p`` and ``single_orig_col`` rightly refuses a shifted/scaled
@@ -6197,6 +6213,7 @@ def build_uniform_relaxation(
         linform_uni_kernel_specs=list(ctx.linform_uni_kernel_specs),
         blf_held_rows=dict(ctx.blf_held_rows),
         blf_emit_rows=dict(ctx.blf_emit_rows),
+        square_emit_rows=dict(ctx.square_emit_rows),
         lift_certified_cols=frozenset(ctx.lift_certified_cols),
         norm_specs=dict(ctx.norm_specs),
         linform_square_specs=list(ctx.linform_square_specs),
@@ -6205,6 +6222,7 @@ def build_uniform_relaxation(
         root_box_rows=list(ctx.root_box_rows),
         shape_placeholder_rows=list(ctx.shape_placeholder_rows),
         tangent_placeholder_rows=list(ctx.tangent_placeholder_rows),
+        fixed_base_slots=dict(ctx.fixed_base_slots),
     )
 
 
