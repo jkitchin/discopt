@@ -333,8 +333,6 @@ pub fn solve_spatial_tree_py<'py>(
         // #2430: Devex weights at a warm start by default (`dual::kernel_dse_exact_start`;
         // `DISCOPT_KERNEL_DEVEX_WARM=0` restores the exact start).
         dual_dse_exact_start: discopt_core::lp::simplex::dual::kernel_dse_exact_start(),
-        // #2430: exact norms on the start's infeasible rows (`DISCOPT_KERNEL_DEVEX_SEED`).
-        devex_seed_infeasible: discopt_core::lp::simplex::dual::kernel_devex_seed_default(),
         ..SimplexOptions::default()
     };
 

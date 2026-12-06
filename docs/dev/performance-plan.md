@@ -17587,3 +17587,43 @@ keep ex1233's conditioning without the 715 BTRANs.
 **Section 126/127 follow-up (perturb-first on top of the NS repair).** Sweep 26-34 s,
 medians OFF -> ON: orth_d4m6_pl 0.1256 -> 0.1121, orth_d3m6_pl 0.0638 -> 0.0699.
 Mixed, so `DISCOPT_KERNEL_PERTURB_FIRST` stays OFF.
+
+## 129. #2430: four more node-LP levers on top of section 128, all falsified (2026-12-06)
+
+Measured on the orth_d3m6 (1,500 nodes) and orth_d4m6_pl (3,000 nodes) kernel replays
+after section 128 (Devex warm starts default). This container is slower than the one
+section 128 ran on (orth_d3m6 node-LP 15.7-18.3 s at defaults across runs, against
+12.7 s there), so only same-session, interleaved comparisons below.
+
+**Where the time goes now** (orth_d3m6, profile counters): 4,004 warm dual solves,
+325k dual pivots of which 128k degenerate; 1,781 solves abandon a degenerate run
+(`PERTURB_ARM_RUN` = 64) for the #1013 perturbed restart; 12,042 factorizations; 203
+cold primal solves, 177 of them the #2142 global-rows proof LP (0.31 s in all, no row
+learned; orth_d4m6_pl 0.07 s): not a lever.
+
+1. **Perturbed restart from the stalled basis** instead of the start basis (scratch,
+   reverted): orth_d3m6 dual pivots 154k -> 389k, node-LP 15.7 -> 26.6 s. The stalled
+   vertex is a worse start than the parent's basis.
+2. **Earlier arming** (`DISCOPT_LP_DUAL_STALL_BAIL` 8 / 16, three interleaved reps):
+   orth_d3m6 node-LP 17.2 -> 14.2 / 12.5 s, but orth_d4m6_pl 16.5 -> 26.8 / 25.8 s and
+   its bound at 3,000 nodes 0.1383 -> 0.1325 / 0.1321. Not a class win.
+3. **Perturb-first re-measured** on Devex warm starts: orth_d3m6 17.2 -> 13.6 s;
+   orth_d4m6_pl 15.9 -> 16.4 s. Its dual pivots halve (414k -> 210k) but the saving
+   moves into clean-ups and cold primal solves (phase-1 pivots 7.4k -> 57k, `Numerical`
+   primal verdicts 14 -> 50). Stays OFF.
+4. **Refactorization interval** 48 -> 100 / 200 (two reps): orth_d3m6 17.5 -> 22.1 /
+   18.4 s; orth_d4m6_pl 16.7 -> 12.4 / 18.0 s with its bound at equal nodes 0.1383 ->
+   0.1197 / 0.1322. Chaotic, not monotone.
+5. **`DISCOPT_KERNEL_DEVEX_SEED`**: exact steepest-edge norms on the rows a Devex warm
+   start leaves primal infeasible, to recover section 128's ex1233 conditioning cost.
+   Entry (four runs in parallel): ex1233 at 30 s 132.0k -> 135.3k. **Retracted**: it
+   did not reproduce. Panel (134 instances, 30 s): cert-clean, 114 -> 114, SGM wall
+   0.989, but ex1233 133.0k -> 132.1k, orth_d3m6_pl 0.072 -> 0.063, tspn12 244 -> 236,
+   gear4 3 -> 17,189 nodes. Sweep 24 / 30 / 36 s: ex1233 behind at every point
+   (132,742 / 133,045 / 133,344 -> 131,611 / 132,002 / 132,509), orth_d3m6_pl behind at
+   every point (0.066 / 0.071 / 0.077 -> 0.062 / 0.063 / 0.065), orth_d4m6_pl mixed.
+   **Retired** with its implementation.
+
+What remains is per-pivot cost inside the loop (FTRAN 3.0 s, BTRAN 1.9 s, update
+1.8 s, CHUZR 1.1 s over 325k pivots) and the factorizations (3.0 s); the native
+profile (py-spy) could not attribute allocations reliably, so no claim is made here.

@@ -621,9 +621,6 @@ counters!(
     // open column and was recovered from the open-column dual repair
     // (`DISCOPT_KERNEL_NS_REPAIR`).
     NodeLpNsRepair,
-    // #2430: rows a Devex warm start seeded with exact steepest-edge norms
-    // (`SimplexOptions::devex_seed_infeasible`).
-    DualDevexSeededRows,
     // Degeneracy-stall detection in the warm dual loop (#1013). `DualStallTrips`
     // above fires only when the F2 *cap* is reached, so an LP that grinds below
     // the cap reads 0 there while 43% of its pivots take a zero-length step —
