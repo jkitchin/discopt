@@ -2646,7 +2646,23 @@ residues widen the sides by their range over the box, and a rounded row replaces
 original only when it provably implies it (HiGHS widens by `u_j` times the residue or
 asks the rounding to exceed it). Tests: 119k grid points checked both ways, 857
 equations probed, 3,259 rows scaled, 852 CG rows, 3,163 presolve optima; four mutations
-fail. Not yet ported from the same block: the gcd substitution `x = d z + b` on integer
-equations and scaling a continuous column of an otherwise integral equation into an
-implicit integer; both transform a column mid-presolve and need an affine postsolve op
-and the driver's incumbent map to carry it. Still owed: its §5 panel.
+fail. The rest of the block (the equation column transforms) is
+`DISCOPT_MILP_PRESOLVE_EQ_GCD`, below. Still owed: its §5 panel.
+
+**Equation column transforms** (`DISCOPT_MILP_PRESOLVE_EQ_GCD`, default OFF): the last
+steps of the same `rowPresolve` block. On an equation integral in all but at most one
+column (integral scale `t <= 1e3`): a lone continuous column is scaled into an implied
+integer `x = z / |t a|`, and in an all-integer equation the one column coprime to the
+others' gcd `d` is substituted by `x_1 = d z + b` (`b = a_1^-1 rhs mod d`), or fixed when
+the rounded bounds of `z` meet. New machinery: an affine column transform
+(`Work::transform_col`, HiGHS `transformColumn`) with `PostOp::Affine`, the composed map in
+`Presolved::col_scale` / `col_offset`, and the driver's incumbent map through it.
+Departures: HiGHS then rescales the stored row by `t / d` (exact up to rounding; not
+done), and re-presolves a changed row (here each row once). The driver test found a
+pre-existing hole: `cancel_entry` kept round-off residues (`|v| <= 1e-12`) on
+equalities, which the search's propagation then divides by (`5.6e-17 x_0 = 0` fixed `x_0 =
+0`; 4.0 certified against a true 3.333). Such entries are now dropped from equalities as
+from inequalities, the row widened by the term's reach and marked rewritten. Tests: 5.2M
+grid points both ways, 1,886 transforms, 1,805 fixings, 1,048 implied integers, 2,278
+presolve optima, 1,170 driver optima (581 seeded); three mutations fail. Still owed: its
+§5 panel.

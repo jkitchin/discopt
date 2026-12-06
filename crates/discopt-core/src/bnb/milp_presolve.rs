@@ -128,6 +128,15 @@ pub struct PresolveStats {
     pub cg_rows: usize,
     /// Continuous columns `scaleMIP` scaled.
     pub scaled_cols: usize,
+    /// Integer columns of an all-integer equation substituted by `x = d z + b`
+    /// ([`Work::eq_gcd`]).
+    pub eq_gcd_cols: usize,
+    /// Integer columns of an all-integer equation fixed because `x = d z + b` leaves
+    /// one value of `z` in their bounds.
+    pub eq_gcd_fixed: usize,
+    /// Continuous columns of an otherwise integral equation scaled into an implied
+    /// integer (`x = s z`), still alive at the end of presolve.
+    pub eq_implied_int: usize,
     /// Doubleton equations substituted out.
     pub doubleton_eqs: usize,
     /// Implied-free columns aggregated out of equality rows.
@@ -304,6 +313,16 @@ pub enum PostOp {
         /// The row's other entries.
         terms: Vec<(usize, f64)>,
     },
+    /// Column `j` transformed (HiGHS `transformColumn`, [`Work::transform_col`]): the
+    /// reduced problem holds `x'` with `x_j = s x' + b`.
+    Affine {
+        /// The column.
+        j: usize,
+        /// Its scale.
+        s: f64,
+        /// Its constant.
+        b: f64,
+    },
     /// Continuous column `j` scaled (HiGHS `scaleMIP`): the reduced problem holds
     /// `x' = x_j / s`, so `x_j = s x'`. Made after every other reduction (HiGHS scales on
     /// its way out of presolve), so it is undone first.
@@ -400,8 +419,12 @@ pub struct Presolved {
     /// `row_scale` times (the original row minus `row_shift`), sides included.
     pub row_scale: Vec<f64>,
     /// Per reduced column, its `scaleMIP` scale (`PostOp::Scale`; 1 when unscaled): a
-    /// value `x_j` of the original column is `x_j / col_scale` in the reduced problem.
+    /// value `x_j` of the original column is `(x_j - col_offset) / col_scale` in the
+    /// reduced problem. Also carries the scale of [`PostOp::Affine`] transforms.
     pub col_scale: Vec<f64>,
+    /// Per reduced column, the constant of its [`PostOp::Affine`] transforms (0 when
+    /// none): see `col_scale`.
+    pub col_offset: Vec<f64>,
     /// Postsolve steps, in the order they were made.
     pub ops: Vec<PostOp>,
     /// Objective constant of the removed columns.
@@ -522,6 +545,7 @@ impl Presolved {
                     x[j] = 0.0f64.max(tlo.max(l)).min(tup.min(u)).max(l).min(u);
                 }
                 PostOp::Scale { j, s } => x[j] *= s,
+                PostOp::Affine { j, s, b } => x[j] = s * x[j] + b,
                 PostOp::Split {
                     j,
                     k,
@@ -897,6 +921,12 @@ struct Work {
     scale_mip_on: bool,
     domcol_fix_on: bool,
     int_rows_on: bool,
+    /// Run [`Work::eq_gcd`] ([`presolve_eq_gcd_enabled`]).
+    eq_gcd_on: bool,
+    /// Per row: [`Work::eq_gcd`] has transformed a column of it (each row once).
+    eq_gcd_done: Vec<bool>,
+    /// Per column: the composed [`PostOp::Affine`] map `(s, b)`, original `= s x + b`.
+    col_aff: Vec<(f64, f64)>,
     /// The clique table of the last probing call, with `stats.dominated_pairs_relaxed`
     /// when it was built: valid while no domination has relaxed a row since.
     probe_cliques: Option<(crate::lp::highs_cutgen::clique::CliqueTable, usize)>,
@@ -982,6 +1012,9 @@ impl Work {
             scale_mip_on: false,
             domcol_fix_on: false,
             int_rows_on: false,
+            eq_gcd_on: false,
+            eq_gcd_done: Vec::new(),
+            col_aff: vec![(1.0, 0.0); f.n],
             probe_cliques: None,
             probing_called: false,
             probe_carry: crate::lp::highs_cutgen::probing::ProbingCarry::new(f.n),
@@ -1123,10 +1156,17 @@ impl Work {
     }
 
     /// Entry `pos` of row `q` has just been updated by a substitution and may have
-    /// cancelled to round-off. An exact zero is removed. A nonzero `|v| <= 1e-12` is
-    /// removed only from an inequality, whose sides are then relaxed by the term's reach
-    /// `|v| max(|l_k|, |u_k|)` over the column's box; otherwise (an equality, which must
-    /// stay one for the rebuild, or an unbounded column) it is kept.
+    /// cancelled to round-off. An exact zero is removed. A nonzero `|v| <= 1e-12` on a
+    /// bounded column is removed, the row's sides relaxed by the term's reach `|v|
+    /// max(|l_k|, |u_k|)` over the column's box (an equality becomes a range that
+    /// narrow, and is marked rewritten so the driver's rebuild may take its range as
+    /// is); on an unbounded column it is kept.
+    ///
+    /// Keeping it on an equality is not safe downstream: the reduced problem goes to a
+    /// search whose propagation divides by it. Measured 2026-12-06
+    /// (`eq_gcd_keeps_the_driver_optimum`): a row left as `5.6e-17 x_0 = 0` (an exact 0
+    /// coefficient in real arithmetic) fixed `x_0 = 0` in the search, and the driver
+    /// certified 4.0 against a true optimum of 3.333.
     ///
     /// Removing it outright is not a relaxation: on the captured portfol_roundlot OA
     /// master (`x_j = n_j / a_j` aggregated, integers `n_j` up to 1e5) the leftovers of
@@ -1136,7 +1176,7 @@ impl Work {
     fn cancel_entry(&mut self, q: usize, pos: usize) {
         let v = self.rows[q].1[pos];
         if v != 0.0 {
-            if v.abs() > 1e-12 || self.lo[q] == self.up[q] {
+            if v.abs() > 1e-12 {
                 return;
             }
             let k = self.rows[q].0[pos];
@@ -1151,6 +1191,7 @@ impl Work {
             if self.up[q].is_finite() {
                 self.up[q] += slack;
             }
+            self.row_rewritten[q] = true;
         }
         self.rows[q].0.swap_remove(pos);
         self.rows[q].1.swap_remove(pos);
@@ -1345,6 +1386,200 @@ impl Work {
             }
         }
         e
+    }
+
+    /// HiGHS 1.16 `transformColumn`: replace column `j` by `x_j = s x' + b` (`s != 0`)
+    /// in every alive row (coefficients times `s`, sides less `a b`, carried in the
+    /// row's shift, so the row stays the original row minus its shift), the objective
+    /// (cost times `s`, `c b` to the offset) and its bounds; records [`PostOp::Affine`].
+    /// The feasible set is unchanged up to the map, so other columns' implied bounds stay
+    /// valid; the column's own are dropped.
+    fn transform_col(&mut self, j: usize, s: f64, b: f64) {
+        self.ops.push(PostOp::Affine { j, s, b });
+        let (s0, b0) = self.col_aff[j];
+        self.col_aff[j] = (s0 * s, s0 * b + b0);
+        self.offset += self.c[j] * b;
+        self.c[j] *= s;
+        for q in self.col_rows[j].clone() {
+            if !self.row_alive[q] {
+                continue;
+            }
+            let Some(p) = self.rows[q].0.iter().position(|&k| k == j) else {
+                continue;
+            };
+            let a = self.rows[q].1[p];
+            if b != 0.0 {
+                if self.lo[q].is_finite() {
+                    self.lo[q] -= a * b;
+                }
+                if self.up[q].is_finite() {
+                    self.up[q] -= a * b;
+                }
+                self.shift[q] += a * b;
+            }
+            self.rows[q].1[p] = a * s;
+        }
+        let (l, u) = ((self.l[j] - b) / s, (self.u[j] - b) / s);
+        (self.l[j], self.u[j]) = if s > 0.0 { (l, u) } else { (u, l) };
+        self.impl_l[j] = (-INF, usize::MAX);
+        self.impl_u[j] = (INF, usize::MAX);
+        self.probe_cliques = None;
+        self.epoch += 1;
+    }
+
+    /// HiGHS 1.16 `rowPresolve`'s column transforms on an equation whose columns are
+    /// all integer but at most one (`HPresolve.cpp`, the `rowsizeInteger +
+    /// rowsizeImplInt >= rowsize - 1` block):
+    ///
+    /// * one continuous column `x_c`: when the integer coefficients and the right-hand
+    ///   side have an integral scale `t <= 1e3` (`integralScale`, tolerance `1e-9`),
+    ///   `t a_c x_c` is an integer at every feasible point, so `x_c = z / |t a_c|` with
+    ///   `z` integral; the column is transformed and marked implied integer (when the
+    ///   scale is not 1, as HiGHS does);
+    /// * all integer: with integral scale `t <= 1e3` (a fractional `t rhs` proves the
+    ///   row infeasible), if exactly one column `x_1` makes the running gcd of the scaled
+    ///   coefficients 1, the others' gcd `d` divides `t a_1 x_1 - t rhs`, so `x_1 = d z
+    ///   + b` with `z` integral and `b = (t a_1)^-1 t rhs mod d` (0 when `d` divides `t
+    ///   rhs`). When the rounded bounds of `z` coincide `x_1` is fixed instead.
+    ///
+    /// Departures, recorded: HiGHS then scales the stored row by `t / d` (an exact
+    /// multiple of the row; numerics only) and is not done here; HiGHS re-presolves a
+    /// changed row, here each row is transformed at most once; the fixing check also
+    /// runs when `b = 0` (HiGHS transforms, after which the integer bounds round to the
+    /// same point).
+    fn eq_gcd(&mut self) -> bool {
+        use crate::lp::highs_cutgen::integers::{gcd, integral_scale};
+        const SMALL: f64 = 1e-9;
+        const EPS: f64 = 1e-9; // HiGHS `mipdata_->epsilon`
+        let ft = self.feastol;
+        let fmod = |x: f64, m: f64| x - m * (x / m).floor();
+        let mut changed = false;
+        let nrows = self.rows.len();
+        if self.eq_gcd_done.len() < nrows {
+            self.eq_gcd_done.resize(nrows, false);
+        }
+        for r in 0..nrows {
+            if r % 256 == 0 && self.out_of_time() {
+                break;
+            }
+            if self.infeasible {
+                return false;
+            }
+            if !self.row_alive[r] || self.eq_gcd_done[r] {
+                continue;
+            }
+            let (lo, up) = (self.lo[r], self.up[r]);
+            if lo != up || !up.is_finite() {
+                continue;
+            }
+            let (ri, rv) = (self.rows[r].0.clone(), self.rows[r].1.clone());
+            if ri.len() < 2 {
+                continue;
+            }
+            let conts: Vec<usize> = (0..ri.len()).filter(|&p| !self.is_int[ri[p]]).collect();
+            if conts.len() > 1 {
+                continue;
+            }
+            if let [pc] = conts[..] {
+                let (jc, cc) = (ri[pc], rv[pc]);
+                let mut vals: Vec<f64> =
+                    (0..ri.len()).filter(|&p| p != pc).map(|p| rv[p]).collect();
+                vals.push(up);
+                let t = integral_scale(&vals, SMALL, SMALL);
+                if t == 0.0 || !t.is_finite() || t > 1e3 {
+                    continue;
+                }
+                let scale = 1.0 / (cc * t).abs();
+                if scale == 1.0 || !scale.is_finite() {
+                    continue;
+                }
+                self.transform_col(jc, scale, 0.0);
+                // HiGHS `convertImpliedInteger`: integral bounds.
+                let (l, u) = ((self.l[jc] - ft).ceil(), (self.u[jc] + ft).floor());
+                if l > u {
+                    self.infeasible = true;
+                    return false;
+                }
+                (self.l[jc], self.u[jc]) = (l, u);
+                self.is_int[jc] = true;
+                self.implied_int.push(jc);
+                self.stats.eq_implied_int += 1;
+                self.eq_gcd_done[r] = true;
+                changed = true;
+                continue;
+            }
+            let t = integral_scale(&rv, SMALL, SMALL);
+            if t == 0.0 || !t.is_finite() || t > 1e3 {
+                continue;
+            }
+            let rhs = up * t;
+            if (rhs - rhs.round()).abs() > ft {
+                self.infeasible = true;
+                return false;
+            }
+            let rhs = rhs.round();
+            let ic: Vec<f64> = rv.iter().map(|&a| (t * a).round()).collect();
+            if ic.iter().any(|&c| c.abs() > 1e15) || rhs.abs() > 1e15 {
+                continue;
+            }
+            let (mut cand, mut d) = (None, 0i64);
+            for (p, &c) in ic.iter().enumerate() {
+                let c = c.abs() as i64;
+                let g = if d == 0 { c } else { gcd(c, d) };
+                if g == 1 {
+                    if cand.is_some() {
+                        cand = None;
+                        break;
+                    }
+                    cand = Some(p);
+                } else {
+                    d = g;
+                }
+            }
+            let Some(p1) = cand else {
+                continue;
+            };
+            if d < 2 {
+                continue;
+            }
+            let (x1, df) = (ri[p1], d as f64);
+            let r2 = rhs / df;
+            let b = if (r2 - r2.round()).abs() <= EPS {
+                0.0
+            } else {
+                // b = a1^-1 rhs (mod d), a1^-1 by the extended Euclidean algorithm.
+                let a1 = (ic[p1] as i64).rem_euclid(d);
+                let (mut r0, mut r1, mut s0, mut s1) = (d, a1, 0i64, 1i64);
+                while r1 != 0 {
+                    let q = r0 / r1;
+                    (r0, r1) = (r1, r0 - q * r1);
+                    (s0, s1) = (s1, s0 - q * s1);
+                }
+                if r0 != 1 {
+                    continue;
+                }
+                let inv = s0.rem_euclid(d);
+                debug_assert_eq!((inv as i128 * a1 as i128).rem_euclid(d as i128), 1);
+                fmod(fmod(rhs, df) * inv as f64, df)
+            };
+            let zl = ((self.l[x1] - b) / df - ft).ceil();
+            let zu = ((self.u[x1] - b) / df + ft).floor();
+            if zl > zu {
+                self.infeasible = true;
+                return false;
+            }
+            if zl == zu {
+                self.fix_col(x1, zl * df + b);
+                self.stats.eq_gcd_fixed += 1;
+            } else {
+                self.transform_col(x1, df, b);
+                (self.l[x1], self.u[x1]) = (zl, zu);
+                self.stats.eq_gcd_cols += 1;
+            }
+            self.eq_gcd_done[r] = true;
+            changed = true;
+        }
+        changed
     }
 
     /// Append row `lo <= terms <= up` (a new row, no shift) and return its index.
@@ -5605,6 +5840,9 @@ impl Work {
         if self.int_rows_on && !self.out_of_time() && self.int_rows() {
             changed = true;
         }
+        if self.eq_gcd_on && !self.out_of_time() && self.eq_gcd() {
+            changed = true;
+        }
         if self.infeasible {
             return false;
         }
@@ -6369,6 +6607,8 @@ thread_local! {
     pub(crate) static FM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_INT_ROWS`.
     pub(crate) static INT_ROWS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_EQ_GCD`.
+    pub(crate) static EQ_GCD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`.
     pub(crate) static DOMCOL_FIX_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_SCALE_MIP`.
@@ -6438,6 +6678,22 @@ fn presolve_fm_enabled() -> bool {
             "1" => true,
             "0" => false,
             other => panic!("DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_EQ_GCD` (default OFF): HiGHS 1.16 `rowPresolve`'s column
+/// transforms on a (nearly) all-integer equation ([`Work::eq_gcd`]: the gcd
+/// substitution `x = d z + b`, and a lone continuous column scaled into an implied
+/// integer), which HiGHS runs on every equation it presolves. Open: its section 5
+/// panel.
+fn presolve_eq_gcd_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_EQ_GCD") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_EQ_GCD={other:?}: expected 0 or 1"),
         },
     }
 }
@@ -6635,6 +6891,9 @@ fn presolve_impl(
     w.int_rows_on = INT_ROWS_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_int_rows_enabled);
+    w.eq_gcd_on = EQ_GCD_TEST
+        .with(|t| t.get())
+        .unwrap_or_else(presolve_eq_gcd_enabled);
     w.domcol_fix_on = DOMCOL_FIX_TEST
         .with(|t| t.get())
         .unwrap_or_else(presolve_domcol_fix_enabled);
@@ -6799,8 +7058,17 @@ fn presolve_impl(
     }
     let pick = |v: &Vec<f64>| keep_cols.iter().map(|&j| v[j]).collect::<Vec<f64>>();
     // Detection runs after the last pass, so every marked column is still alive.
-    let mut implied_int_cols: Vec<usize> = w.implied_int.iter().map(|&j| newidx[j]).collect();
-    assert!(implied_int_cols.iter().all(|&k| k != usize::MAX));
+    // Detection runs after the last pass, so its columns are alive; `eq_gcd` marks
+    // columns mid-presolve, and a later rule may remove them.
+    let dead = w.implied_int.iter().filter(|&&j| !w.col_alive[j]).count();
+    assert!(dead <= w.stats.eq_implied_int);
+    w.stats.eq_implied_int -= dead;
+    let mut implied_int_cols: Vec<usize> = w
+        .implied_int
+        .iter()
+        .filter(|&&j| w.col_alive[j])
+        .map(|&j| newidx[j])
+        .collect();
     implied_int_cols.sort_unstable();
     let mut form = RowForm {
         n: keep_cols.len(),
@@ -6813,7 +7081,8 @@ fn presolve_impl(
         is_int: keep_cols.iter().map(|&j| w.is_int[j]).collect(),
     };
     let mut row_scale = vec![1.0; form.rows.len()];
-    let mut col_scale = vec![1.0; form.n];
+    let mut col_scale: Vec<f64> = keep_cols.iter().map(|&j| w.col_aff[j].0).collect();
+    let col_offset: Vec<f64> = keep_cols.iter().map(|&j| w.col_aff[j].1).collect();
     let mut ops = w.ops;
     if w.scale_mip_on && !w.infeasible {
         scale_mip(
@@ -6833,6 +7102,7 @@ fn presolve_impl(
         row_rewritten,
         row_scale,
         col_scale,
+        col_offset,
         ops,
         offset: w.offset,
         infeasible: w.infeasible,
@@ -6903,7 +7173,7 @@ fn scale_mip(
         f.c[j] *= s;
         f.l[j] /= s;
         f.u[j] /= s;
-        col_scale[j] = s;
+        col_scale[j] *= s;
         ops.push(PostOp::Scale { j: keep_cols[j], s });
         stats.scaled_cols += 1;
     }
@@ -9009,6 +9279,7 @@ mod tests {
                 row_rewritten: vec![false; g.rows.len()],
                 row_scale: row_scale.clone(),
                 col_scale: col_scale.clone(),
+                col_offset: vec![0.0; n],
                 ops,
                 offset: 0.0,
                 infeasible: false,
@@ -9201,6 +9472,7 @@ mod tests {
                     row_rewritten: Vec::new(),
                     row_scale: Vec::new(),
                     col_scale: vec![1.0; n],
+                    col_offset: vec![0.0; n],
                     ops: w.ops.clone(),
                     offset: 0.0,
                     infeasible: w.infeasible,
@@ -9292,6 +9564,258 @@ mod tests {
         );
         assert!(probed > 200 && scaled > 500 && cg > 200, "fired too little");
         assert!(points > 100_000 && checked > 2500, "too few checks");
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_EQ_GCD` ([`Work::eq_gcd`]). On models with planted
+    /// equations whose other coefficients share a gcd `d >= 2` and one coefficient
+    /// coprime to it (some with fractional coefficients of a small denominator, so the
+    /// integral scale is not 1), the rule alone: every feasible grid point maps through
+    /// the composed column transforms to a point that is integral where the reduced
+    /// problem says integer and satisfies the reduced rows and bounds, and every reduced
+    /// grid point postsolves to a feasible original point. With one continuous column in
+    /// a third of the models (an equation integral in the others, scaled into an
+    /// implied integer), the whole presolve keeps the optimum.
+    #[test]
+    fn eq_gcd_keeps_the_solution_set() {
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(67));
+        let (mut points, mut gcd_cols, mut fixed, mut implied, mut checked) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        for _ in 0..6000 {
+            let n = r.int(3, 5) as usize;
+            let cont = r.int(0, 2) == 0;
+            let mut is_int = vec![true; n];
+            if cont {
+                is_int[n - 1] = false;
+            }
+            let mut l = vec![0.0; n];
+            let mut u = vec![0.0; n];
+            for j in 0..n {
+                l[j] = r.int(-3, 0) as f64;
+                u[j] = l[j] + r.int(1, 7) as f64;
+            }
+            let c: Vec<f64> = (0..n).map(|_| r.int(-3, 3) as f64).collect();
+            let den = [1.0, 2.0, 3.0][r.int(0, 2) as usize];
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(1, 2) {
+                // Planted: d * (k_j) on the others, one coefficient coprime to d.
+                let d = r.int(2, 4);
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                let x1 = r.int(0, n as i64 - 1) as usize;
+                for j in 0..n {
+                    if cont && j == n - 1 {
+                        continue;
+                    }
+                    let a = if j == x1 {
+                        let mut a1 = r.int(1, 7);
+                        while a1 % d == 0 {
+                            a1 += 1;
+                        }
+                        a1
+                    } else if r.int(0, 2) > 0 {
+                        d * r.int(1, 2)
+                    } else {
+                        continue;
+                    };
+                    let sg = if r.int(0, 1) == 0 { 1.0 } else { -1.0 };
+                    ri.push(j);
+                    rv.push(sg * a as f64 / den);
+                }
+                if ri.len() < 2 {
+                    continue;
+                }
+                let rhs = r.int(-6, 6) as f64 / den;
+                rows.push((ri, rv));
+                lo.push(rhs);
+                up.push(rhs);
+            }
+            if cont {
+                // An equation over the integers and the continuous column.
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..n - 1 {
+                    if r.int(0, 1) == 0 {
+                        ri.push(j);
+                        rv.push(r.int(-3, 3) as f64 / den);
+                    }
+                }
+                ri.push(n - 1);
+                rv.push([0.3, 0.7, 1.5, 2.0, -0.25][r.int(0, 4) as usize]);
+                let rhs = r.int(-4, 4) as f64 / den;
+                rows.push((ri, rv));
+                lo.push(rhs);
+                up.push(rhs);
+            }
+            // A random inequality.
+            let (mut ri, mut rv) = (Vec::new(), Vec::new());
+            for j in 0..n {
+                if r.int(0, 1) == 0 {
+                    ri.push(j);
+                    rv.push(r.int(-3, 3) as f64);
+                }
+            }
+            if !ri.is_empty() {
+                rows.push((ri, rv));
+                lo.push(-INF);
+                up.push(r.int(-2, 6) as f64);
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int: is_int.clone(),
+            };
+            if cont {
+                let mut w = Work::new(&f, 1e-9);
+                w.eq_gcd();
+                implied += w.stats.eq_implied_int;
+            } else {
+                let mut w = Work::new(&f, 1e-9);
+                w.eq_gcd();
+                gcd_cols += w.stats.eq_gcd_cols;
+                fixed += w.stats.eq_gcd_fixed;
+                let p = Presolved {
+                    form: f.clone(),
+                    keep_cols: (0..n).collect(),
+                    keep_rows: Vec::new(),
+                    row_shift: Vec::new(),
+                    row_rewritten: Vec::new(),
+                    row_scale: Vec::new(),
+                    col_scale: vec![1.0; n],
+                    col_offset: vec![0.0; n],
+                    ops: w.ops.clone(),
+                    offset: 0.0,
+                    infeasible: w.infeasible,
+                    stats: PresolveStats::default(),
+                    implied_int_cols: Vec::new(),
+                };
+                let red = |y: &[f64]| -> bool {
+                    (0..n).all(|j| {
+                        !w.col_alive[j]
+                            || (y[j] >= w.l[j] - 1e-9
+                                && y[j] <= w.u[j] + 1e-9
+                                && (!w.is_int[j] || (y[j] - y[j].round()).abs() <= 1e-9))
+                    }) && (0..w.rows.len()).filter(|&q| w.row_alive[q]).all(|q| {
+                        let (ri, rv) = &w.rows[q];
+                        let v: f64 = ri.iter().zip(rv).map(|(&j, a)| a * y[j]).sum();
+                        v >= w.lo[q] - 1e-9 && v <= w.up[q] + 1e-9
+                    })
+                };
+                // Original grid: feasible points map into the reduced problem.
+                let mut x = f.l.clone();
+                loop {
+                    points += 1;
+                    if row_form_feasible(&f, &x, 1e-9) {
+                        assert!(!w.infeasible, "declared infeasible with {x:?}: {f:?}");
+                        let y: Vec<f64> = (0..n)
+                            .map(|j| (x[j] - w.col_aff[j].1) / w.col_aff[j].0)
+                            .collect();
+                        assert!(red(&y), "feasible {x:?} (as {y:?}) cut off: {f:?}");
+                        let z = p.postsolve(&y, n);
+                        assert!(
+                            (0..n).all(|j| (z[j] - x[j]).abs() <= 1e-9),
+                            "{x:?} does not round-trip: {z:?} for {f:?}"
+                        );
+                    }
+                    let mut j = 0;
+                    while j < n && x[j] >= f.u[j] {
+                        x[j] = f.l[j];
+                        j += 1;
+                    }
+                    if j == n {
+                        break;
+                    }
+                    x[j] += 1.0;
+                }
+                // Reduced grid: feasible reduced points postsolve to feasible points.
+                if !w.infeasible {
+                    let mut y: Vec<f64> = (0..n)
+                        .map(|j| if w.col_alive[j] { w.l[j] } else { 0.0 })
+                        .collect();
+                    loop {
+                        if red(&y) {
+                            let z = p.postsolve(&y, n);
+                            assert!(
+                                row_form_feasible(&f, &z, 1e-9)
+                                    && (0..n).all(|j| (z[j] - z[j].round()).abs() <= 1e-9),
+                                "reduced {y:?} postsolves to infeasible {z:?} for {f:?}"
+                            );
+                        }
+                        let mut j = 0;
+                        while j < n && (!w.col_alive[j] || y[j] >= w.u[j]) {
+                            if w.col_alive[j] {
+                                y[j] = w.l[j];
+                            }
+                            j += 1;
+                        }
+                        if j == n {
+                            break;
+                        }
+                        y[j] += 1.0;
+                    }
+                }
+            }
+            let want = if cont {
+                exact_min_one_continuous(&f)
+            } else {
+                brute_min(&f).map(|(v, _)| v)
+            };
+            EQ_GCD_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_impl(
+                &f, 1e-9, 20, false, false, None, true, true, false, false, None,
+            );
+            EQ_GCD_TEST.with(|t| t.set(None));
+            if p.infeasible {
+                assert!(
+                    want.is_none(),
+                    "declared a feasible problem infeasible: {f:?}"
+                );
+                continue;
+            }
+            let got = if p.form.is_int.iter().any(|&b| !b) {
+                let h = p.form.n - 1;
+                assert!(p.form.is_int[..h].iter().all(|&b| b));
+                exact_min_one_continuous(&p.form)
+            } else {
+                brute_min(&p.form).map(|(v, x)| {
+                    let y = p.postsolve(&x, n);
+                    assert!(
+                        row_form_feasible(&f, &y, 1e-7),
+                        "reduced optimum {x:?} postsolves to infeasible {y:?} for {f:?}"
+                    );
+                    v
+                })
+            };
+            match (want, got) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    checked += 1;
+                    assert!(
+                        (a - (b + p.offset)).abs() <= 1e-7,
+                        "optimum changed: {a} vs {} for {f:?}",
+                        b + p.offset
+                    );
+                }
+                (a, b) => panic!("feasibility changed: {a:?} vs {b:?} for {f:?}"),
+            }
+        }
+        eprintln!(
+            "eq gcd: points {points} transformed {gcd_cols} fixed {fixed} implied ints \
+             {implied} optima checked {checked}"
+        );
+        assert!(
+            gcd_cols > 300 && fixed > 100 && implied > 100,
+            "fired too little"
+        );
+        assert!(points > 100_000 && checked > 2000, "too few checks");
     }
 
     /// The clique route of `DISCOPT_MILP_PRESOLVE_DOMCOL_FIX` on its own (whole-presolve

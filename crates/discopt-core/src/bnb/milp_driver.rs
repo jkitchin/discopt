@@ -5928,11 +5928,12 @@ fn solve_presolved(
         // Never trusted as a certificate: the original is solved instead.
         return None;
     }
-    let implied = p.stats.implied_int_primal + p.stats.implied_int_dual;
+    let implied = p.stats.implied_int_primal + p.stats.implied_int_dual + p.stats.eq_implied_int;
     if p.keep_cols.len() == ns
         && p.form.rows.len() == m
         && implied == 0
         && p.stats.scaled_rows + p.stats.scaled_cols == 0
+        && p.stats.eq_gcd_cols == 0
     {
         return None;
     }
@@ -6154,8 +6155,8 @@ fn solve_presolved(
     o2.initial_incumbent = opts.initial_incumbent.as_ref().map(|x| {
         p.keep_cols
             .iter()
-            .zip(&p.col_scale)
-            .map(|(&j, &s)| x[j] / s)
+            .zip(p.col_scale.iter().zip(&p.col_offset))
+            .map(|(&j, (&s, &o))| (x[j] - o) / s)
             .collect()
     });
     let res2 = solve_milp_node_search_sym(
@@ -17933,6 +17934,216 @@ mod tests {
             optimal > 100 && fired > 30 && added > 30,
             "probe fired too little: optimal {optimal} fired {fired} added {added}"
         );
+    }
+
+    /// The gcd column transforms (`DISCOPT_MILP_PRESOLVE_EQ_GCD`) through
+    /// [`solve_presolved`]: planted equations whose integer coefficients share a gcd but
+    /// for one, and an equation integral in the integers with one continuous column.
+    /// The rebuild carries the transforms' constants in the row shifts, postsolve undoes
+    /// them, and the caller's incumbent (the unpresolved optimum, passed in) maps through
+    /// `col_scale` / `col_offset`: the certified optimum must not move and the point must
+    /// hold on the original rows.
+    #[test]
+    fn eq_gcd_keeps_the_driver_optimum() {
+        use crate::bnb::milp_presolve::{presolve, RowForm, EQ_GCD_TEST};
+        let mut seed = 23u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut optimal, mut gcols, mut implied, mut seeded) = (0usize, 0usize, 0usize, 0usize);
+        for it in 0..3000 {
+            let ns = rnd(4, 7) as usize;
+            let cont = rnd(0, 1) == 0;
+            let is_int: Vec<bool> = (0..ns).map(|j| !(cont && j == ns - 1)).collect();
+            let l: Vec<f64> = (0..ns).map(|_| rnd(-3, 0) as f64).collect();
+            let u: Vec<f64> = l.iter().map(|&v| v + rnd(2, 8) as f64).collect();
+            let c: Vec<f64> = (0..ns).map(|_| rnd(-4, 4) as f64).collect();
+            let den = [1.0, 2.0, 3.0][rnd(0, 2) as usize];
+            let mut rows: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+            let mut b = Vec::new();
+            let mut kind = Vec::new();
+            for _ in 0..rnd(1, 2) {
+                let d = rnd(2, 4);
+                let x1 = rnd(0, ns as i64 - 2) as usize;
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ns - 1 {
+                    let a = if j == x1 {
+                        let mut a1 = rnd(1, 7);
+                        while a1 % d == 0 {
+                            a1 += 1;
+                        }
+                        a1
+                    } else if rnd(0, 2) > 0 {
+                        d * rnd(1, 2)
+                    } else {
+                        continue;
+                    };
+                    ri.push(j);
+                    rv.push(if rnd(0, 1) == 0 { a as f64 } else { -a as f64 } / den);
+                }
+                if !cont && rnd(0, 1) == 0 {
+                    ri.push(ns - 1);
+                    rv.push((d * rnd(1, 2)) as f64 / den);
+                }
+                if ri.len() < 2 {
+                    continue;
+                }
+                rows.push((ri, rv));
+                b.push(rnd(-6, 6) as f64 / den);
+                kind.push(2);
+            }
+            if cont {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ns - 1 {
+                    if rnd(0, 1) == 0 {
+                        ri.push(j);
+                        rv.push(rnd(-3, 3) as f64 / den);
+                    }
+                }
+                ri.push(ns - 1);
+                rv.push([0.3, 0.7, 1.5, 2.0, -0.25][rnd(0, 4) as usize]);
+                rows.push((ri, rv));
+                b.push(rnd(-4, 4) as f64 / den);
+                kind.push(2);
+            }
+            for _ in 0..rnd(1, 3) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                for j in 0..ns {
+                    let v = rnd(-3, 3);
+                    if v != 0 && rnd(0, 1) == 0 {
+                        ri.push(j);
+                        rv.push(v as f64);
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                rows.push((ri, rv));
+                b.push(rnd(-2, 6) as f64);
+                kind.push(rnd(0, 1));
+            }
+            let m = rows.len();
+            if m == 0 {
+                continue;
+            }
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            for (i, (ri, rv)) in rows.iter().enumerate() {
+                for (&j, &v) in ri.iter().zip(rv) {
+                    cols[j].push((i, v));
+                }
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            let (mut rlo, mut rup) = (Vec::new(), Vec::new());
+            for i in 0..m {
+                let (sg, su) = match kind[i] {
+                    0 => (1.0, INF),
+                    1 => (-1.0, INF),
+                    _ => (1.0, 0.0),
+                };
+                cols.push(vec![(i, sg)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(su);
+                let (x1, x2) = (b[i], if su >= INF { sg * -INF } else { b[i] - sg * su });
+                let (lo, hi) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+                rlo.push(if lo <= -INF { f64::NEG_INFINITY } else { lo });
+                rup.push(if hi >= INF { f64::INFINITY } else { hi });
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+            let mut o = opts(ns, ints);
+            let base = solve_milp_node_search(
+                csc.clone(),
+                m,
+                n,
+                &cf,
+                &lf,
+                &uf,
+                &b,
+                0.0,
+                &o,
+                None,
+                None,
+                None,
+            );
+            if it % 2 == 0 && base.status == MilpStatus::Optimal {
+                o.initial_incumbent = Some(base.x.clone());
+                seeded += 1;
+            }
+            EQ_GCD_TEST.with(|t| t.set(Some(true)));
+            let rf = RowForm {
+                n: ns,
+                rows: rows.clone(),
+                lo: rlo.clone(),
+                up: rup.clone(),
+                c: c.clone(),
+                l: l.clone(),
+                u: u.clone(),
+                is_int: is_int.clone(),
+            };
+            let pr = presolve(&rf, 1e-9, 20);
+            gcols += pr.stats.eq_gcd_cols;
+            implied += pr.stats.eq_implied_int;
+            let t0 = std::time::Instant::now();
+            let pre = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None);
+            EQ_GCD_TEST.with(|t| t.set(None));
+            let Some(pre) = pre else { continue };
+            if base.status == MilpStatus::Optimal {
+                optimal += 1;
+                assert_eq!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "presolve lost the certificate"
+                );
+                assert!(
+                    (pre.obj - base.obj).abs() <= 1e-6 * (1.0 + base.obj.abs()),
+                    "optimum changed: {} vs {} rows {rows:?} b {b:?} kind {kind:?} l {l:?} u {u:?} c {c:?} int {is_int:?} seeded {}",
+                    pre.obj,
+                    base.obj,
+                    o.initial_incumbent.is_some()
+                );
+                for (i, (ri, rv)) in rows.iter().enumerate() {
+                    let act: f64 = ri.iter().zip(rv).map(|(&j, &v)| v * pre.x[j]).sum();
+                    let tol = 1e-6 * (1.0 + act.abs());
+                    assert!(
+                        act >= rlo[i] - tol && act <= rup[i] + tol,
+                        "row {i} violated: {act} not in [{}, {}]",
+                        rlo[i],
+                        rup[i]
+                    );
+                }
+                for j in 0..ns {
+                    assert!(pre.x[j] >= l[j] - 1e-6 && pre.x[j] <= u[j] + 1e-6, "bound");
+                    if is_int[j] {
+                        assert!((pre.x[j] - pre.x[j].round()).abs() <= 1e-6, "integrality");
+                    }
+                }
+            } else if base.status == MilpStatus::Infeasible {
+                assert_ne!(
+                    pre.status,
+                    MilpStatus::Optimal,
+                    "a point in an infeasible problem"
+                );
+            }
+        }
+        eprintln!(
+            "eq gcd driver: optimal {optimal} transformed {gcols} implied {implied} \
+             seeded {seeded}"
+        );
+        assert!(optimal > 500 && gcols > 200 && implied > 50 && seeded > 200);
     }
 
     /// `scaleMIP` (`DISCOPT_MILP_PRESOLVE_SCALE_MIP`) through [`solve_presolved`]: rows
