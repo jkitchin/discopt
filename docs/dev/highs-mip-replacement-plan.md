@@ -2901,3 +2901,26 @@ start of each solve. The existing `DISCOPT_LP_DUAL_DSE_CARRY` hits 85% and cuts 
 weight time to 0.6 s, but its updated weights price worse than fresh ones (pivot loop
 5.9 -> 7.4 s), so node-LP time falls only 11.6 -> 11.0 s. The lever on this row is
 per-pivot cost and tree throughput, not presolve.
+
+### 8.43 Sub-MIP heuristic effort; obra is primal-only (2026-12-06)
+
+**`DISCOPT_HIGHS_SUBMIP_EFFORT` (default ON, faithful port).** `solveSubMip` sets
+`mip_heuristic_effort = 0.8` for every heuristic sub-MIP; ours inherited the top level's
+0.05. MIPLIB-38 panel (R arm, 3 rounds, 20 s) against the `BASIS_FIT_MOVE` panel:
+`incorrect_count` 0, certified 105 -> 105, summed median wall 208.9 -> 211.8 s, no row
+changed certification count or median wall by more than 25 %. Neutral; kept on as a
+faithful reference-solver component (§5 bar 2(a)). On obra (4 row/column orderings,
+20 s) the incumbent was 263/256/263/261 against 263/256/267/262 with `=0`.
+
+**obra is purely primal.** Root reduced-cost fixing against HiGHS's first incumbent
+(263, objective integral, cutoff 262) fixes 60 of 1,131 columns, HiGHS's 5.3 % restart
+trigger; on that model our bound reaches the optimum 255 on all 4 orderings, with
+incumbents 256-271. Seeded with 263, we stay at 263 for 20 s while HiGHS's sub-MIPs
+reach 256 in about a second. Falsified on the way:
+- running RINS at every plunge start under the effort gate instead of the 1,024-node
+  stride: nodes fall from about 9,000 to about 2,000 and no ordering reaches 255;
+- symmetry off: 256-270, no better.
+Open: our sub-MIPs cost about 430 us per LP iteration (6 ms per node) against about 50 us
+at the top level, so the LP-iteration effort gate buys far less search than HiGHS's; and
+HiGHS's root restart (`performRestart`), which every HiGHS run that finds 255 passes
+through, is not ported.
