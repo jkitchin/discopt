@@ -17377,8 +17377,40 @@ node-LP time is 8.0-8.9 s either way. The 3x comes from which column of each pai
 survives. The two LPs are the same up to a renaming of columns, so the simplex is
 sensitive to column order or naming here, which is unexplained.
 
+**st_e35: a kernel bug, and then spread (2026-12-06).** A node observer on st_e35
+(hook off, both arms) found one column split 3,456 times in 12,000 nodes, 79% of the
+splits with no bound gain. The column is the operand of a fractional power whose box
+bound is 0. The node LP returns it at -1e-15, `t.powf(p)` is NaN,
+`term_true_value` returns `None`, and the gap reads as infinite. That outranks every
+branching candidate (and rejects the point as an incumbent), and since a split at 0
+leaves 0 in a child, the next LP repeats it. The same holds for `sqrt` and the
+univariate atoms. This is a kernel bug in both arms, not a presolve effect.
+
+The fix (`snap_domain_edge` in `spatial_tree.rs`) reads a negative argument within
+the LP's feasibility tolerance (1e-9, scaled by `1 + |coeff| + |cst|`) at the edge,
+only where the term is not finite at the point itself; a real violation (-1e-6) is
+still `None`. `DISCOPT_KERNEL_DOMAIN_EDGE_SNAP=0` is the opt-out. Measured on st_e35,
+hook off, 30 s: OFF 58.4-58.7k -> 63.2-63.5k, ON 46.3k -> 59.0k; zero-gain splits
+24-30% -> 9-10%. Its own panel (134 instances, 30 s, snap OFF vs ON, presolve OFF):
+0 problem instances, 114 -> 114 certified, SGM wall 1.003, 12 trees changed. st_e35
+there (hook on) went 61,407 -> 50,785, reproducibly (50,800 / 50,770); orth_d4m6_pl
+0.094 -> 0.098; the rest neutral.
+
+That st_e35 row is the point: with the hook on, st_e35's 30 s bound moves by 10k
+on a fix that is certainly correct. So the presolve's "regression" was measured
+against the spread. A math-neutral perturbation (a random permutation of the rows,
+six seeds, 12,000 nodes, incumbent fixed at 64,868.08) gives:
+
+| arm | min | median | max | node-LP s |
+|---|---|---|---|---|
+| base | 36,020 | 56,602 | 64,677 | 6.3-11.1 |
+| presolve | 45,742 | 58,195 | 64,856 | 4.4-6.9 |
+
+The presolve's median is higher, its minimum is higher, and its node LP is faster.
+The 47,348 vs 58,500-61,400 difference is inside a 36k-65k spread, which one
+fixed row order hides. **st_e35 is reclassified as spread, not a regression.**
+
 **Not done.**
-- st_e35's dual-bound regression (above); the flag graduates only once it is fixed.
 - Why renaming the surviving column of each pair costs 3x in node-LP time (above).
 - Other per-solve costs in a 60 s orth_d3m6 solve were measured but not changed:
   - the pre-tree `continuous_multistart` seed takes 8-12 s;
