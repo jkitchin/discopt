@@ -6796,15 +6796,17 @@ fn search_with_restarts(
     out
 }
 
-/// `DISCOPT_MILP_PRESOLVE_ABS_CHECK` (default OFF): also check a postsolved point that
-/// passes the relative verification at HiGHS's absolute tolerance, and replace it by
-/// its fixed-integer repair when that verifies absolutely and keeps the reduced verdict
-/// (see [`settle_postsolved`]). Bound-changing (the returned incumbent and, through
-/// `bound = min(bound, value)`, the bound can move), so gated per CLAUDE.md section 5.
-/// Read on every call; anything but the usual on/off spellings panics.
+/// `DISCOPT_MILP_PRESOLVE_ABS_CHECK` (default ON, `=0` opts out): also check a
+/// postsolved point that passes the relative verification at HiGHS's absolute
+/// tolerance, and replace it by its fixed-integer repair when that verifies absolutely
+/// and keeps the reduced verdict (see [`settle_postsolved`]). Bound-changing (the
+/// returned incumbent and, through `bound = min(bound, value)`, the bound can move).
+/// Graduated on its MIPLIB-38 panel (114/114 certified either way, `incorrect_count=0`,
+/// summed median wall 178.4 -> 180.3 s; mik-250-20-75-3's incumbent -52241.9999 ->
+/// -52242). Read on every call; anything but the usual on/off spellings panics.
 fn abs_check_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_ABS_CHECK") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,

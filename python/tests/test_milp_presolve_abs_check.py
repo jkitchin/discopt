@@ -8,6 +8,7 @@ repair. Fixture: the clay0203 GDP master of ``test_milp_default_box`` (one row o
 activity 7467 missed by 7e-6 after ``strengthenInequalities``; HiGHS returns the
 vertex at 1.4e-14). With the flag on, the repair replaces the point when it verifies
 absolutely and keeps the reduced verdict; otherwise the point is kept as before.
+Default ON since its MIPLIB-38 panel (114/114 either way, `incorrect_count=0`).
 """
 
 from __future__ import annotations
