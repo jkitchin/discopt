@@ -1091,6 +1091,14 @@ counters!(
     MilpSymOrbGenerators,
     MilpSymOrbNodes,
     MilpSymOrbFixings,
+    // Structural columns marked symmetry-broken by the search's root box (their
+    // generators are not used by orbital reduction).
+    MilpSymOrbBrokenCols,
+    // Bound changes of orbital fixing on the global domain at the search's root.
+    MilpSymOrbGlobalFixings,
+    // Strong-branching children that got symmetry reductions
+    // (`DISCOPT_HIGHS_SYM_SB_CHILDREN`).
+    MilpSymSbChildren,
     // `DISCOPT_MILP_ORBITOPAL`: nodes dynamic orbitopal fixing ran at, and the bound
     // changes it made (orbitopes found are `MilpOrbitopes`).
     MilpOrbitopalNodes,

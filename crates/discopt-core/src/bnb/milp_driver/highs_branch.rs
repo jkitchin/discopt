@@ -79,6 +79,10 @@ pub(super) trait BranchPseudocost {
     /// `addBoundExceedingConflict` in `selectBranchingCandidate` and the evaluation
     /// after a commitment). A pseudocost without a conflict pool ignores it.
     fn conflict(&mut self, _ctx: &NodeCtx<'_>, _dom: &mut Domain, _ev: BranchConflict<'_>) {}
+    /// Symmetry reductions in a strong-branching child after its branching `(col,
+    /// is_upper, val)` and propagation (`orbitalFixing` / `propagateOrbitopes` in
+    /// `strongBranch`). A pseudocost without symmetry handling ignores it.
+    fn child_symmetry(&mut self, _dom: &mut Domain, _col: usize, _upper: bool, _val: f64) {}
 }
 
 /// A conflict event inside branching ([`BranchPseudocost::conflict`]).
@@ -889,6 +893,9 @@ impl HighsEval {
             self.branch_change(col, !upbranch, boundval);
             if !self.dom.infeasible() {
                 self.dom.propagate();
+            }
+            if !self.dom.infeasible() {
+                pc.child_symmetry(&mut self.dom, col, !upbranch, boundval);
             }
             inferences += self.dom.domain_change_stack().len() as i64;
             // The other side, should this probe prove its side empty or too costly.

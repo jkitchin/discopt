@@ -804,6 +804,9 @@ impl ConflictCtx<'_> {
 struct ConflictingPc<'a> {
     pc: &'a mut Pseudocost,
     cx: Option<ConflictCtx<'a>>,
+    /// The symmetry shadow, its path set for the node being branched.
+    sym: Option<&'a mut SymShadow>,
+    ns: usize,
 }
 
 impl BranchPseudocost for ConflictingPc<'_> {
@@ -861,6 +864,11 @@ impl BranchPseudocost for ConflictingPc<'_> {
     fn conflict(&mut self, ctx: &NodeCtx<'_>, dom: &mut Domain, ev: BranchConflict<'_>) {
         if let Some(cx) = self.cx.as_mut() {
             cx.branch_event(ctx, dom, &mut *self.pc, ev);
+        }
+    }
+    fn child_symmetry(&mut self, dom: &mut Domain, col: usize, upper: bool, val: f64) {
+        if let Some(sh) = self.sym.as_deref_mut() {
+            sh.reduce_child(dom, self.ns, col, upper, val);
         }
     }
 }
@@ -1039,6 +1047,26 @@ fn node_basis_enabled() -> bool {
                 panic!("DISCOPT_HIGHS_NODE_BASIS={other:?} is not recognized (expected 1 or 0)")
             }
         },
+    }
+}
+
+/// `DISCOPT_HIGHS_SYM_SB_CHILDREN`: symmetry reductions (orbital reduction,
+/// orbitopal and dynamic lex fixing, whichever are on) in each strong-branching child,
+/// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
+/// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
+/// what it proves change. Default OFF until its panel; `=1` turns it on.
+fn sym_sb_children_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
+        Err(_) => false,
+        Ok(v) => {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                other => {
+                    panic!("DISCOPT_HIGHS_SYM_SB_CHILDREN={other:?} is not recognized (expected 1 or 0)")
+                }
+            }
+        }
     }
 }
 
@@ -1477,6 +1505,89 @@ struct SymShadow {
     path: Vec<(usize, bool, f64)>,
     order: Vec<usize>,
     out: Vec<(usize, bool, f64)>,
+}
+
+impl SymShadow {
+    /// Dynamic lex reduction, orbital reduction and orbitopal fixing over the branchings
+    /// in `self.path` / `self.order`, then domain propagation, to a fixpoint (capped;
+    /// stopping early only forgoes reductions).
+    fn reduce(&mut self, dom: &mut Domain, ns: usize) {
+        use crate::profile::{incr_by, Ctr};
+        for _ in 0..5 {
+            self.out.clear();
+            let mut k = 0;
+            if let Some(otl) = self.otl.as_ref() {
+                let kt = otl.propagate(
+                    &self.order,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpOrbitopalFixings, kt as u64);
+                k += kt;
+            }
+            if let Some(orb) = self.orb.as_ref() {
+                let ko = orb.propagate(
+                    &self.path,
+                    &self.root_lo,
+                    &self.root_hi,
+                    &self.broken,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpSymOrbFixings, ko as u64);
+                k += ko;
+            }
+            if let Some(lex) = self.lex.as_ref() {
+                // Over the bounds before the orbital changes: each propagator's
+                // consequences hold for the same box, and the next round sees both.
+                let kl = lex.propagate(
+                    &self.order,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpSymDynFixings, kl as u64);
+                k += kl;
+            }
+            if k == 0 {
+                break;
+            }
+            dom.apply_symmetry_tightenings(&self.out);
+            if dom.infeasible() {
+                break;
+            }
+            dom.propagate();
+            if dom.infeasible() {
+                break;
+            }
+        }
+    }
+
+    /// [`Self::reduce`] in a strong-branching child of the node `self.path` was last
+    /// set for: the node's path with the child's branching `(col, is_upper, val)`
+    /// appended, which is the path the child would have as a node of its own
+    /// (HiGHS's `orbitalFixing` / `propagateOrbitopes` in `strongBranch`).
+    fn reduce_child(&mut self, dom: &mut Domain, ns: usize, col: usize, upper: bool, val: f64) {
+        if dom.infeasible() {
+            return;
+        }
+        let new_col = !self.order.contains(&col);
+        self.path.push((col, upper, val));
+        if new_col {
+            self.order.push(col);
+        }
+        crate::profile::incr(crate::profile::Ctr::MilpSymSbChildren);
+        self.reduce(dom, ns);
+        self.path.pop();
+        if new_col {
+            self.order.pop();
+        }
+    }
 }
 
 impl<'a, 'b> HighsEnv<'a, 'b> {
@@ -2711,9 +2822,16 @@ impl SearchEnv for HighsEnv<'_, '_> {
             }),
             _ => None,
         };
+        let ns = self.ctx.ns;
+        let sym = match self.shadow.as_mut() {
+            Some(sh) if sym_sb_children_enabled() && !sh.path.is_empty() => Some(sh),
+            _ => None,
+        };
         let mut pcw = ConflictingPc {
             pc: &mut self.pc,
             cx,
+            sym,
+            ns,
         };
         let out = self.eval.branch(&ctx, &mut pcw, top, parent, &bc);
         if let (Some(rc), Some((mut lo, mut hi))) = (self.refp.as_mut(), ref_box) {
@@ -3374,7 +3492,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if sh.order.is_empty() {
             return;
         }
-        use crate::profile::{incr, incr_by, Ctr};
+        use crate::profile::{incr, Ctr};
         if sh.lex.is_some() {
             incr(Ctr::MilpSymDynNodes);
         }
@@ -3384,59 +3502,40 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if sh.otl.is_some() {
             incr(Ctr::MilpOrbitopalNodes);
         }
+        sh.reduce(dom, self.ctx.ns);
+    }
+
+    /// Orbital fixing on the (root, still global) domain over the full generator set,
+    /// then propagation, to a fixpoint (capped).
+    fn global_orbital_fixing(&mut self) {
+        let Some(sh) = self.shadow.as_mut() else {
+            return;
+        };
+        let Some(orb) = sh.orb.as_ref() else {
+            return;
+        };
         let ns = self.ctx.ns;
+        let dom = &mut self.eval.dom;
         for _ in 0..5 {
+            if dom.infeasible() {
+                return;
+            }
             sh.out.clear();
-            let mut k = 0;
-            if let Some(otl) = sh.otl.as_ref() {
-                let kt = otl.propagate(
-                    &sh.order,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpOrbitopalFixings, kt as u64);
-                k += kt;
-            }
-            if let Some(orb) = sh.orb.as_ref() {
-                let ko = orb.propagate(
-                    &sh.path,
-                    &sh.root_lo,
-                    &sh.root_hi,
-                    &sh.broken,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpSymOrbFixings, ko as u64);
-                k += ko;
-            }
-            if let Some(lex) = sh.lex.as_ref() {
-                // Over the bounds before the orbital changes: each propagator's
-                // consequences hold for the same box, and the next round sees both.
-                let kl = lex.propagate(
-                    &sh.order,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpSymDynFixings, kl as u64);
-                k += kl;
-            }
+            let k = orb.global_fixing(
+                &dom.col_lower[..ns],
+                &dom.col_upper[..ns],
+                dom.feastol(),
+                &mut sh.out,
+            );
+            crate::profile::incr_by(crate::profile::Ctr::MilpSymOrbGlobalFixings, k as u64);
             if k == 0 {
-                break;
+                return;
             }
             dom.apply_symmetry_tightenings(&sh.out);
             if dom.infeasible() {
-                break;
+                return;
             }
             dom.propagate();
-            if dom.infeasible() {
-                break;
-            }
         }
     }
 
@@ -3781,6 +3880,13 @@ pub(super) fn run<'a>(
         }
         probe_infeasible = env.eval.dom.infeasible();
     }
+    // HiGHS's global orbital fixing: shrink each orbit of the full group to the
+    // intersection of its bounds in the global box, before the root box is taken and
+    // before the conflict machinery copies it as the global domain.
+    if !probe_infeasible {
+        env.global_orbital_fixing();
+        probe_infeasible = env.eval.dom.infeasible();
+    }
     if conflict_enabled() {
         env.enable_conflicts();
     }
@@ -3816,6 +3922,10 @@ pub(super) fn run<'a>(
             sh.root_hi = env.eval.dom.col_upper[..ns].to_vec();
             if let Some(orb) = sh.orb.as_ref() {
                 sh.broken = orb.broken(&sh.root_lo, &sh.root_hi);
+                crate::profile::incr_by(
+                    crate::profile::Ctr::MilpSymOrbBrokenCols,
+                    sh.broken.iter().filter(|&&b| b).count() as u64,
+                );
             }
         }
     }
