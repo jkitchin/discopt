@@ -1646,24 +1646,30 @@ class SolverTuning:
         default_factory=lambda: _env_flag("DISCOPT_KERNEL_PRESOLVE", default=False)
     )
     """Column-eliminating, compacting presolve of the native spatial kernel's spec
-    (``DISCOPT_KERNEL_PRESOLVE``, default **OFF** pending its section 5 panel; #2168,
+    (``DISCOPT_KERNEL_PRESOLVE``, default **OFF**; #2168, retired 2026-11-05,
     reopened by #2430).
 
     ``_relax/spatial_presolve.py``: the kernel's own root propagation fixes columns;
     a fixed factor turns a product into a linear equality (a fixed term input fixes
-    its output); a doubleton equality ``a_p x_p + a_q x_q = b`` eliminates one column
-    into the other everywhere; and the dead and fixed columns are then removed from
-    the index space, so the node LP no longer carries them. Iterated to closure. The
-    reduced spec goes to the MAIN kernel call only; every point it hands back is
-    expanded to the original columns and verified on the model as before.
+    its output); a doubleton equality ``x_p = +-x_q + b`` eliminates one column into
+    the other everywhere (never with a scaled multiplier); and the dead and fixed
+    columns are then removed from the
+    index space, so the node LP no longer carries them. Iterated to closure.
+    Univariate atoms are carried with their columns frozen; a spec with norm terms
+    declines. The reduced spec goes to the MAIN kernel call only; every point it
+    hands back is expanded to the original columns and verified on the model as
+    before.
 
     Bound-changing in the §5 sense: the reduced problem is the same problem, but the
     node LPs differ, so the tree does. Measured on orth_d3m6's kernel spec (#2429
     head, 1,500 nodes, deterministic): columns 489 -> 165, fixed rows 707 -> 139,
-    node-LP time 34.5 -> 15.6 s, the same bound. The #2168 version (retired
-    2026-11-05) kept the removed columns at box ``[0, 0]``; on that spec it took
-    20.8 s. ``docs/dev/performance-plan.md`` section 125; audit row in
-    ``docs/dev/flag-retirement-audit.md``.
+    node-LP time 34.5 -> 15.6 s, the same bound. Its §5 panel (134 in-repo
+    instances, 30 s) is cert-clean and not broadly harmful, with orth_d4m6_pl's bound
+    0.095 -> 0.122. **Why it is still OFF:** st_e35 reproducibly ends its 30 s solve
+    at a worse dual bound (47,348 ON against 58,500-61,400 OFF; the optimum is
+    64,868), with a mechanism not yet found. A root cause and fix for that, followed
+    by a passing panel, graduates it. ``docs/dev/performance-plan.md`` section 125;
+    audit row in ``docs/dev/flag-retirement-audit.md``.
     """
 
     # --- determinism (#1116) --------------------------------------------------

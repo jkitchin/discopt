@@ -16,6 +16,7 @@ bounds were compared.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -88,6 +89,14 @@ def main() -> int:
             f"pivots {r['n_node_pivots']} lps {r['n_lp_solves']}",
             flush=True,
         )
+        if os.environ.get("REPLAY_ALL_COUNTERS"):
+            print(
+                {
+                    k: v
+                    for k, v in r.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+            )
     b0, b1 = results["base"]["bound"], results["presolve"]["bound"]
     print(f"bound difference presolve - base: {b1 - b0:.3g}")
     compared += 1

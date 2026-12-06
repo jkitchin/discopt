@@ -17209,7 +17209,7 @@ detector could ship, and this measurement does not justify building one.
 on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
 3.4 s to 19.0 s before the first incumbent. The kernel replaces that route once #2429 lands.
 
-## 125. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6 (2026-12-05)
+## 125. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6; held OFF on st_e35 (2026-12-05)
 
 §124 put orth_d3m6's bound down to the native kernel's node rate (about 30 nodes/s;
 SCIP's is about 5x that). This section records the first throughput lever.
@@ -17233,12 +17233,16 @@ every column in the index space, so the LP did not shrink much. #2430 adds:
   BLF references and that have zero cost, leave the index space.
 - **Spec fields.** `term_pexp` (real powers) and `blf_square` are carried. The archived
   module fed the current kernel neither, and it raised.
-- **Declining.** A spec with univariate or norm terms, or an unknown key, declines with
-  a counted reason.
+- **Univariate atoms** (`uni_*`, `w = atom(affine)`) are carried: every column an
+  atom references is frozen (never eliminated; a fixing leaves it pinned in the atom),
+  and compaction renumbers the atom. The first version declined these specs.
+- **Declining.** A spec with norm terms, or an unknown key, declines with a counted
+  reason.
+- **Scaled aggregations refused** (found by the panels below): only `x_p = +-x_q + b`
+  is aggregated.
 
 `expand` maps the kernel's points back. The incumbent is re-verified on the model as
-before. The flag is `DISCOPT_KERNEL_PRESOLVE` (`SolverTuning.kernel_presolve`), default
-OFF. Its audit row is reopened.
+before. The flag is `DISCOPT_KERNEL_PRESOLVE` (`SolverTuning.kernel_presolve`).
 
 **Replay** (`scripts/issue2430_kernel_presolve_replay.py`, 1,500 deterministic nodes,
 same initial incumbent, idle 4-core Linux):
@@ -17263,8 +17267,75 @@ The kill criterion does not fire: node-LP time falls by 55% and 26%.
 SCIP 10 reaches 0.158 on orth_d4m6_pl in 60 s (§124). orth_d3m6 is still at 0: about
 2x more nodes is not the 6-12x §124 asks for.
 
+**Panels** (`flag_onoff_corpus_panel.py`, 30 s, 2 jobs, one rep, 2026-12-06). The
+panel does not record whether the presolve fired, so a separate firing check (each
+kernel instance solved ON for 5 s, `KERNEL_PRESOLVE_STATS` read) counts where it
+applied.
+
+| run | instances | problem instances | certified OFF -> ON | applied |
+|---|---|---|---|---|
+| A: univariate atoms declined | 76 | 0 | 60 -> 60 | 10 of 32 kernel |
+| B: univariate atoms carried | 76 | 0 | 60 -> 60 | 21 of 32 kernel |
+| C: B on 134 (adds `python/tests/data/minlplib/`) | 134 | 0 | 114 -> 114 | |
+| D: C plus an original-block refusal (reverted) | 134 | 0 | 114 -> 114 | |
+
+The 76 are the 66-file corpus plus orth_d3m6_pl and orth_d4m6_pl. In A and B the
+other kernel instances are 5 norm specs (declined) and 6 with nothing to reduce. On
+B's 19 certified applied instances, SGM wall (+1 s) ON/OFF is 0.981. orth_d4m6_pl's
+30 s bound rose 0.097 -> 0.126 (A: 0.095 -> 0.121). In A, tspn10 went 22.8 -> 27.6 s
+with the presolve declined there: its kernel input was bit-identical in both arms, so
+that is run-to-run spread.
+
+**The 76 missed a certificate loss.** B graduated the flag locally, and the
+`slow`-lane test `test_ex1252a_certifies_by_default` then failed. ex1252a is not in
+the 66-file corpus, which is why run C adds the second in-repo directory. ON, the
+bound reached the optimum, but no incumbent was found in 120 s (OFF: certified in
+16 s), and the node LP ran 21x slower per node, with 24 undecided nodes and 48 slack
+retries. Replay at 1,500 nodes, split by elimination type:
+
+| arm | eliminations | node-LP s | slack retries | bound |
+|---|---|---|---|---|
+| none | 0 | 1.59 | 0 | 124,678 |
+| unit multipliers only | 15 | 1.33 | 1 | 125,703 |
+| scaled (1/350) only | 3 | 2.04 | 2 | 128,406 |
+| both | 18 | 4.35 | 6 | 128,894 |
+
+Neither kind alone is the problem; together they make the LP ill-conditioned.
+Refusing scaled multipliers (a unit multiplier is a rename, with no rescaling) made
+ex1252a certify ON in 16.2 s. It also costs some reductions elsewhere: st_e11 loses
+its only one, tanksize goes 3 -> 1, gkocis 3 -> 1. The orth classes are all unit
+merges.
+
+**st_e35, not explained.** Run C is the shipped code (scaled refused): 69 certified
+kernel instances, SGM wall 0.992, ex1252a certified in both arms. It has one
+reproducible regression. st_e35 (optimum 64,868) ends its 30 s solve at a dual bound
+of 47,348 ON in three runs, against 58,500-61,400 OFF. All 22 of its eliminations fold
+an original column into a lifted one. Measured hypotheses:
+
+- *The kernel reads `0..n_orig` as the model's variables (the widest-column fallback,
+  the integral-point hook schedule), so folding an original into a lifted column
+  strands a node.* Built as a refusal (the pair aggregated the other way, run D:
+  cert-clean, 114 -> 114). Not confirmed: st_e35 ON then did 2.2x OFF's nodes and
+  still ended at 49,728. It also **cost 3x on orth**: same 65 eliminations and 172
+  columns, node-LP time at 1,500 nodes 28.0 / 27.3 s (`n_orig` 67) against 8.2 / 8.8
+  s the other way (`n_orig` 22; base 10.7 s, `n_orig` 87). **Reverted.**
+- *The primal hook's point, held in the original index space, misleads the reduced
+  tree.* Falsified: the tree never reads `incumbent_x`, and with
+  `DISCOPT_NATIVE_NLP_PRIMAL=0` ON still ends at 49,727.96 (OFF 58,496).
+
+Replays of st_e35 are not monotone in the node budget even unreduced (51,265 at 8,000
+and 15,000 nodes, 33,704 at 30,000), so they could not isolate it. **The flag stays
+OFF** until this is root-caused. The audit row says what graduates it.
+
+**A lead from the reverted refusal.** Node-LP time follows `n_orig` (the number of
+columns the kernel treats as model variables), not the LP's size: with columns and
+rows held equal, `n_orig` 22 vs 67 is 3x. Whatever the kernel does per node for each
+original column is a throughput lever in its own right, for every instance and not
+only presolved ones.
+
 **Not done.**
-- The §5 corpus panel has not been run. The flag stays OFF until it has.
+- st_e35's dual-bound regression (above); the flag graduates only once it is fixed.
+- The per-node cost that scales with `n_orig` (above) is not located yet.
 - Other per-solve costs in a 60 s orth_d3m6 solve were measured but not changed:
   - the pre-tree `continuous_multistart` seed takes 8-12 s;
   - the in-tree primal hook takes about 6 s over 13 calls, with no improvement.

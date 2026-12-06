@@ -30,13 +30,15 @@ Reductions, iterated to closure:
    * an affine input of a monomial becomes an affine square / affine power, an
      affine input of a kind 2/3/4 term composes into its affine map, a bilinear
      factor turns the term into a BLF, a BLF side absorbs it directly;
+   * only a unit multiplier ``a = +-1`` is used (a rename; #2430 measured a scaled
+     elimination degrading the node LP, see ``_elim_cost``);
    * a term or BLF *output* is eliminated only when ``c == 0`` (a BLF / bilinear
-     output with any ``a``, by rescaling one side; a kind 1-4 output only when
+     output with ``a = -1`` by negating one side; a kind 1-4 output only when
      ``a == 1``); the representative then carries the product;
    * the representative is chosen so that outputs, integers and objective columns
-     survive; ``|a|`` outside ``[1e-3, 1e3]`` is refused; an integer column is
-     eliminated only with ``a = +-1`` and integral ``c``, and its representative
-     inherits the integrality (``x_q = (x_p - c) / a`` is then integral);
+     survive; an integer column is eliminated only with integral ``c``, and its
+     representative inherits the integrality (``x_q = (x_p - c) / a`` is then
+     integral);
    * the eliminated column's box is intersected into its representative's
      (rounded outward).
 4. **Row cleanup.** Empty rows are checked and dropped, parallel duplicates keep the
@@ -65,9 +67,12 @@ performance-plan section 119.
 kept columns, restores the fixed values, and replays the eliminations in reverse.
 
 **Spec fields.** ``term_pexp`` (a real AffinePow exponent) and ``blf_square`` (a BLF
-``w = A^2``, kept with ``A == B``) are carried. A spec with univariate atoms
-(``uni_*`` with terms), norm terms, or any key this module does not know declines
-the presolve: it cannot rewrite what it does not model.
+``w = A^2``, kept with ``A == B``) are carried. Univariate atoms (``uni_*``,
+``w = atom(sum c_k x_k + cst)``) are carried unchanged apart from compaction's
+renumbering: every column one references is frozen (never eliminated; a fixing
+leaves it in the atom, pinned by its box, and compaction keeps it). A spec with norm
+terms, or any key this module does not know, declines the presolve: it cannot
+rewrite what it does not model.
 
 **Soundness.** Every substitution is an equality implied by globally valid rows or
 by an exact fixing of the global box (an equality is a pair of rows whose normalised
@@ -92,8 +97,6 @@ import numpy as np
 
 #: The kernel's infinite-bound sentinel (``INF`` in the Rust LP layer).
 _INF = 1e20
-#: Aggregation multipliers outside ``[1/_MAX_SCALE, _MAX_SCALE]`` are refused.
-_MAX_SCALE = 1e3
 #: Closure iterations (each one propagates, substitutes and aggregates).
 _MAX_ROUNDS = 25
 
@@ -229,6 +232,20 @@ class _Problem:
                     form[k] = form.get(k, 0.0) + float(spec[f"blf_{s}_coeffs"][q])
                 sides.append([form, float(spec[f"blf_{s}_const"][t])])
             self._add_blf(sides[0], sides[1], int(spec["blf_w"][t]), square=bool(square[t]))
+        # Univariate atoms (#2421) ``w = atom(sum c_k x_k + cst)`` are carried
+        # unchanged: every column they reference (argument and output) is frozen.
+        # It is never eliminated, and a fixing substitutes it out of rows and other
+        # terms but leaves it in the atom, pinned by its box (#2430).
+        self.uni: Optional[dict] = None
+        self.uni_ref: set[int] = set()
+        uni_ptr = spec.get("uni_ptr")
+        if uni_ptr is not None and len(uni_ptr) > 1:
+            self.uni = {
+                k: np.array(spec[k], dtype=np.asarray(spec[k]).dtype)
+                for k in ("uni_ptr", "uni_cols", "uni_coeffs", "uni_meta")
+            }
+            self.uni_ref.update(int(j) for j in np.asarray(spec["uni_cols"]).tolist())
+            self.uni_ref.update(int(w) for w in np.asarray(spec["uni_meta"])[0::4].tolist())
         self.obbt = [int(j) for j in np.asarray(spec["obbt_candidates"]).tolist()]
         self._obbt_set = set(self.obbt)
         self._pending: list[tuple[int, float]] = []  # queued fixings (see ``fix``)
@@ -623,7 +640,17 @@ class _Problem:
         """Cost of eliminating ``x_p := a x_q + b``, or ``None`` if not expressible."""
         if p in self.fixed or p in self.dead or q in self.dead:
             return None
-        if not (1.0 / _MAX_SCALE <= abs(a) <= _MAX_SCALE):
+        if p in self.uni_ref:
+            return None  # a univariate atom references it; atoms are never rewritten
+        if abs(a) != 1.0:
+            # #2430: only a unit multiplier (a rename, ``x_p = +-x_q + b``). A scaled
+            # elimination rescales the representative's box and every row, product
+            # side and envelope that held x_p; measured on ex1252a (1,500 nodes), its
+            # three 1/350 eliminations plus the unit merges took the node LP from
+            # 1.6 s to 4.3 s with slack/propagation retries, and the default solve
+            # lost its certificate (16 s OFF; not certified at 120 s). Unit merges
+            # alone: 1.3 s.
+            self.stats["doubleton_skipped_scaled"] += 1
             return None
         if self.integ[p] and not (abs(a) == 1.0 and b == round(b)):
             return None
@@ -752,6 +779,10 @@ class _Problem:
             del arr["blf_square"]
         for k, v in arr.items():
             spec[k] = np.asarray(v, dtype=self._dtypes[k])
+        if self.uni is not None:
+            for j in self.uni_ref:
+                assert j not in self.dead, j
+            spec.update({k: v.copy() for k, v in self.uni.items()})
         for t in terms:
             assert t["i"] not in self.dead and t["out"] not in self.dead
             assert t["kind"] != 0 or t["j"] not in self.dead
@@ -794,9 +825,6 @@ def _decline_reason(spec: dict) -> Optional[str]:
     unknown = sorted(k for k in spec if k not in _KNOWN_KEYS)
     if unknown:
         return "unknown_key"
-    uni_ptr = spec.get("uni_ptr")
-    if uni_ptr is not None and len(uni_ptr) > 1:
-        return "univariate_terms"
     if spec.get("norm_spec") is not None:
         return "norm_terms"
     return None
@@ -818,6 +846,7 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
         referenced.add(d["w"])
         referenced.update(d["A"][0])
         referenced.update(d["B"][0])
+    referenced |= prob.uni_ref
     drop = set(prob.dead)
     fixed_values: dict[int, float] = {}
     for j in prob.fixed:
@@ -838,6 +867,14 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
         mapped = new[arr.astype(np.int64)] if arr.size else arr.astype(np.int64)
         assert not np.any(mapped < 0), k  # a removed column still occurs
         out[k] = mapped.astype(arr.dtype)
+    if prob.uni is not None:
+        uc = np.asarray(spec["uni_cols"]).astype(np.int64)
+        out["uni_cols"] = new[uc].astype(np.asarray(spec["uni_cols"]).dtype)
+        meta = np.array(spec["uni_meta"], dtype=np.float64)
+        w = meta[0::4].astype(np.int64)
+        assert not np.any(out["uni_cols"] < 0) and not np.any(new[w] < 0), "uni"
+        meta[0::4] = new[w].astype(np.float64)
+        out["uni_meta"] = meta
     tj = np.asarray(spec["term_j"])
     out["term_j"] = np.where(tj >= 0, new[np.maximum(tj, 0).astype(np.int64)], tj).astype(tj.dtype)
     ob = np.asarray(spec["obbt_candidates"]).astype(np.int64)

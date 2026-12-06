@@ -176,11 +176,11 @@ def test_a_identity_pair_aggregates_and_expands():
     _same_optimum(spec, red, expand)
 
 
-# --- (b) negated binary; x_j = 2 x_k + 1 into a square and a BLF side --------------------
+# --- (b) negated binary; x_j = x_k + 1 into a square and a BLF side ----------------------
 
 
 def test_b_negated_binary_and_affine_inputs():
-    # cols: 0 y, 1 y' (binaries, y + y' = 1), 2 x, 3 z (x = 2 z + 1), 4 s = x^2,
+    # cols: 0 y, 1 y' (binaries, y + y' = 1), 2 x, 3 z (x = z + 1), 4 s = x^2,
     # 5 w = (x + y') * z
     lo = [0, 0, -INF, -2, 0, -INF]
     hi = [1, 1, INF, 2, 30, INF]
@@ -189,7 +189,7 @@ def test_b_negated_binary_and_affine_inputs():
         hi,
         [
             ("eq", {0: 1.0, 1: 1.0}, 1.0),
-            ("eq", {2: 1.0, 3: -2.0}, 1.0),
+            ("eq", {2: 1.0, 3: -1.0}, 1.0),
             ({5: -1.0, 4: 0.1}, 2.0),
             ({3: 1.0, 1: 1.0}, 2.0),
         ],
@@ -200,17 +200,17 @@ def test_b_negated_binary_and_affine_inputs():
         n_orig=4,
     )
     z = 0.5
-    x_star = np.array([1.0, 0.0, 2 * z + 1, z, (2 * z + 1) ** 2, (2 * z + 1) * z])
+    x_star = np.array([1.0, 0.0, z + 1, z, (z + 1) ** 2, (z + 1) * z])
     red, expand, info = _check_maps(spec, x_star)
     assert set(info["eliminated"]) == {1, 2}
     # the square of an affine input is an affine square of the representative
     (t,) = range(len(red["term_kind"]))
     assert int(red["term_kind"][t]) == 2 and int(red["term_i"][t]) == ri(info, 3)
-    assert red["term_coeff"][t] == 2.0 and red["term_cst"][t] == 1.0
-    # y' = 1 - y and x = 2 z + 1 inside the BLF side: 2 z + 1 + 1 - y = 2 z - y + 2
+    assert red["term_coeff"][t] == 1.0 and red["term_cst"][t] == 1.0
+    # y' = 1 - y and x = z + 1 inside the BLF side: z + 1 + 1 - y = z - y + 2
     a_cols = red["blf_a_cols"][red["blf_a_ptr"][0] : red["blf_a_ptr"][1]].tolist()
     a_coef = red["blf_a_coeffs"][red["blf_a_ptr"][0] : red["blf_a_ptr"][1]].tolist()
-    assert dict(zip(a_cols, a_coef)) == {ri(info, 0): -1.0, ri(info, 3): 2.0}
+    assert dict(zip(a_cols, a_coef)) == {ri(info, 0): -1.0, ri(info, 3): 1.0}
     assert red["blf_a_const"][0] == 2.0
     assert red["integrality"][ri(info, 0)] == 1
     assert red["n_orig"] == 2  # y and z survive of the four originals
@@ -220,33 +220,34 @@ def test_b_negated_binary_and_affine_inputs():
 # --- (c) output / output pairs -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("rhs", [0.0, 1.0])
-def test_c_output_pair_rescales_only_without_offset(rhs):
-    # w1 = x0 x1, w2 = x2 x3, w1 - 2 w2 = rhs
-    lo, hi = [0, 0, 0, 0, -INF, -INF], [2, 2, 2, 2, INF, INF]
+@pytest.mark.parametrize("scale, rhs", [(-1.0, 0.0), (-1.0, 1.0), (2.0, 0.0)])
+def test_c_output_pair_negates_only_without_offset(scale, rhs):
+    # w1 = x0 x1, w2 = x2 x3, w1 + scale * w2 = rhs
+    lo, hi = [-2, -2, -2, -2, -INF, -INF], [2, 2, 2, 2, INF, INF]
     spec = make_spec(
         lo,
         hi,
-        [("eq", {4: 1.0, 5: -2.0}, rhs), ({0: 1.0, 2: 1.0}, 3.0)],
+        [("eq", {4: 1.0, 5: scale}, rhs), ({0: 1.0, 2: 1.0}, 3.0)],
         c=[0.0, 0.0, 0.0, 0.0, 0.0, -1.0],
         terms=[dict(kind=0, i=0, j=1, out=4), dict(kind=0, i=2, j=3, out=5)],
         n_orig=4,
     )
-    x2, x3 = 1.0, 1.5
-    w2 = x2 * x3
-    w1 = 2 * w2 + rhs
-    x0 = 2.0
-    x_star = np.array([x0, w1 / x0, x2, x3, w1, w2])
     out = presolve_spec(spec)
-    if rhs != 0.0:
-        # w1 = 2 w2 + 1: neither output can be eliminated, nothing else reduces
+    if rhs != 0.0 or scale != -1.0:
+        # w1 = w2 + 1 (an offset), or w1 = -2 w2 (#2430: a scaled pair is not
+        # aggregated): neither output is eliminated, nothing else reduces
         assert out is None
         return
+    x2, x3 = 1.0, 1.5
+    w2 = x2 * x3
+    w1 = w2
+    x0 = 2.0
+    x_star = np.array([x0, w1 / x0, x2, x3, w1, w2])
     red, expand, info = _check_maps(spec, x_star)
     assert info["eliminated"] == [4]  # w2 carries the objective and survives
     assert len(red["term_kind"]) == 1 and len(red["blf_w"]) == 1
-    assert int(red["blf_w"][0]) == ri(info, 5)  # x0 x1 / 2 is now a product onto w2
-    assert red["blf_a_coeffs"][0] == 0.5
+    assert int(red["blf_w"][0]) == ri(info, 5)  # x0 x1 is now a product onto w2
+    assert red["blf_a_coeffs"][0] == 1.0
     _same_optimum(spec, red, expand)
 
 
@@ -269,7 +270,9 @@ def test_d_fixed_factor_linearises_product():
     red, expand, info = _check_maps(spec, x_star)
     assert len(red["term_kind"]) == 0 and len(red["blf_w"]) == 0
     assert info["stats"]["product_linearised"] == 2
-    assert info["stats"]["aggregated"] == 2  # w = 3 x1 and w' = 2 x2 eliminate w, w'
+    # w = 3 x1 and w' = 2 x2 are scaled pairs, kept as rows (#2430)
+    assert info["stats"].get("aggregated", 0) == 0
+    assert info["stats"]["doubleton_skipped_scaled"] >= 2
     _same_optimum(spec, red, expand)
 
 
@@ -293,25 +296,31 @@ def test_fixed_term_input_fixes_output():
     np.testing.assert_allclose(expand(np.array([0.0, 8.0, 3.0]))[0], 2.0)
 
 
-def test_integer_aggregation_needs_unit_integral_map():
-    # y integer, x continuous, y = 2 x: y may not be eliminated; x may (then the
-    # representative y keeps its integrality)
+def test_integer_aggregation_needs_integral_offset():
+    # y integer (carries the objective), x continuous, y = 3 - x: y may not be
+    # eliminated (objective with an offset); x may, and its representative y keeps
+    # its integrality
     spec = make_spec(
         [0, 0],
         [10, 10],
-        [("eq", {0: 1.0, 1: -2.0}, 0.0)],
+        [("eq", {0: 1.0, 1: 1.0}, 3.0)],
         c=[1.0, 0.0],
         integ=[1, 0],
     )
-    red, expand, info = _check_maps(spec, np.array([4.0, 2.0]))
+    red, expand, info = _check_maps(spec, np.array([1.0, 2.0]))
     assert info["eliminated"] == [1]
-    assert red["integrality"][ri(info, 0)] == 1 and red["global_hi"][ri(info, 0)] == 10.0
-    # y integer, x continuous, y = 2 x + 0.5: y cannot go (non-integral offset) and x
+    assert red["integrality"][ri(info, 0)] == 1 and red["global_hi"][ri(info, 0)] == 3.0
+    # y integer, x continuous, y = x + 0.5: y cannot go (non-integral offset) and x
     # cannot go either (it carries the objective with an offset)
     spec2 = make_spec(
-        [0, 0], [10, 10], [("eq", {0: 1.0, 1: -2.0}, 0.5)], c=[0.0, 1.0], integ=[1, 0]
+        [0, 0], [10, 10], [("eq", {0: 1.0, 1: -1.0}, 0.5)], c=[0.0, 1.0], integ=[1, 0]
     )
     assert presolve_spec(spec2) is None
+    # y = 2 x: a scaled pair is not aggregated (#2430)
+    spec3 = make_spec(
+        [0, 0], [10, 10], [("eq", {0: 1.0, 1: -2.0}, 0.0)], c=[1.0, 0.0], integ=[1, 0]
+    )
+    assert presolve_spec(spec3) is None
 
 
 def test_inconsistent_spec_declines():
@@ -426,15 +435,15 @@ def test_near_parallel_rows_are_not_an_equality():
 
 
 def test_sqrt_argument_kept_in_its_domain():
-    """``s = sqrt(x - 0.1)`` with ``x = 3 z - 0.2`` aggregated (``x`` eliminated) and
-    ``x`` in ``[0.1, 2]``: ``z``'s lower end ``(0.1 + 0.2) / 3`` rounds outward, and
-    the composed argument ``3 z + 0.2 - 0.1 ... `` may dip below 0 by rounding. Every
-    sqrt argument on the reduced box must be >= 0."""
+    """``s = sqrt(x - x_lo)`` with ``x = z - 0.2`` aggregated (``x`` eliminated) and
+    ``x`` in ``[x_lo, 2]``: ``z``'s lower end ``x_lo + 0.2`` rounds outward, and the
+    composed argument ``z - 0.2 - x_lo`` may dip below 0 by rounding. Every sqrt
+    argument on the reduced box must be >= 0."""
     for x_lo in (0.1, 0.3, 1.0 / 3.0, 0.7):
         spec = make_spec(
             [x_lo, -5, -INF],
             [2.0, 5, INF],
-            [("eq", {0: 1.0, 1: -3.0}, -0.2)],
+            [("eq", {0: 1.0, 1: -1.0}, -0.2)],
             c=[0.0, 1.0, 1.0],
             terms=[dict(kind=3, i=0, out=2, coeff=1.0, cst=-x_lo)],
             n_orig=2,
@@ -495,7 +504,7 @@ def _planted(rng):
     # doubletons x_new = a x_k + b
     for _ in range(4):
         k = int(rng.integers(len(cols)))
-        a = float(rng.choice([-2.0, -1.0, 0.5, 1.0, 3.0]))
+        a = float(rng.choice([-1.0, 1.0]))  # #2430: only unit multipliers aggregate
         b = float(rng.choice([0.0, 0.0, 1.0, -0.5]))
         v = a * cols[k] + b
         cols.append(v)
@@ -612,7 +621,9 @@ def test_e_cstr_homog_spec_reduces():
     assert info["n_fixed"] == 51
     assert info["n_eliminated"] >= 100
     free = int(np.sum(red["global_hi"] > red["global_lo"]))
-    assert free <= 125  # 234 free columns before; SCIP's presolved model has 110
+    # 234 free columns before; SCIP's presolved model has 110. 128 since #2430 kept
+    # its 60 scaled pairs as rows (125 when they were aggregated)
+    assert free <= 128
     r0 = _rust.solve_spatial_tree_py(**spec, max_nodes=1)
     r1 = _rust.solve_spatial_tree_py(**red, max_nodes=1)
     assert r1["bound"] >= r0["bound"] - 1e-9
@@ -677,13 +688,13 @@ def test_compaction_removes_dead_and_objective_free_fixed_columns():
 
 
 def test_monomial_rewritten_to_a_power_carries_term_pexp():
-    """``s = x**3`` with ``x = 2 z + 1`` eliminated becomes an AffinePow (kind 4) of z;
+    """``s = x**3`` with ``x = z + 1`` eliminated becomes an AffinePow (kind 4) of z;
     a spec that passes ``term_pexp`` must get its exponent there, or the kernel
     refuses the term (``non-finite AffinePow exponent``)."""
     spec = make_spec(
         [-10, -2, -INF],
         [10, 2, INF],
-        [("eq", {0: 1.0, 1: -2.0}, 1.0)],
+        [("eq", {0: 1.0, 1: -1.0}, 1.0)],
         c=[0.0, 1.0, 1.0],
         terms=[dict(kind=1, i=0, out=2, p=3)],
         n_orig=2,
@@ -713,55 +724,126 @@ def test_fixed_input_of_a_real_power_uses_term_pexp():
 
 
 def test_square_blf_keeps_equal_sides():
-    """A square BLF ``w = (x + y)^2`` with ``y = 2 z`` eliminated: both sides get the same
+    """A square BLF ``w = (x + y)^2`` with ``y = -z`` eliminated: both sides get the same
     substitution, so the kernel still sees ``A == B`` and ``blf_square`` is kept."""
     spec = make_spec(
         [-1, -2, -1, -INF],
         [1, 2, 1, INF],
-        [("eq", {1: 1.0, 2: -2.0}, 0.0)],
+        [("eq", {1: 1.0, 2: 1.0}, 0.0)],
         c=[0.0, 0.0, 1.0, 1.0],
         blfs=[(({0: 1.0, 1: 1.0}, 0.0), ({0: 1.0, 1: 1.0}, 0.0), 3)],
         n_orig=3,
     )
     spec["blf_square"] = np.array([1], dtype=np.int64)
-    x_star = np.array([0.5, -1.0, -0.5, 0.25])
+    x_star = np.array([0.5, -1.0, 1.0, 0.25])
     red, expand, info = _check_maps(spec, x_star)
     assert info["eliminated"] == [1]
     assert red["blf_square"].tolist() == [1]
     for side in ("a", "b"):
         p0, p1 = red[f"blf_{side}_ptr"][0], red[f"blf_{side}_ptr"][1]
         got = dict(zip(red[f"blf_{side}_cols"][p0:p1].tolist(), red[f"blf_{side}_coeffs"][p0:p1]))
-        assert got == {ri(info, 0): 1.0, ri(info, 2): 2.0}
+        assert got == {ri(info, 0): 1.0, ri(info, 2): -1.0}
     _same_optimum(spec, red, expand)
 
 
 def test_square_blf_output_is_not_rescaled():
-    # w = x^2 (square BLF) and w = 2 v: eliminating w would rescale one side only
+    # w = x^2 (square BLF) and w = -v: eliminating w would negate one side only
     spec = make_spec(
         [-1, -INF, -INF],
         [1, INF, INF],
-        [("eq", {1: 1.0, 2: -2.0}, 0.0)],
+        [("eq", {1: 1.0, 2: 1.0}, 0.0)],
         c=[0.0, 1.0, 0.0],
         blfs=[(({0: 1.0}, 0.0), ({0: 1.0}, 0.0), 1)],
         n_orig=1,
     )
     spec["blf_square"] = np.array([1], dtype=np.int64)
-    red, expand, info = _check_maps(spec, np.array([0.5, 0.25, 0.125]))
+    red, expand, info = _check_maps(spec, np.array([0.5, 0.25, -0.25]))
     assert info["eliminated"] == [2]  # v goes; the square's output w stays
     assert int(red["blf_w"][0]) == ri(info, 1)
 
 
-def test_univariate_norm_and_unknown_specs_decline():
+def test_norm_and_unknown_specs_decline():
     base = make_spec([0, 0], [4, 4], [("eq", {0: 1.0, 1: -1.0}, 0.0)], c=[1.0, 0.0])
     assert presolve_spec(dict(base)) is not None
-    uni = dict(base, uni_ptr=np.array([0, 1]), uni_cols=np.array([0]), uni_coeffs=np.array([1.0]))
-    assert presolve_spec(uni) is None
     assert presolve_spec(dict(base, norm_spec=object())) is None
     assert presolve_spec(dict(base, some_future_field=np.zeros(2))) is None
     # empty univariate arrays are passed through untouched
     empty = dict(base, uni_ptr=np.array([0]), uni_cols=np.array([], dtype=np.int64))
     red, _expand, _info = presolve_spec(empty)
     assert red["uni_ptr"].tolist() == [0]
+
+
+def uni_arrays(atoms):
+    """``atoms``: ``(w, atom, p, cst, {col: coeff})`` -> the kernel's ``uni_*`` arrays."""
+    ptr, cols, coefs, meta = [0], [], [], []
+    for w, atom, p, cst, form in atoms:
+        for k, a in form.items():
+            cols.append(k)
+            coefs.append(a)
+        ptr.append(len(cols))
+        meta.extend((float(w), float(atom), float(p), float(cst)))
+    return dict(
+        uni_ptr=np.asarray(ptr, dtype=np.int64),
+        uni_cols=np.asarray(cols, dtype=np.int64),
+        uni_coeffs=np.asarray(coefs, dtype=np.float64),
+        uni_meta=np.asarray(meta, dtype=np.float64),
+        uni_branch_through=True,
+    )
+
+
+def test_univariate_atom_columns_are_frozen_and_renumbered():
+    """#2430: a spec with univariate atoms no longer declines. Each column an atom
+    references stays (an aggregation picks the other column of the doubleton, a
+    fixed argument is kept pinned), and the atom's indices follow compaction."""
+    # x0 = x1 (x1 is exp's argument), x2 == 2 (log's argument), x5 = x6 (free pair)
+    # atoms: x3 = exp(x1), x4 = log(x2 + 1)
+    spec = make_spec(
+        [0, 0, 0, -5, -5, 0, 0],
+        [2, 2, 3, 50, 50, 4, 4],
+        [
+            ("eq", {0: 1.0, 1: -1.0}, 0.0),
+            ("eq", {2: 1.0}, 2.0),
+            ("eq", {5: 1.0, 6: -1.0}, 0.0),
+            ({0: 1.0, 3: 1.0, 4: 1.0, 5: 1.0}, 40.0),
+        ],
+        c=[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+    )
+    spec.update(uni_arrays([(3, 1, 0.0, 0.0, {1: 1.0}), (4, 2, 0.0, 1.0, {2: 1.0})]))
+    out = presolve_spec(spec)
+    assert out is not None
+    red, expand, info = out
+    keep = info["keep"].tolist()
+    assert 0 in info["eliminated"] and 1 in keep  # exp's argument is the representative
+    assert 2 in keep and red["global_lo"][ri(info, 2)] == red["global_hi"][ri(info, 2)] == 2.0
+    assert 3 in keep and 4 in keep
+    assert red["uni_ptr"].tolist() == [0, 1, 2]
+    assert red["uni_cols"].tolist() == [ri(info, 1), ri(info, 2)]
+    assert red["uni_meta"][0::4].tolist() == [ri(info, 3), ri(info, 4)]
+    assert red["uni_meta"][1::4].tolist() == [1.0, 2.0]
+    assert red["uni_meta"][3::4].tolist() == [0.0, 1.0]
+    assert red["uni_branch_through"] is True
+    # one of x5/x6 is eliminated (neither is in an atom), so the space shrank
+    assert info["n_cols_after"] < info["n_cols_before"]
+    x = np.arange(1, red["n_cols"] + 1, dtype=np.float64)
+    y = expand(x)
+    assert y[0] == y[1] and y[5] == y[6]
+    # the kernel accepts the reduced spec and propagates with the atoms
+    lo = np.asarray(red["global_lo"], dtype=np.float64)
+    hi = np.asarray(red["global_hi"], dtype=np.float64)
+    live, plo, phi = _rust.propagate_spec_py(**red, lo=lo, hi=hi, cutoff=None, rounds=5)
+    assert live
+    # x4 = log(2 + 1) is implied by the pinned argument (outward-rounded enclosure)
+    assert plo[ri(info, 4)] <= np.log(3.0) <= phi[ri(info, 4)]
+    assert phi[ri(info, 4)] - plo[ri(info, 4)] < 1e-7
+
+
+def test_univariate_output_is_never_eliminated():
+    """An atom's output in a doubleton is kept; the other column is eliminated."""
+    spec = make_spec([-5, 0, -5], [5, 2, 50], [("eq", {0: 1.0, 2: -1.0}, 0.0)], c=[1.0, 0.0, 0.0])
+    spec.update(uni_arrays([(2, 1, 0.0, 0.0, {1: 1.0})]))
+    red, _expand, info = presolve_spec(spec)
+    assert info["eliminated"] == [0]
+    assert red["uni_meta"][0] == ri(info, 2)
 
 
 def test_solver_flag_on_lifted_trilinears_reaches_the_same_optimum(monkeypatch):
@@ -829,3 +911,23 @@ def test_f_cstr_homog_presolved_beats_bigm_line_at_20k():
     bound = float(line.split("bound=")[1].split()[0])
     status = line.split("status=")[1].split()[0]
     assert status == "optimal" or bound > 2.7875, line
+
+
+def test_solver_flag_on_a_univariate_atom_instance_reaches_the_same_optimum(monkeypatch):
+    """#2430: ex1225 reaches the kernel with univariate atoms, which the presolve now
+    carries (it declined such specs before). ON and OFF certify the same optimum."""
+    import discopt.solver as S
+    from discopt.modeling.core import from_nl
+
+    path = Path(__file__).parent / "data" / "minlplib_nl" / "ex1225.nl"
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    off = from_nl(str(path)).solve(time_limit=60)
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")
+    S.KERNEL_PRESOLVE_STATS.clear()
+    on = from_nl(str(path)).solve(time_limit=60)
+    assert "native-spatial" in on.algorithm_route, on.algorithm_route
+    assert S.KERNEL_PRESOLVE_STATS["applied"] == 1
+    assert S.KERNEL_PRESOLVE_STATS["removed"] >= 1
+    assert off.status == on.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, abs=1e-6)
+    assert on.objective == pytest.approx(31.0, abs=1e-4)  # MINLPLib optimum
