@@ -81,8 +81,18 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "one_hot_swap",
     "milp_feasibility_jump",
     "milp_trivial",
+    "trivial",
+    "lp_feasibility_pump",
+    "linear_shift_repair",
 )
 _HEUR_MODES = ("auto", "on", "off")
+
+#: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
+#: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
+#: keeps ``"off"`` as the opt-out). Each has a row in
+#: ``docs/dev/flag-retirement-audit.md``. Empty since ``linear_shift_repair``
+#: graduated (#2441 item 1).
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 
 def _env_heur(name: str) -> str:
@@ -1679,6 +1689,66 @@ class SolverTuning:
     ex1252a, which neither flag does alone.
     """
 
+    kernel_presolve: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_PRESOLVE", default=True)
+    )
+    """Column-eliminating, compacting presolve of the native spatial kernel's spec
+    (``DISCOPT_KERNEL_PRESOLVE``, default **ON** since #2430, ``=0`` opts out;
+    #2168, retired 2026-11-05, reopened and graduated by #2430).
+
+    ``_relax/spatial_presolve.py``: the kernel's own root propagation fixes columns;
+    a fixed factor turns a product into a linear equality (a fixed term input fixes
+    its output); a doubleton equality ``x_p = +-x_q + b`` eliminates one column into
+    the other everywhere (never with a scaled multiplier); and the dead and fixed
+    columns are then removed from the
+    index space, so the node LP no longer carries them. Iterated to closure.
+    Univariate atoms are carried with their columns frozen; a spec with norm terms
+    declines. The reduced spec goes to the MAIN kernel call only; every point it
+    hands back is expanded to the original columns and verified on the model as
+    before.
+
+    Bound-changing in the §5 sense: the reduced problem is the same problem, but the
+    node LPs differ, so the tree does. Measured on orth_d3m6's kernel spec (#2429
+    head, 1,500 nodes, deterministic): columns 489 -> 165, fixed rows 707 -> 139,
+    node-LP time 34.5 -> 15.6 s, the same bound. Its §5 panel (134 in-repo
+    instances, 30 s) is cert-clean and not broadly harmful, with orth_d4m6_pl's bound
+    0.095 -> 0.122. It was held OFF on st_e35 (47,348 ON vs 58,500-61,400 OFF at
+    30 s). The cause was a kernel bug in both arms (a -1e-15 LP value at a sqrt /
+    fractional-power domain edge read as an infinite gap), fixed by #2430; a row
+    permutation then shows st_e35's 30 s bound spans 36k-65k either way, with the
+    presolve's median higher. Graduation panel on the fixed build (134 instances,
+    30 s): 0 problem instances, 114 -> 114 certified, SGM wall 0.993, every changed
+    uncertified bound higher ON (st_e35 50,783 -> 60,957, orth_d4m6_pl 0.098 ->
+    0.123). ``docs/dev/performance-plan.md`` section 127; audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+
+    kernel_sign_symmetry: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_SIGN_SYMMETRY", default=True)
+    )
+    """Break the sign-flip (reflection) symmetries of the native spatial kernel's spec
+    (``DISCOPT_KERNEL_SIGN_SYMMETRY``, #2430). **Graduated (default ON, 2026-12-06);
+    ``=0`` opts out** and restores the unbroken spec.
+
+    ``_relax/spatial_symmetry.py`` finds the column sets whose negation maps the
+    kernel spec onto itself with the objective unchanged (GF(2) detection, then an
+    exact verification of every generator) and sets ``global_lo = 0`` on one private
+    column per generator, which keeps the optimal value (the orbit argument is in the
+    module docstring). MAIN kernel call only, after the kernel presolve.
+
+    Bound-changing in the section 5 sense, and it removes feasible points by design
+    (whole mirror images), so the cut-no-valid-point test is replaced by an orbit
+    test. Entry experiment (performance-plan section 132): a scan of the 69 MINLPLib
+    instances with a symmetric box finds verified generators on 12 of 61 kernel-routed
+    ones (orth_d3m6, the knp kissing-number family, kall_ellipsoids, ex14_1_6,
+    st_robot); at 30 s the knp bounds rise 17-24%, and orth_d3m6 reaches a positive
+    bound in 3,000-4,000 nodes instead of 12,000-24,000. Section 5 panel (146
+    instances, 30 s): cert-clean, 116 -> 116 certified, SGM wall 0.996; three reps on
+    the 17 changed instances: every knp bound tighter in every rep (knp4-24 12.1-12.3
+    -> 9.07), the rest within spread. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+
     # --- determinism (#1116) --------------------------------------------------
     deterministic: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_DETERMINISTIC", default=False)
@@ -2568,6 +2638,21 @@ class SolverTuning:
     ``"off"``. HiGHS has no option to disable its own, so ``"off"`` is refused
     (``ValueError``) when the pure MILP runs on the HiGHS route (the default engine);
     use ``DISCOPT_LP_ENGINE=rust`` to honour it."""
+    heur_trivial: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_TRIVIAL"))
+    """Trivial primal points of an MINLP (#2436: zero, lower bounds, upper bounds), in
+    the native kernel's seed and as the Python tree's end-of-root fallback:
+    ``"auto"``, ``"on"`` or ``"off"``. ``DISCOPT_TRIVIAL_PRIMAL=0`` also opts out."""
+    heur_lp_feasibility_pump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_FEASIBILITY_PUMP")
+    )
+    """LP-projection feasibility pump in the native kernel's seed (#2436): ``"auto"``,
+    ``"on"`` or ``"off"``. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` also opts out."""
+    heur_linear_shift_repair: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_SHIFT_REPAIR")
+    )
+    """Linear-shift repair of rejected points plus the sub-NLP start-point slot (#2441
+    item 1): ``"auto"`` (ON since its §5 panel; see
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:
@@ -2624,6 +2709,14 @@ class SolverTuning:
         if name not in HEURISTIC_KEYS:
             return "auto"
         return str(getattr(self, f"heur_{name}"))
+
+    def heuristic_runs(self, name: str) -> bool:
+        """Whether heuristic ``name`` runs inside a solve: ``"on"``, or ``"auto"`` for
+        a heuristic not in :data:`DEFAULT_OFF_HEURISTICS` (#2441)."""
+        mode = self.heuristic_mode(name)
+        if mode == "auto":
+            return name not in DEFAULT_OFF_HEURISTICS
+        return mode == "on"
 
     def with_heuristics(self, heuristics: Mapping[str, Union[bool, str]]) -> SolverTuning:
         """A copy with the ``Model.solve(heuristics=...)`` switches applied.

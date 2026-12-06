@@ -2398,9 +2398,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
     kernel reported an incumbent that ``warm_start.check_feasibility`` rejects at its
     default ``tol=1e-4``. Each lifted row's residual also composes through the aux
     definitions into the source row, so a point can sit inside tolerance on every
-    lifted row and outside it on the source. The returned objective stays the lift's
-    (the kernel's own objective, in the same units), so callers that compare it with
-    the kernel's value are unchanged.
+    lifted row and outside it on the source. The returned objective is the lift's (the
+    kernel's own objective, in the same units), or the source's at the same point when
+    that is worse in the objective's sense (#2430): the solve publishes the source
+    value, so a seed or incumbent below it lets the kernel close a gap the published
+    pair does not.
 
     Soundness (#764 Task 1): this gates whether a value may seed the native kernel's
     incumbent cutoff. An unverified seed would poison every downstream certificate.
@@ -2422,10 +2424,11 @@ def _native_kernel_verify_point(model, x_flat, source=None):
             "native verification declined (seed, priced point or final incumbent): %s", res.reason
         )
         return False, None
+    obj = res.objective
     if source is not None:
         src_model, src_nvars = source
         x_src = np.asarray(x_flat, dtype=np.float64)[: int(src_nvars)]
-        src_res = verify_point(src_model, x_src)
+        src_res = verify_point(src_model, x_src, with_objective=True)
         if not src_res.ok:
             logger.debug(
                 "native verification declined: point verifies on the factorable lift "
@@ -2433,7 +2436,21 @@ def _native_kernel_verify_point(model, x_flat, source=None):
                 src_res.reason,
             )
             return False, None
-    return True, res.objective
+        # #2430: the lift's objective reads the aux columns, which satisfy their
+        # definitions only to tolerance, so it can sit below the source objective the
+        # solve reports for this same point (measured 1.6e-8 on the #1656 least
+        # squares, where the kernel then closed its gap by 7e-10 against the lift's
+        # value and the published pair missed rel 1e-4). Return the worse of the two
+        # in the objective's sense: both are values of a verified feasible point, so
+        # either is a sound cutoff, and this one is never better than what is
+        # published.
+        if obj is not None and src_res.objective is not None:
+            from discopt.modeling.core import objective_sense_sign
+
+            sg = objective_sense_sign(model)
+            if sg * float(src_res.objective) > sg * float(obj):
+                obj = src_res.objective
+    return True, obj
 
 
 #: Wall-clock cap on the one local re-solve :func:`_native_kernel_repair_point` makes.
@@ -2924,6 +2941,19 @@ KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
 #: deadline). The probe counter (CLAUDE.md section 6).
 KERNEL_SEED_PROBE_STATS: "collections.Counter[str]" = collections.Counter()
 
+#: #2436: the LP feasibility pump in the native seed: ``fired`` (entered), its own
+#: ``built`` / ``rounds`` / ``subnlps`` / ``yielded`` counters, and ``found`` (a point
+#: was handed to the seed's verification).
+LP_PUMP_STATS: "collections.Counter[str]" = collections.Counter()
+#: #2436: the LP pump's share of the native seed window.
+_LP_PUMP_SEED_FRAC = 0.5
+#: Constant ceiling on the pump's share of the seed window, in seconds (#1153).
+_LP_PUMP_SEED_MAX_S = 6.0
+
+#: #2436: trivial primal points (zero / lower / upper bound) verified on the native
+#: kernel's seed path: ``tried`` candidates, ``accepted`` ones that verified.
+TRIVIAL_PRIMAL_STATS: "collections.Counter[str]" = collections.Counter()
+
 
 def _kernel_probe_hook_enabled() -> bool:
     """``DISCOPT_KERNEL_PROBE_HOOK`` (#2421; default ON since its section-5 panel, ``=0``
@@ -3013,7 +3043,7 @@ def _kernel_root_probe(
 
 
 def _native_kernel_seed_candidates(
-    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None
+    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
 ):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
@@ -3059,6 +3089,7 @@ def _native_kernel_seed_candidates(
     backend = None
     xr = None
     _seed_yielded = 0
+
     try:
         from discopt.solvers.nlp_backend import get_nlp_solver
 
@@ -3089,6 +3120,52 @@ def _native_kernel_seed_candidates(
     for i in int_pos:
         if i < base.shape[0] and i not in free_int:
             base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
+
+    if xr is not None and ev is not None:
+        # #2441 item 1 (``heuristics={"linear_shift_repair": ...}``, default ON
+        # since its §5 panel): the relaxation point itself, integers snapped and violated rows
+        # closed by linear shifts, as a candidate before any sub-NLP. SCIP's trysol
+        # path on the relaxation solution. A no-op returning ``None`` when switched
+        # off; the caller verifies whatever it yields.
+        from discopt._relax.primal_heuristics import linear_shift_candidate
+        from discopt.solver_tuning import current as _current_tuning
+
+        _shifted = None
+        # The ``@attributed`` decorator on ``linear_shift_candidate`` is the
+        # authoritative switch (it declines when off). This check only avoids
+        # building the source model's evaluator for a call that would decline.
+        if _current_tuning().heuristic_runs("linear_shift_repair"):
+            if source is not None:
+                # ``model`` is the factorable lift: shift on the source model's
+                # columns, then recompute the aux columns (see the function).
+                _src_model, _src_n = source
+                _shifted = linear_shift_candidate(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                )
+            else:
+                _shifted = linear_shift_candidate(ev, xr[: ev.n_variables], model=model)
+        if _shifted is not None:
+            _seed_yielded += 1
+            if origin is not None:
+                origin.append("linear_shift_repair")
+            yield np.asarray(_shifted, dtype=np.float64)
+            if origin is not None:
+                origin.pop()
+        else:
+            # A partly repaired point went to the start-point slot: it is the
+            # continuous base the sub-NLPs below start from (SCIP's sub-NLP start
+            # point). Only the shift fills the slot, so with it off this is a no-op.
+            from discopt._relax.primal_heuristics import current_startpoint_slot
+
+            _slot = current_startpoint_slot()
+            if _slot is not None and _slot.x is not None and _slot.x.shape == base.shape:
+                base = _slot.take()
+                for i in int_pos:
+                    if i < base.shape[0] and i not in free_int:
+                        base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
 
     try:
         from discopt._relax.primal_heuristics import subnlp
@@ -3185,6 +3262,50 @@ def _native_kernel_seed_candidates(
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
 
+    # #2436: too many free integers to enumerate and nothing above verified -> the LP
+    # feasibility pump, on ``_LP_PUMP_SEED_FRAC`` of what is left, ending at its first
+    # point; integer local search keeps the rest. After the sources above, not before:
+    # first it took half the window and ``oil`` (whose rounding sub-NLP finds -0.851)
+    # lost its point. Measured alone at 30 s on #2436's 16 crudeoil / nuclear /
+    # waterno2 / chp instances the pump finds 9; this seed's other sources find none.
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump_enabled
+
+    if (
+        _seed_yielded == 0
+        and len(free_int) > _NATIVE_SEED_MAX_FREE_INTEGERS
+        and lp_feasibility_pump_enabled()
+        and time.perf_counter() < deadline
+    ):
+        _now = time.perf_counter()
+        # Capped by a constant too (#1153): the seed window is already held to
+        # ``_NATIVE_SEED_HEURISTIC_S``, so the cap only matters if that changes.
+        _pump_budget = min(_LP_PUMP_SEED_MAX_S, _LP_PUMP_SEED_FRAC * max(0.0, deadline - _now))
+        # Deterministic mode leaves the seed window unclocked; the pump is then held
+        # by its round cap, not a wall slice that would make the run clock-dependent.
+        _pump_deadline = _now + _pump_budget if math.isfinite(deadline) else deadline
+        _pump_mask = np.zeros(lb.shape[0], dtype=bool)
+        _pump_mask[[i for i in int_pos if i < lb.shape[0]]] = True
+        from discopt.solvers.nlp_backend import get_nlp_solver
+
+        if ev is None:
+            ev = _make_evaluator(model)
+        if backend is None:
+            backend = get_nlp_solver("auto")
+        _px = _lp_pump_first_point(
+            model,
+            lb,
+            ub,
+            _pump_mask,
+            _pump_deadline,
+            evaluator=ev,
+            backend=backend,
+            nlp_options=_kernel_heuristic_options(nlp_options),
+        )
+        if _px is not None:
+            _seed_yielded += 1
+            yield _px
+        logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3229,6 +3350,133 @@ def _native_kernel_seed_candidates(
                 yield np.asarray(cand[0], dtype=np.float64)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
+
+
+@_heuristic_ledger.attributed("lp_feasibility_pump")
+def _lp_pump_first_point(model, lb, ub, int_mask, deadline, *, evaluator, backend, nlp_options):
+    """#2436: the LP feasibility pump's first candidate point, or ``None``. Charged to
+    ``lp_feasibility_pump`` in the solve's heuristic ledger and switched by
+    ``Model.solve(heuristics={"lp_feasibility_pump": False})``."""
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump
+
+    LP_PUMP_STATS["fired"] += 1
+    for px in lp_feasibility_pump(
+        model,
+        lb,
+        ub,
+        int_mask,
+        deadline,
+        evaluator=evaluator,
+        backend=backend,
+        nlp_options=nlp_options,
+        stats=LP_PUMP_STATS,
+    ):
+        LP_PUMP_STATS["found"] += 1
+        return px
+    return None
+
+
+def _tree_trivial_fallback(
+    tree, evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> int:
+    """#2436: try the trivial points in the Python tree when it has no incumbent.
+
+    Called at the end of the root, after its heuristics: a point injected earlier makes
+    every root finder a budget-gated improver (``_improver_within_contingent``), and a
+    weak trivial point then cost test_1284 its optimum-finding sub-NLP enumeration.
+    Each point passes ``_check_constraint_feasibility`` and then ``inject`` (the tree's
+    ``_inject_incumbent``, with its box and integral-realisation checks). Returns the
+    number of points accepted.
+    """
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+
+    if not trivial_primal_enabled() or tree.incumbent() is not None:
+        return 0
+    return len(
+        _tree_trivial_points_injected(
+            evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+        )
+    )
+
+
+@_heuristic_ledger.attributed("trivial", declined=list)
+def _tree_trivial_points_injected(
+    evaluator, lb, ub, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> list:
+    """The trivial points :func:`_tree_trivial_fallback` got accepted, as ``(x, obj)``.
+    Charged to ``trivial`` in the heuristic ledger; each offer goes through ``inject``
+    under ``source="trivial"``."""
+    from discopt._relax.primal_heuristics import trivial_points
+
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    mask = np.zeros(lb.shape[0], dtype=bool)
+    for off, sz in zip(int_offsets, int_sizes):
+        mask[off : off + sz] = True
+    accepted: list = []
+    for pt in trivial_points(lb, ub, mask):
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        obj = float(evaluator.evaluate_objective(pt))
+        if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+            continue
+        if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+            continue
+        if inject(pt, obj, source="trivial"):
+            TRIVIAL_PRIMAL_STATS["accepted"] += 1
+            accepted.append((pt, obj))
+            logger.info("trivial primal point injected (#2436): obj=%.6g", obj)
+    return accepted
+
+
+def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
+    """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
+    :func:`~discopt._relax.primal_heuristics.trivial_points`) as
+    ``(internal_value, point)``, or ``(None, None)``. Same verification and unit
+    mapping as :func:`_native_kernel_seed`; one ``verify_point`` per point, at most
+    three. ``DISCOPT_TRIVIAL_PRIMAL=0`` opts out."""
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+
+    if not trivial_primal_enabled():
+        return None, None
+    best = _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source)
+    return (None, None) if best is None else best
+
+
+@_heuristic_ledger.attributed("trivial")
+def _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source):
+    """:func:`_native_kernel_trivial_seed`'s search: ``(internal_value, point)`` of the
+    best verified trivial point, or ``None``. Charged to ``trivial`` in the heuristic
+    ledger and switched by ``Model.solve(heuristics={"trivial": False})``."""
+    from discopt._relax.primal_heuristics import trivial_points
+
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    int_mask = np.zeros(lb.shape[0], dtype=bool)
+    for i, v in enumerate(model._variables[: lb.shape[0]]):
+        int_mask[i] = v.var_type in (VarType.INTEGER, VarType.BINARY)
+    best_internal: Optional[float] = None
+    best_point = None
+    for x in trivial_points(lb, ub, int_mask):
+        if x.shape[0] < n_orig:
+            continue
+        TRIVIAL_PRIMAL_STATS["tried"] += 1
+        ok, model_obj = _native_kernel_verify_point(model, x[:n_orig], source=source)
+        if not ok or model_obj is None:
+            continue
+        internal = sign * float(model_obj) - off
+        if not math.isfinite(internal):
+            continue
+        TRIVIAL_PRIMAL_STATS["accepted"] += 1
+        if best_internal is None or internal < best_internal:
+            best_internal = internal
+            best_point = x[:n_orig].copy()
+    if best_internal is not None:
+        logger.info(
+            "native kernel: trivial primal point verified (#2436): obj=%.6g",
+            sign * (best_internal + off),
+        )
+        return best_internal, best_point
+    return None
 
 
 def _native_kernel_seed(
@@ -3298,6 +3546,7 @@ def _native_kernel_seed(
         v = sign * float(obj_s) - off
         return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
 
+    _origin: list = []
     candidates = _native_kernel_seed_candidates(
         model,
         lb,
@@ -3306,20 +3555,27 @@ def _native_kernel_seed(
         deadline,
         nlp_options=nlp_options,
         stop_when=_attains_root_bound if stop_at is not None else None,
+        source=source,
+        origin=_origin,
     )
+    _led = _heuristic_ledger.current()
     for x_cand in candidates:
+        # The candidate's attributed heuristic, if its source names one (#2441).
+        _from = _origin[-1] if _origin else None
         if x_cand.shape[0] < n_orig:
             continue
         point = x_cand[:n_orig].copy()
         ok, model_obj = _native_kernel_verify_point(model, point, source=source)
-        if not ok:
+        internal = sign * float(model_obj) - off if ok else math.nan
+        improved = math.isfinite(internal) and (best_internal is None or internal < best_internal)
+        if _from is not None and _led is not None:
+            _led.record_offer(
+                _from, accepted=math.isfinite(internal), improved=improved, obj=internal
+            )
+        if not improved:
             continue
-        internal = sign * float(model_obj) - off
-        if not math.isfinite(internal):
-            continue
-        if best_internal is None or internal < best_internal:
-            best_internal = internal
-            best_point = point
+        best_internal = internal
+        best_point = point
         if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
             KERNEL_SEED_PROBE_STATS["early_stop"] += 1
             candidates.close()
@@ -3981,6 +4237,22 @@ def _try_native_spatial_kernel(
     if outer_deadline is not None and rr_reserve_s > 0.0:
         _setup_left = max(0.0, outer_deadline - time.perf_counter())
         _setup_deadline = outer_deadline - min(float(rr_reserve_s), 0.5 * _setup_left)
+    # #2436: the trivial points first, while the setup budget remains: at most three
+    # verifications. On autocorr_bern* x = 0 is feasible, and the root probe below
+    # spent the whole setup budget before the seed phase could try a candidate.
+    _trivial_seed: tuple = (None, None)
+    if _setup_deadline is None or time.perf_counter() < _setup_deadline:
+        _t_phase = time.perf_counter()
+        _trivial_seed = _native_kernel_trivial_seed(
+            model,
+            np.asarray(lb, dtype=np.float64)[:n_vars],
+            np.asarray(ub, dtype=np.float64)[:n_vars],
+            sign,
+            off,
+            n_orig,
+            source=source,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
     # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
     # probe and, on an unseeded integer model, the capped trial), fixed here. The
     # trial used to take half of what was left after the seed, which had taken half
@@ -4050,6 +4322,16 @@ def _try_native_spatial_kernel(
                         ):
                             _probe_seed = (_pint, _pt)
                             KERNEL_SEED_PROBE_STATS["probe_seed"] += 1
+                # #2436: a trivial point that attains the root bound ends the seed
+                # search the same way.
+                _tv = _trivial_seed[0]
+                if (
+                    _probe_seed is None
+                    and _tv is not None
+                    and _tv - _seed_stop_at[0] <= _seed_stop_at[1](_tv)
+                ):
+                    _probe_seed = _trivial_seed
+                    KERNEL_SEED_PROBE_STATS["early_stop"] += 1
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
@@ -4068,6 +4350,11 @@ def _try_native_spatial_kernel(
             nlp_options=nlp_options,
             stop_at=_seed_stop_at,
         )
+    # #2436: the trivial point when the seed found nothing better.
+    if _trivial_seed[0] is not None and (
+        initial_incumbent is None or _trivial_seed[0] < initial_incumbent
+    ):
+        initial_incumbent, seed_point = _trivial_seed
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -4339,13 +4626,27 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
+    # #2168/#2430: the MAIN call may see a reduced, compacted spec (default OFF).
+    # ``spec`` itself stays the original for the pricer's exact-lift check and every
+    # probe call; the callbacks and the returned point are mapped back by
+    # ``_kernel_presolve_main``.
+    _main_spec = spec
+    _presolve_expand = None
+    if _tuning().kernel_presolve:
+        _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+    # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
+    # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
+    if _tuning().kernel_sign_symmetry:
+        _main_spec = _kernel_sign_symmetry_main(_main_spec)
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
-        res = _rust.solve_spatial_tree_py(**spec, **solve_kwargs)
+        res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
     _native_rust_s += time.perf_counter() - _t_phase
-    res.update(meta)
     if res is None:
         return None  # model outside the covered subset -> Python path
+    if _presolve_expand is not None:
+        res["incumbent_x"] = _presolve_expand(res)
+    res.update(meta)
     native_status = res.get("status")
     # #1153: ``node_limit`` belongs on this list for exactly the reason ``time_limit``
     # does — it is a *budgeted* exit that still carries a feasible incumbent and a
@@ -14473,6 +14774,112 @@ def _kernel_node_lp_slack_retry_enabled() -> bool:
         "no",
         "off",
     )
+
+
+#: #2168/#2430: how often the kernel presolve ran on the main kernel call, and what it
+#: did (CLAUDE.md section 6 probe counter; the per-reduction counts are
+#: ``discopt._relax.spatial_presolve.PRESOLVE_STATS``).
+KERNEL_PRESOLVE_STATS: "collections.Counter[str]" = collections.Counter()
+
+
+def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
+    """``(main_spec, expand_result)`` for the main kernel call under ``kernel_presolve``.
+
+    Runs :func:`~discopt._relax.spatial_presolve.presolve_spec` (#2168, reopened by
+    #2430 with column compaction). When it declines, returns ``(spec, None)`` and
+    leaves ``solve_kwargs`` alone. Otherwise the ``incumbent_value`` and
+    ``primal_hook`` callbacks in ``solve_kwargs`` are rewrapped IN PLACE to see
+    original-space points, and ``expand_result(res)`` maps the kernel's
+    ``incumbent_x`` back: a kernel LP point is expanded, a point the primal hook
+    produced (already a model point) is returned as it is. The two are told apart by
+    the incumbent VALUE: the kernel adopts a hook point together with the internal
+    objective the hook returned for it (``spatial_tree.rs``, ``incumbent = Some(v);
+    incumbent_x = xp``), so a result whose incumbent equals a value the hook returned
+    AND the kernel adopted (the same strict-improvement test, mirrored here) carries
+    that hook's point. The kernel stores a hook point without reading it, so
+    its original-space length does not matter there.
+
+    The presolve keeps every column with a nonzero objective coefficient, so the
+    kernel's internal objective, the incumbent values and ``initial_incumbent`` keep
+    their meaning unchanged.
+    """
+    from discopt._relax.spatial_presolve import presolve_spec
+
+    KERNEL_PRESOLVE_STATS["calls"] += 1
+    out = presolve_spec(spec)
+    if out is None:
+        KERNEL_PRESOLVE_STATS["declined"] += 1
+        return spec, None
+    reduced, expand, info = out
+    KERNEL_PRESOLVE_STATS["applied"] += 1
+    KERNEL_PRESOLVE_STATS["eliminated"] += int(info["n_eliminated"])
+    KERNEL_PRESOLVE_STATS["fixed"] += int(info["n_fixed"])
+    KERNEL_PRESOLVE_STATS["removed"] += int(info["n_removed"])
+    logger.info(
+        "kernel presolve: columns %d -> %d, fixed rows %d -> %d (%d fixed, %d aggregated)",
+        info["n_cols_before"],
+        info["n_cols_after"],
+        info["n_rows_before"],
+        info["n_rows_after"],
+        info["n_fixed"],
+        info["n_eliminated"],
+    )
+    hook_values: set[float] = set()
+
+    price = solve_kwargs.get("incumbent_value")
+    if price is not None:
+
+        def _price(x, lp_obj):
+            return price(expand(x), lp_obj)
+
+        solve_kwargs["incumbent_value"] = _timing.as_interpreted(_price)
+    hook = solve_kwargs.get("primal_hook")
+    if hook is not None:
+
+        def _hook(x, incumbent):
+            got = hook(expand(x), incumbent)
+            # Record only a value the kernel will adopt: its rule is ``v`` finite and
+            # ``v < incumbent - 1e-12`` (``spatial_tree.rs``, the primal-hook block).
+            # A value it rejects could equal a later LP incumbent's bit for bit, which
+            # would then pass through unexpanded. Adopted values strictly decrease, so
+            # every recorded value names exactly one incumbent.
+            if got is not None:
+                v = float(got[0])
+                if np.isfinite(v) and (incumbent is None or v < float(incumbent) - 1e-12):
+                    hook_values.add(v)
+            return got
+
+        solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+
+    def _expand_result(res):
+        x = res.get("incumbent_x")
+        if x is None:
+            return x
+        arr = np.asarray(x, dtype=np.float64)
+        inc = res.get("incumbent")
+        if arr.size == 0 or (inc is not None and float(inc) in hook_values):
+            return x
+        return expand(arr)
+
+    return reduced, _expand_result
+
+
+def _kernel_sign_symmetry_main(spec: dict) -> dict:
+    """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
+    with ``global_lo = 0`` on one private column of every verified sign-flip
+    generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
+    in the restricted half space, so nothing maps back; see that module for why the
+    optimal value is unchanged."""
+    from discopt._relax.spatial_symmetry import break_sign_symmetries
+
+    out, info = break_sign_symmetries(spec)
+    if info["generators"]:
+        logger.info(
+            "kernel sign symmetry: %d verified generator(s), private columns %s",
+            len(info["generators"]),
+            [f for f, _ in info["generators"]],
+        )
+    return out
 
 
 def _kernel_dual_proof_enabled() -> bool:
@@ -26886,6 +27293,32 @@ def solve_model(
             _root_glb_snap = tree.stats().get("global_lower_bound")
             if _root_glb_snap is not None and np.isfinite(_root_glb_snap):
                 _root_glb_internal = float(_root_glb_snap)
+
+        # --- #2436: trivial primal points (zero / lower / upper bound) ---
+        # A FALLBACK, at the end of the root once its heuristics have run and only if
+        # none found a point. Not before them: any incumbent turns the root finders
+        # into budget-gated improvers (``_improver_within_contingent``), so a weak
+        # trivial point injected up front switched off the sub-NLP enumeration that
+        # finds test_1284's optimum (7 nodes -> 2175, 0.9 s -> 10 s).
+        # Three evaluations, through the same arbiter every heuristic's point passes
+        # (``_check_constraint_feasibility`` here, the box and integral-realisation
+        # checks inside ``_inject_incumbent``). The kernel seed tries the same points;
+        # this covers a model the kernel never sees or hands back.
+        # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
+        # callables the JAX evaluator cannot trace, and that route evaluates them
+        # through its own engine (test_1112's ``np.exp`` raised here).
+        if iteration == 0 and not _force_reduced_space:
+            _tree_trivial_fallback(
+                tree,
+                evaluator,
+                np.asarray(lb)[:n_vars],
+                np.asarray(ub)[:n_vars],
+                int_offsets,
+                int_sizes,
+                cl_list,
+                cu_list,
+                _inject_incumbent,
+            )
 
         # --- Root branch-and-reduce fixpoint (cert:T2.3, flag default OFF) ---
         # At the END of iteration 0 the root heuristics have run, so an incumbent

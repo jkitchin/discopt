@@ -66,6 +66,9 @@ def test_slack_retry_alone_decides_the_sliver_node(monkeypatch, request):
     decides the sliver node LP and the lowering certifies; with both OFF the legacy
     stall is intact and nothing is counted. Run with the #2212 engine stage off: with
     it on, the engine decides the node LP and neither retry fires."""
+    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
+    # and neither retry is reached; it is pinned off to test THIS mechanism.
+    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     if rerun_with_lp_rescue_off(request):
         return
     monkeypatch.setenv(PROP_FLAG, "0")

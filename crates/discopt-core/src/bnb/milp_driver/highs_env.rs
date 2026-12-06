@@ -1816,7 +1816,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
 /// of the search: on the `m7_ar4_1` LP/NLP-BB master the search ran 60 strong-branching
 /// probes in 1,867 nodes, against HiGHS's 6,684 strong-branching LP iterations in 130
 /// nodes. The opt-out is the legacy path, kept so the fix can be A/B'd
-/// (`docs/dev/performance-plan.md` §125). Read per call, refusing garbage.
+/// (`docs/dev/performance-plan.md` §133). Read per call, refusing garbage.
 fn dive_reliability_reset() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_RELIABILITY_RESET.with(|f| f.get()) {

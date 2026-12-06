@@ -8,6 +8,8 @@ and re-solves the resulting NLP.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import itertools
 import logging
@@ -23,6 +25,7 @@ import numpy as np
 from discopt._heuristic_ledger import attributed
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
+from discopt.constants import DEFAULT_VARIABLE_BOUND
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # #75: annotation only. ``cached_evaluator`` above is now the backend
@@ -471,6 +474,55 @@ class MultiStartNLP:
                 result.best_solution = nlp_result.x.copy()
 
         return result
+
+
+def trivial_primal_enabled() -> bool:
+    """``DISCOPT_TRIVIAL_PRIMAL`` gate (#2436), read at call time. Default ON; ``=0``
+    opts out. See :func:`trivial_points`."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL", "1").strip() != "0"
+
+
+def trivial_points(
+    lb: np.ndarray, ub: np.ndarray, int_mask: Optional[np.ndarray] = None
+) -> list[np.ndarray]:
+    """Candidate points that cost nothing to try (#2436): zero, the lower bounds and
+    the upper bounds, each clipped to the box ``[lb, ub]``.
+
+    This is the point set of SCIP's ``trivial`` heuristic without its lock points
+    (:cite:t:`Achterberg2007`): on the 43 integer instances of #2436 where discopt found
+    no point in 30 s, ``trivial`` was SCIP's first finder on 4 (``autocorr_bern*``), all
+    with the zero point, and the zero/lower/upper probe on all 43 passed only those 4.
+
+    Per coordinate: zero is clipped to the box; an infinite lower (upper) bound falls
+    back to the finite other bound, else zero, as SCIP does; a bound at or beyond
+    ``DEFAULT_VARIABLE_BOUND`` counts as infinite. Integer coordinates are
+    rounded into ``[ceil(lb), floor(ub)]``. Duplicates are dropped, so a nonnegative box
+    yields zero and the lower-bound point once. These are only CANDIDATES: every caller
+    verifies a point against the model before it may become an incumbent.
+    """
+    lb = np.asarray(lb, dtype=np.float64).ravel()
+    ub = np.asarray(ub, dtype=np.float64).ravel()
+    # The default box ``DEFAULT_VARIABLE_BOUND = 9.999e19`` (and the LP layer's 1e20
+    # sentinel) means "no bound": a point on it is not a candidate (#1678's
+    # ``max_free`` put ``x = 9.999e19`` on the corner and the false-primal guard
+    # withheld it as an error).
+    fin_lb = np.isfinite(lb) & (lb > -DEFAULT_VARIABLE_BOUND)
+    fin_ub = np.isfinite(ub) & (ub < DEFAULT_VARIABLE_BOUND)
+    zero = np.zeros_like(lb)
+    lo = np.where(fin_lb, lb, np.where(fin_ub, ub, 0.0))
+    hi = np.where(fin_ub, ub, np.where(fin_lb, lb, 0.0))
+    out: list[np.ndarray] = []
+    for p in (zero, lo, hi):
+        x = np.where(fin_lb, np.maximum(p, lb), p)
+        x = np.where(fin_ub, np.minimum(x, ub), x)
+        if int_mask is not None and int_mask.shape == x.shape and int_mask.any():
+            xi = np.round(x[int_mask])
+            ilo = np.where(fin_lb[int_mask], np.ceil(lb[int_mask] - 1e-9), -np.inf)
+            ihi = np.where(fin_ub[int_mask], np.floor(ub[int_mask] + 1e-9), np.inf)
+            x[int_mask] = np.minimum(np.maximum(xi, ilo), ihi)
+        if not any(np.array_equal(x, q) for q in out):
+            out.append(x)
+    return out
 
 
 @attributed("feasibility_pump")
@@ -1303,6 +1355,391 @@ def _repair_to_feasible(
         report.termination,
     )
     return np.asarray(x_rep, dtype=float)
+
+
+# ── Linear-shift repair (#2441 item 1) ──────────────────────────────────────
+
+
+@dataclass
+class LinearShift:
+    """What :func:`linear_shift` did to one point.
+
+    ``x`` is the shifted point (integers snapped, inside the box); it is a
+    candidate only. ``complete`` is true when every row ended within the kernel's
+    tolerance. ``max_violation_before``/``_after`` are the largest absolute row
+    violations, the measure :class:`StartpointSlot` ranks points by.
+    """
+
+    x: np.ndarray
+    complete: bool
+    rows_violated: int
+    rows_repaired: int
+    shifts: int
+    max_violation_before: float
+    max_violation_after: float
+
+
+class StartpointSlot:
+    """The best rejected candidate seen so far, kept as a start for a sub-NLP.
+
+    SCIP's ``SCIPupdateStartpointHeurSubNlp`` (``heur_subnlp.c``): a point that
+    failed a feasibility check is not thrown away but offered here, and the slot
+    keeps the one with the lower maximum row violation, breaking a tie by the
+    better (lower, minimisation-sense) objective. A later sub-NLP takes it
+    (:meth:`take` empties the slot) and starts from it. Nothing here is a
+    candidate incumbent: a point leaves the slot only as a start.
+
+    Today it is a one-shot handoff: the linear shift in the native kernel's seed
+    stage is the only producer, and the same seed call takes the point at once, so
+    within a solve the ranking never compares two points. It is the shared slot for
+    later producers (other rejected points, as in SCIP); the ranking is tested on
+    its own so those can rely on it.
+    """
+
+    __slots__ = ("x", "violation", "objective", "offers", "kept")
+
+    def __init__(self) -> None:
+        self.x: Optional[np.ndarray] = None
+        self.violation = math.inf
+        self.objective = math.inf
+        self.offers = 0
+        self.kept = 0
+
+    def offer(self, x: np.ndarray, violation: float, objective: float) -> bool:
+        """Keep ``x`` if it beats the held point; returns whether it was kept.
+
+        A point with a non-finite coordinate or violation is refused. A
+        non-finite objective ranks last among equal violations.
+        """
+        self.offers += 1
+        xv = np.asarray(x, dtype=np.float64).ravel()
+        v = float(violation)
+        if not (math.isfinite(v) and np.all(np.isfinite(xv))):
+            return False
+        o = float(objective) if math.isfinite(float(objective)) else math.inf
+        if self.x is not None:
+            tie = abs(v - self.violation) <= 1e-12 * max(1.0, abs(v), abs(self.violation))
+            if v > self.violation and not tie:
+                return False
+            if tie and not o < self.objective:
+                return False
+        self.x, self.violation, self.objective = xv.copy(), v, o
+        self.kept += 1
+        return True
+
+    def take(self) -> Optional[np.ndarray]:
+        """The held point, emptying the slot (``None`` when empty)."""
+        x, self.x = self.x, None
+        self.violation = self.objective = math.inf
+        return x
+
+
+#: The active solve's start-point slot (#2441 item 1), opened by
+#: ``Model.solve`` (``_heuristic_ledger.publishes_heuristic_stats``); ``None``
+#: outside a solve.
+_STARTPOINT: "contextvars.ContextVar[Optional[StartpointSlot]]" = contextvars.ContextVar(
+    "discopt_startpoint_slot", default=None
+)
+
+
+@contextlib.contextmanager
+def startpoint_scope():
+    """Publish a fresh :class:`StartpointSlot` for the block (one per solve)."""
+    slot = StartpointSlot()
+    token = _STARTPOINT.set(slot)
+    try:
+        yield slot
+    finally:
+        _STARTPOINT.reset(token)
+
+
+def current_startpoint_slot() -> Optional[StartpointSlot]:
+    """The active solve's slot, or ``None`` outside a solve."""
+    return _STARTPOINT.get()
+
+
+def linear_shift_eligible(model: Model, evaluator: NLPEvaluator) -> np.ndarray:
+    """Columns that enter every constraint row affinely: the only ones a linear
+    shift may move (#2441 item 1).
+
+    Read structurally from each constraint body with
+    :func:`discopt._relax.sparsity._collect_nonlinear_columns`, which
+    over-approximates the nonlinear set (``x**1`` counts as nonlinear), so a column
+    is called affine only when it is. The objective is not a row: a column that
+    enters only the objective nonlinearly is still eligible (moving it changes the
+    objective, which the caller re-evaluates). Cached on the evaluator, whose row
+    set it describes.
+    """
+    from discopt._relax.sparsity import _collect_nonlinear_columns
+
+    cached = getattr(evaluator, "_discopt_linear_shift_eligible", None)
+    if cached is not None:
+        return cast(np.ndarray, cached)
+    nonlin: set[int] = set()
+    for _start, _stop, con in evaluator.constraint_row_map():
+        _collect_nonlinear_columns(con.body, model, nonlin)
+    eligible = np.ones(int(evaluator.n_variables), dtype=bool)
+    if nonlin:
+        eligible[np.fromiter(nonlin, dtype=np.int64, count=len(nonlin))] = False
+    setattr(evaluator, "_discopt_linear_shift_eligible", eligible)
+    return eligible
+
+
+def linear_shift(
+    evaluator: NLPEvaluator,
+    x: np.ndarray,
+    *,
+    model: Optional[Model] = None,
+    feastol: float = 1e-9,
+) -> Optional[LinearShift]:
+    """Shift columns that enter violated rows linearly so those rows close (#2441 item 1).
+
+    The idea is SCIP's ``proposeFeasibleSolution`` (``cons_nonlinear.c``): for a
+    point rejected on its rows, move a variable that enters a violated row
+    affinely, and no other row harmfully, by exactly the amount that closes the
+    violation. Integer columns are snapped and the point is clipped into the box
+    first; the shift arithmetic runs in Rust over the sparse Jacobian
+    (``discopt_core::bnb::linear_shift``, which documents the rules). ``None`` when
+    the evaluator has no rows or the point is not finite. The result is NOT
+    verified: a caller that wants an incumbent runs ``verify_point`` on it.
+    """
+    from discopt import _rust
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
+    from discopt.validation.feasibility import model_integer_mask, snap_integers
+
+    if model is None:
+        model = evaluator._model
+    assert model is not None
+    if int(evaluator.n_constraints) == 0:
+        return None
+    x0 = np.asarray(x, dtype=np.float64).ravel()
+    n = int(evaluator.n_variables)
+    if x0.shape[0] != n or not np.all(np.isfinite(x0)):
+        return None
+    lb, ub = evaluator.variable_bounds
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    is_int = np.asarray(model_integer_mask(model), dtype=bool)
+    xs = np.clip(np.asarray(snap_integers(model, x0), dtype=np.float64), lb, ub)
+    g = np.asarray(evaluator.evaluate_constraints(xs), dtype=np.float64)
+    if not np.all(np.isfinite(g)):
+        return None
+    cl, cu = _infer_constraint_bounds(evaluator)
+    import scipy.sparse as _sp
+
+    # The evaluator contract allows a dense (m, n) array here (the JAX evaluator's
+    # fallback when its sparsity machinery is unavailable): accept both.
+    _j = evaluator.evaluate_sparse_jacobian(xs)
+    jac = _j.tocsc() if _sp.issparse(_j) else _sp.csc_matrix(np.asarray(_j, dtype=np.float64))
+    jac.sort_indices()
+    grad = np.asarray(evaluator.evaluate_gradient(xs), dtype=np.float64)
+    if not np.all(np.isfinite(grad)):
+        grad = np.zeros(n)
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    eligible = linear_shift_eligible(model, evaluator)
+
+    def _kernel(lo, up, x_in, g_in, tol):
+        return _rust.linear_shift_repair(
+            np.asarray(jac.indptr, dtype=np.int64),
+            np.asarray(jac.indices, dtype=np.int64),
+            np.asarray(jac.data, dtype=np.float64),
+            eligible,
+            is_int,
+            lb,
+            ub,
+            grad,
+            lo,
+            up,
+            x_in,
+            g_in,
+            float(tol),
+        )
+
+    out = _kernel(cl, cu, xs, g, feastol)
+    x_out = _polish_onto_bounds(
+        evaluator, _kernel, jac, cl, cu, np.asarray(out["x"], dtype=np.float64)
+    )
+    return LinearShift(
+        x=x_out,
+        complete=int(out["rows_repaired"]) == int(out["rows_violated"]),
+        rows_violated=int(out["rows_violated"]),
+        rows_repaired=int(out["rows_repaired"]),
+        shifts=int(out["shifts"]),
+        max_violation_before=float(out["max_violation_before"]),
+        max_violation_after=float(out["max_violation_after"]),
+    )
+
+
+def _raw_excess(g: np.ndarray, cl: np.ndarray, cu: np.ndarray) -> np.ndarray:
+    """Per-row distance outside ``[cl, cu]`` with no tolerance (``1e20`` = no bound)."""
+    up = np.where(cu < 1e20, g - cu, 0.0)
+    lo = np.where(cl > -1e20, cl - g, 0.0)
+    return np.maximum(np.maximum(up, lo), 0.0)
+
+
+def _polish_onto_bounds(evaluator, kernel, jac, cl, cu, x1: np.ndarray) -> np.ndarray:
+    """Move a shifted inequality row that rounding left just outside its bound back
+    inside it (#2441 item 1).
+
+    The kernel closes a row exactly at its bound, so the evaluated row can sit a few
+    ulp outside it: inside every tolerance, but above the float-noise floor of the
+    post-solve repair (:func:`discopt.validation.feasibility.repair_point`), which
+    then rewrites the published incumbent. Measured: ``ex14_1_9`` with rows x1e-3
+    left a row at +1.8e-14 and the repair fired. One more kernel pass aims each such
+    row inside its bound by twice its excess plus a 16-ulp noise margin. Every other
+    row is held at its current activity, so it still blocks a harmful move (the lock
+    rule) and is not itself shifted. The polished point is kept only if no row ends
+    further outside its bound and the largest excess falls; otherwise ``x1`` is
+    returned unchanged. Equality rows are left alone: no shift lands strictly
+    inside them.
+    """
+    g1 = np.asarray(evaluator.evaluate_constraints(x1), dtype=np.float64)
+    if not np.all(np.isfinite(g1)):
+        return x1
+    e1 = _raw_excess(g1, cl, cu)
+    eq = (cl > -1e20) & (cu < 1e20) & (cl == cu)
+    target = (e1 > 0.0) & ~eq
+    if not target.any():
+        return x1
+    eps = np.finfo(np.float64).eps
+    bnd = np.where(cu < 1e20, np.abs(cu), 0.0) + np.where(cl > -1e20, np.abs(cl), 0.0)
+    term = np.asarray(abs(jac) @ np.abs(x1), dtype=np.float64).ravel()
+    margin = 2.0 * e1 + 16.0 * eps * (term + np.abs(g1) + bnd)
+    over = target & (cu < 1e20) & (g1 > cu)
+    under = target & (cl > -1e20) & (g1 < cl)
+    # Hold every other row where it is (its activity, widened into its bounds), so
+    # the lock rule still sees its finite sides and feastol 0 shifts nothing else.
+    lo = np.where(cl > -1e20, np.minimum(cl, g1), cl)
+    up = np.where(cu < 1e20, np.maximum(cu, g1), cu)
+    up = np.where(over, cu - margin, up)
+    lo = np.where(under, cl + margin, lo)
+    out = kernel(lo, up, x1, g1, 0.0)
+    x2 = np.asarray(out["x"], dtype=np.float64)
+    g2 = np.asarray(evaluator.evaluate_constraints(x2), dtype=np.float64)
+    if not np.all(np.isfinite(g2)):
+        return x1
+    e2 = _raw_excess(g2, cl, cu)
+    if np.all(e2 <= e1) and float(e2.max()) < float(e1.max()):
+        return x2
+    return x1
+
+
+def complete_dependent_columns(
+    evaluator: NLPEvaluator,
+    x: np.ndarray,
+    unknown: np.ndarray,
+    *,
+    rtol: float = 1e-10,
+    max_secant: int = 4,
+) -> Optional[np.ndarray]:
+    """Values for the ``unknown`` columns of ``x`` from the equality rows that
+    define them, or ``None`` when some unknown is not determined.
+
+    Built for a factorable lift (``_fr_aux_*`` columns, each defined by an equality
+    row ``w - f(x) == 0`` or, after a cleared division, ``w * D - N == 0``): the
+    original columns are known, and the auxes are filled in dependency order. A
+    sweep takes every equality row with exactly one unknown column in its Jacobian
+    pattern and solves that row for it by secant steps from its current value (one
+    step is exact when the row is affine in the unknown); rows of one sweep share no
+    unknown, so a sweep is one batch of evaluations. Nothing is clipped to a box:
+    the caller verifies the completed point, which is a candidate only.
+    """
+    x = np.asarray(x, dtype=np.float64).copy()
+    unknown = np.asarray(unknown, dtype=bool).copy()
+    if not unknown.any():
+        return x
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
+
+    cl, cu = (np.asarray(v, dtype=np.float64) for v in _infer_constraint_bounds(evaluator))
+    rows, cols = evaluator.jacobian_structure()
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    eq = (
+        np.isfinite(cl) & np.isfinite(cu) & (np.abs(cu - cl) <= 1e-12 * np.maximum(1.0, np.abs(cl)))
+    )
+    while unknown.any():
+        on = unknown[cols] & eq[rows]
+        n_unknown = np.bincount(rows[on], minlength=cl.shape[0])
+        pick: dict[int, int] = {}  # unknown column -> its defining row
+        for r, c in zip(rows[on].tolist(), cols[on].tolist()):
+            if n_unknown[r] == 1 and c not in pick:
+                pick[c] = r
+        if not pick:
+            return None
+        pc = np.fromiter(pick.keys(), dtype=np.int64)
+        pr = np.fromiter(pick.values(), dtype=np.int64)
+        target = cl[pr]
+        if not np.all(np.isfinite(x[pc])):
+            x[pc] = 0.0
+        a = x[pc].copy()
+        ga = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)[pr] - target
+        b = a + np.maximum(1.0, np.abs(a)) * 1e-3
+        for _ in range(max_secant):
+            x[pc] = b
+            gb = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)[pr] - target
+            done = np.abs(gb) <= rtol * np.maximum(1.0, np.abs(target))
+            if np.all(done):
+                break
+            slope = gb - ga
+            with np.errstate(divide="ignore", invalid="ignore"):
+                step = np.where(done, b, b - gb * (b - a) / slope)
+            if not np.all(np.isfinite(step)):
+                return None
+            a, ga, b = b, gb, step
+        else:
+            x[pc] = b
+            g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)[pr] - target
+            if not np.all(np.abs(g) <= rtol * np.maximum(1.0, np.abs(target))):
+                return None
+        unknown[pc] = False
+    return x
+
+
+@attributed("linear_shift_repair", declined=lambda: None)
+def linear_shift_candidate(
+    evaluator: NLPEvaluator,
+    x: np.ndarray,
+    *,
+    model: Optional[Model] = None,
+    lift: Optional[tuple[NLPEvaluator, np.ndarray]] = None,
+) -> Optional[np.ndarray]:
+    """In-solve linear-shift repair (#2441 item 1): the shifted point when every
+    violated row closed, else ``None``.
+
+    ``lift=(lift_evaluator, lift_x)`` is for a solve on a factorable lift whose
+    first ``len(x)`` columns are ``evaluator``'s model: the shift runs on that
+    source model (on the lift, every aux-definition row a rounded integer moves is
+    violated and none can be shifted), then the aux columns are recomputed from
+    their defining rows (:func:`complete_dependent_columns`, ``lift_x`` supplying
+    their starting values) and the returned point is in lift coordinates.
+
+    A point the shift could not fully repair is offered to the active solve's
+    :class:`StartpointSlot` (ranked by its remaining maximum violation), so a later
+    sub-NLP can start from it. Inside a solve it runs unless the
+    ``linear_shift_repair`` heuristic is switched off (``"auto"`` is on since its
+    §5 panel); the returned point is a candidate the caller verifies.
+    """
+    sh = linear_shift(evaluator, x, model=model)
+    if sh is None:
+        return None
+    point: Optional[np.ndarray] = sh.x
+    if lift is not None:
+        lift_ev, lift_x = lift
+        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
+        n = sh.x.shape[0]
+        full[:n] = sh.x
+        unknown = np.arange(full.shape[0]) >= n
+        point = complete_dependent_columns(lift_ev, full, unknown)
+    if point is None:
+        return None
+    if sh.complete:
+        return point
+    slot = _STARTPOINT.get()
+    if slot is not None:
+        # A non-finite objective (a domain error) ranks last; see ``offer``.
+        slot.offer(point, sh.max_violation_after, float(evaluator.evaluate_objective(sh.x)))
+    return None
 
 
 def _check_constraint_feasibility(

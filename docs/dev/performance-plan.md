@@ -17667,8 +17667,883 @@ master needs). **In-repo corpus:** 438 checks, 0 problems, certified 60 = 60. 0 
 above `=opt=`. It still fails bar 1 (one certificate) and bar 2 (the bound), so it
 stays a documented opt-in; the follow-up issue carries the certification work.
 
+## 125. #2436: first points on the 49 unseeded integer instances (2026-12-06)
 
-## 125. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
+Measured on `b547772` (main; #2435 not merged), single thread, `time_limit=30`,
+instances from minlplib.org `minlplib_nl.zip`, references from `minlplib.solu`.
+
+**Step 1, trivial points: confirmed.** `DISCOPT_TRIVIAL_PRIMAL` (default ON, `=0`
+opts out) tries zero, the lower bounds and the upper bounds, each clipped to the box
+(`primal_heuristics.trivial_points`). The kernel tries them once, before its root
+probe, through `_native_kernel_verify_point`; the Python tree tries them through
+`_inject_incumbent` at the end of the root, only if its heuristics found no point
+(injected up front, a weak point turns every root finder into a budget-gated improver:
+`test_1284[binary]` went from 7 nodes to 2175). On the 49, ON vs OFF, 3 jobs in parallel:
+a point on 8 vs 2, all six gains `autocorr_bern*` (the four the issue predicted, plus
+35-18 and 50-13), 0 wrong results over 54 oracle checks. Before, the kernel's root probe
+spent the setup budget and the seed phase returned without trying one candidate.
+In-repo corpus (74 instances), ON vs OFF: 0 problems over 344 oracle checks, 60/60
+certified in both arms, 66/66 points; the six rows that differ are timing races present
+in both arms on a rerun (`casctanks` bound -90.18 / 6.07, `tspn10` 17.97 ± 0.13 s OFF
+vs 18.19 ± 0.29 s ON, identical results, 3 interleaved reps each).
+`batch0812_nc` and `batch_nc` at 30/60/300 s: identical objective and bound per limit.
+
+**Step 2, the pump: the issue's kill criterion fires.** SCIP 10 (PySCIPOpt 6.3.0,
+30 s, 1 thread) names `feaspump` as first finder on 11 of the 16 `crudeoil_*`,
+`nuclear14*`, `waterno2_*`, `chp_shorttermplan*`. discopt's `feasibility_pump`, run
+alone with 30 s from the NLP relaxation and `max_rounds=1000`, finds a verified point
+on 2 of the 11 (`chp_shorttermplan2b`, `nuclear14a`, both in round 1). On the other 9,
+every one of its 1000 rounds is refuted by the fixing screen before an NLP runs:
+round-and-randomly-flip never reaches an assignment with a continuous completion,
+because nothing projects back toward the relaxation. A scratch prototype of the
+NLP-projection pump (Bonami et al. 2009: linear L1 distance over the relaxation's rows,
+re-round, flip the most fractional coordinates on a cycle, fix-and-solve below
+distance 1) finds 3 of the 11 (adds `crudeoil_pooling_ct1`, at 29.4 s). On the six
+`crudeoil_lee*` the NLP relaxation alone hits its 10 s cap, so any NLP-based
+projection is too slow there. SCIP projects on its LP outer approximation. The work for
+step 2 is therefore an LP-based pump on the McCormick relaxation, not wiring the
+existing pump in.
+
+`chp_shorttermplan2b` and `nuclear14a`, which the existing pump finds in round 1,
+are missed on the default route for a budget reason: the kernel seed starts 17-20 s
+into the solve, after setup and the root probe, and gets half of what is left, while
+the round-and-fix point needs a converged relaxation (3.8 s and 8.1 s). That is the
+budget split #2431 / PR #2435 changes; re-measure these two on top of it.
+
+**Step 2, built: the LP feasibility pump.** `_relax/lp_feasibility_pump.py`
+(`DISCOPT_LP_FEASIBILITY_PUMP`, default ON, `=0` opts out). The projection is an LP on
+the uniform McCormick relaxation (`build_milp_relaxation`), not an NLP: L1 distance to
+the rounded target (+1 / -1 at a bound, `sign(x - target)` inside), re-round, flip the
+most fractional coordinates on a cycle and random ones on a revisited target, and a
+fixed-integer sub-NLP once the distance falls below 1 (Fischetti et al. 2005; Bonami et
+al. 2009). No objective blend: with one the prototype found 7 of the 16, without 9.
+Rounds are capped at 2000, so a deterministic solve with no clock still ends. Alone at
+30 s on the 16 `crudeoil_*` / `nuclear14*` / `waterno2_*` / `chp_shorttermplan*`, the
+prototype found 9.
+
+*Where it runs.* In the native kernel's seed phase, on a model with more than
+`_NATIVE_SEED_MAX_FREE_INTEGERS` free integers, only after the seed's other sources
+yielded nothing, on half of what is left of the seed window (at most 6 s), stopping at
+its first point. Two other placements were measured and rejected:
+- *First in the seed phase*: `oil` lost its point (-0.8514). The pump took the seed
+  window to 19.4 s (3 rounds, 2 sub-NLPs, nothing), and the capped kernel trial that
+  finds `oil`'s point was skipped for lack of time.
+- *After the capped kernel trial*, reseeding a second kernel pass with its point
+  (built on `21bf138`, reverted): `batch0812_nc` stayed at 6.2 s and `crudeoil_lee1_06`
+  got a point, but the pump's time now came out of the Python tree's budget.
+  `blend480`, one of the instances that already found a point, lost it (the tree's
+  integer local search finds -0.308 at 30.27 s; 2/2 interleaved reps each arm), and
+  `carton7`'s bound fell from 36 to 26 (2/2). Net 13/49 either way.
+
+The cost of the chosen placement: when the pump finds nothing and the trial then
+certifies, the pump's slice is added wall. `batch0812_nc` certifies the same optimum in
+12.0 s instead of 6.2 s at 30, 60 and 300 s (objective and bound identical; `batch_nc`
+unchanged at 2.1 s). The panels show no broad wall change: the SGM of the per-instance
+wall ratio (+1 s shift) is 1.004 on the 49 and 1.000 on the corpus.
+
+*Trivial points in the Python tree are a root-end fallback.* An incumbent turns every
+root finder into a budget-gated improver (`_improver_within_contingent`), so a weak
+trivial point injected up front switched off `test_1284[binary]`'s sub-NLP enumeration
+(7 nodes and 0.9 s became 2175 nodes and 10 s). The tree now tries the points at the
+end of the root, only without an incumbent. A bound at `DEFAULT_VARIABLE_BOUND`
+counts as no bound (#1678's `max_free` put x on 9.999e19).
+
+*Panels on `2511e93`* (#2435 merged; 30 s, 1 thread, flags ON vs OFF from a frozen
+worktree with module path and marker asserted, 3 jobs in parallel, every point
+re-verified on a fresh `from_nl` model, references from `minlplib.solu`):
+- The 49: a point on **13 vs 7**, 0 wrong results over 44 oracle checks. Gains:
+  `autocorr_bern45-23`, `45-34`, `55-28` (trivial points); `crudeoil_pooling_ct1`,
+  `sfacloc2_3_95`, `supplychainr1_022020` (pump). The 7 that find a point without the
+  flags keep it.
+- In-repo corpus (74): 0 wrong results over 344 oracle checks, 60/60 certified in both
+  arms, 66 vs 67 points. The one lost point (`casctanks`) is a load race: 2
+  interleaved reps unloaded give no point and bound 6.068 in both arms.
+
+13/49 is short of the issue's 20. The remaining families are #2436's steps 3 (ALNS,
+`gastrans`) and 4 (`clique`, `shiftandpropagate`, `undercover`), plus the 7 of the 16
+pump instances it does not reach in 30 s on the default route.
+
+*Step 3 entry experiment: RENS on discopt's LP point (falsified for `gastrans`/`blend146`,
+2026-12-06).* The hypothesis was that ALNS's first points come from RENS, so RENS
+around discopt's relaxation point would give the same points. Two measurements:
+- SCIP with ALNS limited to one neighbourhood reproduces ALNS's first point with `rens`
+  alone on `blend146` (100 nodes, 2.9 s), `gastrans582_cool12` (40), `mild11` (49) and
+  `p_ball_30b_5p_2d_h` (101). `zeroobjective` alone finds none. So these are RENS points
+  at tree nodes, from SCIP's LP points.
+- discopt's RENS neighbourhoods, built from its root and integral-node McCormick-LP
+  points (`DISCOPT_HOOK_INTEGRAL_POINTS=0`), were exported with `to_nl` and given to
+  SCIP for 30 s as an oracle. SCIP **proves them infeasible** on `blend146`,
+  `gastrans582_cold17_95`, `gastrans582_cool12`, `freezing30_95`, `mild11` and
+  `kport40` (all 10 node points). They are feasible only on `beuster` (6 of 52 integers
+  fractional; SCIP finds 42 points) and the two `p_ball_30b_5p_*_h` instances, where
+  all 150 integers are fractional and RENS fixes nothing. discopt's own nested
+  sub-solve (8 s) finds no point on any of them, and the kernel trial reaches only its
+  root on these instances (`trial_skipped`).
+
+So RENS on discopt's LP point does not reach the `gastrans` class: its relaxation
+point lies in a different, infeasible rounding region from SCIP's. Kill criterion
+met for that class; ALNS is not built. The lever is upstream: a node LP point that
+rounds into a feasible region (a tighter relaxation, or a deeper dive), not a
+neighbourhood search over the current one. `beuster` is the one instance where a
+root RENS would work, given a sub-solver far faster than the nested `solve_model`.
+
+Exporting the restricted sub-models found a writer bug: a two-term `SumOver` was
+written as a two-operand `o54` sumlist, which AMPL requires to have 3 or more
+operands and SCIP's reader rejects. Both writers now emit `o0` (fixed in this PR,
+with round-trip and SCIP-read tests).
+
+*Step 4 entry experiment: clique, shiftandpropagate, undercover (2026-12-06).* SCIP's
+first point on 5 of the 36 instances still without one comes from these heuristics:
+clique on `crudeoil_lee3_05`, `carton9` and `super3t`, shiftandpropagate on `carton7`,
+undercover on `kan_r3_h1_n9`. SCIP was re-run with every heuristic off except the
+one named (30 s):
+- clique alone does not reproduce the point on `crudeoil_lee3_05` (first point from
+  the tree's LP at node 73) or `super3t` (none). On `carton9` it does (8.4 s), but
+  SCIP's tree alone finds one at 9.2 s with no heuristic at all. `carton7` likewise
+  (1.8 s with none). SCIP's first root LP is 120.4 / 157.9 on `carton7` / `carton9`;
+  discopt's root bound is 36 / 30, and it spends 10 s at the Python tree root. On the
+  carton pair the gap is the relaxation and tree throughput, not a heuristic.
+- undercover alone finds `kan_r3_h1_n9`'s point (7.1 s); with no heuristic SCIP finds
+  none. So undercover is the one real heuristic dependency here.
+
+A prototype undercover took the AMP term classifier's nonlinear terms and
+`_min_vertex_cover` (plus the variables of `general_nl` terms), and fixed the cover at
+a reference point, then solved the rest. Fixing all of it at once at the root
+McCormick-LP point (`build_milp_relaxation`, the pump's LP) is infeasible on
+`kan_r3_h1_n9` (SCIP agrees). Fixing in sequence, FBBT after each fix and the value
+clipped into the propagated domain (SCIP's scheme), with the domain's bounds and
+midpoint as backtrack values, gives a point on 3 of the 36: `kan_r3_h1_n9` (13.28),
+`carton7` (349.3) and `unitcommit2` (655548.5), all verified on a fresh model.
+Fixing runs out of values on 26, and the fixed sub-model is infeasible or times out
+on 7. Fixing 16 at a time, one at a time inside a chunk that fails, cuts
+`unitcommit2`'s fixing from 43 s to 7.7 s with the same 3 points. SCIP solves the
+fixed `kan` sub-model (a MILP) in 0.04 s; discopt's solve of it is a 15 s spatial B&B
+because the fixed products stay nonlinear.
+
+The reference point decides it, and only one reference works:
+- the Python McCormick LP point: 3/3, but building that LP takes 10.8 s on
+  `kan_r3_h1_n9`, and the pump that builds it never runs there (the kernel's seed
+  phase starts at 20 s);
+- the continuous NLP relaxation `xr` the seed already solves: 1/3 (`unitcommit2`;
+  it stops at its iteration limit on the other two);
+- the native kernel's own root LP point (exposed for the test, then reverted): 0/3
+  (`kan`'s root never bounds in its window, `carton7`'s fixed sub-model is
+  infeasible, `unitcommit2`'s fixing fails).
+
+So undercover reaches at most `carton7` and `unitcommit2` in 30 s, through the pump's
+LP point, and only from that one LP vertex. Not built: a gain of at most 2 instances
+(15/49), resting on one LP vertex, does not clear §4.
+
+*Independent review and the levers it proposed (2026-12-06).* A second-opinion review
+of this section found that the merged pump, run alone for 25 s on the declared box,
+reaches 9 of the 36 instances without a point, while on the 30 s route it gets 2-15
+rounds and none. It proposed fixing the pump's defects, giving it budget from the
+root presolve's probing, and running it earlier. Measured here (30 s, 1 thread,
+3 jobs in parallel, every point re-verified on a fresh `from_nl` model, 0 wrong
+results in every run):
+- *Projection engine.* `MilpRelaxationModel.solve(backend="auto")` is the Rust MILP
+  B&B entry. Alone, 12 instances x 3 seeds: `auto` 19 points, HiGHS first 17, Rust
+  simplex first 12. Route, 26 instances: 12 vs 12. The engine changes which LP vertex
+  the pump starts from more than its speed. Shipped: `auto` stays first and HiGHS is
+  a fallback when it returns no point; a first LP with no optimum restarts from a zero
+  objective; pump sub-NLPs pass `bound_refutation=True` (one `crudeoil_pooling_ct4`
+  sub-NLP ran 12.1 s of a 5 s cap).
+- *Root presolve cap 1.5 s instead of 25% of the limit* (probing is 7.3 of 7.5 s on
+  `crudeoil_lee3_05`). 49 + 74-instance corpus, interleaved: 13 vs 13 points, 60/60
+  certified in both arms, bound worse on 1 and better on 4, SGM wall ratio 0.998.
+  Sound and neutral; it frees ~6 s that does not reach a heuristic. Not shipped.
+- *Pump before the root probe*, `min(10 s, 0.3 x remaining)` with the cap above
+  (monkeypatch of the trivial seed; the seed-phase pump turned off). Three arms, two
+  reps: baseline 14/13, HiGHS-first pump 14/14, `auto`-then-HiGHS pump 14/14. The
+  split pump gains `ghg_3veh` and `nuclear14b` 2/2 and loses `crossdock_15x7` 2/2,
+  whose point a later source finds in the time the pump now takes; `batch0812_nc`
+  certifies in 15 s instead of 12 s. Kill criterion (+2 net) not met; not shipped.
+
+Retraction (section 11): this section said time is not the lever. It is, for the
+pump alone, but on the route every second given to the pump is taken from a source
+that finds a different instance, so the count moves by swapping, not adding. Neither
+is SCIP's first-finder name a predictor: three "ALNS" instances are pump-reachable.
+
+The reachable set measured over every arm in this section is the 13 plus
+`ghg_3veh`, `nuclear14b`, `blend146` and `qapw` (17), no single configuration
+holding more than 15. The other 32 need work outside a primal heuristic: a root
+relaxation that solves in seconds on `gastrans`/`waterno2` (the first pump LP takes
+30-53 s), a stronger relaxation on the `carton` pair (root bound 36/30 vs SCIP's
+first LP 120/158), and a MILP-speed solve of fixed-product sub-models
+(`kan_r3_h1_n9`: SCIP 0.04 s, discopt 15 s).
+
+### 125.1 An early root-relaxation stop for a bound-less kernel: falsified at entry (2026-12-06)
+
+Hypothesis: when the kernel's root is undecided (no finite tree bound), the #933
+root-relaxation fallback, run before the tree instead of after it, would often
+certify the seed and save the search. Evidence for it: `min x*exp(x) + cos(y) +
+z^3 - z^2` with `x`, `y` free (`test_issue1043_incumbent_crossover.py`) branches to
+the 100k-node cap in ~3 s. The fallback then certifies the bound it already reaches
+by node 1000, and the result at 1k, 10k, 50k and 99k nodes is identical. On a loaded
+CI runner that solve took 18.7 s, over the fast-lane budget. Kill criterion: no
+corpus or test-suite solve outside that model would stop early.
+
+Entry experiment, two instruments that wrap `_try_native_spatial_kernel`, the probe
+and `_root_relaxation_lower_bound` and record every call:
+
+- 125 instances (the 74-file in-repo corpus plus 51 MINLPLib files: the 49 of section 125 and two panel probes) at 30 s.
+  The kernel returned on 42: 32 certified by their own tree, 10 at `time_limit`.
+  None reached the node cap. 11 probes gave a non-finite root bound, and none of
+  them was certified by the fallback. The five kernel exits that called it
+  (`autocorr_bern*`, 13 s in total) got bounds of -2.0e6 to -7.0e6 against
+  incumbents of 0 and -5.5e4.
+- The fast lane of `python/tests` (`-m "not slow"`, 7075 tests passed before
+  `-x` stopped on two unrelated failures: the wrapper broke one, the other needs
+  `sympy`). 651 kernel calls, 466 returned: 446 certified by the tree, 16 at
+  `node_limit`, 4 at `time_limit`. None was certified by the fallback. The six
+  node-cap exits are the pole tests (#1493, #1678, #2012), where the refusal is the
+  point.
+
+The class has one member, the synthetic model that motivated it. §2 rejects a
+change confined to one instance, so nothing is built. The test caps that model with
+`max_nodes=1000` (deterministic work, the result proven identical), which removes
+the CI cost.
+
+## 126. #2430: orth_d3m6's bound is limited by tree size, not by the relaxation; the root candidates are falsified (2026-12-05)
+
+#2430 reported orth_d3m6's dual bound stuck at 0 on both spatial routes at 60 s
+(incumbent 0.70711, MINLPLib best dual 0.7071058). Its hypothesis was that the McCormick
+relaxation of the sign-straddling trilinear determinants admits `t = 0`. It named three
+root candidates, with the kill criterion "no root bound above 0 from any of them".
+**The kill criterion fired. The bound does leave 0, but only after about 10^4 nodes.**
+No relaxation change was built.
+
+**Instrument.** `scripts/issue2430_orth_bound_probe.py` rebuilds the model from
+minlplib.org's `orth_d3m6.gms` under its GAMS names, so the published `p1.sol` maps onto
+it. Every LP is `MccormickLPRelaxer.solve_at_node`, and each optimal bound is asserted
+`<= 0.7071068`. Measured on `c16b234`, Linux, 4 cores; kernel runs on #2429's head
+(`claude/gifted-knuth-tpv7h7`), which admits the instance.
+
+**1. The relaxation is tight near the optimum** (`--arm boxes`). This is the bound on
+boxes of half-width `d` around the published optimum, with `t` free:
+
+| d | 1.0 | 0.5 | 0.25 | 0.1 | 0.05 | 0.01 | 0.001 |
+|---|---|---|---|---|---|---|---|
+| bound | 0 | 0.167 | 0.466 | 0.653 | 0.692 | 0.7065 | 0.7071 |
+
+**2. The root candidates are falsified** (`--arm root`). Each candidate's rows reach the
+LP (rows 933 -> 1055 `sphere_rlt`, 1149 `frame_rlt`, 939 `ball`). The root bound stays at
+0 (`|bound| < 2e-14`) under every arm, root OBBT included (9 bounds moved). The arms
+were also tested on 100 random sign-orthant boxes, with each of the 14 free vector
+components restricted to `[-1, 0]` or `[0, 1]`:
+
+| arm | zero bound | positive | infeasible / empty |
+|---|---|---|---|
+| baseline | 51 | 49 | 0 |
+| `sphere_rlt` (`u_ka (abs(u_k)^2 - 1) = 0`) | 51 | 49 | 0 |
+| `frame_rlt` (frame rows x each `w_j`) | 51 | 49 | 0 |
+| `ball` (`abs(u_k)^2 <= 1`) | 51 | 49 | 0 |
+| root OBBT, then orthants | 21 | 27 | 52 empty |
+
+Each RLT candidate multiplies a constraint by a variable whose box straddles or touches
+0, and its new products relax to their McCormick boxes. In a scratch variant of the orthant arm (same relaxer), on boxes of width 2/3 (3 pieces
+per component, 150 random cells) the cells are 141 infeasible, 8 positive and 1 zero. On
+width 1/2 they are 146 infeasible and 4 positive (bounds 0.39..0.88). The zero region
+is closed by bound width alone.
+
+**3. The tree size.** Knuth's random-dive estimate (`--arm knuth`, 60 dives, widest
+component bisected, no per-node FBBT) of the nodes whose bound is still <= 1e-6:
+
+| seed | mean | median |
+|---|---|---|
+| 0 | 3.3e6 | 1.3e5 |
+| 1 | 8.9e5 | 1.3e5 |
+
+The native kernel (with per-node propagation) needs fewer. Its measured runs below
+were single solves, two at a time on 4 cores:
+
+| time limit | nodes | bound |
+|---|---|---|
+| 60 s | 1,473 | -1e-12 |
+| 300 s | 8,806 | -1e-12 |
+| 600 s | 17,351 | 0.0298 |
+| 1200 s | 39,223 | 0.0907 |
+
+So "bound > 0 at 60 s" needs about 6-12x fewer nodes, or about 6-12x the node rate (about
+30 nodes/s here). For comparison, MINLPLib lists SCIP 0.361, BARON 0.293 and LINDO 0.256
+as dual bounds.
+
+**SCIP does not solve them either.** SCIP 10.0 (PySCIPOpt 6.3.0, default settings) read
+the same `.nl` files. The 60 s runs were sequential on an idle machine; the 600 s runs
+were three in parallel on 4 cores:
+
+| instance | 60 s: dual / nodes | 600 s: dual / nodes | primal |
+|---|---|---|---|
+| orth_d3m6 | 0 / 8,535 | 0.190 / 87,768 | 0.70711 |
+| orth_d3m6_pl | 0 / 15,843 | 0.106 / 141,634 | 1 |
+| orth_d4m6_pl | 0.158 / 15,446 | 0.283 / 131,361 | 0.64952 |
+
+On orth_d3m6, SCIP is also at 0 after 60 s. It leaves 0 because it runs about 5x more
+nodes per second (87,768 vs 17,351 in 600 s) and reaches a higher bound sooner (0.190
+vs 0.030). This supports the throughput reading above. It does not point to a missing
+relaxation.
+
+*Corrected 2026-12-06 (section 132):* the 5x was measured before sections 127-130. On
+one container in one hour at `1a9eccba`, SCIP 10 does 5,974 and 6,076 nodes in 60 s and
+13,267 in 120 s; discopt's default does 7,102 in 120 s with about 16 s spent before the
+tree, about 1.6x fewer nodes per tree second. The "throughput reading" was also the
+wrong inference: the bound is a function of the tree size, and section 132 measures
+what that size is.
+
+**Symmetry, measured and not adopted.** Reflecting every vector's y (or z) component
+maps the model onto itself, because `u_1` and `u_2` have pinned zeros there. So
+`x11 >= 0` and `x13 >= 0` are valid for this instance. With both, the Knuth estimate is
+mean 8.1e5 / median 2.3e5 (seed 0) and 5.9e5 / 3.3e4 (seed 1): no better than the noise
+of 60 dives. Imposing them is also instance-specific (§2). Only a general sign-symmetry
+detector could ship, and this measurement does not justify building one.
+
+*Retracted 2026-12-06:* the 60-dive Knuth estimate could not resolve a 4x effect (its
+mean and median differ by 25x within one seed). The kernel replay at fixed node counts
+measures 3x to 8x fewer nodes to a positive bound with the two bounds (section 132).
+The conclusion that only a general detector could ship stands; whether one should be
+built is decided there.
+
+**Not done.** No relaxation flag or default changed. The Python tree's 15 nodes in 30 s
+on main is a separate throughput item: the NLP-relaxation feasibility pump runs from
+3.4 s to 19.0 s before the first incumbent. The kernel replaces that route once #2429 lands.
+
+## 127. #2430: kernel presolve reopened with compaction; node-LP time halves on orth_d3m6; graduated after a kernel domain-edge fix (2026-12-05/06)
+
+§126 put orth_d3m6's bound down to the native kernel's node rate (about 30 nodes/s;
+SCIP's is about 5x that). This section records the first throughput lever.
+
+**Profile.** `perf` on a replay of the main kernel call (orth_d3m6, #2429's head) puts
+the node LP at about 90% of tree time. ftran, btran and hyper-sparse solves take about
+30%, and `run_dual` pricing takes 11%. The LP is larger than the problem: of 489 kernel
+columns, 223 are split-product columns. Each is tied to the kernel's own lift of the
+same product by an equality written as a pair of opposite rows. Many more are fixed at
+the root. Every node LP carries all of them.
+
+**Hypothesis.** Removing columns the root already decides (eliminated, fixed, dead)
+shrinks every node LP and cuts node-LP time without changing the bound sequence much.
+Kill criterion: node-LP time at a fixed node budget improves by less than 20%.
+
+**What was built.** `_relax/spatial_presolve.py` (#2168, retired 2026-11-05) does root
+propagation, linearises fixed factors, and aggregates doubletons. On its own it left
+every column in the index space, so the LP did not shrink much. #2430 adds:
+
+- **Compaction.** Eliminated and dead columns, and fixed columns that no row, term or
+  BLF references and that have zero cost, leave the index space.
+- **Spec fields.** `term_pexp` (real powers) and `blf_square` are carried. The archived
+  module fed the current kernel neither, and it raised.
+- **Univariate atoms** (`uni_*`, `w = atom(affine)`) are carried: every column an
+  atom references is frozen (never eliminated; a fixing leaves it pinned in the atom),
+  and compaction renumbers the atom. The first version declined these specs.
+- **Declining.** A spec with norm terms, or an unknown key, declines with a counted
+  reason.
+- **Scaled aggregations refused** (found by the panels below): only `x_p = +-x_q + b`
+  is aggregated.
+
+`expand` maps the kernel's points back. The incumbent is re-verified on the model as
+before. The flag is `DISCOPT_KERNEL_PRESOLVE` (`SolverTuning.kernel_presolve`).
+
+**Replay** (`scripts/issue2430_kernel_presolve_replay.py`, 1,500 deterministic nodes,
+same initial incumbent, idle 4-core Linux):
+
+| instance | columns | fixed rows | node-LP s | pivots | bound |
+|---|---|---|---|---|---|
+| orth_d3m6 (#2429 head), base | 489 | 707 | 34.5 | 203,456 | 0 |
+| orth_d3m6, #2168 module, no compaction | | | 20.8 | | 0 |
+| orth_d3m6, presolve + compaction | 165 | 139 | 15.6 | 112,192 | 0 |
+| orth_d4m6_pl (main), base | 237 | 302 | 12.0 | 96,345 | 0.1009 |
+| orth_d4m6_pl, presolve + compaction | 172 | 172 | 8.9 | 80,257 | 0.1040 |
+
+The kill criterion does not fire: node-LP time falls by 55% and 26%.
+
+**Full 60 s solves** (`Model.solve(time_limit=60)`, flag OFF vs ON, two runs each):
+
+| instance | nodes OFF | nodes ON | bound OFF | bound ON |
+|---|---|---|---|---|
+| orth_d3m6 (#2429 head) | 1,530 / 1,573 | 2,828 / 3,297 | 0 / 0 | 0 / 0 |
+| orth_d4m6_pl | 3,896 / 4,100 | 4,752 / 5,294 | 0.125 / 0.126 | 0.154 / 0.155 |
+
+SCIP 10 reaches 0.158 on orth_d4m6_pl in 60 s (§126). orth_d3m6 is still at 0: about
+2x more nodes is not the 6-12x §126 asks for.
+
+**Panels** (`flag_onoff_corpus_panel.py`, 30 s, 2 jobs, one rep, 2026-12-06). The
+panel does not record whether the presolve fired, so a separate firing check (each
+kernel instance solved ON for 5 s, `KERNEL_PRESOLVE_STATS` read) counts where it
+applied.
+
+| run | instances | problem instances | certified OFF -> ON | applied |
+|---|---|---|---|---|
+| A: univariate atoms declined | 76 | 0 | 60 -> 60 | 10 of 32 kernel |
+| B: univariate atoms carried | 76 | 0 | 60 -> 60 | 21 of 32 kernel |
+| C: B on 134 (adds `python/tests/data/minlplib/`) | 134 | 0 | 114 -> 114 | |
+| D: C plus an original-block refusal (reverted) | 134 | 0 | 114 -> 114 | |
+
+The 76 are the 66-file corpus plus orth_d3m6_pl and orth_d4m6_pl. In A and B the
+other kernel instances are 5 norm specs (declined) and 6 with nothing to reduce. On
+B's 19 certified applied instances, SGM wall (+1 s) ON/OFF is 0.981. orth_d4m6_pl's
+30 s bound rose 0.097 -> 0.126 (A: 0.095 -> 0.121). In A, tspn10 went 22.8 -> 27.6 s
+with the presolve declined there: its kernel input was bit-identical in both arms, so
+that is run-to-run spread.
+
+**The 76 missed a certificate loss.** B graduated the flag locally, and the
+`slow`-lane test `test_ex1252a_certifies_by_default` then failed. ex1252a is not in
+the 66-file corpus, which is why run C adds the second in-repo directory. ON, the
+bound reached the optimum, but no incumbent was found in 120 s (OFF: certified in
+16 s), and the node LP ran 21x slower per node, with 24 undecided nodes and 48 slack
+retries. Replay at 1,500 nodes, split by elimination type:
+
+| arm | eliminations | node-LP s | slack retries | bound |
+|---|---|---|---|---|
+| none | 0 | 1.59 | 0 | 124,678 |
+| unit multipliers only | 15 | 1.33 | 1 | 125,703 |
+| scaled (1/350) only | 3 | 2.04 | 2 | 128,406 |
+| both | 18 | 4.35 | 6 | 128,894 |
+
+Neither kind alone is the problem; together they make the LP ill-conditioned.
+Refusing scaled multipliers (a unit multiplier is a rename, with no rescaling) made
+ex1252a certify ON in 16.2 s. It also costs some reductions elsewhere: st_e11 loses
+its only one, tanksize goes 3 -> 1, gkocis 3 -> 1. The orth classes are all unit
+merges.
+
+**st_e35, not explained.** Run C is the shipped code (scaled refused): 69 certified
+kernel instances, SGM wall 0.992, ex1252a certified in both arms. It has one
+reproducible regression. st_e35 (optimum 64,868) ends its 30 s solve at a dual bound
+of 47,348 ON in three runs, against 58,500-61,400 OFF. All 22 of its eliminations fold
+an original column into a lifted one. Measured hypotheses:
+
+- *The kernel reads `0..n_orig` as the model's variables (the widest-column fallback,
+  the integral-point hook schedule), so folding an original into a lifted column
+  strands a node.* Built as a refusal (the pair aggregated the other way, run D:
+  cert-clean, 114 -> 114). Not confirmed: st_e35 ON then did 2.2x OFF's nodes and
+  still ended at 49,728. It also **cost 3x on orth**: same 65 eliminations and 172
+  columns, node-LP time at 1,500 nodes 28.0 / 27.3 s (`n_orig` 67) against 8.2 / 8.8
+  s the other way (`n_orig` 22; base 10.7 s, `n_orig` 87). **Reverted.**
+- *The primal hook's point, held in the original index space, misleads the reduced
+  tree.* Falsified: the tree never reads `incumbent_x`, and with
+  `DISCOPT_NATIVE_NLP_PRIMAL=0` ON still ends at 49,727.96 (OFF 58,496).
+
+Replays of st_e35 are not monotone in the node budget even unreduced (51,265 at 8,000
+and 15,000 nodes, 33,704 at 30,000), so they could not isolate it. **The flag stayed
+OFF** until this was root-caused (below). The audit row says what graduates it.
+
+**A lead from the reverted refusal, retracted.** This section first read the 3x as
+"node-LP time follows `n_orig`". Retracted 2026-12-06: the kernel uses `n_orig` only
+for integrality and the hook schedule, and on the same reduced orth_d4m6_pl spec with
+only `n_orig` changed (22 vs 67, two runs each) pivots are identical (80,257) and
+node-LP time is 8.0-8.9 s either way. The 3x comes from which column of each pair
+survives. The two LPs are the same up to a renaming of columns, so the simplex is
+sensitive to column order or naming here, which is unexplained.
+
+**st_e35: a kernel bug, and then spread (2026-12-06).** A node observer on st_e35
+(hook off, both arms) found one column split 3,456 times in 12,000 nodes, 79% of the
+splits with no bound gain. The column is the operand of a fractional power whose box
+bound is 0. The node LP returns it at -1e-15, `t.powf(p)` is NaN,
+`term_true_value` returns `None`, and the gap reads as infinite. That outranks every
+branching candidate (and rejects the point as an incumbent), and since a split at 0
+leaves 0 in a child, the next LP repeats it. The same holds for `sqrt` and the
+univariate atoms. This is a kernel bug in both arms, not a presolve effect.
+
+The fix (`snap_domain_edge` in `spatial_tree.rs`) reads a negative argument within
+the LP's feasibility tolerance (1e-9, scaled by `1 + |coeff| + |cst|`) at the edge,
+only where the term is not finite at the point itself; a real violation (-1e-6) is
+still `None`. `DISCOPT_KERNEL_DOMAIN_EDGE_SNAP=0` is the opt-out. Measured on st_e35,
+hook off, 30 s: OFF 58.4-58.7k -> 63.2-63.5k, ON 46.3k -> 59.0k; zero-gain splits
+24-30% -> 9-10%. Its own panel (134 instances, 30 s, snap OFF vs ON, presolve OFF):
+0 problem instances, 114 -> 114 certified, SGM wall 1.003, 12 trees changed. st_e35
+there (hook on) went 61,407 -> 50,785, reproducibly (50,800 / 50,770); orth_d4m6_pl
+0.094 -> 0.098; the rest neutral.
+
+That st_e35 row is the point: with the hook on, st_e35's 30 s bound moves by 10k
+on a fix that is certainly correct. So the presolve's "regression" was measured
+against the spread. A math-neutral perturbation (a random permutation of the rows,
+six seeds, 12,000 nodes, incumbent fixed at 64,868.08) gives:
+
+| arm | min | median | max | node-LP s |
+|---|---|---|---|---|
+| base | 36,020 | 56,602 | 64,677 | 6.3-11.1 |
+| presolve | 45,742 | 58,195 | 64,856 | 4.4-6.9 |
+
+The presolve's median is higher, its minimum is higher, and its node LP is faster.
+The 47,348 vs 58,500-61,400 difference is inside a 36k-65k spread, which one
+fixed row order hides. **st_e35 is reclassified as spread, not a regression.**
+
+**Graduated** (2026-12-06). Panel on the build with the domain-edge fix
+(presolve OFF vs ON, 134 instances, 30 s, 2 jobs, one rep, 949 s): 0 problem
+instances, 114 -> 114 certified, 248 incumbent feasibility checks, SGM wall (+1 s)
+0.993 over the 114 both-certified. 23 trees changed; every uncertified bound that
+moved is higher ON:
+
+| instance | bound OFF | bound ON |
+|---|---|---|
+| st_e35 | 50,783 | 60,957 |
+| ex1233 | 133,162 | 134,458 |
+| orth_d4m6_pl | 0.0978 | 0.1234 |
+| orth_d3m6_pl | 0.0198 | 0.0211 |
+
+Certified instances that moved stay within spread (st_e31 5.8 -> 4.2 s, ex1252a
+16.7 -> 14.5 s, tspn05 0.9 -> 1.2 s). Default ON; `DISCOPT_KERNEL_PRESOLVE=0`
+opts out. Four mechanism tests that build a specific node-LP sliver pin it off.
+
+**Not done.**
+- Why renaming the surviving column of each pair costs 3x in node-LP time (above).
+- Other per-solve costs in a 60 s orth_d3m6 solve were measured but not changed:
+  - the pre-tree `continuous_multistart` seed takes 8-12 s;
+  - the in-tree primal hook takes about 6 s over 13 calls, with no improvement.
+- The per-pivot LP cost (ftran/btran, pricing) is the remaining lever.
+
+## 128. #2430 throughput: where the kernel's node-LP time goes; perturb-first is held OFF on numerical trouble (2026-12-06)
+
+Measured on orth_d3m6's presolved kernel spec (165 columns; the node LP is 715 rows by
+880 columns with slacks, 2,873 nonzeros), 1,500 deterministic nodes, idle machine.
+
+**Cost model.** 2,042 node LP solves, all but one warm. Median 44 pivots and 7.7 ms per
+solve; a least-squares fit gives about 2.0 ms fixed per solve and 72 us per pivot, so
+per-pivot work is about 76% of node-LP time. 72 us is high for m = 715: the profile
+(`py-spy --native` on a `CARGO_PROFILE_RELEASE_DEBUG=1` build) puts FTRAN at about 30%
+(`ftran_call`, `ftran_u`), the hyper-sparse solves at 9%, BTRAN at 11%, `re_index` and
+`gather_sorted` at 11%, and allocation (`malloc`, `realloc`, `Vec` growth) at about 9%.
+
+**Dual degeneracy.** `DISCOPT_PROFILE` counters on the same run: 115k of 294k dual
+pivots are degenerate (runs of up to 2,161), and 1,628 of 3,693 warm solves reach the
+64-pivot degenerate run that arms the #1013 cost perturbation after the fact.
+
+**Hypothesis.** Perturbing from the first pivot, as HiGHS does by default
+(`DISCOPT_LP_DUAL_PERTURB_FIRST`, already ported and ON in the MILP engine), removes the
+degenerate pivots and cuts node-LP time. Kill criterion: no node-LP gain at a fixed
+node budget.
+
+**Replay** (no primal hook, fixed node budget, two runs each, bit-identical):
+
+| instance, nodes | node-LP s OFF | ON | degenerate pivots OFF | ON | bound OFF | ON |
+|---|---|---|---|---|---|---|
+| orth_d3m6, 1,500 | 18.9 | 11.6 | 114,733 | 5,796 | 0 | 0 |
+| orth_d4m6_pl, 3,000 | 20.0 | 17.1 | 209,484 | 325 | 0.1398 | 0.1394 |
+
+With a 12 s deadline and still no hook, orth_d4m6_pl does 1,770 -> 2,000 nodes at an
+equal bound. Built as a kernel-scoped gate, `DISCOPT_KERNEL_PERTURB_FIRST` (default OFF;
+`DISCOPT_LP_DUAL_PERTURB_FIRST`, when set, still decides).
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep): cert-clean (0 problem instances,
+114 -> 114 certified, 248 feasibility checks), SGM wall 0.999. But the target class
+loses: orth_d4m6_pl ends at 0.109 against 0.128 (1,025 nodes against 1,772) and
+orth_d3m6_pl does 334 nodes against 618. Reproducible: three full 30 s solves of
+orth_d4m6_pl ON stop at exactly 1,025 nodes and 0.109; OFF does 1,428-1,608 nodes and
+0.123-0.127.
+
+**Why the full solve contradicts the replay.** Two causes, measured on orth_d4m6_pl:
+
+- The primal hook is called 11 times in both arms but takes 7.1 s ON against 4.9 s
+  OFF: more calls reach the hook's 1 s cap from the vertices the perturbed tree hands
+  it.
+- Numerical trouble in the node LPs rises sharply ON: `RefacFtFail` 8 -> 80,
+  `LuHFactorNumericalTrouble` 26 -> 79, `LpVerdictNumerical` 9 -> 38,
+  `FarkasRejectMargin` 72 -> 221. Each ends in a cold two-phase primal (a scratch
+  backtrace on phase 1 counts 139 cold starts ON against 81 OFF, mostly
+  `PreparedDual::reoptimize` falling back), so phase-1 pivots rise from 9 to 40 per
+  node.
+
+The perturbation size does not explain it. On orth_d4m6_pl ON, nodes in 30 s are
+1,614 at 1e-7, 861 at 1e-6, 1,024 at 1e-5 (the default) and 1,226 at 1e-4, with
+`RefacFtFail` 0 / 63 / 80 / 13: the trouble follows the pivot path, not the size.
+Tuning the size would mask it (CLAUDE.md section 3).
+
+**Status.** The gate stays OFF (audit row). It graduates when the numerical trouble
+on the perturbed path is root-caused and fixed and a panel then passes. That is the
+next item, together with the per-pivot cost above.
+
+## 129. #2430: kernel node bounds abstained on rounding noise; the MILP driver's open-column repair graduated (2026-12-06)
+
+Found while following section 128's cold phase-1 work to its callers. On orth_d3m6_pl
+(30 s) the node LP is dominated by cold two-phase primal solves even with
+perturb-first off: 543 phase-1 pivots per node. Their source is
+`DISCOPT_NODE_LP_DUAL_RETRY`, the cold re-solve of a warm node LP whose certified
+bound trails its objective. It fired on 280 of 618 nodes, and 274 of those were not
+weak bounds but **no bound**: the warm solve ended `Optimal` and Neumaier-Shcherbina
+returned `-inf`. The cold re-solve recovered a finite bound on 116 of them, at 266k
+phase-1 pivots in all.
+
+**Mechanism.** NS abstains as soon as the enclosure of an open column's reduced cost
+reaches the open side. A basic `<=` slack (or a one-sided lifted column) has reduced
+cost zero only up to the rounding in `y`, so an ordinary optimal node LP certifies
+nothing. The MILP driver met the same defect and repairs `y` before giving up
+(#1953: zero the multiplier of a logical column on the wrong side, then scale `y`;
+`refine::scaled_dual_for_open_columns_csc`). The kernel's `node_safe_bound` never got
+that step.
+
+**Entry experiment** (scratch build, orth_d3m6_pl, 30 s): 505 node LPs abstained, the
+repair recovered all 505, the cold retries stopped, and the tree did 1,379 nodes to a
+bound of 0.061 against 618 nodes and 0.021. orth_d3m6 and orth_d4m6_pl rarely abstain
+and are unchanged (60 s: 0 / 0 and 0.156 / 0.156; SCIP 10 reaches 0.158 on
+orth_d4m6_pl in 60 s).
+
+**Built** as `DISCOPT_KERNEL_NS_REPAIR` (`spatial_kernel::ns_bound_with_repair`,
+counter `NodeLpNsRepair`): NS from `y`, then from the repaired `y`. Sound for any `y`.
+Unit test `ns_repair_recovers_an_abstaining_bound_2430`: a basic slack carrying 1e-17
+of noise on its open side makes NS abstain; the repair recovers a bound within 1e-9 of
+the optimum and never above it; a clean dual is bit-identical either way.
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep, 931 s): 0 problem instances,
+114 -> 114 certified, 248 feasibility checks, SGM wall (+1 s) 0.994. orth_d3m6_pl
+0.0211 -> 0.0651 (599 -> 1,488 nodes). Every other changed row is within spread
+(contvar never reaches the kernel tree; both arms give 180,802 in four reruns).
+**Graduated default ON**; `DISCOPT_KERNEL_NS_REPAIR=0` opts out.
+
+**Section 128 revisited.** Its perturb-first "reproducible" orth_d4m6_pl loss (1,025
+nodes, 0.109, three runs) moved to 1,540 nodes and 0.120 under scratch
+instrumentation that only added timing overhead, so it is one path of a
+timing-sensitive tree. Over five time limits (26-34 s) the medians are: orth_d4m6_pl
+0.1218 OFF vs 0.1155 ON (ranges overlap); orth_d3m6_pl 0.0212 vs 0.0218 (ON with half
+the nodes). The perturb-first gate stays OFF on that evidence, and its numerical-trouble
+counts stand. A re-measurement on top of this repair is owed: section 128's
+orth_d3m6_pl per-node cost was largely the cold retries this section removes.
+
+## 130. #2430: the kernel's warm node LPs price by Devex; exact DSE weights cost more than they save (2026-12-06)
+
+**Hypothesis.** Section 128's cost model puts `DualDseExactWeights` at 4.0 of 18.7 s
+of orth_d3m6's node-LP time: every warm solve that is not near-optimal pays one BTRAN
+per row (715) to start DSE from exact weights. HiGHS amortizes that by keeping the
+weights while the matrix is unchanged, but the kernel's matrix changes at every node
+(envelope coefficients follow the box). **Kill criterion:** Devex warm starts adding
+enough pivots to eat the saving, or a panel regression.
+
+**Carry falsified first.** Keying the carried weights on the exact basis matrix
+(`DISCOPT_LP_DUAL_DSE_CARRY`) hit 2 of 3,679 solves on orth_d3m6. Keying on the basic
+set only (scratch, reverted) hit 26% / 12% and made orth_d4m6_pl worse: stale weights
+are not exact weights.
+
+**Entry experiment** (replay, deterministic nodes, no hook): Devex at warm starts,
+orth_d3m6 node-LP 18.9 -> 12.7 s at 1,500 nodes (dual pivots 143,076 -> 154,482);
+orth_d4m6_pl 19.8 -> 12.9 s at 3,000 (bound 0.1398 -> 0.1383 at equal nodes).
+
+**Built** as `DISCOPT_KERNEL_DEVEX_WARM` (`dual::kernel_dse_exact_start`, set in
+`solve_spatial_tree_py`); `DISCOPT_LP_DUAL_DSE_EXACT_START`, when set, still decides,
+and the general LP default keeps HiGHS's exact start.
+
+**Panel** (134 instances, 30 s, 2 jobs, one rep, 953 s): 0 problem instances,
+114 -> 114 certified, 248 feasibility checks, SGM wall (+1 s) 0.985. orth_d3m6_pl
+0.059 -> 0.077, orth_d4m6_pl 0.124 -> 0.128. **Sweep** (time limits 26-34 s, five
+points each): ON ahead at every point; medians orth_d4m6_pl 0.1234 -> 0.1285,
+orth_d3m6_pl 0.0593 -> 0.0799; orth_d3m6 stays at 0 in both arms.
+
+**The cost: ex1233.** Its panel bound fell 133,115 -> 133,043. Reruns: 30 s, OFF
+134,410-134,592 (four runs) vs ON 132,757-132,986 (four runs); 50 s 135,777 vs 134,271;
+15 s tied. ON does 40-45% more nodes and ends lower. Counters at 30 s (per node, OFF
+-> ON): dual pivot-trouble refactors 0.002 -> 0.037, unstable-pivot bails 1 -> 194 in
+all, LU numerical trouble 0.004 -> 0.041, phase-1 pivots 1.6 -> 2.7, dual-proof
+tightenings 1.57 -> 0.73. Unit weights do not see row norms of `B^-1`, so CHUZR picks
+ill-conditioned rows the exact weights would have discounted. st_e35's panel row
+(60,957 -> 56,683) reversed on rerun (OFF 49,188 / 49,270, ON 62,305 / 62,036):
+spread.
+
+**Graduated default ON** (bar 2: one instance about 1% behind against the target class
+ahead at every point and the population SGM ahead); `DISCOPT_KERNEL_DEVEX_WARM=0`
+restores the exact start. Open: an exact-weight start that is cheap enough here (for
+example, exact weights only for the rows the start leaves primal infeasible) would
+keep ex1233's conditioning without the 715 BTRANs.
+
+**Section 128/129 follow-up (perturb-first on top of the NS repair).** Sweep 26-34 s,
+medians OFF -> ON: orth_d4m6_pl 0.1256 -> 0.1121, orth_d3m6_pl 0.0638 -> 0.0699.
+Mixed, so `DISCOPT_KERNEL_PERTURB_FIRST` stays OFF.
+
+## 131. #2430: four more node-LP levers on top of section 130, all falsified (2026-12-06)
+
+Measured on the orth_d3m6 (1,500 nodes) and orth_d4m6_pl (3,000 nodes) kernel replays
+after section 130 (Devex warm starts default). This container is slower than the one
+section 130 ran on (orth_d3m6 node-LP 15.7-18.3 s at defaults across runs, against
+12.7 s there), so only same-session, interleaved comparisons below.
+
+**Where the time goes now** (orth_d3m6, profile counters): 4,004 warm dual solves,
+325k dual pivots of which 128k degenerate; 1,781 solves abandon a degenerate run
+(`PERTURB_ARM_RUN` = 64) for the #1013 perturbed restart; 12,042 factorizations; 203
+cold primal solves, 177 of them the #2142 global-rows proof LP (0.31 s in all, no row
+learned; orth_d4m6_pl 0.07 s): not a lever.
+
+1. **Perturbed restart from the stalled basis** instead of the start basis (scratch,
+   reverted): orth_d3m6 dual pivots 154k -> 389k, node-LP 15.7 -> 26.6 s. The stalled
+   vertex is a worse start than the parent's basis.
+2. **Earlier arming** (`DISCOPT_LP_DUAL_STALL_BAIL` 8 / 16, three interleaved reps):
+   orth_d3m6 node-LP 17.2 -> 14.2 / 12.5 s, but orth_d4m6_pl 16.5 -> 26.8 / 25.8 s and
+   its bound at 3,000 nodes 0.1383 -> 0.1325 / 0.1321. Not a class win.
+3. **Perturb-first re-measured** on Devex warm starts: orth_d3m6 17.2 -> 13.6 s;
+   orth_d4m6_pl 15.9 -> 16.4 s. Its dual pivots halve (414k -> 210k) but the saving
+   moves into clean-ups and cold primal solves (phase-1 pivots 7.4k -> 57k, `Numerical`
+   primal verdicts 14 -> 50). Stays OFF.
+4. **Refactorization interval** 48 -> 100 / 200 (two reps): orth_d3m6 17.5 -> 22.1 /
+   18.4 s; orth_d4m6_pl 16.7 -> 12.4 / 18.0 s with its bound at equal nodes 0.1383 ->
+   0.1197 / 0.1322. Chaotic, not monotone.
+5. **`DISCOPT_KERNEL_DEVEX_SEED`**: exact steepest-edge norms on the rows a Devex warm
+   start leaves primal infeasible, to recover section 130's ex1233 conditioning cost.
+   Entry (four runs in parallel): ex1233 at 30 s 132.0k -> 135.3k. **Retracted**: it
+   did not reproduce. Panel (134 instances, 30 s): cert-clean, 114 -> 114, SGM wall
+   0.989, but ex1233 133.0k -> 132.1k, orth_d3m6_pl 0.072 -> 0.063, tspn12 244 -> 236,
+   gear4 3 -> 17,189 nodes. Sweep 24 / 30 / 36 s: ex1233 behind at every point
+   (132,742 / 133,045 / 133,344 -> 131,611 / 132,002 / 132,509), orth_d3m6_pl behind at
+   every point (0.066 / 0.071 / 0.077 -> 0.062 / 0.063 / 0.065), orth_d4m6_pl mixed.
+   **Retired** with its implementation.
+
+What remains is per-pivot cost inside the loop (FTRAN 3.0 s, BTRAN 1.9 s, update
+1.8 s, CHUZR 1.1 s over 325k pivots) and the factorizations (3.0 s); the native
+profile (py-spy) could not attribute allocations reliably, so no claim is made here.
+
+## 132. #2430: the bound is limited by tree size; sign-flip symmetry breaking graduated (2026-12-06)
+
+Sections 127-131 cut orth_d3m6's node-LP time by about half and left the bound at 0
+at 60 s. This section measures how many nodes the bound needs, finds the lever that
+changes that number, and ships it. Commits: replays and scan at `1a9eccba` and
+`ce04d953`, the flag at `e29a91f1`.
+
+**E1. Bound against node count, default tree.** The presolved MAIN kernel call of
+orth_d3m6 (165 columns, `n_orig` 21, initial incumbent 0.7698) replayed to a fixed node
+budget with no time limit:
+
+| nodes | bound | node-LP s | pivots |
+|---|---|---|---|
+| 3,000 | 0 | 33.4 | 339,811 |
+| 6,000 | 0 | 66.1 | 753,786 |
+| 12,000 | 0 | 151.9 | 1,649,981 |
+| 24,000 | 0.0358 | 300.7 | 3,867,226 |
+
+The bound leaves 0 between 12,000 and 24,000 nodes, after 150-300 s of node LP. A 60 s
+solve gives the tree about 44 s (the tree starts at 16.3 s: root OBBT 1.1 s, seed phase
+about 13 s). Closing that with throughput needs a 3.5x-7x faster node LP with every
+other cost at zero. **Throughput cannot close #2430**; sections 130-131 stand as
+throughput work, not as the fix.
+
+**E2. The same replay with the two reflections broken** (`lo = 0` on presolved columns
+5 and 7):
+
+| nodes | bound | node-LP s | pivots |
+|---|---|---|---|
+| 3,000 | 0 | 47.2 | 459,823 |
+| 4,000 | 0.0063 | 62.8 | 659,695 |
+| 5,000 | 0.0250 | 80.0 | 862,434 |
+| 6,000 | 0.0423 | 113.3 | 1,045,602 |
+| 12,000 | 0.1086 | 186.9 | 2,118,794 |
+
+Positive between 3,000 and 4,000 nodes, 4x-8x fewer than E1; at 6,000 nodes it is ahead
+of the default tree at 24,000. A node costs more (about 165 pivots against 125), so the
+time gain is about 3x-4x.
+
+**E3. Full solves, same container, two at a time.** discopt default: bound 0 at 60 s
+(2,338 nodes) and 120 s (7,102). With the two private columns bounded at 0 on the model: 0 at 60 s
+(2,940), 0.0251 at 90 s (5,439), 0.0752 at 120 s (8,962). SCIP 10.0 default: 0 at 60 s
+(5,974 nodes) and 120 s (13,267); with `propagating/symmetry/symtype=1` 0 at 60 s
+(6,076). SCIP reports "no symmetry present" in both settings, so the reference does not
+exploit this symmetry either. Per tree second SCIP does about 1.6x discopt's nodes, not
+section 126's 5x (corrected there).
+
+**E4. What the tree does** (node observer, 4,000 nodes): 3,706 optimal nodes, 2,210 of
+them with bound <= 1e-9; 275 infeasible; median depth 17. Branching is on the vector
+components (8 columns take 3,500 of 3,980 splits); per-node propagation shrinks the
+original box by a median 0.4%. Nothing points to a mis-ranked branching rule: the zero
+region has to be covered, and its mirror images double that cover per reflection.
+
+**E5. Detection.** One sign bit per kernel column over GF(2): `w = x^p` gives
+`bit_w = p * bit_x`, a bilinear `w = x y` gives `bit_w = bit_x + bit_y`, an affine-form
+product needs one bit per side and a zero constant on a flipped side; a column with a
+cost, a box other than `lo == -hi`, or one an atom, norm, sqrt or affine-square term
+touches is pinned; a linear row with no mirrored partner (same support, same absolute
+coefficients, same rhs) pins its columns. Each nullspace basis vector is then verified
+exactly and independently of the derivation: the flipped row multiset equals the row
+multiset and every term maps to itself. On orth_d3m6: 558 equations, 2 generators, 566
+checks, both verified ({5, 6, 8, 10, 12}, the y components, and {7, 9, 11, 13}, the z
+components). Each generator has a private column (flipped by it alone), and bounding
+that column at 0 keeps the optimal value: for any feasible point, applying the
+generators whose private column is negative gives a feasible point of equal objective
+with every private column >= 0.
+
+**E6. Generality gate** (`scripts/issue2430_sign_symmetry_scan.py`). The in-repo
+134-file corpus has no hit. Population chosen by property: the 69 MINLPLib instances
+(of 746 screened) with at least one variable boxed
+`lo == -hi`; 61 reach the kernel, 8 do not. Verified generators on non-fixed columns:
+**12 of 61** (148,208 executed checks, zero unverified generators): orth_d3m6,
+knp3-12, knp4-24, knp5-40..44 (the kissing-number family, one reflection per axis),
+kall_ellipsoids_tc02b/tc03c, ex14_1_6, st_robot. All continuous. The kill criterion
+(fewer than 5 hits outside `orth_d3m6*`) does not fire: 11.
+
+Replay of each hit's captured MAIN call at 30 s, OFF vs ON (internal minimization
+units, so a higher bound is better): knp3-12 -6.741 -> -5.605, knp4-24 -11.25 -> -8.50,
+knp5-40 -16.25 -> -12.62, knp5-41 -16.24 -> -13.14, knp5-42 -17.26 -> -13.17, knp5-43
+-16.66 -> -13.16, knp5-44 -17.22 -> -13.15; kall_ellipsoids tc02b/tc03c, orth_d3m6 equal
+at 30 s; ex14_1_6 and st_robot close at the root either way.
+
+**Review fixes (#2446).** (1) `_kernel_presolve_main` tagged every value the primal
+hook returned as a hook incumbent, but the kernel adopts a hook point only when
+`v < incumbent - 1e-12`; a rejected value equal to a later LP incumbent's would have
+returned that LP point unexpanded. It now records only values the kernel adopts (test
+`test_a_rejected_hook_value_does_not_tag_an_lp_incumbent`, fails before). (2) The
+presolve's row substitution and its floating-point fixings (term outputs, constant
+products, singleton equalities) now round outward: each fixing carries an error bound
+and `_subst_rows` widens the rhs to the smallest float at or above the exact value. On
+46 instances that reach the presolve (in-repo corpus and the 72 extras), 44 reduce
+bit-identically; ex14_1_9 differs in two rhs by ulps (same solve), and util keeps 96
+columns instead of 87 (rows no longer exact equality pairs) and certifies either way,
+507 vs 439 nodes at the same 4.5 s wall over 3 reps.
+
+**Shipped: `DISCOPT_KERNEL_SIGN_SYMMETRY`** (`_relax/spatial_symmetry.py`; wired after
+the kernel presolve on the MAIN call only; the probes, the pricer and the primal hook
+keep the unbroken spec). Tests (`test_kernel_sign_symmetry.py`): detection on kissing
+models, six near misses that must find nothing, an orbit test independent of the
+detector's verification (lift random points, compare slacks and objective under each
+flip), no mutation of the input spec, certified OFF/ON agreement on three small models,
+and a node-budget validity test (bound stays above the optimum).
+
+**Panel** (`flag_onoff_corpus_panel.py`, 146 instances: in-repo corpus plus 72 extras
+including the 12 hits, 30 s, 2 jobs): no instance with a problem, certified 116 -> 116,
+266 incumbent feasibility checks executed, SGM wall over the 116 certified 0.996.
+Changed bounds (maximize for knp, so lower is better): knp3-12 6.94 -> 5.87, knp4-24
+12.29 -> 9.07, knp5-40..44 17.6-20.0 -> 13.5-13.6; ex1233 132,082 -> 133,032;
+heatexch_gen1 38,184 -> 41,621; orth_d3m6_pl 0.0716 -> 0.0742, orth_d4m6_pl 0.1159 ->
+0.1127, st_e35 55,744 -> 50,406, tspn12 244.9 -> 243.8. Only the knp, kall, orth_d3m6,
+ex14_1_6 and st_robot rows have a generator; every other change is a different tree
+from the same spec. **Three reps** on the 17 changed instances (51 pairs, cert-clean, 78
+feasibility checks): every knp bound is tighter in every rep (knp3-12 6.99-7.00 ->
+5.85-5.90, knp4-24 12.14-12.26 -> 9.07, knp5-43 20.0 -> 13.36-13.48, knp5-44
+17.56-19.20 -> 14.48); ex1233, heatexch_gen1, orth_d3m6_pl, orth_d4m6_pl, st_e35, tspn10
+and tspn12 overlap across arms (st_e35 OFF 45,659-54,845, orth_d4m6_pl ON
+0.0966-0.1176), so their single-run changes are spread. **Graduated default ON**
+(measurably helpful on its class, cert-clean); `=0` restores the unbroken spec.
+
+**Known effect on knp5-40..44:** at 30 s the OFF arm holds the trivial t = 0 point as
+its incumbent (MINLPLib best 0.985) and the ON arm holds none; neither has a useful
+primal there. The bound is the gain. Mechanism (knp5-40, hook calls logged, #2446
+review): neither arm has a seed, so the only primal source is the kernel's primal hook,
+a local NLP from a node LP point with a 1 s cap. OFF, the first call (the root LP point)
+converges in 0.4 s to the degenerate stationary point where every point coincides
+(t = 4e-7), and a later one to t = 6e-9. ON, the root LP point lies in the restricted
+half space and the same local NLP from it reaches its 1 s cap on all 4 calls of the
+12-node run (OFF: 34 nodes, 6 calls). The model is unchanged for the hook; only its
+start point differs.
+
+**Closing measurement, all of #2430 together.** Same container, idle apart from the
+pair, the two arms run side by side. Commit `e29a91f1` plus this graduation. "Legacy" is
+`DISCOPT_KERNEL_PRESOLVE=0 DISCOPT_KERNEL_NS_REPAIR=0 DISCOPT_KERNEL_DEVEX_WARM=0
+DISCOPT_KERNEL_SIGN_SYMMETRY=0` (the kernel before sections 127-132); "new" is the
+default. Bounds per rep (MINLPLib best dual: orth_d3m6 0.7071):
+
+| instance | time | legacy bound (nodes) | new bound (nodes) |
+|---|---|---|---|
+| orth_d3m6 | 60 s, 3 reps | 0 / 0 / 0 (1,028-1,212) | 0 / 0 / 0 (2,531-2,808) |
+| orth_d3m6 | 120 s, 2 reps | 0 / 0 (2,691-2,903) | 0.0475 / 0.0523 (7,053-7,393) |
+| orth_d3m6_pl | 60 s, 3 reps | 0.0211 / 0.0211 / 0.0209 (756-772) | 0.0847 / 0.0845 / 0.0842 (1,977-2,057) |
+| orth_d3m6_pl | 120 s, 2 reps | 0.0332 / 0.0332 | 0.1024 / 0.1028 |
+| orth_d4m6_pl | 60 s, 3 reps | 0.1197 / 0.1196 / 0.1187 (2,925-3,103) | 0.1563 / 0.1547 / 0.1550 (5,480-6,201) |
+| orth_d4m6_pl | 120 s, 2 reps | 0.1465 / 0.1467 | 0.1756 / 0.1754 |
+
+orth_d3m6's bound now leaves 0 between 60 and 120 s (E3 puts it near 90 s); the legacy
+kernel's stays at 0 to at least 120 s, and so does SCIP 10's (E3). The `_pl` instances
+have no sign generator, so their gains are sections 127-130 (presolve, open-column
+repair, Devex) alone.
+
+At 600 s, side by side on the same container: discopt (new) bound **0.2763**, 52,629
+nodes; SCIP 10.0 (pyscipopt 6.3, default) dual bound **0.1702**, 70,692 nodes. Both hold
+the 0.7071 incumbent.
+
+What is left is not a defect: the remaining gap (0.05 at 120 s, 0.28 at 600 s, to 0.7071) on orth_d3m6 is the
+size of the tree over the zero region, and the reference solver closes less of it
+in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
+condition) but is model knowledge, not a solver change.
+
+## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
 Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of
 the 20 layout instances, dumped once (`.npz`) and solved through the lazy-master entry
@@ -17748,7 +18623,7 @@ no certificate is lost, but the count is +1 and the bound side is unchanged from
 124. What remains is the bound, and the rest of this section runs the issue's remaining
 hypotheses to their kill criteria.
 
-### 125.1 H2, H4 and the retirement of `DISCOPT_HIGHS_SEARCH_LAZY` (2026-12-06)
+### 133.1 H2, H4 and the retirement of `DISCOPT_HIGHS_SEARCH_LAZY` (2026-12-06)
 
 **H1, re-measured with the fix.** On the masters HiGHS certifies in every seed, our node
 count is now about 1.5x HiGHS 1.16's (shifted geomean; it was at least 1.76x). Per node

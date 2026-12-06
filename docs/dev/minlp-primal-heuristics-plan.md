@@ -277,3 +277,93 @@ the public function and `heuristics=` key, attribution stats, a notebook
 section, and a recorded layer-4 panel with its graduation decision. The plan is
 done when all seven are graduated, retired with a recorded measurement, or kept
 as documented opt-outs, and the #2431 49-instance count is re-measured.
+
+## Status and measurements
+
+### Item 1: linear-shift repair and the start-point slot (graduated 2026-12-06)
+
+What landed:
+- `crates/discopt-core/src/bnb/linear_shift.rs` holds the shift.
+- `discopt.heuristics.linear_shift_repair` is the standalone function.
+- `primal_heuristics.StartpointSlot` keeps one start point per solve.
+- `complete_dependent_columns` recomputes a factorable lift's aux columns.
+- The key is `heuristics={"linear_shift_repair": ...}`, with the env flag
+  `DISCOPT_HEUR_LINEAR_SHIFT_REPAIR`; `off` is the opt-out.
+
+In a solve it runs once, in the native kernel's seed stage, on the NLP relaxation
+point. A complete repair is a seed candidate, and the seed verifies it. A partial
+repair goes to the slot and becomes the base the seed's sub-NLPs start from.
+
+**Entry experiment (measured before the wiring).** On default 30 s solves of the
+74-instance in-repo corpus, 57 points were rejected at heuristic gates (sub-NLP 52,
+pump 4, one-hot dive 1); the shift repaired 0 of them. Rounded NLP relaxation points
+on the same corpus: 34 already feasible, 1 repaired (st_miqp2, to its optimum 2.0),
+39 not repairable. The native hook's node LP points: 0 of 37 repaired. So on the
+corpus the class is the relaxation point, not the rejected points.
+
+On 47 of the #2431 set (49 instances where discopt finds no point in 30 s and SCIP
+finds one; the other two crashed mid-edit and were not re-run), the rounded
+relaxation point was:
+- already feasible on 5 (autocorr);
+- repaired on 1 (autocorr_bern35-18);
+- feasible after a partial repair on 1 (ghg_3veh);
+- partly repaired and still infeasible on 39, most with hundreds of violated rows.
+
+The 30 s solve had found a point on only 3 of them (bern35-18, bern50-13,
+crossdock_15x7).
+
+**A falsified assumption, fixed in this PR.** The first wiring ran the shift on the
+kernel's model. That model is the factorable lift, and every aux-definition row a
+rounded integer moves was violated with no shiftable column (autocorr_bern35-26:
+6426 of 8279 rows). The shift now runs on the source model's columns, and the aux
+columns are recomputed from their defining rows.
+
+**Layer 1.** `scripts/heuristic_panel.py linear_shift_repair` checked every found
+point with SCIP's `checkSol`:
+- in-repo corpus: 18 found, 18 checked, 0 disagreements; rows were actually
+  repaired on 6, and the other 12 were feasible after snapping;
+- #2431 set: 6 found, 6 checked, 0 disagreements.
+
+**Layer 3.** SCIP run with only `trysol` enabled
+(`scip_heuristic_reference.py --heuristic trysol`) found a first solution on 7
+corpus instances: alan, ex14_1_9, fac2, nvs15, prolog, st_miqp4 and st_testgr3.
+discopt's standalone shift found 4 of them. On the #2431 set SCIP's trysol found 2
+(supplychainr1_022020, unitcommit2), against discopt's 6 (autocorr).
+
+The sets differ because the starting points differ: SCIP repairs the LP solutions
+its enforcement rejects, discopt the rounded NLP relaxation point. SCIP's trysol
+count is also inflated relative to discopt's. Its `.nl` reader moves a nonlinear
+objective into an epigraph row, `f(x) - nlobjvar <= 0`, that the shift then repairs.
+discopt keeps the objective out of the rows.
+
+**Layer 4 (§5 panel).** Measured on commit `81fc482` plus the uncommitted
+graduation edits: the in-repo corpus plus the #2431 set, 122 instances (`beuster`
+is in both lists, counted once). ON vs OFF, 30 s, interleaved per instance, run
+two at a time on a 4-core machine under heavy load (load average up to 14).
+- **Bar 1:** cert-clean over 244 runs.
+  - Every incumbent passes `verify_point` on a fresh model.
+  - No bound past a `minlplib.solu` optimum, no false optimal.
+  - Certified 59 vs 59, none lost.
+- **Bar 2:**
+  - Incumbents gained on 4 autocorr instances, credited to the shift:
+    bern35-26, bern45-23, bern45-34 and bern55-28.
+  - The shift ran on 76 instances, and its point was adopted on 12.
+  - Where both arms have an incumbent: 67 the same, 1 better (cvxnonsep_psig30),
+    1 marginally worse (autocorr_bern35-18, -30975.62 vs -30976.00).
+  - Wall 2130 vs 2122 s in total; per-instance difference +0.06 s mean, 0.81 s sd.
+- **Load artifacts:** the panel also showed blend480 and crossdock_15x7 gaining an
+  incumbent and bchoco06 and casctanks losing one, with the shift finding nothing
+  on any of the four. Re-run twice per arm at low load, each arm gave the same
+  outcome on all four, so this was the load.
+- **Key off vs `origin/main`:** node count and objective were identical on 72 of
+  74 corpus instances (`max_nodes=100`, `deterministic=True`). The other two,
+  tspn08 and heatexch_gen3, also vary between runs of `origin/main` itself (tspn08
+  87–93 nodes, heatexch_gen3 3–7).
+
+Decision: **graduated** (default ON). It is sound and helpful, and it is a component
+SCIP runs by default.
+
+Open, recorded for #2431 rather than fixed here: on autocorr_bern35-26 the seed
+stage starts 18.8 s into a 30 s solve, and the relaxation NLP on the lift takes
+another 10 s. On the source model the same relaxation solves in 0.7 s
+(bern35-18). The shift's point therefore arrives at 28.5 s.

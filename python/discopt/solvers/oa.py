@@ -6432,14 +6432,16 @@ _MASTER_PRIMAL_TRIGGER_LATEST_SHARE = 0.25
 def _merge_master_runs(first: "MILPResult", second: "MILPResult") -> "MILPResult":
     """The lazy master's result after a #2432 interrupt-and-restart.
 
-    ``second`` is a complete search of the same relaxation (it starts from the same
-    master rows; the separator's pool only adds valid rows), so its status and point
-    are the result. Each tree's bound is a valid lower bound on that relaxation's
-    optimum (an interrupted tree keeps a valid bound, it is only uncertified), so the
-    larger of the two is reported: a restarted tree stopped early must not discard
-    what the first one proved. The work of both trees is counted: node counts and
-    every integer count in ``callback_stats`` are summed, other entries come from
-    ``second``.
+    ``second`` is a complete search of the same relaxation, so its status and point
+    are the result. It starts from ``master.A_ub`` only: the rows the first tree and
+    the phase separated are not handed over and come back only if the separator
+    finds them again. That costs repeated separation, never soundness, since every
+    row the separator adds is valid for the relaxation. Each tree's bound is a valid
+    lower bound on that relaxation's optimum (an interrupted tree keeps a valid bound,
+    it is only uncertified), so the larger of the two is reported: a restarted tree
+    stopped early must not discard what the first one proved. The work of both trees
+    is counted: node counts and every integer count in ``callback_stats`` are summed,
+    other entries come from ``second``.
     """
     merged = dict(second.callback_stats or {})
     for key, val in (first.callback_stats or {}).items():
@@ -6511,14 +6513,18 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
     18/27, all verified, 0 objectives past ``minlplib.solu``, 0 bounds past an
     optimum, ``m7_ar4_1`` certified; the in-repo corpus (74 instances), 438 checks,
     0 problems, certified 59 -> 60, nodes 7,722 -> 7,235, wall 591.0 -> 590.7 s,
-    the trigger firing on none of its 22 route instances. Entry experiment and the
+    the trigger firing on none of its 22 route instances (so the node and wall
+    differences are run-to-run spread: ``cvxnonsep_nsig30`` alone varies 4,995 /
+    5,051 nodes with the flag OFF, and ``tspn10`` certifies at 28.3 s in one arm and
+    times out at 30.1 s in the other, off the route). Entry experiment and the
     falsified alternatives: ``docs/dev/performance-plan.md`` §124.
     """
-    return os.environ.get("DISCOPT_LP_NLP_BB_MASTER_PRIMAL", "1") not in (
+    return os.environ.get("DISCOPT_LP_NLP_BB_MASTER_PRIMAL", "1").strip().lower() not in (
         "0",
         "",
         "false",
-        "False",
+        "no",
+        "off",
     )
 
 
@@ -6597,6 +6603,7 @@ def _run_master_point_primal(
         "enabled": True,
         "rounds": 0,
         "milp_without_point": 0,
+        "milp_failed": 0,
         "separator_calls": 0,
         "separator_rows": 0,
         "nogood_rows": 0,
@@ -6624,6 +6631,18 @@ def _run_master_point_primal(
         )
         if res.x is None:
             if res.status == SolveStatus.INFEASIBLE:
+                break
+            if res.status not in (SolveStatus.ITERATION_LIMIT, SolveStatus.TIME_LIMIT):
+                # A failed solve (ERROR, or any status that is not a budget stop) is
+                # not a hard instance: a larger node budget would not fix it. Count it
+                # apart, say so, and hand the master back to the tree.
+                stats["milp_failed"] = int(cast(int, stats["milp_failed"])) + 1
+                stats["milp_failed_status"] = res.status.value
+                logger.warning(
+                    "LP/NLP BB master-point primal (#2432): plain-MILP round ended %s "
+                    "with no point; phase stopped",
+                    res.status.value,
+                )
                 break
             stats["milp_without_point"] = int(cast(int, stats["milp_without_point"])) + 1
             nodes *= 2

@@ -89,6 +89,12 @@ method of SCIP's `src/scip/symmetry_orbital.c`, and
 Zuse Institute Berlin (ZIB)). They are derived works with changes, listed in each file's
 header; no SCIP source is shipped. SCIP carries no NOTICE file.
 
+`crates/discopt-core/src/bnb/linear_shift.rs` implements the idea of the repair in
+`proposeFeasibleSolution` (`src/scip/cons_nonlinear.c`, the same release): shift a column that
+enters a violated row linearly. It is an independent implementation written from that
+description, not a translation of the source; its header says what it shares with and how it
+differs from SCIP's.
+
 ```
 
                                  Apache License
