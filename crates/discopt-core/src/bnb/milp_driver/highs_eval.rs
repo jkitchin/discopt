@@ -118,17 +118,6 @@ pub(super) struct HighsEval {
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
     pub ray: Option<Vec<f64>>,
-    /// #2432 (`DISCOPT_HIGHS_SEARCH_LAZY`): rows the lazy separator returned, not yet
-    /// in the search's LP (the search appends them as permanent rows), and the
-    /// signatures of every row it ever returned (a row is staged once).
-    pub lazy_pending: Vec<GomoryCut>,
-    lazy_sigs: std::collections::HashSet<Vec<(u32, i64)>>,
-    /// A separator (lazy or fractional-node) failed: the search stops, uncertified.
-    pub lazy_failed: bool,
-    /// The last evaluation's own integral point was vetoed (the node stays open).
-    pub lazy_vetoed: bool,
-    /// Separator calls (the anti-vacuity count reported as `lazy_calls`).
-    pub lazy_calls: usize,
 }
 
 impl HighsEval {
@@ -179,11 +168,6 @@ impl HighsEval {
             stats: EvalStats::default(),
             keep_ray: false,
             ray: None,
-            lazy_pending: Vec::new(),
-            lazy_sigs: std::collections::HashSet::new(),
-            lazy_failed: false,
-            lazy_vetoed: false,
-            lazy_calls: 0,
         })
     }
 
@@ -235,92 +219,18 @@ impl HighsEval {
         )
     }
 
-    fn offer(&mut self, ctx: &NodeCtx<'_>, inc: Option<(Vec<f64>, f64)>) {
+    fn offer(&mut self, inc: Option<(Vec<f64>, f64)>) {
         if let Some((x, v)) = inc {
-            self.offer_found(ctx, x, v);
+            self.offer_found(x, v);
         }
     }
 
-    /// `addIncumbent` for a verified point: record it and lower the cutoff. Under a
-    /// lazy hook (#2432) the point goes to the separator first; a vetoed point is not
-    /// recorded and leaves the cutoff alone. Whether the point was recorded.
-    pub fn offer_found(&mut self, ctx: &NodeCtx<'_>, x: Vec<f64>, v: f64) -> bool {
-        if let Some(h) = ctx.lazy {
-            if !self.lazy_accepts(ctx, h, &x) {
-                return false;
-            }
-        }
+    /// `addIncumbent` for a verified point: record it and lower the cutoff.
+    pub fn offer_found(&mut self, x: Vec<f64>, v: f64) {
         if self.tighten_cutoff && v < self.cutoff {
             self.cutoff = v;
         }
         self.found.push((x, v));
-        true
-    }
-
-    /// Record `cuts` the separator returned; how many were new.
-    pub fn stage_lazy(&mut self, cuts: Vec<GomoryCut>) -> usize {
-        let mut fresh = 0;
-        for cut in cuts {
-            if self.lazy_sigs.insert(cut_signature(&cut)) {
-                self.lazy_pending.push(cut);
-                fresh += 1;
-            }
-        }
-        fresh
-    }
-
-    /// The batched search's veto handling (`stage_lazy_cuts!`, `offer_lazy_candidate!`)
-    /// for one point: whether the separator accepts `x`. On a veto its rows are staged
-    /// and the separator's own verified point (#2302) is offered on the same terms as
-    /// the driver's: in the box, integral, every current row, then the separator,
-    /// recorded only if all accept it and it beats the cutoff.
-    pub fn lazy_accepts(&mut self, ctx: &NodeCtx<'_>, h: &dyn MilpLazyHook, x: &[f64]) -> bool {
-        if self.lazy_failed {
-            return false;
-        }
-        self.lazy_calls += 1;
-        match h.separate(&x[..ctx.ns.min(x.len())]) {
-            MilpLazyVerdict::Accept => true,
-            MilpLazyVerdict::Reject(cuts) => {
-                self.stage_lazy(cuts);
-                if let Some(cand) = h.incumbent_candidate() {
-                    if let Some((sx, sobj)) = validate_seed_incumbent(
-                        &cand,
-                        ctx.ns,
-                        ctx.heur_is_int,
-                        ctx.csc_rc,
-                        ctx.b_w,
-                        ctx.c_w,
-                        ctx.l_w,
-                        ctx.u_w,
-                        ctx.m_w,
-                        ctx.n_w,
-                    ) {
-                        let v = sobj + ctx.obj_const;
-                        if v < self.cutoff {
-                            self.lazy_calls += 1;
-                            match h.separate(&sx) {
-                                MilpLazyVerdict::Accept => {
-                                    if self.tighten_cutoff {
-                                        self.cutoff = v;
-                                    }
-                                    self.found.push((sx, v));
-                                }
-                                MilpLazyVerdict::Reject(cuts) => {
-                                    self.stage_lazy(cuts);
-                                }
-                                MilpLazyVerdict::Failed => self.lazy_failed = true,
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            MilpLazyVerdict::Failed => {
-                self.lazy_failed = true;
-                false
-            }
-        }
     }
 
     /// `HighsLpRelaxation::run`'s `kOptimal` arm: `++numSolved; avgSolveIters +=
@@ -383,7 +293,7 @@ impl HighsEval {
                 Some(SearchResult::Open)
             }
             NodeLpVerdict::Abstain { incumbent } => {
-                self.offer(ctx, incumbent);
+                self.offer(incumbent);
                 self.point = None;
                 self.point_full = None;
                 self.stats.untrusted += 1;
@@ -394,7 +304,7 @@ impl HighsEval {
                 col,
                 ref incumbent,
             } => {
-                self.offer(ctx, incumbent.clone());
+                self.offer(incumbent.clone());
                 self.basis = Some(nl.sol.basis.clone());
                 node.lp_objective = nl.sol.obj + oc;
                 node.estimate = node.lp_objective;
@@ -431,17 +341,8 @@ impl HighsEval {
                     // safety layer verified on the original rows and bounds (#2163),
                     // valued exactly (`c . x`, #2136).
                     let (x, v) = integral_incumbent(ctx, &nl.sol.x);
-                    let kept = self.offer_found(ctx, x, v);
+                    self.offer(Some((x, v)));
                     node.lower_bound = node.lower_bound.max(bound + oc);
-                    if !kept {
-                        // #2432: the separator vetoed the point (its rows are staged):
-                        // the node is not done. It stays open on its LP bound, still
-                        // valid; the search adds the rows and re-solves it, and
-                        // branches on it if the point comes back.
-                        self.lazy_vetoed = true;
-                        self.stats.open += 1;
-                        return Some(SearchResult::Open);
-                    }
                     self.stats.integral += 1;
                     self.stats.bound_exceeding += 1;
                     return Some(SearchResult::BoundExceeding);

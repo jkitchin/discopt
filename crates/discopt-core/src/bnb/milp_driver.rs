@@ -985,51 +985,6 @@ fn highs_mip_search() -> bool {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests force `DISCOPT_HIGHS_SEARCH_LAZY` without touching the process environment.
-    static FORCE_HIGHS_SEARCH_LAZY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `DISCOPT_HIGHS_SEARCH_LAZY` (#2432): run a search with a [`MilpLazyHook`] and/or a
-/// [`MilpNodeHook`] on the HiGHS-design search instead of the batched one. Every
-/// integer-feasible point that search would adopt (an integral node LP, a
-/// strong-branching child, a heuristic point, the driver's handed-over incumbent) is
-/// separated first; a vetoed point is never recorded and never lowers the cutoff, its
-/// rows join the search's LP for good (exempt from ageing and from the cut-row budget),
-/// and the node is re-solved, then branched if its point repeats. A node hook's rows
-/// join the same LP at a fractional node, which is then re-solved (its
-/// `node_hook_rounds` and `node_hook_cut_cap` as on the batched search).
-///
-/// **Kept as a documented opt-in, default OFF** (`docs/dev/flag-retirement-audit.md`,
-/// `performance-plan.md` §124.1). Why not the default: on the LP/NLP-BB route over the
-/// #2432 layout instances it finds far better incumbents (120 s: fo7_ar25_1 53.56 ->
-/// 23.12, o7_ar2_1 181.20 -> 140.41, no7_ar2_1 111.25 -> 107.82, the last two optimal)
-/// and certifies m7_ar2_1 in 36 s instead of 55 s, but its dual bound at the time limit
-/// is lower on 5 of 8 rows (o7_2 81.2 -> 57.1), and at 30 s it loses m7_ar4_1's
-/// certificate (6.5 s -> 22.9 s). The batched search is best-first and runs its node
-/// batches on every core, this search plunges on one; with both on one thread the
-/// batched bound still leads on 3 of 4 rows. What would change it: a panel where the
-/// bound side holds. A shorter best-bound install cadence and a hand-off to the batched
-/// search after a share of the budget were both measured and falsified (§124.2); what
-/// is left is a best-first search running at the same time as this one.
-fn highs_search_lazy() -> bool {
-    #[cfg(test)]
-    if let Some(v) = FORCE_HIGHS_SEARCH_LAZY.with(|f| f.get()) {
-        return v;
-    }
-    match std::env::var("DISCOPT_HIGHS_SEARCH_LAZY") {
-        Err(_) => false,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
-            other => {
-                panic!("DISCOPT_HIGHS_SEARCH_LAZY={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    }
-}
-
 /// Under the sequential search: node boxes from the persistent incremental `HighsDomain`
 /// instead of per-node FBBT (gap plan §12.31). Default OFF, a documented opt-in: the
 /// HiGHS-faithful domain (30 % acceptance rule for continuous columns, change-triggered
@@ -8642,7 +8597,8 @@ fn solve_milp_node_search(
     // dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
     let mut highs_route = !opts.batched_search
         && highs_mip_search()
-        && ((lazy.is_none() && node.is_none()) || highs_search_lazy())
+        && lazy.is_none()
+        && node.is_none()
         && opts.node_propagation
         && dive_stride() == DIVE_STRIDE_DEFAULT
         && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
@@ -9038,8 +8994,6 @@ fn solve_milp_node_search(
                 tm: &tm,
                 highs_node,
                 domain_pre: domain_pre.as_ref(),
-                lazy,
-                node_hook: node,
             };
             let outs: Vec<NodeOutput> = {
                 #[cfg(feature = "parallel")]
@@ -9139,59 +9093,13 @@ fn solve_milp_node_search(
                     root_solves,
                     node_iter_limit: highs_env::node_iter_limit_enabled(),
                 };
-                // #2432: under a lazy hook the root evaluation's heuristic candidate is
-                // separated first, on the batched reduce's terms (a vetoed candidate is
-                // dropped, its rows staged, and the separator's own point offered); the
-                // tree's incumbent already passed the hook when it was injected.
-                let mut root_cand = outs[0].incumbent.clone();
-                if let (Some(h), Some((cand, _))) = (lazy, root_cand.as_ref()) {
-                    lazy_calls += 1;
-                    match h.separate(cand) {
-                        MilpLazyVerdict::Accept => {}
-                        MilpLazyVerdict::Reject(cuts) => {
-                            let _ = stage_lazy_cuts!(cuts);
-                            root_cand = None;
-                            // `offer_lazy_candidate!`, into the search's starting point
-                            // (the tree is borrowed by the search's context here).
-                            if let Some((sx, sobj)) = h.incumbent_candidate().and_then(|p| {
-                                validate_seed_incumbent(
-                                    &p,
-                                    ns,
-                                    &heur_is_int,
-                                    &csc_w,
-                                    &b_w,
-                                    &c_w,
-                                    &l_w,
-                                    &u_w,
-                                    m_w,
-                                    n_w,
-                                )
-                            }) {
-                                lazy_calls += 1;
-                                match h.separate(&sx) {
-                                    MilpLazyVerdict::Accept => {
-                                        root_cand = Some((sx, sobj + obj_const));
-                                    }
-                                    MilpLazyVerdict::Reject(cuts) => {
-                                        let _ = stage_lazy_cuts!(cuts);
-                                    }
-                                    MilpLazyVerdict::Failed => lazy_failed = true,
-                                }
-                            }
-                        }
-                        MilpLazyVerdict::Failed => {
-                            lazy_failed = true;
-                            root_cand = None;
-                        }
-                    }
-                }
                 // The best verified point so far: the tree's, or the root
                 // evaluation's heuristic candidate.
                 let mut initial: Option<(Vec<f64>, f64)> = tm
                     .incumbent()
                     .filter(|(_, v)| *v < INFEAS_SENTINEL - 1.0)
                     .map(|(x, v)| (x.to_vec(), v));
-                if let Some((x, v)) = &root_cand {
+                if let Some((x, v)) = &outs[0].incumbent {
                     if initial.as_ref().is_none_or(|(_, w)| v < w) {
                         initial = Some((x.clone(), *v));
                     }
@@ -9335,31 +9243,20 @@ fn solve_milp_node_search(
                 } else {
                     None
                 };
-                // #2432: rows the separator returned before the search (a vetoed seed
-                // or root candidate) are not in the root working LP yet: the search
-                // starts with them as permanent rows of its own LP. A clone: when the
-                // search hands the problem back (`None`), the batched search folds them.
-                let lazy_seed_rows = lazy_pending.clone();
-                highs_outcome = if lazy_failed {
-                    // The separator already failed: no search, the driver stops below.
-                    None
-                } else {
-                    highs_env::run(
-                        &ctx,
-                        &lim,
-                        initial,
-                        root_bound,
-                        Some(&mut sub_mip),
-                        dbg,
-                        seed_pool,
-                        milp_depth == 0,
-                        cliques,
-                        highs_sep
-                            .as_mut()
-                            .filter(|_| highs_env::search_sepa_enabled()),
-                        lazy_seed_rows,
-                    )
-                };
+                highs_outcome = highs_env::run(
+                    &ctx,
+                    &lim,
+                    initial,
+                    root_bound,
+                    Some(&mut sub_mip),
+                    dbg,
+                    seed_pool,
+                    milp_depth == 0,
+                    cliques,
+                    highs_sep
+                        .as_mut()
+                        .filter(|_| highs_env::search_sepa_enabled()),
+                );
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
                     incr(Ctr::HighsMipSearchRuns);
@@ -9397,10 +9294,7 @@ fn solve_milp_node_search(
         };
 
         if let Some(o) = highs_outcome.take() {
-            // #2432: the separator calls before the search and the search's own.
-            let (search_lazy_calls, search_lazy_reevals) = (o.lazy_calls, o.lazy_reevals);
-            let (search_node_calls, search_node_cuts) = (o.node_calls, o.node_cuts_added);
-            let mut res = highs_search_result(
+            return highs_search_result(
                 o,
                 c,
                 ns,
@@ -9412,11 +9306,6 @@ fn solve_milp_node_search(
                 root_cut_rows,
                 milp_depth == 0,
             );
-            res.lazy_calls = lazy_calls + search_lazy_calls;
-            res.lazy_requeues = search_lazy_reevals;
-            res.node_calls = search_node_calls;
-            res.node_cuts_added = search_node_cuts;
-            return res;
         }
         // --- sequential reduce: apply tree mutations in batch order ---
         let mut hit_unbounded = false;
@@ -10533,7 +10422,6 @@ fn highs_search_result(
             Some(highs_env::Stop::Time) => MilpStop::Time,
             Some(highs_env::Stop::Stall) => MilpStop::Stall,
             Some(highs_env::Stop::Debugger) => MilpStop::Interrupted,
-            Some(highs_env::Stop::HookFailed) => MilpStop::HookFailed,
             Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
                 MilpStop::Work
             }
@@ -10681,15 +10569,6 @@ struct NodeCtx<'a> {
     /// Gap plan §12.31: the persistent domain's propagated box for this node (`None`
     /// inside: proven infeasible), replacing the node's own FBBT.
     domain_pre: Option<&'a DomainPre>,
-    /// #2432: the caller's lazy-constraint separator, read by the HiGHS-design search
-    /// only (`DISCOPT_HIGHS_SEARCH_LAZY`): every integer-feasible point it would adopt
-    /// goes to the hook first. The batched search keeps its own handling and never
-    /// reads this field.
-    lazy: Option<&'a dyn MilpLazyHook>,
-    /// #2432: the caller's fractional-node separator, read by the HiGHS-design search
-    /// only (`DISCOPT_HIGHS_SEARCH_LAZY`), on the batched search's terms
-    /// (`node_hook_rounds` per node, `node_hook_cut_cap` per solve).
-    node_hook: Option<&'a dyn MilpNodeHook>,
 }
 
 /// What node separation under the HiGHS port reads beyond the node LP.
@@ -15825,303 +15704,6 @@ mod tests {
             optimal > 100 && infeasible > 10 && limited > 20 && runs >= 2 * optimal + 10,
             "probe fired too little: optimal {optimal} infeasible {infeasible} limited {limited} runs {runs}"
         );
-    }
-
-    /// #2432 (`DISCOPT_HIGHS_SEARCH_LAZY`): a lazy hook on the HiGHS-design search.
-    /// Random pure-integer and mixed MILPs `A x <= b` whose rows are split: the first
-    /// ones are in the matrix, the rest are known only to a separator that returns the
-    /// violated ones (`-a x >= -b`). With the flag on, the search with the hook must
-    /// reach the status and optimum of the batched search over ALL rows explicit,
-    /// return a point satisfying the hidden rows, keep its bound at or below that
-    /// optimum, and actually run (the route counter) and veto (the separator rejects).
-    /// Before #2432 a lazy hook always took the batched search: the route-run assertion
-    /// fails there.
-    #[test]
-    fn highs_search_lazy_hook_matches_explicit_rows_2432() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Hidden {
-            rows: Vec<(Vec<f64>, f64)>,
-            calls: AtomicUsize,
-            rejects: AtomicUsize,
-        }
-        impl Hidden {
-            /// The violated rows at `x`, as `-a x >= -b`.
-            fn violated(&self, x: &[f64]) -> Vec<GomoryCut> {
-                self.rows
-                    .iter()
-                    .filter(|(a, b)| {
-                        a.iter().zip(x).map(|(ai, xi)| ai * xi).sum::<f64>() > b + 1e-7
-                    })
-                    .map(|(a, b)| GomoryCut {
-                        coeffs: a.iter().map(|v| -v).collect(),
-                        rhs: -b,
-                    })
-                    .collect()
-            }
-        }
-        impl MilpLazyHook for Hidden {
-            fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let cuts = self.violated(x);
-                if cuts.is_empty() {
-                    MilpLazyVerdict::Accept
-                } else {
-                    self.rejects.fetch_add(1, Ordering::SeqCst);
-                    MilpLazyVerdict::Reject(cuts)
-                }
-            }
-        }
-        // The same rows offered at fractional nodes too (globally valid: they are rows
-        // of the problem).
-        impl MilpNodeHook for Hidden {
-            fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
-                let cuts = self.violated(x);
-                if cuts.is_empty() {
-                    MilpNodeVerdict::None
-                } else {
-                    MilpNodeVerdict::Cuts(cuts)
-                }
-            }
-        }
-        let mut seed = 2432u64;
-        let mut rnd = |lo: i64, hi: i64| -> i64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
-        };
-        // `A x + s = b`, `s >= 0`, over the first `m` rows of `rows`.
-        let build = |rows: &[(Vec<f64>, f64)], ns: usize| {
-            let m = rows.len();
-            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns + m];
-            for (i, (a, _)) in rows.iter().enumerate() {
-                for (j, &v) in a.iter().enumerate() {
-                    if v != 0.0 {
-                        cols[j].push((i, v));
-                    }
-                }
-                cols[ns + i].push((i, 1.0));
-            }
-            let mut cp = vec![0usize];
-            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
-            for col in &cols {
-                for &(i, v) in col {
-                    rix.push(i);
-                    rvx.push(v);
-                }
-                cp.push(rix.len());
-            }
-            let b: Vec<f64> = rows.iter().map(|r| r.1).collect();
-            (SparseCols::from_csc(cp, rix, rvx), m, ns + m, b)
-        };
-        let (mut optimal, mut infeasible) = (0usize, 0usize);
-        let runs0 = super::highs_env::RUNS.with(|r| r.get());
-        let mut rejects = 0usize;
-        let mut reevals = 0usize;
-        let (mut node_calls, mut node_cuts) = (0usize, 0usize);
-        for it in 0..80 {
-            let mixed = it % 2 == 1;
-            let ns = rnd(6, 14) as usize;
-            let m_all = rnd(6, 12) as usize;
-            let m_vis = rnd(1, (m_all / 2) as i64) as usize;
-            let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
-            let l: Vec<f64> = (0..ns).map(|_| rnd(-3, 0) as f64).collect();
-            let u: Vec<f64> = l.iter().map(|&v| v + rnd(1, 8) as f64).collect();
-            let c: Vec<f64> = (0..ns)
-                .map(|_| rnd(-9, 9) as f64 + 0.5 * rnd(0, 1) as f64)
-                .collect();
-            let rows: Vec<(Vec<f64>, f64)> = (0..m_all)
-                .map(|_| {
-                    let a: Vec<f64> = (0..ns)
-                        .map(|_| {
-                            if rnd(0, 2) != 0 {
-                                rnd(-5, 7) as f64
-                            } else {
-                                0.0
-                            }
-                        })
-                        .collect();
-                    (a, rnd(0, 25) as f64)
-                })
-                .collect();
-            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-            let o = opts(ns, ints);
-            // Every third problem also attaches the rows as a fractional-node hook.
-            let with_node = it % 3 == 0;
-            let mut oh = o.clone();
-            if with_node {
-                oh.node_hook_rounds = 5;
-                oh.node_hook_cut_cap = 1000;
-            }
-            let bounds = |n: usize| {
-                let (mut lf, mut uf) = (l.clone(), u.clone());
-                lf.resize(n, 0.0);
-                uf.resize(n, INF);
-                let mut cf = c.clone();
-                cf.resize(n, 0.0);
-                (cf, lf, uf)
-            };
-            // Reference: every row explicit, the batched search.
-            let (csc, m, n, b) = build(&rows, ns);
-            let (cf, lf, uf) = bounds(n);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(false)));
-            let base =
-                solve_milp_node_search(csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, None, None, None);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            // The hidden rows behind the hook, the HiGHS-design search.
-            let hook = Hidden {
-                rows: rows[m_vis..].to_vec(),
-                calls: AtomicUsize::new(0),
-                rejects: AtomicUsize::new(0),
-            };
-            let (csc, m, n, b) = build(&rows[..m_vis], ns);
-            let (cf, lf, uf) = bounds(n);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(Some(true)));
-            let h = solve_milp_node_search(
-                csc,
-                m,
-                n,
-                &cf,
-                &lf,
-                &uf,
-                &b,
-                0.0,
-                &oh,
-                None,
-                Some(&hook),
-                with_node.then_some(&hook as &dyn MilpNodeHook),
-            );
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(None));
-            rejects += hook.rejects.load(Ordering::SeqCst);
-            reevals += h.lazy_requeues;
-            node_calls += h.node_calls;
-            node_cuts += h.node_cuts_added;
-            assert_eq!(
-                h.lazy_calls,
-                hook.calls.load(Ordering::SeqCst),
-                "reported lazy_calls != actual calls"
-            );
-            let tol = 1e-6 * (1.0 + base.obj.abs());
-            match base.status {
-                MilpStatus::Optimal => {
-                    optimal += 1;
-                    assert_eq!(
-                        h.status,
-                        MilpStatus::Optimal,
-                        "problem {it}: {:?}",
-                        h.status
-                    );
-                    assert!(
-                        (h.obj - base.obj).abs() <= tol,
-                        "problem {it}: optimum {} vs explicit rows {}",
-                        h.obj,
-                        base.obj
-                    );
-                    assert!(
-                        h.bound <= base.obj + tol,
-                        "problem {it}: bound above optimum"
-                    );
-                    for (a, bi) in &rows {
-                        let ax: f64 = a.iter().zip(&h.x).map(|(ai, xi)| ai * xi).sum();
-                        assert!(
-                            ax <= bi + 1e-6,
-                            "problem {it}: returned point violates a row"
-                        );
-                    }
-                }
-                MilpStatus::Infeasible => {
-                    infeasible += 1;
-                    assert_eq!(
-                        h.status,
-                        MilpStatus::Infeasible,
-                        "problem {it}: {:?}",
-                        h.status
-                    );
-                }
-                other => panic!("problem {it}: explicit-row search ended {other:?}"),
-            }
-        }
-        let runs = super::highs_env::RUNS.with(|r| r.get()) - runs0;
-        eprintln!(
-            "optimal {optimal} infeasible {infeasible} runs {runs} rejects {rejects} reevals \
-             {reevals} node calls {node_calls} node cuts {node_cuts}"
-        );
-        assert!(
-            optimal > 40 && runs > 40 && rejects > 40 && reevals > 0 && node_cuts > 0,
-            "probe fired too little: optimal {optimal} infeasible {infeasible} runs {runs} \
-             rejects {rejects} reevals {reevals}"
-        );
-    }
-
-    /// #2432: a separator that fails under `DISCOPT_HIGHS_SEARCH_LAZY` stops the solve as
-    /// `HookFailed`, never with a certificate (CLAUDE.md §7), wherever the failure lands
-    /// (the driver's hand-over or inside the search).
-    #[test]
-    fn highs_search_lazy_failed_hook_stops_uncertified_2432() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct FailAfter {
-            ok: usize,
-            calls: AtomicUsize,
-        }
-        impl MilpLazyHook for FailAfter {
-            fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
-                if self.calls.fetch_add(1, Ordering::SeqCst) < self.ok {
-                    // Veto with a row that cuts nothing new, so the search goes on.
-                    MilpLazyVerdict::Reject(vec![GomoryCut {
-                        coeffs: vec![1.0, 0.0, 0.0, 0.0],
-                        rhs: -1e3 - self.calls.load(Ordering::SeqCst) as f64,
-                    }])
-                } else {
-                    MilpLazyVerdict::Failed
-                }
-            }
-        }
-        // `3 x0 + 5 x1 + 4 x2 + 7 x3 + s = 17`, `x` integer in `[0, 3]`, max `x . (4,7,5,9)`.
-        let csc = SparseCols::from_csc(
-            vec![0, 1, 2, 3, 4, 5],
-            vec![0, 0, 0, 0, 0],
-            vec![3.0, 5.0, 4.0, 7.0, 1.0],
-        );
-        let c = [-4.0, -7.0, -5.0, -9.0, 0.0];
-        let l = [0.0; 5];
-        let u = [3.0, 3.0, 3.0, 3.0, INF];
-        let o = opts(4, vec![0, 1, 2, 3]);
-        for ok in [0usize, 1, 3, 10] {
-            let hook = FailAfter {
-                ok,
-                calls: AtomicUsize::new(0),
-            };
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(Some(true)));
-            let r = solve_milp_node_search(
-                csc.clone(),
-                1,
-                5,
-                &c,
-                &l,
-                &u,
-                &[17.0],
-                0.0,
-                &o,
-                None,
-                Some(&hook),
-                None,
-            );
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(None));
-            assert!(
-                hook.calls.load(Ordering::SeqCst) > ok,
-                "ok={ok}: hook never failed"
-            );
-            assert_eq!(r.stop, MilpStop::HookFailed, "ok={ok}: {:?}", r.stop);
-            assert!(
-                !matches!(r.status, MilpStatus::Optimal | MilpStatus::Infeasible),
-                "ok={ok}: a failed separator certified {:?}",
-                r.status
-            );
-        }
     }
 
     /// #2224 (`DISCOPT_MILP_PREINC_SCORE`): on random pure-integer and mixed MILPs with

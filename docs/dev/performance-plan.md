@@ -17745,7 +17745,62 @@ bar 2 reason (a)).
 incumbent better ON on 14, worse on 2; bound lower ON on 18 of 20, higher on 1. The
 criterion (ON >= OFF + 3 certified, none lost, bound not lower on a majority) is not met:
 no certificate is lost, but the count is +1 and the bound side is unchanged from section
-124. What remains is the bound: the batched search runs best-first on every core, this
-search plunges on one, and the masters close slower than HiGHS's by at least 1.76x in
-nodes and 2.3x per node (H1). H2 (threads) and H4 (a concurrent best-first search) are
-the open levers; H3 (instrumented HiGHS) was dropped in favour of reading its source.
+124. What remains is the bound, and the rest of this section runs the issue's remaining
+hypotheses to their kill criteria.
+
+### 125.1 H2, H4 and the retirement of `DISCOPT_HIGHS_SEARCH_LAZY` (2026-12-06)
+
+**H1, re-measured with the fix.** On the masters HiGHS certifies in every seed, our node
+count is now about 1.5x HiGHS 1.16's (shifted geomean; it was at least 1.76x). Per node
+the search costs 2.3 to 3.2 ms against HiGHS's 0.8 to 1.6 ms. The node gap is at the
+kill line, so no further divergence hunt is warranted on it.
+
+**H2 (threads): killed.** Route level, the 20 layout instances, 60 s, both arms on one
+thread (`RAYON_NUM_THREADS=1`), 2 jobs, 40 of 40 solves executed, every returned point
+verified. The node counts are close (e.g. `o7_ar2_1` 27,639 batched vs 23,701, `fo7`
+24,149 vs 22,894), and still: bound lower with `DISCOPT_HIGHS_SEARCH_LAZY` on 15 of 20,
+higher on 4 (`fo7`, `fo7_ar25_1`, `m7_ar2_1`, `no7_ar2_1`), equal on `m7_ar4_1`;
+incumbent better on 15, worse on 2; certified 1 -> 2. The kill criterion ("the bound is
+still lower on a majority at equal cores") is met: the gap is the search order
+(plunging against best-first), not the core count.
+
+**H4 (a best-first search running alongside): killed at its entry experiment.** A
+concurrent best-first tree has to share the machine with the plunging one, so the
+question is whether best-first with one core fewer and a good incumbent from the start
+holds plain best-first's bound. The 19 masters with a known optimum, the batched search
+(`DISCOPT_HIGHS_SEARCH_LAZY=0`, no-op separator), 30 s, one solve at a time, arms in
+rotated order: (A) 4 threads, no incumbent; (B) 3 threads, the optimum as `mip_start`;
+(C) 4 threads, the optimum. B's bound is lower than A's on 11 of 19 (higher on 6), so a
+concurrent design cannot hold OFF's bound. C is lower than A on 10 of 19 as well: on
+this class the batched search processes fewer nodes per second once it has an
+incumbent (`fo7` 77,463 -> 66,553 nodes, `fo8_ar2_1` 62,827 -> 51,885).
+
+**The design, not the port.** HiGHS 1.16 itself, serial, on the six masters it does not
+certify in 120 s, ends at about the bound our batched search reaches in 30 s on 4 cores
+(`o7_ar25_1` 100.1 to 103.7 vs 100.0; `o7_ar3_1` 87.2 to 93.9 vs 97.2), and our
+HiGHS-design search at 120 s sits 5 to 10% below HiGHS (`o7_ar25_1` 88.4 to 92.8). Even
+an exact port would not hold the batched search's time-limit bound at equal wall on 4
+cores.
+
+**Outcome.** #2445's done-criterion (with the flag on: certified at least OFF + 3, none
+lost, bound not lower on a majority) cannot be met by any lever it listed: H1 is at its
+kill line after its one defect was fixed, H2 and H4 are killed, and H3 was dropped in
+favour of reading HiGHS's source (which found the defect). The issue's alternative
+applies: `DISCOPT_HIGHS_SEARCH_LAZY` is **retired** with its implementation (CLAUDE.md
+section 5: it is measurably harmful on the bound, 18 of 20 rows lower at the default
+cores). The LP/NLP-BB lazy master stays on the batched search. What it gave up is
+incumbent quality on this class (better on 14 of 20 at 60 s); first points and
+incumbents on these instances are #2436's and #2441's subject, through heuristics that
+leave the best-first bound alone. The reliability fix stays: it is a defect in the
+HiGHS-design search everywhere, graduated on its own panels above.
+
+**The retirement is bound-neutral off the flag.** It reverses #2432's commit `342a792` in
+the search and the driver. Every non-test hunk of that commit sat behind the routing gate
+(a model with hooks reached the HiGHS-design search only with the flag on) or added
+`NodeCtx` fields the batched search never read, so the batched lazy master is untouched
+by construction. The hook-free search was checked directly: MIPLIB-38 + M, Rust MILP
+route, deterministic, 1,000-node cap, one thread, the pre- and post-retirement builds
+alternated per instance (each solve asserting which build it loaded): 62 of 62 identical
+in node count, status, objective, bound and certificate. `cargo test -p discopt-core`
+1,353 passed (the two retired tests removed), `pytest -m smoke` 4,942 passed, the
+adversarial suite 19 passed, and the lazy-master and #2432 route tests 100 passed.
