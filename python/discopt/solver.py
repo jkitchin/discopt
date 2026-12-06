@@ -12540,10 +12540,16 @@ def _convex_route_single_tree_trend_enabled() -> bool:
     ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
     untouched: the measurement is on the single-tree route only.
 
-    Default OFF until its CLAUDE.md section 5 panel; read per call. Audit row in
+    **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
+    interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
+    corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
+    relative; certified 68 -> 69 (``squfl015-060``), none lost; no point lost and no
+    incumbent worse; bound tighter on 24 rows, looser on 3 (two on the native spatial
+    route, which this flag never reaches, and ``tls6``, which has no incumbent).
+    ``=0`` restores the 25% gap rule. Read per call. Audit row in
     ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND", "0").strip().lower() not in (
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND", "1").strip().lower() not in (
         "0",
         "",
         "false",

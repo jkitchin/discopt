@@ -4,9 +4,9 @@ The trend rule hands a route over when its relative gap shrank less than 25% acr
 the trailing window. On convex big-M layout models the single tree is still proving
 bound at the checkpoint, the gap moves a few percent per window, and the NLP-BB
 fallback that takes over contributes nothing (``performance-plan.md`` section 124.5).
-``DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND`` replaces the gap rule, for ``lp_nlp_bb``
-only, by the #2013 bound-stall verdict; the checkpoint, the two-observation test and
-the fallback reserve are unchanged.
+``DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND`` (default ON, ``=0`` opts out) replaces the
+gap rule, for ``lp_nlp_bb`` only, by the #2013 bound-stall verdict; the checkpoint,
+the two-observation test and the fallback reserve are unchanged.
 
 Synthetic guard histories, no solve: each test asserts the guard was called and
 which verdict it reached (CLAUDE.md section 6).
@@ -69,11 +69,11 @@ def _rising_bound():
 
 
 @pytest.mark.smoke
-def test_flag_defaults_off_and_reads_per_call(monkeypatch):
+def test_flag_defaults_on_and_reads_per_call(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
-    assert _convex_route_single_tree_trend_enabled() is False
-    monkeypatch.setenv(FLAG, "1")
     assert _convex_route_single_tree_trend_enabled() is True
+    monkeypatch.setenv(FLAG, "0")
+    assert _convex_route_single_tree_trend_enabled() is False
 
 
 @pytest.mark.smoke
