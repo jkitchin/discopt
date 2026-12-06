@@ -89,24 +89,17 @@ def test_predicate_is_the_convergence_test():
 # fallback used to raise at its exit gate here; test_nlpbb_unscaled_refine.py
 # covers that.
 #
-# It also pins the master to HiGHS. What this test covers is the OA loop's gap
-# criterion; the master engine is incidental. On the in-house master the solve is
-# 33-35 s on a dev machine, nearly all of it in a few general-integer masters
-# (one alone 11-17 s and 234,408 nodes, its bound tight at the root and no
-# incumbent in the first 5,000 nodes), so the 60 s limit was the quality bar
-# rather than a backstop and CI runs crossed it (main at 1292daa3: 60.2 s,
-# 'feasible'). On HiGHS it certifies the same optimum in 2.6 s.
+# Its master runs on the default in-house engine. A HiGHS pin (#2429) covered for
+# #2433: the presolve aggregated `sum x = 1` before the round-lot doubletons, the
+# masters' equality came out 78,000 times its scale, and the solve took 33-35 s
+# against this 60 s limit. With the doubletons first it is 3.9-4.1 s on a dev
+# machine (HiGHS master: 3.2 s), so the limit is a backstop again.
 @pytest.mark.parametrize(
     "name, opt, kwargs",
     [
         ("st_z", 0.0, {}),  # native spatial kernel
         ("mathopt5_8", -0.6860722798, {}),  # native spatial kernel
-        pytest.param(
-            "portfol_roundlot",
-            0.0282906349,
-            {"solver": "mip-nlp", "mip_nlp_method": "oa", "milp_solver": "highs"},
-            marks=pytest.mark.requires_highs,
-        ),
+        ("portfol_roundlot", 0.0282906349, {"solver": "mip-nlp", "mip_nlp_method": "oa"}),
     ],
 )
 def test_certified_result_meets_the_gap_it_names(name, opt, kwargs):
