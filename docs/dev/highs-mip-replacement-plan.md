@@ -2924,3 +2924,17 @@ Open: our sub-MIPs cost about 430 us per LP iteration (6 ms per node) against ab
 at the top level, so the LP-iteration effort gate buys far less search than HiGHS's; and
 HiGHS's root restart (`performRestart`), which every HiGHS run that finds 255 passes
 through, is not ported.
+
+**`DISCOPT_HIGHS_SUBMIP_CUTOFF` (default ON, faithful port).** HiGHS's `solveSubMip`
+passes the caller's upper limit as `objective_bound` and no start point; ours seeded RINS
+sub-MIPs with the incumbent, and a seeded solve skips presolve. Entry evidence: on obra
+seeded with 263, three dumped RINS neighbourhoods hold 258, 256 and 255 (HiGHS to
+optimality), and our solver run on one of them standalone finds 256 in 199 nodes, while
+the seeded sub-MIPs returned nothing below 263. New `MilpOptions::objective_cutoff`; the
+HiGHS-design search prunes on it and keeps it when it accepts a worse point (HiGHS's
+`upper_limit`). MIPLIB-38 panel against the sub-MIP-effort panel: `incorrect_count` 0,
+certified 105 -> 105, summed median wall 211.8 -> 205.2 s; only blend2 moved by more
+than 25 % (4.8 -> 6.3 s, certified in all rounds). On obra it does not close the row:
+4 orderings 256/260/264/262 against 263/256/263/261, and seeded with 263 the RINS
+sub-MIPs still find nothing below it within their 199-508 nodes. Why the in-RINS solve
+misses what the standalone solve finds is open.
