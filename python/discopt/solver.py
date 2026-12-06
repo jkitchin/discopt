@@ -14454,7 +14454,8 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     the incumbent VALUE: the kernel adopts a hook point together with the internal
     objective the hook returned for it (``spatial_tree.rs``, ``incumbent = Some(v);
     incumbent_x = xp``), so a result whose incumbent equals a value the hook returned
-    carries that hook's point. The kernel stores a hook point without reading it, so
+    AND the kernel adopted (the same strict-improvement test, mirrored here) carries
+    that hook's point. The kernel stores a hook point without reading it, so
     its original-space length does not matter there.
 
     The presolve keeps every column with a nonzero objective coefficient, so the
@@ -14496,8 +14497,15 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
 
         def _hook(x, incumbent):
             got = hook(expand(x), incumbent)
+            # Record only a value the kernel will adopt: its rule is ``v`` finite and
+            # ``v < incumbent - 1e-12`` (``spatial_tree.rs``, the primal-hook block).
+            # A value it rejects could equal a later LP incumbent's bit for bit, which
+            # would then pass through unexpanded. Adopted values strictly decrease, so
+            # every recorded value names exactly one incumbent.
             if got is not None:
-                hook_values.add(float(got[0]))
+                v = float(got[0])
+                if np.isfinite(v) and (incumbent is None or v < float(incumbent) - 1e-12):
+                    hook_values.add(v)
             return got
 
         solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)

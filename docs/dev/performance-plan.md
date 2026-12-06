@@ -17800,6 +17800,19 @@ knp5-40 -16.25 -> -12.62, knp5-41 -16.24 -> -13.14, knp5-42 -17.26 -> -13.17, kn
 -16.66 -> -13.16, knp5-44 -17.22 -> -13.15; kall_ellipsoids tc02b/tc03c, orth_d3m6 equal
 at 30 s; ex14_1_6 and st_robot close at the root either way.
 
+**Review fixes (#2446).** (1) `_kernel_presolve_main` tagged every value the primal
+hook returned as a hook incumbent, but the kernel adopts a hook point only when
+`v < incumbent - 1e-12`; a rejected value equal to a later LP incumbent's would have
+returned that LP point unexpanded. It now records only values the kernel adopts (test
+`test_a_rejected_hook_value_does_not_tag_an_lp_incumbent`, fails before). (2) The
+presolve's row substitution and its floating-point fixings (term outputs, constant
+products, singleton equalities) now round outward: each fixing carries an error bound
+and `_subst_rows` widens the rhs to the smallest float at or above the exact value. On
+46 instances that reach the presolve (in-repo corpus and the 72 extras), 44 reduce
+bit-identically; ex14_1_9 differs in two rhs by ulps (same solve), and util keeps 96
+columns instead of 87 (rows no longer exact equality pairs) and certifies either way,
+507 vs 439 nodes at the same 4.5 s wall over 3 reps.
+
 **Shipped: `DISCOPT_KERNEL_SIGN_SYMMETRY`** (`_relax/spatial_symmetry.py`; wired after
 the kernel presolve on the MAIN call only; the probes, the pricer and the primal hook
 keep the unbroken spec). Tests (`test_kernel_sign_symmetry.py`): detection on kissing
@@ -17826,7 +17839,14 @@ and tspn12 overlap across arms (st_e35 OFF 45,659-54,845, orth_d4m6_pl ON
 
 **Known effect on knp5-40..44:** at 30 s the OFF arm holds the trivial t = 0 point as
 its incumbent (MINLPLib best 0.985) and the ON arm holds none; neither has a useful
-primal there. The bound is the gain.
+primal there. The bound is the gain. Mechanism (knp5-40, hook calls logged, #2446
+review): neither arm has a seed, so the only primal source is the kernel's primal hook,
+a local NLP from a node LP point with a 1 s cap. OFF, the first call (the root LP point)
+converges in 0.4 s to the degenerate stationary point where every point coincides
+(t = 4e-7), and a later one to t = 6e-9. ON, the root LP point lies in the restricted
+half space and the same local NLP from it reaches its 1 s cap on all 4 calls of the
+12-node run (OFF: 34 nodes, 6 calls). The model is unchanged for the hook; only its
+start point differs.
 
 **Closing measurement, all of #2430 together.** Same container, idle apart from the
 pair, the two arms run side by side. Commit `e29a91f1` plus this graduation. "Legacy" is

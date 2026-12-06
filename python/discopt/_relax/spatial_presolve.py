@@ -91,6 +91,7 @@ from __future__ import annotations
 
 import collections
 import math
+from fractions import Fraction
 from typing import Callable, Optional
 
 import numpy as np
@@ -142,6 +143,69 @@ def _down(v: float) -> float:
 
 def _up(v: float) -> float:
     return v if abs(v) >= _INF else float(np.nextafter(v, np.inf))
+
+
+def _rounding_err(exact: Fraction, v: float) -> float:
+    """An upper bound on ``|exact - v|`` as a float (rounded up)."""
+    d = abs(exact - Fraction(v))
+    if d == 0:
+        return 0.0
+    e = float(d)
+    return e if Fraction(e) >= d else float(np.nextafter(e, np.inf))
+
+
+def _rhs_minus(rhs: float, a: float, b: float, err_b: float) -> float:
+    """``rhs - a*b`` rounded up, widened by ``|a| * err_b`` (``b``'s error bound).
+
+    A ``<=`` row's rhs after substituting ``x = b`` must stay at or above the exact
+    value for every ``x`` within ``err_b`` of ``b``, or the row cuts model points by
+    rounding (#2446 review). Returns the correctly rounded value when everything is
+    exact, so exact substitutions (and the exact equality detection that relies on
+    them) are unchanged."""
+    exact = Fraction(rhs) - Fraction(a) * Fraction(b)
+    if err_b > 0.0:
+        exact += abs(Fraction(a)) * Fraction(err_b)
+    r = float(exact)
+    if Fraction(r) < exact:
+        r = float(np.nextafter(r, np.inf))
+    return r
+
+
+def _term_value_err(
+    kind: int, v: float, p: int, coeff: float, cst: float, pexp: float
+) -> tuple[float, float]:
+    """``(w, err)``: the term output at the fixed input ``v`` and a bound on ``|w -
+    f(v)|`` for the exact ``f(v)``. Kinds 1, 2 and 5 (and kind 4 with an integer
+    exponent) are evaluated exactly in rationals; ``sqrt`` is correctly rounded and
+    ``pow`` with a real exponent is given a 4-ulp libm margin, both over the exact
+    argument's enclosing floats."""
+    w = _term_value(kind, v, p, coeff, cst, pexp)
+    if kind == 1:
+        return w, _rounding_err(Fraction(v) ** p, w)
+    u = Fraction(coeff) * Fraction(v) + Fraction(cst)
+    if kind == 2:
+        return w, _rounding_err(u * u, w)
+    if kind == 5:
+        return w, _rounding_err(abs(u), w)
+    e = pexp if math.isfinite(pexp) else float(p)
+    if kind == 4 and e == round(e) and abs(e) <= 64 and u != 0:
+        return w, _rounding_err(u ** int(round(e)), w)
+    # sqrt / a real power: enclose u in floats, evaluate f at both, widen by ulps.
+    u_lo, u_hi = float(u), float(u)
+    if Fraction(u_lo) > u:
+        u_lo = float(np.nextafter(u_lo, -np.inf))
+    if Fraction(u_hi) < u:
+        u_hi = float(np.nextafter(u_hi, np.inf))
+    vals = []
+    for uu in (u_lo, u_hi):
+        if uu < 0.0 and (kind == 3 or e != round(e)):
+            uu = 0.0  # the exact u is >= 0 here (``_term_value`` checked it)
+        if uu == 0.0 and kind == 4 and e < 0:
+            return w, math.inf
+        vals.append(math.sqrt(uu) if kind == 3 else float(uu**e))
+    ulps = 1 if kind == 3 else 4
+    err = max(abs(x - w) for x in vals) + ulps * max(math.ulp(x) for x in vals + [w])
+    return w, float(np.nextafter(err, np.inf))
 
 
 def _term_value(kind: int, v: float, p: int, coeff: float, cst: float, pexp: float) -> float:
@@ -248,7 +312,11 @@ class _Problem:
             self.uni_ref.update(int(w) for w in np.asarray(spec["uni_meta"])[0::4].tolist())
         self.obbt = [int(j) for j in np.asarray(spec["obbt_candidates"]).tolist()]
         self._obbt_set = set(self.obbt)
-        self._pending: list[tuple[int, float]] = []  # queued fixings (see ``fix``)
+        self._pending: list[tuple[int, float, float]] = []  # queued fixings (``fix``)
+        # #2446 review: a bound on |fixed value - exact value| per fixed column, for
+        # fixings computed in floating point (a term output, a constant product, a
+        # singleton equality); ``_subst_rows`` widens each rhs by it.
+        self.fix_err: dict[int, float] = {}
         self._depth = 0  # substitution nesting; fixings drain at depth 0
         self.fixed: set[int] = set()  # columns with lo == hi, substituted out
         self.dead: set[int] = set()  # eliminated columns
@@ -304,11 +372,15 @@ class _Problem:
     # -- substitution ----------------------------------------------------------
 
     def _subst_rows(self, j: int, form: dict, b: float) -> None:
+        err_b = self.fix_err.get(j, 0.0) if not form else 0.0
         for r in list(self.col_rows.get(j, ())):
             row, rhs = self.rows[r]
             a = row.pop(j)
             self.col_rows[j].discard(r)
-            rhs -= a * b
+            new_rhs = _rhs_minus(rhs, a, b, err_b)
+            if new_rhs != rhs - a * b:
+                self.stats["rhs_rounded_out"] += 1
+            rhs = new_rhs
             for k, s in form.items():
                 v = row.get(k, 0.0) + a * s
                 if v == 0.0:
@@ -428,6 +500,29 @@ class _Problem:
             self.elim.append((j, dict(form), b))
             assert not any(self._uses(j).values()) and not self.col_rows.get(j)
 
+    @staticmethod
+    def _input_err_bound(kind: int, b: float, d: dict, e: float) -> float:
+        """How far a term's output can move when its fixed input is ``b`` up to
+        ``e`` away from the exact value: ``max |f(x) - f(b)|`` over the ends of
+        ``[b - e, b + e]`` and the argument's zero if it lies inside (the only
+        interior extremum of the kind 1-5 functions), widened by one ulp."""
+        if e <= 0.0:
+            return 0.0
+        args = (d["p"], d["coeff"], d["cst"], d["pexp"])
+        try:
+            f0 = _term_value(kind, b, *args)
+            pts = [b - e, b + e]
+            if kind != 1 and d["coeff"] != 0.0:
+                z = -d["cst"] / d["coeff"]
+                if b - e < z < b + e:
+                    pts.append(z)
+            elif kind == 1 and b - e < 0.0 < b + e:
+                pts.append(0.0)
+            dev = max(abs(_term_value(kind, x, *args) - f0) for x in pts)
+        except (_Infeasible, OverflowError, ZeroDivisionError):
+            return math.inf
+        return float(np.nextafter(dev + math.ulp(dev + abs(f0)), np.inf))
+
     def _subst_term_input(self, t: int, j: int, form: dict, b: float) -> None:
         d = self.terms[t]
         kind = d["kind"]
@@ -444,7 +539,9 @@ class _Problem:
             return
         if not form:
             self.terms.pop(t)
-            self.fix(d["out"], _term_value(kind, b, d["p"], d["coeff"], d["cst"], d["pexp"]))
+            w, err = _term_value_err(kind, b, d["p"], d["coeff"], d["cst"], d["pexp"])
+            err += self._input_err_bound(kind, b, d, self.fix_err.get(j, 0.0))
+            self.fix(d["out"], w, err=err)
             self.stats["term_output_fixed"] += 1
             return
         ((k, a),) = form.items()
@@ -460,7 +557,8 @@ class _Problem:
     def _linearise_product(self, a_side: list, b_side: list, w: int) -> None:
         """``w = A * B`` with a constant side becomes a linear equality (or a fixing)."""
         if not a_side[0] and not b_side[0]:
-            self.fix(w, a_side[1] * b_side[1])
+            prod = a_side[1] * b_side[1]
+            self.fix(w, prod, err=_rounding_err(Fraction(a_side[1]) * Fraction(b_side[1]), prod))
             return
         if not a_side[0]:
             a_side, b_side = b_side, a_side
@@ -538,20 +636,21 @@ class _Problem:
                 self.hi[k] = max(x, self.lo[k])
             self.stats["sqrt_domain_clamped"] += 1
 
-    def fix(self, j: int, v: float) -> None:
+    def fix(self, j: int, v: float, *, err: float = 0.0) -> None:
         """Fix column ``j`` to ``v`` and substitute it into rows, forms and inputs.
 
+        ``err`` bounds ``|v - exact|`` when ``v`` was computed in floating point.
         Inside a substitution the fixing is queued (see :meth:`substitute`)."""
-        self._pending.append((j, v))
+        self._pending.append((j, v, err))
         if self._depth == 0:
             self._drain()
 
     def _drain(self) -> None:
         while self._pending:
-            j, v = self._pending.pop(0)
-            self._fix_now(j, v)
+            j, v, err = self._pending.pop(0)
+            self._fix_now(j, v, err)
 
-    def _fix_now(self, j: int, v: float) -> None:
+    def _fix_now(self, j: int, v: float, err: float = 0.0) -> None:
         if j in self.dead:
             raise _Infeasible(f"a fixing reached the eliminated column {j}")
         if j in self.fixed:
@@ -566,8 +665,14 @@ class _Problem:
             if abs(v - round(v)) > 1e-9:
                 raise _Infeasible(f"integer column {j} fixed to {v}")
             v = float(round(v))
-        v = min(max(v, lo), hi)
+            err = 0.0  # integral: the exact value is the rounded one
+        clamped = min(max(v, lo), hi)
+        if clamped != v:
+            err += abs(clamped - v)
+        v = clamped
         self.lo[j] = self.hi[j] = v
+        if err > 0.0:
+            self.fix_err[j] = float(np.nextafter(err, np.inf))
         self.fixed.add(j)
         self.stats["fixed"] += 1
         self.substitute(j, {}, v, eliminate=False)
@@ -692,7 +797,7 @@ class _Problem:
                 ((k, a),) = row.items()
                 self._drop_row(r1)
                 self._drop_row(r2)
-                self.fix(k, rhs / a)
+                self.fix(k, rhs / a, err=_rounding_err(Fraction(rhs) / Fraction(a), rhs / a))
                 self.stats["fixed_by_singleton_eq"] += 1
                 n_new += 1
                 continue

@@ -8,6 +8,7 @@ own optima (item e), and, slow, the cstr entry (item f).
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -489,6 +490,36 @@ def test_hook_points_are_not_expanded():
     assert expand_result({"incumbent": -3.0, "incumbent_x": model_point}) is model_point
 
 
+def test_a_rejected_hook_value_does_not_tag_an_lp_incumbent():
+    """#2446 review: the kernel adopts a hook point only when it improves the
+    incumbent by more than 1e-12. A value it rejects must not be recorded, or an LP
+    incumbent with the same value would be returned unexpanded."""
+    import discopt.solver as S
+
+    spec = make_spec(
+        [0, 0, 0],
+        [5, 5, 2],
+        [("eq", {0: 1.0, 1: -1.0}, 0.0), ({0: 1.0, 2: 1.0}, 3.0)],
+        c=[0.0, -1.0, -1.0],
+    )
+
+    def hook(x, incumbent):
+        return (-2.0, [1.0, 1.0, 1.0])
+
+    kw = {"incumbent_value": lambda x, lp: float(lp), "primal_hook": hook}
+    _reduced, expand_result = S._kernel_presolve_main(spec, kw)
+    lp_point = np.array([2.5, 0.5, 9.0])
+    # not an improvement on -2.0 (equal) or on -3.0 (worse): the kernel keeps its own
+    kw["primal_hook"](lp_point, -2.0)
+    kw["primal_hook"](lp_point, -3.0)
+    np.testing.assert_allclose(
+        expand_result({"incumbent": -2.0, "incumbent_x": lp_point}), [2.5, 2.5, 0.5, 9.0]
+    )
+    # an improvement is recorded, as before
+    kw["primal_hook"](lp_point, -1.0)
+    assert expand_result({"incumbent": -2.0, "incumbent_x": [1.0, 1.0, 1.0]}) == [1.0, 1.0, 1.0]
+
+
 # --- (e) differential: planted points and kernel optima -----------------------------------
 
 
@@ -941,3 +972,60 @@ def test_kernel_presolve_is_on_by_default_with_an_opt_out(monkeypatch):
     assert SolverTuning().kernel_presolve is True
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     assert SolverTuning().kernel_presolve is False
+
+
+# --- #2446 review: substitutions and fixings round outward -------------------------------
+
+
+def test_substituted_rhs_and_term_fixings_round_outward():
+    """A ``<=`` row's rhs after substituting a fixed column stays at or above the exact
+    value, and a term output fixed in floating point carries its error into the rows
+    it is substituted into. Exact substitutions are unchanged."""
+    from fractions import Fraction
+
+    from discopt._relax import spatial_presolve as P
+
+    n_checked = 0
+    # the helper: rounded up, exact when exact
+    for rhs, a, b in [(1.0, 3.0, 0.1), (1.0, -3.0, 0.1), (0.7, 1.0, 0.1), (2.0, 4.0, 0.5)]:
+        r = P._rhs_minus(rhs, a, b, 0.0)
+        exact = Fraction(rhs) - Fraction(a) * Fraction(b)
+        assert Fraction(r) >= exact
+        assert Fraction(float(np.nextafter(r, -np.inf))) < exact  # the smallest such float
+        n_checked += 1
+    assert P._rhs_minus(2.0, 4.0, 0.5, 0.0) == 0.0  # exact stays exact
+    # term values: the bound covers the exact value
+    for kind, v, p, co, cst, pe in [
+        (1, 0.1, 2, 0.0, 0.0, math.nan),
+        (1, 0.1, 3, 0.0, 0.0, math.nan),
+        (2, 0.1, 2, 3.0, 0.2, math.nan),
+        (5, 0.1, 0, -3.0, 0.2, math.nan),
+        (3, 0.1, 0, 3.0, 0.2, math.nan),
+        (4, 0.1, 3, 3.0, 0.2, 1.5),
+    ]:
+        w, err = P._term_value_err(kind, v, p, co, cst, pe)
+        u = Fraction(co) * Fraction(v) + Fraction(cst)
+        if kind == 1:
+            assert abs(Fraction(v) ** p - Fraction(w)) <= Fraction(err)
+        elif kind == 2:
+            assert abs(u * u - Fraction(w)) <= Fraction(err)
+        elif kind == 5:
+            assert abs(abs(u) - Fraction(w)) <= Fraction(err)
+        else:
+            assert 0.0 < err < 1e-12
+        n_checked += 1
+    # end to end: x0 fixed at 0.1, w = x0**2, rows 3 x0 + x1 <= 1 and w + x2 <= 1
+    spec = make_spec(
+        [0.1, -5, -5, 0],
+        [0.1, 5, 5, 1],
+        [({0: 3.0, 1: 1.0}, 1.0), ({3: 1.0, 2: 1.0}, 1.0)],
+        terms=[dict(kind=1, i=0, out=3, p=2)],
+    )
+    prob = P._Problem(spec)
+    prob.fix(0, 0.1)
+    rows = {tuple(sorted(row)): rhs for row, rhs in prob.rows.values() if row}
+    assert Fraction(rows[(1,)]) >= Fraction(1) - 3 * Fraction(0.1)
+    assert Fraction(rows[(2,)]) >= Fraction(1) - Fraction(0.1) ** 2
+    assert prob.stats["rhs_rounded_out"] >= 2
+    n_checked += 3
+    assert n_checked == 13

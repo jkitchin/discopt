@@ -831,6 +831,8 @@ const DOMAIN_EDGE_TOL: f64 = 1e-9;
 /// `DISCOPT_KERNEL_DOMAIN_EDGE_SNAP` (#2430): default ON; `=0` restores the
 /// unsnapped evaluation (an opt-out for the shipped default, kept so the default can
 /// be A/B'd; read once per process).
+/// Ships as a bug fix, not a graduated gate: there was no isolated ON/OFF panel (it
+/// was ON in both arms of the kernel-presolve panel; flag-retirement-audit.md).
 fn domain_edge_snap_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
