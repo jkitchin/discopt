@@ -4522,6 +4522,7 @@ def _try_native_spatial_kernel(
             )
         )
     # #2436: at most two passes; the second is a seeded run after the LP pump.
+    native_status: Optional[str] = None
     while True:
         _t_phase = time.perf_counter()
         with _timing.charge("rust"):
