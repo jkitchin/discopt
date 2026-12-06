@@ -52,16 +52,19 @@ def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch
     assert r.status != "optimal" and not r.gap_certified and r.bound is None
 
 
-def test_an_incumbent_cutoff_that_excludes_the_pole_certifies_the_true_optimum(monkeypatch):
-    """``min 1/x`` s.t. ``x^2 >= 1`` on [-3, 3]: optimum -1 at x = -1. A negative
-    incumbent forces ``x < 0``, so the cutoff-tightened box no longer holds the pole
-    and the bound is rigorous. A certificate is allowed only at the true optimum."""
+def test_an_incumbent_cutoff_that_excludes_the_pole_finds_the_optimum_uncertified(monkeypatch):
+    """``min 1/x`` s.t. ``x^2 >= 1`` on [-3, 3]: optimum -1 at x = -1. The solve finds
+    it, and reports it without a certificate: a negative incumbent does force
+    ``x < 0``, but the bound is still refused because the *variable box* holds the
+    pole (measured 2026-12-06: ``feasible``, ``gap_certified=False``, ``bound=None``).
+    Certifying through the cutoff-tightened box would be an improvement; when it lands,
+    this test changes to ``status == "optimal" and gap_certified`` with
+    ``bound <= -1``. Until then it pins that no false certificate is issued."""
     monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL", raising=False)
     r = _model(lambda x, y: 1 / x).solve(time_limit=60.0)
-    if r.status == "optimal":
-        assert r.objective == pytest.approx(-1.0, abs=1e-6)
-        assert r.bound <= -1.0 + 1e-6
     assert r.objective == pytest.approx(-1.0, abs=1e-6)
+    assert r.status == "feasible" and not r.gap_certified
+    assert r.bound is None
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])

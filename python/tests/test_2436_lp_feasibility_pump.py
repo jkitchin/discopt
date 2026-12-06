@@ -240,3 +240,36 @@ def test_pump_sub_nlp_cap_bounds_its_refutation(monkeypatch):
     pump.close()
     assert kw_seen, "the pump ran no sub-NLP"
     assert all(k.get("bound_refutation") is True and k.get("time_budget") for k in kw_seen)
+
+
+def test_seed_pump_is_charged_to_the_ledger_and_switched(monkeypatch):
+    """#2441 ledger: the seed's pump call is ``lp_feasibility_pump``; inside a solve
+    switched off it declines without running."""
+    from discopt import _heuristic_ledger as ledger
+    from discopt import solver_tuning
+    from discopt._relax import lp_feasibility_pump as P
+    from discopt.solver_tuning import SolverTuning
+
+    ran = []
+
+    def fake_pump(*a, **k):
+        ran.append(1)
+        yield np.zeros(2)
+        yield np.ones(2)
+
+    monkeypatch.setattr(P, "lp_feasibility_pump", fake_pump)
+    args = (None, np.zeros(2), np.ones(2), np.ones(2, dtype=bool), float("inf"))
+    kw = dict(evaluator=None, backend=None, nlp_options=None)
+    with ledger.scope() as led:
+        px = S._lp_pump_first_point(*args, **kw)
+    np.testing.assert_array_equal(px, np.zeros(2))
+    assert led.per["lp_feasibility_pump"]["calls"] == 1
+    assert led.per["lp_feasibility_pump"]["found"] == 1
+    tok = solver_tuning.set_current(SolverTuning(heur_lp_feasibility_pump="off"))
+    try:
+        with ledger.scope() as led:
+            assert S._lp_pump_first_point(*args, **kw) is None
+        assert "lp_feasibility_pump" not in led.per
+    finally:
+        solver_tuning.reset_current(tok)
+    assert ran == [1]

@@ -61,6 +61,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 
@@ -10267,6 +10268,7 @@ class Model:
 
     # ── Solve ──
 
+    @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
@@ -10295,6 +10297,7 @@ class Model:
         gauss_newton: bool = False,
         tuning: Optional["SolverTuning"] = None,
         debug: Any = None,
+        heuristics: Optional[dict] = None,
         **kwargs,
     ) -> Union[SolveResult, Iterator["SolveUpdate"]]:
         r"""
@@ -10705,6 +10708,26 @@ class Model:
             defaults). ``None`` resolves each field from its env default, exactly
             reproducing the prior behavior. Example:
             ``model.solve(tuning=SolverTuning(rlt_quad=False, node_bound_mode="milp"))``.
+        heuristics : dict, optional
+            Per-heuristic switches (#2441), e.g. ``{"rins": False, "subnlp": "auto"}``.
+            Keys are ``discopt.solver_tuning.HEURISTIC_KEYS`` (also
+            ``discopt.heuristics.SOLVE_KEYS``); values ``True``/``"on"``,
+            ``False``/``"off"`` or ``"auto"`` (the default schedule). Applied on top
+            of ``tuning`` (or the ambient/env tuning) as its ``heur_<key>`` fields,
+            which default to ``DISCOPT_HEUR_<KEY>``. An unknown key or value raises
+            ``ValueError``. What ran is reported in
+            ``result.solver_stats["heuristics"]``: per heuristic ``calls``, ``wall``,
+            ``found``, ``rejected`` and ``improvements``, plus ``incumbent_source``
+            and ``time_to_first_feasible``. ``"on"`` currently equals ``"auto"`` for
+            every key (it does not make a heuristic run more often). The two
+            MILP-engine keys act on the engine that solves a pure MILP: the Rust MILP
+            driver honours both; on the HiGHS route (the default,
+            ``DISCOPT_LP_ENGINE=auto``) ``milp_feasibility_jump`` is passed as HiGHS's
+            ``mip_heuristic_run_feasibility_jump`` and ``milp_trivial=False`` raises
+            ``ValueError`` (HiGHS has no such option). A MILP-engine switch that no
+            engine read (e.g. on an MINLP) is listed under
+            ``solver_stats["heuristics"]["switches_not_applied"]`` with a
+            ``UserWarning``.
         gauss_newton : bool, default False
             If True and the objective is a non-negative-weighted sum of squares
             (e.g. ``dm.sum((C @ S - D) ** 2)`` or an explicit
@@ -10761,6 +10784,11 @@ class Model:
             kwargs.get("relaxation_arithmetic", "mccormick"),
             kwargs.get("use_learned_relaxations", False),
         )
+        # #2441 step 0: ``heuristics=`` is consumed by ``@_publishes_heuristic_stats``
+        # (folded into ``tuning`` or published as the ambient tuning) and never
+        # reaches this body; it is in the signature so ``help(Model.solve)`` shows it.
+        if heuristics is not None:
+            raise RuntimeError("heuristics= reached Model.solve's body unconsumed")
         self.validate()
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts

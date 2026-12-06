@@ -122,9 +122,11 @@ def test_kernel_seeds_from_the_trivial_point_when_the_seed_finds_nothing(monkeyp
     S.TRIVIAL_PRIMAL_STATS.clear()
     S.KERNEL_SEED_GATE_STATS.clear()
     r = _nonlinear_zero_feasible_model().solve(time_limit=30)
-    if not r.algorithm_route.startswith("native-spatial"):
-        pytest.skip(f"model not on the kernel route here: {r.algorithm_route}")
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert S.TRIVIAL_PRIMAL_STATS["accepted"] >= 1
+    # #2441 ledger: the kernel's trivial search is charged to ``trivial``
+    row = r.solver_stats["heuristics"]["trivial"]
+    assert row["calls"] == 1 and row["found"] == 1
     assert S.KERNEL_SEED_GATE_STATS["trial"] == 0  # seeded: no unseeded capped trial
     assert r.status == "optimal" and r.objective <= 1e-9
 
@@ -151,7 +153,8 @@ def test_python_tree_fallback_injects_only_without_an_incumbent(monkeypatch):
     cl, cu = S._infer_constraint_bounds(m, ev)
     got = []
 
-    def inject(x, obj):
+    def inject(x, obj, *, source):
+        assert source == "trivial"
         got.append((x.copy(), obj))
         return True
 
@@ -171,3 +174,41 @@ def test_python_tree_fallback_injects_only_without_an_incumbent(monkeypatch):
     S.TRIVIAL_PRIMAL_STATS.clear()
     assert _tree_trivial_fallback(_Tree(None), ev, lb, ub, [0], [3], cl, cu, inject) == 0
     assert S.TRIVIAL_PRIMAL_STATS["tried"] == 0
+
+
+def test_trivial_switch_off_skips_the_kernel_seed(monkeypatch):
+    """``heuristics={"trivial": False}`` stops the kernel's trivial search: nothing is
+    tried and the ledger has no ``trivial`` row."""
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
+    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
+    S.TRIVIAL_PRIMAL_STATS.clear()
+    r = _nonlinear_zero_feasible_model().solve(time_limit=30, heuristics={"trivial": False})
+    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    assert S.TRIVIAL_PRIMAL_STATS["tried"] == 0
+    assert "trivial" not in r.solver_stats["heuristics"]
+    assert r.status == "optimal" and r.objective <= 1e-9
+
+
+def test_solve_model_calls_the_tree_fallback_through_its_inject_funnel(monkeypatch):
+    """The Python tree calls :func:`_tree_trivial_fallback` once, at the end of the root,
+    with the tree's own ``_inject_incumbent``. The spy hides the incumbent the root
+    heuristics found so the points reach that funnel, whose offers the ledger records
+    under ``trivial``."""
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    orig = S._tree_trivial_fallback
+    calls = []
+
+    def spy(tree, *a, **k):
+        n = orig(_Tree(None), *a, **k)
+        calls.append(n)
+        return n
+
+    monkeypatch.setattr(S, "_tree_trivial_fallback", spy)
+    r = _nonlinear_zero_feasible_model().solve(time_limit=30)
+    assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
+    assert len(calls) == 1
+    row = r.solver_stats["heuristics"]["trivial"]
+    assert row["calls"] == 1 and row["offered"] >= 1 and row["rejected"] == 0
+    assert r.status == "optimal" and r.objective <= 1e-9

@@ -5,7 +5,7 @@
 :PROPERTIES:
 :ARTICLE_TYPE: method
 :SOURCE_KEYS: berthold-thesis-2014 berthold-hendel-2015 wallace-ziround-2010 witzig-conflict-diving-2021 bolusani-scip9-2024
-:STATUS: active
+:STATUS: reviewed
 :CREATED: 2026-04-21
 :UPDATED: 2026-04-21
 :END:
@@ -158,6 +158,10 @@ Pryor & Chinneck, /Computers & OR/ 38:1190-1201, 2011 for distribution diving.
 - **DKS** (=heur_dks.c=, new in SCIP 9) knapsack-style diving. **Host: Rust.**
 - **Post-processing local search** — =heur_oneopt.c=, =heur_twoopt.c=,
   =heur_locks.c= — tight swap loops on the incumbent. **Host: Rust.**
+
+For the MINLP-specific heuristics above (undercover, sub-NLP, multistart,
+MPEC) and how SCIP, Couenne and discopt run them, see
+[[file:minlp-primal-heuristics.org][MINLP primal heuristics]].
 
 ** Port-Order Recommendation for discopt
 
