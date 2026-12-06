@@ -2719,3 +2719,10 @@ pinned a round-off-coefficient column to a bound (-8 reported against a true -11
 `transform_col` (EQ_GCD) transformed a row twice when `col_rows` listed it twice (a
 feasible program called infeasible). Command: the population panel driver with arms B4,
 VB1, LF1, NC1, PE1, SM1, DF1, IR1, EG1.
+
+**Confirmation panel (2026-12-06, after the two fixes).** The new defaults against all
+seven graduated flags off, same population and protocol (112 pairs, 0 problems):
+certified 20 -> 19 (nu25-pr12, the dominated-column-fixing cost recorded above),
+incumbents 89 -> 91, mean gap 0.477 -> 0.464, wall 2,054 -> 2,183 s. On the 19 rows both
+arms certify, 135.8 -> 139.0 s; the largest moves are neos-913984 6.1 -> 9.2 s and
+neos-498623 20.6 -> 18.3 s. Arms B7 and BN of the population panel driver.
