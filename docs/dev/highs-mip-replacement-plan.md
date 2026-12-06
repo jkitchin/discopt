@@ -2360,6 +2360,89 @@ dual-fix probing panel's was 16 / 11); mean gap 0.488 -> 0.484; total wall 2,112
 Cert-clean, not harmful, and a HiGHS default, so it graduates under bar 2(a). Open as an
 improvement: HiGHS's pump cost signs are the reverse of the textbook pump's.
 
+*#2231's entry experiment, regression test and #2224 residue (2026-12-06, after the
+graduation).* The issue's step 1 (pump ON vs OFF *inside HiGHS*) and step 4 (a regression
+test) were not done before the port; they are recorded here. Discopt measurements on
+`e6bfb5e` (Rust engine, `DISCOPT_LP_ENGINE=rust`); 4 cores shared with other jobs, load
+noted where it mattered.
+
+- *Patched HiGHS.* highspy 1.16.1 sdist, `HighsMipSolverData::evaluateRootNode` changed so
+  that `heuristics.feasibilityPump(worker)` is skipped when `HIGHS_SKIP_FEASIBILITY_PUMP=1`,
+  with a stderr marker (`root feasibility pump RAN` / `SKIPPED`) at the call site either way;
+  one wheel serves both arms, installed with `pip install --target` outside site-packages.
+  Verified: every child asserts `highspy.__file__` is the patched build; on every solve that
+  reached the call site, the ON arm printed `RAN` and never `SKIPPED`, the OFF arm the
+  reverse, and no OFF log has an `F` row.
+- *Pre-registered population and kill criterion* (written into
+  `discopt_benchmarks/scripts/highs_pump_entry_experiment.py` before any solve): MIPLIB 2017
+  `easy-v2.test` with `=opt=` in `miplib2017-v31.solu`, `.mps.gz` <= 1 MB, ordered by
+  sha1(name), first 120 that HiGHS reads with <= 10,000 columns (232 names examined).
+  `threads=1`, `time_limit=20`, `mip_rel_gap=1e-4`, arms interleaved with alternating order,
+  two solves at once. Kill: the pump (`F`) is the first-incumbent source on < 5% of the
+  population AND OFF loses no certificate and no incumbent, then the pump is "not decisive
+  on a general population".
+- *Result: the kill criterion is met.* The pump is the first-incumbent source on **0 of
+  120**. HiGHS reached the pump at all (root ended without a point) on 8 of 120 in each arm
+  (`enlight8`, `enlight_hard`, `csched008`, `csched010`, `neos-831188`, `ns1208400`,
+  `neos-3703351-marne`, `neos-5075914-elvire`) and it found nothing on any of them. First
+  sources with the pump ON: `J` 50, `L` 21, `R` 16, none 11, `S` 6, `z` 6, `C` 4, `u` 3,
+  `T`/`H`/`B` 1 each; OFF is the same but for one row. Certified 39 ON / 40 OFF, incumbents
+  110 / 111: OFF loses nothing. The two OFF gains were re-run: `neos-820879` (OFF certified
+  at 19.4 s) does not reproduce, a 20 s edge; `neos-3703351-marne` does (OFF finds a sub-MIP
+  incumbent at 14.7 / 15.7 s, ON has none in either run, the pump's root time crowds it
+  out). The first 9 rows ran at load 5-7 (my own extra probes, stopped); their re-run at load
+  2.2 gave the same first sources, both arms moving together where anything moved
+  (`reblock420`: no incumbent under load, `z` at 11-13 s in both arms after; `swath1`
+  certified in both). 439 executed checks. Command: `HS_SITE=<dir> python
+  highs_pump_entry_experiment.py select|run|summary ...`.
+- *Where HiGHS's pump does decide.* On generated Lights-Out (n x n, target `A x0 mod 2`, `x0`
+  from `default_rng(seed)`, n = 7..11, seeds 1..6; a reconstruction, see below) the pump is
+  the first source on 7 of 30 (`lo9` s1, s2, s3, s5, s6; `lo11` s1, s6), certified 25 ON /
+  23 OFF, incumbents 30 / 29. The class the pump decides is this puzzle class, not MIPLIB.
+- *Discopt's pump finds little on the same classes.* Over the screen below it ran on 43 of
+  86 instances and returned a point on one; on the `lo9` rows where HiGHS's pump wins,
+  discopt has an incumbent before the pump is reached. On the §5 panel's population, the
+  port's own probe (23 instances with no root incumbent, 20 s) found one (`ns2071214`, the
+  panel's one gained incumbent), which a deterministic root-only re-run here does not
+  reproduce (4 rounds, nothing).
+- *Regression test* `python/tests/test_2231_feasibility_pump.py` (slow, correctness).
+  Selected by the property "the pump returns the first incumbent and `=0` has none at the
+  same deterministic budget": screened the six in-repo `.mps.gz` fixtures and Lights-Out
+  n = 8, 9 x seeds 1..6 (200 nodes), Lights-Out n = 9..13 x seeds 7..16 (root only), and 18
+  planted equality binary programs (50 nodes). One instance qualifies, 10x10 Lights-Out
+  seed 13: the pump returns 59 (the optimum; the 10x10 puzzle has one solution) after 42
+  rounds at the root; with `=0` there is no incumbent at 1, 20, 100, 1,000 or 5,000 nodes
+  (HiGHS proves 59 in 3,898-5,782 nodes, first incumbent from the tree, not its pump).
+  The test checks the counters, the point against rows recomputed from the generator, and
+  the `=0` arm (111 executed assertions), plus garbage refusal. 5.9 s, hence `slow`.
+- *#2224 residue.* The `enlight_hard` permutations are reproducible: permuting columns then
+  rows with `default_rng(seed)` regenerates the committed fixture `enlight8_perm3.mps.gz`
+  bit for bit. The generator of the four "lo10 s1, s2, s5, s6" instances was never committed
+  and is not recoverable; the rows below use the reconstruction above, so they are the same
+  class, not the same instances. Rust engine, pump ON / OFF:
+
+  | instance | 5,000 nodes, deterministic | 20 s | pump |
+  |---|---|---|---|
+  | `enlight_hard_p1` | no incumbent, bound 36 (both) | no incumbent (both) | 31 rounds, nothing |
+  | `enlight_hard_p3` | certified 37 in 2,493 nodes (both) | same (both) | 40 rounds, nothing |
+  | `lo10` s1 | certified 50, 1,248 nodes (both) | same | 41 rounds, nothing |
+  | `lo10` s2 | 51 (optimum), bound 43 (both) | 51, bound 44 (both) | 42 rounds, nothing |
+  | `lo10` s3 | certified 50, 2,264 nodes (both) | same | 32 rounds, nothing |
+  | `lo10` s4 | no incumbent, bound 41 (both) | no incumbent (both) | 66 rounds, nothing |
+  | `lo10` s5 | no incumbent, bound 35 (both) | no incumbent (both) | 38 rounds, nothing |
+  | `lo10` s6 | certified 53, 2,732 nodes (both) | same | 49 rounds, nothing |
+
+  The deterministic runs are identical ON and OFF (status, objective, bound, nodes): the pump
+  runs on every row and finds nothing, so it does not close the #2224 residue. `enlight_hard_p3`
+  now certifies on this build either way (it had no incumbent at 5,000 nodes after #2229).
+  HiGHS (patched, 20 s) proves all eight in either arm except `lo10` s2 OFF; its first
+  incumbent on them is the tree (`B`/`T`), never the pump.
+
+So #2231's own "done when" is met on its second branch: the entry experiment shows the
+pump is not decisive on a general population (0 of 120 first incumbents in HiGHS itself).
+The port stays default ON on its §5 panel (a faithful HiGHS default, neutral, bar 2(a)); the
+regression test pins the one measured case where it supplies the incumbent.
+
 **Zero-cost singletons** (`DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`, default OFF).
 HiGHS's `zeroCostSingleton`: a continuous zero-cost column alone in a row with both sides
 finite is projected into the row's sides (exact for a continuous column), recovered in
