@@ -3282,7 +3282,11 @@ impl SearchEnv for HighsEnv<'_, '_> {
                 inc,
                 nodes: self.nodes.max(0) as usize,
             };
-            if let Some((cand, v)) = sm(call) {
+            let found = sm(call);
+            // HiGHS's `solveSubMip` adds a nested sub-MIP's nodes to a sub-MIP's
+            // `num_nodes` (`super::charge_sub_mip`).
+            self.nodes += super::take_sub_node_charge_here();
+            if let Some((cand, v)) = found {
                 self.sub_mip_hits += 1;
                 self.accept(cand, v);
             }

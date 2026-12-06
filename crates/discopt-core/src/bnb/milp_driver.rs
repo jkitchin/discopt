@@ -2942,6 +2942,27 @@ fn submip_cutoff_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_HIGHS_SUBMIP_SCHEDULE`: in the HiGHS-design search, RENS/RINS run at every
+/// plunge start the heuristic-effort gate admits, as HiGHS's `runHeuristics` does
+/// (`HighsMipSolver.cpp`, the `runHeuristics` lambda: no node stride, no node budget;
+/// the sub-MIP's LP iterations are charged to the effort). Off, the batched search's
+/// schedule applies on top: due every `SUB_MIP_BATCH_STRIDE * 64` nodes, doubling on
+/// failure, within [`sub_mip_node_budget`]. Measured on neos-2624317-amur at 20 s:
+/// the effort gate admitted 137 plunges and the schedule let 5 RINS through, where
+/// HiGHS ran 52 sub-MIPs and found the optimum. Primal only. Default ON (a faithful
+/// port of HiGHS's heuristic schedule); `=0` restores the stride. Garbage refused.
+fn submip_effort_schedule_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_SCHEDULE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_SUBMIP_SCHEDULE={other:?} is not recognized"),
+        },
+    })
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_LIMITS`: heuristic sub-MIPs stop on HiGHS's work limits --
 /// 500 leaves and 12 stall nodes (consecutive queue installs whose estimate is at or
 /// above the cutoff), `HighsPrimalHeuristics.cpp:627-632` / `HighsMipSolver.cpp:641-650`
@@ -3107,6 +3128,7 @@ fn try_sub_mip(
     let res = res?;
     charge_sub_mip(
         res.lp_iters,
+        res.nodes,
         fixed as f64 / n_int.max(1) as f64,
         n_int,
         ns - n_int,
@@ -3220,7 +3242,7 @@ fn try_stall_redive(
             None,
         )
     };
-    charge_sub_mip(res.lp_iters, 0.0, 1, 0);
+    charge_sub_mip(res.lp_iters, res.nodes, 0.0, 1, 0);
     *spent += res.nodes;
     if !matches!(
         res.status,
@@ -4808,7 +4830,7 @@ fn try_rens_highs(
         })
     };
     let res = res?;
-    charge_sub_mip(res.lp_iters, fixing, n_int_heur, ns - n_int_heur);
+    charge_sub_mip(res.lp_iters, res.nodes, fixing, n_int_heur, ns - n_int_heur);
     if rens_trace {
         eprintln!(
             "RENS sub status={:?} obj={:e} bound={:e} nodes={} budget_s={:.2} took_s={:.2} inc={:?} lp_iters={} m={} n={}",
@@ -4875,6 +4897,9 @@ thread_local! {
     static HEUR_LP_ITERS: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// HiGHS's heuristic fixing-rate observations per driver depth
     /// ([`target_fixing_rate_here`]).
+    /// Nodes of finished nested sub-MIPs owed to the sub-MIP at each driver depth
+    /// ([`charge_sub_mip`], [`take_sub_node_charge_here`]).
+    static SUB_NODE_CHARGE: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
     static HEUR_FIX_STATS: std::cell::RefCell<Vec<FixStats>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -4992,7 +5017,18 @@ fn in_sub_mip() -> bool {
 
 /// Charge a finished sub-MIP to the calling solve's heuristic LP iterations, as
 /// HiGHS's `solveSubMip` does (scaled by the share of columns left free).
-fn charge_sub_mip(sub_iters: usize, fixing_rate: f64, n_integral: usize, n_cont: usize) {
+///
+/// In a sub-MIP the finished one's nodes are charged to the caller's node count too,
+/// `max(1, adjustmentfactor * node_count)` (`HighsPrimalHeuristics.cpp`, `solveSubMip`:
+/// `if (mipsolver.submip) num_nodes += ...`), so nested work counts against the
+/// enclosing sub-MIP's node limit ([`take_sub_node_charge_here`]).
+fn charge_sub_mip(
+    sub_iters: usize,
+    sub_nodes: usize,
+    fixing_rate: f64,
+    n_integral: usize,
+    n_cont: usize,
+) {
     let c = crate::bnb::highs_search::heur_effort::sub_mip_charge(
         sub_iters as i64,
         fixing_rate,
@@ -5000,6 +5036,22 @@ fn charge_sub_mip(sub_iters: usize, fixing_rate: f64, n_integral: usize, n_cont:
         n_cont,
     );
     let d = MILP_DEPTH.with(|x| x.get()) as usize;
+    if in_sub_mip() && submip_node_charge_enabled() {
+        let k = crate::bnb::highs_search::heur_effort::sub_mip_charge(
+            sub_nodes as i64,
+            fixing_rate,
+            n_integral,
+            n_cont,
+        )
+        .max(1);
+        SUB_NODE_CHARGE.with(|v| {
+            let mut v = v.borrow_mut();
+            if v.len() <= d {
+                v.resize(d + 1, 0);
+            }
+            v[d] += k;
+        });
+    }
     HEUR_LP_ITERS.with(|v| {
         let mut v = v.borrow_mut();
         if v.len() <= d {
@@ -5015,6 +5067,32 @@ fn heur_lp_iters_here() -> i64 {
     HEUR_LP_ITERS.with(|v| v.borrow().get(d).copied().unwrap_or(0))
 }
 
+/// The nested sub-MIP nodes charged at this driver depth since the last call, drained.
+pub(super) fn take_sub_node_charge_here() -> i64 {
+    let d = MILP_DEPTH.with(|x| x.get()) as usize;
+    SUB_NODE_CHARGE.with(|v| v.borrow_mut().get_mut(d).map_or(0, std::mem::take))
+}
+
+/// `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`: a sub-MIP's node count includes its nested
+/// sub-MIPs' nodes, scaled by the share of columns they left free, as HiGHS's
+/// `solveSubMip` charges them (`num_nodes += max(1, adjustmentfactor * node_count_)`
+/// when the caller is a sub-MIP), so its node limit (`200 + nodes/20`) covers the
+/// nested work. Measured on neos-3118745-obra at 20 s with the effort-only schedule:
+/// depth-1 sub-MIPs ran 199-250 nodes each and spent 10.7 of their 16.1 s in 74 nested
+/// sub-MIPs. Primal only. Default ON (a faithful port); `=0` counts own nodes only.
+/// Garbage refused.
+fn submip_node_charge_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_NODE_CHARGE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_SUBMIP_NODE_CHARGE={other:?} is not recognized"),
+        },
+    })
+}
+
 /// Start this depth's heuristic count from zero (a new solve at this depth), and its
 /// fixing-rate observations with it.
 fn reset_heur_lp_iters_here() {
@@ -5027,6 +5105,7 @@ fn reset_heur_lp_iters_here() {
         }
         v[d] = 0;
     });
+    let _ = take_sub_node_charge_here();
 }
 
 /// RAII depth counter for [`MILP_DEPTH`]. The driver has many early returns; a
@@ -9584,7 +9663,15 @@ fn solve_milp_node_search(
                     let budget = sub_mip_node_budget(nodes, sub_mip_spent);
                     let stride =
                         sub_mip_backoff_stride(SUB_MIP_BATCH_STRIDE * 64, sub_mip_fail_streak);
-                    if since_nodes < stride || budget == 0 || x.len() < ns {
+                    // HiGHS's `runHeuristics` runs RENS/RINS at every plunge start that
+                    // `moreHeuristicsAllowed` admits (checked by the search before this
+                    // call); the stride and the node budget are discopt's own throttles.
+                    let gated = if submip_effort_schedule_enabled() {
+                        x.len() < ns || (rens_cut_base.is_none() && budget == 0)
+                    } else {
+                        since_nodes < stride || budget == 0 || x.len() < ns
+                    };
+                    if gated {
                         return None;
                     }
                     since_nodes = 0;
