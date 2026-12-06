@@ -18679,3 +18679,33 @@ alternated per instance (each solve asserting which build it loaded): 62 of 62 i
 in node count, status, objective, bound and certificate. `cargo test -p discopt-core`
 1,353 passed (the two retired tests removed), `pytest -m smoke` 4,942 passed, the
 adversarial suite 19 passed, and the lazy-master and #2432 route tests 100 passed.
+
+### 133.2 The reset's cost on the OA route: a RENS gap, not the reset (2026-12-06)
+
+CI on PR #2450 failed the fast-lane 15 s budget on
+`test_oa_exit_gate_verifies_incumbent.py::test_a_refusal_downgrades_the_solve_result`
+(67.6 s on CI; locally 0.33 s with `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=0`, 11.4 s with
+it on). The test forces OA's exit gate to refuse on `portfol_roundlot`, so OA keeps
+iterating, and from the third iteration its masters (17 columns, 8 general-integer lots
+`n_j = a_j x_j` with `a_j` up to 1e5, `sum x = 1`) need an exactly feasible lot vector.
+On those masters the search has no incumbent for most of its run: master 4 takes 1,708
+nodes with the reset off and 161,726 with it on. HiGHS 1.16.1 (one thread, presolve off,
+seeds 0-9) takes 1 to 17 nodes on the same three masters: its root RENS sub-MIP returns
+a point after 5 LP iterations (log source `L`), and the gap closes at node 0. Ours runs
+the ported RENS (`SubMipRensRun = 2`, 8 sub-MIP nodes) and finds nothing. The reset is
+HiGHS's own behaviour; what it lengthens is a search that HiGHS never has to run.
+
+Population checks, both interleaved per instance:
+
+- 86-instance corpus (`scripts/panel_2432_master_point_primal.py --flag
+  DISCOPT_HIGHS_DIVE_RELIABILITY_RESET --time-limit 30`): certified 81 and 81, bound up
+  on 2 and down on 1, incumbents unchanged, 570 checks executed, 0 problems.
+- The 12 convex corpus instances on `mip_nlp_method="oa"` (time limit 60 s, 2 repeats):
+  11 identical in status, objective, bound and certificate with wall within spread;
+  `portfol_roundlot` 2.7 s OFF and 7.6 s ON in both repeats, both certified.
+
+So the graduation stands under bar 2 (neutral across the populations, a faithful port of
+a HiGHS default), with one measured cost on one instance class of the opt-in OA route.
+The RENS divergence is #2451. The forced-refusal test now runs 2 OA iterations
+(`_REFUSAL_BUDGET`): the gate is still called 3 times and the result still downgraded,
+0.10 s in both arms. #2451 restores `_BUDGET` there when it closes.

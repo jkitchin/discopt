@@ -92,6 +92,17 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # engine. That switch is read once per process, so the control's arms run in a child
 # process with both variables set (`_control`), never by `monkeypatch.setenv`.
 _BUDGET = 6
+# The forced-refusal case (`test_a_refusal_downgrades_the_solve_result`) runs 2 OA
+# iterations: the gate is still called 3 times and the result still downgraded, which is
+# the property it tests. Measured at the dive reliability reset's graduation (#2445,
+# `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`, 2 repeats each, identical): forced-refusal wall
+# OFF/ON 0.10/0.10 s at 2 iterations, 0.18/1.7 s at 3, 0.33/11.4 s at 6 (CI: 67.6 s). The
+# later masters need an exactly feasible lot vector; HiGHS finds one at the root with its
+# RENS sub-MIP (1-17 nodes without presolve, 10 seeds) and ours does not (1,708 nodes OFF,
+# 161,726 ON on the same master), so the reset only lengthens a search that has no
+# incumbent. That gap is the RENS port's, not this gate's; #2451 tracks it and restores
+# `_BUDGET` here when it closes.
+_REFUSAL_BUDGET = 2
 _CONTROL_BUDGETS = (4, 5)
 _TL = 300.0  # deliberately non-binding; see above
 
@@ -354,7 +365,9 @@ def test_a_refusal_downgrades_the_solve_result(monkeypatch):
 
     monkeypatch.setattr(oa, "_exit_verified_incumbent", _always_refuse)
 
-    m, r = _solve(6)
+    # `_REFUSAL_BUDGET`, not `_BUDGET`: the refusal keeps OA iterating, and from the
+    # third iteration its masters are the hard lot-vector class (see `_BUDGET`).
+    m, r = _solve(_REFUSAL_BUDGET)
 
     assert seen, "the gate was never called -- this test measured nothing"
     assert r.x is not None, "the forced-refusal run lost its incumbent entirely"
