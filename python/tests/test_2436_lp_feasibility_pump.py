@@ -1,6 +1,5 @@
-"""#2436 step 2: the LP feasibility pump on the McCormick relaxation, and its use on the
-native kernel route after the capped trial finds nothing, on a model with too many free
-integers for the seed to enumerate: a verified pump point seeds a second kernel pass.
+"""#2436 step 2: the LP feasibility pump on the McCormick relaxation, and its use as the
+native kernel's first seed source on a model with too many free integers to enumerate.
 
 Measured alone at 30 s on #2436's 16 crudeoil / nuclear14 / waterno2 / chp instances:
 9 verified points, against 2 for ``primal_heuristics.feasibility_pump`` (performance
@@ -13,6 +12,7 @@ import time
 
 import discopt.modeling as dm
 import discopt.solver as S
+import numpy as np
 import pytest
 from discopt._relax.lp_feasibility_pump import (
     lp_feasibility_pump,
@@ -82,81 +82,39 @@ def test_pump_without_integers_yields_nothing():
     assert list(lp_feasibility_pump(m, lb, ub, _get_integer_mask(m), time.perf_counter() + 5)) == []
 
 
-def _pump_seed(monkeypatch, flag: str, n: int = 12):
+def _seed_candidates(monkeypatch, flag: str):
     monkeypatch.setenv(FLAG, flag)
-    m = _cardinality_model(n)
-    lb, ub = _get_variable_bounds(m)
-    S.LP_PUMP_STATS.clear()
-    val, x = S._native_kernel_lp_pump_seed(
-        m, lb, ub, 1.0, 0.0, lb.shape[0], time.perf_counter() + 20.0
-    )
-    return m, val, x
-
-
-def test_pump_seed_returns_a_verified_point_on_many_free_integers(monkeypatch):
-    """12 free binaries exceed the seed's enumeration cap (10)."""
-    m, val, x = _pump_seed(monkeypatch, "1")
-    assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
-    vr = verify_point(m, x, with_objective=True)
-    assert vr.ok and val == pytest.approx(vr.objective)
-
-    _m, val, x = _pump_seed(monkeypatch, "0")
-    assert (val, x) == (None, None) and S.LP_PUMP_STATS["fired"] == 0
-
-
-def test_pump_seed_skips_when_enumeration_applies(monkeypatch):
-    _m, val, _x = _pump_seed(monkeypatch, "1", n=8)  # within the enumeration cap
-    assert val is None and S.LP_PUMP_STATS["fired"] == 0
-
-
-def test_seed_phase_no_longer_runs_the_pump(monkeypatch):
-    """Ahead of the trial the pump took 6 s on batch0812_nc for nothing (the trial
-    then certifies) and cost oil the point its trial finds."""
-    monkeypatch.delenv(FLAG, raising=False)
     m = _cardinality_model()
     lb, ub = _get_variable_bounds(m)
     S.LP_PUMP_STATS.clear()
     gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 20.0)
-    next(gen, None)
+    first = next(gen, None)
     gen.close()
+    return m, first
+
+
+def test_seed_runs_the_pump_first_on_many_free_integers(monkeypatch):
+    """12 free binaries exceed the seed's enumeration cap (10), so before #2436 the
+    seed's first candidate came from the NLP relaxation's rounding sub-NLP. The pump
+    now supplies it."""
+    m, first = _seed_candidates(monkeypatch, "1")
+    assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
+    assert first is not None and verify_point(m, first).ok
+
+    _m, _first = _seed_candidates(monkeypatch, "0")
     assert S.LP_PUMP_STATS["fired"] == 0
 
 
-def test_a_pump_point_seeds_a_second_kernel_pass_after_an_empty_trial(monkeypatch):
-    """The capped trial (forced to one node here) ends with no incumbent; the pump's
-    verified point then seeds a second, uncapped kernel pass."""
+def test_seed_skips_the_pump_when_enumeration_applies(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    from discopt import _rust
-
-    real = _rust.solve_spatial_tree_py
-    calls: list = []
-
-    def wrapped(**kw):
-        if "rel_gap_tol" not in kw:  # the root probe, not the main kernel call
-            return real(**kw)
-        calls.append(kw.get("initial_incumbent"))
-        if len(calls) == 1:
-            kw = dict(kw, max_nodes=1)
-            res = real(**kw)
-            res["incumbent"] = None
-            res["status"] = "node_limit"
-            return res
-        return real(**kw)
-
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", wrapped)
+    m = _cardinality_model(n=8)  # 8 free binaries: within the enumeration cap
+    lb, ub = _get_variable_bounds(m)
     S.LP_PUMP_STATS.clear()
-    S.KERNEL_SEED_GATE_STATS.clear()
-    r = _cardinality_model().solve(time_limit=60, max_nodes=500)
-    if not r.algorithm_route.startswith("native-spatial") and len(calls) < 1:
-        pytest.skip(f"model not on the kernel route here: {r.algorithm_route}")
-    assert S.KERNEL_SEED_GATE_STATS["trial"] == 1
-    assert S.KERNEL_SEED_GATE_STATS["pump_seeded"] == 1
-    assert len(calls) == 2 and calls[0] is None and calls[1] is not None
-    assert r.algorithm_route.startswith("native-spatial")
-    assert r.x is not None and r.objective is not None
+    gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 10.0)
+    next(gen, None)
+    gen.close()
+    assert S.LP_PUMP_STATS["fired"] == 0
+    assert np.all(np.isfinite(lb))
 
 
 def test_pump_stops_at_its_round_cap_with_no_clock():
