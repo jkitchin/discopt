@@ -61,6 +61,31 @@ _SUBNLP_MAX_S = 5.0
 MAX_ROUNDS = 2000
 
 
+def _projection_engines() -> tuple[str, ...]:
+    """The LP engines a projection tries, in order, as ``MilpRelaxationModel.solve``
+    backends.
+
+    Not ``"auto"``: for that method it is the Rust MILP branch-and-bound entry, not an
+    LP path. On ``nuclear14a``'s root projection (4890 x 1952) it stopped at its
+    iteration limit after 20.1 s with no point, where HiGHS took 0.77 s and the
+    warm-started Rust simplex 1.8 s, both to the same optimum; on ``nuclear14b`` the
+    Rust simplex failed the first LP that HiGHS solved in 0.32 s (#2436, section 124).
+    No engine wins everywhere, so the pump follows the solver's engine switch
+    (``DISCOPT_LP_ENGINE``) and, under its default ``auto``, retries a projection that
+    returned no point on the other engine. ``highs`` and ``rust`` name one engine
+    with no fallback, as everywhere else that switch is read.
+    """
+    from discopt._optional_highs import highs_available
+    from discopt.solver import _lp_engine
+
+    engine = _lp_engine()
+    if engine == "rust" or not highs_available():
+        return ("simplex",)
+    if engine == "highs":
+        return ("highs",)
+    return ("highs", "simplex")
+
+
 def lp_feasibility_pump_enabled() -> bool:
     """``DISCOPT_LP_FEASIBILITY_PUMP`` (#2436), read at call time. Default ON;
     ``=0`` opts out. See the module docstring."""
@@ -124,19 +149,28 @@ def lp_feasibility_pump(
         logger.debug("LP pump: relaxation has %d columns for %d variables", n_cols, n)
         return
 
+    engines = _projection_engines()
+
     def _project(c: np.ndarray) -> Optional[np.ndarray]:
-        left = deadline - time.perf_counter()
-        if left <= 0.0:
-            return None
         st["rounds"] = st.get("rounds", 0) + 1
-        res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
-            time_limit=left if math.isfinite(left) else None
-        )
-        if res.x is None:
-            return None
-        return np.asarray(res.x, dtype=np.float64)
+        for k, engine in enumerate(engines):
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return None
+            if k > 0:
+                st["engine_fallbacks"] = st.get("engine_fallbacks", 0) + 1
+            res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
+                time_limit=left if math.isfinite(left) else None, backend=engine
+            )
+            if res.x is not None and np.ndim(res.x) == 1:
+                return np.asarray(res.x, dtype=np.float64)
+        return None
 
     x_lp = _project(np.asarray(relax._c, dtype=np.float64))
+    if x_lp is None:
+        # The relaxation has no optimum for the model's objective (unbounded on a
+        # declared box, or the engine stopped): any point of it starts the pump.
+        x_lp = _project(np.zeros(n_cols, dtype=np.float64))
     if x_lp is None:
         return
 
@@ -183,6 +217,10 @@ def lp_feasibility_pump(
                 backend=backend,
                 nlp_options=nlp_options,
                 time_budget=budget,
+                # The cap must hold the refutation pass too, as in the kernel seed
+                # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
+                # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
+                bound_refutation=True,
             )
             if cand is not None and cand[0] is not None:
                 st["yielded"] = st.get("yielded", 0) + 1

@@ -134,3 +134,110 @@ def test_pump_stops_at_its_round_cap_with_no_clock():
     )
     assert pts == []
     assert stats.get("rounds", 0) <= 6  # the first LP plus at most 5 projections
+
+
+# --- #2436 step 0: the projection's LP engine, its fallback, the sub-NLP cap ---
+
+
+@pytest.mark.parametrize(
+    "engine, highs, expected",
+    [
+        ("auto", True, ("highs", "simplex")),
+        ("highs", True, ("highs",)),
+        ("rust", True, ("simplex",)),
+        ("auto", False, ("simplex",)),
+    ],
+)
+def test_projection_engines_follow_the_engine_switch(monkeypatch, engine, highs, expected):
+    """Never ``"auto"``: for ``MilpRelaxationModel.solve`` that is the Rust MILP B&B
+    entry, which stopped at its iteration limit after 20 s on nuclear14a's first LP."""
+    import discopt._optional_highs as OH
+    from discopt._relax.lp_feasibility_pump import _projection_engines
+
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", engine)
+    monkeypatch.setattr(OH, "highs_available", lambda: highs)
+    assert _projection_engines() == expected
+
+
+def test_projection_falls_back_to_the_other_engine(monkeypatch):
+    """A projection the first engine returns no point for is retried on the next."""
+    import discopt._relax.lp_feasibility_pump as P
+    import discopt._relax.milp_relaxation as MR
+
+    calls: list[str] = []
+    real = MR.MilpRelaxationModel.solve
+
+    def solve(self, *a, backend="auto", **k):
+        calls.append(backend)
+        if backend == "first":
+            return MR.MilpRelaxationResult(status="error")
+        return real(self, *a, backend="simplex", **k)
+
+    monkeypatch.setattr(P, "_projection_engines", lambda: ("first", "simplex"))
+    monkeypatch.setattr(MR.MilpRelaxationModel, "solve", solve)
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    stats: dict = {}
+    pump = lp_feasibility_pump(
+        m, lb, ub, _get_integer_mask(m), time.perf_counter() + 20.0, stats=stats
+    )
+    x = next(pump, None)
+    pump.close()
+    assert x is not None and verify_point(m, x).ok
+    assert "auto" not in calls
+    assert calls[:2] == ["first", "simplex"]
+    assert stats["engine_fallbacks"] == stats["rounds"] >= 2
+
+
+def test_first_projection_without_an_optimum_starts_from_any_point(monkeypatch):
+    """The model objective's LP has no optimum (on a declared box it can be
+    unbounded): the pump starts from a zero-objective projection instead of quitting
+    after one round (unitcommit2: 1 round, 1.2 s)."""
+    import discopt._relax.lp_feasibility_pump as P
+    import discopt._relax.milp_relaxation as MR
+
+    seen: list[bool] = []
+    real = MR.MilpRelaxationModel.solve
+
+    def solve(self, *a, **k):
+        first = not seen
+        seen.append(bool(np.any(self._c)))
+        if first:
+            return MR.MilpRelaxationResult(status="error")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(P, "_projection_engines", lambda: ("simplex",))
+    monkeypatch.setattr(MR.MilpRelaxationModel, "solve", solve)
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    stats: dict = {}
+    pump = lp_feasibility_pump(
+        m, lb, ub, _get_integer_mask(m), time.perf_counter() + 20.0, stats=stats
+    )
+    x = next(pump, None)
+    pump.close()
+    assert x is not None and verify_point(m, x).ok
+    assert seen[0] is True and seen[1] is False  # model objective, then zero
+    assert stats["rounds"] >= 3
+
+
+def test_pump_sub_nlp_cap_bounds_its_refutation(monkeypatch):
+    """Every pump sub-NLP passes ``bound_refutation=True``, so ``time_budget`` holds
+    the node-FBBT refutation pass too (#2431; ct4: 12.1 s of a 5 s cap)."""
+    import discopt._relax.primal_heuristics as PH
+
+    kw_seen: list[dict] = []
+    real = PH.subnlp
+
+    def spy(*a, **k):
+        kw_seen.append(k)
+        return real(*a, **k)
+
+    monkeypatch.setattr(PH, "subnlp", spy)
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    pump = lp_feasibility_pump(m, lb, ub, _get_integer_mask(m), time.perf_counter() + 20.0)
+    next(pump, None)
+    pump.close()
+    assert kw_seen, "the pump ran no sub-NLP"
+    assert all(k.get("bound_refutation") is True and k.get("time_budget") for k in kw_seen)
