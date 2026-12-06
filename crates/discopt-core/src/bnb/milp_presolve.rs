@@ -531,6 +531,9 @@ struct Work {
     /// Per row: aggregates for the implied-free screen ([`Work::implied_free_screen`]),
     /// valid at the epoch they were built (`None` before first use).
     row_agg: Vec<Option<RowAgg>>,
+    /// Run the aggregator after the pass's row sweep instead of inside it
+    /// ([`doubletons_first_enabled`]).
+    doubletons_first: bool,
 }
 
 #[cfg(test)]
@@ -576,6 +579,7 @@ impl Work {
             cache_implied_free: true,
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
+            doubletons_first: doubletons_first_enabled(),
         }
     }
 
@@ -2825,7 +2829,7 @@ impl Work {
                 self.epoch += 1;
                 continue;
             }
-            if len >= 3 && self.lo[r] == self.up[r] && self.aggregate(r) {
+            if len >= 3 && self.lo[r] == self.up[r] && !self.doubletons_first && self.aggregate(r) {
                 changed = true;
                 self.epoch += 1;
                 continue;
@@ -2882,6 +2886,27 @@ impl Work {
         }
         if self.infeasible {
             return false;
+        }
+        // The aggregator, after every doubleton equation of the sweep above (HiGHS
+        // order: `fastPresolveLoop`, which runs `removeDoubletonEquations`, then
+        // `aggregator`; `HPresolve.cpp` `presolve`). See [`doubletons_first_enabled`].
+        if self.doubletons_first {
+            self.epoch += 1;
+            for r in 0..self.rows.len() {
+                if r % 256 == 0 && self.out_of_time() {
+                    return changed;
+                }
+                if !self.row_alive[r] {
+                    continue;
+                }
+                if self.rows[r].0.len() >= 3 && self.lo[r] == self.up[r] && self.aggregate(r) {
+                    changed = true;
+                    self.epoch += 1;
+                }
+                if self.infeasible {
+                    return false;
+                }
+            }
         }
         // Columns: empty, dual fixing.
         if self.out_of_time() {
@@ -3060,6 +3085,37 @@ impl Work {
     }
 }
 
+/// `DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST` (#2433): each pass runs the aggregator over
+/// the equality rows after its row sweep, so every doubleton equation of the sweep is
+/// substituted first, in HiGHS's order (`HPresolve::presolve` runs `fastPresolveLoop`,
+/// whose `removeDoubletonEquations` substitutes the doubletons, before `aggregator`).
+/// `=0` restores the aggregator inside the row sweep, where an equality row of three or
+/// more entries is aggregated as soon as the sweep reaches it.
+///
+/// The order decides which column a row is used to eliminate, and so the scale of what
+/// is left. Measured on the `portfol_roundlot` OA masters (#2433): `sum_i x_i = 1` with
+/// round lots `z_i = L_i x_i` (`L_i` up to 1e5). The sweep reached the sum row first and
+/// eliminated `x_0` through it, then each lot row in turn, and the last lot row came out
+/// as `z_7 + sum_i (78000 / L_i) z_i = 78000`: all integer, 78,000 times the scale of
+/// the sum row. A node LP meets that row within its slack's 5e-7, which holds `sum x`
+/// to about 6e-12 where the original rows accept 2e-6, so only exact lattice points
+/// were reachable: RENS proved its neighbourhoods empty and one master ran 239,407
+/// nodes. With the doubletons first each `x_i = z_i / L_i` is substituted and the sum
+/// row keeps its own scale, as in HiGHS's presolve. Garbage is refused.
+fn doubletons_first_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST={other:?} is not recognized \
+                 (expected 1 or 0). Refusing rather than silently picking an arm."
+            ),
+        },
+    }
+}
+
 /// Presolve `f` with feasibility tolerance `feastol`, running the rule set to a
 /// fixpoint (at most `max_passes` passes).
 pub fn presolve(f: &RowForm, feastol: f64, max_passes: usize) -> Presolved {
@@ -3102,9 +3158,12 @@ pub fn presolve_until(
         sparsify,
         deadline,
         true,
+        None,
     )
 }
 
+/// `doubletons_first`: the aggregator order, `None` for [`doubletons_first_enabled`].
+#[allow(clippy::too_many_arguments)]
 fn presolve_impl(
     f: &RowForm,
     feastol: f64,
@@ -3113,10 +3172,14 @@ fn presolve_impl(
     sparsify: bool,
     deadline: Option<std::time::Instant>,
     cache_implied_free: bool,
+    doubletons_first: Option<bool>,
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
     w.deadline = deadline;
     w.cache_implied_free = cache_implied_free;
+    if let Some(d) = doubletons_first {
+        w.doubletons_first = d;
+    }
     // Integer bounds rounded inward first.
     for j in 0..f.n {
         if w.is_int[j] {
@@ -3335,8 +3398,8 @@ mod tests {
         let check = |f: &RowForm| {
             let (mut n, mut h, mut hi) = (0usize, 0usize, 0usize);
             for (ii, sp) in [(false, false), (true, false), (true, true)] {
-                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true);
-                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false);
+                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, None);
+                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, None);
                 assert_eq!(b.stats.implied_free_cached, 0);
                 assert_eq!(b.stats.implied_integral_cached, 0);
                 assert_eq!(b.stats.implied_free_screened, 0);
@@ -3650,6 +3713,87 @@ mod tests {
             checks += 1;
         }
         assert_eq!(checks, 1, "the probe must have checked something");
+    }
+
+    /// #2433: the doubleton equations of a pass are substituted before the aggregator
+    /// runs (HiGHS order), so a long equality row ahead of them in the sweep is not
+    /// used to eliminate their columns. The portfol_roundlot master's shape: round lots
+    /// `z_i = L_i x_i` (`z_i` integer) under `sum_i x_i = 1`, the sum row first.
+    ///
+    /// Aggregating the sum row first eliminated `x_0` through it, then each lot row in
+    /// turn, leaving `z_k + sum_i (L_k / L_i) z_i = L_k`: the sum row multiplied by
+    /// `L_k`, whose node LPs hold `sum x` to `5e-7 / L_k` instead of the row's own
+    /// tolerance. With the doubletons first, `x_i = z_i / L_i` is substituted and the
+    /// equality left over is the sum row at its own scale (right-hand side 1).
+    #[test]
+    fn doubleton_equations_are_substituted_before_the_aggregator() {
+        let lots = [100_000.0, 32_000.0, 78_000.0, 56_000.0];
+        let k = lots.len();
+        // Columns: 0..k = x (continuous), k..2k = z (integer), 2k = eta.
+        let n = 2 * k + 1;
+        let mut rows = vec![((0..k).collect::<Vec<_>>(), vec![1.0; k])];
+        let (mut lo, mut up) = (vec![1.0], vec![1.0]);
+        for (i, &l) in lots.iter().enumerate() {
+            rows.push((vec![k + i, i], vec![1.0, -l]));
+            lo.push(0.0);
+            up.push(0.0);
+        }
+        // An objective row: eta >= sum_i w_i x_i, so x stays meaningful.
+        rows.push((vec![2 * k, 0, 1, 2, 3], vec![-1.0, 0.03, 0.04, 0.05, 0.035]));
+        lo.push(-INF);
+        up.push(0.0);
+        let mut c = vec![0.0; n];
+        c[2 * k] = 1.0;
+        let f = RowForm {
+            n,
+            rows,
+            lo,
+            up,
+            c,
+            l: vec![0.0; n],
+            u: (0..n)
+                .map(|j| {
+                    if (k..2 * k).contains(&j) {
+                        lots[j - k]
+                    } else {
+                        INF
+                    }
+                })
+                .collect(),
+            is_int: (0..n).map(|j| (k..2 * k).contains(&j)).collect(),
+        };
+        // The largest |right-hand side| of a kept equality row.
+        let eq_scale = |p: &Presolved| {
+            (0..p.form.rows.len())
+                .filter(|&r| p.form.lo[r] == p.form.up[r])
+                .map(|r| p.form.up[r].abs())
+                .fold(0.0f64, f64::max)
+        };
+        let before = presolve_impl(&f, 1e-9, 20, false, false, None, true, Some(false));
+        let after = presolve_impl(&f, 1e-9, 20, false, false, None, true, Some(true));
+        // The old order is the failure this guards: the sum row scaled by a lot size.
+        assert_eq!(before.stats.doubleton_eqs, 0, "{:?}", before.stats);
+        assert!(eq_scale(&before) >= 1e4, "{:?}", before.form);
+        // HiGHS order: every lot row is a doubleton substitution, the sum row survives
+        // with its own right-hand side.
+        assert_eq!(after.stats.doubleton_eqs, k, "{:?}", after.stats);
+        assert_eq!(after.stats.aggregated, 0, "{:?}", after.stats);
+        assert!((eq_scale(&after) - 1.0).abs() <= 1e-12, "{:?}", after.form);
+        // Both are the same problem: a lattice point of the original maps to a reduced
+        // point that satisfies the reduced rows, and postsolve recovers it.
+        let z = [50_000.0, 16_000.0, 0.0, 0.0];
+        let mut x: Vec<f64> = (0..k).map(|i| z[i] / lots[i]).collect();
+        x.extend_from_slice(&z);
+        x.push(0.03 * x[0] + 0.04 * x[1] + 0.05 * x[2] + 0.035 * x[3]);
+        assert!(row_form_feasible(&f, &x, 1e-12));
+        let red: Vec<f64> = after.keep_cols.iter().map(|&j| x[j]).collect();
+        assert!(
+            row_form_feasible(&after.form, &red, 1e-9),
+            "{:?}",
+            after.form
+        );
+        let back = after.postsolve(&red, n);
+        assert!(row_form_feasible(&f, &back, 1e-9), "{back:?}");
     }
 
     #[test]

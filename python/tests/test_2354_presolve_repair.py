@@ -52,11 +52,16 @@ print("COUNTERS", ctr["MilpPresolveRepairAttempts"], ctr["MilpPresolveRepaired"]
 # ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` (graduated after the capture) moves the
 # trajectory the same way: with it on, the reduced search's incumbent passes the check
 # directly and no repair runs, so the repair arm pins it off too.
+# ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST`` (#2433) changes the reduced problem itself:
+# the lot rows are substituted before the budget row is aggregated, the reduced budget
+# row keeps its own scale, and the reduced search's point passes the check directly.
+# The repair arm pins the aggregation order the fixture was captured under.
 _ARMS = {
     "repair": {
         "DISCOPT_MILP_CONFLICT": "0",
         "DISCOPT_MILP_CLIQUE_DOMAIN": "0",
         "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP": "0",
+        "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST": "0",
     },
     "default": {},
 }
@@ -70,6 +75,7 @@ def test_postsolved_point_is_repaired_and_verifies(tmp_path, arm):
         "DISCOPT_MILP_CONFLICT",
         "DISCOPT_MILP_CLIQUE_DOMAIN",
         "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP",
+        "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST",
     ):
         env.pop(k, None)
     env.update(_ARMS[arm])
