@@ -434,6 +434,25 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "split",  # the OA master's share of the caller's budget
     ),
     (
+        "solvers/oa.py",
+        "<= _MASTER_PRIMAL_TRIGGER_LATEST_SHARE * float(time_limit)",
+        1,
+        # #2432: the LP/NLP-BB master-point primal phase may start only inside the
+        # first quarter of the caller's budget, so the restarted tree keeps the rest.
+        # A division of the role-1 budget between the first tree and the phase.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
+        "deadline=min(",
+        1,
+        # #2432: the same phase's stop, ``min(wall, now + 0.4 * time_limit)``: the
+        # phase's share of the caller's budget against the restarted tree's, like the
+        # OA master's share above. Recorded as a #912 residual too (the node budget
+        # per round doubles, so the share, not the round count, bounds the work).
+        "split",
+    ),
+    (
         "solvers/_root_presolve.py",
         "return max(1, int(1000.0 * (deadline - time.perf_counter())))",
         1,

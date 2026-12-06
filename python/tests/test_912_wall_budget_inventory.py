@@ -816,6 +816,19 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "contract",
     ),
     (
+        # #2432: the LP/NLP-BB master-point primal phase stops at the earlier of the
+        # caller's wall and 40% of ``time_limit`` from its start. A new gate, recorded
+        # rather than converted: each round's plain-MILP node budget doubles when it
+        # finds no point (1,000, 2,000, 4,000, ... up to 12 rounds), so the round count
+        # does not bound the work and no single work metric spans the rounds' MILP
+        # solves and fixed NLPs. Converting it would change which rounds run, which is
+        # bound-changing and needs its own section-5 panel. The trigger that arms the
+        # phase is a node count (1,000), not a clock.
+        "solvers/oa.py",
+        "time.perf_counter() + _MASTER_PRIMAL_SHARE * float(time_limit),",
+        "residual",
+    ),
+    (
         "solvers/oa.py",
         # The single-tree master's check-in claims the wall -- except at the
         # post-loop ``context="final"`` look, which only observes a certificate
@@ -1058,8 +1071,11 @@ def test_residual_count_is_visible():
     # 25 -> 26: the #2421 root-probe timeout verdict (``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``).
     # Not a new budget: the probe's grant already existed and a timeout already dropped
     # the relaxer; the gate now keeps it on a timeout instead. See its KNOWN entry.
-    assert len(residual) == 26, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 26). "
+    # 26 -> 27: the #2432 master-point primal phase's 40% share
+    # (``DISCOPT_LP_NLP_BB_MASTER_PRIMAL``, default ON since its section-5 panel). Its
+    # per-round node budget doubles, so no count bounds the phase; see its KNOWN entry.
+    assert len(residual) == 27, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
