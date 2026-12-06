@@ -1,0 +1,117 @@
+"""#2436 step 2: the LP feasibility pump on the McCormick relaxation, and its use as the
+native kernel's first seed source on a model with too many free integers to enumerate.
+
+Measured alone at 30 s on #2436's 16 crudeoil / nuclear14 / waterno2 / chp instances:
+9 verified points, against 2 for ``primal_heuristics.feasibility_pump`` (performance
+plan section 124).
+"""
+
+from __future__ import annotations
+
+import time
+
+import discopt.modeling as dm
+import discopt.solver as S
+import numpy as np
+import pytest
+from discopt._relax.lp_feasibility_pump import (
+    lp_feasibility_pump,
+    lp_feasibility_pump_enabled,
+)
+from discopt._relax.primal_heuristics import _get_integer_mask, _get_variable_bounds
+from discopt.validation.feasibility import verify_point
+
+FLAG = "DISCOPT_LP_FEASIBILITY_PUMP"
+
+
+def _cardinality_model(n: int = 12):
+    """Half of ``n`` binaries on; a continuous ``x_i`` lives only under ``y_i``, and
+    ``sum x_i^2`` needs most of them near their top; x = 0 violates ``sum y = n/2``."""
+    m = dm.Model("pump")
+    # Scalar variables, as ``from_nl`` builds them: the kernel seed indexes the
+    # flat vector by variable.
+    y = [m.binary(f"y{i}") for i in range(n)]
+    x = [m.continuous(f"x{i}", lb=0, ub=2) for i in range(n)]
+    m.subject_to(sum(y) == n // 2)
+    for i in range(n):
+        m.subject_to(x[i] <= 2 * y[i])
+    m.subject_to(sum(xi * xi for xi in x) >= 3.0 * n / 2)
+    m.subject_to(x[0] * x[1] + y[2] <= 1.5)
+    m.minimize(sum(x) + sum(dm.exp(xi) * 0.01 for xi in x))
+    return m
+
+
+def test_flag_is_default_on(monkeypatch):
+    monkeypatch.delenv(FLAG, raising=False)
+    assert lp_feasibility_pump_enabled()
+    monkeypatch.setenv(FLAG, "0")
+    assert not lp_feasibility_pump_enabled()
+
+
+@pytest.mark.smoke
+def test_pump_yields_a_point_that_verifies():
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    stats: dict = {}
+    pump = lp_feasibility_pump(
+        m, lb, ub, _get_integer_mask(m), time.perf_counter() + 20.0, stats=stats
+    )
+    x = next(pump, None)
+    pump.close()
+    assert x is not None, stats
+    assert verify_point(m, x).ok
+    assert stats["built"] == 1 and stats["rounds"] >= 2 and stats["subnlps"] >= 1
+
+
+def test_pump_does_nothing_past_its_deadline():
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    stats: dict = {}
+    pts = list(
+        lp_feasibility_pump(m, lb, ub, _get_integer_mask(m), time.perf_counter() - 1.0, stats=stats)
+    )
+    assert pts == [] and stats == {}
+
+
+def test_pump_without_integers_yields_nothing():
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.subject_to(x * x >= 0.25)
+    m.minimize(x)
+    lb, ub = _get_variable_bounds(m)
+    assert list(lp_feasibility_pump(m, lb, ub, _get_integer_mask(m), time.perf_counter() + 5)) == []
+
+
+def _seed_candidates(monkeypatch, flag: str):
+    monkeypatch.setenv(FLAG, flag)
+    m = _cardinality_model()
+    lb, ub = _get_variable_bounds(m)
+    S.LP_PUMP_STATS.clear()
+    gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 20.0)
+    first = next(gen, None)
+    gen.close()
+    return m, first
+
+
+def test_seed_runs_the_pump_first_on_many_free_integers(monkeypatch):
+    """12 free binaries exceed the seed's enumeration cap (10), so before #2436 the
+    seed's first candidate came from the NLP relaxation's rounding sub-NLP. The pump
+    now supplies it."""
+    m, first = _seed_candidates(monkeypatch, "1")
+    assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
+    assert first is not None and verify_point(m, first).ok
+
+    _m, _first = _seed_candidates(monkeypatch, "0")
+    assert S.LP_PUMP_STATS["fired"] == 0
+
+
+def test_seed_skips_the_pump_when_enumeration_applies(monkeypatch):
+    monkeypatch.delenv(FLAG, raising=False)
+    m = _cardinality_model(n=8)  # 8 free binaries: within the enumeration cap
+    lb, ub = _get_variable_bounds(m)
+    S.LP_PUMP_STATS.clear()
+    gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 10.0)
+    next(gen, None)
+    gen.close()
+    assert S.LP_PUMP_STATS["fired"] == 0
+    assert np.all(np.isfinite(lb))
