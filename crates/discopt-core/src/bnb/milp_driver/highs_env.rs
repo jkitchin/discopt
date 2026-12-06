@@ -228,12 +228,17 @@ pub(super) enum Stop {
 /// on what is left ([`super::solve_presolved`]). The box is valid for every point
 /// better than the incumbent (its fixings rest on the cutoff), so the restarted
 /// search's bound, capped by the incumbent, is a bound for the whole problem.
-/// Not ported yet: the LP's cuts appended as model rows, and the pseudocosts carried
-/// across. Bound-changing. Default OFF until its panel; garbage refused.
+/// The LP's cut rows take part in that presolve and then enter the root's cut pool
+/// (`appendCutsToModel`, `moveCutsToPool`), the pseudocosts carry over
+/// (`HighsPseudocostInitialization`), and a root restart caps the restarted root's
+/// separation rounds at the first root's (`maxSepaRounds`). Not ported: the root
+/// basis. Bound-changing. **ON** by default since its panel (2026-12-06, MIPLIB-38, R
+/// arm, 3 rounds, 20 s: certified 105 -> 114, `incorrect_count=0`; plan §8.46);
+/// `=0` opts out. Garbage refused.
 pub(super) fn restart_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RESTART") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,

@@ -78,6 +78,10 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # presolve then certifies nvs14 at the root (273 -> 1 node, same objective
     # -40358.1547693), so the gate no longer wins there.
     monkeypatch.setenv("DISCOPT_MILP_PRESOLVE_SCALE_MIP", "0")
+    # And DISCOPT_HIGHS_RESTART (graduated 2026-12-06): a root restart closes the
+    # lifted nvs14 at the root (1 node, same certified objective), so the gate no
+    # longer wins there.
+    monkeypatch.setenv("DISCOPT_HIGHS_RESTART", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

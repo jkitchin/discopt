@@ -3011,3 +3011,34 @@ Two pieces of HiGHS's restart are not ported, and both bear on that cost:
 
 The flag stays OFF (measurably harmful). Re-run the panel once both are ported.
 
+
+### 8.46 The rest of HiGHS's restart certifies MIPLIB-38 114/114 (2026-12-06)
+
+§8.45's port left out three parts of `performRestart`. All three are now in (`9ce1a0e`):
+- **Cuts go to the pool, not the model.** HiGHS presolves with the carried cuts as rows (`appendCutsToModel`; `HPresolve` uses them for bound tightening but not to call a column implied free) and then moves the surviving cut rows into the cut pool (`HPresolve::moveCutsToPool`). The restarted model has the model's rows only; HiGHS's own log on mik-250-20-75-5 shows 75 rows after each of its three restarts. Ours had kept every carried cut as a permanent model row. `solve_presolved` now strips the cut rows (input rows from `RESTART_CUT_ROWS_FROM` on) from the reduced form before the rebuild, and the root seeds them into its separation pool (`RootSeparation::seed_cuts`, `addCut` with `propagate` on).
+- **Pseudocosts carry over.** `HighsPseudocostInitialization(pscost, mip_pscost_minreliable)` of the stopped search seeds the restarted one (`Pseudocost::with_initialization`), mapped through the restart presolve's `keep_cols`.
+- **The root round cap.** Before a root restart HiGHS sets `maxSepaRounds = min(maxSepaRounds, nseparounds)`, and the cap stays for later restarts. Ours caps the restarted solve's `cut_rounds` at the top-level root's round count (`TOP_ROOT_SEPA_ROUNDS`).
+
+Panel (MIPLIB-38, R arm, 3 rounds, 20 s, `9ce1a0e` ON vs the `23b8d25` cutoff panel):
+- `incorrect_count=0`;
+- certified 105 -> 114;
+- summed median wall 205.2 -> 174.5 s;
+- no row lost a certification.
+
+The three rows no configuration had certified now certify in all three rounds:
+
+| row | value | time |
+|---|---|---|
+| neos-2624317-amur | 3.5224 | 16.0 s (HiGHS: 3.52 after its in-tree restart) |
+| gsvm2rl3 | 0.336528 | 9.3 s |
+| neos-3118745-obra | 255 | 14.2 s |
+
+Faster: neos17 12.6 -> 8.4 s, mik-250-20-75-2 11.6 -> 6.7 s, blend2 6.3 -> 2.5 s. Slower but still certified: neos-911970 8.4 -> 18.2 s (one root restart; 3,613 nodes against 463).
+
+`DISCOPT_HIGHS_RESTART` graduated default ON (`=0` opts out).
+
+What §8.45 measured is the cost of the missing pieces:
+- with the cuts as model rows, every node LP carried them;
+- with a cold pseudocost, branching repaid its warm-up.
+
+The root basis is still not carried.
