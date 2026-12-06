@@ -17310,3 +17310,69 @@ the master-point primal phase (§124) fires OFF but not ON, because the HiGHS-de
 search already holds a poor incumbent. It also fails bar 2 on the bound. It is the route
 to better incumbents on these instances, and the prerequisite for any further
 lazy-master work on this search.
+
+### 124.2 A best-first bound beside the plunging search: two cheap forms, both falsified (2026-12-06)
+
+The aim: keep `DISCOPT_HIGHS_SEARCH_LAZY`'s better incumbents and get back the batched
+search's best-first bound (and `m7_ar4_1`'s certificate). A trace at the end of each ON
+tree shows the route's bound is the queue minimum of the HiGHS-design search alone
+(o7_2: 43.87 at 6,125 nodes, 1,165 open; no unresolved floor below it). Two cheap forms
+were measured on the same 6 rows at 30 s, 2 at a time, both with temporary knobs that
+were then removed.
+
+**Form 1: install the best-bound node more often.** `MainLoop::install` takes the
+best-bound node every 10 leaves (`num_queue_leaves - last_lb_leave >= 10`, as HiGHS).
+Hypothesis: a shorter cadence recovers the bound. Kill criterion: the bound does not
+rise above the ON baseline.
+
+| row | OFF obj / bound | ON (k=10) | k=3 | k=1 |
+|---|---|---|---|---|
+| fo7 | 40.26 / 11.28 | 30.17 / 9.08 | 30.21 / 9.08 | 25.60 / 10.97 |
+| o7_2 | 153.03 / 67.16 | 130.94 / 43.88 | 130.94 / 43.87 | 130.94 / 39.57 |
+| no7_ar4_1 | 132.63 / 63.00 | 139.35 / 41.30 | 123.96 / 44.05 | 121.61 / 46.13 |
+| m7_ar4_1 | optimal 7.0 s | 123.96 / open | optimal 12.8 s | optimal 18.1 s |
+| fo8_ar5_1 | 36.08 / 15.73 | 36.08 / 11.58 | 36.08 / 11.63 | 28.27 / 11.48 |
+| o7_ar2_1 | 181.20 / 94.24 | 150.30 / 74.80 | 155.86 / 71.57 | 158.22 / 66.77 |
+
+**Falsified for the bound**: it moves up on 2 rows and down on 2, and stays far below
+OFF on all. Each install still plunges up to 100 nodes, so the install rule does not
+decide the bound. (The incumbents moved, mostly for the better, and `m7_ar4_1`
+certified at k=1 and k=3; at 30 s that is within the spread seen at 120 s.)
+
+**Form 2: hand off to the batched search.** The lazy master already restarts its tree
+from Python (`DISCOPT_MILP_LAZY_RESTARTS`). Prototype: run the HiGHS-design trees up to
+a share `f` of the master's time limit, then one more tree on the batched search, seeded
+with the best accepted point and every carried row. Hypothesis: the first trees find the
+incumbents and the batched tree restores the bound. Kill criterion: an incumbent worse
+than both arms, or a bound below OFF on most rows.
+
+| row | f=0.1 | f=0.15 | f=0.3 |
+|---|---|---|---|
+| fo7 | 31.83 / 10.27 | 30.21 / 9.08 | 30.21 / 13.25 |
+| o7_2 | 130.94 / 62.64 | 130.94 / 61.97 | 130.94 / 63.79 |
+| no7_ar4_1 | **151.01** / 61.47 | **151.01** / 59.62 | **146.61** / 64.22 |
+| m7_ar4_1 | 195.48 / open | optimal 10.7 s | 170.76 / open |
+| fo8_ar5_1 | 36.08 / 15.18 | 36.08 / 15.00 | 36.08 / 11.57 |
+| o7_ar2_1 | 166.60 / 94.55 | 164.03 / 95.11 | 164.03 / 95.00 |
+
+**Falsified**: the hand-off interpolates between the arms rather than combining them.
+`no7_ar4_1`'s incumbent is worse than both arms at every share (OFF 132.63, ON 139.35).
+The bound is below OFF on 4 to 5 of 6 rows (above it on o7_ar2_1 and, at f=0.3, fo7 and
+no7_ar4_1). `m7_ar4_1` certifies at 1 of 3 shares.
+
+The `m7_ar4_1` trace explains that row. OFF, the first tree stops at 1,011 nodes with no
+incumbent, the §124 master-point primal phase fires, and the next tree certifies 106.757
+in 2,791 nodes. With the hand-off, the HiGHS-design trees find 335, 291, 195 and 171,
+so the primal phase never fires. The batched tree then reaches a bound of 102.06 in
+12,881 nodes but never finds 106.757, and the route's #1066 guard hands over at 18.5 s.
+So that row's loss is primal, not bound: a poor early incumbent disarms the
+no-incumbent primal phase. (The route gets about 15 s of a 30 s solve before the guard
+decides, so `f` is a share of the master's nominal limit, not of the route's window.
+At f=0.5 several rows never handed off.)
+
+**What is left.** A bound that holds needs a best-first search running *at the same
+time* as the plunging one, sharing incumbents and lazy rows, not one after the other.
+The separator is a Python callback, so the two would share the GIL at every veto. That
+is a much larger change, and on this evidence it is not yet justified. Separately, the
+`m7_ar4_1` loss points at the primal phase's trigger ("no incumbent after 1,000 nodes"),
+which a poor incumbent disarms. The flag stays a documented opt-in, default OFF.

@@ -1010,7 +1010,9 @@ thread_local! {
 /// certificate (6.5 s -> 22.9 s). The batched search is best-first and runs its node
 /// batches on every core, this search plunges on one; with both on one thread the
 /// batched bound still leads on 3 of 4 rows. What would change it: a panel where the
-/// bound side holds, e.g. the route keeping a best-first bound alongside this search.
+/// bound side holds. A shorter best-bound install cadence and a hand-off to the batched
+/// search after a share of the budget were both measured and falsified (§124.2); what
+/// is left is a best-first search running at the same time as this one.
 fn highs_search_lazy() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_HIGHS_SEARCH_LAZY.with(|f| f.get()) {
