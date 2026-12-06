@@ -17175,3 +17175,23 @@ Node counts moved on `cvxnonsep_{n,p}sig30`, `heatexch_gen1`, `wallfix` and `tsp
 These moves are inside a base-vs-base spread measured the same way (for example
 `cvxnonsep_nsig30` base 2287-3241 nodes, `wallfix` base 207-363). The only one
 systematic before the scoping above was `tspn10`.
+
+**`_LinearRows` on the Rust simplex (#2431, same PR).** The profile above put 13 s of
+`transswitch0039r`'s seed in 2228 `scipy.optimize.linprog` calls from
+`poles._LinearRows.range`, about 6.9 ms each against 1.5 ms on discopt's own simplex
+(`lp_simplex.solve_lp`). `range` and `safe_range` now run on the Rust simplex. A model
+with no linear rows uses the closed-form interval sum and solves no LP. A box with a
+bound past the LP layer's 1e20 sentinel returns no claim without solving, as scipy's
+HiGHS did. The first version without that check made the Rust simplex exit `ERROR` on
+388 of 448 such LPs on `wallfix` and halved its node rate. Bound-neutral panel
+(`deterministic=True`, 60 s, 76 instances, `fb77993` vs `556d9ff`):
+- 71/76 identical, and 60/60 certified in both arms.
+- `casctanks` and `heatexch_gen2` (time-limited) differ in objective only because more
+  range calls fit in 60 s. An in-run comparison with the old scipy computation showed
+  0 differences over 3490 and 2246 calls.
+- The `tspn08/10/12` node drift is base-vs-base nondeterminism. These instances make 0
+  `_LinearRows` calls.
+
+Remaining `linprog` sites: the two in `_relax/mccormick_subgradient.py`, which are off
+this path. A tighter `safe_range` on a non-optimal LP (fall through to the `y = 0` box
+bound instead of no claim) is bound-changing and was left out.

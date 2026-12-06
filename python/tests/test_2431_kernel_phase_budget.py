@@ -22,7 +22,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.smoke
+# The six unit tests are smoke. The two solve tests sleep 4-4.5 s each, so they run
+# in the fast lane only.
 
 
 def _ex1221():
@@ -102,6 +103,7 @@ def test_seed_that_spends_the_slice_skips_the_trial(monkeypatch):
     assert r.objective == pytest.approx(7.66718007, rel=1e-6)
 
 
+@pytest.mark.smoke
 def test_subnlp_budget_bounds_its_fbbt_refutation_on_request(monkeypatch):
     """With ``bound_refutation`` (the kernel seed's calls), ``subnlp``'s
     ``time_budget`` reaches the node-FBBT pass as a deadline; without it the pass
@@ -128,6 +130,7 @@ def test_subnlp_budget_bounds_its_fbbt_refutation_on_request(monkeypatch):
     assert t0 < calls[1] <= t0 + 2.0 + 0.5
 
 
+@pytest.mark.smoke
 def test_nonlinear_pass_takes_the_earlier_deadline(monkeypatch):
     """The node pass uses the earlier of the solve's deadline and the caller's."""
     import discopt._relax.nonlinear_bound_tightening as NBT
@@ -167,6 +170,7 @@ def _rows_model(with_rows: bool):
     return m
 
 
+@pytest.mark.smoke
 def test_linear_rows_range_runs_on_the_rust_simplex(monkeypatch):
     """``poles._LinearRows`` solves its LPs on discopt's Rust simplex, not on
     ``scipy.optimize.linprog`` (6.9 ms vs 1.5 ms per LP on the native seed's), and
@@ -221,6 +225,7 @@ def test_linear_rows_range_runs_on_the_rust_simplex(monkeypatch):
     assert n_cmp == 8
 
 
+@pytest.mark.smoke
 def test_linear_rows_without_rows_solves_no_lp(monkeypatch):
     """With no linear rows the LP is the box: ``range`` and ``safe_range`` return its
     interval without solving one (the native seed's 2228 row-less LPs, #2431)."""
@@ -240,6 +245,7 @@ def test_linear_rows_without_rows_solves_no_lp(monkeypatch):
     assert rows.safe_range({2: -1.0}, 0.0) == (-3.0 - 1e-9 * 4.0, np.inf)
 
 
+@pytest.mark.smoke
 @pytest.mark.parametrize("with_rows", [True, False])
 def test_linear_rows_unrepresentable_box_is_no_claim(monkeypatch, with_rows):
     """A column bound past the LP layer's 1e20 sentinel (wallfix's node boxes reach

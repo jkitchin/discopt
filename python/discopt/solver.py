@@ -2364,7 +2364,9 @@ def _kernel_seed_gate_enabled() -> bool:
     #2421 panel whose seed fails, and on the kernel it ended with no incumbent where
     the Python tree finds one. #2431: the root probe and the trial share ONE such
     half, fixed when the route starts (the trial used to take half of what the seed
-    left, so the Python tree got about a quarter). The first version declined before
+    left, so the Python tree got about a quarter). The slice also caps the root probe
+    on a seeded model, so it is not a trial-only change (the #2431 corpus panel,
+    62/62 certified in both arms, covers that). The first version declined before
     the kernel ran; on
     batch_nc and batch0812_nc the seed fails too, but the kernel finds its own
     incumbent and certifies (batch_nc 3.0 s on the kernel; no incumbent in 30 s on
