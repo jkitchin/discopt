@@ -4054,6 +4054,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     fn lp_cut_rows(&self) -> (Vec<RestartCut>, usize) {
         let ns = self.ctx.ns;
         let base_n = self.ctx.n_w;
+        #[allow(clippy::type_complexity)]
         let (csc, b, m, n, lu): (&SparseCols, &[f64], usize, usize, (&[f64], &[f64])) =
             match self.lp.as_ref() {
                 Some(lp) => (&lp.csc, &lp.b, lp.m, lp.n, (&lp.l, &lp.u)),
@@ -4082,6 +4083,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             }
         }
         // `expr[j - ns]`: slack column `j` as `g x + g0` over the structurals.
+        #[allow(clippy::type_complexity)]
         let mut expr: Vec<Option<(Vec<(usize, f64)>, f64)>> = vec![None; n - ns];
         let mut defines: Vec<Option<usize>> = vec![None; m];
         let mut acc = vec![0.0f64; ns];
@@ -4144,8 +4146,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let inc = self.best.as_ref().map(|b| &b.0);
         let mut out = Vec::new();
         let mut dropped = 0usize;
-        for i in self.ctx.n_orig_rows.min(m)..m {
-            let Some(k) = defines[i] else { continue };
+        for def_i in defines.iter().take(m).skip(self.ctx.n_orig_rows.min(m)) {
+            let Some(k) = *def_i else { continue };
             let (g, g0) = expr[k - ns].as_ref().unwrap();
             let (sl, su) = col_bounds(k);
             let lo = if sl > -INF {

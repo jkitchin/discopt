@@ -664,7 +664,7 @@ mod tests {
         let c = vec![0.0; n];
         let orb = OrbitalReduction::new(gens_used, n, &c);
         let full = all_points(&vec![0.0; n], &vec![2.0; n]);
-        let mut rng = Rng(0x5eed_0f_0b17);
+        let mut rng = Rng(0x5e_ed0f_0b17);
         let (mut checks, mut tight, mut lost) = (0, 0, 0);
         for _ in 0..400 {
             let mut set: Vec<Vec<f64>> = Vec::new();

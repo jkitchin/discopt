@@ -289,6 +289,7 @@ pub enum PostOp {
         /// Its upper bound.
         u: f64,
         /// The rows it was eliminated from, as they were then.
+        #[allow(clippy::type_complexity)]
         rows: Vec<(Vec<(usize, f64)>, f64, f64)>,
     },
     /// Zero-cost singleton (HiGHS `zeroCostSingleton`): continuous `x_j`, zero cost,
@@ -1707,6 +1708,7 @@ impl Work {
                     (a.abs(), dir, if dir > 0.0 { w.up[row] } else { -w.lo[row] })
                 }
             };
+            #[allow(clippy::type_complexity)]
             let mut new_rows: Vec<(Vec<(usize, CDouble)>, f64, usize, usize)> = Vec::new();
             let mut mark = vec![usize::MAX; n];
             for &pr in &ip {
@@ -1743,6 +1745,7 @@ impl Work {
                 }
             }
             // Filter, then add.
+            #[allow(clippy::type_complexity)]
             let mut kept: Vec<(Vec<usize>, Vec<f64>, f64, BTreeSet<i64>)> = Vec::new();
             for (ent, upper, pr, mr) in new_rows {
                 // HiGHS `checkNewRow`.
@@ -2261,6 +2264,7 @@ impl Work {
                 && self.col_alive.iter().all(|&a| a)
                 && self.stats.probing_lifted == lifted_before;
             if nothing_deleted && !self.infeasible {
+                #[allow(clippy::type_complexity)]
                 let opps: Vec<(usize, Vec<((usize, u8), f64)>)> = opps
                     .into_iter()
                     .map(|(row, m)| (alive_rows[row], m.into_iter().collect()))
@@ -2468,6 +2472,7 @@ impl Work {
     /// decides the lifting order either way, ties by row index as in HiGHS). The lifted
     /// row is added as a new row with the original removed, as in
     /// [`Self::aggregate_var_bounds`], so the driver gives it a fresh slack.
+    #[allow(clippy::type_complexity)]
     fn lifting_for_probing_apply(
         &mut self,
         table: &mut crate::lp::highs_cutgen::clique::CliqueTable,
@@ -2480,6 +2485,7 @@ impl Work {
         let alive_cols = (0..self.n).filter(|&j| self.col_alive[j]).count();
         let mut changed = false;
         // (row, clique with coefficients, score, fill-in)
+        #[allow(clippy::type_complexity)]
         let mut table_rows: Vec<(usize, Vec<(CliqueVar, f64)>, f64, usize)> = Vec::new();
         let mut best_total = -INF;
         for (row, entries) in opps {
@@ -5045,6 +5051,7 @@ impl Work {
             w.col_alive[j] && w.l[j] != w.u[j] && alive_count(w, j).0 == 1
         };
         // computeCandidates.
+        #[allow(clippy::type_complexity)]
         let compute =
             |w: &Work,
              row: usize,

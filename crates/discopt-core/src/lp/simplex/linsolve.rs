@@ -2128,8 +2128,7 @@ mod tests {
         }
         let sparse = dense
             .iter()
-            .enumerate()
-            .map(|(j, col)| {
+            .map(|col| {
                 let mut c: Vec<(usize, f64)> = col
                     .iter()
                     .enumerate()

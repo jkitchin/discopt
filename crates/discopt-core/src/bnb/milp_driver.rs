@@ -6673,8 +6673,8 @@ fn search_with_restarts(
         let (ci, cv) = csc_keep.col(j);
         ri.extend_from_slice(ci);
         rv.extend_from_slice(cv);
-        if j < k {
-            for &(i, w) in &extra[j] {
+        if let Some(ex) = extra.get(j) {
+            for &(i, w) in ex {
                 ri.push(i);
                 rv.push(w);
             }
@@ -7580,6 +7580,10 @@ fn solve_milp_node_search(
     let (_milp_depth_guard, milp_depth) = MilpDepthGuard::enter();
     if milp_depth == 0 {
         crate::profile::begin_solve();
+        // The search reads `DISCOPT_MILP_CLIQUE_DOMAIN` only when it starts, and a solve
+        // that closes at the root (`DISCOPT_MILP_ROOT_GAP_EXIT`) or in presolve never
+        // gets there. Read it here too, so a garbage value is refused on every solve.
+        let _ = highs_env::clique_domain_enabled();
     }
     reset_heur_lp_iters_here();
     let ns = opts.n_struct;
@@ -24122,7 +24126,7 @@ mod status_matrix {
 
     #[test]
     fn random_milps_match_enumeration_seeded_and_unseeded() {
-        let mut rng = Lcg(2026_11_14);
+        let mut rng = Lcg(20_261_114);
         let (mut checked, mut infeasible_seen, mut seeded_bad) = (0usize, 0usize, 0usize);
         for t in 0..250 {
             let inst = gen(&mut rng);

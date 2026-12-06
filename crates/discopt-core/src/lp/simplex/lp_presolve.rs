@@ -752,8 +752,11 @@ impl Work {
         let mut basic: Vec<i32> = (0..neq as i32).collect();
         let rank_deficiency = f.build(&a, &mut basic);
         let mut changed = false;
-        for k in 0..rank_deficiency.max(0) as usize {
-            let v = f.var_with_no_pivot[k];
+        for &v in f
+            .var_with_no_pivot
+            .iter()
+            .take(rank_deficiency.max(0) as usize)
+        {
             if v >= 0 {
                 let r = eqs[v as usize].1;
                 self.ops.push(Op::Dependent { r });
