@@ -28,6 +28,15 @@
 //! where `x_t` becomes basic instead moves only `z_s` and `z_t`. So each undo needs
 //! the column of the removed variable and its cost as they were when it was
 //! removed, which the stack stores.
+//!
+//! Provenance: the rules, their accept tests and their postsolve follow HiGHS's
+//! presolve (`highs/presolve/HPresolve.cpp`, `HighsPostsolveStack`), and
+//! `Work::dependent_equations` is a Rust translation of HiGHS 1.16's
+//! `removeDependentEquations` (`highs/presolve/HPresolveDependent.cpp`), all from
+//! HiGHS (https://github.com/ERGO-Code/HiGHS), Copyright (c) HiGHS, MIT License,
+//! modified for discopt. See `THIRD_PARTY_NOTICES.md` at the repository root for the
+//! license text, and `lp/highs_cutgen/mod.rs` for why HiGHS is ported rather than
+//! linked.
 
 use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
 use crate::lp::simplex::scaled_problem::cold_dual_csc;

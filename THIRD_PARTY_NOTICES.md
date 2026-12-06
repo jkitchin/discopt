@@ -26,7 +26,11 @@ heuristics and Feasibility Jump solver in `crates/discopt-core/src/bnb/feas_jump
 dual steepest-edge to Devex switch in `crates/discopt-core/src/lp/simplex/dse_switch.rs`
 (from HiGHS 1.15.1's `highs/simplex/HEkkControl.cpp` and `HEkkDual.cpp`), and the basis
 factorization in `crates/discopt-core/src/lp/hfactor/` (from HiGHS 1.15.1's
-`highs/util/HFactor.cpp` and `HFactor.h`), are
+`highs/util/HFactor.cpp` and `HFactor.h`), and the MILP and LP presolves in
+`crates/discopt-core/src/bnb/milp_presolve.rs` and
+`crates/discopt-core/src/lp/simplex/lp_presolve.rs` (from HiGHS's
+`highs/presolve/HPresolve.cpp`, `HPresolveDependent.cpp` and `HighsPostsolveStack`;
+`removeDependentEquations` from HiGHS 1.16), are
 Rust translations
 of, or are derived from, HiGHS (https://github.com/ERGO-Code/HiGHS), modified for discopt. The
 HiGHS patches under `docs/dev/data/highs-parity/gap-plan-p3/` are diffs of HiGHS source.
