@@ -88,8 +88,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
-#: ``docs/dev/flag-retirement-audit.md``.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"linear_shift_repair"})
+#: ``docs/dev/flag-retirement-audit.md``. Empty since ``linear_shift_repair``
+#: graduated (#2441 item 1).
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 
 def _env_heur(name: str) -> str:
@@ -2579,8 +2580,8 @@ class SolverTuning:
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_SHIFT_REPAIR")
     )
     """Linear-shift repair of rejected points plus the sub-NLP start-point slot (#2441
-    item 1): ``"auto"`` (currently OFF, :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or
-    ``"off"``."""
+    item 1): ``"auto"`` (ON since its §5 panel; see
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

@@ -311,10 +311,14 @@ class TestInSolve:
         # incumbent (the certified optimum is 9.38238, both arms).
         assert on.bound <= on.objective + 1e-9
 
-    def test_auto_is_off(self):
-        """Default-off until its graduation panel: an ``"auto"`` solve never runs
-        it (no ledger row)."""
+    def test_auto_runs_it_and_off_opts_out(self):
+        """Graduated default ON (CLAUDE.md §5 panel, #2441 item 1): an ``"auto"``
+        solve runs it once at the seed; ``False`` and the env opt-out never do."""
         r = _rounding_model().solve(max_nodes=0, deterministic=True)
+        assert r.solver_stats["heuristics"]["linear_shift_repair"]["calls"] == 1
+        r = _rounding_model().solve(
+            max_nodes=0, deterministic=True, heuristics={"linear_shift_repair": False}
+        )
         assert "linear_shift_repair" not in r.solver_stats["heuristics"]
 
 

@@ -1591,9 +1591,9 @@ def linear_shift_candidate(
 
     A point the shift could not fully repair is offered to the active solve's
     :class:`StartpointSlot` (ranked by its remaining maximum violation), so a later
-    sub-NLP can start from it. Inside a solve this runs only when the
-    ``linear_shift_repair`` heuristic is switched on (``"auto"`` is off until its
-    graduation panel); the returned point is a candidate the caller verifies.
+    sub-NLP can start from it. Inside a solve it runs unless the
+    ``linear_shift_repair`` heuristic is switched off (``"auto"`` is on since its
+    §5 panel); the returned point is a candidate the caller verifies.
     """
     sh = linear_shift(evaluator, x, model=model)
     if sh is None:

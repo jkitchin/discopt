@@ -3091,8 +3091,8 @@ def _native_kernel_seed_candidates(
             base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
 
     if xr is not None and ev is not None:
-        # #2441 item 1 (``heuristics={"linear_shift_repair": True}``; off by
-        # default): the relaxation point itself, integers snapped and violated rows
+        # #2441 item 1 (``heuristics={"linear_shift_repair": ...}``, default ON
+        # since its §5 panel): the relaxation point itself, integers snapped and violated rows
         # closed by linear shifts, as a candidate before any sub-NLP. SCIP's trysol
         # path on the relaxation solution. A no-op returning ``None`` when switched
         # off; the caller verifies whatever it yields.
@@ -3123,7 +3123,7 @@ def _native_kernel_seed_candidates(
         else:
             # A partly repaired point went to the start-point slot: it is the
             # continuous base the sub-NLPs below start from (SCIP's sub-NLP start
-            # point). Only the shift fills the slot, so with it off nothing changes.
+            # point). Only the shift fills the slot, so with it off this is a no-op.
             from discopt._relax.primal_heuristics import current_startpoint_slot
 
             _slot = current_startpoint_slot()
