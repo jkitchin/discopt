@@ -175,8 +175,8 @@ class TestCrossoverRule:
 class TestReportedIncumbentIsStationary:
     """End-to-end: both instances failed the examiner before this fix."""
 
-    def _solve(self, model):
-        return model.solve(time_limit=120.0, gap_tolerance=1e-6)
+    def _solve(self, model, **kw):
+        return model.solve(time_limit=120.0, gap_tolerance=1e-6, **kw)
 
     def test_periodic_reduction_instance(self):
         """nlp_001_010 -- the weakly active bound the periodicity pass creates."""
@@ -185,7 +185,12 @@ class TestReportedIncumbentIsStationary:
         y = m.continuous("y")
         z = m.continuous("z", lb=1.0)
         m.minimize(x * dm.exp(x) + dm.cos(y) + z**3 - z**2)
-        result = self._solve(m)
+        # A work budget, not the wall clock: the kernel cannot bound the nodes where
+        # the free ``x`` is unbounded, so it branches to its 100k-node cap (~3 s
+        # locally, 18.7 s on a loaded CI runner) and the root-relaxation fallback then
+        # certifies. Measured 2026-12-06: at 1k, 10k, 50k and 99k nodes the result is
+        # identical (``optimal``, certified, bound -1.3678794411714426, y = pi).
+        result = self._solve(m, max_nodes=1000)
         assert result.status in ("optimal", "feasible")
         assert_examined(result, m, "issue1043b_periodic")
         # The reported point is the vertex, not a barrier-interior neighbour.
@@ -217,7 +222,8 @@ class TestReportedIncumbentIsStationary:
         y = m.continuous("y")
         z = m.continuous("z", lb=1.0)
         m.minimize(x * dm.exp(x) + dm.cos(y) + z**3 - z**2)
-        result = self._solve(m)
+        # Node budget: see test_periodic_reduction_instance (same model).
+        result = self._solve(m, max_nodes=1000)
         assert result.bound is not None
         assert result.objective is not None
         assert result.bound <= result.objective + 1e-9 * (1.0 + abs(result.objective)), (

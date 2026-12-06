@@ -81,6 +81,8 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "one_hot_swap",
     "milp_feasibility_jump",
     "milp_trivial",
+    "trivial",
+    "lp_feasibility_pump",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -1709,7 +1711,7 @@ class SolverTuning:
     presolve's median higher. Graduation panel on the fixed build (134 instances,
     30 s): 0 problem instances, 114 -> 114 certified, SGM wall 0.993, every changed
     uncertified bound higher ON (st_e35 50,783 -> 60,957, orth_d4m6_pl 0.098 ->
-    0.123). ``docs/dev/performance-plan.md`` section 126; audit row in
+    0.123). ``docs/dev/performance-plan.md`` section 127; audit row in
     ``docs/dev/flag-retirement-audit.md``.
     """
 
@@ -1728,7 +1730,7 @@ class SolverTuning:
 
     Bound-changing in the section 5 sense, and it removes feasible points by design
     (whole mirror images), so the cut-no-valid-point test is replaced by an orbit
-    test. Entry experiment (performance-plan section 131): a scan of the 69 MINLPLib
+    test. Entry experiment (performance-plan section 132): a scan of the 69 MINLPLib
     instances with a symmetric box finds verified generators on 12 of 61 kernel-routed
     ones (orth_d3m6, the knp kissing-number family, kall_ellipsoids, ex14_1_6,
     st_robot); at 30 s the knp bounds rise 17-24%, and orth_d3m6 reaches a positive
@@ -2628,6 +2630,15 @@ class SolverTuning:
     ``"off"``. HiGHS has no option to disable its own, so ``"off"`` is refused
     (``ValueError``) when the pure MILP runs on the HiGHS route (the default engine);
     use ``DISCOPT_LP_ENGINE=rust`` to honour it."""
+    heur_trivial: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_TRIVIAL"))
+    """Trivial primal points of an MINLP (#2436: zero, lower bounds, upper bounds), in
+    the native kernel's seed and as the Python tree's end-of-root fallback:
+    ``"auto"``, ``"on"`` or ``"off"``. ``DISCOPT_TRIVIAL_PRIMAL=0`` also opts out."""
+    heur_lp_feasibility_pump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_FEASIBILITY_PUMP")
+    )
+    """LP-projection feasibility pump in the native kernel's seed (#2436): ``"auto"``,
+    ``"on"`` or ``"off"``. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` also opts out."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

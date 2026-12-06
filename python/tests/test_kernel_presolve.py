@@ -965,7 +965,7 @@ def test_solver_flag_on_a_univariate_atom_instance_reaches_the_same_optimum(monk
 
 
 def test_kernel_presolve_is_on_by_default_with_an_opt_out(monkeypatch):
-    """#2430 graduated the presolve (performance-plan section 126); ``=0`` opts out."""
+    """#2430 graduated the presolve (performance-plan section 127); ``=0`` opts out."""
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv("DISCOPT_KERNEL_PRESOLVE", raising=False)
