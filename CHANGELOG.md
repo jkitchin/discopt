@@ -102,7 +102,14 @@ The release procedure that produces these entries is documented in
   `+` chain built every prefix sum (O(n^2); a 20,000-term Python-built objective spent
   over 45 s there), and root OBBT's per-round relaxation build had no abort deadline on
   the objective walk; it now takes the root-setup abort deadline (#1924) and keeps the
-  tightening already proven.
+  tightening already proven. A full MINLPLib run then found three more passes inside
+  `solve()` with no deadline, now bounded too: the #2389 free-column repair summed every
+  curvature support's value over every multiplier row (emfl100_3_3: 27 s per repair,
+  three per solve; now summed over the rows a probe moves, bit-identical, and declined
+  past the solve's deadline; 88 s -> 20 s), the generic cone pre-gate tested every row
+  before the scan's deadline check (johnall: about 190 s; now polls the pass deadline),
+  and `Model.validate`'s exact like-term collection ran outside the limit
+  (telecomsp_nor_sun: 50 s; now stops between rows and the solve returns `time_limit`).
 
 - **MILP restarts no longer reset the solve's profile counters (#2457).** Each
   `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the per-solve block `DISCOPT_PROFILE=1` prints, so

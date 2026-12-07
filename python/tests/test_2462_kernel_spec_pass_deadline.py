@@ -16,8 +16,15 @@ GF(2) matrix in Python (3.2 GB on qspp).
   (the autocorr_bern shape: every substitution rewrites the epigraph row) bounds
   the index reads of ``_uses`` and the row scans of ``_clean_row``, both once
   quadratic.
-* ``slow``: ``solve(time_limit=T)`` returns near ``T`` on the two MINLPLib instances of
-  the issue (read from the benchmark corpus; skipped where it is absent).
+* ``slow``: ``solve(time_limit=T)`` returns near ``T`` on the MINLPLib instances of
+  the issue and of its full-MINLPLib comment (read from the benchmark corpus;
+  skipped where it is absent).
+
+The comment found three more passes inside ``solve()`` with no deadline, tested at
+the end of this module: the #2389 free-column repair (now linear in the rows a
+probe moves, and declined past the solve's deadline), the generic cone pre-gate
+(polls the pass deadline per row) and ``Model.validate``'s exact canonicalization
+(stops between rows; the solve returns ``time_limit``).
 """
 
 from __future__ import annotations
@@ -302,14 +309,29 @@ def test_presolve_reduction_is_unchanged_by_the_bookkeeping(monkeypatch):
     assert n_cmp > 20
 
 
+#: The issue's two instances, then the ones its full-MINLPLib comment added: the
+#: kernel presolve again (hadamard_7, autocorr_bern40-40), the #2389 free-column
+#: repair (emfl100_3_3), the generic cone pre-gate (johnall) and the exact
+#: canonicalization in ``validate`` (telecomsp_nor_sun).
+_OVERRUN_INSTANCES = [
+    "autocorr_bern55-28",
+    "qspp_0_11_0_1_10_1",
+    "hadamard_7",
+    "autocorr_bern40-40",
+    "emfl100_3_3",
+    "johnall",
+    "telecomsp_nor_sun",
+]
+
+
 @pytest.mark.slow
-@pytest.mark.parametrize("name", ["autocorr_bern55-28", "qspp_0_11_0_1_10_1"])
+@pytest.mark.parametrize("name", _OVERRUN_INSTANCES)
 def test_solve_returns_near_its_time_limit(name):
     """The issue's contract: ``solve(time_limit=T)`` returns within ``T`` plus slack
-    with both passes at their defaults (ON). Before #2462 neither instance returned
-    within 85 s at ``T = 30`` (stacks in ``presolve_spec`` -> ``aggregate`` and in
-    ``detect_sign_symmetries``). The bound is a backstop sized well above ``T``
-    (CLAUDE.md time-budget rules); the fast-lane guards are the work counts above."""
+    with every pass at its default. Before #2462 none of these returned within 85 s
+    at ``T = 30`` (emfl100_3_3 returned at 88 s). The bound is a backstop sized well
+    above ``T`` (CLAUDE.md time-budget rules); the fast-lane guards are the work
+    counts and deadline tests in this module."""
     path = BENCH / f"{name}.nl"
     if not path.exists():
         pytest.skip(f"{path} not available (MINLPLib corpus)")
@@ -529,3 +551,136 @@ def _circle_model():
     m.subject_to(t >= x)
     m.subject_to(x**2 + y**2 == 1)
     return m
+
+
+# --------------------------------------------------------------------------- #
+# The issue's full-MINLPLib comment: three more passes inside ``solve()`` ran with
+# no deadline -- the #2389 free-column repair, the generic cone pre-gate and the
+# exact canonicalization in ``Model.validate``.
+# --------------------------------------------------------------------------- #
+
+from discopt import solver as S  # noqa: E402
+from test_2389_free_column_repair import _curved, _probe_for, _repair_inputs  # noqa: E402
+
+
+def _curved_blocks(k: int):
+    """``k`` copies of test_2389's curvature-held family, at a KKT point with the
+    rounding-size noise an IPM leaves (so rows alone cannot certify it)."""
+    m, opt, x1, lam1 = _curved(0.7, 0.1, 0.1, 0.3, k=k)
+    x = np.concatenate([np.full(k, x1[0]), np.full(k, x1[1] + 3e-13), np.full(k, x1[2] - 2e-13)])
+    return m, opt, x, np.tile(lam1, k)
+
+
+@pytest.mark.parametrize("k", [8, 32])
+def test_free_repair_support_values_sum_only_the_rows_a_probe_moves(k):
+    """Each curvature support's value used to be summed over every multiplier row
+    (emfl100_3_3: 2,704 supports x 2,620 rows, 27 s per repair, three repairs). It
+    is now the base sum plus the rows the probe moved, which are the rows of one
+    column: constant here, while the multiplier rows grow with ``k``."""
+    m, opt, x, lam = _curved_blocks(k)
+    log: list = []
+    token = S._FREE_REPAIR_SUPPORT_ROWS.set(log)
+    try:
+        bound = S._exact_free_repair_bound(*_repair_inputs(m, x, lam), _probe_for(m))
+    finally:
+        S._FREE_REPAIR_SUPPORT_ROWS.reset(token)
+    assert np.isfinite(bound)
+    assert opt - 1e-9 * (1 + abs(opt)) <= bound <= opt + 1e-12 * (1 + abs(opt)), (bound, opt)
+    assert len(log) >= k, log  # the probe fired: at least one support per block
+    assert all(n_rows == 2 * k for _, n_rows in log), log
+    assert max(moved for moved, _ in log) <= 2, log
+
+
+def test_free_repair_declines_past_the_solve_deadline():
+    """Past the solve's (role-1) deadline the repair returns ``-inf`` (no repair,
+    the caller keeps its bound); with time left it certifies as before."""
+    m, opt, x, lam = _curved_blocks(2)
+    args = (*_repair_inputs(m, x, lam), _probe_for(m))
+    token = S._ROLE1_DEADLINE.set(time.perf_counter() + 3600.0)
+    try:
+        assert np.isfinite(S._exact_free_repair_bound(*args))
+    finally:
+        S._ROLE1_DEADLINE.reset(token)
+    token = S._ROLE1_DEADLINE.set(time.perf_counter() - 1.0)
+    try:
+        assert S._exact_free_repair_bound(*args) == -np.inf
+    finally:
+        S._ROLE1_DEADLINE.reset(token)
+
+
+def _cone_candidate_model():
+    """Two rows that are cone candidates (``x^2 + y^2 <= t^2``-shaped quadratics)
+    and one that is not, so the pre-gate tests every row."""
+    m = dm.Model("pregate2462")
+    x = m.continuous("x", lb=-1, ub=1)
+    y = m.continuous("y", lb=-1, ub=1)
+    z = m.continuous("z", lb=-1, ub=1)
+    m.subject_to(x**2 + y**2 <= 1)
+    m.subject_to(x * y + z**2 <= 0.5)
+    m.subject_to(dm.exp(x) + y <= 3)
+    m.minimize(x + y + z)
+    return m
+
+
+def test_cone_pre_gate_polls_the_pass_deadline(monkeypatch):
+    """johnall: the generic cone pre-gate ran every row's candidate test (about 1 s
+    each over the distribution budget, 192 rows) before the scan's per-row deadline
+    check. It now polls the pass deadline before each row and gives up (``None``,
+    "no generic detection") once it fires."""
+    from discopt._relax import quadratic_cone as qc
+    from discopt._relax import soc_rewrite as sr
+
+    m = _cone_candidate_model()
+    calls: list = []
+    real = qc.cone_candidate
+    monkeypatch.setattr(qc, "cone_candidate", lambda c, mm: calls.append(c) or real(c, mm))
+
+    baseline = sr._generic_can_make_model_convex(m, qc)
+    n_baseline = len(calls)
+    assert n_baseline > 0  # the probe fired
+    calls.clear()
+    assert sr._generic_can_make_model_convex(m, qc, lambda: False) == baseline
+    assert len(calls) == n_baseline
+    calls.clear()
+    assert sr._generic_can_make_model_convex(m, qc, lambda: True) is None
+    assert calls == []
+
+
+def _rows_model(n: int):
+    m = dm.Model("canon2462")
+    x = m.continuous("x", shape=(n,), lb=0, ub=1)
+    for i in range(n):
+        m.subject_to(x[i] + 2 * x[(i + 1) % n] <= 1)
+    m.minimize(dm.sum(x))
+    return m
+
+
+def test_canonicalization_stops_between_rows_past_its_deadline():
+    """telecomsp_nor_sun spent 50 s in ``validate``'s exact like-term collection
+    (21,270 rows), before ``time_limit`` reached anything. ``canonicalize_model``
+    polls a deadline between rows (never before the first)."""
+    from discopt.modeling._exact_polynomial import CanonicalizationExpired, canonicalize_model
+
+    m = _rows_model(5)
+    canonicalize_model(m, deadline=time.perf_counter() + 3600.0)
+    with pytest.raises(CanonicalizationExpired, match="before row 1 of 5"):
+        canonicalize_model(_rows_model(5), deadline=time.perf_counter() - 1.0)
+    canonicalize_model(_rows_model(1), deadline=time.perf_counter() - 1.0)  # one row: no poll
+
+
+def test_solve_returns_time_limit_when_canonicalization_expires(monkeypatch):
+    """``Model.solve`` charges the collection to ``time_limit``: when it expires the
+    solve returns ``time_limit`` with no search, instead of solving rows it has not
+    collected. A streaming solve and an invalid ``time_limit`` get no deadline."""
+    from discopt.modeling import core
+
+    assert core._validate_deadline(10.0, 5, stream=True) is None
+    assert core._validate_deadline(10.0, float("inf"), stream=False) is None
+    assert core._validate_deadline(10.0, -1.0, stream=False) is None
+    assert core._validate_deadline(10.0, 5, stream=False) == 15.0
+
+    monkeypatch.setattr(core, "_validate_deadline", lambda t0, tl, st: time.perf_counter() - 1.0)
+    res = _rows_model(5).solve(time_limit=30)
+    assert res.status == "time_limit"
+    assert res.node_count == 0
+    assert res.objective is None and res.bound is None

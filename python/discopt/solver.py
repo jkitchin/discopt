@@ -29289,7 +29289,36 @@ def _fraction_floor(q) -> float:
     return f
 
 
-def _exact_free_repair_bound(
+class _FreeRepairExpired(Exception):
+    """The solve's deadline passed during :func:`_exact_free_repair_bound` (#2462)."""
+
+
+def _free_repair_check_deadline() -> None:
+    """Raise :class:`_FreeRepairExpired` once the solve's (role-1) deadline has passed."""
+    d = _role1_deadline()
+    if d is not None and time.perf_counter() >= d:
+        raise _FreeRepairExpired
+
+
+def _exact_free_repair_bound(*args, **kwargs) -> float:
+    """:func:`_exact_free_repair_bound_body`, declined past the solve's deadline (#2462).
+
+    The repair runs after the search, inside the certificate, and its exact work
+    grows with the free columns (emfl100_3_3: 27 s per call, three calls, after a
+    30 s limit). Past the solve's role-1 deadline it is abandoned and returns
+    ``-inf``, which is sound: the caller takes the max with the bound it had, so
+    the certificate is only weaker. Polled once per curvature support, before
+    each exact solve, and every 256 columns of the exact evaluation.
+    """
+    try:
+        _free_repair_check_deadline()
+        return _exact_free_repair_bound_body(*args, **kwargs)
+    except _FreeRepairExpired:
+        _free_repair_declined("deadline")
+        return float(-np.inf)
+
+
+def _exact_free_repair_bound_body(
     f_s: float,
     c_s: np.ndarray,
     grad_f: np.ndarray,
@@ -29509,10 +29538,24 @@ def _exact_free_repair_bound(
             _register(r, coefs)
 
     supports: list[dict] = []  # per support: j, h, s_k, value, magnitudes
+    _lam_abs = np.abs(lam_r[lam_nz])
+    _side_abs = np.abs(side[lam_nz])
+    _base_val: list = []
+
+    def _base_value() -> Fraction:
+        """Exact ``sum_r lam_r (c_s[r] - side_r)`` over the multiplier rows."""
+        if not _base_val:
+            q = Fraction(0)
+            for r in lam_nz.tolist():
+                q += lam_fr[r] * (Fraction(float(c_s[r])) - Fraction(float(side[r])))
+            _base_val.append(q)
+        out: Fraction = _base_val[0]
+        return out
 
     def _add_support(j: int, need_sign: int) -> None:
         """Probe ``s + h e_j`` and register its weight as an unknown, if it shows
         curvature in column ``j`` of the needed sign."""
+        _free_repair_check_deadline()
         step = 1e-4 * max(1.0, abs(float(s[j])))
         first = 1.0 if need_sign >= 0 else -1.0  # convex: g_j grows with x_j
         for sgn in (first, -first):
@@ -29553,12 +29596,22 @@ def _exact_free_repair_bound(
             if cj == 0:
                 continue  # no curvature in this column's own direction here
             uid = m + len(supports)
-            val = Fraction(float(f_k))
-            vmag = abs(float(f_k))
-            for r in lam_nz:
-                b = float(side[r])
-                val += lam_fr[int(r)] * (Fraction(float(c_k[r])) - Fraction(b))
-                vmag += abs(float(lam_r[r])) * (abs(float(c_k[r])) + abs(b))
+            # ``f_k + sum_r lam_r (c_k[r] - side_r)`` over the multiplier rows, as
+            # the exact base sum plus ``lam_r (c_k[r] - c_s[r])`` on the rows whose
+            # value moved: equal as rationals, and linear in the rows a probe
+            # changes instead of in every multiplier row per support (#2462:
+            # emfl100_3_3, 2,704 supports x 2,620 rows, 27 s per repair).
+            val = Fraction(float(f_k)) + _base_value()
+            moved = lam_nz[c_k[lam_nz] != c_s[lam_nz]]
+            rows_log = _FREE_REPAIR_SUPPORT_ROWS.get()
+            if rows_log is not None:
+                rows_log.append((int(moved.size), int(lam_nz.size)))
+            for r in moved.tolist():
+                val += lam_fr[r] * (Fraction(float(c_k[r])) - Fraction(float(c_s[r])))
+            # The magnitude is a float sum: add.accumulate is sequential, so this
+            # is the same rounding as the per-row loop it replaces, term by term.
+            terms = _lam_abs * (np.abs(c_k[lam_nz]) + _side_abs)
+            vmag = float(np.add.accumulate(np.concatenate(([abs(float(f_k))], terms)))[-1])
             # T_k(y) = L(s_k) + g_k . (y - s0) + g_k . (s0 - s_k), and s0 - s_k = -h e_j
             val -= (Fraction(sj) - Fraction(float(s[j]))) * (_base(j) + cj)
             kmag = np.abs(gf_k) + np.asarray(abs(jk).T @ np.abs(lam_r), dtype=np.float64).ravel()
@@ -29970,6 +30023,7 @@ def _exact_free_repair_bound(
             supported.add(j)
             _add_support(j, 0)
         logger.debug("#2389 repair: LP with %d supports", len(supports))
+        _free_repair_check_deadline()
         ok, solved = _lp_path(set(unk_coef))
     lp_ok = ok
     if ok:
@@ -29980,6 +30034,7 @@ def _exact_free_repair_bound(
         # short (rank: arki0011's rows span 2,640 of its 2,896 far columns)
         # re-choosing pivots cannot help, so the sign retries are spent on the
         # system with curvature supports instead.
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef), retries=1 if probe is not None else _FREE_REPAIR_RETRIES)
         if not ok:
             vals.clear()
@@ -30006,6 +30061,7 @@ def _exact_free_repair_bound(
         )
         if len(supports) == n_before:
             break
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef))
         if not ok:
             vals.clear()
@@ -30060,7 +30116,9 @@ def _exact_free_repair_bound(
             touched.update(unk_coef[u])
     e_mag_t = 0.0
     flipped: set[int] = set()
-    for j in touched:
+    for k_t, j in enumerate(touched):
+        if k_t % 256 == 0:
+            _free_repair_check_deadline()
         q, _ = _slope(j)
         if j in solved and q != 0:
             raise RuntimeError(f"#2389 repair: solved column {j} kept slope {float(q)}")
@@ -30299,6 +30357,12 @@ _CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
 #: residual gate must not be re-solved until it passes). ``None`` outside one.
 _FREE_REPAIR_FACING: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
     "_FREE_REPAIR_FACING", default=None
+)
+#: Test instrument (#2462): when set to a list, each curvature support appends
+#: ``(rows summed for its value, multiplier rows)``. The value is summed over the
+#: rows the probe moved, not over every multiplier row.
+_FREE_REPAIR_SUPPORT_ROWS: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_FREE_REPAIR_SUPPORT_ROWS", default=None
 )
 
 
