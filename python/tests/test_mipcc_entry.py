@@ -238,6 +238,19 @@ def test_budget_leaves_a_margin():
     assert mipcc.budget(3600.0)[0] >= 3480.0  # a margin, not a large share of the hour
 
 
+def test_budget_leaves_time_for_the_checker_settings_re_solve_2225():
+    """An engine that runs to its budget must still leave the checker-settings
+    re-solve of its answer some time before the exit margin. With a 10 s floor on
+    the margin that window was 0 s at every limit up to 200 s, so on MIPcc27 `dell`
+    at 120 s an answer the official checker rejects (feasible within 1e-5) was
+    written unchecked."""
+    for limit in (40.0, 60.0, 120.0, 200.0, 600.0, 3600.0):
+        engine, hard = mipcc.budget(limit)
+        assert hard - mipcc._EXIT_MARGIN_S - engine >= 5.0, limit
+    # The evaluation's budget is unchanged.
+    assert mipcc.budget(3600.0) == (3480.0, 3540.0)
+
+
 def test_watchdog_stands_down_after_an_in_process_main(tmp_path):
     """A watchdog left behind by an in-process main() killed the pytest worker
     that ran it, mid-way through an unrelated test, when the hard stop came."""
