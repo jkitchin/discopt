@@ -3042,6 +3042,21 @@ def _kernel_root_probe(
     return out
 
 
+def _seed_emit(origin, name, x):
+    """Yield one seed candidate with ``name`` on ``origin`` while the consumer holds it.
+
+    The consumer reads ``origin[-1]`` to record the offer in the heuristic ledger
+    (#2441). A source yielded without it is never recorded as offered, and a point it
+    supplies is reported as ``tree``: #2456 measured the LP pump's seed point on
+    ``supplychainr1_022020`` reported that way, which hid the gate that suppressed it.
+    """
+    if origin is not None:
+        origin.append(name)
+    yield np.asarray(x, dtype=np.float64)
+    if origin is not None:
+        origin.pop()
+
+
 def _native_kernel_seed_candidates(
     model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
 ):
@@ -3300,7 +3315,7 @@ def _native_kernel_seed_candidates(
                     cand = None
                 if cand is not None and cand[0] is not None:
                     _seed_yielded += 1
-                    yield np.asarray(cand[0], dtype=np.float64)
+                    yield from _seed_emit(origin, "subnlp", cand[0])
         elif time.perf_counter() < deadline:
             # Too many free integers to enumerate. The legacy fallback is a single
             # nearest-rounding sub-NLP — and on a disjunctive (GDP) model that is
@@ -3334,7 +3349,7 @@ def _native_kernel_seed_candidates(
                         deadline=_gdp_config_deadline(deadline, time.perf_counter()),
                     ):
                         _cf_n += 1
-                        yield np.asarray(_cf_x, dtype=np.float64)
+                        yield from _seed_emit(origin, "one_hot_config", _cf_x)
                 except Exception:
                     _warn_gdp_config_raised("native seed")
                 finally:
@@ -3355,7 +3370,7 @@ def _native_kernel_seed_candidates(
                     logger.debug("native seed subnlp raised: %s", exc)
                     cand = None
                 if cand is not None and cand[0] is not None:
-                    yield np.asarray(cand[0], dtype=np.float64)
+                    yield from _seed_emit(origin, "subnlp", cand[0])
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
 
@@ -3400,7 +3415,7 @@ def _native_kernel_seed_candidates(
         )
         if _px is not None:
             _seed_yielded += 1
-            yield _px
+            yield from _seed_emit(origin, "lp_feasibility_pump", _px)
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
     # #1871: the enumeration repairs only the continuous variables around each
@@ -3429,7 +3444,7 @@ def _native_kernel_seed_candidates(
         )
         if ils is not None and ils[0] is not None:
             KERNEL_SEED_ILS_STATS["found"] += 1
-            yield np.asarray(ils[0], dtype=np.float64)
+            yield from _seed_emit(origin, "integer_local_search", ils[0])
 
     if not int_pos and time.perf_counter() < deadline:
         try:
@@ -3444,7 +3459,7 @@ def _native_kernel_seed_candidates(
                 stop_when=stop_when,
             )
             if cand is not None and cand[0] is not None:
-                yield np.asarray(cand[0], dtype=np.float64)
+                yield from _seed_emit(origin, "continuous_multistart", cand[0])
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
 

@@ -476,3 +476,35 @@ def test_the_pumps_points_do_not_close_the_seeds_fallback_gates(monkeypatch):
     assert pump_yields == [1], "the pump never ran: the probe measured nothing"
     assert any(np.array_equal(c[:n], np.zeros(n)) for c in cands)
     assert lp_pump_calls == [1]
+
+
+@pytest.mark.parametrize("n_bin", [0, 4, 12])
+def test_every_seed_candidate_carries_its_source(n_bin):
+    # #2456: the consumer records an offer only for a candidate whose source is on
+    # ``origin``. The LP pump's seed point had none, so supplychainr1_022020's
+    # incumbent read as "tree" and hid the gate that suppressed the LP pump. 0, 4
+    # and 12 integers reach the continuous multistart, the enumeration, and the
+    # path past the enumeration cap (GDP config, rounding sub-NLP, LP pump, ILS).
+    import discopt.solver as S
+    from discopt._relax.primal_heuristics import _get_variable_bounds
+
+    m = dm.Model("origin")
+    y = [m.binary(f"y{i}") for i in range(n_bin)]
+    x = [m.continuous(f"x{i}", lb=0, ub=2) for i in range(max(n_bin, 2))]
+    if n_bin:
+        m.subject_to(sum(y) == n_bin // 2)
+        for i in range(n_bin):
+            m.subject_to(x[i] <= 2 * y[i])
+    m.subject_to(sum(xi * xi for xi in x) >= 1.5 * len(x))
+    m.minimize(sum(x) + sum(dm.exp(xi) * 0.01 for xi in x))
+    lb, ub = _get_variable_bounds(m)
+    origin: list = []
+    seen = []
+    gen = S._native_kernel_seed_candidates(
+        m, lb, ub, lb.shape[0], time.perf_counter() + 20.0, origin=origin
+    )
+    for _c in gen:
+        seen.append(origin[-1] if origin else None)
+    assert seen, "no seed candidate: the probe measured nothing"
+    assert None not in seen, seen
+    assert origin == []
