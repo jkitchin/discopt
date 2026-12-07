@@ -4,7 +4,7 @@
 Instruments the single shared POUNCE NLP entry point
 (``discopt.solvers.nlp_pounce.solve_nlp``) and buckets every NLP solve by the
 nearest identifying caller frame on the Python stack (root multistart,
-feasibility_pump, diving, rins, rens, subnlp, local_branching, per-node
+round_and_fix, nonconvex_pump, diving, rins, rens, subnlp, local_branching, per-node
 incumbent NLP, OBBT probe, ...).  For each bucket it records #solves and total
 wall.  It also wraps the primal-heuristic / multistart *entry* functions to
 measure the per-source **incumbent-improvement hit rate**: how often a call from
@@ -35,7 +35,8 @@ import numpy as np
 # Ordered by specificity; the *nearest* (deepest) match on the stack wins so a
 # subnlp launched from inside rens is charged to subnlp/rens correctly.
 HEURISTIC_SOURCES = [
-    "feasibility_pump",
+    "round_and_fix",
+    "nonconvex_pump",
     "subnlp",
     "diving",
     "fractional_diving",
@@ -189,7 +190,7 @@ def install(tracker: VolumeTracker, sense_min: bool = True):
         return wrapper
 
     for name in [
-        "feasibility_pump",
+        "round_and_fix",
         "subnlp",
         "diving",
         "fractional_diving",

@@ -588,7 +588,7 @@ def _assert_bad_point_rejected(model, out, bad, repair):
 class TestFeasibilityPumpEdges:
     def test_backend_failure_then_deadline_stops(self):
         m = _pump_model()
-        out = ph.feasibility_pump(
+        out = ph.round_and_fix(
             m,
             np.array([0.4, 0.3]),
             backend=_raising_backend,
@@ -601,7 +601,7 @@ class TestFeasibilityPumpEdges:
         monkeypatch.setenv("DISCOPT_PUMP_REPAIR", repair)
         m = _pump_model()
         bad = np.array([np.nan, np.nan])
-        out = ph.feasibility_pump(m, np.array([0.4, 0.3]), max_rounds=1, backend=_mk_backend(bad))
+        out = ph.round_and_fix(m, np.array([0.4, 0.3]), max_rounds=1, backend=_mk_backend(bad))
         _assert_bad_point_rejected(m, out, bad, repair)
 
     @pytest.mark.parametrize("repair", ["0", "1"])
@@ -609,13 +609,13 @@ class TestFeasibilityPumpEdges:
         monkeypatch.setenv("DISCOPT_PUMP_REPAIR", repair)
         m = _pump_model()
         bad = np.array([0.0, 0.0])
-        out = ph.feasibility_pump(m, np.array([0.4, 0.3]), max_rounds=1, backend=_mk_backend(bad))
+        out = ph.round_and_fix(m, np.array([0.4, 0.3]), max_rounds=1, backend=_mk_backend(bad))
         _assert_bad_point_rejected(m, out, bad, repair)
 
     def test_bounds_restored_after_pump(self):
         m = _pump_model()
         lb0, ub0 = ph._get_variable_bounds(m)
-        ph.feasibility_pump(m, np.array([0.4, 0.3]), max_rounds=1, backend=_raising_backend)
+        ph.round_and_fix(m, np.array([0.4, 0.3]), max_rounds=1, backend=_raising_backend)
         lb1, ub1 = ph._get_variable_bounds(m)
         np.testing.assert_allclose(lb0, lb1)
         np.testing.assert_allclose(ub0, ub1)
@@ -625,7 +625,7 @@ class TestFeasibilityPumpEdges:
 class TestFeasibilityPumpReal:
     def test_pump_returns_feasible_integer_point(self):
         m = _pump_model()
-        out = ph.feasibility_pump(m, np.array([0.4, 0.3]))
+        out = ph.round_and_fix(m, np.array([0.4, 0.3]))
         assert out is not None
         _assert_feasible(m, out)
         assert ph._is_integer_feasible(out, ph._get_integer_mask(m))

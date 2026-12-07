@@ -58,8 +58,10 @@ __all__ = [
     "fractional_diving",
     "integer_local_search",
     "local_branching",
+    "nonconvex_pump",
     "objective_diving",
     "rins",
+    "round_and_fix",
     "subnlp",
     "trivial_points",
 ]
@@ -505,7 +507,7 @@ def local_branching(
     return run.finish(_point(out), "no improving point in the neighbourhood")
 
 
-def feasibility_pump(
+def round_and_fix(
     model,
     *,
     start=None,
@@ -515,17 +517,18 @@ def feasibility_pump(
     seed: int = 0,
     **options,
 ) -> HeuristicResult:
-    """The current round-and-fix pump from ``start`` (``max_rounds`` in options).
+    """Round, fix and re-solve from ``start`` (``max_rounds`` in options).
 
-    Wraps :func:`discopt._relax.primal_heuristics.feasibility_pump`, which rounds
-    the integers, fixes them, re-solves the NLP and repeats. It is not yet the
-    D'Ambrosio et al. nonconvex pump; #2441 item 3 renames it to round-and-fix.
+    Wraps :func:`discopt._relax.primal_heuristics.round_and_fix`, which rounds
+    the integers, fixes them, re-solves the NLP and perturbs and repeats on
+    failure. Named ``feasibility_pump`` until #2441 item 3; the projection pump of
+    D'Ambrosio et al. (2010) is :func:`nonconvex_pump`.
     """
-    run = _Run(model, "feasibility_pump", start, time_limit, deterministic, options)
+    run = _Run(model, "round_and_fix", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
 
     pump_stats: dict = {}
-    out = ph.feasibility_pump(
+    out = ph.round_and_fix(
         model,
         run.x0(),
         backend=run.backend,
@@ -536,6 +539,19 @@ def feasibility_pump(
     )
     run.stats.update(pump_stats)
     return run.finish(_point(out))
+
+
+def feasibility_pump(model, **kwargs) -> HeuristicResult:
+    """Deprecated alias of :func:`round_and_fix` (renamed by #2441 item 3)."""
+    import warnings
+
+    warnings.warn(
+        "discopt.heuristics.feasibility_pump is deprecated; use round_and_fix "
+        "(or nonconvex_pump for the D'Ambrosio et al. projection pump)",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return round_and_fix(model, **kwargs)
 
 
 def integer_local_search(
@@ -898,19 +914,89 @@ def undercover(
         run.close()
 
 
+def nonconvex_pump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The nonconvex feasibility pump of D'Ambrosio et al. (2010).
+
+    Alternates a MILP projection (L1-nearest point of the McCormick relaxation with
+    the integers integral, visited binary assignments cut off by no-good cuts, on
+    discopt's Rust MILP engine) with an NLP projection (L2-nearest point of the
+    model's rows to that MILP point, integers relaxed, on the NLP backend). Each
+    MILP point's integers are fixed and the continuous columns solved
+    (fix-and-solve); the pump stops at the first verified point, at an integral NLP
+    point, when no binary assignment is left, or after ``max_iterations`` (default
+    :data:`discopt._relax.nonconvex_pump.MAX_ITERATIONS`). ``start`` is the first
+    NLP point (default the NLP relaxation's); ``seed`` drives the perturbation of
+    general integers on a cycle. ``incumbent`` is unused.
+
+    ``stats``: ``iterations``, ``milp_solves``, ``nlp_projections``, ``subnlps``,
+    ``no_good_cuts``, ``cycles``, ``perturbations``, ``restarts``, ``stop`` and
+    ``trace`` (per iteration: the L1 distance of the MILP point to the NLP point,
+    the L2 distance back, and the event that restarted the pump, if any).
+    """
+    run = _Run(model, "nonconvex_pump", start, time_limit, deterministic, options)
+    from discopt._relax.nonconvex_pump import MAX_ITERATIONS, PumpStats
+    from discopt._relax.nonconvex_pump import nonconvex_pump as _pump
+
+    max_iterations = int(run.options.pop("max_iterations", MAX_ITERATIONS))
+    if run.options:
+        run.close()
+        raise TypeError(f"nonconvex_pump: unknown options {sorted(run.options)}")
+    st = PumpStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    x = None
+    try:
+        for cand in _pump(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            x_start=run.x0(),
+            max_iterations=max_iterations,
+            seed=seed,
+            stats=st,
+        ):
+            x = cand
+    finally:
+        run.stats.update(
+            iterations=st.iterations,
+            milp_solves=st.milp_solves,
+            nlp_projections=st.nlp_projections,
+            subnlps=st.subnlps,
+            no_good_cuts=st.no_good_cuts,
+            cycles=st.cycles,
+            perturbations=st.perturbations,
+            restarts=st.restarts,
+            stop=st.stop,
+            trace=list(st.trace),
+        )
+    if not st.built and x is None:
+        return run.declined(st.stop or "the relaxation could not be built")
+    return run.finish(x, f"no point ({st.stop})")
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
     "objective_diving": objective_diving,
     "rins": rins,
     "local_branching": local_branching,
-    "feasibility_pump": feasibility_pump,
+    "round_and_fix": round_and_fix,
     "integer_local_search": integer_local_search,
     "continuous_multistart": continuous_multistart,
     "feasibility_jump": feasibility_jump,
     "trivial_points": trivial_points,
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
+    "nonconvex_pump": nonconvex_pump,
 }
 
 

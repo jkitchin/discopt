@@ -24,7 +24,9 @@ You are an expert on primal heuristics for MINLP and MIP — algorithms that fin
 ### What's implemented
 - `python/discopt/_relax/primal_heuristics.py`:
   - `MultiStartNLP` — main multi-start NLP heuristic; integrates with B&B.
-  - `feasibility_pump` — standalone feasibility pump (typically invoked when the root NLP solution is far from integer-feasible).
+  - `round_and_fix` — round the NLP point's integers, fix them, re-solve the NLP (named `feasibility_pump` before #2441 item 3; that name is a deprecated alias — it has no projection, so it is not a pump).
+- `python/discopt/_relax/nonconvex_pump.py`: `nonconvex_pump` — the nonconvex feasibility pump of D'Ambrosio et al. (2010): alternating NLP and McCormick-MILP L1 projections with no-good cuts, run inside every solve after Undercover (`heuristics={"nonconvex_pump": "off"}` opts out).
+- `python/discopt/heuristics.py`: the public entry points `discopt.heuristics.round_and_fix(model, ...)` and `discopt.heuristics.nonconvex_pump(model, ...)`, each returning a verified `HeuristicResult`.
   - `_generate_starts`, `_is_integer_feasible`, `_is_nlp_feasible` — helpers.
 - `python/discopt/solver.py`:
   - `_solve_root_node_multistart`, `_solve_root_node_multistart_ipm`, `_solve_node_multistart_ipm` — multi-start at root and interior nodes.
@@ -37,19 +39,16 @@ You are an expert on primal heuristics for MINLP and MIP — algorithms that fin
 
 ### API surface
 ```python
-from discopt._relax.primal_heuristics import MultiStartNLP, feasibility_pump
+import discopt.heuristics as dh
+from discopt._relax.primal_heuristics import MultiStartNLP
 
 # Multi-start at root
 ms = MultiStartNLP(model, n_starts=10, seed=0)
 best_result = ms.solve(time_limit=60)
 
-# Feasibility pump
-fp_result = feasibility_pump(
-    model,
-    max_iterations=100,
-    perturbation_probability=0.2,
-    seed=0,
-)
+# Nonconvex feasibility pump / round-and-fix, standalone (verified results)
+pump = dh.nonconvex_pump(model, time_limit=10)
+raf = dh.round_and_fix(model, time_limit=10)
 
 # Multi-start integrated with B&B: Model.solve automatically invokes
 # _solve_root_node_multistart when no incumbent is available.
@@ -83,9 +82,9 @@ result = m.solve(time_limit=60)  # multi-start happens transparently
 ## Common Questions You Handle
 
 - **"discopt returned `status='infeasible'` but the problem is clearly feasible."** Almost certainly the NLP subproblem failed at the root — not a proof of infeasibility. Try: (a) better `initial_solution`, (b) tighten variable bounds, (c) switch `nlp_solver="ipopt"`, (d) enable multi-start explicitly (it's on by default but sometimes 2 starts aren't enough — future API may expose `n_starts`).
-- **"I need a feasible solution fast, don't care about optimality."** Set a short `time_limit` + warm-start with any `initial_solution` you can construct. Consider routing to `feasibility_pump` directly.
+- **"I need a feasible solution fast, don't care about optimality."** Set a short `time_limit` + warm-start with any `initial_solution` you can construct. Consider running `discopt.heuristics.nonconvex_pump` directly.
 - **"Can I add a RINS-style heuristic?"** Currently requires user code. The pattern: when you get an incumbent, fix all variables where |incumbent - LP_relaxation| < tolerance, set `initial_solution` and tight bounds, re-solve as a sub-MIP. Use `incumbent_callback`.
-- **"Feasibility pump didn't find a feasible point."** Classical FP struggles with highly nonlinear problems — it was designed for MIP, not MINLP. For MINLPs with nonconvex continuous relaxations, multi-start is a better first bet.
+- **"Feasibility pump didn't find a feasible point."** The classical (MILP) pump was designed for MIP. `nonconvex_pump` projects onto the nonconvex NLP and a McCormick MILP, so it handles MINLP, but a local NLP projection can still stall; it is heuristic, with no completeness guarantee. Multi-start and Undercover are complementary first bets.
 - **"Should I use multi-start at every node or only the root?"** Root multi-start is nearly free (one time) and very valuable. Per-node multi-start is IPM-batched in discopt (cheap on GPU) but adds ~10-30% overhead; worthwhile on nonconvex MINLPs with many local minima.
 - **"Can I plug in my own primal heuristic?"** Use `incumbent_callback(result)` (called when a candidate incumbent is found; return None) or `node_callback(node_state)` (called per B&B node; can return a candidate solution dict).
 

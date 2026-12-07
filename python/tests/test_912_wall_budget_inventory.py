@@ -937,6 +937,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_now() + float(time_budget)",
         "contract",
     ),
+    # #2441 item 3: the nonconvex pump's in-solve entry stops at the caller's slice
+    # (``_fp_budget`` in the native seed, ``_role2_budget``-wrapped at its origin;
+    # under ``deterministic`` that is the root's remaining time, not ``None``, and
+    # the work is bounded by counts: ``MAX_ITERATIONS`` and the projection node cap).
+    (
+        "_relax/nonconvex_pump.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
     (
         "_relax/root_reduce.py",
         "obbt_deadline = None if obbt_budget is None else time.perf_counter() + obbt_budget",

@@ -402,9 +402,19 @@ def publishes_heuristic_stats(solve: _F) -> _F:
                 _st.reset_current(ambient_token)
         if _rust.milp_driver_top_level_solves() > driver_before:
             req.applied.update(req.modes)  # the Rust driver read both switches
+        milp_deltas = {}
         for name, after in _rust.milp_pre_root_heuristic_totals().items():
             delta = {k: after[k] - milp_before[name][k] for k in after}
             if delta["calls"]:
+                milp_deltas[name] = delta
+        # Whether this solve's own ledger saw anything, judged BEFORE the Rust MILP
+        # engine's totals are added to it: those totals also cover any nested solve,
+        # so counting them first made a nested solve's record look like this one's
+        # and discarded it (#2441 item 3: the native kernel's seed heuristics on a
+        # recentred twin -- pump, undercover -- vanished from ``solver_stats``).
+        own_record = bool(led.per) or led._last_accept is not None
+        if own_record:
+            for name, delta in milp_deltas.items():
                 led.record_counts(name, **delta)
         stats: Any = getattr(result, "solver_stats", False)
         if stats is False:
@@ -429,12 +439,27 @@ def publishes_heuristic_stats(solve: _F) -> _F:
                 UserWarning,
                 stacklevel=2,
             )
-        if stats and "heuristics" in stats and not led.per and led._last_accept is None:
+        if stats and "heuristics" in stats and not own_record:
             # The route solved a twin through a nested ``Model.solve`` (the #1537
-            # recentring) whose own ledger saw the heuristics; keep its record.
+            # recentring) whose own ledger saw the heuristics; keep its record, and
+            # add only the MILP-engine work the nested solve did not count itself.
+            inner = stats["heuristics"]
+            for name, delta in milp_deltas.items():
+                row = inner.get(name)
+                if not isinstance(row, dict):
+                    inner[name] = dict(delta)
+                    continue
+                for k, v in delta.items():
+                    extra = v - row.get(k, 0)
+                    if extra > 0:
+                        row[k] = row.get(k, 0) + extra
             if not_applied:
                 stats["heuristics"]["switches_not_applied"] = not_applied
             return result
+        if not own_record:
+            # No nested record to keep: the totals are this solve's own.
+            for name, delta in milp_deltas.items():
+                led.record_counts(name, **delta)
         published = led.as_stats(final)
         if not_applied:
             published["switches_not_applied"] = not_applied

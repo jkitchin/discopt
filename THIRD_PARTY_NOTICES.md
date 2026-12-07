@@ -112,6 +112,12 @@ implements: a covering MIP picks the variables to fix, then the sub-MIP left is 
 written from the paper, not translated from SCIP's source; its module docstring lists how it
 differs from SCIP's heuristic.
 
+`python/discopt/_relax/nonconvex_pump.py` implements the published nonconvex feasibility
+pump (D'Ambrosio, Frangioni, Liberti and Lodi, SEA 2010, LNCS 6049, pp. 350-360) from the
+paper's description; its perturbation on a cycle is the flip rule of the MIP pump
+(Fischetti, Glover and Lodi, Math. Program. 104, 2005). No source code was consulted or
+translated; its module docstring lists how it differs from the paper.
+
 ```
 
                                  Apache License
