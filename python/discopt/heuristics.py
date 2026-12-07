@@ -52,6 +52,7 @@ __all__ = [
     "HeuristicResult",
     "SOLVE_KEYS",
     "available",
+    "consensus_multistart",
     "continuous_multistart",
     "feasibility_jump",
     "feasibility_pump",
@@ -1089,6 +1090,120 @@ def nlp_diving(
         run.close()
 
 
+def consensus_multistart(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Constraint-consensus multistart, ported from SCIP's ``heur_multistart.c``
+    (#2441 item 6).
+
+    Samples ``n_rnd_points`` (100) points in the box (FBBT-tightened first; columns
+    with an infinite bound sampled within ``max_bound_size``), moves each toward
+    feasibility with constraint-consensus steps (Chinneck 2004: every violated row
+    proposes the Newton step onto its linearisation, the proposals are averaged),
+    keeps the points whose remaining violation is not far below the geometric mean,
+    clusters them greedily (relative distance ``max_rel_dist``, at most
+    ``max_n_cluster`` clusters) and solves one sub-NLP from each cluster's mean.
+    Every point goes through the shared verification gate; the best verified one is
+    returned. Like SCIP (``only_nlps``) it declines a model with integer variables
+    unless ``only_nlps=False``. ``incumbent`` enables SCIP's sampling filter (keep a
+    point only when its objective is within 0.95 of the incumbent's); ``start`` is
+    unused; ``seed`` offsets SCIP's random seed 131.
+
+    Options (SCIP's names): ``n_rnd_points``, ``max_bound_size``, ``max_iter``,
+    ``min_impr_fac``, ``min_impr_iter``, ``max_rel_dist``, ``grad_limit``,
+    ``max_n_cluster``, ``only_nlps``, and ``propagate``. ``stats``: ``sampled``,
+    ``draws``, ``improved``, ``consensus_steps``, ``grad_cost``,
+    ``feasible_before_consensus``, ``feasible_after_consensus``, ``useful``,
+    ``clusters``, ``cluster_sizes``, ``nlp_solves``, ``candidates`` and ``stop``.
+    """
+    run = _Run(model, "consensus_multistart", start, time_limit, deterministic, options, False)
+    from discopt._relax.consensus_multistart import RANDSEED, MultistartStats
+    from discopt._relax.consensus_multistart import consensus_multistart as _cms
+
+    known = (
+        "n_rnd_points",
+        "max_bound_size",
+        "max_iter",
+        "min_impr_fac",
+        "min_impr_iter",
+        "max_rel_dist",
+        "grad_limit",
+        "max_n_cluster",
+        "only_nlps",
+        "propagate",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"consensus_multistart: unknown options {sorted(run.options)}")
+    if kw.get("only_nlps", True) and _int_mask(model).any():
+        return run.declined("consensus_multistart is for models without integer variables")
+    inc_obj = None
+    if incumbent is not None:
+        inc_obj = float(run.evaluator.evaluate_objective(_to_flat(model, incumbent, "incumbent")))
+    st = MultistartStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _cms(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            incumbent_obj=inc_obj,
+            seed=RANDSEED + int(seed),
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            sampled=st.sampled,
+            draws=st.draws,
+            improved=st.improved,
+            consensus_steps=st.consensus_steps,
+            grad_cost=st.grad_cost,
+            feasible_before_consensus=sum(1 for f in st.minfeas_before if f >= -1e-6),
+            feasible_after_consensus=st.feasible_after_consensus,
+            useful=st.useful,
+            clusters=st.clusters,
+            cluster_sizes=list(st.cluster_sizes),
+            nlp_solves=st.nlp_solves,
+            candidates=len(cands),
+            stop=st.stop,
+        )
+    maximize = _maximize(model)
+    try:
+        best = None
+        for cand in cands:
+            res = _finish(model, "consensus_multistart", cand, run.t0, run.stats, run.deadline)
+            if res.status == "found" and (
+                best is None
+                or (res.objective > best.objective if maximize else res.objective < best.objective)
+            ):
+                best = res
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "consensus_multistart",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -1104,6 +1219,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "nlp_diving": nlp_diving,
+    "consensus_multistart": consensus_multistart,
 }
 
 
