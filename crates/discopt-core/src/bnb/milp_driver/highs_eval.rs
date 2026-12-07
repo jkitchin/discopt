@@ -98,6 +98,14 @@ pub(super) struct HighsEval {
     pub avg_solve_iters: f64,
     pub num_solved: u64,
     pub heur_iters: i64,
+    /// The strong-branching budget's view of the solve outside this search (#2454),
+    /// set by [`super::highs_env::run`]: `mipdata_->numRestarts`, and the LP and
+    /// strong-branching iterations that `getTotalLpIterations` /
+    /// `getStrongBranchingLpIterations` add from `mipdata_` (the root's, and every
+    /// earlier run's of a restarted solve). `None`: the legacy budget over this
+    /// search's own iterations, without HiGHS 1.16.1's quartering
+    /// (`DISCOPT_HIGHS_SB_BUDGET=0`).
+    pub sb_budget: Option<SbBudgetBase>,
     /// The root LP solution (`getRootLpSol`), set by the search after the root.
     pub root_sol: Vec<f64>,
     /// `subrootsol`: the LP solution at the subtree root (cleared at `installNode`).
@@ -118,6 +126,17 @@ pub(super) struct HighsEval {
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
     pub ray: Option<Vec<f64>>,
+}
+
+/// See [`HighsEval::sb_budget`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SbBudgetBase {
+    /// `mipdata_->numRestarts` when this search started.
+    pub num_restarts: u32,
+    /// LP iterations outside this search's own count, heuristics' excluded.
+    pub lp_iters: i64,
+    /// The strong-branching share of `lp_iters`.
+    pub sb_iters: i64,
 }
 
 impl HighsEval {
@@ -160,6 +179,7 @@ impl HighsEval {
             avg_solve_iters: 0.0,
             num_solved: 0,
             heur_iters: 0,
+            sb_budget: None,
             root_sol: Vec::new(),
             subrootsol: Vec::new(),
             reliable_at_node: std::collections::HashMap::new(),

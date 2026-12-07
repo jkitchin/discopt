@@ -436,8 +436,19 @@ impl HighsEval {
             }
             let mut sbmaxiters = 0i64;
             if minrel > 0 {
-                let sbiters = self.sb_iters;
-                sbmaxiters = 100_000 + ((self.lp_iters - self.heur_iters - self.sb_iters) >> 1);
+                // HiGHS 1.16.1 `HighsSearch::branch` (#2454): the counts are the
+                // solve's (`getStrongBranchingLpIterations` and `getTotalLpIterations`
+                // add `mipdata_`'s, which hold the root's and every earlier restart
+                // run's), and the budget is quartered while `numRestarts <= 2`.
+                let (base_lp, base_sb, quarter) = match self.sb_budget {
+                    Some(b) => (b.lp_iters, b.sb_iters, b.num_restarts <= 2),
+                    None => (0, 0, false),
+                };
+                let sbiters = base_sb + self.sb_iters;
+                sbmaxiters = 100_000 + ((base_lp + self.lp_iters - self.heur_iters - sbiters) >> 1);
+                if quarter {
+                    sbmaxiters >>= 2;
+                }
                 if sbiters > sbmaxiters {
                     pc.set_min_reliable(0);
                 } else if sbiters > (sbmaxiters >> 1) {
@@ -822,7 +833,9 @@ impl HighsEval {
         let parent_dual = self.last_dual.clone();
         let parent_basis_d = self.basis_d.clone();
         loop {
-            let must_stop = self.sb_iters >= max_sb_iters || (bc.check_limits)();
+            // `getStrongBranchingLpIterations() >= maxSbIters`: the solve's count (#2454).
+            let sb_base = self.sb_budget.map_or(0, |b| b.sb_iters);
+            let must_stop = sb_base + self.sb_iters >= max_sb_iters || (bc.check_limits)();
             // `selectBestScore(mustStop)`.
             let mut best: Option<usize> = None;
             let (mut bestscore, mut bestnodes, mut bestnum) = (-1.0f64, -1.0f64, 0i64);

@@ -380,6 +380,10 @@ thread_local! {
     static RESTART_REQ: std::cell::RefCell<Option<RestartRequest>> = const { std::cell::RefCell::new(None) };
     /// `(numRestartsRoot, numRestarts - numRestartsRoot)` of the current top-level solve.
     static RESTARTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// `(total, strong-branching)` LP iterations of the current top-level solve's
+    /// finished runs, heuristics' excluded (`mipdata_->total_lp_iterations` and
+    /// `sb_lp_iterations`, which `performRestart` does not reset; #2454).
+    static RUN_ITERS: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) };
     /// `mipsolver.pscostinit` for the next top-level search: the snapshot and, once
     /// the driver's presolve ran, the map from that search's structurals to the
     /// snapshot's columns (`postSolveStack.getOrigColIndex`; `None` = identity).
@@ -436,6 +440,53 @@ pub(super) fn restarts() -> (u32, u32) {
 /// Starts a top-level solve's restart count from zero.
 pub(super) fn reset_restarts() {
     RESTARTS.with(|c| c.set((0, 0)));
+    RUN_ITERS.with(|c| c.set((0, 0)));
+}
+
+/// `DISCOPT_HIGHS_SB_BUDGET` (#2454; default ON, `=0` is the legacy budget): the
+/// strong-branching budget of `HighsSearch::branch` as HiGHS 1.16.1 computes it.
+/// `sbmaxiters = 100000 + (total - heuristic - sb) / 2` over the *solve's* LP
+/// iterations (`getTotalLpIterations` and `getStrongBranchingLpIterations` add
+/// `mipdata_`'s counts, which include the root's and survive `performRestart`), then
+/// quartered while `numRestarts <= 2` (a line 1.16 added; 1.15.1 lacks it). The legacy
+/// budget counted only the current search's own iterations, so every restart started
+/// a fresh 100,000-iteration allowance, and it was never quartered: with
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` restoring HiGHS's strong-branching volume,
+/// neos-911970 spent 109,699 strong-branching iterations in 20 s against HiGHS 1.16.1's
+/// 29,050 for its whole solve, and ended uncertified (MIPLIB-38, Rust engine).
+/// The opt-out is kept so the budget can be A/B'd; read per call, refusing garbage.
+pub(super) fn sb_budget_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_SB_BUDGET") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_SB_BUDGET={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// The strong-branching budget's base for a search starting now (#2454): a top-level
+/// search inside a restarted solve sees the solve's restarts and its earlier runs'
+/// iterations; any other search (the first run, a sub-MIP, which HiGHS solves with a
+/// `mipdata_` of its own) sees none.
+fn sb_budget_base(top_level: bool, iters_before: i64) -> Option<super::highs_eval::SbBudgetBase> {
+    if !sb_budget_enabled() {
+        return None;
+    }
+    let restarted = top_level && !in_sub_mip() && super::in_restarted_search();
+    let ((nr, nt), (lp, sb)) = if restarted {
+        (restarts(), RUN_ITERS.with(|c| c.get()))
+    } else {
+        ((0, 0), (0, 0))
+    };
+    Some(super::highs_eval::SbBudgetBase {
+        num_restarts: nr + nt,
+        lp_iters: lp + iters_before,
+        sb_iters: sb,
+    })
 }
 
 /// Counts one restart (`root`: at the root, else in the tree).
@@ -4486,6 +4537,7 @@ pub(super) fn run<'a>(
         );
     }
     let mut env = HighsEnv::new(ctx, lim, sub_mip, dbg, refcheck::RefCheck::load(ctx))?;
+    env.eval.sb_budget = sb_budget_base(top_level, lim.iters_before);
     if let Some(hs) = hsep.as_deref_mut() {
         hs.begin_search();
     }
@@ -4764,6 +4816,15 @@ pub(super) fn run<'a>(
     }
     #[cfg(test)]
     SB_ITERS.with(|c| c.set(c.get() + env.eval.sb_iters));
+    if top_level && !in_sub_mip() {
+        // `mipdata_`'s totals carry into a restarted run (#2454); zeroed by
+        // [`reset_restarts`] when the next top-level solve starts.
+        let (lp, sb) = (lim.iters_before + env.eval.lp_iters, env.eval.sb_iters);
+        RUN_ITERS.with(|c| {
+            let (a, b) = c.get();
+            c.set((a + lp, b + sb));
+        });
+    }
     Some(Outcome {
         best: env.best.clone(),
         bound,
