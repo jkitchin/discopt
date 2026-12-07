@@ -146,6 +146,9 @@ def test_seed_ils_gives_nous1_a_verified_seed(monkeypatch):
 
 def test_seed_ils_off_leaves_nous1_unseeded(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_SEED_ILS", "0")
+    # #2441 item 2: undercover (default ON) is another seed candidate and finds
+    # nous1's point; this test isolates the ILS, so it is off here too.
+    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     calls = _enumeration_finds_nothing(monkeypatch)
     SV.KERNEL_SEED_ILS_STATS.clear()
     assert _nous1_seed() == (None, None)

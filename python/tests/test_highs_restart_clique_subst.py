@@ -8,12 +8,13 @@ restart triggers count the substituted columns, and each restart hands the
 substitutions to its re-presolve as equations. Default ON since its §5 panel
 (2026-12-07); `=0` opts out.
 
-fiber (MIPLIB 3, `data/milp_search_sepa/fiber.mps.gz`, optimum 405935.18) restarts at
-the root four times with three substitutions in its clique table (about 1.5 s per solve
-on the Rust engine, with `DISCOPT_HIGHS_LURKING_REDCOST=0`; see `_solve`). The test
-checks that the substitutions reached the restarts (CLAUDE.md §6), that OFF hands over
-none, that both arms certify the known optimum, and that garbage in the variable is
-refused.
+`issue-2446` (from HiGHS's `check/instances`, MIT; `data/milp_search_sepa/
+issue-2446.mps.gz`, optimum -785.3552363) restarts at the root once with two
+substitutions in its clique table (about 1.6 s per solve on the Rust engine). fiber
+(MIPLIB 3), the first fixture, lost its substitutions when the lurking bounds and the
+#2448 base's later changes fixed its columns first. The test checks that the
+substitutions reached the restart (CLAUDE.md §6), that OFF hands over none, that both
+arms certify the same optimum, and that garbage in the variable is refused.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ from pathlib import Path
 
 import pytest
 
-INSTANCE = Path(__file__).parent / "data" / "milp_search_sepa" / "fiber.mps.gz"
-OPTIMUM = 405935.18
+INSTANCE = Path(__file__).parent / "data" / "milp_search_sepa" / "issue-2446.mps.gz"
+OPTIMUM = -785.3552363
 
 _SCRIPT = """
 import json, sys
@@ -46,10 +47,6 @@ def _solve(value: str | None):
     env = dict(os.environ, DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
     env.pop("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST", None)
     env.pop("DISCOPT_HIGHS_RESTART", None)
-    # The lurking bounds (`DISCOPT_HIGHS_LURKING_REDCOST`, default ON) fix fiber's root
-    # columns before its clique table substitutes any: with them on, fiber restarts once
-    # with no substitutions. Off here so the test reaches this flag's mechanism.
-    env["DISCOPT_HIGHS_LURKING_REDCOST"] = "0"
     if value is not None:
         env["DISCOPT_HIGHS_RESTART_CLIQUE_SUBST"] = value
     return subprocess.run(

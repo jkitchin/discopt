@@ -226,8 +226,10 @@ def attributed(
 
     Inside a solve whose :class:`~discopt.solver_tuning.SolverTuning` switches
     ``name`` off (``Model.solve(heuristics={name: False})`` or
-    ``DISCOPT_HEUR_<NAME>=0``), the outermost call returns ``declined()`` -- the
-    value the function already returns when it finds nothing -- without running.
+    ``DISCOPT_HEUR_<NAME>=0``, or ``"auto"`` for a heuristic in
+    :data:`~discopt.solver_tuning.DEFAULT_OFF_HEURISTICS`), the outermost call
+    returns ``declined()`` -- the value the function already returns when it finds
+    nothing -- without running.
     Outside a solve (no ledger) the function runs unchanged and nothing is
     recorded, so the standalone :mod:`discopt.heuristics` API is never switched by
     a solve-time setting. ``name`` may be a callable of ``(args, kwargs)``.
@@ -243,7 +245,7 @@ def attributed(
             key = name(args, kwargs) if callable(name) else name
             from discopt.solver_tuning import current as _tuning
 
-            if _tuning().heuristic_mode(key) == "off":
+            if not _tuning().heuristic_runs(key):
                 return declined()
             token = _depth.set(depth + 1)
             try:
@@ -388,8 +390,10 @@ def publishes_heuristic_stats(solve: _F) -> _F:
             outer.applied if outer is not None else set(),
         )
         req_token = _milp_request.set(req)
+        from discopt._relax.primal_heuristics import startpoint_scope
+
         try:
-            with scope() as led:
+            with scope() as led, startpoint_scope():
                 result = solve(self, *args, **kwargs)
         finally:
             _milp_request.reset(req_token)

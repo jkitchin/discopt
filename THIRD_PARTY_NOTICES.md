@@ -100,6 +100,18 @@ method of SCIP's `src/scip/symmetry_orbital.c`, and
 Zuse Institute Berlin (ZIB)). They are derived works with changes, listed in each file's
 header; no SCIP source is shipped. SCIP carries no NOTICE file.
 
+`crates/discopt-core/src/bnb/linear_shift.rs` implements the idea of the repair in
+`proposeFeasibleSolution` (`src/scip/cons_nonlinear.c`, the same release): shift a column that
+enters a violated row linearly. It is an independent implementation written from that
+description, not a translation of the source; its header says what it shares with and how it
+differs from SCIP's.
+
+`python/discopt/_relax/undercover.py` implements the published undercover method (Berthold
+and Gleixner, Math. Program. 144, 2014) that SCIP's `src/scip/heur_undercover.c` also
+implements: a covering MIP picks the variables to fix, then the sub-MIP left is solved. It is
+written from the paper, not translated from SCIP's source; its module docstring lists how it
+differs from SCIP's heuristic.
+
 ```
 
                                  Apache License

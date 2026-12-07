@@ -18543,3 +18543,232 @@ size of the tree over the zero region, and the reference solver closes less of i
 in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
 condition) but is model knowledge, not a solver change.
 
+## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
+
+Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of
+the 20 layout instances, dumped once (`.npz`) and solved through the lazy-master entry
+(`solve_milp_with_lazy_cuts`, the lazy root-cut profile, a no-op separator, the master's
+optimum given), one thread, 3 seeds. HiGHS ran unmodified: `highspy` 1.15.1 and 1.16.0,
+and the 1.15.1 / 1.16.0 CLIs built from source, with its source read for the comparison
+rather than instrumented.
+
+**H1 (nodes to certify, HiGHS vs ours) survives.** On the 13 masters HiGHS 1.16 certifies
+in every seed, ours needs at least 1.76x its nodes (shifted geomean; our uncertified
+runs counted at their node count, so a lower bound on the ratio). Per node ours is about
+2.3x slower, with LP `ftran` plus `solve_hyper` about a third of the samples. HiGHS's own
+version matters on this class: on `fo8_ar3_1` 1.15.1 (the version the port follows)
+needs 6.7k to 10.2k nodes through the CLI against 1.16's 5.2k to 8.5k, with the seeds
+overlapping, so no bisect between the two was attempted.
+
+**Falsified on the way (each against the masters, nodes unchanged or no effect):**
+
+- A machine-scheduling separator: 0 schedule-shaped rows in all 20 masters.
+- 1.16's quartered strong-branching budget (`HighsSearch.cpp:1122`): identical node counts.
+- Generalised rounding in `changeBound` (HiGHS 7d4159655): the probe fired 8,192 times
+  and moved 0 bounds.
+- `DISCOPT_HIGHS_SB_TREE`: it reaches only the batched search.
+- HiGHS's heuristics, restarts and symmetry: off, its node counts on `m7_ar4_1` are
+  unchanged (130 / 252 / 105).
+
+**The defect.** HiGHS's ablation located it: on the `m7_ar4_1` master, HiGHS 1.16 closes
+in 130 / 252 / 105 nodes and with `mip_pscost_minreliable=0` (no strong branching after
+the root) in 536 / 888 / 496, which is where ours sat (lazy entry 1,867 / 1,212 / 853).
+Our counters agreed: 60 strong-branching probes and 970 strong-branching LP iterations in
+1,867 nodes, all within the first ~30 branchings, against HiGHS's 6,684 iterations in
+130 nodes. `HighsSearch::dive` starts with `reliableatnode.clear()` (1.15.1 line 1871);
+the port carried the map (`HighsEval::reliable_at_node`) but nothing cleared it, so a
+column strong-branched once was skipped by strong branching for the rest of the search.
+Fixed by a `SearchEnv::dive_started` hook that clears it at the same point, behind
+`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (default ON, `=0` the legacy path; profile counter
+`HighsMipSearchDiveReliabilityResets`). Regression test
+`highs_search_dive_clears_reliable_at_node_2445` (40 random packing MILPs: same optimum
+both ways, strong-branching LP iterations 1,809 -> 4,475).
+
+**Masters (20 x 3 seeds, 120 s, arms interleaved; `o7_2` had no dumped optimum and is
+excluded, 114 runs executed).** `m7_ar4_1` 1,867 / 1,212 / 853 -> 818 / 282 / 563 nodes;
+`fo7_ar25_1` 16,167 / 13,908 / 13,603 -> 6,983 / 7,007 / 20,743. Over the population:
+certified 23 -> 24 of 57, wall geomean ratio 0.97; two seeds lose their certificate
+within 120 s (`fo7` s2, `fo8_ar3_1` s0) and three gain one (`fo8_ar4_1` s0, `fo8_ar5_1`
+s0, `no7_ar5_1` s2). The node gap to HiGHS is not closed by this alone.
+
+**Section 5 panels (commit of this section, release build).**
+
+- **MIPLIB-38 + M, Rust MILP route** (`d2_flag_panel.py --flag
+  DISCOPT_HIGHS_DIVE_RELIABILITY_RESET --off-value 0 --fired
+  HighsMipSearchDiveReliabilityResets`, 62 rows x 3 reps, 20 s, 2 jobs): 372 checks, bar 1
+  clean, bar 1b clean; certified 159 -> 160; no incumbent lost, 0 dual losses; median
+  primal gap not higher; fired 0 OFF / 9,329 ON. Nodes over the rows certified in both
+  19,451 -> 31,988, which is one row: `neos-1425699` 6,695 -> 24,521 (deterministic). Of
+  the rows whose count moved, 13 fell (`bell5` 4,934 -> 2,406, `2122` 2,953 -> 1,049,
+  `23588` 2,818 -> ~1,080, `blend2` 1,403 -> 713, `lseu` 160 -> 44, `p0201` 79 -> 28) and 5
+  rose. Wall geomean over the 45 rows certified in every rep of both arms 1.06 under a
+  load of 4 to 5; rows with identical node counts moved by up to 36% (`dcmulti`), so this
+  is inside the spread. Bar 2b (nodes -15%) fails on the one row; the rest of bar 2 passes.
+- **In-repo MINLP corpus** (`scripts/panel_2432_master_point_primal.py --flag
+  DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`, 74 instances, 30 s, 3 jobs): 438 checks, 0
+  problems; points 66 = 66, certified 60 = 60, nodes 10,044 -> 9,224, wall 557.5 -> 557.2 s;
+  one bound higher, one lower, both certified.
+
+Verdict: cert-clean on every panel and neutral to slightly better (certified +1 on
+MIPLIB, +1 on the masters, nodes down broadly with one exception). It graduates default
+ON as a faithful port of what the reference solver does by default (CLAUDE.md section 5,
+bar 2 reason (a)).
+
+**The issue's done-criterion, re-measured with the fix** (20 layout instances, 60 s,
+`DISCOPT_HIGHS_SEARCH_LAZY` OFF vs ON, 2 jobs, 132 checks, 0 problems): certified 1 -> 2
+(`m7_ar2_1` gained in 38.4 s; `m7_ar4_1` now kept, 22.7 vs 34.5 s); points 18 = 18;
+incumbent better ON on 14, worse on 2; bound lower ON on 18 of 20, higher on 1. The
+criterion (ON >= OFF + 3 certified, none lost, bound not lower on a majority) is not met:
+no certificate is lost, but the count is +1 and the bound side is unchanged from section
+124. What remains is the bound, and the rest of this section runs the issue's remaining
+hypotheses to their kill criteria.
+
+### 133.1 H2, H4 and the retirement of `DISCOPT_HIGHS_SEARCH_LAZY` (2026-12-06)
+
+**H1, re-measured with the fix.** On the masters HiGHS certifies in every seed, our node
+count is now about 1.5x HiGHS 1.16's (shifted geomean; it was at least 1.76x). Per node
+the search costs 2.3 to 3.2 ms against HiGHS's 0.8 to 1.6 ms. The node gap is at the
+kill line, so no further divergence hunt is warranted on it.
+
+**H2 (threads): killed.** Route level, the 20 layout instances, 60 s, both arms on one
+thread (`RAYON_NUM_THREADS=1`), 2 jobs, 40 of 40 solves executed, every returned point
+verified. The node counts are close (e.g. `o7_ar2_1` 27,639 batched vs 23,701, `fo7`
+24,149 vs 22,894), and still: bound lower with `DISCOPT_HIGHS_SEARCH_LAZY` on 15 of 20,
+higher on 4 (`fo7`, `fo7_ar25_1`, `m7_ar2_1`, `no7_ar2_1`), equal on `m7_ar4_1`;
+incumbent better on 15, worse on 2; certified 1 -> 2. The kill criterion ("the bound is
+still lower on a majority at equal cores") is met: the gap is the search order
+(plunging against best-first), not the core count.
+
+**H4 (a best-first search running alongside): killed at its entry experiment.** A
+concurrent best-first tree has to share the machine with the plunging one, so the
+question is whether best-first with one core fewer and a good incumbent from the start
+holds plain best-first's bound. The 19 masters with a known optimum, the batched search
+(`DISCOPT_HIGHS_SEARCH_LAZY=0`, no-op separator), 30 s, one solve at a time, arms in
+rotated order: (A) 4 threads, no incumbent; (B) 3 threads, the optimum as `mip_start`;
+(C) 4 threads, the optimum. B's bound is lower than A's on 11 of 19 (higher on 6), so a
+concurrent design cannot hold OFF's bound. C is lower than A on 10 of 19 as well: on
+this class the batched search processes fewer nodes per second once it has an
+incumbent (`fo7` 77,463 -> 66,553 nodes, `fo8_ar2_1` 62,827 -> 51,885).
+
+**The design, not the port.** HiGHS 1.16 itself, serial, on the six masters it does not
+certify in 120 s, ends at about the bound our batched search reaches in 30 s on 4 cores
+(`o7_ar25_1` 100.1 to 103.7 vs 100.0; `o7_ar3_1` 87.2 to 93.9 vs 97.2), and our
+HiGHS-design search at 120 s sits 5 to 10% below HiGHS (`o7_ar25_1` 88.4 to 92.8). Even
+an exact port would not hold the batched search's time-limit bound at equal wall on 4
+cores.
+
+**Outcome.** #2445's done-criterion (with the flag on: certified at least OFF + 3, none
+lost, bound not lower on a majority) cannot be met by any lever it listed: H1 is at its
+kill line after its one defect was fixed, H2 and H4 are killed, and H3 was dropped in
+favour of reading HiGHS's source (which found the defect). The issue's alternative
+applies: `DISCOPT_HIGHS_SEARCH_LAZY` is **retired** with its implementation (CLAUDE.md
+section 5: it is measurably harmful on the bound, 18 of 20 rows lower at the default
+cores). The LP/NLP-BB lazy master stays on the batched search. What it gave up is
+incumbent quality on this class (better on 14 of 20 at 60 s); first points and
+incumbents on these instances are #2436's and #2441's subject, through heuristics that
+leave the best-first bound alone. The reliability fix stays: it is a defect in the
+HiGHS-design search everywhere, graduated on its own panels above.
+
+**The retirement is bound-neutral off the flag.** It reverses #2432's commit `342a792` in
+the search and the driver. Every non-test hunk of that commit sat behind the routing gate
+(a model with hooks reached the HiGHS-design search only with the flag on) or added
+`NodeCtx` fields the batched search never read, so the batched lazy master is untouched
+by construction. The hook-free search was checked directly: MIPLIB-38 + M, Rust MILP
+route, deterministic, 1,000-node cap, one thread, the pre- and post-retirement builds
+alternated per instance (each solve asserting which build it loaded): 62 of 62 identical
+in node count, status, objective, bound and certificate. `cargo test -p discopt-core`
+1,353 passed (the two retired tests removed), `pytest -m smoke` 4,942 passed, the
+adversarial suite 19 passed, and the lazy-master and #2432 route tests 100 passed.
+
+### 133.2 The reset's cost on the OA route: a RENS gap, not the reset (2026-12-06)
+
+CI on PR #2450 failed the fast-lane 15 s budget on
+`test_oa_exit_gate_verifies_incumbent.py::test_a_refusal_downgrades_the_solve_result`
+(67.6 s on CI; locally 0.33 s with `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=0`, 11.4 s with
+it on). The test forces OA's exit gate to refuse on `portfol_roundlot`, so OA keeps
+iterating, and from the third iteration its masters (17 columns, 8 general-integer lots
+`n_j = a_j x_j` with `a_j` up to 1e5, `sum x = 1`) need an exactly feasible lot vector.
+On those masters the search has no incumbent for most of its run: master 4 takes 1,708
+nodes with the reset off and 161,726 with it on. HiGHS 1.16.1 (one thread, presolve off,
+seeds 0-9) takes 1 to 17 nodes on the same three masters: its root RENS sub-MIP returns
+a point after 5 LP iterations (log source `L`), and the gap closes at node 0. Ours runs
+the ported RENS (`SubMipRensRun = 2`, 8 sub-MIP nodes) and finds nothing. The reset is
+HiGHS's own behaviour; what it lengthens is a search that HiGHS never has to run.
+
+Population checks, both interleaved per instance:
+
+- 86-instance corpus (`scripts/panel_2432_master_point_primal.py --flag
+  DISCOPT_HIGHS_DIVE_RELIABILITY_RESET --time-limit 30`): certified 81 and 81, bound up
+  on 2 and down on 1, incumbents unchanged, 570 checks executed, 0 problems.
+- The 12 convex corpus instances on `mip_nlp_method="oa"` (time limit 60 s, 2 repeats):
+  11 identical in status, objective, bound and certificate with wall within spread;
+  `portfol_roundlot` 2.7 s OFF and 7.6 s ON in both repeats, both certified.
+
+So the graduation stands under bar 2 (neutral across the populations, a faithful port of
+a HiGHS default), with one measured cost on one instance class of the opt-in OA route.
+The RENS divergence is #2451. The forced-refusal test ran 2 OA iterations
+(`_REFUSAL_BUDGET`) meanwhile: the gate was still called 3 times and the result still
+downgraded, 0.10 s in both arms. #2451's RENS retry (section 134) closed the gap and the
+test is back at `_BUDGET` (6).
+
+## 134. #2451: HiGHS's RENS/RINS retry, and the backtracking dive graduates (2026-12-07)
+
+**Hypothesis.** Section 133.2 left the OA masters of `portfol_roundlot` searching without
+an incumbent where HiGHS finds one at its root RENS. HiGHS's RENS and RINS
+(`HighsPrimalHeuristics.cpp:633-655`, RINS `:944-965`) retry when their sub-MIP fails at
+its root (`solveSubMip`, `:225-226`: infeasible after at most one node): the dive
+backtracks to half its depth (`HighsSearch::backtrackUntilDepth`) and the target fixing
+rate halves. Our port had no retry. Kill criterion: if a retry does not reach a
+feasible neighbourhood on these masters, the gap is elsewhere.
+
+**Entry evidence.** On master 4 (fixture `portfol_roundlot_master4_2451.npz`), the box
+neighbourhood RENS builds from the root LP is integer-infeasible before any rounding
+(HiGHS proves it at node 0 with presolve, node 1 without; its root cuts close it). Our
+sub-MIP's presolve proves it too, but our driver re-decides every reduced infeasible
+verdict on the original model (`solve_presolved`, the fac2 guard), which took 8 nodes,
+so HiGHS's literal `node_count <= 1` rule could not fire on our count. With the retry
+reading the presolved search's count (`MilpResult::presolved_infeasible_nodes`; the
+re-decision itself unchanged), the three hard masters close at the root:
+
+| master | legacy dive | legacy dive, #2445 reset | backtracking dive + retry | HiGHS 1.16.1, presolve off, 10 seeds |
+|---|---|---|---|---|
+| 2 | 1,708 | 36,583 | 1 | 1-16 |
+| 3 | 1,708 | 23,149 | 1 | 1-17 |
+| 4 | 1,708 | 161,726 | 1 | 1-15 |
+
+**The retry belongs to the backtracking dive.** HiGHS's retry pops the dive's node
+stack, which only `DISCOPT_MILP_DIVE_BACKTRACK`'s dive keeps (default OFF since
+2026-11-15, never panelled alone). The retry was added there and the flag judged with
+it.
+
+**Panels**, flag OFF vs ON:
+
+- MIPLIB-38 + M (`d2_flag_panel.py --off-value 0`, 62 rows x 3 reps, 20 s, alone on the
+  machine): 372 checks, bars 1 and 1b clean, solved 159 = 159, 0 dual losses, no
+  incumbent lost, fired 0 / 612. Nodes identical on 48 of the 51 rows certified in both
+  arms, deterministic over the 3 reps: `bell5` 2,406 -> 6,123 (1.5 -> 2.6 s),
+  `issue-2446` 17 -> 6, `issue-2173` 73 -> 79; geomean node ratio 0.999. The script's
+  net-positive test (2b) fails on `bell5` alone.
+- In-repo MINLP corpus (86, 30 s): 570 checks, 0 problems, certified 81 = 81, bound up on
+  2 timed-out rows and down on none, incumbents unchanged.
+- The 12 convex corpus instances on `mip_nlp_method="oa"` (60 s, 2 reps interleaved): 11
+  identical; `portfol_roundlot` 7.4 s -> 1.8 s, certified in both (2.7 s before #2445).
+
+**Flag OFF, the restructure is bound-neutral.** The retry wraps `try_rens_highs`'s
+dive and sub-MIP in a loop and adds a parameter to `solve_presolved`, both on the
+default path at the time. Checked with the pre-#2451 build (`881c84f`) against the
+post-#2451 build with the flag at its then default OFF: MIPLIB-38 + M, Rust MILP route,
+deterministic, 1,000-node cap, one thread, builds alternated per instance with each solve
+asserting which build it loaded (a marker string present in one and absent in the
+other): 62 of 62 identical in node count, status, objective, bound and certificate.
+
+**Outcome.** `DISCOPT_MILP_DIVE_BACKTRACK` graduated to default ON (section 5 bar 2 reason
+(a): cert-clean, neutral, a faithful port of HiGHS's default RENS/RINS). `=0` restores the
+legacy dive without the retry. The forced-refusal OA test is back at 6 iterations
+(0.13-0.18 s at every budget 1-6). Its bound-neutral control re-picked its budgets: the
+verifier-rejected points the control needs moved from budgets 4 and 5 to 6 and 7.
+
+Remaining differences from HiGHS's RENS, not needed here: below a fixing rate of 0.1
+HiGHS runs a depth-first search of 10 backtracks (`solveDepthFirst`) where ours returns,
+and HiGHS also stops its retries on the heuristic LP-iteration budget, which ours bounds by
+the dive deadline and each sub-MIP's budget.

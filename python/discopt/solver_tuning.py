@@ -83,8 +83,17 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "milp_trivial",
     "trivial",
     "lp_feasibility_pump",
+    "linear_shift_repair",
+    "undercover",
 )
 _HEUR_MODES = ("auto", "on", "off")
+
+#: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
+#: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
+#: keeps ``"off"`` as the opt-out). Each has a row in
+#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
+#: ``undercover`` (item 2) graduated on their panels, so the set is empty.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 
 def _env_heur(name: str) -> str:
@@ -2639,6 +2648,16 @@ class SolverTuning:
     )
     """LP-projection feasibility pump in the native kernel's seed (#2436): ``"auto"``,
     ``"on"`` or ``"off"``. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` also opts out."""
+    heur_linear_shift_repair: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_SHIFT_REPAIR")
+    )
+    """Linear-shift repair of rejected points plus the sub-NLP start-point slot (#2441
+    item 1): ``"auto"`` (ON since its §5 panel; see
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
+    heur_undercover: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_UNDERCOVER"))
+    """Undercover (#2441 item 2): fix a smallest cover of the nonlinear variables and
+    solve the sub-MIP on the Rust MILP engine. ``"auto"`` (ON since its §5 panel,
+    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:
@@ -2695,6 +2714,14 @@ class SolverTuning:
         if name not in HEURISTIC_KEYS:
             return "auto"
         return str(getattr(self, f"heur_{name}"))
+
+    def heuristic_runs(self, name: str) -> bool:
+        """Whether heuristic ``name`` runs inside a solve: ``"on"``, or ``"auto"`` for
+        a heuristic not in :data:`DEFAULT_OFF_HEURISTICS` (#2441)."""
+        mode = self.heuristic_mode(name)
+        if mode == "auto":
+            return name not in DEFAULT_OFF_HEURISTICS
+        return mode == "on"
 
     def with_heuristics(self, heuristics: Mapping[str, Union[bool, str]]) -> SolverTuning:
         """A copy with the ``Model.solve(heuristics=...)`` switches applied.

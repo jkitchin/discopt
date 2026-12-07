@@ -14,10 +14,13 @@ point misses an original row, the fixed-integer LP repairs it, and the result
 certifies at 0.0282902105 (measured on #2448's branch: 1 attempt, 1 repair, 0 seeds).
 The first capture of this test (measured on ``origin/main`` 16e678f2d before the
 repair existed) was re-solved cold after the reduced search; it stopped reaching the
-repair after #2448's search changes and was replaced by master 28. Master 28 in turn
-stopped reaching it when a restarted or cutoff-given root began reduced-cost fixing
-against the carried cutoff (#2448, ``RootRcFixedByCutoff``); this is master 29 of the
-same capture (1 attempt, 1 repair, 0 seeds, certifies 0.0282902106).
+repair after #2448's search changes and was replaced by master 28. Master 28 stops
+reaching it under ``DISCOPT_HIGHS_ROOT_RC_CUTOFF=1`` (default OFF) and was replaced by
+master 29, which in turn stopped reaching it once main's #2445 dive reliability reset and
+#2451 RENS retry were merged in (it ran to the 5000-node limit, uncertified). This is
+master 21 of a fresh capture on that merged build, same instance and pin (1 attempt, 1
+repair, 0 seeds, certifies 0.0282902100 in 1031 nodes; 1003 with #2448's defaults, which
+turn those two main flags back off, #2454).
 """
 
 from __future__ import annotations

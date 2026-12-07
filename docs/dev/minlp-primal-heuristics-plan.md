@@ -277,3 +277,129 @@ the public function and `heuristics=` key, attribution stats, a notebook
 section, and a recorded layer-4 panel with its graduation decision. The plan is
 done when all seven are graduated, retired with a recorded measurement, or kept
 as documented opt-outs, and the #2431 49-instance count is re-measured.
+
+## Status and measurements
+
+### Item 1: linear-shift repair and the start-point slot (graduated 2026-12-06)
+
+What landed:
+- `crates/discopt-core/src/bnb/linear_shift.rs` holds the shift.
+- `discopt.heuristics.linear_shift_repair` is the standalone function.
+- `primal_heuristics.StartpointSlot` keeps one start point per solve.
+- `complete_dependent_columns` recomputes a factorable lift's aux columns.
+- The key is `heuristics={"linear_shift_repair": ...}`, with the env flag
+  `DISCOPT_HEUR_LINEAR_SHIFT_REPAIR`; `off` is the opt-out.
+
+In a solve it runs once, in the native kernel's seed stage, on the NLP relaxation
+point. A complete repair is a seed candidate, and the seed verifies it. A partial
+repair goes to the slot and becomes the base the seed's sub-NLPs start from.
+
+**Entry experiment (measured before the wiring).** On default 30 s solves of the
+74-instance in-repo corpus, 57 points were rejected at heuristic gates (sub-NLP 52,
+pump 4, one-hot dive 1); the shift repaired 0 of them. Rounded NLP relaxation points
+on the same corpus: 34 already feasible, 1 repaired (st_miqp2, to its optimum 2.0),
+39 not repairable. The native hook's node LP points: 0 of 37 repaired. So on the
+corpus the class is the relaxation point, not the rejected points.
+
+On 47 of the #2431 set (49 instances where discopt finds no point in 30 s and SCIP
+finds one; the other two crashed mid-edit and were not re-run), the rounded
+relaxation point was:
+- already feasible on 5 (autocorr);
+- repaired on 1 (autocorr_bern35-18);
+- feasible after a partial repair on 1 (ghg_3veh);
+- partly repaired and still infeasible on 39, most with hundreds of violated rows.
+
+The 30 s solve had found a point on only 3 of them (bern35-18, bern50-13,
+crossdock_15x7).
+
+**A falsified assumption, fixed in this PR.** The first wiring ran the shift on the
+kernel's model. That model is the factorable lift, and every aux-definition row a
+rounded integer moves was violated with no shiftable column (autocorr_bern35-26:
+6426 of 8279 rows). The shift now runs on the source model's columns, and the aux
+columns are recomputed from their defining rows.
+
+**Layer 1.** `scripts/heuristic_panel.py linear_shift_repair` checked every found
+point with SCIP's `checkSol`:
+- in-repo corpus: 18 found, 18 checked, 0 disagreements; rows were actually
+  repaired on 6, and the other 12 were feasible after snapping;
+- #2431 set: 6 found, 6 checked, 0 disagreements.
+
+**Layer 3.** SCIP run with only `trysol` enabled
+(`scip_heuristic_reference.py --heuristic trysol`) found a first solution on 7
+corpus instances: alan, ex14_1_9, fac2, nvs15, prolog, st_miqp4 and st_testgr3.
+discopt's standalone shift found 4 of them. On the #2431 set SCIP's trysol found 2
+(supplychainr1_022020, unitcommit2), against discopt's 6 (autocorr).
+
+The sets differ because the starting points differ: SCIP repairs the LP solutions
+its enforcement rejects, discopt the rounded NLP relaxation point. SCIP's trysol
+count is also inflated relative to discopt's. Its `.nl` reader moves a nonlinear
+objective into an epigraph row, `f(x) - nlobjvar <= 0`, that the shift then repairs.
+discopt keeps the objective out of the rows.
+
+**Layer 4 (§5 panel).** Measured on commit `81fc482` plus the uncommitted
+graduation edits: the in-repo corpus plus the #2431 set, 122 instances (`beuster`
+is in both lists, counted once). ON vs OFF, 30 s, interleaved per instance, run
+two at a time on a 4-core machine under heavy load (load average up to 14).
+- **Bar 1:** cert-clean over 244 runs.
+  - Every incumbent passes `verify_point` on a fresh model.
+  - No bound past a `minlplib.solu` optimum, no false optimal.
+  - Certified 59 vs 59, none lost.
+- **Bar 2:**
+  - Incumbents gained on 4 autocorr instances, credited to the shift:
+    bern35-26, bern45-23, bern45-34 and bern55-28.
+  - The shift ran on 76 instances, and its point was adopted on 12.
+  - Where both arms have an incumbent: 67 the same, 1 better (cvxnonsep_psig30),
+    1 marginally worse (autocorr_bern35-18, -30975.62 vs -30976.00).
+  - Wall 2130 vs 2122 s in total; per-instance difference +0.06 s mean, 0.81 s sd.
+- **Load artifacts:** the panel also showed blend480 and crossdock_15x7 gaining an
+  incumbent and bchoco06 and casctanks losing one, with the shift finding nothing
+  on any of the four. Re-run twice per arm at low load, each arm gave the same
+  outcome on all four, so this was the load.
+- **Key off vs `origin/main`:** node count and objective were identical on 72 of
+  74 corpus instances (`max_nodes=100`, `deterministic=True`). The other two,
+  tspn08 and heatexch_gen3, also vary between runs of `origin/main` itself (tspn08
+  87–93 nodes, heatexch_gen3 3–7).
+
+Decision: **graduated** (default ON). It is sound and helpful, and it is a component
+SCIP runs by default.
+
+Open, recorded for #2431 rather than fixed here: on autocorr_bern35-26 the seed
+stage starts 18.8 s into a 30 s solve, and the relaxation NLP on the lift takes
+another 10 s. On the source model the same relaxation solves in 0.7 s
+(bern35-18). The shift's point therefore arrives at 28.5 s.
+
+### Item 2: Undercover (graduated 2026-12-06)
+
+What landed:
+- `python/discopt/_relax/undercover.py`, written from Berthold and Gleixner (Math. Program. 144, 2014; no SCIP source translated). It has four parts:
+  - **The covering MIP** is read from the expression DAG and solved on the Rust MILP engine.
+  - **Fix-and-propagate** fixes the cover one column at a time. The Rust interval FBBT (`fbbt_until` on a per-box `ModelRepr`) runs after each fixing. A refuted value is replaced by the other rounding, then by a box bound (one backtracking level).
+  - **The exact sub-MIP** is solved on the Rust engine. A cover that fixes every column makes the propagated fixing itself the candidate.
+  - **A post-NLP** is solved from the sub-MIP's integers.
+- `discopt.heuristics.undercover` is the standalone function. Its fixing alternatives are the start point, then `incumbent=`.
+- In the solve, the native kernel's seed stage offers its candidates after the linear-shift repair. It runs on the source model, with lift completion, and has one fixing alternative: the relaxation point, since no incumbent exists yet.
+
+Measurements (commit `9989795`; `bd210ad` gives identical results on 7 instances checked; 30 s per instance, scripts in the scratchpad, not the repo):
+- **Layer 1 (SCIP `checkSol` oracle, `scripts/heuristic_panel.py undercover`):**
+  - In-repo corpus: 53 of 74 found, 53 checked, 0 disagreements.
+  - #2431 49-instance set: 7 of 49 found, 7 checked, 0 disagreements.
+  - Before fix-and-propagate the corpus count was 22. tspn05, tspn08, tspn10 and tspn12 failed there on degree rows that only the fixed binaries reach. Before the all-fixed-cover change, nvs12 and nvs13 declined.
+- **Layer 3 (SCIP running undercover alone, `scripts/scip_heuristic_reference.py --heuristic undercover`):**
+  - SCIP's undercover found 7 of 74 on the corpus and 9 of 49 on the 49-instance set.
+  - Every corpus instance SCIP's undercover finds, ours finds too, except **casctanks**. There our fixing is refuted by propagation in 0.6 s. The cover is 140 of 300 candidate columns; SCIP allows 6 backtracks.
+  - Not like for like: SCIP runs undercover inside its tree, and we run the standalone heuristic.
+- **Layer 4 (§5 panel):** 122 instances (the in-repo corpus plus the #2431 set), ON vs OFF, interleaved per instance, two at a time.
+  - **Coverage.** 240 runs had a result. autocorr_bern45-34 and autocorr_bern55-28 hit the harness's 300 s process timeout in **both** arms.
+  - **Cert-clean.** No bound past a known optimum, no false optimal, no unverified incumbent.
+  - **Certification.** 60 certified ON vs 59 OFF (tspn10 gained, none lost).
+  - **Incumbents.** One gained (qapw), none lost.
+  - **When it fired.** Undercover ran on 63 instances, and its point improved the incumbent on 25. It was the final incumbent's source on 7: tspn05, tspn08, st_e13, st_e38, nvs09, sfacloc2_3_95 and crossdock_15x7.
+  - **Better incumbents ON:** autocorr_bern35-26, crossdock_15x7, sfacloc2_3_95 and tspn10.
+  - **Worse incumbents ON:** autocorr_bern45-23, blend480 and heatexch_gen2.
+    - On autocorr_bern45-23 and heatexch_gen2, undercover was never called.
+    - On blend480 it ran 0.12 s and found nothing. Two interleaved low-load re-runs gave −0.31 and −0.86 OFF, and −0.86 and −1.81 ON. That is run-to-run spread, not the heuristic.
+  - **Wall.** 2248.6 s ON vs 2243.9 s OFF, a mean per-instance difference of +0.04 s (sd 4.25).
+
+Open, recorded for graduation follow-up rather than fixed here:
+- **Deterministic budget (resolved in the PR).** The in-solve budget is the seed stage's `min(3 s, remaining)` slice, routed through `solver._role2_budget` (#912/#1187). Under `deterministic=True` the 3 s carve is dropped for the role-1 time left. The sub-MIP's node cap (`max_nodes`) and the FBBT iteration cap then decide the work (the covering MIP has no cap of its own; it is small, one binary per nonlinear column), and the wall clock stops it only when the caller's `time_limit` binds. The FBBT `time_limit_ms` uses `_root_presolve.fbbt_budget_ms`, the same conversion root FBBT uses (review of #2449; the `test_912`/`test_1153` ratchets caught the first spelling).
+- **Backtracking depth.** casctanks is the one corpus instance SCIP's undercover finds and ours does not. Deeper backtracking (SCIP's `maxbacktracks`) is the next step there.

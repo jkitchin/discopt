@@ -779,6 +779,125 @@ def trivial_points(
     return best
 
 
+# ---------------------------------------------------------------- repair heuristics
+def linear_shift_repair(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Repair ``start`` by shifting variables that enter its violated rows linearly.
+
+    SCIP's ``proposeFeasibleSolution`` (``cons_nonlinear.c``), the repair behind its
+    ``trysol`` heuristic: integers are snapped, then for each violated row a
+    column that enters that row affinely, and every other row only on a side with
+    no finite bound, moves by exactly the amount that closes the row
+    (:func:`discopt._relax.primal_heuristics.linear_shift`; the arithmetic runs in
+    Rust). No NLP is solved, so it is cheap; it succeeds only when every violated
+    row has such a column. ``stats`` reports ``rows_violated``,
+    ``rows_repaired``, ``shifts`` and the largest row violation before and after.
+
+    ``start`` is the point to repair, typically a candidate another heuristic or a
+    rounding rejected; without one the rounded NLP relaxation point is used.
+    ``incumbent``, ``seed`` and ``time_limit`` are unused (one pass, no search).
+    Option ``feastol`` (default ``1e-9``) is the kernel's row tolerance; the result
+    is still judged by ``verify_point``.
+    """
+    run = _Run(model, "linear_shift_repair", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    feastol = float(run.options.pop("feastol", 1e-9))
+    if run.options:
+        run.close()
+        raise TypeError(f"linear_shift_repair: unknown options {sorted(run.options)}")
+    sh = ph.linear_shift(run.evaluator, run.x0(), model=model, feastol=feastol)
+    if sh is None:
+        return run.declined("the model has no rows, or the start point is not finite")
+    run.stats.update(
+        rows_violated=sh.rows_violated,
+        rows_repaired=sh.rows_repaired,
+        shifts=sh.shifts,
+        max_violation_before=sh.max_violation_before,
+        max_violation_after=sh.max_violation_after,
+    )
+    if not sh.complete:
+        return run.finish(
+            None,
+            f"{sh.rows_violated - sh.rows_repaired} violated row(s) have no column that can shift",
+        )
+    return run.finish(sh.x)
+
+
+def undercover(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Fix a smallest cover of the nonlinear variables and solve the sub-MIP left.
+
+    SCIP's ``undercover`` heuristic (Berthold and Gleixner 2014): a covering MIP
+    picks the fewest variables whose fixing makes every row and the objective
+    affine in the rest; the cover is fixed at ``start`` (without one, the NLP
+    relaxation point), integers rounded, and the remaining problem, now an exact
+    MILP, is solved on discopt's Rust MILP engine. If that fixing leaves the
+    sub-MIP infeasible, the cover is fixed at ``incumbent`` instead, when one is
+    given (SCIP's fixing alternatives). The sub-MIP's integers then seed a
+    sub-NLP with every continuous column free (``post_nlp``, default ``True``); the
+    better verified point is returned. ``seed`` is unused.
+
+    ``stats``: ``cover_size``, ``cover_candidates`` (columns in some nonlinear
+    term), ``n_columns``, ``fixing`` (which alternative worked), ``sub_mips`` (per
+    alternative: status, free columns, rows), and the sub-MIP / post-NLP
+    objectives. Options: ``post_nlp``, ``max_nodes`` (the sub-MIP's node cap),
+    ``backend`` (the NLP backend).
+    """
+    run = _Run(model, "undercover", start, time_limit, deterministic, options)
+    from discopt._relax.undercover import run_undercover
+
+    post_nlp = bool(run.options.pop("post_nlp", True))
+    max_nodes = int(run.options.pop("max_nodes", 1_000_000))
+    if run.options:
+        run.close()
+        raise TypeError(f"undercover: unknown options {sorted(run.options)}")
+    refs = [(str(run.stats.get("start", "start")), run.x0())]
+    if incumbent is not None:
+        refs.append(("incumbent", _to_flat(model, incumbent, "incumbent")))
+    out = run_undercover(
+        model,
+        run.evaluator,
+        refs,
+        backend=run.backend,
+        time_budget=run.remaining(),
+        post_nlp=post_nlp,
+        max_nodes=max_nodes,
+    )
+    run.stats.update(out.stats)
+    if "declined" in out.stats:
+        return run.declined(str(out.stats["declined"]))
+    if not out.candidates:
+        return run.finish(None, "no fixing alternative left a feasible sub-MIP")
+    try:
+        res = None
+        for k, cand in enumerate(out.candidates):
+            res = _finish(model, "undercover", cand, run.t0, run.stats, run.deadline)
+            if res.status == "found":
+                res.stats["point"] = "post_nlp" if k == 0 and len(out.candidates) > 1 else "sub_mip"
+                return res
+        assert res is not None
+        return res
+    finally:
+        run.close()
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -790,6 +909,8 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "continuous_multistart": continuous_multistart,
     "feasibility_jump": feasibility_jump,
     "trivial_points": trivial_points,
+    "linear_shift_repair": linear_shift_repair,
+    "undercover": undercover,
 }
 
 

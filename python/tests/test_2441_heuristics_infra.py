@@ -398,8 +398,12 @@ class TestLedger:
             solver_tuning.reset_current(tok)
 
     def test_python_bnb_route_attributes_offers(self):
-        """prolog runs the Python spatial B&B, whose injection funnel records offers."""
-        r = _nl("prolog").solve(time_limit=30, deterministic=True, max_nodes=50)
+        """prolog runs the Python spatial B&B, whose injection funnel records offers.
+
+        ``max_nodes=5`` (was 50): the funnel records its first offers within the
+        first nodes (5 offers at 5 nodes, 1.2 s locally), and 50 nodes ran 15.4 s on
+        CI, over the fast lane's 15 s budget."""
+        r = _nl("prolog").solve(time_limit=30, deterministic=True, max_nodes=5)
         h = r.solver_stats["heuristics"]
         offered = sum(v.get("offered", 0) for v in h.values() if isinstance(v, dict))
         assert offered > 0

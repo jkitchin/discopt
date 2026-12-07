@@ -1,5 +1,7 @@
-"""CLAUDE.md §5 panel for a #2432 flag: ``DISCOPT_LP_NLP_BB_MASTER_PRIMAL`` by default,
-``--flag DISCOPT_HIGHS_SEARCH_LAZY`` for the lazy master on the HiGHS-design search.
+"""CLAUDE.md §5 panel for a route flag: ``DISCOPT_LP_NLP_BB_MASTER_PRIMAL`` (#2432) by
+default, any other ``--flag NAME`` set to ``0`` OFF and ``1`` ON. (#2445 used it for
+``DISCOPT_HIGHS_SEARCH_LAZY`` before that flag was retired, and for
+``DISCOPT_HIGHS_DIVE_RELIABILITY_RESET``.)
 
 Runs every ``.nl`` instance under each directory given, flag OFF and ON, interleaved
 (OFF then ON per instance), one solve per subprocess, and judges both bars:
