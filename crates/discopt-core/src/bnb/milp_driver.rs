@@ -4681,7 +4681,9 @@ fn try_rens_highs(
             if !(dive_backtrack_enabled() && rens_retry_wanted(&res)) {
                 return None;
             }
-            let target_depth = (st.stack.len() + 1) / 2;
+            // HiGHS: `targetdepth = heur.getCurrentDepth() / 2`, the root node being depth 1.
+            let depth = st.stack.len() + 1;
+            let target_depth = depth / 2;
             if target_depth <= 1 || std::time::Instant::now() >= dive_deadline {
                 return None;
             }
@@ -17401,7 +17403,8 @@ mod tests {
         assert!(dive_decide(
             prop, &mut l, &mut u, &mut stack, 3, false, 2.0, false
         ));
-        let target = (stack.len() + 1) / 2;
+        let depth = stack.len() + 1;
+        let target = depth / 2;
         assert_eq!(target, 2);
         assert!(dive_backtrack_until_depth(
             prop, &mut l, &mut u, &mut stack, target
