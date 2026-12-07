@@ -2078,6 +2078,23 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   and `supportcase14` 4 -> 2 (both repeatable in 3 runs per arm); total nodes 52,726 ->
   52,893, wall 240 -> 242 s. Neutral, and default-on under section 5 bar 2 reason (a):
   keeping DSE weights across bound changes is HiGHS's default.
+- *Fixed (2026-12-08):* MILP presolve declared infeasibility at its 1e-9 relative
+  reduction tolerance, 1000x stricter than the 1e-6 the search accepts a point at;
+  HiGHS's MIP presolve compares against `mip_feasibility_tolerance`
+  (`HPresolve::setInput`, `emptyRow`, `checkRowPrimalInfeasible`). On `dell` the Rust
+  engine's presolve-off confirmation refuted 246 presolve-on infeasible claims. One,
+  captured (500 x 626, 105 integers): an empty row left with `lo = 4.4e-9` made the
+  verdict, while presolve-off found a point violating no row by more than 4.4e-9. The
+  verdict sites (column bound crossing, empty row, row activity, parallel rows,
+  Fourier-Motzkin's derived rows) now use `VERDICT_FEASTOL = 1e-6`; inside that band the
+  bounds or sides collapse to one value, as `tighten` already did. Reductions keep 1e-9,
+  and the change only removes verdicts. The `Domain` propagation's own infeasibility
+  test (probing, clique extraction) still runs at 1e-9 and is the remaining site.
+  MIPLIB-38, old vs new build at 30 s interleaved: 33/33 certified in both, nodes and
+  optima identical on all 33; the 4 that differ are time-limited runs (node counts
+  follow wall time, objectives equal); total wall 240.5 vs 239.4 s.
+  On the nine-instance entry re-run (120 s), `dell` is unchanged: 1,145 elements, all
+  uncertified, vs HiGHS 157 (the rest of that re-run is recorded below when it ends).
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
