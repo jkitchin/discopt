@@ -1189,6 +1189,46 @@ of the 6 `enlight_hard` copies and proves all four Lights-Out optima (4,184-13,1
 generated Lights-Out its first incumbent came from the feasibility pump on 5 of 16, the one
 unported HiGHS primal component this measurement points to.
 
+*Amended 2026-12-07 (#2457): re-panel on the current stack, and two defects it found.*
+The slow lane's `test_2224` failed: on its fixture (`enlight8` permuted by seed 3) the
+`=0` arm now certifies 27 in fewer nodes than `=1` (1,287 vs 4,314 on `34e0728`). Bisected
+over #2425's commits to `effb024` (`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` default ON; its
+parent `92c0334`: 2,664 OFF vs 1,396 ON). Re-panelling found two defects, both since the
+`DISCOPT_HIGHS_RESTART` graduation, fixed in `c88a82d`:
+
+- *Instrument.* Each restarted search re-entered the driver at depth 0 and
+  `profile::begin_solve` reset the per-solve counters, so the block `DISCOPT_PROFILE=1`
+  prints (what `d2_flag_panel.py` parses) held only the last restarted search. `glass4`
+  read `PreIncScoreBranchings` 0 while its second search branched 540 times with the raised
+  weight. Bound-neutral fix: 58/58 MIPLIB-38 + M rows bit-identical (status, nodes,
+  objective, bound; deterministic, 5,000 nodes, flag OFF).
+- *Gate.* A restarted search starts with no point of its own but the earlier incumbent's
+  value as `objective_cutoff`, so the raised weight ran through it although the flag's
+  premise is "no primal bound". It now keeps HiGHS's weights under a finite cutoff.
+
+Re-panel on `c88a82d` (4 cores, highspy 1.16.1), `d2_flag_panel.py --flag
+DISCOPT_MILP_PREINC_SCORE --on-value 1 --off-value 0 --fired PreIncScoreBranchings`:
+
+- *§5 panel* (MIPLIB-38 + M, 3 reps, 20 s): bar 1 clean (372 checks), 1b clean, certified
+  177 = 177 (180 = 180 with bimodal rows), no incumbent lost, median primal gap equal,
+  nodes on rows certified throughout 38,805 -> 39,360. Fires on 2 of 58 rows: `enlight8`
+  81 -> 717 nodes, `flugpl` 239 -> 158, both certified either way.
+- *Entry family* (`enlight8`, `enlight_hard` x original + 5 permutations, deterministic,
+  5,000 nodes): certified 6 = 6 (`enlight_hard_p5` gained, `_p3` lost); ON takes more nodes
+  on 3 of the 5 fired pairs certified both ways.
+- *The eight rows whose gains graduated the flag* (`ic97_tension`, `neos-3665875-lesum`,
+  `glass4`, `graphdraw-domain`, `graphdraw-gemcutter`, `neos-3530905-gaula`,
+  `neos-4333464-siret`, `10teams`; deterministic, 5,000 nodes, 120 s): the gate never
+  opens on any of them, ON = OFF bit for bit. Each now has an incumbent before the search
+  branches, so the gains that graduated the flag are gone.
+
+Verdict under the rule registered before the runs (OFF on any bar-1 problem or on measured
+harm: a 1b loss, 2a down, 2d an incumbent lost, 2e higher): **no harm, default stays ON**.
+It is **neutral**, and not a HiGHS component, so it no longer meets the bar it graduated on;
+whether to keep it ON, demote it to a documented opt-out or retire it is left to the owner.
+`test_2224` now asserts the mechanism fires, is the default and stays cert-clean, not that
+`=0` does worse.
+
 ### 8.17 The basis factorization: HiGHS's `HFactor`, ported (2026-12-01)
 
 **Where the root LP's time is now** (piperout-d27, root only, 120 s, Rust engine,

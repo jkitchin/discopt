@@ -171,6 +171,9 @@ pub(super) const PREINC_FEASIBILITY_WEIGHT: f64 = 1.0;
 /// are HiGHS's exactly. It changes which column is branched on and which child is
 /// plunged first, never a bound, a pruning test or an incumbent check.
 ///
+/// No primal bound at all: a search with a finite `objective_cutoff` (a restarted search,
+/// whose cutoff is the earlier incumbent's value) keeps HiGHS's weights too (#2457).
+///
 /// Top-level search only: a sub-MIP (RENS/RINS, `milp_depth > 0`) keeps HiGHS's weights
 /// even before its own first point, because the hypothesis is about a solve that has no
 /// primal bound at all, and a sub-MIP runs under a parent that may already hold one.
@@ -181,6 +184,10 @@ pub(super) const PREINC_FEASIBILITY_WEIGHT: f64 = 1.0;
 /// enlight*/amur families the first entry rested on), 7 gains, 0 losses, 0 violations;
 /// with the first entry population and the MIPLIB-38+M panel in §8.16. `0` (or empty)
 /// restores HiGHS's `1e-4` throughout.
+///
+/// Re-panelled 2026-12-07 (#2457): neutral on the current stack (certified 177 = 177,
+/// fires on 2 of 58 panel rows; the eight graduation-gain rows no longer open the gate).
+/// It stays ON under the no-harm rule; whether it should is an owner decision (audit row).
 ///
 /// `1`/`0` (also `true`/`yes`/`on`, `false`/`no`/`off`/empty, as
 /// [`heur_effort_enabled`]); anything else is refused. Profile counter
