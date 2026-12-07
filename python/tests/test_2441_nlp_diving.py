@@ -113,6 +113,37 @@ def test_corpus_points_verify(name):
     assert verify_point(m, r.x_flat).ok
 
 
+@pytest.mark.parametrize("name", ["nvs01", "nvs05"])
+def test_integral_points_pass_scips_absolute_check(name):
+    """Regression: the dive's last NLP point is integral only within tolerance;
+    snapping its integers moved an equality with ~1e4 terms by 6.4e-6 (nvs01) and
+    2.9e-5 (nvs05). ``verify_point`` (scaled tolerance) accepted it, SCIP's
+    ``SCIPcheckSol`` (absolute 1e-6) did not. The point is now re-solved with the
+    integers fixed before it is offered."""
+    pyscipopt = pytest.importorskip("pyscipopt")
+    path = os.path.join(CORPUS, f"{name}.nl")
+    m = from_nl(path)
+    r = heuristics.nlp_diving(m, time_limit=60)
+    assert r.status == "found", r.reason
+    assert r.stats["polish_nlps"] >= 1
+    s = pyscipopt.Model()
+    s.hideOutput()
+    s.readProblem(path)
+    sol = s.createSol()
+    x = dict(zip([v.name for v in m._variables], r.x_flat.tolist()))
+    checked = 0
+    for v in s.getVars():
+        if v.name == "nlobjvar":
+            s.setSolVal(sol, v, r.objective)
+        elif v.name == "objconstant":
+            s.setSolVal(sol, v, v.getLbOriginal())
+        else:
+            s.setSolVal(sol, v, x["x" + v.name[1:]])
+            checked += 1
+    assert checked == len(x)
+    assert s.checkSol(sol, completely=True, original=True)
+
+
 def test_model_bounds_are_restored():
     m = _corpus("nvs03")
     before = [(v.lb.copy(), v.ub.copy()) for v in m._variables]

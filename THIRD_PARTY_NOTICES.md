@@ -118,6 +118,12 @@ paper's description; its perturbation on a cycle is the flip rule of the MIP pum
 (Fischetti, Glover and Lodi, Math. Program. 104, 2005). No source code was consulted or
 translated; its module docstring lists how it differs from the paper.
 
+`python/discopt/_relax/nlp_diving.py` is a derived work of SCIP's `src/scip/heur_nlpdiving.c`
+(the same release): its dive loop, the double and fractional variable-selection scores, the
+NLP re-solve rule, the one-level backtracking and SCIP's default parameter values are ported
+from that file into discopt's own components (Rust FBBT for propagation, the McCormick LP for
+the probing LP, discopt's NLP backend). Its module docstring lists the changes.
+
 ```
 
                                  Apache License

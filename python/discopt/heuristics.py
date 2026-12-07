@@ -1059,6 +1059,7 @@ def nlp_diving(
             backtracks=st.backtracks,
             fractional_fallbacks=st.fractional_fallbacks,
             roundings_tried=st.roundings_tried,
+            polish_nlps=st.polish_nlps,
             candidates=len(cands),
             cover_size=st.cover_size,
             lp_built=st.lp_built,

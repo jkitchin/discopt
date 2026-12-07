@@ -115,6 +115,8 @@ class DiveStats:
     #: Steps whose selection fell back from 'd' to 'f' (no optimal LP).
     fractional_fallbacks: int = 0
     roundings_tried: int = 0
+    #: Fixed-integer NLP solves on an integral NLP point before it is offered.
+    polish_nlps: int = 0
     yielded: int = 0
     stop: str = ""
     #: One entry per bound change, ``(depth, column, lb, ub, event)`` with ``[lb, ub]``
@@ -531,11 +533,40 @@ def nlp_diving(
             out[is_int] = np.clip(np.round(out[is_int]), prop.lb[is_int], prop.ub[is_int])
             return out
 
+        def offer_integral(x: np.ndarray) -> Iterator[np.ndarray]:
+            """An integral NLP point, as SCIP's ``SCIPtrySol`` would take it. SCIP
+            keeps the NLP's values (integral within its feastol); discopt's gate
+            snaps the integers, which can move a row with large terms past its
+            tolerance (nvs01: 6.4e-6 on an equality whose terms are ~1.6e4). So the
+            integers are fixed at their rounded values and the continuous columns
+            re-solved first (``subnlp``); the snapped point is offered only when that fails."""
+            snapped = at_integers(x)
+            t = left()
+            if t > 0.0:
+                _write_box(model, prop.lb, prop.ub)
+                st.polish_nlps += 1
+                pol = ph.subnlp(
+                    model,
+                    snapped,
+                    evaluator=ev,
+                    backend=backend,
+                    nlp_options=nlp_options,
+                    time_budget=t if math.isfinite(t) else None,
+                )
+                if pol is not None and pol[0] is not None:
+                    st.yielded += 1
+                    yield np.asarray(pol[0], dtype=np.float64)
+                    # Not the snapped point too: on nvs05 it is 3e-9 cheaper, so a
+                    # best-objective consumer would take it, and SCIP's absolute
+                    # check rejects it (an equality off by 2.9e-5).
+                    return
+            st.yielded += 1
+            yield snapped
+
         cands = frac_cands(x_nlp)
         if cands.size == 0:
             st.stop = "NLP relaxation integral"
-            st.yielded += 1
-            yield at_integers(x_nlp)
+            yield from offer_integral(x_nlp)
             return
 
         def obj_grad(x: np.ndarray) -> np.ndarray:
@@ -739,8 +770,7 @@ def nlp_diving(
             return
         if cands.size == 0 and nlp_ok:
             st.stop = "integral"
-            st.yielded += 1
-            yield at_integers(x_nlp)
+            yield from offer_integral(x_nlp)
             return
         st.stop = st.stop or "depth/iteration limit"
 
