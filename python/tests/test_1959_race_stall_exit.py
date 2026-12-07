@@ -123,19 +123,19 @@ def test_dense_qp_race_ends_its_lift_slice_on_the_stall_and_certifies(monkeypatc
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_engine_no_incumbent_exit_returns_its_valid_bound(monkeypatch):
+def test_engine_no_incumbent_exit_returns_its_valid_bound():
     """#2226 review: the dense-QP lift slice above now finds an incumbent, so its
     no-incumbent branch no longer fires there. This forces the same engine exit with a
     work budget (no clock): #2224's permuted Lights-Out fixture has no incumbent after
-    20 nodes with ``DISCOPT_MILP_PREINC_SCORE=0`` (measured 2026-11-18: bound 27.0, the
-    optimum, deterministic over repeated runs, ~1.6 s). The exit must carry the route
+    20 nodes with HiGHS's branching weights (measured 2026-11-18 with the since-retired
+    ``DISCOPT_MILP_PREINC_SCORE=0``, now the only behaviour: bound 27.0, the optimum,
+    deterministic over repeated runs, ~1.6 s). The exit must carry the route
     marker, no point, and a bound that is valid (never above the optimum 27).
 
     #2239: the node cap stopped it, so the exit is labelled ``node_limit`` (status and
     termination). Before the fix the driver's ``NodeLimit`` meant "budget spent" for
     nodes and clock alike and this exit read ``time_limit``.
     """
-    monkeypatch.setenv("DISCOPT_MILP_PREINC_SCORE", "0")
     fixture = os.path.join(DATA, "issue_2224", "enlight8_perm3.mps.gz")
     r = dm.from_mps(fixture).solve(
         nlp_solver="simplex", max_nodes=20, deterministic=True, time_limit=600

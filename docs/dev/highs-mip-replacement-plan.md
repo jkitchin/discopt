@@ -1229,7 +1229,9 @@ is mostly worse: `enlight8` 81 -> 717 nodes, and more nodes on 3 of the 5 fired 
 pairs; the one row it helps (`flugpl`) is a sub-second instance. It is not a HiGHS
 component, so CLAUDE.md §5's "neutral is enough" does not cover it, and the gains it
 graduated on are gone. **Recommendation: retire it** (flag and implementation, one PR, after
-#2460).
+#2460). **Retired 2026-12-07:** the flag, the pseudocost's weight field (the scores carry
+HiGHS's literal `1e-4` again) and `PreIncScoreBranchings` are deleted; `test_2224` now
+checks that HiGHS's weights certify the fixture and that the variable is no longer read.
 
 *Instrument window.* The profile reset was live from `0b77ac9` (`DISCOPT_HIGHS_RESTART`
 default ON, 2026-12-06) to `c88a82d`. Records measured in that window that quote
