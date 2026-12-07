@@ -19,11 +19,13 @@ import json, numpy as np
 import discopt._rust as R
 from discopt.solvers.milp_handle import MilpHandle
 rng = np.random.default_rng(11)
-n, m = 40, 15
+n, m = 40, 8
 A = rng.integers(1, 20, size=(m, n)).astype(float)
 c = -rng.integers(1, 30, size=n).astype(float)
-rhs = A.sum(1) * 0.41
-h = MilpHandle(c, A, np.full(m, -np.inf), rhs, np.zeros(n), np.ones(n), np.ones(n, bool))
+# Equality rows through a random 0/1 point: feasible, and rounding the root LP
+# point almost never satisfies them, so the root runs its repair dive.
+rhs = A @ (rng.random(n) < 0.5)
+h = MilpHandle(c, A, rhs, rhs, np.zeros(n), np.ones(n), np.ones(n, bool))
 r = h.solve(time_limit=120)
 ctr = R.profile_counters_py()
 print(json.dumps(dict(status=r.status, obj=r.objective, dives=ctr["DiveRuns"],

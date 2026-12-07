@@ -13472,7 +13472,11 @@ fn strong_branch(
 /// thread-wide cache made trees follow the scheduler; this one sees only the dive.
 ///
 /// Measured on a MIPcc27 `neos-5115982-kedron` presolve-off IIS probe (4410 x 4251):
-/// exact-weight starts 124 -> 20, the dive 2.04 -> 0.84 s, the solve 6.8 -> 5.7 s.
+/// exact-weight starts 118 -> 21, the dive 2.04 -> 0.81 s, the solve 7.08 -> 5.59 s.
+/// MIPLIB-38 (30 s, opt-out vs default): 33/33 certified in both, same optima, nodes
+/// identical on 31 of 33 (`fiber` 114 -> 283, `supportcase14` 4 -> 2), wall 240 -> 242 s.
+/// Neutral; default on as HiGHS's own behaviour (it keeps DSE weights across bound
+/// changes), per CLAUDE.md section 5 bar 2 reason (a).
 fn dive_dse_carry_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DISCOPT_DIVE_DSE_CARRY") {

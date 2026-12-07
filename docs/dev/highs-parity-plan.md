@@ -2064,6 +2064,20 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   rescues none, so they are not certificates: the dual simplex reports infeasible on
   node LPs that are borderline at tolerance. That is a dual-simplex robustness problem;
   accepting uncertified verdicts is not the fix.
+- *Fixed (2026-12-08):* the root repair dive recomputed exact DSE weights at every step,
+  though each step re-solves from the previous step's optimal basis with one bound
+  changed (where HiGHS keeps its weights). The dive now carries them inside its own
+  `DseCarryScope` (`DISCOPT_DIVE_DSE_CARRY`, default on, `=0` opts out); the general
+  `DISCOPT_LP_DUAL_DSE_CARRY` stays off, since its thread-wide cache made trees follow
+  the scheduler, and this one sees only the dive's own steps. On the `kedron` probe:
+  exact-weight starts 118 -> 21 (136 carry hits, 1 miss), the dive 2.04 -> 0.81 s, the
+  solve 7.08 -> 5.59 s; three repeats each, the dive took 135 steps every time with the
+  carry and 99/101/103 without (the exact-weight cost pushed it into its wall-clock cap).
+  Pricing only, so tree paths change. MIPLIB-38, opt-out vs default at 30 s interleaved:
+  33/33 certified in both, same optima; nodes identical on 31 of 33, `fiber` 114 -> 283
+  and `supportcase14` 4 -> 2 (both repeatable in 3 runs per arm); total nodes 52,726 ->
+  52,893, wall 240 -> 242 s. Neutral, and default-on under section 5 bar 2 reason (a):
+  keeping DSE weights across bound changes is HiGHS's default.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
