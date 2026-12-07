@@ -90,6 +90,9 @@ def test_the_lowered_either_or_certifies_with_the_retry(monkeypatch, request):
     # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
     # and neither retry is reached; it is pinned off to test THIS mechanism.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # #2441 item 2: undercover's seed is the optimum, so the root certifies
+    # with no node LP and neither retry is reached; pinned off for the same reason.
+    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     if rerun_with_lp_rescue_off(request):  # #2212: the engine decides it by itself now
         return
     monkeypatch.delenv(FLAG, raising=False)  # the default
@@ -118,6 +121,9 @@ def test_the_opt_out_is_the_tree_before_the_retry(monkeypatch, request):
     # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
     # and neither retry is reached; it is pinned off to test THIS mechanism.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # #2441 item 2: undercover's seed is the optimum, so the root certifies
+    # with no node LP and neither retry is reached; pinned off for the same reason.
+    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     if rerun_with_lp_rescue_off(request):
         return
     monkeypatch.setenv(FLAG, "0")

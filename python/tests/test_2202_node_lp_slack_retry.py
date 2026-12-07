@@ -69,6 +69,9 @@ def test_slack_retry_alone_decides_the_sliver_node(monkeypatch, request):
     # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
     # and neither retry is reached; it is pinned off to test THIS mechanism.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # #2441 item 2: undercover's seed is the optimum, so the root certifies
+    # with no node LP and neither retry is reached; pinned off for the same reason.
+    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     if rerun_with_lp_rescue_off(request):
         return
     monkeypatch.setenv(PROP_FLAG, "0")

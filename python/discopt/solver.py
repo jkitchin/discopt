@@ -3167,6 +3167,52 @@ def _native_kernel_seed_candidates(
                     if i < base.shape[0] and i not in free_int:
                         base[i] = float(np.round(0.5 * (lb[i] + ub[i])))
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 2 (``heuristics={"undercover": ...}``, default ON since its §5
+        # panel): fix a
+        # smallest cover of the nonlinear columns at the relaxation point and solve
+        # the exact sub-MIP left, then a post-NLP. The ``@attributed`` decorator on
+        # ``undercover_candidates`` is the authoritative switch; this check only
+        # avoids building the source evaluator for a call that would decline.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("undercover"):
+            from discopt._relax.undercover import undercover_candidates
+
+            # A role-2 slice (#912/#1187): under ``deterministic`` the 3 s carve is
+            # dropped for the role-1 time left, so the sub-MIP's node cap and the
+            # FBBT iteration cap decide the work, not machine speed.
+            _uc_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            # The post-NLP takes the caller's NLP options like every seed sub-NLP.
+            _uc_nlp = _kernel_nlp_options(nlp_options, {}, _uc_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _uc = undercover_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_uc_budget,
+                    nlp_options=_uc_nlp,
+                )
+            else:
+                _uc = undercover_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_uc_budget,
+                    nlp_options=_uc_nlp,
+                )
+            for _pt in _uc:
+                _seed_yielded += 1
+                if origin is not None:
+                    origin.append("undercover")
+                yield np.asarray(_pt, dtype=np.float64)
+                if origin is not None:
+                    origin.pop()
+
     try:
         from discopt._relax.primal_heuristics import subnlp
 

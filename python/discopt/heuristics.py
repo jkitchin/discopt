@@ -832,6 +832,72 @@ def linear_shift_repair(
     return run.finish(sh.x)
 
 
+def undercover(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Fix a smallest cover of the nonlinear variables and solve the sub-MIP left.
+
+    SCIP's ``undercover`` heuristic (Berthold and Gleixner 2014): a covering MIP
+    picks the fewest variables whose fixing makes every row and the objective
+    affine in the rest; the cover is fixed at ``start`` (without one, the NLP
+    relaxation point), integers rounded, and the remaining problem, now an exact
+    MILP, is solved on discopt's Rust MILP engine. If that fixing leaves the
+    sub-MIP infeasible, the cover is fixed at ``incumbent`` instead, when one is
+    given (SCIP's fixing alternatives). The sub-MIP's integers then seed a
+    sub-NLP with every continuous column free (``post_nlp``, default ``True``); the
+    better verified point is returned. ``seed`` is unused.
+
+    ``stats``: ``cover_size``, ``cover_candidates`` (columns in some nonlinear
+    term), ``n_columns``, ``fixing`` (which alternative worked), ``sub_mips`` (per
+    alternative: status, free columns, rows), and the sub-MIP / post-NLP
+    objectives. Options: ``post_nlp``, ``max_nodes`` (the sub-MIP's node cap),
+    ``backend`` (the NLP backend).
+    """
+    run = _Run(model, "undercover", start, time_limit, deterministic, options)
+    from discopt._relax.undercover import run_undercover
+
+    post_nlp = bool(run.options.pop("post_nlp", True))
+    max_nodes = int(run.options.pop("max_nodes", 1_000_000))
+    if run.options:
+        run.close()
+        raise TypeError(f"undercover: unknown options {sorted(run.options)}")
+    refs = [(str(run.stats.get("start", "start")), run.x0())]
+    if incumbent is not None:
+        refs.append(("incumbent", _to_flat(model, incumbent, "incumbent")))
+    out = run_undercover(
+        model,
+        run.evaluator,
+        refs,
+        backend=run.backend,
+        time_budget=run.remaining(),
+        post_nlp=post_nlp,
+        max_nodes=max_nodes,
+    )
+    run.stats.update(out.stats)
+    if "declined" in out.stats:
+        return run.declined(str(out.stats["declined"]))
+    if not out.candidates:
+        return run.finish(None, "no fixing alternative left a feasible sub-MIP")
+    try:
+        res = None
+        for k, cand in enumerate(out.candidates):
+            res = _finish(model, "undercover", cand, run.t0, run.stats, run.deadline)
+            if res.status == "found":
+                res.stats["point"] = "post_nlp" if k == 0 and len(out.candidates) > 1 else "sub_mip"
+                return res
+        assert res is not None
+        return res
+    finally:
+        run.close()
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -844,6 +910,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "feasibility_jump": feasibility_jump,
     "trivial_points": trivial_points,
     "linear_shift_repair": linear_shift_repair,
+    "undercover": undercover,
 }
 
 
