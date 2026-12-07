@@ -148,7 +148,13 @@ def test_synthesis_gdp_root_stage_reads_the_simplex_basis(monkeypatch):
     assert "r" in got, "the root-cut stage never ran (CLAUDE.md §6)"
     assert RC.GMI_BASIS_STATS["lp_basis"] > before["lp_basis"]
     rc = got["r"]
-    assert rc.rounds_run >= 1 and rc.stop_reason in {"no_cuts", "stall", "rounds", "budget"}
+    assert rc.rounds_run >= 1 and rc.stop_reason in {
+        "no_cuts",
+        "stall",
+        "rounds",
+        "budget",
+        "tailoff",
+    }
 
 
 def test_supplied_basis_with_a_sentinel_bound_falls_back_to_recovery():
