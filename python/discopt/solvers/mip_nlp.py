@@ -85,6 +85,8 @@ _LP_NLP_BB_OPTION_KEYS = frozenset(
         # #1066: the single tree checks in at every master restart, so a caller
         # that budgets by progress can budget this method too.
         "termination_hook",
+        # #2237: the HiGHS master for a model the #2059 block applies to.
+        "soc_outer_master",
     }
 )
 _DIRECT_ROUTABLE_METHODS = frozenset({"oa", "ecp", "goa"})

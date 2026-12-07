@@ -12438,22 +12438,28 @@ def _convex_route_oa_master() -> str:
     wall 537 / 624 / 640 s; without SCIP it loses the certificate on
     ``rsyn0805m02m`` (in-house 13.4 s, HiGHS uncertified at 30 s, reproduced), and
     the HiGHS master is 2-4x slower on small certifying instances (``syn40m03m``
-    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). Why the opt-in exists: the #2059
-    Ben-Tal--Nemirovski SOC outer block (``DISCOPT_OA_SOC_OUTER``) is built on the
-    HiGHS master only, and on ``portfol_classical050_1`` that is the difference
-    between certifying on the route (38.2 s with SCIP, 52.7 s without, after #2247)
-    and the in-house master's NLP-BB fallback (307 s). What would change the default:
-    a panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn
-    (or the SOC block ported to the in-house master, which removes the reason for the
-    opt-in instead). The record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
+    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). What would change the default: a
+    panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn. The
+    record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
     ``docs/dev/flag-retirement-audit.md``.
+
+    **The #2059 SOC outer block is the structural exception (#2237).** It is built
+    on the HiGHS master only: carried to the in-house master it was measured harmful
+    (performance-plan section 135; ``DISCOPT_OA_SOC_OUTER_INHOUSE`` retired). So with
+    this selector unset the route asks ``solve_lp_nlp_bb`` (``soc_outer_master``) to
+    move the master to HiGHS for a model the block applies to, which is decided after
+    the decomposition and named in the result's ``master=`` label
+    (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON; ``portfol_classical050_1``
+    certifies on the route in 52.6 s where the in-house master fell back uncertified
+    at 120 s). An explicit ``=simplex`` or ``milp_solver=`` is never switched.
 
     History: HiGHS was the default from performance-plan §25.13 (``auto``, the
     in-house master of #1141, retired 2026-10-04 after losing or tying HiGHS on every
     panel then measured) until highs-parity D3 (2026-11-07, PR #2196) made the
     in-house master the default with the three D3 levers on (P5.1 panels in
     ``docs/dev/data/highs-parity/p5.1/d3_up_*``). #2237 re-measured a HiGHS default
-    with the SOC block in play and kept D3 (numbers above).
+    with the SOC block in play and kept D3 (numbers above), then moved only the
+    models the block applies to.
 
     The master's bound is HiGHS's ``mip_dual_bound``, never its incumbent
     (``milp_highs``), and OA reads only ``master_result.bound``. Re-read on every
@@ -12696,13 +12702,24 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     # defect.
     master = _convex_route_oa_master()
     method = _convex_route_method()
+    route_options: dict[str, Any] = {"milp_solver": master}
+    if method == "lp_nlp_bb" and _env_selector("DISCOPT_CONVEX_ROUTE_OA_MASTER") is None:
+        from discopt._optional_highs import highs_available
+        from discopt._relax.soc_outer import soc_outer_route_highs_enabled
+
+        if soc_outer_route_highs_enabled() and highs_available():
+            # #2237: the master is still the in-house one; ``solve_lp_nlp_bb``
+            # moves it to HiGHS only if the #2059 block is built, and its trace
+            # names the master that ran, which relabels this reason (#2301). No
+            # default path needs HiGHS: without ``highspy`` nothing is asked.
+            route_options["soc_outer_master"] = "highs"
     return (
         method,
         (
             f"mip-nlp/{method}: {problem_class.value} certified convex at the root "
             f"(DISCOPT_CONVEX_MINLP_ROUTE; master={master})"
         ),
-        {"milp_solver": master},
+        route_options,
     )
 
 
@@ -16276,6 +16293,7 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
         "stalling_limit",
         "cycling_check",
         "milp_solver",
+        "soc_outer_master",
         "solution_pool",
         "num_solution_iteration",
         "mip_nlp_profile",
@@ -18494,8 +18512,12 @@ def solve_model(
             _solver = "mip-nlp"
             kwargs.setdefault("mip_nlp_method", _auto_route_method)
             # setdefault, not assignment: an explicit milp_solver= from the caller
-            # outranks the route's pick.
+            # outranks the route's pick, and with it the #2237 structural switch,
+            # which only refines a master the route picked itself.
+            _caller_master = "milp_solver" in kwargs
             for _route_opt, _route_val in _auto_route_options.items():
+                if _route_opt == "soc_outer_master" and _caller_master:
+                    continue
                 kwargs.setdefault(_route_opt, _route_val)
             # #2301: the reason was labelled with the route's pick; label it with
             # the master the MIP-NLP call actually receives.
@@ -18547,6 +18569,7 @@ def solve_model(
             "stalling_limit",
             "cycling_check",
             "milp_solver",
+            "soc_outer_master",
             "solution_pool",
             "num_solution_iteration",
             *MIP_NLP_PROFILE_OPTION_KEYS,
