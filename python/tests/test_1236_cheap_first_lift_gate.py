@@ -49,7 +49,11 @@ CORPORA = (
 #: `nvs02` left it on 2026-11-14, when `DISCOPT_LP_PRIMAL_INCR_PRICING` graduated: the
 #: lifted model now certifies in 2 nodes, against 3 un-lifted, same optimum
 #: 5.96418452307 in both arms, so the gate no longer wins there either.
-LIFT_DECLINED = {"nvs14": 3}
+#: On 2026-12-07 (#2451, `DISCOPT_MILP_DIVE_BACKTRACK` graduated with HiGHS's RENS
+#: retry) the two swapped back: the lifted `nvs14` now certifies in 2 nodes against 3
+#: un-lifted (44 with the legacy dive), and the lifted `nvs02` takes 6 against 3, same
+#: certified optima (-40358.1547693, 5.96418452307) in both arms.
+LIFT_DECLINED = {"nvs02": 3}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the
 #: probe it spends first must not cost them their certificate.

@@ -92,7 +92,18 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # engine. That switch is read once per process, so the control's arms run in a child
 # process with both variables set (`_control`), never by `monkeypatch.setenv`.
 _BUDGET = 6
-_CONTROL_BUDGETS = (4, 5)
+# The forced-refusal case runs the same 6 iterations. The #2445 dive reliability reset
+# took it from 0.33 s to 11.4 s (67.6 s on CI): from the third iteration the masters need
+# an exactly feasible lot vector and our RENS gave up on its first, infeasible
+# neighbourhood. HiGHS's retry (#2451, `DISCOPT_MILP_DIVE_BACKTRACK`) closes those masters
+# at 1 node; measured with it, 0.13-0.18 s at every budget 1-6.
+#
+# Re-measured at that retry's graduation (2026-12-07): the control's masters now return
+# different points, and the rejected ones moved from budgets 4, 5 and 7 (legacy dive,
+# `DISCOPT_MILP_DIVE_BACKTRACK=0`) to 6, 7 and 13 (row 5 violated by 1.47e-6 at 6 and 7);
+# the gate repairs each and leaves objective, bound, status and certificate unchanged at
+# every budget 1-13 in both settings.
+_CONTROL_BUDGETS = (6, 7)
 _TL = 300.0  # deliberately non-binding; see above
 
 
@@ -354,7 +365,7 @@ def test_a_refusal_downgrades_the_solve_result(monkeypatch):
 
     monkeypatch.setattr(oa, "_exit_verified_incumbent", _always_refuse)
 
-    m, r = _solve(6)
+    m, r = _solve(_BUDGET)
 
     assert seen, "the gate was never called -- this test measured nothing"
     assert r.x is not None, "the forced-refusal run lost its incumbent entirely"

@@ -192,6 +192,13 @@ pub struct MilpResult {
     /// the shared relaxation (post-dedup, post-cap). `node_calls > 0` with
     /// `node_cuts_added == 0` means the separator ran and cut nothing.
     pub node_cuts_added: usize,
+    /// When MILP presolve's reduced problem came back infeasible (or presolve itself
+    /// found it so: `Some(0)`) and that verdict was re-decided on the original, as it
+    /// always is ([`solve_presolved`]), the reduced search's node count. `None`
+    /// otherwise. HiGHS reports the presolved search's nodes for a sub-MIP
+    /// (`node_count_`), which is what its RENS/RINS retry reads
+    /// ([`rens_retry_wanted`]); `nodes` here counts the re-decision on the original.
+    pub presolved_infeasible_nodes: Option<usize>,
     /// Root cut rows in the working LP when the search loop starts (after cleanup).
     /// Zero with `root_cuts = 0` (`Model.solve(milp_cuts=False)`): the anti-vacuity
     /// counter the Python tree's ``cuts/*`` stats were.
@@ -952,6 +959,13 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests force `DISCOPT_MILP_DIVE_BACKTRACK` without touching the process
+    /// environment (tests run in parallel, and the env var is read once per process).
+    static FORCE_DIVE_BACKTRACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests hand the HiGHS-design search a root whose own evaluation proved no bound
     /// (its LP stopped), as on neos-3703351-marne at 20 s (highs-mip-replacement-plan
     /// 8.29).
@@ -980,51 +994,6 @@ fn highs_mip_search() -> bool {
             "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_HIGHS_MIP_SEARCH={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests force `DISCOPT_HIGHS_SEARCH_LAZY` without touching the process environment.
-    static FORCE_HIGHS_SEARCH_LAZY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `DISCOPT_HIGHS_SEARCH_LAZY` (#2432): run a search with a [`MilpLazyHook`] and/or a
-/// [`MilpNodeHook`] on the HiGHS-design search instead of the batched one. Every
-/// integer-feasible point that search would adopt (an integral node LP, a
-/// strong-branching child, a heuristic point, the driver's handed-over incumbent) is
-/// separated first; a vetoed point is never recorded and never lowers the cutoff, its
-/// rows join the search's LP for good (exempt from ageing and from the cut-row budget),
-/// and the node is re-solved, then branched if its point repeats. A node hook's rows
-/// join the same LP at a fractional node, which is then re-solved (its
-/// `node_hook_rounds` and `node_hook_cut_cap` as on the batched search).
-///
-/// **Kept as a documented opt-in, default OFF** (`docs/dev/flag-retirement-audit.md`,
-/// `performance-plan.md` §124.1). Why not the default: on the LP/NLP-BB route over the
-/// #2432 layout instances it finds far better incumbents (120 s: fo7_ar25_1 53.56 ->
-/// 23.12, o7_ar2_1 181.20 -> 140.41, no7_ar2_1 111.25 -> 107.82, the last two optimal)
-/// and certifies m7_ar2_1 in 36 s instead of 55 s, but its dual bound at the time limit
-/// is lower on 5 of 8 rows (o7_2 81.2 -> 57.1), and at 30 s it loses m7_ar4_1's
-/// certificate (6.5 s -> 22.9 s). The batched search is best-first and runs its node
-/// batches on every core, this search plunges on one; with both on one thread the
-/// batched bound still leads on 3 of 4 rows. What would change it: a panel where the
-/// bound side holds. A shorter best-bound install cadence and a hand-off to the batched
-/// search after a share of the budget were both measured and falsified (§124.2); what
-/// is left is a best-first search running at the same time as this one.
-fn highs_search_lazy() -> bool {
-    #[cfg(test)]
-    if let Some(v) = FORCE_HIGHS_SEARCH_LAZY.with(|f| f.get()) {
-        return v;
-    }
-    match std::env::var("DISCOPT_HIGHS_SEARCH_LAZY") {
-        Err(_) => false,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
-            other => {
-                panic!("DISCOPT_HIGHS_SEARCH_LAZY={other:?} is not recognized (expected 1 or 0)")
             }
         },
     }
@@ -3898,15 +3867,26 @@ fn fix_and_complete(
 /// and backtracks as HiGHS's does (`HighsPrimalHeuristics::RENS`/`RINS` on a
 /// `HighsSearch`). Each bound change is one decision (`x_j >= v` or `x_j <= v`) with
 /// an undo log. A node proved infeasible, by propagation or by its LP, flips the most
-/// recent untried decision, up to 10 times. Today's dive instead reverts the whole
-/// batch and stops. Measured 2026-11-15 on 10teams: every RENS neighbourhood the
-/// current dive built was proved infeasible by its sub-MIP. Changes which
-/// neighbourhood a heuristic searches, never a bound. Default OFF until its panel;
-/// garbage is refused.
+/// recent untried decision, up to 10 times; a sub-MIP that fails at its root sends the
+/// dive back to half its depth with half the fixing rate (HiGHS's retry, #2451). The
+/// legacy dive (`=0`) reverts the whole batch and stops, and has no retry. Changes which
+/// neighbourhood a heuristic searches, never a bound.
+///
+/// Default ON since #2451 (2026-12-07), under section 5 bar 2 reason (a), a faithful port
+/// of HiGHS's default RENS/RINS: MIPLIB-38 + M (3 reps, 20 s) cert-clean, solved 159 = 159,
+/// 0 dual losses, no incumbent lost, nodes identical on 48 of 51 rows certified in both
+/// arms (bell5 2,406 -> 6,123, issue-2446 17 -> 6, issue-2173 73 -> 79); the 86-instance
+/// MINLP corpus certified 81 = 81, 0 problems. On portfol_roundlot's OA masters the retry
+/// closes at 1 node where the legacy dive took up to 161,726. `=0` opts out; garbage is
+/// refused.
 fn dive_backtrack_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_DIVE_BACKTRACK.with(|f| f.get()) {
+        return v;
+    }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_DIVE_BACKTRACK") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_DIVE_BACKTRACK", &v),
     })
 }
@@ -3939,9 +3919,144 @@ struct DiveDecision {
     undo: Vec<(usize, f64, f64)>,
 }
 
+/// The dive's branching state, kept across HiGHS's RENS/RINS retries (`goto retry`):
+/// the decision stack (HiGHS's node stack, the root node being depth 1) and the
+/// backtrack count (`nbacktracks`).
+struct DiveState {
+    stack: Vec<DiveDecision>,
+    nback: usize,
+    fixtolpsol: bool,
+}
+
+/// The dive's backtrack budget (HiGHS: `if (nbacktracks >= 10) break;`).
+const DIVE_MAX_BACKTRACKS: usize = 10;
+
+/// Apply one decision and propagate. `false`: the node is infeasible; the decision
+/// is still recorded (flipped later) and `l`/`u` are as before it.
+#[allow(clippy::too_many_arguments)]
+fn dive_decide(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    j: usize,
+    lower: bool,
+    val: f64,
+    flipped: bool,
+) -> bool {
+    let (ol, ou) = (l[j], u[j]);
+    let (before_l, before_u) = (l.clone(), u.clone());
+    if lower {
+        l[j] = val;
+    } else {
+        u[j] = val;
+    }
+    match prop(l, u) {
+        Some((pl, pu)) => {
+            let undo: Vec<(usize, f64, f64)> = (0..pl.len())
+                .filter(|&c| pl[c] != before_l[c] || pu[c] != before_u[c])
+                .map(|c| (c, before_l[c], before_u[c]))
+                .collect();
+            *l = pl;
+            *u = pu;
+            stack.push(DiveDecision {
+                j,
+                lower,
+                val,
+                flipped,
+                undo,
+            });
+            true
+        }
+        None => {
+            l[j] = ol;
+            u[j] = ou;
+            stack.push(DiveDecision {
+                j,
+                lower,
+                val,
+                flipped,
+                undo: Vec::new(),
+            });
+            false
+        }
+    }
+}
+
+/// HiGHS `HighsSearch::backtrack`: undo decisions back to the most recent untried
+/// one and take its other side. `false`: nothing left to try (or, when `counted`,
+/// the backtrack budget is spent); `l`/`u` are then at the last ancestor reached.
+fn dive_backtrack(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    nback: &mut usize,
+    counted: bool,
+) -> bool {
+    while let Some(d) = stack.pop() {
+        for &(c, ol, ou) in d.undo.iter().rev() {
+            l[c] = ol;
+            u[c] = ou;
+        }
+        if d.flipped {
+            continue;
+        }
+        if counted {
+            *nback += 1;
+            if *nback > DIVE_MAX_BACKTRACKS {
+                return false;
+            }
+        }
+        let (lower, val) = if d.lower {
+            (false, d.val - 1.0)
+        } else {
+            (true, d.val + 1.0)
+        };
+        if (lower && val > u[d.j]) || (!lower && val < l[d.j]) {
+            continue; // the other side is empty: that node is infeasible too
+        }
+        if dive_decide(prop, l, u, stack, d.j, lower, val, true) {
+            crate::profile::incr(crate::profile::Ctr::SubMipDiveBacktracks);
+            return true;
+        }
+    }
+    false
+}
+
+/// HiGHS `HighsSearch::backtrackUntilDepth(target_depth)` (`HighsSearch.cpp:1805-1866`),
+/// the RENS/RINS retry's backtrack: every node at depth `>= target_depth` is closed, so
+/// the decisions below it are undone without trying their other sides, and the deepest
+/// open node above takes its other side. Depth counts the root node as 1, so a stack of
+/// `k` decisions is at depth `k + 1` and the node at depth `d` holds `stack[d - 1]`.
+/// `false`: no open node is left (HiGHS returns from the heuristic).
+fn dive_backtrack_until_depth(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    target_depth: usize,
+) -> bool {
+    while stack.len() + 1 > target_depth.max(1) {
+        let d = stack
+            .pop()
+            .expect("non-empty: its length exceeds target_depth - 1");
+        for &(c, ol, ou) in d.undo.iter().rev() {
+            l[c] = ol;
+            u[c] = ou;
+        }
+    }
+    // The top decision now belongs to the node at depth `target_depth - 1`: take its
+    // other side, or keep popping past nodes whose other side was already taken.
+    let mut unused = 0usize;
+    dive_backtrack(prop, l, u, stack, &mut unused, false)
+}
+
 /// HiGHS's RENS/RINS dive with backtracking (see [`dive_backtrack_enabled`]). Leaves
 /// `l`/`u` at the dive's last feasible node (never at a node proved infeasible); the
-/// caller solves the sub-MIP over that box.
+/// caller solves the sub-MIP over that box. `st` carries the node stack across the
+/// retries after an infeasible sub-MIP; `need_lp` is set when the box changed since
+/// `x` was computed (a retry's backtrack).
 #[allow(clippy::too_many_arguments)]
 fn dive_with_backtracking(
     l: &mut Vec<f64>,
@@ -3951,96 +4066,10 @@ fn dive_with_backtracking(
     prop: &DiveProp<'_>,
     rate: &dyn Fn(&[f64], &[f64]) -> f64,
     cx: DiveCtx<'_>,
+    st: &mut DiveState,
+    mut need_lp: bool,
 ) {
-    const MAX_BACKTRACKS: usize = 10;
-    let mut stack: Vec<DiveDecision> = Vec::new();
-    let mut nback = 0usize;
-    // Apply one decision and propagate. `false`: the node is infeasible; the decision
-    // is still recorded (flipped later) and `l`/`u` are as before it.
-    let decide = |l: &mut Vec<f64>,
-                  u: &mut Vec<f64>,
-                  stack: &mut Vec<DiveDecision>,
-                  j: usize,
-                  lower: bool,
-                  val: f64,
-                  flipped: bool|
-     -> bool {
-        let (ol, ou) = (l[j], u[j]);
-        let (before_l, before_u) = (l.clone(), u.clone());
-        if lower {
-            l[j] = val;
-        } else {
-            u[j] = val;
-        }
-        match prop(l, u) {
-            Some((pl, pu)) => {
-                let undo: Vec<(usize, f64, f64)> = (0..pl.len())
-                    .filter(|&c| pl[c] != before_l[c] || pu[c] != before_u[c])
-                    .map(|c| (c, before_l[c], before_u[c]))
-                    .collect();
-                *l = pl;
-                *u = pu;
-                stack.push(DiveDecision {
-                    j,
-                    lower,
-                    val,
-                    flipped,
-                    undo,
-                });
-                true
-            }
-            None => {
-                l[j] = ol;
-                u[j] = ou;
-                stack.push(DiveDecision {
-                    j,
-                    lower,
-                    val,
-                    flipped,
-                    undo: Vec::new(),
-                });
-                false
-            }
-        }
-    };
-    // HiGHS `HighsSearch::backtrack`: undo decisions back to the most recent untried
-    // one and take its other side. `false`: nothing left to try (or the backtrack
-    // budget is spent); `l`/`u` are then at the last ancestor reached.
-    let backtrack = |l: &mut Vec<f64>,
-                     u: &mut Vec<f64>,
-                     stack: &mut Vec<DiveDecision>,
-                     nback: &mut usize|
-     -> bool {
-        while let Some(d) = stack.pop() {
-            for &(c, ol, ou) in d.undo.iter().rev() {
-                l[c] = ol;
-                u[c] = ou;
-            }
-            if d.flipped {
-                continue;
-            }
-            *nback += 1;
-            if *nback > MAX_BACKTRACKS {
-                return false;
-            }
-            let (lower, val) = if d.lower {
-                (false, d.val - 1.0)
-            } else {
-                (true, d.val + 1.0)
-            };
-            if (lower && val > u[d.j]) || (!lower && val < l[d.j]) {
-                continue; // the other side is empty: that node is infeasible too
-            }
-            if decide(l, u, stack, d.j, lower, val, true) {
-                crate::profile::incr(crate::profile::Ctr::SubMipDiveBacktracks);
-                return true;
-            }
-        }
-        false
-    };
     let ft = cx.ft;
-    let mut fixtolpsol = cx.inc.is_some();
-    let mut need_lp = false;
     for _ in 0..200 {
         if std::time::Instant::now() >= cx.dive_deadline {
             break;
@@ -4082,7 +4111,7 @@ fn dive_with_backtracking(
                 );
             }
             if sol.status == LpStatus::Infeasible {
-                if !backtrack(l, u, &mut stack, &mut nback) {
+                if !dive_backtrack(prop, l, u, &mut st.stack, &mut st.nback, true) {
                     break;
                 }
                 continue;
@@ -4096,13 +4125,13 @@ fn dive_with_backtracking(
             }
         }
         let fixing = rate(l, u);
-        if fixing >= cx.target || nback >= MAX_BACKTRACKS {
+        if fixing >= cx.target || st.nback >= DIVE_MAX_BACKTRACKS {
             break;
         }
         let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(cx.target);
         let mut branched = 0usize;
         let mut infeasible = false;
-        if let (Some((ix, _)), true) = (cx.inc, fixtolpsol) {
+        if let (Some((ix, _)), true) = (cx.inc, st.fixtolpsol) {
             let any_frac_agree = cx.order.iter().any(|&j| {
                 l[j] < u[j]
                     && (x[j] - x[j].round()).abs() > ft
@@ -4120,7 +4149,7 @@ fn dive_with_backtracking(
                             continue;
                         }
                         branched += 1;
-                        if !decide(l, u, &mut stack, j, lower, v, false) {
+                        if !dive_decide(prop, l, u, &mut st.stack, j, lower, v, false) {
                             infeasible = true;
                             break 'fix;
                         }
@@ -4133,7 +4162,7 @@ fn dive_with_backtracking(
                     if rate(l, u) >= cx.min_rate_rins {
                         break;
                     }
-                    fixtolpsol = false;
+                    st.fixtolpsol = false;
                 }
             }
         }
@@ -4146,14 +4175,14 @@ fn dive_with_backtracking(
                 let up = (x[j] - ft).ceil().max(l[j]);
                 if l[j] < down {
                     branched += 1;
-                    if !decide(l, u, &mut stack, j, true, down, false) {
+                    if !dive_decide(prop, l, u, &mut st.stack, j, true, down, false) {
                         infeasible = true;
                         break 'box_;
                     }
                 }
                 if u[j] > up {
                     branched += 1;
-                    if !decide(l, u, &mut stack, j, false, up, false) {
+                    if !dive_decide(prop, l, u, &mut st.stack, j, false, up, false) {
                         infeasible = true;
                         break 'box_;
                     }
@@ -4164,7 +4193,7 @@ fn dive_with_backtracking(
             }
         }
         if !infeasible && branched == 0 {
-            let rins_lp = fixtolpsol && cx.inc.is_some();
+            let rins_lp = st.fixtolpsol && cx.inc.is_some();
             let fixval = |j: usize, l: &[f64], u: &[f64]| {
                 if rins_lp {
                     return (cx.node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
@@ -4207,7 +4236,7 @@ fn dive_with_backtracking(
                 // HiGHS branches one side: up to `v` when rounding up, else down.
                 let lower = v > x[j];
                 branched += 1;
-                if !decide(l, u, &mut stack, j, lower, v, false) {
+                if !dive_decide(prop, l, u, &mut st.stack, j, lower, v, false) {
                     infeasible = true;
                     break;
                 }
@@ -4221,7 +4250,7 @@ fn dive_with_backtracking(
             }
         }
         if infeasible {
-            if !backtrack(l, u, &mut stack, &mut nback) {
+            if !dive_backtrack(prop, l, u, &mut st.stack, &mut st.nback, true) {
                 break;
             }
             need_lp = true;
@@ -4275,7 +4304,7 @@ fn try_rens_highs(
     // agrees with it; stop once the fixing rate reaches 0.25.
     let mut fixtolpsol = inc.is_some();
     let min_rate_rins = 0.25;
-    let target = target_fixing_rate_here();
+    let mut target = target_fixing_rate_here();
     let t0 = std::time::Instant::now();
     let left = deadline.map_or(10.0, |d| d.saturating_duration_since(t0).as_secs_f64());
     if left <= 0.0 {
@@ -4343,294 +4372,307 @@ fn try_rens_highs(
     let mut basis: Option<Basis> = start_basis
         .filter(|b| b.basic_vars.len() == cut.m && b.col_status.len() == cut.n)
         .cloned();
-    let mut fixing: f64;
-    if dive_backtrack_enabled() {
-        dive_with_backtracking(
-            &mut l,
-            &mut u,
-            &mut x,
-            &mut basis,
-            &prop,
-            &rate,
-            DiveCtx {
-                cut,
-                order,
-                inc,
-                node_x,
-                root_x,
-                ns,
-                ft,
-                target,
-                min_rate_rins,
-                simplex: &simplex,
-                dive_deadline,
-            },
-        );
-    } else {
-        for _ in 0..200 {
-            if std::time::Instant::now() >= dive_deadline {
-                break;
-            }
-            fixing = rate(&l, &u);
-            if fixing >= target {
-                break;
-            }
-            let snap = (l.clone(), u.clone());
-            let mut branched = 0usize;
-            let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(target);
-            let mut infeasible = false;
-            if let (Some((ix, _)), true) = (inc, fixtolpsol) {
-                // RINS phase A: no fractional integer agrees with the incumbent at the node
-                // point -> fix the integers where the current LP equals the incumbent.
-                let any_frac_agree = order.iter().any(|&j| {
-                    l[j] < u[j]
-                        && (x[j] - x[j].round()).abs() > ft
-                        && (node_x[j] - ix[j]).abs() <= ft
-                });
-                if !any_frac_agree {
-                    for &j in order {
-                        if l[j] >= u[j] || (x[j] - ix[j]).abs() > ft {
-                            continue;
-                        }
-                        let v = x[j].round().min(u[j]).max(l[j]);
-                        if l[j] < v || u[j] > v {
-                            l[j] = v;
-                            u[j] = v;
-                            branched += 1;
-                            match prop(&l, &u) {
-                                Some((pl, pu)) => {
-                                    l = pl;
-                                    u = pu;
+    // HiGHS's node stack, kept across the retries after an infeasible sub-MIP.
+    let mut st = DiveState {
+        stack: Vec::new(),
+        nback: 0,
+        fixtolpsol: inc.is_some(),
+    };
+    let mut retried = false;
+    loop {
+        let mut fixing: f64;
+        if dive_backtrack_enabled() {
+            dive_with_backtracking(
+                &mut l,
+                &mut u,
+                &mut x,
+                &mut basis,
+                &prop,
+                &rate,
+                DiveCtx {
+                    cut,
+                    order,
+                    inc,
+                    node_x,
+                    root_x,
+                    ns,
+                    ft,
+                    target,
+                    min_rate_rins,
+                    simplex: &simplex,
+                    dive_deadline,
+                },
+                &mut st,
+                retried,
+            );
+        } else {
+            for _ in 0..200 {
+                if std::time::Instant::now() >= dive_deadline {
+                    break;
+                }
+                fixing = rate(&l, &u);
+                if fixing >= target {
+                    break;
+                }
+                let snap = (l.clone(), u.clone());
+                let mut branched = 0usize;
+                let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(target);
+                let mut infeasible = false;
+                if let (Some((ix, _)), true) = (inc, fixtolpsol) {
+                    // RINS phase A: no fractional integer agrees with the incumbent at the node
+                    // point -> fix the integers where the current LP equals the incumbent.
+                    let any_frac_agree = order.iter().any(|&j| {
+                        l[j] < u[j]
+                            && (x[j] - x[j].round()).abs() > ft
+                            && (node_x[j] - ix[j]).abs() <= ft
+                    });
+                    if !any_frac_agree {
+                        for &j in order {
+                            if l[j] >= u[j] || (x[j] - ix[j]).abs() > ft {
+                                continue;
+                            }
+                            let v = x[j].round().min(u[j]).max(l[j]);
+                            if l[j] < v || u[j] > v {
+                                l[j] = v;
+                                u[j] = v;
+                                branched += 1;
+                                match prop(&l, &u) {
+                                    Some((pl, pu)) => {
+                                        l = pl;
+                                        u = pu;
+                                    }
+                                    None => {
+                                        infeasible = true;
+                                        break;
+                                    }
                                 }
-                                None => {
-                                    infeasible = true;
+                                if rate(&l, &u) >= stop_rate {
                                     break;
                                 }
                             }
-                            if rate(&l, &u) >= stop_rate {
+                        }
+                        if !infeasible && branched == 0 {
+                            if rate(&l, &u) >= min_rate_rins {
                                 break;
                             }
+                            fixtolpsol = false;
                         }
                     }
-                    if !infeasible && branched == 0 {
-                        if rate(&l, &u) >= min_rate_rins {
-                            break;
-                        }
-                        fixtolpsol = false;
+                }
+                for &j in order {
+                    if inc.is_some() {
+                        break; // RINS has no RENS box phase
                     }
-                }
-            }
-            for &j in order {
-                if inc.is_some() {
-                    break; // RINS has no RENS box phase
-                }
-                if l[j] >= u[j] {
-                    continue;
-                }
-                let down = (x[j] + ft).floor().min(u[j]);
-                let up = (x[j] - ft).ceil().max(l[j]);
-                let mut changed = false;
-                if l[j] < down {
-                    l[j] = down;
-                    changed = true;
-                }
-                if u[j] > up {
-                    u[j] = up;
-                    changed = true;
-                }
-                if changed {
-                    branched += 1;
-                    match prop(&l, &u) {
-                        Some((pl, pu)) => {
-                            l = pl;
-                            u = pu;
-                        }
-                        None => {
-                            infeasible = true;
-                            break;
-                        }
-                    }
-                    if rate(&l, &u) >= stop_rate {
-                        break;
-                    }
-                }
-            }
-            if !infeasible && branched == 0 {
-                // Fix the fractional integers, least change first (`:500-560`).
-                let rins_lp = fixtolpsol && inc.is_some();
-                let fixval = |j: usize, l: &[f64], u: &[f64]| {
-                    if rins_lp {
-                        return (node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
-                    }
-                    let xv = x[j];
-                    let rc = root_x.map_or(0.0, |r| xv - r[j]);
-                    let v = if rc >= 0.4 {
-                        xv.ceil()
-                    } else if rc <= -0.4 {
-                        xv.floor()
-                    } else if cut.c[j] > 0.0 {
-                        xv.ceil()
-                    } else if cut.c[j] < 0.0 {
-                        xv.floor()
-                    } else {
-                        (xv + 0.5).floor()
-                    };
-                    v.min(u[j]).max(l[j])
-                };
-                let mut frac: Vec<(f64, usize)> = order
-                    .iter()
-                    .copied()
-                    .filter(|&j| l[j] < u[j] && (x[j] - x[j].round()).abs() > ft)
-                    .filter(|&j| {
-                        !rins_lp || inc.is_some_and(|(ix, _)| (node_x[j] - ix[j]).abs() <= ft)
-                    })
-                    .map(|j| ((fixval(j, &l, &u) - x[j]).abs(), j))
-                    .collect();
-                frac.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let mut change = 0.0;
-                for (_, j) in frac {
                     if l[j] >= u[j] {
                         continue;
                     }
-                    let v = fixval(j, &l, &u);
-                    l[j] = v;
-                    u[j] = v;
-                    branched += 1;
-                    match prop(&l, &u) {
-                        Some((pl, pu)) => {
-                            l = pl;
-                            u = pu;
+                    let down = (x[j] + ft).floor().min(u[j]);
+                    let up = (x[j] - ft).ceil().max(l[j]);
+                    let mut changed = false;
+                    if l[j] < down {
+                        l[j] = down;
+                        changed = true;
+                    }
+                    if u[j] > up {
+                        u[j] = up;
+                        changed = true;
+                    }
+                    if changed {
+                        branched += 1;
+                        match prop(&l, &u) {
+                            Some((pl, pu)) => {
+                                l = pl;
+                                u = pu;
+                            }
+                            None => {
+                                infeasible = true;
+                                break;
+                            }
                         }
-                        None => {
-                            infeasible = true;
+                        if rate(&l, &u) >= stop_rate {
                             break;
                         }
                     }
-                    if rate(&l, &u) >= target {
-                        break;
-                    }
-                    change += (v - x[j]).abs();
-                    if change >= 0.5 {
-                        break;
+                }
+                if !infeasible && branched == 0 {
+                    // Fix the fractional integers, least change first (`:500-560`).
+                    let rins_lp = fixtolpsol && inc.is_some();
+                    let fixval = |j: usize, l: &[f64], u: &[f64]| {
+                        if rins_lp {
+                            return (node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
+                        }
+                        let xv = x[j];
+                        let rc = root_x.map_or(0.0, |r| xv - r[j]);
+                        let v = if rc >= 0.4 {
+                            xv.ceil()
+                        } else if rc <= -0.4 {
+                            xv.floor()
+                        } else if cut.c[j] > 0.0 {
+                            xv.ceil()
+                        } else if cut.c[j] < 0.0 {
+                            xv.floor()
+                        } else {
+                            (xv + 0.5).floor()
+                        };
+                        v.min(u[j]).max(l[j])
+                    };
+                    let mut frac: Vec<(f64, usize)> = order
+                        .iter()
+                        .copied()
+                        .filter(|&j| l[j] < u[j] && (x[j] - x[j].round()).abs() > ft)
+                        .filter(|&j| {
+                            !rins_lp || inc.is_some_and(|(ix, _)| (node_x[j] - ix[j]).abs() <= ft)
+                        })
+                        .map(|j| ((fixval(j, &l, &u) - x[j]).abs(), j))
+                        .collect();
+                    frac.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let mut change = 0.0;
+                    for (_, j) in frac {
+                        if l[j] >= u[j] {
+                            continue;
+                        }
+                        let v = fixval(j, &l, &u);
+                        l[j] = v;
+                        u[j] = v;
+                        branched += 1;
+                        match prop(&l, &u) {
+                            Some((pl, pu)) => {
+                                l = pl;
+                                u = pu;
+                            }
+                            None => {
+                                infeasible = true;
+                                break;
+                            }
+                        }
+                        if rate(&l, &u) >= target {
+                            break;
+                        }
+                        change += (v - x[j]).abs();
+                        if change >= 0.5 {
+                            break;
+                        }
                     }
                 }
-            }
-            if infeasible {
-                (l, u) = snap;
-                break;
-            }
-            if branched == 0 {
-                break;
-            }
-            // Re-solve the LP over the restricted box (`heurlp.flushDomain` + evaluateNode).
-            let lp = LpView {
-                a: &[],
-                m: cut.m,
-                n: cut.n,
-                c: &cut.c,
-                l: &l,
-                u: &u,
-            };
-            let warm = basis.is_some();
-            let mut sol = match basis.as_ref() {
-                Some(bs) => solve_lp_warm_scaled_csc(&lp, &cut.b, bs, &simplex, &cut.csc),
-                None => solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex),
-            };
-            if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
-                sol = solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex);
-            }
-            if sol.status != LpStatus::Optimal || sol.x.len() < ns {
-                (l, u) = snap;
-                break;
-            }
-            x.copy_from_slice(&sol.x[..ns]);
-            if sol.basis.basic_vars.len() == cut.m && sol.basis.col_status.len() == cut.n {
-                basis = Some(sol.basis);
+                if infeasible {
+                    (l, u) = snap;
+                    break;
+                }
+                if branched == 0 {
+                    break;
+                }
+                // Re-solve the LP over the restricted box (`heurlp.flushDomain` + evaluateNode).
+                let lp = LpView {
+                    a: &[],
+                    m: cut.m,
+                    n: cut.n,
+                    c: &cut.c,
+                    l: &l,
+                    u: &u,
+                };
+                let warm = basis.is_some();
+                let mut sol = match basis.as_ref() {
+                    Some(bs) => solve_lp_warm_scaled_csc(&lp, &cut.b, bs, &simplex, &cut.csc),
+                    None => {
+                        solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex)
+                    }
+                };
+                if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
+                    sol =
+                        solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex);
+                }
+                if sol.status != LpStatus::Optimal || sol.x.len() < ns {
+                    (l, u) = snap;
+                    break;
+                }
+                x.copy_from_slice(&sol.x[..ns]);
+                if sol.basis.basic_vars.len() == cut.m && sol.basis.col_status.len() == cut.n {
+                    basis = Some(sol.basis);
+                }
             }
         }
-    }
-    fixing = rate(&l, &u);
-    let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
-    if rens_trace {
-        eprintln!(
-            "RENS depth={} rins={} free_ints={} fixing={:.3} dive_s={:.3}",
-            MILP_DEPTH.with(|d| d.get()),
-            inc.is_some(),
-            n_total,
-            fixing,
-            t0.elapsed().as_secs_f64()
-        );
-    }
-    if fixing < 0.1 {
-        return None;
-    }
-    let left = deadline.map_or(10.0, |d| {
-        d.saturating_duration_since(std::time::Instant::now())
-            .as_secs_f64()
-    });
-    // A sub-MIP launched from inside a heuristic sub-MIP (this call's own nest is
-    // entered later). Not `MILP_DEPTH > 1`: since the MILP presolve the top-level
-    // search itself runs one level down (`solve_presolved`), so that test budgeted
-    // every root sub-MIP of a presolved solve as nested.
-    let nested = in_sub_mip();
-    let share = if nested {
-        // A nested sub-MIP gets half the time left, not a quarter: at a quarter the
-        // depth-2 solve of nexp-50-20-4-2's neighbourhood ran out before its root LP.
-        NESTED_SUB_MIP_SHARE
-    } else {
-        0.25
-    };
-    // The work-bounded budget is for the root RENS only (`parent_nodes == 0`): HiGHS
-    // runs that one unconditionally and gates in-tree heuristics by effort.
-    let budget = sub_mip_budget(left, share, nested || parent_nodes > 0);
-    if budget <= 0.05 && submip_work_budget() == 0 {
-        return None;
-    }
-    let sub_nodes = 200 + parent_nodes / 20;
-    let seed = inc.and_then(|(ix, _)| {
-        (0..ns)
-            .all(|j| ix[j] >= l[j] - 1e-9 && ix[j] <= u[j] + 1e-9)
-            .then(|| ix[..ns].to_vec())
-    });
-    let mut base_sub = sub_solve_options(opts, sub_nodes, seed);
-    base_sub.cut_rounds = base_sub.cut_rounds.min(5);
-    base_sub.strong_branch = false;
-    // Work phase: bounded by its iteration cap, its rounds and the parent's deadline.
-    let mut work = base_sub.clone();
-    if deadline.is_some() {
-        work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
-    }
-    let share_sub = (budget > 0.05).then(|| {
-        let mut sub = base_sub.clone();
-        sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
-        sub.root_cut_time_s = Some(budget * 0.3);
-        sub
-    });
-    let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
-    let res = {
-        let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
-        let _nest = SubMipNest::enter();
-        run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
-            solve_milp_node_hooked(
-                cut.csc.clone(),
-                cut.m,
-                cut.n,
-                &cut.c,
-                &l,
-                &u,
-                &cut.b,
-                obj_const,
-                o,
-                None,
-                None,
-                None,
-            )
-        })
-    };
-    let res = res?;
-    charge_sub_mip(res.lp_iters, fixing, n_int_heur, ns - n_int_heur);
-    if rens_trace {
-        eprintln!(
+        fixing = rate(&l, &u);
+        let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
+        if rens_trace {
+            eprintln!(
+                "RENS depth={} rins={} free_ints={} fixing={:.3} dive_s={:.3}",
+                MILP_DEPTH.with(|d| d.get()),
+                inc.is_some(),
+                n_total,
+                fixing,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if fixing < 0.1 {
+            return None;
+        }
+        let left = deadline.map_or(10.0, |d| {
+            d.saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64()
+        });
+        // A sub-MIP launched from inside a heuristic sub-MIP (this call's own nest is
+        // entered later). Not `MILP_DEPTH > 1`: since the MILP presolve the top-level
+        // search itself runs one level down (`solve_presolved`), so that test budgeted
+        // every root sub-MIP of a presolved solve as nested.
+        let nested = in_sub_mip();
+        let share = if nested {
+            // A nested sub-MIP gets half the time left, not a quarter: at a quarter the
+            // depth-2 solve of nexp-50-20-4-2's neighbourhood ran out before its root LP.
+            NESTED_SUB_MIP_SHARE
+        } else {
+            0.25
+        };
+        // The work-bounded budget is for the root RENS only (`parent_nodes == 0`): HiGHS
+        // runs that one unconditionally and gates in-tree heuristics by effort.
+        let budget = sub_mip_budget(left, share, nested || parent_nodes > 0);
+        if budget <= 0.05 && submip_work_budget() == 0 {
+            return None;
+        }
+        let sub_nodes = 200 + parent_nodes / 20;
+        let seed = inc.and_then(|(ix, _)| {
+            (0..ns)
+                .all(|j| ix[j] >= l[j] - 1e-9 && ix[j] <= u[j] + 1e-9)
+                .then(|| ix[..ns].to_vec())
+        });
+        let mut base_sub = sub_solve_options(opts, sub_nodes, seed);
+        base_sub.cut_rounds = base_sub.cut_rounds.min(5);
+        base_sub.strong_branch = false;
+        // Work phase: bounded by its iteration cap, its rounds and the parent's deadline.
+        let mut work = base_sub.clone();
+        if deadline.is_some() {
+            work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
+        }
+        let share_sub = (budget > 0.05).then(|| {
+            let mut sub = base_sub.clone();
+            sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
+            sub.root_cut_time_s = Some(budget * 0.3);
+            sub
+        });
+        let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
+        let res = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
+            let _nest = SubMipNest::enter();
+            run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
+                solve_milp_node_hooked(
+                    cut.csc.clone(),
+                    cut.m,
+                    cut.n,
+                    &cut.c,
+                    &l,
+                    &u,
+                    &cut.b,
+                    obj_const,
+                    o,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+        let res = res?;
+        charge_sub_mip(res.lp_iters, fixing, n_int_heur, ns - n_int_heur);
+        if rens_trace {
+            eprintln!(
             "RENS sub status={:?} obj={:e} bound={:e} nodes={} budget_s={:.2} took_s={:.2} inc={:?} lp_iters={} m={} n={}",
             res.status,
             res.obj + obj_const,
@@ -4643,42 +4685,75 @@ fn try_rens_highs(
             cut.m,
             cut.n
         );
-    }
-    crate::profile::incr_by(crate::profile::Ctr::SubMipSubNodes, res.nodes as u64);
-    if res.status == MilpStatus::Infeasible {
-        record_fixing_outcome(fixing, true, false);
-    }
-    if !sub_mip_found_point(&res) || res.x.len() < ns {
-        return None;
-    }
-    if inc.is_some_and(|(_, v)| res.obj >= v - 1e-9 * (1.0 + v.abs())) {
-        return None;
-    }
-    match validate_seed_incumbent(
-        &res.x[..ns],
-        ns,
-        is_int,
-        &orig.csc,
-        &orig.b,
-        &orig.c,
-        &orig.l,
-        &orig.u,
-        orig.m,
-        orig.n,
-    ) {
-        Some((sx, sobj)) => {
-            crate::profile::incr(crate::profile::Ctr::SubMipImproved);
-            let better = inc.is_none_or(|(_, v)| sobj + obj_const < v - 1e-9 * (1.0 + v.abs()));
-            if better {
-                record_fixing_outcome(fixing, false, true);
+        }
+        crate::profile::incr_by(crate::profile::Ctr::SubMipSubNodes, res.nodes as u64);
+        if res.status == MilpStatus::Infeasible {
+            record_fixing_outcome(fixing, true, false);
+        }
+        if !sub_mip_found_point(&res) || res.x.len() < ns {
+            // HiGHS's retry (`HighsPrimalHeuristics.cpp:633-655`, RINS `:944-965`): a
+            // sub-MIP that `solveSubMip` reports as failed (infeasible at its root,
+            // `:225-226`) sends the dive back to half its depth with half the fixing rate.
+            // HiGHS also stops when the heuristic LP budget is spent (`:636-643`); ours is
+            // bounded by the dive deadline and each sub-MIP's budget instead.
+            if !(dive_backtrack_enabled() && rens_retry_wanted(&res)) {
+                return None;
             }
-            Some((sx, sobj + obj_const))
+            // HiGHS: `targetdepth = heur.getCurrentDepth() / 2`, the root node being depth 1.
+            let depth = st.stack.len() + 1;
+            let target_depth = depth / 2;
+            if target_depth <= 1 || std::time::Instant::now() >= dive_deadline {
+                return None;
+            }
+            target = fixing * 0.5;
+            st.nback += 1;
+            if !dive_backtrack_until_depth(&prop, &mut l, &mut u, &mut st.stack, target_depth) {
+                return None;
+            }
+            crate::profile::incr(crate::profile::Ctr::SubMipRensRetries);
+            retried = true;
+            continue;
         }
-        None => {
-            crate::profile::incr(crate::profile::Ctr::SubMipRejected);
-            None
+        if inc.is_some_and(|(_, v)| res.obj >= v - 1e-9 * (1.0 + v.abs())) {
+            return None;
         }
+        return match validate_seed_incumbent(
+            &res.x[..ns],
+            ns,
+            is_int,
+            &orig.csc,
+            &orig.b,
+            &orig.c,
+            &orig.l,
+            &orig.u,
+            orig.m,
+            orig.n,
+        ) {
+            Some((sx, sobj)) => {
+                crate::profile::incr(crate::profile::Ctr::SubMipImproved);
+                let better = inc.is_none_or(|(_, v)| sobj + obj_const < v - 1e-9 * (1.0 + v.abs()));
+                if better {
+                    record_fixing_outcome(fixing, false, true);
+                }
+                Some((sx, sobj + obj_const))
+            }
+            None => {
+                crate::profile::incr(crate::profile::Ctr::SubMipRejected);
+                None
+            }
+        };
     }
+}
+
+/// Whether a RENS/RINS sub-MIP failed the way `solveSubMip` reports as failure, which
+/// is what sends HiGHS's heuristic into its retry: infeasible after at most one node
+/// (`HighsPrimalHeuristics.cpp:225-226`).
+fn rens_retry_wanted(res: &MilpResult) -> bool {
+    // Our MILP presolve's infeasible verdict is always re-decided on the original
+    // (`solve_presolved`), which can take several nodes where HiGHS's presolved search
+    // took none; the count HiGHS reads is the presolved search's.
+    res.status == MilpStatus::Infeasible
+        && (res.nodes <= 1 || res.presolved_infeasible_nodes.is_some_and(|k| k <= 1))
 }
 
 thread_local! {
@@ -5234,6 +5309,8 @@ pub fn solve_milp_node_hooked(
         MILP_DEPTH.with(|d| d.get()) == 0 && std::env::var_os("DISCOPT_MILP_SEED_POINT").is_some();
     // #2354: a verified repair of a reduced-search point the original rows rejected.
     let mut repair_seed: Option<Vec<f64>> = None;
+    // The reduced search's node count when its infeasible verdict is re-decided below.
+    let mut reduced_infeasible: Option<usize> = None;
     if milp_presolve_enabled()
         && opts.presolve
         && opts.initial_incumbent.is_none()
@@ -5256,6 +5333,7 @@ pub fn solve_milp_node_hooked(
             opts,
             t0,
             &mut repair_seed,
+            &mut reduced_infeasible,
         ) {
             crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
             if unscalable {
@@ -5286,6 +5364,7 @@ pub fn solve_milp_node_hooked(
     let mut res = solve_milp_node_search_sym(
         prep.csc, m, n, c, l, u, b, obj_const, opts, hook, lazy, node,
     );
+    res.presolved_infeasible_nodes = reduced_infeasible;
     if res.status == MilpStatus::Unbounded && !opts.integer_cols.is_empty() {
         settle_unbounded(&mut res, csc_orig, m, n, l, u, b, opts, lazy, node, t0);
     }
@@ -5664,6 +5743,7 @@ fn solve_presolved(
     opts: &MilpOptions,
     t0: std::time::Instant,
     seed: &mut Option<Vec<f64>>,
+    reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
     use crate::bnb::milp_presolve::{presolve_until, RowForm};
     assert_implied_subset(opts);
@@ -5774,6 +5854,7 @@ fn solve_presolved(
     }
     if p.infeasible {
         // Never trusted as a certificate: the original is solved instead.
+        *reduced_infeasible = Some(0);
         return None;
     }
     let implied = p.stats.implied_int_primal + p.stats.implied_int_dual;
@@ -5964,6 +6045,9 @@ fn solve_presolved(
             );
         }
         crate::profile::incr(crate::profile::Ctr::MilpPresolveVerifyFallback);
+        if res2.status == MilpStatus::Infeasible {
+            *reduced_infeasible = Some(res2.nodes);
+        }
         return None;
     }
     // An incumbent is carried by `obj` (finite), not by the status: a search stopped
@@ -6780,6 +6864,7 @@ fn solve_milp_node_search(
             lazy_requeues: 0,
             node_calls: 0,
             node_cuts_added: 0,
+            presolved_infeasible_nodes: None,
             root_cut_rows: 0,
             strong_probe_lps: 0,
             bound_hook_calls: 0,
@@ -8642,7 +8727,8 @@ fn solve_milp_node_search(
     // dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
     let mut highs_route = !opts.batched_search
         && highs_mip_search()
-        && ((lazy.is_none() && node.is_none()) || highs_search_lazy())
+        && lazy.is_none()
+        && node.is_none()
         && opts.node_propagation
         && dive_stride() == DIVE_STRIDE_DEFAULT
         && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
@@ -9038,8 +9124,6 @@ fn solve_milp_node_search(
                 tm: &tm,
                 highs_node,
                 domain_pre: domain_pre.as_ref(),
-                lazy,
-                node_hook: node,
             };
             let outs: Vec<NodeOutput> = {
                 #[cfg(feature = "parallel")]
@@ -9139,59 +9223,13 @@ fn solve_milp_node_search(
                     root_solves,
                     node_iter_limit: highs_env::node_iter_limit_enabled(),
                 };
-                // #2432: under a lazy hook the root evaluation's heuristic candidate is
-                // separated first, on the batched reduce's terms (a vetoed candidate is
-                // dropped, its rows staged, and the separator's own point offered); the
-                // tree's incumbent already passed the hook when it was injected.
-                let mut root_cand = outs[0].incumbent.clone();
-                if let (Some(h), Some((cand, _))) = (lazy, root_cand.as_ref()) {
-                    lazy_calls += 1;
-                    match h.separate(cand) {
-                        MilpLazyVerdict::Accept => {}
-                        MilpLazyVerdict::Reject(cuts) => {
-                            let _ = stage_lazy_cuts!(cuts);
-                            root_cand = None;
-                            // `offer_lazy_candidate!`, into the search's starting point
-                            // (the tree is borrowed by the search's context here).
-                            if let Some((sx, sobj)) = h.incumbent_candidate().and_then(|p| {
-                                validate_seed_incumbent(
-                                    &p,
-                                    ns,
-                                    &heur_is_int,
-                                    &csc_w,
-                                    &b_w,
-                                    &c_w,
-                                    &l_w,
-                                    &u_w,
-                                    m_w,
-                                    n_w,
-                                )
-                            }) {
-                                lazy_calls += 1;
-                                match h.separate(&sx) {
-                                    MilpLazyVerdict::Accept => {
-                                        root_cand = Some((sx, sobj + obj_const));
-                                    }
-                                    MilpLazyVerdict::Reject(cuts) => {
-                                        let _ = stage_lazy_cuts!(cuts);
-                                    }
-                                    MilpLazyVerdict::Failed => lazy_failed = true,
-                                }
-                            }
-                        }
-                        MilpLazyVerdict::Failed => {
-                            lazy_failed = true;
-                            root_cand = None;
-                        }
-                    }
-                }
                 // The best verified point so far: the tree's, or the root
                 // evaluation's heuristic candidate.
                 let mut initial: Option<(Vec<f64>, f64)> = tm
                     .incumbent()
                     .filter(|(_, v)| *v < INFEAS_SENTINEL - 1.0)
                     .map(|(x, v)| (x.to_vec(), v));
-                if let Some((x, v)) = &root_cand {
+                if let Some((x, v)) = &outs[0].incumbent {
                     if initial.as_ref().is_none_or(|(_, w)| v < w) {
                         initial = Some((x.clone(), *v));
                     }
@@ -9335,31 +9373,20 @@ fn solve_milp_node_search(
                 } else {
                     None
                 };
-                // #2432: rows the separator returned before the search (a vetoed seed
-                // or root candidate) are not in the root working LP yet: the search
-                // starts with them as permanent rows of its own LP. A clone: when the
-                // search hands the problem back (`None`), the batched search folds them.
-                let lazy_seed_rows = lazy_pending.clone();
-                highs_outcome = if lazy_failed {
-                    // The separator already failed: no search, the driver stops below.
-                    None
-                } else {
-                    highs_env::run(
-                        &ctx,
-                        &lim,
-                        initial,
-                        root_bound,
-                        Some(&mut sub_mip),
-                        dbg,
-                        seed_pool,
-                        milp_depth == 0,
-                        cliques,
-                        highs_sep
-                            .as_mut()
-                            .filter(|_| highs_env::search_sepa_enabled()),
-                        lazy_seed_rows,
-                    )
-                };
+                highs_outcome = highs_env::run(
+                    &ctx,
+                    &lim,
+                    initial,
+                    root_bound,
+                    Some(&mut sub_mip),
+                    dbg,
+                    seed_pool,
+                    milp_depth == 0,
+                    cliques,
+                    highs_sep
+                        .as_mut()
+                        .filter(|_| highs_env::search_sepa_enabled()),
+                );
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
                     incr(Ctr::HighsMipSearchRuns);
@@ -9397,10 +9424,7 @@ fn solve_milp_node_search(
         };
 
         if let Some(o) = highs_outcome.take() {
-            // #2432: the separator calls before the search and the search's own.
-            let (search_lazy_calls, search_lazy_reevals) = (o.lazy_calls, o.lazy_reevals);
-            let (search_node_calls, search_node_cuts) = (o.node_calls, o.node_cuts_added);
-            let mut res = highs_search_result(
+            return highs_search_result(
                 o,
                 c,
                 ns,
@@ -9412,11 +9436,6 @@ fn solve_milp_node_search(
                 root_cut_rows,
                 milp_depth == 0,
             );
-            res.lazy_calls = lazy_calls + search_lazy_calls;
-            res.lazy_requeues = search_lazy_reevals;
-            res.node_calls = search_node_calls;
-            res.node_cuts_added = search_node_cuts;
-            return res;
         }
         // --- sequential reduce: apply tree mutations in batch order ---
         let mut hit_unbounded = false;
@@ -10418,6 +10437,7 @@ fn solve_milp_node_search(
         lazy_requeues: lazy_requeue_events,
         node_calls,
         node_cuts_added,
+        presolved_infeasible_nodes: None,
         root_cut_rows,
         strong_probe_lps,
         bound_hook_calls,
@@ -10533,7 +10553,6 @@ fn highs_search_result(
             Some(highs_env::Stop::Time) => MilpStop::Time,
             Some(highs_env::Stop::Stall) => MilpStop::Stall,
             Some(highs_env::Stop::Debugger) => MilpStop::Interrupted,
-            Some(highs_env::Stop::HookFailed) => MilpStop::HookFailed,
             Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
                 MilpStop::Work
             }
@@ -10547,6 +10566,7 @@ fn highs_search_result(
         lazy_requeues: 0,
         node_calls: 0,
         node_cuts_added: 0,
+        presolved_infeasible_nodes: None,
         root_cut_rows,
         strong_probe_lps: 0,
         bound_hook_calls: o.bound_hook_calls,
@@ -10681,15 +10701,6 @@ struct NodeCtx<'a> {
     /// Gap plan §12.31: the persistent domain's propagated box for this node (`None`
     /// inside: proven infeasible), replacing the node's own FBBT.
     domain_pre: Option<&'a DomainPre>,
-    /// #2432: the caller's lazy-constraint separator, read by the HiGHS-design search
-    /// only (`DISCOPT_HIGHS_SEARCH_LAZY`): every integer-feasible point it would adopt
-    /// goes to the hook first. The batched search keeps its own handling and never
-    /// reads this field.
-    lazy: Option<&'a dyn MilpLazyHook>,
-    /// #2432: the caller's fractional-node separator, read by the HiGHS-design search
-    /// only (`DISCOPT_HIGHS_SEARCH_LAZY`), on the batched search's terms
-    /// (`node_hook_rounds` per node, `node_hook_cut_cap` per solve).
-    node_hook: Option<&'a dyn MilpNodeHook>,
 }
 
 /// What node separation under the HiGHS port reads beyond the node LP.
@@ -14208,6 +14219,7 @@ mod tests {
             lazy_requeues: 0,
             node_calls: 0,
             node_cuts_added: 0,
+            presolved_infeasible_nodes: None,
             root_cut_rows: 0,
             strong_probe_lps: 0,
             bound_hook_calls: 0,
@@ -15555,6 +15567,122 @@ mod tests {
         );
     }
 
+    /// #2445 (`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`): HiGHS clears the strong-branching
+    /// "reliable at node" marks at the start of every dive (`HighsSearch::dive`); the
+    /// port never cleared them, so a column strong-branched once was skipped by strong
+    /// branching for the rest of the search. Random pure-integer MILPs through the
+    /// HiGHS-design search, the reset forced off and on: both arms must reach the same
+    /// status and optimum (branching changes only which nodes are searched), and the
+    /// reset must spend more strong-branching LP iterations over the set. Without the
+    /// clear the two arms are identical and the last assertion fails.
+    #[test]
+    fn highs_search_dive_clears_reliable_at_node_2445() {
+        let mut seed = 2445u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut sb_off, mut sb_on, mut compared) = (0i64, 0i64, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(14, 22) as usize;
+            let m = rnd(8, 14) as usize;
+            let l = vec![0.0; ns];
+            let u: Vec<f64> = (0..ns).map(|_| rnd(3, 12) as f64).collect();
+            // Maximise a positive profit (minimise its negative) under packing rows.
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64)
+                .collect();
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            let mut b = Vec::new();
+            for i in 0..m {
+                for col in cols.iter_mut() {
+                    if rnd(0, 2) != 0 {
+                        col.push((i, rnd(1, 9) as f64));
+                    }
+                }
+                b.push(rnd(20, 60) as f64);
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for i in 0..m {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(INF);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let o = opts(ns, (0..ns).collect());
+            let solve = |reset: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                super::highs_env::FORCE_DIVE_RELIABILITY_RESET.with(|f| f.set(Some(reset)));
+                let sb0 = super::highs_env::SB_ITERS.with(|c| c.get());
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                let sb = super::highs_env::SB_ITERS.with(|c| c.get()) - sb0;
+                super::highs_env::FORCE_DIVE_RELIABILITY_RESET.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                (r, sb)
+            };
+            let (off, s_off) = solve(false);
+            let (on, s_on) = solve(true);
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(
+                on.status,
+                MilpStatus::Optimal,
+                "the reset lost the certificate"
+            );
+            let tol = 1e-6 * (1.0 + off.obj.abs());
+            assert!(
+                (on.obj - off.obj).abs() <= tol,
+                "optimum {} vs {}",
+                on.obj,
+                off.obj
+            );
+            assert!(
+                on.bound <= off.obj + tol,
+                "bound {} above the optimum {}",
+                on.bound,
+                off.obj
+            );
+            sb_off += s_off;
+            sb_on += s_on;
+            compared += 1;
+        }
+        eprintln!("compared {compared}: strong-branching LP iterations off {sb_off}, on {sb_on}");
+        assert_eq!(compared, 40);
+        assert!(
+            sb_off > 0,
+            "no strong branching ran: the comparison is vacuous"
+        );
+        assert!(
+            sb_on > sb_off,
+            "the dive reset did not re-open strong branching: off {sb_off}, on {sb_on}"
+        );
+    }
+
     /// Stage 1d-5 gate: through the driver's entry point with `DISCOPT_HIGHS_MIP_SEARCH`
     /// on, the HiGHS-design search returns the batched search's status and optimum
     /// with a closed, valid gap; proves infeasible problems infeasible; and under a
@@ -15711,303 +15839,6 @@ mod tests {
         );
     }
 
-    /// #2432 (`DISCOPT_HIGHS_SEARCH_LAZY`): a lazy hook on the HiGHS-design search.
-    /// Random pure-integer and mixed MILPs `A x <= b` whose rows are split: the first
-    /// ones are in the matrix, the rest are known only to a separator that returns the
-    /// violated ones (`-a x >= -b`). With the flag on, the search with the hook must
-    /// reach the status and optimum of the batched search over ALL rows explicit,
-    /// return a point satisfying the hidden rows, keep its bound at or below that
-    /// optimum, and actually run (the route counter) and veto (the separator rejects).
-    /// Before #2432 a lazy hook always took the batched search: the route-run assertion
-    /// fails there.
-    #[test]
-    fn highs_search_lazy_hook_matches_explicit_rows_2432() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Hidden {
-            rows: Vec<(Vec<f64>, f64)>,
-            calls: AtomicUsize,
-            rejects: AtomicUsize,
-        }
-        impl Hidden {
-            /// The violated rows at `x`, as `-a x >= -b`.
-            fn violated(&self, x: &[f64]) -> Vec<GomoryCut> {
-                self.rows
-                    .iter()
-                    .filter(|(a, b)| {
-                        a.iter().zip(x).map(|(ai, xi)| ai * xi).sum::<f64>() > b + 1e-7
-                    })
-                    .map(|(a, b)| GomoryCut {
-                        coeffs: a.iter().map(|v| -v).collect(),
-                        rhs: -b,
-                    })
-                    .collect()
-            }
-        }
-        impl MilpLazyHook for Hidden {
-            fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let cuts = self.violated(x);
-                if cuts.is_empty() {
-                    MilpLazyVerdict::Accept
-                } else {
-                    self.rejects.fetch_add(1, Ordering::SeqCst);
-                    MilpLazyVerdict::Reject(cuts)
-                }
-            }
-        }
-        // The same rows offered at fractional nodes too (globally valid: they are rows
-        // of the problem).
-        impl MilpNodeHook for Hidden {
-            fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
-                let cuts = self.violated(x);
-                if cuts.is_empty() {
-                    MilpNodeVerdict::None
-                } else {
-                    MilpNodeVerdict::Cuts(cuts)
-                }
-            }
-        }
-        let mut seed = 2432u64;
-        let mut rnd = |lo: i64, hi: i64| -> i64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
-        };
-        // `A x + s = b`, `s >= 0`, over the first `m` rows of `rows`.
-        let build = |rows: &[(Vec<f64>, f64)], ns: usize| {
-            let m = rows.len();
-            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns + m];
-            for (i, (a, _)) in rows.iter().enumerate() {
-                for (j, &v) in a.iter().enumerate() {
-                    if v != 0.0 {
-                        cols[j].push((i, v));
-                    }
-                }
-                cols[ns + i].push((i, 1.0));
-            }
-            let mut cp = vec![0usize];
-            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
-            for col in &cols {
-                for &(i, v) in col {
-                    rix.push(i);
-                    rvx.push(v);
-                }
-                cp.push(rix.len());
-            }
-            let b: Vec<f64> = rows.iter().map(|r| r.1).collect();
-            (SparseCols::from_csc(cp, rix, rvx), m, ns + m, b)
-        };
-        let (mut optimal, mut infeasible) = (0usize, 0usize);
-        let runs0 = super::highs_env::RUNS.with(|r| r.get());
-        let mut rejects = 0usize;
-        let mut reevals = 0usize;
-        let (mut node_calls, mut node_cuts) = (0usize, 0usize);
-        for it in 0..80 {
-            let mixed = it % 2 == 1;
-            let ns = rnd(6, 14) as usize;
-            let m_all = rnd(6, 12) as usize;
-            let m_vis = rnd(1, (m_all / 2) as i64) as usize;
-            let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
-            let l: Vec<f64> = (0..ns).map(|_| rnd(-3, 0) as f64).collect();
-            let u: Vec<f64> = l.iter().map(|&v| v + rnd(1, 8) as f64).collect();
-            let c: Vec<f64> = (0..ns)
-                .map(|_| rnd(-9, 9) as f64 + 0.5 * rnd(0, 1) as f64)
-                .collect();
-            let rows: Vec<(Vec<f64>, f64)> = (0..m_all)
-                .map(|_| {
-                    let a: Vec<f64> = (0..ns)
-                        .map(|_| {
-                            if rnd(0, 2) != 0 {
-                                rnd(-5, 7) as f64
-                            } else {
-                                0.0
-                            }
-                        })
-                        .collect();
-                    (a, rnd(0, 25) as f64)
-                })
-                .collect();
-            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-            let o = opts(ns, ints);
-            // Every third problem also attaches the rows as a fractional-node hook.
-            let with_node = it % 3 == 0;
-            let mut oh = o.clone();
-            if with_node {
-                oh.node_hook_rounds = 5;
-                oh.node_hook_cut_cap = 1000;
-            }
-            let bounds = |n: usize| {
-                let (mut lf, mut uf) = (l.clone(), u.clone());
-                lf.resize(n, 0.0);
-                uf.resize(n, INF);
-                let mut cf = c.clone();
-                cf.resize(n, 0.0);
-                (cf, lf, uf)
-            };
-            // Reference: every row explicit, the batched search.
-            let (csc, m, n, b) = build(&rows, ns);
-            let (cf, lf, uf) = bounds(n);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(false)));
-            let base =
-                solve_milp_node_search(csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, None, None, None);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            // The hidden rows behind the hook, the HiGHS-design search.
-            let hook = Hidden {
-                rows: rows[m_vis..].to_vec(),
-                calls: AtomicUsize::new(0),
-                rejects: AtomicUsize::new(0),
-            };
-            let (csc, m, n, b) = build(&rows[..m_vis], ns);
-            let (cf, lf, uf) = bounds(n);
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(Some(true)));
-            let h = solve_milp_node_search(
-                csc,
-                m,
-                n,
-                &cf,
-                &lf,
-                &uf,
-                &b,
-                0.0,
-                &oh,
-                None,
-                Some(&hook),
-                with_node.then_some(&hook as &dyn MilpNodeHook),
-            );
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(None));
-            rejects += hook.rejects.load(Ordering::SeqCst);
-            reevals += h.lazy_requeues;
-            node_calls += h.node_calls;
-            node_cuts += h.node_cuts_added;
-            assert_eq!(
-                h.lazy_calls,
-                hook.calls.load(Ordering::SeqCst),
-                "reported lazy_calls != actual calls"
-            );
-            let tol = 1e-6 * (1.0 + base.obj.abs());
-            match base.status {
-                MilpStatus::Optimal => {
-                    optimal += 1;
-                    assert_eq!(
-                        h.status,
-                        MilpStatus::Optimal,
-                        "problem {it}: {:?}",
-                        h.status
-                    );
-                    assert!(
-                        (h.obj - base.obj).abs() <= tol,
-                        "problem {it}: optimum {} vs explicit rows {}",
-                        h.obj,
-                        base.obj
-                    );
-                    assert!(
-                        h.bound <= base.obj + tol,
-                        "problem {it}: bound above optimum"
-                    );
-                    for (a, bi) in &rows {
-                        let ax: f64 = a.iter().zip(&h.x).map(|(ai, xi)| ai * xi).sum();
-                        assert!(
-                            ax <= bi + 1e-6,
-                            "problem {it}: returned point violates a row"
-                        );
-                    }
-                }
-                MilpStatus::Infeasible => {
-                    infeasible += 1;
-                    assert_eq!(
-                        h.status,
-                        MilpStatus::Infeasible,
-                        "problem {it}: {:?}",
-                        h.status
-                    );
-                }
-                other => panic!("problem {it}: explicit-row search ended {other:?}"),
-            }
-        }
-        let runs = super::highs_env::RUNS.with(|r| r.get()) - runs0;
-        eprintln!(
-            "optimal {optimal} infeasible {infeasible} runs {runs} rejects {rejects} reevals \
-             {reevals} node calls {node_calls} node cuts {node_cuts}"
-        );
-        assert!(
-            optimal > 40 && runs > 40 && rejects > 40 && reevals > 0 && node_cuts > 0,
-            "probe fired too little: optimal {optimal} infeasible {infeasible} runs {runs} \
-             rejects {rejects} reevals {reevals}"
-        );
-    }
-
-    /// #2432: a separator that fails under `DISCOPT_HIGHS_SEARCH_LAZY` stops the solve as
-    /// `HookFailed`, never with a certificate (CLAUDE.md §7), wherever the failure lands
-    /// (the driver's hand-over or inside the search).
-    #[test]
-    fn highs_search_lazy_failed_hook_stops_uncertified_2432() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct FailAfter {
-            ok: usize,
-            calls: AtomicUsize,
-        }
-        impl MilpLazyHook for FailAfter {
-            fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
-                if self.calls.fetch_add(1, Ordering::SeqCst) < self.ok {
-                    // Veto with a row that cuts nothing new, so the search goes on.
-                    MilpLazyVerdict::Reject(vec![GomoryCut {
-                        coeffs: vec![1.0, 0.0, 0.0, 0.0],
-                        rhs: -1e3 - self.calls.load(Ordering::SeqCst) as f64,
-                    }])
-                } else {
-                    MilpLazyVerdict::Failed
-                }
-            }
-        }
-        // `3 x0 + 5 x1 + 4 x2 + 7 x3 + s = 17`, `x` integer in `[0, 3]`, max `x . (4,7,5,9)`.
-        let csc = SparseCols::from_csc(
-            vec![0, 1, 2, 3, 4, 5],
-            vec![0, 0, 0, 0, 0],
-            vec![3.0, 5.0, 4.0, 7.0, 1.0],
-        );
-        let c = [-4.0, -7.0, -5.0, -9.0, 0.0];
-        let l = [0.0; 5];
-        let u = [3.0, 3.0, 3.0, 3.0, INF];
-        let o = opts(4, vec![0, 1, 2, 3]);
-        for ok in [0usize, 1, 3, 10] {
-            let hook = FailAfter {
-                ok,
-                calls: AtomicUsize::new(0),
-            };
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(Some(true)));
-            let r = solve_milp_node_search(
-                csc.clone(),
-                1,
-                5,
-                &c,
-                &l,
-                &u,
-                &[17.0],
-                0.0,
-                &o,
-                None,
-                Some(&hook),
-                None,
-            );
-            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-            FORCE_HIGHS_SEARCH_LAZY.with(|f| f.set(None));
-            assert!(
-                hook.calls.load(Ordering::SeqCst) > ok,
-                "ok={ok}: hook never failed"
-            );
-            assert_eq!(r.stop, MilpStop::HookFailed, "ok={ok}: {:?}", r.stop);
-            assert!(
-                !matches!(r.status, MilpStatus::Optimal | MilpStatus::Infeasible),
-                "ok={ok}: a failed separator certified {:?}",
-                r.status
-            );
-        }
-    }
-
     /// #2224 (`DISCOPT_MILP_PREINC_SCORE`): on random pure-integer and mixed MILPs with
     /// equality rows, the raised pre-incumbent score weight reaches the same status and
     /// certified optimum as HiGHS's weights, and a solve in which no branching was taken
@@ -16017,160 +15848,174 @@ mod tests {
     #[test]
     fn preinc_score_keeps_the_optimum_and_does_not_leak() {
         use super::highs_env::{FORCE_PREINC_SCORE, PREINC_BRANCHINGS};
-        let mut seed = 2224u64;
-        let mut rnd = |lo: i64, hi: i64| -> i64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
-        };
         let (mut optimal, mut infeasible, mut fired, mut gated_identical) = (0, 0, 0, 0);
-        for it in 0..120 {
-            // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
-            // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
-            // rounding rarely finds a point and the search branches before its first
-            // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
-            // an equality, one in three mixed-integer. `b` comes from an integer point
-            // `x0` of the box, so every problem is feasible.
-            let parity = it % 2 == 0;
-            let mixed = !parity && it % 3 == 2;
-            let (ns, m) = if parity {
-                let nx = rnd(14, 20) as usize;
-                let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
-                (nx + m, m)
-            } else {
-                (rnd(10, 20) as usize, rnd(4, 9) as usize)
+        // Firings with the legacy dive and the backtracking dive.
+        let mut fired_by_dive = [0usize; 2];
+        // Both dives, on the same 120 problems (#2451). With the backtracking dive and
+        // its RENS retry (the default), RENS finds a point before the first branching on
+        // all but one of them, so the gate is checked for leaks there but rarely opens;
+        // the legacy dive leaves the search branching without an incumbent often enough
+        // to exercise it.
+        for backtrack_dive in [true, false] {
+            let mut seed = 2224u64;
+            let mut rnd = |lo: i64, hi: i64| -> i64 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
             };
-            let nx = if parity { ns - m } else { ns };
-            let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
-            let l = vec![0.0; ns];
-            let u: Vec<f64> = (0..ns)
-                .map(|j| match (parity, j < nx) {
-                    (true, true) => 1.0,
-                    (true, false) => nx as f64,
-                    _ => rnd(1, 4) as f64,
-                })
-                .collect();
-            let c: Vec<f64> = (0..ns)
-                .map(|j| match (parity, j < nx) {
-                    (true, true) => rnd(1, 5) as f64,
-                    (true, false) => 0.0,
-                    _ => rnd(-3, 9) as f64,
-                })
-                .collect();
-            let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
-            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
-            let mut b = Vec::new();
-            let mut eq = Vec::new();
-            for i in 0..m {
-                let mut ax0 = 0.0;
-                for (j, col) in cols.iter_mut().enumerate().take(nx) {
-                    let v = if parity {
-                        i64::from(rnd(0, 2) == 0)
-                    } else if rnd(0, 2) == 0 {
-                        rnd(-3, 5)
+            for it in 0..120 {
+                // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
+                // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
+                // rounding rarely finds a point and the search branches before its first
+                // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
+                // an equality, one in three mixed-integer. `b` comes from an integer point
+                // `x0` of the box, so every problem is feasible.
+                let parity = it % 2 == 0;
+                let mixed = !parity && it % 3 == 2;
+                let (ns, m) = if parity {
+                    let nx = rnd(14, 20) as usize;
+                    let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
+                    (nx + m, m)
+                } else {
+                    (rnd(10, 20) as usize, rnd(4, 9) as usize)
+                };
+                let nx = if parity { ns - m } else { ns };
+                let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
+                let l = vec![0.0; ns];
+                let u: Vec<f64> = (0..ns)
+                    .map(|j| match (parity, j < nx) {
+                        (true, true) => 1.0,
+                        (true, false) => nx as f64,
+                        _ => rnd(1, 4) as f64,
+                    })
+                    .collect();
+                let c: Vec<f64> = (0..ns)
+                    .map(|j| match (parity, j < nx) {
+                        (true, true) => rnd(1, 5) as f64,
+                        (true, false) => 0.0,
+                        _ => rnd(-3, 9) as f64,
+                    })
+                    .collect();
+                let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
+                let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+                let mut b = Vec::new();
+                let mut eq = Vec::new();
+                for i in 0..m {
+                    let mut ax0 = 0.0;
+                    for (j, col) in cols.iter_mut().enumerate().take(nx) {
+                        let v = if parity {
+                            i64::from(rnd(0, 2) == 0)
+                        } else if rnd(0, 2) == 0 {
+                            rnd(-3, 5)
+                        } else {
+                            0
+                        };
+                        if v != 0 {
+                            col.push((i, v as f64));
+                            ax0 += v as f64 * x0[j];
+                        }
+                    }
+                    if parity {
+                        cols[nx + i].push((i, -2.0));
+                        b.push(ax0 % 2.0);
+                        eq.push(true);
                     } else {
-                        0
-                    };
-                    if v != 0 {
-                        col.push((i, v as f64));
-                        ax0 += v as f64 * x0[j];
+                        b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
+                        eq.push(i % 2 == 0);
                     }
                 }
-                if parity {
-                    cols[nx + i].push((i, -2.0));
-                    b.push(ax0 % 2.0);
-                    eq.push(true);
+                let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+                for (i, &is_eq) in eq.iter().enumerate() {
+                    cols.push(vec![(i, 1.0)]);
+                    cf.push(0.0);
+                    lf.push(0.0);
+                    uf.push(if is_eq { 0.0 } else { INF });
+                }
+                let n = cols.len();
+                let mut cp = vec![0usize];
+                let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+                for col in &cols {
+                    for &(i, v) in col {
+                        rix.push(i);
+                        rvx.push(v);
+                    }
+                    cp.push(rix.len());
+                }
+                let csc = SparseCols::from_csc(cp, rix, rvx);
+                let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+                let o = opts(ns, ints);
+                let solve = |on: bool| {
+                    FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                    FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
+                    FORCE_DIVE_BACKTRACK.with(|f| f.set(Some(backtrack_dive)));
+                    PREINC_BRANCHINGS.with(|c| c.set(0));
+                    let r = solve_milp_node_search(
+                        csc.clone(),
+                        m,
+                        n,
+                        &cf,
+                        &lf,
+                        &uf,
+                        &b,
+                        0.0,
+                        &o,
+                        None,
+                        None,
+                        None,
+                    );
+                    FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                    FORCE_PREINC_SCORE.with(|f| f.set(None));
+                    FORCE_DIVE_BACKTRACK.with(|f| f.set(None));
+                    (r, PREINC_BRANCHINGS.with(|c| c.get()))
+                };
+                let (off, off_pre) = solve(false);
+                let (on, on_pre) = solve(true);
+                assert_eq!(off_pre, 0, "flag off took a raised-weight branching");
+                assert_eq!(on.status, off.status, "status differs (problem {it})");
+                match off.status {
+                    MilpStatus::Optimal => {
+                        optimal += 1;
+                        let tol = 1e-6 * (1.0 + off.obj.abs());
+                        assert!(
+                            (on.obj - off.obj).abs() <= tol,
+                            "problem {it}: optimum {} vs {}",
+                            on.obj,
+                            off.obj
+                        );
+                        assert!(
+                            on.bound <= off.obj + tol,
+                            "problem {it}: bound past optimum"
+                        );
+                    }
+                    MilpStatus::Infeasible => infeasible += 1,
+                    other => panic!("problem {it}: ended {other:?}"),
+                }
+                if on_pre > 0 {
+                    fired += 1;
+                    fired_by_dive[usize::from(backtrack_dive)] += 1;
                 } else {
-                    b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
-                    eq.push(i % 2 == 0);
-                }
-            }
-            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
-            for (i, &is_eq) in eq.iter().enumerate() {
-                cols.push(vec![(i, 1.0)]);
-                cf.push(0.0);
-                lf.push(0.0);
-                uf.push(if is_eq { 0.0 } else { INF });
-            }
-            let n = cols.len();
-            let mut cp = vec![0usize];
-            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
-            for col in &cols {
-                for &(i, v) in col {
-                    rix.push(i);
-                    rvx.push(v);
-                }
-                cp.push(rix.len());
-            }
-            let csc = SparseCols::from_csc(cp, rix, rvx);
-            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-            let o = opts(ns, ints);
-            let solve = |on: bool| {
-                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-                FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
-                PREINC_BRANCHINGS.with(|c| c.set(0));
-                let r = solve_milp_node_search(
-                    csc.clone(),
-                    m,
-                    n,
-                    &cf,
-                    &lf,
-                    &uf,
-                    &b,
-                    0.0,
-                    &o,
-                    None,
-                    None,
-                    None,
-                );
-                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-                FORCE_PREINC_SCORE.with(|f| f.set(None));
-                (r, PREINC_BRANCHINGS.with(|c| c.get()))
-            };
-            let (off, off_pre) = solve(false);
-            let (on, on_pre) = solve(true);
-            assert_eq!(off_pre, 0, "flag off took a raised-weight branching");
-            assert_eq!(on.status, off.status, "status differs (problem {it})");
-            match off.status {
-                MilpStatus::Optimal => {
-                    optimal += 1;
-                    let tol = 1e-6 * (1.0 + off.obj.abs());
-                    assert!(
-                        (on.obj - off.obj).abs() <= tol,
-                        "problem {it}: optimum {} vs {}",
-                        on.obj,
-                        off.obj
-                    );
-                    assert!(
-                        on.bound <= off.obj + tol,
-                        "problem {it}: bound past optimum"
+                    gated_identical += 1;
+                    assert_eq!(on.nodes, off.nodes, "problem {it}: gate leaked (nodes)");
+                    assert_eq!(on.obj.to_bits(), off.obj.to_bits(), "problem {it}: obj");
+                    assert_eq!(
+                        on.bound.to_bits(),
+                        off.bound.to_bits(),
+                        "problem {it}: bound"
                     );
                 }
-                MilpStatus::Infeasible => infeasible += 1,
-                other => panic!("problem {it}: ended {other:?}"),
-            }
-            if on_pre > 0 {
-                fired += 1;
-            } else {
-                gated_identical += 1;
-                assert_eq!(on.nodes, off.nodes, "problem {it}: gate leaked (nodes)");
-                assert_eq!(on.obj.to_bits(), off.obj.to_bits(), "problem {it}: obj");
-                assert_eq!(
-                    on.bound.to_bits(),
-                    off.bound.to_bits(),
-                    "problem {it}: bound"
-                );
             }
         }
         eprintln!(
-            "optimal {optimal} infeasible {infeasible} fired {fired} gated-identical \
-             {gated_identical}"
+            "optimal {optimal} infeasible {infeasible} fired {fired} (legacy dive {}, \
+             backtracking dive {}) gated-identical {gated_identical}",
+            fired_by_dive[0], fired_by_dive[1]
         );
-        // Measured: 120 optimal, 21 fired (a branching without an incumbent), 99
+        // Measured, over both dives: 240 optimal, 16 fired (a branching without an
+        // incumbent; 15 with the legacy dive, 1 with the backtracking dive), 224
         // gated-identical.
         assert!(
-            optimal > 100 && fired > 10 && gated_identical > 10,
+            optimal > 200 && fired > 10 && gated_identical > 10,
             "probe fired too little: optimal {optimal} infeasible {infeasible} fired {fired} \
              gated-identical {gated_identical}"
         );
@@ -17093,8 +16938,9 @@ mod tests {
                 presolve_infeasible += 1;
             }
             let t0 = std::time::Instant::now();
-            let Some(pre) = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None)
-            else {
+            let Some(pre) = solve_presolved(
+                &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
+            ) else {
                 fallbacks += 1;
                 continue;
             };
@@ -17565,6 +17411,49 @@ mod tests {
         // Optimum: weights summing to 20 with the largest value: 3+7+10 / 4+6+10 /
         // 5+7+8 / ... all give value 20 + 0.5 * count; 3+4+5+8 = 20 has four items.
         assert!((kept.obj - (-22.0)).abs() <= 1e-9, "{}", kept.obj);
+    }
+
+    /// #2451: the RENS/RINS retry backtracks as `HighsSearch::backtrackUntilDepth`
+    /// does. With `k` decisions the dive is at depth `k + 1`; the retry targets depth
+    /// `(k + 1) / 2`, undoes every decision below the node at `target - 1` without trying
+    /// their other sides, and takes the other side of that node's own decision. A node
+    /// whose other side was already taken is popped past.
+    #[test]
+    fn dive_backtrack_until_depth_matches_highs_depth_arithmetic_2451() {
+        let prop: &DiveProp<'_> = &|l: &[f64], u: &[f64]| Some((l.to_vec(), u.to_vec()));
+        let (mut l, mut u) = (vec![0.0; 4], vec![10.0; 4]);
+        let mut stack = Vec::new();
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 0, true, 3.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 1, false, 5.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 2, true, 7.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 3, false, 2.0, false
+        ));
+        let depth = stack.len() + 1;
+        let target = depth / 2;
+        assert_eq!(target, 2);
+        assert!(dive_backtrack_until_depth(
+            prop, &mut l, &mut u, &mut stack, target
+        ));
+        // Decisions 2..4 undone; decision 1 (`x0 >= 3`) flipped to `x0 <= 2`.
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].flipped && stack[0].j == 0 && !stack[0].lower);
+        assert_eq!(
+            (l.clone(), u.clone()),
+            (vec![0.0; 4], vec![2.0, 10.0, 10.0, 10.0])
+        );
+        // Its other side taken, the only node left is closed: nothing to retry.
+        assert!(!dive_backtrack_until_depth(
+            prop, &mut l, &mut u, &mut stack, 1
+        ));
+        assert!(stack.is_empty());
+        assert_eq!((l, u), (vec![0.0; 4], vec![10.0; 4]));
     }
 
     /// A heuristic sub-solve never inherits the parent's deadline policies: with
