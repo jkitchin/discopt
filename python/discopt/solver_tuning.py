@@ -87,6 +87,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "undercover",
     "nonconvex_pump",
     "nlp_diving",
+    "mpec",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -96,7 +97,7 @@ _HEUR_MODES = ("auto", "on", "off")
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels;
 #: ``nlp_diving`` (item 4) awaits its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nlp_diving"})
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nlp_diving", "mpec"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2705,6 +2706,10 @@ class SolverTuning:
     heur_nlp_diving: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NLP_DIVING"))
     """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4), in the
     native kernel's seed: ``"auto"`` (OFF until its §5 panel; row in
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+    heur_mpec: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MPEC"))
+    """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441
+    item 5), in the native kernel's seed: ``"auto"`` (OFF until its §5 panel; row in
     ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:

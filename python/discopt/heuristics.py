@@ -58,6 +58,7 @@ __all__ = [
     "fractional_diving",
     "integer_local_search",
     "local_branching",
+    "mpec",
     "nlp_diving",
     "nonconvex_pump",
     "objective_diving",
@@ -1089,6 +1090,120 @@ def nlp_diving(
         run.close()
 
 
+def mpec(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441 item 5).
+
+    Each binary ``z`` becomes a continuous ``z in [0, 1]`` with Scholtes's
+    regularization ``z (1 - z) <= theta`` of the complementarity ``z (1 - z) = 0``
+    (Schewe and Schmidt 2019). Regularized NLPs are solved from ``start`` (default the
+    NLP relaxation's solution) with ``theta = 0.125`` halved after every feasible solve;
+    a failed solve re-starts the binaries at the opposite of their rounding, then fixes
+    the violating ones there, then gives up. Once the binaries are within 1e-3 of
+    integral their rounding is fixed and the continuous columns re-solved (sub-NLP).
+    Every point goes through the shared verification gate; the best verified one is
+    returned. ``incumbent`` sets SCIP's objective cutoff (1% better than it). Declines a
+    model with a free general integer, with no free binary, or with SOS constraints.
+    ``seed`` is unused (the method is deterministic).
+
+    Options (SCIP's names): ``init_theta``, ``sigma``, ``max_iter``, ``max_nlp_iter``,
+    ``subnlp_trigger``, ``max_nlp_cost``. ``stats``: ``n_binaries``, ``iterations``,
+    ``nlp_solves``, ``nlp_iterations``, ``reinits``, ``fixings``, ``unfixings``,
+    ``subnlp_calls``, ``polish_nlps``, ``candidates``, ``theta`` (the last one solved),
+    ``cost_per_iteration``, ``cost_left``, ``cutoff``, ``stop`` and ``trace`` (per
+    iteration: theta, NLP status, largest binary and regularization violation, event).
+    """
+    run = _Run(model, "mpec", start, time_limit, deterministic, options)
+    from discopt._relax.mpec_heuristic import MpecStats
+    from discopt._relax.mpec_heuristic import mpec as _mpec
+
+    known = (
+        "init_theta",
+        "sigma",
+        "max_iter",
+        "max_nlp_iter",
+        "subnlp_trigger",
+        "max_nlp_cost",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"mpec: unknown options {sorted(run.options)}")
+    inc_obj = None
+    if incumbent is not None:
+        from discopt.validation.feasibility import verify_point
+
+        vr = verify_point(model, _to_flat(model, incumbent, "incumbent"), with_objective=True)
+        if vr.ok and vr.objective is not None and np.isfinite(vr.objective):
+            inc_obj = -float(vr.objective) if _maximize(model) else float(vr.objective)
+    st = MpecStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _mpec(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            x_start=run.x0(),
+            incumbent_obj=inc_obj,
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            n_binaries=st.n_binaries,
+            iterations=st.iterations,
+            nlp_solves=st.nlp_solves,
+            nlp_iterations=st.nlp_iterations,
+            reinits=st.reinits,
+            fixings=st.fixings,
+            unfixings=st.unfixings,
+            subnlp_calls=st.subnlp_calls,
+            polish_nlps=st.polish_nlps,
+            candidates=len(cands),
+            theta=st.theta,
+            cost_per_iteration=st.cost_per_iteration,
+            cost_left=st.cost_left,
+            cutoff=st.cutoff,
+            stop=st.stop,
+            trace=list(st.trace),
+        )
+    if st.stop.startswith("declined: "):
+        return run.declined(st.stop[len("declined: ") :])
+    try:
+        best = None
+        sign = -1.0 if _maximize(model) else 1.0
+        for cand in cands:
+            res = _finish(model, "mpec", cand, run.t0, run.stats, run.deadline)
+            if res.status == "found" and (
+                best is None or sign * res.objective < sign * best.objective
+            ):
+                best = res
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "mpec",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -1104,6 +1219,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "nlp_diving": nlp_diving,
+    "mpec": mpec,
 }
 
 
