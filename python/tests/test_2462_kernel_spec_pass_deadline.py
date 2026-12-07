@@ -625,8 +625,8 @@ def _cone_candidate_model():
 def test_cone_pre_gate_polls_the_pass_deadline(monkeypatch):
     """johnall: the generic cone pre-gate ran every row's candidate test (about 1 s
     each over the distribution budget, 192 rows) before the scan's per-row deadline
-    check. It now polls the pass deadline before each row and gives up (``None``,
-    "no generic detection") once it fires."""
+    check. It now polls the solve's deadline before each row and gives up
+    (``None``, "no generic detection") once it has passed."""
     from discopt._relax import quadratic_cone as qc
     from discopt._relax import soc_rewrite as sr
 
@@ -639,10 +639,10 @@ def test_cone_pre_gate_polls_the_pass_deadline(monkeypatch):
     n_baseline = len(calls)
     assert n_baseline > 0  # the probe fired
     calls.clear()
-    assert sr._generic_can_make_model_convex(m, qc, lambda: False) == baseline
+    assert sr._generic_can_make_model_convex(m, qc, time.perf_counter() + 3600.0) == baseline
     assert len(calls) == n_baseline
     calls.clear()
-    assert sr._generic_can_make_model_convex(m, qc, lambda: True) is None
+    assert sr._generic_can_make_model_convex(m, qc, time.perf_counter() - 1.0) is None
     assert calls == []
 
 
