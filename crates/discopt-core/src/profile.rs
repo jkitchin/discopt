@@ -529,6 +529,9 @@ counters!(
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
     SubMipInfeasibleTrusted,
+    // Top-level solves whose presolve/reduced infeasible verdict was returned as a
+    // claim (`MilpOptions::presolve_infeasible_claim`, the IIS probes; #2225).
+    PresolveInfeasibleClaimed,
     // Backtracks taken by the RENS/RINS dive (`DISCOPT_MILP_DIVE_BACKTRACK`).
     SubMipDiveBacktracks,
     SubMipRinsRun,

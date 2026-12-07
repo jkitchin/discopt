@@ -149,7 +149,11 @@ class MilpHandle:
         **options: Any,
     ) -> HandleResult:
         """Solve the current problem. ``options`` are ``solve_milp_csc_py``'s keywords
-        (``gap_tol``, ``heuristics``, ...), with its defaults."""
+        (``gap_tol``, ``heuristics``, ...), with its defaults, plus
+        ``presolve_infeasible_claim`` (default False; #2225): return MILP presolve's
+        infeasible verdict instead of re-deciding it on the original. That
+        ``"infeasible"`` is a claim, not a certificate; only a caller that confirms
+        what it acts on by an independent route (the IIS engine) may ask for it."""
         from discopt._rust import milp_last_solve_stats
 
         milp_last_solve_stats(take=True)  # clear: what is read below is this call's

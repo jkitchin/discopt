@@ -2608,6 +2608,17 @@ pub struct MilpOptions {
     /// point but the OA lazy master, behind `DISCOPT_OA_MASTER_RELAX_CUT_NOISE`) is
     /// bit-for-bit the unmasked behaviour.
     pub relaxable_rows: Option<Vec<bool>>,
+    /// #2225: MILP presolve's infeasible verdict (presolve's own flag, or its reduced
+    /// search's) is returned as this solve's `Infeasible` instead of being re-decided
+    /// on the original. That verdict is a CLAIM, not a certificate: an infeasible one
+    /// can rest on presolve's floating-point shifts ([`solve_presolved`]). Only a
+    /// caller that treats `Infeasible` as a claim and confirms what it acts on by an
+    /// independent route may set it: the IIS engine's presolve-on probes
+    /// (`discopt._iis_milp`, where every presolve-on `Infeasible` is cross-checked
+    /// presolve-off and the final subsystem is confirmed by `confirm_infeasible`), as
+    /// HiGHS's presolve verdict is there. `false` at every other call site: a
+    /// certificate path never sees it.
+    pub presolve_infeasible_claim: bool,
     /// #2235: run the batched tree search (rayon-parallel node evaluation) even where
     /// the HiGHS-design search (`DISCOPT_HIGHS_MIP_SEARCH`, default ON) would run.
     /// That search is a faithful port of HiGHS's default serial search: it evaluates
@@ -6245,17 +6256,23 @@ thread_local! {
     static FORCE_SUBMIP_TRUST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// The infeasible answer a heuristic sub-MIP takes from presolve
-/// ([`submip_trust_infeasible_enabled`]); `None` outside a sub-MIP or with the flag off.
+/// The infeasible answer taken from presolve instead of a re-decision on the original:
+/// a heuristic sub-MIP's ([`submip_trust_infeasible_enabled`]), or a top-level solve's
+/// that asked for the verdict as a claim ([`MilpOptions::presolve_infeasible_claim`]).
+/// `None` otherwise.
 fn trusted_sub_mip_infeasible(
     ns: usize,
     reduced_nodes: usize,
     lp_iters: usize,
+    opts: &MilpOptions,
 ) -> Option<MilpResult> {
-    if !(in_sub_mip() && submip_trust_infeasible_enabled()) {
+    if opts.presolve_infeasible_claim && !in_sub_mip() {
+        crate::profile::incr(crate::profile::Ctr::PresolveInfeasibleClaimed);
+    } else if in_sub_mip() && submip_trust_infeasible_enabled() {
+        crate::profile::incr(crate::profile::Ctr::SubMipInfeasibleTrusted);
+    } else {
         return None;
     }
-    crate::profile::incr(crate::profile::Ctr::SubMipInfeasibleTrusted);
     Some(MilpResult {
         status: MilpStatus::Infeasible,
         stop: MilpStop::None,
@@ -6411,7 +6428,7 @@ fn solve_presolved(
     if p.infeasible {
         // Never trusted as a certificate: the original is solved instead.
         *reduced_infeasible = Some(0);
-        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, 0) {
+        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, 0, opts) {
             return Some(r);
         }
         return None;
@@ -6763,7 +6780,7 @@ fn solve_presolved(
         }
         if res2.status == MilpStatus::Infeasible {
             *reduced_infeasible = Some(res2.nodes);
-            if let Some(r) = trusted_sub_mip_infeasible(ns, res2.nodes, res2.lp_iters) {
+            if let Some(r) = trusted_sub_mip_infeasible(ns, res2.nodes, res2.lp_iters, opts) {
                 return Some(r);
             }
         }
@@ -15865,6 +15882,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -17317,6 +17335,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -18544,6 +18563,98 @@ mod tests {
         }
         assert!(compared >= 20, "only {compared} compared");
         assert!(stopped >= 1, "the stall rule never fired");
+    }
+
+    /// #2225: `MilpOptions::presolve_infeasible_claim` returns a top-level solve's
+    /// presolve/reduced infeasible verdict without the re-decision on the original, and
+    /// changes nothing else. Random integer programs (a fixed column and a singleton
+    /// row, so presolve reduces something), each solved with and without the claim:
+    /// under an objective cutoff below the optimum both arms answer Infeasible and only
+    /// the claiming arm skips the re-decision; without a cutoff both return the same
+    /// optimum. Counts what it checked (CLAUDE.md §6).
+    #[test]
+    fn presolve_infeasible_claim_skips_only_the_re_decision_2225() {
+        let _guard = crate::profile::test_guard();
+        let mut seed = 0x2225_u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ctr = |c| crate::profile::counter(c);
+        let (mut claimed, mut optima) = (0usize, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(4, 7) as usize;
+            let m = rnd(2, 4) as usize + 1;
+            let n = ns + m;
+            let mut a = vec![0.0; m * n];
+            for i in 0..m - 1 {
+                for j in 0..ns {
+                    a[i * n + j] = rnd(-2, 4) as f64;
+                }
+            }
+            a[(m - 1) * n] = 1.0;
+            for i in 0..m {
+                a[i * n + ns + i] = 1.0;
+            }
+            let mut b: Vec<f64> = (0..m - 1).map(|_| rnd(3, 12) as f64).collect();
+            b.push(2.0);
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(1, 5) as f64))
+                .chain(std::iter::repeat_n(0.0, m))
+                .collect();
+            let mut l = vec![0.0; n];
+            let mut u: Vec<f64> = (0..ns).map(|_| rnd(1, 4) as f64).collect();
+            u.extend(std::iter::repeat_n(INF, m));
+            l[ns - 1] = 1.0;
+            u[ns - 1] = 1.0;
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let run = |o: &MilpOptions, claim: bool| {
+                let mut o = o.clone();
+                o.presolve_infeasible_claim = claim;
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = solve_milp(&lp, &b, 0.0, &o);
+                let k = (
+                    ctr(crate::profile::Ctr::PresolveInfeasibleClaimed),
+                    ctr(crate::profile::Ctr::MilpPresolveVerifyFallback),
+                );
+                crate::profile::set_enabled(false);
+                (r, k)
+            };
+            let (plain, k_plain) = run(&o, false);
+            let (with, _) = run(&o, true);
+            assert_eq!(k_plain.0, 0, "claimed without being asked");
+            assert_eq!(plain.status, with.status, "{plain:?} vs {with:?}");
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            assert!((plain.obj - with.obj).abs() <= 1e-9, "{plain:?} vs {with:?}");
+            optima += 1;
+            // Nothing is better than the optimum by 0.5 (integer data).
+            o.objective_cutoff = Some(plain.obj - 0.5);
+            let (off, k_off) = run(&o, false);
+            let (on, k_on) = run(&o, true);
+            assert_eq!(off.status, MilpStatus::Infeasible, "{off:?}");
+            assert_eq!(on.status, MilpStatus::Infeasible, "{on:?}");
+            assert_eq!(k_off.0, 0, "claimed without being asked");
+            if k_on.0 >= 1 {
+                claimed += 1;
+                assert_eq!(k_on.1, 0, "a claimed verdict was still re-decided");
+                assert!(k_off.1 >= 1, "without the claim the verdict was not re-decided");
+            }
+        }
+        assert!(optima >= 20 && claimed >= 5, "optima {optima}, claimed {claimed}");
     }
 
     /// #2454 (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`): inside a heuristic sub-MIP, an
@@ -21101,6 +21212,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -21255,6 +21367,7 @@ pub(crate) mod sparse_milp_diff {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -21609,6 +21722,7 @@ pub(crate) mod sparse_milp_diff {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             // The recorded counts are Devex's pivot path (DSE graduated 2026-12-02).
@@ -21940,6 +22054,7 @@ mod lazy_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -22324,6 +22439,7 @@ mod node_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -22624,6 +22740,7 @@ mod lazy_infeasible_node {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -22780,6 +22897,7 @@ mod root_cut_budget_tests {
             root_cut_time_s,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -23713,6 +23831,7 @@ mod tiny_entry_tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -24909,6 +25028,7 @@ mod hook_stop_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -25308,6 +25428,7 @@ mod relaxable_rows_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),

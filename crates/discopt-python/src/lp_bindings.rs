@@ -2483,6 +2483,7 @@ pub(crate) fn milp_options(
         root_cut_noinc_time_s: None,
         root_cut_prune,
         relaxable_rows: None,
+        presolve_infeasible_claim: false,
         batched_search: false,
         objective_cutoff: None,
         simplex: SimplexOptions {
@@ -2635,6 +2636,7 @@ fn run_milp_hooked<'py>(
         branch_rule: extra.branch_rule.unwrap_or(opts.branch_rule),
         rel_gap_max_abs: extra.rel_gap_max_abs || opts.rel_gap_max_abs,
         relaxable_rows: extra.relaxable_rows,
+        presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         ..opts
     };

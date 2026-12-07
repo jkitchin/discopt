@@ -261,6 +261,17 @@ class RustBackend:
     node cap); ``unbounded`` cannot hold with a zero objective and is :data:`OTHER`.
     The driver honours ``time_limit`` itself (P0.7 bounded its per-node overrun), so
     there is no interrupt callback.
+
+    Presolve. ``"choose"`` asks for the driver's MILP presolve verdict as a claim
+    (``presolve_infeasible_claim``, #2225): when presolve or its reduced search proves
+    the set infeasible, that is the answer, as HiGHS's presolve verdict is for
+    :class:`HighsBackend`. Without it the driver re-decides every such verdict on the
+    original, so a presolve-on probe cost the strict solve twice (once here, once in
+    the presolve-free cross-check every presolve-on ``Infeasible`` gets). The engine
+    never acts on a presolve-on ``Infeasible`` alone: ``_Engine._probe_plain``
+    cross-checks it presolve-off, and ``confirm_infeasible`` and the block / lex
+    routes need both configurations. ``"off"`` (``presolve=False``) is the strict
+    route and is unchanged.
     """
 
     name = "rust"
@@ -303,7 +314,12 @@ class RustBackend:
 
     def run(self, presolve: str, stop: float, max_nodes: Optional[int] = None) -> str:
         left = max(stop - time.perf_counter(), 1e-3)
-        kw: dict[str, Any] = {"time_limit": left, "presolve": presolve != "off"}
+        on = presolve != "off"
+        kw: dict[str, Any] = {
+            "time_limit": left,
+            "presolve": on,
+            "presolve_infeasible_claim": on,
+        }
         if max_nodes is not None:
             kw["max_nodes"] = int(max_nodes)
         r = self.handle.solve(**kw)
