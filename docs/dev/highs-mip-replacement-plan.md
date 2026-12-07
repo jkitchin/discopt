@@ -1223,9 +1223,25 @@ DISCOPT_MILP_PREINC_SCORE --on-value 1 --off-value 0 --fired PreIncScoreBranchin
   branches, so the gains that graduated the flag are gone.
 
 Verdict under the rule registered before the runs (OFF on any bar-1 problem or on measured
-harm: a 1b loss, 2a down, 2d an incumbent lost, 2e higher): **no harm, default stays ON**.
-It is **neutral**, and not a HiGHS component, so it no longer meets the bar it graduated on;
-whether to keep it ON, demote it to a documented opt-out or retire it is left to the owner.
+harm: a 1b loss, 2a down, 2d an incumbent lost, 2e higher): no panel-level harm, so the
+default stays ON in this PR. That reading is too kind to the flag. Where the gate opens it
+is mostly worse: `enlight8` 81 -> 717 nodes, and more nodes on 3 of the 5 fired entry-family
+pairs; the one row it helps (`flugpl`) is a sub-second instance. It is not a HiGHS
+component, so CLAUDE.md §5's "neutral is enough" does not cover it, and the gains it
+graduated on are gone. **Recommendation: retire it** (flag and implementation, one PR, after
+#2460).
+
+*Instrument window.* The profile reset was live from `0b77ac9` (`DISCOPT_HIGHS_RESTART`
+default ON, 2026-12-06) to `c88a82d`. Records measured in that window that quote
+`DISCOPT_PROFILE` counters, checked: the #2452 lurking and clique-substitution counts
+(`HighsLurking*`, `HighsRestartCliqueSubst`: "fired ON 6219 applied bounds", "15
+substitutions") are correct, because those counters already went through
+`highs_env::LurkCounterScope`, a thread-local held across restarts and flushed once at the
+end. The #2454 dive re-graduation and `DISCOPT_HIGHS_ROOT_RC_CUTOFF` quote no counters; the
+#2441 pump and #2456 seed-gate counts come from the Python heuristic ledger, not the
+profile. The §133/§134 "fired" counts predate `0b77ac9`. No published number needs
+correcting; the PREINC_SCORE graduation records are the only ones whose counter the reset
+hid, and they were measured before it.
 `test_2224` now asserts the mechanism fires, is the default and stays cert-clean, not that
 `=0` does worse.
 

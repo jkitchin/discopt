@@ -187,7 +187,8 @@ pub(super) const PREINC_FEASIBILITY_WEIGHT: f64 = 1.0;
 ///
 /// Re-panelled 2026-12-07 (#2457): neutral on the current stack (certified 177 = 177,
 /// fires on 2 of 58 panel rows; the eight graduation-gain rows no longer open the gate).
-/// It stays ON under the no-harm rule; whether it should is an owner decision (audit row).
+/// No panel-level harm, so it stays ON for now; where it fires it is mostly worse, and it is
+/// recommended for retirement (audit row, plan §8.16).
 ///
 /// `1`/`0` (also `true`/`yes`/`on`, `false`/`no`/`off`/empty, as
 /// [`heur_effort_enabled`]); anything else is refused. Profile counter

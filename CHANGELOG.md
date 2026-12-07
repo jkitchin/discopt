@@ -93,7 +93,7 @@ The release procedure that produces these entries is documented in
 ### Fixed
 
 - **MILP restarts no longer reset the solve's profile counters (#2457).** Each
-  `DISCOPT_HIGHS_RESTART` restart reset the per-solve block `DISCOPT_PROFILE=1` prints, so
+  `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the per-solve block `DISCOPT_PROFILE=1` prints, so
   it reported only the last restarted search (the flag panels parse it; in-process
   `profile_counters_py` totals were unaffected). No solver result changes.
 - **`DISCOPT_MILP_PREINC_SCORE` acts only with no primal bound (#2457).** A restarted
