@@ -60,7 +60,8 @@ Where this differs from SCIP, and why:
   constraints, as SCIP does.
 * **The cost estimate** counts each row's affine part on discopt's expression DAG
   (one per variable occurrence) and three per node of each maximal non-affine
-  subtree; SCIP counts its own expression trees. The objective is a row when
+  subtree, the subtree read in SCIP's canonical form (n-ary sums carrying their
+  coefficients and constants; see :func:`_tree_size`). The objective is a row when
   nonlinear (SCIP reformulates a nonlinear objective as one).
 
 Soundness: nothing here is trusted. Every point leaves as a candidate the caller
@@ -147,18 +148,43 @@ def _is_affine_scalar_factor(e, model) -> bool:
     return not _variable_indices_iterative(e, model)
 
 
-def _tree_size(expr, budget: list) -> int:
-    """SCIP's ``getExprSize``: nodes of ``expr`` counted as a tree (shared subtrees
-    once per occurrence), stopping once ``budget[0]`` is spent."""
+def _tree_size(expr, model, budget: list) -> int:
+    """SCIP's ``getExprSize`` on discopt's DAG: nodes of ``expr`` counted as a tree
+    (shared subtrees once per occurrence), stopping once ``budget[0]`` is spent.
+
+    Counted in SCIP's canonical form, where a sum is one n-ary node carrying its
+    coefficients and constant: constants are not nodes, a ``+``/``-`` chain is one
+    node, and a negation or a product/quotient by a variable-free factor is folded
+    into the coefficient. Counting discopt's binary tree literally doubled the
+    estimate on p_ball_30b_5p_3d_h (130 against SCIP's ~66 per perspective row),
+    which spent the budget after 3 regularized NLPs where SCIP's first call found
+    a point."""
+    from discopt.modeling.core import BinaryOp, Constant, Parameter, UnaryOp
     from discopt.serialize import _children
 
     n = 0
-    stack = [expr]
+    stack = [(expr, False)]  # (node, parent is a sum node)
     while stack and budget[0] > 0:
-        e = stack.pop()
-        n += 1
+        e, in_sum = stack.pop()
         budget[0] -= 1
-        stack.extend(_children(e))
+        if isinstance(e, (Constant, Parameter)):
+            continue
+        if isinstance(e, BinaryOp) and e.op in ("+", "-"):
+            n += 0 if in_sum else 1
+            stack.extend((c, True) for c in (e.left, e.right))
+            continue
+        if isinstance(e, UnaryOp) and e.op == "neg":
+            stack.append((e.operand, in_sum))
+            continue
+        if isinstance(e, BinaryOp) and e.op in ("*", "/"):
+            if _is_affine_scalar_factor(e.right, model):
+                stack.append((e.left, in_sum))
+                continue
+            if e.op == "*" and _is_affine_scalar_factor(e.left, model):
+                stack.append((e.right, in_sum))
+                continue
+        n += 1
+        stack.extend((c, False) for c in _children(e))
     return n
 
 
@@ -210,7 +236,7 @@ def _row_cost(expr, model, budget: list) -> float:
         if isinstance(e, SumOverExpression):
             stack.extend(e.terms)
             continue
-        cost += 3.0 * _tree_size(e, budget)
+        cost += 3.0 * _tree_size(e, model, budget)
     return cost
 
 

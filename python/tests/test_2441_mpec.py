@@ -270,6 +270,10 @@ def test_cost_estimate_counts_linear_columns_and_nonlinear_nodes():
     m.subject_to(x + x * y <= 1)  # x linear (1) + x*y: 3 nodes -> 9
     m.minimize(x + y)  # linear objective: not a row
     assert mp.nlp_cost_per_iteration(m) == pytest.approx(3 + 1 + 9)
+    # SCIP's canonical form: pow(sum(c, -x/sum(c, c z)), 2) is 6 nodes -- constants
+    # are not nodes and the coefficient 0.5 is folded into the inner sum.
+    m.subject_to((2 - x / (0.5 + 0.5 * z)) ** 2 <= 1)
+    assert mp.nlp_cost_per_iteration(m) == pytest.approx(3 + 1 + 9 + 3 * 6)
 
 
 # ------------------------------------------------------------- SCIP's state machine
