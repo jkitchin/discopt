@@ -2931,6 +2931,61 @@ def _kernel_seed_ils_enabled() -> bool:
     )
 
 
+def _kernel_seed_stall_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_STALL`` (#2430) -- end the native seed's continuous
+    multistart once it stops improving, so the kernel tree gets the rest of the
+    seed window. Read at call time. **Graduated (default ON, 2026-12-07)**; ``=0``
+    restores the full window.
+
+    Without it the multistart runs every start its 12 s window allows
+    (``_NATIVE_SEED_HEURISTIC_S``) whatever it has found; the root-probe stop
+    (#2421) ends it only at a point that attains the root bound. On orth_d3m6 the
+    root bound is 0 and the optimum 0.70711: the multistart reached 0.7071068 1.7 s
+    in, then ran 4.8 s more for gains below 1e-7 relative. ON, no new start begins once the best
+    value has gone ``max(_KERNEL_SEED_STALL_FLOOR_S, t_imp - t_enter)`` without a
+    relative improvement above 1e-6 (see ``continuous_multistart``'s
+    ``stall_floor_s``).
+
+    Entry experiment (trace of every seed NLP solve, the rule replayed as a prefix
+    cut of each multistart; performance-plan section 132.2): 232 small nonconvex
+    continuous MINLPLib instances reach the kernel through the multistart, 30 of
+    them spend at least 5 s in the seed. Floor 2 s: 183 s of seed time cut over the
+    population, a worse multistart value on 3 (kall_circles_c8a, kall_diffcircles_9,
+    pooling_adhya1stp).
+
+    Primal only: the multistart's points are candidates the seed verifies, and a
+    seed is only a cutoff, so no bound or certificate rests on when it stops. It can
+    change which seed the tree gets, so it is bound-changing in the section-5 sense.
+    Off under ``deterministic``: a wall-clock stop would make the seed, and the tree
+    below it, depend on machine speed.
+
+    Section 5 panel (``flag_onoff_corpus_panel.py``, the in-repo corpus plus the 30
+    scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances,
+    30 s, 2 jobs): cert-clean, 0 problems, 192 feasibility checks; certified 79 ->
+    80 (+wastewater15m1), none lost; wall over the 79 certified both 387.8 -> 252.3 s
+    (SGM 2.19 -> 1.72), no instance slower by more than 2 s. Three more reps on the
+    12 rows that changed (72 checks, 0 problems): wastewater15m1 certified ON in 3 of
+    3 and OFF in 0 of 3; waterund01 and waterund18 bounds higher ON in every rep
+    without overlap; the pooling rows certify in about half the wall. Recorded in
+    performance-plan section 132.2. Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+#: #2430: the stall floor, in seconds, of ``DISCOPT_KERNEL_SEED_STALL``.
+_KERNEL_SEED_STALL_FLOOR_S = 2.0
+
+#: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
+#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
+
+
 #: #1871: seed integer local search runs (``"fired"``) and verified-candidate yields
 #: (``"found"``) -- the probe counter (CLAUDE.md section 6).
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
@@ -3456,6 +3511,13 @@ def _native_kernel_seed_candidates(
         try:
             from discopt._relax.primal_heuristics import continuous_multistart
 
+            _stall = (
+                _KERNEL_SEED_STALL_FLOOR_S
+                if _kernel_seed_stall_enabled() and not _tuning().deterministic
+                else None
+            )
+            if _stall is not None:
+                KERNEL_SEED_STALL_STATS["armed"] += 1
             cand = continuous_multistart(
                 model,
                 n_starts=int(min(64, max(16, 2 * int(n_orig)))),
@@ -3463,6 +3525,8 @@ def _native_kernel_seed_candidates(
                 evaluator=ev,
                 deadline=deadline,
                 stop_when=stop_when,
+                stall_floor_s=_stall,
+                stats=KERNEL_SEED_STALL_STATS,
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -12438,22 +12502,28 @@ def _convex_route_oa_master() -> str:
     wall 537 / 624 / 640 s; without SCIP it loses the certificate on
     ``rsyn0805m02m`` (in-house 13.4 s, HiGHS uncertified at 30 s, reproduced), and
     the HiGHS master is 2-4x slower on small certifying instances (``syn40m03m``
-    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). Why the opt-in exists: the #2059
-    Ben-Tal--Nemirovski SOC outer block (``DISCOPT_OA_SOC_OUTER``) is built on the
-    HiGHS master only, and on ``portfol_classical050_1`` that is the difference
-    between certifying on the route (38.2 s with SCIP, 52.7 s without, after #2247)
-    and the in-house master's NLP-BB fallback (307 s). What would change the default:
-    a panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn
-    (or the SOC block ported to the in-house master, which removes the reason for the
-    opt-in instead). The record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
+    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). What would change the default: a
+    panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn. The
+    record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
     ``docs/dev/flag-retirement-audit.md``.
+
+    **The #2059 SOC outer block is the structural exception (#2237).** It is built
+    on the HiGHS master only: carried to the in-house master it was measured harmful
+    (performance-plan section 135; ``DISCOPT_OA_SOC_OUTER_INHOUSE`` retired). So with
+    this selector unset the route asks ``solve_lp_nlp_bb`` (``soc_outer_master``) to
+    move the master to HiGHS for a model the block applies to, which is decided after
+    the decomposition and named in the result's ``master=`` label
+    (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON; ``portfol_classical050_1``
+    certifies on the route in 52.6 s where the in-house master fell back uncertified
+    at 120 s). An explicit ``=simplex`` or ``milp_solver=`` is never switched.
 
     History: HiGHS was the default from performance-plan §25.13 (``auto``, the
     in-house master of #1141, retired 2026-10-04 after losing or tying HiGHS on every
     panel then measured) until highs-parity D3 (2026-11-07, PR #2196) made the
     in-house master the default with the three D3 levers on (P5.1 panels in
     ``docs/dev/data/highs-parity/p5.1/d3_up_*``). #2237 re-measured a HiGHS default
-    with the SOC block in play and kept D3 (numbers above).
+    with the SOC block in play and kept D3 (numbers above), then moved only the
+    models the block applies to.
 
     The master's bound is HiGHS's ``mip_dual_bound``, never its incumbent
     (``milp_highs``), and OA reads only ``master_result.bound``. Re-read on every
@@ -12696,13 +12766,24 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     # defect.
     master = _convex_route_oa_master()
     method = _convex_route_method()
+    route_options: dict[str, Any] = {"milp_solver": master}
+    if method == "lp_nlp_bb" and _env_selector("DISCOPT_CONVEX_ROUTE_OA_MASTER") is None:
+        from discopt._optional_highs import highs_available
+        from discopt._relax.soc_outer import soc_outer_route_highs_enabled
+
+        if soc_outer_route_highs_enabled() and highs_available():
+            # #2237: the master is still the in-house one; ``solve_lp_nlp_bb``
+            # moves it to HiGHS only if the #2059 block is built, and its trace
+            # names the master that ran, which relabels this reason (#2301). No
+            # default path needs HiGHS: without ``highspy`` nothing is asked.
+            route_options["soc_outer_master"] = "highs"
     return (
         method,
         (
             f"mip-nlp/{method}: {problem_class.value} certified convex at the root "
             f"(DISCOPT_CONVEX_MINLP_ROUTE; master={master})"
         ),
-        {"milp_solver": master},
+        route_options,
     )
 
 
@@ -16276,6 +16357,7 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
         "stalling_limit",
         "cycling_check",
         "milp_solver",
+        "soc_outer_master",
         "solution_pool",
         "num_solution_iteration",
         "mip_nlp_profile",
@@ -18494,8 +18576,12 @@ def solve_model(
             _solver = "mip-nlp"
             kwargs.setdefault("mip_nlp_method", _auto_route_method)
             # setdefault, not assignment: an explicit milp_solver= from the caller
-            # outranks the route's pick.
+            # outranks the route's pick, and with it the #2237 structural switch,
+            # which only refines a master the route picked itself.
+            _caller_master = "milp_solver" in kwargs
             for _route_opt, _route_val in _auto_route_options.items():
+                if _route_opt == "soc_outer_master" and _caller_master:
+                    continue
                 kwargs.setdefault(_route_opt, _route_val)
             # #2301: the reason was labelled with the route's pick; label it with
             # the master the MIP-NLP call actually receives.
@@ -18547,6 +18633,7 @@ def solve_model(
             "stalling_limit",
             "cycling_check",
             "milp_solver",
+            "soc_outer_master",
             "solution_pool",
             "num_solution_iteration",
             *MIP_NLP_PROFILE_OPTION_KEYS,
