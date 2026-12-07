@@ -79,10 +79,16 @@ STALL_ROUNDS = 2
 # little never trips it and runs on until it finds no cut, the budget or ROUNDS.
 # The tail-off exit stops once the last TAILOFF_WINDOW rounds together closed less
 # than TAILOFF_FRAC of the bound movement since the OA-only baseline ``b0``.
-# 10 / 2%: chosen on the stage's bound traces (#2303 GDP, flay02m, syn05m, tls2,
-# rsyn0805m, rsyn0810m, syn20m, syn40m). A 5-round window stopped the GDP at 85% of
-# its bound movement; 0.5% left the GDP at 91 of 102 rounds, so most of #2303 in place.
-TAILOFF_WINDOW = 10
+# 20 / 2%. First chosen as 10 / 2% on the stage's bound traces (#2303 GDP, flay02m,
+# syn05m, tls2, rsyn0805m, rsyn0810m, syn20m, syn40m); a 5-round window stopped the GDP
+# at 85% of its bound movement, and 0.5% left the GDP at 91 of 102 rounds. A held-out
+# panel then showed 10 rounds stopping too early: sssd15-04 stopped at round 40 with
+# 98.7% of its bound movement closed and needed ~3100 nodes instead of ~1300 (it lost
+# certification at 60 s), and syn30m, stopped with 100% closed, still needed 927 nodes
+# instead of 641-691. The late rounds add cuts that help the tree without moving the root
+# bound, so the window, not the fraction, is the knob: at 20 both match the exit off
+# and syn05m02m keeps most of its gain (14.2 s -> 9.6 s).
+TAILOFF_WINDOW = 20
 TAILOFF_FRAC = 0.02
 # The round budget under ``deterministic`` (passed as ``max_rounds`` by NLP-BB). The
 # stage's working terminator is its wall budget, and that budget is role-2: it goes

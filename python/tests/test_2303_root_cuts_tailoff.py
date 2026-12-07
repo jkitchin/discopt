@@ -3,8 +3,9 @@
 
 The stall exit fires only after ``STALL_ROUNDS`` rounds that gain nothing, so a loop in
 which every round gains a little runs on until it finds no cut, the budget or
-``ROUNDS``. On #2303's GDP that is 102-162 rounds on the Rust root LP (53 on HiGHS),
-the count set by BLAS round-off at a dual-degenerate root LP (#2307).
+``ROUNDS``. On #2303's GDP that is 102 rounds on the Rust root LP under OpenBLAS's
+SkylakeX kernel (measured for the PR) and 162 in the issue's original report (53 on
+HiGHS); the count is set by BLAS round-off at a dual-degenerate root LP (#2307).
 
 The loop test scripts the root LP's bound sequence, so it does not depend on round-off:
 with the exit opted out the loop runs to its round cap, by default it stops on the first
