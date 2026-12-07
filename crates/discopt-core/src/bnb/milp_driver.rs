@@ -6210,6 +6210,10 @@ fn clock_from(opts: &MilpOptions, t0: std::time::Instant) -> MilpOptions {
 /// "no point". A wrong infeasible verdict here can only lose a heuristic solution.
 /// Never consulted outside a sub-MIP. Garbage is refused.
 fn submip_trust_infeasible_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_SUBMIP_TRUST.with(|f| f.get()) {
+        return v;
+    }
     match std::env::var("DISCOPT_SUBMIP_TRUST_INFEASIBLE") {
         Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -6220,6 +6224,12 @@ fn submip_trust_infeasible_enabled() -> bool {
             ),
         },
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests force `DISCOPT_SUBMIP_TRUST_INFEASIBLE` without touching the process env.
+    static FORCE_SUBMIP_TRUST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The infeasible answer a heuristic sub-MIP takes from presolve
@@ -18379,6 +18389,108 @@ mod tests {
         }
         assert!(compared >= 20, "only {compared} compared");
         assert!(stopped >= 1, "the stall rule never fired");
+    }
+
+    /// #2454 (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`): inside a heuristic sub-MIP, an
+    /// infeasible verdict from MILP presolve or its reduced search is the answer; with
+    /// the flag off, or outside a sub-MIP, it is re-decided on the original. Random
+    /// integer programs (a fixed column and a singleton row each, so presolve reduces
+    /// something) under an objective cutoff below their optimum: every arm must answer
+    /// Infeasible, and only the trusting sub-MIP skips the re-decision. Counts what it
+    /// checked (CLAUDE.md §6).
+    #[test]
+    fn heuristic_sub_mips_take_presolves_infeasible_verdict_2454() {
+        let _guard = crate::profile::test_guard();
+        let mut seed = 0x2454_u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ctr = |c| crate::profile::counter(c);
+        let (mut trusted, mut redecided, mut outside) = (0usize, 0usize, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(4, 7) as usize;
+            let m = rnd(2, 4) as usize + 1;
+            let n = ns + m;
+            let mut a = vec![0.0; m * n];
+            for i in 0..m - 1 {
+                for j in 0..ns {
+                    a[i * n + j] = rnd(-2, 4) as f64;
+                }
+            }
+            a[(m - 1) * n] = 1.0;
+            for i in 0..m {
+                a[i * n + ns + i] = 1.0;
+            }
+            let mut b: Vec<f64> = (0..m - 1).map(|_| rnd(3, 12) as f64).collect();
+            b.push(2.0);
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(1, 5) as f64))
+                .chain(std::iter::repeat_n(0.0, m))
+                .collect();
+            let mut l = vec![0.0; n];
+            let mut u: Vec<f64> = (0..ns).map(|_| rnd(1, 4) as f64).collect();
+            u.extend(std::iter::repeat_n(INF, m));
+            l[ns - 1] = 1.0;
+            u[ns - 1] = 1.0;
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            // Nothing is better than the optimum by 0.5 (integer data).
+            o.objective_cutoff = Some(plain.obj - 0.5);
+            let run = |sub: bool, trust: bool| {
+                FORCE_SUBMIP_TRUST.with(|f| f.set(Some(trust)));
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = {
+                    let (_d, _) = MilpDepthGuard::enter();
+                    let _n = sub.then(SubMipNest::enter);
+                    solve_milp(&lp, &b, 0.0, &o)
+                };
+                let k = (
+                    ctr(crate::profile::Ctr::SubMipInfeasibleTrusted),
+                    ctr(crate::profile::Ctr::MilpPresolveVerifyFallback),
+                    ctr(crate::profile::Ctr::MilpPresolveRuns),
+                );
+                crate::profile::set_enabled(false);
+                FORCE_SUBMIP_TRUST.with(|f| f.set(None));
+                (r, k)
+            };
+            let (on, k_on) = run(true, true);
+            let (off, k_off) = run(true, false);
+            let (top, k_top) = run(false, true);
+            for (r, name) in [(&on, "trusting sub-MIP"), (&off, "re-deciding sub-MIP"), (&top, "nested")] {
+                assert_eq!(r.status, MilpStatus::Infeasible, "{name}: {r:?}");
+            }
+            // A solve outside a sub-MIP never trusts.
+            assert_eq!(k_top.0, 0, "trusted outside a sub-MIP");
+            assert_eq!(k_off.0, 0, "trusted with the flag off");
+            if k_on.2 == 0 {
+                continue; // presolve did not run on this one (it reduced nothing)
+            }
+            if k_on.0 >= 1 {
+                trusted += 1;
+                assert_eq!(k_on.1, 0, "a trusted verdict was still re-decided");
+                assert!(k_off.1 >= 1, "the flag-off sub-MIP did not re-decide");
+                redecided += 1;
+            }
+            outside += 1;
+        }
+        assert!(trusted >= 10, "only {trusted} trusted verdicts");
+        assert!(redecided >= 10 && outside >= 10, "{redecided} / {outside}");
     }
 
     /// `DISCOPT_HIGHS_SUBMIP_PRESOLVE` (HiGHS `solveSubMip` presolves every sub-MIP): a
