@@ -6979,6 +6979,7 @@ fn search_with_restarts(
     let mut seed = None;
     let mut reduced_infeasible = None;
     RESTART_NEST.with(|d| d.set(d.get() + 1));
+    let t_r = std::time::Instant::now();
     let r = solve_presolved(
         &csc3,
         m3,
@@ -6989,16 +6990,20 @@ fn search_with_restarts(
         &b3,
         obj_const,
         &o3,
-        std::time::Instant::now(),
+        t_r,
         &mut seed,
         &mut reduced_infeasible,
     );
     let r = match r {
         Some(r) => r,
         // Presolve declined (claimed infeasibility, or the reduced verdict did not
-        // verify): search the box as it is, carried cuts as model rows.
+        // verify): search the box as it is, carried cuts as model rows, with what is
+        // left of the budget after the declined reduced search, as the top level
+        // does. Passing `o3` itself restarted the clock (#2225: MIPcc27
+        // neos-1461051, a 30 s solve returned at 49 s, 60 s at 80 s).
         None => {
             RESTART_MODEL_ROWS.with(|r| r.set(r.get().max(m3)));
+            let o3 = clock_from(&o3, t_r);
             let mut r = search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3);
             r.presolved_infeasible_nodes = reduced_infeasible;
             r
