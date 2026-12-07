@@ -18543,6 +18543,51 @@ size of the tree over the zero region, and the reference solver closes less of i
 in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
 condition) but is model knowledge, not a solver change.
 
+### 132.1 #2430 re-measured on main; node OBBT falsified (2026-12-07)
+
+**The issue's reproduction, one solve at a time.** `from_nl("orth_d3m6.nl").solve(time_limit=60)`
+on `84e0db3` (main after #2446), Linux, 4 cores, load average below 1.1, release build, four
+sequential reps. A spy on `solve_spatial_tree_py` timed the calls: the root probe at 2.0 s, the
+seed phase to 14.5-14.7 s, then the MAIN tree to 60.1 s.
+
+| rep | tree nodes | bound |
+|---|---|---|
+| 1 | 4,290 | 0.0101 |
+| 2 | 4,285 | 0.0100 |
+| 3 | 4,305 | 0.0103 |
+| 4 | 4,141 | 0.0071 |
+
+All four hold the 0.70711 incumbent. The bound now leaves 0 within the issue's 60 s. The
+closing measurement above had 0 in all three reps at 60 s, with 2,531-2,808 nodes. That run had
+two solves side by side on the 4 cores; these runs had one, and the tree got about 4,200
+nodes. E2 puts the first positive bound between 3,000 and 4,000 nodes, which is consistent
+with the difference. The commits between `e29a91f1` and `84e0db3` were not bisected, so how
+much of the change is contention and how much is code was not measured.
+
+**Node OBBT, falsified at its entry experiment.** Section 126 found that root OBBT emptied 52
+of 100 random sign-orthant boxes, which suggested OBBT inside the tree could shrink the zero
+region. The MAIN kernel call of a 30 s default solve was captured (165 columns, 151 OBBT
+candidates, initial incumbent 0.70711) and replayed to fixed node budgets with `run_obbt`
+OFF and ON:
+
+| nodes | OBBT | bound | wall | LP solves |
+|---|---|---|---|---|
+| 50 | off | -1e-12 | 0.3 s | 67 |
+| 50 | on | -1e-12 | 73.1 s | 10,033 |
+| 1,000 | off | -1e-12 | 9.0 s | 1,318 |
+| 1,000 | on | not finished in about 29 min | | |
+
+OBBT at every node costs about 240x the wall per node (about 200 LPs a node against 1.3) and gives
+no bound at 50 nodes. To break even it would have to reach a positive bound in about 1/240 of
+E2's 3,000-4,000 nodes, so in under 20 nodes, and at 50 it has not. No selective variant was
+built.
+
+**Not measured, the next lever if a shorter limit matters:** the seed phase runs its full
+12 s budget (`_NATIVE_SEED_HEURISTIC_S`) although the MAIN call already starts at the
+0.70711 incumbent. The root probe's stop rule ends the seed only at the root bound, which here
+is 0. A stagnation stop would give the tree about a quarter more time. That is
+bound-changing in the section 5 sense and would need its own panel.
+
 ## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
 Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of
