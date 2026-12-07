@@ -387,3 +387,61 @@ def test_on_runs_inside_the_solve_and_is_attributed():
 def test_registered():
     assert "nlp_diving" in heuristics.available()
     assert "nlp_diving" in heuristics.SOLVE_KEYS
+
+
+@pytest.mark.parametrize("name", ["flay03m", "syn05hfsg", "nvs03"])
+def test_warm_probing_lp_matches_a_cold_solve(name):
+    """The probing LP starts each step from the previous basis (SCIP's warm probing
+    LP); its optimum on a narrowed box must equal a cold solve of the same LP."""
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.lp_simplex import solve_lp
+
+    m = _corpus(name)
+    lb, ub = _root_box(m)
+    lp = nd._ProbingLP.build(m, lb, ub, math.inf)
+    assert lp is not None
+    rng = np.random.default_rng(1)
+    from discopt.validation.feasibility import model_integer_mask
+
+    ints = np.flatnonzero(np.asarray(model_integer_mask(m), dtype=bool) & (ub - lb > 0.5))
+    blb, bub = lb.copy(), ub.copy()
+    compared = 0
+    first = lp.solve(blb, bub, math.inf)
+    assert first is not None
+    for j in rng.permutation(ints)[:6]:
+        blb[j] = bub[j] = float(np.round(first[0][j]))
+        warm = lp.solve(blb, bub, math.inf)
+        bounds = [
+            (
+                max(float(lo), blb[k]) if k < lb.size else lo,
+                min(float(hi), bub[k]) if k < lb.size else hi,
+            )
+            for k, (lo, hi) in enumerate(_bounds_of(m, lb, ub))
+        ]
+        cold = solve_lp(lp.c[: lp.n_cols], A_ub=_a_of(lp), b_ub=lp.b, bounds=bounds)
+        if cold.status == SolveStatus.INFEASIBLE:
+            assert warm is None
+            break
+        if warm is None:  # the 100-pivot cap: not optimal, never a wrong optimum
+            continue
+        assert warm[1] == pytest.approx(cold.objective, rel=1e-7, abs=1e-7)
+        compared += 1
+    assert compared >= 1
+
+
+def _bounds_of(m, lb, ub):
+    from discopt._relax.discretization import DiscretizationState
+    from discopt._relax.milp_relaxation import build_milp_relaxation
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+
+    relax, _ = build_milp_relaxation(
+        m, classify_nonlinear_terms(m), DiscretizationState(), bound_override=(lb, ub)
+    )
+    return list(relax._bounds)
+
+
+def _a_of(lp):
+    import scipy.sparse as sp
+
+    a = sp.csc_matrix((lp.data, lp.indices, lp.indptr), shape=(lp.m, lp.n_cols + lp.m))
+    return a[:, : lp.n_cols]

@@ -82,6 +82,8 @@ FIX_QUOT = 0.2
 MAX_NLP_ITER_ABS = 200
 MAX_NLP_ITER_REL = 10
 MIN_NLP_ITER = 10
+#: Pivot cap of a warm-started probing LP (``SCIPsolveProbingLP(scip, 100, ...)``).
+PROBING_LP_ITER = 100
 #: First-call NLP iteration budget: ``maxnlpiterabs + (1 + 10*(0+1)/(0+1)) * maxnlpiterrel``.
 MAX_NLP_ITERATIONS = MAX_NLP_ITER_ABS + (1 + 10) * MAX_NLP_ITER_REL
 #: ``maxdiveubquot`` (with an incumbent) and ``maxdiveubquotnosol``.
@@ -777,15 +779,41 @@ def nlp_diving(
 
 class _ProbingLP:
     """The McCormick LP of the model over a root box, solved with its structural
-    columns narrowed to the dive's box."""
+    columns narrowed to the dive's box: SCIP's probing LP.
+
+    The standard form ``[A | I] z = b`` (one slack per row) is built once. The first
+    solve is cold (SCIP's node LP); each later one starts the Rust dual simplex from
+    the previous optimal basis, only the bounds having changed, and is capped at
+    :data:`PROBING_LP_ITER` pivots (``SCIPsolveProbingLP(scip, 100, ...)``). A capped
+    or numerically failed solve is not optimal, and the selection falls back to the
+    fractional rule from there, as SCIP's does. Measured on p_ball_30b_5p_3d_h
+    (#2431 set): the cold solves cost 0.50 s each.
+    """
 
     def __init__(self, c, A, b, bounds, n):
-        self.c = c
-        self.A = A
-        self.b = b
-        self.bounds = bounds
+        from discopt.solvers.lp_simplex import _LP_INF, _finite_box
+
         self.n = n
+        n_cols = len(bounds)
+        m = A.shape[0]
+        self.m = m
+        self.n_cols = n_cols
+        a_std = sp.hstack([A.tocsr(), sp.identity(m, format="csr")], format="csc").tocsc()
+        a_std.sort_indices()
+        self.indptr = np.ascontiguousarray(a_std.indptr, dtype=np.int64)
+        self.indices = np.ascontiguousarray(a_std.indices, dtype=np.int64)
+        self.data = np.ascontiguousarray(a_std.data, dtype=np.float64)
+        self.c = np.ascontiguousarray(
+            np.concatenate([np.asarray(c, dtype=np.float64), np.zeros(m)])
+        )
+        self.b = np.ascontiguousarray(np.asarray(b, dtype=np.float64))
+        lo = np.array([np.nan if lo is None else lo for lo, _ in bounds], dtype=np.float64)
+        hi = np.array([np.nan if hi is None else hi for _, hi in bounds], dtype=np.float64)
+        self.lb0, self.ub0 = _finite_box(lo, hi)
+        self.inf = _LP_INF
+        self.basis: Optional[tuple[Any, Any]] = None
         self.last_infeasible = False
+        self.warm_solves = 0
 
     @classmethod
     def build(cls, model: Model, lb: np.ndarray, ub: np.ndarray, deadline: float):
@@ -817,32 +845,46 @@ class _ProbingLP:
     def solve(
         self, lb: np.ndarray, ub: np.ndarray, time_left: float
     ) -> Optional[tuple[np.ndarray, float]]:
-        from discopt.solvers import SolveStatus
-        from discopt.solvers.lp_simplex import solve_lp
+        from discopt._rust import solve_lp_warm_csc_py
 
         self.last_infeasible = False
-        bounds = list(self.bounds)
-        for j in range(self.n):
-            lo, hi = bounds[j]
-            lo = max(-math.inf if lo is None else float(lo), float(lb[j]))
-            hi = min(math.inf if hi is None else float(hi), float(ub[j]))
-            bounds[j] = (lo, hi)
         if math.isfinite(time_left) and time_left <= 0.0:
             return None
-        res = solve_lp(
+        s_lb = self.lb0.copy()
+        s_ub = self.ub0.copy()
+        s_lb[: self.n] = np.maximum(s_lb[: self.n], np.where(np.isfinite(lb), lb, -self.inf))
+        s_ub[: self.n] = np.minimum(s_ub[: self.n], np.where(np.isfinite(ub), ub, self.inf))
+        lb_std = np.ascontiguousarray(np.concatenate([s_lb, np.zeros(self.m)]))
+        ub_std = np.ascontiguousarray(np.concatenate([s_ub, np.full(self.m, self.inf)]))
+        kw: dict[str, Any] = {}
+        if math.isfinite(time_left):
+            kw["time_limit_s"] = max(1e-3, float(time_left))
+        warm = self.basis is not None
+        if warm:
+            kw["max_iter"] = PROBING_LP_ITER
+            self.warm_solves += 1
+        status, x_full, obj, _it, cs, bv, _dual, _ray = solve_lp_warm_csc_py(
             self.c,
-            A_ub=self.A if self.A.shape[0] else None,
-            b_ub=self.b if self.A.shape[0] else None,
-            bounds=bounds,
-            time_limit=max(1e-3, time_left) if math.isfinite(time_left) else None,
+            self.m,
+            self.n_cols + self.m,
+            self.indptr,
+            self.indices,
+            self.data,
+            self.b,
+            lb_std,
+            ub_std,
+            self.basis[0] if warm else None,
+            self.basis[1] if warm else None,
+            **kw,
         )
-        if res.status == SolveStatus.INFEASIBLE:
+        if status == "infeasible":
             self.last_infeasible = True
             return None
-        if res.status != SolveStatus.OPTIMAL or res.x is None:
+        if status != "optimal" or x_full is None:
             return None
-        x = np.asarray(res.x, dtype=np.float64)[: self.n]
-        return x, float(res.objective if res.objective is not None else -math.inf)
+        self.basis = (cs, bv)
+        x = np.asarray(x_full, dtype=np.float64)[: self.n]
+        return x, float(obj)
 
 
 @attributed("nlp_diving", declined=list)
