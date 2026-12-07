@@ -570,6 +570,9 @@ def mpec(
             backend=backend,
             nlp_options=nlp_options,
             time_budget=t if math.isfinite(t) else None,
+            # The node-FBBT refutation inside stays within the time left too (#2431);
+            # without it waterno2_18's sub-NLP ran ~95 s past a 30 s limit.
+            bound_refutation=True,
         )
         if out is None or out[0] is None:
             return None

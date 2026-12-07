@@ -473,3 +473,21 @@ def test_on_runs_inside_the_solve_and_is_attributed():
 def test_registered():
     assert "mpec" in heuristics.available()
     assert "mpec" in heuristics.SOLVE_KEYS
+
+
+def test_the_subnlp_refutation_stays_inside_the_time_left(monkeypatch):
+    """Regression: the sub-NLP's node-FBBT refutation ran to the solve's deadline,
+    not the heuristic's (waterno2_18, #2431 set: 125.9 s standalone at a 30 s
+    limit; 34.6 s after). Every sub-NLP call now passes ``bound_refutation``."""
+    from discopt._relax import primal_heuristics as ph
+
+    seen = []
+    real = ph.subnlp
+
+    def spy(*args, **kw):
+        seen.append(kw.get("bound_refutation"))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(ph, "subnlp", spy)
+    _run(_corpus("syn05hfsg"))
+    assert seen and all(seen)
