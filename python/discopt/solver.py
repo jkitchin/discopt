@@ -2350,6 +2350,25 @@ _NATIVE_SEED_HEURISTIC_S = 12.0
 #: (see :func:`_kernel_seed_gate_enabled`).
 _KERNEL_SEED_BUDGET_FRAC = 0.5
 
+#: #2462: the share of the time left before ``outer_deadline`` that each pre-kernel
+#: spec pass (the presolve, the sign-symmetry breaking) may spend. A pass that runs
+#: out declines and the kernel gets the spec unchanged, with the rest of the limit:
+#: a pass bounded only by the overall deadline could spend all of it and leave the
+#: kernel nothing. Measured after #2462's fixes on the largest specs seen
+#: (autocorr_bern55-28, 39,686 columns; qspp_0_11_0_1_10_1): the presolve 1.0-1.6 s,
+#: the symmetry pass 0.1-0.6 s, so the cap binds only when the kernel is entered with
+#: a few seconds left (at ``time_limit=30`` both instances enter it ~25 s in, and
+#: both passes decline there; at 60 s both complete inside their budgets).
+_KERNEL_SPEC_PASS_BUDGET_FRAC = 0.2
+
+
+def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[float]:
+    """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``)."""
+    if outer_deadline is None:
+        return None
+    now = time.perf_counter()
+    return now + _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now)
+
 
 def _kernel_seed_gate_enabled() -> bool:
     """#2421: an unseeded integer model gets a capped kernel trial, then the Python tree.
@@ -4815,11 +4834,15 @@ def _try_native_spatial_kernel(
     _main_spec = spec
     _presolve_expand = None
     if _tuning().kernel_presolve:
-        _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+        _main_spec, _presolve_expand = _kernel_presolve_main(
+            spec, solve_kwargs, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
     # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
     if _tuning().kernel_sign_symmetry:
-        _main_spec = _kernel_sign_symmetry_main(_main_spec)
+        _main_spec = _kernel_sign_symmetry_main(
+            _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
@@ -14981,7 +15004,7 @@ def _kernel_node_lp_slack_retry_enabled() -> bool:
 KERNEL_PRESOLVE_STATS: "collections.Counter[str]" = collections.Counter()
 
 
-def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
+def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[float] = None):
     """``(main_spec, expand_result)`` for the main kernel call under ``kernel_presolve``.
 
     Runs :func:`~discopt._relax.spatial_presolve.presolve_spec` (#2168, reopened by
@@ -15001,11 +15024,13 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     The presolve keeps every column with a nonzero objective coefficient, so the
     kernel's internal objective, the incumbent values and ``initial_incumbent`` keep
     their meaning unchanged.
+
+    ``deadline`` (#2462) bounds the presolve; past it the presolve declines.
     """
     from discopt._relax.spatial_presolve import presolve_spec
 
     KERNEL_PRESOLVE_STATS["calls"] += 1
-    out = presolve_spec(spec)
+    out = presolve_spec(spec, deadline=deadline)
     if out is None:
         KERNEL_PRESOLVE_STATS["declined"] += 1
         return spec, None
@@ -15063,15 +15088,15 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     return reduced, _expand_result
 
 
-def _kernel_sign_symmetry_main(spec: dict) -> dict:
+def _kernel_sign_symmetry_main(spec: dict, deadline: Optional[float] = None) -> dict:
     """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
     with ``global_lo = 0`` on one private column of every verified sign-flip
     generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
     in the restricted half space, so nothing maps back; see that module for why the
-    optimal value is unchanged."""
+    optimal value is unchanged. Past ``deadline`` (#2462) nothing is broken."""
     from discopt._relax.spatial_symmetry import break_sign_symmetries
 
-    out, info = break_sign_symmetries(spec)
+    out, info = break_sign_symmetries(spec, deadline=deadline)
     if info["generators"]:
         logger.info(
             "kernel sign symmetry: %d verified generator(s), private columns %s",
