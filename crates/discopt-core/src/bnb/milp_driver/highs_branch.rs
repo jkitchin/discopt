@@ -251,6 +251,30 @@ pub(super) fn clamp_to_box(v: f64, lo: f64, hi: f64) -> f64 {
     v.min(hi).max(lo)
 }
 
+/// The strong-branching budget of HiGHS 1.16.1's `HighsSearch::branch` (#2454):
+/// `(getStrongBranchingLpIterations(), sbmaxiters)`. The counts are the solve's
+/// (`getTotalLpIterations` and `getStrongBranchingLpIterations` add `mipdata_`'s, which
+/// hold the root's and every earlier restart run's: `base`), and the budget is
+/// quartered while `numRestarts <= 2`. `base = None` is the legacy budget
+/// (`DISCOPT_HIGHS_SB_BUDGET=0`): this search's own counts, never quartered (1.15.1).
+pub(super) fn sb_budget(
+    base: Option<super::highs_eval::SbBudgetBase>,
+    lp_iters: i64,
+    heur_iters: i64,
+    sb_iters: i64,
+) -> (i64, i64) {
+    let (base_lp, base_sb, quarter) = match base {
+        Some(b) => (b.lp_iters, b.sb_iters, b.num_restarts <= 2),
+        None => (0, 0, false),
+    };
+    let sbiters = base_sb + sb_iters;
+    let mut sbmaxiters = 100_000 + ((base_lp + lp_iters - heur_iters - sbiters) >> 1);
+    if quarter {
+        sbmaxiters >>= 2;
+    }
+    (sbiters, sbmaxiters)
+}
+
 impl HighsEval {
     /// `lp->getFractionalIntegers()` of the last trusted LP point.
     ///
@@ -436,19 +460,13 @@ impl HighsEval {
             }
             let mut sbmaxiters = 0i64;
             if minrel > 0 {
-                // HiGHS 1.16.1 `HighsSearch::branch` (#2454): the counts are the
-                // solve's (`getStrongBranchingLpIterations` and `getTotalLpIterations`
-                // add `mipdata_`'s, which hold the root's and every earlier restart
-                // run's), and the budget is quartered while `numRestarts <= 2`.
-                let (base_lp, base_sb, quarter) = match self.sb_budget {
-                    Some(b) => (b.lp_iters, b.sb_iters, b.num_restarts <= 2),
-                    None => (0, 0, false),
-                };
-                let sbiters = base_sb + self.sb_iters;
-                sbmaxiters = 100_000 + ((base_lp + self.lp_iters - self.heur_iters - sbiters) >> 1);
-                if quarter {
-                    sbmaxiters >>= 2;
-                }
+                let (sbiters, max) = sb_budget(
+                    self.sb_budget,
+                    self.lp_iters,
+                    self.heur_iters,
+                    self.sb_iters,
+                );
+                sbmaxiters = max;
                 if sbiters > sbmaxiters {
                     pc.set_min_reliable(0);
                 } else if sbiters > (sbmaxiters >> 1) {
@@ -834,8 +852,8 @@ impl HighsEval {
         let parent_basis_d = self.basis_d.clone();
         loop {
             // `getStrongBranchingLpIterations() >= maxSbIters`: the solve's count (#2454).
-            let sb_base = self.sb_budget.map_or(0, |b| b.sb_iters);
-            let must_stop = sb_base + self.sb_iters >= max_sb_iters || (bc.check_limits)();
+            let sbiters = sb_budget(self.sb_budget, 0, 0, self.sb_iters).0;
+            let must_stop = sbiters >= max_sb_iters || (bc.check_limits)();
             // `selectBestScore(mustStop)`.
             let mut best: Option<usize> = None;
             let (mut bestscore, mut bestnodes, mut bestnum) = (-1.0f64, -1.0f64, 0i64);
