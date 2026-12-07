@@ -18586,7 +18586,68 @@ built.
 12 s budget (`_NATIVE_SEED_HEURISTIC_S`) although the MAIN call already starts at the
 0.70711 incumbent. The root probe's stop rule ends the seed only at the root bound, which here
 is 0. A stagnation stop would give the tree about a quarter more time. That is
-bound-changing in the section 5 sense and would need its own panel.
+bound-changing in the section 5 sense and would need its own panel. *(Measured in 132.2: the
+"quarter" was an overestimate. The multistart is 8.2 s of the 12 s, and a stop that keeps the
+seed's value saves 1-4 s of it on orth_d3m6.)*
+
+### 132.2 The seed multistart's stall stop, graduated (2026-12-07)
+
+**Where orth_d3m6's 12 s seed goes** (every seed NLP solve timed by wrapping the NLP backend,
+60 s solve): the opening relaxation solve from the box midpoint 2.5-6.5 s (ERROR at its 4 s
+cap), one sub-NLP 6.5-8.2 s (0.8108), then `continuous_multistart` 8.2-14.5 s. The multistart
+reached 0.7071068 1.7 s in and ran its remaining starts for gains below 1e-7 relative.
+
+**Entry experiment** (`seed_scan.py` and `simulate_stall*.py`, scratch scripts, not committed):
+each instance solved once and stopped when the MAIN tree call begins, with every seed NLP
+logged. The multistart's starts come in a fixed order, so a stall rule is a prefix cut of the
+logged sequence and its effect on the multistart's best value can be replayed exactly (its
+feasibility filter is not replayed, so a "lost" value is an upper bound on the loss).
+Population chosen by property: the 295 MINLPLib instances with no integer variables, not
+convex, at most 60 variables and 100 constraints. 232 reach the kernel through the multistart;
+30 spend at least 5 s in the seed (pooling_adhya*, kall_circles*, kall_diffcircles_*,
+wastewater*, waterund*, st_m2, st_rv9, himmel16, ex5_3_2, orth_d3m6, orth_d4m6_pl, ...).
+
+- A count rule (stop after K starts with no improvement) is wrong for this class. On
+  ex14_1_7 the starts take about 0.03 s, the value 0.135 repeats for 25 starts and the optimum
+  0 comes at start 26; every K that saves time loses it. K <= 4 also loses orth_d3m6's optimum.
+- A time rule, "no new start after `t_imp + max(floor, t_imp - t_enter)`" with `t_imp` the
+  last improvement above 1e-6 relative: floor 1 s cuts 253 s of seed time over the 232 and
+  worsens the multistart value on 10; floor 2 s cuts 183 s and worsens 3 (kall_circles_c8a
+  2.727 vs 2.541, kall_diffcircles_9 19.67 vs 18.27, pooling_adhya1stp -549.803 vs -549.826);
+  floor 3 s cuts 137 s and worsens 2. Floor 2 s was built.
+
+**Shipped: `DISCOPT_KERNEL_SEED_STALL`** (`continuous_multistart(stall_floor_s=...)`, armed
+from `_native_kernel_seed_candidates` with a 2 s floor, never under `deterministic`; counter
+`KERNEL_SEED_STALL_STATS`). Tests `test_2430_kernel_seed_stall.py` drive the multistart with a
+scripted backend on a fake clock: the stop after the floor, a late improvement that extends
+the wait, a sub-tolerance gain that keeps the point but not the clock, and the seed's arming
+with and without the flag and under `deterministic` (6 of 7 fail before the change).
+
+**Panel** (`flag_onoff_corpus_panel.py --time-limit 30 --jobs 2`, the in-repo corpus plus the
+30 scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances, load 2-3.7):
+0 problems, 0 errors, 192 incumbent feasibility checks; certified 79 -> 80 (+wastewater15m1),
+none lost. Over the 79 certified in both arms, wall 387.8 -> 252.3 s, SGM 2.19 -> 1.72 s; the
+19 rows whose wall moved by more than 2 s are all faster ON (pooling_adhya1stp 15.9 -> 5.0 s,
+himmel16 10.7 -> 4.0 s) and none slower. **Three more reps** on the 12 rows that changed
+(72 checks, 0 problems): wastewater15m1 certified ON in 3 of 3 (24.7-25.7 s), OFF in 0 of 3;
+waterund01 bound 86.268-86.273 OFF vs 86.297-86.300 ON and waterund18 234.66-234.75 vs
+235.30-235.35, every rep; the pooling rows and wastewater05m1 reach the same certificate in
+about half the wall, the same in every rep; orth_d3m6_pl, orth_d4m6_pl and tspn12 overlap
+across arms (tspn12 has integers and never reaches the multistart). **Graduated default ON**
+(measurably helpful, cert-clean); `=0` restores the full seed window.
+
+**On orth_d3m6 itself the gain is small.** 60 s, arms interleaved, one solve at a time:
+
+| rep | OFF: tree start / nodes / bound | ON: tree start / nodes / bound |
+|---|---|---|
+| 1 | 14.9 s / 4,045 / 0.0057 | 12.2 s / 4,169 / 0.0077 |
+| 2 | 14.9 s / 4,045 / 0.0057 | 14.1 s / 3,979 / 0.0052 |
+| 3 | 15.0 s / 3,866 / 0.0035 | 13.3 s / 4,161 / 0.0075 |
+
+The bounds overlap. Every run is positive, but OFF here is 0.0035-0.0057 against
+0.0071-0.0103 in 132.1's runs with the same code, so the 60 s margin moves with the machine.
+The other 4 s of orth_d3m6's seed is the opening relaxation solve that errors at its cap;
+that is not addressed here.
 
 ## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
