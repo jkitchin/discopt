@@ -269,7 +269,7 @@ def nonconvex_pump(
         return max(1e-3, t) if math.isfinite(t) else None
 
     def nlp_opts() -> dict:
-        opts = {"print_level": 0, "max_iter": 500}
+        opts: dict[str, Any] = {"print_level": 0, "max_iter": 500}
         if nlp_options:
             opts.update(nlp_options)
         c = cap()
@@ -345,7 +345,7 @@ def nonconvex_pump(
         if b.size:
             # Fischetti et al.'s flip of the T binaries farthest from the NLP
             # point, T uniform in [T0/2, 3 T0/2] with T0 = 10.
-            t = int(min(b.size, max(1, rng.integers(5, 16))))
+            t = min(int(b.size), max(1, int(rng.integers(5, 16))))
             far = b[np.argsort(-np.abs(ref[idx[b]] - v_full[idx[b]]), kind="stable")[:t]]
             out[idx[far]] = lo_i[far] + hi_i[far] - v_full[idx[far]]
         g = np.flatnonzero(~binary)
