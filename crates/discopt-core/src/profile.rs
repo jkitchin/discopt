@@ -525,6 +525,10 @@ counters!(
     SubMipPropInfeas,
     SubMipRensRun,
     SubMipRensRetries,
+    // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
+    // sub-MIP's answer instead of re-decided on the original
+    // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
+    SubMipInfeasibleTrusted,
     // Backtracks taken by the RENS/RINS dive (`DISCOPT_MILP_DIVE_BACKTRACK`).
     SubMipDiveBacktracks,
     SubMipRinsRun,

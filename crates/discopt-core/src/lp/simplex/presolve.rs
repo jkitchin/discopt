@@ -371,11 +371,20 @@ fn fbbt_row(
             )
         };
         if is_int[k] {
+            // The rounding slack is the row's feasibility tolerance carried to `x_k`
+            // (`FEAS_TOL / |a_ik|`), never less than `round_tol`. An integer value whose
+            // row residual is within tolerance must survive rounding: through a tiny
+            // coefficient, round-off in the row's side alone otherwise excludes it. On
+            // p0548's restart model (2026-12-07) `1.7e-10 x_24 + s = 304.0000000001871`
+            // with `s >= 304.0000000001871` rounded `x_24 <= 1e-6` down to 0, which the
+            // optimum (8691) has at 1, and the solve certified 8763. For `|a_ik| >= 1`
+            // the slack is `round_tol` as before.
+            let slack = round_tol.max(FEAS_TOL / aik.abs());
             if new_lo > -INF {
-                new_lo = (new_lo - round_tol).ceil();
+                new_lo = (new_lo - slack).ceil();
             }
             if new_hi < INF {
-                new_hi = (new_hi + round_tol).floor();
+                new_hi = (new_hi + slack).floor();
             }
         }
         if new_lo > lo[k] + tol {
@@ -409,6 +418,44 @@ fn fbbt_row(
 
 #[cfg(test)]
 mod tests {
+
+    /// p0548 (2026-12-07): an integer bound derived through a tiny coefficient keeps
+    /// every value whose row residual is within the feasibility tolerance. The row
+    /// `1.7e-10 x0 + x1 = 304.0000000001871` with `x1 >= 304.0000000001871` implies
+    /// `x0 <= 0` exactly, but `x0 = 1` misses it by 1.7e-10: binary `x0` keeps `[0, 1]`.
+    /// A coefficient of 1 still rounds as before.
+    #[test]
+    fn integer_rounding_through_a_tiny_coefficient_keeps_tolerance_feasible_values() {
+        use super::super::sparse::SparseCols;
+        let side = 304.000_000_000_187_1;
+        let a = 1.709_850_039_333_105e-10;
+        let sp = SparseCols::from_dense(&[a, 1.0], 1, 2);
+        let r = tighten_bounds_csc(
+            &sp,
+            1,
+            2,
+            &[0.0, side],
+            &[1.0, INF],
+            &[side],
+            &[true, false],
+            1e-9,
+        );
+        assert!(!r.infeasible);
+        assert_eq!(r.u[0], 1.0, "x0 = 1 (residual 1.7e-10) was rounded away");
+        // Coefficient 1: `x0 + x1 = 10.5`, `x1 >= 10` -> `x0 <= 0.5` -> 0, as before.
+        let sp = SparseCols::from_dense(&[1.0, 1.0], 1, 2);
+        let r = tighten_bounds_csc(
+            &sp,
+            1,
+            2,
+            &[0.0, 10.0],
+            &[5.0, INF],
+            &[10.5],
+            &[true, false],
+            1e-9,
+        );
+        assert_eq!(r.u[0], 0.0);
+    }
 
     /// #1953: the extra `<=` row bounds a column no row of `A` touches (an OA
     /// epigraph column under the incumbent cutoff), through a virtual slack that

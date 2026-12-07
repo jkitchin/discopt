@@ -6200,11 +6200,79 @@ fn clock_from(opts: &MilpOptions, t0: std::time::Instant) -> MilpOptions {
     o
 }
 
+/// `DISCOPT_SUBMIP_TRUST_INFEASIBLE` (#2454; default ON, `=0` restores the
+/// re-decision): inside a heuristic sub-MIP (`in_sub_mip()`), MILP presolve's
+/// infeasible verdict, or its reduced search's, is the sub-MIP's answer, as HiGHS's
+/// `solveSubMip` takes its sub-MIP's `modelstatus_`. [`solve_presolved`] otherwise
+/// re-decides such a verdict on the original, which is right for a certificate and
+/// costs a heuristic sub-MIP a whole second solve: with #2448's sub-MIP cutoff, "no
+/// point better than the incumbent in this neighbourhood" is exactly that verdict,
+/// and it is what sends the RENS/RINS dive into its retry
+/// (`DISCOPT_MILP_DIVE_BACKTRACK`), so every retry paid for the re-decision. A
+/// sub-MIP issues no certificate: every caller uses only a found point, which is
+/// validated against the original rows before injection, and treats anything else as
+/// "no point". A wrong infeasible verdict here can only lose a heuristic solution.
+/// Never consulted outside a sub-MIP. Garbage is refused.
+fn submip_trust_infeasible_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_SUBMIP_TRUST.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_SUBMIP_TRUST_INFEASIBLE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_SUBMIP_TRUST_INFEASIBLE={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests force `DISCOPT_SUBMIP_TRUST_INFEASIBLE` without touching the process env.
+    static FORCE_SUBMIP_TRUST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The infeasible answer a heuristic sub-MIP takes from presolve
+/// ([`submip_trust_infeasible_enabled`]); `None` outside a sub-MIP or with the flag off.
+fn trusted_sub_mip_infeasible(
+    ns: usize,
+    reduced_nodes: usize,
+    lp_iters: usize,
+) -> Option<MilpResult> {
+    if !(in_sub_mip() && submip_trust_infeasible_enabled()) {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::SubMipInfeasibleTrusted);
+    Some(MilpResult {
+        status: MilpStatus::Infeasible,
+        stop: MilpStop::None,
+        x: vec![0.0; ns],
+        obj: f64::INFINITY,
+        bound: f64::INFINITY,
+        nodes: reduced_nodes,
+        lp_iters,
+        lazy_calls: 0,
+        lazy_requeues: 0,
+        node_calls: 0,
+        node_cuts_added: 0,
+        presolved_infeasible_nodes: Some(reduced_nodes),
+        root_cut_rows: 0,
+        strong_probe_lps: 0,
+        bound_hook_calls: 0,
+        bound_hook_raised: 0,
+    })
+}
+
 /// Presolve the standard-form MILP (`A x = b`, structural columns `0..n_struct`, one
 /// singleton slack per inequality row after them), solve the reduced problem, map the
 /// answer back and re-verify it on the original rows. `None` means "solve the original
 /// instead": the slack structure is not clean, presolve reduced nothing, presolve
-/// claimed infeasibility (never trusted as a certificate here), or the postsolved
+/// claimed infeasibility (never trusted as a certificate here; inside a heuristic
+/// sub-MIP it is the answer, [`submip_trust_infeasible_enabled`]), or the postsolved
 /// point failed verification and its fixed-integer repair ([`repair_postsolved`]) did
 /// not settle it. When the repair verified but does not keep the reduced verdict, it
 /// is left in `seed` for the original solve to start from (#2354).
@@ -6334,6 +6402,9 @@ fn solve_presolved(
     if p.infeasible {
         // Never trusted as a certificate: the original is solved instead.
         *reduced_infeasible = Some(0);
+        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, 0) {
+            return Some(r);
+        }
         return None;
     }
     // `HPresolve::moveCutsToPool`: the carried cut rows (a restart's, input rows from
@@ -6681,10 +6752,13 @@ fn solve_presolved(
                 res2.status
             );
         }
-        crate::profile::incr(crate::profile::Ctr::MilpPresolveVerifyFallback);
         if res2.status == MilpStatus::Infeasible {
             *reduced_infeasible = Some(res2.nodes);
+            if let Some(r) = trusted_sub_mip_infeasible(ns, res2.nodes, res2.lp_iters) {
+                return Some(r);
+            }
         }
+        crate::profile::incr(crate::profile::Ctr::MilpPresolveVerifyFallback);
         return None;
     }
     // An incumbent is carried by `obj` (finite), not by the status: a search stopped
@@ -6733,6 +6807,12 @@ fn solve_presolved(
         res.x = vec![0.0; ns];
     }
     Some(res)
+}
+
+/// Whether a [`search_with_restarts`] restart encloses the current search: its
+/// restart count and carried iteration totals are then the solve's (#2454).
+pub(super) fn in_restarted_search() -> bool {
+    RESTART_NEST.with(|d| d.get()) > 0
 }
 
 thread_local! {
@@ -18452,6 +18532,112 @@ mod tests {
         assert!(stopped >= 1, "the stall rule never fired");
     }
 
+    /// #2454 (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`): inside a heuristic sub-MIP, an
+    /// infeasible verdict from MILP presolve or its reduced search is the answer; with
+    /// the flag off, or outside a sub-MIP, it is re-decided on the original. Random
+    /// integer programs (a fixed column and a singleton row each, so presolve reduces
+    /// something) under an objective cutoff below their optimum: every arm must answer
+    /// Infeasible, and only the trusting sub-MIP skips the re-decision. Counts what it
+    /// checked (CLAUDE.md §6).
+    #[test]
+    fn heuristic_sub_mips_take_presolves_infeasible_verdict_2454() {
+        let _guard = crate::profile::test_guard();
+        let mut seed = 0x2454_u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ctr = |c| crate::profile::counter(c);
+        let (mut trusted, mut redecided, mut outside) = (0usize, 0usize, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(4, 7) as usize;
+            let m = rnd(2, 4) as usize + 1;
+            let n = ns + m;
+            let mut a = vec![0.0; m * n];
+            for i in 0..m - 1 {
+                for j in 0..ns {
+                    a[i * n + j] = rnd(-2, 4) as f64;
+                }
+            }
+            a[(m - 1) * n] = 1.0;
+            for i in 0..m {
+                a[i * n + ns + i] = 1.0;
+            }
+            let mut b: Vec<f64> = (0..m - 1).map(|_| rnd(3, 12) as f64).collect();
+            b.push(2.0);
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(1, 5) as f64))
+                .chain(std::iter::repeat_n(0.0, m))
+                .collect();
+            let mut l = vec![0.0; n];
+            let mut u: Vec<f64> = (0..ns).map(|_| rnd(1, 4) as f64).collect();
+            u.extend(std::iter::repeat_n(INF, m));
+            l[ns - 1] = 1.0;
+            u[ns - 1] = 1.0;
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            // Nothing is better than the optimum by 0.5 (integer data).
+            o.objective_cutoff = Some(plain.obj - 0.5);
+            let run = |sub: bool, trust: bool| {
+                FORCE_SUBMIP_TRUST.with(|f| f.set(Some(trust)));
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = {
+                    let (_d, _) = MilpDepthGuard::enter();
+                    let _n = sub.then(SubMipNest::enter);
+                    solve_milp(&lp, &b, 0.0, &o)
+                };
+                let k = (
+                    ctr(crate::profile::Ctr::SubMipInfeasibleTrusted),
+                    ctr(crate::profile::Ctr::MilpPresolveVerifyFallback),
+                    ctr(crate::profile::Ctr::MilpPresolveRuns),
+                );
+                crate::profile::set_enabled(false);
+                FORCE_SUBMIP_TRUST.with(|f| f.set(None));
+                (r, k)
+            };
+            let (on, k_on) = run(true, true);
+            let (off, k_off) = run(true, false);
+            let (top, k_top) = run(false, true);
+            for (r, name) in [
+                (&on, "trusting sub-MIP"),
+                (&off, "re-deciding sub-MIP"),
+                (&top, "nested"),
+            ] {
+                assert_eq!(r.status, MilpStatus::Infeasible, "{name}: {r:?}");
+            }
+            // A solve outside a sub-MIP never trusts.
+            assert_eq!(k_top.0, 0, "trusted outside a sub-MIP");
+            assert_eq!(k_off.0, 0, "trusted with the flag off");
+            if k_on.2 == 0 {
+                continue; // presolve did not run on this one (it reduced nothing)
+            }
+            if k_on.0 >= 1 {
+                trusted += 1;
+                assert_eq!(k_on.1, 0, "a trusted verdict was still re-decided");
+                assert!(k_off.1 >= 1, "the flag-off sub-MIP did not re-decide");
+                redecided += 1;
+            }
+            outside += 1;
+        }
+        assert!(trusted >= 10, "only {trusted} trusted verdicts");
+        assert!(redecided >= 10 && outside >= 10, "{redecided} / {outside}");
+    }
+
     /// `DISCOPT_HIGHS_SUBMIP_PRESOLVE` (HiGHS `solveSubMip` presolves every sub-MIP): a
     /// solve inside a heuristic sub-MIP (`SubMipNest`) runs the MILP presolve, a merely
     /// nested solve does not, and the optimum is the plain solve's. Random integer
@@ -19869,6 +20055,47 @@ mod tests {
     /// `(k + 1) / 2`, undoes every decision below the node at `target - 1` without trying
     /// their other sides, and takes the other side of that node's own decision. A node
     /// whose other side was already taken is popped past.
+    /// #2454: the strong-branching budget is HiGHS 1.16.1's `HighsSearch::branch`
+    /// arithmetic over the solve's counts, quartered while `numRestarts <= 2`; the
+    /// legacy (`None`) budget is 1.15.1's over the search's own counts.
+    #[test]
+    fn sb_budget_matches_highs_1_16_1_arithmetic_2454() {
+        use super::highs_branch::sb_budget;
+        use super::highs_eval::SbBudgetBase;
+        // Legacy: 100000 + (lp - heur - sb) / 2 over this search alone.
+        assert_eq!(sb_budget(None, 50_000, 0, 10_000), (10_000, 120_000));
+        // First run (no restart): same counts, quartered.
+        let b0 = SbBudgetBase {
+            num_restarts: 0,
+            lp_iters: 0,
+            sb_iters: 0,
+        };
+        assert_eq!(sb_budget(Some(b0), 50_000, 0, 10_000), (10_000, 30_000));
+        // The root's iterations count toward the total (`mipdata_->total_lp_iterations`).
+        let root = SbBudgetBase {
+            num_restarts: 0,
+            lp_iters: 8_000,
+            sb_iters: 0,
+        };
+        assert_eq!(sb_budget(Some(root), 50_000, 0, 10_000), (10_000, 31_000));
+        // A restarted run: the earlier runs' strong branching is the solve's, so it
+        // counts against this run's budget instead of a fresh allowance.
+        let r1 = SbBudgetBase {
+            num_restarts: 1,
+            lp_iters: 60_000,
+            sb_iters: 20_000,
+        };
+        assert_eq!(sb_budget(Some(r1), 10_000, 0, 5_000), (25_000, 30_625));
+        // Past two restarts the budget is no longer quartered.
+        let r3 = SbBudgetBase {
+            num_restarts: 3,
+            ..r1
+        };
+        assert_eq!(sb_budget(Some(r3), 10_000, 0, 5_000), (25_000, 122_500));
+        // Heuristic iterations are excluded from the total.
+        assert_eq!(sb_budget(None, 50_000, 20_000, 10_000), (10_000, 110_000));
+    }
+
     #[test]
     fn dive_backtrack_until_depth_matches_highs_depth_arithmetic_2451() {
         let prop: &DiveProp<'_> = &|l: &[f64], u: &[f64]| Some((l.to_vec(), u.to_vec()));
