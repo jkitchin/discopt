@@ -1109,6 +1109,13 @@ counters!(
     // Top-level root reduced-cost fixings made against `objective_cutoff` (a restart's
     // carried incumbent value) where no incumbent was as good.
     RootRcFixedByCutoff,
+    // `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): lurking root reduced-cost bounds stored
+    // (entries at the end of the root), and bounds applied from the store at the root
+    // rounds, at the search start, and on tree incumbents.
+    HighsLurkingStored,
+    HighsLurkingAppliedRoot,
+    HighsLurkingAppliedStart,
+    HighsLurkingAppliedTree,
     // `DISCOPT_MILP_SYM_LEX`: verified formulation automorphisms, candidates
     // checked, and the lexicographic-leader rows appended.
     MilpSymLexGenerators,

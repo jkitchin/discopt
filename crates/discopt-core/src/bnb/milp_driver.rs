@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 mod highs_branch;
 mod highs_env;
 mod highs_eval;
+mod lurking;
 
 use crate::bnb::branching::VarBranchInfo;
 use crate::bnb::node::{NodeId, NodeLineage};
@@ -6772,6 +6773,10 @@ fn search_with_restarts(
     opts: &MilpOptions,
 ) -> MilpResult {
     let k = opts.n_struct;
+    // The lurking counters span every restarted search of this top-level solve.
+    let _lurk_ctr =
+        (MILP_DEPTH.with(|d| d.get()) == 0 && !in_sub_mip() && RESTART_NEST.with(|d| d.get()) == 0)
+            .then(highs_env::LurkCounterScope::new);
     if !(highs_env::restart_enabled()
         && !in_sub_mip()
         && MILP_DEPTH.with(|d| d.get()) == 0
@@ -8337,6 +8342,13 @@ fn solve_milp_node_search(
     let mut round_pool_ids: Vec<i32> = Vec::new();
     // Gap plan §12.27: root RENS between root passes (`highs_root_rens`).
     let root_rens_on = highs_sep.is_some() && sub_mip_base.is_some() && highs_root_rens();
+    // `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): the top-level root's lurking store.
+    let top_root = milp_depth == 0 && !in_sub_mip();
+    if top_root {
+        highs_env::set_lurking(None);
+    }
+    let mut lurk: Option<lurking::Lurking> =
+        (top_root && highs_env::lurking_redcost_enabled()).then(|| lurking::Lurking::new(ns, 1e-6));
     // Central rounding's inputs: the first root LP point, and whether it is still owed.
     let mut first_root_x: Option<Vec<f64>> = None;
     let mut central_pending = central_rounding_enabled() && milp_depth == 0 && opts.heuristics;
@@ -8841,6 +8853,42 @@ fn solve_milp_node_search(
                         (Some(v), Some(c)) => Some(v.min(c)),
                         (v, c) => v.or(c),
                     };
+                    // `addRootRedcost` on this round's LP, then `propagateRootRedcost`
+                    // against the limit (the bounds earlier rounds stored included).
+                    if let Some(lk) = lurk.as_mut() {
+                        let margin = 1e-6 * (1.0 + root.obj.abs());
+                        let z = root.obj + obj_const - margin;
+                        if let Some(rcs) = root_lurking_redcosts(
+                            &csc_w,
+                            m_w,
+                            &c_w,
+                            &root.basis,
+                            &root.dual,
+                            &l_w,
+                            &u_w,
+                            ns,
+                            &is_int_full,
+                            opts.simplex.tol,
+                        ) {
+                            lk.add_root(&rcs, z, z);
+                        }
+                        if let Some(lv) = lim {
+                            let (cl, cu) = (l_w[..ns].to_vec(), u_w[..ns].to_vec());
+                            let k = lk.propagate(z, lv, &cl, &cu, |j, up, v| {
+                                if up {
+                                    if v < u_w[j] && v >= l_w[j] {
+                                        u_w[j] = v;
+                                        changed = true;
+                                    }
+                                } else if v > l_w[j] && v <= u_w[j] {
+                                    l_w[j] = v;
+                                    changed = true;
+                                }
+                                true
+                            });
+                            highs_env::lurk_count(1, k);
+                        }
+                    }
                     if let Some(inc) = lim {
                         let margin = 1e-6 * (1.0 + root.obj.abs());
                         if let Some((rl, ru)) = reduced_cost_fix(
@@ -10434,6 +10482,10 @@ fn solve_milp_node_search(
                 } else {
                     None
                 };
+                if let Some(lk) = lurk.take() {
+                    highs_env::lurk_count(0, lk.len());
+                    highs_env::set_lurking(Some(lk));
+                }
                 highs_outcome = highs_env::run(
                     &ctx,
                     &lim,
@@ -13362,6 +13414,43 @@ fn rc_fix_force_refactor() -> bool {
     *ON.get_or_init(|| std::env::var("DISCOPT_MILP_RC_FIX_REFACTOR").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// The node duals `y = B^-T c_B` [`reduced_cost_fix`] rests on (see the comments
+/// there): the LP's own exported duals, else a sparse refactorization. `None` on a
+/// singular basis or a non-finite result.
+fn rc_fix_duals(
+    sp: &SparseCols,
+    m: usize,
+    c: &[f64],
+    basis: &Basis,
+    dual: &[f64],
+) -> Option<Vec<f64>> {
+    let y: Vec<f64> =
+        if !rc_fix_force_refactor() && dual.len() == m && dual.iter().all(|v| v.is_finite()) {
+            crate::profile::incr(crate::profile::Ctr::RcFixDualReuse);
+            dual.to_vec()
+        } else {
+            crate::profile::incr(crate::profile::Ctr::RcFixRefactor);
+            let mut lu = FeralLU::new();
+            let cols: Vec<Vec<(usize, f64)>> = basis
+                .basic_vars
+                .iter()
+                .map(|&bv| {
+                    let (rows, vals) = sp.col(bv);
+                    rows.iter().zip(vals).map(|(&r, &v)| (r, v)).collect()
+                })
+                .collect();
+            if lu.factorize_sparse(m, &cols).is_err() {
+                return None;
+            }
+            let mut y: Vec<f64> = basis.basic_vars.iter().map(|&bv| c[bv]).collect();
+            if lu.btran(&mut y).is_err() || !y.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            y
+        };
+    Some(y)
+}
+
 /// Reduced-cost (objective) fixing at a node. Given the node's optimal basis,
 /// its LP dual bound `node_obj` (= `z`), and the incumbent `incumbent` (= `U`,
 /// both in the engine's minimize sense), tighten each nonbasic integer
@@ -13429,30 +13518,7 @@ fn reduced_cost_fix(
     // covering LPs. Either way the basis is scaling-invariant and `sp`/`c` are
     // unscaled, so `y` is the unscaled dual the integer bound fixing needs, and a
     // singular basis ⇒ `None` (sound: just no fixing).
-    let y: Vec<f64> =
-        if !rc_fix_force_refactor() && dual.len() == m && dual.iter().all(|v| v.is_finite()) {
-            crate::profile::incr(crate::profile::Ctr::RcFixDualReuse);
-            dual.to_vec()
-        } else {
-            crate::profile::incr(crate::profile::Ctr::RcFixRefactor);
-            let mut lu = FeralLU::new();
-            let cols: Vec<Vec<(usize, f64)>> = basis
-                .basic_vars
-                .iter()
-                .map(|&bv| {
-                    let (rows, vals) = sp.col(bv);
-                    rows.iter().zip(vals).map(|(&r, &v)| (r, v)).collect()
-                })
-                .collect();
-            if lu.factorize_sparse(m, &cols).is_err() {
-                return None;
-            }
-            let mut y: Vec<f64> = basis.basic_vars.iter().map(|&bv| c[bv]).collect();
-            if lu.btran(&mut y).is_err() || !y.iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            y
-        };
+    let y = rc_fix_duals(sp, m, c, basis, dual)?;
 
     let mut new_l = l[..ns].to_vec();
     let mut new_u = u[..ns].to_vec();
@@ -13509,6 +13575,66 @@ fn reduced_cost_fix(
     } else {
         None
     }
+}
+
+/// `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): the root LP's integer columns eligible for
+/// a lurking bound, with the same safety as [`reduced_cost_fix`]: duals from
+/// [`rc_fix_duals`], each reduced cost's magnitude deflated by its round-off bound, and
+/// only a nonbasic column whose reduced cost has the sign its bound status allows.
+#[allow(clippy::too_many_arguments)]
+fn root_lurking_redcosts(
+    sp: &SparseCols,
+    m: usize,
+    c: &[f64],
+    basis: &Basis,
+    dual: &[f64],
+    l: &[f64],
+    u: &[f64],
+    ns: usize,
+    is_int: &[bool],
+    tol: f64,
+) -> Option<Vec<lurking::RootRc>> {
+    if m == 0 {
+        return None;
+    }
+    let y = rc_fix_duals(sp, m, c, basis, dual)?;
+    let mut out = Vec::new();
+    for j in 0..ns {
+        if !is_int[j] || basis.col_status[j] == BASIC {
+            continue;
+        }
+        let (dot, dot_abs, nnz) = sp.dot_with_magnitude(j, &y);
+        let dj = c[j] - dot;
+        let s_j = c[j].abs() + dot_abs;
+        let Some(dj_safe) = crate::numeric::deflated_magnitude(dj, s_j, nnz) else {
+            continue;
+        };
+        if dj_safe <= tol {
+            continue;
+        }
+        match basis.col_status[j] {
+            x if x == AT_LOWER && dj > 0.0 => out.push(lurking::RootRc {
+                col: j,
+                dir: 1,
+                rc: dj_safe,
+                bound: l[j],
+                other: if u[j] >= INF { f64::INFINITY } else { u[j] },
+            }),
+            x if x == AT_UPPER && dj < 0.0 => out.push(lurking::RootRc {
+                col: j,
+                dir: -1,
+                rc: -dj_safe,
+                bound: u[j],
+                other: if l[j] <= -INF {
+                    f64::NEG_INFINITY
+                } else {
+                    l[j]
+                },
+            }),
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// Append `cuts` (each `coeffs·x ≥ rhs`, coeffs length `n_w`) to the working LP
