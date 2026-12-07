@@ -959,6 +959,13 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests force `DISCOPT_MILP_DIVE_BACKTRACK` without touching the process
+    /// environment (tests run in parallel, and the env var is read once per process).
+    static FORCE_DIVE_BACKTRACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests hand the HiGHS-design search a root whose own evaluation proved no bound
     /// (its LP stopped), as on neos-3703351-marne at 20 s (highs-mip-replacement-plan
     /// 8.29).
@@ -3873,6 +3880,10 @@ fn fix_and_complete(
 /// closes at 1 node where the legacy dive took up to 161,726. `=0` opts out; garbage is
 /// refused.
 fn dive_backtrack_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_DIVE_BACKTRACK.with(|f| f.get()) {
+        return v;
+    }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_DIVE_BACKTRACK") {
         Err(_) => true,
@@ -15837,160 +15848,174 @@ mod tests {
     #[test]
     fn preinc_score_keeps_the_optimum_and_does_not_leak() {
         use super::highs_env::{FORCE_PREINC_SCORE, PREINC_BRANCHINGS};
-        let mut seed = 2224u64;
-        let mut rnd = |lo: i64, hi: i64| -> i64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
-        };
         let (mut optimal, mut infeasible, mut fired, mut gated_identical) = (0, 0, 0, 0);
-        for it in 0..120 {
-            // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
-            // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
-            // rounding rarely finds a point and the search branches before its first
-            // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
-            // an equality, one in three mixed-integer. `b` comes from an integer point
-            // `x0` of the box, so every problem is feasible.
-            let parity = it % 2 == 0;
-            let mixed = !parity && it % 3 == 2;
-            let (ns, m) = if parity {
-                let nx = rnd(14, 20) as usize;
-                let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
-                (nx + m, m)
-            } else {
-                (rnd(10, 20) as usize, rnd(4, 9) as usize)
+        // Firings with the legacy dive and the backtracking dive.
+        let mut fired_by_dive = [0usize; 2];
+        // Both dives, on the same 120 problems (#2451). With the backtracking dive and
+        // its RENS retry (the default), RENS finds a point before the first branching on
+        // all but one of them, so the gate is checked for leaks there but rarely opens;
+        // the legacy dive leaves the search branching without an incumbent often enough
+        // to exercise it.
+        for backtrack_dive in [true, false] {
+            let mut seed = 2224u64;
+            let mut rnd = |lo: i64, hi: i64| -> i64 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
             };
-            let nx = if parity { ns - m } else { ns };
-            let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
-            let l = vec![0.0; ns];
-            let u: Vec<f64> = (0..ns)
-                .map(|j| match (parity, j < nx) {
-                    (true, true) => 1.0,
-                    (true, false) => nx as f64,
-                    _ => rnd(1, 4) as f64,
-                })
-                .collect();
-            let c: Vec<f64> = (0..ns)
-                .map(|j| match (parity, j < nx) {
-                    (true, true) => rnd(1, 5) as f64,
-                    (true, false) => 0.0,
-                    _ => rnd(-3, 9) as f64,
-                })
-                .collect();
-            let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
-            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
-            let mut b = Vec::new();
-            let mut eq = Vec::new();
-            for i in 0..m {
-                let mut ax0 = 0.0;
-                for (j, col) in cols.iter_mut().enumerate().take(nx) {
-                    let v = if parity {
-                        i64::from(rnd(0, 2) == 0)
-                    } else if rnd(0, 2) == 0 {
-                        rnd(-3, 5)
+            for it in 0..120 {
+                // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
+                // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
+                // rounding rarely finds a point and the search branches before its first
+                // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
+                // an equality, one in three mixed-integer. `b` comes from an integer point
+                // `x0` of the box, so every problem is feasible.
+                let parity = it % 2 == 0;
+                let mixed = !parity && it % 3 == 2;
+                let (ns, m) = if parity {
+                    let nx = rnd(14, 20) as usize;
+                    let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
+                    (nx + m, m)
+                } else {
+                    (rnd(10, 20) as usize, rnd(4, 9) as usize)
+                };
+                let nx = if parity { ns - m } else { ns };
+                let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
+                let l = vec![0.0; ns];
+                let u: Vec<f64> = (0..ns)
+                    .map(|j| match (parity, j < nx) {
+                        (true, true) => 1.0,
+                        (true, false) => nx as f64,
+                        _ => rnd(1, 4) as f64,
+                    })
+                    .collect();
+                let c: Vec<f64> = (0..ns)
+                    .map(|j| match (parity, j < nx) {
+                        (true, true) => rnd(1, 5) as f64,
+                        (true, false) => 0.0,
+                        _ => rnd(-3, 9) as f64,
+                    })
+                    .collect();
+                let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
+                let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+                let mut b = Vec::new();
+                let mut eq = Vec::new();
+                for i in 0..m {
+                    let mut ax0 = 0.0;
+                    for (j, col) in cols.iter_mut().enumerate().take(nx) {
+                        let v = if parity {
+                            i64::from(rnd(0, 2) == 0)
+                        } else if rnd(0, 2) == 0 {
+                            rnd(-3, 5)
+                        } else {
+                            0
+                        };
+                        if v != 0 {
+                            col.push((i, v as f64));
+                            ax0 += v as f64 * x0[j];
+                        }
+                    }
+                    if parity {
+                        cols[nx + i].push((i, -2.0));
+                        b.push(ax0 % 2.0);
+                        eq.push(true);
                     } else {
-                        0
-                    };
-                    if v != 0 {
-                        col.push((i, v as f64));
-                        ax0 += v as f64 * x0[j];
+                        b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
+                        eq.push(i % 2 == 0);
                     }
                 }
-                if parity {
-                    cols[nx + i].push((i, -2.0));
-                    b.push(ax0 % 2.0);
-                    eq.push(true);
+                let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+                for (i, &is_eq) in eq.iter().enumerate() {
+                    cols.push(vec![(i, 1.0)]);
+                    cf.push(0.0);
+                    lf.push(0.0);
+                    uf.push(if is_eq { 0.0 } else { INF });
+                }
+                let n = cols.len();
+                let mut cp = vec![0usize];
+                let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+                for col in &cols {
+                    for &(i, v) in col {
+                        rix.push(i);
+                        rvx.push(v);
+                    }
+                    cp.push(rix.len());
+                }
+                let csc = SparseCols::from_csc(cp, rix, rvx);
+                let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+                let o = opts(ns, ints);
+                let solve = |on: bool| {
+                    FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                    FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
+                    FORCE_DIVE_BACKTRACK.with(|f| f.set(Some(backtrack_dive)));
+                    PREINC_BRANCHINGS.with(|c| c.set(0));
+                    let r = solve_milp_node_search(
+                        csc.clone(),
+                        m,
+                        n,
+                        &cf,
+                        &lf,
+                        &uf,
+                        &b,
+                        0.0,
+                        &o,
+                        None,
+                        None,
+                        None,
+                    );
+                    FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                    FORCE_PREINC_SCORE.with(|f| f.set(None));
+                    FORCE_DIVE_BACKTRACK.with(|f| f.set(None));
+                    (r, PREINC_BRANCHINGS.with(|c| c.get()))
+                };
+                let (off, off_pre) = solve(false);
+                let (on, on_pre) = solve(true);
+                assert_eq!(off_pre, 0, "flag off took a raised-weight branching");
+                assert_eq!(on.status, off.status, "status differs (problem {it})");
+                match off.status {
+                    MilpStatus::Optimal => {
+                        optimal += 1;
+                        let tol = 1e-6 * (1.0 + off.obj.abs());
+                        assert!(
+                            (on.obj - off.obj).abs() <= tol,
+                            "problem {it}: optimum {} vs {}",
+                            on.obj,
+                            off.obj
+                        );
+                        assert!(
+                            on.bound <= off.obj + tol,
+                            "problem {it}: bound past optimum"
+                        );
+                    }
+                    MilpStatus::Infeasible => infeasible += 1,
+                    other => panic!("problem {it}: ended {other:?}"),
+                }
+                if on_pre > 0 {
+                    fired += 1;
+                    fired_by_dive[usize::from(backtrack_dive)] += 1;
                 } else {
-                    b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
-                    eq.push(i % 2 == 0);
-                }
-            }
-            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
-            for (i, &is_eq) in eq.iter().enumerate() {
-                cols.push(vec![(i, 1.0)]);
-                cf.push(0.0);
-                lf.push(0.0);
-                uf.push(if is_eq { 0.0 } else { INF });
-            }
-            let n = cols.len();
-            let mut cp = vec![0usize];
-            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
-            for col in &cols {
-                for &(i, v) in col {
-                    rix.push(i);
-                    rvx.push(v);
-                }
-                cp.push(rix.len());
-            }
-            let csc = SparseCols::from_csc(cp, rix, rvx);
-            let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-            let o = opts(ns, ints);
-            let solve = |on: bool| {
-                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
-                FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
-                PREINC_BRANCHINGS.with(|c| c.set(0));
-                let r = solve_milp_node_search(
-                    csc.clone(),
-                    m,
-                    n,
-                    &cf,
-                    &lf,
-                    &uf,
-                    &b,
-                    0.0,
-                    &o,
-                    None,
-                    None,
-                    None,
-                );
-                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
-                FORCE_PREINC_SCORE.with(|f| f.set(None));
-                (r, PREINC_BRANCHINGS.with(|c| c.get()))
-            };
-            let (off, off_pre) = solve(false);
-            let (on, on_pre) = solve(true);
-            assert_eq!(off_pre, 0, "flag off took a raised-weight branching");
-            assert_eq!(on.status, off.status, "status differs (problem {it})");
-            match off.status {
-                MilpStatus::Optimal => {
-                    optimal += 1;
-                    let tol = 1e-6 * (1.0 + off.obj.abs());
-                    assert!(
-                        (on.obj - off.obj).abs() <= tol,
-                        "problem {it}: optimum {} vs {}",
-                        on.obj,
-                        off.obj
-                    );
-                    assert!(
-                        on.bound <= off.obj + tol,
-                        "problem {it}: bound past optimum"
+                    gated_identical += 1;
+                    assert_eq!(on.nodes, off.nodes, "problem {it}: gate leaked (nodes)");
+                    assert_eq!(on.obj.to_bits(), off.obj.to_bits(), "problem {it}: obj");
+                    assert_eq!(
+                        on.bound.to_bits(),
+                        off.bound.to_bits(),
+                        "problem {it}: bound"
                     );
                 }
-                MilpStatus::Infeasible => infeasible += 1,
-                other => panic!("problem {it}: ended {other:?}"),
-            }
-            if on_pre > 0 {
-                fired += 1;
-            } else {
-                gated_identical += 1;
-                assert_eq!(on.nodes, off.nodes, "problem {it}: gate leaked (nodes)");
-                assert_eq!(on.obj.to_bits(), off.obj.to_bits(), "problem {it}: obj");
-                assert_eq!(
-                    on.bound.to_bits(),
-                    off.bound.to_bits(),
-                    "problem {it}: bound"
-                );
             }
         }
         eprintln!(
-            "optimal {optimal} infeasible {infeasible} fired {fired} gated-identical \
-             {gated_identical}"
+            "optimal {optimal} infeasible {infeasible} fired {fired} (legacy dive {}, \
+             backtracking dive {}) gated-identical {gated_identical}",
+            fired_by_dive[0], fired_by_dive[1]
         );
-        // Measured: 120 optimal, 21 fired (a branching without an incumbent), 99
+        // Measured, over both dives: 240 optimal, 16 fired (a branching without an
+        // incumbent; 15 with the legacy dive, 1 with the backtracking dive), 224
         // gated-identical.
         assert!(
-            optimal > 100 && fired > 10 && gated_identical > 10,
+            optimal > 200 && fired > 10 && gated_identical > 10,
             "probe fired too little: optimal {optimal} infeasible {infeasible} fired {fired} \
              gated-identical {gated_identical}"
         );
