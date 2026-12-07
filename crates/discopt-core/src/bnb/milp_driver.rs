@@ -18610,7 +18610,11 @@ mod tests {
             let (on, k_on) = run(true, true);
             let (off, k_off) = run(true, false);
             let (top, k_top) = run(false, true);
-            for (r, name) in [(&on, "trusting sub-MIP"), (&off, "re-deciding sub-MIP"), (&top, "nested")] {
+            for (r, name) in [
+                (&on, "trusting sub-MIP"),
+                (&off, "re-deciding sub-MIP"),
+                (&top, "nested"),
+            ] {
                 assert_eq!(r.status, MilpStatus::Infeasible, "{name}: {r:?}");
             }
             // A solve outside a sub-MIP never trusts.
@@ -22810,13 +22814,14 @@ mod root_cut_budget_tests {
             )
         };
         // The profits are integers: a cutoff half a unit above the optimum keeps it.
-        // Default OFF (`DISCOPT_HIGHS_ROOT_RC_CUTOFF`): the direct fixing does nothing
-        // (the lurking store may still apply its bounds).
+        // Default OFF (`DISCOPT_HIGHS_ROOT_RC_CUTOFF`): the cutoff fixes nothing
+        // directly. (The lurking store may still apply bounds against a root
+        // incumbent; those do not need the cutoff.)
         super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(Some(false)));
-        let (r_off, k_off, _) = fixed(Some(opt + 0.5));
+        let (r_off, k_off_rc, k_off_lurk) = fixed(Some(opt + 0.5));
         assert_eq!(r_off.status, MilpStatus::Optimal);
         assert_eq!(
-            k_off, 0,
+            k_off_rc, 0,
             "the flag is off but the root fixed against the cutoff"
         );
         super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(Some(true)));
@@ -22827,9 +22832,12 @@ mod root_cut_budget_tests {
             "the cutoff's fixings lost the optimum: {} vs {opt}",
             r.obj
         );
+        // ON, the cutoff fixes columns: directly, or through the lurking store,
+        // which then applies more than it does against the incumbent alone.
         assert!(
-            k_rc + k_lurk > 0,
-            "the root fixed no column against the carried cutoff"
+            k_rc > 0 || k_lurk > k_off_lurk,
+            "the root fixed no column against the carried cutoff \
+             (direct {k_rc}, lurking {k_lurk} vs {k_off_lurk} without the cutoff)"
         );
         // Without a cutoff the direct counter stays at zero: it counts the top-level
         // root's fixings against the cutoff only (a sub-MIP's own cutoff is not

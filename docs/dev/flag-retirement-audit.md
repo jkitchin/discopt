@@ -578,9 +578,10 @@ _81 -> 80 (2026-12-07): `DISCOPT_MILP_PRESOLVE_KEEP_COEF_ONLY` retired after its
 _80 (2026-12-06, no change): `DISCOPT_HIGHS_SUBMIP_EFFORT`, `DISCOPT_HIGHS_SUBMIP_CUTOFF` and `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`, shipped default ON in PR #2448 without a panel, got their §5 panel and rows (graduated; not live gates)._
 
 _80 -> 81 (2026-12-07): `DISCOPT_HIGHS_ROOT_RC_CUTOFF` (root reduced-cost fixing against the caller's cutoff, HiGHS's `upper_limit`) added default OFF after an interleaved measurement showed it harmful without the lurking-bound store (its row; #2452)._
-_80 -> 82 (2026-12-07): `DISCOPT_HIGHS_LURKING_REDCOST` and `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452 items 1 and 2) added default OFF (their rows, after `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`)._
 
-_82 -> 80 (2026-12-07): both graduated default ON after their §5 panels (cert-clean, neutral, faithful HiGHS components; their rows)._
+_81 -> 83 (2026-12-07): `DISCOPT_HIGHS_LURKING_REDCOST` and `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452 items 1 and 2) added default OFF (their rows, after `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`)._
+
+_83 -> 81 (2026-12-07): both graduated default ON after their §5 panels (cert-clean, neutral, faithful HiGHS components; their rows)._
 
 ## How the population was determined
 
