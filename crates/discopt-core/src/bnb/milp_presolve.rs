@@ -69,6 +69,16 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// rows the search sees move by less than any point is judged on.
 const CANCEL_MAX_RELAX: f64 = 1e-9;
 
+/// The tolerance a presolve infeasibility verdict needs: HiGHS 1.16's
+/// `HPresolve::primal_feastol`, which is `mip_feasibility_tolerance` (1e-6) for a MIP
+/// (`HPresolve::setInput`) and is what `emptyRow`, `rowPresolve`'s
+/// `checkRowPrimalInfeasible` and `checkFixedColumn` compare against. The reductions
+/// here run at a 1e-9 relative tolerance; declaring infeasibility at that one called a
+/// problem infeasible that the search, at 1e-6, solves (#2225, measured on a 500 x 626
+/// IIS probe of MIPcc27 `dell`: an empty row left with `lo = 4.4e-9`, while presolve-off
+/// found a point violating no row by more than 4.4e-9).
+const VERDICT_FEASTOL: f64 = 1e-6;
+
 /// Whether [`Work::cancel_entry`] removes a nonzero leftover `v` on a column whose box
 /// reaches `reach = max(|l|, |u|)`: `|v| <= 1e-12` on a bounded column, or `|v| <=`
 /// [`SMALL_MATRIX_VALUE`] with `|v| reach <=` [`CANCEL_MAX_RELAX`].
@@ -1091,6 +1101,13 @@ impl Work {
         }
     }
 
+    /// The excess at `v` past which presolve declares the problem infeasible:
+    /// [`VERDICT_FEASTOL`], or [`Self::tol`] where that is larger. Reductions keep
+    /// [`Self::tol`]; only the verdict is widened (#2225).
+    fn verdict_tol(&self, v: f64) -> f64 {
+        self.tol(v).max(VERDICT_FEASTOL)
+    }
+
     fn fix_col(&mut self, j: usize, v: f64) {
         if !self.col_alive[j] {
             return;
@@ -1136,7 +1153,7 @@ impl Work {
         if up < self.u[j] {
             self.u[j] = up;
         }
-        if self.l[j] > self.u[j] + self.tol(self.u[j]) {
+        if self.l[j] > self.u[j] + self.verdict_tol(self.u[j]) {
             self.infeasible = true;
         } else if self.l[j] > self.u[j] {
             // Within tolerance: collapse to one value.
@@ -1772,7 +1789,7 @@ impl Work {
             // Filter, then add.
             #[allow(clippy::type_complexity)]
             let mut kept: Vec<(Vec<usize>, Vec<f64>, f64, BTreeSet<i64>)> = Vec::new();
-            for (ent, upper, pr, mr) in new_rows {
+            for (ent, mut upper, pr, mr) in new_rows {
                 // HiGHS `checkNewRow`.
                 let (mut ilo, mut iup) = (CDouble::from(0.0), CDouble::from(0.0));
                 let (mut lof, mut upf) = (true, true);
@@ -1804,10 +1821,13 @@ impl Work {
                 if lof || upf {
                     let lower = if lof { ilo.to_f64() } else { -INF };
                     let up_act = if upf { iup.to_f64() } else { INF };
-                    if lower > upper + feastol {
+                    if lower > upper + feastol.max(VERDICT_FEASTOL) {
                         self.infeasible = true;
                         return true;
                     }
+                    // Inside the verdict tolerance the derived row is met at its least
+                    // activity; it is implied, so relaxing it to that is valid (#2225).
+                    upper = upper.max(lower);
                     if up_act <= upper + feastol {
                         continue;
                     }
@@ -5649,8 +5669,8 @@ impl Work {
             }
             let len = self.rows[r].0.len();
             if len == 0 {
-                if 0.0 < self.lo[r] - self.tol(self.lo[r])
-                    || 0.0 > self.up[r] + self.tol(self.up[r])
+                if 0.0 < self.lo[r] - self.verdict_tol(self.lo[r])
+                    || 0.0 > self.up[r] + self.verdict_tol(self.up[r])
                 {
                     self.infeasible = true;
                     return false;
@@ -5692,8 +5712,8 @@ impl Work {
             }
             let (mn, nmn, mx, nmx) = self.activity(r);
             let (lo, up) = (self.lo[r], self.up[r]);
-            if (nmn == 0 && up.is_finite() && mn > up + self.tol(up))
-                || (nmx == 0 && lo.is_finite() && mx < lo - self.tol(lo))
+            if (nmn == 0 && up.is_finite() && mn > up + self.verdict_tol(up))
+                || (nmx == 0 && lo.is_finite() && mx < lo - self.verdict_tol(lo))
             {
                 self.infeasible = true;
                 return false;
@@ -5944,9 +5964,15 @@ impl Work {
                 let nup = if nup.is_nan() { INF } else { nup };
                 self.lo[r0] = self.lo[r0].max(nlo);
                 self.up[r0] = self.up[r0].min(nup);
-                if self.lo[r0] > self.up[r0] + self.tol(self.up[r0]) {
+                if self.lo[r0] > self.up[r0] + self.verdict_tol(self.up[r0]) {
                     self.infeasible = true;
                     return false;
+                } else if self.lo[r0] > self.up[r0] {
+                    // Within the verdict tolerance: one side, as `tighten` collapses a
+                    // column's bounds.
+                    let v = 0.5 * (self.lo[r0] + self.up[r0]);
+                    self.lo[r0] = v;
+                    self.up[r0] = v;
                 }
                 self.row_alive[r] = false;
                 self.stats.parallel_rows += 1;
@@ -7482,6 +7508,63 @@ mod tests {
     /// `[0, inf)`. The optimum is 0 (all on `x_k`). An absolute 1e-9 cost tolerance reads
     /// `1e-9 <= 0 + 1e-9` as "j dominates k", fixes `x_k` at its lower bound 0, and the
     /// reduced optimum is 1 -- feasible, so no postsolve check could catch it.
+    /// #2225: presolve declares infeasibility at HiGHS's `mip_feasibility_tolerance`
+    /// (`VERDICT_FEASTOL`), not at its 1e-9 reduction tolerance. Two rows a point meets
+    /// to 5e-9 (feasible for the search, at 1e-6) must not be called infeasible; the
+    /// same rows 1e-3 short must be. Measured before the fix: both 5e-9 models came back
+    /// `infeasible = true` (an IIS probe of MIPcc27 `dell` was claimed infeasible the
+    /// same way, by an empty row left with `lo = 4.4e-9`).
+    #[test]
+    fn infeasibility_verdict_uses_the_mip_feasibility_tolerance_2225() {
+        // Empty row: x fixed at 1, row x >= 1 + gap.
+        let empty = |gap: f64| RowForm {
+            n: 2,
+            rows: vec![(vec![0], vec![1.0]), (vec![0, 1], vec![1.0, 1.0])],
+            lo: vec![1.0 + gap, 0.0],
+            up: vec![INF, 3.0],
+            c: vec![0.0, 1.0],
+            l: vec![1.0, 0.0],
+            u: vec![1.0, 2.0],
+            is_int: vec![false, false],
+        };
+        // Activity: x, y in [0.5, 1], x + y <= 1 - gap.
+        let activity = |gap: f64| RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![1.0, 1.0])],
+            lo: vec![-INF],
+            up: vec![1.0 - gap],
+            c: vec![1.0, 1.0],
+            l: vec![0.5, 0.5],
+            u: vec![1.0, 1.0],
+            is_int: vec![false, false],
+        };
+        for (name, model) in [
+            ("empty", &empty as &dyn Fn(f64) -> RowForm),
+            ("activity", &activity),
+        ] {
+            let tight = presolve(&model(5e-9), 1e-9, 20);
+            assert!(
+                !tight.infeasible,
+                "{name}: a 5e-9 gap was called infeasible"
+            );
+            let wide = presolve(&model(1e-3), 1e-9, 20);
+            assert!(
+                wide.infeasible,
+                "{name}: a 1e-3 gap was not called infeasible"
+            );
+        }
+        // Column bounds crossing by 5e-9: collapsed, not infeasible.
+        let mut w = Work::new(&empty(0.0), 1e-9);
+        w.tighten(1, 1.0 + 5e-9, 1.0);
+        assert!(
+            !w.infeasible && w.l[1] == w.u[1],
+            "crossing by 5e-9: {:?}",
+            (w.l[1], w.u[1])
+        );
+        w.tighten(1, 1.1, 1.0);
+        assert!(w.infeasible, "crossing by 0.1 must be infeasible");
+    }
+
     #[test]
     fn a_tiny_cost_difference_on_wide_columns_is_not_a_domination() {
         let f = RowForm {
