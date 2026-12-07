@@ -472,3 +472,46 @@ Measurements (30 s per instance; scripts and output in the scratchpad, not the r
 Open, recorded for follow-up rather than fixed here:
 - **Relaxation build at the deadline.** 15 instances on the 49 set decline because `build_milp_relaxation` is aborted at the pump's deadline. Building the relaxation once per solve and sharing it with the LP pump would remove that cost.
 - **General-integer cycling.** No-good cuts cover binaries only. A pure general-integer model cycles until the perturbation escapes or the iteration cap. The paper's tabu list (rejecting tabu assignments inside the MILP search) would need a MILP-engine callback.
+
+### Item 4: NLP diving (default OFF, panel pending)
+
+What landed:
+- `python/discopt/_relax/nlp_diving.py` is a derived work of SCIP 10.0.2 `heur_nlpdiving.c` (Apache-2.0, `THIRD_PARTY_NOTICES.md`). It is a port of the dive loop, not of SCIP's data structures:
+  - **Probing tree.** A stack of boxes, with one bound change per depth.
+  - **Propagation.** `SCIPpropagateProbing` becomes discopt's Rust interval FBBT, Undercover's `_BoxPropagator`. It gained `trial_bounds` (one bound, not a fixing) and `reset` (a backtrack target). Undercover's `trial` is now `trial_bounds(j, v, v)`, with unchanged behaviour.
+  - **Probing LP.** It is the McCormick relaxation over the root box, with its structural column bounds narrowed to the dive's box. That is still a relaxation of the smaller box. It is solved cold on the Rust simplex.
+  - **What is ported verbatim.** SCIP's defaults: `varselrule 'd'` with the `'f'` fallback, `fixquot 0.2`, `maxfeasnlps 10`, one-level backtracking with `fixquot` halving, `prefercover`, the roundable shortcut, and the NLP iteration budget (310 on a first call). Also the scores of `chooseDoubleVar` and `chooseFracVar`, including SCIP's `bestcandmayround` update and the random tie at a fractionality of 0.01.
+  - **Changes from SCIP.**
+    - Locks are structural: a column a row holds nonlinearly is locked both ways.
+    - The cover is Undercover's.
+    - The sub-MIP (`solvesubmip`, off in SCIP's defaults) is not ported.
+- **An integral NLP point is re-solved before it is offered.** Its integers are fixed and the continuous columns solved (`subnlp`), and the snapped point is offered only when that fails. SCIP keeps the NLP's values (integral within its feastol); discopt's gate snaps the integers.
+  - The first standalone panel measured the snap moving an equality with ~1e4 terms by 6.4e-6 (nvs01) and 2.9e-5 (nvs05). `verify_point`, which scales its tolerance, accepted both; SCIP's absolute `checkSol` rejected both: **2 layer-1 disagreements**.
+  - Fixed, they are 0. `test_integral_points_pass_scips_absolute_check` is the regression fixture: it fails on the snapped point and passes after the fix.
+  - Offering only the re-solved point matters: on nvs05 the snapped point is 3e-9 cheaper, so a best-objective consumer would have taken it.
+- **In the solve,** the native kernel's seed offers the dive's candidates after the nonconvex pump, on the source model with lift completion. The dive gets a `min(3 s, remaining)` role-2 budget, and SCIP's iteration budget and depth rule bound it by counts as well. Like the pump, it does not count toward `_seed_yielded`. The key is `heuristics={"nlp_diving": ...}` / `DISCOPT_HEUR_NLP_DIVING`, default OFF until the panel below.
+
+Measurements (30 s per instance; output in the scratchpad, not the repo; standalone on `635b5d3`):
+- **Layer 1 (SCIP `checkSol` oracle):**
+
+  | set | nlp_diving | fractional_diving | disagreements |
+  |---|---|---|---|
+  | in-repo corpus (74) | 49 found | 39 found | 0 |
+  | #2431 set (49) | ND49 found | FD49 found | 0 |
+
+  - The dive declines on the 12 corpus instances with no integer column. Of the 13 others that find nothing, 6 end in a cutoff with no backtrack left, 5 have no feasible NLP relaxation, 1 hits the iteration limit and 1 the deadline.
+  - It finds 11 corpus instances that fractional diving misses: ex1225, ex1226, fac2, m3, nvs01, nvs02, nvs05, nvs07, nvs14, st_testgr3 and tanksize.
+  - Fractional diving finds one it misses: cvxnonsep_nsig30 (below).
+  - On the 38 found by both, the dive is better on 8 and worse on 10.
+  - Total standalone wall is 128 s vs 71 s.
+- **Layer 2 (SCIP's invariants, `test_2441_nlp_diving.py`):**
+  - Every bound change names one integer column and a side inside the node box.
+  - Each step changes one column; a backtrack's retry is one more.
+  - Backtracking imposes the complementary side of the remembered change on the same column, once. nvs03 refutes `lb = 5`, backtracks, takes `ub = 4` and finds its point.
+  - The selection scores match SCIP's formulas by hand.
+  - Model bounds are restored.
+- **Layer 3 (SCIP `nlpdiving` alone, `scripts/scip_heuristic_reference.py --heuristic nlpdiving`):**
+  - Corpus: SCIP called it on 19 instances and it found a point on 7 (contvar, cvxnonsep_nsig30, flay03m, m3, nvs05, tspn08, tspn12). Ours finds 6 of the 7, plus 43 more.
+  - The miss, cvxnonsep_nsig30, is the iteration budget. Our dive takes 23 NLP solves and 317 POUNCE iterations, against SCIP's first-call budget of 310, so the last solve gets the minimum 10 iterations and stops short. With any budget of at least 317 the same dive finds 130.65; SCIP finds it in one call with Ipopt. The default stays SCIP's: the budget is the port's, and raising it to pass one instance is what CLAUDE.md §2 rules out.
+  - 49 set: SCIP49.
+- **Layer 4 (§5 panel):** PANEL.
