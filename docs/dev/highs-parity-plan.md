@@ -2043,6 +2043,27 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   `vertexcover-grid10x19`), the new build is still incomplete on all nine: `kedron`
   8,128 vs 12, `otra` 364 vs 23, `dell` 1,144 vs 157 (`warta` was incomplete under HiGHS too in this re-run, whose
   engine budget is 100 s after the margin change). All 18 answers pass the checker.
+- *Fixed (2026-12-08):* the root batch that the HiGHS search takes over ran the batched
+  search's strong branching, whose hint and pseudocost samples that search discards. On
+  a `kedron` presolve-off confirmation probe (4410 x 4251, zero objective) that one call
+  took 88.8 s of 95.7 s: 12 probe LPs of up to 13,268 iterations, four ending
+  `Numerical`. Skipped by default (`DISCOPT_HIGHS_ROUTE_ROOT_SB=1` restores it): the probe
+  takes 7.0 s (HiGHS 0.15 s). MIPLIB-38, opt-out vs default at 30 s interleaved: 33/33
+  certified in both, node counts and objectives identical on all 33, the skip fired on
+  37 of 38. On the nine-instance re-run it moved only `neos-942886` (124 -> 48 elements);
+  `kedron` stays at 8,128.
+- *Open, measured:* `kedron`'s CIB order (90 s, per-probe log) now spends 54 s on ten
+  presolve-off confirmations of presolve-on infeasible claims, 5-7 s each at 0 nodes
+  (HiGHS's run takes another path through the deletion filter and needs none). Of one
+  such solve, 2.4 s are exact DSE weight recomputations (120 calls, mostly the root
+  repair dive's 97 steps) and 2.1 s the repair dive itself, whose incumbent the search
+  does use. `otra`'s presolve-off confirmation (4770 x 254, big-M coefficients to 5e5)
+  takes 105 nodes and 66 s where HiGHS needs 1 node and 202 LP iterations: of 546 warm
+  dual solves 242 fall back to cold, with 928 `FarkasRejectMargin` and 219
+  `DualExitFarkasUncertified`. The exact check runs on those rays (227 attempts) and
+  rescues none, so they are not certificates: the dual simplex reports infeasible on
+  node LPs that are borderline at tolerance. That is a dual-simplex robustness problem;
+  accepting uncertified verdicts is not the fix.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
