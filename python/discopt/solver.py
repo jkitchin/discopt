@@ -2354,7 +2354,8 @@ _KERNEL_SEED_BUDGET_FRAC = 0.5
 #: spec pass (the presolve, the sign-symmetry breaking) may spend. A pass that runs
 #: out declines and the kernel gets the spec unchanged, with the rest of the limit:
 #: a pass bounded only by the overall deadline could spend all of it and leave the
-#: kernel nothing. Measured after #2462's fixes on the largest specs seen
+#: kernel nothing. The grant saturates (``saturate_role2``): at most 30 s per pass
+#: under ``DISCOPT_BUDGET_SATURATION``. Measured after #2462's fixes on the largest specs seen
 #: (autocorr_bern55-28, 39,686 columns; qspp_0_11_0_1_10_1): the presolve 1.0-1.6 s,
 #: the symmetry pass 0.1-0.6 s, so the cap binds only when the kernel is entered with
 #: a few seconds left (at ``time_limit=30`` both instances enter it ~25 s in, and
@@ -2363,19 +2364,23 @@ _KERNEL_SPEC_PASS_BUDGET_FRAC = 0.2
 
 
 def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[float]:
-    """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``)."""
+    """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``).
+
+    A role-2 carve: saturated (#1153, ``frac * ROLE2_SATURATION_S`` = 30 s under
+    ``DISCOPT_BUDGET_SATURATION``, unchanged with it off) and routed through
+    :func:`_role2_deadline`, so under ``deterministic`` the pass is bounded only by
+    the solve's own (role-1) deadline and the 20% clock never decides whether it
+    runs (#912/#1371)."""
     if outer_deadline is None:
         return None
     from discopt.solver_tuning import saturate_role2
 
     now = time.perf_counter()
-    # #1153: a role-2 carve saturates (``frac * ROLE2_SATURATION_S`` under
-    # ``DISCOPT_BUDGET_SATURATION``; unchanged with it off).
     grant = saturate_role2(
         _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now),
         _KERNEL_SPEC_PASS_BUDGET_FRAC,
     )
-    return now + grant
+    return _role2_deadline(now + grant)
 
 
 def _kernel_seed_gate_enabled() -> bool:

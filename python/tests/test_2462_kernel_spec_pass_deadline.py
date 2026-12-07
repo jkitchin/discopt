@@ -478,3 +478,54 @@ def test_python_built_long_chain_returns_near_its_time_limit():
     wall = time.perf_counter() - t0
     assert res.status in ("time_limit", "feasible", "optimal"), res.status
     assert wall < 30 + 15, wall
+
+
+def test_spec_pass_deadline_follows_the_role2_convention():
+    """The pass deadline is a role-2 carve: 20% of the time left normally, and under
+    ``deterministic`` the solve's own role-1 deadline, so an expired 20% carve with
+    time left on the solve does not stop the pass (#912/#1371)."""
+    import dataclasses
+
+    import discopt.solver as S
+    from discopt import solver_tuning
+
+    assert S._kernel_spec_pass_deadline(None) is None
+    role1 = time.perf_counter() + 100.0
+    r1 = solver_tuning.ROLE1_DEADLINE.set(role1)
+    try:
+        for deterministic in (False, True):
+            token = solver_tuning.set_current(
+                dataclasses.replace(solver_tuning.SolverTuning(), deterministic=deterministic)
+            )
+            try:
+                # 1 ms left before the outer deadline: the 20% carve is ~0.2 ms
+                d = S._kernel_spec_pass_deadline(time.perf_counter() + 1e-3)
+                if deterministic:
+                    assert d == role1
+                    # ... and the pass then runs to completion on a real spec
+                    out, info = break_sign_symmetries(
+                        {
+                            k: v
+                            for k, v in build_spatial_kernel_spec(_circle_model()).items()
+                            if not k.startswith("meta_")
+                        },
+                        deadline=d,
+                    )
+                    assert info["declined"] is None and info["generators"]
+                else:
+                    assert d is not None and d < time.perf_counter() + 1e-2
+            finally:
+                solver_tuning.reset_current(token)
+    finally:
+        solver_tuning.ROLE1_DEADLINE.reset(r1)
+
+
+def _circle_model():
+    m = dm.Model("circle")
+    x = m.continuous("x", lb=-1, ub=1)
+    y = m.continuous("y", lb=-1, ub=1)
+    t = m.continuous("t", lb=-2, ub=2)
+    m.minimize(t)
+    m.subject_to(t >= x)
+    m.subject_to(x**2 + y**2 == 1)
+    return m

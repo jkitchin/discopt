@@ -92,6 +92,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
+  (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
+  pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and
+  cubically: autocorr_bern55-28 and qspp_0_11_0_1_10_1 did not return within 85 s at
+  `T=30`. Both passes were rewritten (presolve 348 s -> 1.1 s, symmetry > 85 s
+  -> 0.4 s, outputs bit-identical) and decline past a saturated role-2 deadline. Two
+  overruns of the same contract are fixed with it: canonicalizing a long left-folded
+  `+` chain built every prefix sum (O(n^2); a 20,000-term Python-built objective spent
+  over 45 s there), and root OBBT's per-round relaxation build had no abort deadline on
+  the objective walk; it now takes the root-setup abort deadline (#1924) and keeps the
+  tightening already proven.
+
 - **MILP restarts no longer reset the solve's profile counters (#2457).** Each
   `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the per-solve block `DISCOPT_PROFILE=1` prints, so
   it reported only the last restarted search (the flag panels parse it; in-process
