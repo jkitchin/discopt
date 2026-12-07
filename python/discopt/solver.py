@@ -3268,10 +3268,16 @@ def _native_kernel_seed_candidates(
             # integer local search below. Counted, it did: on
             # ``supplychainr1_022020`` its 4.25e6 point skipped the LP pump, whose
             # point (3.66e6) was the OFF arm's incumbent, and the solve ended worse.
-            # Linear-shift repair and Undercover still count: they graduated under
-            # these gate semantics, and whether they should be exempt too (or the
-            # gate ask for a good enough point rather than any point) is #2456,
-            # which needs its own measurement. Not a decision that they should.
+            # Linear-shift repair and Undercover still count, as measured (#2456):
+            # over the in-repo corpus plus the #2431 set (123 instances, 30 s),
+            # linear-shift never closed either gate alone, and Undercover closed one
+            # on 7 (crossdock_15x7, nvs13, nvs21, sfacloc2_3_95, tspn08/10/12).
+            # Exempting it there, two interleaved runs per arm, changed no
+            # incumbent and no certification. The fallbacks ran and found nothing
+            # better, and nvs21's wall went from 0.6 to 1.1 s. The pump differs
+            # because supplychainr1 measured a loss. A quality gate ("is the best
+            # seed point good enough?") is what the consumer already applies: it
+            # closes this generator when a point attains the root bound.
             for _pt in _fp:
                 if origin is not None:
                     origin.append("nonconvex_pump")
