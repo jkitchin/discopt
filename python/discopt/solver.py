@@ -2931,6 +2931,51 @@ def _kernel_seed_ils_enabled() -> bool:
     )
 
 
+def _kernel_seed_stall_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_STALL`` (#2430) -- end the native seed's continuous
+    multistart once it stops improving, so the kernel tree gets the rest of the
+    seed window. Read at call time. **Default OFF** until its section-5 panel.
+
+    Without it the multistart runs every start its 12 s window allows
+    (``_NATIVE_SEED_HEURISTIC_S``) whatever it has found; the root-probe stop
+    (#2421) ends it only at a point that attains the root bound. On orth_d3m6 the
+    root bound is 0 and the optimum 0.70711: the multistart reached 0.7071068 1.7 s
+    in, then ran 4.8 s more for gains below 1e-7 relative. ON, no new start begins once the best
+    value has gone ``max(_KERNEL_SEED_STALL_FLOOR_S, t_imp - t_enter)`` without a
+    relative improvement above 1e-6 (see ``continuous_multistart``'s
+    ``stall_floor_s``).
+
+    Entry experiment (trace of every seed NLP solve, the rule replayed as a prefix
+    cut of each multistart; performance-plan section 132.2): 232 small nonconvex
+    continuous MINLPLib instances reach the kernel through the multistart, 30 of
+    them spend at least 5 s in the seed. Floor 2 s: 183 s of seed time cut over the
+    population, a worse multistart value on 3 (kall_circles_c8a, kall_diffcircles_9,
+    pooling_adhya1stp).
+
+    Primal only: the multistart's points are candidates the seed verifies, and a
+    seed is only a cutoff, so no bound or certificate rests on when it stops. It can
+    change which seed the tree gets, so it is bound-changing in the section-5 sense.
+    Off under ``deterministic``: a wall-clock stop would make the seed, and the tree
+    below it, depend on machine speed. ``=0`` (the default) is the full window.
+    Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+#: #2430: the stall floor, in seconds, of ``DISCOPT_KERNEL_SEED_STALL``.
+_KERNEL_SEED_STALL_FLOOR_S = 2.0
+
+#: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
+#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
+
+
 #: #1871: seed integer local search runs (``"fired"``) and verified-candidate yields
 #: (``"found"``) -- the probe counter (CLAUDE.md section 6).
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
@@ -3384,6 +3429,13 @@ def _native_kernel_seed_candidates(
         try:
             from discopt._relax.primal_heuristics import continuous_multistart
 
+            _stall = (
+                _KERNEL_SEED_STALL_FLOOR_S
+                if _kernel_seed_stall_enabled() and not _tuning().deterministic
+                else None
+            )
+            if _stall is not None:
+                KERNEL_SEED_STALL_STATS["armed"] += 1
             cand = continuous_multistart(
                 model,
                 n_starts=int(min(64, max(16, 2 * int(n_orig)))),
@@ -3391,6 +3443,8 @@ def _native_kernel_seed_candidates(
                 evaluator=ev,
                 deadline=deadline,
                 stop_when=stop_when,
+                stall_floor_s=_stall,
+                stats=KERNEL_SEED_STALL_STATS,
             )
             if cand is not None and cand[0] is not None:
                 yield np.asarray(cand[0], dtype=np.float64)

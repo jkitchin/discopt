@@ -2392,6 +2392,9 @@ def continuous_multistart(
     feas_tol: float = 1e-6,
     incumbent_obj: Optional[float] = None,
     stop_when: Optional[Callable[[np.ndarray], bool]] = None,
+    stall_floor_s: Optional[float] = None,
+    stall_rtol: float = 1e-6,
+    stats: Optional[dict] = None,
 ) -> Optional[tuple[np.ndarray, float]]:
     """Stratified continuous multistart for pure-continuous nonconvex models.
 
@@ -2438,6 +2441,19 @@ def continuous_multistart(
             point. The native-kernel seed passes its root-bound stop rule
             (#2421), so a start that attains the root bound is not followed by
             the rest of the starts.
+        stall_floor_s: Wall-clock stall stop (#2430, ``DISCOPT_KERNEL_SEED_STALL``).
+            ``None`` (the default) runs every start the deadline allows. Otherwise,
+            once a verified point is held, no new start begins after
+            ``t_imp + max(stall_floor_s, t_imp - t_enter)``, where ``t_enter`` is when
+            this call began and ``t_imp`` when the best value last improved by more
+            than ``stall_rtol * max(1, |best|)``. The wait is at least the time the
+            search took to reach that value, so a search that improves late keeps
+            going. A smaller improvement still replaces the point but does not
+            reset the clock. Clock-dependent by construction: the caller must not
+            pass it under ``deterministic``.
+        stall_rtol: Relative improvement that resets the stall clock.
+        stats: Optional counter; ``"stall_stop"`` is incremented when the stall
+            rule ends the loop (the probe counter, CLAUDE.md section 6).
 
     Returns:
         ``(x, obj)`` for the best constraint-feasible local optimum found that
@@ -2464,10 +2480,22 @@ def continuous_multistart(
 
     best_obj = float("inf") if incumbent_obj is None else float(incumbent_obj)
     best_x: Optional[np.ndarray] = None
+    t_enter = _now()
+    t_imp: Optional[float] = None
+    stall_ref = math.inf  # the best value at the last clock reset
 
     for i in range(n_starts):
         remaining = np.inf if deadline is None else deadline - _now()
         if remaining <= 0.05:
+            break
+        if (
+            stall_floor_s is not None
+            and best_x is not None
+            and t_imp is not None
+            and _now() >= t_imp + max(float(stall_floor_s), t_imp - t_enter)
+        ):
+            if stats is not None:
+                stats["stall_stop"] = stats.get("stall_stop", 0) + 1
             break
         solve_opts = dict(opts)
         if np.isfinite(remaining):
@@ -2497,6 +2525,11 @@ def continuous_multistart(
         if obj < best_obj:
             best_obj = obj
             best_x = x_out.copy()
+            if not math.isfinite(stall_ref) or obj < stall_ref - stall_rtol * max(
+                1.0, abs(stall_ref)
+            ):
+                stall_ref = obj
+                t_imp = _now()
             if stop_when is not None and stop_when(best_x):
                 break
 
