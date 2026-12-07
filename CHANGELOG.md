@@ -90,15 +90,21 @@ The release procedure that produces these entries is documented in
   The route's #1667 sparsify-off bit stays as a documented workaround until the
   re-measure in #2335. CI's HiGHS-version lane now runs 1.16.0 and the latest release.
 
+### Removed
+
+- **`DISCOPT_MILP_PREINC_SCORE` is retired (#2457 follow-up).** The Rust MILP engine's
+  HiGHS-design search branches with HiGHS's cutoff/inference weight (`1e-4`) throughout,
+  as HiGHS does; the variable is no longer read and the `PreIncScoreBranchings` profile
+  counter is gone. The #2457 re-panel found it no help (certified 177 = 177 on
+  MIPLIB-38 + M) and mostly worse where it fired (`enlight8` 81 -> 717 nodes). Users who
+  set `DISCOPT_MILP_PREINC_SCORE=0` get the same behaviour as before; `=1` is ignored.
+
 ### Fixed
 
 - **MILP restarts no longer reset the solve's profile counters (#2457).** Each
-  `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the per-solve block `DISCOPT_PROFILE=1` prints, so
-  it reported only the last restarted search (the flag panels parse it; in-process
+  `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the
+  per-solve block `DISCOPT_PROFILE=1` prints, so it reported only the last restarted search (the flag panels parse it; in-process
   `profile_counters_py` totals were unaffected). No solver result changes.
-- **`DISCOPT_MILP_PREINC_SCORE` acts only with no primal bound (#2457).** A restarted
-  search, which has the earlier incumbent's value as its cutoff, used the raised
-  pre-incumbent branching weight; it now uses HiGHS's weights there.
 
 - **A kernel-routed solve reported a point a barrier distance off its active bound
   (#2421).** The Python tree ends with a KKT re-solve of its incumbent in the declared box
