@@ -13463,6 +13463,30 @@ fn strong_branch(
     (best, pivots, obs, n_probes)
 }
 
+/// `DISCOPT_DIVE_DSE_CARRY` (#2225; default on, `=0` opts out): the repair dive's LP
+/// solves carry their dual steepest-edge weights from step to step (`SimplexOptions::
+/// dual_dse_carry`, inside the dive's own `DseCarryScope`) instead of recomputing them
+/// exactly at every step. Pricing only: it changes which optimal vertex a step may land
+/// on, never a verdict, a bound or a certificate (every point the dive returns is
+/// re-validated). The general carry (`DISCOPT_LP_DUAL_DSE_CARRY`) stays off because a
+/// thread-wide cache made trees follow the scheduler; this one sees only the dive.
+///
+/// Measured on a MIPcc27 `neos-5115982-kedron` presolve-off IIS probe (4410 x 4251):
+/// exact-weight starts 124 -> 20, the dive 2.04 -> 0.84 s, the solve 6.8 -> 5.7 s.
+fn dive_dse_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_DIVE_DSE_CARRY") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" | "true" | "on" => true,
+            "0" | "false" | "off" => false,
+            other => panic!(
+                "DISCOPT_DIVE_DSE_CARRY={other:?} is not recognized (expected 1/on or 0/off)"
+            ),
+        },
+    })
+}
+
 /// `DISCOPT_HIGHS_ROUTE_ROOT_SB` (#2225; default `0`, skip): whether the root batch
 /// that the HiGHS search takes over still runs the batched search's strong branching.
 /// Its output (branch hint, pseudocost samples) is used only when that search declines
@@ -14727,7 +14751,7 @@ fn try_dive_repair(
         let cap = ROOT_DIVE_MAX_S;
         now + std::time::Duration::from_secs_f64((left * share).min(cap))
     });
-    let dive_simplex = match dive_deadline {
+    let mut dive_simplex = match dive_deadline {
         Some(d) => {
             let mut o = ctx.simplex.clone();
             o.deadline = Some(o.deadline.map_or(d, |e| e.min(d)));
@@ -14735,6 +14759,14 @@ fn try_dive_repair(
         }
         None => ctx.simplex.clone(),
     };
+    // #2225: each step re-solves from the previous step's optimal basis with one bound
+    // changed, the case where HiGHS keeps its dual steepest-edge weights. Without the
+    // carry every step recomputed them exactly (one BTRAN per row). The carry is scoped
+    // to this dive (`_dse_carry` above starts it empty), so what a step reuses depends
+    // only on the dive's own earlier steps, never on the thread's history.
+    if dive_dse_carry_enabled() {
+        dive_simplex.dual_dse_carry = true;
+    }
     for _ in 0..max_steps {
         // Gap plan P3: the dive is a heuristic; past its wall cap it gives up (no
         // point, never a wrong one).
