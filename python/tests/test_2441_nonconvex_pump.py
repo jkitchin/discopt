@@ -247,6 +247,29 @@ def test_a_model_without_integers_is_declined():
     assert r.status == "declined"
 
 
+#: Instances of the in-repo corpus listed in Table 1 of D'Ambrosio et al. (2010):
+#: their pump found a feasible point (243 MINLPLib instances, 2 h limit). 39 of the
+#: corpus are there. On the item-3 panel this pump found 38 of them at 30 s; the
+#: one it missed, tls2, ends at the iteration cap, and the two slower ones
+#: (st_e36 2.6 s, contvar 3.3 s) are left to the panel. The rest, under 0.3 s
+#: each, are pinned here: the paper's reported behaviour, reproduced.
+PAPER_TABLE_1 = [
+    "alan", "ex1221", "ex1222", "ex1224", "ex1225", "ex1226", "fac2", "gbd", "gkocis",
+    "m3", "nvs01", "nvs02", "nvs03", "nvs04", "nvs06", "nvs07", "nvs08", "nvs09",
+    "nvs10", "nvs11", "nvs12", "nvs13", "nvs14", "nvs15", "nvs21", "oaer", "st_e13",
+    "st_e29", "st_e38", "st_miqp1", "st_miqp2", "st_miqp3", "st_miqp4", "st_miqp5",
+    "st_test1", "st_testgr3",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("name", PAPER_TABLE_1)
+def test_reproduces_the_papers_table_1(name):
+    m = _corpus(name)
+    r = heuristics.nonconvex_pump(m, time_limit=60)
+    assert r.status == "found", (name, r.reason, r.stats.get("stop"))
+    assert verify_point(m, r.x_flat).ok
+
+
 # --------------------------------------------------------------------------- layer 3
 
 
