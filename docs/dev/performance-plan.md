@@ -14429,6 +14429,15 @@ net-positive bar, recorded in the flag audit. The rationale: OFF discards a corr
 `Optimal` for a `Numerical` built on a pivot whose reduced cost is rounding residue.
 ON settles that column through the existing verification instead.
 
+*Amended 2026-12-07 (#2457): the m6 premise is gone.* From `effb024` (#2425,
+`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` default ON) the OFF arm takes no sub-`tol` pivot on
+the captured master on feral either (4 at its parent `92c0334`, 0 from `effb024`; bisected
+over #2425's commits). On `34e0728`, opting out of that flag, `PERTURB_PRIMAL_CLEANUP` and
+`COLD_DUAL_REPAIR`, singly or together, leaves OFF at 0 `Numerical` / 0 pivots / 0 refused
+rays; both arms certify 82.2568769. `test_2115_subtol_noise_scale.py` now asserts the clean
+certification on both factorizations; the premise and the fix stay pinned on a 2x2 LP by
+`subtol_noise_is_measured_against_y_scale_2115`.
+
 ## 105. #2142 item 3: cstr big-M's per-node propagation is exonerated (2026-11-04)
 
 **Hypothesis (killed).** cstr big-M's dual bound gets less from per-node propagation than
