@@ -7,14 +7,17 @@ Now the integers are fixed and the original LP is re-solved for the continuous c
 (HiGHS's ``transformNewIntegerFeasibleSolution`` repair). The repaired point must pass
 the same, unchanged check.
 
-Fixture: a captured OA master of ``portfol_roundlot`` (MINLPLib; master 28 of the
+Fixture: a captured OA master of ``portfol_roundlot`` (MINLPLib; master 29 of the
 ``mip-nlp``/``oa`` solve with ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0``). Lot rows pin
 each holding at ``n_k / lot_k``; under the old aggregation order the reduced search's
 point misses an original row, the fixed-integer LP repairs it, and the result
 certifies at 0.0282902105 (measured on #2448's branch: 1 attempt, 1 repair, 0 seeds).
 The first capture of this test (measured on ``origin/main`` 16e678f2d before the
 repair existed) was re-solved cold after the reduced search; it stopped reaching the
-repair after #2448's search changes and was replaced by this one.
+repair after #2448's search changes and was replaced by master 28. Master 28 in turn
+stopped reaching it when a restarted or cutoff-given root began reduced-cost fixing
+against the carried cutoff (#2448, ``RootRcFixedByCutoff``); this is master 29 of the
+same capture (1 attempt, 1 repair, 0 seeds, certifies 0.0282902106).
 """
 
 from __future__ import annotations
