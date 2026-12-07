@@ -63,6 +63,22 @@ const NOISE_REL: f64 = 1e-9;
 /// floor under the relative `NOISE_REL` (#2362 sweep).
 const SMALL_MATRIX_VALUE: f64 = 1e-9;
 
+/// The most row-side relaxation [`Work::cancel_entry`] accepts to remove a cancellation
+/// leftover above 1e-12 (and at most [`SMALL_MATRIX_VALUE`]): the term's activity over
+/// its column's box, `|v| max(|l|, |u|)`. Far below the feasibility tolerance, so the
+/// rows the search sees move by less than any point is judged on.
+const CANCEL_MAX_RELAX: f64 = 1e-9;
+
+/// Whether [`Work::cancel_entry`] removes a nonzero leftover `v` on a column whose box
+/// reaches `reach = max(|l|, |u|)`: `|v| <= 1e-12` on a bounded column, or `|v| <=`
+/// [`SMALL_MATRIX_VALUE`] with `|v| reach <=` [`CANCEL_MAX_RELAX`].
+fn cancel_removable(v: f64, reach: f64) -> bool {
+    let a = v.abs();
+    reach.is_finite()
+        && reach < INF
+        && (a <= 1e-12 || (a <= SMALL_MATRIX_VALUE && a * reach <= CANCEL_MAX_RELAX))
+}
+
 /// A MILP in row form.
 #[derive(Clone, Debug)]
 pub struct RowForm {
@@ -1158,7 +1174,14 @@ impl Work {
     /// bounded column is removed, the row's sides relaxed by the term's reach `|v|
     /// max(|l_k|, |u_k|)` over the column's box (an equality becomes a range that
     /// narrow, and is marked rewritten so the driver's rebuild may take its range as
-    /// is); on an unbounded column it is kept.
+    /// is); on an unbounded column it is kept. Up to [`SMALL_MATRIX_VALUE`] (HiGHS drops
+    /// every entry at most that, unrelaxed) it is removed the same way while the reach
+    /// is at most [`CANCEL_MAX_RELAX`]: the presolve rules already refuse such an entry
+    /// ([`Work::is_noise`]), but left in the reduced problem it reaches the search's
+    /// root FBBT, which divides by it. Measured 2026-12-07 on p0548 (restart model at
+    /// nest 3): `1.7e-10 x_24 + s = 304.0000000001871`, `s >= 304.0000000001871`, read
+    /// exactly, fixed binary `x_24 = 0`, which the true optimum (8691) has at 1; the
+    /// solve certified 8763.
     ///
     /// Keeping it on an equality is not safe downstream: the reduced problem goes to a
     /// search whose propagation divides by it. Measured 2026-12-06
@@ -1174,12 +1197,9 @@ impl Work {
     fn cancel_entry(&mut self, q: usize, pos: usize) {
         let v = self.rows[q].1[pos];
         if v != 0.0 {
-            if v.abs() > 1e-12 {
-                return;
-            }
             let k = self.rows[q].0[pos];
             let reach = self.l[k].abs().max(self.u[k].abs());
-            if !reach.is_finite() || reach >= INF {
+            if !cancel_removable(v, reach) {
                 return;
             }
             let slack = v.abs() * reach * (1.0 + 1e-12) + f64::MIN_POSITIVE;
@@ -5349,7 +5369,8 @@ impl Work {
     /// Departures from HiGHS, each only ever less aggressive:
     /// - HiGHS drops a combined entry with `|v| <= small_matrix_value` outright. Here
     ///   every touched entry goes through `cancel_entry` (an exact zero is removed, a
-    ///   leftover `|v| <= 1e-12` only from an inequality that is relaxed by its reach),
+    ///   leftover [`cancel_removable`] only from an inequality that is relaxed by its
+    ///   reach),
     ///   the soundness rule of this module, and an addition that would leave a nonzero
     ///   `|v| <= small_matrix_value` that `cancel_entry` cannot remove is not made
     ///   (`stats.sparsify_refused_roundoff`). With exact data and multipliers (integer
@@ -5491,7 +5512,7 @@ impl Work {
             let rhs = self.lo[eq];
             // HiGHS drops a combined entry with `|v| <= small_matrix_value` without
             // compensating the row. Here such a round-off leftover must be removable by
-            // `cancel_entry` (an inequality, `|v| <= 1e-12`, a finite reach); otherwise the
+            // `cancel_entry` (an inequality, [`cancel_removable`]); otherwise the
             // row is not changed at all. Keeping it is not an option either: measured on a
             // random integer program, multipliers -1/6 and -4/3 left `1.1e-16 x2` in an
             // equality, which the doubleton rule then divided by (coefficients of 1.5e16)
@@ -5506,7 +5527,7 @@ impl Work {
                         return true;
                     }
                     let reach = w.l[j].abs().max(w.u[j].abs());
-                    w.lo[q] != w.up[q] && v.abs() <= 1e-12 && reach.is_finite()
+                    w.lo[q] != w.up[q] && cancel_removable(v, reach)
                 })
             };
             let n_adds = adds.len();
@@ -7375,6 +7396,60 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 50);
+    }
+
+    /// A cancellation leftover between 1e-12 and `small_matrix_value` must leave the
+    /// rows, relaxed by its reach, when that reach is tiny: kept, the search's root FBBT
+    /// divides by it. The p0548 restart model (2026-12-07) held `1.7e-10 x_24 + s =
+    /// 304.0000000001871` with `s >= 304.0000000001871` (here `x_1` for the slack); FBBT
+    /// fixed binary `x_24 = 0`, cut off the optimum and certified 8763 against 8691.
+    /// Over a wide column the same leftover is kept: removing it would relax the row
+    /// by more than [`CANCEL_MAX_RELAX`].
+    #[test]
+    fn a_small_matrix_value_leftover_with_a_tiny_reach_is_removed() {
+        let side = 304.000_000_000_187_1;
+        let model = |u0: f64| RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![1.709_850_039_333_105e-10, 1.0])],
+            lo: vec![side],
+            up: vec![INF],
+            c: vec![-1.0, 0.0],
+            l: vec![0.0, 0.0],
+            u: vec![u0, INF],
+            is_int: vec![true, false],
+        };
+        // Binary column: the leftover goes and the side moves out by its reach, so
+        // `x_0 = 1, x_1 = side - 1.7e-10` (on the original row exactly) stays feasible.
+        let f = model(1.0);
+        let x = [1.0, side - 1.709_850_039_333_105e-10];
+        assert!(row_form_feasible(&f, &x, 1e-12));
+        let mut w = Work::new(&f, 1e-9);
+        w.cancel_entry(0, 0);
+        assert_eq!(
+            w.rows[0].0,
+            vec![1],
+            "the leftover was kept: {:?}",
+            w.rows[0]
+        );
+        assert!(w.row_rewritten[0]);
+        assert!(
+            w.lo[0] <= x[1],
+            "the relaxed side {:e} still cuts x_1 = {:e}",
+            w.lo[0],
+            x[1]
+        );
+        // Over `[0, 1e5]` the reach is 1.7e-5: kept, the row unchanged.
+        let f = model(1e5);
+        let mut w = Work::new(&f, 1e-9);
+        w.cancel_entry(0, 0);
+        assert_eq!(w.rows[0].0.len(), 2);
+        assert_eq!(w.lo[0], side);
+        // The helper's three cases.
+        assert!(cancel_removable(5e-13, 1e5));
+        assert!(cancel_removable(1.7e-10, 1.0));
+        assert!(!cancel_removable(1.7e-10, 1e5));
+        assert!(!cancel_removable(2e-9, 1e-3));
+        assert!(!cancel_removable(5e-13, INF));
     }
 
     /// A substitution whose coefficients cancel to round-off on a large column must not
