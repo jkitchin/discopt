@@ -86,16 +86,17 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "linear_shift_repair",
     "undercover",
     "nonconvex_pump",
+    "nlp_diving",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
 #: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
-#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels,
-#: so the set is empty.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
+#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
+#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels;
+#: ``nlp_diving`` (item 4) awaits its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nlp_diving"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2701,6 +2702,10 @@ class SolverTuning:
     """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
     ``"auto"`` (ON since its §5 panel, ``docs/dev/minlp-primal-heuristics-plan.md``),
     ``"on"`` or ``"off"``."""
+    heur_nlp_diving: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NLP_DIVING"))
+    """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4), in the
+    native kernel's seed: ``"auto"`` (OFF until its §5 panel; row in
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

@@ -3285,6 +3285,44 @@ def _native_kernel_seed_candidates(
                 if origin is not None:
                     origin.pop()
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, default OFF until its §5
+        # panel): SCIP's NLP diving from the relaxation point, Rust FBBT between
+        # bound changes, one-level backtracking. Like the pump it is an extra source
+        # and does not count toward ``_seed_yielded``. The ``@attributed`` decorator
+        # on ``nlp_diving_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nlp_diving"):
+            from discopt._relax.nlp_diving import nlp_diving_candidates
+
+            _nd_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _nd_nlp = _kernel_nlp_options(nlp_options, {}, _nd_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _nd = nlp_diving_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            else:
+                _nd = nlp_diving_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            for _pt in _nd:
+                yield from _seed_emit(origin, "nlp_diving", _pt)
+
     try:
         from discopt._relax.primal_heuristics import subnlp
 

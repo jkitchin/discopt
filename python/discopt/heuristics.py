@@ -58,6 +58,7 @@ __all__ = [
     "fractional_diving",
     "integer_local_search",
     "local_branching",
+    "nlp_diving",
     "nonconvex_pump",
     "objective_diving",
     "rins",
@@ -983,6 +984,110 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+def nlp_diving(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4).
+
+    Dives from ``start`` (default the NLP relaxation's solution): each step tightens
+    one integer column's bound (SCIP's *double* rule: scored on the NLP point and the
+    McCormick LP point of the current box, unroundable columns, binaries and columns
+    of a minimal nonlinear cover first), propagates the box with discopt's Rust
+    FBBT, and re-solves the NLP once a fifth of the fractional columns have been
+    rounded. A cutoff (refuted box, infeasible LP or NLP) backtracks one level, once.
+    Every point the dive offers (a rounded NLP point, the last integral one) goes
+    through the shared verification gate; the best verified one is returned.
+    ``incumbent`` is unused (SCIP's search bound needs the dual bound too);
+    ``seed`` drives the tie-break at a fractionality of exactly 0.01.
+
+    Options (SCIP's names): ``var_select`` (``"double"``, the default, or
+    ``"fractional"``), ``prefer_cover``, ``backtrack``, ``max_feas_nlps``,
+    ``fix_quot``, ``max_nlp_iterations``. ``stats``: ``steps``, ``max_depth``,
+    ``nlp_solves``, ``feasible_nlps``, ``nlp_iterations``, ``lp_solves``,
+    ``propagations``, ``cutoffs`` (by source), ``backtracks``,
+    ``fractional_fallbacks``, ``roundings_tried``, ``candidates``, ``cover_size``,
+    ``lp_built``, ``stop`` and ``trace`` (one entry per bound change).
+    """
+    run = _Run(model, "nlp_diving", start, time_limit, deterministic, options)
+    from discopt._relax.nlp_diving import DiveStats
+    from discopt._relax.nlp_diving import nlp_diving as _dive
+
+    known = (
+        "var_select",
+        "prefer_cover",
+        "backtrack",
+        "max_feas_nlps",
+        "fix_quot",
+        "max_nlp_iterations",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"nlp_diving: unknown options {sorted(run.options)}")
+    st = DiveStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _dive(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            x_start=run.x0(),
+            seed=97 + int(seed),
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            steps=st.steps,
+            max_depth=st.max_depth,
+            nlp_solves=st.nlp_solves,
+            feasible_nlps=st.feasible_nlps,
+            nlp_iterations=st.nlp_iterations,
+            lp_solves=st.lp_solves,
+            propagations=st.propagations,
+            cutoffs=dict(st.cutoffs),
+            backtracks=st.backtracks,
+            fractional_fallbacks=st.fractional_fallbacks,
+            roundings_tried=st.roundings_tried,
+            candidates=len(cands),
+            cover_size=st.cover_size,
+            lp_built=st.lp_built,
+            stop=st.stop,
+            trace=list(st.trace),
+        )
+    if st.stop == "no free integer column":
+        return run.declined("no free integer column")
+    try:
+        best = None
+        for cand in cands:
+            res = _finish(model, "nlp_diving", cand, run.t0, run.stats, run.deadline)
+            if res.status == "found" and (best is None or res.objective < best.objective):
+                best = res
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "nlp_diving",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -997,6 +1102,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
+    "nlp_diving": nlp_diving,
 }
 
 
