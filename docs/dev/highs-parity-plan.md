@@ -2008,6 +2008,42 @@ several causes, measured one instance at a time with a per-probe log:
   Farkas rung most of the rest. (d) `dell`'s Rust subsystem was found feasible within
   1e-5 by the checker-settings re-solve, so the entry wrote the whole model.
 
+**#2225 follow-up, 2026-12-07** (branch `claude/busy-hamilton-40422r`, Linux, 4 cores;
+same entry settings, 120 s / 2 threads, the arms interleaved, every answer re-checked
+with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
+
+- *Fixed:* `strengthen_inequalities` looped forever on a degenerate cover (`slackupper
+  < 0`, where HiGHS asserts `>= 0`); `neos-5115982-kedron` hung in presolve. The row
+  loop now stops there and checks the deadline every 64 rows.
+- *Fixed:* the restart path's fallback re-search took the whole budget again from the
+  restart, not what was left: `neos-1461051` returned at 49 s on a 30 s limit (80 s on
+  60 s). Regression test `test_2225_restart_fallback_deadline.py`.
+- *Fixed:* every presolve-on `Infeasible` of an IIS probe was re-decided on the original
+  problem, 5-45 s each on `kedron`, `otra`, `neos-807454`, `sumineq`, `dijle`, `dingo`.
+  The IIS engine already treats that verdict as a claim and confirms it presolve-off,
+  so the Rust backend now asks for the claim (`presolve_infeasible_claim`, IIS only;
+  every other caller still re-decides). Full panel, 50 instances: Rust answers 47 -> 50,
+  complete and certified 25 -> 32, whole-model answers 3 -> 0, total wall 4,171 ->
+  3,833 s; HiGHS 50 / 41 / 0 / 3,170 s.
+- *Fixed:* randomized rounding's completion LP ran the exact rational Farkas check
+  (P3.2) though it maps every non-optimal status to "no point". On a captured
+  `misc05inf` probe (301 x 136, 7 binaries) 134 exact attempts, 112 refused at ~125 ms
+  each, took 11.6 s of 18.2 s; skipping it there (`ExactFarkasNotNeeded`) gives 8.6 s,
+  same verdict and 16 nodes (HiGHS: 0.04 s). Bound-neutral check, MIPLIB-38 on the Rust
+  engine, old vs new build interleaved at 30 s: 33/33 certified in both, node counts and
+  objectives identical on all 33.
+- *Fixed:* `mipcc.budget` left the checker-settings re-solve `margin/2 - 5` s, which the
+  10 s margin floor made 0 s at every limit up to 200 s. At 120 s both Rust answers on
+  `dell` (657 and 797 elements) were written with `checker: unchecked` and fail the
+  official checker (its HiGHS solve finds a point within 1e-5). With a 20 s floor the
+  guard runs (`dell`: two candidates rejected, the third passes); 3600 s is unchanged.
+  At the evaluation's 3600 s the window was always 55 s, so this affected short runs only.
+- *Open:* on the nine instances where HiGHS is complete and Rust is not (`dell`,
+  `hole10`, `misc05inf`, `otra`, `karun`, `warta`, `kedron`, `neos-942886`,
+  `vertexcover-grid10x19`), the new build is still incomplete on all nine: `kedron`
+  8,128 vs 12, `otra` 364 vs 23, `dell` 1,144 vs 157 (`warta` was incomplete under HiGHS too in this re-run, whose
+  engine budget is 100 s after the margin change). All 18 answers pass the checker.
+
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
 labels or Pyodide behaviour. The remaining **9 were real: the HiGHS route gave up where
