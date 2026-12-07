@@ -19,7 +19,8 @@ reaching it under ``DISCOPT_HIGHS_ROOT_RC_CUTOFF=1`` (default OFF) and was repla
 master 29, which in turn stopped reaching it once main's #2445 dive reliability reset and
 #2451 RENS retry were merged in (it ran to the 5000-node limit, uncertified). This is
 master 21 of a fresh capture on that merged build, same instance and pin (1 attempt, 1
-repair, 0 seeds, certifies 0.0282902100 in 1031 nodes).
+repair, 0 seeds, certifies 0.0282902100 in 1031 nodes; 1003 with #2448's defaults, which
+turn those two main flags back off, #2454).
 """
 
 from __future__ import annotations

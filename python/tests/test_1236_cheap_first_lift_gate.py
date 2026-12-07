@@ -58,6 +58,8 @@ CORPORA = (
 #: lifted `nvs14` takes 23 against 3, same certified optima. Unpinning any one of the
 #: pump, the sub-MIP cutoff/effort, node basis, bound conflicts, root gap exit or the
 #: backtracking dive leaves both counts as they are (nvs14 25 without bound conflicts).
+#: With #2448's defaults (dive reliability reset and backtracking dive OFF again, #2454):
+#: nvs02 2 vs 3, nvs14 39 vs 3.
 LIFT_DECLINED = {"nvs14": 3}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the

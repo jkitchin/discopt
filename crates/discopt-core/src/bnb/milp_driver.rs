@@ -4221,8 +4221,16 @@ fn fix_and_complete(
 /// 0 dual losses, no incumbent lost, nodes identical on 48 of 51 rows certified in both
 /// arms (bell5 2,406 -> 6,123, issue-2446 17 -> 6, issue-2173 73 -> 79); the 86-instance
 /// MINLP corpus certified 81 = 81, 0 problems. On portfol_roundlot's OA masters the retry
-/// closes at 1 node where the legacy dive took up to 161,726. `=0` opts out; garbage is
-/// refused.
+/// closes at 1 node where the legacy dive took up to 161,726.
+///
+/// Default OFF again since #2448 (2026-12-07): measured harmful on the stack that PR
+/// adds (HiGHS restarts, the sub-MIP cutoff and effort charge, the presolve rules).
+/// MIPLIB-38 on the Rust engine (3 rounds, 20 s), merged head with
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=0`: this flag ON costs neos-2624317-amur its
+/// certificate (5,029 -> 7,579 nodes) and 22433 3.5 -> 6.2 s on identical nodes; both
+/// flags OFF certify 110/114 against 96/114 with both ON, node counts identical to the
+/// pre-merge head. Follow-up: #2454 (root-cause the interaction, then re-graduate).
+/// `=1` opts in; garbage is refused.
 fn dive_backtrack_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_BACKTRACK.with(|f| f.get()) {
@@ -4230,7 +4238,7 @@ fn dive_backtrack_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_DIVE_BACKTRACK") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => parse_switch("DISCOPT_MILP_DIVE_BACKTRACK", &v),
     })
 }

@@ -2450,7 +2450,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     }
 }
 
-/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445, default ON; `=0` opts out): clear the
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445; default OFF since #2448, `=1` opts in): clear the
 /// strong-branching "reliable at node" marks when a dive starts, as HiGHS does
 /// (`reliableatnode.clear()` in `HighsSearch::dive`, 1.15.1 and 1.16). The port never
 /// cleared them, so a column strong-branched once was treated as reliable for the rest
@@ -2458,16 +2458,24 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
 /// probes in 1,867 nodes, against HiGHS's 6,684 strong-branching LP iterations in 130
 /// nodes. The opt-out is the legacy path, kept so the fix can be A/B'd
 /// (`docs/dev/performance-plan.md` §133). Read per call, refusing garbage.
+///
+/// Graduated default ON by #2445 (neutral on main's stack); default OFF again since
+/// #2448, measured harmful on the stack that PR adds. MIPLIB-38 on the Rust engine (3
+/// rounds, 20 s): with it ON, mik-250-20-75-5, neos-911970 and gsvm2rl3 end
+/// feasible-only at 20 s, all three certified with it OFF at the pre-merge node counts
+/// (4,416 / 3,613 / 2,050); with `DISCOPT_MILP_DIVE_BACKTRACK` also OFF the panel
+/// certifies 110/114 against 96/114 with both ON. Follow-up: #2454 (root-cause the
+/// interaction, then re-graduate).
 fn dive_reliability_reset() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_RELIABILITY_RESET.with(|f| f.get()) {
         return v;
     }
     match std::env::var("DISCOPT_HIGHS_DIVE_RELIABILITY_RESET") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
             other => panic!(
                 "DISCOPT_HIGHS_DIVE_RELIABILITY_RESET={other:?} is not recognized (expected 1 or 0)"
             ),

@@ -117,7 +117,11 @@ _BUDGET = 6
 # 2026-12-07): with the pump on, no budget 1-13 hands the gate a rejected point (the
 # pump's incumbents change the masters' points); `=0` reproduces 6, 7 and 13 exactly
 # (row 5 violated by 1.47e-6 at 6 and 7). The control pins it off too.
-_CONTROL_BUDGETS = (6, 7)
+#
+# Re-measured when #2448 set `DISCOPT_MILP_DIVE_BACKTRACK` back to default OFF (#2454):
+# the control (legacy dive, pump off) rejects budgets 4, 5 and 7 again, as main measured
+# for the legacy dive (row 6 violated by 1.95e-6 at 4 and 5, row 5 by 1.09e-6 at 7).
+_CONTROL_BUDGETS = (5, 7)
 _TL = 300.0  # deliberately non-binding; see above
 
 
