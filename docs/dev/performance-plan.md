@@ -18947,3 +18947,76 @@ Remaining differences from HiGHS's RENS, not needed here: below a fixing rate of
 HiGHS runs a depth-first search of 10 backtracks (`solveDepthFirst`) where ours returns,
 and HiGHS also stops its retries on the heuristic LP-iteration budget, which ours bounds by
 the dive deadline and each sub-MIP's budget.
+
+## 135. #2237: the #2059 SOC block on the in-house master is harmful; the route moves ball models to HiGHS (2026-12-07)
+
+**Question.** Since #2196 the route's default OA master is the in-house lazy master
+(highs-parity D3), and the #2059 Ben-Tal--Nemirovski block is built on the HiGHS master
+only, so the default route never built it: `portfol_classical050_1` fell back to NLP-BB.
+#2237 measured a HiGHS default and kept D3 (bar 2 failed on syn/rsyn). What remained was
+the port: the block on the in-house master.
+
+**Entry experiment (passed).** The block on the in-house master behind
+`DISCOPT_OA_SOC_OUTER_INHOUSE`, `portfol_classical050_1`, TL=400, default route: ON
+certified on the route in 113.0 s (`oa/soc_outer_rows` 1, 94 points accepted); OFF did
+not certify in 320 s, fell back, and ended uncertified at 400 s (bound -0.09562).
+
+**Panel (passed bar 1).** The 102 routed instances (`issue2013_route_census.py`), 30 s,
+2 workers, interleaved, every incumbent verified, marker asserted: 612 checks, 0
+problems, built on 6, certified unchanged, total wall 377.5 -> 381.1 s. (Ten solves
+crashed on the marker assertion while the old `oa.py` was swapped in for a fail-before
+test; the guard caught it, and those 21 instances were re-run on a quiet machine.)
+
+**Portfol family at TL=120 (failed bar 2).** Two repetitions, arms interleaved,
+incumbents verified: classical050_1 fell back in both arms (ON bound -0.09507 against
+-0.09625); robust050_34 4.3 -> 14.3 s; robust100_09 lost its incumbent.
+
+**Diagnosis on robust050_34.** The master tree grows from 32 to 953 nodes. Root bounds
+agree (-0.072147 vs -0.072146; the optimum is -0.0720755). The difference is primal:
+OFF's tree reaches an integer point at 0.35 s, its veto and fixed NLP give the optimum
+at once, and three cheap restarts follow; ON's first non-trivial integer point comes at
+5.3 s after about 940 nodes. The tighter ball leaves the binaries fractional.
+
+- *Falsified:* "dropping the #2021 split-row epigraph on covered rows costs the nodes".
+  Keeping both blocks: 458 nodes in 120 s, uncertified.
+- *Falsified:* "the 0.3 x gap_tolerance tree split costs the nodes". Without it: 953
+  nodes, unchanged.
+- *Confirmed, partial:* the in-house restarts (#2223, cap 3) discard deep trees. A veto
+  is rare and late with the block, and the restart rebuilds from the root:
+  classical050_1's bound fell from -0.09678 at 737 nodes back to -0.09740. Restarts
+  off: classical050_1 115 -> 86 s (83 s at TL=120, certified on the route),
+  robust050_34 14.3 -> 11.9 s.
+- *Falsified at entry:* "#2432's no-incumbent primal phase would rescue robust100_09
+  if it fired earlier". Its tree holds a trivial value-0 incumbent from the start, so
+  the phase never arms; a node trigger of 200 changed nothing. On this instance the
+  route found 0-2 integer points in 1,413 nodes against 92 with the flag OFF, and the
+  result varied between runs.
+
+**Outcome for the port.** With restarts off, at TL=120, 2 reps: classical050_1
+certified 84.2 / 82.6 s, robust050_34 11.7 / 12.0 s against 4.3 / 4.4 s, robust100_09
+still without a route incumbent. Harmful on two of three, so
+`DISCOPT_OA_SOC_OUTER_INHOUSE` is **retired** with its gate (CLAUDE.md section 5). What
+it needs before a retry is primal: the batched lazy master runs no primal heuristics
+when a lazy hook is installed (#2432, #2445), which is #2441's subject.
+
+**What shipped instead: the master follows the structure.** The HiGHS master with the
+block, one run each at TL=120: classical050_1 certified 53.2 s, robust050_34 8.0 s,
+robust100_09 optimum found, uncertified. `DISCOPT_CONVEX_ROUTE_SOC_HIGHS`: when the
+route picked the master itself and `highspy` imports, `solve_lp_nlp_bb` moves it to
+HiGHS exactly when the block is built for the model.
+
+- 102 routed, 30 s, same protocol: 612 checks, 0 problems; switched on the same 6;
+  certified unchanged; total wall 392.4 -> 386.2 s. Of the 96 not switched, 91 are
+  identical in status, nodes and bound; the other 5 are wall-clock-bound rows that also
+  differ between two identical arms in the earlier panels. `p_ball_10b_5p_4d_m` alone,
+  2 runs per arm: the same bound (65.753) in all four; the detection took 0.5 ms.
+- Portfol at TL=120, 2 reps interleaved: classical050_1 OFF uncertified (fallback) ->
+  ON **certified on the route, 52.7 / 52.5 s**; robust050_34 4.2 / 4.5 -> 8.3 / 8.2 s;
+  robust100_09 uncertified in both with the optimum found (bound 2e-5 looser). Net:
+  +1 certificate, 244 -> 181 s.
+- The 47 routed syn/rsyn instances (#2237's population): `norm_ball_rows` ran on all 47
+  and found no ball, so the master never switches and D3's evidence is untouched.
+
+Graduated default ON (bar 1 clean; bar 2: +1 certificate, lower total wall, one
+instance 1.9x slower, no regression elsewhere). `test_2059_soc_outer`'s portfol test now
+runs the default route.
