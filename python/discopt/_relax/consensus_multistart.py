@@ -16,7 +16,7 @@ The heuristic, as SCIP runs it with its default parameters:
    (minimisation-sense) objective ``f*``, a point is kept only when its objective is
    at most ``0.95 f*``; up to ``3 nrndpoints`` draws are made.
 2. **Improve** each point with the constraint consensus method of
-   :cite:t:`chinneck-constraint-2004`. Every violated row ``g_i`` proposes the
+   Chinneck (2004). Every violated row ``g_i`` proposes the
    Newton step onto its own linearisation,
    ``d_i = -v_i / ||grad g_i||^2 * grad g_i`` (``v_i`` the signed violation), and the
    point moves by the sum of the proposals divided by the number of violated rows,
@@ -33,7 +33,7 @@ The heuristic, as SCIP runs it with its default parameters:
    unassigned point opens a cluster that takes every later unassigned point within
    relative distance ``maxreldist`` (0.15; the mean over columns of
    ``|x_j - y_j| / max(1, ub_j - lb_j)``, infinite bounds replaced as in step 1), at
-   most ``maxncluster`` (3) clusters. :cite:t:`smith-concentration-2013` motivate
+   most ``maxncluster`` (3) clusters. Smith, Chinneck and Aitken (2013) motivate
    the clusters: points that the consensus concentrates near one feasible region
    share a start.
 4. **Sub-NLP per cluster.** Each cluster's mean, integers rounded to the nearest
