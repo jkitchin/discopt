@@ -259,16 +259,21 @@ pub(super) fn restart_enabled() -> bool {
 /// a future cutoff would imply; each better incumbent then applies the ones its cutoff
 /// reaches to the global domain: at the root rounds, at the search start (an
 /// incumbent from a root heuristic after the last round) and on every improving
-/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing. **Default ON**
-/// since its §5 panel (2026-12-07; cert-clean, neutral, a faithful port of a component
-/// HiGHS runs by default; audit row in `docs/dev/flag-retirement-audit.md`); `=0` opts
-/// out. Garbage refused. Read on every call.
+/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing. **Default OFF, a
+/// documented opt-in** (`=1`). Cert-clean on every panel, but on the stack merged with
+/// PR #2448's `d7ada47c2` it loses mik-250-20-75-5's certificate at 20 s in every rep
+/// (the root applies 104 stored bounds against a root incumbent, the restarts take
+/// another path: 15.2 -> 25.2 s, same optimum); it was neutral on the stack before.
+/// What would change it: a MIPLIB-38 + corpus panel with no certification lost, on a
+/// stack with more of HiGHS's root machinery (`DISCOPT_HIGHS_ROOT_RC_CUTOFF` is its
+/// partner). Audit row in `docs/dev/flag-retirement-audit.md`. Garbage refused. Read on
+/// every call.
 pub(super) fn lurking_redcost_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_LURKING_REDCOST") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
             other => panic!("DISCOPT_HIGHS_LURKING_REDCOST={other:?} is not recognized"),
         },
     }
