@@ -6731,6 +6731,12 @@ fn solve_presolved(
     Some(res)
 }
 
+/// Whether a [`search_with_restarts`] restart encloses the current search: its
+/// restart count and carried iteration totals are then the solve's (#2454).
+pub(super) fn in_restarted_search() -> bool {
+    RESTART_NEST.with(|d| d.get()) > 0
+}
+
 thread_local! {
     /// How many [`search_with_restarts`] calls enclose this one (0: the outermost, which
     /// starts the solve's restart count).
