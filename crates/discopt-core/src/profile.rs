@@ -249,6 +249,8 @@ counters!(
     DiveCapped,
     // Strong branching stopped probing because the solve's deadline had passed.
     StrongBranchDeadlineStop,
+    // #2225: root strong branching skipped because the HiGHS search takes over.
+    HighsRouteRootSbSkipped,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.
     RootCmirGmiHandover,
     // Gap plan P3 option A (`DISCOPT_MILP_ROOT_CMIR=highs`): a root round's reduced-cost

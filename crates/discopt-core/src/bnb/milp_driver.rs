@@ -10161,6 +10161,22 @@ fn solve_milp_node_search(
             crate::bnb::branching::BranchRule::Strong => true,
             _ => false,
         };
+        // #2225: a root batch the HiGHS search is about to take over discards its
+        // strong-branching hint and pseudocost samples (the search branches by its own
+        // budgeted rule), so probing it is dead work. Measured on a MIPcc27
+        // `neos-5115982-kedron` IIS probe (4410 x 4251, zero objective): 88.8 s of a
+        // 95.7 s solve in this one root call, 12 probe LPs of up to 13,268 iterations;
+        // HiGHS decides the probe in 0.15 s.
+        let sb_active = if sb_active
+            && highs_route
+            && batch.node_ids.len() == 1
+            && skip_root_sb_on_highs_route()
+        {
+            crate::profile::incr(crate::profile::Ctr::HighsRouteRootSbSkipped);
+            false
+        } else {
+            sb_active
+        };
         let mut results = Vec::with_capacity(batch.node_ids.len());
         let mut point_values: Vec<f64> = Vec::with_capacity(batch.node_ids.len());
         let mut pending_cuts: Vec<GomoryCut> = Vec::new();
@@ -13445,6 +13461,27 @@ fn strong_branch(
         }
     }
     (best, pivots, obs, n_probes)
+}
+
+/// `DISCOPT_HIGHS_ROUTE_ROOT_SB` (#2225; default `0`, skip): whether the root batch
+/// that the HiGHS search takes over still runs the batched search's strong branching.
+/// Its output (branch hint, pseudocost samples) is used only when that search declines
+/// (an unbounded LP), and its pivots are not counted in the iterations the search
+/// starts from, so skipping it changes no bound and no search decision on the route;
+/// it changes wall time and the LU/exact work an enclosing sub-MIP's work budget sees.
+/// `=1` restores the probing, for an A/B.
+fn skip_root_sb_on_highs_route() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| match std::env::var("DISCOPT_HIGHS_ROUTE_ROOT_SB") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "0" | "false" | "off" => true,
+            "1" | "true" | "on" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_ROUTE_ROOT_SB={other:?} is not recognized (expected 0/off or 1/on)"
+            ),
+        },
+    })
 }
 
 /// Opt-out (`DISCOPT_MILP_RC_FIX_REFACTOR=1`) that forces reduced-cost fixing to
