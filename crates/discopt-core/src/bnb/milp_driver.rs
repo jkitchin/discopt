@@ -22623,25 +22623,38 @@ mod root_cut_budget_tests {
             let mut o = base();
             o.objective_cutoff = cutoff;
             let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
-            let k = crate::profile::counter_snapshot()
-                .into_iter()
-                .find(|(name, _)| *name == "RootRcFixedByCutoff")
-                .map(|(_, v)| v)
-                .expect("counter RootRcFixedByCutoff");
-            (r, k)
+            // The root fixes against the cutoff directly (`reduced_cost_fix`) or, with
+            // `DISCOPT_HIGHS_LURKING_REDCOST` (default ON), through the lurking store,
+            // which applies the same bounds first.
+            let snap = crate::profile::counter_snapshot();
+            let get = |c: &str| {
+                snap.iter()
+                    .find(|(name, _)| *name == c)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("counter {c}"))
+            };
+            (
+                r,
+                get("RootRcFixedByCutoff"),
+                get("HighsLurkingAppliedRoot"),
+            )
         };
         // The profits are integers: a cutoff half a unit above the optimum keeps it.
-        let (r, k) = fixed(Some(opt + 0.5));
+        let (r, k_rc, k_lurk) = fixed(Some(opt + 0.5));
         assert_eq!(r.status, MilpStatus::Optimal);
         assert!(
             (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
             "the cutoff's fixings lost the optimum: {} vs {opt}",
             r.obj
         );
-        assert!(k > 0, "the root fixed no column against the carried cutoff");
-        // Without a cutoff the counter stays at zero: it counts the top-level root's
-        // fixings against the cutoff only (a sub-MIP's own cutoff is not counted).
-        let (_, k0) = fixed(None);
+        assert!(
+            k_rc + k_lurk > 0,
+            "the root fixed no column against the carried cutoff"
+        );
+        // Without a cutoff the direct counter stays at zero: it counts the top-level
+        // root's fixings against the cutoff only (a sub-MIP's own cutoff is not
+        // counted). The lurking store may still apply bounds for a root incumbent.
+        let (_, k0, _) = fixed(None);
         assert_eq!(k0, 0);
         crate::profile::set_enabled(false);
     }
