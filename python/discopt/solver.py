@@ -3213,6 +3213,49 @@ def _native_kernel_seed_candidates(
                 if origin is not None:
                     origin.pop()
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 3 (``heuristics={"nonconvex_pump": ...}``, default OFF until its
+        # §5 panel): the nonconvex feasibility pump of D'Ambrosio et al. (2010) from
+        # the relaxation point, alternating a MILP projection on the McCormick
+        # relaxation with an NLP projection on the model's rows. The ``@attributed``
+        # decorator on ``nonconvex_pump_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nonconvex_pump"):
+            from discopt._relax.nonconvex_pump import nonconvex_pump_candidates
+
+            _fp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _fp_nlp = _kernel_nlp_options(nlp_options, {}, _fp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _fp = nonconvex_pump_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_fp_budget,
+                    deadline=deadline,
+                    nlp_options=_fp_nlp,
+                )
+            else:
+                _fp = nonconvex_pump_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_fp_budget,
+                    deadline=deadline,
+                    nlp_options=_fp_nlp,
+                )
+            for _pt in _fp:
+                _seed_yielded += 1
+                if origin is not None:
+                    origin.append("nonconvex_pump")
+                yield np.asarray(_pt, dtype=np.float64)
+                if origin is not None:
+                    origin.pop()
+
     try:
         from discopt._relax.primal_heuristics import subnlp
 
@@ -5292,7 +5335,7 @@ def _root_pump_skip_enabled() -> bool:
     ``docs/dev/flag-retirement-audit.md``.
 
     At the end of the root batch two pumps run back to back: the LP-vertex pump
-    (``feasibility_pump`` from the root relaxation point) and the NLP-relaxation
+    (``round_and_fix`` from the root relaxation point) and the NLP-relaxation
     pump (one root NLP multistart to seed a second pump). Both are primal only:
     they inject a point only when it strictly improves the incumbent. When an
     incumbent already exists, ON skips both, so the time goes to the root
@@ -25960,10 +26003,10 @@ def solve_model(
                     logger.info("Feasibility pump (root): runs, %s", _fp_why)
             if best_root_idx is not None and not _fp_skip and _root_heur_nlp_entry_ok(evaluator):
                 try:
-                    from discopt._relax.primal_heuristics import feasibility_pump
+                    from discopt._relax.primal_heuristics import round_and_fix
 
                     _t_fp = time.perf_counter()
-                    fp_sol = feasibility_pump(
+                    fp_sol = round_and_fix(
                         model,
                         result_sols[best_root_idx],
                         max_rounds=5,
@@ -25978,7 +26021,7 @@ def solve_model(
                             evaluator, fp_sol, cl_list, cu_list
                         )
                         if np.isfinite(fp_obj) and fp_obj < _SENTINEL_THRESHOLD and fp_feas:
-                            _inject_incumbent(fp_sol, fp_obj, source="feasibility_pump")
+                            _inject_incumbent(fp_sol, fp_obj, source="round_and_fix")
                             logger.info("Feasibility pump found incumbent: obj=%.6g", fp_obj)
                 except OpenMPRuntimeConflictError:
                     # #2205: an NLP backend that cannot load here refuses the solve; it is
@@ -26018,7 +26061,7 @@ def solve_model(
                     # ``UnboundLocalError`` from the cleanup path.
                     _t_relax = time.perf_counter()
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
+                        from discopt._relax.primal_heuristics import round_and_fix
 
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
@@ -26053,7 +26096,7 @@ def solve_model(
                             and _root_relax.status
                             in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
                         ):
-                            fp_sol2 = feasibility_pump(
+                            fp_sol2 = round_and_fix(
                                 model,
                                 np.asarray(_root_relax.x, dtype=float),
                                 max_rounds=5,
@@ -26071,7 +26114,7 @@ def solve_model(
                                     and fp_obj2 < _SENTINEL_THRESHOLD
                                     and fp_feas2
                                 ):
-                                    _inject_incumbent(fp_sol2, fp_obj2, source="feasibility_pump")
+                                    _inject_incumbent(fp_sol2, fp_obj2, source="round_and_fix")
                                     logger.info(
                                         "NLP-relaxation feasibility pump found incumbent: obj=%.6g",
                                         fp_obj2,
@@ -34109,9 +34152,9 @@ def _solve_nlp_bb(
                 # --- Feasibility pump (fallback when RENS does not apply) ---
                 if not _root_incumbent:
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
+                        from discopt._relax.primal_heuristics import round_and_fix
 
-                        fp_sol = feasibility_pump(
+                        fp_sol = round_and_fix(
                             model,
                             result_sols[best_root_idx],
                             max_rounds=5,

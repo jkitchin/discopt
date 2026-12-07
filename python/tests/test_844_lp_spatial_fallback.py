@@ -2,7 +2,7 @@
 
 A class of pure-integer MINLPs returns NO incumbent from the default NLP-per-node
 path while the LP-per-node engine finds one. #826 concluded "no tractable general
-primal cracks this family" after testing the NLP-based `feasibility_pump`, `rens`
+primal cracks this family" after testing the NLP-based `round_and_fix`, `rens`
 and `diving`; the LP-based variants inside `lp_spatial_bb` were never tried because
 they sat behind an opt-in flag.
 

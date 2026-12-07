@@ -12,7 +12,7 @@ continuous columns completed by a sub-NLP (:func:`~discopt._relax.primal_heurist
 
 Measured on #2436's 16 ``crudeoil_*`` / ``nuclear14*`` / ``waterno2_*`` /
 ``chp_shorttermplan*`` instances, run alone with 30 s: this pump finds a verified
-point on 9, :func:`~discopt._relax.primal_heuristics.feasibility_pump` (round, perturb
+point on 9, :func:`~discopt._relax.primal_heuristics.round_and_fix` (round, perturb
 at random, fix and solve, with no projection) on 2, and an NLP-projection pump on 3:
 on the six ``crudeoil_lee*`` one NLP relaxation solve alone takes over 10 s, while one
 projection LP here takes ~20 ms. ``docs/dev/performance-plan.md`` section 125.

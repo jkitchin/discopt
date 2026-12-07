@@ -48,7 +48,7 @@ def _small_gdp():
 # test_2182_gdp_config_root_ski for their measured cost), each returning its own
 # "found nothing".
 _UNTESTED_FINDERS = {
-    "feasibility_pump": None,
+    "round_and_fix": None,
     "integer_local_search": None,
     "enumerate_binary_seeds_subnlp": [],
 }

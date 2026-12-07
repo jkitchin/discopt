@@ -19,7 +19,7 @@ from discopt._relax.primal_heuristics import (  # noqa: E402
     _get_integer_mask,
     _is_integer_feasible,
     enumerate_binary_seeds_subnlp,
-    feasibility_pump,
+    round_and_fix,
 )
 from discopt.modeling.core import Model  # noqa: E402
 from discopt.modeling.examples import example_simple_minlp  # noqa: E402
@@ -204,7 +204,7 @@ class TestFeasibilityPump:
         """For continuous-only models, feasibility pump returns input."""
         m = _make_quadratic_nlp()
         x_nlp = np.array([3.0, 1.0])
-        result = feasibility_pump(m, x_nlp)
+        result = round_and_fix(m, x_nlp)
 
         assert result is not None
         assert np.allclose(result, x_nlp)
@@ -214,7 +214,7 @@ class TestFeasibilityPump:
         m = _make_simple_minlp()
         # NLP relaxation solution with fractional z
         x_nlp = np.array([0.5, 0.3])
-        result = feasibility_pump(m, x_nlp, max_rounds=5)
+        result = round_and_fix(m, x_nlp, max_rounds=5)
 
         # May or may not find a solution, but should not crash
         if result is not None:
@@ -225,7 +225,7 @@ class TestFeasibilityPump:
         """If input is already integer-feasible, pump still returns solution."""
         m = _make_simple_minlp()
         x_nlp = np.array([2.0, 1.0])  # z=1 is integer
-        result = feasibility_pump(m, x_nlp, max_rounds=3)
+        result = round_and_fix(m, x_nlp, max_rounds=3)
 
         # Should find a feasible solution since we start at an integer point
         if result is not None:

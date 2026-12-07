@@ -72,7 +72,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "rins",
     "rens",
     "local_branching",
-    "feasibility_pump",
+    "round_and_fix",
     "integer_local_search",
     "continuous_multistart",
     "enumerate_binary_seeds",
@@ -85,6 +85,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "lp_feasibility_pump",
     "linear_shift_repair",
     "undercover",
+    "nonconvex_pump",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -92,8 +93,40 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2) graduated on their panels, so the set is empty.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
+#: ``undercover`` (item 2) graduated on their panels; ``nonconvex_pump`` (item 3)
+#: awaits its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nonconvex_pump"})
+
+#: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
+#: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
+#: item 3: it rounds and fixes, and the name now belongs to the projection pumps
+#: (``lp_feasibility_pump``, ``nonconvex_pump``).
+DEPRECATED_HEURISTIC_KEYS: dict[str, str] = {"feasibility_pump": "round_and_fix"}
+
+
+def canonical_heuristic_key(name: str) -> str:
+    """``name``, or its current key (with a ``DeprecationWarning``) when it is an old one."""
+    new = DEPRECATED_HEURISTIC_KEYS.get(name)
+    if new is None:
+        return name
+    import warnings
+
+    warnings.warn(
+        f"heuristic key {name!r} is deprecated; use {new!r}",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return new
+
+
+def _env_heur_renamed(name: str, old: str) -> str:
+    """``_env_heur(name)``, falling back (with a ``DeprecationWarning``) to ``old``."""
+    if os.environ.get(name) is None and os.environ.get(old) is not None:
+        import warnings
+
+        warnings.warn(f"{old} is deprecated; use {name}", DeprecationWarning, stacklevel=2)
+        return _env_heur(old)
+    return _env_heur(name)
 
 
 def _env_heur(name: str) -> str:
@@ -2602,10 +2635,14 @@ class SolverTuning:
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCAL_BRANCHING")
     )
     """Local-branching sub-MINLP around the incumbent: ``"auto"``, ``"on"`` or ``"off"``."""
-    heur_feasibility_pump: str = field(
-        default_factory=lambda: _env_heur("DISCOPT_HEUR_FEASIBILITY_PUMP")
+    heur_round_and_fix: str = field(
+        default_factory=lambda: _env_heur_renamed(
+            "DISCOPT_HEUR_ROUND_AND_FIX", "DISCOPT_HEUR_FEASIBILITY_PUMP"
+        )
     )
-    """Round-and-fix ``feasibility_pump`` (#2441 item 3): ``"auto"``, ``"on"`` or ``"off"``."""
+    """Round-and-fix (named ``feasibility_pump`` before #2441 item 3, which still reads
+    ``DISCOPT_HEUR_FEASIBILITY_PUMP`` with a ``DeprecationWarning``): ``"auto"``,
+    ``"on"`` or ``"off"``."""
     heur_integer_local_search: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_INTEGER_LOCAL_SEARCH")
     )
@@ -2658,6 +2695,12 @@ class SolverTuning:
     """Undercover (#2441 item 2): fix a smallest cover of the nonlinear variables and
     solve the sub-MIP on the Rust MILP engine. ``"auto"`` (ON since its §5 panel,
     ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
+    heur_nonconvex_pump: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_NONCONVEX_PUMP")
+    )
+    """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
+    ``"auto"`` (OFF until its panel, :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or
+    ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:
@@ -2711,6 +2754,7 @@ class SolverTuning:
         A name outside :data:`HEURISTIC_KEYS` (an attribution-only source such as
         ``"tree"`` or ``"warm_start"``) is ``"auto"``: it has no switch.
         """
+        name = DEPRECATED_HEURISTIC_KEYS.get(name, name)
         if name not in HEURISTIC_KEYS:
             return "auto"
         return str(getattr(self, f"heur_{name}"))
@@ -2718,6 +2762,7 @@ class SolverTuning:
     def heuristic_runs(self, name: str) -> bool:
         """Whether heuristic ``name`` runs inside a solve: ``"on"``, or ``"auto"`` for
         a heuristic not in :data:`DEFAULT_OFF_HEURISTICS` (#2441)."""
+        name = DEPRECATED_HEURISTIC_KEYS.get(name, name)
         mode = self.heuristic_mode(name)
         if mode == "auto":
             return name not in DEFAULT_OFF_HEURISTICS
@@ -2734,6 +2779,7 @@ class SolverTuning:
             raise TypeError(f"heuristics must be a dict, got {type(heuristics).__name__}")
         changes = {}
         for key, val in heuristics.items():
+            key = canonical_heuristic_key(key)
             if key not in HEURISTIC_KEYS:
                 raise ValueError(
                     f"unknown heuristic {key!r}; valid names: {', '.join(HEURISTIC_KEYS)}"

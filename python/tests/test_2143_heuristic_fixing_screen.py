@@ -4,7 +4,7 @@ already shown to give nothing.
 Measured on GDPlib ``syngas`` under hull: the root ``integer_local_search`` posed 7
 sub-NLPs on ONE integer fixing (3.5-4.2 s each), and inside the LOA route's
 native-kernel seed 25 of 25 ILS sub-NLPs posed the same start; every round of the
-root ``feasibility_pump`` was refuted by node FBBT before its NLP, and the pump still
+root ``round_and_fix`` was refuted by node FBBT before its NLP, and the pump still
 spent 28.7 s on capped NLPs and a repair.
 
 * ILS (:class:`_FixingMemo`): a fixing ``subnlp`` refused on a proof over the fixed
@@ -200,7 +200,7 @@ def test_memo_keys_a_fixing_as_subnlp_poses_it():
     assert (memo.skipped_refuted, memo.skipped_failed) == (1, 1)
 
 
-# ── A2: feasibility_pump screen ────────────────────────────────────────────
+# ── A2: round_and_fix screen ────────────────────────────────────────────
 
 
 def _count_repairs(monkeypatch) -> list[int]:
@@ -221,7 +221,7 @@ def test_pump_solves_nothing_on_refuted_rounds(monkeypatch):
     monkeypatch.setenv(_FLAG, "0")
     rep_off = _count_repairs(monkeypatch)
     off = _Spy()
-    assert PH.feasibility_pump(m, x, max_rounds=5, backend=off) is None
+    assert PH.round_and_fix(m, x, max_rounds=5, backend=off) is None
     # Legacy: the NLP runs every round, and the repair once.
     assert off.calls == 5 and rep_off[0] == 1
 
@@ -230,7 +230,7 @@ def test_pump_solves_nothing_on_refuted_rounds(monkeypatch):
     rep_on = _count_repairs(monkeypatch)
     on = _Spy()
     stats: dict = {}
-    assert PH.feasibility_pump(m, x, max_rounds=5, backend=on, stats=stats) is None
+    assert PH.round_and_fix(m, x, max_rounds=5, backend=on, stats=stats) is None
     assert on.calls == 0 and rep_on[0] == 0
     assert stats == {"screened": 5}
 
@@ -247,7 +247,7 @@ def test_pump_screen_refuses_an_integer_row_before_the_nlp(monkeypatch):
     implied = _count_implied(monkeypatch)
     spy = _Spy()
     stats: dict = {}
-    PH.feasibility_pump(m, np.array([2.0, 0.9, 0.8]), max_rounds=1, backend=spy, stats=stats)
+    PH.round_and_fix(m, np.array([2.0, 0.9, 0.8]), max_rounds=1, backend=spy, stats=stats)
     assert spy.calls == 0 and implied[0] == 0 and stats == {"screened": 1}
 
 
@@ -255,6 +255,6 @@ def test_pump_still_returns_a_point_on_a_consistent_fixing(monkeypatch):
     m = _feasible_model()
     monkeypatch.setenv(_FLAG, "1")
     stats: dict = {}
-    x = PH.feasibility_pump(m, np.array([2.0, 0.2]), max_rounds=5, stats=stats)
+    x = PH.round_and_fix(m, np.array([2.0, 0.2]), max_rounds=5, stats=stats)
     assert x is not None and x[1] == 0.0
     assert stats == {"posed": 1}

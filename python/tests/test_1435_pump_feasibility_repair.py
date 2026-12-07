@@ -162,7 +162,7 @@ def test_repair_is_attempted_at_most_once_per_pump(monkeypatch):
     monkeypatch.setattr(PH, "_repair_to_feasible", counting)
     evaluator = _make_evaluator(m)
     rounds = 5
-    out = PH.feasibility_pump(m, np.array([0.0, 0.0]), max_rounds=rounds, evaluator=evaluator)
+    out = PH.round_and_fix(m, np.array([0.0, 0.0]), max_rounds=rounds, evaluator=evaluator)
 
     assert out is None, "premise: this model has no feasible point to find"
     assert rounds > 1, "premise: the pump ran more rounds than the cap allows repairs"

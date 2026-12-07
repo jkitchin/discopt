@@ -5,7 +5,7 @@ THE DEFECT. ``bchoco07``, ``bchoco08`` and ``heatexch_gen3`` overran a 20 s
 all three flags ON and all three OFF, within ~0.5 s of each other. That makes it
 a defect of the DEFAULT configuration rather than a flag effect. A post-deadline
 stack sampler attributed 100 % of its 73 post-deadline samples to a single
-``nlp_pounce.solve_nlp`` call: 91.8 % reached from ``feasibility_pump``, 8.2 %
+``nlp_pounce.solve_nlp`` call: 91.8 % reached from ``round_and_fix``, 8.2 %
 from ``integer_local_search``.
 
 THE CAUSE. Every deadline guard in ``primal_heuristics`` gated whether a solve
@@ -20,7 +20,7 @@ THE FIX, and what these tests pin:
     the remaining budget (``_deadline_wall_cap``);
   * a caller that passes NO deadline is bit-for-bit unchanged (no key added);
   * an explicit caller ``max_wall_time`` still wins;
-  * ``feasibility_pump`` ACCEPTS a TIME_LIMIT point — a cap whose own truncated
+  * ``round_and_fix`` ACCEPTS a TIME_LIMIT point — a cap whose own truncated
     points are discarded merely trades an overrun for a lost incumbent — but
     accepts it only through the SAME independent re-verification that already
     licenses ``subnlp``'s ITERATION_LIMIT, never by relaxing a feasibility check.
@@ -105,7 +105,7 @@ def test_expired_deadline_yields_a_positive_floor_not_zero_or_negative():
     assert ph._DEADLINE_NLP_FLOOR_S > 0.0
 
 
-# ── feasibility_pump ───────────────────────────────────────────────────────────
+# ── round_and_fix ───────────────────────────────────────────────────────────
 
 
 def test_pump_caps_each_solve_from_the_deadline():
@@ -114,7 +114,7 @@ def test_pump_caps_each_solve_from_the_deadline():
     ev = cached_evaluator(m)
     backend, captured = _recorder(status=SolveStatus.INFEASIBLE)
 
-    ph.feasibility_pump(
+    ph.round_and_fix(
         m,
         np.array([0.4, 0.6, 0.5, 1.0]),
         backend=backend,
@@ -133,7 +133,7 @@ def test_pump_without_a_deadline_is_unchanged():
     ev = cached_evaluator(m)
     backend, captured = _recorder(status=SolveStatus.INFEASIBLE)
 
-    ph.feasibility_pump(m, np.array([0.4, 0.6, 0.5, 1.0]), backend=backend, evaluator=ev)
+    ph.round_and_fix(m, np.array([0.4, 0.6, 0.5, 1.0]), backend=backend, evaluator=ev)
 
     assert captured, "pump never invoked the NLP backend (vacuous pass)"
     assert all("max_wall_time" not in o for o in captured)
@@ -144,7 +144,7 @@ def test_explicit_caller_wall_time_still_wins():
     ev = cached_evaluator(m)
     backend, captured = _recorder(status=SolveStatus.INFEASIBLE)
 
-    ph.feasibility_pump(
+    ph.round_and_fix(
         m,
         np.array([0.4, 0.6, 0.5, 1.0]),
         backend=backend,
@@ -170,7 +170,7 @@ def test_time_limited_but_feasible_point_is_accepted():
     feasible = np.array([1.0, 0.0, 0.0, 1.0])
     backend, captured = _recorder(status=SolveStatus.TIME_LIMIT, x_of=lambda _x: feasible.copy())
 
-    out = ph.feasibility_pump(
+    out = ph.round_and_fix(
         m,
         np.array([0.6, 0.4, 0.4, 1.0]),
         backend=backend,
@@ -204,7 +204,7 @@ def test_time_limited_but_INFEASIBLE_point_is_still_rejected(monkeypatch, repair
     infeasible = np.zeros(4)
     backend, captured = _recorder(status=SolveStatus.TIME_LIMIT, x_of=lambda _x: infeasible.copy())
 
-    out = ph.feasibility_pump(
+    out = ph.round_and_fix(
         m,
         np.array([0.6, 0.4, 0.4, 1.0]),
         backend=backend,

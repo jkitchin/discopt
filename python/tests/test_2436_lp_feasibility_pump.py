@@ -2,7 +2,7 @@
 native kernel's first seed source on a model with too many free integers to enumerate.
 
 Measured alone at 30 s on #2436's 16 crudeoil / nuclear14 / waterno2 / chp instances:
-9 verified points, against 2 for ``primal_heuristics.feasibility_pump`` (performance
+9 verified points, against 2 for ``primal_heuristics.round_and_fix`` (performance
 plan section 125).
 """
 
