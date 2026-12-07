@@ -5223,6 +5223,39 @@ pub(super) fn take_sub_node_charge_here() -> i64 {
     SUB_NODE_CHARGE.with(|v| v.borrow_mut().get_mut(d).map_or(0, std::mem::take))
 }
 
+/// `DISCOPT_HIGHS_ROOT_RC_CUTOFF`: root reduced-cost fixing is bounded by the caller's
+/// `objective_cutoff` as well as the incumbent, as HiGHS bounds it by `upper_limit`
+/// (`objective_bound` before any incumbent; kept by `performRestart`). Without it a
+/// restarted search (which holds only the earlier value as a cutoff) and a cutoff-given
+/// sub-MIP fix nothing at the root. Bound-changing. Default OFF: measured harmful on
+/// MIPLIB-38 before the rest of HiGHS's root reduced-cost machinery is ported
+/// (interleaved, 3 rounds, 20 s: neos-911970 certified 3/3 -> 0/3, incumbent 54.76 ->
+/// 55.6; neos17 914 -> 1339 nodes; mik-250-20-75-5 15.6 -> 19.4 s; five others
+/// identical). HiGHS applies the same fixing later through its stored root reduced
+/// costs (`propagateRootRedcost`, "lurking bounds"), which discopt lacks (#2452); this
+/// graduates with that port, on a panel. `=1` opts in. Garbage refused.
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`root_rc_cutoff_enabled`] (per thread, so parallel tests
+    /// do not see it).
+    static ROOT_RC_CUTOFF_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn root_rc_cutoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ROOT_RC_CUTOFF_TEST.with(|c| c.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_ROOT_RC_CUTOFF") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_ROOT_RC_CUTOFF={other:?} is not recognized"),
+        },
+    }
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`: a sub-MIP's node count includes its nested
 /// sub-MIPs' nodes, scaled by the share of columns they left free, as HiGHS's
 /// `solveSubMip` charges them (`num_nodes += max(1, adjustmentfactor * node_count_)`
@@ -8703,7 +8736,9 @@ fn solve_milp_node_search(
                         .incumbent()
                         .filter(|(_, v)| v.is_finite() && *v < INFEAS_SENTINEL - 1.0)
                         .map(|(_, v)| v);
-                    let oc_lim = opts.objective_cutoff.filter(|v| v.is_finite());
+                    let oc_lim = opts
+                        .objective_cutoff
+                        .filter(|v| v.is_finite() && root_rc_cutoff_enabled());
                     let by_cutoff = oc_lim.is_some_and(|c| inc_lim.is_none_or(|v| c < v));
                     let lim = match (inc_lim, oc_lim) {
                         (Some(v), Some(c)) => Some(v.min(c)),
@@ -22493,6 +22528,15 @@ mod root_cut_budget_tests {
             (r, k)
         };
         // The profits are integers: a cutoff half a unit above the optimum keeps it.
+        // Default OFF (`DISCOPT_HIGHS_ROOT_RC_CUTOFF`): the cutoff fixes nothing.
+        super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(Some(false)));
+        let (r_off, k_off) = fixed(Some(opt + 0.5));
+        assert_eq!(r_off.status, MilpStatus::Optimal);
+        assert_eq!(
+            k_off, 0,
+            "the flag is off but the root fixed against the cutoff"
+        );
+        super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(Some(true)));
         let (r, k) = fixed(Some(opt + 0.5));
         assert_eq!(r.status, MilpStatus::Optimal);
         assert!(
@@ -22505,6 +22549,7 @@ mod root_cut_budget_tests {
         // fixings against the cutoff only (a sub-MIP's own cutoff is not counted).
         let (_, k0) = fixed(None);
         assert_eq!(k0, 0);
+        super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
     }
 
