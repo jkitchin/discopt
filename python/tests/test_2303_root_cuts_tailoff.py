@@ -17,7 +17,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._relax import cmir_cuts, cover_cuts
-from discopt._relax.nlp_evaluator import NLPEvaluator
+from discopt._tape_nlp_evaluator import cached_tape_evaluator
 from discopt.solvers import _root_cuts as RC
 
 MAX_ROUNDS = 60
@@ -62,7 +62,7 @@ def _run_scripted(monkeypatch, flag: str | None):
     lb, ub = np.zeros(2), np.full(2, 10.0)
     is_int = np.ones(2, bool)
     res = RC.generate_root_cuts(
-        m, NLPEvaluator(m), lb, ub, is_int, np.zeros(2, bool), time_budget_s=1e6,
+        m, cached_tape_evaluator(m), lb, ub, is_int, np.zeros(2, bool), time_budget_s=1e6,
         max_rounds=MAX_ROUNDS,
     )  # fmt: skip
     return res
