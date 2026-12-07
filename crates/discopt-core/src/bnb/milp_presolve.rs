@@ -210,6 +210,9 @@ pub struct PresolveStats {
     pub enum_bounds: usize,
     /// Coefficients changed by `Work::strengthen_inequalities`.
     pub strengthened_coefs: usize,
+    /// Rows `Work::strengthen_inequalities` stopped on a degenerate cover: every cover
+    /// coefficient rounded to 0, HiGHS's `slackupper >= 0` assert (#2225).
+    pub strengthen_degenerate_covers: usize,
     /// Zero-cost singleton columns projected out of their ranged row.
     pub zero_cost_singletons: usize,
     /// Probing calls (more than one with `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`).
@@ -4882,6 +4885,11 @@ impl Work {
         let size_limit = 1000usize.max(alive_cols / 20);
         let mut changed = false;
         for row in 0..self.rows.len() {
+            // HiGHS checks its time limit every `check_time_frequency` rows; a row
+            // left unvisited is only a row not strengthened.
+            if row % 64 == 0 && self.out_of_time() {
+                break;
+            }
             if !self.row_alive[row] || self.rows[row].0.len() <= 1 {
                 continue;
             }
@@ -4995,6 +5003,18 @@ impl Work {
                         .to_f64();
                     slackupper += upper[c] * coefs[k];
                     step = cmin(step, reducedcost[c] / coefs[k]);
+                }
+                // HiGHS asserts `slackupper >= 0` here. It fails when `lambda` is below
+                // `al * SMALL_MATRIX_VALUE`, so every cover coefficient rounds to 0
+                // (#2225, MIPcc27 neos-5115982-kedron: `x - 8e6 y >= -7999999.037`,
+                // `x` in [0, 0.9625], gives lambda 5e-4). Past it, `small` turns
+                // negative, `maxviolation` reaches 0 and `step` with it, and the loop
+                // never exits (HiGHS's release build has the same loop). The cover is
+                // degenerate: stop on this row before any state changes, as the
+                // `cover.is_empty()` exit above does. It can only strengthen less.
+                if slackupper < 0.0 {
+                    self.stats.strengthen_degenerate_covers += 1;
+                    break;
                 }
                 step = cmin(step, maxviolation / coverrhs);
                 maxviolation -= step * coverrhs;
@@ -9118,6 +9138,55 @@ mod tests {
     /// eliminated system says (the projection); the whole presolve with the rule on must
     /// keep the optimum (`exact_min_one_continuous`) and return a feasible postsolved
     /// point. `XSEED` reseeds.
+    /// #2225: a cover whose coefficients all round to 0 (`lambda < al *
+    /// SMALL_MATRIX_VALUE`, HiGHS's `slackupper >= 0` assert) stops the row instead of
+    /// spinning. The row is MIPcc27 neos-5115982-kedron's row 2334 as presolve held
+    /// it: `x - 8e6 y >= -7999999.037`, `x` in [0, 0.9625], `y` binary. Before the fix
+    /// `strengthen_inequalities` never returned on it.
+    #[test]
+    fn strengthen_inequalities_stops_on_a_degenerate_cover() {
+        let (lo, a, b) = (-7_999_999.037, 1.0, -8.0e6);
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![a, b])],
+            lo: vec![lo],
+            up: vec![INF],
+            c: vec![0.0; 2],
+            l: vec![0.0, 0.0],
+            u: vec![0.9625, 1.0],
+            is_int: vec![false, true],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut w = Work::new(&f, 1e-9);
+            w.strengthen_inequalities();
+            let _ = tx.send(w);
+        });
+        let w = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("strengthen_inequalities did not return on a degenerate cover");
+        assert_eq!(
+            w.stats.strengthen_degenerate_covers, 1,
+            "the guard did not fire"
+        );
+        // The row still accepts exactly the points the original does: y = 1 needs
+        // x >= 0.963 > 0.9625 (infeasible); y = 0 accepts every x in [0, 0.9625].
+        let (ri, rv) = &w.rows[0];
+        let mut checked = 0;
+        for y in [0.0, 1.0] {
+            for k in 0..=100 {
+                let x = 0.9625 * k as f64 / 100.0;
+                let pt = [x, y];
+                let orig = a * x + b * y >= lo - 1e-9;
+                let act: f64 = ri.iter().zip(rv).map(|(&j, c)| c * pt[j]).sum();
+                let new = act >= w.lo[0] - 1e-9 && act <= w.up[0] + 1e-9;
+                assert_eq!(orig, new, "point ({x}, {y})");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 202);
+    }
+
     #[test]
     fn fourier_motzkin_keeps_the_projection() {
         let mut r = Lcg(std::env::var("XSEED")
