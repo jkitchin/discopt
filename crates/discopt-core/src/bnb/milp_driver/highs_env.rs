@@ -4576,6 +4576,13 @@ pub(super) fn run<'a>(
         env.preinc_score = false;
         env.shadow = None;
         env.pc.set_feasibility_weight(HIGHS_FEASIBILITY_WEIGHT);
+    } else if env.preinc_score && ctx.opts.objective_cutoff.is_some_and(f64::is_finite) {
+        // ... and only with no primal bound at all. A restarted search starts with no
+        // point of its own (`best` is `None`) but with the earlier incumbent's value as
+        // its cutoff, so the cost term can prune: the flag's premise does not hold
+        // (#2457; before, the raised weight ran through every restarted search).
+        env.preinc_score = false;
+        env.pc.set_feasibility_weight(HIGHS_FEASIBILITY_WEIGHT);
     }
     if let Some(rc) = env.refp.as_mut() {
         let xb = rc.x.clone();

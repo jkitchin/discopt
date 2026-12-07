@@ -7841,9 +7841,13 @@ fn solve_milp_node_search(
     // Depth is tracked for the whole call, including every early return, by the
     // RAII guard. Only the OUTERMOST solve may reset the profile counters: a
     // nested driver call would otherwise wipe the parent's measurement mid-run
-    // (CLAUDE.md §6).
+    // (CLAUDE.md §6). A restarted search (`DISCOPT_HIGHS_RESTART`) re-enters here at
+    // depth 0 after the search it replaces has returned, so depth alone does not
+    // identify the outermost solve: before #2457 every restart reset the profile and
+    // the counters reported only the last restarted search (measured on `glass4`:
+    // `PreIncScoreBranchings` 540 in the second of three searches, 0 reported).
     let (_milp_depth_guard, milp_depth) = MilpDepthGuard::enter();
-    if milp_depth == 0 {
+    if milp_depth == 0 && !in_restarted_search() {
         crate::profile::begin_solve();
         // The search reads `DISCOPT_MILP_CLIQUE_DOMAIN` only when it starts, and a solve
         // that closes at the root (`DISCOPT_MILP_ROOT_GAP_EXIT`) or in presolve never
@@ -17682,6 +17686,189 @@ mod tests {
         );
     }
 
+    /// One problem of the #2224 random family (`it` even: Lights-Out parity rows; odd:
+    /// general integer rows), drawn from `seed`: the column matrix, rows, costs, bounds
+    /// (slacks appended), right-hand sides and the driver options.
+    #[allow(clippy::type_complexity)]
+    fn preinc_problem(
+        seed: &mut u64,
+        it: usize,
+    ) -> (
+        SparseCols,
+        usize,
+        usize,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        MilpOptions,
+    ) {
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((*seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
+        // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
+        // rounding rarely finds a point and the search branches before its first
+        // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
+        // an equality, one in three mixed-integer. `b` comes from an integer point
+        // `x0` of the box, so every problem is feasible.
+        let parity = it % 2 == 0;
+        let mixed = !parity && it % 3 == 2;
+        let (ns, m) = if parity {
+            let nx = rnd(14, 20) as usize;
+            let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
+            (nx + m, m)
+        } else {
+            (rnd(10, 20) as usize, rnd(4, 9) as usize)
+        };
+        let nx = if parity { ns - m } else { ns };
+        let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
+        let l = vec![0.0; ns];
+        let u: Vec<f64> = (0..ns)
+            .map(|j| match (parity, j < nx) {
+                (true, true) => 1.0,
+                (true, false) => nx as f64,
+                _ => rnd(1, 4) as f64,
+            })
+            .collect();
+        let c: Vec<f64> = (0..ns)
+            .map(|j| match (parity, j < nx) {
+                (true, true) => rnd(1, 5) as f64,
+                (true, false) => 0.0,
+                _ => rnd(-3, 9) as f64,
+            })
+            .collect();
+        let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
+        let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+        let mut b = Vec::new();
+        let mut eq = Vec::new();
+        for i in 0..m {
+            let mut ax0 = 0.0;
+            for (j, col) in cols.iter_mut().enumerate().take(nx) {
+                let v = if parity {
+                    i64::from(rnd(0, 2) == 0)
+                } else if rnd(0, 2) == 0 {
+                    rnd(-3, 5)
+                } else {
+                    0
+                };
+                if v != 0 {
+                    col.push((i, v as f64));
+                    ax0 += v as f64 * x0[j];
+                }
+            }
+            if parity {
+                cols[nx + i].push((i, -2.0));
+                b.push(ax0 % 2.0);
+                eq.push(true);
+            } else {
+                b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
+                eq.push(i % 2 == 0);
+            }
+        }
+        let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+        for (i, &is_eq) in eq.iter().enumerate() {
+            cols.push(vec![(i, 1.0)]);
+            cf.push(0.0);
+            lf.push(0.0);
+            uf.push(if is_eq { 0.0 } else { INF });
+        }
+        let n = cols.len();
+        let mut cp = vec![0usize];
+        let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+        for col in &cols {
+            for &(i, v) in col {
+                rix.push(i);
+                rvx.push(v);
+            }
+            cp.push(rix.len());
+        }
+        let csc = SparseCols::from_csc(cp, rix, rvx);
+        let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
+        let o = opts(ns, ints);
+        (csc, m, n, cf, lf, uf, b, o)
+    }
+
+    /// #2457: `DISCOPT_MILP_PREINC_SCORE` acts only with no primal bound at all. A search
+    /// with no point of its own but a finite `objective_cutoff` -- a restarted search
+    /// (`DISCOPT_HIGHS_RESTART`), whose cutoff is the earlier incumbent's value -- keeps
+    /// HiGHS's weights: no raised-weight branching, and bit-identical to the flag-off
+    /// solve. Before the fix the restarted searches of MIPLIB `glass4` branched 394
+    /// times with the raised weight (3,000 nodes, deterministic), and its bound moved.
+    /// Anti-vacuity: the same problems without the cutoff do branch with it.
+    #[test]
+    fn preinc_score_closes_under_an_objective_cutoff() {
+        use super::highs_env::{FORCE_PREINC_SCORE, PREINC_BRANCHINGS};
+        let (mut fired_without, mut checked) = (0usize, 0usize);
+        let mut seed = 2224u64;
+        for it in 0..120 {
+            let (csc, m, n, cf, lf, uf, b, o) = preinc_problem(&mut seed, it);
+            let solve = |on: bool, o: &MilpOptions| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
+                // The legacy dive leaves the search branching without an incumbent often
+                // enough to open the gate (see the test below).
+                FORCE_DIVE_BACKTRACK.with(|f| f.set(Some(false)));
+                PREINC_BRANCHINGS.with(|c| c.set(0));
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    o,
+                    None,
+                    None,
+                    None,
+                );
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                FORCE_PREINC_SCORE.with(|f| f.set(None));
+                FORCE_DIVE_BACKTRACK.with(|f| f.set(None));
+                (r, PREINC_BRANCHINGS.with(|c| c.get()))
+            };
+            let (base, pre) = solve(true, &o);
+            if base.status != MilpStatus::Optimal || pre == 0 {
+                continue;
+            }
+            fired_without += 1;
+            // A valid cutoff: the optimum stays inside it, as a restart's does.
+            let mut oc = o.clone();
+            oc.objective_cutoff = Some(base.obj + 1.0);
+            let (off, off_pre) = solve(false, &oc);
+            let (on, on_pre) = solve(true, &oc);
+            checked += 1;
+            assert_eq!(
+                off_pre, 0,
+                "problem {it}: flag off took a raised-weight branching"
+            );
+            assert_eq!(
+                on_pre, 0,
+                "problem {it}: raised weight under a finite cutoff"
+            );
+            assert_eq!(on.status, off.status, "problem {it}: status");
+            assert_eq!(on.nodes, off.nodes, "problem {it}: nodes");
+            assert_eq!(on.obj.to_bits(), off.obj.to_bits(), "problem {it}: obj");
+            assert_eq!(
+                on.bound.to_bits(),
+                off.bound.to_bits(),
+                "problem {it}: bound"
+            );
+            let tol = 1e-6 * (1.0 + base.obj.abs());
+            assert!(
+                (on.obj - base.obj).abs() <= tol,
+                "problem {it}: optimum lost"
+            );
+        }
+        eprintln!("fired without a cutoff {fired_without}, checked {checked}");
+        assert!(checked >= 5, "probe fired too little: checked {checked}");
+    }
+
     /// #2224 (`DISCOPT_MILP_PREINC_SCORE`): on random pure-integer and mixed MILPs with
     /// equality rows, the raised pre-incumbent score weight reaches the same status and
     /// certified optimum as HiGHS's weights, and a solve in which no branching was taken
@@ -17701,93 +17888,8 @@ mod tests {
         // to exercise it.
         for backtrack_dive in [true, false] {
             let mut seed = 2224u64;
-            let mut rnd = |lo: i64, hi: i64| -> i64 {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
-            };
             for it in 0..120 {
-                // Even problems: parity rows `sum_{j in S_i} x_j - 2 y_i = b_i` over binary
-                // `x` and integer `y` (the Lights-Out structure of `enlight*`), equalities, so
-                // rounding rarely finds a point and the search branches before its first
-                // incumbent. Odd problems: general integer rows `a x + s = b`, every other one
-                // an equality, one in three mixed-integer. `b` comes from an integer point
-                // `x0` of the box, so every problem is feasible.
-                let parity = it % 2 == 0;
-                let mixed = !parity && it % 3 == 2;
-                let (ns, m) = if parity {
-                    let nx = rnd(14, 20) as usize;
-                    let m = rnd(nx as i64 / 2, nx as i64 - 2) as usize;
-                    (nx + m, m)
-                } else {
-                    (rnd(10, 20) as usize, rnd(4, 9) as usize)
-                };
-                let nx = if parity { ns - m } else { ns };
-                let is_int: Vec<bool> = (0..ns).map(|_| !mixed || rnd(0, 2) != 0).collect();
-                let l = vec![0.0; ns];
-                let u: Vec<f64> = (0..ns)
-                    .map(|j| match (parity, j < nx) {
-                        (true, true) => 1.0,
-                        (true, false) => nx as f64,
-                        _ => rnd(1, 4) as f64,
-                    })
-                    .collect();
-                let c: Vec<f64> = (0..ns)
-                    .map(|j| match (parity, j < nx) {
-                        (true, true) => rnd(1, 5) as f64,
-                        (true, false) => 0.0,
-                        _ => rnd(-3, 9) as f64,
-                    })
-                    .collect();
-                let x0: Vec<f64> = (0..nx).map(|j| rnd(0, u[j] as i64) as f64).collect();
-                let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
-                let mut b = Vec::new();
-                let mut eq = Vec::new();
-                for i in 0..m {
-                    let mut ax0 = 0.0;
-                    for (j, col) in cols.iter_mut().enumerate().take(nx) {
-                        let v = if parity {
-                            i64::from(rnd(0, 2) == 0)
-                        } else if rnd(0, 2) == 0 {
-                            rnd(-3, 5)
-                        } else {
-                            0
-                        };
-                        if v != 0 {
-                            col.push((i, v as f64));
-                            ax0 += v as f64 * x0[j];
-                        }
-                    }
-                    if parity {
-                        cols[nx + i].push((i, -2.0));
-                        b.push(ax0 % 2.0);
-                        eq.push(true);
-                    } else {
-                        b.push(ax0 + if i % 2 == 0 { 0.0 } else { rnd(0, 3) as f64 });
-                        eq.push(i % 2 == 0);
-                    }
-                }
-                let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
-                for (i, &is_eq) in eq.iter().enumerate() {
-                    cols.push(vec![(i, 1.0)]);
-                    cf.push(0.0);
-                    lf.push(0.0);
-                    uf.push(if is_eq { 0.0 } else { INF });
-                }
-                let n = cols.len();
-                let mut cp = vec![0usize];
-                let (mut rix, mut rvx) = (Vec::new(), Vec::new());
-                for col in &cols {
-                    for &(i, v) in col {
-                        rix.push(i);
-                        rvx.push(v);
-                    }
-                    cp.push(rix.len());
-                }
-                let csc = SparseCols::from_csc(cp, rix, rvx);
-                let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
-                let o = opts(ns, ints);
+                let (csc, m, n, cf, lf, uf, b, o) = preinc_problem(&mut seed, it);
                 let solve = |on: bool| {
                     FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
                     FORCE_PREINC_SCORE.with(|f| f.set(Some(on)));
