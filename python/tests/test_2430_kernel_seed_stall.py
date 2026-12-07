@@ -84,9 +84,9 @@ def test_a_gain_below_the_tolerance_keeps_the_point_but_not_the_clock(monkeypatc
     assert out[0][0] == pytest.approx(0.5 - 2.5e-12, abs=0)
 
 
-def test_the_flag_defaults_off(monkeypatch):
+def test_the_flag_defaults_on(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
-    assert S._kernel_seed_stall_enabled() is False
+    assert S._kernel_seed_stall_enabled() is True
     monkeypatch.setenv(FLAG, "1")
     assert S._kernel_seed_stall_enabled() is True
     monkeypatch.setenv(FLAG, "0")

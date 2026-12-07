@@ -2934,7 +2934,8 @@ def _kernel_seed_ils_enabled() -> bool:
 def _kernel_seed_stall_enabled() -> bool:
     """``DISCOPT_KERNEL_SEED_STALL`` (#2430) -- end the native seed's continuous
     multistart once it stops improving, so the kernel tree gets the rest of the
-    seed window. Read at call time. **Default OFF** until its section-5 panel.
+    seed window. Read at call time. **Graduated (default ON, 2026-12-07)**; ``=0``
+    restores the full window.
 
     Without it the multistart runs every start its 12 s window allows
     (``_NATIVE_SEED_HEURISTIC_S``) whatever it has found; the root-probe stop
@@ -2956,10 +2957,19 @@ def _kernel_seed_stall_enabled() -> bool:
     seed is only a cutoff, so no bound or certificate rests on when it stops. It can
     change which seed the tree gets, so it is bound-changing in the section-5 sense.
     Off under ``deterministic``: a wall-clock stop would make the seed, and the tree
-    below it, depend on machine speed. ``=0`` (the default) is the full window.
-    Row in ``docs/dev/flag-retirement-audit.md``.
+    below it, depend on machine speed.
+
+    Section 5 panel (``flag_onoff_corpus_panel.py``, the in-repo corpus plus the 30
+    scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances,
+    30 s, 2 jobs): cert-clean, 0 problems, 192 feasibility checks; certified 79 ->
+    80 (+wastewater15m1), none lost; wall over the 79 certified both 387.8 -> 252.3 s
+    (SGM 2.19 -> 1.72), no instance slower by more than 2 s. Three more reps on the
+    12 rows that changed (72 checks, 0 problems): wastewater15m1 certified ON in 3 of
+    3 and OFF in 0 of 3; waterund01 and waterund18 bounds higher ON in every rep
+    without overlap; the pooling rows certify in about half the wall. Recorded in
+    performance-plan section 132.2. Row in ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_KERNEL_SEED_STALL", "0").strip().lower() not in (
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL", "1").strip().lower() not in (
         "0",
         "false",
         "no",
