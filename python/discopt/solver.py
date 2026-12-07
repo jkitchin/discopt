@@ -3248,8 +3248,12 @@ def _native_kernel_seed_candidates(
                     deadline=deadline,
                     nlp_options=_fp_nlp,
                 )
+            # Not counted in ``_seed_yielded``: the pump is an extra source, so it
+            # must not close the "nothing found yet" gates of the LP pump and the
+            # integer local search below. Counted, it did: on
+            # ``supplychainr1_022020`` its 4.25e6 point skipped the LP pump, whose
+            # point (3.66e6) was the OFF arm's incumbent, and the solve ended worse.
             for _pt in _fp:
-                _seed_yielded += 1
                 if origin is not None:
                     origin.append("nonconvex_pump")
                 yield np.asarray(_pt, dtype=np.float64)

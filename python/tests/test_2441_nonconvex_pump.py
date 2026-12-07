@@ -399,3 +399,80 @@ def test_deprecated_env_var_still_read(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         assert SolverTuning().heur_round_and_fix == "on"
+
+
+def test_a_nested_solves_heuristic_record_survives_the_outer_milp_totals():
+    """#2441 item 3: on a model the solver re-solves through a nested ``Model.solve``
+    (the #1537 recentring), the native seed's heuristics are recorded by the nested
+    solve's ledger. The outer ledger added the Rust MILP engine's totals before
+    deciding whether it had a record of its own, so the totals the nested solve
+    itself caused (the pump's MILP projections) made the outer ledger non-empty and
+    the nested record -- pump included -- was discarded (kport40 at 30 s:
+    ``nonconvex_pump`` ran and supplied the incumbent, and ``solver_stats`` named
+    neither). Before the fix the outer stats had only the MILP engine rows."""
+    from discopt import _heuristic_ledger as led_mod
+    from discopt import _rust
+
+    # nvs13 runs the pump in the native seed stage with 3 MILP projections (0.4 s).
+    inner = _corpus("nvs13")
+
+    class _Outer:
+        _objective = None
+
+        @led_mod.publishes_heuristic_stats
+        def solve(self, **kw):
+            return inner.solve(**kw)
+
+    before = _rust.milp_driver_top_level_solves()
+    r = _Outer().solve(time_limit=30, heuristics={"nonconvex_pump": True})
+    h = r.solver_stats["heuristics"]
+    pump = h.get("nonconvex_pump")
+    # The probe fired: the nested solve ran the pump, and the pump drove the Rust
+    # MILP engine, which is what used to discard the record (CLAUDE.md §6).
+    assert pump is not None and pump["calls"] >= 1, h
+    assert _rust.milp_driver_top_level_solves() > before
+    assert any(k in h for k in ("milp_feasibility_jump", "milp_trivial")), h
+
+
+def test_the_pumps_points_do_not_close_the_seeds_fallback_gates(monkeypatch):
+    # Measured on supplychainr1_022020 (30 s, 4/4 runs per arm): the pump's 4.25e6
+    # point counted as a seed yield and closed the ``_seed_yielded == 0`` gate of the
+    # LP pump, whose point (3.66e6) was the OFF arm's incumbent, so ON ended worse.
+    # The pump is an extra source: with it yielding, the LP pump must still run.
+    import discopt._relax.primal_heuristics as ph_mod
+    import discopt._relax.undercover as uc
+    import discopt.solver as S
+
+    # Scalar variables: the native kernel covers the scalar subset (flat index ==
+    # variable index), and the LP pump runs only past 10 free integers.
+    m = dm.Model("gate")
+    y = [m.binary(f"y{i}") for i in range(12)]
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    m.subject_to(x * x + sum(y) >= 2.5)
+    m.minimize(x + sum(y))
+    n = 13
+    pump_yields = []
+    lp_pump_calls = []
+
+    def fake_pump(*a, **k):
+        pump_yields.append(1)
+        return [np.zeros(n)]
+
+    def fake_lp_pump(*a, **k):
+        lp_pump_calls.append(1)
+        return None
+
+    monkeypatch.setattr(ncp, "nonconvex_pump_candidates", fake_pump)
+    # The other sources that count as seed yields are stubbed empty, so only the
+    # pump's point can close the gate.
+    monkeypatch.setattr(uc, "undercover_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(ph_mod, "linear_shift_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(S, "_lp_pump_first_point", fake_lp_pump)
+    lb = np.zeros(n)
+    ub = np.array([1.0] * 12 + [4.0])
+    cands = list(
+        S._native_kernel_seed_candidates(m, lb, ub, n, time.perf_counter() + 30.0, origin=[])
+    )
+    assert pump_yields == [1], "the pump never ran: the probe measured nothing"
+    assert any(np.array_equal(c[:n], np.zeros(n)) for c in cands)
+    assert lp_pump_calls == [1]

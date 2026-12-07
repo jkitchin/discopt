@@ -87,21 +87,26 @@ def _seed_candidates(monkeypatch, flag: str):
     m = _cardinality_model()
     lb, ub = _get_variable_bounds(m)
     S.LP_PUMP_STATS.clear()
-    gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 20.0)
-    first = next(gen, None)
-    gen.close()
-    return m, first
+    origin: list = []
+    gen = S._native_kernel_seed_candidates(
+        m, lb, ub, lb.shape[0], time.perf_counter() + 20.0, origin=origin
+    )
+    # All candidates, not the first: since #2441 item 3 the nonconvex pump runs
+    # ahead of the LP pump, and it must not keep the LP pump from running.
+    cands = list(gen)
+    return m, cands
 
 
 def test_seed_runs_the_pump_first_on_many_free_integers(monkeypatch):
     """12 free binaries exceed the seed's enumeration cap (10), so before #2436 the
-    seed's first candidate came from the NLP relaxation's rounding sub-NLP. The pump
-    now supplies it."""
-    m, first = _seed_candidates(monkeypatch, "1")
+    seed's candidate came from the NLP relaxation's rounding sub-NLP. The LP pump
+    now runs there and supplies one (after the nonconvex pump of #2441 item 3, whose
+    points do not close its gate)."""
+    m, cands = _seed_candidates(monkeypatch, "1")
     assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
-    assert first is not None and verify_point(m, first).ok
+    assert cands and any(verify_point(m, c).ok for c in cands)
 
-    _m, _first = _seed_candidates(monkeypatch, "0")
+    _m, _cands = _seed_candidates(monkeypatch, "0")
     assert S.LP_PUMP_STATS["fired"] == 0
 
 

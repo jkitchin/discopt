@@ -12,8 +12,11 @@ until they meet (their Algorithm 1):
   outer approximation with the integer columns integral, on the Rust MILP engine
   (:func:`discopt.solvers.milp_simplex.solve_milp`).
 
-The pump stops at the first point (P1fix) verifies feasible, or when an NLP point
-is integral, as the paper's does.
+The pump stops at the first point (P1fix) verifies feasible, as the paper's does.
+An integral NLP point is not trusted on its own (a local NLP projection can end
+integral but infeasible, stopped at its iteration cap): its integers go through
+(P1fix) like a MILP point's, and if that fails the assignment is cut and the pump
+goes on.
 
 Where this differs from the paper, and why:
 
@@ -34,8 +37,15 @@ Where this differs from the paper, and why:
   no closer to the integer set (a *stall*) is a restart too, and its assignment is
   cut, so between restarts the NLP point's distance to its MILP point strictly
   decreases. The per-iteration trace in :class:`PumpStats` records both.
-* **Termination** also has an iteration cap (:data:`MAX_ITERATIONS`) so the pump
-  does the same work under ``deterministic=True``.
+* **The no-good cut covers the binary columns only**, as the paper's does, so
+  cutting an assignment also excludes every general-integer completion of its
+  binary pattern, including ones never tried. The pump can therefore miss a
+  feasible point that differs from a cut one only in its general integers. A
+  model with no binaries gets no cuts; it relies on the perturbation.
+* **Termination** also has an iteration cap (:data:`MAX_ITERATIONS`) and each MILP
+  projection a node cap (:data:`MILP_PROJECTION_MAX_NODES`), so the pump's work is
+  bounded by counts, not the clock, and is the same on any machine under
+  ``deterministic=True`` (the wall clock only ends it early).
 
 How it differs from the two pumps discopt already has:
 
@@ -71,6 +81,14 @@ logger = logging.getLogger(__name__)
 #: ends under ``deterministic=True`` and does the same work on any machine.
 #: D'Ambrosio et al. report their pump stopping within tens of iterations.
 MAX_ITERATIONS = 50
+#: Branch-and-bound node cap and relative gap of one MILP projection. A projection
+#: needs a nearby integer point, not a proven nearest one, and the cap is a
+#: deterministic work bound (the wall clock only stops it at the caller's
+#: deadline). Measured on the 123-instance item-3 panel set with the engine's
+#: defaults (1e6 nodes, gap 1e-4): projections took a median of 2 nodes, 282 at
+#: the 90th percentile and 1480 at most, and 81 of 373 were cut off by the wall.
+MILP_PROJECTION_MAX_NODES = 500
+MILP_PROJECTION_GAP = 0.05
 #: An NLP point within this of an integer on every integer column has met the
 #: integer set (``validation.feasibility.INT_TOL``).
 _INT_TOL = 1e-5
@@ -97,6 +115,9 @@ class PumpStats:
     restarts: int = 0
     yielded: int = 0
     stop: str = ""
+    #: Branch-and-bound nodes and status of each MILP projection, in order.
+    milp_nodes: list[int] = field(default_factory=list)
+    milp_status: list[str] = field(default_factory=list)
     #: Per iteration: ``(L1 distance of the MILP point to the previous NLP point on
     #: the integer columns, L2 distance of the new NLP point to the MILP point, event)``
     #: where ``event`` is ``""``, ``"cycle"``, ``"stall"`` or ``"no projection"``; a
@@ -230,7 +251,9 @@ def nonconvex_pump(
     ``ub`` is the box to relax over (default the evaluator's). Stops after
     ``max_iterations`` pump iterations, at ``deadline``, when the relaxation cannot
     be built or a MILP projection finds no point (every binary assignment cut off),
-    or when an NLP point is integral (the pump has converged; that point is yielded).
+    or at the first point fix-and-solve verifies feasible (that point is yielded).
+    An integral NLP point is fixed and solved like a MILP point; if that fails it
+    is cut off and the pump continues.
     """
     from discopt._relax import primal_heuristics as ph
     from discopt._relax.canonical_expr import RelaxationBuildAborted
@@ -323,13 +346,21 @@ def nonconvex_pump(
     rng = np.random.default_rng(seed)
     prev = math.inf  # distance of the last NLP point to its MILP point
 
+    cut_keys: set[bytes] = set()  # binary patterns already cut
+
     def add_no_good(v_full: np.ndarray) -> None:
         # sum_{x^_j = lo_j} (x_j - lo_j) + sum_{x^_j = hi_j} (hi_j - x_j) >= 1 over
-        # the binary columns, written as a <= row on the integer columns.
+        # the binary columns, written as a <= row on the integer columns. A
+        # pattern already cut is not cut again (an integral NLP point can return
+        # to an assignment that failed before).
         if not binary.any():
             return
         v = v_full[idx]
         at_hi = binary & (v >= hi_i - 0.5)
+        key = at_hi[binary].tobytes()
+        if key in cut_keys:
+            return
+        cut_keys.add(key)
         at_lo = binary & ~at_hi
         row = np.zeros(idx.size)
         row[at_lo] = -1.0
@@ -427,7 +458,11 @@ def nonconvex_pump(
             bounds=bounds,
             integrality=integrality,
             time_limit=cap(),
+            gap_tolerance=MILP_PROJECTION_GAP,
+            max_nodes=MILP_PROJECTION_MAX_NODES,
         )
+        st.milp_nodes.append(int(getattr(res, "node_count", 0) or 0))
+        st.milp_status.append(str(getattr(res, "status", "")))
         xm = getattr(res, "x", None)
         if xm is None:
             st.stop = f"MILP projection: no point ({getattr(res, 'status', '')})"
@@ -533,8 +568,11 @@ def nonconvex_pump_candidates(
     panel; ``off`` opts out); the caller verifies.
 
     It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds,
-    whichever is first; with neither (``deterministic``, where the caller's budget
-    is ``None``), :data:`MAX_ITERATIONS` alone bounds the work.
+    whichever is first. Under ``deterministic=True`` the solver's slice
+    (``_role2_budget``) is the time left in the root's budget, not ``None``, so the
+    clock can still end the pump early; what makes its work machine-independent is
+    that :data:`MAX_ITERATIONS` and :data:`MILP_PROJECTION_MAX_NODES` bound it by
+    counts.
     """
     from discopt._relax.primal_heuristics import complete_dependent_columns
 
