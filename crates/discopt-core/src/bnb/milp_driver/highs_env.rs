@@ -249,6 +249,76 @@ pub(super) fn restart_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): HiGHS's lurking root reduced-cost bounds
+/// (`HighsRedcostFixing::addRootRedcost` / `propagateRootRedcost`, ported in
+/// [`super::lurking`]). Every top-level root round's LP stores the reduced-cost bounds
+/// a future cutoff would imply; each better incumbent then applies the ones its cutoff
+/// reaches to the global domain: at the root rounds, at the search start (an
+/// incumbent from a root heuristic after the last round) and on every improving
+/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing; **default OFF**
+/// pending its §5 panel (audit row in `docs/dev/flag-retirement-audit.md`). Garbage
+/// refused. Read on every call.
+pub(super) fn lurking_redcost_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_LURKING_REDCOST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_LURKING_REDCOST={other:?} is not recognized"),
+        },
+    }
+}
+
+thread_local! {
+    /// The top-level root's lurking store, handed from the driver's root rounds to the
+    /// search ([`run`] takes it).
+    static LURKING: std::cell::RefCell<Option<super::lurking::Lurking>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// `[stored, applied at the root, at the search start, in the tree]` over the
+    /// whole top-level solve: each restarted search's `begin_solve` resets the
+    /// profile, so these are flushed once at its end ([`LurkCounterScope`]).
+    static LURK_CTR: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Count `k` into lurking counter `i` (see `LURK_CTR`).
+pub(super) fn lurk_count(i: usize, k: usize) {
+    LURK_CTR.with(|c| {
+        let mut a = c.get();
+        a[i] += k as u64;
+        c.set(a);
+    });
+}
+
+/// Starts the lurking counters of a top-level solve from zero and flushes them into
+/// the profile when dropped.
+pub(super) struct LurkCounterScope;
+
+impl LurkCounterScope {
+    pub(super) fn new() -> Self {
+        LURK_CTR.with(|c| c.set([0; 4]));
+        LurkCounterScope
+    }
+}
+
+impl Drop for LurkCounterScope {
+    fn drop(&mut self) {
+        use crate::profile::{incr_by, Ctr};
+        let a = LURK_CTR.with(|c| c.replace([0; 4]));
+        incr_by(Ctr::HighsLurkingStored, a[0]);
+        incr_by(Ctr::HighsLurkingAppliedRoot, a[1]);
+        incr_by(Ctr::HighsLurkingAppliedStart, a[2]);
+        incr_by(Ctr::HighsLurkingAppliedTree, a[3]);
+    }
+}
+
+/// The driver's top-level root leaves its lurking store for the search (or clears it).
+pub(super) fn set_lurking(l: Option<super::lurking::Lurking>) {
+    LURKING.with(|r| *r.borrow_mut() = l);
+}
+
 /// What the restarting driver tells the search: the structural count of the model it
 /// will re-presolve and the box it started from (fixings are counted against it).
 pub(super) struct RestartArm {
@@ -1626,6 +1696,8 @@ pub(super) struct HighsEnv<'a, 'b> {
     stall_nodes: usize,
     /// `DISCOPT_MILP_CONFLICT`.
     conf: Option<Conflicts>,
+    /// `DISCOPT_HIGHS_LURKING_REDCOST`: the top-level root's lurking store.
+    lurking: Option<super::lurking::Lurking>,
     /// The id of the node evaluated last (profile split of node-LP iterations).
     last_eval: Option<u64>,
     /// `NodeData::nodeBasis` (`DISCOPT_HIGHS_NODE_BASIS`): each evaluated node's
@@ -2493,6 +2565,11 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             // HiGHS's `upper_limit` stays at `objective_bound` when that is tighter.
             if let Some(c) = self.ctx.opts.objective_cutoff {
                 self.eval.cutoff = self.eval.cutoff.min(self.ctx.tm.cutoff_for(c));
+            }
+            // `addIncumbent`: `getDomain().propagate()` then `propagateRootRedcost`.
+            if self.lurking.is_some() {
+                let k = self.propagate_lurking();
+                lurk_count(3, k);
             }
             if self.dbg.as_ref().is_some_and(|d| v < d.last_inc - 1e-9) {
                 self.dbg.as_mut().unwrap().last_inc = v;
@@ -3756,6 +3833,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             progress: (0.0, 0, 0),
             stall_nodes: 0,
             conf: None,
+            lurking: None,
             last_eval: None,
             node_bases: std::collections::BTreeMap::new(),
             hsep: None,
@@ -3972,6 +4050,51 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             self.propagate_pool_cut(&cut);
             self.pool.push(cut);
         }
+    }
+
+    /// `propagateRootRedcost` into the global domain against the current cutoff
+    /// (`DISCOPT_HIGHS_LURKING_REDCOST`): the conflict machinery's global domain when it
+    /// runs (the local one takes the bounds at its next `sync_global`), else nothing
+    /// (without a separate global domain the local one may hold a node's bounds).
+    /// Returns the bounds applied.
+    fn propagate_lurking(&mut self) -> usize {
+        let oc = self.ctx.obj_const;
+        let lim = self.eval.cutoff;
+        let lower = self.root_obj;
+        let (Some(lk), Some(cf)) = (self.lurking.as_mut(), self.conf.as_mut()) else {
+            return 0;
+        };
+        if !lim.is_finite() || cf.gdom.infeasible() {
+            return 0;
+        }
+        cf.gdom.set_upper_limit(lim - oc);
+        cf.gdom.propagate();
+        if cf.gdom.infeasible() {
+            return 0;
+        }
+        let ns = self.ctx.ns;
+        let cl = cf.gdom.col_lower[..ns].to_vec();
+        let cu = cf.gdom.col_upper[..ns].to_vec();
+        let gdom = &mut cf.gdom;
+        let k = lk.propagate(lower, lim, &cl, &cu, |col, up, v| {
+            gdom.change_bound(
+                DomainChange {
+                    boundval: v,
+                    column: col,
+                    boundtype: if up {
+                        BoundType::Upper
+                    } else {
+                        BoundType::Lower
+                    },
+                },
+                Reason::Unspecified,
+            );
+            !gdom.infeasible()
+        });
+        if k > 0 && !cf.gdom.infeasible() {
+            cf.gdom.propagate();
+        }
+        k
     }
 
     /// HiGHS `conflictPool.performAging()` (before each dive).
@@ -4492,6 +4615,23 @@ pub(super) fn run<'a>(
     // incumbent of that value, which this search does not hold.
     if let Some(c) = ctx.opts.objective_cutoff {
         env.eval.cutoff = env.eval.cutoff.min(ctx.tm.cutoff_for(c));
+    }
+    // `DISCOPT_HIGHS_LURKING_REDCOST`: the root's store, and the bounds an incumbent
+    // found after the last root round (or carried as the cutoff) already reaches,
+    // into the global domain before the root restart check and the queue start.
+    if top_level && !in_sub_mip() {
+        env.lurking = LURKING
+            .with(|r| r.borrow_mut().take())
+            .filter(|l| l.ns == ctx.ns && lurking_redcost_enabled());
+        if env.lurking.is_some() && !probe_infeasible {
+            let k = env.propagate_lurking();
+            lurk_count(2, k);
+            if k > 0 && env.conf.is_some() {
+                env.eval.dom.backtrack_to_global();
+                env.sync_global();
+            }
+            probe_infeasible = env.global_infeasible();
+        }
     }
     // `DISCOPT_HIGHS_RESTART`: armed by the driver for the top-level search only.
     let arm = (top_level && !in_sub_mip() && restart_enabled())
