@@ -18649,6 +18649,66 @@ The bounds overlap. Every run is positive, but OFF here is 0.0035-0.0057 against
 The other 4 s of orth_d3m6's seed is the opening relaxation solve that errors at its cap;
 that is not addressed here.
 
+### 132.3 The remaining levers, falsified; #2430 closes on tree size (2026-12-07)
+
+Measured on `1d28784` (Linux, 4 cores, release build). Scripts are scratch, not committed.
+**Baseline:** 60 s solve, 3 sequential reps: bound 0.006664 / 0.006664 / 0.006659 on
+4,100 / 4,100 / 4,095 tree nodes, tree start 13.4-14.4 s, incumbent 0.70711 in every rep.
+Fixed-node replay of the captured MAIN call (165 columns, 139 rows, kwargs as the solve
+passes them): 2,000 nodes -> 0, 4,000 -> 0.005446, 8,000 -> 0.060582. 98% of the tree's wall
+is in the node LP (`node_lp_s` 20.8 of 21.2 s for 2,000 nodes; 110 pivots per LP).
+
+**Where the gap is.** Of 3,925 children classified by the node observer to 4,000 nodes,
+1,804 have bound <= 1e-9 and 3,687 splits fall on the eight y/z components that straddle 0.
+The bound grows about 0.08 per doubling of nodes (0.061 at 8,000; 0.276 at 52,629 in 132), so
+0.7 needs on the order of 10^6 nodes against 4,100 in 60 s.
+
+- **Not the determinant rows.** The exact vertex hull of all 20 determinants over the node
+  box (extended formulation, up to 512 vertices each; self-test pins a vertex and asserts
+  `t = max |det|`, 3 of 3) added to 194 sampled node LPs of that tree: **0 of 91 plateau
+  nodes move, 6 of 103 positive nodes gain, mean 0.0902 -> 0.0902**. That is the upper bound
+  of any multilinear envelope of those rows. The zero region is held by the frame rows
+  (`w_k x y`, `w_k x^2`) over sign-straddling boxes, as 126 found from the box side.
+- **No continuous symmetry left.** Rows e1-e4 pin `u_1 = e_1` and the z component of `u_2`
+  to 0, which fixes the rotation about `e_1`. What remains are the reflections
+  `DISCOPT_KERNEL_SIGN_SYMMETRY` breaks and the permutations the ordering rows e6-e9 break.
+
+**Levers falsified** (replay bounds at 4,000 / 8,000 nodes against 0.0054 / 0.0606; Rust
+variants built in a scratch clone that reproduces 0.00544555 with every switch unset):
+
+| lever | measurement | verdict |
+|---|---|---|
+| Drop or shorten the seed's opening relaxation NLP (3.5 s, ERROR at cap) | >= 1 s on 2 of 243 continuous instances reaching the kernel (orth_d3m6, pooling_rt2stp 1.4 s); 12.2 s over all 243 | the class is one instance; rejected |
+| RLT `w_k (x^2+y^2+z^2) = w_k` (10 rows) | 0 / 0.0522 | falsified |
+| Multilinear envelope of the determinant rows | hull probe above | falsified at its upper bound |
+| Spatial pseudocost weight 0 | orth_d3m6 0.0354 / 0.1057; class panel (95 instances): 8 certificates lost, 3 gained, 14 wins / 35 losses; nous1 loses its certificate | harmful on the class; rejected |
+| Pseudocost weight scaled by the share of positive gains | 0.0370 / 0.0997; class: 4 gained / 3 lost, 11 wins / 16 losses, nodes where both certify 131,074 -> 150,540 | neutral to harmful; rejected |
+| SCIP reliability gate (>= 2, >= 8 observations) | 0.0165 / 0.0740, 0.0081 / 0.0496 | inside the baseline's band |
+| Aux operand's violation to its original columns | 0 / 0.0363 | falsified |
+| midpull 0.25 / 0.5 / 1.0 | 0 / 0.030; 0.0058 / 0.068; 0 / 0.0725 (1.0 costs 3x LP time) | falsified |
+| Split a sign-straddling column at exactly 0 | 0.0302 / 0.1095 (half the nodes), but 155 vs 110 pivots per LP and 104 vs 75 us per pivot; 46 s tree replay, interleaved, 2 reps: baseline 0.0109 / 0.0111, zero split 0 / 0; class: no certificate change, 5 wins / 3 losses | loses at equal time; not built |
+| The same snap to `0.001 * width` | pivots back to 111, bound 0.0001 / 0.0603 | the gain needs the sign-definite child |
+| Dual-proof propagation off | bit-identical | no effect here |
+| Convex cut rounds off | 0 / 0.0489, 2x wall | the cuts help |
+| `propagation_rounds` 60; `scale_free_branching` | 0.0024 / 0.0621; 0.0077 / 0.0655 | inside the band |
+
+The class panel: every instance of the 295 continuous MINLPLib files and the in-repo corpus
+whose solve reaches the MAIN call and does not certify within 300 replay nodes (95), plus 18
+MINLPLib instances with integers, each arm replayed to 20,000 nodes with a 12 s backstop.
+1,696 cross-arm certificate checks at relative 1e-4: 0 problems. It ran 3 processes wide for
+part of the time, so the 24 rows ending on the backstop are load-affected; the 71 ending on
+the node budget or a certificate are deterministic. It is a kill panel, not a section 5 panel.
+
+**Conclusion.** The #2430 defect, a bound stuck at 0 at 60 s, is fixed (positive in every run
+since 132.1), and at 600 s discopt holds 0.276 against SCIP 10's 0.170. The remaining gap is
+tree size, and no general lever measured here or in 126-132.2 is worth more than 1.5-4x nodes
+on it. The one lever with a predictable effect is throughput: the node work is 98% of the
+wall and two replays side by side lose 4% each, so parallel node waves (rayon over a frontier
+batch, commit serial in pop order, as the MILP driver does) would give about 2.8x nodes, about
+0.09 at 60 s. That is a kernel-wide change justified by the class, not by this instance, and
+is tracked separately; so is the zero split's 1.9x node-LP cost, which is worth building only
+if that cost turns out to be in the LP assembly or warm start rather than in the child LPs.
+
 ## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
 Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of
