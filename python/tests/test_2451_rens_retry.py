@@ -86,9 +86,12 @@ print("CHILD " + json.dumps({
 """
 
 
-def _child(dive_backtrack: str) -> dict:
-    """One solve in a child process: the dive switch is read once per process."""
-    env = dict(os.environ, DISCOPT_MILP_DIVE_BACKTRACK=dive_backtrack)
+def _child(dive_backtrack: str | None) -> dict:
+    """One solve in a child process: the dive switch is read once per process. `None`
+    leaves it unset, i.e. the default."""
+    env = {k: v for k, v in os.environ.items() if k != "DISCOPT_MILP_DIVE_BACKTRACK"}
+    if dive_backtrack is not None:
+        env["DISCOPT_MILP_DIVE_BACKTRACK"] = dive_backtrack
     out = subprocess.run(
         [sys.executable, "-c", _CHILD, str(Path(__file__).parent)],
         env=env,
@@ -105,7 +108,7 @@ def _child(dive_backtrack: str) -> dict:
 @pytest.mark.smoke
 def test_rens_retries_into_a_feasible_neighbourhood():
     _problem, _z, attained = _load()
-    got = _child("1")
+    got = _child(None)  # the default: the backtracking dive with the retry
 
     # The retry fired: without it this test measures nothing (CLAUDE.md section 6).
     assert got["retries"] > 0, got

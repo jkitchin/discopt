@@ -3860,15 +3860,22 @@ fn fix_and_complete(
 /// and backtracks as HiGHS's does (`HighsPrimalHeuristics::RENS`/`RINS` on a
 /// `HighsSearch`). Each bound change is one decision (`x_j >= v` or `x_j <= v`) with
 /// an undo log. A node proved infeasible, by propagation or by its LP, flips the most
-/// recent untried decision, up to 10 times. Today's dive instead reverts the whole
-/// batch and stops. Measured 2026-11-15 on 10teams: every RENS neighbourhood the
-/// current dive built was proved infeasible by its sub-MIP. Changes which
-/// neighbourhood a heuristic searches, never a bound. Default OFF until its panel;
-/// garbage is refused.
+/// recent untried decision, up to 10 times; a sub-MIP that fails at its root sends the
+/// dive back to half its depth with half the fixing rate (HiGHS's retry, #2451). The
+/// legacy dive (`=0`) reverts the whole batch and stops, and has no retry. Changes which
+/// neighbourhood a heuristic searches, never a bound.
+///
+/// Default ON since #2451 (2026-12-07), under section 5 bar 2 reason (a), a faithful port
+/// of HiGHS's default RENS/RINS: MIPLIB-38 + M (3 reps, 20 s) cert-clean, solved 159 = 159,
+/// 0 dual losses, no incumbent lost, nodes identical on 48 of 51 rows certified in both
+/// arms (bell5 2,406 -> 6,123, issue-2446 17 -> 6, issue-2173 73 -> 79); the 86-instance
+/// MINLP corpus certified 81 = 81, 0 problems. On portfol_roundlot's OA masters the retry
+/// closes at 1 node where the legacy dive took up to 161,726. `=0` opts out; garbage is
+/// refused.
 fn dive_backtrack_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_DIVE_BACKTRACK") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_DIVE_BACKTRACK", &v),
     })
 }
