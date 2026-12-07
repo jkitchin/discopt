@@ -60,6 +60,8 @@ CORPORA = (
 #: backtracking dive leaves both counts as they are (nvs14 25 without bound conflicts).
 #: With #2448's defaults (dive reliability reset and backtracking dive OFF again, #2454):
 #: nvs02 2 vs 3, nvs14 39 vs 3.
+#: Unchanged when #2454 set the backtracking dive back to default ON (2026-12-07):
+#: nvs02 2 vs 3, nvs14 39 vs 3, same certified optima.
 LIFT_DECLINED = {"nvs14": 3}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the
