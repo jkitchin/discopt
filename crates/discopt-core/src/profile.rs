@@ -368,6 +368,11 @@ counters!(
     // row was computed row-wise over the nonzeros of rho (`DualRowwisePrice`).
     DualPivots,
     DualRowwisePrice,
+    // Row-wise PRICE calls that passed `HYPER_PRICE_DENSITY` and finished dense.
+    DualRowwisePriceDense,
+    // Dual ratio test: eligible candidates, and breakpoints the bound-flip walk visited.
+    DualRatioCands,
+    DualRatioWalked,
     // Dual pivots whose pivot-row and entering-column solves went through the
     // sparse-in/sparse-out route (`SimplexOptions::dual_sparse_solves`).
     DualSparseSolvePivots,
@@ -520,6 +525,10 @@ counters!(
     SubMipPropInfeas,
     SubMipRensRun,
     SubMipRensRetries,
+    // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
+    // sub-MIP's answer instead of re-decided on the original
+    // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
+    SubMipInfeasibleTrusted,
     // Backtracks taken by the RENS/RINS dive (`DISCOPT_MILP_DIVE_BACKTRACK`).
     SubMipDiveBacktracks,
     SubMipRinsRun,
@@ -547,6 +556,13 @@ counters!(
     CentralRoundingNoCenter,
     CentralRoundingTries,
     CentralRoundingFound,
+    // HiGHS root feasibility pump (`DISCOPT_MILP_FEASIBILITY_PUMP`, #2231): runs,
+    // rounding rounds, cycles that ended it, LP iterations, incumbents found.
+    FeasPumpRuns,
+    FeasPumpRounds,
+    FeasPumpCycles,
+    FeasPumpLpIters,
+    FeasPumpFound,
     RcFixRefactor,
     // Node reduced-cost fixing (gap plan §12.25): calls, nodes where it tightened
     // at least one integer column, and integer bounds tightened.
@@ -565,8 +581,25 @@ counters!(
     MilpPresolveRuns,
     // Reduced slack boxes empty within rounding, widened to their ends.
     MilpPresolveEmptyBoxWidened,
+    // Rows presolve rewrote past their shift whose original slack bounds were tighter
+    // than the reduced range (the rebuild no longer imposes them; `row_rewritten`).
+    MilpPresolveRewrittenRowKept,
     MilpPresolveColsRemoved,
     MilpPresolveRowsRemoved,
+    // Sizes into and out of the top-level pure-MILP presolve (structural columns, rows,
+    // nonzeros), to compare its reductions with HiGHS's presolve on the same instance.
+    MilpPresolveTopRuns,
+    MilpPresolveColsIn,
+    MilpPresolveColsOut,
+    MilpPresolveRowsIn,
+    MilpPresolveRowsOut,
+    MilpPresolveNnzIn,
+    MilpPresolveNnzOut,
+    // Binaries presolve probing probed (`DISCOPT_MILP_PRESOLVE_PROBING`).
+    MilpPresolveProbed,
+    // Dual fixings and two-probe conclusions of dual-fix probing in presolve.
+    MilpPresolveDualFixings,
+    MilpPresolveDualConcluded,
     MilpPresolveInfeasibleFallback,
     MilpPresolveVerifyFallback,
     // #2354: postsolved points that failed verification and went to the fixed-integer
@@ -576,6 +609,11 @@ counters!(
     MilpPresolveRepairAttempts,
     MilpPresolveRepaired,
     MilpPresolveRepairSeeded,
+    // `DISCOPT_MILP_PRESOLVE_ABS_CHECK`: postsolved points the relative check accepted
+    // that miss an original row or bound by more than HiGHS's absolute
+    // `mip_feasibility_tolerance`, and those the fixed-integer repair replaced.
+    MilpPresolveAbsCheckFailed,
+    MilpPresolveAbsPolished,
     // Unbounded relaxations re-checked by a zero-objective feasibility solve, and the
     // verdicts that check overturned (`settle_unbounded`).
     MilpUnboundedSettle,
@@ -950,6 +988,18 @@ counters!(
     // contradicted an ancestor's bound.
     MilpTinyEntryDecert,
     MilpBoundContradictedDecert,
+    // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
+    // because every column of the row is integer with an integral coefficient
+    // (HiGHS `runSetup`, `HighsMipSolverData.cpp:964-971`).
+    MilpRowSidesRounded,
+    // `DISCOPT_MILP_ROOT_ROUND_LADDER`: root separation rounds whose bound the node NS
+    // ladder certified after the bare NS bound abstained.
+    RootRoundBoundLadder,
+    // `DISCOPT_MILP_ROOT_GAP_EXIT`: root separation loops ended because the certified
+    // root bound closed the gap to the incumbent.
+    RootGapExit,
+    // highs-mip-replacement-plan 8.36: root loops ended by `root_cut_noinc_time_s`.
+    RootNoIncumbentStop,
     // #2136: MILP solves whose certificate was withdrawn because the returned
     // point's recomputed objective disagreed with the tree's incumbent value
     // (the value every gap test and cutoff used) beyond LP noise.
@@ -1005,6 +1055,30 @@ counters!(
     HighsMipSearchProofHits,
     HighsMipSearchDomConflictCalls,
     HighsMipSearchDomConflictHits,
+    // `DISCOPT_HIGHS_BOUND_CONFLICT`: bound-exceeding nodes reaching the dual proof
+    // (`addBoundExceedingConflict`), those with no proof row, and those that added a
+    // conflict.
+    HighsMipSearchBoundProofCalls,
+    HighsMipSearchBoundProofNoRow,
+    HighsMipSearchBoundProofHits,
+    // Farkas-proof conflicts run inside branching (strong-branching probes and the
+    // node evaluated after a commitment), `DISCOPT_HIGHS_BOUND_CONFLICT`.
+    HighsMipBranchConflictFarkas,
+    // The top-level HiGHS-design search only (sub-MIPs excluded): its LP iterations
+    // (everything `lp_iters` counts), the strong-branching share, the separation
+    // re-solves' share, and its nodes. HiGHS reports the same split.
+    HighsTopLpIters,
+    HighsTopSbIters,
+    HighsTopSepIters,
+    HighsTopNodes,
+    // Top-level node evaluations whose parent was the previous evaluation (a plunge)
+    // and the others (backtracks, queue picks), with their node-LP iterations.
+    HighsTopEvalPlunge,
+    HighsTopEvalPlungeIters,
+    HighsTopEvalJump,
+    HighsTopEvalJumpIters,
+    // `DISCOPT_HIGHS_NODE_BASIS`: node LPs started from the parent's stored basis.
+    HighsNodeBasisRecovered,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's
     // separation subsystem, and the cut rows they added to the search LP.
     HighsMipSearchSepaRounds,
@@ -1016,6 +1090,41 @@ counters!(
     // solves that ended at an iteration limit.
     HighsMipSearchIterLimitSet,
     HighsMipSearchIterLimitHits,
+    // `DISCOPT_HIGHS_RESTART`: HiGHS's `performRestart` at the root (after the root's
+    // fixings) and in the tree (the huge-tree estimate), and restarted solves that
+    // improved on the incumbent.
+    HighsRestartsRoot,
+    HighsRestartsTree,
+    HighsRestartImproved,
+    // `DISCOPT_HIGHS_RESTART`: LP cut rows carried across restarts as model rows, and
+    // those left out because the incumbent violates them.
+    HighsRestartCutsCarried,
+    HighsRestartCutsDropped,
+    // `DISCOPT_HIGHS_RESTART`: restarted searches seeded with the earlier search's
+    // pseudocosts, and restarted roots whose separation rounds were capped.
+    HighsRestartPscostCarried,
+    HighsRestartRoundsCapped,
+    // `DISCOPT_HIGHS_RESTART`: carried cuts that survived the restart's presolve and
+    // entered the root's cut pool (`moveCutsToPool`).
+    HighsRestartCutsPooled,
+    // `DISCOPT_HIGHS_RESTART`: the most model rows a restarted search started from
+    // (a maximum, not a sum; carried cuts belong in the cut pool, not the model).
+    HighsRestartModelRowsMax,
+    // `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452): clique-table substitutions handed
+    // to restarts' re-presolves as equations.
+    HighsRestartCliqueSubst,
+    // Diagnostic: clique-table substitutions at the top-level search starts (summed).
+    HighsCliqueSubstAtSearchStart,
+    // Top-level root reduced-cost fixings made against `objective_cutoff` (a restart's
+    // carried incumbent value) where no incumbent was as good.
+    RootRcFixedByCutoff,
+    // `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): lurking root reduced-cost bounds stored
+    // (entries at the end of the root), and bounds applied from the store at the root
+    // rounds, at the search start, and on tree incumbents.
+    HighsLurkingStored,
+    HighsLurkingAppliedRoot,
+    HighsLurkingAppliedStart,
+    HighsLurkingAppliedTree,
     // `DISCOPT_MILP_SYM_LEX`: verified formulation automorphisms, candidates
     // checked, and the lexicographic-leader rows appended.
     MilpSymLexGenerators,
@@ -1034,6 +1143,14 @@ counters!(
     MilpSymOrbGenerators,
     MilpSymOrbNodes,
     MilpSymOrbFixings,
+    // Structural columns marked symmetry-broken by the search's root box (their
+    // generators are not used by orbital reduction).
+    MilpSymOrbBrokenCols,
+    // Bound changes of orbital fixing on the global domain at the search's root.
+    MilpSymOrbGlobalFixings,
+    // Strong-branching children that got symmetry reductions
+    // (`DISCOPT_HIGHS_SYM_SB_CHILDREN`).
+    MilpSymSbChildren,
     // `DISCOPT_MILP_ORBITOPAL`: nodes dynamic orbitopal fixing ran at, and the bound
     // changes it made (orbitopes found are `MilpOrbitopes`).
     MilpOrbitopalNodes,

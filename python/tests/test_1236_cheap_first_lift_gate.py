@@ -53,7 +53,16 @@ CORPORA = (
 #: retry) the two swapped back: the lifted `nvs14` now certifies in 2 nodes against 3
 #: un-lifted (44 with the legacy dive), and the lifted `nvs02` takes 6 against 3, same
 #: certified optima (-40358.1547693, 5.96418452307) in both arms.
-LIFT_DECLINED = {"nvs02": 3}
+#: Merged with #2448 (2026-12-07; its HiGHS-port MILP flags, with `_solve`'s pins): they
+#: swapped again. The lifted `nvs02` certifies in 2 nodes against 3 un-lifted, and the
+#: lifted `nvs14` takes 23 against 3, same certified optima. Unpinning any one of the
+#: pump, the sub-MIP cutoff/effort, node basis, bound conflicts, root gap exit or the
+#: backtracking dive leaves both counts as they are (nvs14 25 without bound conflicts).
+#: With #2448's defaults (dive reliability reset and backtracking dive OFF again, #2454):
+#: nvs02 2 vs 3, nvs14 39 vs 3.
+#: Unchanged when #2454 set the backtracking dive back to default ON (2026-12-07):
+#: nvs02 2 vs 3, nvs14 39 vs 3, same certified optima.
+LIFT_DECLINED = {"nvs14": 3}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the
 #: probe it spends first must not cost them their certificate.
@@ -78,6 +87,14 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # And DISCOPT_KERNEL_BLF_HOLD (#2421, section 123.8), whose monomial row drop past
     # ``_BIG`` closes nvs14 at the root (1 node), same certified objective.
     monkeypatch.setenv("DISCOPT_KERNEL_BLF_HOLD", "0")
+    # And DISCOPT_MILP_PRESOLVE_SCALE_MIP (graduated 2026-12-06): the lifted model's MILP
+    # presolve then certifies nvs14 at the root (273 -> 1 node, same objective
+    # -40358.1547693), so the gate no longer wins there.
+    monkeypatch.setenv("DISCOPT_MILP_PRESOLVE_SCALE_MIP", "0")
+    # And DISCOPT_HIGHS_RESTART (graduated 2026-12-06): a root restart closes the
+    # lifted nvs14 at the root (1 node, same certified objective), so the gate no
+    # longer wins there.
+    monkeypatch.setenv("DISCOPT_HIGHS_RESTART", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

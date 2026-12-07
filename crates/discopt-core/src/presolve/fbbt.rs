@@ -3536,7 +3536,7 @@ mod tests {
     /// skips work: `x*y`, `exp(z)`, `x + z`.
     fn make_three_tree_arena() -> (ExprArena, Vec<ExprId>) {
         let mut arena = ExprArena::new();
-        let mut v = |a: &mut ExprArena, name: &str, index: usize| {
+        let v = |a: &mut ExprArena, name: &str, index: usize| {
             a.add(ExprNode::Variable {
                 name: name.into(),
                 index,

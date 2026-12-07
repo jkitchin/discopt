@@ -156,6 +156,10 @@ def _solve(build, args, env, monkeypatch):
     for k in FLAGS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("DISCOPT_MILP_CONFLICT", "0")
+    # Orbital reduction and orbitopal fixing are default ON since 2026-12-06: an arm
+    # that does not name them turns them off, so each arm measures what it names.
+    monkeypatch.setenv("DISCOPT_MILP_SYM_ORBITAL", "0")
+    monkeypatch.setenv("DISCOPT_MILP_ORBITOPAL", "0")
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
@@ -233,6 +237,19 @@ def test_dynamic_refuses_a_static_order(monkeypatch, static, dynamic):
     monkeypatch.setenv(static, "1")
     with pytest.raises(BaseException, match="cannot be combined"):
         _bin_packing([3, 4, 5, 6], 3, 10).solve(milp_backend="native", milp_cuts=False)
+
+
+@pytest.mark.parametrize("static", ["DISCOPT_MILP_SYM_LEX", "DISCOPT_MILP_ORBITOPE"])
+def test_default_on_dynamic_methods_stand_aside_for_a_static_order(monkeypatch, static):
+    """Orbital reduction and orbitopal fixing are default ON: with neither set, asking
+    for a static-order method runs it (they stand aside) instead of refusing, and the
+    optimum is unchanged (3 bins, sizes 3..6, capacity 10: 2 bins)."""
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
+    for k in FLAGS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv(static, "1")
+    r = _bin_packing([3, 4, 5, 6], 3, 10).solve(milp_backend="native", milp_cuts=False)
+    assert r.status == "optimal" and abs(r.objective - 2.0) < 1e-9, (r.status, r.objective)
 
 
 @pytest.mark.correctness

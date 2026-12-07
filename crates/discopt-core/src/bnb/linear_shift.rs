@@ -161,8 +161,9 @@ pub fn linear_shift_repair(p: &ShiftProblem, x: &[f64], g: &[f64]) -> ShiftOutco
     let mut rows_violated = 0;
     let mut rows_repaired = 0;
     let mut shifts = 0;
-    let violated: Vec<usize> =
-        (0..m).filter(|&i| !within(g[i], p.lo[i], p.up[i], p.feastol)).collect();
+    let violated: Vec<usize> = (0..m)
+        .filter(|&i| !within(g[i], p.lo[i], p.up[i], p.feastol))
+        .collect();
     rows_violated += violated.len();
 
     for &i in &violated {
@@ -175,7 +176,11 @@ pub fn linear_shift_repair(p: &ShiftProblem, x: &[f64], g: &[f64]) -> ShiftOutco
         if !g[i].is_finite() {
             continue;
         }
-        let target = if has_lo(p.lo[i]) && g[i] < p.lo[i] { p.lo[i] } else { p.up[i] };
+        let target = if has_lo(p.lo[i]) && g[i] < p.lo[i] {
+            p.lo[i]
+        } else {
+            p.up[i]
+        };
         let need = target - g[i];
         let is_eq = p.lo[i] == p.up[i];
         // (objective change, |d|, column, d)
@@ -291,7 +296,10 @@ mod tests {
         let out = linear_shift_repair(&p, &[1.0, 0.0], &[1.0]);
         assert_eq!(out.x, vec![1.0, 2.0]);
         assert_eq!(out.g, vec![5.0]);
-        assert_eq!((out.rows_violated, out.rows_repaired, out.shifts), (1, 1, 1));
+        assert_eq!(
+            (out.rows_violated, out.rows_repaired, out.shifts),
+            (1, 1, 1)
+        );
         assert_eq!(out.max_violation_after, 0.0);
     }
 
@@ -343,7 +351,11 @@ mod tests {
         // A row bounded only below accepts the increase.
         let lo = [2.0, 0.0];
         let up = [INF, INF];
-        let p2 = ShiftProblem { lo: &lo, up: &up, ..p };
+        let p2 = ShiftProblem {
+            lo: &lo,
+            up: &up,
+            ..p
+        };
         let out = linear_shift_repair(&p2, &[1.0], &[1.0, 1.0]);
         assert_eq!(out.x, vec![2.0]);
         assert_eq!(out.g, vec![2.0, 2.0]);

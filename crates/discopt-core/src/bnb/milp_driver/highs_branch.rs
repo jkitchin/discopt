@@ -23,7 +23,8 @@
 //! * A node that can be neither branched nor resolved (all integer columns fixed, LP
 //!   unresolved) is not declared infeasible, as HiGHS does after its fresh-LP
 //!   retries: its valid bound goes into [`HighsEval::unresolved_floor`].
-//! * Conflict analysis (stage 7) and symmetry are not yet called.
+//! * Symmetry is not yet called. Conflict analysis runs through
+//!   [`BranchPseudocost::conflict`] under `DISCOPT_HIGHS_BOUND_CONFLICT`.
 
 // Wired into the driver by stage 1d-5; until then only tests run it.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -34,7 +35,7 @@ use crate::bnb::highs_search::node_queue::DomainChange as QDomainChange;
 use crate::bnb::highs_search::search::{
     BranchOutcome, BranchStep, NodeData, NodeResult as SearchResult,
 };
-use crate::lp::highs_cutgen::domain::{BoundType, DomainChange, Reason};
+use crate::lp::highs_cutgen::domain::{BoundType, Domain, DomainChange, Reason};
 
 /// The `HighsPseudocost` interface branching and node evaluation use (implemented
 /// by the stage-5 translation; [`NoPseudocost`] for callers without one).
@@ -73,6 +74,25 @@ pub(super) trait BranchPseudocost {
     fn avg_inferences_up(&self, col: usize) -> f64;
     /// `getAvgInferencesDown`.
     fn avg_inferences_down(&self, col: usize) -> f64;
+    /// The conflict analysis HiGHS runs inside branching on the local domain `dom`
+    /// as it stands (`localdom.conflictAnalysis`, `addInfeasibleConflict`,
+    /// `addBoundExceedingConflict` in `selectBranchingCandidate` and the evaluation
+    /// after a commitment). A pseudocost without a conflict pool ignores it.
+    fn conflict(&mut self, _ctx: &NodeCtx<'_>, _dom: &mut Domain, _ev: BranchConflict<'_>) {}
+    /// Symmetry reductions in a strong-branching child after its branching `(col,
+    /// is_upper, val)` and propagation (`orbitalFixing` / `propagateOrbitopes` in
+    /// `strongBranch`). A pseudocost without symmetry handling ignores it.
+    fn child_symmetry(&mut self, _dom: &mut Domain, _col: usize, _upper: bool, _val: f64) {}
+}
+
+/// A conflict event inside branching ([`BranchPseudocost::conflict`]).
+pub(super) enum BranchConflict<'a> {
+    /// The local domain is infeasible.
+    Domain,
+    /// The LP is infeasible with this (solve-space) Farkas ray.
+    Farkas(&'a [f64]),
+    /// The LP's bound passed the cutoff; these are its unscaled row duals.
+    Bound(&'a [f64]),
 }
 
 /// A pseudocost that records nothing and has no opinion (every column reliable,
@@ -231,6 +251,30 @@ pub(super) fn clamp_to_box(v: f64, lo: f64, hi: f64) -> f64 {
     v.min(hi).max(lo)
 }
 
+/// The strong-branching budget of HiGHS 1.16.1's `HighsSearch::branch` (#2454):
+/// `(getStrongBranchingLpIterations(), sbmaxiters)`. The counts are the solve's
+/// (`getTotalLpIterations` and `getStrongBranchingLpIterations` add `mipdata_`'s, which
+/// hold the root's and every earlier restart run's: `base`), and the budget is
+/// quartered while `numRestarts <= 2`. `base = None` is the legacy budget
+/// (`DISCOPT_HIGHS_SB_BUDGET=0`): this search's own counts, never quartered (1.15.1).
+pub(super) fn sb_budget(
+    base: Option<super::highs_eval::SbBudgetBase>,
+    lp_iters: i64,
+    heur_iters: i64,
+    sb_iters: i64,
+) -> (i64, i64) {
+    let (base_lp, base_sb, quarter) = match base {
+        Some(b) => (b.lp_iters, b.sb_iters, b.num_restarts <= 2),
+        None => (0, 0, false),
+    };
+    let sbiters = base_sb + sb_iters;
+    let mut sbmaxiters = 100_000 + ((base_lp + lp_iters - heur_iters - sbiters) >> 1);
+    if quarter {
+        sbmaxiters >>= 2;
+    }
+    (sbiters, sbmaxiters)
+}
+
 impl HighsEval {
     /// `lp->getFractionalIntegers()` of the last trusted LP point.
     ///
@@ -354,8 +398,11 @@ impl HighsEval {
     /// The tail of `analyzeSolution` for one other candidate: try the bound change the
     /// strong-branching point satisfies, propagate, and say whether the point
     /// survives (the change and its propagation undone afterwards).
+    #[allow(clippy::too_many_arguments)]
     fn solution_survives(
         &mut self,
+        ctx: &NodeCtx<'_>,
+        pc: &mut dyn BranchPseudocost,
         col: usize,
         upper: bool,
         val: f64,
@@ -369,6 +416,7 @@ impl HighsEval {
             self.dom.propagate();
         }
         if self.dom.infeasible() {
+            pc.conflict(ctx, &mut self.dom, BranchConflict::Domain);
             self.dom.backtrack();
             self.dom.clear_changed_cols_from(nchanged);
             return false;
@@ -412,8 +460,13 @@ impl HighsEval {
             }
             let mut sbmaxiters = 0i64;
             if minrel > 0 {
-                let sbiters = self.sb_iters;
-                sbmaxiters = 100_000 + ((self.lp_iters - self.heur_iters - self.sb_iters) >> 1);
+                let (sbiters, max) = sb_budget(
+                    self.sb_budget,
+                    self.lp_iters,
+                    self.heur_iters,
+                    self.sb_iters,
+                );
+                sbmaxiters = max;
                 if sbiters > sbmaxiters {
                     pc.set_min_reliable(0);
                 } else if sbiters > (sbmaxiters >> 1) {
@@ -666,11 +719,31 @@ impl HighsEval {
         bc: &BranchCtx<'_>,
     ) -> SearchResult {
         let early = !bc.inheuristic && cur.lower_bound > bc.optimality_limit;
+        let epoch0 = self.dual_epoch;
         let mut r = if early {
             SearchResult::SubOptimal
         } else {
             self.evaluate(ctx, cur, parent, pc, bc.inheuristic, bc.optimality_limit)
         };
+        // HiGHS `evaluateNode`'s conflict calls, on the committed child's domain.
+        let fresh = self.dual_epoch != epoch0;
+        match r {
+            SearchResult::DomainInfeasible => {
+                pc.conflict(ctx, &mut self.dom, BranchConflict::Domain)
+            }
+            SearchResult::LpInfeasible => {
+                if let Some(ray) = self.ray.take() {
+                    pc.conflict(ctx, &mut self.dom, BranchConflict::Farkas(&ray));
+                }
+            }
+            SearchResult::BoundExceeding if fresh => {
+                if let Some(y) = self.last_dual.take() {
+                    pc.conflict(ctx, &mut self.dom, BranchConflict::Bound(&y));
+                    self.last_dual = Some(y);
+                }
+            }
+            _ => {}
+        }
         if !early {
             if r != SearchResult::Open {
                 cur.opensubtrees = 0;
@@ -778,7 +851,9 @@ impl HighsEval {
         let parent_dual = self.last_dual.clone();
         let parent_basis_d = self.basis_d.clone();
         loop {
-            let must_stop = self.sb_iters >= max_sb_iters || (bc.check_limits)();
+            // `getStrongBranchingLpIterations() >= maxSbIters`: the solve's count (#2454).
+            let sbiters = sb_budget(self.sb_budget, 0, 0, self.sb_iters).0;
+            let must_stop = sbiters >= max_sb_iters || (bc.check_limits)();
             // `selectBestScore(mustStop)`.
             let mut best: Option<usize> = None;
             let (mut bestscore, mut bestnodes, mut bestnum) = (-1.0f64, -1.0f64, 0i64);
@@ -850,6 +925,9 @@ impl HighsEval {
             if !self.dom.infeasible() {
                 self.dom.propagate();
             }
+            if !self.dom.infeasible() {
+                pc.child_symmetry(&mut self.dom, col, !upbranch, boundval);
+            }
             inferences += self.dom.domain_change_stack().len() as i64;
             // The other side, should this probe prove its side empty or too costly.
             let (oupper, oval) = if upbranch {
@@ -858,6 +936,7 @@ impl HighsEval {
                 (false, upval)
             };
             if self.dom.infeasible() {
+                pc.conflict(ctx, &mut self.dom, BranchConflict::Domain);
                 pc.add_cutoff_observation(col, upbranch);
                 self.dom.backtrack();
                 self.dom.clear_changed_cols();
@@ -876,6 +955,7 @@ impl HighsEval {
                     parent_basis_d.as_deref(),
                     &fl,
                     &fu,
+                    self.last_box.as_ref(),
                 ),
                 &fl,
                 &fu,
@@ -918,7 +998,8 @@ impl HighsEval {
                         let (kdown, kup) = (kval.floor(), kval.ceil());
                         if sol[kcol] <= kdown + bc.feastol {
                             if self.dom.col_upper[kcol] > kdown + bc.feastol
-                                && !self.solution_survives(kcol, true, kdown, &sol, bc.feastol)
+                                && !self
+                                    .solution_survives(ctx, pc, kcol, true, kdown, &sol, bc.feastol)
                             {
                                 continue;
                             }
@@ -929,7 +1010,8 @@ impl HighsEval {
                             downscore[k] = downscore[k].min(objdelta);
                         } else if sol[kcol] >= kup - bc.feastol {
                             if self.dom.col_lower[kcol] < kup - bc.feastol
-                                && !self.solution_survives(kcol, false, kup, &sol, bc.feastol)
+                                && !self
+                                    .solution_survives(ctx, pc, kcol, false, kup, &sol, bc.feastol)
                             {
                                 continue;
                             }
@@ -952,6 +1034,7 @@ impl HighsEval {
                         downbound[cand] = child_bound;
                     }
                     if child_bound > bc.optimality_limit {
+                        pc.conflict(ctx, &mut self.dom, BranchConflict::Bound(nl.rc_dual()));
                         let pruned = child_bound > self.cutoff;
                         self.dom.backtrack();
                         self.dom.clear_changed_cols();
@@ -972,6 +1055,7 @@ impl HighsEval {
                     }
                 }
                 NodeLpVerdict::InfeasibleProved => {
+                    pc.conflict(ctx, &mut self.dom, BranchConflict::Farkas(&nl.sol.dual));
                     pc.add_cutoff_observation(col, upbranch);
                     self.dom.backtrack();
                     self.dom.clear_changed_cols();

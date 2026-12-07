@@ -32,7 +32,8 @@ DATA = os.path.join(os.path.dirname(__file__), "data", "portfol_roundlot_oa_mast
 # gap 0, which proved 0.0282902100849 below it): no valid dual bound may exceed it.
 FEASIBLE_OBJ = 0.028290210416069134
 
-# Measured on this fixture: 11,820 nodes with the doubletons first, 239,407 without.
+# Measured on this fixture (main 1246e14): 11,820 nodes with the doubletons first, 239,407
+# without; on #2448's branch 2,588 and 3,633.
 NODE_CAP = 60_000
 
 
@@ -82,24 +83,40 @@ def test_in_house_master_certifies_within_the_node_cap():
     assert r.objective - r.bound <= k["gap_tolerance"] * max(1.0, abs(r.objective))
 
 
-def test_the_old_order_does_not_certify_within_the_cap():
-    """The premise the test above guards: with ``=0`` (aggregator inside the row
-    sweep) the same master is still open at a third of the cap."""
+def _first_reduction(order: str) -> str:
+    """The top-level presolve's ``rows x cols -> rows x cols`` under one order."""
     code = (
         "import sys; sys.path.insert(0, %r)\n"
         "import test_2433_presolve_doubletons_first as t\n"
         "from discopt.solvers import milp_simplex as MS\n"
-        "r = MS.solve_milp(**t._load(), max_nodes=t.NODE_CAP // 3)\n"
-        "print('STATUS', r.status.name, r.node_count)\n"
+        "MS.solve_milp(**t._load(), max_nodes=1)\n"
     ) % os.path.dirname(__file__)
-    env = dict(os.environ, DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST="0")
+    env = dict(
+        os.environ, DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=order, DISCOPT_MILP_PRESOLVE_LOG="1"
+    )
     p = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=240
     )
-    line = [ln for ln in p.stdout.splitlines() if ln.startswith("STATUS")]
-    assert p.returncode == 0 and line, p.stderr[-2000:]
-    status = line[-1].split()[1]
-    assert status != "OPTIMAL", line[-1]
+    assert p.returncode == 0, p.stderr[-2000:]
+    line = next((ln for ln in p.stderr.splitlines() if ln.startswith("MILP presolve: ")), None)
+    assert line is not None, p.stderr[-2000:]
+    return line.split("(")[0].removeprefix("MILP presolve: ").strip()
+
+
+def test_the_flag_changes_the_reduced_problem():
+    """``=0`` (aggregator inside the row sweep) presolves this master differently.
+
+    This test used to assert the whole-solve consequence: with ``=0`` the master was
+    still open at a third of the cap (main 1246e14: 239,407 nodes with ``=0`` against
+    11,820). #2448's search work made the old order certify too (3,633 nodes with
+    ``=0`` against 2,588), so the cap no longer separates the orders and that premise
+    is retired. What still holds, and is deterministic, is that the flag reaches the
+    presolve and the two orders produce different reduced problems; the rule itself is
+    pinned by the Rust test named in the module docstring.
+    """
+    new, old = _first_reduction("1"), _first_reduction("0")
+    assert new.split("->")[0] == old.split("->")[0], (new, old)
+    assert new != old, (new, old)
 
 
 @pytest.mark.parametrize("value", ["2", "maybe"])

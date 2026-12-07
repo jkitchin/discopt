@@ -1,6 +1,6 @@
 # Replacing the MILP driver's search core with HiGHS's design
 
-Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.31 (2026-12-04). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
+Status: **closed 2026-11-13** as the search-core replacement (§8.1-8.4: final state, population result, stop rule); §8.5 onward is the follow-on record (LP engine, root LP, search strength), latest §8.39 (2026-12-05). Opened as a plan 2026-11-10. Owner: highs-parity D2. Supersedes the lever-by-lever approach of
 `highs-parity-d2-gap-plan.md` §12.20-§12.39 for the search core.
 
 ## 1. Decision
@@ -1932,3 +1932,1212 @@ unchanged) and tests such as `test_row_filter_loose_bound`. hda's root there: 25
 full solves, and it fixes the one class it touches. Neither bar-2 reason for graduating a
 neutral flag (a reference-solver component, a prerequisite) applies, so this is recorded
 as an owner exception. `=0` restores the previous route.
+
+### 8.32 Integral-row side rounding in the root LP, graduated (2026-12-04)
+
+8.29 found that neos-555001's root gap is HiGHS's integral-row side rounding
+(`runSetup`, `HighsMipSolverData.cpp:964-971`), which discopt applied to the separators'
+view only. `DISCOPT_MILP_ROW_SIDE_ROUND` (`round_integral_row_sides`, called from
+`root_box`) applies it to the model every search solves: a row whose columns are all
+integer with integral coefficients (fractionality <= 1e-9) gets `ceil(lower - feastol)` /
+`floor(upper + feastol)`. In the driver's standard form that is a tightening of the row's
+slack box. Two departures from HiGHS, both stricter: a side only moves inward (a lower side
+of `3 + 5e-7` stays, HiGHS relaxes it to 3), and the new slack bound is nudged until the
+side it implies is no tighter than the integer. Equality rows, rows with several slacks and
+#2223 relaxable rows are left alone.
+
+**Firing.** With `DISCOPT_PROFILE=1`, 5 s per model: it rounds at least one side on 66 of
+the 112 readable population models, not only the 2 whose input rows have a fractional side
+(8.29). The rest are presolved models and sub-MIPs, which HiGHS also rounds, since it runs
+`runSetup` on the presolved model of every MIP solver.
+
+**Panel** (the 8.3 population, 120 rows, 112 readable, 20 s, ON/OFF interleaved, 2 in
+parallel, Rust engine): 0 problems over 224 checked solves.
+
+| | certified | total wall (s) | no incumbent |
+|---|---|---|---|
+| OFF | 17 | 2074.3 | 22 |
+| ON | 19 | 2043.4 | 22 |
+
+- Gained: neos-555001 (1 node, 2.5 s, at the optimum 1,210,625; OFF stops at 1,158,619.2
+  after ~210 nodes) and nu25-pr12 (57 nodes, ~13.8 s). Both reproduce 3/3. None lost.
+- The 17 rows both arms certify are unchanged: 194 = 194 nodes, 105.0 = 105.0 s.
+- Time-limited bounds, repeated twice more where the panel moved them: prod1 better 3/3
+  (-61 vs -63), supportcase17 looser 3/3 (227-252 vs 290; optimum 1,330). piperout-03,
+  neos18 and blp-ic98 were noise (equal or swapping on repeats).
+- supportcase17 is a search-path effect, not a weaker relaxation: the root bound is equal
+  (3.0), and at a fixed 1,000 nodes ON is 63 vs OFF 62 (sub-MIPs off: 87 vs 36). The
+  20 s loss comes with a different incumbent sequence and node mix.
+
+**Graduated default ON** (cert-clean, +2 certified, a faithful HiGHS default; §5 bar 2).
+`=0` restores the previous root. neos-738098, the other population model with a
+fractional integral side, is unchanged: it times out in both arms with the same bound
+(-1,099, 2 nodes).
+
+### 8.33 The root cut loop's limits: time binds, the cut cap does not (2026-12-04)
+
+8.29 found six population rows whose top-level root loop ends on a limit, not on the
+stall rule: drayage-25-32 and drayage-25-27 on the 1,500-cut total cap, neos-932721,
+nursesched-sprint02, piperout-d27 and neos-595904 on the root-cut time budget,
+`root_cut_time_s = 0.5 * min(0.5 * remaining, 10 s)` (`_milp_root_cut_budget`,
+`_SIMPLEX_MILP_BUDGET_CAP_S`), at most 5 s whatever the time limit. Measured here by
+patching `_milp_root_cut_budget` in the solve's process (no solver change), at `317075b`
+(row-side rounding on), 20 s, arms interleaved, Rust engine.
+
+**Entry, the six rows** (base / T: 12 s root / C: 6,000-cut cap / TC: both):
+
+| row | base | T | C | TC |
+|---|---|---|---|---|
+| neos-932721 | bound 25,369 | **certified 52,030, 14.6 s** | = base | = T |
+| nursesched-sprint02 | 57 | 58 | 57 | 58 |
+| piperout-d27 | 8,074 | 8,092 | 8,074 | 8,092 |
+| neos-595904 | 61,595 | 61,699 | 61,595 | 61,880 |
+| drayage-25-27 | 97,001 | 97,001 | 95,415 | 99,876 |
+| drayage-25-32 | 88,256 | = | = | = |
+
+The cap is not the lever: lifting it alone does nothing on the two rows that reach it.
+
+**Population, base vs R** (R: the root loop gets the whole engine slice,
+`root_cut_time_s = max(0.5, engine_budget)`, i.e. 10 s at 20 s; 120 rows, 112 readable):
+0 problems over 224 checked solves; certified 19 -> 21 (+neos-932721, +neos-960392), none
+lost; total wall 2043.7 -> 2038.6 s; bound better on 22 uncertified rows, worse on 6;
+incumbent lost on nsrand-ipx and neos6, gained on ns2071214 and neos-686190. Repeated twice
+more on the movers: neos-932721 certifies 3/3 (~14 s); neos-960392 2/3, at the limit
+(20.5-20.7 s); nursesched-sprint02 reaches the optimum's bound 58 3/3 and certifies 1/3;
+nsrand-ipx loses its incumbent 2/3; the 19 rows both arms certify take 122.6 -> 133.9 s,
+reproducibly on neos-913984 (11-12 -> 17.5-17.8 s) and decomp2 (9.1-9.5 -> 13 s).
+
+**Two costs, each a defect a longer root exposes, not a trade-off of cutting harder:**
+
+1. *neos6 loses its bound* (base: 83, the optimum, 2/3; R: none, 3/3). Under R the loop
+   spends the whole slice, all 18 rounds abstain from the NS round bound
+   (`RootRoundBoundAbstain` 18, `Seeded` 0), the root node's LP then stops at its iteration
+   limit, and nothing is certified. Base stops at 4.8 s with 2 rounds seeded. This is
+   8.28's per-round ladder gap (the round bound is bare `ns_safe_bound_csc`, without the
+   node ladder), which 8.29 judged not worth building while only marne needed it.
+2. *Rows that close at the root pay for the extra rounds.* neos-913984 closes at the root
+   in both arms (search loop < 1 ms); its root loop takes 7.5 s (base) vs 13.2 s (R),
+   decomp2 5.8 vs 9.0 s. The loop has no incumbent to close a gap against: the root RENS
+   that supplies it runs after the loop, so the loop runs to its budget.
+
+**Not changed.** R is cert-clean and net helpful, but both costs are fixable and would
+also be paid by any longer root. Next, in order: certify the root rounds through the node
+ladder (cost 1), then move the root heuristic ahead of the late rounds as HiGHS's
+`evaluateRootNode` does (cost 2), then panel R again.
+
+**Retracted (8.35):** cost 2's diagnosis above is wrong on both counts. HiGHS runs RENS
+*after* its separation loop too (`HighsMipSolverData.cpp:2398`). And neos-913984 and
+decomp2 do have an incumbent during the loop: feasibility jump finds the optimum before the
+root, and the first round's certified bound already equals it. The loop ran on because it
+has no closed-gap exit; HiGHS's has one.
+
+### 8.34 Root rounds certified through the node ladder, graduated (2026-12-04)
+
+The first cost of a longer root (8.33): a root separation round's bound is the bare NS
+bound (`ns_safe_bound_csc`), which abstains when an open cut slack or surplus carries a
+reduced cost that is rounding noise of the wrong sign; a tree node's bound goes through a
+ladder (open-column repair, #2115 projection, the FBBT box, the incumbent cutoff,
+`node_ns_bound`). The ladder now takes its inputs as `NsData`, so the node path calls it
+unchanged and the root loop calls it where the bare bound abstains
+(`DISCOPT_MILP_ROOT_ROUND_LADDER`, counter `RootRoundBoundLadder`).
+
+**Entry.** neos6 under 8.33's longer root (R), 20 s: without the ladder 18 of 18 rounds
+abstain and the solve ends with no bound; with it all 19 rounds certify (through the
+open-column repair; the FBBT and projection steps never fired) and the bound is 83, the
+optimum.
+
+**Panel** (the 8.3 population, 120 rows, 112 readable, 20 s, three arms in rotating
+order, 2 in parallel, at `e24bacc`, row-side rounding on):
+
+| arm | certified | total wall (s) | no incumbent | no bound |
+|---|---|---|---|---|
+| base (ladder off) | 19 | 2041.8 | 22 | 7 |
+| L (ladder on) | 19 | 2043.4 | 22 | 7 |
+| RL (ladder on, root gets the whole engine slice) | 21 | 2048.3 | 23 | 7 |
+
+0 problems over 336 checked solves. L vs base: no certificate gained or lost, the rows both
+certify take 252 vs 253 nodes and 122.4 vs 123.2 s. Bounds on uncertified rows moved on 19
+(6 better, 13 worse, nearly all by under 1 % of the gap). The ladder can only raise a root
+floor, so those moves are path and timing: at a fixed 200 nodes on the four models where
+it fires most (gen-ip054, neos-480878, neos-3046615-murg, pk1), bounds and node counts are
+identical and the walls agree within run-to-run spread, twice each. A firing probe
+(`DISCOPT_PROFILE=1`, 5 s) counts ladder-certified rounds on 55 of 112 models.
+
+**Graduated default ON**: cert-clean, neutral at today's budget, and a stated
+prerequisite of the longer root (§5 bar 2, reason b). `=0` restores the bare round bound.
+
+**RL vs base**: +neos-932721, +neos-960392, none lost; neos6 keeps its bound (83). Cost 2
+of 8.33 is untouched, as expected: neos6 and blp-ic98 end with no incumbent, and the rows
+both arms certify take 122.4 -> 130.0 s. Next: cost 2, re-diagnosed in 8.35.
+
+### 8.35 The root cut loop ends when the gap closes (2026-12-05)
+
+8.33's cost 2 (rows that close at the root pay for every extra round) was misdiagnosed
+there as a heuristic-ordering issue; see the retraction under 8.33. A temporary per-round
+trace (reverted) on the two reproducible rows:
+
+- neos-913984: round 0's LP is 1,000 and the incumbent (feasibility jump, pre-root) is
+  1,000 at 0.47 s; the loop runs 5 more rounds, to 4.74 s.
+- decomp2: closed at round 1 (-160 = -160, 0.33 s), still separating at 3.94 s.
+
+HiGHS 1.16.1 on neos-913984: feasibility jump finds 1,000 at 0.7 s, the first root LP is
+1,000, zero separation rounds, 1 node, 4.4 s. Its root loop calls `checkLimits()` (which
+returns once the gap is within `mip_rel_gap`) at the head of every round
+(`HighsMipSolverData.cpp:2172`), and `evaluateRootLp` prunes the root once its bound
+passes `optimality_limit`. discopt's loop seeds a certified round bound every round
+(`DISCOPT_MILP_ROOT_ROUND_BOUND`, 8.34's ladder) and never compares it with the incumbent.
+
+`DISCOPT_MILP_ROOT_GAP_EXIT` (counter `RootGapExit`) ends the loop right after a round's
+bound is seeded when `gap_closed(tm, opts)` holds: the tree's own criterion, on the
+certified global bound, so the loop stops exactly when the tree would certify. It changes
+no bound, only how many cuts the root appends after the gap has closed.
+
+Entry, 20 s, exit off / on: neos-913984 11.0 -> 2.7 s, decomp2 7.1 -> 2.3 s, both
+certified at the same optimum, 1 node each.
+
+Population panel (`pop_panel_ge.py`, 120 rows, 112 readable, 20 s, 336 solves, max load
+3.95 on 4 cores). Arms: base, G (exit on), RG (exit on, plus 8.33's longer root: the root
+gets the whole engine slice).
+
+| | base | G | RG |
+|---|---|---|---|
+| problems | 0 | 0 | 0 |
+| certified | 19 | 19 | 21 |
+| total wall (s) | 2057.7 | 2031.1 | 2035.5 |
+| rows both certify with base: wall (s) | 129.5 | 103.2 | 108.4 |
+| same rows: nodes | 253 | 239 | 253 |
+| no incumbent | 25 | 24 | 25 |
+| no bound | 7 | 7 | 7 |
+
+G vs base: no certification gained or lost; acc-tight2 7.3 -> 1.1 s, disctom 5.5 -> 1.5 s,
+neos-913984 12.0 -> 4.9 s, decomp2 9.8 -> 4.4 s, nexp-150-20-1-5 4.2 -> 2.8 s. Final bounds
+on the uncertified rows: 15 better, 15 worse (search-path noise, as the exit changes the
+cut set the tree starts from). Incumbent gained on neos6, none lost. Cert-clean and
+helpful: **graduated default ON** (`=0` opts out).
+
+RG vs base: +neos-932721, +neos-960392 certified, none lost; both-certified wall 129.5 ->
+108.4 s, so the gap exit removes 8.33's cost 2 (122.4 -> 130.0 s there; here the longer
+root is cheaper than base on those rows). Bounds 23 better / 12 worse. Incumbent lost on
+nsrand-ipx, gained on ns2071214. Next: the longer root itself (8.36).
+
+### 8.36 The longer root, kept for solves that have an incumbent (2026-12-05)
+
+8.35's RG arm (the root may use the engine's whole slice instead of half) against G (the
+gap exit alone): +neos-932721, +neos-960392 certified, none lost; uncertified bounds 25
+better / 8 worse; both-certified wall 103.2 -> 108.4 s (all nu25-pr12). It lost the
+incumbent on nsrand-ipx and neos6. Repeated twice each at 20 s: both losses reproduce
+(RG ends with no feasible point, G finds one every run), while RG's bound on nsrand-ipx
+is better (50149-50158 vs 50056-50058). The extra root time is taken from the primal
+search on models that have no feasible point yet.
+
+Hypothesis: give the root the whole slice only once an incumbent exists. Entry
+experiment (a temporary per-round check, top-level solves only), 10 movers, 20 s:
+
+| instance | G | RG | RG + half cap without incumbent |
+|---|---|---|---|
+| neos6 | incumbent | none | incumbent |
+| neos-932721 | open | certified | certified |
+| rococoB10-011000 bound | 11729 | 12303 | 12213 |
+| nursesched-sprint-hidden09 bound | 239 | 302 | 298 |
+
+neos-960392's RG certification did not repeat (noise in 8.35), and ns2071214's
+incumbent gain needs the whole slice with no incumbent, so the cap gives it up.
+
+Implementation: `MilpOptions::root_cut_noinc_time_s` (Rust; checked at the head of
+each root round, top-level solves only, counter `RootNoIncumbentStop`), set by the
+pure-MILP route under `DISCOPT_MILP_ROOT_FULL_SLICE` together with the whole-slice
+`root_cut_time_s`. Firing probe, neos6 20 s: off 12 rounds, objective 114; on, one stop
+for want of an incumbent, 21 rounds, objective 99.
+
+Population panel (`pop_panel_fs.py`, 112 readable rows, 20 s, 224 solves, max load 4.71
+on 4 cores), flag 0 vs 1:
+
+| | off | on |
+|---|---|---|
+| problems | 0 | 0 |
+| certified | 20 | 19 |
+| total wall (s) | 2043.3 | 2041.7 |
+| rows both certify: wall (s) / nodes | 110.3 / 253 | 111.6 / 253 |
+| mean / median dual gap, 85 rows neither certifies | 0.2106 / 0.0689 | 0.2011 / 0.0667 |
+| no incumbent | 24 | 25 |
+
+Bounds on those 85 rows: 20 better, 13 worse. The gains are large and repeat in all
+three runs (neos-932721 0.63 -> 0.10, nursesched-sprint-hidden09 0.29 -> 0.16,
+rococoB10-011000 0.39 -> 0.36); the largest loss is prod1 0.089 -> 0.107. Primal gap
+8 better / 9 worse. The certification (neos-960392, off only) and the incumbent (neos6,
+on lost it) were repeated twice each on an idle machine: neos-960392 certified in
+neither arm, and neos6 lost its incumbent once with the flag off and never with it on.
+Both are run-to-run noise (neos-960392 had already flipped in 8.35's RG and this
+section's entry). Cert-clean, helpful on the dual bound, not harmful: **graduated
+default ON** (`=0` restores the half share throughout).
+
+The 8.33 plan's root-loop work ends here: row sides (8.32), the round-bound ladder
+(8.34), the gap exit (8.35) and the root budget (8.36). Next: the first root LP's speed
+(7 rows with no bound at 20 s), then the tree's primal search.
+
+### 8.37 The no-bound rows: pivot count is at parity, PRICE and the ratio test are not (2026-12-05)
+
+Seven population rows end with no bound at 20 s (8.36 panel): mzzv11, dano3_5,
+tbfp-network, neos-799711, 30_70_45_095_98, mzzv42z, neos-3216931-puriri. HiGHS (MIP,
+1 thread, 20 s) has a bound on five of them; on mzzv11 and mzzv42z its presolve takes
+the whole 20 s too.
+
+**Retraction (same day).** A first comparison put our root at 1.5-2.7x HiGHS's dual
+iterations. It compared our whole root (cut rounds included) with HiGHS's single LP.
+On the same LP relaxation (pure-LP route, Rust engine, steepest edge) the counts are
+at parity:
+
+| LP relaxation | ours, pivots | HiGHS, iterations (DSE, no presolve) |
+|---|---|---|
+| neos-3216931-puriri | 13,688 | 11,105 |
+| tbfp-network | 8,744 | 10,838 |
+| 30_70_45_095_98 | 18,466 | 28,856 |
+
+Inside the MILP the counts move by up to 2x with small changes to the LP (puriri's root:
+28,978 with our presolve, 17,003 without, though it removes only 66 rows and 11
+columns), within the spread such counts show; HiGHS's MIP root LP on puriri took 22,923
+iterations after a presolve that removes 2,330 rows and 698 columns. Ruled out on the
+way: the six HiGHS-configuration LP members (each knocked out, pivots unchanged),
+sparsify (28,978 -> 27,414), scaling (puriri's matrix range is 3, tbfp's and 30_70's 1).
+
+**Per-pivot cost** (puriri's LP, ours 6.79 s for 13,688 pivots, HiGHS 2.71 s for 11,105,
+`highs_analysis_level=14`): PRICE 3.2x, the ratio test 2.8x, refactorization 4.3x per
+LP, BTRAN 1.9x, CHUZR 1.6x; FTRAN is faster here (0.7x). On tbfp-network the ratio test
+was 8.2 s of an 11.9 s dual loop.
+
+Two causes, both against HiGHS 1.15.1:
+
+- **PRICE switched to the column dots at 10 % density of ρ.** HiGHS's default
+  (`RowSwitchColSwitch`, `HEkk::choosePriceTechnique`) prices row-wise up to 75 %, and
+  its row-wise PRICE stops keeping the index of touched columns past 10 % of the columns
+  and finishes dense (`priceByRowWithSwitch`, `kHyperPriceDensity`). Ported both rules.
+- **The ratio test sorted every eligible candidate.** The bound-flipping walk visits 1.6
+  breakpoints per pivot on tbfp-network out of 17,000 candidates (dano3_5: 1.03 of
+  4,800), and the full sort was most of the ratio time. `bfrt_walk` now takes the
+  breakpoints from a heap keyed by (ratio, position), which yields exactly the stable
+  sort's prefix (`bfrt_walk_matches_the_full_sort`: 2,000 random candidate sets with
+  forced ties and infinite gaps). A NaN ratio, on which the old sort could panic, now
+  orders last.
+
+Both changes keep the pivot path: every α entry gets the same terms in the same order,
+and the walk sees the same breakpoints. Interleaved A/B on the LP relaxations, 2 runs
+each, identical status, pivots and objective bits:
+
+| LP | dual loop, before (s) | after (s) | ratio test, before -> after (s) |
+|---|---|---|---|
+| tbfp-network | 11.1 / 12.0 | 6.4 / 8.1 | 7.7 -> 3.5 |
+| dano3_5 | 28.0 / 25.4 | 21.6 / 20.6 | 8.8 -> 4.7 |
+| neos-3216931-puriri | 6.7 / 6.8 | 5.6 / 6.2 | 0.67 -> 0.47 |
+| 30_70_45_095_98 | 12.7 / 13.0 | 12.9 / 11.9 | 1.4 -> 1.1 |
+
+Bound-neutral panels, interleaved, base vs new build (each run asserts which build it
+loaded):
+
+- The 50 LP relaxations of 8.19, 120 s: status, dual pivots and objective bits identical
+  on 50 of 50. Dual loop over the 17 LPs above 1 s: 124.1 -> 114.3 s, geomean 0.92 (one
+  run each; tbfp-network 11.2 -> 6.7 s, dano3_5 25.8 -> 21.8 s).
+- 30 MIPLIB population MILPs (the 19 certified rows plus 11 that branch),
+  `deterministic=True`, 300 nodes: status, nodes, objective and bound bits and dual
+  pivots identical on 29. The 30th, drayage-25-32, is not deterministic in the base build
+  itself: three base runs gave the same bound and 299 nodes but different incumbents and
+  63,502 / 128,938 / 121,887 dual pivots. Its bound was identical in every run of both
+  builds. Filed as a separate defect.
+- `cargo test -p discopt-core` 1,345 passed; `pytest -m smoke` 4,866 passed; adversarial
+  19 passed.
+
+Remaining per-pivot gap on puriri's LP, in order: refactorization (4.3x per LP), PRICE
+and the ratio test (still ~2x on tbfp-network's dense rows), BTRAN 1.9x. Then presolve
+strength (HiGHS removes 2,330 of puriri's 5,989 rows; ours 66).
+
+### 8.38 Presolve probing edits the presolved problem (2026-12-05)
+
+**Why.** HiGHS removes over twice as many rows as our MILP presolve on 11 of the 111
+readable population rows (neos-3216931-puriri 2,330 vs 66, reblock420 10,403 vs 0,
+neos-738098 12,096 vs 294). Turning HiGHS's rules off one at a time on those 11
+(`presolve_rule_off`, presolve only) ranks them: probing keeps +25,878 rows and +13,698
+columns, the aggregator +6,119 / +7,777, parallel rows/columns +378 / +2,085, dual-fixing
+probing +594 / +600, sparsify +723 / +409; enumeration is net negative (-1,146 / -612).
+Across all 111 rows our presolve already removes more rows in total (321,170 vs 196,313),
+so the gap is concentrated, not general.
+
+**What.** `DISCOPT_MILP_PRESOLVE_PROBING` (`milp_presolve.rs` `Work::probing`): once the
+fast rules stall, HiGHS's presolve probing schedule (the existing
+`Prober::presolve_probing` port, `extractCliques` first) runs on the alive rows, and
+`finaliseProbing`'s edits are applied: bounds and fixings, the substitutions of
+`applyConflictGraphSubstitutions` (probing's `substcol = offset + scale * staycol`, now
+recorded in `Implications`, and the clique table's `x_s = x_r` / `1 - x_r`), clique
+extensions, and the rows clique merging subsumed. One deviation: HiGHS deletes a row
+whenever the table drops its clique, which is sound for HiGHS because its search keeps
+the table. Ours rebuilds the table from the reduced rows, so a row goes only when another
+alive clique row contains all its literals and its lower side is redundant. Not ported
+yet: `liftingForProbing`, dual-fixing probing (not in the 1.15.1 source).
+
+**Soundness.** `presolve_probing_preserves_the_optimum`: 4,000 random pure-binary clique
+programs, optimum and postsolve feasibility by enumeration against the original, on 6
+seeds; every reduction kind fires.
+
+**Effect on the gap rows** (rows removed, off -> on, top-level presolve): puriri 66 ->
+1,883, reblock420 0 -> 7,462, neos-738098 294 -> 2,835, mzzv42z 156 -> 1,080, mzzv11 753
+-> 1,523, piperout-d27 4,211 -> 5,721; root bounds at one node piperout-03 72,918 ->
+74,832, piperout-d27 7,197 -> 7,264. Cost: presolve 0.45 -> 4.2 s on nursesched-sprint02,
+about 4 s on reblock420.
+
+**Panel** (§8.3 population, Rust engine, 20 s, gap 1e-4, 3 in parallel, arm order
+alternating, fresh process per solve; 112 readable rows):
+
+| | off | on |
+|---|---|---|
+| problems (224 solves, certificates and bounds vs `=opt=`, incumbents re-checked) | 0 | 0 |
+| certified | 19 | 20 (+piperout-03, +neos-932721, -app1-1) |
+| incumbents | 87 | 89 (+piperout-03, +neos-595904) |
+| bounds | 106 | 105 (-reblock420) |
+| mean / median dual gap, 91 rows neither certifies | 0.2559 / 0.0764 | 0.2557 / 0.0747 |
+| total wall | 2066.4 s | 2066.9 s |
+
+Largest gap gains nursesched-sprint-hidden09 -0.175, reblock166 -0.065; the only loss
+above 0.05 is reblock420, whose off-arm bound came from a root LP finishing just under the
+deadline: rerun alone, neither arm has a bound (root LP 18.1 s off, 13.7 s on plus 4.1 s
+of presolve). **Graduated default ON**: cert-clean, neutral to positive, a faithful port
+of a component HiGHS runs by default (bar 2). `=0` opts out.
+
+Next presolve rules, by the ranking above: the aggregator's remaining gap (neos-799711,
+piperout, mzzv), parallel columns, `liftingForProbing`, then the small ones (zero-cost
+singletons, column stuffing, dependent free columns).
+
+### 8.39 Dual-fix probing graduates; dual-implied equations (2026-12-05)
+
+**Dual-fix probing** (`DISCOPT_MILP_PRESOLVE_DUAL_FIX_PROBING`, HiGHS 1.16
+`kPresolveRuleDualFixProbing`). It fires on real instances (mzzv42z: 4,244 dual fixings, 42
+conclusions) but barely changes presolved size (mzzv42z 1,080 / 1,569 removed both arms;
+puriri rows 1,883 -> 1,887). HiGHS agrees: on mzzv42z its own probing step deletes 471 rows
+/ 1,302 columns with the rule and 472 / 1,233 without, so the +725 rows in the rule-off
+ranking above is mostly downstream drift, not the rule. Panel (§8.3 population, as in 8.38,
+112 readable rows, 224 solves): 0 problems; certified 19 -> 20; incumbents 89 = 89; bounds
+better on 16, worse on 11; mean gap 0.4864 -> 0.4843 (gap here is
+`|obj - bound| / max(|obj|, |bound|)`, 1 without both, over all 112 rows, so not comparable
+with 8.38's figure); wall 2,097 -> 2,098 s. **Graduated default ON** (bar 2,
+faithful-component clause). `=0` opts out.
+
+**Where HiGHS still out-reduces us (neos-799711).** HiGHS presolve on our presolved problem
+removes 3,069 more rows; switching off one rule at a time, almost all of it (2,930 rows)
+goes with dominated columns, forcing columns or weakly dominated columns (they share
+`detectDominatedCol`); the aggregator accounts for 25, parallel 62, probing 37. HiGHS's
+dual constraints come from columns whose bounds are *implied* by the rows
+(`isStrictlyImpliedForDual`); ours used only infinite bounds.
+
+**Dual-implied equations** (`DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`, default OFF): (1) when
+the fast rules stall, an inequality row whose dual sign is implied by one continuous
+column's dual constraint (that column's bound infinite or implied by one row and declared
+bounds) and the other rows' sign bounds becomes an equation, which feeds the doubleton and
+aggregator rules; (2) `dominated_cols` takes dual constraints from implied-bound columns
+too. Argument and taint rule in `Work::dual_implied_equations`'s doc. Brute-force test
+(20,000 programs with one continuous column, exact optimum per integer point): ~490
+conversions, dominated fixings ~1,160 -> ~1,700, seeds 77/1/2/3; loosening either test
+fails it. neos-799711 root presolve (`examples/milp_presolve_size.rs`): 18,142 -> 17,058
+rows, 15,709 -> 14,283 columns; HiGHS reaches 12,479 / 11,599. Still owed: its §5 panel,
+and the dominated-column gap HiGHS keeps beyond this (forcing columns are not ported).
+
+
+**Repeated presolve probing** (`DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`, default OFF). HiGHS
+on our presolved mzzv42z still removed 2,536 rows / 2,702 columns more, nearly all by
+probing: HiGHS probes again (`HPresolve.cpp` 4311-4318) while the last `runProbing` call
+shrank the problem by more than 1% or stopped on its deletion limit, with
+`probingContingent`, `numProbed`, `numProbes[col]` (the score divisor) and
+`probingNumDelCol` persisting between calls. Ported as `ProbingCarry`; we probed once.
+Root presolve, off -> on (`examples/milp_presolve_size.rs`, timed under panel load):
+mzzv42z 9,380x10,148 -> 8,003x9,122 (HiGHS on the original: 6,291x7,015; an earlier
+"8,228x9,004" here was wrong and is retracted), mzzv11
+7,977x8,225 -> 6,115x6,915, piperout-d27 11,817x8,525 -> 9,305x7,093; reblock420 and
+neos-799711 unchanged. Presolve time 1.1-3x (mzzv42z 4.5 -> 14.6 s); the on arm hits the
+20-pass cap on three of them. Brute-force test: 729 of 4,000 programs probed more than once,
+optimum and postsolve checked. Still owed: its §5 panel.
+
+**Root feasibility pump graduates** (`DISCOPT_MILP_FEASIBILITY_PUMP`, #2231, now default
+ON). §5 panel over the population, 112 pairs at 20 s, `=0` vs `=1`: 0 problems; certified
+19 -> 20 (neos-498623); incumbents 88 -> 89 (ns2071214 gains one, none lost); incumbent
+values better on 9, worse on 5; bounds better 13 / worse 16, inside the run spread (the
+dual-fix probing panel's was 16 / 11); mean gap 0.488 -> 0.484; total wall 2,112 -> 2,134 s.
+Cert-clean, not harmful, and a HiGHS default, so it graduates under bar 2(a). Open as an
+improvement: HiGHS's pump cost signs are the reverse of the textbook pump's.
+
+*#2231's entry experiment, regression test and #2224 residue (2026-12-06, after the
+graduation).* The issue's step 1 (pump ON vs OFF *inside HiGHS*) and step 4 (a regression
+test) were not done before the port; they are recorded here. Discopt measurements on
+`e6bfb5e` (Rust engine, `DISCOPT_LP_ENGINE=rust`); 4 cores shared with other jobs, load
+noted where it mattered.
+
+- *Patched HiGHS.* highspy 1.16.1 sdist, `HighsMipSolverData::evaluateRootNode` changed so
+  that `heuristics.feasibilityPump(worker)` is skipped when `HIGHS_SKIP_FEASIBILITY_PUMP=1`,
+  with a stderr marker (`root feasibility pump RAN` / `SKIPPED`) at the call site either way;
+  one wheel serves both arms, installed with `pip install --target` outside site-packages.
+  Verified: every child asserts `highspy.__file__` is the patched build; on every solve that
+  reached the call site, the ON arm printed `RAN` and never `SKIPPED`, the OFF arm the
+  reverse, and no OFF log has an `F` row.
+- *Pre-registered population and kill criterion* (written into
+  `discopt_benchmarks/scripts/highs_pump_entry_experiment.py` before any solve): MIPLIB 2017
+  `easy-v2.test` with `=opt=` in `miplib2017-v31.solu`, `.mps.gz` <= 1 MB, ordered by
+  sha1(name), first 120 that HiGHS reads with <= 10,000 columns (232 names examined).
+  `threads=1`, `time_limit=20`, `mip_rel_gap=1e-4`, arms interleaved with alternating order,
+  two solves at once. Kill: the pump (`F`) is the first-incumbent source on < 5% of the
+  population AND OFF loses no certificate and no incumbent, then the pump is "not decisive
+  on a general population".
+- *Result: the kill criterion is met.* The pump is the first-incumbent source on **0 of
+  120**. HiGHS reached the pump at all (root ended without a point) on 8 of 120 in each arm
+  (`enlight8`, `enlight_hard`, `csched008`, `csched010`, `neos-831188`, `ns1208400`,
+  `neos-3703351-marne`, `neos-5075914-elvire`) and it found nothing on any of them. First
+  sources with the pump ON: `J` 50, `L` 21, `R` 16, none 11, `S` 6, `z` 6, `C` 4, `u` 3,
+  `T`/`H`/`B` 1 each; OFF is the same but for one row. Certified 39 ON / 40 OFF, incumbents
+  110 / 111: OFF loses nothing. The two OFF gains were re-run: `neos-820879` (OFF certified
+  at 19.4 s) does not reproduce, a 20 s edge; `neos-3703351-marne` does (OFF finds a sub-MIP
+  incumbent at 14.7 / 15.7 s, ON has none in either run, the pump's root time crowds it
+  out). The first 9 rows ran at load 5-7 (my own extra probes, stopped); their re-run at load
+  2.2 gave the same first sources, both arms moving together where anything moved
+  (`reblock420`: no incumbent under load, `z` at 11-13 s in both arms after; `swath1`
+  certified in both). 439 executed checks. Command: `HS_SITE=<dir> python
+  highs_pump_entry_experiment.py select|run|summary ...`.
+- *Where HiGHS's pump does decide.* On generated Lights-Out (n x n, target `A x0 mod 2`, `x0`
+  from `default_rng(seed)`, n = 7..11, seeds 1..6; a reconstruction, see below) the pump is
+  the first source on 7 of 30 (`lo9` s1, s2, s3, s5, s6; `lo11` s1, s6), certified 25 ON /
+  23 OFF, incumbents 30 / 29. The class the pump decides is this puzzle class, not MIPLIB.
+- *Discopt's pump finds little on the same classes.* Over the screen below it ran on 43 of
+  86 instances and returned a point on one; on the `lo9` rows where HiGHS's pump wins,
+  discopt has an incumbent before the pump is reached. On the §5 panel's population, the
+  port's own probe (23 instances with no root incumbent, 20 s) found one (`ns2071214`, the
+  panel's one gained incumbent), which a deterministic root-only re-run here does not
+  reproduce (4 rounds, nothing).
+- *Regression test* `python/tests/test_2231_feasibility_pump.py` (slow, correctness).
+  Selected by the property "the pump returns the first incumbent and `=0` has none at the
+  same deterministic budget": screened the six in-repo `.mps.gz` fixtures and Lights-Out
+  n = 8, 9 x seeds 1..6 (200 nodes), Lights-Out n = 9..13 x seeds 7..16 (root only), and 18
+  planted equality binary programs (50 nodes). One instance qualifies, 10x10 Lights-Out
+  seed 13: the pump returns 59 (the optimum; the 10x10 puzzle has one solution) after 42
+  rounds at the root; with `=0` there is no incumbent at 1, 20, 100, 1,000 or 5,000 nodes
+  (HiGHS proves 59 in 3,898-5,782 nodes, first incumbent from the tree, not its pump).
+  The test checks the counters, the point against rows recomputed from the generator, and
+  the `=0` arm (111 executed assertions), plus garbage refusal. 5.9 s, hence `slow`.
+- *#2224 residue.* The `enlight_hard` permutations are reproducible: permuting columns then
+  rows with `default_rng(seed)` regenerates the committed fixture `enlight8_perm3.mps.gz`
+  bit for bit. The generator of the four "lo10 s1, s2, s5, s6" instances was never committed
+  and is not recoverable; the rows below use the reconstruction above, so they are the same
+  class, not the same instances. Rust engine, pump ON / OFF:
+
+  | instance | 5,000 nodes, deterministic | 20 s | pump |
+  |---|---|---|---|
+  | `enlight_hard_p1` | no incumbent, bound 36 (both) | no incumbent (both) | 31 rounds, nothing |
+  | `enlight_hard_p3` | certified 37 in 2,493 nodes (both) | same (both) | 40 rounds, nothing |
+  | `lo10` s1 | certified 50, 1,248 nodes (both) | same | 41 rounds, nothing |
+  | `lo10` s2 | 51 (optimum), bound 43 (both) | 51, bound 44 (both) | 42 rounds, nothing |
+  | `lo10` s3 | certified 50, 2,264 nodes (both) | same | 32 rounds, nothing |
+  | `lo10` s4 | no incumbent, bound 41 (both) | no incumbent (both) | 66 rounds, nothing |
+  | `lo10` s5 | no incumbent, bound 35 (both) | no incumbent (both) | 38 rounds, nothing |
+  | `lo10` s6 | certified 53, 2,732 nodes (both) | same | 49 rounds, nothing |
+
+  The deterministic runs are identical ON and OFF (status, objective, bound, nodes): the pump
+  runs on every row and finds nothing, so it does not close the #2224 residue. `enlight_hard_p3`
+  now certifies on this build either way (it had no incumbent at 5,000 nodes after #2229).
+  HiGHS (patched, 20 s) proves all eight in either arm except `lo10` s2 OFF; its first
+  incumbent on them is the tree (`B`/`T`), never the pump.
+
+So #2231's own "done when" is met on its second branch: the entry experiment shows the
+pump is not decisive on a general population (0 of 120 first incumbents in HiGHS itself).
+The port stays default ON on its §5 panel (a faithful HiGHS default, neutral, bar 2(a)); the
+regression test pins the one measured case where it supplies the incumbent.
+
+**Zero-cost singletons** (`DISCOPT_MILP_PRESOLVE_ZERO_COST_SINGLETON`, default OFF).
+HiGHS's `zeroCostSingleton`: a continuous zero-cost column alone in a row with both sides
+finite is projected into the row's sides (exact for a continuous column), recovered in
+postsolve. HiGHS credited it with 214 rows / 176 columns on our presolved neos-799711; ours
+removes 59 columns there in the full root presolve, and nothing on mzzv11 or
+piperout-d27. On the dumped reduced neos-799711 (14,446x11,414), HiGHS with only this rule
+on removes 97 columns, and so does ours; with our other rules after it ours reaches
+14,101x11,182, below HiGHS's full presolve on the same file (14,232x11,238). On that file
+and on the reduced mzzv42z, HiGHS's other rules alone (aggregator, parallel, free-column
+substitution, and the rest) remove nothing (`presolve_rule_off` set to all but one rule;
+the parallel pairs were also counted directly: none). Their credit in the leave-one-out
+attribution is downstream of probing and this rule. Brute-force test: 20,000 programs,
+2,307 removals; admitting a column with cost fails it. Still owed: its §5 panel.
+
+*Panel and a soundness bug (2026-12-05/06).* Its first §5 panel (B2 vs ZC1, 112 pairs,
+20 s, Rust engine) was **not cert-clean**: false certificates on neos-1067731 (certified
+10,019,167, optimum 1,025,102) and supportcase25 (131,623.7 vs 0.0483), and a bound past
+the optimum on neos-4971100-bodrog. The rule itself was right: the reduced supportcase25
+dumped from the root presolve solves to bound 0.0421 <= 0.0483. The bug was in the driver's
+rebuild (`solve_presolved`), which intersected each reduced row's slack range with the
+*original* slack's bounds. That is a no-op while a row equals its original minus its shift,
+which every rule before this one kept. Projecting a column out widens the row's sides, and
+the intersection put the projected column's row back on the other columns. The brute-force
+test checked `presolve_impl` alone and never the rebuild, so it could not see it. Fix:
+`Presolved::row_rewritten` marks rows a rule rewrote past their shift (this projection,
+coefficient strengthening, clique extensions), and the rebuild takes a side of such a row as
+is when it moved past the original slack's bound by more than the 1e-9 rounding allowance;
+every other side keeps the old intersection, which then only undoes that allowance. On the
+default path (both flags off, clique extensions on) this changes the rebuild on 2 of 110
+parsed instances of the 120-instance population (counter `MilpPresolveRewrittenRowKept`,
+5 s solves): ns2071214 (1 row) and gmu-35-40 (5 rows over its presolve calls), both sound
+before and after (gmu-35-40 bound -2,406,885 vs -2,406,889 in the earlier B2 arm, optimum
+-2,406,733). A first version that skipped the intersection on every rewritten row changed
+20 instances, nearly all by the 1e-9 allowance alone, and was replaced. Regression test `zero_cost_singleton_rows_keep_the_driver_optimum` (600 driver solves
+with ranged rows, 335 certified optima, 278 with the rule firing) fails without the fix
+(`optimum changed: 3 vs -3`). After it, all three instances are sound (bounds 0.0419,
+747,948 and 0.0 against optima 0.0483, 1,025,102 and -1.2e-7). The flag stays OFF until a
+re-run panel passes.
+
+**Where mzzv42z's presolve gap is (all five flags on).** Ours: 8,003x9,122; HiGHS on the
+original: 6,291x7,015; mzzv11 6,115x6,915 vs 5,511x5,751. HiGHS's full presolve on our
+reduced mzzv42z reaches 6,222x7,072. Leave-one-out there: probing +1,712 rows / +2,043
+columns, aggregator +313 / +173, everything else under 62 rows. But single rules on our
+reduced problem do little: probing alone 7,950x9,094, the aggregator alone 8,002x9,120;
+probing with the aggregator 6,285x7,064. So the gap is probing whose conclusions the
+aggregator applies, not a rule we lack. HiGHS run twice on its own output moves little
+(mzzv42z 6,291x7,015 -> 6,204x7,005), so a fresh contingent does not explain it either: our
+probing finds fewer substitutions than HiGHS's on the same rows.
+
+HiGHS's dev log on our reduced mzzv42z (`log_dev_level=1`) shows why the pair matters:
+with probing alone, the dominated-columns step before probing fixes 0 columns and the
+first probing call stops after 1,239 evaluations (51 rows, 23 columns deleted). With the
+aggregator also on (it removes 1 row / 2 columns first), dominated columns fixes 1 column,
+and the first probing call runs 5,834 evaluations (617 rows, 949 columns), the second
+5,815 (361 / 774). A near-identical problem moves probing's stopping point by 5x.
+Our own presolve re-run on the same file stops on the probing contingent (1,000 plus bound
+changes) after 1,015 of 8,883 binaries, as HiGHS alone does (1,239). But that is not what
+limits our full root presolve: there the first call stops on the deletion limit after 6,600
+probes and the later calls try every candidate, and raising the base contingent to 5,000 or
+20,000 changes no size on mzzv42z, mzzv11, piperout-d27, neos-3216931-puriri or reblock420.
+(An earlier version of this note said the gap was the probing budget; that is retracted.)
+Open: why HiGHS's probing, once past the budget, finds substitutions and fixings on rows
+where our exhaustive later calls find none. A bit-exact replay of one probing call on the
+dumped file against HiGHS is the next instrument.
+
+
+**Three presolve rules graduate** (2026-12-05): forcing columns, dual-implied equations and
+repeated probing, now default ON (`=0` opt-outs kept). One §5 panel, each flag against a
+shared all-off baseline, 112 pairs at 20 s, 448 solves, 0 problems. Each certified 17 -> 18.
+Mean gap 0.499 -> 0.487 / 0.493 / 0.493; wall within 1%. Incumbents 89 -> 88 / 89 / 88 (the
+lost ones, ns2071214 and piperout-03, offset by certifications gained elsewhere). Cert-clean,
+not harmful, HiGHS defaults: bar 2(a).
+
+**Strengthen inequalities** (`DISCOPT_MILP_PRESOLVE_STRENGTHEN_INEQ`, default OFF): HiGHS's
+`strengthenInequalities`, ported line by line with `CDouble`. Test: every integer point of
+the box keeps its feasibility on 20,000 random rows (290,550 points); 4,000 programs keep
+the optimum through the whole presolve. Still owed: its §5 panel.
+
+HiGHS presolve components still to port: lifting for probing, variable-bound
+extraction and aggregation, column stuffing, dependent equations, dependent free columns,
+Fourier-Motzkin, weakly dominated columns, free-column substitution on dual-implied
+inequality rows.
+
+**Enumeration** (`DISCOPT_MILP_PRESOLVE_ENUMERATION`, default OFF): HiGHS's
+`enumerateSolutions`, run before each presolve probing call on the same domain and clique
+table, so probing's finalisation applies both (HiGHS finalises each separately). The row
+signatures HiGHS uses to skip overlap tests are dropped; per its own comment they never
+change which rows are removed. Test: 4,000 random clique programs keep the optimum and the
+postsolve; always adding the row clique fails it. Still owed: its §5 panel.
+
+**Column stuffing** (`DISCOPT_MILP_PRESOLVE_COL_STUFFING`, default OFF): HiGHS's
+`singletonColStuffing`, line by line, without HiGHS's presolve clique-table elimination
+(discopt's presolve keeps none). Test: 20,000 programs, 14,200 optima checked through
+postsolve, 2,254 fixings. Still owed: its §5 panel.
+
+**Dependent equations** (`DISCOPT_MILP_PRESOLVE_DEPENDENT_EQ`, default OFF): HiGHS's
+`removeDependentEquations`. The alive equations, ordered by (length, row) as HiGHS's
+`equations` set is, become the columns of a matrix whose rows are the problem's columns
+plus one row of right-hand sides; the HFactor port's `build` reports the rank deficiency
+and the equations it left without a pivot, and those rows go. The right-hand-side row is
+what makes it sound: an inconsistent equation is independent. Runs once, when the passes
+and probing stall, as in HiGHS. No wall-clock cut-off (HiGHS has one, at
+`max(1, min(0.01 time_limit, 100))` s; the HFactor port has none). Test: 4,000 random
+systems with planted dependent and inconsistent equations keep their 464,753 enumerated
+integer points exactly (6,074 removals) and 2,136 presolve optima; dropping the
+right-hand-side row fails it. Still owed: its §5 panel.
+
+*Correction (2026-12-05, same day).* The paragraph above and the audit row first called
+this "a faithful HiGHS default". It is not one for a MIP: HiGHS 1.16 initialises
+`dependentEquationsCalled = mipsolver != nullptr` (`HPresolve::presolve`), so its MIP
+presolve never calls `removeDependentEquations`; only LP presolve does. In the MILP
+presolve the rule is therefore an addition beyond HiGHS and graduates only on a measured
+benefit (§5 bar 2, without reason (a)). The HiGHS LP default it ports belongs in the
+pure-LP route's presolve (`lp/simplex/lp_presolve.rs`), which does not have it yet.
+
+**Fourier-Motzkin** (`DISCOPT_MILP_PRESOLVE_FOURIER_MOTZKIN`, default OFF): HiGHS 1.16's
+`fourierMotzkin`, which its MIP presolve runs once per presolve
+(`tryFourierMotzkin = mipsolver != nullptr`), with its default
+`presolve_fm_obj_reformulation = false`, so only zero-cost columns qualify. Candidates:
+continuous, zero cost, in no equation, coefficients in `[1e-3, 1e3]`; scored by nonzero
+and row reduction (HiGHS's `checkNonZeros`, finite bounds counted as singleton rows) in
+HiGHS's indexed max-heap, kept only if the elimination does not add nonzeros. Each
+`(I+, I-)` pair gives a row scaled by `s = |a+||a-| / (|a+| + |a-|)`, summed in `CDouble`;
+rows redundant on the column bounds and rows Cernikov's rule marks implied are dropped.
+Postsolve picks the column in the interval its stored rows leave it. This is the first
+rule that adds rows: the driver's rebuild (`solve_presolved`) gives each added row a fresh
+slack on `[-up, -lo]`. Departures: candidate ties keep column order (HiGHS's `pdqsort`
+is unstable); implied bounds sourced by an eliminated row are forgotten. Placement: once
+after our first pass, where HiGHS runs it after its first fast loop. Tests: 6,000 programs
+keep the projection on 37,421 integer points (2,088 eliminations) and 3,009 presolve
+optima; 1,000 driver solves certify 837 optima with 73 added rows. Still owed: its §5
+panel.
+
+
+**Variable-bound aggregation** (`DISCOPT_MILP_PRESOLVE_VAR_BOUND_AGG`, default OFF):
+HiGHS 1.16's `extractVarBounds` + `aggregateVarBounds` (`HPresolveVarBndAggregation.cpp`),
+on by default in its MIP presolve, run at the end of each probing call as HiGHS does in
+`finaliseProbing`. A row with exactly one unfixed binary `x` gives its other columns
+variable bounds (`y >= coef x + constant` from a finite lower side, `<=` from an upper
+one), MIR-strengthened for integer `y`, the tighter kept per `(y, x)`; a two-entry
+one-sided row is the bound's origin. Per non-binary `y`, the bounds are tightened to the
+largest `minValue` (`tightenVlb`/`tightenVub`), standardized to `y >= lb + a l` with the
+activating literal `l`, and covered by cliques (`CliqueTable::clique_cover`, a port of
+`cliqueCover` with `extendClique<Sort = true>`: candidates re-sorted by clique count before
+each pick, earlier literals appended, cliques whose members all appear elsewhere dropped).
+Each clique of two or more becomes `y >= lb + sum a_i l_i` (or `y <= ub - sum a_i l_i`),
+which replaces its members' origin rows. Departures: bounds are extracted from the rows as
+they stand at that point, against the column bounds (HiGHS extracts during row presolve,
+against implied column bounds, and probing adds bounds with no row); literal order is
+extraction order (HiGHS's is hash-tree order); and the merged row is added as a new row
+with every origin row removed, where HiGHS rewrites one origin row in place, because a
+reused row keeps its original slack's bounds in the driver. Tests: 12,000 random models
+of one non-binary column (integer or continuous) and three or four binaries keep the
+feasible set at 1.2M points (binary points times a quarter grid of `y`), with 816 merged
+rows written and 1,609 rows removed, and 6,545 presolve optima unchanged with feasible
+postsolved points; dropping the complemented literal's right-hand-side shift, and merging
+all literals of a side without the clique cover, each fail. Still owed: its §5 panel.
+
+*Fixed in passing (2026-12-06):* the presolve loop's `problemSizeReduction` took
+`a - b` on `usize`, which underflows when Fourier-Motzkin leaves more rows than the pass
+began with: a debug build panicked (`fourier_motzkin_rows_keep_the_driver_optimum` failed
+in debug), a release build wrapped to a huge percentage and so never triggered sparsify
+after such a pass. It is now the signed percentage HiGHS computes. Only runs with
+Fourier-Motzkin on can differ, so the FM1 arm of the 2026-12-06 combined panel measured
+the pre-fix behaviour.
+
+**Dependent equations in the LP presolve** (`DISCOPT_LP_PRESOLVE_DEPENDENT_EQ`, default
+OFF): the HiGHS LP default noted as missing above, now in `lp/simplex/lp_presolve.rs`
+(`Work::dependent_equations`, the MILP port's factorization with the right-hand side as an
+extra row), once, when the passes first stall. A removed equation's logical is basic with a
+zero dual in postsolve (`Op::Dependent`), so the basis stays square and the start optimal.
+Tests: 1,500 LPs with planted dependent and inconsistent equations, 375 removals; the
+reduced LP's status and objective equal the cold solve's on every presolved LP, the route
+matches on 982 optima, and all 982 postsolved starts are optimal as given. Dropping the
+right-hand-side row fails it. Still owed: its §5 panel.
+
+*A bug in the default LP presolve, found by that test (2026-12-06).* The existing
+random-LP test checked only the route's final answer, which re-solves the original LP warm
+from the postsolved basis and so corrects a wrong reduced LP. Checking the reduced LP
+directly found one: `substitute` dropped only exact zeros, and a cancellation left
+`-3.3e-16 x_3 = -4.4e-16` as the reduced LP's only row; the solve took it at face value
+(`x_3 = 4/3`) and the reduced optimum was -32.33 against the original's -32.5. The
+`DISCOPT_LP_PRESOLVE` route's reported answers were not wrong (the warm re-solve of the
+original decides them), but its start was. Fixed with the MILP presolve's `cancel_entry`
+rule (a residue `|v| <= 1e-12` on a bounded column is dropped and the row relaxed by its
+reach; here equations too, which become that narrow range). Both random-LP tests now
+assert the reduced LP's status and objective. The 50-instance LP presolve panel was not
+re-run for this; the change touches only rows with such residues.
+
+**Lifting for probing** (`DISCOPT_MILP_PRESOLVE_LIFTING_FOR_PROBING`, default OFF; ON is level 1):
+HiGHS 1.16's `liftingForProbing` (Achterberg et al. 2019), off by default in HiGHS
+(`mip_lifting_for_probing = -1`), with its `0` (no fill-in) and `1` (fill-in) modes. Each
+feasible probe `l = 1` records the one-sided rows its bound changes left redundant, with
+the surplus `d` (`Domain::lifting_rows_after`, the rows HiGHS's `updateRedundantRows`
+records); a row then takes `l` with coefficient `-d` (`>=` side) or `+|d|` (`<=` side),
+several literals of one clique together (`computeMaximalCliques`), the clique of largest
+coefficient change per row, rows ranked by HiGHS's score and lifted up to
+`max(10 rows, nnz / 100)` fill-in. HiGHS's gates kept: at least 2% continuous columns, at
+most `max(100000, 10 rows)` opportunities, and only when presolve has deleted nothing so
+far and probing lifted nothing. Departures: a probe that reached a dual-fix zero-cost
+fixing records nothing (HiGHS records at that moment from activities not reproduced
+here); rows go in index order (HiGHS: hash order; the ranking decides either way); the
+lifted row is added new with the original removed (fresh driver slack).
+
+*A HiGHS soundness bug, not ported.* HiGHS also removes a row when both probes of one
+column left it redundant (`isredundant` in `liftingForProbing`). A probe can leave a row
+redundant through that row's own propagation: `-4 x0 - 4 x1 <= -2` is redundant under
+`x0 = 1`, and under `x0 = 0` after propagating it fixed `x1 = 1`; removing it admits
+`x0 = x1 = 0`. The brute-force test failed on this at once with the removal ported. The
+lifting itself is sound (the lifted row implies the original, and every feasible point
+with `l = 1` lies in the probe's propagated domain), so such rows are lifted instead.
+Tests: 6,000 models of three or four binaries and a continuous column keep the feasible
+set at 787k points (2,322 lifted rows) and 4,443 presolve optima; dropping the
+complemented literal's side shift, and lifting all candidates without the clique check,
+each fail. Graduates only on a measured benefit (HiGHS ships it off).
+
+**Clique-row normalisation** (`DISCOPT_MILP_PRESOLVE_NORMALISE_CLIQUE_ROWS`, default
+OFF): HiGHS 1.16's `normaliseCliqueRows`, which its `prepareProbing` runs on the first
+probing call (a MIP default), so that clique extraction and merging see such rows as the
+cliques they are. An all-binary row with an integral scale of at most 1e3 (dynamism at
+most 1e5) and one non-redundant side (or an equation) is complemented to positive weights
+with its right-hand side rounded down; literals heavier than it are fixed to 0; if the two
+lightest remaining weights exceed it, the row becomes `sum l_j <= 1` (an equation only
+when every weight equals the right-hand side). Departures: weight ties keep row order
+(HiGHS's `pdqsort` is unstable); the new row is added fresh with the original removed.
+Tests: 6,000 models keep the integer solution set at 338k points (1,872 rows normalised,
+14,123 fixings) and 3,252 presolve optima; dropping the pair check, and the equation's
+equal-weights check, each fail. Still owed: its §5 panel.
+
+**Nearly-parallel rows** (`DISCOPT_MILP_PRESOLVE_PARALLEL_EQ_ADD`, default OFF): the
+case of HiGHS 1.16's `detectParallelRowsAndCols` that the parallel-rows rule here
+lacked. Two rows parallel on their non-singleton columns, one an equation, at least
+one with singleton columns: the equation times the ratio is subtracted from the other
+row (`equalityRowAddition`), which keeps only singletons and so becomes a singleton
+row, a doubleton equation or a row of singletons for the rules that follow. HiGHS's
+singleton-count conditions are kept. Departures: HiGHS drops a common coefficient
+within `1e-9` absolute of parallel; here the closeness test is the parallel-rows one
+and any remaining difference widens the sides by its reach (or stays as an entry on an
+unbounded column); each row takes part in one addition per call. Tests: 1.1M integer
+points keep the solution set (1,643 additions), 2,416 presolve optima; two mutations
+fail. Still owed: its §5 panel.
+
+**scaleMIP** (`DISCOPT_MILP_PRESOLVE_SCALE_MIP`, default OFF): HiGHS 1.16 scales the
+reduced MIP on its way out of presolve. Rows with a continuous column are multiplied by
+the power of 2 nearest `1 / max |a|` over their continuous entries (negated for a row
+with no upper side), then continuous columns by the power of 2 nearest `1 / max |a|`
+over their scaled entries. Integer and implied-integer columns are never scaled. Here
+the driver rebuilds each kept row on its original slack, so `Presolved::row_scale`
+scales that row's right-hand side and the original slack's bounds; `Presolved::col_scale`
+maps the initial incumbent in, and `PostOp::Scale` maps the solution out. Tests:
+309k row checks at random points, and 745 certified optima through the driver. The
+driver test first failed at 1e-6 on an instance where the *unpresolved* solve's point
+violates `-x0 + 0.026 x4 + 0.026 x5 >= 0` by 1.3e-7 (inside the LP tolerance) and gains
+1.4e-5 on the objective, scaling on and off alike: the small-coefficient row is the case
+scaleMIP is for, and the objective comparison is now 1e-4 with the rows held to 1e-6.
+Same edit: the probing-repeat `pct` in `presolve_impl` used unsigned `a - b`, which
+underflows once probing leaves more rows than it found (var-bound aggregation writes
+clique rows); now signed, as the Fourier-Motzkin one was. Still owed: its §5 panel.
+
+**Dominated-column fixing** (`DISCOPT_MILP_PRESOLVE_DOMCOL_FIX`, default OFF): HiGHS
+1.16's `dominatedColumns` fixes the dominated column `x_k = K` not only when the
+dominating bound `J` is infinite (ported earlier) but also when `J` is implied by the
+rows or `x_j = J` and `x_k != K` share a clique; on those routes it also takes pairs of
+different types, except an integer column dominating a continuous one. It also runs once
+more after probing has found cliques (`domcolAfterProbing`). Here the last probing
+call's clique table is kept on `Work` and used only while no domination has relaxed a
+row since it was built (a relaxation enlarges the set the cliques were proven on). The
+first version missed HiGHS's integer-over-continuous guard, because the rule here had
+only taken same-type pairs before; its test caught it at once (an integer `x0` with an
+implied upper bound fixed a continuous `x5` at 0.5, optimum -2 -> -1). Whole-presolve
+runs on small models settle clique pairs by probing or dual fixing first (4 clique
+fixes in 3,716 models), so the clique route has its own test (2,081 fixes, 3,000
+optima unchanged). `removeDependentFreeCols` needs no port: HiGHS 1.16 returns before
+its body, which is commented out ("the postsolve step does not work properly").
+`initialRowAndColPresolve` is a full row sweep then a full column sweep, which the pass
+here already does. Still owed: its §5 panel.
+
+**Single-row MIP steps** (`DISCOPT_MILP_PRESOLVE_INT_ROWS`, default OFF): the MIP block
+of HiGHS 1.16's `rowPresolve` had no counterpart here. Ported: simple probing on an
+equation (Achterberg et al. 2020 §3.6), integral scaling of all-integer rows with
+rounded sides, and Chvatal-Gomory strengthening (§3.4). Departures: activity bounds
+from the column bounds only (HiGHS includes implied bounds); coefficient rounding
+residues widen the sides by their range over the box, and a rounded row replaces the
+original only when it provably implies it (HiGHS widens by `u_j` times the residue or
+asks the rounding to exceed it). Tests: 119k grid points checked both ways, 857
+equations probed, 3,259 rows scaled, 852 CG rows, 3,163 presolve optima; four mutations
+fail. The rest of the block (the equation column transforms) is
+`DISCOPT_MILP_PRESOLVE_EQ_GCD`, below. Still owed: its §5 panel.
+
+**Equation column transforms** (`DISCOPT_MILP_PRESOLVE_EQ_GCD`, default OFF): the last
+steps of the same `rowPresolve` block. On an equation integral in all but at most one
+column (integral scale `t <= 1e3`): a lone continuous column is scaled into an implied
+integer `x = z / |t a|`, and in an all-integer equation the one column coprime to the
+others' gcd `d` is substituted by `x_1 = d z + b` (`b = a_1^-1 rhs mod d`), or fixed when
+the rounded bounds of `z` meet. New machinery: an affine column transform
+(`Work::transform_col`, HiGHS `transformColumn`) with `PostOp::Affine`, the composed map in
+`Presolved::col_scale` / `col_offset`, and the driver's incumbent map through it.
+Departures: HiGHS then rescales the stored row by `t / d` (exact up to rounding; not
+done), and re-presolves a changed row (here each row once). The driver test found a
+pre-existing hole: `cancel_entry` kept round-off residues (`|v| <= 1e-12`) on
+equalities, which the search's propagation then divides by (`5.6e-17 x_0 = 0` fixed `x_0 =
+0`; 4.0 certified against a true 3.333). Such entries are now dropped from equalities as
+from inequalities, the row widened by the term's reach and marked rewritten. Tests: 5.2M
+grid points both ways, 1,886 transforms, 1,805 fixings, 1,048 implied integers, 2,278
+presolve optima, 1,170 driver optima (581 seeded); three mutations fail. Still owed: its
+§5 panel.
+
+**Panel and graduation (2026-12-06).** One shared §5 panel over the population (112
+pairs at 20 s; each flag `=1` against one baseline with zero-cost singletons, inequality
+strengthening, Fourier-Motzkin, dependent equations, enumeration and column stuffing all
+off; 0 problems: no false bound, no bound past a reference optimum):
+
+| flag | certified | incumbents | mean gap | wall (s) |
+|---|---|---|---|---|
+| baseline | 20 | 90 | 0.470 | 2,119 |
+| ZERO_COST_SINGLETON | 18 | 88 | 0.491 | 2,114 |
+| STRENGTHEN_INEQ | 19 | 90 | 0.463 | 2,129 |
+| FOURIER_MOTZKIN | 20 | 89 | 0.483 | 2,108 |
+| DEPENDENT_EQ | 16 | 88 | 0.499 | 2,154 |
+| ENUMERATION | 20 | 89 | 0.493 | 2,108 |
+| COL_STUFFING | 20 | 90 | 0.476 | 2,111 |
+
+Every certification the five HiGHS MIP defaults lost was one the baseline made at the
+limit (piperout-03 at 22.4 s, neos-498623 at 20.6 s, neos-827175 at 20.5 s), and
+inequality strengthening gained app1-1 at 15.7 s: not harmful, so zero-cost singletons,
+inequality strengthening, Fourier-Motzkin, enumeration and column stuffing graduate
+default ON (bar 2(a)). Dependent equations lost decisively (disctom at a baseline 1.7 s,
+acc-tight2 at 1.8 s, 10teams at 6.2 s) and is not a HiGHS MIP default, so it is retired:
+flag and `Work::dependent_equations` deleted (the pure-LP presolve's
+`DISCOPT_LP_PRESOLVE_DEPENDENT_EQ` is separate and stays). Command: the population panel
+driver with arms B2, SI1, ZC1, FM1, DQ1, EN1, CS1 (run data in the scratchpad, not the
+repo).
+
+**Second panel and graduation (2026-12-06).** The eight remaining presolve flags, each
+`=1` against the new defaults (112 pairs at 20 s, 1,008 solves, 0 problems):
+
+| flag | certified | incumbents | mean gap | wall (s) |
+|---|---|---|---|---|
+| baseline | 21 | 91 | 0.449 | 2,041 |
+| VAR_BOUND_AGG | 21 | 93 | 0.448 | 2,141 |
+| LIFTING_FOR_PROBING | 21 | 91 | 0.455 | 2,045 |
+| NORMALISE_CLIQUE_ROWS | 20 | 90 | 0.461 | 2,034 |
+| PARALLEL_EQ_ADD | 20 | 92 | 0.455 | 2,137 |
+| SCALE_MIP | 21 | 92 | 0.446 | 2,151 |
+| DOMCOL_FIX | 19 | 91 | 0.450 | 2,055 |
+| INT_ROWS | 21 | 91 | 0.444 | 2,040 |
+| EQ_GCD | 21 | 91 | 0.449 | 2,049 |
+
+Losses at the limit: piperout-03 (normalised clique rows; baseline 21.6 s) and
+neos-595904 (parallel-equation addition, dominated-column fixing; baseline 21.7 s). One
+real loss: dominated-column fixing takes nu25-pr12 from 11.8 s / 49 nodes to 31.9 s /
+244 nodes (re-measured at 40 s). The seven HiGHS MIP defaults graduate default ON (bar
+2(a)), with the nu25-pr12 cost recorded on the flag. Lifting for probing is off in HiGHS
+and showed no benefit, so it stays off as a documented opt-in. Turning the flags on in
+the unit tests found two bugs, fixed in the graduating change: simple probing (INT_ROWS)
+pinned a round-off-coefficient column to a bound (-8 reported against a true -11), and
+`transform_col` (EQ_GCD) transformed a row twice when `col_rows` listed it twice (a
+feasible program called infeasible). Command: the population panel driver with arms B4,
+VB1, LF1, NC1, PE1, SM1, DF1, IR1, EG1.
+
+**Confirmation panel (2026-12-06, after the two fixes).** The new defaults against all
+seven graduated flags off, same population and protocol (112 pairs, 0 problems):
+certified 20 -> 19 (nu25-pr12, the dominated-column-fixing cost recorded above),
+incumbents 89 -> 91, mean gap 0.477 -> 0.464, wall 2,054 -> 2,183 s. On the 19 rows both
+arms certify, 135.8 -> 139.0 s; the largest moves are neos-913984 6.1 -> 9.2 s and
+neos-498623 20.6 -> 18.3 s. Arms B7 and BN of the population panel driver.
+
+### 8.40 Bound-exceeding conflicts: 87 -> 102 of 114 certified (2026-12-06)
+
+The Rust engine's HiGHS-design search made no conflicts on the mik rows (0 on
+mik-250-20-75-2, where HiGHS 1.16 made 3,788 in 666 nodes). It ran conflict analysis
+on infeasible domains and Farkas-infeasible LPs only. HiGHS's
+`addBoundExceedingConflict` was missing (`computeDualProof`: the node LP's row duals
+aggregated with the objective row `c.x <= cutoff` into a globally valid proof row).
+So were all the conflict calls `selectBranchingCandidate` makes on its local domain:
+infeasible probes and `analyzeSolution` checks, strong-branching Farkas and
+bound-exceeding children, and the node evaluated after a commitment. Both are ported
+(`bound_proof_row`, `ConflictCtx`, `BranchPseudocost::conflict`) under
+`DISCOPT_HIGHS_BOUND_CONFLICT`, which is now graduated default ON.
+
+Panel: `lp_milp_panel.py run --arms R --rounds 3 --time-limit 20`, MIPLIB-38, Rust
+engine, against the `6b9b846` baseline (87/114).
+
+| build | certified | incorrect | total wall |
+|---|---|---|---|
+| `6b9b846` baseline | 87 | 0 | 751 s |
+| + node-evaluation sites (flag ON) | 102 | 0 | 638 s |
+| + branching sites, defaults (`152a9ef`) | 102 | 0 | 649 s |
+
+The newly certified rows are mik-250-20-75-1/2/3/5 and neos17 (3 of 3 each, objectives
+equal to the `.solu` optima). No row was lost. The branching sites are neutral on this
+panel and are kept as the HiGHS default they port.
+
+Still open at 20 s: neos-911970, neos-2624317-amur, gsvm2rl3, neos-3118745-obra.
+HiGHS 1.16 (1 thread, 20 s) certifies all but amur, at 7.8 s, 19.1 s and 17.2 s.
+
+* **neos-911970.** Our root bound (52.17) matches HiGHS's without restart (52.31). The
+  difference is the tree. Seeded with the optimum, HiGHS needs 3,347 nodes and 10.4 s;
+  we do not certify in 60 s (7,205 nodes, bound 54.21). We spend about 80-120 LP
+  iterations per node where HiGHS spends about 35. Per-iteration cost is not the gap.
+* **gsvm2rl3.** We evaluate as many nodes as HiGHS (5,826 vs 6,285) with fewer
+  iterations, but end at incumbent 0.497 against the 0.3365 optimum.
+* **neos-3118745-obra.** We evaluate twice HiGHS's nodes but end at incumbent 256-257
+  against the 255 optimum. The objective is integral, so a 255 incumbent certifies
+  against our 254 bound.
+
+### 8.41 Node-LP iterations are a tree effect; symmetry graduates (2026-12-06)
+
+On neos-911970 the search spent about 167 node-LP pivots per node (291,873 top-level
+iterations over 1,292 nodes, strong branching 71,769, separation 4,098) against HiGHS's
+about 17 (77,761 total, of which strong branching 29,050, separation 12,857 and
+heuristics 10,412, over 1,526 nodes). The hypothesis that our dual simplex is slower per
+re-solve was falsified directly. 301 node LPs were dumped from our search (matrix, box,
+start basis, our pivot count) and re-solved in HiGHS 1.16.1 from the same start basis
+(presolve off, simplex). HiGHS took 136.2 pivots per LP and we took 111.5. The gap lies
+in which LPs the tree asks for, not in the engine.
+
+- **Node basis storage** (`DISCOPT_HIGHS_NODE_BASIS`, default OFF). A backtrack or
+  queue pick starts from the parent's stored basis. On the three open rows it cut
+  jump-LP pivots per evaluation (neos-911970 178 -> 143, obra 30 -> 24, gsvm2rl3
+  31 -> 19), but no outcome improved.
+- **What HiGHS's own run of neos-911970 does.** HiGHS (default settings, 4 threads)
+  detects symmetry (13 generators). It restarts twice at the root, which raises the
+  root bound from 52.12 to 53.00, and it finishes in 275 nodes and 4.6 s.
+- **Symmetry graduates.** `DISCOPT_MILP_SYM_ORBITAL` with `DISCOPT_MILP_ORBITOPAL` was
+  panelled: MIPLIB-38, R arm, 3 rounds, 20 s.
+
+  | measure | before | after |
+  |---|---|---|
+  | `incorrect_count` | - | 0 |
+  | certified | 102 | 102 |
+  | wall | 649 s | 624 s |
+  | neos-911970 bound | 52.51 | 54.70 |
+  | neos-911970 incumbent | 55.62 | 54.76 (the optimum) |
+  | neos-911970 bound at 60 s | - | 54.736 (still uncertified) |
+  | p0201 nodes | 52 | 40 |
+  | obra incumbent (uncertified in both) | 256 | 266 |
+
+  HiGHS runs both by default, so both graduated (bar 2, reference component).
+- **Open rows and the 4-thread reference.** With 4 threads, HiGHS does not solve
+  gsvm2rl3 or neos-3118745-obra within 30 s either. On both it restarts the search
+  repeatedly, and on obra it finds 9 full orbitopes. Root and in-search restarts
+  (`performRestart`: re-presolve the LP's rows and cuts over the global domain once at
+  least 10% of integer columns are inactive) are the remaining HiGHS component that
+  all three open rows exercise and that discopt does not have.
+
+**Global orbital fixing (2026-12-06, same day).** Only 86 orbital fixings happened in
+a 20 s neos-911970 run. Root reduced-cost fixing had left 96 columns in orbits with
+unequal bounds in the starting box, and the "broken" check drops every generator that
+moves one. HiGHS instead runs `globalOrbits->orbitalFixing` on the global domain.
+That shrinks each orbit to the intersection of its bounds, which is valid for every
+improving point, and keeps the generators.
+
+Ported, at the search's root after probing:
+
+| measure | before | after |
+|---|---|---|
+| broken columns | 96 | 0 |
+| node orbital fixings | 86 | 2,241 |
+| 60 s run | not certified | certified at 22.2 s, 1,615 nodes |
+
+MIPLIB-38 panel (R arm, 3 rounds, 20 s) against the symmetry panel above:
+
+| measure | before | after |
+|---|---|---|
+| `incorrect_count` | - | 0 |
+| certified | 102 | 102 |
+| neos-911970 bound | 54.700 | 54.725 |
+
+No other row moved beyond run-to-run spread. Applying the same reductions in
+strong-branching children (`DISCOPT_HIGHS_SYM_SB_CHILDREN`, HiGHS's `strongBranch`)
+was neutral on neos-911970 and obra, and stays OFF with its audit row.
+
+**Retractions (2026-12-06, later the same day; CLAUDE.md rule 11).** A review with HiGHS
+components toggled one at a time falsified three statements in this section.
+
+1. *"The gap lies in which LPs the tree asks for, not in the engine."* Wrong about where
+   the cost is. The per-node pivot gap is in the start basis. Our `fit_basis_to_box`
+   placed degenerate boxed columns by the roundoff sign of a recomputed reduced cost.
+   HiGHS re-solving our dumped node LPs from our start bases took 139.3 pivots per LP,
+   and 51.9 with only those columns moved to lower. HiGHS's rule
+   (`DISCOPT_HIGHS_BASIS_FIT_MOVE`) certifies neos-911970 in 10.6 s, against not
+   certified at 20 s.
+2. *"Restarts are the remaining HiGHS component the open rows exercise."* Not
+   supported. With 1 thread:
+   - neos-911970 is faster without restarts (198 nodes, 4.0 s, against 1,526 nodes,
+     7.7 s);
+   - gsvm2rl3 performs no restart at all.
+3. *"HiGHS certifies gsvm2rl3 and obra in 17-19 s."* That figure is one 1-thread
+   run on seed 0. On seeds 1 and 2, and with default threads, HiGHS fails both at
+   20-25 s on this machine.
+
+In addition, gsvm2rl3 is a regression of ours, not a missing component. It certified
+3/3 at `a769233`, and on the current head `DISCOPT_MILP_PRESOLVE_SCALE_MIP=0` certifies
+it in 5.2 s and 233 nodes (default: 0.497 / 0.223 at 20 s). The flag's graduation panel
+did not include this row.
+
+**`DISCOPT_HIGHS_BASIS_FIT_MOVE` graduates.** MIPLIB-38 panel (R arm, 3 rounds, 20 s),
+flag on against the then default:
+
+| measure | before | after |
+|---|---|---|
+| `incorrect_count` | - | 0 |
+| certified | 102 | 105 |
+| neos-911970 | 0/3 | 3/3, 10.1 s |
+| summed median wall | 211 s | 209 s |
+
+No row lost a certification. Three certified rows run slower: blend2, iskar and
+enlight_hard.
+
+### 8.42 gsvm2rl3 is not a scaling regression (2026-12-06)
+
+**Retraction of §8.41's "gsvm2rl3 is a regression of ours".** The 5.2 s certification
+with `DISCOPT_MILP_PRESOLVE_SCALE_MIP=0` is a lucky pivot path, not a property of the
+unscaled model. Measured on the instance and 4 random row/column permutations of it
+(same model, numpy `default_rng(1..4)`), R arm, 20 s, scaling on and off:
+
+| instance | scale on: bound at 20 s | scale off: bound at 20 s |
+|---|---|---|
+| original | 0.243 | certified, 4.7 s |
+| perm 1 | 0.276 | 0.237 |
+| perm 2 | 0.236 | 0.260 |
+| perm 3 | 0.244 | 0.233 |
+| perm 4 | 0.272 | 0.249 |
+
+(Optimum 0.33653.) On every permutation both arms fail. Scaling is also what HiGHS
+does here: its MIP presolve returns `kReduced` on gsvm2rl3 and the presolved matrix's
+largest coefficient falls from 102.7 to 25 (`HPresolve::scaleMIP`, which runs even with
+presolve off), so the default matches the reference. Splitting the scaling showed the
+root-bound loss comes from coefficient magnitude in both rows and columns; negating `>=`
+rows changes nothing (root 0.179 with and without it).
+
+Primal is not the limit either. Seeded with the optimum, the 4 permutations reach only
+0.179 to 0.263 at 20 s. The row is bound-limited. Per node we track HiGHS (HiGHS 0.229
+at 3,305 nodes; we 0.24 to 0.27 at 4,000 to 5,800), but HiGHS's tree runs about 600
+nodes/s and ours 220 to 290. Our node LP costs about 2 ms: 5.9 s of 11.6 s is pivoting
+(about 20 pivots per node at about 50 us each), and 3.2 s is exact DSE weights at the
+start of each solve. The existing `DISCOPT_LP_DUAL_DSE_CARRY` hits 85% and cuts the
+weight time to 0.6 s, but its updated weights price worse than fresh ones (pivot loop
+5.9 -> 7.4 s), so node-LP time falls only 11.6 -> 11.0 s. The lever on this row is
+per-pivot cost and tree throughput, not presolve.
+
+### 8.43 Sub-MIP heuristic effort; obra is primal-only (2026-12-06)
+
+**`DISCOPT_HIGHS_SUBMIP_EFFORT` (default ON, faithful port).** `solveSubMip` sets
+`mip_heuristic_effort = 0.8` for every heuristic sub-MIP; ours inherited the top level's
+0.05. MIPLIB-38 panel (R arm, 3 rounds, 20 s) against the `BASIS_FIT_MOVE` panel:
+`incorrect_count` 0, certified 105 -> 105, summed median wall 208.9 -> 211.8 s, no row
+changed certification count or median wall by more than 25 %. Neutral; kept on as a
+faithful reference-solver component (§5 bar 2(a)). On obra (4 row/column orderings,
+20 s) the incumbent was 263/256/263/261 against 263/256/267/262 with `=0`.
+
+**obra is purely primal.** Root reduced-cost fixing against HiGHS's first incumbent
+(263, objective integral, cutoff 262) fixes 60 of 1,131 columns, HiGHS's 5.3 % restart
+trigger; on that model our bound reaches the optimum 255 on all 4 orderings, with
+incumbents 256-271. Seeded with 263, we stay at 263 for 20 s while HiGHS's sub-MIPs
+reach 256 in about a second. Falsified on the way:
+- running RINS at every plunge start under the effort gate instead of the 1,024-node
+  stride: nodes fall from about 9,000 to about 2,000 and no ordering reaches 255;
+- symmetry off: 256-270, no better.
+Open: our sub-MIPs cost about 430 us per LP iteration (6 ms per node) against about 50 us
+at the top level, so the LP-iteration effort gate buys far less search than HiGHS's; and
+HiGHS's root restart (`performRestart`), which every HiGHS run that finds 255 passes
+through, is not ported.
+
+**`DISCOPT_HIGHS_SUBMIP_CUTOFF` (default ON, faithful port).** HiGHS's `solveSubMip`
+passes the caller's upper limit as `objective_bound` and no start point; ours seeded RINS
+sub-MIPs with the incumbent, and a seeded solve skips presolve. Entry evidence: on obra
+seeded with 263, three dumped RINS neighbourhoods hold 258, 256 and 255 (HiGHS to
+optimality), and our solver run on one of them standalone finds 256 in 199 nodes, while
+the seeded sub-MIPs returned nothing below 263. New `MilpOptions::objective_cutoff`; the
+HiGHS-design search prunes on it and keeps it when it accepts a worse point (HiGHS's
+`upper_limit`). MIPLIB-38 panel against the sub-MIP-effort panel: `incorrect_count` 0,
+certified 105 -> 105, summed median wall 211.8 -> 205.2 s; only blend2 moved by more
+than 25 % (4.8 -> 6.3 s, certified in all rounds). On obra it does not close the row:
+4 orderings 256/260/264/262 against 263/256/263/261, and seeded with 263 the RINS
+sub-MIPs still find nothing below it within their 199-508 nodes. Why the in-RINS solve
+misses what the standalone solve finds is open.
+
+### 8.44 HiGHS's sub-MIP schedule is an opt-in until sub-MIPs are cheaper (2026-12-06)
+
+**Rows still open.** neos-2624317-amur, gsvm2rl3 and neos-3118745-obra (0/3 each; 105 of
+114). HiGHS is not reliable on them on this machine either:
+- obra: default threads, 256 with bound 254 at 30 s; 1 thread, 255 certified in 20 s.
+- amur: certified in 2 of 9 runs at 20 s across seeds 0-2, restarts on/off and 1 or 4
+  threads, and found 3.52 in 8.
+- Our obra at 60 s finds 255 at node 25,951 and certifies at once (46 s). It is
+  primal-only, as §8.43 says.
+
+**`DISCOPT_HIGHS_SUBMIP_SCHEDULE` (default OFF, documented opt-in).** HiGHS runs
+RENS/RINS at every plunge start its effort gate admits. Ours also waited 1,024-4,096
+nodes between attempts within a cumulative node budget, so on amur the gate admitted 137
+plunges and 15 sub-MIPs ran (HiGHS: 52, and 3.52). §8.43 falsified this schedule on obra
+before the cutoff change; retested with it, MIPLIB-38 (R arm, 3 rounds, 20 s):
+
+| measure | stride schedule | HiGHS schedule |
+|---|---|---|
+| `incorrect_count` | 0 | 0 |
+| certified | 105 | 105 |
+| summed median wall | 205.2 s | 212.7 s |
+| neos-911970 | 8.4 s | 14.5 s |
+| amur incumbent | 14.75 | 10.88 |
+| obra incumbent | 256 | 258 |
+| gsvm2rl3 incumbent | 0.372 | 0.409 |
+
+The cause is sub-MIP cost, not the schedule. On obra:
+- our sub-MIPs average about 180 ms per call, HiGHS's 30 ms (282 calls, 8.55 s, with
+  1 thread);
+- the sub-MIPs' root cut loops take 8.6 of the 20 s, and two-thirds of a depth-1
+  sub-MIP's time is in its nested sub-MIPs;
+- with zero sub-MIP cut rounds each call still costs about 110 ms, and no incumbent
+  improves.
+
+HiGHS run on our dumped RINS neighbourhoods with its own sub-MIP settings is no faster
+(0.9-2.9 s for 200 nodes, finding 258-264). So its cheap sub-MIPs come from smaller or
+easier neighbourhoods than ours, not from a faster sub-search. That difference is the
+next thing to find.
+
+**`DISCOPT_HIGHS_SUBMIP_NODE_CHARGE` (default ON, faithful port).** HiGHS's
+`solveSubMip` adds `max(1, adjustmentfactor * node_count)` of a nested sub-MIP to the
+enclosing sub-MIP's `num_nodes`, so nested work counts against its `200 + nodes/20`
+limit. Ported. One run each at 20 s: obra 262 -> 261, amur 7.49 -> 10.88, gsvm2rl3 no
+change. Neutral; a reference-solver component (§5 bar 2(a)).
+
+### 8.45 HiGHS's restart is ported and harmful as it stands (2026-12-06)
+
+`DISCOPT_HIGHS_RESTART` (default OFF) ports `performRestart`:
+- the root trigger (`evaluateRootNode`: >= 2.5 % of the integer columns inactive, any on the first restart);
+- the in-tree trigger (`checkRestart` with one worker: the huge-tree estimate held at 10 consecutive checks, scaled by `(1 - inactive)^2` and `1.5^treeRestarts`);
+- `appendCutsToModel`: every LP row past the model's becomes a model row over the structurals, its slack substituted out through the rows that define the slacks it references; a cut the incumbent violates is dropped.
+
+The driver (`search_with_restarts`) presolves again on the search's global box with the incumbent's value as the objective cutoff and searches from a fresh root. The merged bound is the restarted bound capped by the incumbent.
+
+Panel (MIPLIB-38, R arm, 3 rounds, 20 s, `2bf475d` ON vs the `23b8d25` cutoff panel):
+- `incorrect_count=0`;
+- certified 105 -> 96, summed median wall 205.2 -> 236.5 s;
+- lost: mik-250-20-75-1, mik-250-20-75-5 and neos-911970 (all three rounds each);
+- gained none; blend2 6.3 -> 1.8 s.
+
+On the three open rows (one run each), amur ends at 10.88 (OFF 14.75), obra at 262/255 (OFF 256/254), gsvm2rl3 at 0.483/0.251 (OFF 0.372/0.238). The first version, which carried no cuts, made amur worse (25.0): a restart with nothing carried only throws the tree away.
+
+Why it loses, measured with `DISCOPT_MILP_PRESOLVE_LOG=1`:
+- neos-911970 restarts three times at the root (92, 42, 26 columns fixed; 183, 100, 68 cuts carried) and its last search reaches 109 nodes in the remaining time, where the unrestarted search certifies at 463 nodes in 8.4 s.
+- mik-250-20-75-5 restarts once (87 fixed, 81 cuts) and its bound ends at -51971 against -51537.
+
+Two pieces of HiGHS's restart are not ported, and both bear on that cost:
+- the restarted root's separation is capped at the first root's rounds (`if (stall != -1) maxSepaRounds = min(maxSepaRounds, nseparounds)`), where ours re-runs the whole root cut loop (8.6 s of 20 s on the hard rows, §8.44);
+- pseudocosts carry over (`HighsPseudocostInitialization`), where ours restart cold, so reliability branching pays its strong-branching warm-up again.
+
+The flag stays OFF (measurably harmful). Re-run the panel once both are ported.
+
+
+### 8.46 The rest of HiGHS's restart certifies MIPLIB-38 114/114 (2026-12-06)
+
+§8.45's port left out three parts of `performRestart`. All three are now in (`9ce1a0e`):
+- **Cuts go to the pool, not the model.** HiGHS presolves with the carried cuts as rows (`appendCutsToModel`; `HPresolve` uses them for bound tightening but not to call a column implied free) and then moves the surviving cut rows into the cut pool (`HPresolve::moveCutsToPool`). The restarted model has the model's rows only; HiGHS's own log on mik-250-20-75-5 shows 75 rows after each of its three restarts. Ours had kept every carried cut as a permanent model row. `solve_presolved` now strips the cut rows (input rows from `RESTART_CUT_ROWS_FROM` on) from the reduced form before the rebuild, and the root seeds them into its separation pool (`RootSeparation::seed_cuts`, `addCut` with `propagate` on).
+- **Pseudocosts carry over.** `HighsPseudocostInitialization(pscost, mip_pscost_minreliable)` of the stopped search seeds the restarted one (`Pseudocost::with_initialization`), mapped through the restart presolve's `keep_cols`.
+- **The root round cap.** Before a root restart HiGHS sets `maxSepaRounds = min(maxSepaRounds, nseparounds)`, and the cap stays for later restarts. Ours caps the restarted solve's `cut_rounds` at the top-level root's round count (`TOP_ROOT_SEPA_ROUNDS`).
+
+Panel (MIPLIB-38, R arm, 3 rounds, 20 s, `9ce1a0e` ON vs the `23b8d25` cutoff panel):
+- `incorrect_count=0`;
+- certified 105 -> 114;
+- summed median wall 205.2 -> 174.5 s;
+- no row lost a certification.
+
+The three rows no configuration had certified now certify in all three rounds:
+
+| row | value | time |
+|---|---|---|
+| neos-2624317-amur | 3.5224 | 16.0 s (HiGHS: 3.52 after its in-tree restart) |
+| gsvm2rl3 | 0.336528 | 9.3 s |
+| neos-3118745-obra | 255 | 14.2 s |
+
+Faster: neos17 12.6 -> 8.4 s, mik-250-20-75-2 11.6 -> 6.7 s, blend2 6.3 -> 2.5 s. Slower but still certified: neos-911970 8.4 -> 18.2 s (one root restart; 3,613 nodes against 463).
+
+`DISCOPT_HIGHS_RESTART` graduated default ON (`=0` opts out).
+
+What §8.45 measured is the cost of the missing pieces:
+- with the cuts as model rows, every node LP carried them;
+- with a cold pseudocost, branching repaid its warm-up.
+
+The root basis is still not carried.
+
+### 8.47 A restart whose presolve reduces nothing kept its cuts as model rows (2026-12-06)
+
+§8.46's cut stripping ran after `solve_presolved`'s "presolve reduced nothing" test. A restart whose presolve removed nothing therefore returned `None`, and `search_with_restarts` searched the model with every carried cut as a model row; each later restart appended its cuts on top. HiGHS runs `moveCutsToPool` on every restart (`HPresolve::run`, `if (numRestarts != 0)`), whatever else presolve did. The stripping now runs before that test.
+
+Measured on the 4-row, 30-binary market split of `test_issue_1066_milp_cut_budget` (`max_nodes = 60000`, probe 5,000 nodes then strong 55,001):
+- before: six tree restarts in the strong solve, restart presolve inputs 4 -> 19 -> 36 -> ... -> 95 rows, carried cuts pooled 27 of 123;
+- after: the same six restarts at nearly the same node counts, every restart presolve input is 4 rows plus that restart's cuts, all carried cuts pooled (131 of 131);
+- wall, interleaved, 3 rounds, load 4.8-6.3 on 4 cores: main 7.89 / 6.19 / 5.92 s, before 13.12 / 12.49 / 12.53 s, after 6.38 / 5.85 / 6.08 s;
+- node counts are equal in all three arms (59,999).
+
+HiGHS 1.16.1 on the same model (`mip_max_nodes = 55001`, one thread) restarts six times in the tree, at nodes 1,067, 2,675, 5,480, 9,780, 16,705 and 28,456, and logs "Model after restart has 4 rows" each time. Ours restarts after 1,394, 1,797, 3,494, 4,881, 8,577 and 14,818 nodes of each restarted search, so the restart frequency was not the cause.
+
+The new counter `HighsRestartModelRowsMax` is the most model rows any restarted search started from; `test_highs_restart.py::test_restarted_model_keeps_its_rows_and_pools_every_carried_cut` pins it at the model's 4 rows. This is bound-changing on default settings wherever a restart's presolve reduced nothing: such a search now has the cuts in its pool instead of its rows. Not re-run on MIPLIB-38 here.
+
+Carried pseudocosts are not rescaled by `col_scale`: HiGHS's `HighsPseudocostInitialization` copies them by original column index with no factor.

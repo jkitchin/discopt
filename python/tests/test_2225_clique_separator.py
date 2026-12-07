@@ -69,6 +69,12 @@ def _pigeonhole(k: int):
 
 def _solve(monkeypatch, flag: str):
     monkeypatch.setenv("DISCOPT_HIGHS_SEPA_CLIQUE", flag)
+    # The pigeonhole's difficulty is its symmetry: with orbitopal and orbital fixing on
+    # (both default ON since #2448) the OFF arm proves infeasibility in 169 nodes, so
+    # the anti-vacuity bound below no longer measures the clique separator. Both arms
+    # pin symmetry handling off to keep this a probe of the separator alone.
+    monkeypatch.setenv("DISCOPT_MILP_ORBITOPAL", "0")
+    monkeypatch.setenv("DISCOPT_MILP_SYM_ORBITAL", "0")
     A, lo, hi, lb, ub, isint = _pigeonhole(K)
     b = make_backend("rust", A, lo, hi, lb, ub, isint)
     t = time.perf_counter()

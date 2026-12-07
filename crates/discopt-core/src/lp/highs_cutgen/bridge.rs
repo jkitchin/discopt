@@ -658,6 +658,27 @@ pub struct RootSeparation {
     pub root_probe_cuts: usize,
 }
 
+impl RootSeparation {
+    /// `HPresolve::moveCutsToPool` after a restart: each cut `vals . x <= rhs` enters
+    /// the pool as `addCut(..., integral, propagate = true, extractCliques = false,
+    /// isConflict = false)`. Returns how many the pool took (not duplicates).
+    pub fn seed_cuts(&mut self, cuts: &[(Vec<i32>, Vec<f64>, f64, bool)]) -> usize {
+        let mut sink = PoolSink {
+            pool: &mut self.pool,
+            source: "restart",
+            probe: None,
+            checked: 0,
+            violated: 0,
+            vb: None,
+        };
+        cuts.iter()
+            .filter(|(inds, vals, rhs, integral)| {
+                sink.add_cut_with(inds, vals, *rhs, *integral, true, false) >= 0
+            })
+            .count()
+    }
+}
+
 /// HiGHS's `mipdata_->domain` and `mipdata_->implications` at the root, for
 /// [`RootSeparation::probe_root`]: a propagation domain over the model rows and the
 /// root's global box, at its global baseline between rounds.

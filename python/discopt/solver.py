@@ -43148,6 +43148,39 @@ def _milp_root_cut_budget(engine_budget: float) -> Optional[dict]:
         # useful pass. The loop stops early on tailing off, so on an instance
         # whose root closes in two rounds this ceiling is never reached.
         "root_cut_time_s": max(0.5, 0.5 * float(engine_budget)),
+        **_milp_root_full_slice_opts(engine_budget),
+    }
+
+
+def _milp_root_full_slice_opts(engine_budget: float) -> dict:
+    """``DISCOPT_MILP_ROOT_FULL_SLICE`` (default ON; ``=0`` opts out): the pure-MILP root separation
+    loop may use the engine's whole time slice once the solve holds an incumbent, and
+    keeps half of it while it holds none.
+
+    HiGHS's root loop (``evaluateRootNode``) has no time share of its own: it runs until
+    its stall rule, the gap closing (``checkLimits``) or the global limit. The half share
+    predates both exits here (the HiGHS stall rule and ``DISCOPT_MILP_ROOT_GAP_EXIT``).
+    Measured (highs-mip-replacement-plan 8.33, 8.35, 8.36): the whole slice gains
+    certifications and root bounds, but with no incumbent it starves the primal search
+    (neos6 ended with no feasible point in 3 of 3 runs). So the whole slice applies only
+    once a feasible point exists: ``root_cut_time_s`` is the whole slice and
+    ``root_cut_noinc_time_s`` keeps the old half while there is no incumbent.
+
+    Bound-changing (a different cut set, hence a different tree), so gated per CLAUDE.md
+    section 5. **Default ON** since its population panel (8.36: 0 problems over 224 solves;
+    mean dual gap on the rows neither arm certifies 0.2106 -> 0.2011, neos-932721 0.63 ->
+    0.10; certifications and incumbents unchanged once two run-to-run flips were repeated
+    on an idle machine); ``=0`` restores the half share throughout. Read at call time;
+    anything but ``0``/``1`` is refused.
+    """
+    raw = os.environ.get("DISCOPT_MILP_ROOT_FULL_SLICE", "1").strip()
+    if raw == "0":
+        return {}
+    if raw != "1":
+        raise ValueError(f"DISCOPT_MILP_ROOT_FULL_SLICE={raw!r}: expected 0 or 1")
+    return {
+        "root_cut_time_s": max(0.5, float(engine_budget)),
+        "root_cut_noinc_time_s": max(0.5, 0.5 * float(engine_budget)),
     }
 
 

@@ -7,12 +7,20 @@ Now the integers are fixed and the original LP is re-solved for the continuous c
 (HiGHS's ``transformNewIntegerFeasibleSolution`` repair). The repaired point must pass
 the same, unchanged check.
 
-Fixture: a captured OA master of ``portfol_roundlot`` (MINLPLib). Lot rows pin each
-holding at ``n_k / lot_k``, and the reduced search's point misses a lot row by
-1.8e-3, which is far outside the 1e-6 check. The exact fixed-integer LP is infeasible:
-the budget row misses ``= 1`` by 2.3e-8, so only a completion within tolerance exists.
-Measured on ``origin/main`` 16e678f2d: the original was re-solved cold (1373 nodes)
-after the reduced search, and the returned objective was 0.028290434.
+Fixture: a captured OA master of ``portfol_roundlot`` (MINLPLib; master 29 of the
+``mip-nlp``/``oa`` solve with ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0``). Lot rows pin
+each holding at ``n_k / lot_k``; under the old aggregation order the reduced search's
+point misses an original row, the fixed-integer LP repairs it, and the result
+certifies at 0.0282902105 (measured on #2448's branch: 1 attempt, 1 repair, 0 seeds).
+The first capture of this test (measured on ``origin/main`` 16e678f2d before the
+repair existed) was re-solved cold after the reduced search; it stopped reaching the
+repair after #2448's search changes and was replaced by master 28. Master 28 stops
+reaching it under ``DISCOPT_HIGHS_ROOT_RC_CUTOFF=1`` (default OFF) and was replaced by
+master 29, which in turn stopped reaching it once main's #2445 dive reliability reset and
+#2451 RENS retry were merged in (it ran to the 5000-node limit, uncertified). This is
+master 21 of a fresh capture on that merged build, same instance and pin (1 attempt, 1
+repair, 0 seeds, certifies 0.0282902100 in 1031 nodes; 1003 with #2448's defaults, which
+turn those two main flags back off, #2454).
 """
 
 from __future__ import annotations
@@ -45,23 +53,18 @@ print("COUNTERS", ctr["MilpPresolveRepairAttempts"], ctr["MilpPresolveRepaired"]
 
 
 # The fixture reaches the repair only on the search trajectory it was captured on.
-# With conflict analysis ON (#2350's default), the reduced search finds a different
-# incumbent, and that incumbent passes the original-row check directly, so no repair
-# runs. The "repair" arm pins the capture-time trajectory to exercise the repair. The
-# "default" arm holds the shipped defaults to the same result and point check.
-# ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` (graduated after the capture) moves the
-# trajectory the same way: with it on, the reduced search's incumbent passes the check
-# directly and no repair runs, so the repair arm pins it off too.
 # ``DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST`` (#2433) changes the reduced problem itself:
 # the lot rows are substituted before the budget row is aggregated, the reduced budget
 # row keeps its own scale, and the reduced search's point passes the check directly.
-# The repair arm pins the aggregation order the fixture was captured under.
+# The repair arm pins the aggregation order the fixture was captured under, and only
+# that: the "default" arm holds the shipped defaults to the same result and point check.
 # Retiring that flag's ``=0`` therefore needs a new repair fixture first.
+# Re-captured once already (#2448): the first capture also pinned
+# ``DISCOPT_MILP_CONFLICT``, ``DISCOPT_MILP_CLIQUE_DOMAIN`` and
+# ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` off, and the HiGHS-design search work of #2448
+# moved its trajectory so that no pin combination reached the repair any more.
 _ARMS = {
     "repair": {
-        "DISCOPT_MILP_CONFLICT": "0",
-        "DISCOPT_MILP_CLIQUE_DOMAIN": "0",
-        "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP": "0",
         "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST": "0",
     },
     "default": {},

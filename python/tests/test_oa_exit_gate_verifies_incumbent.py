@@ -91,6 +91,15 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # (row 5 violated by 2.7e-6 / 1.8e-6). The control therefore also runs the previous
 # engine. That switch is read once per process, so the control's arms run in a child
 # process with both variables set (`_control`), never by `monkeypatch.setenv`.
+#
+# Re-measured at the `DISCOPT_HIGHS_BASIS_FIT_MOVE` graduation (2026-12-06): with it
+# on, budgets 4 and 5 hand the gate no rejected point (the start basis, hence the
+# masters' vertices, change); `=0` reproduces them. The control pins it off too.
+#
+# Re-measured at `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE` (2026-12-06, default ON: a nested
+# sub-MIP's nodes count against the enclosing sub-MIP's node limit, as in HiGHS): with
+# it on, budgets 4 and 5 hand the gate no rejected point; `=0` reproduces them. The
+# control pins it off too.
 _BUDGET = 6
 # The forced-refusal case runs the same 6 iterations. The #2445 dive reliability reset
 # took it from 0.33 s to 11.4 s (67.6 s on CI): from the third iteration the masters need
@@ -103,7 +112,25 @@ _BUDGET = 6
 # `DISCOPT_MILP_DIVE_BACKTRACK=0`) to 6, 7 and 13 (row 5 violated by 1.47e-6 at 6 and 7);
 # the gate repairs each and leaves objective, bound, status and certificate unchanged at
 # every budget 1-13 in both settings.
-_CONTROL_BUDGETS = (6, 7)
+#
+# Re-measured at `DISCOPT_MILP_FEASIBILITY_PUMP` default ON (#2448, merged with #2451,
+# 2026-12-07): with the pump on, no budget 1-13 hands the gate a rejected point (the
+# pump's incumbents change the masters' points); `=0` reproduces 6, 7 and 13 exactly
+# (row 5 violated by 1.47e-6 at 6 and 7). The control pins it off too.
+#
+# Re-measured when #2448 set `DISCOPT_MILP_DIVE_BACKTRACK` back to default OFF (#2454):
+# the control (legacy dive, pump off) rejects budgets 4, 5 and 7 again, as main measured
+# for the legacy dive (row 6 violated by 1.95e-6 at 4 and 5, row 5 by 1.09e-6 at 7).
+#
+# Re-measured when #2454 graduated `DISCOPT_MILP_DIVE_BACKTRACK` again (2026-12-07, on
+# #2448's stack with `DISCOPT_SUBMIP_TRUST_INFEASIBLE`): the control (pump off) rejects
+# budgets 6, 12 and 13 of 1-13 (row 5 violated by 3.44e-6 at 6, 2.18e-6 at 12 and 13).
+# Budget 6 is the refusal case, not a repair: bound snapping leaves that point's row 5
+# off by 3.44e-6, so the in-loop screen refuses it and the gated solve keeps the
+# verified 0.028601467 where the pass-through stub returns the rejected 0.028504987
+# (deterministic in either solve order). 12 and 13 repair the point with objective,
+# bound and status unchanged; they are the control.
+_CONTROL_BUDGETS = (12, 13)
 _TL = 300.0  # deliberately non-binding; see above
 
 
@@ -210,7 +237,14 @@ def _control(budget):
     import subprocess
     import sys
 
-    env = dict(os.environ, DISCOPT_MILP_PRESOLVE="0", DISCOPT_HIGHS_CONFIG="0")
+    env = dict(
+        os.environ,
+        DISCOPT_MILP_PRESOLVE="0",
+        DISCOPT_HIGHS_CONFIG="0",
+        DISCOPT_HIGHS_BASIS_FIT_MOVE="0",
+        DISCOPT_HIGHS_SUBMIP_NODE_CHARGE="0",
+        DISCOPT_MILP_FEASIBILITY_PUMP="0",
+    )
     p = subprocess.run(
         [sys.executable, "-c", _CONTROL_SCRIPT, _NL, str(budget), str(_TL)],
         capture_output=True,

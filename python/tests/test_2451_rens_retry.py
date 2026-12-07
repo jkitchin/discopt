@@ -108,7 +108,9 @@ def _child(dive_backtrack: str | None) -> dict:
 @pytest.mark.smoke
 def test_rens_retries_into_a_feasible_neighbourhood():
     _problem, _z, attained = _load()
-    got = _child(None)  # the default: the backtracking dive with the retry
+    # The backtracking dive with the retry, opted in: default OFF since #2448 (measured
+    # harmful on MIPLIB-38 with #2448's ports; #2454).
+    got = _child("1")
 
     # The retry fired: without it this test measures nothing (CLAUDE.md section 6).
     assert got["retries"] > 0, got

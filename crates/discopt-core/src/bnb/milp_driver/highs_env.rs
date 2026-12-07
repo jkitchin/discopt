@@ -35,13 +35,13 @@
 //! a selection other than best-first, `node_propagation = false`, and the off-root
 //! repair dive (`DISCOPT_MILP_DIVE_STRIDE`).
 
-use super::highs_branch::{BranchCtx, BranchPseudocost, ChildSelectionRule};
+use super::highs_branch::{BranchConflict, BranchCtx, BranchPseudocost, ChildSelectionRule};
 use super::highs_eval::HighsEval;
 use super::*;
 use crate::bnb::highs_search::node_queue::NodeIdent;
 use crate::bnb::highs_search::node_queue::{DomainChange as QDomainChange, NodeQueue, OpenNode};
 use crate::bnb::highs_search::pseudocost::{
-    Pseudocost, DEFAULT_MIN_RELIABLE, HIGHS_FEASIBILITY_WEIGHT,
+    Pseudocost, PseudocostInitialization, DEFAULT_MIN_RELIABLE, HIGHS_FEASIBILITY_WEIGHT,
 };
 use crate::bnb::highs_search::search::{
     BranchOutcome, BranchStep, MainLoop, NodeData, NodeFate, NodeResult as SearchResult, Search,
@@ -50,7 +50,9 @@ use crate::bnb::highs_search::search::{
 use crate::bnb::node::{BranchRecord, NodeStatus};
 use crate::lp::highs_cutgen::conflict_pool::{ConflictDomainObservers, ConflictPool};
 use crate::lp::highs_cutgen::core::{CutGenCore, CutGenParams};
-use crate::lp::highs_cutgen::domain::{BoundType, ConflictLinks, Domain, DomainChange, Reason};
+use crate::lp::highs_cutgen::domain::{
+    BoundType, ConflictLinks, ConflictScores, Domain, DomainChange, Reason,
+};
 use crate::lp::highs_cutgen::pool::{CutPool, DomainObservers};
 use crate::lp::highs_cutgen::separators::tighten_coefficients_with;
 
@@ -217,6 +219,351 @@ pub(super) enum Stop {
     Leaves,
     /// `MilpOptions::max_work` work units.
     Work,
+    /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
+    /// global box this search leaves in [`take_restart_request`] and searches again.
+    Restart,
+}
+
+/// `DISCOPT_HIGHS_RESTART`: HiGHS's restarts (`HighsMipSolverData::performRestart`).
+/// When the top-level search's global domain has fixed integer columns (at the root:
+/// `percentageInactiveIntegers() >= 2.5`, or any on the first restart,
+/// `HighsMipSolverData.cpp` `evaluateRootNode`), or its tree-size estimate says the
+/// tree is huge for 10 consecutive checks (`HighsMipSolver.cpp` `checkRestart`), the
+/// search stops and the driver presolves the reduced model again on that global box,
+/// with the incumbent's value as the objective cutoff, and runs a fresh root and search
+/// on what is left ([`super::solve_presolved`]). The box is valid for every point
+/// better than the incumbent (its fixings rest on the cutoff), so the restarted
+/// search's bound, capped by the incumbent, is a bound for the whole problem.
+/// The LP's cut rows take part in that presolve and then enter the root's cut pool
+/// (`appendCutsToModel`, `moveCutsToPool`), the pseudocosts carry over
+/// (`HighsPseudocostInitialization`), and a root restart caps the restarted root's
+/// separation rounds at the first root's (`maxSepaRounds`). Not ported: the root
+/// basis. Bound-changing. **ON** by default since its panel (2026-12-06, MIPLIB-38, R
+/// arm, 3 rounds, 20 s: certified 105 -> 114, `incorrect_count=0`; plan §8.46);
+/// `=0` opts out. Garbage refused. Read on every call (once per search), not cached,
+/// so a test that pins it in-process is not overridden by an earlier read.
+pub(super) fn restart_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_RESTART") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_RESTART={other:?} is not recognized"),
+        },
+    }
+}
+
+/// `DISCOPT_HIGHS_LURKING_REDCOST` (#2452): HiGHS's lurking root reduced-cost bounds
+/// (`HighsRedcostFixing::addRootRedcost` / `propagateRootRedcost`, ported in
+/// [`super::lurking`]). Every top-level root round's LP stores the reduced-cost bounds
+/// a future cutoff would imply; each better incumbent then applies the ones its cutoff
+/// reaches to the global domain: at the root rounds, at the search start (an
+/// incumbent from a root heuristic after the last round) and on every improving
+/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing. **Default OFF, a
+/// documented opt-in** (`=1`). Cert-clean on every panel, but on the stack merged with
+/// PR #2448's `d7ada47c2` it loses mik-250-20-75-5's certificate at 20 s in every rep
+/// (the root applies 104 stored bounds against a root incumbent, the restarts take
+/// another path: 15.2 -> 25.2 s, same optimum); it was neutral on the stack before.
+/// What would change it: a MIPLIB-38 + corpus panel with no certification lost, on a
+/// stack with more of HiGHS's root machinery (`DISCOPT_HIGHS_ROOT_RC_CUTOFF` is its
+/// partner). Audit row in `docs/dev/flag-retirement-audit.md`. Garbage refused. Read on
+/// every call.
+pub(super) fn lurking_redcost_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_LURKING_REDCOST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_LURKING_REDCOST={other:?} is not recognized"),
+        },
+    }
+}
+
+thread_local! {
+    /// The top-level root's lurking store, handed from the driver's root rounds to the
+    /// search ([`run`] takes it).
+    static LURKING: std::cell::RefCell<Option<super::lurking::Lurking>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// `[stored, applied at the root, at the search start, in the tree]` lurking
+    /// bounds and the clique substitutions handed to restarts, over the
+    /// whole top-level solve: each restarted search's `begin_solve` resets the
+    /// profile, so these are flushed once at its end ([`LurkCounterScope`]).
+    static LURK_CTR: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    /// Whether a [`LurkCounterScope`] is open on this thread.
+    static LURK_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The profile counter behind each `LURK_CTR` slot.
+const LURK_CTRS: [crate::profile::Ctr; 6] = [
+    crate::profile::Ctr::HighsLurkingStored,
+    crate::profile::Ctr::HighsLurkingAppliedRoot,
+    crate::profile::Ctr::HighsLurkingAppliedStart,
+    crate::profile::Ctr::HighsLurkingAppliedTree,
+    crate::profile::Ctr::HighsRestartCliqueSubst,
+    crate::profile::Ctr::HighsCliqueSubstAtSearchStart,
+];
+
+/// Count `k` into lurking counter `i` (see `LURK_CTR`): held until the open
+/// [`LurkCounterScope`] closes, or straight into the profile when none is open (a solve
+/// that does not go through `search_with_restarts`, e.g. with presolve off).
+pub(super) fn lurk_count(i: usize, k: usize) {
+    if !LURK_SCOPE.with(|s| s.get()) {
+        crate::profile::incr_by(LURK_CTRS[i], k as u64);
+        return;
+    }
+    LURK_CTR.with(|c| {
+        let mut a = c.get();
+        a[i] += k as u64;
+        c.set(a);
+    });
+}
+
+/// Starts the lurking counters of a top-level solve from zero and flushes them into
+/// the profile when dropped.
+pub(super) struct LurkCounterScope;
+
+impl LurkCounterScope {
+    pub(super) fn new() -> Self {
+        LURK_CTR.with(|c| c.set([0; 6]));
+        LURK_SCOPE.with(|s| s.set(true));
+        LurkCounterScope
+    }
+}
+
+impl Drop for LurkCounterScope {
+    fn drop(&mut self) {
+        LURK_SCOPE.with(|s| s.set(false));
+        let a = LURK_CTR.with(|c| c.replace([0; 6]));
+        for (ctr, v) in LURK_CTRS.iter().zip(a) {
+            crate::profile::incr_by(*ctr, v);
+        }
+    }
+}
+
+/// The driver's top-level root leaves its lurking store for the search (or clears it).
+pub(super) fn set_lurking(l: Option<super::lurking::Lurking>) {
+    LURKING.with(|r| *r.borrow_mut() = l);
+}
+
+/// `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452 item 2): HiGHS's restart treats a column
+/// the clique table substituted out (`x_c = x_r` or `x_c = 1 - x_r`, from a pair of
+/// complementary cliques) as inactive: `percentageInactiveIntegers()` subtracts
+/// `cliquetable.getSubstitutions().size()` from the active integer columns, and the
+/// restart's presolve removes those columns (`HPresolve::applyConflictGraphSubstitutions`).
+/// On: the restart triggers count the substituted columns (each counted once, also
+/// when the box fixes it, where HiGHS can count it twice), and the restart hands the
+/// substitutions to the re-presolve as model equations, which its doubleton rules
+/// eliminate. Sound: a substitution holds at every point of the global box better
+/// than the incumbent (the table's cliques are model-implied, or probed on that
+/// box). Bound-changing. **Default ON** since its §5 panel (2026-12-07; cert-clean,
+/// neutral, a faithful port of HiGHS default behaviour; audit row in
+/// `docs/dev/flag-retirement-audit.md`); `=0` opts out. Garbage refused.
+pub(super) fn restart_clique_subst_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST={other:?} is not recognized"),
+        },
+    }
+}
+
+/// What the restarting driver tells the search: the structural count of the model it
+/// will re-presolve and the box it started from (fixings are counted against it).
+pub(super) struct RestartArm {
+    pub ns: usize,
+    pub base_l: Vec<f64>,
+    pub base_u: Vec<f64>,
+}
+
+thread_local! {
+    static RESTART_ARM: std::cell::RefCell<Option<RestartArm>> = const { std::cell::RefCell::new(None) };
+    static RESTART_REQ: std::cell::RefCell<Option<RestartRequest>> = const { std::cell::RefCell::new(None) };
+    /// `(numRestartsRoot, numRestarts - numRestartsRoot)` of the current top-level solve.
+    static RESTARTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// `(total, strong-branching)` LP iterations of the current top-level solve's
+    /// finished runs, heuristics' excluded (`mipdata_->total_lp_iterations` and
+    /// `sb_lp_iterations`, which `performRestart` does not reset; #2454).
+    static RUN_ITERS: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) };
+    /// `mipsolver.pscostinit` for the next top-level search: the snapshot and, once
+    /// the driver's presolve ran, the map from that search's structurals to the
+    /// snapshot's columns (`postSolveStack.getOrigColIndex`; `None` = identity).
+    static PSCOST_INIT: std::cell::RefCell<Option<(PseudocostInitialization, Option<Vec<usize>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the restarted top-level search its pseudocost initialization (or clears it).
+pub(super) fn set_pscost_init(init: Option<PseudocostInitialization>) {
+    PSCOST_INIT.with(|r| *r.borrow_mut() = init.map(|i| (i, None)));
+}
+
+/// The driver's presolve maps the pending initialization's columns: reduced column
+/// `q` is snapshot column `keep[q]` (composed with a map already set).
+pub(super) fn map_pscost_init(keep: &[usize]) {
+    PSCOST_INIT.with(|r| {
+        if let Some((_, map)) = r.borrow_mut().as_mut() {
+            *map = Some(match map.take() {
+                None => keep.to_vec(),
+                Some(m) => keep.iter().map(|&q| m[q]).collect(),
+            });
+        }
+    });
+}
+
+/// Arms the next top-level search for a restart; disarmed on drop.
+pub(super) struct RestartArmGuard;
+
+impl RestartArmGuard {
+    pub(super) fn arm(a: RestartArm) -> Self {
+        RESTART_ARM.with(|r| *r.borrow_mut() = Some(a));
+        RESTART_REQ.with(|r| *r.borrow_mut() = None);
+        RestartArmGuard
+    }
+}
+
+impl Drop for RestartArmGuard {
+    fn drop(&mut self) {
+        RESTART_ARM.with(|r| *r.borrow_mut() = None);
+    }
+}
+
+/// The global box `(lower, upper)` over the armed structurals a search stopped for a
+/// restart left, drained.
+pub(super) fn take_restart_request() -> Option<RestartRequest> {
+    RESTART_REQ.with(|r| r.borrow_mut().take())
+}
+
+/// The restarts of the current top-level solve so far.
+pub(super) fn restarts() -> (u32, u32) {
+    RESTARTS.with(|c| c.get())
+}
+
+/// Starts a top-level solve's restart count from zero.
+pub(super) fn reset_restarts() {
+    RESTARTS.with(|c| c.set((0, 0)));
+    RUN_ITERS.with(|c| c.set((0, 0)));
+}
+
+/// `DISCOPT_HIGHS_SB_BUDGET` (#2454; default ON, `=0` is the legacy budget): the
+/// strong-branching budget of `HighsSearch::branch` as HiGHS 1.16.1 computes it.
+/// `sbmaxiters = 100000 + (total - heuristic - sb) / 2` over the *solve's* LP
+/// iterations (`getTotalLpIterations` and `getStrongBranchingLpIterations` add
+/// `mipdata_`'s counts, which include the root's and survive `performRestart`), then
+/// quartered while `numRestarts <= 2` (a line 1.16 added; 1.15.1 lacks it). The legacy
+/// budget counted only the current search's own iterations, so every restart started
+/// a fresh 100,000-iteration allowance, and it was never quartered: with
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` restoring HiGHS's strong-branching volume,
+/// neos-911970 spent 109,699 strong-branching iterations in 20 s against HiGHS 1.16.1's
+/// 29,050 for its whole solve, and ended uncertified (MIPLIB-38, Rust engine).
+/// The opt-out is kept so the budget can be A/B'd; read per call, refusing garbage.
+pub(super) fn sb_budget_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_SB_BUDGET") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_SB_BUDGET={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// The strong-branching budget's base for a search starting now (#2454): a top-level
+/// search inside a restarted solve sees the solve's restarts and its earlier runs'
+/// iterations; any other search (the first run, a sub-MIP, which HiGHS solves with a
+/// `mipdata_` of its own) sees none.
+fn sb_budget_base(top_level: bool, iters_before: i64) -> Option<super::highs_eval::SbBudgetBase> {
+    if !sb_budget_enabled() {
+        return None;
+    }
+    let restarted = top_level && !in_sub_mip() && super::in_restarted_search();
+    let ((nr, nt), (lp, sb)) = if restarted {
+        (restarts(), RUN_ITERS.with(|c| c.get()))
+    } else {
+        ((0, 0), (0, 0))
+    };
+    Some(super::highs_eval::SbBudgetBase {
+        num_restarts: nr + nt,
+        lp_iters: lp + iters_before,
+        sb_iters: sb,
+    })
+}
+
+/// Counts one restart (`root`: at the root, else in the tree).
+pub(super) fn count_restart(root: bool) {
+    RESTARTS.with(|c| {
+        let (r, t) = c.get();
+        c.set(if root { (r + 1, t) } else { (r, t + 1) });
+    });
+}
+
+/// `percentageInactiveIntegers()` of the global box `(gl, gu)` against the armed base:
+/// the share of the integer columns free in the base that the box fixes, in percent.
+/// `subst` marks the columns the clique table substituted out
+/// ([`restart_clique_subst_enabled`]; empty when off).
+fn inactive_integer_pct(
+    a: &RestartArm,
+    is_int: &[bool],
+    gl: &[f64],
+    gu: &[f64],
+    subst: &[bool],
+) -> f64 {
+    let (mut free, mut fixed) = (0usize, 0usize);
+    for j in 0..a.ns {
+        if !is_int[j] || a.base_u[j] - a.base_l[j] < 0.5 {
+            continue;
+        }
+        free += 1;
+        if gu[j] - gl[j] < 0.5 || subst.get(j).copied().unwrap_or(false) {
+            fixed += 1;
+        }
+    }
+    if free == 0 {
+        0.0
+    } else {
+        100.0 * fixed as f64 / free as f64
+    }
+}
+
+/// A cut row carried across a restart: `lo <= g x <= hi` over the structurals.
+pub(super) struct RestartCut {
+    pub g: Vec<(usize, f64)>,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+/// What a search stopped for a restart leaves the driver.
+pub(super) struct RestartRequest {
+    /// The global box over the structurals.
+    pub gl: Vec<f64>,
+    pub gu: Vec<f64>,
+    /// The LP's cut rows (`appendCutsToModel`).
+    pub cuts: Vec<RestartCut>,
+    /// Cut rows left out because the incumbent violates them.
+    pub dropped: usize,
+    /// The clique table's substitutions as equations `lo = hi` over the structurals
+    /// (model rows of the restarted model; [`restart_clique_subst_enabled`]).
+    pub subst: Vec<RestartCut>,
+    /// A root restart (`evaluateRootNode`), not an in-tree one (`checkRestart`).
+    pub root: bool,
+    /// `HighsPseudocostInitialization(pscost, mip_pscost_minreliable)` over the
+    /// search's structurals, for the restarted search ([`set_pscost_init`]).
+    pub pscost: PseudocostInitialization,
+}
+
+/// `HighsMipSolver.cpp` `checkRestart`'s state (one worker).
+struct TreeRestart {
+    next_check: i64,
+    nodes_last_check: i64,
+    treeweight_last_check: f64,
+    upper_lim_last_check: f64,
+    lower_bound_last_check: f64,
+    huge_tree_estim: i64,
 }
 
 /// The outcome of [`run`].
@@ -603,6 +950,280 @@ pub(super) struct Conflicts {
     pub pool_cuts: u64,
 }
 
+/// One conflict-analysis call's view of the environment: the pools, the queue's
+/// open-node counts, the cutoff (objective units without the constant) and the
+/// columns' integrality. Built by [`HighsEnv`] for its own node evaluation and handed
+/// to branching ([`BranchPseudocost::conflict`]) so the conflicts HiGHS derives
+/// inside `selectBranchingCandidate` run on the local domain as it stands there.
+pub(super) struct ConflictCtx<'a> {
+    cf: &'a mut Conflicts,
+    q: &'a NodeQueue,
+    lim: f64,
+    ns: usize,
+    is_int: &'a [bool],
+    lp_iters: i64,
+}
+
+impl ConflictCtx<'_> {
+    /// The conflicts the domains used while propagating (`resetAge`).
+    fn reset_ages(&mut self, dom: &mut Domain) {
+        let cf = &mut *self.cf;
+        let resets: Vec<(usize, usize)> = dom
+            .take_conflict_age_resets()
+            .into_iter()
+            .chain(cf.gdom.take_conflict_age_resets())
+            .collect();
+        for (pool, c) in resets {
+            if pool == cf.cp {
+                cf.pool.reset_age(c);
+            }
+        }
+        let cut_resets: Vec<(usize, usize)> = dom
+            .take_cut_age_resets()
+            .into_iter()
+            .chain(cf.gdom.take_cut_age_resets())
+            .collect();
+        for (pool, c) in cut_resets {
+            if pool == cf.cpi && cf.cutpool.is_live(c as i32) {
+                cf.cutpool.reset_age(c as i32);
+            }
+        }
+    }
+
+    /// `localdom.conflictAnalysis(conflictPool)` on an infeasible local domain.
+    pub(super) fn domain(&mut self, dom: &mut Domain, scores: &mut dyn ConflictScores) {
+        if !dom.infeasible() {
+            return;
+        }
+        let cf = &mut *self.cf;
+        cf.gdom.set_upper_limit(self.lim);
+        let links = ConflictLinks {
+            local: Some(cf.cp),
+            global: Some(cf.cp),
+        };
+        let added = dom.conflict_analysis(&mut cf.pool, links, &mut cf.gdom, scores, self.q);
+        cf.added += added.len() as u64;
+        crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictCalls);
+        if !added.is_empty() {
+            crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictHits);
+        }
+        self.reset_ages(dom);
+    }
+
+    /// Proof rows `vals . x[inds] <= rhs`, each explained by conflict analysis on the
+    /// local domain and offered to conflict cut generation, until one adds a conflict
+    /// (HiGHS `addInfeasibleConflict` / `addBoundExceedingConflict`). Whether one did.
+    pub(super) fn proofs(
+        &mut self,
+        dom: &mut Domain,
+        scores: &mut dyn ConflictScores,
+        proofs: Vec<(Vec<usize>, Vec<f64>, f64)>,
+    ) -> bool {
+        for (inds, vals, rhs) in proofs {
+            let cf = &mut *self.cf;
+            cf.gdom.set_upper_limit(self.lim);
+            let links = ConflictLinks {
+                local: Some(cf.cp),
+                global: Some(cf.cp),
+            };
+            let added = dom.conflict_analysis_proof(
+                &inds,
+                &vals,
+                rhs,
+                &mut cf.pool,
+                links,
+                &mut cf.gdom,
+                scores,
+                self.q,
+            );
+            cf.proof_added += added.len() as u64;
+            self.reset_ages(dom);
+            self.generate(dom, &inds, &vals, rhs);
+            if !added.is_empty() {
+                crate::profile::incr(crate::profile::Ctr::HighsMipSearchProofHits);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A branching-side event ([`BranchConflict`]) on the local domain `dom`.
+    pub(super) fn branch_event(
+        &mut self,
+        ctx: &NodeCtx<'_>,
+        dom: &mut Domain,
+        scores: &mut dyn ConflictScores,
+        ev: BranchConflict<'_>,
+    ) {
+        use crate::profile::{incr, Ctr};
+        match ev {
+            BranchConflict::Domain => self.domain(dom, scores),
+            BranchConflict::Farkas(ray) => {
+                let proofs: Vec<_> = [1.0, -1.0]
+                    .iter()
+                    .filter_map(|&sgn| farkas_proof_row(ctx, ray, sgn))
+                    .collect();
+                incr(Ctr::HighsMipBranchConflictFarkas);
+                self.proofs(dom, scores, proofs);
+            }
+            BranchConflict::Bound(y) => {
+                if !bound_conflict_enabled() || !self.lim.is_finite() {
+                    return;
+                }
+                incr(Ctr::HighsMipSearchBoundProofCalls);
+                let Some(proof) = bound_proof_row(ctx, y, self.lim) else {
+                    incr(Ctr::HighsMipSearchBoundProofNoRow);
+                    return;
+                };
+                if self.proofs(dom, scores, vec![proof]) {
+                    incr(Ctr::HighsMipSearchBoundProofHits);
+                }
+            }
+        }
+    }
+
+    /// HiGHS `HighsCutGeneration::generateConflict` on a dual proof `vals . x[inds]
+    /// <= rhs` of the current (infeasible) node: a lifted cover or c-MIR cut from the
+    /// proof complemented at the global bounds, post-processed, its coefficients
+    /// tightened on the global domain (`tightenCoefficients`) and added to the cut
+    /// pool, which both domains propagate (`HighsCutGeneration.cpp:1208-1299`). The
+    /// cut is valid wherever the proof is: it is a valid inequality of the proof row
+    /// over the global box.
+    fn generate(&mut self, dom: &mut Domain, inds: &[usize], vals: &[f64], rhs: f64) {
+        let (ns, is_int) = (self.ns, self.is_int);
+        let cf = &mut *self.cf;
+        if cf.gdom.infeasible() || inds.iter().any(|&j| j >= ns) {
+            return;
+        }
+        let pinds: Vec<i32> = inds.iter().map(|&j| j as i32).collect();
+        let glb: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_lower[j]).collect();
+        let gub: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_upper[j]).collect();
+        let llb: Vec<f64> = inds.iter().map(|&j| dom.col_lower[j]).collect();
+        let lub: Vec<f64> = inds.iter().map(|&j| dom.col_upper[j]).collect();
+        let col_integral: Vec<bool> = inds.iter().map(|&j| is_int[j]).collect();
+        let p = CutGenParams {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            num_cols: ns,
+        };
+        let mut gen = CutGenCore::seeded(p, 0, self.lp_iters, cf.cutpool.num_cuts() as i32);
+        let Some(core) = gen.generate_conflict_core(
+            &pinds,
+            vals,
+            rhs,
+            &glb,
+            &gub,
+            &llb,
+            &lub,
+            &col_integral,
+            self.q,
+        ) else {
+            return;
+        };
+        let gd = &cf.gdom;
+        let lb = |c: i32| gd.col_lower[c as usize];
+        let ub = |c: i32| gd.col_upper[c as usize];
+        let isi = |c: i32| is_int[c as usize];
+        let Some(cut) = gen.postprocess_cut(core, &lb, &ub, &isi) else {
+            return;
+        };
+        let integral = cut.integral_support && cut.integral_coefficients;
+        let (cinds, mut cvals, mut crhs) = (cut.inds, cut.vals, cut.rhs.to_f64());
+        tighten_coefficients_with(&lb, &ub, &isi, 1e-6, &cinds, &mut cvals, &mut crhs);
+        if cinds.is_empty() || !crhs.is_finite() {
+            return;
+        }
+        let mut obs = DomainObservers(vec![(&mut cf.gdom, cf.cpi), (dom, cf.cpi)]);
+        if cf
+            .cutpool
+            .add_cut(&mut obs, &cinds, &cvals, crhs, integral, true, true)
+            == -1
+        {
+            return;
+        }
+        cf.conflict_cuts += 1;
+        // Node separation reaches the cut through `cutpool.separate` (HiGHS
+        // `separationRound`), which ages it out once it stops being violated. It used
+        // to be copied into the never-pruned `pool` as well, whose per-node scan grew
+        // with the run (market split, 80k nodes: 5.2x the wall without conflicts).
+    }
+}
+
+/// The search's pseudocost with its conflict context, handed to branching: every
+/// pseudocost call goes to `pc`, and [`BranchPseudocost::conflict`] runs conflict
+/// analysis on the branching's local domain when `cx` is present.
+struct ConflictingPc<'a> {
+    pc: &'a mut Pseudocost,
+    cx: Option<ConflictCtx<'a>>,
+    /// The symmetry shadow, its path set for the node being branched.
+    sym: Option<&'a mut SymShadow>,
+    ns: usize,
+}
+
+impl BranchPseudocost for ConflictingPc<'_> {
+    fn min_reliable(&self) -> i64 {
+        BranchPseudocost::min_reliable(&*self.pc)
+    }
+    fn set_min_reliable(&mut self, v: i64) {
+        BranchPseudocost::set_min_reliable(&mut *self.pc, v)
+    }
+    fn set_degeneracy_factor(&mut self, f: f64) {
+        BranchPseudocost::set_degeneracy_factor(&mut *self.pc, f)
+    }
+    fn is_reliable(&self, col: usize) -> bool {
+        BranchPseudocost::is_reliable(&*self.pc, col)
+    }
+    fn pseudocost_up(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::pseudocost_up(&*self.pc, col, frac)
+    }
+    fn pseudocost_down(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::pseudocost_down(&*self.pc, col, frac)
+    }
+    fn pseudocost_up_offset(&self, col: usize, frac: f64, offset: f64) -> f64 {
+        BranchPseudocost::pseudocost_up_offset(&*self.pc, col, frac, offset)
+    }
+    fn pseudocost_down_offset(&self, col: usize, frac: f64, offset: f64) -> f64 {
+        BranchPseudocost::pseudocost_down_offset(&*self.pc, col, frac, offset)
+    }
+    fn score_costs(&self, col: usize, up: f64, down: f64) -> f64 {
+        BranchPseudocost::score_costs(&*self.pc, col, up, down)
+    }
+    fn score_frac(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_frac(&*self.pc, col, frac)
+    }
+    fn add_observation(&mut self, col: usize, delta: f64, objdelta: f64) {
+        BranchPseudocost::add_observation(&mut *self.pc, col, delta, objdelta)
+    }
+    fn add_inference_observation(&mut self, col: usize, inferences: i64, upbranch: bool) {
+        BranchPseudocost::add_inference_observation(&mut *self.pc, col, inferences, upbranch)
+    }
+    fn add_cutoff_observation(&mut self, col: usize, upbranch: bool) {
+        BranchPseudocost::add_cutoff_observation(&mut *self.pc, col, upbranch)
+    }
+    fn score_up(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_up(&*self.pc, col, frac)
+    }
+    fn score_down(&self, col: usize, frac: f64) -> f64 {
+        BranchPseudocost::score_down(&*self.pc, col, frac)
+    }
+    fn avg_inferences_up(&self, col: usize) -> f64 {
+        BranchPseudocost::avg_inferences_up(&*self.pc, col)
+    }
+    fn avg_inferences_down(&self, col: usize) -> f64 {
+        BranchPseudocost::avg_inferences_down(&*self.pc, col)
+    }
+    fn conflict(&mut self, ctx: &NodeCtx<'_>, dom: &mut Domain, ev: BranchConflict<'_>) {
+        if let Some(cx) = self.cx.as_mut() {
+            cx.branch_event(ctx, dom, &mut *self.pc, ev);
+        }
+    }
+    fn child_symmetry(&mut self, dom: &mut Domain, col: usize, upper: bool, val: f64) {
+        if let Some(sh) = self.sym.as_deref_mut() {
+            sh.reduce_child(dom, self.ns, col, upper, val);
+        }
+    }
+}
+
 /// The working rows `A [x; s] = b` split into their structural part and their
 /// singleton slack, to rewrite a cut over working columns (slacks included) as a row
 /// over the structurals the domains propagate.
@@ -754,12 +1375,103 @@ fn farkas_proof_row(
     if let Some(sc) = ctx.scaling {
         sc.unscale_dual(&mut y);
     }
-    proof_row_from_dual(ctx.csc_rc, m, n, ns, ctx.b_w, ctx.l_w, ctx.u_w, y)
+    proof_row_from_dual(ctx.csc_rc, m, n, ns, ctx.b_w, ctx.l_w, ctx.u_w, y, None)
+}
+
+/// Stored node bases kept at once (`DISCOPT_HIGHS_NODE_BASIS`); the oldest node ids
+/// go first. HiGHS shares one basis among a node's descendants and frees it with them;
+/// a cap bounds the memory without tracking that.
+const NODE_BASIS_CAP: usize = 4096;
+
+/// `DISCOPT_HIGHS_NODE_BASIS`: HiGHS's node basis storage in the HiGHS-design search
+/// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
+/// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
+/// only (every node LP is still solved to its own optimum). Default OFF until its
+/// panel; `=1` turns it on.
+fn node_basis_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_NODE_BASIS={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// `DISCOPT_HIGHS_SYM_SB_CHILDREN`: symmetry reductions (orbital reduction,
+/// orbitopal and dynamic lex fixing, whichever are on) in each strong-branching child,
+/// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
+/// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
+/// what it proves change. Default OFF until its panel; `=1` turns it on.
+fn sym_sb_children_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
+        Err(_) => false,
+        Ok(v) => {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                other => {
+                    panic!("DISCOPT_HIGHS_SYM_SB_CHILDREN={other:?} is not recognized (expected 1 or 0)")
+                }
+            }
+        }
+    }
+}
+
+/// `DISCOPT_HIGHS_BOUND_CONFLICT`: HiGHS's `addBoundExceedingConflict` in the
+/// HiGHS-design search (a node pruned by its LP bound yields a dual proof row for
+/// conflict analysis), plus the conflict calls HiGHS makes inside branching. Default
+/// ON (graduated 2026-12-06: MIPLIB-38 x 3 at 20 s, 87 -> 102 certified, 0
+/// incorrect, no row lost); `=0` opts out.
+fn bound_conflict_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_BOUND_CONFLICT") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_BOUND_CONFLICT={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// HiGHS `computeDualProof` (`HighsLpRelaxation.cpp:839-930`): the row duals `y` of a
+/// node LP whose objective passed the upper limit `upper` (objective units without the
+/// constant), aggregated with the objective row `c·x <= upper` into one globally valid
+/// row over the structurals that no improving solution in the conflict's box
+/// satisfies. `y` is the unscaled dual over `ctx.csc_rc` (`NodeLp::rc_dual`). Any `y`
+/// gives a valid row (`c·x = (c - Aᵀy)·x + yᵀb`), so the proof needs no optimality.
+fn bound_proof_row(
+    ctx: &NodeCtx<'_>,
+    y: &[f64],
+    upper: f64,
+) -> Option<(Vec<usize>, Vec<f64>, f64)> {
+    let (m, n, ns) = (ctx.m_w, ctx.n_w, ctx.ns);
+    if y.len() < m || !upper.is_finite() || ctx.c_w.len() < n {
+        return None;
+    }
+    proof_row_from_dual(
+        ctx.csc_rc,
+        m,
+        n,
+        ns,
+        ctx.b_w,
+        ctx.l_w,
+        ctx.u_w,
+        y[..m].to_vec(),
+        Some((ctx.c_w, upper)),
+    )
 }
 
 /// The body of [`farkas_proof_row`] once the ray `y` is in original units, over the
 /// unscaled working matrix `csc` (`m` rows, `n` columns, the first `ns` structural)
-/// with rhs `b` and the global box `l`/`u`.
+/// with rhs `b` and the global box `l`/`u`. With `obj = Some((c, upper))` the row
+/// `c·x <= upper` joins the aggregation (the bound-exceeding proof, [`bound_proof_row`]):
+/// every column's weight becomes `(Aᵀy)_j - c_j` and `upper` adds to the rhs.
 #[allow(clippy::too_many_arguments)]
 fn proof_row_from_dual(
     csc: &SparseCols,
@@ -770,15 +1482,18 @@ fn proof_row_from_dual(
     l: &[f64],
     u: &[f64],
     mut y: Vec<f64>,
+    obj: Option<(&[f64], f64)>,
 ) -> Option<(Vec<usize>, Vec<f64>, f64)> {
     let eps = row_tolerances(csc, m, n, b, l, u);
+    let cost = |j: usize| obj.map_or(0.0, |(c, _)| c[j]);
     let col_w = |j: usize, y: &[f64]| -> f64 {
         let (rows, vals) = csc.col(j);
         rows.iter()
             .zip(vals)
             .filter(|(i, _)| **i < m)
             .map(|(&i, &a)| a * y[i])
-            .sum()
+            .sum::<f64>()
+            - cost(j)
     };
     // HiGHS `storeDualInfProof` aggregates only the rows whose ray weight points at a
     // finite side (`if (lp.row_upper_[iRow] == kHighsInf) continue;` and the lower
@@ -795,12 +1510,12 @@ fn proof_row_from_dual(
         let (Some((&i, &sigma)), None) = (it.next(), it.next()) else {
             continue;
         };
-        let wj = sigma * y[i];
+        let wj = sigma * y[i] - cost(j);
         if wj == 0.0 {
             continue;
         }
         let side = if wj > 0.0 { u[j] } else { l[j] };
-        if side.abs() >= INF {
+        if side.abs() >= INF && cost(j) == 0.0 {
             y[i] = 0.0;
         }
     }
@@ -824,7 +1539,9 @@ fn proof_row_from_dual(
     if wmax == 0.0 {
         return None;
     }
-    let mut rhs = -beta + (0..m).map(|i| y[i].abs() * eps[i]).sum::<f64>();
+    let upper = obj.map_or(0.0, |(_, up)| up);
+    scale += upper.abs();
+    let mut rhs = upper - beta + (0..m).map(|i| y[i].abs() * eps[i]).sum::<f64>();
     let (mut inds, mut vals) = (Vec::new(), Vec::new());
     for j in 0..ns {
         let a = -w[j];
@@ -1082,6 +1799,21 @@ pub(super) struct HighsEnv<'a, 'b> {
     stall_nodes: usize,
     /// `DISCOPT_MILP_CONFLICT`.
     conf: Option<Conflicts>,
+    /// `DISCOPT_HIGHS_LURKING_REDCOST`: the top-level root's lurking store.
+    lurking: Option<super::lurking::Lurking>,
+    /// The id of the node evaluated last (profile split of node-LP iterations).
+    last_eval: Option<u64>,
+    /// `NodeData::nodeBasis` (`DISCOPT_HIGHS_NODE_BASIS`): each evaluated node's
+    /// optimal LP basis and reduced costs, keyed by node id, for its children to start
+    /// from when the search reaches them by a backtrack or a queue pick. Cleared when
+    /// cut rows are deleted (HiGHS drops a stored basis whose row count no longer
+    /// matches); the oldest ids are evicted past [`NODE_BASIS_CAP`]. Each entry also
+    /// records `cut_rows_deleted` when it was stored, and is used only while that count
+    /// is unchanged: a basis is extended with basic slacks for rows appended since, which
+    /// is right only if no row before them was deleted (the delete path clears the map
+    /// too; the count guards any path that does not).
+    #[allow(clippy::type_complexity)]
+    node_bases: std::collections::BTreeMap<u64, (Basis, Option<Vec<f64>>, usize)>,
     /// `DISCOPT_HIGHS_SEARCH_SEPA`: the root's separation subsystem (separators,
     /// clique table, variable bounds and cut pool), carried into the search as HiGHS
     /// carries `mipdata.cutpool` and the `HighsSeparation` separators; node separation
@@ -1131,6 +1863,89 @@ struct SymShadow {
     path: Vec<(usize, bool, f64)>,
     order: Vec<usize>,
     out: Vec<(usize, bool, f64)>,
+}
+
+impl SymShadow {
+    /// Dynamic lex reduction, orbital reduction and orbitopal fixing over the branchings
+    /// in `self.path` / `self.order`, then domain propagation, to a fixpoint (capped;
+    /// stopping early only forgoes reductions).
+    fn reduce(&mut self, dom: &mut Domain, ns: usize) {
+        use crate::profile::{incr_by, Ctr};
+        for _ in 0..5 {
+            self.out.clear();
+            let mut k = 0;
+            if let Some(otl) = self.otl.as_ref() {
+                let kt = otl.propagate(
+                    &self.order,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpOrbitopalFixings, kt as u64);
+                k += kt;
+            }
+            if let Some(orb) = self.orb.as_ref() {
+                let ko = orb.propagate(
+                    &self.path,
+                    &self.root_lo,
+                    &self.root_hi,
+                    &self.broken,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpSymOrbFixings, ko as u64);
+                k += ko;
+            }
+            if let Some(lex) = self.lex.as_ref() {
+                // Over the bounds before the orbital changes: each propagator's
+                // consequences hold for the same box, and the next round sees both.
+                let kl = lex.propagate(
+                    &self.order,
+                    &dom.col_lower[..ns],
+                    &dom.col_upper[..ns],
+                    dom.feastol(),
+                    &mut self.out,
+                );
+                incr_by(Ctr::MilpSymDynFixings, kl as u64);
+                k += kl;
+            }
+            if k == 0 {
+                break;
+            }
+            dom.apply_symmetry_tightenings(&self.out);
+            if dom.infeasible() {
+                break;
+            }
+            dom.propagate();
+            if dom.infeasible() {
+                break;
+            }
+        }
+    }
+
+    /// [`Self::reduce`] in a strong-branching child of the node `self.path` was last
+    /// set for: the node's path with the child's branching `(col, is_upper, val)`
+    /// appended, which is the path the child would have as a node of its own
+    /// (HiGHS's `orbitalFixing` / `propagateOrbitopes` in `strongBranch`).
+    fn reduce_child(&mut self, dom: &mut Domain, ns: usize, col: usize, upper: bool, val: f64) {
+        if dom.infeasible() {
+            return;
+        }
+        let new_col = !self.order.contains(&col);
+        self.path.push((col, upper, val));
+        if new_col {
+            self.order.push(col);
+        }
+        crate::profile::incr(crate::profile::Ctr::MilpSymSbChildren);
+        self.reduce(dom, ns);
+        self.path.pop();
+        if new_col {
+            self.order.pop();
+        }
+    }
 }
 
 impl<'a, 'b> HighsEnv<'a, 'b> {
@@ -1484,9 +2299,13 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             self.eval.basis_d.as_deref(),
             &fl,
             &fu,
+            self.eval.last_box.as_ref(),
         );
         let nl = node_lp(&ctx, start, &fl, &fu);
         self.eval.lp_iters += nl.sol.iters as i64;
+        if !in_sub_mip() {
+            crate::profile::incr_by(crate::profile::Ctr::HighsTopSepIters, nl.sol.iters as u64);
+        }
         self.eval.note_solve(&nl.sol);
         self.resolved_untrusted = true;
         if let NodeLpVerdict::Bound { .. } = nl.verdict {
@@ -1625,6 +2444,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             rc.lp("delete", self.nodes, lp);
         }
         self.cut_rows_deleted += gone.len();
+        self.node_bases.clear();
         self.eval.basis = self
             .eval
             .basis
@@ -1736,6 +2556,15 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             // upper limit): with lattice spacing g a better point is at least g
             // below the incumbent.
             self.eval.cutoff = self.ctx.tm.cutoff_for(v);
+            // HiGHS's `upper_limit` stays at `objective_bound` when that is tighter.
+            if let Some(c) = self.ctx.opts.objective_cutoff {
+                self.eval.cutoff = self.eval.cutoff.min(self.ctx.tm.cutoff_for(c));
+            }
+            // `addIncumbent`: `getDomain().propagate()` then `propagateRootRedcost`.
+            if self.lurking.is_some() {
+                let k = self.propagate_lurking();
+                lurk_count(3, k);
+            }
             if self.dbg.as_ref().is_some_and(|d| v < d.last_inc - 1e-9) {
                 self.dbg.as_mut().unwrap().last_inc = v;
                 self.fire(MilpCheckpoint::IncumbentFound, None, None, None, None);
@@ -1809,7 +2638,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     }
 }
 
-/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445, default ON; `=0` opts out): clear the
+/// `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445; default OFF since #2448, `=1` opts in): clear the
 /// strong-branching "reliable at node" marks when a dive starts, as HiGHS does
 /// (`reliableatnode.clear()` in `HighsSearch::dive`, 1.15.1 and 1.16). The port never
 /// cleared them, so a column strong-branched once was treated as reliable for the rest
@@ -1817,16 +2646,24 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
 /// probes in 1,867 nodes, against HiGHS's 6,684 strong-branching LP iterations in 130
 /// nodes. The opt-out is the legacy path, kept so the fix can be A/B'd
 /// (`docs/dev/performance-plan.md` §133). Read per call, refusing garbage.
+///
+/// Graduated default ON by #2445 (neutral on main's stack); default OFF again since
+/// #2448, measured harmful on the stack that PR adds. MIPLIB-38 on the Rust engine (3
+/// rounds, 20 s): with it ON, mik-250-20-75-5, neos-911970 and gsvm2rl3 end
+/// feasible-only at 20 s, all three certified with it OFF at the pre-merge node counts
+/// (4,416 / 3,613 / 2,050); with `DISCOPT_MILP_DIVE_BACKTRACK` also OFF the panel
+/// certifies 110/114 against 96/114 with both ON. Follow-up: #2454 (root-cause the
+/// interaction, then re-graduate).
 fn dive_reliability_reset() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_RELIABILITY_RESET.with(|f| f.get()) {
         return v;
     }
     match std::env::var("DISCOPT_HIGHS_DIVE_RELIABILITY_RESET") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
             other => panic!(
                 "DISCOPT_HIGHS_DIVE_RELIABILITY_RESET={other:?} is not recognized (expected 1 or 0)"
             ),
@@ -2172,19 +3009,25 @@ impl SearchEnv for HighsEnv<'_, '_> {
             o
         });
         #[cfg(test)]
-        let ctx = make_ctx(
-            self.ctx,
-            &self.lp,
-            if stalled.is_some() {
-                &stalled
-            } else {
-                &self.node_simplex
-            },
-        );
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(
+                    self.ctx,
+                    &self.lp,
+                    if stalled.is_some() {
+                        &stalled
+                    } else {
+                        &self.node_simplex
+                    },
+                )
+            };
+        }
         #[cfg(not(test))]
-        let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
-        #[cfg(test)]
-        NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(self.ctx, &self.lp, &self.node_simplex)
+            };
+        }
         let ns = self.ctx.ns;
         let ref_in = self.refp.as_ref().map(|rc| {
             rc.contains(
@@ -2194,10 +3037,68 @@ impl SearchEnv for HighsEnv<'_, '_> {
         });
         let lb_in = node.lower_bound;
         let dual_epoch0 = self.eval.dual_epoch;
-        let r = self
-            .eval
-            .evaluate(&ctx, node, parent, &mut self.pc, false, limit);
+        let iters0 = self.eval.lp_iters;
+        // HiGHS installs a node reached by a backtrack or from the queue with its
+        // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
+        // instead of the basis the LP last ended on, which belongs to another subtree.
+        if node_basis_enabled() && node.ident.parent != self.last_eval {
+            let n_w = node_ctx!().n_w;
+            let deleted = self.cut_rows_deleted;
+            if let Some((b, d, _)) = node
+                .ident
+                .parent
+                .and_then(|p| self.node_bases.get(&p))
+                .filter(|e| e.2 == deleted)
+            {
+                if b.col_status.len() <= n_w {
+                    self.eval.basis = Some(super::extend_basis(b.clone(), n_w));
+                    self.eval.basis_d = d.as_ref().map(|d| {
+                        let mut d = d.clone();
+                        d.resize(n_w, 0.0);
+                        d
+                    });
+                    crate::profile::incr(crate::profile::Ctr::HighsNodeBasisRecovered);
+                }
+            }
+        }
+        let r = {
+            let ctx = node_ctx!();
+            #[cfg(test)]
+            NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
+            self.eval
+                .evaluate(&ctx, node, parent, &mut self.pc, false, limit)
+        };
+        if !in_sub_mip() {
+            // Node-LP iterations split by whether the LP started from this node's
+            // parent's basis (the previous evaluation was the parent: a plunge) or
+            // from an unrelated node's (a backtrack or a queue pick).
+            use crate::profile::{incr, incr_by, Ctr};
+            let it = (self.eval.lp_iters - iters0).max(0) as u64;
+            let plunge = node.ident.parent.is_some() && node.ident.parent == self.last_eval;
+            if plunge {
+                incr(Ctr::HighsTopEvalPlunge);
+                incr_by(Ctr::HighsTopEvalPlungeIters, it);
+            } else {
+                incr(Ctr::HighsTopEvalJump);
+                incr_by(Ctr::HighsTopEvalJumpIters, it);
+            }
+        }
+        self.last_eval = Some(node.ident.id);
+        let ctx = node_ctx!();
         self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
+        if node_basis_enabled() && self.dual_fresh {
+            // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
+            // optimal node LP.
+            if let Some(b) = self.eval.basis.as_ref() {
+                self.node_bases.insert(
+                    node.ident.id,
+                    (b.clone(), self.eval.basis_d.clone(), self.cut_rows_deleted),
+                );
+                while self.node_bases.len() > NODE_BASIS_CAP {
+                    self.node_bases.pop_first();
+                }
+            }
+        }
         self.last_lp_obj = node.lp_objective;
         match r {
             SearchResult::DomainInfeasible => self.analyse_conflict(),
@@ -2221,6 +3122,23 @@ impl SearchEnv for HighsEnv<'_, '_> {
                     incr(Ctr::HighsMipSearchProofNoRow);
                 }
                 self.analyse_infeasible_lp(proofs)
+            }
+            SearchResult::BoundExceeding if self.dual_fresh && bound_conflict_enabled() => {
+                let lim = self.eval.cutoff - self.ctx.obj_const;
+                let proof = match (self.conf.is_some() && lim.is_finite(), &self.eval.last_dual) {
+                    (true, Some(y)) => {
+                        crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofCalls);
+                        let p = bound_proof_row(&ctx, y, lim);
+                        if p.is_none() {
+                            crate::profile::incr(
+                                crate::profile::Ctr::HighsMipSearchBoundProofNoRow,
+                            );
+                        }
+                        p
+                    }
+                    _ => None,
+                };
+                self.analyse_bound_exceeding(proof)
             }
             _ => {}
         }
@@ -2321,7 +3239,31 @@ impl SearchEnv for HighsEnv<'_, '_> {
             #[cfg(test)]
             PREINC_BRANCHINGS.with(|c| c.set(c.get() + 1));
         }
-        let out = self.eval.branch(&ctx, &mut self.pc, top, parent, &bc);
+        let lim = self.eval.cutoff - self.ctx.obj_const;
+        let lp_iters = self.eval.lp_iters;
+        let cx = match self.conf.as_mut() {
+            Some(cf) if bound_conflict_enabled() => Some(ConflictCtx {
+                cf,
+                q: &self.q,
+                lim,
+                ns: self.ctx.ns,
+                is_int: self.ctx.is_int_full,
+                lp_iters,
+            }),
+            _ => None,
+        };
+        let ns = self.ctx.ns;
+        let sym = match self.shadow.as_mut() {
+            Some(sh) if sym_sb_children_enabled() && !sh.path.is_empty() => Some(sh),
+            _ => None,
+        };
+        let mut pcw = ConflictingPc {
+            pc: &mut self.pc,
+            cx,
+            sym,
+            ns,
+        };
+        let out = self.eval.branch(&ctx, &mut pcw, top, parent, &bc);
         if let (Some(rc), Some((mut lo, mut hi))) = (self.refp.as_mut(), ref_box) {
             if rc.contains(&lo, &hi) && rc.active(self.eval.cutoff) {
                 let cutoff = self.eval.cutoff;
@@ -2595,6 +3537,9 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.best.as_ref().map(|b| b.1),
         );
         self.eval.lp_iters += lg.pivots as i64;
+        if !in_sub_mip() {
+            crate::profile::incr_by(crate::profile::Ctr::HighsTopSepIters, lg.pivots as u64);
+        }
         if let (Some(rc), Some(xc)) = (self.refp.as_mut(), ref_cur.as_ref()) {
             for c in &lg.new_cuts {
                 rc.cut("node-new", self.nodes, c, xc);
@@ -2694,7 +3639,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         };
         let ok = crate::bnb::highs_search::heur_effort::more_heuristics_allowed(
             &st,
-            crate::bnb::highs_search::heur_effort::HEURISTIC_EFFORT,
+            crate::bnb::highs_search::heur_effort::heuristic_effort(self.lim.submip),
         );
         crate::profile::incr(if ok {
             crate::profile::Ctr::HeurEffortAllowed
@@ -2762,7 +3707,11 @@ impl SearchEnv for HighsEnv<'_, '_> {
                 inc,
                 nodes: self.nodes.max(0) as usize,
             };
-            if let Some((cand, v)) = sm(call) {
+            let found = sm(call);
+            // HiGHS's `solveSubMip` adds a nested sub-MIP's nodes to a sub-MIP's
+            // `num_nodes` (`super::charge_sub_mip`).
+            self.nodes += super::take_sub_node_charge_here();
+            if let Some((cand, v)) = found {
                 self.sub_mip_hits += 1;
                 self.accept(cand, v);
             }
@@ -2879,6 +3828,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             progress: (0.0, 0, 0),
             stall_nodes: 0,
             conf: None,
+            lurking: None,
+            last_eval: None,
+            node_bases: std::collections::BTreeMap::new(),
             hsep: None,
             node_simplex: None,
             avg_root_iters: if lim.root_solves > 0 {
@@ -2975,7 +3927,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if sh.order.is_empty() {
             return;
         }
-        use crate::profile::{incr, incr_by, Ctr};
+        use crate::profile::{incr, Ctr};
         if sh.lex.is_some() {
             incr(Ctr::MilpSymDynNodes);
         }
@@ -2985,59 +3937,40 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if sh.otl.is_some() {
             incr(Ctr::MilpOrbitopalNodes);
         }
+        sh.reduce(dom, self.ctx.ns);
+    }
+
+    /// Orbital fixing on the (root, still global) domain over the full generator set,
+    /// then propagation, to a fixpoint (capped).
+    fn global_orbital_fixing(&mut self) {
+        let Some(sh) = self.shadow.as_mut() else {
+            return;
+        };
+        let Some(orb) = sh.orb.as_ref() else {
+            return;
+        };
         let ns = self.ctx.ns;
+        let dom = &mut self.eval.dom;
         for _ in 0..5 {
+            if dom.infeasible() {
+                return;
+            }
             sh.out.clear();
-            let mut k = 0;
-            if let Some(otl) = sh.otl.as_ref() {
-                let kt = otl.propagate(
-                    &sh.order,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpOrbitopalFixings, kt as u64);
-                k += kt;
-            }
-            if let Some(orb) = sh.orb.as_ref() {
-                let ko = orb.propagate(
-                    &sh.path,
-                    &sh.root_lo,
-                    &sh.root_hi,
-                    &sh.broken,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpSymOrbFixings, ko as u64);
-                k += ko;
-            }
-            if let Some(lex) = sh.lex.as_ref() {
-                // Over the bounds before the orbital changes: each propagator's
-                // consequences hold for the same box, and the next round sees both.
-                let kl = lex.propagate(
-                    &sh.order,
-                    &dom.col_lower[..ns],
-                    &dom.col_upper[..ns],
-                    dom.feastol(),
-                    &mut sh.out,
-                );
-                incr_by(Ctr::MilpSymDynFixings, kl as u64);
-                k += kl;
-            }
+            let k = orb.global_fixing(
+                &dom.col_lower[..ns],
+                &dom.col_upper[..ns],
+                dom.feastol(),
+                &mut sh.out,
+            );
+            crate::profile::incr_by(crate::profile::Ctr::MilpSymOrbGlobalFixings, k as u64);
             if k == 0 {
-                break;
+                return;
             }
             dom.apply_symmetry_tightenings(&sh.out);
             if dom.infeasible() {
-                break;
+                return;
             }
             dom.propagate();
-            if dom.infeasible() {
-                break;
-            }
         }
     }
 
@@ -3110,73 +4043,108 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
     }
 
-    /// HiGHS `HighsCutGeneration::generateConflict` on a dual proof `vals . x[inds]
-    /// <= rhs` of the current (infeasible) node: a lifted cover or c-MIR cut from the
-    /// proof complemented at the global bounds, post-processed, its coefficients
-    /// tightened on the global domain (`tightenCoefficients`) and added to the cut
-    /// pool, which both domains propagate (`HighsCutGeneration.cpp:1208-1299`). The
-    /// cut is valid wherever the proof is: it is a valid inequality of the proof row
-    /// over the global box.
-    fn generate_conflict(&mut self, inds: &[usize], vals: &[f64], rhs: f64) {
+    /// `propagateRootRedcost` into the global domain against the current cutoff
+    /// (`DISCOPT_HIGHS_LURKING_REDCOST`): the conflict machinery's global domain when it
+    /// runs (the local one takes the bounds at its next `sync_global`), else nothing
+    /// (without a separate global domain the local one may hold a node's bounds).
+    /// Returns the bounds applied.
+    fn propagate_lurking(&mut self) -> usize {
+        let oc = self.ctx.obj_const;
+        let lim = self.eval.cutoff;
+        let lower = self.root_obj;
+        let (Some(lk), Some(cf)) = (self.lurking.as_mut(), self.conf.as_mut()) else {
+            return 0;
+        };
+        if !lim.is_finite() || cf.gdom.infeasible() {
+            return 0;
+        }
+        cf.gdom.set_upper_limit(lim - oc);
+        cf.gdom.propagate();
+        if cf.gdom.infeasible() {
+            return 0;
+        }
         let ns = self.ctx.ns;
-        let is_int = self.ctx.is_int_full;
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        if cf.gdom.infeasible() || inds.iter().any(|&j| j >= ns) {
-            return;
+        let cl = cf.gdom.col_lower[..ns].to_vec();
+        let cu = cf.gdom.col_upper[..ns].to_vec();
+        let gdom = &mut cf.gdom;
+        let mut k = 0usize;
+        lk.propagate(lower, lim, &cl, &cu, |col, up, v| {
+            let tighter = if up {
+                v < gdom.col_upper[col]
+            } else {
+                v > gdom.col_lower[col]
+            };
+            if !tighter {
+                return true;
+            }
+            k += 1;
+            gdom.change_bound(
+                DomainChange {
+                    boundval: v,
+                    column: col,
+                    boundtype: if up {
+                        BoundType::Upper
+                    } else {
+                        BoundType::Lower
+                    },
+                },
+                Reason::Unspecified,
+            );
+            !gdom.infeasible()
+        });
+        if k > 0 && !cf.gdom.infeasible() {
+            cf.gdom.propagate();
         }
-        let pinds: Vec<i32> = inds.iter().map(|&j| j as i32).collect();
-        let glb: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_lower[j]).collect();
-        let gub: Vec<f64> = inds.iter().map(|&j| cf.gdom.col_upper[j]).collect();
-        let llb: Vec<f64> = inds.iter().map(|&j| self.eval.dom.col_lower[j]).collect();
-        let lub: Vec<f64> = inds.iter().map(|&j| self.eval.dom.col_upper[j]).collect();
-        let col_integral: Vec<bool> = inds.iter().map(|&j| is_int[j]).collect();
-        let p = CutGenParams {
-            feastol: 1e-6,
-            epsilon: 1e-9,
-            num_cols: ns,
-        };
-        let mut gen = CutGenCore::seeded(p, 0, self.eval.lp_iters, cf.cutpool.num_cuts() as i32);
-        let Some(core) = gen.generate_conflict_core(
-            &pinds,
-            vals,
-            rhs,
-            &glb,
-            &gub,
-            &llb,
-            &lub,
-            &col_integral,
-            &self.q,
-        ) else {
-            return;
-        };
-        let gd = &cf.gdom;
-        let lb = |c: i32| gd.col_lower[c as usize];
-        let ub = |c: i32| gd.col_upper[c as usize];
-        let isi = |c: i32| is_int[c as usize];
-        let Some(cut) = gen.postprocess_cut(core, &lb, &ub, &isi) else {
-            return;
-        };
-        let integral = cut.integral_support && cut.integral_coefficients;
-        let (cinds, mut cvals, mut crhs) = (cut.inds, cut.vals, cut.rhs.to_f64());
-        tighten_coefficients_with(&lb, &ub, &isi, 1e-6, &cinds, &mut cvals, &mut crhs);
-        if cinds.is_empty() || !crhs.is_finite() {
-            return;
+        k
+    }
+
+    /// The columns the clique table substituted out, as a mask over the structurals
+    /// (empty unless [`restart_clique_subst_enabled`]).
+    fn clique_subst_mask(&self) -> Vec<bool> {
+        let ns = self.ctx.ns;
+        let mut mask = Vec::new();
+        if !restart_clique_subst_enabled() {
+            return mask;
         }
-        let mut obs = DomainObservers(vec![(&mut cf.gdom, cf.cpi), (&mut self.eval.dom, cf.cpi)]);
-        if cf
-            .cutpool
-            .add_cut(&mut obs, &cinds, &cvals, crhs, integral, true, true)
-            == -1
-        {
-            return;
+        if let Some(t) = self.eval.dom.clique_table() {
+            mask = vec![false; ns];
+            for s in t.substitutions() {
+                if s.substcol < ns {
+                    mask[s.substcol] = true;
+                }
+            }
         }
-        cf.conflict_cuts += 1;
-        // Node separation reaches the cut through `cutpool.separate` (HiGHS
-        // `separationRound`), which ages it out once it stops being violated. It used
-        // to be copied into the never-pruned `pool` as well, whose per-node scan grew
-        // with the run (market split, 80k nodes: 5.2x the wall without conflicts).
+        mask
+    }
+
+    /// The clique table's substitutions as equations for the restarted model:
+    /// `x_c - x_r = 0` (`x_c = x_r`) or `x_c + x_r = 1` (`x_c = 1 - x_r`).
+    fn clique_subst_rows(&self) -> Vec<RestartCut> {
+        let ns = self.ctx.ns;
+        let mut out = Vec::new();
+        if !restart_clique_subst_enabled() {
+            return out;
+        }
+        let Some(t) = self.eval.dom.clique_table() else {
+            return out;
+        };
+        for s in t.substitutions() {
+            let r = s.replace.c();
+            if s.substcol >= ns || r >= ns || r == s.substcol {
+                continue;
+            }
+            let (w, rhs) = if s.replace.val == 1 {
+                (-1.0, 0.0)
+            } else {
+                (1.0, 1.0)
+            };
+            out.push(RestartCut {
+                g: vec![(s.substcol, 1.0), (r, w)],
+                lo: rhs,
+                hi: rhs,
+            });
+        }
+        out
     }
 
     /// HiGHS `conflictPool.performAging()` (before each dive).
@@ -3191,97 +4159,53 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         cf.cutpool.perform_aging(&mut obs);
     }
 
-    /// The conflicts the domains used while propagating (`resetAge`).
-    fn reset_conflict_ages(&mut self) {
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        let resets: Vec<(usize, usize)> = self
-            .eval
-            .dom
-            .take_conflict_age_resets()
-            .into_iter()
-            .chain(cf.gdom.take_conflict_age_resets())
-            .collect();
-        for (pool, c) in resets {
-            if pool == cf.cp {
-                cf.pool.reset_age(c);
-            }
-        }
-        let cut_resets: Vec<(usize, usize)> = self
-            .eval
-            .dom
-            .take_cut_age_resets()
-            .into_iter()
-            .chain(cf.gdom.take_cut_age_resets())
-            .collect();
-        for (pool, c) in cut_resets {
-            if pool == cf.cpi && cf.cutpool.is_live(c as i32) {
-                cf.cutpool.reset_age(c as i32);
-            }
-        }
+    /// The conflict context over this environment's fields: the pool, the queue's open
+    /// node counts and the cutoff (`None` without conflicts).
+    fn conflict_ctx(&mut self) -> Option<(ConflictCtx<'_>, &mut Domain, &mut Pseudocost)> {
+        let lim = self.eval.cutoff - self.ctx.obj_const;
+        let cf = self.conf.as_mut()?;
+        Some((
+            ConflictCtx {
+                cf,
+                q: &self.q,
+                lim,
+                ns: self.ctx.ns,
+                is_int: self.ctx.is_int_full,
+                lp_iters: self.eval.lp_iters,
+            },
+            &mut self.eval.dom,
+            &mut self.pc,
+        ))
     }
 
     /// `localdom.conflictAnalysis(conflictPool)` on an infeasible local domain.
     fn analyse_conflict(&mut self) {
-        let lim = self.eval.cutoff - self.ctx.obj_const;
-        let Some(cf) = self.conf.as_mut() else {
-            return;
-        };
-        if !self.eval.dom.infeasible() {
-            return;
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            cx.domain(dom, pc);
         }
-        cf.gdom.set_upper_limit(lim);
-        let links = ConflictLinks {
-            local: Some(cf.cp),
-            global: Some(cf.cp),
-        };
-        let added = self.eval.dom.conflict_analysis(
-            &mut cf.pool,
-            links,
-            &mut cf.gdom,
-            &mut self.pc,
-            &self.q,
-        );
-        cf.added += added.len() as u64;
-        crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictCalls);
-        if !added.is_empty() {
-            crate::profile::incr(crate::profile::Ctr::HighsMipSearchDomConflictHits);
-        }
-        self.reset_conflict_ages();
     }
 
     /// `addInfeasibleConflict`: the verified Farkas ray of the infeasible node LP as
     /// a globally valid proof row over the structurals ([`farkas_proof_row`]),
     /// explained by conflict analysis.
     fn analyse_infeasible_lp(&mut self, proofs: Vec<(Vec<usize>, Vec<f64>, f64)>) {
-        if self.conf.is_none() {
-            return;
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            cx.proofs(dom, pc, proofs);
         }
-        let lim = self.eval.cutoff - self.ctx.obj_const;
-        for (inds, vals, rhs) in proofs {
-            let cf = self.conf.as_mut().expect("checked above");
-            cf.gdom.set_upper_limit(lim);
-            let links = ConflictLinks {
-                local: Some(cf.cp),
-                global: Some(cf.cp),
-            };
-            let added = self.eval.dom.conflict_analysis_proof(
-                &inds,
-                &vals,
-                rhs,
-                &mut cf.pool,
-                links,
-                &mut cf.gdom,
-                &mut self.pc,
-                &self.q,
-            );
-            cf.proof_added += added.len() as u64;
-            self.reset_conflict_ages();
-            self.generate_conflict(&inds, &vals, rhs);
-            if !added.is_empty() {
-                crate::profile::incr(crate::profile::Ctr::HighsMipSearchProofHits);
-                break;
+    }
+
+    /// HiGHS `addBoundExceedingConflict` (`HighsSearch.cpp:188-205`): the node LP's
+    /// objective passed the cutoff, so its duals aggregated with the objective row
+    /// ([`bound_proof_row`], built by the caller) give a globally valid proof row,
+    /// explained by conflict analysis and offered to conflict cut generation, as for
+    /// an infeasible LP.
+    fn analyse_bound_exceeding(&mut self, proof: Option<(Vec<usize>, Vec<f64>, f64)>) {
+        let Some(proof) = proof else {
+            return;
+        };
+        if let Some((mut cx, dom, pc)) = self.conflict_ctx() {
+            if cx.proofs(dom, pc, vec![proof]) {
+                crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofHits);
             }
         }
     }
@@ -3291,6 +4215,204 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// The baseline then equals the global domain's bounds, the condition conflict
     /// analysis rests on: a baseline bound has no stack position, so explanations
     /// treat it as globally valid.
+    /// The global box over the structurals: the conflict machinery's global domain
+    /// when it runs, else the local domain's global baseline.
+    fn global_box(&mut self) -> (Vec<f64>, Vec<f64>) {
+        let ns = self.ctx.ns;
+        if let Some(cf) = self.conf.as_ref() {
+            return (
+                cf.gdom.col_lower[..ns].to_vec(),
+                cf.gdom.col_upper[..ns].to_vec(),
+            );
+        }
+        self.eval.dom.backtrack_to_global();
+        (
+            self.eval.dom.col_lower[..ns].to_vec(),
+            self.eval.dom.col_upper[..ns].to_vec(),
+        )
+    }
+
+    /// `postSolveStack.appendCutsToModel`: the cut rows of the LP (every row past the
+    /// model's: the root cuts and the search's own), each as `g x in [lo, hi]` over the
+    /// structural columns. A cut row's slack is substituted out through the rows that
+    /// define the slacks it references (the model rows' first), so the row needs no
+    /// column of this LP. A row the incumbent violates is left out (counted).
+    fn lp_cut_rows(&self) -> (Vec<RestartCut>, usize) {
+        let ns = self.ctx.ns;
+        let base_n = self.ctx.n_w;
+        #[allow(clippy::type_complexity)]
+        let (csc, b, m, n, lu): (&SparseCols, &[f64], usize, usize, (&[f64], &[f64])) =
+            match self.lp.as_ref() {
+                Some(lp) => (&lp.csc, &lp.b, lp.m, lp.n, (&lp.l, &lp.u)),
+                None => (
+                    self.ctx.csc_rc,
+                    self.ctx.b_w,
+                    self.ctx.m_w,
+                    self.ctx.n_w,
+                    (self.ctx.l_w, self.ctx.u_w),
+                ),
+            };
+        let col_bounds = |j: usize| -> (f64, f64) {
+            if j < base_n {
+                (self.ctx.l_w[j], self.ctx.u_w[j])
+            } else {
+                (lu.0[j], lu.1[j])
+            }
+        };
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        for j in 0..n {
+            let (ri, rv) = csc.col(j);
+            for (&i, &v) in ri.iter().zip(rv) {
+                if v != 0.0 && i < m {
+                    rows[i].push((j, v));
+                }
+            }
+        }
+        // `expr[j - ns]`: slack column `j` as `g x + g0` over the structurals.
+        #[allow(clippy::type_complexity)]
+        let mut expr: Vec<Option<(Vec<(usize, f64)>, f64)>> = vec![None; n - ns];
+        let mut defines: Vec<Option<usize>> = vec![None; m];
+        let mut acc = vec![0.0f64; ns];
+        let mut touched: Vec<usize> = Vec::new();
+        loop {
+            let mut progress = false;
+            for i in 0..m {
+                if defines[i].is_some() {
+                    continue;
+                }
+                let mut unknown = rows[i]
+                    .iter()
+                    .filter(|&&(j, _)| j >= ns && expr[j - ns].is_none());
+                let Some(&(k, a)) = unknown.next() else {
+                    continue;
+                };
+                if unknown.next().is_some() {
+                    continue;
+                }
+                // a s_k = b_i - sum_{j != k} a_ij x_j
+                let mut g0 = b[i];
+                for &(j, v) in &rows[i] {
+                    if j == k {
+                        continue;
+                    }
+                    if j < ns {
+                        if acc[j] == 0.0 {
+                            touched.push(j);
+                        }
+                        acc[j] -= v;
+                    } else {
+                        let (g, c0) = expr[j - ns].as_ref().unwrap();
+                        g0 -= v * c0;
+                        for &(q, w) in g {
+                            if acc[q] == 0.0 {
+                                touched.push(q);
+                            }
+                            acc[q] -= v * w;
+                        }
+                    }
+                }
+                touched.sort_unstable();
+                touched.dedup();
+                let g: Vec<(usize, f64)> = touched
+                    .iter()
+                    .filter_map(|&q| {
+                        let w = std::mem::take(&mut acc[q]) / a;
+                        (w != 0.0).then_some((q, w))
+                    })
+                    .collect();
+                touched.clear();
+                expr[k - ns] = Some((g, g0 / a));
+                defines[i] = Some(k);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        let inc = self.best.as_ref().map(|b| &b.0);
+        let mut out = Vec::new();
+        let mut dropped = 0usize;
+        for def_i in defines.iter().take(m).skip(self.ctx.n_orig_rows.min(m)) {
+            let Some(k) = *def_i else { continue };
+            let (g, g0) = expr[k - ns].as_ref().unwrap();
+            let (sl, su) = col_bounds(k);
+            let lo = if sl > -INF {
+                sl - g0
+            } else {
+                f64::NEG_INFINITY
+            };
+            let hi = if su < INF { su - g0 } else { f64::INFINITY };
+            if g.is_empty() || (lo.is_infinite() && hi.is_infinite()) {
+                continue;
+            }
+            if let Some(x) = inc {
+                let act: f64 = g.iter().map(|&(q, w)| w * x[q]).sum();
+                let tol = 1e-6 * (1.0 + act.abs());
+                if act < lo - tol || act > hi + tol {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            out.push(RestartCut {
+                g: g.clone(),
+                lo,
+                hi,
+            });
+        }
+        (out, dropped)
+    }
+
+    /// `HighsMipSolver.cpp` `checkRestart` with one worker (its vote counts 1), and the
+    /// bookkeeping of `checkWorkerRestartVotes`. `true`: restart now.
+    fn check_tree_restart(&mut self, a: &RestartArm, tr: &mut TreeRestart) -> bool {
+        let nnodes = self.nodes.max(0);
+        if nnodes < tr.next_check {
+            return false;
+        }
+        let (_, ntree) = restarts();
+        let tree_weight = self.progress.0 + self.queue_pruned;
+        let pruned = tree_weight;
+        let eps = 1e-9;
+        let curr_node_estim = tr.nodes_last_check as f64
+            + (nnodes - tr.nodes_last_check) as f64 * (1.0 - tree_weight)
+                / (tree_weight - tr.treeweight_last_check).max(eps);
+        let (gl, gu) = self.global_box();
+        let subst = self.clique_subst_mask();
+        let mut ratio = 1.0 - inactive_integer_pct(a, self.ctx.is_int, &gl, &gu, &subst) / 100.0;
+        ratio *= ratio;
+        let upper_limit = self.eval.cutoff;
+        let inc = self.best.as_ref().map_or(f64::INFINITY, |b| b.1);
+        let lower_bound = self.dual_bound(inc);
+        let gap_reduction = if upper_limit.is_finite() {
+            (tr.upper_lim_last_check - tr.lower_bound_last_check) / (upper_limit - lower_bound)
+        } else {
+            1.0
+        };
+        let mut votes: i64 = 1;
+        let huge =
+            gap_reduction < 1.0 + 0.05 / ratio && curr_node_estim >= ratio * 20.0 * nnodes as f64;
+        if !huge {
+            votes = i64::MIN / 2;
+        }
+        let leaves = self.progress.1.max(0);
+        let offset = leaves / 1000;
+        let min_estim = (ratio * (10 + offset) as f64 * 1.5f64.powi(ntree as i32)).round() as i64;
+        if tr.huge_tree_estim + votes >= min_estim {
+            return true;
+        }
+        if huge {
+            tr.next_check = nnodes + 100;
+            tr.huge_tree_estim += 1;
+        } else {
+            tr.huge_tree_estim = 0;
+            tr.treeweight_last_check = pruned;
+            tr.nodes_last_check = nnodes;
+            tr.upper_lim_last_check = upper_limit;
+            tr.lower_bound_last_check = lower_bound;
+        }
+        false
+    }
+
     fn sync_global(&mut self) {
         let lim = self.eval.cutoff - self.ctx.obj_const;
         let Some(cf) = self.conf.as_mut() else {
@@ -3420,6 +4542,7 @@ pub(super) fn run<'a>(
         );
     }
     let mut env = HighsEnv::new(ctx, lim, sub_mip, dbg, refcheck::RefCheck::load(ctx))?;
+    env.eval.sb_budget = sb_budget_base(top_level, lim.iters_before);
     if let Some(hs) = hsep.as_deref_mut() {
         hs.begin_search();
     }
@@ -3429,6 +4552,25 @@ pub(super) fn run<'a>(
     // the first `processNodes` sets the node limit.
     let root_limit = 10_000usize.max((10.0 * env.avg_root_iters) as usize);
     env.set_iteration_limit(root_limit);
+    // `mipsolver.pscostinit` after a restart: the pseudocost starts from the restarted
+    // search's statistics, mapped through the driver's presolve.
+    if top_level && !in_sub_mip() {
+        if let Some((init, map)) = PSCOST_INIT.with(|r| r.borrow_mut().take()) {
+            let map = map.unwrap_or_else(|| (0..ctx.ns).collect());
+            if map.len() == ctx.ns && map.iter().all(|&o| o < init.pseudocostup.len()) {
+                let minreliable = if lim.strong_branch {
+                    DEFAULT_MIN_RELIABLE
+                } else {
+                    0
+                };
+                env.pc = Pseudocost::with_initialization(ctx.ns, minreliable, &init, &map);
+                if env.preinc_score {
+                    env.pc.set_feasibility_weight(PREINC_FEASIBILITY_WEIGHT);
+                }
+                crate::profile::incr(crate::profile::Ctr::HighsRestartPscostCarried);
+            }
+        }
+    }
     if !top_level {
         // `DISCOPT_MILP_PREINC_SCORE` acts on the top-level search only.
         env.preinc_score = false;
@@ -3495,6 +4637,13 @@ pub(super) fn run<'a>(
         }
         probe_infeasible = env.eval.dom.infeasible();
     }
+    // HiGHS's global orbital fixing: shrink each orbit of the full group to the
+    // intersection of its bounds in the global box, before the root box is taken and
+    // before the conflict machinery copies it as the global domain.
+    if !probe_infeasible {
+        env.global_orbital_fixing();
+        probe_infeasible = env.eval.dom.infeasible();
+    }
     if conflict_enabled() {
         env.enable_conflicts();
     }
@@ -3506,6 +4655,56 @@ pub(super) fn run<'a>(
     if let Some((x, v)) = initial {
         // `IncumbentFound` when it improves on the last one the driver reported.
         env.accept(x, v);
+    }
+    // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
+    // incumbent of that value, which this search does not hold.
+    if let Some(c) = ctx.opts.objective_cutoff {
+        env.eval.cutoff = env.eval.cutoff.min(ctx.tm.cutoff_for(c));
+    }
+    // `DISCOPT_HIGHS_LURKING_REDCOST`: the root's store, and the bounds an incumbent
+    // found after the last root round (or carried as the cutoff) already reaches,
+    // into the global domain before the root restart check and the queue start.
+    if top_level && !in_sub_mip() {
+        env.lurking = LURKING
+            .with(|r| r.borrow_mut().take())
+            .filter(|l| l.ns == ctx.ns && lurking_redcost_enabled());
+        if env.lurking.is_some() && !probe_infeasible {
+            let k = env.propagate_lurking();
+            lurk_count(2, k);
+            if k > 0 && env.conf.is_some() {
+                env.eval.dom.backtrack_to_global();
+                env.sync_global();
+            }
+            probe_infeasible = env.global_infeasible();
+        }
+    }
+    // The clique table's substitutions at the top-level search start (diagnostic,
+    // `HighsCliqueSubstAtSearchStart`, summed over a solve's restarted searches).
+    if top_level && !in_sub_mip() {
+        lurk_count(
+            5,
+            env.eval
+                .dom
+                .clique_table()
+                .map_or(0, |t| t.substitutions().len()),
+        );
+    }
+    // `DISCOPT_HIGHS_RESTART`: armed by the driver for the top-level search only.
+    let arm = (top_level && !in_sub_mip() && restart_enabled())
+        .then(|| RESTART_ARM.with(|r| r.borrow_mut().take()))
+        .flatten()
+        .filter(|a| a.ns == ctx.ns && a.base_l.len() == ctx.ns);
+    let mut restart_root = false;
+    if let Some(a) = arm.as_ref() {
+        // `evaluateRootNode`: after the root's fixings, restart when at least 2.5 % of
+        // the integer columns are inactive, or any are on the first restart.
+        let (gl, gu) = env.global_box();
+        let subst = env.clique_subst_mask();
+        let pct = inactive_integer_pct(a, ctx.is_int, &gl, &gu, &subst);
+        let (nr, nt) = restarts();
+        if !probe_infeasible && (pct >= 2.5 || (pct > 0.0 && nr + nt == 0)) {
+            restart_root = true;
+        }
     }
     // Probing proved the global box holds no (improving) point: the queue starts
     // empty, as when conflict propagation empties the global domain.
@@ -3530,6 +4729,10 @@ pub(super) fn run<'a>(
             sh.root_hi = env.eval.dom.col_upper[..ns].to_vec();
             if let Some(orb) = sh.orb.as_ref() {
                 sh.broken = orb.broken(&sh.root_lo, &sh.root_hi);
+                crate::profile::incr_by(
+                    crate::profile::Ctr::MilpSymOrbBrokenCols,
+                    sh.broken.iter().filter(|&&b| b).count() as u64,
+                );
             }
         }
     }
@@ -3540,7 +4743,16 @@ pub(super) fn run<'a>(
     };
     let mut ml = MainLoop::default();
     let mut root = true;
-    while !env.queue_is_empty() {
+    let mut tr = TreeRestart {
+        next_check: 0,
+        nodes_last_check: 0,
+        treeweight_last_check: 0.0,
+        upper_lim_last_check: env.eval.cutoff,
+        lower_bound_last_check: env.dual_bound(f64::INFINITY),
+        huge_tree_estim: 0,
+    };
+    let mut restart = restart_root;
+    while !restart && !env.queue_is_empty() {
         env.age_conflicts();
         let stop = ml.round(&mut env, &mut search, root, NO_NODE_LIMIT);
         if env.global_infeasible() {
@@ -3559,6 +4771,33 @@ pub(super) fn run<'a>(
         if stop {
             break;
         }
+        if let Some(a) = arm.as_ref() {
+            if !env.queue_is_empty() && env.check_tree_restart(a, &mut tr) {
+                restart = true;
+            }
+        }
+    }
+    if restart {
+        let (gl, gu) = env.global_box();
+        // Counted into the profile by the driver once the solve ends (each restarted
+        // search's `begin_solve` resets the counters).
+        count_restart(restart_root);
+        let (cuts, dropped) = env.lp_cut_rows();
+        // `performRestart`: `HighsPseudocostInitialization pscostinit(getPseudoCost(),
+        // mip_pscost_minreliable, postSolveStack)`.
+        let pscost = PseudocostInitialization::new(&env.pc, DEFAULT_MIN_RELIABLE);
+        RESTART_REQ.with(|r| {
+            *r.borrow_mut() = Some(RestartRequest {
+                gl,
+                gu,
+                cuts,
+                dropped,
+                subst: env.clique_subst_rows(),
+                root: restart_root,
+                pscost,
+            })
+        });
+        env.stop = Some(Stop::Restart);
     }
     let inc = env.best.as_ref().map_or(f64::INFINITY, |b| b.1);
     let bound = env.dual_bound(inc);
@@ -3574,8 +4813,23 @@ pub(super) fn run<'a>(
         env.node_closed(root_id, NodeFate::Pruned);
     }
     env.fire(MilpCheckpoint::Terminated, None, None, None, None);
+    if !in_sub_mip() {
+        use crate::profile::{incr_by, Ctr};
+        incr_by(Ctr::HighsTopLpIters, env.eval.lp_iters.max(0) as u64);
+        incr_by(Ctr::HighsTopSbIters, env.eval.sb_iters.max(0) as u64);
+        incr_by(Ctr::HighsTopNodes, env.nodes as u64);
+    }
     #[cfg(test)]
     SB_ITERS.with(|c| c.set(c.get() + env.eval.sb_iters));
+    if top_level && !in_sub_mip() {
+        // `mipdata_`'s totals carry into a restarted run (#2454); zeroed by
+        // [`reset_restarts`] when the next top-level solve starts.
+        let (lp, sb) = (lim.iters_before + env.eval.lp_iters, env.eval.sb_iters);
+        RUN_ITERS.with(|c| {
+            let (a, b) = c.get();
+            c.set((a + lp, b + sb));
+        });
+    }
     Some(Outcome {
         best: env.best.clone(),
         bound,
@@ -3633,7 +4887,7 @@ mod proof_tests {
         let l = [0.0, 0.0, 3.0, -INF];
         let u = [1.0, 1.0, INF, 5.0];
         let (inds, vals, rhs) =
-            proof_row_from_dual(&csc, m, n, ns, &b, &l, &u, vec![1.0, 0.5]).expect("a proof");
+            proof_row_from_dual(&csc, m, n, ns, &b, &l, &u, vec![1.0, 0.5], None).expect("a proof");
         // The proof row is violated by every point of the structural box.
         let max_act = inds
             .iter()
@@ -3665,6 +4919,68 @@ mod proof_tests {
             }
         }
         assert!(checked > 100, "only {checked} row-feasible points checked");
+    }
+
+    /// HiGHS `computeDualProof` (`addBoundExceedingConflict`): any row multipliers `y`
+    /// aggregated with the objective row `c·x <= upper` give a row that every feasible
+    /// point with objective at most `upper` satisfies. Working form `A [x; s] = b`,
+    /// `x in {0..3}^3`: row 0 `x0 + x1 + x2 - s0 = 0`, `s0 >= 2`; row 1 `x0 - x1 - s1 =
+    /// 0`, `s1 <= 1`; cost `(-3, -2, -4)` on `x` and `0.5` on `s1` (a slack with a
+    /// cost), negative limits so the objective row binds.
+    /// Over a grid of multipliers and limits, every proof holds at every feasible
+    /// integer point within the limit, and some proof cuts off a box point.
+    #[test]
+    fn bound_proof_row_is_valid_for_every_improving_point() {
+        let (m, n, ns) = (2, 5, 3);
+        // columns x0 x1 x2 s0 s1
+        let a = [
+            1.0, 1.0, 1.0, -1.0, 0.0, //
+            1.0, -1.0, 0.0, 0.0, -1.0,
+        ];
+        let csc = SparseCols::from_dense(&a, m, n);
+        let b = [0.0, 0.0];
+        let l = [0.0, 0.0, 0.0, 2.0, -INF];
+        let u = [3.0, 3.0, 3.0, INF, 1.0];
+        let c = [-3.0, -2.0, -4.0, 0.0, 0.5];
+        let (mut checked, mut cutting) = (0, 0);
+        for y0 in [-1.0, 0.0, 1.5, 3.0] {
+            for y1 in [-2.0, 0.0, 0.5, 1.0] {
+                for upper in [-4.0, -10.0, -16.0] {
+                    let Some((inds, vals, rhs)) = proof_row_from_dual(
+                        &csc,
+                        m,
+                        n,
+                        ns,
+                        &b,
+                        &l,
+                        &u,
+                        vec![y0, y1],
+                        Some((&c, upper)),
+                    ) else {
+                        continue;
+                    };
+                    let mut cuts = false;
+                    for p in 0..64 {
+                        let x = [(p % 4) as f64, ((p / 4) % 4) as f64, (p / 16) as f64];
+                        let act: f64 = inds.iter().zip(&vals).map(|(&j, &v)| v * x[j]).sum();
+                        let (s0, s1) = (x[0] + x[1] + x[2], x[0] - x[1]);
+                        let obj = -3.0 * x[0] - 2.0 * x[1] - 4.0 * x[2] + 0.5 * s1;
+                        if s0 >= l[3] && s1 <= u[4] && obj <= upper {
+                            assert!(
+                                act <= rhs + 1e-9,
+                                "y=({y0},{y1}) upper={upper}: improving {x:?} violates the proof"
+                            );
+                            checked += 1;
+                        } else if act > rhs + 1e-9 {
+                            cuts = true;
+                        }
+                    }
+                    cutting += cuts as usize;
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} improving points checked");
+        assert!(cutting > 0, "no proof cut off any box point");
     }
 }
 

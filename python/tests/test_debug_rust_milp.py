@@ -79,10 +79,13 @@ class _NullFrontend:
 
 
 def _tree_knapsack():
-    """A 30-item, 3-row binary multi-knapsack the root does not close (6 nodes,
-    0.07 s, 2026-11-15). The 10-item knapsack these debugger tests used is closed at
+    """A 30-item, 3-row binary multi-knapsack the root does not close (23 nodes,
+    0.11 s, 2026-12-04). The 10-item knapsack these debugger tests used is closed at
     the root since the root rounds' NS bounds floor the root node
-    (``DISCOPT_MILP_ROOT_ROUND_BOUND``), so the tree checkpoints never fired."""
+    (``DISCOPT_MILP_ROOT_ROUND_BOUND``), so the tree checkpoints never fired. The
+    capacities were 216.5 / 216.5 / 192.5 until ``DISCOPT_MILP_ROW_SIDE_ROUND``
+    rounded those sides to integers and closed that model at the root too; integer
+    capacities leave the rounding nothing to do on the rows as written."""
     vals = [
         51,
         23,
@@ -213,7 +216,7 @@ def _tree_knapsack():
             11,
         ],
     ]
-    caps = [216.5, 216.5, 192.5]
+    caps = [218, 218, 194]
     m = do.Model("dbg_tree_knapsack")
     xs = [m.integer(f"x{i}", lb=0, ub=1) for i in range(len(vals))]
     for w, cap in zip(rows, caps):

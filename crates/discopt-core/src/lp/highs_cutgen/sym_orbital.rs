@@ -245,6 +245,49 @@ impl OrbitalReduction {
         Ok(())
     }
 
+    /// Orbital fixing on the global domain (HiGHS's `globalOrbits->orbitalFixing`):
+    /// over the orbits of the whole generator set, shrink every column's bounds
+    /// `col_lower`/`col_upper` to the intersection over its orbit, and append the
+    /// tightenings to `out`. When an orbit's intersection is empty, it appends one
+    /// lower bound above its column's upper bound. Returns the number appended.
+    ///
+    /// Sound for any box whose reductions hold for every improving point of the model
+    /// the generators were verified on (presolve, probing, reduced-cost fixing,
+    /// conflicts): each generator `π` maps that set onto itself, so if every improving
+    /// point has `x_a` in `[l, u]`, every improving point `y` has `y_π(a) = (π⁻¹ y)_a`
+    /// in `[l, u]` as well, and by induction every column of `a`'s orbit does.
+    pub fn global_fixing(
+        &self,
+        col_lower: &[f64],
+        col_upper: &[f64],
+        feastol: f64,
+        out: &mut Vec<Tightening>,
+    ) -> usize {
+        let start = out.len();
+        if self.gens.is_empty() {
+            return 0;
+        }
+        let cols = &self.cols;
+        let mut lo: Vec<f64> = cols.iter().map(|&j| col_lower[j]).collect();
+        let mut hi: Vec<f64> = cols.iter().map(|&j| col_upper[j]).collect();
+        let none = vec![false; self.ns];
+        let (mut uf, _) = self.orbits(&[], &lo, &hi, &none, feastol);
+        if let Err(t) = Self::intersect(&mut uf, &mut lo, &mut hi, feastol) {
+            let j = cols[t];
+            out.push((j, true, col_upper[j] + 1.0));
+            return out.len() - start;
+        }
+        for (t, &j) in cols.iter().enumerate() {
+            if lo[t] > col_lower[j] + feastol {
+                out.push((j, true, lo[t]));
+            }
+            if hi[t] < col_upper[j] - feastol {
+                out.push((j, false, hi[t]));
+            }
+        }
+        out.len() - start
+    }
+
     /// Orbital branching and orbital fixing at a node whose path from the root made
     /// the branchings `path` (`(column, is_upper, value)`, root to node), over the
     /// node's bounds `col_lower`/`col_upper`. `root_lo`/`root_hi` are the root box the
@@ -610,6 +653,88 @@ mod tests {
     /// The framework's claim, exhaustively: every orbit of feasible points keeps a
     /// representative at a leaf, with orbital reduction alone and combined with
     /// dynamic lex reduction, on generators and full groups.
+    /// Global orbital fixing over random group-invariant point sets `P` and random
+    /// boxes containing `P` (any valid reduction leaves such a box): the tightened box
+    /// still contains every point of `P`. With `gens_used` a map that is not an
+    /// automorphism of `P`, some point must be lost (the negative control). Returns
+    /// (checks, tightenings, lost points).
+    fn global_experiment(group: &[Vec<usize>], gens_used: &[Vec<usize>]) -> (usize, usize, usize) {
+        let n = group[0].len();
+        let elems = closure(group);
+        let c = vec![0.0; n];
+        let orb = OrbitalReduction::new(gens_used, n, &c);
+        let full = all_points(&vec![0.0; n], &vec![2.0; n]);
+        let mut rng = Rng(0x5e_ed0f_0b17);
+        let (mut checks, mut tight, mut lost) = (0, 0, 0);
+        for _ in 0..400 {
+            let mut set: Vec<Vec<f64>> = Vec::new();
+            for _ in 0..1 + rng.next(3) {
+                let x = &full[rng.next(full.len() as u64) as usize];
+                for g in &elems {
+                    let y: Vec<f64> = (0..n).map(|j| x[g[j]]).collect();
+                    if !set.contains(&y) {
+                        set.push(y);
+                    }
+                }
+            }
+            let mut lo = vec![2.0f64; n];
+            let mut hi = vec![0.0f64; n];
+            for y in &set {
+                for j in 0..n {
+                    lo[j] = lo[j].min(y[j]);
+                    hi[j] = hi[j].max(y[j]);
+                }
+            }
+            for j in 0..n {
+                if rng.next(2) == 0 {
+                    lo[j] = (lo[j] - 1.0).max(0.0);
+                }
+                if rng.next(2) == 0 {
+                    hi[j] = (hi[j] + 1.0).min(2.0);
+                }
+            }
+            let mut out = Vec::new();
+            let k = orb.global_fixing(&lo, &hi, 1e-9, &mut out);
+            tight += k;
+            apply(&out, &mut lo, &mut hi);
+            for y in &set {
+                checks += 1;
+                if (0..n).any(|j| y[j] < lo[j] - 1e-9 || y[j] > hi[j] + 1e-9) {
+                    lost += 1;
+                }
+            }
+        }
+        (checks, tight, lost)
+    }
+
+    #[test]
+    fn global_fixing_keeps_every_invariant_point() {
+        let s4 = vec![vec![1, 0, 2, 3, 4], vec![1, 2, 3, 0, 4]];
+        let c5 = vec![vec![1, 2, 3, 4, 0]];
+        let two = vec![vec![1, 0, 3, 2, 4]];
+        let mut total = (0, 0);
+        for g in [&s4, &c5, &two] {
+            let (checks, tight, lost) = global_experiment(g, g);
+            assert_eq!(lost, 0, "global fixing cut a point of an invariant set");
+            total.0 += checks;
+            total.1 += tight;
+        }
+        assert!(
+            total.0 > 1000 && total.1 > 0,
+            "experiment checked {total:?}"
+        );
+    }
+
+    #[test]
+    fn global_fixing_with_a_non_automorphism_loses_points() {
+        // `P` is invariant under the swap of columns 0 and 1 only; the map also
+        // swapping 3 and 4 is not an automorphism of it.
+        let two = vec![vec![1, 0, 2, 3, 4]];
+        let wrong = vec![vec![1, 0, 2, 4, 3]];
+        let (_, _, lost) = global_experiment(&two, &wrong);
+        assert!(lost > 0, "the negative control lost no point");
+    }
+
     #[test]
     fn every_orbit_keeps_a_representative() {
         let (trees, fired, pruned, orbits) = experiment(false).unwrap();

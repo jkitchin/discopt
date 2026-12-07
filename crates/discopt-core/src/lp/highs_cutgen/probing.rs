@@ -16,8 +16,12 @@
 //!
 //! Every conclusion is model-implied over the global box at the time of the probe, so it
 //! holds for every point of that box satisfying the rows (and, with an objective cutoff
-//! on the domain, for every improving one, as in HiGHS). What is *not* translated:
-//! `dualFixProbing` (presolve only), lifting opportunities, the variable bounds
+//! on the domain, for every improving one, as in HiGHS). The exception is HiGHS 1.16's
+//! dual-fix probing, which only the MILP presolve's own domain runs (it needs the
+//! locks of [`Domain::dfp_recompute_locks`]): there a stored implication holds at every
+//! optimum, and what a probe derives after a zero-cost fixing (some optimum only) is
+//! never stored (see `compute_implications`). What is *not* translated: the variable
+//! bounds
 //! `addVLB`/`addVUB` derive from the implications (discopt's search keeps its own
 //! `VarBoundStore`), and the substitution `runProbing` records when a column is fixed
 //! to different values by the two probes (the search cannot substitute a column; the
@@ -29,6 +33,8 @@ use std::sync::Arc;
 
 use super::clique::{CliqueTable, CliqueVar, GlobalDomainView, K_HIGHS_IINF};
 use super::domain::{BoundType, Domain, DomainChange, Reason};
+
+const INF: f64 = f64::INFINITY;
 
 /// `HighsImplications::Implication`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +59,41 @@ pub struct Implications {
     pub num_implications: i64,
     /// `nextCleanupCall`: entries probing may add before `runCliqueMerging`.
     pub next_cleanup_call: i64,
+    /// `substitutions`: a column both probes of a binary fixed, to different values,
+    /// is `substcol = offset + scale * staycol` at every feasible point. The search
+    /// cannot substitute a column and ignores these; the MILP presolve applies them
+    /// (`HPresolve::applyConflictGraphSubstitutions`). Recording one changes nothing
+    /// else probing does (HiGHS also sets `colsubstituted`; see `run_probing`).
+    pub substitutions: Vec<ImplSubstitution>,
+    /// `colsubstituted` (read only by dual-fix probing, see `run_probing`).
+    col_substituted: Vec<bool>,
+    /// HiGHS 1.16 `dualFixProbingBinInds_` / `dualFixProbingBinFlags_`: per binary,
+    /// how each probe of the current column moved it (0 undecided, 1 fixed at its
+    /// lower bound, 2 at its upper), as `(down, up)`.
+    dfp_bin_inds: Vec<usize>,
+    dfp_bin_flags: Vec<(u8, u8)>,
+    /// Global fixings and clique pairs the two probes' tentative fixings concluded.
+    pub dfp_conclusions: usize,
+    /// HiGHS 1.16 `storeLiftingOpportunity` / `HPresolve::liftingOpportunities`: when
+    /// set, each feasible probe records the one-sided rows it made redundant, as
+    /// `row -> (col, val) -> coef` (`coef = (val ? -1 : 1) * surplus`), until `.1`
+    /// entries are stored (`maxNumLiftOpps`).
+    pub lifting: Option<(BTreeMap<usize, BTreeMap<(usize, u8), f64>>, usize)>,
+    /// Lifting opportunities recorded (`numLiftOpps`).
+    pub num_lift_opps: usize,
+}
+
+/// `HighsSubstitution`: `substcol = offset + scale * staycol`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImplSubstitution {
+    /// The column to substitute out.
+    pub substcol: usize,
+    /// The probed binary.
+    pub staycol: usize,
+    /// `offset`.
+    pub offset: f64,
+    /// `scale`.
+    pub scale: f64,
 }
 
 /// What a probing pass did.
@@ -66,6 +107,47 @@ pub struct ProbeStats {
     pub new_entries: i64,
 }
 
+/// What [`Prober::presolve_enumeration`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnumStats {
+    /// Candidate rows enumerated.
+    pub rows: usize,
+    /// Cliques added (row cliques and identical/complementary pairs).
+    pub cliques: usize,
+    /// Global bound tightenings from worst-case bounds.
+    pub bounds: usize,
+}
+
+/// HiGHS presolve state that persists between `runProbing` calls (`HPresolve`'s
+/// `probingContingent`, `numProbed`, `numProbes`, `probingNumDelCol`, and the
+/// `probingEarlyAbort` the last call left). A fresh value is the first call's state.
+#[derive(Clone, Debug)]
+pub struct ProbingCarry {
+    /// `probingContingent` (starts at 1000).
+    pub contingent: i64,
+    /// `numProbed` over all calls.
+    pub num_probed: i64,
+    /// `numProbes[col]`: times each column was probed.
+    pub num_probes: Vec<u32>,
+    /// `probingNumDelCol` over all calls (this port: the deletions of earlier calls).
+    pub num_del_cum: i64,
+    /// `probingEarlyAbort` of the last call.
+    pub early_abort: bool,
+}
+
+impl ProbingCarry {
+    /// The state before the first call.
+    pub fn new(ncols: usize) -> Self {
+        ProbingCarry {
+            contingent: 1000,
+            num_probed: 0,
+            num_probes: vec![0; ncols],
+            num_del_cum: 0,
+            early_abort: false,
+        }
+    }
+}
+
 impl Implications {
     /// `HighsImplications(ncols)`.
     pub fn new(ncols: usize) -> Self {
@@ -76,6 +158,13 @@ impl Implications {
             implications_down: Vec::new(),
             num_implications: 0,
             next_cleanup_call: 0,
+            substitutions: Vec::new(),
+            col_substituted: vec![false; ncols],
+            dfp_bin_inds: Vec::new(),
+            dfp_bin_flags: vec![(0, 0); ncols],
+            dfp_conclusions: 0,
+            lifting: None,
+            num_lift_opps: 0,
         }
     }
 
@@ -229,6 +318,14 @@ impl<'a> Prober<'a> {
         self.dom.is_binary(col)
     }
 
+    /// `clearTentativeCliques()`.
+    fn clear_tentative(&mut self) {
+        for &c in &self.implics.dfp_bin_inds {
+            self.implics.dfp_bin_flags[c] = (0, 0);
+        }
+        self.implics.dfp_bin_inds.clear();
+    }
+
     fn is_fixed(&self, col: usize) -> bool {
         self.dom.col_lower[col] == self.dom.col_upper[col]
     }
@@ -250,6 +347,10 @@ impl<'a> Prober<'a> {
             return true;
         }
         let changedend = self.dom.changed_cols().len();
+        let dfp = self.dom.dfp_active();
+        if dfp {
+            self.dom.dfp_begin_probing();
+        }
         let stackimplicstart = self.dom.domain_change_stack().len() + 1;
         let probe = if val == 1 {
             DomainChange {
@@ -270,6 +371,9 @@ impl<'a> Prober<'a> {
         if !self.dom.infeasible() {
             self.dom.propagate();
         }
+        if dfp {
+            self.dom.dfp_end_probing();
+        }
         if self.dom.infeasible() {
             self.dom.backtrack();
             self.dom.clear_changed_cols_from(changedend);
@@ -282,6 +386,20 @@ impl<'a> Prober<'a> {
         let num_entries = self.table.num_entries() as i64;
         let max_entries = 100_000 + self.dom.num_model_nonzeros() as i64;
         let mut implics: Vec<DomainChange> = Vec::new();
+        // Dual-fix probing: changes from the first zero-cost fixing on hold only for
+        // some optimum (`unsafeStackStart`); without it every change is safe.
+        let unsafe_start = if dfp {
+            self.dom.dfp_zero_cost_position()
+        } else {
+            stackimplicend
+        };
+        let mut safe_end = 0usize;
+        let orig_stack: Vec<DomainChange> = if dfp {
+            self.dom.domain_change_stack()[stackimplicstart.min(stackimplicend)..stackimplicend]
+                .to_vec()
+        } else {
+            Vec::new()
+        };
         {
             let stack = self.dom.domain_change_stack();
             let reasons = self.dom.domain_change_reasons();
@@ -292,13 +410,83 @@ impl<'a> Prober<'a> {
                     }
                 }
                 implics.push(stack[i]);
+                if i < unsafe_start {
+                    safe_end += 1;
+                }
+            }
+        }
+        // HiGHS stores the probe's lifting opportunities before it backtracks. With
+        // dual-fix probing it stores them when the first zero-cost fixing is about to
+        // apply, from the activities at that moment; those are not reproduced here, so a
+        // probe that reached a zero-cost fixing records none (a departure that only
+        // drops opportunities). An infeasible probe fixes `col`, whose opportunities
+        // lifting skips, so that path records none either.
+        let lift_room =
+            matches!(&self.implics.lifting, Some((_, max)) if self.implics.num_lift_opps < *max);
+        if lift_room && unsafe_start >= stackimplicend {
+            let rows = self.dom.lifting_rows_after(stackimplicstart - 1);
+            let sign = if val == 1 { -1.0 } else { 1.0 };
+            if let Some((map, _)) = self.implics.lifting.as_mut() {
+                for (row, value) in rows {
+                    let coef = sign * value;
+                    if coef == 0.0 {
+                        continue;
+                    }
+                    map.entry(row).or_default().insert((col, val), coef);
+                    self.implics.num_lift_opps += 1;
+                }
             }
         }
         self.dom.backtrack();
         self.dom.clear_changed_cols_from(changedend);
         debug_assert!(self.dom.domain_change_stack().is_empty());
+        if dfp {
+            for c in &orig_stack {
+                if self.is_binary(c.column) {
+                    let f = &mut self.implics.dfp_bin_flags[c.column];
+                    if *f == (0, 0) {
+                        self.implics.dfp_bin_inds.push(c.column);
+                    }
+                    // `TentativeFixing::record`: a raised lower bound fixes the binary
+                    // at its upper bound; the first record per probe direction stays.
+                    let dir = if c.boundtype == BoundType::Lower {
+                        2
+                    } else {
+                        1
+                    };
+                    let probe = if val == 1 { &mut f.1 } else { &mut f.0 };
+                    if *probe == 0 {
+                        *probe = dir;
+                    }
+                }
+            }
+        }
+        // Changes before the first zero-cost fixing hold at every optimum with
+        // `col = val` (a dual fixing of a column with nonzero cost strictly improves);
+        // changes from it on (`implics[safe_end..]`) hold only for *some* optimum, as a
+        // zero-cost column is moved to a bound by choice. HiGHS 1.16 (`HighsImplications.cpp:130-203`) drops the
+        // unsafe ones on binaries (they became tentative fixings above), turns only the
+        // safe binary ones into cliques, and stores only the safe non-binary ones
+        // (`addImplication`, `addVLB`/`addVUB`, all over
+        // `[begin, begin + safeImplicsEnd)`). The unsafe non-binary ones stay in
+        // `implicationsUp/Down`, read by `runProbing`'s hull tightening and
+        // substitution only: presolve edits of the model that keep some optimum, as
+        // every dual reduction does. A stored implication is re-applied by
+        // `applyImplications` whenever its literal is fixed, at every node of a search
+        // the domain is attached to, so a some-optimum one there could cut off every
+        // optimum of a subproblem; it is never stored (regression test
+        // `dual_fix_probing_stores_only_implications_valid_at_every_point`). Dual-fix
+        // probing itself only runs in the MILP presolve's own domain (`Work::probing`;
+        // HiGHS: `HPresolveProbing.cpp:234`), whose clique table and implications are
+        // dropped at its end; a search domain never has the locks
+        // (`probe_and_attach_with` asserts).
+        let unsafe_nonbin: Vec<DomainChange> = implics
+            .split_off(safe_end)
+            .into_iter()
+            .filter(|a| !self.is_binary(a.column))
+            .collect();
 
-        // Implications on binaries become size-2 cliques; `partition` keeps the
+        // Safe implications on binaries become size-2 cliques; `partition` keeps the
         // non-binary ones first.
         let (mut nonbin, bin): (Vec<DomainChange>, Vec<DomainChange>) =
             implics.into_iter().partition(|a| !self.is_binary(a.column));
@@ -335,6 +523,8 @@ impl<'a> Prober<'a> {
             };
             self.implics.add_implication(idx, i.column, implication);
         }
+        // The unsafe non-binary changes join for `runProbing` only (see above).
+        nonbin.extend(unsafe_nonbin);
         // `pdqsort` by column; stable here, so equal columns keep stack order.
         nonbin.sort_by_key(|a| a.column);
         if val == 1 {
@@ -356,6 +546,11 @@ impl<'a> Prober<'a> {
         {
             return false;
         }
+        let dfp = self.dom.dfp_active();
+        if dfp {
+            self.clear_tentative();
+            self.dom.dfp_set_zero_cost_position(usize::MAX);
+        }
         let fixed_before = self.dom.infeasible();
         if self.compute_implications(col, 1) || self.dom.infeasible() {
             if !fixed_before && self.is_fixed(col) {
@@ -374,6 +569,88 @@ impl<'a> Prober<'a> {
         }
         if self.table.substitution(col).is_some() {
             return true;
+        }
+        if dfp && !self.implics.dfp_bin_inds.is_empty() {
+            let inds = std::mem::take(&mut self.implics.dfp_bin_inds);
+            for &k in &inds {
+                if !self.is_binary(k) || self.implics.col_substituted[k] {
+                    continue;
+                }
+                if self.dom.infeasible() {
+                    self.implics.dfp_bin_inds = inds;
+                    self.clear_tentative();
+                    return true;
+                }
+                let (down, up) = self.implics.dfp_bin_flags[k];
+                let full = self.table.is_full();
+                match (down, up) {
+                    (0, 0) => continue,
+                    (1, 1) | (2, 2) => {
+                        self.implics.dfp_conclusions += 1;
+                        let v = if down == 1 {
+                            self.dom.col_lower[k]
+                        } else {
+                            self.dom.col_upper[k]
+                        };
+                        let bt = if down == 1 {
+                            BoundType::Upper
+                        } else {
+                            BoundType::Lower
+                        };
+                        self.dom.change_bound(
+                            DomainChange {
+                                boundval: v,
+                                column: k,
+                                boundtype: bt,
+                            },
+                            Reason::Unspecified,
+                        );
+                    }
+                    // Down probe fixes k at 1, up probe at 0: k = 1 - col.
+                    (2, 1) if !full => {
+                        self.implics.dfp_conclusions += 1;
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 1), CliqueVar::new(k, 1)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 0), CliqueVar::new(k, 0)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                    }
+                    // Down probe fixes k at 0, up probe at 1: k = col.
+                    (1, 2) if !full => {
+                        self.implics.dfp_conclusions += 1;
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 1), CliqueVar::new(k, 0)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                        self.table.add_clique(
+                            &mut v,
+                            &[CliqueVar::new(col, 0), CliqueVar::new(k, 1)],
+                            false,
+                            K_HIGHS_IINF,
+                        );
+                    }
+                    _ => {}
+                }
+                if self.dom.infeasible() {
+                    self.implics.dfp_bin_inds = inds;
+                    self.clear_tentative();
+                    return true;
+                }
+            }
+            self.implics.dfp_bin_inds = inds;
+            self.clear_tentative();
+            self.commit();
         }
         let up = std::mem::take(&mut self.implics.implications_up);
         let down = std::mem::take(&mut self.implics.implications_down);
@@ -414,7 +691,18 @@ impl<'a> Prober<'a> {
                     && (lb_down - lb_up).abs() > self.dom.feastol()
                 {
                     // `implcol = lb_down + (lb_up - lb_down) * col`: HiGHS substitutes
-                    // the column out; the search keeps it (see the module docs).
+                    // the column out; the search keeps it (see the module docs) and
+                    // only the MILP presolve applies the record. HiGHS also marks
+                    // `colsubstituted[implcol]`, so later probes skip the column; not
+                    // done here, which keeps the search's probing unchanged (a
+                    // substituted column's hull tightenings are still valid).
+                    self.implics.substitutions.push(ImplSubstitution {
+                        substcol: implcol,
+                        staycol: col,
+                        offset: lb_down,
+                        scale: lb_up - lb_down,
+                    });
+                    self.implics.col_substituted[implcol] = true;
                     continue;
                 }
                 let lb = lb_down.min(lb_up);
@@ -519,8 +807,10 @@ impl Prober<'_> {
     ///
     /// Not ported, all presolve-only model edits the search cannot make on a fixed
     /// column space: `dualFixProbing` (it needs the dual-fix-probing locks
-    /// propagation), the substitutions `runProbing` would apply, lifting for probing,
-    /// and `finaliseProbing`'s row deletions and clique extensions. A substitution
+    /// propagation), the substitutions `runProbing` would apply, the lifting itself
+    /// (the opportunities are recorded in [`Implications::lifting`] when it is set; the
+    /// MILP presolve applies them), and `finaliseProbing`'s row deletions and clique
+    /// extensions. A substitution
     /// still counts towards `numDel`, as in HiGHS. `nrows` / `nnz` are the model's.
     pub fn presolve_probing(
         &mut self,
@@ -529,8 +819,371 @@ impl Prober<'_> {
         nrows: usize,
         nnz: i64,
     ) -> ProbeStats {
+        let mut carry = ProbingCarry::new(self.dom.col_lower.len());
+        self.presolve_probing_carry(submip, random_seed, nrows, nnz, &mut carry)
+    }
+
+    /// HiGHS 1.16 `HPresolve::enumerateSolutions` (`HPresolveEnumeration.cpp`), on the
+    /// global domain: for up to 400 rows of at most 8 unfixed binaries (and no other
+    /// unfixed column), ranked by probing score and thinned of rows overlapping a
+    /// better one by more than 50%, enumerate all fixings of the row's binaries by
+    /// depth-first branching with propagation at the leaves. No feasible leaf: the
+    /// domain is marked infeasible. Otherwise: the binaries form a clique when every
+    /// feasible leaf has at most one at 1 (or at most one at 0), pairs that are equal or
+    /// complementary on every leaf become size-2 equality cliques, and a column every
+    /// leaf bounds tighter than its global bound takes the hull of those bounds. Each
+    /// conclusion holds at every feasible point of the global box. Stops after 7
+    /// consecutive rows that changed nothing. `num_probes` is `HPresolve::numProbes`
+    /// (the score divisor). The results are left on the domain and the clique table
+    /// for the probing finalisation that follows (HiGHS runs its own
+    /// `finaliseProbing` here; the caller's single finalisation covers both).
+    ///
+    /// Departure: the 64-bit row signatures HiGHS uses to skip overlap computations
+    /// are dropped. HiGHS's own comment: the check "never rejects similar rows", so the
+    /// rows removed are the same.
+    pub fn presolve_enumeration(&mut self, random_seed: u32, num_probes: &[u32]) -> EnumStats {
+        const MAX_ROW_SIZE: usize = 8;
+        const MAX_NUM_ROWS_CHECKED: usize = 400;
+        const MAX_PERCENTAGE_ROW_OVERLAP: usize = 50;
+        const MAX_NUM_FAILS: i64 = 6;
+        let mut st = EnumStats::default();
+        let old_flag = self.table.presolve_flag();
+        self.table.set_presolve_flag(true);
+        self.dom.propagate();
+        self.commit();
+        if self.dom.infeasible() {
+            self.table.set_presolve_flag(old_flag);
+            return st;
+        }
+        let ncols = self.dom.col_lower.len();
+        let nrows = self.dom.num_rows();
+        // `getBinaryRow`: the row's unfixed columns, all binary, at most 8, sorted.
+        let binary_row = |dom: &Domain, row: usize| -> Option<Vec<usize>> {
+            let (idx, _) = dom.row_entries(row);
+            let mut v = Vec::new();
+            for &col in idx {
+                if dom.col_lower[col] == dom.col_upper[col] {
+                    continue;
+                }
+                if !dom.is_binary(col) || v.len() >= MAX_ROW_SIZE {
+                    return None;
+                }
+                v.push(col);
+            }
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_unstable();
+            Some(v)
+        };
+        // compileRows.
+        let mut random = super::random::HighsRandom::new(random_seed);
+        let mut rows: Vec<(f64, f64, i32, usize)> = Vec::new();
+        for i in 0..nrows {
+            if self.dom.is_redundant_row(i) {
+                continue;
+            }
+            let Some(b) = binary_row(self.dom, i) else {
+                continue;
+            };
+            let (mut s1, mut s2) = (0i64, 0i64);
+            for &c in &b {
+                let up = self.table.num_implications_val(c, true) as i64;
+                let down = self.table.num_implications_val(c, false) as i64;
+                let np = num_probes.get(c).copied().unwrap_or(0) as i64;
+                s1 += (up * down).min(5000) / (1 + np);
+                s2 += (up + down).min(100);
+            }
+            let k = b.len() as f64;
+            rows.push((-(s1 as f64 / k), -(s2 as f64 / k), random.integer(), i));
+        }
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // removeSimilarRows.
+        let mut keep: Vec<Option<usize>> = rows.iter().map(|r| Some(r.3)).collect();
+        if keep.len() > 1 {
+            let mut accepted = 0usize;
+            let mut removed = 0i64;
+            for i in 0..keep.len() - 1 {
+                let Some(r) = keep[i] else { continue };
+                accepted += 1;
+                if accepted >= MAX_NUM_ROWS_CHECKED {
+                    break;
+                }
+                let b1 = binary_row(self.dom, r).unwrap_or_default();
+                let mut active = 0i64;
+                let old_removed = removed;
+                for ii in i + 1..keep.len() {
+                    let Some(r2) = keep[ii] else { continue };
+                    active += 1;
+                    let b2 = binary_row(self.dom, r2).unwrap_or_default();
+                    let (mut a, mut c, mut overlap) = (0, 0, 0usize);
+                    while a < b1.len() && c < b2.len() {
+                        if b1[a] < b2[c] {
+                            a += 1;
+                        } else if b1[a] > b2[c] {
+                            c += 1;
+                        } else {
+                            a += 1;
+                            c += 1;
+                            overlap += 1;
+                        }
+                    }
+                    let m = b1.len().min(b2.len());
+                    if m > 0 && 100 * overlap / m > MAX_PERCENTAGE_ROW_OVERLAP {
+                        removed += 1;
+                        keep[ii] = None;
+                    }
+                }
+                if active - removed + old_removed <= 1 {
+                    break;
+                }
+            }
+        }
+        let mut cand: Vec<usize> = keep.into_iter().flatten().collect();
+        cand.truncate(MAX_NUM_ROWS_CHECKED);
+
+        let mut col_lower = self.dom.col_lower.clone();
+        let mut col_upper = self.dom.col_upper.clone();
+        let mut wc_lo = vec![INF; ncols];
+        let mut wc_up = vec![-INF; ncols];
+        let mut num_fails = 0i64;
+        self.dom.clear_changed_cols();
+        for &row in &cand {
+            if self.dom.is_redundant_row(row) {
+                continue;
+            }
+            let Some(vars) = binary_row(self.dom, row) else {
+                continue;
+            };
+            let nv = vars.len();
+            st.rows += 1;
+            // Depth-first enumeration: `branches[k]` = (stack position, changed cols).
+            let mut branches: Vec<(usize, usize)> = Vec::new();
+            let mut wc_cols: Vec<usize> = Vec::new();
+            let mut sols: Vec<Vec<u8>> = vec![Vec::new(); nv];
+            let mut nsol = 0usize;
+            let (mut min_active, mut max_active) = (nv, 0usize);
+            loop {
+                let mut backtrack = self.dom.infeasible();
+                if !backtrack {
+                    let bv = vars
+                        .iter()
+                        .copied()
+                        .find(|&v| self.dom.col_lower[v] != self.dom.col_upper[v]);
+                    match bv {
+                        Some(v) => {
+                            branches.push((
+                                self.dom.domain_change_stack().len(),
+                                self.dom.changed_cols().len(),
+                            ));
+                            self.dom.change_bound(
+                                DomainChange {
+                                    boundval: 0.0,
+                                    column: v,
+                                    boundtype: BoundType::Upper,
+                                },
+                                Reason::Branching,
+                            );
+                        }
+                        None => {
+                            backtrack = true;
+                            // handleSolution.
+                            self.dom.propagate();
+                            if !self.dom.infeasible() {
+                                let upd = |c: usize, lo: &mut [f64], up: &mut [f64], d: &Domain| {
+                                    lo[c] = lo[c].min(d.col_lower[c]);
+                                    up[c] = up[c].max(d.col_upper[c]);
+                                    lo[c] <= col_lower[c] && up[c] >= col_upper[c]
+                                };
+                                if nsol == 0 {
+                                    for &c in self.dom.changed_cols() {
+                                        wc_cols.push(c);
+                                        upd(c, &mut wc_lo, &mut wc_up, self.dom);
+                                    }
+                                } else {
+                                    let mut i = 0;
+                                    while i < wc_cols.len() {
+                                        let c = wc_cols[i];
+                                        let drop = !self.dom.is_changed_col(c)
+                                            || upd(c, &mut wc_lo, &mut wc_up, self.dom);
+                                        if drop {
+                                            wc_lo[c] = INF;
+                                            wc_up[c] = -INF;
+                                            wc_cols.swap_remove(i);
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                                let mut active = 0;
+                                for (k, &v) in vars.iter().enumerate() {
+                                    let val = if self.dom.col_lower[v] == 0.0 { 0 } else { 1 };
+                                    sols[k].push(val);
+                                    active += val as usize;
+                                }
+                                min_active = min_active.min(active);
+                                max_active = max_active.max(active);
+                                nsol += 1;
+                            }
+                        }
+                    }
+                    if !backtrack {
+                        continue;
+                    }
+                }
+                // doBacktrack.
+                let mut more = false;
+                while let Some(&(pos, nchanged)) = branches.last() {
+                    let chg = self.dom.domain_change_stack()[pos];
+                    self.dom.backtrack();
+                    self.dom.clear_changed_cols_from(nchanged);
+                    if chg.boundtype == BoundType::Upper {
+                        self.dom.change_bound(
+                            DomainChange {
+                                boundval: 1.0,
+                                column: chg.column,
+                                boundtype: BoundType::Lower,
+                            },
+                            Reason::Branching,
+                        );
+                        more = true;
+                        break;
+                    }
+                    branches.pop();
+                }
+                if !more {
+                    break;
+                }
+            }
+            if nsol == 0 {
+                // Every fixing of the row's binaries is infeasible.
+                self.dom.change_bound(
+                    DomainChange {
+                        boundval: 1.0,
+                        column: vars[0],
+                        boundtype: BoundType::Lower,
+                    },
+                    Reason::Unspecified,
+                );
+                self.dom.change_bound(
+                    DomainChange {
+                        boundval: 0.0,
+                        column: vars[0],
+                        boundtype: BoundType::Upper,
+                    },
+                    Reason::Unspecified,
+                );
+                break;
+            }
+            let old_changed = self.dom.changed_cols().len();
+            let old_cliques = self.table.num_cliques();
+            let old_subst = self.table.substitutions().len();
+            if max_active == 1 || min_active + 1 == nv {
+                st.cliques += 1;
+                let val = if max_active == 1 { 1 } else { 0 };
+                let clique: Vec<CliqueVar> = vars.iter().map(|&v| CliqueVar::new(v, val)).collect();
+                let mut v = view(self.dom, &self.is_int);
+                self.table
+                    .add_clique(&mut v, &clique, min_active == max_active, K_HIGHS_IINF);
+                if self.dom.infeasible() {
+                    break;
+                }
+            }
+            for &c in &wc_cols {
+                if wc_lo[c] > self.dom.col_lower[c] {
+                    self.dom.change_bound(
+                        DomainChange {
+                            boundval: wc_lo[c],
+                            column: c,
+                            boundtype: BoundType::Lower,
+                        },
+                        Reason::Unspecified,
+                    );
+                    st.bounds += 1;
+                }
+                if !self.dom.infeasible() && wc_up[c] < self.dom.col_upper[c] {
+                    self.dom.change_bound(
+                        DomainChange {
+                            boundval: wc_up[c],
+                            column: c,
+                            boundtype: BoundType::Upper,
+                        },
+                        Reason::Unspecified,
+                    );
+                    st.bounds += 1;
+                }
+                wc_lo[c] = INF;
+                wc_up[c] = -INF;
+                if self.dom.infeasible() {
+                    break;
+                }
+            }
+            if self.dom.infeasible() {
+                break;
+            }
+            'pairs: for i in 0..nv.saturating_sub(1) {
+                for ii in i + 1..nv {
+                    let ident = sols[i] == sols[ii];
+                    let comp = !ident && sols[i].iter().zip(&sols[ii]).all(|(a, b)| *a == 1 - *b);
+                    if ident || comp {
+                        st.cliques += 1;
+                        let clique = [
+                            CliqueVar::new(vars[i], 0),
+                            CliqueVar::new(vars[ii], if ident { 1 } else { 0 }),
+                        ];
+                        let mut v = view(self.dom, &self.is_int);
+                        self.table.add_clique(&mut v, &clique, true, K_HIGHS_IINF);
+                        if self.dom.infeasible() {
+                            break 'pairs;
+                        }
+                    }
+                }
+            }
+            if self.dom.infeasible() {
+                break;
+            }
+            let nchanged = self.dom.changed_cols().len();
+            for &c in self.dom.changed_cols() {
+                col_lower[c] = self.dom.col_lower[c];
+                col_upper[c] = self.dom.col_upper[c];
+            }
+            self.dom.clear_changed_cols();
+            self.commit();
+            if nchanged != old_changed
+                || self.table.num_cliques() != old_cliques
+                || self.table.substitutions().len() != old_subst
+            {
+                num_fails = 0;
+            } else {
+                num_fails += 1;
+                if num_fails > MAX_NUM_FAILS {
+                    break;
+                }
+            }
+        }
+        self.dom.propagate();
+        self.commit();
+        self.table.set_presolve_flag(old_flag);
+        st
+    }
+
+    /// [`Self::presolve_probing`] as one of several `runProbing` calls, with the state
+    /// HiGHS keeps between them in `carry` (a fresh carry is the first call).
+    pub fn presolve_probing_carry(
+        &mut self,
+        submip: bool,
+        random_seed: u32,
+        nrows: usize,
+        nnz: i64,
+        carry: &mut ProbingCarry,
+    ) -> ProbeStats {
         let mut st = ProbeStats::default();
         let ncols = self.dom.col_lower.len();
+        carry.early_abort = false;
+        if carry.num_probes.len() < ncols {
+            carry.num_probes.resize(ncols, 0);
+        }
+        let old_num_probed = carry.num_probed;
         // `PresolveProbingScope`.
         let old_flag = self.table.presolve_flag();
         self.table.set_presolve_flag(true);
@@ -550,14 +1203,14 @@ impl Prober<'_> {
                 if self.is_binary(i) {
                     let up = self.table.num_implications_val(i, true) as i64;
                     let down = self.table.num_implications_val(i, false) as i64;
-                    // `numProbes[i]` is 0 on the first call.
-                    let s1 = (up * down).min(5000);
+                    let s1 = (up * down).min(5000) / (1 + carry.num_probes[i] as i64);
                     let s2 = (up + down).min(100);
                     binaries.push((-s1, -s2, random.integer(), i));
                 }
             }
         }
         binaries.sort();
+        let dfp_enabled = !submip && self.dom.has_dfp();
         let fixed_start = self.num_fixed_cols();
         let calc_num_del = |p: &Self| -> i64 {
             (p.num_fixed_cols() - fixed_start) as i64 + p.table.substitutions().len() as i64
@@ -565,11 +1218,9 @@ impl Prober<'_> {
         let num_cliques_start = self.table.num_cliques() as i64;
         let num_implics_start = self.implics.num_implications;
         let mut num_del = calc_num_del(self);
-        let num_del_start = 0i64;
+        let num_del_start = carry.num_del_cum;
         let mut splay_contingent =
             self.table.num_neighbourhood_queries + (if submip { 0 } else { 100_000 }).max(10 * nnz);
-        let mut probing_contingent: i64 = 1000;
-        let mut num_probed: i64 = 0;
         let mut num_fail: i64 = 0;
         let cap = 1_000_000i64.max(2 * nnz);
         let del_lim = (nrows + ncols) as i64 / 20;
@@ -577,33 +1228,39 @@ impl Prober<'_> {
             if self.table.substitution(i).is_some() || !self.is_binary(i) {
                 continue;
             }
-            let tighten_limits = num_probed >= 2500;
+            let tighten_limits = carry.num_probed - old_num_probed >= 2500;
             let early_abort = if tighten_limits {
                 num_del > del_lim.min(1000)
             } else {
                 num_del > del_lim.max(1000)
             };
+            carry.early_abort = early_abort;
             if early_abort
                 || self.table.is_full()
                 || self.table.num_cliques() as i64 - num_cliques_start > cap
                 || self.implics.num_implications - num_implics_start > cap
                 || self.table.num_neighbourhood_queries > splay_contingent
-                || probing_contingent - num_probed < 0
+                || carry.contingent - carry.num_probed < 0
             {
                 break;
             }
             let mut num_bound_chgs = 0usize;
             let cliques_before = self.table.num_cliques() as i64;
-            if !self.run_probing(i, &mut num_bound_chgs) {
+            // HiGHS 1.16 dual-fix probing (`kPresolveRuleDualFixProbing`, not in
+            // sub-MIPs): on only when the caller set the locks up on the domain.
+            self.dom.set_dfp_active(dfp_enabled);
+            let probed = self.run_probing(i, &mut num_bound_chgs);
+            self.dom.set_dfp_active(false);
+            if !probed {
                 continue;
             }
             st.probed += 1;
             st.reductions += num_bound_chgs;
-            probing_contingent += num_bound_chgs as i64;
+            carry.contingent += num_bound_chgs as i64;
             let num_new_cliques = (self.table.num_cliques() as i64 - cliques_before).max(0);
             let new_num_del = calc_num_del(self);
             if new_num_del > num_del {
-                probing_contingent += num_del;
+                carry.contingent += num_del;
                 if !submip {
                     splay_contingent += 100 * (new_num_del + num_del_start);
                     splay_contingent += 1000 * num_new_cliques;
@@ -617,11 +1274,13 @@ impl Prober<'_> {
                 splay_contingent += 1000 * num_new_cliques;
                 num_fail = 0;
             }
-            num_probed += 1;
+            carry.num_probed += 1;
+            carry.num_probes[i] += 1;
             if self.dom.infeasible() {
                 break;
             }
         }
+        carry.num_del_cum += num_del;
         // `finaliseProbing`: `cleanupFixed`, then `runCliqueMerging`.
         if !self.dom.infeasible() {
             let mut v = view(self.dom, &self.is_int);
@@ -695,6 +1354,14 @@ pub fn probe_and_attach_with(
     presolve: Option<PresolveProbing>,
     prior: Option<RootProbed>,
 ) -> ProbeStats {
+    // Dual-fix probing's conclusions hold for some optimum only; it belongs to the
+    // MILP presolve's own domain, never to one a search keeps (HiGHS runs it only in
+    // `HPresolve::runProbing`).
+    assert!(
+        !dom.has_dfp(),
+        "dual-fix-probing locks on a search domain: its probing conclusions would hold \
+         for some optimum only"
+    );
     let n = dom.col_lower.len();
     let nnz = dom.num_model_nonzeros() as i64;
     let had_prior = prior.is_some();
@@ -1252,6 +1919,149 @@ mod tests {
             "the hook fixed too little: {hook_fixings}"
         );
         assert!(reductions > 0, "probing never reduced the global box");
+    }
+
+    /// Presolve probing with HiGHS 1.16's dual-fix probing on stores only implications
+    /// that hold at every optimum (HiGHS `computeImplications` stores
+    /// `[implics.begin(), implics.begin() + safeImplicsEnd)` only,
+    /// `HighsImplications.cpp:130-203`). What a probe derives after its first
+    /// zero-cost fixing holds for some optimum only; stored, it would be re-applied by
+    /// `applyImplications` every time the literal is fixed, so it must not be stored.
+    ///
+    /// Checked by enumeration on the random small programs (6000 drawn) with a general
+    /// integer column and zero-cost columns:
+    /// every stored implication of `col = val` holds at every optimal point with
+    /// `x[col] = val` inside the box probing leaves (probing's own hull tightenings may
+    /// use unsafe implications, as in HiGHS, and remove optima; an implication only
+    /// has to hold on what is left). The box must keep an optimum (CLAUDE.md §6: the
+    /// executed-check counts and the dual fixings are asserted).
+    #[test]
+    fn dual_fix_probing_stores_only_implications_valid_at_every_point() {
+        let mut rng = HighsRandom::new(9191);
+        let (mut instances, mut impl_checks, mut dual_fixings) = (0usize, 0usize, 0usize);
+        let mut optimum_checks = 0usize;
+        for _ in 0..6000 {
+            let (nb, is_int, lb0, ub0, rows, lo, up) = random_instance(&mut rng);
+            let n = is_int.len();
+            if n == nb || !is_int[nb] {
+                // No non-binary column: every unsafe implication would be on a binary,
+                // which never gets stored. A continuous one is enumerated on a grid,
+                // which can miss the optimum; only an integer one is exact.
+                continue;
+            }
+            let points = feasible_points(nb, &is_int, &ub0, &rows, &lo, &up);
+            if points.is_empty() {
+                continue;
+            }
+            // Costs: about half zero (dual fixing needs zero-cost columns).
+            let cost: Vec<f64> = (0..n)
+                .map(|_| {
+                    if rng.bit() {
+                        0.0
+                    } else {
+                        let a = 1.0 + rng.integer_below(3) as f64;
+                        if rng.bit() {
+                            a
+                        } else {
+                            -a
+                        }
+                    }
+                })
+                .collect();
+            let obj = |x: &Vec<f64>| -> f64 { (0..n).map(|j| cost[j] * x[j]).sum() };
+            let best = points.iter().map(obj).fold(INF, f64::min);
+            let model = Arc::new(DomainModel::from_rows(
+                n,
+                &rows,
+                lo.clone(),
+                up.clone(),
+                is_int.clone(),
+            ));
+            let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
+            let mut dom = Domain::new(Arc::clone(&model), &lb0, &ub0, 1e-6, 1e-9);
+            dom.propagate();
+            assert!(!dom.infeasible(), "propagation cut every feasible point");
+            if !dom.domain_change_stack().is_empty() {
+                dom.commit_as_global();
+            }
+            let mut table = CliqueTable::new(n);
+            table.set_max_entries(nnz as i32);
+            {
+                let cr = CliqueRows {
+                    ar_start: &model.ar_start,
+                    ar_index: &model.ar_index,
+                    ar_value: &model.ar_value,
+                    row_lower: &lo,
+                    row_upper: &up,
+                    num_orig_rows: lo.len(),
+                    feastol: 1e-6,
+                    epsilon: 1e-9,
+                };
+                let mut v = GlobalDomainView {
+                    dom: &mut dom,
+                    is_int: &is_int,
+                    feastol: 1e-6,
+                    num_model_nonzeros: nnz,
+                };
+                table.extract_cliques(&mut v, &cr, None, true);
+            }
+            assert!(!dom.infeasible(), "clique extraction cut every point");
+            if !dom.domain_change_stack().is_empty() {
+                dom.commit_as_global();
+            }
+            dom.dfp_recompute_locks(&cost);
+            let mut implics = Implications::new(n);
+            {
+                let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+                p.presolve_probing(false, 0, lo.len(), nnz as i64);
+            }
+            dual_fixings += dom.dfp_fixings();
+            assert!(
+                !dom.infeasible(),
+                "dual-fix probing declared a feasible program infeasible"
+            );
+            instances += 1;
+            let inside: Vec<&Vec<f64>> = points
+                .iter()
+                .filter(|x| {
+                    (0..n)
+                        .all(|j| x[j] >= dom.col_lower[j] - 1e-9 && x[j] <= dom.col_upper[j] + 1e-9)
+                })
+                .collect();
+            let left = inside.iter().map(|x| obj(x)).fold(INF, f64::min);
+            assert!(
+                (left - best).abs() <= 1e-9,
+                "dual-fix probing lost the optimum: {best} -> {left}"
+            );
+            optimum_checks += 1;
+            // A dual fixing of a column with a nonzero cost inside a probe is safe in
+            // HiGHS's sense: it holds at every optimum with `x[col] = val` (moving the
+            // column to its bound keeps every row and strictly improves), not at every
+            // feasible point, so the check is over the optimal points.
+            for x in inside.iter().filter(|x| (obj(x) - best).abs() <= 1e-9) {
+                for col in 0..nb {
+                    let val = x[col] as u8;
+                    for (&ic, im) in implics.implications_of(col, val) {
+                        assert!(
+                            x[ic] >= im.lb - 1e-6 && x[ic] <= im.ub + 1e-6,
+                            "stored implication of x{col}={val} on x{ic} {im:?} cuts \
+                             optimal point {x:?} (cost {cost:?})"
+                        );
+                        impl_checks += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "instances={instances} impl_checks={impl_checks} dual_fixings={dual_fixings} \
+             optimum_checks={optimum_checks}"
+        );
+        assert!(instances > 500, "too few instances: {instances}");
+        assert!(impl_checks > 1000, "implication checks: {impl_checks}");
+        assert!(
+            dual_fixings > 100,
+            "dual fixing fired too little: {dual_fixings}"
+        );
     }
 
     /// `separate_implied_bounds` (node separation's `separateImpliedBounds`): on random
