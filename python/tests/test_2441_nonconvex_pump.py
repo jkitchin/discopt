@@ -327,12 +327,15 @@ def test_unknown_option_raises():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_off():
+def test_default_on():
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
-    assert "nonconvex_pump" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("nonconvex_pump")
-    r = _corpus("tspn05").solve(time_limit=30)
+    assert "nonconvex_pump" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("nonconvex_pump")
+
+
+def test_off_opts_out():
+    r = _corpus("tspn05").solve(time_limit=30, heuristics={"nonconvex_pump": False})
     assert "nonconvex_pump" not in (r.solver_stats or {}).get("heuristics", {})
 
 

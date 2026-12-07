@@ -529,7 +529,8 @@ def nonconvex_pump_candidates(
     each candidate's aux columns are recomputed from their defining rows, and a
     candidate whose completion fails is dropped (as in
     :func:`~discopt._relax.undercover.undercover_candidates`). Inside a solve it
-    runs only when the ``nonconvex_pump`` heuristic is on; the caller verifies.
+    runs only when the ``nonconvex_pump`` heuristic is on (the default since its §5
+    panel; ``off`` opts out); the caller verifies.
 
     It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds,
     whichever is first; with neither (``deterministic``, where the caller's budget

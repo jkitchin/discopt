@@ -93,9 +93,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2) graduated on their panels; ``nonconvex_pump`` (item 3)
-#: awaits its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nonconvex_pump"})
+#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels,
+#: so the set is empty.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2699,8 +2699,8 @@ class SolverTuning:
         default_factory=lambda: _env_heur("DISCOPT_HEUR_NONCONVEX_PUMP")
     )
     """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
-    ``"auto"`` (OFF until its panel, :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or
-    ``"off"``."""
+    ``"auto"`` (ON since its §5 panel, ``docs/dev/minlp-primal-heuristics-plan.md``),
+    ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

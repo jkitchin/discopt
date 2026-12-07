@@ -720,7 +720,6 @@ def _verified_pump_point(
     return x_cand
 
 
-
 def feasibility_pump(*args, **kwargs) -> Optional[np.ndarray]:
     """Deprecated alias of :func:`round_and_fix` (renamed by #2441 item 3)."""
     import warnings

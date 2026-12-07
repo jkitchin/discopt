@@ -3214,7 +3214,7 @@ def _native_kernel_seed_candidates(
                     origin.pop()
 
     if xr is not None and ev is not None and time.perf_counter() < deadline:
-        # #2441 item 3 (``heuristics={"nonconvex_pump": ...}``, default OFF until its
+        # #2441 item 3 (``heuristics={"nonconvex_pump": ...}``, default ON since its
         # §5 panel): the nonconvex feasibility pump of D'Ambrosio et al. (2010) from
         # the relaxation point, alternating a MILP projection on the McCormick
         # relaxation with an NLP projection on the model's rows. The ``@attributed``
