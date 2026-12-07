@@ -6683,12 +6683,18 @@ fn search_with_restarts(
     // `appendCutsToModel`: each carried cut `lo <= g x <= hi` becomes the row
     // `g x - t = 0` with a fresh slack `t` in `[lo, hi]`, after the model's rows and
     // columns (the layout `solve_presolved` reads: one singleton slack per row).
-    let nc = req.cuts.len();
+    // `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST`: the clique table's substitutions come first,
+    // as model rows of the same form (`applyConflictGraphSubstitutions`); the carried
+    // cuts follow them (rows from `m + ns_sub` on go to the cut pool).
+    let ns_sub = req.subst.len();
+    highs_env::lurk_count(4, ns_sub);
+    let rows: Vec<&highs_env::RestartCut> = req.subst.iter().chain(req.cuts.iter()).collect();
+    let nc = rows.len();
     let (m3, n3) = (m + nc, n + nc);
     let mut cp = Vec::with_capacity(n3 + 1);
     let (mut ri, mut rv) = (Vec::new(), Vec::new());
     let mut extra: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
-    for (r, cut) in req.cuts.iter().enumerate() {
+    for (r, cut) in rows.iter().enumerate() {
         for &(j, w) in &cut.g {
             extra[j].push((m + r, w));
         }
@@ -6723,11 +6729,14 @@ fn search_with_restarts(
         l3[j] = l3[j].max(gl[j]);
         u3[j] = u3[j].min(gu[j]);
     }
-    for cut in &req.cuts {
+    for cut in &rows {
         l3.push(if cut.lo.is_finite() { cut.lo } else { -INF });
         u3.push(if cut.hi.is_finite() { cut.hi } else { INF });
     }
-    crate::profile::incr_by(crate::profile::Ctr::HighsRestartCutsCarried, nc as u64);
+    crate::profile::incr_by(
+        crate::profile::Ctr::HighsRestartCutsCarried,
+        req.cuts.len() as u64,
+    );
     crate::profile::incr_by(
         crate::profile::Ctr::HighsRestartCutsDropped,
         req.dropped as u64,
@@ -6749,7 +6758,7 @@ fn search_with_restarts(
     // `mipsolver.pscostinit`: the restarted search starts from these pseudocosts.
     highs_env::set_pscost_init(Some(req.pscost.clone()));
     // `appendCutsToModel` / `moveCutsToPool`: rows `m..` are the carried cuts.
-    RESTART_CUT_ROWS_FROM.with(|c| c.set(Some(m)));
+    RESTART_CUT_ROWS_FROM.with(|c| c.set(Some(m + ns_sub)));
     let mut seed = None;
     RESTART_NEST.with(|d| d.set(d.get() + 1));
     let r = solve_presolved(
@@ -8742,15 +8751,18 @@ fn solve_milp_node_search(
                         }
                         if let Some(lv) = lim {
                             let (cl, cu) = (l_w[..ns].to_vec(), u_w[..ns].to_vec());
-                            let k = lk.propagate(z, lv, &cl, &cu, |j, up, v| {
+                            let mut k = 0usize;
+                            lk.propagate(z, lv, &cl, &cu, |j, up, v| {
                                 if up {
                                     if v < u_w[j] && v >= l_w[j] {
                                         u_w[j] = v;
                                         changed = true;
+                                        k += 1;
                                     }
                                 } else if v > l_w[j] && v <= u_w[j] {
                                     l_w[j] = v;
                                     changed = true;
+                                    k += 1;
                                 }
                                 true
                             });

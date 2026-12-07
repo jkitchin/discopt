@@ -1102,6 +1102,11 @@ counters!(
     // `DISCOPT_HIGHS_RESTART`: the most model rows a restarted search started from
     // (a maximum, not a sum; carried cuts belong in the cut pool, not the model).
     HighsRestartModelRowsMax,
+    // `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452): clique-table substitutions handed
+    // to restarts' re-presolves as equations.
+    HighsRestartCliqueSubst,
+    // Diagnostic: clique-table substitutions at the top-level search starts (summed).
+    HighsCliqueSubstAtSearchStart,
     // Top-level root reduced-cost fixings made against `objective_cutoff` (a restart's
     // carried incumbent value) where no incumbent was as good.
     RootRcFixedByCutoff,

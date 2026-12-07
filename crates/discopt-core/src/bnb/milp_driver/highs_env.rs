@@ -277,10 +277,11 @@ thread_local! {
 }
 
 thread_local! {
-    /// `[stored, applied at the root, at the search start, in the tree]` over the
+    /// `[stored, applied at the root, at the search start, in the tree]` lurking
+    /// bounds and the clique substitutions handed to restarts, over the
     /// whole top-level solve: each restarted search's `begin_solve` resets the
     /// profile, so these are flushed once at its end ([`LurkCounterScope`]).
-    static LURK_CTR: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static LURK_CTR: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
 }
 
 /// Count `k` into lurking counter `i` (see `LURK_CTR`).
@@ -298,7 +299,7 @@ pub(super) struct LurkCounterScope;
 
 impl LurkCounterScope {
     pub(super) fn new() -> Self {
-        LURK_CTR.with(|c| c.set([0; 4]));
+        LURK_CTR.with(|c| c.set([0; 6]));
         LurkCounterScope
     }
 }
@@ -306,17 +307,41 @@ impl LurkCounterScope {
 impl Drop for LurkCounterScope {
     fn drop(&mut self) {
         use crate::profile::{incr_by, Ctr};
-        let a = LURK_CTR.with(|c| c.replace([0; 4]));
+        let a = LURK_CTR.with(|c| c.replace([0; 6]));
         incr_by(Ctr::HighsLurkingStored, a[0]);
         incr_by(Ctr::HighsLurkingAppliedRoot, a[1]);
         incr_by(Ctr::HighsLurkingAppliedStart, a[2]);
         incr_by(Ctr::HighsLurkingAppliedTree, a[3]);
+        incr_by(Ctr::HighsRestartCliqueSubst, a[4]);
+        incr_by(Ctr::HighsCliqueSubstAtSearchStart, a[5]);
     }
 }
 
 /// The driver's top-level root leaves its lurking store for the search (or clears it).
 pub(super) fn set_lurking(l: Option<super::lurking::Lurking>) {
     LURKING.with(|r| *r.borrow_mut() = l);
+}
+
+/// `DISCOPT_HIGHS_RESTART_CLIQUE_SUBST` (#2452 item 2): HiGHS's restart treats a column
+/// the clique table substituted out (`x_c = x_r` or `x_c = 1 - x_r`, from a pair of
+/// complementary cliques) as inactive: `percentageInactiveIntegers()` subtracts
+/// `cliquetable.getSubstitutions().size()` from the active integer columns, and the
+/// restart's presolve removes those columns (`HPresolve::applyConflictGraphSubstitutions`).
+/// On: the restart triggers count the substituted columns (each counted once, also
+/// when the box fixes it, where HiGHS can count it twice), and the restart hands the
+/// substitutions to the re-presolve as model equations, which its doubleton rules
+/// eliminate. Sound: a substitution holds at every point of the global box better
+/// than the incumbent (the table's cliques are model-implied, or probed on that
+/// box). Bound-changing; **default OFF** pending its §5 panel. Garbage refused.
+pub(super) fn restart_clique_subst_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST={other:?} is not recognized"),
+        },
+    }
 }
 
 /// What the restarting driver tells the search: the structural count of the model it
@@ -400,14 +425,22 @@ pub(super) fn count_restart(root: bool) {
 
 /// `percentageInactiveIntegers()` of the global box `(gl, gu)` against the armed base:
 /// the share of the integer columns free in the base that the box fixes, in percent.
-fn inactive_integer_pct(a: &RestartArm, is_int: &[bool], gl: &[f64], gu: &[f64]) -> f64 {
+/// `subst` marks the columns the clique table substituted out
+/// ([`restart_clique_subst_enabled`]; empty when off).
+fn inactive_integer_pct(
+    a: &RestartArm,
+    is_int: &[bool],
+    gl: &[f64],
+    gu: &[f64],
+    subst: &[bool],
+) -> f64 {
     let (mut free, mut fixed) = (0usize, 0usize);
     for j in 0..a.ns {
         if !is_int[j] || a.base_u[j] - a.base_l[j] < 0.5 {
             continue;
         }
         free += 1;
-        if gu[j] - gl[j] < 0.5 {
+        if gu[j] - gl[j] < 0.5 || subst.get(j).copied().unwrap_or(false) {
             fixed += 1;
         }
     }
@@ -434,6 +467,9 @@ pub(super) struct RestartRequest {
     pub cuts: Vec<RestartCut>,
     /// Cut rows left out because the incumbent violates them.
     pub dropped: usize,
+    /// The clique table's substitutions as equations `lo = hi` over the structurals
+    /// (model rows of the restarted model; [`restart_clique_subst_enabled`]).
+    pub subst: Vec<RestartCut>,
     /// A root restart (`evaluateRootNode`), not an in-tree one (`checkRestart`).
     pub root: bool,
     /// `HighsPseudocostInitialization(pscost, mip_pscost_minreliable)` over the
@@ -4076,7 +4112,17 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let cl = cf.gdom.col_lower[..ns].to_vec();
         let cu = cf.gdom.col_upper[..ns].to_vec();
         let gdom = &mut cf.gdom;
-        let k = lk.propagate(lower, lim, &cl, &cu, |col, up, v| {
+        let mut k = 0usize;
+        lk.propagate(lower, lim, &cl, &cu, |col, up, v| {
+            let tighter = if up {
+                v < gdom.col_upper[col]
+            } else {
+                v > gdom.col_lower[col]
+            };
+            if !tighter {
+                return true;
+            }
+            k += 1;
             gdom.change_bound(
                 DomainChange {
                     boundval: v,
@@ -4095,6 +4141,55 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             cf.gdom.propagate();
         }
         k
+    }
+
+    /// The columns the clique table substituted out, as a mask over the structurals
+    /// (empty unless [`restart_clique_subst_enabled`]).
+    fn clique_subst_mask(&self) -> Vec<bool> {
+        let ns = self.ctx.ns;
+        let mut mask = Vec::new();
+        if !restart_clique_subst_enabled() {
+            return mask;
+        }
+        if let Some(t) = self.eval.dom.clique_table() {
+            mask = vec![false; ns];
+            for s in t.substitutions() {
+                if s.substcol < ns {
+                    mask[s.substcol] = true;
+                }
+            }
+        }
+        mask
+    }
+
+    /// The clique table's substitutions as equations for the restarted model:
+    /// `x_c - x_r = 0` (`x_c = x_r`) or `x_c + x_r = 1` (`x_c = 1 - x_r`).
+    fn clique_subst_rows(&self) -> Vec<RestartCut> {
+        let ns = self.ctx.ns;
+        let mut out = Vec::new();
+        if !restart_clique_subst_enabled() {
+            return out;
+        }
+        let Some(t) = self.eval.dom.clique_table() else {
+            return out;
+        };
+        for s in t.substitutions() {
+            let r = s.replace.c();
+            if s.substcol >= ns || r >= ns || r == s.substcol {
+                continue;
+            }
+            let (w, rhs) = if s.replace.val == 1 {
+                (-1.0, 0.0)
+            } else {
+                (1.0, 1.0)
+            };
+            out.push(RestartCut {
+                g: vec![(s.substcol, 1.0), (r, w)],
+                lo: rhs,
+                hi: rhs,
+            });
+        }
+        out
     }
 
     /// HiGHS `conflictPool.performAging()` (before each dive).
@@ -4327,7 +4422,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             + (nnodes - tr.nodes_last_check) as f64 * (1.0 - tree_weight)
                 / (tree_weight - tr.treeweight_last_check).max(eps);
         let (gl, gu) = self.global_box();
-        let mut ratio = 1.0 - inactive_integer_pct(a, self.ctx.is_int, &gl, &gu) / 100.0;
+        let subst = self.clique_subst_mask();
+        let mut ratio = 1.0 - inactive_integer_pct(a, self.ctx.is_int, &gl, &gu, &subst) / 100.0;
         ratio *= ratio;
         let upper_limit = self.eval.cutoff;
         let inc = self.best.as_ref().map_or(f64::INFINITY, |b| b.1);
@@ -4633,6 +4729,17 @@ pub(super) fn run<'a>(
             probe_infeasible = env.global_infeasible();
         }
     }
+    // The clique table's substitutions at the top-level search start (diagnostic,
+    // `HighsCliqueSubstAtSearchStart`, summed over a solve's restarted searches).
+    if top_level && !in_sub_mip() {
+        lurk_count(
+            5,
+            env.eval
+                .dom
+                .clique_table()
+                .map_or(0, |t| t.substitutions().len()),
+        );
+    }
     // `DISCOPT_HIGHS_RESTART`: armed by the driver for the top-level search only.
     let arm = (top_level && !in_sub_mip() && restart_enabled())
         .then(|| RESTART_ARM.with(|r| r.borrow_mut().take()))
@@ -4643,7 +4750,8 @@ pub(super) fn run<'a>(
         // `evaluateRootNode`: after the root's fixings, restart when at least 2.5 % of
         // the integer columns are inactive, or any are on the first restart.
         let (gl, gu) = env.global_box();
-        let pct = inactive_integer_pct(a, ctx.is_int, &gl, &gu);
+        let subst = env.clique_subst_mask();
+        let pct = inactive_integer_pct(a, ctx.is_int, &gl, &gu, &subst);
         let (nr, nt) = restarts();
         if !probe_infeasible && (pct >= 2.5 || (pct > 0.0 && nr + nt == 0)) {
             restart_root = true;
@@ -4735,6 +4843,7 @@ pub(super) fn run<'a>(
                 gu,
                 cuts,
                 dropped,
+                subst: env.clique_subst_rows(),
                 root: restart_root,
                 pscost,
             })

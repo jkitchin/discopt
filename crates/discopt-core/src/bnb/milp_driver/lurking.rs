@@ -146,9 +146,9 @@ impl Lurking {
 
     /// `propagateRootRedcost`: drop entries at or below `lower_bound`, then hand every
     /// stored bound whose key is at least the upper limit (plus the soundness slack)
-    /// and that is tighter than the domain's to `apply(col, is_upper, value)`.
-    /// `col_lower` / `col_upper` are the domain's current bounds. Returns how many
-    /// bounds were handed over.
+    /// and that is tighter than the domain's to `apply(col, is_upper, value)`, which
+    /// returns `false` to stop (an infeasible domain). `col_lower` / `col_upper` are
+    /// the domain's bounds before the call; the caller counts the bounds that change.
     pub(super) fn propagate(
         &mut self,
         lower_bound: f64,
@@ -156,12 +156,11 @@ impl Lurking {
         col_lower: &[f64],
         col_upper: &[f64],
         mut apply: impl FnMut(usize, bool, f64) -> bool,
-    ) -> usize {
+    ) {
         if !upper_limit.is_finite() {
-            return 0;
+            return;
         }
         let thr = upper_limit + 1e-6 * (1.0 + upper_limit.abs());
-        let mut k = 0usize;
         for col in 0..self.ns {
             if lower_bound.is_finite() {
                 let p = ub_pos(&self.lower[col], lower_bound);
@@ -172,25 +171,18 @@ impl Lurking {
             let p = lb_pos(&self.lower[col], thr);
             for e in self.lower[col][p..].iter() {
                 let v = e.1 as f64;
-                if v > col_lower[col] {
-                    k += 1;
-                    if !apply(col, false, v) {
-                        return k;
-                    }
+                if v > col_lower[col] && !apply(col, false, v) {
+                    return;
                 }
             }
             let p = lb_pos(&self.upper[col], thr);
             for e in self.upper[col][p..].iter() {
                 let v = e.1 as f64;
-                if v < col_upper[col] {
-                    k += 1;
-                    if !apply(col, true, v) {
-                        return k;
-                    }
+                if v < col_upper[col] && !apply(col, true, v) {
+                    return;
                 }
             }
         }
-        k
     }
 }
 

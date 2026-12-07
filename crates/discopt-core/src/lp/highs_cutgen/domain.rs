@@ -824,6 +824,11 @@ impl Domain {
         self.cliquetable = table;
     }
 
+    /// The attached clique table, if any.
+    pub fn clique_table(&self) -> Option<&Arc<CliqueTable>> {
+        self.cliquetable.as_ref()
+    }
+
     /// Whether a clique table is attached.
     pub fn has_clique_table(&self) -> bool {
         self.cliquetable.is_some()
