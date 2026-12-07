@@ -127,3 +127,21 @@ escalation pays most (the other, call 18, takes 7 959 nodes at the legacy budget
 and 5 000 with the escalation). The `.npz` carries the
 call's `gap_tolerance` and `time_limit` too, but the test's loader passes neither,
 and the numbers above are at the default 1e-4 gap.
+
+
+## `portfol_roundlot_master4_2451.npz` (#2451)
+
+The 5th `solve_milp` call (0-based call 4) of an OA solve of `portfol_roundlot.nl` at
+`max_nodes=6` with OA's exit gate forced to refuse (the refusal case of
+`test_oa_exit_gate_verifies_incumbent.py`), captured at the `lp_backend` MILP-solver
+boundary.
+
+| file | rows x cols | integers | without the RENS retry | with it | HiGHS 1.16.1 |
+|---|---|---|---|---|---|
+| `portfol_roundlot_master4_2451.npz` | 10+9 x 17 | 8 | 1 708 nodes (161 726 with the #2445 dive reset) | **1 node** | 1 to 17 nodes (presolve off, 10 seeds) |
+
+Its first RENS neighbourhood is integer-infeasible (HiGHS proves it at node 0), so the
+search has no incumbent until HiGHS's retry (half the dive depth, half the fixing rate)
+reaches a feasible one. `z_star` is a witness HiGHS found at zero gap and a 1e-9
+feasibility tolerance (one lot, `n_7 = 78000`), objective `0.028290618639996105`;
+`test_2451_rens_retry.py` re-verifies it before use.

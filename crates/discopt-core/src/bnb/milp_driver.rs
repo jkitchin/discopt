@@ -192,6 +192,13 @@ pub struct MilpResult {
     /// the shared relaxation (post-dedup, post-cap). `node_calls > 0` with
     /// `node_cuts_added == 0` means the separator ran and cut nothing.
     pub node_cuts_added: usize,
+    /// When MILP presolve's reduced problem came back infeasible (or presolve itself
+    /// found it so: `Some(0)`) and that verdict was re-decided on the original, as it
+    /// always is ([`solve_presolved`]), the reduced search's node count. `None`
+    /// otherwise. HiGHS reports the presolved search's nodes for a sub-MIP
+    /// (`node_count_`), which is what its RENS/RINS retry reads
+    /// ([`rens_retry_wanted`]); `nodes` here counts the re-decision on the original.
+    pub presolved_infeasible_nodes: Option<usize>,
     /// Root cut rows in the working LP when the search loop starts (after cleanup).
     /// Zero with `root_cuts = 0` (`Model.solve(milp_cuts=False)`): the anti-vacuity
     /// counter the Python tree's ``cuts/*`` stats were.
@@ -3894,9 +3901,144 @@ struct DiveDecision {
     undo: Vec<(usize, f64, f64)>,
 }
 
+/// The dive's branching state, kept across HiGHS's RENS/RINS retries (`goto retry`):
+/// the decision stack (HiGHS's node stack, the root node being depth 1) and the
+/// backtrack count (`nbacktracks`).
+struct DiveState {
+    stack: Vec<DiveDecision>,
+    nback: usize,
+    fixtolpsol: bool,
+}
+
+/// The dive's backtrack budget (HiGHS: `if (nbacktracks >= 10) break;`).
+const DIVE_MAX_BACKTRACKS: usize = 10;
+
+/// Apply one decision and propagate. `false`: the node is infeasible; the decision
+/// is still recorded (flipped later) and `l`/`u` are as before it.
+#[allow(clippy::too_many_arguments)]
+fn dive_decide(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    j: usize,
+    lower: bool,
+    val: f64,
+    flipped: bool,
+) -> bool {
+    let (ol, ou) = (l[j], u[j]);
+    let (before_l, before_u) = (l.clone(), u.clone());
+    if lower {
+        l[j] = val;
+    } else {
+        u[j] = val;
+    }
+    match prop(l, u) {
+        Some((pl, pu)) => {
+            let undo: Vec<(usize, f64, f64)> = (0..pl.len())
+                .filter(|&c| pl[c] != before_l[c] || pu[c] != before_u[c])
+                .map(|c| (c, before_l[c], before_u[c]))
+                .collect();
+            *l = pl;
+            *u = pu;
+            stack.push(DiveDecision {
+                j,
+                lower,
+                val,
+                flipped,
+                undo,
+            });
+            true
+        }
+        None => {
+            l[j] = ol;
+            u[j] = ou;
+            stack.push(DiveDecision {
+                j,
+                lower,
+                val,
+                flipped,
+                undo: Vec::new(),
+            });
+            false
+        }
+    }
+}
+
+/// HiGHS `HighsSearch::backtrack`: undo decisions back to the most recent untried
+/// one and take its other side. `false`: nothing left to try (or, when `counted`,
+/// the backtrack budget is spent); `l`/`u` are then at the last ancestor reached.
+fn dive_backtrack(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    nback: &mut usize,
+    counted: bool,
+) -> bool {
+    while let Some(d) = stack.pop() {
+        for &(c, ol, ou) in d.undo.iter().rev() {
+            l[c] = ol;
+            u[c] = ou;
+        }
+        if d.flipped {
+            continue;
+        }
+        if counted {
+            *nback += 1;
+            if *nback > DIVE_MAX_BACKTRACKS {
+                return false;
+            }
+        }
+        let (lower, val) = if d.lower {
+            (false, d.val - 1.0)
+        } else {
+            (true, d.val + 1.0)
+        };
+        if (lower && val > u[d.j]) || (!lower && val < l[d.j]) {
+            continue; // the other side is empty: that node is infeasible too
+        }
+        if dive_decide(prop, l, u, stack, d.j, lower, val, true) {
+            crate::profile::incr(crate::profile::Ctr::SubMipDiveBacktracks);
+            return true;
+        }
+    }
+    false
+}
+
+/// HiGHS `HighsSearch::backtrackUntilDepth(target_depth)` (`HighsSearch.cpp:1805-1866`),
+/// the RENS/RINS retry's backtrack: every node at depth `>= target_depth` is closed, so
+/// the decisions below it are undone without trying their other sides, and the deepest
+/// open node above takes its other side. Depth counts the root node as 1, so a stack of
+/// `k` decisions is at depth `k + 1` and the node at depth `d` holds `stack[d - 1]`.
+/// `false`: no open node is left (HiGHS returns from the heuristic).
+fn dive_backtrack_until_depth(
+    prop: &DiveProp<'_>,
+    l: &mut Vec<f64>,
+    u: &mut Vec<f64>,
+    stack: &mut Vec<DiveDecision>,
+    target_depth: usize,
+) -> bool {
+    while stack.len() + 1 > target_depth.max(1) {
+        let d = stack
+            .pop()
+            .expect("non-empty: its length exceeds target_depth - 1");
+        for &(c, ol, ou) in d.undo.iter().rev() {
+            l[c] = ol;
+            u[c] = ou;
+        }
+    }
+    // The top decision now belongs to the node at depth `target_depth - 1`: take its
+    // other side, or keep popping past nodes whose other side was already taken.
+    let mut unused = 0usize;
+    dive_backtrack(prop, l, u, stack, &mut unused, false)
+}
+
 /// HiGHS's RENS/RINS dive with backtracking (see [`dive_backtrack_enabled`]). Leaves
 /// `l`/`u` at the dive's last feasible node (never at a node proved infeasible); the
-/// caller solves the sub-MIP over that box.
+/// caller solves the sub-MIP over that box. `st` carries the node stack across the
+/// retries after an infeasible sub-MIP; `need_lp` is set when the box changed since
+/// `x` was computed (a retry's backtrack).
 #[allow(clippy::too_many_arguments)]
 fn dive_with_backtracking(
     l: &mut Vec<f64>,
@@ -3906,96 +4048,10 @@ fn dive_with_backtracking(
     prop: &DiveProp<'_>,
     rate: &dyn Fn(&[f64], &[f64]) -> f64,
     cx: DiveCtx<'_>,
+    st: &mut DiveState,
+    mut need_lp: bool,
 ) {
-    const MAX_BACKTRACKS: usize = 10;
-    let mut stack: Vec<DiveDecision> = Vec::new();
-    let mut nback = 0usize;
-    // Apply one decision and propagate. `false`: the node is infeasible; the decision
-    // is still recorded (flipped later) and `l`/`u` are as before it.
-    let decide = |l: &mut Vec<f64>,
-                  u: &mut Vec<f64>,
-                  stack: &mut Vec<DiveDecision>,
-                  j: usize,
-                  lower: bool,
-                  val: f64,
-                  flipped: bool|
-     -> bool {
-        let (ol, ou) = (l[j], u[j]);
-        let (before_l, before_u) = (l.clone(), u.clone());
-        if lower {
-            l[j] = val;
-        } else {
-            u[j] = val;
-        }
-        match prop(l, u) {
-            Some((pl, pu)) => {
-                let undo: Vec<(usize, f64, f64)> = (0..pl.len())
-                    .filter(|&c| pl[c] != before_l[c] || pu[c] != before_u[c])
-                    .map(|c| (c, before_l[c], before_u[c]))
-                    .collect();
-                *l = pl;
-                *u = pu;
-                stack.push(DiveDecision {
-                    j,
-                    lower,
-                    val,
-                    flipped,
-                    undo,
-                });
-                true
-            }
-            None => {
-                l[j] = ol;
-                u[j] = ou;
-                stack.push(DiveDecision {
-                    j,
-                    lower,
-                    val,
-                    flipped,
-                    undo: Vec::new(),
-                });
-                false
-            }
-        }
-    };
-    // HiGHS `HighsSearch::backtrack`: undo decisions back to the most recent untried
-    // one and take its other side. `false`: nothing left to try (or the backtrack
-    // budget is spent); `l`/`u` are then at the last ancestor reached.
-    let backtrack = |l: &mut Vec<f64>,
-                     u: &mut Vec<f64>,
-                     stack: &mut Vec<DiveDecision>,
-                     nback: &mut usize|
-     -> bool {
-        while let Some(d) = stack.pop() {
-            for &(c, ol, ou) in d.undo.iter().rev() {
-                l[c] = ol;
-                u[c] = ou;
-            }
-            if d.flipped {
-                continue;
-            }
-            *nback += 1;
-            if *nback > MAX_BACKTRACKS {
-                return false;
-            }
-            let (lower, val) = if d.lower {
-                (false, d.val - 1.0)
-            } else {
-                (true, d.val + 1.0)
-            };
-            if (lower && val > u[d.j]) || (!lower && val < l[d.j]) {
-                continue; // the other side is empty: that node is infeasible too
-            }
-            if decide(l, u, stack, d.j, lower, val, true) {
-                crate::profile::incr(crate::profile::Ctr::SubMipDiveBacktracks);
-                return true;
-            }
-        }
-        false
-    };
     let ft = cx.ft;
-    let mut fixtolpsol = cx.inc.is_some();
-    let mut need_lp = false;
     for _ in 0..200 {
         if std::time::Instant::now() >= cx.dive_deadline {
             break;
@@ -4037,7 +4093,7 @@ fn dive_with_backtracking(
                 );
             }
             if sol.status == LpStatus::Infeasible {
-                if !backtrack(l, u, &mut stack, &mut nback) {
+                if !dive_backtrack(prop, l, u, &mut st.stack, &mut st.nback, true) {
                     break;
                 }
                 continue;
@@ -4051,13 +4107,13 @@ fn dive_with_backtracking(
             }
         }
         let fixing = rate(l, u);
-        if fixing >= cx.target || nback >= MAX_BACKTRACKS {
+        if fixing >= cx.target || st.nback >= DIVE_MAX_BACKTRACKS {
             break;
         }
         let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(cx.target);
         let mut branched = 0usize;
         let mut infeasible = false;
-        if let (Some((ix, _)), true) = (cx.inc, fixtolpsol) {
+        if let (Some((ix, _)), true) = (cx.inc, st.fixtolpsol) {
             let any_frac_agree = cx.order.iter().any(|&j| {
                 l[j] < u[j]
                     && (x[j] - x[j].round()).abs() > ft
@@ -4075,7 +4131,7 @@ fn dive_with_backtracking(
                             continue;
                         }
                         branched += 1;
-                        if !decide(l, u, &mut stack, j, lower, v, false) {
+                        if !dive_decide(prop, l, u, &mut st.stack, j, lower, v, false) {
                             infeasible = true;
                             break 'fix;
                         }
@@ -4088,7 +4144,7 @@ fn dive_with_backtracking(
                     if rate(l, u) >= cx.min_rate_rins {
                         break;
                     }
-                    fixtolpsol = false;
+                    st.fixtolpsol = false;
                 }
             }
         }
@@ -4101,14 +4157,14 @@ fn dive_with_backtracking(
                 let up = (x[j] - ft).ceil().max(l[j]);
                 if l[j] < down {
                     branched += 1;
-                    if !decide(l, u, &mut stack, j, true, down, false) {
+                    if !dive_decide(prop, l, u, &mut st.stack, j, true, down, false) {
                         infeasible = true;
                         break 'box_;
                     }
                 }
                 if u[j] > up {
                     branched += 1;
-                    if !decide(l, u, &mut stack, j, false, up, false) {
+                    if !dive_decide(prop, l, u, &mut st.stack, j, false, up, false) {
                         infeasible = true;
                         break 'box_;
                     }
@@ -4119,7 +4175,7 @@ fn dive_with_backtracking(
             }
         }
         if !infeasible && branched == 0 {
-            let rins_lp = fixtolpsol && cx.inc.is_some();
+            let rins_lp = st.fixtolpsol && cx.inc.is_some();
             let fixval = |j: usize, l: &[f64], u: &[f64]| {
                 if rins_lp {
                     return (cx.node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
@@ -4162,7 +4218,7 @@ fn dive_with_backtracking(
                 // HiGHS branches one side: up to `v` when rounding up, else down.
                 let lower = v > x[j];
                 branched += 1;
-                if !decide(l, u, &mut stack, j, lower, v, false) {
+                if !dive_decide(prop, l, u, &mut st.stack, j, lower, v, false) {
                     infeasible = true;
                     break;
                 }
@@ -4176,7 +4232,7 @@ fn dive_with_backtracking(
             }
         }
         if infeasible {
-            if !backtrack(l, u, &mut stack, &mut nback) {
+            if !dive_backtrack(prop, l, u, &mut st.stack, &mut st.nback, true) {
                 break;
             }
             need_lp = true;
@@ -4230,7 +4286,7 @@ fn try_rens_highs(
     // agrees with it; stop once the fixing rate reaches 0.25.
     let mut fixtolpsol = inc.is_some();
     let min_rate_rins = 0.25;
-    let target = target_fixing_rate_here();
+    let mut target = target_fixing_rate_here();
     let t0 = std::time::Instant::now();
     let left = deadline.map_or(10.0, |d| d.saturating_duration_since(t0).as_secs_f64());
     if left <= 0.0 {
@@ -4298,294 +4354,307 @@ fn try_rens_highs(
     let mut basis: Option<Basis> = start_basis
         .filter(|b| b.basic_vars.len() == cut.m && b.col_status.len() == cut.n)
         .cloned();
-    let mut fixing: f64;
-    if dive_backtrack_enabled() {
-        dive_with_backtracking(
-            &mut l,
-            &mut u,
-            &mut x,
-            &mut basis,
-            &prop,
-            &rate,
-            DiveCtx {
-                cut,
-                order,
-                inc,
-                node_x,
-                root_x,
-                ns,
-                ft,
-                target,
-                min_rate_rins,
-                simplex: &simplex,
-                dive_deadline,
-            },
-        );
-    } else {
-        for _ in 0..200 {
-            if std::time::Instant::now() >= dive_deadline {
-                break;
-            }
-            fixing = rate(&l, &u);
-            if fixing >= target {
-                break;
-            }
-            let snap = (l.clone(), u.clone());
-            let mut branched = 0usize;
-            let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(target);
-            let mut infeasible = false;
-            if let (Some((ix, _)), true) = (inc, fixtolpsol) {
-                // RINS phase A: no fractional integer agrees with the incumbent at the node
-                // point -> fix the integers where the current LP equals the incumbent.
-                let any_frac_agree = order.iter().any(|&j| {
-                    l[j] < u[j]
-                        && (x[j] - x[j].round()).abs() > ft
-                        && (node_x[j] - ix[j]).abs() <= ft
-                });
-                if !any_frac_agree {
-                    for &j in order {
-                        if l[j] >= u[j] || (x[j] - ix[j]).abs() > ft {
-                            continue;
-                        }
-                        let v = x[j].round().min(u[j]).max(l[j]);
-                        if l[j] < v || u[j] > v {
-                            l[j] = v;
-                            u[j] = v;
-                            branched += 1;
-                            match prop(&l, &u) {
-                                Some((pl, pu)) => {
-                                    l = pl;
-                                    u = pu;
+    // HiGHS's node stack, kept across the retries after an infeasible sub-MIP.
+    let mut st = DiveState {
+        stack: Vec::new(),
+        nback: 0,
+        fixtolpsol: inc.is_some(),
+    };
+    let mut retried = false;
+    loop {
+        let mut fixing: f64;
+        if dive_backtrack_enabled() {
+            dive_with_backtracking(
+                &mut l,
+                &mut u,
+                &mut x,
+                &mut basis,
+                &prop,
+                &rate,
+                DiveCtx {
+                    cut,
+                    order,
+                    inc,
+                    node_x,
+                    root_x,
+                    ns,
+                    ft,
+                    target,
+                    min_rate_rins,
+                    simplex: &simplex,
+                    dive_deadline,
+                },
+                &mut st,
+                retried,
+            );
+        } else {
+            for _ in 0..200 {
+                if std::time::Instant::now() >= dive_deadline {
+                    break;
+                }
+                fixing = rate(&l, &u);
+                if fixing >= target {
+                    break;
+                }
+                let snap = (l.clone(), u.clone());
+                let mut branched = 0usize;
+                let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(target);
+                let mut infeasible = false;
+                if let (Some((ix, _)), true) = (inc, fixtolpsol) {
+                    // RINS phase A: no fractional integer agrees with the incumbent at the node
+                    // point -> fix the integers where the current LP equals the incumbent.
+                    let any_frac_agree = order.iter().any(|&j| {
+                        l[j] < u[j]
+                            && (x[j] - x[j].round()).abs() > ft
+                            && (node_x[j] - ix[j]).abs() <= ft
+                    });
+                    if !any_frac_agree {
+                        for &j in order {
+                            if l[j] >= u[j] || (x[j] - ix[j]).abs() > ft {
+                                continue;
+                            }
+                            let v = x[j].round().min(u[j]).max(l[j]);
+                            if l[j] < v || u[j] > v {
+                                l[j] = v;
+                                u[j] = v;
+                                branched += 1;
+                                match prop(&l, &u) {
+                                    Some((pl, pu)) => {
+                                        l = pl;
+                                        u = pu;
+                                    }
+                                    None => {
+                                        infeasible = true;
+                                        break;
+                                    }
                                 }
-                                None => {
-                                    infeasible = true;
+                                if rate(&l, &u) >= stop_rate {
                                     break;
                                 }
                             }
-                            if rate(&l, &u) >= stop_rate {
+                        }
+                        if !infeasible && branched == 0 {
+                            if rate(&l, &u) >= min_rate_rins {
                                 break;
                             }
+                            fixtolpsol = false;
                         }
                     }
-                    if !infeasible && branched == 0 {
-                        if rate(&l, &u) >= min_rate_rins {
-                            break;
-                        }
-                        fixtolpsol = false;
+                }
+                for &j in order {
+                    if inc.is_some() {
+                        break; // RINS has no RENS box phase
                     }
-                }
-            }
-            for &j in order {
-                if inc.is_some() {
-                    break; // RINS has no RENS box phase
-                }
-                if l[j] >= u[j] {
-                    continue;
-                }
-                let down = (x[j] + ft).floor().min(u[j]);
-                let up = (x[j] - ft).ceil().max(l[j]);
-                let mut changed = false;
-                if l[j] < down {
-                    l[j] = down;
-                    changed = true;
-                }
-                if u[j] > up {
-                    u[j] = up;
-                    changed = true;
-                }
-                if changed {
-                    branched += 1;
-                    match prop(&l, &u) {
-                        Some((pl, pu)) => {
-                            l = pl;
-                            u = pu;
-                        }
-                        None => {
-                            infeasible = true;
-                            break;
-                        }
-                    }
-                    if rate(&l, &u) >= stop_rate {
-                        break;
-                    }
-                }
-            }
-            if !infeasible && branched == 0 {
-                // Fix the fractional integers, least change first (`:500-560`).
-                let rins_lp = fixtolpsol && inc.is_some();
-                let fixval = |j: usize, l: &[f64], u: &[f64]| {
-                    if rins_lp {
-                        return (node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
-                    }
-                    let xv = x[j];
-                    let rc = root_x.map_or(0.0, |r| xv - r[j]);
-                    let v = if rc >= 0.4 {
-                        xv.ceil()
-                    } else if rc <= -0.4 {
-                        xv.floor()
-                    } else if cut.c[j] > 0.0 {
-                        xv.ceil()
-                    } else if cut.c[j] < 0.0 {
-                        xv.floor()
-                    } else {
-                        (xv + 0.5).floor()
-                    };
-                    v.min(u[j]).max(l[j])
-                };
-                let mut frac: Vec<(f64, usize)> = order
-                    .iter()
-                    .copied()
-                    .filter(|&j| l[j] < u[j] && (x[j] - x[j].round()).abs() > ft)
-                    .filter(|&j| {
-                        !rins_lp || inc.is_some_and(|(ix, _)| (node_x[j] - ix[j]).abs() <= ft)
-                    })
-                    .map(|j| ((fixval(j, &l, &u) - x[j]).abs(), j))
-                    .collect();
-                frac.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let mut change = 0.0;
-                for (_, j) in frac {
                     if l[j] >= u[j] {
                         continue;
                     }
-                    let v = fixval(j, &l, &u);
-                    l[j] = v;
-                    u[j] = v;
-                    branched += 1;
-                    match prop(&l, &u) {
-                        Some((pl, pu)) => {
-                            l = pl;
-                            u = pu;
+                    let down = (x[j] + ft).floor().min(u[j]);
+                    let up = (x[j] - ft).ceil().max(l[j]);
+                    let mut changed = false;
+                    if l[j] < down {
+                        l[j] = down;
+                        changed = true;
+                    }
+                    if u[j] > up {
+                        u[j] = up;
+                        changed = true;
+                    }
+                    if changed {
+                        branched += 1;
+                        match prop(&l, &u) {
+                            Some((pl, pu)) => {
+                                l = pl;
+                                u = pu;
+                            }
+                            None => {
+                                infeasible = true;
+                                break;
+                            }
                         }
-                        None => {
-                            infeasible = true;
+                        if rate(&l, &u) >= stop_rate {
                             break;
                         }
                     }
-                    if rate(&l, &u) >= target {
-                        break;
-                    }
-                    change += (v - x[j]).abs();
-                    if change >= 0.5 {
-                        break;
+                }
+                if !infeasible && branched == 0 {
+                    // Fix the fractional integers, least change first (`:500-560`).
+                    let rins_lp = fixtolpsol && inc.is_some();
+                    let fixval = |j: usize, l: &[f64], u: &[f64]| {
+                        if rins_lp {
+                            return (node_x[j] + 0.5).floor().min(u[j]).max(l[j]);
+                        }
+                        let xv = x[j];
+                        let rc = root_x.map_or(0.0, |r| xv - r[j]);
+                        let v = if rc >= 0.4 {
+                            xv.ceil()
+                        } else if rc <= -0.4 {
+                            xv.floor()
+                        } else if cut.c[j] > 0.0 {
+                            xv.ceil()
+                        } else if cut.c[j] < 0.0 {
+                            xv.floor()
+                        } else {
+                            (xv + 0.5).floor()
+                        };
+                        v.min(u[j]).max(l[j])
+                    };
+                    let mut frac: Vec<(f64, usize)> = order
+                        .iter()
+                        .copied()
+                        .filter(|&j| l[j] < u[j] && (x[j] - x[j].round()).abs() > ft)
+                        .filter(|&j| {
+                            !rins_lp || inc.is_some_and(|(ix, _)| (node_x[j] - ix[j]).abs() <= ft)
+                        })
+                        .map(|j| ((fixval(j, &l, &u) - x[j]).abs(), j))
+                        .collect();
+                    frac.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let mut change = 0.0;
+                    for (_, j) in frac {
+                        if l[j] >= u[j] {
+                            continue;
+                        }
+                        let v = fixval(j, &l, &u);
+                        l[j] = v;
+                        u[j] = v;
+                        branched += 1;
+                        match prop(&l, &u) {
+                            Some((pl, pu)) => {
+                                l = pl;
+                                u = pu;
+                            }
+                            None => {
+                                infeasible = true;
+                                break;
+                            }
+                        }
+                        if rate(&l, &u) >= target {
+                            break;
+                        }
+                        change += (v - x[j]).abs();
+                        if change >= 0.5 {
+                            break;
+                        }
                     }
                 }
-            }
-            if infeasible {
-                (l, u) = snap;
-                break;
-            }
-            if branched == 0 {
-                break;
-            }
-            // Re-solve the LP over the restricted box (`heurlp.flushDomain` + evaluateNode).
-            let lp = LpView {
-                a: &[],
-                m: cut.m,
-                n: cut.n,
-                c: &cut.c,
-                l: &l,
-                u: &u,
-            };
-            let warm = basis.is_some();
-            let mut sol = match basis.as_ref() {
-                Some(bs) => solve_lp_warm_scaled_csc(&lp, &cut.b, bs, &simplex, &cut.csc),
-                None => solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex),
-            };
-            if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
-                sol = solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex);
-            }
-            if sol.status != LpStatus::Optimal || sol.x.len() < ns {
-                (l, u) = snap;
-                break;
-            }
-            x.copy_from_slice(&sol.x[..ns]);
-            if sol.basis.basic_vars.len() == cut.m && sol.basis.col_status.len() == cut.n {
-                basis = Some(sol.basis);
+                if infeasible {
+                    (l, u) = snap;
+                    break;
+                }
+                if branched == 0 {
+                    break;
+                }
+                // Re-solve the LP over the restricted box (`heurlp.flushDomain` + evaluateNode).
+                let lp = LpView {
+                    a: &[],
+                    m: cut.m,
+                    n: cut.n,
+                    c: &cut.c,
+                    l: &l,
+                    u: &u,
+                };
+                let warm = basis.is_some();
+                let mut sol = match basis.as_ref() {
+                    Some(bs) => solve_lp_warm_scaled_csc(&lp, &cut.b, bs, &simplex, &cut.csc),
+                    None => {
+                        solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex)
+                    }
+                };
+                if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
+                    sol =
+                        solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex);
+                }
+                if sol.status != LpStatus::Optimal || sol.x.len() < ns {
+                    (l, u) = snap;
+                    break;
+                }
+                x.copy_from_slice(&sol.x[..ns]);
+                if sol.basis.basic_vars.len() == cut.m && sol.basis.col_status.len() == cut.n {
+                    basis = Some(sol.basis);
+                }
             }
         }
-    }
-    fixing = rate(&l, &u);
-    let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
-    if rens_trace {
-        eprintln!(
-            "RENS depth={} rins={} free_ints={} fixing={:.3} dive_s={:.3}",
-            MILP_DEPTH.with(|d| d.get()),
-            inc.is_some(),
-            n_total,
-            fixing,
-            t0.elapsed().as_secs_f64()
-        );
-    }
-    if fixing < 0.1 {
-        return None;
-    }
-    let left = deadline.map_or(10.0, |d| {
-        d.saturating_duration_since(std::time::Instant::now())
-            .as_secs_f64()
-    });
-    // A sub-MIP launched from inside a heuristic sub-MIP (this call's own nest is
-    // entered later). Not `MILP_DEPTH > 1`: since the MILP presolve the top-level
-    // search itself runs one level down (`solve_presolved`), so that test budgeted
-    // every root sub-MIP of a presolved solve as nested.
-    let nested = in_sub_mip();
-    let share = if nested {
-        // A nested sub-MIP gets half the time left, not a quarter: at a quarter the
-        // depth-2 solve of nexp-50-20-4-2's neighbourhood ran out before its root LP.
-        NESTED_SUB_MIP_SHARE
-    } else {
-        0.25
-    };
-    // The work-bounded budget is for the root RENS only (`parent_nodes == 0`): HiGHS
-    // runs that one unconditionally and gates in-tree heuristics by effort.
-    let budget = sub_mip_budget(left, share, nested || parent_nodes > 0);
-    if budget <= 0.05 && submip_work_budget() == 0 {
-        return None;
-    }
-    let sub_nodes = 200 + parent_nodes / 20;
-    let seed = inc.and_then(|(ix, _)| {
-        (0..ns)
-            .all(|j| ix[j] >= l[j] - 1e-9 && ix[j] <= u[j] + 1e-9)
-            .then(|| ix[..ns].to_vec())
-    });
-    let mut base_sub = sub_solve_options(opts, sub_nodes, seed);
-    base_sub.cut_rounds = base_sub.cut_rounds.min(5);
-    base_sub.strong_branch = false;
-    // Work phase: bounded by its iteration cap, its rounds and the parent's deadline.
-    let mut work = base_sub.clone();
-    if deadline.is_some() {
-        work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
-    }
-    let share_sub = (budget > 0.05).then(|| {
-        let mut sub = base_sub.clone();
-        sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
-        sub.root_cut_time_s = Some(budget * 0.3);
-        sub
-    });
-    let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
-    let res = {
-        let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
-        let _nest = SubMipNest::enter();
-        run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
-            solve_milp_node_hooked(
-                cut.csc.clone(),
-                cut.m,
-                cut.n,
-                &cut.c,
-                &l,
-                &u,
-                &cut.b,
-                obj_const,
-                o,
-                None,
-                None,
-                None,
-            )
-        })
-    };
-    let res = res?;
-    charge_sub_mip(res.lp_iters, fixing, n_int_heur, ns - n_int_heur);
-    if rens_trace {
-        eprintln!(
+        fixing = rate(&l, &u);
+        let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
+        if rens_trace {
+            eprintln!(
+                "RENS depth={} rins={} free_ints={} fixing={:.3} dive_s={:.3}",
+                MILP_DEPTH.with(|d| d.get()),
+                inc.is_some(),
+                n_total,
+                fixing,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        if fixing < 0.1 {
+            return None;
+        }
+        let left = deadline.map_or(10.0, |d| {
+            d.saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64()
+        });
+        // A sub-MIP launched from inside a heuristic sub-MIP (this call's own nest is
+        // entered later). Not `MILP_DEPTH > 1`: since the MILP presolve the top-level
+        // search itself runs one level down (`solve_presolved`), so that test budgeted
+        // every root sub-MIP of a presolved solve as nested.
+        let nested = in_sub_mip();
+        let share = if nested {
+            // A nested sub-MIP gets half the time left, not a quarter: at a quarter the
+            // depth-2 solve of nexp-50-20-4-2's neighbourhood ran out before its root LP.
+            NESTED_SUB_MIP_SHARE
+        } else {
+            0.25
+        };
+        // The work-bounded budget is for the root RENS only (`parent_nodes == 0`): HiGHS
+        // runs that one unconditionally and gates in-tree heuristics by effort.
+        let budget = sub_mip_budget(left, share, nested || parent_nodes > 0);
+        if budget <= 0.05 && submip_work_budget() == 0 {
+            return None;
+        }
+        let sub_nodes = 200 + parent_nodes / 20;
+        let seed = inc.and_then(|(ix, _)| {
+            (0..ns)
+                .all(|j| ix[j] >= l[j] - 1e-9 && ix[j] <= u[j] + 1e-9)
+                .then(|| ix[..ns].to_vec())
+        });
+        let mut base_sub = sub_solve_options(opts, sub_nodes, seed);
+        base_sub.cut_rounds = base_sub.cut_rounds.min(5);
+        base_sub.strong_branch = false;
+        // Work phase: bounded by its iteration cap, its rounds and the parent's deadline.
+        let mut work = base_sub.clone();
+        if deadline.is_some() {
+            work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
+        }
+        let share_sub = (budget > 0.05).then(|| {
+            let mut sub = base_sub.clone();
+            sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
+            sub.root_cut_time_s = Some(budget * 0.3);
+            sub
+        });
+        let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
+        let res = {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
+            let _nest = SubMipNest::enter();
+            run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
+                solve_milp_node_hooked(
+                    cut.csc.clone(),
+                    cut.m,
+                    cut.n,
+                    &cut.c,
+                    &l,
+                    &u,
+                    &cut.b,
+                    obj_const,
+                    o,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+        let res = res?;
+        charge_sub_mip(res.lp_iters, fixing, n_int_heur, ns - n_int_heur);
+        if rens_trace {
+            eprintln!(
             "RENS sub status={:?} obj={:e} bound={:e} nodes={} budget_s={:.2} took_s={:.2} inc={:?} lp_iters={} m={} n={}",
             res.status,
             res.obj + obj_const,
@@ -4598,42 +4667,73 @@ fn try_rens_highs(
             cut.m,
             cut.n
         );
-    }
-    crate::profile::incr_by(crate::profile::Ctr::SubMipSubNodes, res.nodes as u64);
-    if res.status == MilpStatus::Infeasible {
-        record_fixing_outcome(fixing, true, false);
-    }
-    if !sub_mip_found_point(&res) || res.x.len() < ns {
-        return None;
-    }
-    if inc.is_some_and(|(_, v)| res.obj >= v - 1e-9 * (1.0 + v.abs())) {
-        return None;
-    }
-    match validate_seed_incumbent(
-        &res.x[..ns],
-        ns,
-        is_int,
-        &orig.csc,
-        &orig.b,
-        &orig.c,
-        &orig.l,
-        &orig.u,
-        orig.m,
-        orig.n,
-    ) {
-        Some((sx, sobj)) => {
-            crate::profile::incr(crate::profile::Ctr::SubMipImproved);
-            let better = inc.is_none_or(|(_, v)| sobj + obj_const < v - 1e-9 * (1.0 + v.abs()));
-            if better {
-                record_fixing_outcome(fixing, false, true);
+        }
+        crate::profile::incr_by(crate::profile::Ctr::SubMipSubNodes, res.nodes as u64);
+        if res.status == MilpStatus::Infeasible {
+            record_fixing_outcome(fixing, true, false);
+        }
+        if !sub_mip_found_point(&res) || res.x.len() < ns {
+            // HiGHS's retry (`HighsPrimalHeuristics.cpp:633-655`, RINS `:944-965`): a
+            // sub-MIP that `solveSubMip` reports as failed (infeasible at its root,
+            // `:225-226`) sends the dive back to half its depth with half the fixing rate.
+            // HiGHS also stops when the heuristic LP budget is spent (`:636-643`); ours is
+            // bounded by the dive deadline and each sub-MIP's budget instead.
+            if !(dive_backtrack_enabled() && rens_retry_wanted(&res)) {
+                return None;
             }
-            Some((sx, sobj + obj_const))
+            let target_depth = (st.stack.len() + 1) / 2;
+            if target_depth <= 1 || std::time::Instant::now() >= dive_deadline {
+                return None;
+            }
+            target = fixing * 0.5;
+            st.nback += 1;
+            if !dive_backtrack_until_depth(&prop, &mut l, &mut u, &mut st.stack, target_depth) {
+                return None;
+            }
+            crate::profile::incr(crate::profile::Ctr::SubMipRensRetries);
+            retried = true;
+            continue;
         }
-        None => {
-            crate::profile::incr(crate::profile::Ctr::SubMipRejected);
-            None
+        if inc.is_some_and(|(_, v)| res.obj >= v - 1e-9 * (1.0 + v.abs())) {
+            return None;
         }
+        return match validate_seed_incumbent(
+            &res.x[..ns],
+            ns,
+            is_int,
+            &orig.csc,
+            &orig.b,
+            &orig.c,
+            &orig.l,
+            &orig.u,
+            orig.m,
+            orig.n,
+        ) {
+            Some((sx, sobj)) => {
+                crate::profile::incr(crate::profile::Ctr::SubMipImproved);
+                let better = inc.is_none_or(|(_, v)| sobj + obj_const < v - 1e-9 * (1.0 + v.abs()));
+                if better {
+                    record_fixing_outcome(fixing, false, true);
+                }
+                Some((sx, sobj + obj_const))
+            }
+            None => {
+                crate::profile::incr(crate::profile::Ctr::SubMipRejected);
+                None
+            }
+        };
     }
+}
+
+/// Whether a RENS/RINS sub-MIP failed the way `solveSubMip` reports as failure, which
+/// is what sends HiGHS's heuristic into its retry: infeasible after at most one node
+/// (`HighsPrimalHeuristics.cpp:225-226`).
+fn rens_retry_wanted(res: &MilpResult) -> bool {
+    // Our MILP presolve's infeasible verdict is always re-decided on the original
+    // (`solve_presolved`), which can take several nodes where HiGHS's presolved search
+    // took none; the count HiGHS reads is the presolved search's.
+    res.status == MilpStatus::Infeasible
+        && (res.nodes <= 1 || res.presolved_infeasible_nodes.is_some_and(|k| k <= 1))
 }
 
 thread_local! {
@@ -5189,6 +5289,8 @@ pub fn solve_milp_node_hooked(
         MILP_DEPTH.with(|d| d.get()) == 0 && std::env::var_os("DISCOPT_MILP_SEED_POINT").is_some();
     // #2354: a verified repair of a reduced-search point the original rows rejected.
     let mut repair_seed: Option<Vec<f64>> = None;
+    // The reduced search's node count when its infeasible verdict is re-decided below.
+    let mut reduced_infeasible: Option<usize> = None;
     if milp_presolve_enabled()
         && opts.presolve
         && opts.initial_incumbent.is_none()
@@ -5211,6 +5313,7 @@ pub fn solve_milp_node_hooked(
             opts,
             t0,
             &mut repair_seed,
+            &mut reduced_infeasible,
         ) {
             crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
             if unscalable {
@@ -5241,6 +5344,7 @@ pub fn solve_milp_node_hooked(
     let mut res = solve_milp_node_search_sym(
         prep.csc, m, n, c, l, u, b, obj_const, opts, hook, lazy, node,
     );
+    res.presolved_infeasible_nodes = reduced_infeasible;
     if res.status == MilpStatus::Unbounded && !opts.integer_cols.is_empty() {
         settle_unbounded(&mut res, csc_orig, m, n, l, u, b, opts, lazy, node, t0);
     }
@@ -5619,6 +5723,7 @@ fn solve_presolved(
     opts: &MilpOptions,
     t0: std::time::Instant,
     seed: &mut Option<Vec<f64>>,
+    reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
     use crate::bnb::milp_presolve::{presolve_until, RowForm};
     assert_implied_subset(opts);
@@ -5729,6 +5834,7 @@ fn solve_presolved(
     }
     if p.infeasible {
         // Never trusted as a certificate: the original is solved instead.
+        *reduced_infeasible = Some(0);
         return None;
     }
     let implied = p.stats.implied_int_primal + p.stats.implied_int_dual;
@@ -5919,6 +6025,9 @@ fn solve_presolved(
             );
         }
         crate::profile::incr(crate::profile::Ctr::MilpPresolveVerifyFallback);
+        if res2.status == MilpStatus::Infeasible {
+            *reduced_infeasible = Some(res2.nodes);
+        }
         return None;
     }
     // An incumbent is carried by `obj` (finite), not by the status: a search stopped
@@ -6735,6 +6844,7 @@ fn solve_milp_node_search(
             lazy_requeues: 0,
             node_calls: 0,
             node_cuts_added: 0,
+            presolved_infeasible_nodes: None,
             root_cut_rows: 0,
             strong_probe_lps: 0,
             bound_hook_calls: 0,
@@ -10307,6 +10417,7 @@ fn solve_milp_node_search(
         lazy_requeues: lazy_requeue_events,
         node_calls,
         node_cuts_added,
+        presolved_infeasible_nodes: None,
         root_cut_rows,
         strong_probe_lps,
         bound_hook_calls,
@@ -10435,6 +10546,7 @@ fn highs_search_result(
         lazy_requeues: 0,
         node_calls: 0,
         node_cuts_added: 0,
+        presolved_infeasible_nodes: None,
         root_cut_rows,
         strong_probe_lps: 0,
         bound_hook_calls: o.bound_hook_calls,
@@ -14087,6 +14199,7 @@ mod tests {
             lazy_requeues: 0,
             node_calls: 0,
             node_cuts_added: 0,
+            presolved_infeasible_nodes: None,
             root_cut_rows: 0,
             strong_probe_lps: 0,
             bound_hook_calls: 0,
@@ -16791,8 +16904,9 @@ mod tests {
                 presolve_infeasible += 1;
             }
             let t0 = std::time::Instant::now();
-            let Some(pre) = solve_presolved(&csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None)
-            else {
+            let Some(pre) = solve_presolved(
+                &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
+            ) else {
                 fallbacks += 1;
                 continue;
             };
@@ -17263,6 +17377,48 @@ mod tests {
         // Optimum: weights summing to 20 with the largest value: 3+7+10 / 4+6+10 /
         // 5+7+8 / ... all give value 20 + 0.5 * count; 3+4+5+8 = 20 has four items.
         assert!((kept.obj - (-22.0)).abs() <= 1e-9, "{}", kept.obj);
+    }
+
+    /// #2451: the RENS/RINS retry backtracks as `HighsSearch::backtrackUntilDepth`
+    /// does. With `k` decisions the dive is at depth `k + 1`; the retry targets depth
+    /// `(k + 1) / 2`, undoes every decision below the node at `target - 1` without trying
+    /// their other sides, and takes the other side of that node's own decision. A node
+    /// whose other side was already taken is popped past.
+    #[test]
+    fn dive_backtrack_until_depth_matches_highs_depth_arithmetic_2451() {
+        let prop: &DiveProp<'_> = &|l: &[f64], u: &[f64]| Some((l.to_vec(), u.to_vec()));
+        let (mut l, mut u) = (vec![0.0; 4], vec![10.0; 4]);
+        let mut stack = Vec::new();
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 0, true, 3.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 1, false, 5.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 2, true, 7.0, false
+        ));
+        assert!(dive_decide(
+            prop, &mut l, &mut u, &mut stack, 3, false, 2.0, false
+        ));
+        let target = (stack.len() + 1) / 2;
+        assert_eq!(target, 2);
+        assert!(dive_backtrack_until_depth(
+            prop, &mut l, &mut u, &mut stack, target
+        ));
+        // Decisions 2..4 undone; decision 1 (`x0 >= 3`) flipped to `x0 <= 2`.
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].flipped && stack[0].j == 0 && !stack[0].lower);
+        assert_eq!(
+            (l.clone(), u.clone()),
+            (vec![0.0; 4], vec![2.0, 10.0, 10.0, 10.0])
+        );
+        // Its other side taken, the only node left is closed: nothing to retry.
+        assert!(!dive_backtrack_until_depth(
+            prop, &mut l, &mut u, &mut stack, 1
+        ));
+        assert!(stack.is_empty());
+        assert_eq!((l, u), (vec![0.0; 4], vec![10.0; 4]));
     }
 
     /// A heuristic sub-solve never inherits the parent's deadline policies: with

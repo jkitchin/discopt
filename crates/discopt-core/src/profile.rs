@@ -519,6 +519,7 @@ counters!(
     SubMipConsidered,
     SubMipPropInfeas,
     SubMipRensRun,
+    SubMipRensRetries,
     // Backtracks taken by the RENS/RINS dive (`DISCOPT_MILP_DIVE_BACKTRACK`).
     SubMipDiveBacktracks,
     SubMipRinsRun,
