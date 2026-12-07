@@ -4231,7 +4231,16 @@ fn fix_and_complete(
 /// certificate (5,029 -> 7,579 nodes) and 22433 3.5 -> 6.2 s on identical nodes; both
 /// flags OFF certify 110/114 against 96/114 with both ON, node counts identical to the
 /// pre-merge head. Follow-up: #2454 (root-cause the interaction, then re-graduate).
-/// `=1` opts in; garbage is refused.
+///
+/// Default ON again since #2454 (2026-12-07), on #2448's stack with
+/// `DISCOPT_SUBMIP_TRUST_INFEASIBLE` (a sub-MIP takes presolve's infeasible verdict
+/// instead of re-deciding it on the original: the second solve per RENS/RINS retry was
+/// the cost). MIPLIB-38 attribution (Rust engine, 3 rounds, 20 s, the 9 instances the
+/// two dive flags moved): this flag alone ON vs OFF, certified 18 vs 19 of 27 (neos-911970
+/// 0/3 vs 1/3 at the 20 s limit), summed median wall 118.4 vs 116.6 s, node counts
+/// identical on 6 of 9; amur 4,563 vs 4,596 nodes. The amur and 22433 losses measured
+/// at `b340a21` are gone. `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` stays OFF (its doc).
+/// `=0` restores the legacy batch dive; garbage is refused.
 fn dive_backtrack_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_BACKTRACK.with(|f| f.get()) {
@@ -4239,7 +4248,7 @@ fn dive_backtrack_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_MILP_DIVE_BACKTRACK") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_DIVE_BACKTRACK", &v),
     })
 }

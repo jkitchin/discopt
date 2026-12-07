@@ -121,7 +121,16 @@ _BUDGET = 6
 # Re-measured when #2448 set `DISCOPT_MILP_DIVE_BACKTRACK` back to default OFF (#2454):
 # the control (legacy dive, pump off) rejects budgets 4, 5 and 7 again, as main measured
 # for the legacy dive (row 6 violated by 1.95e-6 at 4 and 5, row 5 by 1.09e-6 at 7).
-_CONTROL_BUDGETS = (5, 7)
+#
+# Re-measured when #2454 graduated `DISCOPT_MILP_DIVE_BACKTRACK` again (2026-12-07, on
+# #2448's stack with `DISCOPT_SUBMIP_TRUST_INFEASIBLE`): the control (pump off) rejects
+# budgets 6, 12 and 13 of 1-13 (row 5 violated by 3.44e-6 at 6, 2.18e-6 at 12 and 13).
+# Budget 6 is the refusal case, not a repair: bound snapping leaves that point's row 5
+# off by 3.44e-6, so the in-loop screen refuses it and the gated solve keeps the
+# verified 0.028601467 where the pass-through stub returns the rejected 0.028504987
+# (deterministic in either solve order). 12 and 13 repair the point with objective,
+# bound and status unchanged; they are the control.
+_CONTROL_BUDGETS = (12, 13)
 _TL = 300.0  # deliberately non-binding; see above
 
 
