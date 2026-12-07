@@ -22013,6 +22013,11 @@ def solve_model(
             # sweep's LPs; this one reaches INSIDE the per-round envelope build,
             # the phase's only uninterruptible op.
             build_deadline=_root_setup_build_deadline(),
+            # #2462: ``build_deadline`` truncates only the constraint rows; the
+            # objective walk ran past ``time_limit`` on a 20,000-term objective.
+            # Past this one (a fallback reserve later) the round's build is
+            # discarded and OBBT keeps the tightening already proven.
+            abort_deadline=_setup_abort_deadline(),
             prefer_pounce=nlp_solver == "pounce",
             min_improvement=_obbt_min_impr,
         )

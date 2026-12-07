@@ -2111,6 +2111,7 @@ def obbt_tighten_root(
     rounds: int = 3,
     deadline: Optional[float] = None,
     build_deadline: Optional[float] = None,
+    abort_deadline: Optional[float] = None,
     time_limit_per_lp: float = 0.2,
     min_width: float = 1e-6,
     eps: float = 1e-7,
@@ -2294,6 +2295,7 @@ def obbt_tighten_root(
     # sound) box whenever it cannot proceed; each LP, the DBBT pass and the envelope builds decline
     # on their own terms, so an exception reaching here is a defect and propagates rather than
     # reading as "OBBT tightened nothing".
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
     from discopt._relax.mccormick_lp import (
         MccormickLPRelaxer,
         build_milp_relaxation,
@@ -2393,7 +2395,14 @@ def obbt_tighten_root(
                     relaxer._disc,
                     bound_override=(lb, ub),
                     build_deadline=build_deadline,
+                    abort_deadline=abort_deadline,
                 )
+        except RelaxationBuildAborted:
+            # #2462: the round's build outlived ``abort_deadline`` (the objective
+            # walk, which ``build_deadline`` cannot truncate). A planned stop, not a
+            # crashed builder: end OBBT with the tightening already proven.
+            logger.debug("root OBBT: relaxation build passed its abort deadline; stopping")
+            break
         except Exception as exc:  # noqa: BLE001 - keeps the tightening found so far
             # #1520: kept as a sound fallback, aligned with the node relaxer's cold
             # build (``MccormickLPRelaxer._solve_at_node_impl`` reports the same

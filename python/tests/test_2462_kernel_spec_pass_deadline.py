@@ -319,3 +319,162 @@ def test_solve_returns_near_its_time_limit(name):
     wall = time.perf_counter() - t0
     assert res.status in ("time_limit", "feasible", "optimal"), res.status
     assert wall < 30 + 30, wall
+
+
+# --------------------------------------------------------------------------- #
+# Found while fixing #2462: a Python-built 20,000-term ``+`` chain overran
+# ``time_limit=30`` by 15+ s in canonicalization (every prefix sum was built and
+# interned, O(n^2)), then by 4-8 s in root OBBT's relaxation build (no abort
+# deadline on the objective walk).
+# --------------------------------------------------------------------------- #
+
+
+def _nested_chain_reference(canon, expr):
+    """The pre-#2462 chain walk: one interned ``_sum`` per prefix of the chain."""
+    from discopt.modeling.core import BinaryOp
+
+    spine = [expr]
+    cur = expr.left
+    while isinstance(cur, BinaryOp) and cur.op in ("+", "-"):
+        spine.append(cur)
+        cur = cur.left
+    node = canon.canon(cur)
+    for e in reversed(spine):
+        sign = 1.0 if e.op == "+" else -1.0
+        node = canon._sum([(1.0, node), (sign, canon.canon(e.right))], 0.0)
+    return node
+
+
+def _random_chain(seed: int):
+    import random
+
+    rng = random.Random(seed)
+    m = dm.Model(f"chain{seed}")
+    x = [m.continuous(f"x{i}", lb=-2, ub=3) for i in range(4)]
+    atoms = [x[0], x[1], x[2], x[3], x[0] * x[1], x[2] ** 2, dm.exp(x[3])]
+    coefs = [0.1, 0.2, 0.3, -0.7, 1e-17, 1e16, 3.0, 1.0]
+
+    def term():
+        r = rng.random()
+        if r < 0.15:
+            return rng.choice([0.1, -0.3, 2.5])  # a constant operand
+        t = rng.choice(atoms)
+        if r < 0.5:
+            t = rng.choice(coefs) * t
+        if r > 0.9:
+            t = t + rng.choice(atoms)  # an operand that is itself a sum
+        return t
+
+    e = x[0] * 1.0 + term()
+    for _ in range(rng.randint(1, 60)):
+        t = term()
+        e = e + t if rng.random() < 0.6 else e - t
+    # exact cancellations: a term that is added and later subtracted
+    e = e + 0.1 * x[2] - 0.1 * x[2] + x[1] - x[1]
+    return m, e
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_additive_chain_equals_the_nested_build(seed):
+    """Bound-neutral: the one-accumulator walk yields the same interned sum, to the
+    float bit (``repr`` of the key distinguishes -0.0 and every coefficient), as
+    building, interning and flattening the sum of every prefix."""
+    from discopt._relax.canonical_expr import _Canonicalizer
+
+    m, e = _random_chain(seed)
+    got = _Canonicalizer(m).canon(e)
+    want = _nested_chain_reference(_Canonicalizer(m), e)
+    assert repr(got.key) == repr(want.key)
+    assert got.kind == want.kind
+
+
+def test_additive_chain_interns_no_prefix_sums():
+    """Deterministic work count: an ``n``-term chain interns one sum, not ``n``
+    (each prefix sum cost its length, so the walk was O(n^2))."""
+    from discopt._relax.canonical_expr import canonicalize
+
+    n = 2000
+    m = dm.Model("chain")
+    x = [m.continuous(f"x{i}", lb=-1, ub=1) for i in range(n)]
+    e = x[0]
+    for i in range(1, n):
+        e = e + (i % 7 + 1) * x[i]
+    m.minimize(e)
+    dag = canonicalize(m)
+    # a scaled term ``c * x_i`` is itself a one-child sum; a prefix has 2 or more
+    sums = [n_ for n_ in dag._intern.values() if n_.kind == "sum" and len(n_.children) > 1]
+    assert len(sums) == 1 and len(sums[0].children) == n
+
+
+def test_root_obbt_stops_quietly_past_its_abort_deadline(caplog):
+    """An expired ``abort_deadline`` ends root OBBT before any tightening, with the
+    box unchanged and no builder-failure warning (it is a planned stop)."""
+    import logging
+
+    from discopt._relax.obbt import obbt_tighten_root
+
+    m = dm.Model("obbt")
+    x = m.continuous("x", lb=-3, ub=3)
+    y = m.continuous("y", lb=-3, ub=3)
+    m.minimize(x * y)
+    m.subject_to(x * y >= 1)
+    m.subject_to(x + y <= 1)
+    lb, ub = np.array([-3.0, -3.0]), np.array([3.0, 3.0])
+    live = obbt_tighten_root(m, lb.copy(), ub.copy(), rounds=1)
+    assert live.n_tightened > 0  # the pass does tighten this box when it may build
+    with caplog.at_level(logging.WARNING):
+        res = obbt_tighten_root(
+            m, lb.copy(), ub.copy(), rounds=1, abort_deadline=time.perf_counter() - 1.0
+        )
+    assert res.n_tightened == 0 and not res.infeasible
+    assert np.array_equal(res.lb, lb) and np.array_equal(res.ub, ub)
+    assert not [r for r in caplog.records if "OBBT" in r.getMessage()]
+
+
+def _autocorr_chain_model(n: int, k_max: int):
+    """MINLPLib autocorr_bern{n}-{k_max} written in Python: Bernasconi's energy over
+    spins ``2x - 1``, expanded into multilinear binary monomials and summed term by
+    term (a left-folded ``+`` chain, 20,000+ terms at 55-28)."""
+    import collections as _c
+    import itertools as _it
+
+    poly: _c.Counter = _c.Counter()
+    for k in range(1, k_max):
+        for i in range(n - k):
+            for j in range(n - k):
+                idx = (i, i + k, j, j + k)
+                for pick in _it.product((0, 1), repeat=4):
+                    coef, cols = 1, set()
+                    for take, a in zip(pick, idx):
+                        if take:
+                            coef *= 2
+                            cols.add(a)
+                        else:
+                            coef *= -1
+                    poly[frozenset(cols)] += coef
+    m = dm.Model(f"autocorr_{n}_{k_max}")
+    x = [m.binary(f"x{i}") for i in range(n)]
+    obj = 0
+    for cols, coef in sorted(poly.items(), key=lambda t: sorted(t[0])):
+        if coef:
+            term = coef
+            for a in sorted(cols):
+                term = term * x[a]
+            obj = obj + term
+    t = m.continuous("t", lb=-1e7, ub=1e7)
+    m.subject_to(obj - t <= 0)
+    m.minimize(t)
+    return m
+
+
+@pytest.mark.slow
+def test_python_built_long_chain_returns_near_its_time_limit():
+    """Before: still canonicalizing at 45 s with ``time_limit=30`` (no return in
+    200 s); after the chain fix alone, 34-38 s (root OBBT's objective walk). Now
+    ~30 s. Backstop sized well above ``T``."""
+    m = _autocorr_chain_model(55, 28)
+    t0 = time.perf_counter()
+    res = m.solve(time_limit=30)
+    wall = time.perf_counter() - t0
+    assert res.status in ("time_limit", "feasible", "optimal"), res.status
+    assert wall < 30 + 15, wall
