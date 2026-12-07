@@ -18543,6 +18543,172 @@ size of the tree over the zero region, and the reference solver closes less of i
 in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
 condition) but is model knowledge, not a solver change.
 
+### 132.1 #2430 re-measured on main; node OBBT falsified (2026-12-07)
+
+**The issue's reproduction, one solve at a time.** `from_nl("orth_d3m6.nl").solve(time_limit=60)`
+on `84e0db3` (main after #2446), Linux, 4 cores, load average below 1.1, release build, four
+sequential reps. A spy on `solve_spatial_tree_py` timed the calls: the root probe at 2.0 s, the
+seed phase to 14.5-14.7 s, then the MAIN tree to 60.1 s.
+
+| rep | tree nodes | bound |
+|---|---|---|
+| 1 | 4,290 | 0.0101 |
+| 2 | 4,285 | 0.0100 |
+| 3 | 4,305 | 0.0103 |
+| 4 | 4,141 | 0.0071 |
+
+All four hold the 0.70711 incumbent. The bound now leaves 0 within the issue's 60 s. The
+closing measurement above had 0 in all three reps at 60 s, with 2,531-2,808 nodes. That run had
+two solves side by side on the 4 cores; these runs had one, and the tree got about 4,200
+nodes. E2 puts the first positive bound between 3,000 and 4,000 nodes, which is consistent
+with the difference. The commits between `e29a91f1` and `84e0db3` were not bisected, so how
+much of the change is contention and how much is code was not measured.
+
+**Node OBBT, falsified at its entry experiment.** Section 126 found that root OBBT emptied 52
+of 100 random sign-orthant boxes, which suggested OBBT inside the tree could shrink the zero
+region. The MAIN kernel call of a 30 s default solve was captured (165 columns, 151 OBBT
+candidates, initial incumbent 0.70711) and replayed to fixed node budgets with `run_obbt`
+OFF and ON:
+
+| nodes | OBBT | bound | wall | LP solves |
+|---|---|---|---|---|
+| 50 | off | -1e-12 | 0.3 s | 67 |
+| 50 | on | -1e-12 | 73.1 s | 10,033 |
+| 1,000 | off | -1e-12 | 9.0 s | 1,318 |
+| 1,000 | on | not finished in about 29 min | | |
+
+OBBT at every node costs about 240x the wall per node (about 200 LPs a node against 1.3) and gives
+no bound at 50 nodes. To break even it would have to reach a positive bound in about 1/240 of
+E2's 3,000-4,000 nodes, so in under 20 nodes, and at 50 it has not. No selective variant was
+built.
+
+**Not measured, the next lever if a shorter limit matters:** the seed phase runs its full
+12 s budget (`_NATIVE_SEED_HEURISTIC_S`) although the MAIN call already starts at the
+0.70711 incumbent. The root probe's stop rule ends the seed only at the root bound, which here
+is 0. A stagnation stop would give the tree about a quarter more time. That is
+bound-changing in the section 5 sense and would need its own panel. *(Measured in 132.2: the
+"quarter" was an overestimate. The multistart is 8.2 s of the 12 s, and a stop that keeps the
+seed's value saves 1-4 s of it on orth_d3m6.)*
+
+### 132.2 The seed multistart's stall stop, graduated (2026-12-07)
+
+**Where orth_d3m6's 12 s seed goes** (every seed NLP solve timed by wrapping the NLP backend,
+60 s solve): the opening relaxation solve from the box midpoint 2.5-6.5 s (ERROR at its 4 s
+cap), one sub-NLP 6.5-8.2 s (0.8108), then `continuous_multistart` 8.2-14.5 s. The multistart
+reached 0.7071068 1.7 s in and ran its remaining starts for gains below 1e-7 relative.
+
+**Entry experiment** (`seed_scan.py` and `simulate_stall*.py`, scratch scripts, not committed):
+each instance solved once and stopped when the MAIN tree call begins, with every seed NLP
+logged. The multistart's starts come in a fixed order, so a stall rule is a prefix cut of the
+logged sequence and its effect on the multistart's best value can be replayed exactly (its
+feasibility filter is not replayed, so a "lost" value is an upper bound on the loss).
+Population chosen by property: the 295 MINLPLib instances with no integer variables, not
+convex, at most 60 variables and 100 constraints. 232 reach the kernel through the multistart;
+30 spend at least 5 s in the seed (pooling_adhya*, kall_circles*, kall_diffcircles_*,
+wastewater*, waterund*, st_m2, st_rv9, himmel16, ex5_3_2, orth_d3m6, orth_d4m6_pl, ...).
+
+- A count rule (stop after K starts with no improvement) is wrong for this class. On
+  ex14_1_7 the starts take about 0.03 s, the value 0.135 repeats for 25 starts and the optimum
+  0 comes at start 26; every K that saves time loses it. K <= 4 also loses orth_d3m6's optimum.
+- A time rule, "no new start after `t_imp + max(floor, t_imp - t_enter)`" with `t_imp` the
+  last improvement above 1e-6 relative: floor 1 s cuts 253 s of seed time over the 232 and
+  worsens the multistart value on 10; floor 2 s cuts 183 s and worsens 3 (kall_circles_c8a
+  2.727 vs 2.541, kall_diffcircles_9 19.67 vs 18.27, pooling_adhya1stp -549.803 vs -549.826);
+  floor 3 s cuts 137 s and worsens 2. Floor 2 s was built.
+
+**Shipped: `DISCOPT_KERNEL_SEED_STALL`** (`continuous_multistart(stall_floor_s=...)`, armed
+from `_native_kernel_seed_candidates` with a 2 s floor, never under `deterministic`; counter
+`KERNEL_SEED_STALL_STATS`). Tests `test_2430_kernel_seed_stall.py` drive the multistart with a
+scripted backend on a fake clock: the stop after the floor, a late improvement that extends
+the wait, a sub-tolerance gain that keeps the point but not the clock, and the seed's arming
+with and without the flag and under `deterministic` (6 of 7 fail before the change).
+
+**Panel** (`flag_onoff_corpus_panel.py --time-limit 30 --jobs 2`, the in-repo corpus plus the
+30 scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances, load 2-3.7):
+0 problems, 0 errors, 192 incumbent feasibility checks; certified 79 -> 80 (+wastewater15m1),
+none lost. Over the 79 certified in both arms, wall 387.8 -> 252.3 s, SGM 2.19 -> 1.72 s; the
+19 rows whose wall moved by more than 2 s are all faster ON (pooling_adhya1stp 15.9 -> 5.0 s,
+himmel16 10.7 -> 4.0 s) and none slower. **Three more reps** on the 12 rows that changed
+(72 checks, 0 problems): wastewater15m1 certified ON in 3 of 3 (24.7-25.7 s), OFF in 0 of 3;
+waterund01 bound 86.268-86.273 OFF vs 86.297-86.300 ON and waterund18 234.66-234.75 vs
+235.30-235.35, every rep; the pooling rows and wastewater05m1 reach the same certificate in
+about half the wall, the same in every rep; orth_d3m6_pl, orth_d4m6_pl and tspn12 overlap
+across arms (tspn12 has integers and never reaches the multistart). **Graduated default ON**
+(measurably helpful, cert-clean); `=0` restores the full seed window.
+
+**On orth_d3m6 itself the gain is small.** 60 s, arms interleaved, one solve at a time:
+
+| rep | OFF: tree start / nodes / bound | ON: tree start / nodes / bound |
+|---|---|---|
+| 1 | 14.9 s / 4,045 / 0.0057 | 12.2 s / 4,169 / 0.0077 |
+| 2 | 14.9 s / 4,045 / 0.0057 | 14.1 s / 3,979 / 0.0052 |
+| 3 | 15.0 s / 3,866 / 0.0035 | 13.3 s / 4,161 / 0.0075 |
+
+The bounds overlap. Every run is positive, but OFF here is 0.0035-0.0057 against
+0.0071-0.0103 in 132.1's runs with the same code, so the 60 s margin moves with the machine.
+The other 4 s of orth_d3m6's seed is the opening relaxation solve that errors at its cap;
+that is not addressed here.
+
+### 132.3 The remaining levers, falsified; #2430 closes on tree size (2026-12-07)
+
+Measured on `1d28784` (Linux, 4 cores, release build). Scripts are scratch, not committed.
+**Baseline:** 60 s solve, 3 sequential reps: bound 0.006664 / 0.006664 / 0.006659 on
+4,100 / 4,100 / 4,095 tree nodes, tree start 13.4-14.4 s, incumbent 0.70711 in every rep.
+Fixed-node replay of the captured MAIN call (165 columns, 139 rows, kwargs as the solve
+passes them): 2,000 nodes -> 0, 4,000 -> 0.005446, 8,000 -> 0.060582. 98% of the tree's wall
+is in the node LP (`node_lp_s` 20.8 of 21.2 s for 2,000 nodes; 110 pivots per LP).
+
+**Where the gap is.** Of 3,925 children classified by the node observer to 4,000 nodes,
+1,804 have bound <= 1e-9 and 3,687 splits fall on the eight y/z components that straddle 0.
+The bound grows about 0.08 per doubling of nodes (0.061 at 8,000; 0.276 at 52,629 in 132), so
+0.7 needs on the order of 10^6 nodes against 4,100 in 60 s.
+
+- **Not the determinant rows.** The exact vertex hull of all 20 determinants over the node
+  box (extended formulation, up to 512 vertices each; self-test pins a vertex and asserts
+  `t = max |det|`, 3 of 3) added to 194 sampled node LPs of that tree: **0 of 91 plateau
+  nodes move, 6 of 103 positive nodes gain, mean 0.0902 -> 0.0902**. That is the upper bound
+  of any multilinear envelope of those rows. The zero region is held by the frame rows
+  (`w_k x y`, `w_k x^2`) over sign-straddling boxes, as 126 found from the box side.
+- **No continuous symmetry left.** Rows e1-e4 pin `u_1 = e_1` and the z component of `u_2`
+  to 0, which fixes the rotation about `e_1`. What remains are the reflections
+  `DISCOPT_KERNEL_SIGN_SYMMETRY` breaks and the permutations the ordering rows e6-e9 break.
+
+**Levers falsified** (replay bounds at 4,000 / 8,000 nodes against 0.0054 / 0.0606; Rust
+variants built in a scratch clone that reproduces 0.00544555 with every switch unset):
+
+| lever | measurement | verdict |
+|---|---|---|
+| Drop or shorten the seed's opening relaxation NLP (3.5 s, ERROR at cap) | >= 1 s on 2 of 243 continuous instances reaching the kernel (orth_d3m6, pooling_rt2stp 1.4 s); 12.2 s over all 243 | the class is one instance; rejected |
+| RLT `w_k (x^2+y^2+z^2) = w_k` (10 rows) | 0 / 0.0522 | falsified |
+| Multilinear envelope of the determinant rows | hull probe above | falsified at its upper bound |
+| Spatial pseudocost weight 0 | orth_d3m6 0.0354 / 0.1057; class panel (95 instances): 8 certificates lost, 3 gained, 14 wins / 35 losses; nous1 loses its certificate | harmful on the class; rejected |
+| Pseudocost weight scaled by the share of positive gains | 0.0370 / 0.0997; class: 4 gained / 3 lost, 11 wins / 16 losses, nodes where both certify 131,074 -> 150,540 | neutral to harmful; rejected |
+| SCIP reliability gate (>= 2, >= 8 observations) | 0.0165 / 0.0740, 0.0081 / 0.0496 | inside the baseline's band |
+| Aux operand's violation to its original columns | 0 / 0.0363 | falsified |
+| midpull 0.25 / 0.5 / 1.0 | 0 / 0.030; 0.0058 / 0.068; 0 / 0.0725 (1.0 costs 3x LP time) | falsified |
+| Split a sign-straddling column at exactly 0 | 0.0302 / 0.1095 (half the nodes), but 155 vs 110 pivots per LP and 104 vs 75 us per pivot; 46 s tree replay, interleaved, 2 reps: baseline 0.0109 / 0.0111, zero split 0 / 0; class: no certificate change, 5 wins / 3 losses | loses at equal time; not built |
+| The same snap to `0.001 * width` | pivots back to 111, bound 0.0001 / 0.0603 | the gain needs the sign-definite child |
+| Dual-proof propagation off | bit-identical | no effect here |
+| Convex cut rounds off | 0 / 0.0489, 2x wall | the cuts help |
+| `propagation_rounds` 60; `scale_free_branching` | 0.0024 / 0.0621; 0.0077 / 0.0655 | inside the band |
+
+The class panel: every instance of the 295 continuous MINLPLib files and the in-repo corpus
+whose solve reaches the MAIN call and does not certify within 300 replay nodes (95), plus 18
+MINLPLib instances with integers, each arm replayed to 20,000 nodes with a 12 s backstop.
+1,696 cross-arm certificate checks at relative 1e-4: 0 problems. It ran 3 processes wide for
+part of the time, so the 24 rows ending on the backstop are load-affected; the 71 ending on
+the node budget or a certificate are deterministic. It is a kill panel, not a section 5 panel.
+
+**Conclusion.** The #2430 defect, a bound stuck at 0 at 60 s, is fixed (positive in every run
+since 132.1), and at 600 s discopt holds 0.276 against SCIP 10's 0.170. The remaining gap is
+tree size, and no general lever measured here or in 126-132.2 is worth more than 1.5-4x nodes
+on it. The one lever with a predictable effect is throughput: the node work is 98% of the
+wall and two replays side by side lose 4% each, so parallel node waves (rayon over a frontier
+batch, commit serial in pop order, as the MILP driver does) would give about 2.8x nodes, about
+0.09 at 60 s. That is a kernel-wide change justified by the class, not by this instance, and
+is tracked separately; so is the zero split's 1.9x node-LP cost, which is worth building only
+if that cost turns out to be in the LP assembly or warm start rather than in the child LPs.
+
 ## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
 Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of

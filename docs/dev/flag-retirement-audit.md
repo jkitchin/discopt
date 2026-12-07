@@ -1463,6 +1463,12 @@ later scan does not mistake them for unclassified gates.
 |---|---|---|---|
 | `DISCOPT_HEUR_UNDERCOVER` / `heuristics={"undercover": ...}` (`solver_tuning.heur_undercover`; read in `solver._native_kernel_seed_candidates`) | Undercover (Berthold and Gleixner 2014), written from the paper in `_relax/undercover.py`. A covering MIP and the exact sub-MIP run on the Rust MILP engine, with fix-and-propagate on the Rust FBBT and a post-NLP. It runs on the native kernel's relaxation point; its points are seed candidates, verified like every other seed. It offers points only and touches no bound, cut or node. | §5 panel, recorded in `minlp-primal-heuristics-plan.md` "Item 2". 122 instances, ON vs OFF, 30 s: cert-clean over 240 runs (2 instances timed out in both arms). Certified 60 vs 59 (tspn10 gained, none lost). qapw incumbent gained, none lost. Adopted on 25 instances. Wall neutral (+0.04 s mean, sd 4.25). SCIP `checkSol`: 0 disagreements on 60 standalone points. | **GRADUATED 2026-12-06 (default ON)**, added and graduated in the same PR; `off` / `=0` opts out. Helpful, and a SCIP default-on component. |
 
+### Rows added 2026-12-07 (#2430 seed stall stop)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_KERNEL_SEED_STALL` (`solver._kernel_seed_stall_enabled`; read in `solver._native_kernel_seed_candidates`, applied in `primal_heuristics.continuous_multistart`'s `stall_floor_s`) | Ends the native seed's continuous multistart once the best verified value has gone `max(2 s, time taken to reach it)` without a relative improvement above 1e-6. Off under `deterministic`. Primal only: it changes which seed the tree starts from, never a bound. | §5 panel, 105 instances (in-repo corpus plus the 30 scanned continuous MINLPLib instances with a seed of at least 5 s and orth_d3m6_pl), 30 s: cert-clean, 192 feasibility checks; certified 79 -> 80, none lost; wall over the 79 certified in both arms 387.8 -> 252.3 s. Three more reps on the 12 changed rows, cert-clean: wastewater15m1 certified ON 3/3, OFF 0/3. `performance-plan.md` §132.2. | **Graduated** default ON 2026-12-07 (measurably helpful, cert-clean); `=0` restores the full seed window. |
+
 ### Rows added 2026-12-07 (#2441 item 3: nonconvex feasibility pump)
 
 | flag | what | evidence | state |
