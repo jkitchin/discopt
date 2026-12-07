@@ -65,6 +65,45 @@ pub(crate) fn farkas_exact_open_enabled() -> bool {
     })
 }
 
+thread_local! {
+    static NOT_NEEDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, this thread's LP solves skip the exact open-column check: the caller
+/// does not use an infeasible verdict as a proof (#2225).
+///
+/// **Why.** A primal heuristic's completion LP (`fix_and_complete`: randomized
+/// rounding and the RENS-style rounding) maps every non-`Optimal` status to "no point
+/// found", so a certificate it cannot use is pure cost. Measured on a MIPcc27
+/// `misc05inf` IIS probe (301 rows, 136 columns, 7 binaries): 18.2 s in Rust, 11.6 s
+/// of it in two randomized-rounding LPs, nearly all in this check (134 attempts, 112
+/// refused at about 125 ms each); HiGHS, which has no exact check, decides it in
+/// 0.04 s.
+///
+/// **Why it is sound.** The check can only turn a refused float ray into a proof of
+/// infeasibility; skipping it can never make an LP report `Optimal`, and a point the
+/// heuristic does find is re-validated against the original rows either way. Callers
+/// whose infeasible verdict prunes a node or certifies a sub-MIP must not enter it.
+pub(crate) struct ExactFarkasNotNeeded(());
+
+impl ExactFarkasNotNeeded {
+    pub(crate) fn enter() -> Self {
+        NOT_NEEDED.with(|c| c.set(c.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for ExactFarkasNotNeeded {
+    fn drop(&mut self) {
+        NOT_NEEDED.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// Whether the caller on this thread has said it needs no exact certificate.
+pub(crate) fn exact_farkas_not_needed() -> bool {
+    NOT_NEEDED.with(|c| c.get() > 0)
+}
+
 /// The parse table behind `DISCOPT_FARKAS_EXACT_OPEN`; garbage is refused.
 fn parse_farkas_exact_open(raw: &str) -> bool {
     match raw.trim() {
@@ -843,6 +882,34 @@ mod tests {
             &y, &c, n, m, &b, &l, &u
         ));
         assert!(farkas_exact_open(&y, &c, n, m, &b, &l, &u));
+    }
+
+    /// #2225: inside `ExactFarkasNotNeeded` the verifier skips only the exact rescue.
+    /// A ray only the exact check certifies is refused there and certified again once
+    /// the (nested) scopes have dropped.
+    #[test]
+    fn not_needed_scope_skips_only_the_exact_rescue_2225() {
+        use super::super::primal::farkas_ray_certifies_cols;
+        if !farkas_exact_open_enabled() {
+            return;
+        }
+        let (c, m, n, b, l, u) = probe();
+        let y = vec![0.333_333_333_333_333_3, 0.666_666_666_666_666_7];
+        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        {
+            let _a = ExactFarkasNotNeeded::enter();
+            let _b = ExactFarkasNotNeeded::enter();
+            assert!(exact_farkas_not_needed());
+            assert!(!farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        }
+        assert!(!exact_farkas_not_needed());
+        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        // The scope is per thread: another thread still certifies.
+        let _held = ExactFarkasNotNeeded::enter();
+        let (c2, b2, l2, u2, y2) = (c.clone(), b.clone(), l.clone(), u.clone(), y.clone());
+        let other =
+            std::thread::spawn(move || farkas_ray_certifies_cols(&y2, &c2, n, m, &b2, &l2, &u2));
+        assert!(other.join().unwrap());
     }
 
     #[test]

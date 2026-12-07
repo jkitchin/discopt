@@ -509,6 +509,8 @@ counters!(
     FarkasExactRounds,
     FarkasExactHeld,
     FarkasExactSeeded,
+    // #2225: exact checks skipped under `ExactFarkasNotNeeded` (a heuristic LP).
+    FarkasExactSkipped,
     FarkasExactFloatRefuted,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.

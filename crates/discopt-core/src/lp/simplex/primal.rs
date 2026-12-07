@@ -1655,8 +1655,15 @@ pub(super) fn farkas_ray_certifies_cols(
     // have an exactly-zero reduced cost on an open column cannot certify in floating
     // point at all; decide it over the rationals (`farkas_exact`). Sound either way:
     // the exact check is a proof or a refusal.
-    super::farkas_exact::farkas_exact_open_enabled()
-        && super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
+    // A caller that cannot use the proof (a heuristic's completion LP) skips it.
+    if !super::farkas_exact::farkas_exact_open_enabled() {
+        return false;
+    }
+    if super::farkas_exact::exact_farkas_not_needed() {
+        crate::profile::incr(crate::profile::Ctr::FarkasExactSkipped);
+        return false;
+    }
+    super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
 }
 
 /// Whether the phase-1 artificial drive-out is monotone in the artificial sum

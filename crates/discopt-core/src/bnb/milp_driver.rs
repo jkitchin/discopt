@@ -4143,6 +4143,8 @@ fn fix_and_complete(
     // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
     // weights it stores must not reach the solves after it (`DseCarryScope`).
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
+    // Its LP's infeasible verdict is only "no point": no exact certificate (#2225).
+    let _no_exact = crate::lp::simplex::farkas_exact::ExactFarkasNotNeeded::enter();
     let nnz = base.csc.raw().2.len().max(1);
     let stride = (ints.len() * nnz).div_ceil(RAND_ROUND_WORK).max(1);
     let (mut sl, mut su) = (base.l.clone(), base.u.clone());
