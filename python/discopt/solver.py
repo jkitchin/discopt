@@ -3042,6 +3042,21 @@ def _kernel_root_probe(
     return out
 
 
+def _seed_emit(origin, name, x):
+    """Yield one seed candidate with ``name`` on ``origin`` while the consumer holds it.
+
+    The consumer reads ``origin[-1]`` to record the offer in the heuristic ledger
+    (#2441). A source yielded without it is never recorded as offered, and a point it
+    supplies is reported as ``tree``: #2456 measured the LP pump's seed point on
+    ``supplychainr1_022020`` reported that way, which hid the gate that suppressed it.
+    """
+    if origin is not None:
+        origin.append(name)
+    yield np.asarray(x, dtype=np.float64)
+    if origin is not None:
+        origin.pop()
+
+
 def _native_kernel_seed_candidates(
     model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
 ):
@@ -3213,6 +3228,63 @@ def _native_kernel_seed_candidates(
                 if origin is not None:
                     origin.pop()
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 3 (``heuristics={"nonconvex_pump": ...}``, default ON since its
+        # §5 panel): the nonconvex feasibility pump of D'Ambrosio et al. (2010) from
+        # the relaxation point, alternating a MILP projection on the McCormick
+        # relaxation with an NLP projection on the model's rows. The ``@attributed``
+        # decorator on ``nonconvex_pump_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nonconvex_pump"):
+            from discopt._relax.nonconvex_pump import nonconvex_pump_candidates
+
+            _fp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _fp_nlp = _kernel_nlp_options(nlp_options, {}, _fp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _fp = nonconvex_pump_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_fp_budget,
+                    deadline=deadline,
+                    nlp_options=_fp_nlp,
+                )
+            else:
+                _fp = nonconvex_pump_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_fp_budget,
+                    deadline=deadline,
+                    nlp_options=_fp_nlp,
+                )
+            # Not counted in ``_seed_yielded``: the pump is an extra source, so it
+            # must not close the "nothing found yet" gates of the LP pump and the
+            # integer local search below. Counted, it did: on
+            # ``supplychainr1_022020`` its 4.25e6 point skipped the LP pump, whose
+            # point (3.66e6) was the OFF arm's incumbent, and the solve ended worse.
+            # Linear-shift repair and Undercover still count, as measured (#2456):
+            # over the in-repo corpus plus the #2431 set (123 instances, 30 s),
+            # linear-shift never closed either gate alone, and Undercover closed one
+            # on 7 (crossdock_15x7, nvs13, nvs21, sfacloc2_3_95, tspn08/10/12).
+            # Exempting it there, two interleaved runs per arm, changed no
+            # incumbent and no certification. The fallbacks ran and found nothing
+            # better, and nvs21's wall went from 0.6 to 1.1 s. The pump differs
+            # because supplychainr1 measured a loss. A quality gate ("is the best
+            # seed point good enough?") is what the consumer already applies: it
+            # closes this generator when a point attains the root bound.
+            for _pt in _fp:
+                if origin is not None:
+                    origin.append("nonconvex_pump")
+                yield np.asarray(_pt, dtype=np.float64)
+                if origin is not None:
+                    origin.pop()
+
     try:
         from discopt._relax.primal_heuristics import subnlp
 
@@ -3249,7 +3321,7 @@ def _native_kernel_seed_candidates(
                     cand = None
                 if cand is not None and cand[0] is not None:
                     _seed_yielded += 1
-                    yield np.asarray(cand[0], dtype=np.float64)
+                    yield from _seed_emit(origin, "subnlp", cand[0])
         elif time.perf_counter() < deadline:
             # Too many free integers to enumerate. The legacy fallback is a single
             # nearest-rounding sub-NLP — and on a disjunctive (GDP) model that is
@@ -3283,7 +3355,7 @@ def _native_kernel_seed_candidates(
                         deadline=_gdp_config_deadline(deadline, time.perf_counter()),
                     ):
                         _cf_n += 1
-                        yield np.asarray(_cf_x, dtype=np.float64)
+                        yield from _seed_emit(origin, "one_hot_config", _cf_x)
                 except Exception:
                     _warn_gdp_config_raised("native seed")
                 finally:
@@ -3304,7 +3376,7 @@ def _native_kernel_seed_candidates(
                     logger.debug("native seed subnlp raised: %s", exc)
                     cand = None
                 if cand is not None and cand[0] is not None:
-                    yield np.asarray(cand[0], dtype=np.float64)
+                    yield from _seed_emit(origin, "subnlp", cand[0])
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("native seed subnlp import/setup failed: %s", exc)
 
@@ -3349,7 +3421,7 @@ def _native_kernel_seed_candidates(
         )
         if _px is not None:
             _seed_yielded += 1
-            yield _px
+            yield from _seed_emit(origin, "lp_feasibility_pump", _px)
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
     # #1871: the enumeration repairs only the continuous variables around each
@@ -3378,7 +3450,7 @@ def _native_kernel_seed_candidates(
         )
         if ils is not None and ils[0] is not None:
             KERNEL_SEED_ILS_STATS["found"] += 1
-            yield np.asarray(ils[0], dtype=np.float64)
+            yield from _seed_emit(origin, "integer_local_search", ils[0])
 
     if not int_pos and time.perf_counter() < deadline:
         try:
@@ -3393,7 +3465,7 @@ def _native_kernel_seed_candidates(
                 stop_when=stop_when,
             )
             if cand is not None and cand[0] is not None:
-                yield np.asarray(cand[0], dtype=np.float64)
+                yield from _seed_emit(origin, "continuous_multistart", cand[0])
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("native seed multistart raised: %s", exc)
 
@@ -5292,7 +5364,7 @@ def _root_pump_skip_enabled() -> bool:
     ``docs/dev/flag-retirement-audit.md``.
 
     At the end of the root batch two pumps run back to back: the LP-vertex pump
-    (``feasibility_pump`` from the root relaxation point) and the NLP-relaxation
+    (``round_and_fix`` from the root relaxation point) and the NLP-relaxation
     pump (one root NLP multistart to seed a second pump). Both are primal only:
     they inject a point only when it strictly improves the incumbent. When an
     incumbent already exists, ON skips both, so the time goes to the root
@@ -25960,10 +26032,10 @@ def solve_model(
                     logger.info("Feasibility pump (root): runs, %s", _fp_why)
             if best_root_idx is not None and not _fp_skip and _root_heur_nlp_entry_ok(evaluator):
                 try:
-                    from discopt._relax.primal_heuristics import feasibility_pump
+                    from discopt._relax.primal_heuristics import round_and_fix
 
                     _t_fp = time.perf_counter()
-                    fp_sol = feasibility_pump(
+                    fp_sol = round_and_fix(
                         model,
                         result_sols[best_root_idx],
                         max_rounds=5,
@@ -25978,7 +26050,7 @@ def solve_model(
                             evaluator, fp_sol, cl_list, cu_list
                         )
                         if np.isfinite(fp_obj) and fp_obj < _SENTINEL_THRESHOLD and fp_feas:
-                            _inject_incumbent(fp_sol, fp_obj, source="feasibility_pump")
+                            _inject_incumbent(fp_sol, fp_obj, source="round_and_fix")
                             logger.info("Feasibility pump found incumbent: obj=%.6g", fp_obj)
                 except OpenMPRuntimeConflictError:
                     # #2205: an NLP backend that cannot load here refuses the solve; it is
@@ -26018,7 +26090,7 @@ def solve_model(
                     # ``UnboundLocalError`` from the cleanup path.
                     _t_relax = time.perf_counter()
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
+                        from discopt._relax.primal_heuristics import round_and_fix
 
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
@@ -26053,7 +26125,7 @@ def solve_model(
                             and _root_relax.status
                             in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
                         ):
-                            fp_sol2 = feasibility_pump(
+                            fp_sol2 = round_and_fix(
                                 model,
                                 np.asarray(_root_relax.x, dtype=float),
                                 max_rounds=5,
@@ -26071,7 +26143,7 @@ def solve_model(
                                     and fp_obj2 < _SENTINEL_THRESHOLD
                                     and fp_feas2
                                 ):
-                                    _inject_incumbent(fp_sol2, fp_obj2, source="feasibility_pump")
+                                    _inject_incumbent(fp_sol2, fp_obj2, source="round_and_fix")
                                     logger.info(
                                         "NLP-relaxation feasibility pump found incumbent: obj=%.6g",
                                         fp_obj2,
@@ -34109,9 +34181,9 @@ def _solve_nlp_bb(
                 # --- Feasibility pump (fallback when RENS does not apply) ---
                 if not _root_incumbent:
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
+                        from discopt._relax.primal_heuristics import round_and_fix
 
-                        fp_sol = feasibility_pump(
+                        fp_sol = round_and_fix(
                             model,
                             result_sols[best_root_idx],
                             max_rounds=5,

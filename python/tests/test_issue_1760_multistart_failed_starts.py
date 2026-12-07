@@ -131,7 +131,7 @@ def _heuristic_order(monkeypatch, flag):
     # heuristic; the order is the Python tree's, so pin the solve there.
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     order: list[str] = []
-    for name in ("feasibility_pump", "one_hot_config_subnlp"):
+    for name in ("round_and_fix", "one_hot_config_subnlp"):
         real = getattr(PH, name)
 
         def spy(*a, _real=real, _name=name, **k):
@@ -165,7 +165,7 @@ def test_gdp_config_first_is_on_by_default(monkeypatch):
 
 def test_gdp_config_first_opt_out_keeps_the_legacy_order(monkeypatch):
     order = _heuristic_order(monkeypatch, "0")
-    assert order and order[0] == "feasibility_pump", order
+    assert order and order[0] == "round_and_fix", order
 
 
 # ---------------------------------------------------------------------------

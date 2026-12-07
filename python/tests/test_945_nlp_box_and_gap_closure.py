@@ -140,7 +140,7 @@ def test_default_solve_path_does_not_certify_a_super_optimal_incumbent():
 
     Attributed to two producers, both fixed:
 
-    * ``primal_heuristics.feasibility_pump`` projected onto the RELAXED box and
+    * ``primal_heuristics.round_and_fix`` projected onto the RELAXED box and
       handed back ``x = 2.9999`` as a candidate incumbent, and
     * ``_solve_nlp_bb``'s terminal re-solve then adopted its own primal, which
       came from the relaxed box too — so even with the pump honest (``x = 3``
@@ -218,7 +218,7 @@ def test_every_primal_heuristic_requests_the_incumbent_options():
     """The whole module is a point producer, so the seed is a module-wide rule.
 
     Six NLP option sites in ``_relax/primal_heuristics.py`` each built their own
-    ``dict(nlp_options)``; one of them (``feasibility_pump``) supplied the
+    ``dict(nlp_options)``; one of them (``round_and_fix``) supplied the
     super-optimal incumbent above. They are routed through one helper so a
     seventh heuristic cannot silently keep Ipopt's default — asserted here rather
     than left to review, because that is the failure mode #940 already had once.

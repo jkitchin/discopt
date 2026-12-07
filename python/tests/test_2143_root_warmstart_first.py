@@ -43,7 +43,7 @@ def _solve(monkeypatch, flag: str):
     # produced an incumbent, so they are pinned on here to keep the marker.
     monkeypatch.setenv("DISCOPT_ROOT_PUMP_SKIP_WITH_INCUMBENT", "0")
     events: list[str] = []
-    real_sub, real_pump = PH.subnlp, PH.feasibility_pump
+    real_sub, real_pump = PH.subnlp, PH.round_and_fix
 
     def sub(model, x, *a, **k):
         is_start = np.allclose(np.asarray(x, dtype=float)[:3], _START)
@@ -55,7 +55,7 @@ def _solve(monkeypatch, flag: str):
         return real_pump(*a, **k)
 
     monkeypatch.setattr(PH, "subnlp", sub)
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     m, start = _model()
     r = m.solve(time_limit=30, initial_solution=start)
     return events, r

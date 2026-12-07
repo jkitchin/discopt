@@ -334,9 +334,14 @@ class TestSolveSwitches:
 
     def test_milp_switch_no_engine_read_is_reported(self):
         """A MILP-engine switch on a model no pure-MILP engine solves is named in
-        the stats and warned about, not silently dropped."""
+        the stats and warned about, not silently dropped. The nonconvex pump
+        (#2441 item 3) solves MILP projections on the Rust engine, where the switch
+        does apply, so it is off here to keep the premise."""
         with pytest.warns(UserWarning, match="not applied"):
-            r = _minlp().solve(time_limit=30, heuristics={"milp_feasibility_jump": False})
+            r = _minlp().solve(
+                time_limit=30,
+                heuristics={"milp_feasibility_jump": False, "nonconvex_pump": False},
+            )
         assert r.solver_stats["heuristics"]["switches_not_applied"] == ["milp_feasibility_jump"]
 
 

@@ -56,13 +56,13 @@ def _solve(monkeypatch, caplog, flag: str, *, start: bool):
     monkeypatch.setenv(_FLAG, flag)
     monkeypatch.setenv("DISCOPT_ROOT_WARMSTART_FIRST", "1" if start else "0")
     calls: list[int] = []
-    real_pump = PH.feasibility_pump
+    real_pump = PH.round_and_fix
 
     def pump(*a, **k):
         calls.append(1)
         return real_pump(*a, **k)
 
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     m, x0 = _model()
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         r = m.solve(time_limit=30, initial_solution=x0 if start else None)
@@ -103,13 +103,13 @@ def test_on_skips_the_pumps_when_the_gap_is_closed(monkeypatch, caplog):
     monkeypatch.setenv(_FLAG, "1")
     monkeypatch.setenv("DISCOPT_ROOT_WARMSTART_FIRST", "1")
     calls: list[int] = []
-    real_pump = PH.feasibility_pump
+    real_pump = PH.round_and_fix
 
     def pump(*a, **k):
         calls.append(1)
         return real_pump(*a, **k)
 
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     m, x0 = _closed_model()
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         r = m.solve(time_limit=30, initial_solution=x0)
@@ -131,13 +131,13 @@ def test_on_runs_the_pumps_when_the_incumbent_gap_is_open(monkeypatch, caplog):
     monkeypatch.setenv(_FLAG, "1")
     monkeypatch.setenv("DISCOPT_ROOT_WARMSTART_FIRST", "1")
     calls: list[int] = []
-    real_pump = PH.feasibility_pump
+    real_pump = PH.round_and_fix
 
     def pump(*a, **k):
         calls.append(1)
         return real_pump(*a, **k)
 
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     m, x0 = _model()
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         r_on = m.solve(time_limit=30, initial_solution=x0)
@@ -246,13 +246,13 @@ def test_on_runs_the_pumps_without_an_incumbent(monkeypatch, caplog):
     monkeypatch.setenv(_FLAG, "1")
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
-    real_pump = PH.feasibility_pump
+    real_pump = PH.round_and_fix
 
     def pump(*a, **k):
         calls.append(1)
         return real_pump(*a, **k)
 
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     m = from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         r = m.solve(time_limit=30)
@@ -287,13 +287,13 @@ def test_a_loa_seeded_closed_gap_skips_the_pumps_end_to_end(monkeypatch, caplog)
 
     monkeypatch.setattr(S, "_seed_loa_proposer_bound", seed)
     calls: list[int] = []
-    real_pump = PH.feasibility_pump
+    real_pump = PH.round_and_fix
 
     def pump(*a, **k):
         calls.append(1)
         return real_pump(*a, **k)
 
-    monkeypatch.setattr(PH, "feasibility_pump", pump)
+    monkeypatch.setattr(PH, "round_and_fix", pump)
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         r = _toy().solve(gdp_method="hull", time_limit=60)
     gate = [m.getMessage() for m in caplog.records if "Feasibility pump (root):" in m.getMessage()]

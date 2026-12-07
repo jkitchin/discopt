@@ -27,7 +27,7 @@ pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873
 from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
 from discopt._relax.primal_heuristics import (  # noqa: E402
     _HEURISTIC_NLP_MAX_ITER,
-    feasibility_pump,
+    round_and_fix,
 )
 from discopt.solvers import NLPResult, SolveStatus  # noqa: E402
 
@@ -63,7 +63,7 @@ def test_heuristic_subnlp_solves_are_iteration_capped():
         )
 
     x_relax = np.array([0.4, 0.6, 0.5, 1.0], dtype=float)
-    feasibility_pump(m, x_relax, backend=mock_backend, evaluator=ev)
+    round_and_fix(m, x_relax, backend=mock_backend, evaluator=ev)
 
     assert captured, "pump never invoked the NLP backend"
     assert all(o.get("max_iter") == _HEURISTIC_NLP_MAX_ITER for o in captured)
@@ -88,7 +88,7 @@ def test_caller_can_override_the_iteration_cap():
             wall_time=0.0,
         )
 
-    feasibility_pump(
+    round_and_fix(
         m,
         np.array([0.4, 0.6, 0.5, 1.0]),
         backend=mock_backend,

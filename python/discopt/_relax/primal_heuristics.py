@@ -131,7 +131,7 @@ def _heuristic_nlp_options(caller_options: Optional[dict] = None) -> dict:
     in for inequality rows — by ``1e-8*(1 + |bound|)``, and a squared row takes the
     square root of that: ``(x-3)^2 <= 0`` admits every ``x`` within 1e-4 of 3.
     Measured on the MindtPy constraint-qualification fixture, whose exact optimum is
-    3.0, ``feasibility_pump`` returned ``x = 2.9999`` and the default ``m.solve()``
+    3.0, ``round_and_fix`` returned ``x = 2.9999`` and the default ``m.solve()``
     path certified it ``optimal`` with ``gap = 0.0``; with this seed the same run
     returns 2.999999998 (``scratchpad/issue945/heuristic_incumbent_box.py``).
 
@@ -166,7 +166,7 @@ def _heuristic_nlp_options(caller_options: Optional[dict] = None) -> dict:
 # alike, within ~0.5 s of each other — i.e. a default-configuration defect, not a
 # flag effect), and a post-deadline stack sampler put 100 % of its 73 samples
 # inside one ``nlp_pounce.solve_nlp`` call: 91.8 % reached from
-# ``feasibility_pump``, 8.2 % from ``integer_local_search``. An ITERATION cap
+# ``round_and_fix``, 8.2 % from ``integer_local_search``. An ITERATION cap
 # (``_HEURISTIC_NLP_MAX_ITER``) is not a TIME cap — on the no-relaxation
 # flowsheet class a single IPM iteration carrying an exact Hessian is itself
 # seconds long.
@@ -353,7 +353,7 @@ def _is_nlp_feasible(result: NLPResult) -> bool:
     return result.status in (SolveStatus.OPTIMAL,) and result.x is not None
 
 
-# Statuses ``feasibility_pump`` accepts from its fix-and-solve round.
+# Statuses ``round_and_fix`` accepts from its fix-and-solve round.
 #
 # TIME_LIMIT is in the set *because* the pump now caps each projection from the
 # caller's deadline (``_deadline_wall_cap``): a cap whose own time-limited points
@@ -525,9 +525,9 @@ def trivial_points(
     return out
 
 
-@attributed("feasibility_pump")
+@attributed("round_and_fix")
 @_stops_at_solve_deadline
-def feasibility_pump(
+def round_and_fix(
     model: Model,
     x_nlp: np.ndarray,
     max_rounds: int = 5,
@@ -538,6 +538,13 @@ def feasibility_pump(
     stats: Optional[dict] = None,
 ) -> Optional[np.ndarray]:
     """Try to find an integer-feasible solution via rounding + re-solve.
+
+    Named ``feasibility_pump`` until #2441 item 3: it has no projection, so it is
+    not a feasibility pump in the published sense (Fischetti et al. 2005;
+    D'Ambrosio et al. 2010). Those are
+    :func:`~discopt._relax.lp_feasibility_pump.lp_feasibility_pump` and
+    :func:`~discopt._relax.nonconvex_pump.nonconvex_pump`. The old name remains a
+    deprecated alias.
 
     Given an NLP solution with fractional integer variables:
     1. Round integer variables to nearest integer.
@@ -713,7 +720,19 @@ def _verified_pump_point(
     return x_cand
 
 
-#: Repair attempts allowed per :func:`feasibility_pump` call (#1435). The repair
+def feasibility_pump(*args, **kwargs) -> Optional[np.ndarray]:
+    """Deprecated alias of :func:`round_and_fix` (renamed by #2441 item 3)."""
+    import warnings
+
+    warnings.warn(
+        "discopt._relax.primal_heuristics.feasibility_pump is deprecated; use round_and_fix",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return round_and_fix(*args, **kwargs)
+
+
+#: Repair attempts allowed per :func:`round_and_fix` call (#1435). The repair
 #: is cheap when it succeeds and the pump returns immediately, so this bounds the
 #: case that actually costs: a model whose rounding *cannot* be repaired, where
 #: an uncapped repair pays ~0.2 s on every one of the five rounds and returns
@@ -2081,7 +2100,7 @@ def _heur_fixing_screen_enabled() -> bool:
       without a point on any status but ``TIME_LIMIT``. The work budget is charged
       exactly as if the sub-NLP had run, so the search visits the same fixings in
       the same order: only the repeated solve is skipped.
-    * :func:`feasibility_pump` screens each round's fixing with the same two
+    * :func:`round_and_fix` screens each round's fixing with the same two
       refutations ``subnlp`` runs (:func:`_refuted_by_integer_rows`,
       :func:`_implied_box`) before its NLP and before :func:`_repair_to_feasible`;
       a refuted round solves nothing and does not spend the repair.
@@ -2397,7 +2416,7 @@ def continuous_multistart(
 
     Basin diversification for the one model class the primal-heuristic suite
     otherwise leaves bare (issue #188): with no integers to round, flip or dive
-    on, ``feasibility_pump``/``integer_local_search``/``fractional_diving``/
+    on, ``round_and_fix``/``integer_local_search``/``fractional_diving``/
     RINS/RENS all no-op, and on the McCormick-LP spatial path the node NLPs
     warm-start from the parent point — so every local solve stays locked in the
     first basin the relaxation vertex happens to fall into
@@ -2527,7 +2546,7 @@ def integer_local_search(
 ) -> Optional[tuple[np.ndarray, float]]:
     """Constraint-violation-guided integer local search (1-opt + 2-opt).
 
-    The round-and-repair heuristics (:func:`feasibility_pump`, :func:`subnlp`)
+    The round-and-repair heuristics (:func:`round_and_fix`, :func:`subnlp`)
     only repair the *continuous* variables — they take the relaxation's integer
     assignment as given. For integer-heavy nonconvex problems the relaxation's
     integers are optimal for the *relaxed* (e.g. McCormick) constraints yet

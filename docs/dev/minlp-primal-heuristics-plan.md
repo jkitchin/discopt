@@ -403,3 +403,72 @@ Measurements (commit `9989795`; `bd210ad` gives identical results on 7 instances
 Open, recorded for graduation follow-up rather than fixed here:
 - **Deterministic budget (resolved in the PR).** The in-solve budget is the seed stage's `min(3 s, remaining)` slice, routed through `solver._role2_budget` (#912/#1187). Under `deterministic=True` the 3 s carve is dropped for the role-1 time left. The sub-MIP's node cap (`max_nodes`) and the FBBT iteration cap then decide the work (the covering MIP has no cap of its own; it is small, one binary per nonlinear column), and the wall clock stops it only when the caller's `time_limit` binds. The FBBT `time_limit_ms` uses `_root_presolve.fbbt_budget_ms`, the same conversion root FBBT uses (review of #2449; the `test_912`/`test_1153` ratchets caught the first spelling).
 - **Backtracking depth.** casctanks is the one corpus instance SCIP's undercover finds and ours does not. Deeper backtracking (SCIP's `maxbacktracks`) is the next step there.
+
+### Item 3: nonconvex feasibility pump (graduated 2026-12-07)
+
+What landed:
+- `python/discopt/_relax/nonconvex_pump.py` is written from D'Ambrosio, Frangioni, Liberti and Lodi (SEA 2010, LNCS 6049; no source code exists to translate). It alternates two projections:
+  - **(P1), the NLP projection,** is the 2-norm distance to the last integer point over every row of the model, with integrality dropped. It is solved on POUNCE through a wrapper that replaces only the objective and its Hessian.
+  - **(P2), the MILP projection,** is the 1-norm distance to the last NLP point over the McCormick relaxation, with the integers integral, on the Rust MILP engine. A binary's distance term is linear; a general integer gets an auxiliary column.
+  - **(P1fix)** fixes every MILP point's integers and solves the rest (`subnlp`). The pump stops at the first verified point.
+  - **Differences from the paper.**
+    - The paper's (P2) uses OA cuts of the rows it can certify convex, so it ignores every nonconvex row. Ours uses the McCormick relaxation, which is valid for all rows.
+    - The paper solves (P1) with a multistart; ours makes one local solve.
+    - The paper prevents cycling with a tabu list enforced through a CPLEX callback. Ours uses a no-good cut plus a perturbation, described next.
+- **Cycles and restarts.** Every MILP point is remembered. A repeat is a *cycle*: its binary part is excluded by a no-good cut and the point is perturbed by the Fischetti et al. flip rule; general integers step by one. A projection that comes no closer to the integer set is a *stall*, and the pump restarts, cutting that assignment. An integral NLP point is not trusted either: a local projection can end integral but infeasible (heatexch_gen1/2 did on the first panel). It goes through (P1fix), and when that fails it is cut and the pump goes on.
+- **Instruments.** `PumpStats.trace` records, per iteration, the two distances and the event that restarted the pump. `assignments`, `excluded` and `perturbed` support the cycling invariants.
+- **Rename.** The old `feasibility_pump` is renamed `round_and_fix`, which is what it does: it never projects. The old name remains a deprecated alias for the function, the public heuristic, the `heuristics=` key and `DISCOPT_HEUR_FEASIBILITY_PUMP`, each raising a `DeprecationWarning`.
+- **In the solve,** the native kernel's seed stage offers the pump's candidates after Undercover, on the source model with lift completion. It has a `min(3 s, remaining)` role-2 budget. Under `deterministic=True` that budget is the root's remaining time (`_role2_budget` returns the role-1 time left since #1371), not `None`. The pump's work is bounded by counts: `MAX_ITERATIONS` (50) and a 500-node / 5% gap cap per MILP projection (`MILP_PROJECTION_MAX_NODES`, `MILP_PROJECTION_GAP`). The clock can only end it early. (An earlier version of this line said the budget is `None` under `deterministic`; that was wrong, and the review of jkitchin/discopt#2453 caught it.)
+- **Projection cap, measured.** With the engine defaults, the projections' node counts over 122 instances had a median of 2, a p90 of 282 and a maximum of 1480, and 81 of 373 projections were cut off by the wall. With the cap, the standalone pump found 77 instances instead of 74. It lost autocorr_bern35-26 and gained crossdock_15x7, crudeoil_li01, crudeoil_pooling_ct4 and p_ball_30b_5p_3d_h. p90 nodes fell from 287 to 83, and total wall went from 1531 s to 1556 s.
+- **The pump does not close the seed's fallback gates.** The LP pump (#2436) and the seed integer local search run only while `_seed_yielded == 0`. The pump's points are not counted there, so it adds a source without suppressing those two. Linear-shift repair and Undercover still count; #2456 measured whether they should (below).
+
+Measurements (30 s per instance; scripts and output in the scratchpad, not the repo; standalone panels on `56bb165`, the §5 panel on `2f5ed13`, which supersedes the `fdd2de0` panel; see below):
+- **Layer 1 (SCIP `checkSol` oracle, `scripts/heuristic_panel.py`):**
+
+  | set | nonconvex_pump | round_and_fix | disagreements |
+  |---|---|---|---|
+  | in-repo corpus (74) | 52 found | 49 found | 0 |
+  | #2431 set (49) | 22 found | 11 found | 0 |
+
+  - The pump declines when there is no integer column (12 on the corpus).
+  - On the 49 set, 15 instances decline because the relaxation build was aborted at the deadline.
+  - The pump finds 14 corpus instances that round-and-fix misses, among them casctanks, fac2, nvs03, nvs05 and tanksize.
+- **Layer 2 (the paper's invariants, `test_2441_nonconvex_pump.py`):**
+  - Between restarts, the distance strictly decreases.
+  - A cycle is detected exactly when the MILP point repeats a visited point, and each one is perturbed.
+  - A cut assignment never returns.
+  - The distance objective matches finite differences.
+  - The L1 objective is exact on a binary's two values.
+- **Paper's own examples.**
+  - Table 1 of the paper lists 39 in-repo corpus instances on which its pump found a point. Ours finds 38; it misses tls2, which ends at the iteration cap. The 36 instances under 0.3 s are pinned in the test.
+  - The paper's Table 3 (numerical problems) lists nvs05, 4stufen and beuster. Ours finds nvs05; the other two hit the time limit.
+- **Layer 3 (SCIP `feaspump` alone, `scripts/scip_heuristic_reference.py --heuristic feaspump`; SCIP's pump is the MIP pump on the LP relaxation):**
+  - Corpus: SCIP's pump found 7. Ours finds all 7, plus 45 it does not.
+  - 49 set: SCIP's pump found 4; ours finds 1 of them (qapw) plus 21 it does not. It misses carton7 (deadline) and crudeoil_lee2_05/09, where the relaxation build was aborted at the deadline (#2436 measured one NLP relaxation solve there at over 10 s).
+- **Layer 4 (§5 panel, on `2f5ed13`):** 122 instances (the in-repo corpus plus the #2431 set), ON vs OFF, interleaved per instance, two at a time. This reruns the `fdd2de0` panel after two in-solve changes from the PR review: the projection node cap, and the pump's points no longer closing the seed's fallback gates.
+  - **Coverage.** 240 runs had a result. autocorr_bern45-34 and autocorr_bern55-28 hit the harness's 300 s process timeout in **both** arms, as in item 2's panel and the first run of this one.
+  - **Cert-clean.** No bound past a known optimum, no false optimal, no unverified incumbent.
+  - **Certification.** 1 gained (tspn10), none lost.
+  - **Incumbents.** 8 gained: blend146, casctanks, crudeoil_lee1_06, crudeoil_lee2_05, crudeoil_pooling_ct2, crudeoil_pooling_ct4, kport40 and unitcommit2. None lost.
+  - **When it fired.** The pump ran on 64 instances, improved the incumbent on 21, and was the final incumbent's source on 14. These counts come after the ledger fix in the same PR. The first panel's "60 / 18 / 13" were lower bounds: a heuristic called inside a nested `Model.solve` (kport40's route) had its record replaced by the outer MILP engine's totals.
+  - **Better incumbents ON:** crudeoil_pooling_ct1, sfacloc2_3_95 and tspn10.
+  - **Worse incumbents ON:**
+    - **autocorr_bern45-23 and autocorr_bern35-26 are spread.** Both arms take their incumbent from linear-shift repair. In two interleaved reruns per arm, run alone, the ON values fall between the OFF values (45-23: ON −84768.6 / −84765.2, OFF −84770.5 / −84717.9).
+    - **supplychainr1_022020 depends on load** (4.25e6 ON vs 3.66e6 OFF in the panel). Run alone, ON reaches 3.66e6 in 2 of 2 runs, the same as OFF. The OFF incumbent is the LP pump's seed point; the ledger reports it as `tree`, see #2456. The seed window is a fixed 12 s (`_NATIVE_SEED_HEURISTIC_S`), and the LP pump gets half of what is left after the earlier sources. The likely cause, not instrumented in the panel: with two solves on four cores, the ON arm's pump (0.75 s) and a slower root (first feasible at 17.6 s vs 16.1 s alone) leave the LP pump too little of the window.
+    - **Retraction.** The first panel's reading, "from the pump's point the tree does not reach the point the OFF tree finds", was wrong. #2143's root-pump skip was ruled out as well: the result was the same with `DISCOPT_ROOT_PUMP_SKIP_WITH_INCUMBENT=0`, 4/4 runs per arm. The cause was the pump's yield closing the LP pump's `_seed_yielded == 0` gate, which is fixed. `test_the_pumps_points_do_not_close_the_seeds_fallback_gates` pins it.
+  - **Wall.** 2188.2 s ON vs 2180.3 s OFF, a mean per-instance difference of +0.07 s (sd 3.4).
+  - **Verdict.** Both bars pass (cert-clean; helpful on incumbents, neutral on wall). The pump graduated default ON in the same PR; `off` / `DISCOPT_HEUR_NONCONVEX_PUMP=0` opts out.
+  - **First panel (`fdd2de0`, superseded).** 10 incumbents gained, 1 lost (oil, spread), tspn10 certified, wall −0.01 s (sd 1.21).
+
+**#2456: seed gates and seed attribution (fixed in the same PR).**
+- **Attribution.** Six native-seed sources yielded without naming themselves: the enumeration and rounding sub-NLPs, the GDP-config sub-NLP, the LP pump, the seed ILS and the continuous multistart. The consumer therefore never recorded their offers, and their points were reported as `tree`, which is how supplychainr1's LP-pump point was mislabelled. Each now yields through `_seed_emit`. `test_every_seed_candidate_carries_its_source` pins it; without the fix it fails on the 0- and 4-integer models.
+  - **Bound-neutral.** The ledger is write-only in the solve. On the 56 instances certified in under 10 s, status, objective and node count are identical to the untagged build, except tspn05 (17/19 nodes) and tspn08 (89–99 nodes). Three interleaved runs each show both varying run to run on the old build as well.
+- **Gates.** Over the 123 instances at 30 s, linear-shift never closed the LP-pump or ILS gate alone. Undercover closed one on 7: crossdock_15x7, nvs13, nvs21, sfacloc2_3_95, tspn08, tspn10 and tspn12.
+  - Exempting Undercover there (two interleaved runs per arm) changed no incumbent and no certification. The LP pump found a point on the four sfacloc/tspn instances, and the ILS ran on the other three, but neither beat the existing incumbent.
+  - The costs were node-count churn (crossdock_15x7 6→3, nvs13 19→23, nvs21 13→7) and wall (nvs21 0.6→1.1 s).
+  - The issue's kill criterion held, so the gate stays as it is for these two, with the measurement recorded at the gate. The pump keeps its exemption, on the supplychainr1 loss.
+  - A quality gate ("is the best seed point good enough?") would duplicate the consumer's existing rule, which closes the generator when a point attains the root bound.
+
+Open, recorded for follow-up rather than fixed here:
+- **Relaxation build at the deadline.** 15 instances on the 49 set decline because `build_milp_relaxation` is aborted at the pump's deadline. Building the relaxation once per solve and sharing it with the LP pump would remove that cost.
+- **General-integer cycling.** No-good cuts cover binaries only. A pure general-integer model cycles until the perturbation escapes or the iteration cap. The paper's tabu list (rejecting tabu assignments inside the MILP search) would need a MILP-engine callback.
