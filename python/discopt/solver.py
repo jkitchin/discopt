@@ -2366,8 +2366,16 @@ def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[floa
     """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``)."""
     if outer_deadline is None:
         return None
+    from discopt.solver_tuning import saturate_role2
+
     now = time.perf_counter()
-    return now + _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now)
+    # #1153: a role-2 carve saturates (``frac * ROLE2_SATURATION_S`` under
+    # ``DISCOPT_BUDGET_SATURATION``; unchanged with it off).
+    grant = saturate_role2(
+        _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now),
+        _KERNEL_SPEC_PASS_BUDGET_FRAC,
+    )
+    return now + grant
 
 
 def _kernel_seed_gate_enabled() -> bool:
