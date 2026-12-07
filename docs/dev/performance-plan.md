@@ -18706,6 +18706,69 @@ Population checks, both interleaved per instance:
 
 So the graduation stands under bar 2 (neutral across the populations, a faithful port of
 a HiGHS default), with one measured cost on one instance class of the opt-in OA route.
-The RENS divergence is #2451. The forced-refusal test now runs 2 OA iterations
-(`_REFUSAL_BUDGET`): the gate is still called 3 times and the result still downgraded,
-0.10 s in both arms. #2451 restores `_BUDGET` there when it closes.
+The RENS divergence is #2451. The forced-refusal test ran 2 OA iterations
+(`_REFUSAL_BUDGET`) meanwhile: the gate was still called 3 times and the result still
+downgraded, 0.10 s in both arms. #2451's RENS retry (section 134) closed the gap and the
+test is back at `_BUDGET` (6).
+
+## 134. #2451: HiGHS's RENS/RINS retry, and the backtracking dive graduates (2026-12-07)
+
+**Hypothesis.** Section 133.2 left the OA masters of `portfol_roundlot` searching without
+an incumbent where HiGHS finds one at its root RENS. HiGHS's RENS and RINS
+(`HighsPrimalHeuristics.cpp:633-655`, RINS `:944-965`) retry when their sub-MIP fails at
+its root (`solveSubMip`, `:225-226`: infeasible after at most one node): the dive
+backtracks to half its depth (`HighsSearch::backtrackUntilDepth`) and the target fixing
+rate halves. Our port had no retry. Kill criterion: if a retry does not reach a
+feasible neighbourhood on these masters, the gap is elsewhere.
+
+**Entry evidence.** On master 4 (fixture `portfol_roundlot_master4_2451.npz`), the box
+neighbourhood RENS builds from the root LP is integer-infeasible before any rounding
+(HiGHS proves it at node 0 with presolve, node 1 without; its root cuts close it). Our
+sub-MIP's presolve proves it too, but our driver re-decides every reduced infeasible
+verdict on the original model (`solve_presolved`, the fac2 guard), which took 8 nodes,
+so HiGHS's literal `node_count <= 1` rule could not fire on our count. With the retry
+reading the presolved search's count (`MilpResult::presolved_infeasible_nodes`; the
+re-decision itself unchanged), the three hard masters close at the root:
+
+| master | legacy dive | legacy dive, #2445 reset | backtracking dive + retry | HiGHS 1.16.1, presolve off, 10 seeds |
+|---|---|---|---|---|
+| 2 | 1,708 | 36,583 | 1 | 1-16 |
+| 3 | 1,708 | 23,149 | 1 | 1-17 |
+| 4 | 1,708 | 161,726 | 1 | 1-15 |
+
+**The retry belongs to the backtracking dive.** HiGHS's retry pops the dive's node
+stack, which only `DISCOPT_MILP_DIVE_BACKTRACK`'s dive keeps (default OFF since
+2026-11-15, never panelled alone). The retry was added there and the flag judged with
+it.
+
+**Panels**, flag OFF vs ON:
+
+- MIPLIB-38 + M (`d2_flag_panel.py --off-value 0`, 62 rows x 3 reps, 20 s, alone on the
+  machine): 372 checks, bars 1 and 1b clean, solved 159 = 159, 0 dual losses, no
+  incumbent lost, fired 0 / 612. Nodes identical on 48 of the 51 rows certified in both
+  arms, deterministic over the 3 reps: `bell5` 2,406 -> 6,123 (1.5 -> 2.6 s),
+  `issue-2446` 17 -> 6, `issue-2173` 73 -> 79; geomean node ratio 0.999. The script's
+  net-positive test (2b) fails on `bell5` alone.
+- In-repo MINLP corpus (86, 30 s): 570 checks, 0 problems, certified 81 = 81, bound up on
+  2 timed-out rows and down on none, incumbents unchanged.
+- The 12 convex corpus instances on `mip_nlp_method="oa"` (60 s, 2 reps interleaved): 11
+  identical; `portfol_roundlot` 7.4 s -> 1.8 s, certified in both (2.7 s before #2445).
+
+**Flag OFF, the restructure is bound-neutral.** The retry wraps `try_rens_highs`'s
+dive and sub-MIP in a loop and adds a parameter to `solve_presolved`, both on the
+default path at the time. Checked with the pre-#2451 build (`881c84f`) against the
+post-#2451 build with the flag at its then default OFF: MIPLIB-38 + M, Rust MILP route,
+deterministic, 1,000-node cap, one thread, builds alternated per instance with each solve
+asserting which build it loaded (a marker string present in one and absent in the
+other): 62 of 62 identical in node count, status, objective, bound and certificate.
+
+**Outcome.** `DISCOPT_MILP_DIVE_BACKTRACK` graduated to default ON (section 5 bar 2 reason
+(a): cert-clean, neutral, a faithful port of HiGHS's default RENS/RINS). `=0` restores the
+legacy dive without the retry. The forced-refusal OA test is back at 6 iterations
+(0.13-0.18 s at every budget 1-6). Its bound-neutral control re-picked its budgets: the
+verifier-rejected points the control needs moved from budgets 4 and 5 to 6 and 7.
+
+Remaining differences from HiGHS's RENS, not needed here: below a fixing rate of 0.1
+HiGHS runs a depth-first search of 10 backtracks (`solveDepthFirst`) where ours returns,
+and HiGHS also stops its retries on the heuristic LP-iteration budget, which ours bounds by
+the dive deadline and each sub-MIP's budget.

@@ -92,18 +92,18 @@ _RTOL = 1e-4  # conftest's declared rel tolerance
 # engine. That switch is read once per process, so the control's arms run in a child
 # process with both variables set (`_control`), never by `monkeypatch.setenv`.
 _BUDGET = 6
-# The forced-refusal case (`test_a_refusal_downgrades_the_solve_result`) runs 2 OA
-# iterations: the gate is still called 3 times and the result still downgraded, which is
-# the property it tests. Measured at the dive reliability reset's graduation (#2445,
-# `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`, 2 repeats each, identical): forced-refusal wall
-# OFF/ON 0.10/0.10 s at 2 iterations, 0.18/1.7 s at 3, 0.33/11.4 s at 6 (CI: 67.6 s). The
-# later masters need an exactly feasible lot vector; HiGHS finds one at the root with its
-# RENS sub-MIP (1-17 nodes without presolve, 10 seeds) and ours does not (1,708 nodes OFF,
-# 161,726 ON on the same master), so the reset only lengthens a search that has no
-# incumbent. That gap is the RENS port's, not this gate's; #2451 tracks it and restores
-# `_BUDGET` here when it closes.
-_REFUSAL_BUDGET = 2
-_CONTROL_BUDGETS = (4, 5)
+# The forced-refusal case runs the same 6 iterations. The #2445 dive reliability reset
+# took it from 0.33 s to 11.4 s (67.6 s on CI): from the third iteration the masters need
+# an exactly feasible lot vector and our RENS gave up on its first, infeasible
+# neighbourhood. HiGHS's retry (#2451, `DISCOPT_MILP_DIVE_BACKTRACK`) closes those masters
+# at 1 node; measured with it, 0.13-0.18 s at every budget 1-6.
+#
+# Re-measured at that retry's graduation (2026-12-07): the control's masters now return
+# different points, and the rejected ones moved from budgets 4, 5 and 7 (legacy dive,
+# `DISCOPT_MILP_DIVE_BACKTRACK=0`) to 6, 7 and 13 (row 5 violated by 1.47e-6 at 6 and 7);
+# the gate repairs each and leaves objective, bound, status and certificate unchanged at
+# every budget 1-13 in both settings.
+_CONTROL_BUDGETS = (6, 7)
 _TL = 300.0  # deliberately non-binding; see above
 
 
@@ -365,9 +365,7 @@ def test_a_refusal_downgrades_the_solve_result(monkeypatch):
 
     monkeypatch.setattr(oa, "_exit_verified_incumbent", _always_refuse)
 
-    # `_REFUSAL_BUDGET`, not `_BUDGET`: the refusal keeps OA iterating, and from the
-    # third iteration its masters are the hard lot-vector class (see `_BUDGET`).
-    m, r = _solve(_REFUSAL_BUDGET)
+    m, r = _solve(_BUDGET)
 
     assert seen, "the gate was never called -- this test measured nothing"
     assert r.x is not None, "the forced-refusal run lost its incumbent entirely"
