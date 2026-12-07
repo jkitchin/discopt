@@ -18639,7 +18639,10 @@ mod tests {
             if plain.status != MilpStatus::Optimal {
                 continue;
             }
-            assert!((plain.obj - with.obj).abs() <= 1e-9, "{plain:?} vs {with:?}");
+            assert!(
+                (plain.obj - with.obj).abs() <= 1e-9,
+                "{plain:?} vs {with:?}"
+            );
             optima += 1;
             // Nothing is better than the optimum by 0.5 (integer data).
             o.objective_cutoff = Some(plain.obj - 0.5);
@@ -18651,10 +18654,16 @@ mod tests {
             if k_on.0 >= 1 {
                 claimed += 1;
                 assert_eq!(k_on.1, 0, "a claimed verdict was still re-decided");
-                assert!(k_off.1 >= 1, "without the claim the verdict was not re-decided");
+                assert!(
+                    k_off.1 >= 1,
+                    "without the claim the verdict was not re-decided"
+                );
             }
         }
-        assert!(optima >= 20 && claimed >= 5, "optima {optima}, claimed {claimed}");
+        assert!(
+            optima >= 20 && claimed >= 5,
+            "optima {optima}, claimed {claimed}"
+        );
     }
 
     /// #2454 (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`): inside a heuristic sub-MIP, an
