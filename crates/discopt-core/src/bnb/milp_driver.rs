@@ -8690,10 +8690,26 @@ fn solve_milp_node_search(
                     // every point satisfying globally valid rows.
                     let _t = crate::profile::Timer::new(crate::profile::Phase::RedCostFix);
                     let mut changed = false;
-                    if let Some((_, inc)) = tm
+                    // HiGHS's `upper_limit`, which bounds this fixing, is the incumbent's
+                    // and the caller's `objective_bound` (`HighsMipSolverData` sets
+                    // `upper_limit = objective_bound` before the root); `performRestart`
+                    // keeps it across a restart. A restarted search holds no incumbent,
+                    // only the earlier search's value as `objective_cutoff`, so fixing
+                    // against the incumbent alone left every restarted root unfixed (and
+                    // never restarting again): measured on neos-3118745-obra, 0 columns
+                    // fixed at each restarted root against 10 with the carried cutoff,
+                    // the 10 HiGHS 1.16.1 fixes there (random_seed=2: "0.9% inactive").
+                    let inc_lim = tm
                         .incumbent()
                         .filter(|(_, v)| v.is_finite() && *v < INFEAS_SENTINEL - 1.0)
-                    {
+                        .map(|(_, v)| v);
+                    let oc_lim = opts.objective_cutoff.filter(|v| v.is_finite());
+                    let by_cutoff = oc_lim.is_some_and(|c| inc_lim.is_none_or(|v| c < v));
+                    let lim = match (inc_lim, oc_lim) {
+                        (Some(v), Some(c)) => Some(v.min(c)),
+                        (v, c) => v.or(c),
+                    };
+                    if let Some(inc) = lim {
                         let margin = 1e-6 * (1.0 + root.obj.abs());
                         if let Some((rl, ru)) = reduced_cost_fix(
                             &csc_w,
@@ -8709,6 +8725,18 @@ fn solve_milp_node_search(
                             &is_int_full,
                             opts.simplex.tol,
                         ) {
+                            if by_cutoff && milp_depth == 0 && !in_sub_mip() {
+                                let nf = (0..ns)
+                                    .filter(|&j| {
+                                        (rl[j] > l_w[j] && rl[j] <= u_w[j])
+                                            || (ru[j] < u_w[j] && ru[j] >= l_w[j])
+                                    })
+                                    .count();
+                                crate::profile::incr_by(
+                                    crate::profile::Ctr::RootRcFixedByCutoff,
+                                    nf as u64,
+                                );
+                            }
                             for j in 0..ns {
                                 if rl[j] > l_w[j] && rl[j] <= u_w[j] {
                                     l_w[j] = rl[j];
@@ -22427,6 +22455,57 @@ mod root_cut_budget_tests {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
+    }
+
+    /// HiGHS's root reduced-cost fixing is bounded by `upper_limit`, which holds the
+    /// caller's `objective_bound` before any incumbent and survives `performRestart`.
+    /// A search handed only `objective_cutoff` (a restarted search: the earlier
+    /// incumbent's value, no incumbent) used to fix nothing at its root, so a restarted
+    /// root never restarted again (neos-3118745-obra: 0 columns against HiGHS's 10).
+    /// With a cutoff just above the optimum and no incumbent at the root rounds, the
+    /// root fixes columns against the cutoff, and the optimum is still found.
+    #[test]
+    fn restart_root_fixes_by_reduced_cost_against_the_carried_cutoff() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        let (sp, m, ns, c, b, l, u) = knapsack(60);
+        let n = l.len();
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.cut_rounds = 3;
+            o.node_propagation = true;
+            o.presolve = false;
+            o
+        };
+        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &base());
+        assert_eq!(full.status, MilpStatus::Optimal);
+        let opt = full.obj;
+        let fixed = |cutoff: Option<f64>| {
+            crate::profile::reset_totals();
+            let mut o = base();
+            o.objective_cutoff = cutoff;
+            let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+            let k = crate::profile::counter_snapshot()
+                .into_iter()
+                .find(|(name, _)| *name == "RootRcFixedByCutoff")
+                .map(|(_, v)| v)
+                .expect("counter RootRcFixedByCutoff");
+            (r, k)
+        };
+        // The profits are integers: a cutoff half a unit above the optimum keeps it.
+        let (r, k) = fixed(Some(opt + 0.5));
+        assert_eq!(r.status, MilpStatus::Optimal);
+        assert!(
+            (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
+            "the cutoff's fixings lost the optimum: {} vs {opt}",
+            r.obj
+        );
+        assert!(k > 0, "the root fixed no column against the carried cutoff");
+        // Without a cutoff the counter stays at zero: it counts the top-level root's
+        // fixings against the cutoff only (a sub-MIP's own cutoff is not counted).
+        let (_, k0) = fixed(None);
+        assert_eq!(k0, 0);
+        crate::profile::set_enabled(false);
     }
 
     /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
