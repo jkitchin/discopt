@@ -3253,6 +3253,10 @@ def _native_kernel_seed_candidates(
             # integer local search below. Counted, it did: on
             # ``supplychainr1_022020`` its 4.25e6 point skipped the LP pump, whose
             # point (3.66e6) was the OFF arm's incumbent, and the solve ended worse.
+            # Linear-shift repair and Undercover still count: they graduated under
+            # these gate semantics, and whether they should be exempt too (or the
+            # gate ask for a good enough point rather than any point) is #2456,
+            # which needs its own measurement. Not a decision that they should.
             for _pt in _fp:
                 if origin is not None:
                     origin.append("nonconvex_pump")
