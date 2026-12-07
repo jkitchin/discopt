@@ -269,6 +269,11 @@ pub trait SearchEnv {
     /// may commit to children and re-evaluate), as steps for the control to apply, and
     /// the outcome. `top` is the node being branched (read-only).
     fn branch(&mut self, top: &NodeData, parent: Option<&NodeData>, depth: i32) -> BranchOutcome;
+    /// `dive`'s first statement, `reliableatnode.clear()`: the columns strong branching
+    /// marked reliable "at this node" are forgotten when a dive starts, so a later dive
+    /// probes them again until their pseudocosts are reliable. Default: nothing (an
+    /// environment with no such marks).
+    fn dive_started(&mut self) {}
     /// Pseudocost scores for `backtrackPlunge`: the sibling's
     /// (`getScoreDown`/`getScoreUp` of `col` at `point`, `up` for the up branch) and, for
     /// the deepest open ancestor `(col, point, ancestor decision is a lower-bound
@@ -903,6 +908,7 @@ impl Search {
 
     /// `dive`.
     pub fn dive<E: SearchEnv>(&mut self, env: &mut E, node_lim: i64) -> NodeResult {
+        env.dive_started();
         env.note_dive(None);
         let r = self.dive_impl(env, node_lim);
         let d = self.current_depth();

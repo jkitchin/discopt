@@ -49,6 +49,15 @@ CORPORA = (
 #: `nvs02` left it on 2026-11-14, when `DISCOPT_LP_PRIMAL_INCR_PRICING` graduated: the
 #: lifted model now certifies in 2 nodes, against 3 un-lifted, same optimum
 #: 5.96418452307 in both arms, so the gate no longer wins there either.
+#: On 2026-12-07 (#2451, `DISCOPT_MILP_DIVE_BACKTRACK` graduated with HiGHS's RENS
+#: retry) the two swapped back: the lifted `nvs14` now certifies in 2 nodes against 3
+#: un-lifted (44 with the legacy dive), and the lifted `nvs02` takes 6 against 3, same
+#: certified optima (-40358.1547693, 5.96418452307) in both arms.
+#: Merged with #2448 (2026-12-07; its HiGHS-port MILP flags, with `_solve`'s pins): they
+#: swapped again. The lifted `nvs02` certifies in 2 nodes against 3 un-lifted, and the
+#: lifted `nvs14` takes 23 against 3, same certified optima. Unpinning any one of the
+#: pump, the sub-MIP cutoff/effort, node basis, bound conflicts, root gap exit or the
+#: backtracking dive leaves both counts as they are (nvs14 25 without bound conflicts).
 LIFT_DECLINED = {"nvs14": 3}
 
 #: Instances that certify ONLY with the lift. The gate must keep it, and the

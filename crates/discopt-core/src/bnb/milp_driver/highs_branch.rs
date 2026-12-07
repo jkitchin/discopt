@@ -993,7 +993,7 @@ impl HighsEval {
                     }
                     if integral {
                         let (x, v) = super::highs_eval::integral_incumbent(ctx, &nl.sol.x);
-                        self.offer_found(ctx, x, v);
+                        self.offer_found(x, v);
                     }
                     // The child's safe bound (HiGHS: `solobj`, the vertex value).
                     let child_bound = bound + oc;
@@ -1045,7 +1045,7 @@ impl HighsEval {
                         incumbent: Some((x, v)),
                     } = other
                     {
-                        self.offer_found(ctx, x, v);
+                        self.offer_found(x, v);
                     }
                     downscore[cand] = 0.0;
                     upscore[cand] = 0.0;
@@ -1194,7 +1194,6 @@ pub(super) mod e2e {
             false,
             None,
             hsep.as_mut(),
-            Vec::new(),
         ) {
             Some(o) => {
                 res.best = o.best;
