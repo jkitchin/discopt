@@ -5,13 +5,15 @@ HiGHS counts the columns its clique table substituted out (`x_c = x_r` or
 (`percentageInactiveIntegers`), and the restart's presolve removes them
 (`applyConflictGraphSubstitutions`). With the flag on, the Rust engine does both: the
 restart triggers count the substituted columns, and each restart hands the
-substitutions to its re-presolve as equations. Default OFF pending its §5 panel.
+substitutions to its re-presolve as equations. Default ON since its §5 panel
+(2026-12-07); `=0` opts out.
 
 fiber (MIPLIB 3, `data/milp_search_sepa/fiber.mps.gz`, optimum 405935.18) restarts at
 the root four times with three substitutions in its clique table (about 1.5 s per solve
-on the Rust engine). The test checks that the substitutions reached the restarts
-(CLAUDE.md §6), that OFF hands over none, that both arms certify the known optimum, and
-that garbage in the variable is refused.
+on the Rust engine, with `DISCOPT_HIGHS_LURKING_REDCOST=0`; see `_solve`). The test
+checks that the substitutions reached the restarts (CLAUDE.md §6), that OFF hands over
+none, that both arms certify the known optimum, and that garbage in the variable is
+refused.
 """
 
 from __future__ import annotations
@@ -44,6 +46,10 @@ def _solve(value: str | None):
     env = dict(os.environ, DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
     env.pop("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST", None)
     env.pop("DISCOPT_HIGHS_RESTART", None)
+    # The lurking bounds (`DISCOPT_HIGHS_LURKING_REDCOST`, default ON) fix fiber's root
+    # columns before its clique table substitutes any: with them on, fiber restarts once
+    # with no substitutions. Off here so the test reaches this flag's mechanism.
+    env["DISCOPT_HIGHS_LURKING_REDCOST"] = "0"
     if value is not None:
         env["DISCOPT_HIGHS_RESTART_CLIQUE_SUBST"] = value
     return subprocess.run(
@@ -63,15 +69,15 @@ def _result(out):
 
 
 def test_clique_substitutions_reach_the_restart_and_keep_the_answer():
-    on = _result(_solve("1"))
-    off = _result(_solve(None))
+    on = _result(_solve(None))  # the default
+    off = _result(_solve("0"))
     c = on["ctr"]
     # The probe fired: the table had substitutions, a restart happened, and the
     # substitutions were handed to it.
     assert c.get("HighsCliqueSubstAtSearchStart", 0) > 0, c
     assert c.get("HighsRestartsRoot", 0) + c.get("HighsRestartsTree", 0) >= 1, c
     assert c.get("HighsRestartCliqueSubst", 0) > 0, c
-    # Default OFF: none handed over (the diagnostic count still sees the table).
+    # `=0`: none handed over (the diagnostic count still sees the table).
     assert off["ctr"].get("HighsRestartCliqueSubst", 0) == 0, off["ctr"]
     assert on["cert"] and off["cert"], (on, off)
     for r in (on, off):

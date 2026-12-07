@@ -259,15 +259,16 @@ pub(super) fn restart_enabled() -> bool {
 /// a future cutoff would imply; each better incumbent then applies the ones its cutoff
 /// reaches to the global domain: at the root rounds, at the search start (an
 /// incumbent from a root heuristic after the last round) and on every improving
-/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing; **default OFF**
-/// pending its §5 panel (audit row in `docs/dev/flag-retirement-audit.md`). Garbage
-/// refused. Read on every call.
+/// incumbent in the tree (HiGHS's `addIncumbent`). Bound-changing. **Default ON**
+/// since its §5 panel (2026-12-07; cert-clean, neutral, a faithful port of a component
+/// HiGHS runs by default; audit row in `docs/dev/flag-retirement-audit.md`); `=0` opts
+/// out. Garbage refused. Read on every call.
 pub(super) fn lurking_redcost_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_LURKING_REDCOST") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_LURKING_REDCOST={other:?} is not recognized"),
         },
     }
@@ -286,10 +287,28 @@ thread_local! {
     /// whole top-level solve: each restarted search's `begin_solve` resets the
     /// profile, so these are flushed once at its end ([`LurkCounterScope`]).
     static LURK_CTR: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    /// Whether a [`LurkCounterScope`] is open on this thread.
+    static LURK_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Count `k` into lurking counter `i` (see `LURK_CTR`).
+/// The profile counter behind each `LURK_CTR` slot.
+const LURK_CTRS: [crate::profile::Ctr; 6] = [
+    crate::profile::Ctr::HighsLurkingStored,
+    crate::profile::Ctr::HighsLurkingAppliedRoot,
+    crate::profile::Ctr::HighsLurkingAppliedStart,
+    crate::profile::Ctr::HighsLurkingAppliedTree,
+    crate::profile::Ctr::HighsRestartCliqueSubst,
+    crate::profile::Ctr::HighsCliqueSubstAtSearchStart,
+];
+
+/// Count `k` into lurking counter `i` (see `LURK_CTR`): held until the open
+/// [`LurkCounterScope`] closes, or straight into the profile when none is open (a solve
+/// that does not go through `search_with_restarts`, e.g. with presolve off).
 pub(super) fn lurk_count(i: usize, k: usize) {
+    if !LURK_SCOPE.with(|s| s.get()) {
+        crate::profile::incr_by(LURK_CTRS[i], k as u64);
+        return;
+    }
     LURK_CTR.with(|c| {
         let mut a = c.get();
         a[i] += k as u64;
@@ -304,20 +323,18 @@ pub(super) struct LurkCounterScope;
 impl LurkCounterScope {
     pub(super) fn new() -> Self {
         LURK_CTR.with(|c| c.set([0; 6]));
+        LURK_SCOPE.with(|s| s.set(true));
         LurkCounterScope
     }
 }
 
 impl Drop for LurkCounterScope {
     fn drop(&mut self) {
-        use crate::profile::{incr_by, Ctr};
+        LURK_SCOPE.with(|s| s.set(false));
         let a = LURK_CTR.with(|c| c.replace([0; 6]));
-        incr_by(Ctr::HighsLurkingStored, a[0]);
-        incr_by(Ctr::HighsLurkingAppliedRoot, a[1]);
-        incr_by(Ctr::HighsLurkingAppliedStart, a[2]);
-        incr_by(Ctr::HighsLurkingAppliedTree, a[3]);
-        incr_by(Ctr::HighsRestartCliqueSubst, a[4]);
-        incr_by(Ctr::HighsCliqueSubstAtSearchStart, a[5]);
+        for (ctr, v) in LURK_CTRS.iter().zip(a) {
+            crate::profile::incr_by(*ctr, v);
+        }
     }
 }
 
@@ -336,13 +353,15 @@ pub(super) fn set_lurking(l: Option<super::lurking::Lurking>) {
 /// substitutions to the re-presolve as model equations, which its doubleton rules
 /// eliminate. Sound: a substitution holds at every point of the global box better
 /// than the incumbent (the table's cliques are model-implied, or probed on that
-/// box). Bound-changing; **default OFF** pending its §5 panel. Garbage refused.
+/// box). Bound-changing. **Default ON** since its §5 panel (2026-12-07; cert-clean,
+/// neutral, a faithful port of HiGHS default behaviour; audit row in
+/// `docs/dev/flag-retirement-audit.md`); `=0` opts out. Garbage refused.
 pub(super) fn restart_clique_subst_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
             other => panic!("DISCOPT_HIGHS_RESTART_CLIQUE_SUBST={other:?} is not recognized"),
         },
     }
