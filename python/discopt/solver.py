@@ -2376,11 +2376,12 @@ def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[floa
     from discopt.solver_tuning import saturate_role2
 
     now = time.perf_counter()
-    grant = saturate_role2(
+    grant: float = saturate_role2(
         _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now),
         _KERNEL_SPEC_PASS_BUDGET_FRAC,
     )
-    return _role2_deadline(now + grant)
+    deadline: Optional[float] = _role2_deadline(now + grant)
+    return deadline
 
 
 def _kernel_seed_gate_enabled() -> bool:
