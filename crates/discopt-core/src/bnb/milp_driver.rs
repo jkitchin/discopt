@@ -5332,8 +5332,11 @@ thread_local! {
 /// (interleaved, 3 rounds, 20 s: neos-911970 certified 3/3 -> 0/3, incumbent 54.76 ->
 /// 55.6; neos17 914 -> 1339 nodes; mik-250-20-75-5 15.6 -> 19.4 s; five others
 /// identical). HiGHS applies the same fixing later through its stored root reduced
-/// costs (`propagateRootRedcost`, "lurking bounds"), which discopt lacks (#2452); this
-/// graduates with that port, on a panel. `=1` opts in. Garbage refused.
+/// costs (`propagateRootRedcost`, "lurking bounds"). Panelled with that port
+/// (`DISCOPT_HIGHS_LURKING_REDCOST=1`, #2452; MIPLIB-38 + M, 3 reps, 20 s): cert-clean,
+/// but neos-911970 is still lost in every rep (mik-250-20-75-5 gained), so both stay
+/// documented opt-ins until a panel on a fuller port loses no certificate (audit rows).
+/// `=1` opts in. Garbage refused.
 fn root_rc_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = ROOT_RC_CUTOFF_TEST.with(|c| c.get()) {
