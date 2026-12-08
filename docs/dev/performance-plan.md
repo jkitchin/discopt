@@ -19146,3 +19146,29 @@ these are runs reaching different points in the same search, not a weaker bound.
 gain is real but small: 3 of the 181 no-point instances, far short of the ~20 the
 issue hoped setup savings would buy. On the rest setup is no longer the main cost,
 or search starts and finds nothing in the time left.
+
+**Heuristics first: measured, built, graduated.** SCIP 10 (`pyscipopt`, 30 s, one
+thread, `limits/solutions=1`) finds a point on 177 of the 181 no-point instances, at a
+median 2.0 s and at the root on 147; its first point came from subnlp (58), clique
+(25), undercover (17), trivial (16), ALNS (15), trysol (12) and others. discopt has
+subnlp, undercover, a nonconvex pump and round-and-fix as standalone functions
+(`discopt.heuristics`); its solve reaches them only after presolve, classification and
+the relaxation build. Entry experiment: those functions on each instance's model as
+read from `.nl`, no presolve, 8 s cap each in a fixed order, fresh process per
+instance, every point through `verify_point`: a point on 93 of 181, 89 within 30 s of
+process start (first finder subnlp 48, nonconvex_pump 29, undercover 13, other 3). The
+probe also raised on 8 instances and overran its cap on one; the three bugs behind
+those are fixed in the same PR. `DISCOPT_HEUR_FIRST` runs subnlp, nonconvex_pump,
+undercover and round_and_fix in that order before presolve under min(30% of the limit,
+10 s), from one shared NLP-relaxation start capped at 40% of that (on faclay60 the start
+alone ran 10 s and left nothing; subnlp finds the point from the midpoint). The first
+verified point is offered to the native kernel as a seed and reported if the solve ends
+without a better one. It is not passed as `initial_point`: that moves a solve off the
+native kernel onto the Python tree. Panel (in-repo corpus plus the 181, 254 rows, 30 s,
+3 jobs): points 100 -> 148, certified 60 -> 60, bounds 160 -> 172, 0 problems, 248
+feasibility checks; both-certified SGM wall 1.16 -> 1.21 s. On the 181 alone, points
+32 -> 81. Graduated default ON. The
+100 still without a point are mostly whole families (gastrans582, pooling_spp, pb30/35,
+p_ball, waterno2, nd_netgen, maxcsp-ehi); there SCIP's first point came from subnlp
+(25), undercover (13), ALNS (11) and clique (10), so the next step is why our subnlp
+and undercover miss where SCIP's do not, and a clique heuristic.

@@ -12,6 +12,16 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **Primal heuristics run first (#2469).** Before presolve and the relaxation build,
+  `Model.solve` now runs the standalone heuristics (subnlp, the nonconvex pump,
+  undercover, round-and-fix) on the model as stated, under at most 30% of the time
+  limit (10 s cap), and stops at the first point `verify_point` accepts. The point
+  seeds the native kernel's incumbent and is reported when the solve ends on a limit
+  with none, or uncertified with a worse one; the bound is unchanged. Skipped for LP
+  and MILP. On the in-repo corpus plus the 181 MINLPLib instances where a 30 s solve
+  found no point and SCIP 10 does: points 100 -> 148 (32 -> 81 on those 181),
+  certified 60 -> 60.
+  `DISCOPT_HEUR_FIRST=0` opts out.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
@@ -145,6 +155,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Three heuristic bugs (#2469).** The additive and product term flatteners in
+  `milp_relaxation` recursed per term and raised `RecursionError` on sums past ~1000
+  terms (mpbp_07, gabriel09, sonet23v4 and three more in the nonconvex pump); they
+  are iterative now, with the same output order. The term classifier read `.body`
+  off SOS constraints (waters, watersbp); it now takes the algebraic rows of
+  indicator and disjunctive constraints and skips SOS and logical ones, and the
+  nonconvex pump declines a model with such constraints, saying why.
+  `heuristics.subnlp` ran unbounded when its start used the whole `time_limit`, and
+  neither it nor `round_and_fix` bounded its FBBT refutation by its deadline
+  (densitymod: 93 s and 42 s on an 8 s cap; now 18 s, from the start solve, and 10 s).
 - **Two pre-search LPs ignored the solve deadline (#2469).** The #1981 sign LP in
   the bilinear-equality rule got no time budget: on hvb11 (9817 vars, 10251 rows)
   one LP ran about 50 s and a 30 s solve returned at 47.6 s; it now returns at

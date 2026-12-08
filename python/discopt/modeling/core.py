@@ -11767,13 +11767,15 @@ class Model:
             if _trivial_early_enabled():
                 _trivial_early = _trivial_early_point(self)
 
-        # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default OFF). The
-        # standalone primal heuristics on the model as stated, before presolve and
-        # the relaxation build, under at most 30% of the limit (10 s cap). A verified
-        # point seeds the native kernel's incumbent (``_HEUR_FIRST_SEED``, re-verified
-        # there; not ``initial_point``, which moves a solve off the kernel) and is
-        # reported below if the solve ends with no point or an uncertified worse one. Charged to the
-        # prework. LP and MILP have their own engines' heuristics and are skipped.
+        # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default ON, ``=0`` opts
+        # out). The standalone primal heuristics on the model as stated, before
+        # presolve and the relaxation build, under at most 30% of the limit (10 s
+        # cap). A verified point seeds the native kernel's incumbent
+        # (``_HEUR_FIRST_SEED``, re-verified there; not ``initial_point``, which moves
+        # a solve off the kernel) and is reported below if the solve ends with no
+        # point or an uncertified worse one. Charged to the prework. Skipped for LP
+        # and MILP, which have their own engines' heuristics, and under
+        # ``skip_convex_check=True``, the caller's request for one local solve.
         _heur_first = None
         if (
             solver in (None, "bb")
@@ -11791,8 +11793,16 @@ class Model:
                     classify_problem as _hf_classify,
                 )
 
-                if _hf_classify(self) not in (_HFClass.LP, _HFClass.MILP):
-                    _heur_first = _heur_first_point(self, time_limit)
+                if not skip_convex_check and _hf_classify(self) not in (
+                    _HFClass.LP,
+                    _HFClass.MILP,
+                ):
+                    from discopt import debug as _hf_debug
+
+                    # The phase's sub-NLPs are not the solve: keep them out of an
+                    # attached debugger, as nested sub-solves are.
+                    with _hf_debug.silenced():
+                        _heur_first = _heur_first_point(self, time_limit)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 

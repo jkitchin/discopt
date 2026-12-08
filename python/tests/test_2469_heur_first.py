@@ -138,10 +138,19 @@ def test_heur_first_point_is_verified():
     assert name in ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
 
 
-def test_flag_off_runs_no_phase(monkeypatch):
+def test_default_on_and_opt_out(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST", raising=False)
+    assert S._heur_first_enabled()
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+    assert not S._heur_first_enabled()
+
+
+def test_opt_out_runs_no_phase(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
     before = sum(S.HEUR_FIRST_STATS.values())
     _small_minlp().solve(time_limit=30)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
@@ -189,3 +198,40 @@ def test_flag_on_reports_point_when_solve_has_none(monkeypatch):
     assert verify_point(m, flat).ok
     if r.bound is not None:
         assert r.bound <= r.objective + 1e-6
+
+
+def test_phase_fires_no_debugger_checkpoint():
+    """The phase's sub-NLPs are kept out of an attached debugger (``debug.silenced``).
+    On the debug suite's infeasible model they paused it at ``iter_start`` and
+    ``terminated``; the same call outside the scope still does, so the check is not
+    vacuous."""
+    from discopt import debug
+    from discopt.debug import DebugSession
+    from discopt.solver import _heur_first_point
+    from test_debug_adversarial import TraceFrontend, _infeasible_bilinear
+
+    loud = TraceFrontend()
+    debug.attach(DebugSession(loud))
+    try:
+        _heur_first_point(_infeasible_bilinear(), 20.0)
+    finally:
+        debug.detach()
+    assert loud.trace, "the probe must see checkpoints when not silenced"
+
+    quiet = TraceFrontend()
+    debug.attach(DebugSession(quiet))
+    try:
+        with debug.silenced():
+            _heur_first_point(_infeasible_bilinear(), 20.0)
+    finally:
+        debug.detach()
+    assert quiet.trace == []
+
+
+def test_skip_convex_check_runs_no_phase(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    before = sum(S.HEUR_FIRST_STATS.values())
+    _small_minlp().solve(time_limit=30, skip_convex_check=True)
+    assert sum(S.HEUR_FIRST_STATS.values()) == before

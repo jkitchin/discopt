@@ -16277,15 +16277,16 @@ _HEUR_FIRST_ORDER = ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
 
 
 def _heur_first_enabled() -> bool:
-    """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Default OFF until its
-    section 5 panel; ``=1`` runs the standalone primal heuristics on the model as
-    stated, before presolve and the relaxation build, and seeds the solve with the
-    first verified point."""
-    return os.environ.get("DISCOPT_HEUR_FIRST", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
+    primal heuristics on the model as stated, before presolve and the relaxation
+    build, and seeds the solve with the first verified point. Default ON since its
+    section 5 panel (``docs/dev/flag-retirement-audit.md``: points 100 -> 148,
+    certified 60 -> 60 over 254 instances at 30 s); ``=0`` opts out."""
+    return os.environ.get("DISCOPT_HEUR_FIRST", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
