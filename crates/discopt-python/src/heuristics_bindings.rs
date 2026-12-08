@@ -250,10 +250,14 @@ pub fn linear_shift_repair_py<'py>(
     );
     let (n, m) = (x.len(), g.len());
     if cp.len() != n + 1 || cp[0] != 0 || cp.windows(2).any(|w| w[0] > w[1]) {
-        return Err(PyValueError::new_err("col_ptr must be n + 1 non-decreasing offsets from 0"));
+        return Err(PyValueError::new_err(
+            "col_ptr must be n + 1 non-decreasing offsets from 0",
+        ));
     }
     if ri.len() != v.len() || cp[n] != ri.len() {
-        return Err(PyValueError::new_err("row_idx/val must hold col_ptr[n] entries"));
+        return Err(PyValueError::new_err(
+            "row_idx/val must hold col_ptr[n] entries",
+        ));
     }
     if ri.iter().any(|&r| r >= m) {
         return Err(PyValueError::new_err("row_idx entry out of range"));
@@ -266,7 +270,9 @@ pub fn linear_shift_repair_py<'py>(
         ("obj_grad", og.len()),
     ] {
         if len != n {
-            return Err(PyValueError::new_err(format!("{name} must have one entry per column")));
+            return Err(PyValueError::new_err(format!(
+                "{name} must have one entry per column"
+            )));
         }
     }
     if lo.len() != m || up.len() != m {

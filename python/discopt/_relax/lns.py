@@ -1454,3 +1454,328 @@ def lns_gins(
     return gins_neighborhood(
         ctx.graph, ctx.cols, ctx.x_inc, ctx.x_root, ctx.obj_grad, state=state, rolling=rolling
     )
+
+
+# --------------------------------------------------------------------------- in-tree schedule
+#: ``(HEUR_FREQ, HEUR_FREQOFS)`` of each heuristic in SCIP. DINS is ``-1`` (off) in
+#: SCIP; switched on here it takes RINS's frequency (15), its closest relative.
+TREE_FREQ = {"gins": (10, 8), "crossover": (15, 0), "alns": (20, 0), "dins": (15, 0)}
+
+
+@dataclass
+class _Budget:
+    """A heuristic's call statistics (``SCIPheurGetNCalls`` etc.) and node budget."""
+
+    ncalls: int = 0
+    nbest: int = 0
+    usednodes: int = 0
+    nsubmips: int = 0
+    nfailures: int = 0
+    nextnode: int = 0
+    targetnodes: int = GINS_MINNODES
+
+
+def dins_node_limit(b: _Budget, nodes: int) -> int:
+    """``heurExecDins``'s sub-node limit (``nodesquot`` 0.05, offset 5000)."""
+    n = int(DINS_NODESQUOT * nodes)
+    n = int(n * (1.0 + 2.0 * (b.nbest + 1.0) / (b.ncalls + 1.0)))
+    n += DINS_NODESOFS - SETUP_NODES * b.ncalls - b.usednodes
+    return min(n, DINS_MAXNODES)
+
+
+def crossover_node_limit(b: _Budget, nodes: int) -> int:
+    """``heurExecCrossover``'s stall-node limit (``nodesquot`` 0.1, offset 500)."""
+    n = int(CROSSOVER_NODESQUOT * nodes)
+    n = int(n * (1.0 + 2.0 * (b.nbest + 1.0) / (b.ncalls + 1.0)))
+    n += CROSSOVER_NODESOFS - SETUP_NODES * b.ncalls - b.usednodes
+    return min(n, CROSSOVER_MAXNODES)
+
+
+def gins_node_limit(b: _Budget, nodes: int) -> int:
+    """GINS's ``determineLimits`` (confidence ``ncalls / (ncalls + 5)``)."""
+    r = GINS_NODESQUOT * nodes
+    conf = b.ncalls / (b.ncalls + 5.0)
+    r *= 1.0 + conf * 2.0 * (b.nbest + 1.0) / (b.nsubmips + 1.0)
+    n = int(r - SETUP_NODES * b.nsubmips) + GINS_NODESOFS - b.usednodes
+    return min(n, GINS_MAXNODES)
+
+
+def _failure(b: _Budget, nodes: int) -> None:
+    """``updateFailureStatistic`` (GINS, crossover): back off ``100 * 2^(f+1)`` nodes."""
+    b.nfailures += 1
+    b.nextnode = nodes + 100 * (2 << b.nfailures) if b.nfailures <= 25 else 2**62
+
+
+@dataclass
+class TreeCandidate:
+    """A point an in-tree LNS call proposes (the host verifies and injects it)."""
+
+    key: str
+    x: np.ndarray
+    obj: float
+
+
+class InTreeLns:
+    """The per-solve schedule of DINS, GINS, crossover and ALNS inside a tree.
+
+    The host calls :meth:`run` at its node checkpoints with the tree's node count,
+    the current node's relaxation point, the root relaxation point, the incumbent
+    pool (best first, internal objectives, each point already verified), the node
+    of the incumbent and the global dual bound. Each switched-on heuristic runs when
+    a multiple of its SCIP frequency was crossed since the last checkpoint and its
+    own SCIP gates pass (waiting nodes since the incumbent, the node budget, the
+    failure back-off). ``verify(x) -> internal objective or None`` is the host's
+    verification on the original model; only verified, strictly improving points are
+    returned, best first.
+    """
+
+    def __init__(self, model: Model, keys: Sequence[str], *, evaluator: Any = None) -> None:
+        unknown = set(keys) - set(TREE_FREQ)
+        if unknown:
+            raise ValueError(f"unknown in-tree LNS key(s) {sorted(unknown)}")
+        self.model = model
+        self.keys = [k for k in ("dins", "gins", "crossover", "alns") if k in keys]
+        self.cols = Columns.of(model)
+        self.evaluator = evaluator
+        self._graph: Optional[VariableGraph] = None
+        self.budget = {k: _Budget() for k in self.keys}
+        self.dins_state = DinsState()
+        self.gins_state = GinsState()
+        self.cross_state = CrossoverState()
+        self.alns = Alns() if "alns" in self.keys else None
+        self.last_nodes = -1
+        self.log: list[dict] = []
+
+    # -- helpers
+    def graph(self) -> VariableGraph:
+        if self._graph is None:
+            self._graph = VariableGraph.of(self.model, self.evaluator)
+        return self._graph
+
+    def _grad(self, x: np.ndarray) -> np.ndarray:
+        if self.evaluator is None:
+            from discopt._tape_nlp_evaluator import make_evaluator
+
+            self.evaluator = make_evaluator(self.model)
+        return np.asarray(self.evaluator.evaluate_gradient(x), dtype=np.float64)
+
+    def _crossed(self, key: str, nodes: int) -> bool:
+        freq, ofs = TREE_FREQ[key]
+        lo = max(self.last_nodes, ofs - 1)
+        if nodes < ofs or nodes <= lo:
+            return False
+        # a node k in (lo, nodes] with (k - ofs) % freq == 0
+        first = ofs + ((lo - ofs) // freq + 1) * freq if lo >= ofs else ofs
+        return first <= nodes
+
+    def run(
+        self,
+        nodes: int,
+        x_lp: np.ndarray,
+        x_root: np.ndarray,
+        pool: Sequence[PoolSolution],
+        incumbent_node: int,
+        lower_bound: Optional[float],
+        *,
+        time_limit_per_call: float,
+        verify: Any,
+        solve: Any = None,
+        is_running: Any = None,
+    ) -> list[TreeCandidate]:
+        """Run the heuristics that are due at ``nodes``; return their verified points."""
+        solve = solve_neighborhood if solve is None else solve
+        due = [k for k in self.keys if self._crossed(k, nodes)]
+        self.last_nodes = max(self.last_nodes, nodes)
+        out: list[TreeCandidate] = []
+        if not pool or self.cols.n_int == 0:
+            return out
+        for key in due:
+            if is_running is not None and not is_running():
+                break
+            best = pool[0] if not out else PoolSolution(out[0].x, out[0].obj, out[0].key)
+            cur_pool = ([best] + list(pool)) if out else list(pool)
+            fn = getattr(self, f"_run_{key}")
+            cands = fn(
+                nodes,
+                x_lp,
+                x_root,
+                cur_pool,
+                incumbent_node,
+                lower_bound,
+                time_limit_per_call,
+                verify,
+                solve,
+            )
+            for c in cands:
+                if c.obj < cur_pool[0].obj - 1e-9 * max(1.0, abs(cur_pool[0].obj)):
+                    out.append(c)
+                    out.sort(key=lambda t: t.obj)
+        return out
+
+    def _sub(self, key, nb, inc_obj, lower_bound, max_nodes, tl, verify, solve, minimprove):
+        cutoff = cutoff_value(inc_obj, lower_bound, minimprove)
+        t0 = time.perf_counter()
+        sub = solve(self.model, nb, cutoff=cutoff, time_limit=tl, max_nodes=int(max_nodes))
+        obj = verify(sub.x) if sub.x is not None else None
+        improved = obj is not None and obj < inc_obj - 1e-9 * max(1.0, abs(inc_obj))
+        self.log.append(
+            {
+                "key": key,
+                "rate": round(nb.fixing_rate, 3),
+                "status": sub.status,
+                "nodes": sub.nodes,
+                "wall": round(time.perf_counter() - t0, 3),
+                "improved": bool(improved),
+            }
+        )
+        return sub, (obj if improved else None)
+
+    # -- DINS (heurExecDins)
+    def _run_dins(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
+        b = self.budget["dins"]
+        if nodes - inc_node < DINS_NWAITINGNODES:
+            return []
+        limit = dins_node_limit(b, nodes)
+        if limit < DINS_MINNODES:
+            return []
+        nb, why = dins_neighborhood(
+            self.cols,
+            pool[0].x,
+            x_lp,
+            x_root,
+            pool=[p.x for p in pool],
+            pool_from_dins=[p.source == "dins" for p in pool],
+            nsols_found=len(pool),
+            state=self.dins_state,
+        )
+        b.ncalls += 1
+        if nb is None:
+            self.log.append({"key": "dins", "declined": why})
+            return []
+        sub, obj = self._sub("dins", nb, pool[0].obj, lb, limit, tl, verify, solve, DINS_MINIMPROVE)
+        b.usednodes += sub.nodes
+        if obj is None:
+            return []
+        b.nbest += 1
+        return [TreeCandidate("dins", sub.x, obj)]  # type: ignore[arg-type]
+
+    # -- GINS (heurExecGins)
+    def _run_gins(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
+        b = self.budget["gins"]
+        if nodes < b.nextnode or nodes - inc_node < GINS_NWAITINGNODES:
+            return []
+        limit = gins_node_limit(b, nodes)
+        if limit < b.targetnodes:
+            return []
+        b.ncalls += 1
+        x_inc, inc = pool[0].x, pool[0].obj
+        rh: Optional[RollingHorizon] = None
+        found: list[TreeCandidate] = []
+        t_end = time.perf_counter() + tl
+        while True:
+            nb, why, rh = gins_neighborhood(
+                self.graph(),
+                self.cols,
+                x_inc,
+                x_root,
+                self._grad(x_inc),
+                state=self.gins_state,
+                rolling=rh,
+            )
+            if nb is None:
+                self.log.append({"key": "gins", "declined": why})
+                _failure(b, nodes)
+                return found
+            b.nsubmips += 1
+            left = t_end - time.perf_counter()
+            if left <= 0.0:
+                break
+            sub, obj = self._sub("gins", nb, inc, lb, limit, left, verify, solve, GINS_MINIMPROVE)
+            if scip_status(sub, int(limit)) == "nodelimit":
+                b.targetnodes = min(int(1.05 * b.targetnodes) + 5, GINS_MAXNODES // 2)
+            b.usednodes += sub.nodes
+            if obj is None:
+                break
+            b.nbest += 1
+            found.append(TreeCandidate("gins", sub.x, obj))  # type: ignore[arg-type]
+            x_inc, inc = sub.x, obj  # type: ignore[assignment]
+            limit = gins_node_limit(b, nodes)
+            if limit < b.targetnodes or not rh.run_again(self.cols.n_int):
+                break
+        if not found:
+            _failure(b, nodes)
+        return found
+
+    # -- crossover (heurExecCrossover)
+    def _run_crossover(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
+        b = self.budget["crossover"]
+        st = self.cross_state
+        k = CROSSOVER_NUSEDSOLS
+        if len(pool) < k:
+            return []
+        if st.prevlastsol != _sol_key(pool[k - 1]):
+            b.nextnode = nodes
+            if st.prevbestsol != _sol_key(pool[0]):
+                b.nfailures = 0
+        if nodes < b.nextnode or nodes - inc_node < CROSSOVER_NWAITINGNODES:
+            return []
+        limit = crossover_node_limit(b, nodes)
+        if limit < CROSSOVER_MINNODES:
+            return []
+        b.ncalls += 1
+        nb, why, _sel = crossover_neighborhood(self.cols, pool, state=st)
+        st.prevbestsol = _sol_key(pool[0])
+        st.prevlastsol = _sol_key(pool[k - 1])
+        if nb is None:
+            self.log.append({"key": "crossover", "declined": why})
+            _failure(b, nodes)
+            return []
+        sub, obj = self._sub(
+            "crossover", nb, pool[0].obj, lb, limit, tl, verify, solve, CROSSOVER_MINIMPROVE
+        )
+        b.usednodes += sub.nodes
+        if obj is None:
+            _failure(b, nodes)
+            return []
+        b.nbest += 1
+        return [TreeCandidate("crossover", sub.x, obj)]  # type: ignore[arg-type]
+
+    # -- ALNS (heurExecAlns)
+    def _run_alns(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
+        al = self.alns
+        assert al is not None
+        if nodes > 0 and nodes - inc_node < ALNS_WAITINGNODES:
+            return []
+        if not al.may_run(nodes):
+            return []
+        ctx = LnsContext(
+            model=self.model,
+            cols=self.cols,
+            pool=list(pool),
+            x_lp=x_lp,
+            x_root=x_root,
+            lower_bound=lb,
+            nodes=nodes,
+            nsols_found=len(pool),
+        )
+        ctx.graph = self.graph()
+        ctx.obj_grad = self._grad(ctx.x_inc)
+        step = al.step(ctx, time_limit=tl, is_better=verify, solve=solve)
+        rec = {
+            "key": "alns",
+            "arm": step.arm,
+            "status": step.status,
+            "reward": round(step.reward, 3),
+            "improved": step.improved,
+        }
+        if step.reason:
+            rec["declined"] = step.reason
+        if step.sub is not None:
+            rec["nodes"] = step.sub.nodes
+        self.log.append(rec)
+        if not step.improved or step.sub is None or step.sub.x is None:
+            return []
+        obj = verify(step.sub.x)
+        if obj is None:
+            return []
+        return [TreeCandidate("alns", step.sub.x, obj)]
