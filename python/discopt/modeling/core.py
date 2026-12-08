@@ -61,8 +61,10 @@ from typing import (
 
 import numpy as np
 
+from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
+from discopt.solver_tuning import deterministic_active as _deterministic_active
 
 
 def _lp_spatial_fallback_enabled() -> bool:
@@ -4579,6 +4581,51 @@ def _constraint_getattr(self, name: str):
 Constraint.__getattr__ = _constraint_getattr  # type: ignore[attr-defined]
 
 
+def _validate_deadline(t_solve0: float, time_limit: Any, stream: bool) -> Optional[float]:
+    """The ``perf_counter`` deadline for ``Model.solve``'s validation (#2462), or ``None``.
+
+    ``None`` for a streaming solve (its iterator has no time-limit result to return
+    early) and for a ``time_limit`` that is not a finite non-negative number, which
+    ``_validate_solve_budgets`` refuses just after validation."""
+    if stream:
+        return None
+    try:
+        t = float(time_limit)
+    except (TypeError, ValueError):
+        return None
+    if not (t >= 0.0 and t != float("inf")):
+        return None
+    return t_solve0 + t
+
+
+def _time_limit_before_search(model: "Model", t_solve0: float, phase: str) -> "SolveResult":
+    """A ``time_limit`` result with no search, for a solve whose limit ran out in
+    ``phase`` before any solver saw the model (#2462). Fires the debugger's
+    ``TERMINATED`` checkpoint, as ``solve_model``'s own spent-before-search exit does."""
+    import logging
+
+    from discopt import debug as _debug
+
+    wall = _time.perf_counter() - t_solve0
+    logging.getLogger(__name__).info(
+        "time_limit spent in %s; returning time_limit with no search", phase
+    )
+    _debug.fire(
+        _debug.Checkpoint.TERMINATED,
+        model=model,
+        iteration=0,
+        elapsed=wall,
+        error="time_limit",
+    )
+    return SolveResult(
+        status="time_limit",
+        wall_time=wall,
+        node_count=0,
+        python_time=wall,
+        bound_valid=False,
+    )
+
+
 def _reject_unnormalized_rhs(constraint: "Constraint", *, where: str, index: int = -1) -> None:
     """Refuse a constraint whose ``rhs`` the solve path cannot represent.
 
@@ -6258,18 +6305,48 @@ def _expression_degree(root) -> float:
     return memo[id(root)]
 
 
-def _is_fast_linear_quadratic_family(model) -> bool:
-    """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
-    (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
-    snapshot on those paths so their cold start stays JAX-free."""
+def _model_degree_profile(model) -> tuple[float | None, bool]:
+    """``(objective degree, fast-family answer)`` of ``model``, walked once per structure.
+
+    The objective degree is that of ``model._objective.expression`` (``None`` with no
+    objective); the family answer is :func:`_is_fast_linear_quadratic_family`'s. Both
+    are degree walks over the whole objective, and ``Model.solve`` asked for them
+    before the route and again in the post-solve incumbent repair
+    (``AffineEvaluator.try_build``), after the time limit: measured 6.9 s of
+    re-walking on ``pb302055``'s ~1.5M-node objective (#2479).
+
+    Memoised under :func:`~discopt._evaluator_cache.evaluator_fingerprint`, which
+    pins the objective, its expression, every row and every row body, so a replaced
+    objective or row (or a body replaced in place, #2099) is a miss. The degree reads
+    only the expression structure and ``Constant`` exponents; nothing the fingerprint
+    leaves out (variable bounds, ``Parameter.value``) can change it.
+    """
+    from discopt._evaluator_cache import cached_by_fingerprint
+
+    profile: tuple[float | None, bool] = cached_by_fingerprint(
+        model, "_degree_profile_cache", _walk_degree_profile
+    )
+    return profile
+
+
+def _walk_degree_profile(model) -> tuple[float | None, bool]:
     obj = model._objective.expression if model._objective is not None else None
-    if obj is not None and _expression_degree(obj) > 2:
-        return False
+    obj_degree = None if obj is None else _expression_degree(obj)
+    if obj_degree is not None and obj_degree > 2:
+        return obj_degree, False
     for c in model._constraints:
         body = getattr(c, "body", None)
         if body is not None and _expression_degree(body) > 1:
-            return False
-    return True
+            return obj_degree, False
+    return obj_degree, True
+
+
+def _is_fast_linear_quadratic_family(model) -> bool:
+    """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
+    (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
+    snapshot on those paths so their cold start stays JAX-free. Memoised per model
+    structure (:func:`_model_degree_profile`, #2479)."""
+    return _model_degree_profile(model)[1]
 
 
 # Solve caches that ``Model.__init__`` itself declares. ``Model.__deepcopy__`` resets
@@ -6761,6 +6838,98 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
         if not keys or any(k not in cd or np.size(cd[k]) != 1 for k in keys):
             continue
         cd[name] = np.array([float(np.asarray(cd[k]).reshape(())) for k in keys], dtype=float)
+
+
+def _adopt_verified_incumbent(
+    model: "Model",
+    result: "SolveResult",
+    obj: float,
+    x: dict,
+    abs_gap_tolerance: Optional[float],
+    *,
+    what: str,
+    issue: str,
+    adopted_log: str,
+) -> bool:
+    """Install a verified feasible point ``(obj, x)`` found outside the route on
+    ``result`` when it improves on the route's incumbent (#1440, reused by #2471).
+
+    Refuses, loudly, a point that contradicts the result: a status of
+    ``"infeasible"``, a certified optimum it improves on, or a proved bound it
+    crosses. One of the two is then unsound and nothing here can tell which, so the
+    route's result stands (§3). The status is never upgraded and ``gap_certified``
+    never set; ``gap`` moves with the (bound, objective) pair (#1386). Returns
+    whether the point was installed.
+    """
+    import logging as _logging
+
+    from discopt.solvers._gap import bound_inversion_tolerance as _ci_inv_tol_fn
+    from discopt.solvers._gap import reported_gap as _ci_gap_fn
+
+    # Minimization space for either sense: ``objective_sense_sign`` is -1.0 for
+    # MAXIMIZE, so ``_s * value`` is always "smaller is better".
+    _s = objective_sense_sign(model)
+    _ci_cand = _s * float(obj)
+    _ci_cur = None if result.objective is None else _s * float(result.objective)
+    _ci_log = _logging.getLogger("discopt.solver")
+    if _ci_cur is not None and _ci_cand >= _ci_cur:
+        # Nothing to buy: the route already found this point or better.
+        return False
+    if result.status == "infeasible":
+        _ci_log.error(
+            "%s %.12g — this solve returned status='infeasible', so one of the two is "
+            "unsound. Keeping the default path's result unchanged. Please report this "
+            "against %s with the model.",
+            what,
+            float(obj),
+            issue,
+        )
+        return False
+    if result.gap_certified:
+        # A certified result asserts its incumbent IS the optimum; a verified feasible
+        # point strictly better than it contradicts the certificate.
+        _ci_log.error(
+            "%s %.12g — it improves on the CERTIFIED optimum %.12g this solve reported, "
+            "so one of the two is unsound. Keeping the default path's result unchanged. "
+            "Please report this against %s with the model.",
+            what,
+            float(obj),
+            float(result.objective) if result.objective is not None else float("nan"),
+            issue,
+        )
+        return False
+    if (
+        result.bound is not None
+        and result.bound_valid
+        and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(_s * float(result.bound), _ci_cand)
+    ):
+        _ci_log.error(
+            "%s %.12g — it crosses the dual bound %.12g this solve proved, so one of the "
+            "two is unsound. Keeping the default path's result unchanged. Please report "
+            "this against %s with the model.",
+            what,
+            float(obj),
+            float(result.bound),
+            issue,
+        )
+        return False
+    result.objective = float(obj)
+    result.x = dict(x)
+    if result.bound is not None and result.bound_valid:
+        result.gap = _ci_gap_fn(
+            float(obj),
+            float(result.bound),
+            abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
+        )
+    else:
+        result.gap = None
+    _ci_log.debug(
+        "%s %.12g (previous: %s)",
+        adopted_log,
+        float(obj),
+        "none" if _ci_cur is None else f"{_s * _ci_cur:.12g}",
+    )
+    return True
 
 
 def _post_solve_abs_gap_tol(result: "SolveResult", abs_gap_tolerance: Optional[float]) -> float:
@@ -10789,7 +10958,21 @@ class Model:
         # reaches this body; it is in the signature so ``help(Model.solve)`` shows it.
         if heuristics is not None:
             raise RuntimeError("heuristics= reached Model.solve's body unconsumed")
-        self.validate()
+        # #2462: the exact like-term collection in ``validate`` is part of the solve
+        # and is charged to ``time_limit`` (it runs after ``_t_solve0``). Past the
+        # limit it stops between rows and the solve returns ``time_limit`` with no
+        # search: a row it has not collected yet must not reach a solver.
+        # Deliberately broader than ``solve_model``'s own spent-before-search exit
+        # (default ``bb`` path only, off under ``DISCOPT_PRESOLVE_DEADLINE=0``): the
+        # collection runs for every ``solver=`` and is not an optional presolve pass
+        # that lever could skip, so once it stops no backend may run, whichever is
+        # selected.
+        from discopt.modeling._exact_polynomial import CanonicalizationExpired
+
+        try:
+            self.validate(_deadline=_validate_deadline(_t_solve0, time_limit, stream))
+        except CanonicalizationExpired as exc:
+            return _time_limit_before_search(self, _t_solve0, f"exact canonicalization ({exc})")
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
@@ -11695,6 +11878,92 @@ class Model:
         # own clock (``telecomsp_nor_sun``: ~9 s). The count is memoised by body
         # identity, so sizing ``self`` HERE charges that walk to this budget and
         # leaves the gate a cache hit.
+        # --- #2471: cheap root primal heuristics before the setup phases ---------- #
+        # ``discopt._early_primal``: trivial and lock points, Feasibility Jump, clique
+        # and shift-and-propagate dives over the linear rows, then a sub-NLP polish,
+        # within a few seconds. Runs here -- after the verification snapshot, whose
+        # evaluator judges every candidate, and before ``solve_model``'s presolve,
+        # classification and relaxation builds, which on the #2469 set use the whole
+        # limit before any finder runs. Only on the default path: an explicit backend,
+        # a decomposition, callbacks (which may reject a point ``verify_point``
+        # accepts) or a caller's own start keep their behaviour. The seed is published
+        # for ``solve_model`` (kernel seed, end-of-root fallback) and adopted below
+        # when the route returns no incumbent. Its wall is charged to ``_prework_s``.
+        _early_seed = None
+        if (
+            _x0_flat is None
+            and _warm_start_state is None
+            and solver is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and cut_callback is None
+            and not kwargs.get("decomposition")
+            # The pass's work is bounded by its own wall budget (#912's role 2), and
+            # it runs before ``solve_model`` publishes ``deterministic``, so the
+            # role-2 helpers cannot make it inert. Under ``deterministic`` its seed
+            # would make the tree a function of machine speed; it does not run.
+            and not (deterministic or _deterministic_active())
+        ):
+            from discopt import _early_primal as _ep
+            from discopt.validation.feasibility import verify_point as _ep_verify_point
+
+            _ep_snap_ev = None
+            _ep_verify = None
+            if _verify_snap is not None and _verify_snap_vars is not None:
+                _ep_snap_ev = _verify_snap[0]
+
+                def _ep_verify(_x):
+                    _vr = _ep_verify_point(
+                        self,
+                        _x,
+                        with_objective=True,
+                        evaluator=_ep_snap_ev,
+                        variables=_verify_snap_vars,
+                        logic=_verify_snap_logic,
+                    )
+                    return bool(_vr.ok), _vr.objective
+
+            # Classify the model and size its deepest body before the pass's budget
+            # starts. The pass declines on an LP / QP / MILP by the class, the depth
+            # picks its recursion headroom below, and the solve computes both anyway
+            # (each memoised, so the later calls are cache hits). Inside the budget
+            # their first calls ate it: on pb351535 classification took 2.0 s and the
+            # depth walk 0.9 s of a 3 s budget, and the pass lost the point it found
+            # when they ran outside it.
+            from discopt._relax.factorable_reform import _max_expr_node_count as _ep_depth
+            from discopt._relax.problem_classifier import classify_problem as _ep_classify
+
+            _ep_classify(self)
+            _ep_d = _ep_depth(self)
+            _ep_left = time_limit - (_time.perf_counter() - _t_solve0)
+            _ep_budget = min(_ep.budget_seconds(time_limit), 0.5 * max(0.0, _ep_left))
+            if _ep_budget > 0.0:
+                from discopt._relax.convexity.rules import _run_with_deep_recursion
+                from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+                _ep_deadline = _time.perf_counter() + _ep_budget
+                _ep_sense_max = objective_sense_sign(self) < 0
+
+                def _ep_call():
+                    return _ep.run(
+                        self,
+                        evaluator=_ep_snap_ev,
+                        verify=_ep_verify,
+                        deadline=_ep_deadline,
+                        maximize=_ep_sense_max,
+                    )
+
+                # The pass runs before ``solve_model``'s ``_scoped_deep_recursion``, and
+                # its sub-NLP reaches the same recursive walkers (FBBT, nonlinear bound
+                # tightening), so a model with a deep expression gets the same headroom
+                # here (pedigree_ex1058 raised ``RecursionError`` in ``_poly_expand``).
+                if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
+                    _early_seed = _ep_call()
+                else:
+                    _early_seed = _run_with_deep_recursion(
+                        _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
+                    )
+
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
@@ -11788,6 +12057,7 @@ class Model:
                 deadline_scope(_primary_tl),
                 collect_lift_aux_names() as _lift_aux_names,
                 collect_squared_soc_rows() as _soc_rows_by_model,
+                _early_seed_scope(_early_seed),
             ):
                 result = solve_model(
                     self,
@@ -12150,86 +12420,49 @@ class Model:
         # is never upgraded -- a recovered incumbent turns "time limit, nothing found"
         # into "time limit, here is a feasible point", which is exactly what it is.
         if _ck_declined_incumbent is not None:
-            from discopt.solvers._gap import (
-                bound_inversion_tolerance as _ci_inv_tol_fn,
-            )
-            from discopt.solvers._gap import reported_gap as _ci_gap_fn
-
             _ci_obj, _ci_x = _ck_declined_incumbent
-            # Minimization space for either sense, as in the bound merge below:
-            # ``objective_sense_sign`` is -1.0 for MAXIMIZE, so ``_s * value`` is
-            # always "smaller is better" and one set of comparisons covers both.
-            _s = objective_sense_sign(self)
-            _ci_cand = _s * float(_ci_obj)
-            _ci_cur = None if result.objective is None else _s * float(result.objective)
-            _ci_log = _logging.getLogger("discopt.solver")
-            if _ci_cur is not None and _ci_cand >= _ci_cur:
-                # Nothing to buy: the default path already found this point or better.
-                # (Not an error, and by far the common case -- the kernel declines
-                # most often on models the default path then solves outright.)
-                pass
-            elif result.status == "infeasible":
-                # The default path PROVED no feasible point exists and the kernel
-                # holds one that the row-map verifier accepted. One of the two is
-                # unsound and nothing here can tell which, so report neither and say
-                # so loudly rather than overwrite a proof with a point (§3).
-                _ci_log.error(
-                    "convex kernel: DISCARDING the declined attempt's verified incumbent "
-                    "%.12g — this solve returned status='infeasible', so one of the two is "
-                    "unsound. Keeping the default path's result unchanged. Please report "
-                    "this against #1440 with the model.",
-                    float(_ci_obj),
-                )
-            elif result.gap_certified:
-                # A certified result asserts its incumbent IS the optimum; a verified
-                # feasible point strictly better than it contradicts the certificate.
-                # Same refusal as above -- never silently break a certificate, never
-                # silently keep one the evidence disputes.
-                _ci_log.error(
-                    "convex kernel: DISCARDING the declined attempt's verified incumbent "
-                    "%.12g — it improves on the CERTIFIED optimum %.12g this solve "
-                    "reported, so one of the two is unsound. Keeping the default path's "
-                    "result unchanged. Please report this against #1440 with the model.",
-                    float(_ci_obj),
-                    float(result.objective) if result.objective is not None else float("nan"),
-                )
-            elif (
-                result.bound is not None
-                and result.bound_valid
-                and _s * float(result.bound) - _ci_cand
-                > _ci_inv_tol_fn(_s * float(result.bound), _ci_cand)
+            _adopt_verified_incumbent(
+                self,
+                result,
+                float(_ci_obj),
+                dict(_ci_x),
+                abs_gap_tolerance,
+                what="convex kernel: DISCARDING the declined attempt's verified incumbent",
+                issue="#1440",
+                adopted_log="convex kernel: adopted the declined attempt's verified incumbent",
+            )
+
+        # --- Adopt the early primal seed when the route returned none (#2471) -- #
+        # The cheap pre-setup pass (``discopt._early_primal``) found a point that
+        # ``verify_point`` accepted on the declared model, but the route never
+        # reported an incumbent: typically it spent the limit in setup before any
+        # search ran (#2469). Same adoption rules as the #1440 point above: never over
+        # an ``infeasible`` proof, a certificate, or a proved bound it crosses; the
+        # status is not upgraded; the #772 screen and the #1561 withhold below then
+        # run on it like on any incumbent. Only with NO incumbent: when the route has
+        # one, it already saw the seed (kernel seed / end-of-root fallback) or found
+        # better.
+        if _early_seed is not None and not result.x:
+            from discopt import _early_primal as _ep_mod
+
+            _ep_x = _ep_mod.seed_as_result_x(_early_seed, self)
+            if _ep_x is not None and _adopt_verified_incumbent(
+                self,
+                result,
+                float(_early_seed.objective),
+                _ep_x,
+                abs_gap_tolerance,
+                what="early primal: DISCARDING the verified seed",
+                issue="#2471",
+                adopted_log="early primal: adopted the verified seed",
             ):
-                # The point sits BELOW a dual bound this solve proved valid. Same
-                # refusal: a rigorous bound and a verified point cannot both be right.
-                _ci_log.error(
-                    "convex kernel: DISCARDING the declined attempt's verified incumbent "
-                    "%.12g — it crosses the dual bound %.12g this solve proved, so one of "
-                    "the two is unsound. Keeping the default path's result unchanged. "
-                    "Please report this against #1440 with the model.",
-                    float(_ci_obj),
-                    float(result.bound),
-                )
-            else:
-                result.objective = float(_ci_obj)
-                result.x = dict(_ci_x)
-                # ``gap`` has to move with the pair it is computed from (#1386): a
-                # gap left over from the default path's (bound, objective) describes
-                # numbers that are no longer both there. Recompute it when a valid
-                # bound exists and drop it otherwise, rather than leave a stale one.
-                if result.bound is not None and result.bound_valid:
-                    result.gap = _ci_gap_fn(
-                        float(_ci_obj),
-                        float(result.bound),
-                        abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
+                _ep_mod.STATS["result_adopted"] += 1
+                _ep_led = _ep_mod._heuristic_ledger.current()
+                if _ep_led is not None:
+                    _ep_internal = objective_sense_sign(self) * float(_early_seed.objective)
+                    _ep_led.record_offer(
+                        _ep_mod.KEY, accepted=True, improved=True, obj=_ep_internal
                     )
-                else:
-                    result.gap = None
-                _ci_log.debug(
-                    "convex kernel: adopted the declined attempt's verified incumbent "
-                    "%.12g (previous: %s)",
-                    float(_ci_obj),
-                    "none" if _ci_cur is None else f"{_s * _ci_cur:.12g}",
-                )
 
         # --- Adopt a DECLINED convex-kernel attempt's dual bound (#1422) ------ #
         # The attempt above took ``min(time_limit, DISCOPT_CONVEX_KERNEL_BUDGET)`` --
@@ -13586,7 +13819,7 @@ class Model:
             "certify an optimum for the relaxed problem:\n" + "\n".join(lines)
         )
 
-    def _canonicalize_like_terms(self) -> None:
+    def _canonicalize_like_terms(self, deadline: Optional[float] = None) -> None:
         """Exact like-term collection of every row and the objective (#2090).
 
         A body whose like terms binary64 would add inexactly (``t + x - t`` with
@@ -13594,13 +13827,14 @@ class Model:
         canonical form; every other body is left as the same object. See
         :mod:`discopt.modeling._exact_polynomial`. Run at both solve doors --
         :meth:`validate` and ``solve_model`` -- and cached per row, so a re-solve
-        pays one attribute check per row.
+        pays one attribute check per row. ``deadline`` is passed through to
+        :func:`~discopt.modeling._exact_polynomial.canonicalize_model` (#2462).
         """
         from discopt.modeling._exact_polynomial import canonicalize_model
 
-        canonicalize_model(self)
+        canonicalize_model(self, deadline)
 
-    def validate(self, *, for_solve: bool = True):
+    def validate(self, *, for_solve: bool = True, _deadline: Optional[float] = None):
         """
         Validate model consistency.
 
@@ -13635,7 +13869,7 @@ class Model:
         # anything reads a body, so no consumer sees a row binary64 rounded. Solve
         # path only: a ``for_solve=False`` call is a check, and must not edit rows.
         if for_solve:
-            self._canonicalize_like_terms()
+            self._canonicalize_like_terms(_deadline)
 
         # An atan2 rewrite whose sign assumption has since been widened away is
         # a model that differs from the one the user wrote by pi over part of

@@ -17,7 +17,10 @@ primal MINLP heuristic exploring a largest sub-MIP", Math. Program. 144, 2014):
    integers fixed and every continuous column free again, as SCIP's ``postnlp``.
 
 This is an independent implementation of the published method; no SCIP source was
-translated. Differences from SCIP: the cover is read from discopt's expression
+translated. SCIP Optimization Suite 10.0.2 is Copyright (c) 2002-2026 Zuse Institute
+Berlin, Apache License 2.0; see ``THIRD_PARTY_NOTICES.md``.
+
+Differences from SCIP: the cover is read from discopt's expression
 DAG rather than from SCIP's constraint handlers (so a product of two
 variable-bearing sums is covered by fixing either whole factor, a sufficient
 condition that can be larger than SCIP's term-by-term cover); a refuted
@@ -396,21 +399,41 @@ class _BoxPropagator:
 
     def trial(self, j: int, val: float, deadline: Optional[float]) -> bool:
         """Fix column ``j`` at ``val``; commit and return ``True`` unless refuted."""
+        return self.trial_bounds(j, val, val, deadline)
+
+    def trial_bounds(self, j: int, lo: float, hi: float, deadline: Optional[float]) -> bool:
+        """Intersect column ``j``'s box with ``[lo, hi]`` and propagate; commit and
+        return ``True`` unless refuted (the committed box is then unchanged). NLP
+        diving (#2441 item 4) tightens one bound per step through this; a fixing is
+        ``lo == hi``."""
+        new_lo = max(float(self.lb[j]), float(lo))
+        new_hi = min(float(self.ub[j]), float(hi))
         if not self.usable:
-            self.lb[j] = self.ub[j] = val
+            if new_lo > new_hi + 1e-9:
+                return False
+            self.lb[j], self.ub[j] = new_lo, new_hi
             return True
-        self.rep.tighten_var_bounds(j, [val], [val])
-        lo, hi = self.lb.copy(), self.ub.copy()
-        self.lb[j] = self.ub[j] = val
-        out = self._run(deadline)
+        self.rep.tighten_var_bounds(j, [new_lo], [new_hi])
+        lo_box, hi_box = self.lb.copy(), self.ub.copy()
+        self.lb[j], self.ub[j] = new_lo, new_hi
+        out = self._run(deadline) if new_lo <= new_hi + 1e-9 else None
         if out is None:
-            self.lb, self.ub = lo, hi
-            self.rep = self._build(lo, hi)
-            if self.rep is None:  # the repr built once; a rebuild that declines is a defect
-                raise RuntimeError("undercover: model_to_repr declined on a rebuild")
+            self.reset(lo_box, hi_box)
             return False
         self._commit(*out)
         return True
+
+    def reset(self, lb: np.ndarray, ub: np.ndarray) -> None:
+        """Make ``[lb, ub]`` the committed box without propagating it (a box this
+        propagator committed before: a refuted trial's, or a dive's backtrack
+        target). The repr only intersects, so it is rebuilt at the box."""
+        self.lb = np.asarray(lb, dtype=np.float64).copy()
+        self.ub = np.asarray(ub, dtype=np.float64).copy()
+        if not self.usable:
+            return
+        self.rep = self._build(self.lb, self.ub)
+        if self.rep is None:  # the repr built once; a rebuild that declines is a defect
+            raise RuntimeError("undercover: model_to_repr declined on a rebuild")
 
 
 def fix_and_propagate(

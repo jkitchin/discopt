@@ -1,3 +1,12 @@
+//! Provenance: derived from SCIP's dual-proof analysis (SCIP Optimization Suite 10.0.2,
+//! `src/scip/conflict_general.c` `SCIPgetFarkasProof` and
+//! `src/scip/conflict_dualproofanalysis.c` `tightenDualproof` / `createAndAddProofcons`,
+//! with SCIP's `conflict/uselocalrows` and `conflict/maxvarsfac` defaults), Copyright (c)
+//! 2002-2026 Zuse Institute Berlin (ZIB), Apache License 2.0; see
+//! `THIRD_PARTY_NOTICES.md`. Changed for discopt: it runs over the native spatial tree's
+//! global rows, makes the aggregated row rigorous in floating point, and keeps a bounded,
+//! propagate-only pool, as listed below.
+//!
 //! Learned dual-proof (Farkas) constraints for the native spatial tree (#2142).
 //!
 //! When a node LP is **certified infeasible** the dual simplex hands back a

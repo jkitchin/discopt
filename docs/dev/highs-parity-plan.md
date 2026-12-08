@@ -2576,6 +2576,21 @@ Every wall under the load gate (4.0); 0 incorrect anywhere.
    development switch. Porting the block to the in-house master is the bound-changing
    work #2237 originally asked for; it needs its own flag and panel.
 
+   **Closed 2026-12-07 (#2237): the port was measured and retired; the master follows
+   the structure instead.** With the block on the in-house master
+   (`DISCOPT_OA_SOC_OUTER_INHOUSE`), `portfol_classical050_1` certified on the route
+   (83 s at TL=120 with restarts off), but `portfol_robust050_34` slowed 4.3 -> 12 s and
+   `portfol_robust100_09` lost its route incumbent: the batched search finds integer
+   points late or never on the denser master (performance-plan section 135). The flag
+   is retired with its implementation. In its place `DISCOPT_CONVEX_ROUTE_SOC_HIGHS`
+   (default ON) moves the route's own pick to the HiGHS master for a model the block
+   applies to: `portfol_classical050_1` certified on the route in 52.7 / 52.5 s (OFF:
+   fallback, uncertified at 120 s), robust050_34 4.4 -> 8.3 s, robust100_09 unchanged
+   (uncertified, optimum found); on the 102 routed instances 612 checks, 0 problems,
+   certified unchanged. None of the 47 routed syn/rsyn instances has a norm-ball row,
+   so D3's population is untouched and D3 stands. `test_2059_soc_outer`'s `=highs`
+   pin is gone; it measures the default route.
+
 3. **The `solve_lp_std` seam default** (`DISCOPT_LP_STD_ENGINE=highs`): 5 corpus
    instances reach HiGHS only through it. R1-LP parity is met, so this is the cheapest
    remaining removal (a flip + the P1.x identity checks).

@@ -428,18 +428,26 @@ def test_tree_options_on_a_model_dispatched_as_an_lp_warn(monkeypatch):
 
     No in-tree pass changes a variable's type today, so the dispatch-time class is
     forced here: the validation's call (the first) reports MILP, later calls the
-    model's true class (LP)."""
+    model's true class (LP).
+
+    The validation's call is picked by its caller, ``solver.py``, not by being the
+    first call of the solve: the #2471 early primal pass, which runs before
+    ``solve_model``, classifies the model too, and would take the stubbed answer."""
+    import sys
+
     import discopt._relax.problem_classifier as pc
+    import discopt.solver as solver_mod
 
     real = pc.classify_problem
     calls = []
 
     def stub(model):
-        calls.append(1)
-        return pc.ProblemClass.MILP if len(calls) == 1 else real(model)
+        from_solver = sys._getframe(1).f_code.co_filename == solver_mod.__file__
+        calls.append(from_solver)
+        return pc.ProblemClass.MILP if calls.count(True) == 1 and from_solver else real(model)
 
     monkeypatch.setattr(pc, "classify_problem", stub)
     with pytest.warns(UserWarning, match="branching_rule unused"):
         res = _lp().solve(milp_backend="native", branching_rule="strong")
-    assert len(calls) > 1
+    assert calls.count(True) > 1
     assert res.status == "optimal"

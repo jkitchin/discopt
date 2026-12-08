@@ -5,6 +5,7 @@ pub mod convex_kernel;
 pub mod convex_quad_cuts;
 pub mod dual_proof;
 pub mod feas_jump;
+pub mod fix_propagate;
 pub mod highs_search;
 pub mod in_tree_presolve;
 pub mod linear_shift;

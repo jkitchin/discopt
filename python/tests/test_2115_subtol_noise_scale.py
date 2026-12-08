@@ -86,45 +86,33 @@ def _solve(flag: str, lu_engine: str) -> dict:
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_m6_master_noise_reduced_costs_are_not_pivoted_on():
-    """Premise (OFF): noise-driven sub-``tol`` pivots end in refused rays and
-    ``Numerical`` LPs. Fix (ON): none of either, the re-pricing still ran (anti-
-    vacuity, §6), and the master certifies with the bound never above the optimum.
+@pytest.mark.parametrize("lu_engine", ["hfactor", "feral"])
+def test_m6_master_certifies_cleanly(lu_engine):
+    """With the flag OFF and ON alike the m6 master ends with no ``Numerical`` LP, no
+    sub-``tol`` pivot and no refused ray, and certifies with the bound never above the
+    optimum. The sub-``tol`` re-pricing still ran in both (anti-vacuity, §6).
 
-    Measured (dev machine, unloaded): OFF 13 ``Numerical`` / 13 sub-tol pivots /
-    8 refused rays; ON 0 / 0 / 0; both ``optimal`` in ~9 s (25 406 vs 25 392 nodes).
+    History of the premise (OFF arm pivoting on noise), which this master no longer
+    shows on either factorization, so it is recorded here rather than asserted:
 
-    The premise is a property of feral's pivot path (``conftest.rerun_on_feral``), so
-    both arms run on ``DISCOPT_LU_ENGINE=feral``; re-measured 2026-12-02 on feral
-    0.23.0: OFF 1 / 1 / 1, ON 0 / 0 / 0. The default ``hfactor`` factorization never
-    takes a noise-driven sub-``tol`` pivot on this master with the flag OFF or ON
-    (0 / 0 / 0 both, both ``optimal`` at 82.2568769):
-    ``test_m6_master_certifies_cleanly_on_the_default_factorization`` pins that.
-    """
-    off = _solve("0", "feral")
-    assert off["subtol_pivots"] > 0 and off["numerical"] > 0, off
-    assert off["ray_obj_reject"] > 0, off
+    - Captured (2026-11-03, feral): OFF 13 ``Numerical`` / 13 sub-``tol`` pivots / 8
+      refused rays; ON 0 / 0 / 0; both ``optimal`` (25 406 vs 25 392 nodes).
+    - feral 0.23.0 (2026-12-02): OFF 1 / 1 / 1, ON 0 / 0 / 0. The default ``hfactor``
+      never took such a pivot, OFF or ON.
+    - #2457 (2026-12-07): on feral the OFF arm took 4 sub-``tol`` pivots up to
+      ``92c0334`` and 0 from ``effb024`` on (#2425, ``DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR``
+      default ON: the duals are recomputed at each refactorization, so the 1e-15
+      residue the premise needs no longer survives). On ``34e0728`` OFF stays at 0 / 0 /
+      0 with that flag, ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` and
+      ``DISCOPT_LP_COLD_DUAL_REPAIR`` opted out singly or together, so no opt-out
+      restores it. Both arms certify 82.2568769.
 
-    on = _solve("1", "feral")
-    assert on["repairs"] > 0, on  # the sub-tol re-pricing ran
-    assert on["numerical"] == 0, on
-    assert on["subtol_pivots"] == 0, on
-    assert on["ray_obj_reject"] == 0, on
-    assert on["status"] == "optimal", on
-    assert on["bound"] <= M6_OPTIMUM + 1e-6 * (1.0 + M6_OPTIMUM), on
-
-
-@pytest.mark.slow
-@pytest.mark.correctness
-def test_m6_master_certifies_cleanly_on_the_default_factorization():
-    """On the default ``hfactor`` LU the m6 master has no noise-driven sub-``tol``
-    pivot to suppress: with the flag OFF and ON alike it ends with no ``Numerical`` LP,
-    no sub-``tol`` pivot and no refused ray, and certifies with the bound never above
-    the optimum. The sub-``tol`` re-pricing still ran in both (anti-vacuity, §6).
+    The mechanism itself, premise and fix, stays pinned on a 2x2 LP by the Rust unit
+    test ``subtol_noise_is_measured_against_y_scale_2115`` (``lp/simplex/primal.rs``).
     """
     for flag in ("0", "1"):
-        r = _solve(flag, "hfactor")
-        assert r["repairs"] > 0, (flag, r)
+        r = _solve(flag, lu_engine)
+        assert r["repairs"] > 0, (flag, r)  # the sub-tol re-pricing ran
         assert (r["numerical"], r["subtol_pivots"], r["ray_obj_reject"]) == (0, 0, 0), (flag, r)
         assert r["status"] == "optimal", (flag, r)
         assert r["bound"] <= M6_OPTIMUM + 1e-6 * (1.0 + M6_OPTIMUM), (flag, r)

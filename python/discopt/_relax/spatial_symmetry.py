@@ -45,7 +45,9 @@ Integer columns may flip: with ``lo == -hi`` the mirror of an integer is an inte
 from __future__ import annotations
 
 import collections
+import time
 from collections import defaultdict
+from typing import Optional
 
 import numpy as np
 
@@ -134,11 +136,149 @@ def _verify(spec: dict, s: np.ndarray, rows, row_set, pinned: set[int]) -> tuple
     return bool(ok), n_checks
 
 
-def detect_sign_symmetries(spec: dict) -> tuple[list[tuple[int, np.ndarray]], dict]:
+def _gf2_canonical_basis(
+    n: int, eqs: list[set[int]], deadline: Optional[float]
+) -> Optional[list[tuple[int, list[int]]]]:
+    """The canonical basis of ``{x in GF(2)^n : sum_{j in e} x_j = 0 for e in eqs}``.
+
+    Returns ``[(f, support), ...]`` in increasing ``f``: ``f`` ranges over the
+    columns that are the lowest set bit of some solution (the *free* columns), and
+    ``support`` (sorted) is the unique solution whose lowest bit is ``f`` and that is
+    zero on every other free column. This is exactly what Gaussian elimination
+    pivoting from the last column produces (its free columns and the vector it builds
+    for each), so the result does not depend on the algorithm; it is an exact
+    property of the solution space.
+
+    #2462: the dense ``equations x columns`` elimination this replaces was cubic in
+    Python and quadratic in memory (3.2 GB on qspp_0_11_0_1_10_1, over 85 s on
+    autocorr_bern55-28). Almost every equation has one or two columns (``x_j = 0``,
+    ``x_i = x_j``), so those are solved by union-find, the longer ones are reduced
+    over the classes until no singleton or pair is left, and only what remains is
+    eliminated, as bitsets over the classes still in it (each class keyed by its
+    lowest column, so the class ordering is the column ordering).
+
+    ``None`` when ``deadline`` (``time.perf_counter()`` value) passes first."""
+    parent = list(range(n))
+    zero = [False] * n  # meaningful at roots; a root is its class's lowest column
+
+    def find(x: int) -> int:
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if rb < ra:
+                ra, rb = rb, ra
+            parent[rb] = ra
+            zero[ra] = zero[ra] or zero[rb]
+
+    def expired() -> bool:
+        return deadline is not None and time.perf_counter() >= deadline
+
+    hard: list = []
+    for e in eqs:
+        if len(e) == 1:
+            zero[find(next(iter(e)))] = True
+        elif len(e) == 2:
+            a, b = e
+            union(a, b)
+        elif e:
+            hard.append(e)
+    # Reduce the long equations over the classes to a fixed point: a pinned class
+    # drops out, a class met twice cancels, and an equation left with one or two
+    # classes becomes a pin or a union.
+    changed = True
+    while changed:
+        if expired():
+            return None
+        changed = False
+        keep = []
+        for e in hard:
+            red: set[int] = set()
+            for j in e:
+                r = find(j)
+                if not zero[r]:
+                    red ^= {r}
+            if len(red) == 1:
+                zero[find(next(iter(red)))] = True
+                changed = True
+            elif len(red) == 2:
+                a, b = red
+                union(a, b)
+                changed = True
+            elif red:
+                keep.append(red)
+        hard = keep
+    members: dict[int, list[int]] = defaultdict(list)
+    for j in range(n):
+        r = find(j)
+        if not zero[r]:
+            members[r].append(j)
+    # The remaining system over the classes in it, bit i <-> i-th lowest class.
+    hv = sorted({r for e in hard for r in e})
+    pos = {r: i for i, r in enumerate(hv)}
+    piv: dict[int, int] = {}  # pivot bit (a row's highest) -> row
+    for count, e in enumerate(hard):
+        if count % 256 == 0 and expired():
+            return None
+        row = 0
+        for r in e:
+            row |= 1 << pos[r]
+        while row:
+            h = row.bit_length() - 1
+            if h in piv:
+                row ^= piv[h]
+            else:
+                piv[h] = row
+                break
+    # Back-substitute in increasing pivot order: afterwards each pivot row holds its
+    # pivot and free bits only (a lower pivot row is already reduced).
+    dependents: dict[int, list[int]] = defaultdict(list)  # free bit -> pivot bits
+    for count, q in enumerate(sorted(piv)):
+        if count % 256 == 0 and expired():
+            return None
+        row = piv[q]
+        rest = row ^ (1 << q)
+        acc = row
+        while rest:
+            low = rest & -rest
+            p = low.bit_length() - 1
+            rest ^= low
+            if p in piv:
+                acc ^= piv[p]
+        piv[q] = acc
+        rest = acc ^ (1 << q)
+        while rest:
+            low = rest & -rest
+            f = low.bit_length() - 1
+            rest ^= low
+            dependents[f].append(q)
+    out: list[tuple[int, list[int]]] = []
+    for r in sorted(members):
+        i = pos.get(r)
+        if i is not None and i in piv:
+            continue  # a pivot class: determined by the free ones
+        cols = list(members[r])
+        if i is not None:
+            for q in dependents.get(i, ()):
+                cols.extend(members[hv[q]])
+        out.append((r, sorted(cols)))
+    return out
+
+
+def detect_sign_symmetries(
+    spec: dict, deadline: Optional[float] = None
+) -> tuple[list[tuple[int, np.ndarray]], dict]:
     """Verified sign-flip generators of ``spec``: a list of ``(private_col, flipped)``
     with ``flipped`` the sorted flipped columns; ``private_col`` is flipped by this
     generator and by no other in the list. Returns ``([], info)`` when the spec cannot
-    be read (``info["declined"]`` names why)."""
+    be read or ``deadline`` (a ``time.perf_counter()`` value) passes before every
+    generator is verified (``info["declined"]`` names why): nothing is then broken."""
     from discopt._relax.spatial_presolve import _KNOWN_KEYS
 
     info: dict = {"declined": None, "n_free": 0, "n_dropped": 0, "n_checks": 0}
@@ -221,57 +361,40 @@ def detect_sign_symmetries(spec: dict) -> tuple[list[tuple[int, np.ndarray]], di
         dl = sorted(dset)
         for j in dl[1:]:
             same(dl[0], j)
-    # GF(2) elimination, pivoting from the last column so the private (free) columns
-    # are the lowest-indexed ones of each class (original columns come first).
-    m = np.zeros((len(eqs), n), dtype=np.uint8)
-    for r, e in enumerate(eqs):
-        for j in e:
-            m[r, j] ^= 1
-    piv: list[int] = []
-    row = 0
-    for col in range(n - 1, -1, -1):
-        if row >= len(m):
-            break
-        nz = np.nonzero(m[row:, col])[0]
-        if len(nz) == 0:
-            continue
-        pr = row + int(nz[0])
-        m[[row, pr]] = m[[pr, row]]
-        others = np.nonzero(m[:, col])[0]
-        others = others[others != row]
-        m[others] ^= m[row]
-        piv.append(col)
-        row += 1
-    pset = set(piv)
-    free = [j for j in range(n) if j not in pset]
-    info["n_free"] = len(free)
+    solved = _gf2_canonical_basis(n, eqs, deadline)
+    if solved is None:
+        info["declined"] = "deadline"
+        return [], info
+    basis = solved
+    info["n_free"] = len(basis)
     row_set: dict = defaultdict(int)
     for key in rows:
         row_set[key] += 1
     gens: list[tuple[int, np.ndarray]] = []
-    for f in free:
+    for f, support in basis:
         if lo[f] == hi[f]:
             continue  # flipping a column fixed at 0 changes nothing
+        if deadline is not None and time.perf_counter() >= deadline:
+            info["declined"] = "deadline"
+            return [], info
         g = np.zeros(n, dtype=np.uint8)
-        g[f] = 1
-        for r, pc in enumerate(piv):
-            if m[r, f]:
-                g[pc] = 1
+        g[support] = 1
         ok, n_checks = _verify(spec, 1.0 - 2.0 * g.astype(np.float64), rows, row_set, pinned)
         info["n_checks"] += n_checks
         if ok:
-            gens.append((int(f), np.nonzero(g)[0].astype(np.int64)))
+            gens.append((int(f), np.asarray(support, dtype=np.int64)))
         else:
             info["n_dropped"] += 1
     return gens, info
 
 
-def break_sign_symmetries(spec: dict) -> tuple[dict, dict]:
+def break_sign_symmetries(spec: dict, deadline: Optional[float] = None) -> tuple[dict, dict]:
     """``(spec', info)``: ``spec`` with ``global_lo[f] = 0`` on the private column of
     every verified sign-flip generator (module docstring). ``spec`` is not modified;
-    when nothing is found ``spec'`` is ``spec`` itself."""
+    when nothing is found, or ``deadline`` passes first (#2462), ``spec'`` is
+    ``spec`` itself."""
     SIGN_SYMMETRY_STATS["calls"] += 1
-    gens, info = detect_sign_symmetries(spec)
+    gens, info = detect_sign_symmetries(spec, deadline)
     SIGN_SYMMETRY_STATS["checks"] += int(info["n_checks"])
     SIGN_SYMMETRY_STATS["dropped"] += int(info["n_dropped"])
     if info["declined"] is not None:

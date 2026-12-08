@@ -427,6 +427,8 @@ mod tests {
             b_const: 0.0,
             w,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }
     }
 

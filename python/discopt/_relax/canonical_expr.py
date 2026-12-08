@@ -316,6 +316,13 @@ class _Canonicalizer:
                 acc[child.key] = [coef, child]
             else:
                 slot[0] += coef
+        return self._sum_node(acc, const_acc)
+
+    def _sum_node(self, acc: dict, const_acc: float) -> CNode:
+        """The interned node of merged ``child.key -> [coef, child]`` terms plus a
+        constant: zero terms dropped, the rest ordered by ``_sort_key`` (a total
+        order on distinct keys, so the insertion order of ``acc`` does not matter),
+        collapsed to a bare child or constant when trivial."""
         ordered = sorted(
             ((c, ch) for c, ch in acc.values() if c != 0.0),
             key=lambda t: _sort_key(t[1]),
@@ -639,10 +646,24 @@ class _Canonicalizer:
         binary nodes, and the plain recursion spent about three frames per term: on
         ``autocorr_bern25-06``'s multilinear split the objective exhausted Python's
         default 1000-frame limit and the relaxation build raised ``RecursionError``
-        (#2394). This walks down the spine with a loop, then builds each level's
-        ``_sum`` bottom-up in the same order the recursion did (left operand before
-        right, innermost first), memoizing and polling each level as ``canon`` would,
-        so the DAG, its interning order and its keys are unchanged.
+        (#2394). This walks down the spine with a loop and canonicalizes the operands
+        in the order the recursion did (left operand before right, innermost first).
+
+        #2462: it no longer builds, interns and memoizes the sum of every prefix of
+        the chain. Each prefix sum cost its length, so an ``n``-term chain cost
+        ``O(n^2)``: a 20,000-term objective spent over 45 s here (past a 30 s
+        ``time_limit``, with no abort deadline on that caller). The prefixes are
+        only intermediates -- a sum's children are flattened, so no other node
+        holds one, and the DAG is read from its roots -- so one accumulator now
+        carries the merged terms down the chain and only ``expr``'s own sum is
+        built. Its coefficients and constant are the same floats the nested build
+        produced: at each level the right operand's contribution is combined with
+        the prefix's exactly as ``_sum`` combined the two (``R + P`` for the
+        constant, ``prefix_coef + right_coef`` per child, both commutative), a
+        coefficient that cancels to ``0.0`` and comes back is ``0.0 + c == c``, and
+        the final node is built by the same ``_sum_node``. A spine node shared with
+        another expression is not memoized now; reaching it again re-walks it to
+        the same interned sum.
 
         The walk stops at a node already memoized or one that is a registered
         operator's lowering (``atom_of``); ``canon`` handles that node as before.
@@ -659,15 +680,48 @@ class _Canonicalizer:
         ):
             spine.append(cur)
             cur = cur.left
+        # The innermost operand, as the first level's ``_sum`` saw it (coef 1.0).
+        acc: dict[tuple, list] = {}
         node = self.canon(cur)
+        if node.kind == "const":
+            const_acc = 1.0 * node.payload
+        elif node.kind == "sum":
+            coeffs, const0 = node.payload
+            const_acc = 1.0 * const0
+            for cc, ch in zip(coeffs, node.children):
+                acc[ch.key] = [1.0 * cc, ch]
+        else:
+            const_acc = 0.0
+            acc[node.key] = [1.0, node]
         for e in reversed(spine):
             if e is not expr:
                 self._poll_abort()  # ``canon(e)`` would have counted it
             sign = 1.0 if e.op == "+" else -1.0
-            node = self._sum([(1.0, node), (sign, self.canon(e.right))], 0.0)
-            if e is not expr:  # ``canon`` memoizes ``expr`` itself on return
-                self._memo[id(e)] = (e, node)
-        return node
+            right = self.canon(e.right)
+            # ``_sum([(1.0, prefix), (sign, right)], 0.0)`` pops ``right`` first:
+            # its constant is added to 0.0, then the prefix's constant to that.
+            base = 0.0
+            if right.kind == "const":
+                base += sign * right.payload
+            elif right.kind == "sum":
+                r_coeffs, r_const = right.payload
+                base += sign * r_const
+                for cc, ch in zip(r_coeffs, right.children):
+                    self._acc_add(acc, sign * cc, ch)
+            else:
+                self._acc_add(acc, sign, right)
+            const_acc = base + const_acc
+        return self._sum_node(acc, const_acc)
+
+    @staticmethod
+    def _acc_add(acc: dict, coef: float, child: CNode) -> None:
+        if coef == 0.0:
+            return
+        slot = acc.get(child.key)
+        if slot is None:
+            acc[child.key] = [coef, child]
+        else:
+            slot[0] = slot[0] + coef
 
     def _canon_binary(self, expr: BinaryOp) -> CNode:
         op = expr.op

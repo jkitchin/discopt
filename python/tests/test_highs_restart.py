@@ -131,3 +131,50 @@ def test_restarted_model_keeps_its_rows_and_pools_every_carried_cut():
     assert ctr.get("HighsRestartCutsPooled", 0) > 0, r
     assert 1 <= ctr.get("HighsRestartModelRowsMax", 0) <= 4, r
     assert r["nodes"] <= 5000, r
+
+
+def _dump_counters(stderr: str) -> list[dict[str, int]]:
+    """The per-solve counter blocks ``DISCOPT_PROFILE=1`` prints to stderr, in order."""
+    blocks: list[dict[str, int]] = []
+    for ln in stderr.splitlines():
+        if ln.startswith("--- simplex pivot categorization ---"):
+            blocks.append({})
+            continue
+        parts = ln.split()
+        if blocks and len(parts) == 2 and parts[1].isdigit() and ln.startswith("  "):
+            blocks[-1][parts[0]] = int(parts[1])
+    return blocks
+
+
+def test_restart_does_not_reset_the_solve_profile():
+    """#2457: the per-solve profile a restarting solve prints covers every one of its
+    searches, not only the last.
+
+    A restarted search re-enters the driver at depth 0 after the search it replaces
+    has returned, and ``profile::begin_solve`` used to reset the counters there, so the
+    block ``DISCOPT_PROFILE=1`` prints (what the flag panels parse) held only the last
+    restarted search. In-process readers did not see it: ``profile_counters_py`` reads
+    run totals, which ``reset`` leaves alone. Measured on this instance (one root
+    restart): ``PreRootHeurRuns`` 1 -> 2 (once per top-level root),
+    ``HighsRestartCutsCarried`` 0 -> 67 (counted before the restarted search starts),
+    ``RootCutRounds`` 28 -> 54; the solve's answer is unchanged.
+    """
+    env = dict(os.environ, DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
+    env.pop("DISCOPT_HIGHS_RESTART", None)
+    out = subprocess.run(
+        [sys.executable, "-c", _SCRIPT, str(INSTANCE)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    r = _result(out)
+    blocks = [b for b in _dump_counters(out.stderr) if b.get("HighsRestartsRoot", 0) > 0]
+    assert len(blocks) == 1, (len(blocks), out.stderr[-2000:])
+    b = blocks[0]
+    searches = b["HighsRestartsRoot"] + b.get("HighsRestartsTree", 0) + 1
+    # Every top-level root ran the pre-root heuristics, and the restart's own telemetry
+    # (incremented before the restarted search begins) survived.
+    assert b.get("PreRootHeurRuns", 0) == searches, (b.get("PreRootHeurRuns"), searches)
+    assert b.get("HighsRestartCutsCarried", 0) > 0, b.get("HighsRestartCutsCarried")
+    assert r["cert"], r

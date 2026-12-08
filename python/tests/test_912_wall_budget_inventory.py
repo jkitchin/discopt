@@ -477,6 +477,15 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "min(float(local_refine_time_limit), max(0.0, deadline - time.perf_counter()))",
         "residual",
     ),
+    # #2470: the LP/NLP-BB HiGHS primal phase's budget, 20% of what is left at its
+    # trigger. A residual like the #2432 phase's share: HiGHS's tree and the fixed
+    # NLPs have no common work metric. Off under ``deterministic`` (the phase is not
+    # armed there), so routing it through ``_role2_*`` would change nothing.
+    (
+        "solvers/oa.py",
+        "_HIGHS_PRIMAL_PHASE_SHARE * max(float(time_limit) - (time.perf_counter() - t_start), 0.0)",
+        "residual",
+    ),
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -494,6 +503,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "heuristics.py",
         "return time.perf_counter() + tl",
         "contract",
+    ),
+    # #2471: the early primal pass before ``solve_model`` gets ``min(5 s, 10% of the
+    # limit)``, at most half of what is left, and stops its candidates and polish
+    # there: the clock decides how much work it does. It runs before the solve
+    # publishes ``deterministic``, so instead of a role-2 wrapper the pass does not
+    # run at all under ``deterministic`` (``test_2471_early_primal``).
+    (
+        "modeling/core.py",
+        "_ep_deadline = _time.perf_counter() + _ep_budget",
+        "residual",
     ),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
@@ -839,6 +858,25 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     (
+        # #2470: the LP/NLP-BB HiGHS primal phase (``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``,
+        # default ON since its section-5 panel) fires at the first check-in after 20% of
+        # ``time_limit`` and runs the HiGHS lazy master for 20% of what is left. Recorded
+        # rather than converted: the phase is HiGHS's tree plus the route's fixed NLPs,
+        # and no work metric spans both; a node trigger would be the in-house tree's
+        # nodes, which run at 150-900/s across the population it serves. Off under
+        # ``deterministic``, where the #2432 phase (node-count trigger) runs instead.
+        "solvers/oa.py",
+        "if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * float(",
+        "residual",
+    ),
+    (
+        # #2470: the same phase's stop: the HiGHS lazy master is abandoned (no #1634
+        # cross-solve) once its budget is spent. Off under ``deterministic``.
+        "solvers/oa.py",
+        'return "abandon" if time.perf_counter() - t0 >= budget else False',
+        "residual",
+    ),
+    (
         "solvers/oa.py",
         # The single-tree master's check-in claims the wall -- except at the
         # post-loop ``context="final"`` look, which only observes a certificate
@@ -943,6 +981,31 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # the work is bounded by counts: ``MAX_ITERATIONS`` and the projection node cap).
     (
         "_relax/nonconvex_pump.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
+    # #2441 item 4: the NLP dive's in-solve entry, the same contract as the pump's
+    # (``_nd_budget`` in the native seed, ``_role2_budget``-wrapped; the work is
+    # bounded by counts too: SCIP's NLP iteration budget and depth rule).
+    (
+        "_relax/nlp_diving.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
+    # #2441 item 5: the MPEC heuristic's in-solve entry, the same contract (``_mp_budget``
+    # in the native seed, ``_role2_budget``-wrapped; the work is bounded by counts too:
+    # SCIP's iteration cap and NLP cost budget).
+    (
+        "_relax/mpec_heuristic.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
+    # #2441 item 6: the consensus multistart's in-solve entry, the same contract
+    # (``_cm_budget`` in the native seed, ``_role2_budget``-wrapped; the work is
+    # bounded by counts too: SCIP's 100 points, 300 steps, gradient-cost limit 5e6
+    # and at most 3 sub-NLPs).
+    (
+        "_relax/consensus_multistart.py",
         "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
         "contract",
     ),
@@ -1093,8 +1156,15 @@ def test_residual_count_is_visible():
     # 26 -> 27: the #2432 master-point primal phase's 40% share
     # (``DISCOPT_LP_NLP_BB_MASTER_PRIMAL``, default ON since its section-5 panel). Its
     # per-round node budget doubles, so no count bounds the phase; see its KNOWN entry.
-    assert len(residual) == 27, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
+    # 27 -> 28: the #2471 early primal pass's budget (``heuristics={"early_primal":
+    # ...}``, default ON since its section-5 panel). Its candidates are count-bounded
+    # but its sub-NLP polish runs to the clock, and it runs before ``deterministic``
+    # is published, so it is skipped under ``deterministic``; see its KNOWN entry.
+    # 28 -> 30: the #2470 HiGHS primal phase's trigger and stop
+    # (``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``, default ON since its section-5 panel).
+    # No work metric spans HiGHS's tree and the fixed NLPs; off under ``deterministic``.
+    assert len(residual) == 30, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 30). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1187,11 +1257,13 @@ def test_carved_slice_residual_count_is_visible():
     deciding the tree of a certifying ``deterministic`` solve.
     10 -> 9 (Python-MILP-tree retirement): the tree's 30 s node-recovery slice went
     with ``_solve_milp_bb``.
+    9 -> 10 (#2470): the LP/NLP-BB HiGHS primal phase's 20% share of what is left,
+    off under ``deterministic``; see its KNOWN_SLICES entry.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 9, (
+    assert len(residual) == 10, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 9). If you routed one through _role2_*, drop it from "
+        "expected 10). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

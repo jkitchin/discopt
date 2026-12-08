@@ -32,6 +32,7 @@ def _status(**over):
         gap_tolerance=TOL,
         hook_stopped_before_wall=False,
         infeasibility_proven=True,
+        wall_reached=False,
     )
     kw.update(over)
     return _lp_nlp_bb_exit_status(**kw)

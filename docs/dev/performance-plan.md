@@ -14429,6 +14429,15 @@ net-positive bar, recorded in the flag audit. The rationale: OFF discards a corr
 `Optimal` for a `Numerical` built on a pivot whose reduced cost is rounding residue.
 ON settles that column through the existing verification instead.
 
+*Amended 2026-12-07 (#2457): the m6 premise is gone.* From `effb024` (#2425,
+`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` default ON) the OFF arm takes no sub-`tol` pivot on
+the captured master on feral either (4 at its parent `92c0334`, 0 from `effb024`; bisected
+over #2425's commits). On `34e0728`, opting out of that flag, `PERTURB_PRIMAL_CLEANUP` and
+`COLD_DUAL_REPAIR`, singly or together, leaves OFF at 0 `Numerical` / 0 pivots / 0 refused
+rays; both arms certify 82.2568769. `test_2115_subtol_noise_scale.py` now asserts the clean
+certification on both factorizations; the premise and the fix stay pinned on a 2x2 LP by
+`subtol_noise_is_measured_against_y_scale_2115`.
+
 ## 105. #2142 item 3: cstr big-M's per-node propagation is exonerated (2026-11-04)
 
 **Hypothesis (killed).** cstr big-M's dual bound gets less from per-node propagation than
@@ -18543,6 +18552,172 @@ size of the tree over the zero region, and the reference solver closes less of i
 in the same time. A relaxation that sees `t >= 0.63` at the root exists (Cauchy-Binet on the frame
 condition) but is model knowledge, not a solver change.
 
+### 132.1 #2430 re-measured on main; node OBBT falsified (2026-12-07)
+
+**The issue's reproduction, one solve at a time.** `from_nl("orth_d3m6.nl").solve(time_limit=60)`
+on `84e0db3` (main after #2446), Linux, 4 cores, load average below 1.1, release build, four
+sequential reps. A spy on `solve_spatial_tree_py` timed the calls: the root probe at 2.0 s, the
+seed phase to 14.5-14.7 s, then the MAIN tree to 60.1 s.
+
+| rep | tree nodes | bound |
+|---|---|---|
+| 1 | 4,290 | 0.0101 |
+| 2 | 4,285 | 0.0100 |
+| 3 | 4,305 | 0.0103 |
+| 4 | 4,141 | 0.0071 |
+
+All four hold the 0.70711 incumbent. The bound now leaves 0 within the issue's 60 s. The
+closing measurement above had 0 in all three reps at 60 s, with 2,531-2,808 nodes. That run had
+two solves side by side on the 4 cores; these runs had one, and the tree got about 4,200
+nodes. E2 puts the first positive bound between 3,000 and 4,000 nodes, which is consistent
+with the difference. The commits between `e29a91f1` and `84e0db3` were not bisected, so how
+much of the change is contention and how much is code was not measured.
+
+**Node OBBT, falsified at its entry experiment.** Section 126 found that root OBBT emptied 52
+of 100 random sign-orthant boxes, which suggested OBBT inside the tree could shrink the zero
+region. The MAIN kernel call of a 30 s default solve was captured (165 columns, 151 OBBT
+candidates, initial incumbent 0.70711) and replayed to fixed node budgets with `run_obbt`
+OFF and ON:
+
+| nodes | OBBT | bound | wall | LP solves |
+|---|---|---|---|---|
+| 50 | off | -1e-12 | 0.3 s | 67 |
+| 50 | on | -1e-12 | 73.1 s | 10,033 |
+| 1,000 | off | -1e-12 | 9.0 s | 1,318 |
+| 1,000 | on | not finished in about 29 min | | |
+
+OBBT at every node costs about 240x the wall per node (about 200 LPs a node against 1.3) and gives
+no bound at 50 nodes. To break even it would have to reach a positive bound in about 1/240 of
+E2's 3,000-4,000 nodes, so in under 20 nodes, and at 50 it has not. No selective variant was
+built.
+
+**Not measured, the next lever if a shorter limit matters:** the seed phase runs its full
+12 s budget (`_NATIVE_SEED_HEURISTIC_S`) although the MAIN call already starts at the
+0.70711 incumbent. The root probe's stop rule ends the seed only at the root bound, which here
+is 0. A stagnation stop would give the tree about a quarter more time. That is
+bound-changing in the section 5 sense and would need its own panel. *(Measured in 132.2: the
+"quarter" was an overestimate. The multistart is 8.2 s of the 12 s, and a stop that keeps the
+seed's value saves 1-4 s of it on orth_d3m6.)*
+
+### 132.2 The seed multistart's stall stop, graduated (2026-12-07)
+
+**Where orth_d3m6's 12 s seed goes** (every seed NLP solve timed by wrapping the NLP backend,
+60 s solve): the opening relaxation solve from the box midpoint 2.5-6.5 s (ERROR at its 4 s
+cap), one sub-NLP 6.5-8.2 s (0.8108), then `continuous_multistart` 8.2-14.5 s. The multistart
+reached 0.7071068 1.7 s in and ran its remaining starts for gains below 1e-7 relative.
+
+**Entry experiment** (`seed_scan.py` and `simulate_stall*.py`, scratch scripts, not committed):
+each instance solved once and stopped when the MAIN tree call begins, with every seed NLP
+logged. The multistart's starts come in a fixed order, so a stall rule is a prefix cut of the
+logged sequence and its effect on the multistart's best value can be replayed exactly (its
+feasibility filter is not replayed, so a "lost" value is an upper bound on the loss).
+Population chosen by property: the 295 MINLPLib instances with no integer variables, not
+convex, at most 60 variables and 100 constraints. 232 reach the kernel through the multistart;
+30 spend at least 5 s in the seed (pooling_adhya*, kall_circles*, kall_diffcircles_*,
+wastewater*, waterund*, st_m2, st_rv9, himmel16, ex5_3_2, orth_d3m6, orth_d4m6_pl, ...).
+
+- A count rule (stop after K starts with no improvement) is wrong for this class. On
+  ex14_1_7 the starts take about 0.03 s, the value 0.135 repeats for 25 starts and the optimum
+  0 comes at start 26; every K that saves time loses it. K <= 4 also loses orth_d3m6's optimum.
+- A time rule, "no new start after `t_imp + max(floor, t_imp - t_enter)`" with `t_imp` the
+  last improvement above 1e-6 relative: floor 1 s cuts 253 s of seed time over the 232 and
+  worsens the multistart value on 10; floor 2 s cuts 183 s and worsens 3 (kall_circles_c8a
+  2.727 vs 2.541, kall_diffcircles_9 19.67 vs 18.27, pooling_adhya1stp -549.803 vs -549.826);
+  floor 3 s cuts 137 s and worsens 2. Floor 2 s was built.
+
+**Shipped: `DISCOPT_KERNEL_SEED_STALL`** (`continuous_multistart(stall_floor_s=...)`, armed
+from `_native_kernel_seed_candidates` with a 2 s floor, never under `deterministic`; counter
+`KERNEL_SEED_STALL_STATS`). Tests `test_2430_kernel_seed_stall.py` drive the multistart with a
+scripted backend on a fake clock: the stop after the floor, a late improvement that extends
+the wait, a sub-tolerance gain that keeps the point but not the clock, and the seed's arming
+with and without the flag and under `deterministic` (6 of 7 fail before the change).
+
+**Panel** (`flag_onoff_corpus_panel.py --time-limit 30 --jobs 2`, the in-repo corpus plus the
+30 scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances, load 2-3.7):
+0 problems, 0 errors, 192 incumbent feasibility checks; certified 79 -> 80 (+wastewater15m1),
+none lost. Over the 79 certified in both arms, wall 387.8 -> 252.3 s, SGM 2.19 -> 1.72 s; the
+19 rows whose wall moved by more than 2 s are all faster ON (pooling_adhya1stp 15.9 -> 5.0 s,
+himmel16 10.7 -> 4.0 s) and none slower. **Three more reps** on the 12 rows that changed
+(72 checks, 0 problems): wastewater15m1 certified ON in 3 of 3 (24.7-25.7 s), OFF in 0 of 3;
+waterund01 bound 86.268-86.273 OFF vs 86.297-86.300 ON and waterund18 234.66-234.75 vs
+235.30-235.35, every rep; the pooling rows and wastewater05m1 reach the same certificate in
+about half the wall, the same in every rep; orth_d3m6_pl, orth_d4m6_pl and tspn12 overlap
+across arms (tspn12 has integers and never reaches the multistart). **Graduated default ON**
+(measurably helpful, cert-clean); `=0` restores the full seed window.
+
+**On orth_d3m6 itself the gain is small.** 60 s, arms interleaved, one solve at a time:
+
+| rep | OFF: tree start / nodes / bound | ON: tree start / nodes / bound |
+|---|---|---|
+| 1 | 14.9 s / 4,045 / 0.0057 | 12.2 s / 4,169 / 0.0077 |
+| 2 | 14.9 s / 4,045 / 0.0057 | 14.1 s / 3,979 / 0.0052 |
+| 3 | 15.0 s / 3,866 / 0.0035 | 13.3 s / 4,161 / 0.0075 |
+
+The bounds overlap. Every run is positive, but OFF here is 0.0035-0.0057 against
+0.0071-0.0103 in 132.1's runs with the same code, so the 60 s margin moves with the machine.
+The other 4 s of orth_d3m6's seed is the opening relaxation solve that errors at its cap;
+that is not addressed here.
+
+### 132.3 The remaining levers, falsified; #2430 closes on tree size (2026-12-07)
+
+Measured on `1d28784` (Linux, 4 cores, release build). Scripts are scratch, not committed.
+**Baseline:** 60 s solve, 3 sequential reps: bound 0.006664 / 0.006664 / 0.006659 on
+4,100 / 4,100 / 4,095 tree nodes, tree start 13.4-14.4 s, incumbent 0.70711 in every rep.
+Fixed-node replay of the captured MAIN call (165 columns, 139 rows, kwargs as the solve
+passes them): 2,000 nodes -> 0, 4,000 -> 0.005446, 8,000 -> 0.060582. 98% of the tree's wall
+is in the node LP (`node_lp_s` 20.8 of 21.2 s for 2,000 nodes; 110 pivots per LP).
+
+**Where the gap is.** Of 3,925 children classified by the node observer to 4,000 nodes,
+1,804 have bound <= 1e-9 and 3,687 splits fall on the eight y/z components that straddle 0.
+The bound grows about 0.08 per doubling of nodes (0.061 at 8,000; 0.276 at 52,629 in 132), so
+0.7 needs on the order of 10^6 nodes against 4,100 in 60 s.
+
+- **Not the determinant rows.** The exact vertex hull of all 20 determinants over the node
+  box (extended formulation, up to 512 vertices each; self-test pins a vertex and asserts
+  `t = max |det|`, 3 of 3) added to 194 sampled node LPs of that tree: **0 of 91 plateau
+  nodes move, 6 of 103 positive nodes gain, mean 0.0902 -> 0.0902**. That is the upper bound
+  of any multilinear envelope of those rows. The zero region is held by the frame rows
+  (`w_k x y`, `w_k x^2`) over sign-straddling boxes, as 126 found from the box side.
+- **No continuous symmetry left.** Rows e1-e4 pin `u_1 = e_1` and the z component of `u_2`
+  to 0, which fixes the rotation about `e_1`. What remains are the reflections
+  `DISCOPT_KERNEL_SIGN_SYMMETRY` breaks and the permutations the ordering rows e6-e9 break.
+
+**Levers falsified** (replay bounds at 4,000 / 8,000 nodes against 0.0054 / 0.0606; Rust
+variants built in a scratch clone that reproduces 0.00544555 with every switch unset):
+
+| lever | measurement | verdict |
+|---|---|---|
+| Drop or shorten the seed's opening relaxation NLP (3.5 s, ERROR at cap) | >= 1 s on 2 of 243 continuous instances reaching the kernel (orth_d3m6, pooling_rt2stp 1.4 s); 12.2 s over all 243 | the class is one instance; rejected |
+| RLT `w_k (x^2+y^2+z^2) = w_k` (10 rows) | 0 / 0.0522 | falsified |
+| Multilinear envelope of the determinant rows | hull probe above | falsified at its upper bound |
+| Spatial pseudocost weight 0 | orth_d3m6 0.0354 / 0.1057; class panel (95 instances): 8 certificates lost, 3 gained, 14 wins / 35 losses; nous1 loses its certificate | harmful on the class; rejected |
+| Pseudocost weight scaled by the share of positive gains | 0.0370 / 0.0997; class: 4 gained / 3 lost, 11 wins / 16 losses, nodes where both certify 131,074 -> 150,540 | neutral to harmful; rejected |
+| SCIP reliability gate (>= 2, >= 8 observations) | 0.0165 / 0.0740, 0.0081 / 0.0496 | inside the baseline's band |
+| Aux operand's violation to its original columns | 0 / 0.0363 | falsified |
+| midpull 0.25 / 0.5 / 1.0 | 0 / 0.030; 0.0058 / 0.068; 0 / 0.0725 (1.0 costs 3x LP time) | falsified |
+| Split a sign-straddling column at exactly 0 | 0.0302 / 0.1095 (half the nodes), but 155 vs 110 pivots per LP and 104 vs 75 us per pivot; 46 s tree replay, interleaved, 2 reps: baseline 0.0109 / 0.0111, zero split 0 / 0; class: no certificate change, 5 wins / 3 losses | loses at equal time; not built |
+| The same snap to `0.001 * width` | pivots back to 111, bound 0.0001 / 0.0603 | the gain needs the sign-definite child |
+| Dual-proof propagation off | bit-identical | no effect here |
+| Convex cut rounds off | 0 / 0.0489, 2x wall | the cuts help |
+| `propagation_rounds` 60; `scale_free_branching` | 0.0024 / 0.0621; 0.0077 / 0.0655 | inside the band |
+
+The class panel: every instance of the 295 continuous MINLPLib files and the in-repo corpus
+whose solve reaches the MAIN call and does not certify within 300 replay nodes (95), plus 18
+MINLPLib instances with integers, each arm replayed to 20,000 nodes with a 12 s backstop.
+1,696 cross-arm certificate checks at relative 1e-4: 0 problems. It ran 3 processes wide for
+part of the time, so the 24 rows ending on the backstop are load-affected; the 71 ending on
+the node budget or a certificate are deterministic. It is a kill panel, not a section 5 panel.
+
+**Conclusion.** The #2430 defect, a bound stuck at 0 at 60 s, is fixed (positive in every run
+since 132.1), and at 600 s discopt holds 0.276 against SCIP 10's 0.170. The remaining gap is
+tree size, and no general lever measured here or in 126-132.2 is worth more than 1.5-4x nodes
+on it. The one lever with a predictable effect is throughput: the node work is 98% of the
+wall and two replays side by side lose 4% each, so parallel node waves (rayon over a frontier
+batch, commit serial in pop order, as the MILP driver does) would give about 2.8x nodes, about
+0.09 at 60 s. That is a kernel-wide change justified by the class, not by this instance, and
+is tracked separately; so is the zero split's 1.9x node-LP cost, which is worth building only
+if that cost turns out to be in the LP assembly or warm start rather than in the child LPs.
+
 ## 133. #2445: the HiGHS-design search never cleared its strong-branching "reliable at node" marks (2026-12-06)
 
 Follow-up to section 124. Setup throughout: the route's first LP/NLP-BB master of each of
@@ -18772,3 +18947,295 @@ Remaining differences from HiGHS's RENS, not needed here: below a fixing rate of
 HiGHS runs a depth-first search of 10 backtracks (`solveDepthFirst`) where ours returns,
 and HiGHS also stops its retries on the heuristic LP-iteration budget, which ours bounds by
 the dive deadline and each sub-MIP's budget.
+
+## 135. #2237: the #2059 SOC block on the in-house master is harmful; the route moves ball models to HiGHS (2026-12-07)
+
+**Question.** Since #2196 the route's default OA master is the in-house lazy master
+(highs-parity D3), and the #2059 Ben-Tal--Nemirovski block is built on the HiGHS master
+only, so the default route never built it: `portfol_classical050_1` fell back to NLP-BB.
+#2237 measured a HiGHS default and kept D3 (bar 2 failed on syn/rsyn). What remained was
+the port: the block on the in-house master.
+
+**Entry experiment (passed).** The block on the in-house master behind
+`DISCOPT_OA_SOC_OUTER_INHOUSE`, `portfol_classical050_1`, TL=400, default route: ON
+certified on the route in 113.0 s (`oa/soc_outer_rows` 1, 94 points accepted); OFF did
+not certify in 320 s, fell back, and ended uncertified at 400 s (bound -0.09562).
+
+**Panel (passed bar 1).** The 102 routed instances (`issue2013_route_census.py`), 30 s,
+2 workers, interleaved, every incumbent verified, marker asserted: 612 checks, 0
+problems, built on 6, certified unchanged, total wall 377.5 -> 381.1 s. (Ten solves
+crashed on the marker assertion while the old `oa.py` was swapped in for a fail-before
+test; the guard caught it, and those 21 instances were re-run on a quiet machine.)
+
+**Portfol family at TL=120 (failed bar 2).** Two repetitions, arms interleaved,
+incumbents verified: classical050_1 fell back in both arms (ON bound -0.09507 against
+-0.09625); robust050_34 4.3 -> 14.3 s; robust100_09 lost its incumbent.
+
+**Diagnosis on robust050_34.** The master tree grows from 32 to 953 nodes. Root bounds
+agree (-0.072147 vs -0.072146; the optimum is -0.0720755). The difference is primal:
+OFF's tree reaches an integer point at 0.35 s, its veto and fixed NLP give the optimum
+at once, and three cheap restarts follow; ON's first non-trivial integer point comes at
+5.3 s after about 940 nodes. The tighter ball leaves the binaries fractional.
+
+- *Falsified:* "dropping the #2021 split-row epigraph on covered rows costs the nodes".
+  Keeping both blocks: 458 nodes in 120 s, uncertified.
+- *Falsified:* "the 0.3 x gap_tolerance tree split costs the nodes". Without it: 953
+  nodes, unchanged.
+- *Confirmed, partial:* the in-house restarts (#2223, cap 3) discard deep trees. A veto
+  is rare and late with the block, and the restart rebuilds from the root:
+  classical050_1's bound fell from -0.09678 at 737 nodes back to -0.09740. Restarts
+  off: classical050_1 115 -> 86 s (83 s at TL=120, certified on the route),
+  robust050_34 14.3 -> 11.9 s.
+- *Falsified at entry:* "#2432's no-incumbent primal phase would rescue robust100_09
+  if it fired earlier". Its tree holds a trivial value-0 incumbent from the start, so
+  the phase never arms; a node trigger of 200 changed nothing. On this instance the
+  route found 0-2 integer points in 1,413 nodes against 92 with the flag OFF, and the
+  result varied between runs.
+
+**Outcome for the port.** With restarts off, at TL=120, 2 reps: classical050_1
+certified 84.2 / 82.6 s, robust050_34 11.7 / 12.0 s against 4.3 / 4.4 s, robust100_09
+still without a route incumbent. Harmful on two of three, so
+`DISCOPT_OA_SOC_OUTER_INHOUSE` is **retired** with its gate (CLAUDE.md section 5). What
+it needs before a retry is primal: the batched lazy master runs no primal heuristics
+when a lazy hook is installed (#2432, #2445), which is #2441's subject.
+
+**What shipped instead: the master follows the structure.** The HiGHS master with the
+block, one run each at TL=120: classical050_1 certified 53.2 s, robust050_34 8.0 s,
+robust100_09 optimum found, uncertified. `DISCOPT_CONVEX_ROUTE_SOC_HIGHS`: when the
+route picked the master itself and `highspy` imports, `solve_lp_nlp_bb` moves it to
+HiGHS exactly when the block is built for the model.
+
+- 102 routed, 30 s, same protocol: 612 checks, 0 problems; switched on the same 6;
+  certified unchanged; total wall 392.4 -> 386.2 s. Of the 96 not switched, 91 are
+  identical in status, nodes and bound; the other 5 are wall-clock-bound rows that also
+  differ between two identical arms in the earlier panels. `p_ball_10b_5p_4d_m` alone,
+  2 runs per arm: the same bound (65.753) in all four; the detection took 0.5 ms.
+- Portfol at TL=120, 2 reps interleaved: classical050_1 OFF uncertified (fallback) ->
+  ON **certified on the route, 52.7 / 52.5 s**; robust050_34 4.2 / 4.5 -> 8.3 / 8.2 s;
+  robust100_09 uncertified in both with the optimum found (bound 2e-5 looser). Net:
+  +1 certificate, 244 -> 181 s.
+- The 47 routed syn/rsyn instances (#2237's population): `norm_ball_rows` ran on all 47
+  and found no ball, so the master never switches and D3's evidence is untouched.
+
+Graduated default ON (bar 1 clean; bar 2: +1 certificate, lower total wall, one
+instance 1.9x slower, no regression elsewhere). `test_2059_soc_outer`'s portfol test now
+runs the default route.
+
+## 136. #2470: the convex route's hand-over on the in-house master, and its time-limit overrun (2026-12-08)
+
+**Question.** #2470 lists 90 MINLPLib instances that SCIP certifies and the #1059 route
+(`mip-nlp/lp_nlp_bb` on the in-house lazy master) does not: 33 handed over on the #2013
+fallback reserve, 29 on a stalled bound, 21 on "no finite dual bound", 7 other. It names
+three hypotheses: H1 the master's bound is weak, H2 no finite bound is reported, H3 the
+fallback never improves on the route.
+
+**H2, falsified.** The "no finite dual bound" rows reported a finite bound at every
+check-in (`fo9` 24, `tls4` 38) and had no incumbent. The verdict fired on "fewer than
+two gap observations" and named the wrong missing piece. The guard now counts dual
+observations apart from gap observations and says "no incumbent by Xs (N finite dual
+bound(s), M gap observation(s))". (A second H2 finding, that the hook's bound falls back
+to the root on a lazy-master restart, is real but is *not* a defect; see "falsified"
+below.)
+
+**H3, confirmed.** 30 s, the 90: the fallback ran on 84 and improved the dual bound on
+**0**, the incumbent on 3 (`sssd15-06`, `sssd18-06`, `stockcycle`, all after a
+bound-stall hand-over). The reserve, the no-trend verdict and the empty-window verdict
+hand the budget to a component that contributes nothing on this class.
+
+**H1, not the bottleneck.** `batchs121208m`, the in-house master alone with the whole
+budget: bound 1,235,906 against the route's ~1.21e6 at hand-over; a HiGHS master on the
+same model returned no bound at 30 s.
+
+**Why the reserve exists, and why it does not apply here.** The reserve keeps 20% of
+the limit for the HiGHS master's #1634 presolve-free cross-check, without which its
+bound is withdrawn (`portfol_robust100_09` reproduces that). The in-house master has no
+cross-check and keeps its running bound at a limit exit.
+
+**First variant, falsified (`all`).** Skip every hand-over on the in-house master.
+192 instances (the 90, 28 extra, the 74 in-repo), 30 s: certified 65 -> 68, but
+`cvxnonsep_nsig30` and `cvxnonsep_psig30` lost their certificates. Their bound is
+genuinely flat and the fallback certifies both. Rejected.
+
+**Second variant (`stall`), and H4.** Keep the bound-stall verdict, skip the other
+three. Same panel: certified 64, lost only `tspn10` (native spatial, not routed;
+3 reps show it is run-to-run), bound better on 50 / worse on 7. The stall verdict
+itself misfires on two shapes, read off open-node traces at the decision point:
+
+- a flat bound over a **shrinking** frontier is a tree about to close (`rsyn0830m`,
+  open nodes 156 -> 21; certified 0.9 s after the verdict used to hand it over);
+- a flat bound with **no new nodes** is a master separating at its root
+  (`squfl010-080`: 61 nodes for 7 s, then the bound jumped).
+
+A genuinely stuck tree grows its frontier under the flat bound (`cvxnonsep_nsig30`:
+258 -> 638 open nodes). H4: hand over on a stall only when open AND processed node
+counts both rose across the window. 6 of 7 traced rows are classified correctly. The
+in-house master's check-in now carries `open_nodes`, and the hook context `nodes`,
+`open_nodes` and `milp_backend`.
+
+**Falsified: the running-best hook bound.** A restarted lazy-master tree starts from
+its own root, so the hook sees the bound fall back (`fo9`: 6.67 at 5.2 s, 2.62 at
+17.7 s). Showing the hook the best bound across trees instead looked like a fix for a
+misleading signal. On the f30 panel it cost `rsyn0830m` its certificate, 3/3 runs: after
+a restart at 9.6 s the new tree's bound climbs 689 -> 510.29 while the running best sits
+at 510.167, the guard reads "moved 0 over 7.4 s" and hands over at 16.8 s, and the tree
+would have certified at 17.5 s (main, 3/3). The main -> off comparison on that panel
+(the running best plus the budget fix, flag off) also had 23 bounds worse against 13
+better, clustered on restarting instances (`fo*`, `o7*`, `m7*`). The guard judges
+whether the search is moving, and the restarted tree is the search. Reverted; the
+per-tree contract is pinned in `test_2470_route_handover.py`.
+
+**Bug: the route overran the time limit.** `solve_model` handed the route the caller's
+whole `time_limit` after convexity detection, the cone rewrite and the box tightening
+had already run. `squfl030-100persp` at `time_limit=30` reached the route at 13 s and
+returned at 43.6 s. The route is now handed what is left (`_remaining_budget()`), the
+guard's limit is the same figure, and `last_route_setup_seconds()` exposes the
+difference so tests can compute the exact budget (`route_budget` fixture).
+
+**Bug: `iteration_limit` at the wall.** The in-house master reports every unfinished
+stop as `ITERATION_LIMIT`, its node-limit status, including the clock; the driver sets no
+node limit. A route that ran to the wall with no incumbent was reported
+`iteration_limit`. With the wall reached it is now `time_limit`.
+
+**Retracted.** #2432's §124.5 credited the single-tree trend verdict with
+`squfl015-060`'s certificate at 60 s, via the fallback. On the current tree neither arm
+certifies it at 30 s or 60 s with the reserve on; the fallback's bound is below the
+route's (152.5 against 311.0 at 30 s). Recorded in the
+`_convex_route_single_tree_trend_enabled` docstring.
+
+**Graduation panel.** Commit `933bdf5` (on base `6a7d036`) against `6a7d036`, the 134
+routed instances of the 192 above, 30 s, three arms interleaved (main / `=0` / default),
+three workers, one thread each, every incumbent feasibility-verified against its `.nl`,
+the loaded tree asserted per solve (path plus a marker unique to the commit). Probe:
+`scratchpad/probe/one2.py`, judged by `judge.py` (not committed; run data stays out of
+the repo).
+
+| pair | checks | problems | certified | bound better / worse | primal better / worse | total wall |
+|---|---|---|---|---|---|---|
+| main -> `=0` | 595 | 0 | 28 -> 28 | 8 / 20 | 3 / 8 | 3362 -> 3335 s |
+| `=0` -> default | 594 | 0 | 28 -> 29 (+`squfl010-080`) | 58 / 3 | 5 / 5 | 3335 -> 3332 s |
+| main -> default | 595 | 0 | 28 -> 29 | 57 / 7 | 3 / 8 | 3362 -> 3332 s |
+
+No certificate lost in any pair; `rsyn0830m` certifies in all three arms. Overruns past
+31 s: main 11 (`portfol_robust200_03` 43.9 s, `portfol_shortfall200_05` 43.6 s), default 8,
+none above 33.2 s (`topopt-zhou-rozvany_75`, 34.7 s on main; it also shows the status
+fix: `iteration_limit` on main, `time_limit` in both branch arms). The
+`=0` arm's 20 worse bounds are reserve hand-overs at the same point as main (within
+0.5 s on the 12 largest) with a route budget shorter by its setup: the cost of honouring
+the limit, plus run-to-run spread, not a change of decision. Bar 1 clean; bar 2
+measurably helpful (+1 certificate, 58 / 3 bounds). `DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`
+**graduates default ON** in the PR that introduces it; `=0` restores the four-verdict
+guard on the in-house master. The earlier three-arm panel on the running-best commit
+(192 instances, 30 s) had the same shape for the flag (`=0` -> default: 820 checks,
+0 problems, certified 65 -> 66, bound 51 / 7) and is superseded by this one.
+
+**What #2470 still needs.** The hand-over policy, the reporting and the overrun are
+fixed; the population is not certified. The remaining rows split into (a) no incumbent
+from the master in 30 s (`fo*`, `o7*`, `m7*`, `tls*`, `pedigree*`): a primal problem on
+the lazy master, which runs no primal heuristics while a lazy hook is installed
+(#2432, #2441); and (b) a slow bound on large trees (`batchs*`, `slay*`, `sssd*`,
+`rsyn*m0[34]m`), where H1's proxy says the tree is doing what it can in 30 s and the
+lever is the node relaxation or cuts, not the hand-over.
+
+### 136.1 #2470, the primal side: a HiGHS primal phase, kept as an opt-in (2026-12-08)
+
+**Primal is the larger blocker.** Of the 89 uncertified issue instances at 30 s (route
+defaults after section 136), 21 have no incumbent, 58 have one more than 1e-4 from the
+`.solu` optimum (often a larger primal gap than dual: `m7_ar4_1` dual 0, primal 89%;
+`clay0205hfsg` primal 946%), and 10 are bound-limited only.
+
+**Cause: the in-house master reaches almost no integral node.** Separator calls over a
+30 s route: `fo9` 0 in 7,813 master nodes, `tls4` 0 in 2,861, `fo8_ar25_1` 1 in 10,230,
+`clay0205hfsg` 4 in 4,790. A point that arrives usually gives a feasible fixed NLP
+(`slay10m` 7/7, `sssd16-07` 33/33), except on `pedigree_*` and `tls*`, where every one
+is `infeasible_local` (on these convex models a proof; the assignment-level no-good is
+`DISCOPT_OA_INFEASIBLE_NOGOOD`, rejected in section 25.7 and not reopened). Under a lazy
+separator the driver runs no pre-root heuristics, no sub-MIP and no HiGHS-design search.
+The #2432 phase fires too late on slow masters (it was sized at ~900 nodes/s; `tls4`
+runs ~150 and reaches 1,000 nodes at 16 s, past its 25% window).
+
+**H5, killed.** "The #2432 phase finds no point because its private MILP runs on the
+in-house engine; on HiGHS it would." Kill criterion: fewer than 5 of the 21 no-incumbent
+instances gain one. Result: 4 (`fo9_ar25_1`, `fo9_ar2_1`, `fo9_ar4_1`, `fo9_ar5_1`), all
+poor. The engine gap is real but not the whole story: on `fo9`'s master HiGHS finds a
+point in 0.9 s (its root sub-MIP, source `L`); the in-house engine finds none in 10 s,
+55.3 at 30 s (its RENS fixes 61% of the free integers and nearly every sub-MIP is
+infeasible). That is MILP-engine parity work, not route work.
+
+**The HiGHS master as a primal engine.** The existing opt-in
+`DISCOPT_CONVEX_ROUTE_OA_MASTER=highs` on the 90 at 30 s: incumbents 68 -> 78, median
+primal gap 33% -> 5.2%, primal better on 55 / worse on 18, but bound better on 17 /
+worse on 50 (the #2237 finding). Its incumbents come early (first at 1-6 s on nine
+traced instances). A proxy hybrid by direct calls (HiGHS master 10 s, then the in-house
+master 20 s seeded with its incumbent, nothing else carried) on 75 instances: median
+primal gap 12.1% (in-house) / 1.0% (HiGHS) / 4.2% (hybrid), bound worse than in-house
+on 44, better on 20, certified 2 -> 0.
+
+**First design, rejected: a restart around the phase.** At 20% of the budget without
+a closed gap the in-house tree stopped, the HiGHS lazy master ran for 20% of what was
+left with the route's HiGHS options (#2013 master-LP ECP rounds; without them
+`m7_ar5_1`'s phase point was 200.46 against the optimum 106.46 it then found), its bound
+discarded, and a fresh in-house tree resumed from its incumbent and every row it
+separated. (A trigger at 10%, or a pre-pass, cost `clay0303hfsg`, which the tree
+certifies at ~4 s alone, 12-13 s.) Panel (commit `e8d8fd3`, the 134 routed instances,
+30 s, OFF/ON interleaved): no false bound; on #2470's 90 incumbents 69 -> 75; but `m7`
+lost its certificate (OFF 3/3 at ~17 s, ON 0/3) and the bound was worse on 43 against
+32 better. The restart discarded the tree's progress. Bar 1 failed.
+
+**The shipped design: the phase inside the tree.** The phase now runs from the
+in-house tree's `after_select` check-in and the tree continues afterwards. Two hooks
+make that work:
+
+- `incumbent_at_checkin` (`milp_simplex.solve_milp_with_lazy_cuts`, the Rust
+  `MilpLazyHook::offers_at_checkin`): the #2302 offer is also asked at every batch
+  boundary, so the phase's incumbent reaches the running tree. It is held to the same
+  tests as a post-veto offer (box, integrality, every row, then the separator).
+- `restart_allowed`: after the phase a veto no longer requests a #2223 restart.
+  Measured on `m7` (30 s): with the in-tree phase and restarts on, the first veto after
+  the phase restarted a 2,679-node tree and the route did not certify (bound 105.47);
+  with restarts off after the phase it certified at 19.6 s (OFF: 15.2 s).
+
+Off under `deterministic` (its trigger and budget are wall-clock, recorded as #912 /
+#1153 / #1187 residuals); the #2432 phase, armed by a node count, runs there.
+
+**Graduation panel** (the 134 routed instances, 30 s, OFF / ON / OFF2 interleaved,
+three workers, one thread each, every incumbent verified, loaded tree and flag state
+asserted per solve): 609 checks, no false bound, no unverified point.
+
+| population | arm | incumbents | median primal gap | gap < 1e-3 | certified | total wall |
+|---|---|---|---|---|---|---|
+| #2470's 90 | OFF | 71 | 12.5% | 16 | 2 | 2724 s |
+| #2470's 90 | OFF2 | 72 | 14.3% | 16 | 2 | 2730 s |
+| #2470's 90 | ON | 80 | 5.6% | 19 | 2 | 2726 s |
+| all 134 | OFF | 112 | 7.6% | 44 | 30 | 3332 s |
+| all 134 | OFF2 | 113 | 8.5% | 44 | 30 | 3337 s |
+| all 134 | ON | 121 | 3.5% | 48 | 30 | 3344 s |
+
+(The median counts an instance with no incumbent as an infinite gap; the first
+design's figures above were computed differently and are not comparable to these.)
+
+Against OFF: primal better on 50 / worse on 22 (OFF2 against OFF: 8 / 9), bound better
+on 37 / worse on 33 (OFF2: 15 / 20). Certificates: +`m7_ar25_1` (19.5 s); `clay0304hfsg`
+missed once at the 30 s edge and certified 3/3 per arm on re-run (OFF 28.5-30.0 s, ON
+29.4-30.6 s). The cost: 5 of the 29 instances both arms certify are 2-7 s slower (`m7`
+15.2 -> 22.2 s, `squfl010-080` +4.4 s, `rsyn0840m` +4.2 s), the phase's budget spent on
+a tree that would have certified anyway; all still certify. Cert-clean, primal clearly
+ahead of the spread, bound and total wall neutral: **graduated to default ON**, `=0`
+opts out.
+
+**Bug found on the panel: the elastic restoration NLP was dense.** One ON run of
+`squfl030-100persp` errored. Reproduced in both arms under three-way load: the
+restoration NLP (`_ElasticFeasibilityEvaluator`, run when a fixed NLP returns no point,
+which near the wall is often) built a dense `(n+k)^2` Hessian and a dense
+`rows x (n+k)` Jacobian per call, reached 9.5 GB and ran 287 s against a 30 s limit
+(pounce checks the wall per iteration; one iteration outlived it), where the problem's
+own NLPs use 0.8 GB. It now serves the sparse derivative protocol when the wrapped
+evaluator has it; 6/6 runs under the same load finish in 31.5-34 s at 0.5-0.65 GB.
+
+**Where #2470 stands.** H1-H3 are tested and their findings fixed (section 136); the
+route now gets an incumbent on 80 of the 90 at 30 s with a median primal gap of 5.6%.
+What remains is MILP-engine work, not route work: (a) in-house MILP primal heuristics
+under a lazy separator (sub-MIP/RENS parity: on `fo9`'s master HiGHS finds a point in
+0.9 s, the in-house engine none in 10 s); (b) the in-house tree's bound on large
+masters (`batchs*`, `slay*`, `sssd*`, `rsyn*m0[34]m`), where H1's proxy says the tree is
+doing what it can in 30 s; (c) `tls*`/`pedigree*`, whose fixed NLPs are infeasible
+at every point the master reaches (the assignment no-good, section 25.7).
