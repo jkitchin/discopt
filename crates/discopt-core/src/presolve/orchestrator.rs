@@ -127,9 +127,6 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
 
             if matches!(category, PassCategory::RewritesModel) {
                 ctx.resync_bounds_after_rewrite();
-                if delta.made_progress() {
-                    ctx.model_generation += 1;
-                }
             } else {
                 // #2469. Same class as #1053: a fixing of a variable that was
                 // already fixed when the pass started changes nothing, and

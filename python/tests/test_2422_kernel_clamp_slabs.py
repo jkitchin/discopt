@@ -223,3 +223,31 @@ def test_opt_out_is_inert(monkeypatch):
     r = _model(0.0).solve(time_limit=60)
     assert sum(S.KERNEL_CLAMP_SLAB_STATS.values()) == 0
     assert r.algorithm_route.startswith("spatial-bb")
+
+
+def test_the_screen_lp_is_bounded_by_the_solve_deadline(monkeypatch):
+    """#2469: the clamped box's screen LP gets the time left to the solve deadline,
+    as every slab LP does; past the deadline it is not started."""
+    import time
+
+    from discopt._relax import clamp_slabs
+
+    m = _model(0.0)
+    lb, ub = np.array([0.0, 1.0]), np.array([INF, 2.0])
+    seen: list = []
+    real = clamp_slabs.relaxation_floor
+
+    def spy(model, lo, hi, *, time_limit=None):
+        seen.append(time_limit)
+        return real(model, lo, hi, time_limit=time_limit)
+
+    monkeypatch.setattr(clamp_slabs, "relaxation_floor", spy)
+    t0 = time.perf_counter()
+    S._try_native_kernel_clamped(m, lb, ub, 2, t0, 100.0, t0 + 100.0, _fake_kernel("optimal", 0.0))
+    assert seen, "the screen LP never ran"
+    assert seen[0] is not None and 0.0 < seen[0] <= 100.0, seen
+    seen.clear()
+    res = S._try_native_kernel_clamped(
+        m, lb, ub, 2, t0 - 200.0, 100.0, t0 - 100.0, _fake_kernel("optimal", 0.0)
+    )
+    assert res is None and seen == [], "an LP was started past the deadline"

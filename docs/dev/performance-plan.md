@@ -19020,3 +19020,71 @@ HiGHS exactly when the block is built for the model.
 Graduated default ON (bar 1 clean; bar 2: +1 certificate, lower total wall, one
 instance 1.9x slower, no regression elsewhere). `test_2059_soc_outer`'s portfol test now
 runs the default route.
+
+## 136. #2469: where the 30 s budget goes before search starts (2026-12-08)
+
+**Question.** #2469 (main `fc389f00c`) listed 233 MINLPLib instances with no point at
+30 s against SCIP, and proposed (1) a probing work limit, (2) one shared setup budget,
+(3) reusing root presolve in the native kernel's seed builder.
+
+**Item 3 is not reproduced** at `6a7d036`: a carton9 30 s solve makes exactly one
+`run_root_presolve` call (py-spy), with no samples under `_native_kernel_seed`.
+
+**Root presolve: defects, not a missing limit.** Presolve alone, 125 setup-bound
+instances, 7.5 s budget, main interleaved with this branch: total wall 999.2 -> 589.8 s,
+`TimeBudget` exits 121 -> 56, median 7.50 -> 5.81 s; no returned box looser (46
+identical, 62 tighter, 17 with a different column count after rewrites). In-repo corpus
+at a 120 s cap: 6.98 -> 2.65 s, 283 -> 156 sweeps, 73/74 boxes bit-identical; beuster
+differs by at most 1e-10 relative, and its deterministic 5-node solve is bit-identical
+(objective, bound, root bound). The causes, each bound-neutral:
+
+- A fixing of an already-fixed variable counted as progress (#1053's class): carton9
+  re-reported the same 47 probing fixings every sweep and ran 16 sweeps instead of 2.
+- Probing cloned the model per probe; it now seeds FBBT from the box.
+- Redundancy compared all row pairs: faclay75 41.4 s against a 7.5 s budget, now
+  grouped by sorted left-hand side (7.53 s, within budget).
+- FBBT rebuilt the reduction-count table per row and pass: elec200 11.4 s -> 0.22 s.
+- Aggregation walked the whole model per occurrence check (arki0005, gastrans582).
+
+**Probing limit (item 1): retired.** SCIP's `maxtotaluseless` idea behind
+`DISCOPT_PROBING_USELESS_LIMIT` cut presolve wall a further 590 -> 430 s, but on its
+panel (133 instances, 30 s) it was cert-clean and gained nothing: certified 60 -> 60,
+points 85 -> 85, and casctanks worse in 3/3 reps. The presolve time it saved never
+reached a solve result. *Falsified:* "presolve probing is what keeps search from
+starting".
+
+**Where setup goes after the presolve fixes.** The 104 instances whose search never
+started at 30 s on this branch, profiled at 30 s (py-spy, 20 Hz, 103 usable, about
+3090 s total): native kernel 750 s (spec build 520 s, of which `build_uniform_relaxation`
+508 s), the optional tightening passes 586 s (declared box 223, root presolve 192,
+nonlinear 116, OBBT 54), convexity routing 199 s, `has_factorable_work` 190 s,
+reformulations 145 s. The optional passes take a median 3.8 s per instance (at least
+10 s on 16). The largest single optional cost was the #1981 sign LP inside
+`BilinearProductEqualityRule`, 240 s, and it decided nothing: 0 of 1348 LP ranges on
+waste, gasprod_sarawak81, waterno2_24 and gabriel09 made a factor sign-stable.
+
+- Repeats: gabriel09 asked 76 ranges, 52 exact repeats; memoized per model
+  (bound-neutral), 17.7 -> 6.5 s.
+- `DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT` (stop after 10 non-deciding ranges): graduated
+  default ON on its panel (94 instances, 30 s): cert-clean, a bound where OFF had none
+  on crudeoil_li05, gabriel09, waste and waterno2_24 in 3/3 reps, mpbp_30 lost its
+  bound in 3/3 (the Python tree starts earlier and ends without a root bound).
+- Two LPs had no deadline: the sign LP (hvb11: one LP ran ~50 s, the 30 s solve
+  returned at 47.6 s; now 30.4 s) and the kernel's clamped-box screen LP (nuclear49 ran
+  past 300 s once setup reached it). Both now take the time left.
+
+**Solve-level result.** The 181 no-point instances available here, 30 s, main
+interleaved with this branch before the sign-LP limit: points found 11 -> 15 (7 gained,
+3 lost, the 3 losses timing flips at the deadline on rerun), searches started 68 -> 73,
+a bound 83 -> 88, total wall 5606 -> 5643 s.
+
+**Item 2 (shared setup budget): not built, and not yet falsified.** A cap can only
+skip the optional passes. On the 104 instances above, the median cap saving would be
+3.8 s while the mandatory structure passes (kernel spec build, convexity routing,
+`has_factorable_work`, reformulations) take most of the rest: eg_int_s builds its
+uniform relaxation for 10.2 s on 8 variables and 28 rows of about 4170 nodes each, in
+per-node Python interval and curvature work. An upper-bound probe at 120 s found a
+point on 25 of the first 47 of these instances, so the gap is real, but closing it is
+constant-factor work in those passes rather than a budget. This is an estimate from
+the profile, not the experiment #2469 asks for (a cap behind a flag, killed if fewer
+than about 20 of 233 instances gain a point); that experiment remains open.

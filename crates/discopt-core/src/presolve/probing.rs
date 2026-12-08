@@ -70,95 +70,6 @@ pub fn probe_binary_vars_until(
     acc.finish()
 }
 
-/// SCIP's `propagating/probing/maxtotaluseless` default: abort probing after
-/// this many successive probes that found nothing (#2469).
-pub const PROBING_MAX_USELESS: usize = 50;
-
-/// State the useless-probe limit carries across presolve sweeps (#2469).
-///
-/// A port of the idea, not the code, of SCIP's presolve probing
-/// (`prop_probing.c`, SCIP Optimization Suite, Apache-2.0): probing resumes from
-/// where the previous call stopped, counts successive probes that found nothing,
-/// stops once that count reaches the limit, forgives a tenth of the count at the
-/// start of every call, and does not run at all when no bound and no model row
-/// changed since its last call. Differences from SCIP: a probe counts as useful
-/// only for a fixing or a bound change (discopt does not consume implications, so
-/// SCIP's "or an implication" would only keep a useless probe alive), and
-/// binaries are probed in index order rather than sorted by locks.
-#[derive(Debug, Clone, Default)]
-pub struct ProbeLimitState {
-    /// Index of the next variable to probe.
-    pub cursor: usize,
-    /// Successive probes that fixed nothing and tightened nothing.
-    pub n_useless: usize,
-    /// The box and model generation of the last call, for the "nothing changed"
-    /// skip.
-    last_input: Option<(Vec<Interval>, u64)>,
-}
-
-/// [`probe_binary_vars_until`] under the useless-probe limit (#2469); see
-/// [`ProbeLimitState`]. Stopping early is sound for the same reason the deadline
-/// exit is: probing only ever tightens, so probing fewer binaries performs fewer
-/// tightenings and invalidates none.
-pub fn probe_binary_vars_limited(
-    model: &ModelRepr,
-    var_bounds: &[Interval],
-    deadline: Option<Instant>,
-    state: &mut ProbeLimitState,
-    model_generation: u64,
-    max_useless: usize,
-) -> ProbingResult {
-    let mut acc = ProbeAccumulator::new(var_bounds);
-    let unchanged = match &state.last_input {
-        Some((b, g)) => {
-            *g == model_generation
-                && b.len() == var_bounds.len()
-                && b.iter().zip(var_bounds).all(|(x, y)| {
-                    x.lo.to_bits() == y.lo.to_bits() && x.hi.to_bits() == y.hi.to_bits()
-                })
-        }
-        None => false,
-    };
-    state.last_input = Some((var_bounds.to_vec(), model_generation));
-    if unchanged {
-        // Probing is deterministic in (model, box): the same input re-derives
-        // what the last call already applied.
-        return acc.finish();
-    }
-    state.n_useless -= state.n_useless / 10;
-    let nv = model.variables.len();
-    if nv == 0 {
-        return acc.finish();
-    }
-    let start = state.cursor % nv;
-    for step in 0..nv {
-        let i = (start + step) % nv;
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                state.cursor = i;
-                return acc.finish();
-            }
-        }
-        if !is_probe_candidate(model.variables[i].var_type, var_bounds, i) {
-            continue;
-        }
-        if state.n_useless >= max_useless {
-            state.cursor = i;
-            return acc.finish();
-        }
-        match probe_one(model, var_bounds, i, deadline, &mut acc) {
-            ProbeOutcome::Infeasible => {
-                state.cursor = i;
-                return acc.finish();
-            }
-            ProbeOutcome::Useful => state.n_useless = 0,
-            ProbeOutcome::Useless => state.n_useless += 1,
-        }
-    }
-    state.cursor = start;
-    acc.finish()
-}
-
 fn is_probe_candidate(ty: VarType, var_bounds: &[Interval], i: usize) -> bool {
     // A binary the box already fixes IS probed: at its fixed value the probe is an
     // FBBT seeded from the current box, which the `fbbt` pass (seeded from the
@@ -599,7 +510,7 @@ mod tests {
         use super::super::passes::{FbbtPass, ProbingPass};
         let mut opts = OrchestratorOptions::with_passes(vec![
             Box::new(FbbtPass::default()),
-            Box::new(ProbingPass::default()),
+            Box::new(ProbingPass),
         ]);
         opts.max_iterations = 8;
         let result = run(fixable_model(), opts);
@@ -683,56 +594,16 @@ mod tests {
             .collect()
     }
 
-    /// #2469: with no limit in reach, the limited probe is the unlimited one.
+    /// #2469: probing seeds each probe from the box without cloning the model;
+    /// useless pad binaries before `y` change nothing, and `y` is still fixed.
     #[test]
-    fn limited_probing_without_hitting_limit_matches_unlimited() {
-        let model = padded_probe_model(3);
-        let b = declared_box(&model);
-        let full = probe_binary_vars_until(&model, &b, None);
-        let mut st = ProbeLimitState::default();
-        let lim = probe_binary_vars_limited(&model, &b, None, &mut st, 0, usize::MAX);
-        assert_eq!(full.fixed_vars, vec![(5, 0.0)]);
-        assert_eq!(lim.fixed_vars, full.fixed_vars);
-        for (a, c) in lim.tightened_bounds.iter().zip(&full.tightened_bounds) {
-            assert_eq!(
-                (a.lo.to_bits(), a.hi.to_bits()),
-                (c.lo.to_bits(), c.hi.to_bits())
-            );
+    fn probing_fixes_past_useless_binaries() {
+        for pad in [0, 3, 10] {
+            let model = padded_probe_model(pad);
+            let b = declared_box(&model);
+            let r = probe_binary_vars_until(&model, &b, None);
+            assert_eq!(r.fixed_vars, vec![(pad + 2, 0.0)]);
         }
-    }
-
-    /// #2469: after `max_useless` useless probes the call stops, keeps its place,
-    /// skips a repeat call on an unchanged box, and resumes (with a tenth of the
-    /// count forgiven) when the box changes.
-    #[test]
-    fn limited_probing_stops_resumes_and_skips_unchanged() {
-        let model = padded_probe_model(10);
-        let b = declared_box(&model);
-        let mut st = ProbeLimitState::default();
-        // 10 useless pad binaries, limit 10: stops before y (index 12).
-        let r1 = probe_binary_vars_limited(&model, &b, None, &mut st, 0, 10);
-        assert!(r1.fixed_vars.is_empty());
-        assert_eq!(st.cursor, 12);
-        assert_eq!(st.n_useless, 10);
-        // Same box, same model: nothing to do, nothing moves.
-        let r2 = probe_binary_vars_limited(&model, &b, None, &mut st, 0, 10);
-        assert!(r2.fixed_vars.is_empty());
-        assert_eq!(st.cursor, 12);
-        // A changed box (pad binary 0 fixed): 10 - 10/10 = 9 < 10, so one more
-        // probe runs, from the cursor -- y, which probing fixes.
-        let mut b3 = b.clone();
-        b3[0] = Interval::new(0.0, 0.0);
-        let r3 = probe_binary_vars_limited(&model, &b3, None, &mut st, 0, 10);
-        assert_eq!(r3.fixed_vars, vec![(12, 0.0)]);
-        // The fixing reset the count; the call then wrapped through the 10 pad
-        // binaries (all useless) and completed the cycle back at its start.
-        assert_eq!(st.n_useless, 10);
-        assert_eq!(st.cursor, 12);
-        // A model change alone also re-runs the call.
-        let mut st2 = st.clone();
-        st2.last_input = Some((b3.clone(), 0));
-        let _ = probe_binary_vars_limited(&model, &b3, None, &mut st2, 1, 10);
-        assert!(st2.last_input.as_ref().is_some_and(|(_, g)| *g == 1));
     }
 
     /// x + 10*y <= 5, x in [0, 10], y binary.

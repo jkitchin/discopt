@@ -30,7 +30,7 @@ use super::implied_bounds::propagate_implied_bounds;
 use super::pass::{PassCategory, PresolveContext, PresolvePass};
 use super::polynomial::reformulate_polynomial;
 use super::probing::{
-    probe_binary_vars_limited, probe_binary_vars_until, ProbeLimitState, PROBING_MAX_USELESS,
+    probe_binary_vars_until,
 };
 use super::reduction_constraints::detect_reduction_constraints;
 use super::redundancy::detect_row_redundancy;
@@ -144,31 +144,8 @@ impl PresolvePass for SimplifyPass {
 // ─────────────────────────────────────────────────────────────────
 
 /// Adapter for `probing::probe_binary_vars`.
-///
-/// With [`probing_useless_limit_enabled`] the pass runs
-/// [`probe_binary_vars_limited`], whose state (resume cursor, useless-probe
-/// count, last input) lives here and so persists across the orchestrator's
-/// sweeps (#2469).
 #[derive(Debug, Default, Clone)]
-pub struct ProbingPass {
-    limit_state: ProbeLimitState,
-}
-
-/// `DISCOPT_PROBING_USELESS_LIMIT` (#2469): stop root presolve probing after
-/// [`PROBING_MAX_USELESS`] successive probes that fixed and tightened nothing,
-/// resuming from that point on the next sweep (SCIP's `maxtotaluseless`).
-///
-/// Bound-changing (fewer probes can mean fewer tightenings), so it is gated per
-/// CLAUDE.md §5 and recorded in `docs/dev/flag-retirement-audit.md`.
-pub fn probing_useless_limit_enabled() -> bool {
-    match std::env::var("DISCOPT_PROBING_USELESS_LIMIT") {
-        Err(_) => false,
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no" | ""
-        ),
-    }
-}
+pub struct ProbingPass;
 
 impl PresolvePass for ProbingPass {
     fn name(&self) -> &'static str {
@@ -179,18 +156,7 @@ impl PresolvePass for ProbingPass {
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
         let before = ctx.bounds.clone();
-        let result = if probing_useless_limit_enabled() {
-            probe_binary_vars_limited(
-                &ctx.model,
-                &ctx.bounds,
-                ctx.deadline,
-                &mut self.limit_state,
-                ctx.model_generation,
-                PROBING_MAX_USELESS,
-            )
-        } else {
-            probe_binary_vars_until(&ctx.model, &ctx.bounds, ctx.deadline)
-        };
+        let result = probe_binary_vars_until(&ctx.model, &ctx.bounds, ctx.deadline);
         // probing returns full tightened-bounds vector; intersect with
         // existing.
         let n = ctx.bounds.len().min(result.tightened_bounds.len());

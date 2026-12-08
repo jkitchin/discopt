@@ -3328,19 +3328,22 @@ def _lp_sign_enabled() -> bool:
 
 def _lp_sign_useless_limit_enabled() -> bool:
     """#2469: stop the #1981 sign LPs after a run of ones that decide nothing
-    (``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT``, default OFF until its section 5 panel).
+    (``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT``, default ON; ``=0`` opts out).
 
     SCIP's probing ``maxuseless`` idea applied to this rule. Measured at 30 s with
-    the flag OFF: waste 555 sign LPs (20.2 s), gasprod_sarawak81 645 (22.2 s),
+    the limit off: waste 555 sign LPs (20.2 s), gasprod_sarawak81 645 (22.2 s),
     waterno2_24 118 (27.1 s), gabriel09 30 (6.2 s), and not one of the 1348 made a
-    factor sign-stable. Skipping an LP only forgoes a tightening (sound); it is
-    bound-changing, hence the flag.
+    factor sign-stable. Skipping an LP only forgoes a tightening (sound). Graduated
+    on its section 5 panel (in-repo corpus plus 20 instances that run sign LPs,
+    30 s, 3 reps on the changed ones): cert-clean, a bound where OFF had none on
+    crudeoil_li05, gabriel09, waste and waterno2_24 in every rep, one lost
+    (mpbp_30); ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

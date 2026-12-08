@@ -55,6 +55,23 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Less of the time limit goes to setup before search starts (#2469).** The Rust
+  root presolve stops when a sweep changes nothing: a fixing of an already-fixed
+  variable no longer counts as progress (carton9 ran 16 sweeps, now 2),
+  probing seeds each probe from the box instead of cloning the model, the redundancy
+  pass compares only rows with equal sorted left-hand sides (faclay75 41.4 s -> 7.5 s
+  at a 7.5 s budget), FBBT builds the reduction-count table once per call instead of
+  once per row and pass (elec200 11.4 s -> 0.2 s), and aggregation answers its
+  occurrence checks from one index per scan. On 125 setup-bound MINLPLib instances at
+  a 7.5 s presolve budget the total presolve wall fell from 999 s to 590 s; 121 had
+  hit the budget, now 56; no returned box is looser. The #1981 sign LP ranges in the
+  bilinear-equality rule are memoized per model (gabriel09: 76 ranges, 17.7 s ->
+  29, 6.5 s) and, new and default ON, stop after 10 consecutive ranges that decide
+  no sign (`DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT`, `=0` opts out): waste 20.3 s -> 0.3
+  s, waterno2_24 27.2 s -> 2.9 s; a bound where there was none on crudeoil_li05,
+  gabriel09, waste and waterno2_24. On the 181 instances #2469 lists without a point
+  at 30 s (measured before the sign-LP limit), points found 11 -> 15 and searches
+  started 68 -> 73.
 - **Kernel route defaults outside the #2420 flags.** These apply to every model the
   native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
   - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`
@@ -101,6 +118,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Two pre-search LPs ignored the solve deadline (#2469).** The #1981 sign LP in
+  the bilinear-equality rule got no time budget: on hvb11 (9817 vars, 10251 rows)
+  one LP ran about 50 s and a 30 s solve returned at 47.6 s; it now returns at
+  30.4 s. The native kernel's clamped-box screen LP (`relaxation_floor`) had none
+  either; on nuclear49 it ran past 300 s once setup reached it earlier. Both now take
+  the time left to the deadline, and an LP the deadline stops makes no claim.
 - **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
   (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
   pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and

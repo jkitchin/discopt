@@ -4251,7 +4251,21 @@ def _try_native_kernel_clamped(
     # margin so a floor equal to it up to rounding is refused before the kernel
     # runs (water4: slab floor 195.7521225427935 vs root floor 195.75212254273495).
     # The screen only decides whether to try; acceptance below is exact.
-    root = relaxation_floor(model, lb_c, ub_c)
+    # #2469: the screen LP is bounded by the solve deadline, as every slab LP in
+    # ``slab_floor`` is. It had none: on nuclear49 at 30 s with
+    # ``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT=1`` (setup reaching the kernel earlier)
+    # this LP ran past 300 s. A screen the deadline stops is ``None``, which only
+    # means "no screen"; acceptance below is exact either way.
+    if outer_deadline is not None and time.perf_counter() >= outer_deadline:
+        return None
+    root = relaxation_floor(
+        model,
+        lb_c,
+        ub_c,
+        time_limit=None
+        if outer_deadline is None
+        else max(0.0, outer_deadline - time.perf_counter()),
+    )
     screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
     floor = slab_floor(
         model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
