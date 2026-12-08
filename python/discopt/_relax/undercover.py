@@ -17,7 +17,10 @@ primal MINLP heuristic exploring a largest sub-MIP", Math. Program. 144, 2014):
    integers fixed and every continuous column free again, as SCIP's ``postnlp``.
 
 This is an independent implementation of the published method; no SCIP source was
-translated. Differences from SCIP: the cover is read from discopt's expression
+translated. SCIP Optimization Suite 10.0.2 is Copyright (c) 2002-2026 Zuse Institute
+Berlin, Apache License 2.0; see ``THIRD_PARTY_NOTICES.md``.
+
+Differences from SCIP: the cover is read from discopt's expression
 DAG rather than from SCIP's constraint handlers (so a product of two
 variable-bearing sums is covered by fixing either whole factor, a sufficient
 condition that can be larger than SCIP's term-by-term cover); a refuted

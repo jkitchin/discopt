@@ -35,12 +35,22 @@ Rust translations
 of, or are derived from, HiGHS (https://github.com/ERGO-Code/HiGHS), modified for discopt.
 So are these modules, whose headers say so: the HiGHS-design search in
 `crates/discopt-core/src/bnb/highs_search/` (`mod`, `search`, `node_queue`, `pseudocost`,
-`heur_effort`), its node evaluation, branching and
-environment in `crates/discopt-core/src/bnb/milp_driver/` (`highs_env`, `highs_eval`,
-`highs_branch`), the rest of `crates/discopt-core/src/lp/highs_cutgen/` (`mod`, `bridge`,
+`heur_effort`), its node evaluation, branching,
+environment and lurking root reduced-cost bounds in `crates/discopt-core/src/bnb/milp_driver/`
+(`highs_env`, `highs_eval`, `highs_branch`, `lurking`, the last from
+`highs/mip/HighsRedcostFixing.cpp`), the rest of `crates/discopt-core/src/lp/highs_cutgen/` (`mod`, `bridge`,
 `clique`, `conflict_pool`, `objective`, `probing`) and the MPS reader in
-`crates/discopt-core/src/mps.rs`. The
-HiGHS patches under `docs/dev/data/highs-parity/gap-plan-p3/` are diffs of HiGHS source.
+`crates/discopt-core/src/mps.rs`.
+
+discopt's own primal and dual simplex (`crates/discopt-core/src/lp/simplex/primal.rs`,
+`dual.rs`) and the adapter of the `HFactor` port (`hfactor_lu.rs`) are not translations,
+but parts of them are derived from HiGHS 1.15.1's `highs/simplex/` (`HEkk`, `HEkkDual`,
+`HEkkPrimal`, `HEkkDualRHS`, `HEkkDualRow`) and `HighsSparseMatrix`: pricing switches,
+dual steepest-edge weights, dual phase-1 bounds, the optimal clean-up, the bound-flipping
+ratio test, pivot verification and the numerical-trouble response. Each file's header
+lists those parts, and each is cited where it is implemented.
+
+The HiGHS patches under `docs/dev/data/highs-parity/gap-plan-p3/` are diffs of HiGHS source.
 
 ```
 MIT License
@@ -105,6 +115,12 @@ header; no SCIP source is shipped. SCIP carries no NOTICE file.
 enters a violated row linearly. It is an independent implementation written from that
 description, not a translation of the source; its header says what it shares with and how it
 differs from SCIP's.
+
+`crates/discopt-core/src/bnb/dual_proof.rs` is a derived work of SCIP's dual-proof analysis
+(`src/scip/conflict_general.c` `SCIPgetFarkasProof` and `src/scip/conflict_dualproofanalysis.c`
+`tightenDualproof` / `createAndAddProofcons`, the same release): a certified Farkas ray's
+global rows are aggregated into a propagate-only proof row, with SCIP's
+`conflict/uselocalrows` and `conflict/maxvarsfac` defaults. Its header lists the changes.
 
 `python/discopt/_relax/undercover.py` implements the published undercover method (Berthold
 and Gleixner, Math. Program. 144, 2014) that SCIP's `src/scip/heur_undercover.c` also
