@@ -377,6 +377,13 @@ def test_solve_reports_a_pass_abandoned_mid_traversal(monkeypatch, caplog):
     """
     import discopt._relax.factorable_reform as fr
 
+    # Warm the solve path's lazy imports first, so the 0.5 s budget below is spent on
+    # the passes and not on importing them. Cold, the imports were 0.08 of the 0.12 s
+    # before the structure passes (measured locally); on a CI worker where no earlier
+    # test had imported them, the budget ran out before any pass started and the slowed
+    # scan ran 0x (#2486). Warm, the factorable pass starts 0.02 s into the solve.
+    _factorable_model(n=2).solve(time_limit=0.5)
+
     real = fr._find_clearable_denominator
     seen = {"n": 0}
 
