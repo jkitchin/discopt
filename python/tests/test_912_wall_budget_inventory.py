@@ -962,6 +962,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
         "contract",
     ),
+    # #2441 item 6: the consensus multistart's in-solve entry, the same contract
+    # (``_cm_budget`` in the native seed, ``_role2_budget``-wrapped; the work is
+    # bounded by counts too: SCIP's 100 points, 300 steps, gradient-cost limit 5e6
+    # and at most 3 sub-NLPs).
+    (
+        "_relax/consensus_multistart.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
     (
         "_relax/root_reduce.py",
         "obbt_deadline = None if obbt_budget is None else time.perf_counter() + obbt_budget",

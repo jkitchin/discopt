@@ -21,6 +21,10 @@ Usage::
 
     python -u scripts/heuristic_panel.py fractional_diving names.txt out.jsonl \\
         [--nl-dir DIR] [--time-limit 30] [--seed 0] [--deterministic]
+        [--option KEY=VALUE ...]
+
+``--option`` passes a heuristic option through (``VALUE`` is read as JSON when it
+parses, else as a string), e.g. ``--option only_nlps=false``.
 
 One JSON line per instance, flushed as it finishes. The child asserts the
 ``discopt`` it imported is the one in this checkout (CLAUDE.md §8). Prints the
@@ -43,7 +47,27 @@ REPO = os.path.abspath(os.path.join(HERE, ".."))
 DEFAULT_NL_DIR = os.path.join(REPO, "python", "tests", "data", "minlplib_nl")
 
 
-def child(heuristic: str, nl_path: str, time_limit: float, seed: int, deterministic: bool) -> int:
+def _options(pairs: list[str]) -> dict:
+    out = {}
+    for pair in pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--option wants KEY=VALUE, got {pair!r}")
+        try:
+            out[key] = json.loads(raw)
+        except json.JSONDecodeError:
+            out[key] = raw
+    return out
+
+
+def child(
+    heuristic: str,
+    nl_path: str,
+    time_limit: float,
+    seed: int,
+    deterministic: bool,
+    options: dict | None = None,
+) -> int:
     import discopt
     import numpy as np
     from discopt import heuristics
@@ -58,7 +82,9 @@ def child(heuristic: str, nl_path: str, time_limit: float, seed: int, determinis
         raise SystemExit(f"unknown heuristic {heuristic!r}; available: {sorted(fns)}")
     m = from_nl(nl_path)
     t0 = time.perf_counter()
-    r = fns[heuristic](m, time_limit=time_limit, seed=seed, deterministic=deterministic)
+    r = fns[heuristic](
+        m, time_limit=time_limit, seed=seed, deterministic=deterministic, **(options or {})
+    )
     rec = {
         "status": r.status,
         "verified": r.verified,
@@ -136,11 +162,19 @@ def main(argv=None) -> int:
     ap.add_argument("--time-limit", type=float, default=30.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--deterministic", action="store_true")
+    ap.add_argument("--option", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.child:
-        return child(args.heuristic, args.child, args.time_limit, args.seed, args.deterministic)
+        return child(
+            args.heuristic,
+            args.child,
+            args.time_limit,
+            args.seed,
+            args.deterministic,
+            _options(args.option),
+        )
     if args.names is None or args.out is None:
         ap.error("names and out are required")
 
@@ -156,6 +190,8 @@ def main(argv=None) -> int:
             cmd += ["--time-limit", str(args.time_limit), "--seed", str(args.seed)]
             if args.deterministic:
                 cmd.append("--deterministic")
+            for pair in args.option:
+                cmd += ["--option", pair]
             try:
                 p = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=args.time_limit * 3 + 120
