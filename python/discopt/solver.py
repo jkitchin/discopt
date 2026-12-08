@@ -2619,6 +2619,283 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
     return hook
 
 
+#: Per-call wall cap for one in-tree LNS call on the native kernel (#2441 item 7):
+#: SCIP bounds its sub-MIPs by nodes only; the cap keeps one call's sub-tree from
+#: taking a large share of a short solve. Role 2 (``_role2_budget``): under
+#: ``deterministic`` only the node limits and the role-1 deadline bind.
+_NATIVE_LNS_CALL_MAX_S = 2.0
+
+
+def _native_kernel_lns_hook(
+    model, source, sign, off, n_orig, outer_deadline, spec, sub_kwargs, keys, seed_point
+):
+    """The kernel's in-tree LNS (#2441 item 7: DINS, GINS, crossover, ALNS).
+
+    Returns ``hook(node_count, x, incumbent, incumbent_x, global_bound)`` for
+    ``solve_spatial_tree_py(lns_hook=..., lns_hook_every=hook.every)``. The schedule
+    and the neighbourhoods are :class:`discopt._relax.lns.InTreeLns` (SCIP's
+    frequencies, waiting nodes, node budgets and failure back-off). Its sub-MINLP is
+    a nested kernel solve of the same ``spec`` with the neighbourhood's box on the
+    integer columns, a local-branching row when the neighbourhood has one, and the
+    objective cutoff as the sub-tree's initial incumbent (SCIP's cutoff bound); the
+    pricer and primal hook in ``sub_kwargs`` are the main tree's own. Every point is
+    verified on the lift and on ``source`` (:func:`_native_kernel_verify_point`)
+    before it is pooled or returned; the kernel adopts a returned value only on
+    strict improvement. ``seed_point`` is the verified seed the main tree starts from
+    (the kernel's ``incumbent_x`` is empty while the seed is the incumbent).
+    """
+    import math as _math
+
+    from discopt import _rust
+    from discopt._relax import lns as _lns
+
+    driver = _lns.InTreeLns(model, keys)
+    every = 0
+    for k in driver.keys:
+        f, o = _lns.TREE_FREQ[k]
+        every = math.gcd(every, f)
+        if o:
+            every = math.gcd(every, o)
+    st: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0, "t0": None}
+    st["t0"], st["lns_wall"] = time.perf_counter(), 0.0
+    int_idx = driver.cols.order
+    glo = np.asarray(spec["global_lo"], dtype=np.float64)
+    ghi = np.asarray(spec["global_hi"], dtype=np.float64)
+
+    def verify(x):
+        if x is None:
+            return None
+        xf = np.asarray(x, dtype=np.float64)[:n_orig]
+        ok, obj = _native_kernel_verify_point(model, xf, source=source)
+        if not ok or obj is None:
+            return None
+        v = sign * float(obj) - off
+        return v if _math.isfinite(v) else None
+
+    def pool_add(x, v, src, node):
+        xf = np.asarray(x, dtype=np.float64)[:n_orig].copy()
+        key = tuple(np.round(xf[int_idx]).astype(np.int64).tolist())
+        for p in st["pool"]:
+            if p.node == -1 and p.source == str(key):
+                return
+        st["pool"].append(_lns.PoolSolution(x=xf, obj=float(v), source=str(key), node=-1))
+        st["pool"].sort(key=lambda p: p.obj)
+
+    if seed_point is not None and np.asarray(seed_point).shape[0] >= n_orig:
+        v0 = verify(seed_point)
+        if v0 is not None:
+            pool_add(seed_point, v0, "seed", 0)
+
+    def sub_solve(_model, nb, *, cutoff, time_limit, max_nodes):
+        t0 = time.perf_counter()
+        lo, hi = glo.copy(), ghi.copy()
+        nlo = np.maximum(lo[int_idx], nb.lo[int_idx])
+        nhi = np.minimum(hi[int_idx], nb.hi[int_idx])
+        if np.any(nlo > nhi + 1e-9):
+            return _lns.SubSolve("infeasible", wall=time.perf_counter() - t0)
+        lo[int_idx], hi[int_idx] = nlo, np.maximum(nhi, nlo)
+        sp = dict(spec)
+        sp["global_lo"], sp["global_hi"] = lo, hi
+        if nb.hamming is not None:
+            idx, ref, rhs = nb.hamming
+            coef = np.where(np.asarray(ref) >= 0.5, -1.0, 1.0)
+            ptr = np.asarray(spec["fixed_row_ptr"], dtype=np.int64)
+            sp["fixed_row_ptr"] = np.append(ptr, ptr[-1] + len(idx))
+            sp["fixed_cols"] = np.concatenate(
+                [np.asarray(spec["fixed_cols"], dtype=np.int64), np.asarray(idx, np.int64)]
+            )
+            sp["fixed_coeffs"] = np.concatenate(
+                [np.asarray(spec["fixed_coeffs"], dtype=np.float64), coef]
+            )
+            sp["fixed_rhs"] = np.append(
+                np.asarray(spec["fixed_rhs"], dtype=np.float64),
+                float(rhs) - float(np.count_nonzero(np.asarray(ref) >= 0.5)),
+            )
+        kw = dict(sub_kwargs)
+        for drop in ("incumbent_time_extension_s", "bound_time_extension_s", "node_observer"):
+            kw.pop(drop, None)
+        tl = None if not _math.isfinite(time_limit) else float(time_limit)
+        if outer_deadline is not None:
+            left = max(0.0, float(outer_deadline) - time.perf_counter())
+            tl = left if tl is None else min(tl, left)
+        kw.update(max_nodes=int(max_nodes), time_limit_s=tl, initial_incumbent=float(cutoff))
+        main_hook = kw.get("primal_hook")
+        if main_hook is not None:
+            # One local NLP per sub-tree (from its first LP point): the main tree's
+            # hook fires at nodes 1, 2, 4, ... at up to 1 s each, which would make a
+            # 10-node sub-tree cost seconds. SCIP's sub-SCIPs run cheap heuristics only.
+            budget = [1]
+
+            def _sub_hook(xx, inc):
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                return main_hook(xx, inc)
+
+            kw["primal_hook"] = _timing.as_interpreted(_sub_hook)
+        res = _rust.solve_spatial_tree_py(**sp, **kw)
+        wall = time.perf_counter() - t0
+        if res is None:
+            return _lns.SubSolve("unknown", wall=wall)
+        nodes = int(res.get("node_count") or 0)
+        status = str(res.get("status") or "unknown")
+        inc = res.get("incumbent")
+        xs = np.asarray(res.get("incumbent_x") if res.get("incumbent_x") is not None else [])
+        if inc is None or xs.shape[0] < n_orig or not float(inc) < float(cutoff):
+            if status == "optimal":
+                status = "infeasible"  # nothing below the cutoff (SCIP's view)
+            return _lns.SubSolve(status, nodes=nodes, wall=wall)
+        return _lns.SubSolve(status, x=xs[:n_orig].copy(), obj=float(inc), nodes=nodes, wall=wall)
+
+    def hook(node_count, x, incumbent, incumbent_x, global_bound):
+        # No ``except``: the binding re-raises after the tree returns (CLAUDE.md §7).
+        xv = np.asarray(x, dtype=np.float64)
+        if node_count == 1 or st["root"] is None:
+            st["root"] = xv[:n_orig].copy()
+            st["t0"], st["lns_wall"] = time.perf_counter(), 0.0
+        if incumbent is None:
+            return None
+        if outer_deadline is not None and time.perf_counter() >= outer_deadline:
+            return None
+        if st["inc"] is None or float(incumbent) < st["inc"] - 1e-12:
+            st["inc"] = float(incumbent)
+            st["inc_node"] = int(node_count)
+            ix = np.asarray(incumbent_x, dtype=np.float64)
+            if ix.shape[0] >= n_orig:
+                v = verify(ix)
+                if v is not None:
+                    pool_add(ix, v, "tree", node_count)
+        if not st["pool"]:
+            return None
+        cap = _NATIVE_LNS_CALL_MAX_S
+        if outer_deadline is not None:
+            cap = min(cap, float(outer_deadline) - time.perf_counter())
+        slice_s = _role2_budget(cap)
+        if slice_s is not None and slice_s <= 0.0:
+            return None
+        n_log = len(driver.log)
+        gb = float(global_bound)
+        t_call = time.perf_counter()
+        # The tree's own seconds per node (LNS time excluded), for the node budgets;
+        # under ``deterministic`` (no slice) the budgets count sub-tree nodes only.
+        driver.node_wall = (
+            0.0
+            if slice_s is None
+            else max(0.0, t_call - st["t0"] - st["lns_wall"]) / max(int(node_count), 1)
+        )
+        cands = driver.run(
+            int(node_count),
+            xv[:n_orig],
+            st["root"],
+            st["pool"],
+            st["inc_node"],
+            gb if _math.isfinite(gb) else None,
+            time_limit_per_call=_math.inf if slice_s is None else float(slice_s),
+            verify=verify,
+            solve=sub_solve,
+        )
+        st["lns_wall"] += time.perf_counter() - t_call
+        _led = _heuristic_ledger.current()
+        if _led is not None:
+            for rec in driver.log[n_log:]:
+                if "wall" in rec:
+                    _led.record_call(rec["key"], float(rec["wall"]))
+        if not cands:
+            return None
+        best = cands[0]
+        if not best.obj < float(incumbent) - 1e-12:
+            return None
+        for c in cands:
+            pool_add(c.x, c.obj, c.key, node_count)
+        st["inc"] = float(best.obj)
+        st["inc_node"] = int(node_count)
+        if _led is not None:
+            _led.record_found(best.key, sign * (float(best.obj) + off))
+            _led.record_counts(best.key, improvements=1)
+        return float(best.obj), [float(v) for v in best.x]
+
+    hook.every = max(1, every)  # type: ignore[attr-defined]
+    hook.driver = driver  # type: ignore[attr-defined]
+    return hook
+
+
+#: Per-call wall cap for one in-tree LNS call on the Python tree (#2441 item 7); the
+#: same role-2 budget as :data:`_NATIVE_LNS_CALL_MAX_S`.
+_TREE_LNS_CALL_MAX_S = 2.0
+
+
+def _tree_lns_step(
+    driver, st, model, evaluator, nodes, x_node, x_inc, inc, lower_bound, deadline, inject
+):
+    """One checkpoint of the Python tree's in-tree LNS (#2441 item 7).
+
+    ``st`` keeps the root relaxation point, the verified pool (best first, the
+    tree's internal objective) and the node at which the incumbent last moved. The
+    sub-MINLP is :func:`discopt._relax.lns.solve_neighborhood` (a nested,
+    recursion-guarded ``solve_model``). Points go through ``inject`` (the tree's
+    incumbent gate) after :func:`~discopt.validation.feasibility.verify_point`.
+    """
+    from discopt._relax import lns as _lns
+    from discopt.validation.feasibility import verify_point
+
+    def verify(x):
+        if x is None:
+            return None
+        xf = np.asarray(x, dtype=np.float64)
+        if not verify_point(model, xf).ok:
+            return None
+        v = float(evaluator.evaluate_objective(xf))
+        return v if math.isfinite(v) else None
+
+    if st["root"] is None:
+        st["root"] = x_node.copy()
+        st["t0"], st["n0"], st["lns_wall"] = time.perf_counter(), nodes, 0.0
+    if st["inc"] is None or inc < st["inc"] - 1e-12:
+        st["inc"], st["inc_node"] = inc, nodes
+        v = verify(x_inc)
+        if v is not None:
+            st["pool"].append(_lns.PoolSolution(x=x_inc.copy(), obj=v, source="tree"))
+            st["pool"].sort(key=lambda p: p.obj)
+    if not st["pool"]:
+        return
+    slice_s = _role2_budget(min(_TREE_LNS_CALL_MAX_S, deadline - time.perf_counter() - 0.2))
+    if slice_s is not None and slice_s <= 0.0:
+        return
+    n_log = len(driver.log)
+    t_call = time.perf_counter()
+    # The tree's own seconds per node since the first checkpoint (LNS excluded);
+    # under ``deterministic`` (no slice) the budgets count sub-tree nodes only.
+    driver.node_wall = (
+        0.0
+        if slice_s is None
+        else max(0.0, t_call - st["t0"] - st["lns_wall"]) / max(nodes - st["n0"], 1)
+    )
+    cands = driver.run(
+        nodes,
+        x_node,
+        st["root"],
+        st["pool"],
+        st["inc_node"],
+        lower_bound if math.isfinite(lower_bound) else None,
+        # Under ``deterministic`` the role-1 remainder bounds the sub-solve.
+        time_limit_per_call=(
+            max(0.0, deadline - time.perf_counter()) if slice_s is None else float(slice_s)
+        ),
+        verify=verify,
+    )
+    st["lns_wall"] += time.perf_counter() - t_call
+    led = _heuristic_ledger.current()
+    if led is not None:
+        for rec in driver.log[n_log:]:
+            if "wall" in rec:
+                led.record_call(rec["key"], float(rec["wall"]))
+    for c in cands:
+        if inject(np.asarray(c.x).copy(), float(c.obj), source=c.key):
+            st["pool"].append(_lns.PoolSolution(x=np.asarray(c.x).copy(), obj=c.obj, source=c.key))
+            st["pool"].sort(key=lambda p: p.obj)
+            st["inc"], st["inc_node"] = float(c.obj), nodes
+
+
 def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance, abs_gap_tol):
     """``(x, model_objective)`` for ``x_flat`` repaired to float noise, or ``None`` (#2000).
 
@@ -4785,6 +5062,32 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
+    # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, crossover, ALNS), on a
+    # node-count schedule through the kernel's LNS hook. Built before the presolve
+    # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
+    # original pricer and primal hook.
+    from discopt._relax import lns as _lns_mod
+
+    _lns_keys = [k for k in ("dins", "gins", "crossover", "alns") if _tuning().heuristic_runs(k)]
+    if (
+        _lns_keys
+        and not _lns_mod.in_sub_solve()
+        and any(bool(b) for b in np.asarray(spec["integrality"])[:n_orig])
+    ):
+        _lns_hook = _native_kernel_lns_hook(
+            model,
+            source,
+            sign,
+            off,
+            n_orig,
+            outer_deadline,
+            spec,
+            {k: v for k, v in solve_kwargs.items()},
+            _lns_keys,
+            seed_point,
+        )
+        solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns_hook)
+        solve_kwargs["lns_hook_every"] = int(_lns_hook.every)
     # #2168/#2430: the MAIN call may see a reduced, compacted spec (default OFF).
     # ``spec`` itself stays the original for the pricer's exact-lift check and every
     # probe call; the callbacks and the returned point are mapped back by
@@ -15009,6 +15312,23 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
             return got
 
         solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+    lns_hook = solve_kwargs.get("lns_hook")
+    if lns_hook is not None:
+
+        def _lns(node_count, x, incumbent, incumbent_x, global_bound):
+            # The tree's incumbent point is a reduced LP point unless a hook supplied
+            # it (an original-space point, named by its value as in ``_hook``).
+            ix = np.asarray(incumbent_x, dtype=np.float64)
+            if ix.shape[0] and not (incumbent is not None and float(incumbent) in hook_values):
+                ix = np.asarray(expand(ix), dtype=np.float64)
+            got = lns_hook(node_count, expand(x), incumbent, ix, global_bound)
+            if got is not None:
+                v = float(got[0])
+                if np.isfinite(v) and (incumbent is None or v < float(incumbent) - 1e-12):
+                    hook_values.add(v)
+            return got
+
+        solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns)
 
     def _expand_result(res):
         x = res.get("incumbent_x")
@@ -23513,6 +23833,18 @@ def solve_model(
     _lns_lb_calls = 0
     _lns_dive_calls = 0
     _lns_k_schedule = (2, 5, 10)
+    # #2441 item 7: DINS / GINS / crossover / ALNS on SCIP's node schedule
+    # (``discopt._relax.lns.InTreeLns``), each behind its heuristic key.
+    _tree_lns = None
+    _tree_lns_state: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0}
+    if _lns_enabled:
+        from discopt._relax import lns as _lns_mod
+
+        _tree_lns_keys = [
+            k for k in ("dins", "gins", "crossover", "alns") if _tuning().heuristic_runs(k)
+        ]
+        if _tree_lns_keys and not _lns_mod.in_sub_solve():
+            _tree_lns = _lns_mod.InTreeLns(model, _tree_lns_keys, evaluator=evaluator)
     # One-hot swap search throttle (issue #280): the assignment-structured swap
     # improver self-gates to no-op on models without one-hot rows, but where it DOES
     # apply we still cap wasted effort — disable it after a few consecutive misses
@@ -26870,6 +27202,31 @@ def solve_model(
                     except Exception as _e:
                         logger.debug("LNS local-branching failed: %s", _e)
                     _record_improver(_HEUR_COST["lbranch"], _lb_improved, "lbranch")
+
+                # (4) #2441 item 7: DINS, GINS, crossover, ALNS (each switched by its
+                # heuristic key, default OFF). Their own SCIP schedules and node
+                # budgets decide when they run; every point is verified on the model
+                # before it is offered to the incumbent gate.
+                if (
+                    _tree_lns is not None
+                    and _lns_have_inc
+                    and _lns_gap_open
+                    and _lns_best_idx is not None
+                    and (_deadline - time.perf_counter()) > _DEADLINE_NODE_FLOOR_S
+                ):
+                    _tree_lns_step(
+                        _tree_lns,
+                        _tree_lns_state,
+                        model,
+                        evaluator,
+                        int(_lns_stats.get("total_nodes", 0)),
+                        np.asarray(result_sols[_lns_best_idx], dtype=np.float64),
+                        np.asarray(_lns_inc[0], dtype=np.float64),
+                        float(_lns_inc[1]),
+                        _lns_lb,
+                        _deadline,
+                        _inject_incumbent,
+                    )
 
         # --- User cut callback at EVERY node (#1278 D) ---
         if cut_callback is not None and _cut_pool is not None:

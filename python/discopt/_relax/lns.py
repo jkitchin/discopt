@@ -854,7 +854,8 @@ def solve_neighborhood(
             with _sub_scope(), _heuristic_ledger.scope():
                 res = solve_model(
                     model,
-                    time_limit=float(time_limit),
+                    # an unbounded slice (``deterministic``) keeps solve_model's default
+                    time_limit=float(time_limit) if math.isfinite(time_limit) else 3600.0,
                     max_nodes=int(max(1, max_nodes)),
                     gap_tolerance=float(gap_tolerance),
                     _lns_enabled=False,
@@ -1188,6 +1189,9 @@ class Alns:
         self.minimprove = ALNS_MINIMPROVE
         self.gins_state = GinsState()
         self.history: list[AlnsStep] = []
+        #: Seconds per node of the host tree (see :func:`node_equivalents`); 0 counts
+        #: sub-tree nodes as they are.
+        self.node_wall = 0.0
 
     # -- determineLimits
     def stall_nodes(self, nodes: int) -> int:
@@ -1433,7 +1437,7 @@ class Alns:
         if self.nruns[arm] == 0:
             self.ninit -= 1
         self.nruns[arm] += 1
-        self.usednodes += sub.nodes
+        self.usednodes += node_equivalents(sub, self.node_wall)
         nbest = 1 if improved else 0
         self.nbest += nbest
         self.rates[arm].update(status, nbest)
@@ -1473,6 +1477,21 @@ class _Budget:
     nfailures: int = 0
     nextnode: int = 0
     targetnodes: int = GINS_MINNODES
+
+
+def node_equivalents(sub: SubSolve, node_wall: float) -> int:
+    """A sub-solve's effort in host-tree nodes, for SCIP's node budgets.
+
+    SCIP charges a sub-MIP its node count against a budget of ``nodesquot`` times
+    the main tree's nodes, because one sub-SCIP node costs about one main-tree node.
+    A discopt sub-MINLP node costs more (its setup, its NLPs), so the charge is
+    ``max(nodes, wall / node_wall)``: the sub-solve's wall in units of the host
+    tree's average node wall. That keeps SCIP's intent (heuristic effort a fixed
+    share of the search effort) where its unit (one node) does not carry over.
+    """
+    if node_wall > 0.0 and math.isfinite(sub.wall):
+        return max(int(sub.nodes), int(math.ceil(sub.wall / node_wall)))
+    return int(sub.nodes)
 
 
 def dins_node_limit(b: _Budget, nodes: int) -> int:
@@ -1545,6 +1564,9 @@ class InTreeLns:
         self.alns = Alns() if "alns" in self.keys else None
         self.last_nodes = -1
         self.log: list[dict] = []
+        #: Seconds per node of the host tree, set by the host before each
+        #: :meth:`run` (see :func:`node_equivalents`).
+        self.node_wall = 0.0
 
     # -- helpers
     def graph(self) -> VariableGraph:
@@ -1584,6 +1606,8 @@ class InTreeLns:
     ) -> list[TreeCandidate]:
         """Run the heuristics that are due at ``nodes``; return their verified points."""
         solve = solve_neighborhood if solve is None else solve
+        if self.alns is not None:
+            self.alns.node_wall = self.node_wall
         due = [k for k in self.keys if self._crossed(k, nodes)]
         self.last_nodes = max(self.last_nodes, nodes)
         out: list[TreeCandidate] = []
@@ -1653,7 +1677,7 @@ class InTreeLns:
             self.log.append({"key": "dins", "declined": why})
             return []
         sub, obj = self._sub("dins", nb, pool[0].obj, lb, limit, tl, verify, solve, DINS_MINIMPROVE)
-        b.usednodes += sub.nodes
+        b.usednodes += node_equivalents(sub, self.node_wall)
         if obj is None:
             return []
         b.nbest += 1
@@ -1693,7 +1717,7 @@ class InTreeLns:
             sub, obj = self._sub("gins", nb, inc, lb, limit, left, verify, solve, GINS_MINIMPROVE)
             if scip_status(sub, int(limit)) == "nodelimit":
                 b.targetnodes = min(int(1.05 * b.targetnodes) + 5, GINS_MAXNODES // 2)
-            b.usednodes += sub.nodes
+            b.usednodes += node_equivalents(sub, self.node_wall)
             if obj is None:
                 break
             b.nbest += 1
@@ -1733,7 +1757,7 @@ class InTreeLns:
         sub, obj = self._sub(
             "crossover", nb, pool[0].obj, lb, limit, tl, verify, solve, CROSSOVER_MINIMPROVE
         )
-        b.usednodes += sub.nodes
+        b.usednodes += node_equivalents(sub, self.node_wall)
         if obj is None:
             _failure(b, nodes)
             return []
