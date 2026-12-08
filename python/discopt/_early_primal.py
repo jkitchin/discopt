@@ -366,9 +366,9 @@ def run(
     rows and objective are all linear (an LP/MILP: its engine runs its own trivial
     points and Feasibility Jump) and on a continuous model with no nonlinear row
     (routed to a direct LP/QP solve). Stops at ``deadline`` (``time.perf_counter()``),
-    up to one sub-NLP's cap past it, and further when POUNCE's first iteration
-    outlasts its ``max_wall_time`` (it checks the wall only between iterations;
-    telecomsp_metro: 9.9 s under a 1 s cap, #2476).
+    up to one sub-NLP's cap past it. A polish NLP whose first KKT factorization
+    cannot fit its cap is not started (#2476, ``discopt.solvers._factor_budget``;
+    telecomsp_metro: it had run 9.9 s under a 1 s cap).
     """
     t0 = time.perf_counter()
     STATS["runs"] += 1

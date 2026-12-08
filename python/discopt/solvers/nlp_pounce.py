@@ -11,6 +11,7 @@ from the cyipopt backend are reused unchanged.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
@@ -19,7 +20,7 @@ import numpy as np
 from discopt import _timing
 from discopt.modeling.core import Model
 from discopt.solver_tuning import subsolve_wall_options
-from discopt.solvers import NLPResult, PounceOptionError, SolveStatus
+from discopt.solvers import NLPResult, PounceOptionError, SolveStatus, _factor_budget
 from discopt.solvers._nlp_hard_stop import (
     USER_REQUESTED_STOP,
     HardStopCallbacks,
@@ -358,6 +359,60 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
     return keep, _RowSubsetCallbacks(callbacks, keep, m)
 
 
+def _wall_budget(opts: dict, hard_stop: Optional[float]) -> Optional[float]:
+    """The seconds this solve may run: its ``max_wall_time``, cut by an armed hard stop."""
+    budget: Optional[float] = None
+    cap = opts.get("max_wall_time")
+    if cap is not None and math.isfinite(float(cap)) and float(cap) > 0.0:
+        budget = float(cap)
+    if hard_stop is not None:
+        left = hard_stop - time.perf_counter()
+        budget = left if budget is None else min(budget, left)
+    return budget
+
+
+def _decline_unaffordable(
+    callbacks, lb, ub, cl, cu, x0: np.ndarray, opts: dict, hard_stop: Optional[float]
+) -> Optional[NLPResult]:
+    """``TIME_LIMIT`` without solving when one factorization cannot fit (#2476).
+
+    ``None`` means go ahead: no budget, the dense bound fits it, or FERAL's
+    estimate does.
+    """
+    t0 = time.perf_counter()
+    budget = _wall_budget(opts, hard_stop)
+    if budget is None:
+        return None
+    pred = _factor_budget.predict(callbacks, lb, ub, cl, cu, budget)
+    if pred is None:
+        return None
+    # The analysis spends wall time an armed hard stop counts; POUNCE's own
+    # ``max_wall_time`` clock starts only when it does.
+    budget = _wall_budget(opts, hard_stop)
+    if budget is None or pred["seconds"] <= budget:
+        return None
+    _factor_budget.STATS["declined"] += 1
+    _logger.info(
+        "pounce: NLP not started, its first KKT factorization cannot fit the %.3g s "
+        "budget: KKT order %d, %d nonzeros, FERAL predicts %.3g flops = %.3g s at "
+        "%.3g flops/s (#2476) [nlp-factor-budget]",
+        budget,
+        pred["dim"],
+        pred["nnz"],
+        pred["factor_flops"],
+        pred["seconds"],
+        pred["rate"],
+    )
+    return NLPResult(
+        status=SolveStatus.TIME_LIMIT,
+        x=np.asarray(x0, dtype=np.float64).copy(),
+        objective=float("nan"),
+        iterations=0,
+        wall_time=time.perf_counter() - t0,
+        raw_status=None,
+    )
+
+
 def solve_nlp(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -504,6 +559,22 @@ def solve_nlp(
             return expired_result(x0)
         callbacks = HardStopCallbacks(callbacks, hard_stop)
 
+    # #2476: POUNCE cannot stop inside a factorization, and checks its wall cap only
+    # between them, so a solve whose FIRST factorization alone outlasts the budget
+    # overruns by that whole factorization (telecomsp_metro: 9.9 s under a 1 s cap).
+    # Predict it from the KKT pattern and return the outcome POUNCE would reach --
+    # ``TIME_LIMIT`` with no step taken -- without starting. See ``_factor_budget``.
+    # Skipped when a structure passthrough changes how POUNCE factors.
+    if (
+        kkt_schur_block is None
+        and ordering is None
+        and block_structure is None
+        and _factor_budget.enabled()
+    ):
+        declined = _decline_unaffordable(callbacks, lb, ub, cl, cu, x0, opts, hard_stop)
+        if declined is not None:
+            return declined
+
     def _solve_with(obj_, m_, cl_, cu_, schur_, ordering_, blocks_, ws_):
         # One POUNCE solve of ``obj_`` (``m_`` rows). Factored out so the
         # degrees-of-freedom retry below reuses the option, scaling and
@@ -646,6 +717,7 @@ def solve_nlp(
                 ) from exc
             raise
         wall_time = time.perf_counter() - t0
+        _factor_budget.record(_linear_solver_from_info(info))
         return x, info, report, wall_time
 
     x, info, report, wall_time = _solve_with(
