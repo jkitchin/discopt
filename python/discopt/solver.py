@@ -2350,6 +2350,39 @@ _NATIVE_SEED_HEURISTIC_S = 12.0
 #: (see :func:`_kernel_seed_gate_enabled`).
 _KERNEL_SEED_BUDGET_FRAC = 0.5
 
+#: #2462: the share of the time left before ``outer_deadline`` that each pre-kernel
+#: spec pass (the presolve, the sign-symmetry breaking) may spend. A pass that runs
+#: out declines and the kernel gets the spec unchanged, with the rest of the limit:
+#: a pass bounded only by the overall deadline could spend all of it and leave the
+#: kernel nothing. The grant saturates (``saturate_role2``): at most 30 s per pass
+#: under ``DISCOPT_BUDGET_SATURATION``. Measured after #2462's fixes on the largest specs seen
+#: (autocorr_bern55-28, 39,686 columns; qspp_0_11_0_1_10_1): the presolve 1.0-1.6 s,
+#: the symmetry pass 0.1-0.6 s, so the cap binds only when the kernel is entered with
+#: a few seconds left (at ``time_limit=30`` both instances enter it ~25 s in, and
+#: both passes decline there; at 60 s both complete inside their budgets).
+_KERNEL_SPEC_PASS_BUDGET_FRAC = 0.2
+
+
+def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[float]:
+    """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``).
+
+    A role-2 carve: saturated (#1153, ``frac * ROLE2_SATURATION_S`` = 30 s under
+    ``DISCOPT_BUDGET_SATURATION``, unchanged with it off) and routed through
+    :func:`_role2_deadline`, so under ``deterministic`` the pass is bounded only by
+    the solve's own (role-1) deadline and the 20% clock never decides whether it
+    runs (#912/#1371)."""
+    if outer_deadline is None:
+        return None
+    from discopt.solver_tuning import saturate_role2
+
+    now = time.perf_counter()
+    grant: float = saturate_role2(
+        _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now),
+        _KERNEL_SPEC_PASS_BUDGET_FRAC,
+    )
+    deadline: Optional[float] = _role2_deadline(now + grant)
+    return deadline
+
 
 def _kernel_seed_gate_enabled() -> bool:
     """#2421: an unseeded integer model gets a capped kernel trial, then the Python tree.
@@ -3208,6 +3241,61 @@ def _kernel_seed_ils_enabled() -> bool:
     )
 
 
+def _kernel_seed_stall_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_STALL`` (#2430) -- end the native seed's continuous
+    multistart once it stops improving, so the kernel tree gets the rest of the
+    seed window. Read at call time. **Graduated (default ON, 2026-12-07)**; ``=0``
+    restores the full window.
+
+    Without it the multistart runs every start its 12 s window allows
+    (``_NATIVE_SEED_HEURISTIC_S``) whatever it has found; the root-probe stop
+    (#2421) ends it only at a point that attains the root bound. On orth_d3m6 the
+    root bound is 0 and the optimum 0.70711: the multistart reached 0.7071068 1.7 s
+    in, then ran 4.8 s more for gains below 1e-7 relative. ON, no new start begins once the best
+    value has gone ``max(_KERNEL_SEED_STALL_FLOOR_S, t_imp - t_enter)`` without a
+    relative improvement above 1e-6 (see ``continuous_multistart``'s
+    ``stall_floor_s``).
+
+    Entry experiment (trace of every seed NLP solve, the rule replayed as a prefix
+    cut of each multistart; performance-plan section 132.2): 232 small nonconvex
+    continuous MINLPLib instances reach the kernel through the multistart, 30 of
+    them spend at least 5 s in the seed. Floor 2 s: 183 s of seed time cut over the
+    population, a worse multistart value on 3 (kall_circles_c8a, kall_diffcircles_9,
+    pooling_adhya1stp).
+
+    Primal only: the multistart's points are candidates the seed verifies, and a
+    seed is only a cutoff, so no bound or certificate rests on when it stops. It can
+    change which seed the tree gets, so it is bound-changing in the section-5 sense.
+    Off under ``deterministic``: a wall-clock stop would make the seed, and the tree
+    below it, depend on machine speed.
+
+    Section 5 panel (``flag_onoff_corpus_panel.py``, the in-repo corpus plus the 30
+    scanned instances with a seed of at least 5 s and orth_d3m6_pl, 105 instances,
+    30 s, 2 jobs): cert-clean, 0 problems, 192 feasibility checks; certified 79 ->
+    80 (+wastewater15m1), none lost; wall over the 79 certified both 387.8 -> 252.3 s
+    (SGM 2.19 -> 1.72), no instance slower by more than 2 s. Three more reps on the
+    12 rows that changed (72 checks, 0 problems): wastewater15m1 certified ON in 3 of
+    3 and OFF in 0 of 3; waterund01 and waterund18 bounds higher ON in every rep
+    without overlap; the pooling rows certify in about half the wall. Recorded in
+    performance-plan section 132.2. Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+#: #2430: the stall floor, in seconds, of ``DISCOPT_KERNEL_SEED_STALL``.
+_KERNEL_SEED_STALL_FLOOR_S = 2.0
+
+#: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
+#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
+
+
 #: #1871: seed integer local search runs (``"fired"``) and verified-candidate yields
 #: (``"found"``) -- the probe counter (CLAUDE.md section 6).
 KERNEL_SEED_ILS_STATS: "collections.Counter[str]" = collections.Counter()
@@ -3742,6 +3830,46 @@ def _native_kernel_seed_candidates(
             for _pt in _nd:
                 yield from _seed_emit(origin, "nlp_diving", _pt)
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
+        # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
+        # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
+        # anything else at no cost. An extra source like the pump and the dive: not
+        # counted toward ``_seed_yielded``, and after the LP pump so it takes none of
+        # the pump's share of the window. The ``@attributed`` decorator on
+        # ``mpec_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("mpec"):
+            from discopt._relax.mpec_heuristic import mpec_candidates
+
+            _mp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _mp_nlp = _kernel_nlp_options(nlp_options, {}, _mp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _mp = mpec_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            else:
+                _mp = mpec_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            for _pt in _mp:
+                yield from _seed_emit(origin, "mpec", _pt)
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3771,9 +3899,64 @@ def _native_kernel_seed_candidates(
             yield from _seed_emit(origin, "integer_local_search", ils[0])
 
     if not int_pos and time.perf_counter() < deadline:
+        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default ON since
+        # its §5 panel): SCIP's ``heur_multistart.c``, its ``onlynlps`` class. 100
+        # random points moved by constraint consensus, clustered, at most 3 sub-NLPs.
+        # Ahead of the stratified multistart, not after it: in the entry experiment
+        # (70 pure-continuous instances, 12 s each) it never took more than 3.1 s
+        # (median 0.26 s), and on the three instances where it beat the stratified
+        # multistart (powerflow0014p, powerflow0039p, qp3) that one either ran the
+        # whole 12 s without a point or missed the optimum. The ``@attributed``
+        # decorator on ``consensus_multistart_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("consensus_multistart"):
+            from discopt._relax.consensus_multistart import consensus_multistart_candidates
+
+            _cm_budget = _role2_budget(max(1e-3, min(4.0, deadline - time.perf_counter())))
+            _cm_nlp = _kernel_nlp_options(nlp_options, {}, _cm_budget)
+            # No ``incumbent_obj`` here, on purpose: the seed's points so far are not a
+            # verified incumbent, so the 0.95 f* sampling filter stays off in the seed,
+            # as measured in its entry experiment and §5 panel. The Python tree's root
+            # call passes the tree incumbent.
+            if source is not None:
+                _src_model, _src_n = source
+                _cm = consensus_multistart_candidates(
+                    _make_evaluator(_src_model),
+                    model=_src_model,
+                    lb=lb[:_src_n],
+                    ub=ub[:_src_n],
+                    lift=(ev, xr if xr is not None else midpoint),
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            else:
+                _cm = consensus_multistart_candidates(
+                    ev if ev is not None else _make_evaluator(model),
+                    model=model,
+                    lb=lb[:n_orig],
+                    ub=ub[:n_orig],
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            for _pt in _cm:
+                yield from _seed_emit(origin, "consensus_multistart", _pt)
+
+    if not int_pos and time.perf_counter() < deadline:
         try:
             from discopt._relax.primal_heuristics import continuous_multistart
 
+            _stall = (
+                _KERNEL_SEED_STALL_FLOOR_S
+                if _kernel_seed_stall_enabled() and not _tuning().deterministic
+                else None
+            )
+            if _stall is not None:
+                KERNEL_SEED_STALL_STATS["armed"] += 1
             cand = continuous_multistart(
                 model,
                 n_starts=int(min(64, max(16, 2 * int(n_orig)))),
@@ -3781,6 +3964,8 @@ def _native_kernel_seed_candidates(
                 evaluator=ev,
                 deadline=deadline,
                 stop_when=stop_when,
+                stall_floor_s=_stall,
+                stats=KERNEL_SEED_STALL_STATS,
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -5095,11 +5280,15 @@ def _try_native_spatial_kernel(
     _main_spec = spec
     _presolve_expand = None
     if _tuning().kernel_presolve:
-        _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+        _main_spec, _presolve_expand = _kernel_presolve_main(
+            spec, solve_kwargs, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
     # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
     if _tuning().kernel_sign_symmetry:
-        _main_spec = _kernel_sign_symmetry_main(_main_spec)
+        _main_spec = _kernel_sign_symmetry_main(
+            _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
@@ -12782,22 +12971,28 @@ def _convex_route_oa_master() -> str:
     wall 537 / 624 / 640 s; without SCIP it loses the certificate on
     ``rsyn0805m02m`` (in-house 13.4 s, HiGHS uncertified at 30 s, reproduced), and
     the HiGHS master is 2-4x slower on small certifying instances (``syn40m03m``
-    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). Why the opt-in exists: the #2059
-    Ben-Tal--Nemirovski SOC outer block (``DISCOPT_OA_SOC_OUTER``) is built on the
-    HiGHS master only, and on ``portfol_classical050_1`` that is the difference
-    between certifying on the route (38.2 s with SCIP, 52.7 s without, after #2247)
-    and the in-house master's NLP-BB fallback (307 s). What would change the default:
-    a panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn
-    (or the SOC block ported to the in-house master, which removes the reason for the
-    opt-in instead). The record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
+    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). What would change the default: a
+    panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn. The
+    record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
     ``docs/dev/flag-retirement-audit.md``.
+
+    **The #2059 SOC outer block is the structural exception (#2237).** It is built
+    on the HiGHS master only: carried to the in-house master it was measured harmful
+    (performance-plan section 135; ``DISCOPT_OA_SOC_OUTER_INHOUSE`` retired). So with
+    this selector unset the route asks ``solve_lp_nlp_bb`` (``soc_outer_master``) to
+    move the master to HiGHS for a model the block applies to, which is decided after
+    the decomposition and named in the result's ``master=`` label
+    (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON; ``portfol_classical050_1``
+    certifies on the route in 52.6 s where the in-house master fell back uncertified
+    at 120 s). An explicit ``=simplex`` or ``milp_solver=`` is never switched.
 
     History: HiGHS was the default from performance-plan §25.13 (``auto``, the
     in-house master of #1141, retired 2026-10-04 after losing or tying HiGHS on every
     panel then measured) until highs-parity D3 (2026-11-07, PR #2196) made the
     in-house master the default with the three D3 levers on (P5.1 panels in
     ``docs/dev/data/highs-parity/p5.1/d3_up_*``). #2237 re-measured a HiGHS default
-    with the SOC block in play and kept D3 (numbers above).
+    with the SOC block in play and kept D3 (numbers above), then moved only the
+    models the block applies to.
 
     The master's bound is HiGHS's ``mip_dual_bound``, never its incumbent
     (``milp_highs``), and OA reads only ``master_result.bound``. Re-read on every
@@ -13040,13 +13235,24 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     # defect.
     master = _convex_route_oa_master()
     method = _convex_route_method()
+    route_options: dict[str, Any] = {"milp_solver": master}
+    if method == "lp_nlp_bb" and _env_selector("DISCOPT_CONVEX_ROUTE_OA_MASTER") is None:
+        from discopt._optional_highs import highs_available
+        from discopt._relax.soc_outer import soc_outer_route_highs_enabled
+
+        if soc_outer_route_highs_enabled() and highs_available():
+            # #2237: the master is still the in-house one; ``solve_lp_nlp_bb``
+            # moves it to HiGHS only if the #2059 block is built, and its trace
+            # names the master that ran, which relabels this reason (#2301). No
+            # default path needs HiGHS: without ``highspy`` nothing is asked.
+            route_options["soc_outer_master"] = "highs"
     return (
         method,
         (
             f"mip-nlp/{method}: {problem_class.value} certified convex at the root "
             f"(DISCOPT_CONVEX_MINLP_ROUTE; master={master})"
         ),
-        {"milp_solver": master},
+        route_options,
     )
 
 
@@ -15244,7 +15450,7 @@ def _kernel_node_lp_slack_retry_enabled() -> bool:
 KERNEL_PRESOLVE_STATS: "collections.Counter[str]" = collections.Counter()
 
 
-def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
+def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[float] = None):
     """``(main_spec, expand_result)`` for the main kernel call under ``kernel_presolve``.
 
     Runs :func:`~discopt._relax.spatial_presolve.presolve_spec` (#2168, reopened by
@@ -15264,11 +15470,13 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     The presolve keeps every column with a nonzero objective coefficient, so the
     kernel's internal objective, the incumbent values and ``initial_incumbent`` keep
     their meaning unchanged.
+
+    ``deadline`` (#2462) bounds the presolve; past it the presolve declines.
     """
     from discopt._relax.spatial_presolve import presolve_spec
 
     KERNEL_PRESOLVE_STATS["calls"] += 1
-    out = presolve_spec(spec)
+    out = presolve_spec(spec, deadline=deadline)
     if out is None:
         KERNEL_PRESOLVE_STATS["declined"] += 1
         return spec, None
@@ -15343,15 +15551,15 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     return reduced, _expand_result
 
 
-def _kernel_sign_symmetry_main(spec: dict) -> dict:
+def _kernel_sign_symmetry_main(spec: dict, deadline: Optional[float] = None) -> dict:
     """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
     with ``global_lo = 0`` on one private column of every verified sign-flip
     generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
     in the restricted half space, so nothing maps back; see that module for why the
-    optimal value is unchanged."""
+    optimal value is unchanged. Past ``deadline`` (#2462) nothing is broken."""
     from discopt._relax.spatial_symmetry import break_sign_symmetries
 
-    out, info = break_sign_symmetries(spec)
+    out, info = break_sign_symmetries(spec, deadline=deadline)
     if info["generators"]:
         logger.info(
             "kernel sign symmetry: %d verified generator(s), private columns %s",
@@ -16637,6 +16845,7 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
         "stalling_limit",
         "cycling_check",
         "milp_solver",
+        "soc_outer_master",
         "solution_pool",
         "num_solution_iteration",
         "mip_nlp_profile",
@@ -18855,8 +19064,12 @@ def solve_model(
             _solver = "mip-nlp"
             kwargs.setdefault("mip_nlp_method", _auto_route_method)
             # setdefault, not assignment: an explicit milp_solver= from the caller
-            # outranks the route's pick.
+            # outranks the route's pick, and with it the #2237 structural switch,
+            # which only refines a master the route picked itself.
+            _caller_master = "milp_solver" in kwargs
             for _route_opt, _route_val in _auto_route_options.items():
+                if _route_opt == "soc_outer_master" and _caller_master:
+                    continue
                 kwargs.setdefault(_route_opt, _route_val)
             # #2301: the reason was labelled with the route's pick; label it with
             # the master the MIP-NLP call actually receives.
@@ -18908,6 +19121,7 @@ def solve_model(
             "stalling_limit",
             "cycling_check",
             "milp_solver",
+            "soc_outer_master",
             "solution_pool",
             "num_solution_iteration",
             *MIP_NLP_PROFILE_OPTION_KEYS,
@@ -22262,6 +22476,11 @@ def solve_model(
             # sweep's LPs; this one reaches INSIDE the per-round envelope build,
             # the phase's only uninterruptible op.
             build_deadline=_root_setup_build_deadline(),
+            # #2462: ``build_deadline`` truncates only the constraint rows; the
+            # objective walk ran past ``time_limit`` on a 20,000-term objective.
+            # Past this one (a fallback reserve later) the round's build is
+            # discarded and OBBT keeps the tightening already proven.
+            abort_deadline=_setup_abort_deadline(),
             prefer_pounce=nlp_solver == "pounce",
             min_improvement=_obbt_min_impr,
         )
@@ -26636,6 +26855,64 @@ def solve_model(
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
 
+            # --- Constraint-consensus multistart (#2441 item 6) ---
+            # SCIP's ``heur_multistart.c`` on the class it serves (``onlynlps``):
+            # random points moved by constraint consensus, clustered, one sub-NLP per
+            # cluster (at most 3). Ahead of the stratified multistart below, which
+            # runs either way: it is cheap (at most 3.1 s in its entry experiment) and
+            # its points then raise the bar the stratified multistart must beat.
+            # Default ON since its §5 panel; the ``@attributed`` decorator on
+            # ``consensus_multistart_candidates`` is the authoritative switch.
+            if (
+                _mc_lp_relaxer is not None
+                and not _model_is_convex
+                and not _lns_has_integers
+                and not _root_optimum_proven()
+                and _root_heur_nlp_entry_ok(evaluator)
+                and _tuning().heuristic_runs("consensus_multistart")
+            ):
+                try:
+                    from discopt._relax.consensus_multistart import (
+                        consensus_multistart_candidates,
+                    )
+
+                    _ccm_inc = tree.incumbent()
+                    _t_ccm = time.perf_counter()
+                    _ccm_budget = _role2_budget(
+                        max(1e-3, min(4.0, _deadline - time.perf_counter()))
+                    )
+                    _ccm = consensus_multistart_candidates(
+                        evaluator,
+                        model=model,
+                        lb=np.asarray(lb, dtype=np.float64),
+                        ub=np.asarray(ub, dtype=np.float64),
+                        backend=_resolve_heuristic_backend(nlp_solver),
+                        time_budget=_ccm_budget,
+                        deadline=_deadline,
+                        incumbent_obj=(
+                            float(_ccm_inc[1])
+                            if _ccm_inc is not None and _ccm_inc[1] < _SENTINEL_THRESHOLD
+                            else None
+                        ),
+                    )
+                    _observe_heur_nlp(time.perf_counter() - _t_ccm)
+                    for _x_ccm in _ccm:
+                        _obj_ccm = float(evaluator.evaluate_objective(_x_ccm))
+                        _ccm_feas = not cl_list or _check_constraint_feasibility(
+                            evaluator, _x_ccm, cl_list, cu_list
+                        )
+                        if np.isfinite(_obj_ccm) and _obj_ccm < _SENTINEL_THRESHOLD and _ccm_feas:
+                            _inject_incumbent(
+                                np.asarray(_x_ccm).copy(),
+                                _obj_ccm,
+                                source="consensus_multistart",
+                            )
+                except OpenMPRuntimeConflictError:
+                    # #2205: an NLP backend that cannot load here refuses the solve.
+                    raise
+                except Exception as e:
+                    logger.debug("Consensus multistart failed: %s", e)
+
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic
             # suite above leaves bare: with no integers to round/flip/dive on,
@@ -29554,7 +29831,36 @@ def _fraction_floor(q) -> float:
     return f
 
 
-def _exact_free_repair_bound(
+class _FreeRepairExpired(Exception):
+    """The solve's deadline passed during :func:`_exact_free_repair_bound` (#2462)."""
+
+
+def _free_repair_check_deadline() -> None:
+    """Raise :class:`_FreeRepairExpired` once the solve's (role-1) deadline has passed."""
+    d = _role1_deadline()
+    if d is not None and time.perf_counter() >= d:
+        raise _FreeRepairExpired
+
+
+def _exact_free_repair_bound(*args, **kwargs) -> float:
+    """:func:`_exact_free_repair_bound_body`, declined past the solve's deadline (#2462).
+
+    The repair runs after the search, inside the certificate, and its exact work
+    grows with the free columns (emfl100_3_3: 27 s per call, three calls, after a
+    30 s limit). Past the solve's role-1 deadline it is abandoned and returns
+    ``-inf``, which is sound: the caller takes the max with the bound it had, so
+    the certificate is only weaker. Polled once per curvature support, before
+    each exact solve, and every 256 columns of the exact evaluation.
+    """
+    try:
+        _free_repair_check_deadline()
+        return _exact_free_repair_bound_body(*args, **kwargs)
+    except _FreeRepairExpired:
+        _free_repair_declined("deadline")
+        return float(-np.inf)
+
+
+def _exact_free_repair_bound_body(
     f_s: float,
     c_s: np.ndarray,
     grad_f: np.ndarray,
@@ -29774,10 +30080,24 @@ def _exact_free_repair_bound(
             _register(r, coefs)
 
     supports: list[dict] = []  # per support: j, h, s_k, value, magnitudes
+    _lam_abs = np.abs(lam_r[lam_nz])
+    _side_abs = np.abs(side[lam_nz])
+    _base_val: list = []
+
+    def _base_value() -> Fraction:
+        """Exact ``sum_r lam_r (c_s[r] - side_r)`` over the multiplier rows."""
+        if not _base_val:
+            q = Fraction(0)
+            for r in lam_nz.tolist():
+                q += lam_fr[r] * (Fraction(float(c_s[r])) - Fraction(float(side[r])))
+            _base_val.append(q)
+        out: Fraction = _base_val[0]
+        return out
 
     def _add_support(j: int, need_sign: int) -> None:
         """Probe ``s + h e_j`` and register its weight as an unknown, if it shows
         curvature in column ``j`` of the needed sign."""
+        _free_repair_check_deadline()
         step = 1e-4 * max(1.0, abs(float(s[j])))
         first = 1.0 if need_sign >= 0 else -1.0  # convex: g_j grows with x_j
         for sgn in (first, -first):
@@ -29818,12 +30138,22 @@ def _exact_free_repair_bound(
             if cj == 0:
                 continue  # no curvature in this column's own direction here
             uid = m + len(supports)
-            val = Fraction(float(f_k))
-            vmag = abs(float(f_k))
-            for r in lam_nz:
-                b = float(side[r])
-                val += lam_fr[int(r)] * (Fraction(float(c_k[r])) - Fraction(b))
-                vmag += abs(float(lam_r[r])) * (abs(float(c_k[r])) + abs(b))
+            # ``f_k + sum_r lam_r (c_k[r] - side_r)`` over the multiplier rows, as
+            # the exact base sum plus ``lam_r (c_k[r] - c_s[r])`` on the rows whose
+            # value moved: equal as rationals, and linear in the rows a probe
+            # changes instead of in every multiplier row per support (#2462:
+            # emfl100_3_3, 2,704 supports x 2,620 rows, 27 s per repair).
+            val = Fraction(float(f_k)) + _base_value()
+            moved = lam_nz[c_k[lam_nz] != c_s[lam_nz]]
+            rows_log = _FREE_REPAIR_SUPPORT_ROWS.get()
+            if rows_log is not None:
+                rows_log.append((int(moved.size), int(lam_nz.size)))
+            for r in moved.tolist():
+                val += lam_fr[r] * (Fraction(float(c_k[r])) - Fraction(float(c_s[r])))
+            # The magnitude is a float sum: add.accumulate is sequential, so this
+            # is the same rounding as the per-row loop it replaces, term by term.
+            terms = _lam_abs * (np.abs(c_k[lam_nz]) + _side_abs)
+            vmag = float(np.add.accumulate(np.concatenate(([abs(float(f_k))], terms)))[-1])
             # T_k(y) = L(s_k) + g_k . (y - s0) + g_k . (s0 - s_k), and s0 - s_k = -h e_j
             val -= (Fraction(sj) - Fraction(float(s[j]))) * (_base(j) + cj)
             kmag = np.abs(gf_k) + np.asarray(abs(jk).T @ np.abs(lam_r), dtype=np.float64).ravel()
@@ -30235,6 +30565,7 @@ def _exact_free_repair_bound(
             supported.add(j)
             _add_support(j, 0)
         logger.debug("#2389 repair: LP with %d supports", len(supports))
+        _free_repair_check_deadline()
         ok, solved = _lp_path(set(unk_coef))
     lp_ok = ok
     if ok:
@@ -30245,6 +30576,7 @@ def _exact_free_repair_bound(
         # short (rank: arki0011's rows span 2,640 of its 2,896 far columns)
         # re-choosing pivots cannot help, so the sign retries are spent on the
         # system with curvature supports instead.
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef), retries=1 if probe is not None else _FREE_REPAIR_RETRIES)
         if not ok:
             vals.clear()
@@ -30271,6 +30603,7 @@ def _exact_free_repair_bound(
         )
         if len(supports) == n_before:
             break
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef))
         if not ok:
             vals.clear()
@@ -30325,7 +30658,9 @@ def _exact_free_repair_bound(
             touched.update(unk_coef[u])
     e_mag_t = 0.0
     flipped: set[int] = set()
-    for j in touched:
+    for k_t, j in enumerate(touched):
+        if k_t % 256 == 0:
+            _free_repair_check_deadline()
         q, _ = _slope(j)
         if j in solved and q != 0:
             raise RuntimeError(f"#2389 repair: solved column {j} kept slope {float(q)}")
@@ -30564,6 +30899,12 @@ _CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
 #: residual gate must not be re-solved until it passes). ``None`` outside one.
 _FREE_REPAIR_FACING: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
     "_FREE_REPAIR_FACING", default=None
+)
+#: Test instrument (#2462): when set to a list, each curvature support appends
+#: ``(rows summed for its value, multiplier rows)``. The value is summed over the
+#: rows the probe moved, not over every multiplier row.
+_FREE_REPAIR_SUPPORT_ROWS: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_FREE_REPAIR_SUPPORT_ROWS", default=None
 )
 
 

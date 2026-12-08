@@ -151,6 +151,8 @@ def test_seed_ils_off_leaves_nous1_unseeded(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     # Likewise the nonconvex pump (#2441 item 3, default ON).
     monkeypatch.setenv("DISCOPT_HEUR_NONCONVEX_PUMP", "0")
+    # And MPEC (#2441 item 5, default ON): nous1 is binary, and MPEC finds its point.
+    monkeypatch.setenv("DISCOPT_HEUR_MPEC", "0")
     calls = _enumeration_finds_nothing(monkeypatch)
     SV.KERNEL_SEED_ILS_STATS.clear()
     assert _nous1_seed() == (None, None)

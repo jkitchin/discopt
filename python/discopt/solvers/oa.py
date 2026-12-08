@@ -7575,6 +7575,7 @@ def solve_lp_nlp_bb(
     mip_nlp_profile: str = "default",
     mip_nlp_shot_config: Optional[MIPNLPShotConfig] = None,
     termination_hook: Any = None,
+    soc_outer_master: Optional[str] = None,
     **kwargs,
 ) -> SolveResult:
     """Solve a convex MINLP with the LP/NLP branch-and-bound variant.
@@ -7605,7 +7606,15 @@ def solve_lp_nlp_bb(
     ``incumbent_objective`` -- plus ``restarts`` and ``lazy_cuts``. The per-iteration
     OA keys have no meaning in a single tree and are not invented: this method has
     no ``iteration``.
+
+    ``soc_outer_master="highs"`` (#2237, set by the convex-MINLP route under
+    ``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``) runs the master on HiGHS instead of the
+    in-house driver when, and only when, the #2059 norm-ball block is built for this
+    model and ``highspy`` imports; the trace's ``milp_backend`` names the master that
+    ran. ``None`` (the default) leaves ``milp_solver``'s choice alone.
     """
+    if soc_outer_master not in (None, "highs"):
+        raise ValueError(f"soc_outer_master={soc_outer_master!r}: expected None or 'highs'")
     if kwargs:
         raise ValueError(
             "Unsupported LP/NLP BB option(s): "
@@ -7614,7 +7623,7 @@ def solve_lp_nlp_bb(
             "feasibility_cuts, feasibility_norm, heuristic_nonconvex, init_strategy, "
             "integer_to_binary, "
             "max_slack, milp_solver, mip_nlp_profile, mip_nlp_shot_config, "
-            "oa_penalty_factor, termination_hook."
+            "oa_penalty_factor, soc_outer_master, termination_hook."
         )
     t_start = time.perf_counter()
     shot_config = mip_nlp_shot_config if mip_nlp_profile == "shot" else None
@@ -7883,6 +7892,7 @@ def solve_lp_nlp_bb(
     # row, added to the HiGHS master once, at build. Purely additive (the rows' OA
     # tangents stay). Only on the HiGHS master, where it was measured; not under a
     # SHOT profile or the slack heuristic (whose OA rows are soft, these hard).
+    from discopt._optional_highs import highs_available
     from discopt._relax.soc_outer import (
         SocOuterBlock,
         norm_ball_rows,
@@ -7890,7 +7900,21 @@ def solve_lp_nlp_bb(
     )
 
     soc_outer: Optional[SocOuterBlock] = None
-    if lazy_backend == "highs" and not shot_profile and not add_slack and soc_outer_enabled():
+    # #2237: the block is built on the HiGHS master only; on the in-house lazy master
+    # it was measured harmful (performance-plan section 135: its batched search finds
+    # integer points late or never on the denser master). A caller that let the route
+    # pick (``soc_outer_master="highs"``) gets the HiGHS master for a model the block
+    # applies to, decided here because the rows are known only after the
+    # decomposition. Nothing above this point read the backend.
+    switch_to_highs = (
+        soc_outer_master == "highs" and lazy_backend == "simplex" and highs_available()
+    )
+    if (
+        (lazy_backend == "highs" or switch_to_highs)
+        and not shot_profile
+        and not add_slack
+        and soc_outer_enabled()
+    ):
         balls = [
             r
             for r in norm_ball_rows(model, evaluator.constraint_row_map(), decomp.lb, decomp.ub)
@@ -7899,6 +7923,10 @@ def solve_lp_nlp_bb(
         ]
         if balls:
             soc_outer = SocOuterBlock(balls)
+            if switch_to_highs:
+                lazy_backend = "highs"
+    #: #2237: the master moved to HiGHS because the block applies (section 6).
+    soc_outer_switched = switch_to_highs and lazy_backend == "highs"
     #: #2059: integer master points accepted by ``_within_soc_outer`` (section 6).
     soc_outer_accepted = [0]
     #: #2059: rows an accepted point would have returned. Nothing is discarded:
@@ -9136,6 +9164,7 @@ def solve_lp_nlp_bb(
     if soc_outer is not None:
         # #2059: norm-ball rows given the outer approximation, and its size.
         route_stats["oa/soc_outer_rows"] = float(len(soc_outer.rows))
+        route_stats["oa/soc_outer_master_switch"] = float(soc_outer_switched)
         route_stats["oa/soc_outer_cols"] = float(soc_outer.n_cols)
         route_stats["oa/soc_outer_accepted"] = float(soc_outer_accepted[0])
         route_stats["oa/soc_outer_deferred_held"] = float(soc_deferred_counts["held"])

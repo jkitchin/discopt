@@ -131,6 +131,20 @@ node budgets and waiting rules, ALNS's fixing-rate control and reward, and the f
 updates, with SCIP's default parameter values, are ported into a sub-MINLP solved by
 discopt's own tree. Its module docstring lists the changes.
 
+`python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP's `src/scip/heur_mpec.c`
+(the same release), which implements Schewe and Schmidt (Math. Program. Comput. 11, 2019): its
+regularization loop (Scholtes's `z (1 - z) <= theta` with `theta` reduced after each feasible
+NLP), the re-initialization and fixing steps, the sub-NLP trigger, the NLP cost estimate and
+budget, the objective cutoff and SCIP's default parameter values are ported from that file
+onto discopt's NLP backend and sub-NLP. Its module docstring lists the changes.
+
+`python/discopt/_relax/consensus_multistart.py` is a derived work of SCIP's
+`src/scip/heur_multistart.c` (the same release): its random sampling, the constraint-consensus
+improvement loop with its stopping rules and gradient-cost limit, the geometric-mean filter,
+the greedy clustering by relative distance and SCIP's default parameter values are ported from
+that file onto discopt's NLP evaluator and sub-NLP heuristic. Its module docstring lists the
+changes.
+
 ```
 
                                  Apache License

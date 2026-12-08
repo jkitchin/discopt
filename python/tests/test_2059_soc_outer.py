@@ -166,6 +166,22 @@ def test_flag_parsing(monkeypatch, raw, expected):
     assert SO.soc_outer_enabled() is expected
 
 
+SWITCH = "DISCOPT_CONVEX_ROUTE_SOC_HIGHS"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [(None, True), ("0", False), ("1", True), ("on", True)],
+)
+def test_route_switch_flag_parsing(monkeypatch, raw, expected):
+    """#2237: graduated default ON; ``=0`` keeps routed models on the in-house master."""
+    if raw is None:
+        monkeypatch.delenv(SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(SWITCH, raw)
+    assert SO.soc_outer_route_highs_enabled() is expected
+
+
 def _card_portfolio(n=8, K=3, seed=4):
     rng = np.random.default_rng(seed)
     mu = np.round(rng.uniform(0.02, 0.15, n), 4)
@@ -211,6 +227,125 @@ def test_master_carries_the_block_and_certifies(monkeypatch):
     assert on.bound >= on.objective - 1e-9
 
 
+def _route_solve(model, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return model.solve(time_limit=60, **kw)
+
+
+@pytest.fixture
+def _route_env(monkeypatch):
+    for var in (SWITCH, FLAG, "DISCOPT_CONVEX_ROUTE_OA_MASTER", "DISCOPT_CONVEX_MINLP_ROUTE"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.mark.usefixtures("_route_env")
+@pytest.mark.parametrize("switch", ["1", "0"])
+def test_route_runs_a_ball_model_on_the_highs_master(monkeypatch, switch):
+    """#2237: the route's default master is the in-house one, where the block is not
+    built; for a model the block applies to, the route's own pick moves to HiGHS and
+    the block is built. Before #2237 the default route ran this model on the in-house
+    master with no block (the ``"0"`` arm)."""
+    pytest.importorskip("highspy")
+    monkeypatch.setenv(SWITCH, switch)
+    r = _route_solve(_card_portfolio())
+    route = r.algorithm_route or ""
+    stats = r.solver_stats or {}
+    assert route.startswith("mip-nlp/lp_nlp_bb"), route  # the route took it
+    assert "fell back" not in route, route
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.bound >= r.objective - 1e-9  # maximisation: the bound may not pass it
+    if switch == "1":
+        assert "master=highs" in route, route
+        assert stats.get("oa/soc_outer_master_switch") == 1.0, stats  # fired (section 6)
+        assert stats.get("oa/soc_outer_rows") == 1.0, stats
+    else:
+        assert "master=simplex" in route, route
+        assert "oa/soc_outer_rows" not in stats, stats
+
+
+@pytest.mark.usefixtures("_route_env")
+def test_route_switch_agrees_with_the_in_house_master():
+    pytest.importorskip("highspy")
+    on = _route_solve(_card_portfolio())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWITCH, "0")
+        off = _route_solve(_card_portfolio())
+    assert (on.solver_stats or {}).get("oa/soc_outer_master_switch") == 1.0
+    assert on.objective == pytest.approx(off.objective, rel=1e-6)
+
+
+@pytest.mark.usefixtures("_route_env")
+def test_a_model_without_a_ball_stays_on_the_in_house_master():
+    """The switch is structural: no norm-ball row, no block, no switch (the 47 routed
+    syn/rsyn instances, where a HiGHS default failed bar 2, are all of this kind)."""
+    pytest.importorskip("highspy")
+    from discopt.modeling.core import from_nl
+
+    r = _route_solve(from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "gbd.nl")))
+    route = r.algorithm_route or ""
+    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
+    assert not any("soc_outer" in k for k in (r.solver_stats or {})), r.solver_stats
+    assert r.status == "optimal"
+
+
+@pytest.mark.usefixtures("_route_env")
+@pytest.mark.parametrize("how", ["caller_milp_solver", "env_master"])
+def test_an_explicit_in_house_master_is_not_switched(monkeypatch, how):
+    """The switch refines only a master the route picked itself."""
+    pytest.importorskip("highspy")
+    kw = {}
+    if how == "caller_milp_solver":
+        kw["milp_solver"] = "simplex"
+    else:
+        monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "simplex")
+    r = _route_solve(_card_portfolio(), **kw)
+    route = r.algorithm_route or ""
+    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
+    assert "oa/soc_outer_rows" not in (r.solver_stats or {})
+    assert r.status == "optimal" and r.gap_certified
+
+
+@pytest.mark.usefixtures("_route_env")
+def test_no_switch_without_highspy(monkeypatch):
+    """No default path needs HiGHS: without ``highspy`` the ball model stays on the
+    in-house master, block-free, and still certifies."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "highspy", None)
+    r = _route_solve(_card_portfolio())
+    route = r.algorithm_route or ""
+    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
+    assert "oa/soc_outer_rows" not in (r.solver_stats or {})
+    assert r.status == "optimal" and r.gap_certified
+
+
+def test_solve_lp_nlp_bb_switch_needs_the_block_and_validates(monkeypatch):
+    """``soc_outer_master="highs"`` moves the in-house master only when the block is
+    built: with ``DISCOPT_OA_SOC_OUTER=0`` nothing is built and nothing moves."""
+    pytest.importorskip("highspy")
+    from discopt.solvers.mip_nlp import solve_mip_nlp
+
+    for flag, switched in (("1", True), ("0", False)):
+        monkeypatch.setenv(FLAG, flag)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = solve_mip_nlp(
+                _card_portfolio(),
+                method="lp_nlp_bb",
+                milp_solver="simplex",
+                soc_outer_master="highs",
+                time_limit=60,
+            )
+        assert (r.mip_nlp_trace or {}).get("milp_backend") == ("highs" if switched else "simplex")
+        assert ((r.solver_stats or {}).get("oa/soc_outer_master_switch") == 1.0) is switched
+        assert r.status == "optimal" and r.gap_certified
+    with pytest.raises(ValueError, match="soc_outer_master"):
+        solve_mip_nlp(
+            _card_portfolio(), method="lp_nlp_bb", soc_outer_master="gurobi", time_limit=5
+        )
+
+
 #: The solve's budget is a BACKSTOP, not the quality bar (#2089). The bar is
 #: "certifies"; how long a runner takes is not what this test measures. 120 s was
 #: the issue's budget and the measured time was 86.8-89.1 s on a dev machine, a
@@ -234,22 +369,18 @@ def test_issue_2059_portfol_classical050_1_certifies(monkeypatch):
     from discopt.modeling.core import from_nl
     from discopt.validation.feasibility import verify_point
 
-    monkeypatch.delenv(FLAG, raising=False)  # the default
-    # #2226: the block is wired into the HiGHS master only (``solve_lp_nlp_bb``,
-    # ``lazy_backend == "highs"``). #2196 made the in-house lazy master the
-    # route's default, where the block never runs: CI then certified through the
-    # NLP-BB fallback in 325 s with ``oa/soc_outer_rows == 0`` and this test's
-    # anti-vacuity check fired. Pin the master the block belongs to; carrying it
-    # to the in-house master is bound-changing work with its own panel. #2237
-    # measured a HiGHS default and kept the in-house one (bar 2 failed on
-    # syn/rsyn), so ``=highs`` stays the documented opt-in this test exercises.
+    for var in (FLAG, "DISCOPT_CONVEX_ROUTE_SOC_HIGHS", "DISCOPT_CONVEX_ROUTE_OA_MASTER"):
+        monkeypatch.delenv(var, raising=False)  # the default route, as shipped
+    # #2226 pinned ``DISCOPT_CONVEX_ROUTE_OA_MASTER=highs`` here: the block is built
+    # on the HiGHS master only and #2196 made the in-house master the route's
+    # default, so the default route certified through the NLP-BB fallback (325 s on
+    # CI, ``oa/soc_outer_rows == 0``). #2237's structural switch
+    # (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON) moves this model's master to
+    # HiGHS because the block applies, so the pin is gone and this measures the
+    # default. Measured 2026-12-07, TL=120, 2 reps interleaved: certified on the
+    # route in 52.7 / 52.5 s; with the switch off it falls back uncertified at 120 s.
     # It does not need ``pyscipopt``: since #2247 (#2235) the in-house #2069
-    # confirmation certifies this model on its own. Measured 2026-11-18, TL=120,
-    # load ~6: with SCIP 38.2 s (confirmation 11.0 s, SCIP), without SCIP 52.7 s
-    # (confirmation 25.5 s, in-house), both certified on the route with
-    # ``oa/soc_outer_rows`` 1. Before #2247 the SCIP-less confirmation ran 273.9 s
-    # to ITERATION_LIMIT and the route fell back.
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
+    # confirmation certifies this model on its own.
     nl = DATA / "portfol_classical050_1.nl"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -273,6 +404,7 @@ def test_issue_2059_portfol_classical050_1_certifies(monkeypatch):
     assert (r.solver_stats or {}).get("oa/soc_outer_rows", 0) >= 1, (
         "certified without the #2059 block -- this test no longer measures it"
     )
+    assert (r.solver_stats or {}).get("oa/soc_outer_master_switch") == 1.0
     route = r.algorithm_route or ""
     assert "master=highs" in route and "fell back" not in route, route
 

@@ -1,5 +1,10 @@
 """#2237: the convex-MINLP route's OA master, and the fallback a HiGHS default needs.
 
+Since #2237's structural switch (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON) the
+route also asks ``solve_lp_nlp_bb`` for the HiGHS master on a model the #2059 SOC
+block applies to; the switch's own tests are in ``test_2059_soc_outer.py``. Here:
+when the route asks (only when it picked the master itself, and ``highspy`` imports).
+
 highs-parity D3 (2026-11-07) made the in-house lazy master the route's default, and
 the #2059 SOC outer block, which ``oa.solve_lp_nlp_bb`` builds on the HiGHS master
 only, is not built on the default route. #2237 measured a HiGHS default (following
@@ -31,6 +36,16 @@ from discopt.solver import (
 NL = Path(__file__).parent / "data" / "minlplib_nl" / "gbd.nl"
 MASTER_ENV = "DISCOPT_CONVEX_ROUTE_OA_MASTER"
 ENGINE_ENV = "DISCOPT_LP_ENGINE"
+SWITCH_ENV = "DISCOPT_CONVEX_ROUTE_SOC_HIGHS"
+
+
+def _default_route_options():
+    from discopt._optional_highs import highs_available
+
+    opts = {"milp_solver": "simplex"}
+    if highs_available():
+        opts["soc_outer_master"] = "highs"  # #2237: the structural switch
+    return opts
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +53,7 @@ def _clean_env(monkeypatch):
     for var in (
         MASTER_ENV,
         ENGINE_ENV,
+        SWITCH_ENV,
         "DISCOPT_CONVEX_MINLP_ROUTE",
         "DISCOPT_CONVEX_ROUTE_METHOD",
         "DISCOPT_LP_MILP_BACKEND",
@@ -56,8 +72,31 @@ def test_default_master_is_the_in_house_master():
     fires on it."""
     assert _convex_route_oa_master() == "simplex"
     method, reason, opts = _convex_minlp_auto_route(from_nl(str(NL)))
-    assert method == "lp_nlp_bb" and opts == {"milp_solver": "simplex"}, reason
+    assert method == "lp_nlp_bb" and opts == _default_route_options(), reason
     assert "master=simplex" in reason
+
+
+@pytest.mark.requires_highs
+@pytest.mark.parametrize(
+    "master, switch, asks",
+    [
+        (None, None, True),  # the route picked the master: it asks (default ON)
+        ("  ", None, True),  # blank means unset
+        (None, "0", False),  # the opt-out
+        ("simplex", None, False),  # an explicit master is not refined
+        ("highs", None, False),
+    ],
+)
+def test_route_asks_for_the_soc_switch_only_for_its_own_pick(monkeypatch, master, switch, asks):
+    if master is not None:
+        monkeypatch.setenv(MASTER_ENV, master)
+    if switch is not None:
+        monkeypatch.setenv(SWITCH_ENV, switch)
+    method, reason, opts = _convex_minlp_auto_route(from_nl(str(NL)))
+    assert method == "lp_nlp_bb", reason
+    assert ("soc_outer_master" in opts) is asks, opts
+    if asks:
+        assert opts["soc_outer_master"] == "highs"
 
 
 @pytest.mark.parametrize(
@@ -91,6 +130,7 @@ def test_default_needs_no_highspy(monkeypatch):
         monkeypatch.setenv(ENGINE_ENV, engine)
         assert _convex_route_oa_master() == "simplex"
     method, reason, opts = _convex_minlp_auto_route(from_nl(str(NL)))
+    # #2237: nor does the structural switch ask for HiGHS without it.
     assert method == "lp_nlp_bb" and opts == {"milp_solver": "simplex"}, reason
 
 

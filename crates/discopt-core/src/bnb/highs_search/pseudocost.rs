@@ -33,12 +33,9 @@
 //! - The `HS_PSCOST_ONLY` environment switch in the vendored `getScore` is discopt's own
 //!   debugging patch of the HiGHS tree, not upstream behaviour, and is left out.
 //!
-//! discopt extension (#2224, not in HiGHS): the weight of the cutoff and inference
-//! terms of the three scores is a field ([`Pseudocost::set_feasibility_weight`]). It
-//! is HiGHS's literal `1e-4` ([`HIGHS_FEASIBILITY_WEIGHT`]) unless the top-level search
-//! raises it while it has no incumbent (`DISCOPT_MILP_PREINC_SCORE`, default ON, `0` opts
-//! out); at `1e-4` the scores are HiGHS's bit for bit
-//! (`preinc_weights_default_is_highs_score`).
+//! The cutoff and inference terms of the three scores carry HiGHS's literal `1e-4`
+//! (`scores_are_highs_formulas`). #2224's `DISCOPT_MILP_PREINC_SCORE` raised it before
+//! the first incumbent; it was retired after its #2457 re-panel (flag audit row).
 
 // The code mirrors the C++ statement for statement (index loops over parallel arrays),
 // so a reader can check it against HiGHS line by line.
@@ -259,15 +256,7 @@ pub struct Pseudocost {
     delta_ninferencestotal: i64,
     minreliable: i32,
     degeneracy_factor: f64,
-    /// discopt extension (#2224, not in HiGHS): the weight of the cutoff and inference
-    /// terms of the branching scores. [`HIGHS_FEASIBILITY_WEIGHT`] (`1e-4`, HiGHS's
-    /// literal) unless the driver raises it with [`Self::set_feasibility_weight`].
-    feasibility_weight: f64,
 }
-
-/// HiGHS's weight of the cutoff and inference terms in `getScore`, `getScoreUp` and
-/// `getScoreDown`.
-pub const HIGHS_FEASIBILITY_WEIGHT: f64 = 1e-4;
 
 /// `addDeltaAverage` for `HighsInt` counts.
 fn add_delta_average_i32(avg: &mut f64, count: &mut i32, delta_sum: f64, delta_count: i32) {
@@ -320,7 +309,6 @@ impl Pseudocost {
             delta_ninferencestotal: 0,
             minreliable,
             degeneracy_factor: 1.0,
-            feasibility_weight: HIGHS_FEASIBILITY_WEIGHT,
         }
     }
 
@@ -405,18 +393,6 @@ impl Pseudocost {
                 delta.conflictscoredown_sum *= scale;
             }
         }
-    }
-
-    /// discopt extension (#2224): set the weight of the cutoff and inference terms of
-    /// [`Self::get_score_costs`], [`Self::get_score_up`] and [`Self::get_score_down`].
-    /// At [`HIGHS_FEASIBILITY_WEIGHT`] the scores are HiGHS's, bit for bit.
-    pub fn set_feasibility_weight(&mut self, weight: f64) {
-        self.feasibility_weight = weight;
-    }
-
-    /// The current weight of the cutoff and inference terms.
-    pub fn feasibility_weight(&self) -> f64 {
-        self.feasibility_weight
     }
 
     /// `setDegeneracyFactor`.
@@ -686,8 +662,7 @@ impl Pseudocost {
         map_score(cost_score) / self.degeneracy_factor
             + self.degeneracy_factor
                 * (1e-2 * map_score(conflict_score)
-                    + self.feasibility_weight
-                        * (map_score(cutoff_score) + map_score(inference_score)))
+                    + 1e-4 * (map_score(cutoff_score) + map_score(inference_score)))
     }
 
     /// `getScore(col, frac)`: [`Self::get_score_costs`] with the unblended
@@ -717,7 +692,7 @@ impl Pseudocost {
 
         map_score(cost_score)
             + (1e-2 * map_score(conflict_score)
-                + self.feasibility_weight * (map_score(cutoff_score) + map_score(inference_score)))
+                + 1e-4 * (map_score(cutoff_score) + map_score(inference_score)))
     }
 
     /// `getScoreDown`; see [`Self::get_score_up`].
@@ -737,7 +712,7 @@ impl Pseudocost {
 
         map_score(cost_score)
             + (1e-2 * map_score(conflict_score)
-                + self.feasibility_weight * (map_score(cutoff_score) + map_score(inference_score)))
+                + 1e-4 * (map_score(cutoff_score) + map_score(inference_score)))
     }
 
     /// `getAvgInferencesUp`.
@@ -1179,13 +1154,12 @@ mod tests {
         p.finish(14);
     }
 
-    /// #2224: at its default the feasibility weight is HiGHS's literal `1e-4`, and the
-    /// three scores are bit-identical to HiGHS's formulas (recomputed here with the
-    /// literal) on random pseudocost states -- also after the weight was raised and set
-    /// back, as the search does at its first incumbent.
+    /// The three scores are bit-identical to HiGHS's formulas (recomputed here with
+    /// the literals) on random pseudocost states. Kept from #2224, whose retired
+    /// `DISCOPT_MILP_PREINC_SCORE` made the `1e-4` weight a field.
     #[test]
-    fn preinc_weights_default_is_highs_score() {
-        let mut p = Probe::new("preinc_default");
+    fn scores_are_highs_formulas() {
+        let mut p = Probe::new("highs_scores");
         let ms = |s: f64| 1.0 - 1.0 / (1.0 + s);
         let mut seed = 2224u64;
         let mut rnd = |n: u64| -> u64 {
@@ -1210,11 +1184,6 @@ mod tests {
             if state % 3 == 0 {
                 ps.set_degeneracy_factor(1.0 + rnd(4) as f64);
             }
-            if state % 2 == 0 {
-                ps.set_feasibility_weight(1.0);
-                ps.set_feasibility_weight(HIGHS_FEASIBILITY_WEIGHT);
-            }
-            p.bits(ps.feasibility_weight(), 1e-4, "default weight");
             let avgc = ps.avg_cutoffs();
             let cavg = ps.conflict_avg_score / (ps.conflict_weight * nc as f64);
             for col in 0..nc {
@@ -1260,15 +1229,15 @@ mod tests {
                 p.bits(ps.get_score_down(col, frac), want_dn, "getScoreDown");
             }
         }
-        p.finish(200 * (1 + 3 * 6));
+        p.finish(200 * 3 * 6);
     }
 
-    /// #2224: column 0 has a slightly larger pseudocost, column 1 was cut off in both
-    /// directions. HiGHS's `1e-4` weight ranks column 0 first (the cost term dominates);
-    /// the raised pre-incumbent weight ranks column 1 first.
+    /// #2224's fixture: column 0 has a slightly larger pseudocost, column 1 was cut off
+    /// in both directions. HiGHS's `1e-4` weight ranks column 0 first (the cost term
+    /// dominates); the retired `DISCOPT_MILP_PREINC_SCORE` ranked column 1 first.
     #[test]
-    fn preinc_weights_rank_cutoff_rate_over_small_cost_gap() {
-        let mut p = Probe::new("preinc_rank");
+    fn highs_weight_ranks_cost_gap_over_cutoff_rate() {
+        let mut p = Probe::new("highs_rank");
         let mut ps = Pseudocost::new(2, 8);
         for _ in 0..2 {
             ps.add_observation(0, 0.5, 0.55);
@@ -1278,27 +1247,19 @@ mod tests {
         }
         ps.add_cutoff_observation(1, true);
         ps.add_cutoff_observation(1, false);
-        let (s0, s1) = (ps.get_score(0, 0.5), ps.get_score(1, 0.5));
-        p.truth(s0 > s1, "HiGHS weight: cost gap decides");
+        p.truth(
+            ps.get_score(0, 0.5) > ps.get_score(1, 0.5),
+            "cost gap decides",
+        );
         p.truth(
             ps.get_score_up(0, 0.5) > ps.get_score_up(1, 0.5),
-            "up, HiGHS weight",
-        );
-        ps.set_feasibility_weight(1.0);
-        let (r0, r1) = (ps.get_score(0, 0.5), ps.get_score(1, 0.5));
-        p.truth(r1 > r0, "raised weight: cutoff rate decides");
-        p.truth(
-            ps.get_score_up(1, 0.5) > ps.get_score_up(0, 0.5),
-            "up, raised weight",
+            "up, cost gap decides",
         );
         p.truth(
-            ps.get_score_down(1, 0.5) > ps.get_score_down(0, 0.5),
-            "down, raised weight",
+            ps.get_score_down(0, 0.5) > ps.get_score_down(1, 0.5),
+            "down, cost gap decides",
         );
-        ps.set_feasibility_weight(HIGHS_FEASIBILITY_WEIGHT);
-        p.bits(ps.get_score(0, 0.5), s0, "restored 0");
-        p.bits(ps.get_score(1, 0.5), s1, "restored 1");
-        p.finish(7);
+        p.finish(3);
     }
 
     /// `increaseConflictWeight`, `increaseConflictScoreUp/Down`, and the rescaling at

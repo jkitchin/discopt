@@ -21,6 +21,10 @@ Usage::
 
     python -u scripts/heuristic_panel.py fractional_diving names.txt out.jsonl \\
         [--nl-dir DIR] [--time-limit 30] [--seed 0] [--deterministic] [--incumbent-solve S]
+        [--option KEY=VALUE ...]
+
+``--option`` passes a heuristic option through (``VALUE`` is read as JSON when it
+parses, else as a string), e.g. ``--option only_nlps=false``.
 
 One JSON line per instance, flushed as it finishes. The child asserts the
 ``discopt`` it imported is the one in this checkout (CLAUDE.md §8). Prints the
@@ -43,6 +47,19 @@ REPO = os.path.abspath(os.path.join(HERE, ".."))
 DEFAULT_NL_DIR = os.path.join(REPO, "python", "tests", "data", "minlplib_nl")
 
 
+def _options(pairs: list[str]) -> dict:
+    out = {}
+    for pair in pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--option wants KEY=VALUE, got {pair!r}")
+        try:
+            out[key] = json.loads(raw)
+        except json.JSONDecodeError:
+            out[key] = raw
+    return out
+
+
 def child(
     heuristic: str,
     nl_path: str,
@@ -50,6 +67,7 @@ def child(
     seed: int,
     deterministic: bool,
     incumbent_solve: float = 0.0,
+    options: dict | None = None,
 ) -> int:
     import discopt
     import numpy as np
@@ -111,7 +129,14 @@ def child(
         if heuristic in ("dins", "gins", "crossover", "alns"):
             kw["pool"] = pool
     t0 = time.perf_counter()
-    r = fns[heuristic](m, time_limit=time_limit, seed=seed, deterministic=deterministic, **kw)
+    r = fns[heuristic](
+        m,
+        time_limit=time_limit,
+        seed=seed,
+        deterministic=deterministic,
+        **kw,
+        **(options or {}),
+    )
     rec = {
         "status": r.status,
         "verified": r.verified,
@@ -197,6 +222,7 @@ def main(argv=None) -> int:
         help="seconds of a default solve whose incumbent is passed as incumbent= "
         "(for improvement heuristics such as dins, gins, crossover, alns)",
     )
+    ap.add_argument("--option", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
@@ -208,6 +234,7 @@ def main(argv=None) -> int:
             args.seed,
             args.deterministic,
             args.incumbent_solve,
+            _options(args.option),
         )
     if args.names is None or args.out is None:
         ap.error("names and out are required")
@@ -226,6 +253,8 @@ def main(argv=None) -> int:
                 cmd.append("--deterministic")
             if args.incumbent_solve > 0.0:
                 cmd += ["--incumbent-solve", str(args.incumbent_solve)]
+            for pair in args.option:
+                cmd += ["--option", pair]
             try:
                 p = subprocess.run(
                     cmd,
