@@ -118,6 +118,26 @@ paper's description; its perturbation on a cycle is the flip rule of the MIP pum
 (Fischetti, Glover and Lodi, Math. Program. 104, 2005). No source code was consulted or
 translated; its module docstring lists how it differs from the paper.
 
+`python/discopt/_relax/nlp_diving.py` is a derived work of SCIP's `src/scip/heur_nlpdiving.c`
+(the same release): its dive loop, the double and fractional variable-selection scores, the
+NLP re-solve rule, the one-level backtracking and SCIP's default parameter values are ported
+from that file into discopt's own components (Rust FBBT for propagation, the McCormick LP for
+the probing LP, discopt's NLP backend). Its module docstring lists the changes.
+
+`python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP's `src/scip/heur_mpec.c`
+(the same release), which implements Schewe and Schmidt (Math. Program. Comput. 11, 2019): its
+regularization loop (Scholtes's `z (1 - z) <= theta` with `theta` reduced after each feasible
+NLP), the re-initialization and fixing steps, the sub-NLP trigger, the NLP cost estimate and
+budget, the objective cutoff and SCIP's default parameter values are ported from that file
+onto discopt's NLP backend and sub-NLP. Its module docstring lists the changes.
+
+`python/discopt/_relax/consensus_multistart.py` is a derived work of SCIP's
+`src/scip/heur_multistart.c` (the same release): its random sampling, the constraint-consensus
+improvement loop with its stopping rules and gradient-cost limit, the geometric-mean filter,
+the greedy clustering by relative distance and SCIP's default parameter values are ported from
+that file onto discopt's NLP evaluator and sub-NLP heuristic. Its module docstring lists the
+changes.
+
 ```
 
                                  Apache License
