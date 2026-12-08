@@ -223,6 +223,7 @@ def _probe(name: str, mode: str, max_nodes: int, **env_set: str) -> dict:
             "DISCOPT_MILP_COMPLETION_WARM",
             "DISCOPT_HEUR_SKIP_DRIVE_OUT",
             "DISCOPT_FARKAS_EXPORT_CERTIFIED",
+            "DISCOPT_SYM_DEEP_FIND",
         ):
             env.pop(k)
     env.update(env_set)
@@ -307,3 +308,23 @@ def test_probe_with_corrected_rays_is_proved_infeasible_2225():
     assert res["status"] == "infeasible"
     assert res["ctr"]["TolRobustSidedRefused"] == 0
     assert res["ctr"]["FarkasExactRayExported"] > 0
+
+
+def test_generators_are_found_past_the_first_individualisation_2225():
+    """The symmetry finder paired the cells left by ONE individualise-refine step and
+    gave up when that pairing was no automorphism: no generator on the vertex-cover
+    probe (9 tried) and 8 of 16 on the hole10 one, where HiGHS finds 16. It now keeps
+    individualising until the pairing verifies (``DISCOPT_SYM_DEEP_FIND``, ``=0`` opts
+    out); ``verify`` still decides every generator."""
+    on = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000)
+    off = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0")
+    assert off["ctr"]["MilpSymLexTried"] > 0
+    assert off["ctr"]["MilpSymLexGenerators"] == 0
+    assert on["ctr"]["MilpSymOrbGenerators"] > 0
+    assert on["status"] == off["status"] == "infeasible"
+    assert on["nodes"] < off["nodes"]
+    hole_on = _probe("hole10_off_probe.npz", "choose", 100_000)
+    hole_off = _probe("hole10_off_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0")
+    assert hole_on["ctr"]["MilpSymLexGenerators"] == hole_on["ctr"]["MilpSymLexTried"] > 0
+    assert hole_off["ctr"]["MilpSymLexGenerators"] < hole_on["ctr"]["MilpSymLexGenerators"]
+    assert hole_on["status"] == hole_off["status"] == "infeasible"

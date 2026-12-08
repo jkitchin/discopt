@@ -506,13 +506,24 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// `DISCOPT_SYM_DEEP_FIND` (#2225; read once, garbage refused): look for a generator
-/// past the first individualise-refine step ([`Graph::find_deep`]).
+/// `DISCOPT_SYM_DEEP_FIND` (#2225; read once, garbage refused; **default ON** since
+/// 2026-12-08, `=0` opts out): look for a generator past the first individualise-refine
+/// step ([`Graph::find_deep`]).
+///
+/// Only the candidate changes: `verify` accepts a permutation only if it is an
+/// automorphism of the model, with or without this. Measured on MIPcc27 IIS probes: a
+/// vertex-cover probe 0 -> 1 generators of 9 tried and 134 -> 98 nodes; a `hole10`
+/// probe 8 -> 16 of 16 (HiGHS finds 16); the vertex-cover instance's IIS completes in
+/// the 120 s entry panel with it (2 of 2 runs, 88.7 and 95.0 s) and not without
+/// (0 of 2). Section 5 panels, `=0` vs `=1`: MIPLIB-38 on the Rust engine at 30 s
+/// interleaved, 33/33 certified in both, nodes (52,379) and optima identical on all 33
+/// (it fired on `b-ball`, 7 -> 17 generators); in-repo corpus (74 `.nl`, 20 s), 0
+/// problems, certified 60 = 60, 134 incumbent checks.
 fn deep_find_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DISCOPT_SYM_DEEP_FIND") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" => false,

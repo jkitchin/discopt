@@ -2202,6 +2202,65 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   tally of this panel read 32 vs 41: 18 of its records were stale rows from an older
   output file that the harness's resume logic skipped as done. Retracted; the figures
   above are from fresh runs only.)
+- *Fixed (2026-12-08):* the exact Farkas rung certified a corrected ray while the
+  simplex exported the float candidate it started from, and the driver re-verifies the
+  exported ray before fathoming (`robust_infeasible`). On a `jjliu_clique` presolve-off
+  confirmation probe (128 x 283, 37 binaries, 132 free columns, coefficients +-1) 451
+  node LPs were refused that way (one open column with a reduced cost of 1 to 4 on its
+  open side against a certified margin of about 2), each re-solved twice over the
+  tolerance-relaxed rows and left as an unresolved leaf: `node_limit` with no budget
+  spent after 9,657 nodes and 10.4 s (HiGHS: infeasible, 772 nodes, 1.96 s). That one
+  confirmation kept `jjliu_clique` at 326 elements with 164 uncertified, at 120 s and
+  at 240 s. The certified ray is now the one exported, and a system proved empty is
+  not proved again one frame up (the cost-perturbed dual solve's ray was re-verified on
+  the same `A`, `b`, `l`, `u`: 5,952 exact attempts for 2,958 infeasible node LPs)
+  (`DISCOPT_FARKAS_EXPORT_CERTIFIED`, default on, `=0` opts out; every consumer still
+  verifies the ray). The probe: infeasible in 3.6 s, 6,136 nodes. Order ICB-r alone
+  (90 s): complete, 279 elements, 61 s (HiGHS 279, 66 s). MIPLIB-38 on the Rust engine,
+  opt-out vs default at 30 s interleaved: 33/33 certified in both, nodes (52,379) and
+  optima identical on all 33; it fired 0 times (one exact attempt in the panel). Corpus
+  (74 `.nl`, 20 s, 2 jobs): 0 problems, certified 60 = 60, 134 incumbent checks.
+  Regression tests `exact_rung_hands_back_the_ray_it_proved_2225`,
+  `proved_system_is_remembered_exactly_2225` and the captured probe
+  (`python/tests/data/iis_2225/jjliu_clique_off_probe.npz`, 3 kB).
+- *Graduated (2026-12-08):* `DISCOPT_SYM_DEEP_FIND` (the generator search keeps
+  individualising until its pairing verifies) is default on, `=0` opts out. A
+  vertex-cover probe: 0 -> 1 generators of 9 tried, 134 -> 98 nodes; a `hole10` probe
+  8 -> 16 of 16 (HiGHS: 16). MIPLIB-38, `=0` vs `=1` at 30 s interleaved: 33/33
+  certified in both, nodes and optima identical on all 33 (it fired on `b-ball`).
+  Corpus: 0 problems, certified 60 = 60, 134 checks.
+- *Four-instance entry panel at `05a57ca`* (120 s, 4 threads, interleaved, official
+  checker; arms Rust default, Rust with `DISCOPT_SYM_DEEP_FIND=1`, HiGHS): `hole10`
+  complete in all three (642; 99.2 / 99.4 / 74.2 s); `jjliu_clique` complete in all
+  three (279; 98.5 / 98.6 / 99.0 s); `normalized-vertexcover-grid10x19-hard` complete
+  with the deep search (200, 88.7 s; HiGHS 200, 92.6 s) and not without (257, 107
+  uncertified); `misc05inf` incomplete on Rust (151, 42 uncertified; HiGHS 127, 97.1 s).
+  All 12 answers pass the checker.
+- *Not reached, measured: `misc05inf`.* HiGHS's ICB order is complete at 17.6 s in the
+  panel (3,609 probes when run alone, 33 s). The Rust engine runs 424 probes of that
+  order in 90 s; with a 240 s limit its first complete order came at 171 s (163
+  elements, before the fix above). Three causes, none small:
+  (1) *Per-node cost of a proof.* Every probe deletes bounds, so its node LPs hold free
+  columns (65 of 136 on a typical probe) and a float ray cannot certify them; the exact
+  rung runs once per infeasible node LP at about 50 ms. Over a 90 s ICB run it takes
+  53.8 s (5,921 calls). On that probe (301 x 136, 7 binaries): Rust 1.31 s and 12 nodes
+  (0.76 s exact), HiGHS 0.02 s at the root with presolve and 0.11 s / 15 nodes without.
+  (2) *Not the presolve.* Falsified: "HiGHS's presolve leaves a model our root closes".
+  Its presolved model (280 x 128, free columns 65 -> 5) given to the Rust engine takes
+  16 nodes and 1.17 s presolve off, 12 nodes and 1.07 s on; HiGHS takes 11 nodes and
+  0.13 s on it with presolve off. With the exact check free the run would still spend
+  about 36 s on those 424 probes, three times HiGHS's 12 s on the first 353.
+  (3) *Tolerance-borderline node LPs.* Three probes of the run end `node_limit` with no
+  budget spent (80 nodes, 4 s; HiGHS infeasible in 13 nodes, 0.05 s): their node LPs
+  are infeasible exactly but the corrected ray fails the tolerance margin of the exact
+  test (1,837 refusals on one probe, LP verdict `Numerical` 1,293 times), so the
+  elements stay uncertified whatever the budget. Loosening that margin is the #2142
+  false-infeasible guard and is not on the table.
+  The root cut budget of the pure-MILP route was already falsified for IIS probes
+  (2026-11-19 above). What would close it is a cheaper exact certificate for LPs with
+  free columns (a p-adic or fraction-free basis solve in place of the rational
+  elimination, or project-and-shift), plus HiGHS's per-node cost: engine work on the
+  MILP parity roadmap, not an IIS fix.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
