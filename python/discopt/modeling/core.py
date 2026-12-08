@@ -13269,6 +13269,76 @@ class Model:
                 return None
         return frozenset(found)
 
+    def _project_result_onto_declared_box(self, result: "SolveResult", flat):
+        """Move ``result.x`` onto this model's declared variable box, if that is safe.
+
+        An interior-point NLP relaxes every bound by ``bound_relax_factor``
+        (1e-8 relative) and may return a point a few 1e-9 outside it. Each such
+        column passes the bound check, but a sum over many of them can move the
+        objective past a proven optimum. Measured on ``tricp`` (minlplib optimum 0,
+        objective the sum of 110 columns with ``lb=0``): the NLP-relaxation
+        feasibility pump's incumbent sat ~1e-8 below each of those bounds
+        (``x168 = -9.9e-9``), so ``status=optimal`` reported
+        ``objective=-1.089e-06``, 1.09e-6 below the optimum and outside the
+        benchmark's 1e-6 absolute tolerance (#2483). Ipopt avoids the same thing with
+        ``honor_original_bounds``: it projects its final point back onto the
+        original bounds.
+
+        The projected point is adopted only when :func:`verify_point` accepts it,
+        so a projection that would violate a row is refused and the point is
+        reported as it was. Returns the flat point that is now in ``result.x``.
+        """
+        import logging as _logging
+
+        import numpy as _np
+
+        lbs, ubs = [], []
+        for v in self._variables:
+            size = int(getattr(v, "size", 1))
+            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), (size,)).ravel())
+            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), (size,)).ravel())
+        lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
+        ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
+        if lb.shape != flat.shape or not _np.all(_np.isfinite(flat)):
+            return flat
+        projected = _np.minimum(_np.maximum(flat, lb), ub)
+        if _np.array_equal(projected, flat):
+            return flat
+
+        from discopt.validation.feasibility import verify_point
+
+        _log = _logging.getLogger(__name__)
+        n_moved = int(_np.count_nonzero(projected != flat))
+        moved = float(_np.max(_np.abs(projected - flat)))
+        if not verify_point(self, projected).ok:
+            _log.warning(
+                "%s: the returned point lies outside the declared variable box "
+                "(%d column(s), up to %.3e) and moving it inside violates a "
+                "constraint; reporting it as the solver returned it.",
+                self.name,
+                n_moved,
+                moved,
+            )
+            return flat
+
+        point = result.x
+        assert point is not None  # the caller flattened ``flat`` from it
+        new_x = dict(point)  # keeps any entries beyond this model's columns
+        off = 0
+        for v in self._variables:
+            size = int(getattr(v, "size", 1))
+            new_x[v.name] = projected[off : off + size].reshape(_np.shape(point[v.name]))
+            off += size
+        result.x = new_x
+        _log.info(
+            "%s: moved the returned point onto the declared variable box "
+            "(%d column(s), up to %.3e).",
+            self.name,
+            n_moved,
+            moved,
+        )
+        return projected
+
     def _reconcile_objective_with_model(self, result: "SolveResult") -> None:
         """Make ``result.objective`` this model's objective at ``result.x``.
 
@@ -13314,8 +13384,13 @@ class Model:
                 flat.extend(_np.atleast_1d(_np.asarray(point[v.name], float)).ravel().tolist())
             from discopt._affine_evaluator import post_solve_evaluator
 
+            # #2483: the objective is judged at the point the user gets, and that
+            # point is first placed in the declared box where it can be.
+            flat_in = _np.asarray(flat, float)
+            flat_x = self._project_result_onto_declared_box(result, flat_in)
+            _projected = flat_x is not flat_in
             ev = post_solve_evaluator(self)  # #1743
-            f_internal = float(ev.evaluate_objective(_np.asarray(flat, float)))
+            f_internal = float(ev.evaluate_objective(flat_x))
         except Exception as exc:  # pragma: no cover - evaluator robustness
             _log.warning(
                 "objective reconciliation skipped (%s: %s); leaving objective=%r as "
@@ -13341,16 +13416,26 @@ class Model:
             return
         _is_max = self._objective is not None and self._objective.sense == ObjectiveSense.MAXIMIZE
 
-        _log.warning(
-            "%s: reporting this model's objective at the returned point (%.12g) "
-            "rather than the solver's internal value (%.12g); they differ by %.3e, "
-            "which means the solve ran on a reformulated model whose optimum does "
-            "not transfer at this tolerance.",
-            self.name,
-            f_declared,
-            reported,
-            f_declared - reported,
-        )
+        if _projected:
+            # #2483: the point itself moved (onto the declared box), so the value
+            # change is that move, already logged, not evidence of a lift.
+            _log.info(
+                "%s: objective at the in-box point %.12g (solver reported %.12g).",
+                self.name,
+                f_declared,
+                reported,
+            )
+        else:
+            _log.warning(
+                "%s: reporting this model's objective at the returned point (%.12g) "
+                "rather than the solver's internal value (%.12g); they differ by %.3e, "
+                "which means the solve ran on a reformulated model whose optimum does "
+                "not transfer at this tolerance.",
+                self.name,
+                f_declared,
+                reported,
+                f_declared - reported,
+            )
         result.objective = f_declared
 
         # The bound was capped at the incumbent value just replaced. Where the
