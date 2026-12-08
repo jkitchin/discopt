@@ -62,6 +62,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(
+        heuristics_bindings::fix_and_propagate_rows_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
         heuristics_bindings::milp_pre_root_heuristic_totals_py,
         m
     )?)?;

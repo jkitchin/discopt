@@ -3768,6 +3768,44 @@ def _tree_trivial_points_injected(
     return accepted
 
 
+def _tree_early_seed_fallback(
+    tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> bool:
+    """#2471: inject the early primal seed in the Python tree at the end of the root
+    when no root heuristic found a point (the #2436 rule, see
+    :func:`_tree_trivial_fallback`). The seed was found on the declared columns; it is
+    completed to this model's columns (:func:`discopt.warm_start.prepare_warm_start`,
+    as a warm start is) and passes the same gates: integrality,
+    ``_check_constraint_feasibility``, then ``inject`` (the tree's
+    ``_inject_incumbent``). Returns whether it was accepted."""
+    from discopt._early_primal import KEY, STATS, current_seed
+
+    seed = current_seed()
+    if seed is None or tree.incumbent() is not None:
+        return False
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return False
+    from discopt.warm_start import prepare_warm_start
+
+    pt = prepare_warm_start(model, seed.x, route="early primal", evaluator=evaluator)
+    if pt is None:
+        return False
+    for off, sz in zip(int_offsets, int_sizes):
+        seg = pt[off : off + sz]
+        if np.any(np.abs(seg - np.round(seg)) > 1e-5):
+            return False
+    obj = float(evaluator.evaluate_objective(pt))
+    if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+        return False
+    if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+        return False
+    if not inject(pt, obj, source=KEY):
+        return False
+    STATS["tree_injected"] += 1
+    logger.info("early primal seed injected at the end of the root (#2471): obj=%.6g", obj)
+    return True
+
+
 def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
     """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
     :func:`~discopt._relax.primal_heuristics.trivial_points`) as
@@ -3817,6 +3855,31 @@ def _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source):
         )
         return best_internal, best_point
     return None
+
+
+def _native_kernel_early_seed(model, sign, off, n_orig, source=None) -> Optional[tuple]:
+    """#2471: the early primal seed as ``(internal_value, point)`` for the native
+    kernel, or ``None``. Applies only when the kernel's model has the declared
+    columns the seed was found on (same names, ``n_orig`` of them); the point is
+    re-verified on that model like every other seed candidate."""
+    from discopt._early_primal import STATS as _EP_STATS
+    from discopt._early_primal import current_seed
+
+    seed = current_seed()
+    if seed is None or seed.x.shape[0] != n_orig:
+        return None
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return None
+    point = seed.x.copy()
+    ok, model_obj = _native_kernel_verify_point(model, point, source=source)
+    if not ok or model_obj is None:
+        logger.info("native kernel: early primal seed did not verify on the kernel model")
+        return None
+    internal = sign * float(model_obj) - off
+    if not math.isfinite(internal):
+        return None
+    _EP_STATS["kernel_seeded"] += 1
+    return internal, point
 
 
 def _native_kernel_seed(
@@ -4593,6 +4656,15 @@ def _try_native_spatial_kernel(
             source=source,
         )
         _native_jax_s += time.perf_counter() - _t_phase
+    # #2471: the early primal seed (``Model.solve``'s pre-setup pass) takes the trivial
+    # point's slot when it is better: tried at the root probe, and the fallback when
+    # the seed search below finds nothing better. With it an integer model skips the
+    # capped unseeded trial (#2421), which on the #2469 set ended with no point.
+    _early_kseed = _native_kernel_early_seed(model, sign, off, n_orig, source=source)
+    if _early_kseed is not None and (
+        _trivial_seed[0] is None or _early_kseed[0] < _trivial_seed[0]
+    ):
+        _trivial_seed = _early_kseed
     # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
     # probe and, on an unseeded integer model, the capped trial), fixed here. The
     # trial used to take half of what was left after the seed, which had taken half
@@ -27920,6 +27992,12 @@ def solve_model(
         # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
         # callables the JAX evaluator cannot trace, and that route evaluates them
         # through its own engine (test_1112's ``np.exp`` raised here).
+        # #2471: the early primal seed first, under the same rule (end of root, no
+        # incumbent yet); the trivial points then run only if it was not accepted.
+        if iteration == 0 and not _force_reduced_space:
+            _tree_early_seed_fallback(
+                tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, _inject_incumbent
+            )
         if iteration == 0 and not _force_reduced_space:
             _tree_trivial_fallback(
                 tree,
