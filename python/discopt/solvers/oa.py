@@ -6538,6 +6538,97 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
     )
 
 
+#: #2470: share of the route's remaining budget the HiGHS primal phase may spend.
+_HIGHS_PRIMAL_PHASE_SHARE = 0.2
+#: #2470: share of the route's budget the in-house tree runs before the phase fires.
+#: An instance the tree certifies before it never runs the phase (``clay0303hfsg``,
+#: certified at ~4 s of 30, took 12 s with the phase run before the tree, and 13 s
+#: with the trigger at 0.1: its tree had processed 5 nodes by 3 s).
+_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE = 0.2
+
+
+def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`` (#2470): before the in-house lazy
+    master's tree, run the HiGHS lazy master with the same separator for
+    ``_HIGHS_PRIMAL_PHASE_SHARE`` of the budget, then start the in-house tree from
+    its incumbent and every row the separator returned.
+
+    **Why.** On #2470's 90 instances (30 s) the in-house master is the better *bound*
+    engine and the worse *primal* one: run alone, the HiGHS master reaches 78
+    incumbents against 68 and a median primal gap of 5% against 33%, but a worse bound
+    on 50 instances against 17. The in-house master's batched search reaches almost no
+    integral node on these masters (``fo9``: 7,813 nodes, 0 points to the separator),
+    and on ``fo9``'s master HiGHS's root sub-MIP finds a point in 0.9 s that the
+    in-house engine does not find in 10 s. The HiGHS master's first incumbents come in
+    the first seconds (1-6 s on nine instances traced).
+
+    **What.** The phase is a heuristic. Its points reach ``accept_incumbent`` only
+    through the route's own separator (fixed NLP, verified), its HiGHS bound is
+    **discarded** (never merged), and the rows it hands on are rows the separator
+    returned, valid for the relaxation exactly as when the in-house tree adds them. The
+    in-house tree's bound is the only bound reported. A phase whose tree finishes early
+    ends early. Read per call.
+    """
+    return os.environ.get("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "0").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _run_highs_primal_phase(
+    lazy_kwargs: dict[str, object],
+    lazy_callback: Callable[[np.ndarray], list[tuple[np.ndarray, float]]],
+    *,
+    budget: float,
+    highs_kwargs: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, object], list[tuple[np.ndarray, float]], "MILPResult"]:
+    """Run the HiGHS lazy master on the in-house master's data for ``budget`` seconds.
+
+    ``highs_kwargs`` carries the HiGHS-master options the route itself would pass
+    (its master-LP ECP rounds, its HiGHS options). Returns the trace stats, the rows the
+    separator returned (master space, ``row @ x <= rhs``), and the phase's result with
+    its bound removed.
+    """
+    from discopt.solvers.milp_highs import solve_milp_with_lazy_cuts as _highs_lazy
+
+    t0 = time.perf_counter()
+    rows: list[tuple[np.ndarray, float]] = []
+    stats: dict[str, object] = {"ran": True, "budget_s": round(budget, 3)}
+
+    def _sep(x: np.ndarray) -> list[tuple[np.ndarray, float]]:
+        out = lazy_callback(x)
+        out = [] if out is None else list(out)
+        rows.extend(out)
+        return out
+
+    def _stop(snapshot: dict[str, object]) -> Union[bool, str]:
+        # The bound is discarded, so the #1634 cross-solve is never worth its time.
+        return "abandon" if time.perf_counter() - t0 >= budget else False
+
+    data: dict[str, Any] = {
+        k: lazy_kwargs.get(k)
+        for k in ("c", "A_ub", "b_ub", "A_eq", "b_eq", "bounds", "integrality", "mip_start")
+    }
+    res = _highs_lazy(
+        **data,
+        time_limit=budget,
+        gap_tolerance=float(cast(float, lazy_kwargs["gap_tolerance"])),
+        lazy_callback=_sep,
+        terminate_callback=_stop,
+        **(highs_kwargs or {}),
+    )
+    stats.update(
+        status=res.status.value,
+        wall_s=round(time.perf_counter() - t0, 3),
+        rows=len(rows),
+        nodes=int(res.node_count or 0),
+    )
+    return stats, rows, dataclasses.replace(res, bound=None)
+
+
 def _lp_nlp_bb_claim_bound_enabled() -> bool:
     """``DISCOPT_LP_NLP_BB_CLAIM_BOUND``: the LP/NLP-BB route marks its dual bound
     ``bound_valid`` (``bound_source="bnb_tree"``) whenever the bound is proven, not only
@@ -8824,6 +8915,35 @@ def solve_lp_nlp_bb(
     # no hook, what lets a driver notice its own certificate the moment the bound
     # meets the incumbent instead of at whatever later instant the separator runs
     # dry.
+    # #2470: the HiGHS primal phase (see ``_lp_nlp_bb_highs_primal_phase_enabled``).
+    # Armed here; it fires at the check-in where the in-house tree has run
+    # ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget without closing the gap,
+    # and replaces the #2432 no-incumbent phase while armed.
+    highs_phase_armed = (
+        lazy_backend == "simplex"
+        and not shot_profile
+        and _lp_nlp_bb_highs_primal_phase_enabled()
+        and highs_available()
+    )
+    highs_phase_stats: dict[str, object] = {"enabled": highs_phase_armed, "ran": False}
+    highs_phase_fired = [False]
+    if highs_phase_armed:
+        master_primal_armed = False
+        master_primal_stats["enabled"] = False
+        phase_route_terminate = callback_terminate
+
+        def _terminate_or_phase(snapshot: dict[str, object]) -> Union[bool, str]:
+            verdict = phase_route_terminate(snapshot)
+            if verdict or snapshot.get("context") == "final":
+                return verdict
+            if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * float(
+                time_limit
+            ):
+                highs_phase_fired[0] = True
+                return True
+            return False
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_phase
     if master_primal_armed:
         route_terminate = callback_terminate
 
@@ -8885,6 +9005,71 @@ def solve_lp_nlp_bb(
             first_master,
             solve_milp_with_lazy_cuts(**lazy_kwargs),  # type: ignore[arg-type]
         )
+    if highs_phase_fired[0]:
+        # #2470: the in-house tree ran its trigger share without closing the gap.
+        # Run the HiGHS master with the same separator, then a fresh in-house tree
+        # from its incumbent and every row it separated. The phase's bound is
+        # dropped; ``_merge_master_runs`` keeps the larger of the two in-house
+        # trees' bounds, each valid for the relaxation.
+        first_master = master_result
+        lazy_kwargs["terminate_callback"] = phase_route_terminate
+        phase_budget = _HIGHS_PRIMAL_PHASE_SHARE * max(
+            float(time_limit) - (time.perf_counter() - t_start), 0.0
+        )
+        highs_phase_stats["trigger_s"] = round(time.perf_counter() - t_start, 3)
+        highs_phase_stats["first_tree_nodes"] = int(first_master.node_count or 0)
+        highs_phase_stats["incumbent_before"] = incumbent_obj
+        # The options the route gives a HiGHS master (#2013 master-LP ECP rows,
+        # #2470: without them the phase's point on m7_ar5_1 was 200.46 against the
+        # HiGHS route's 106.46).
+        phase_highs_kwargs: dict[str, Any] = {}
+        if _highs_master_lp_cuts_enabled() and _oa_node_cuts_enabled():
+            phase_highs_kwargs.update(
+                node_callback=node_callback,
+                node_lp_rounds=_highs_master_lp_cut_rounds(),
+                node_hook_cut_cap=_oa_node_cut_cap(),
+            )
+        if _highs_master_no_submip():
+            phase_highs_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
+        ran_stats, phase_rows, phase_result = _run_highs_primal_phase(
+            lazy_kwargs, lazy_callback, budget=phase_budget, highs_kwargs=phase_highs_kwargs
+        )
+        highs_phase_stats.update(ran_stats)
+        highs_phase_stats["incumbent_after"] = incumbent_obj
+        if phase_rows:
+            n_master = len(master.c)
+            extra = sp.csr_matrix(
+                np.vstack(
+                    [np.asarray(r, dtype=np.float64).reshape(1, n_master) for r, _ in phase_rows]
+                )
+            )
+            extra_b = np.array([float(rhs) for _, rhs in phase_rows], dtype=np.float64)
+            base_a = lazy_kwargs["A_ub"]
+            if base_a is None:
+                lazy_kwargs["A_ub"], lazy_kwargs["b_ub"] = extra, extra_b
+            else:
+                lazy_kwargs["A_ub"] = sp.vstack([sp.csr_matrix(base_a), extra]).tocsr()
+                lazy_kwargs["b_ub"] = np.concatenate(
+                    [np.asarray(lazy_kwargs["b_ub"], dtype=np.float64).ravel(), extra_b]
+                )
+            mask = lazy_kwargs.get("relaxable_ub_rows")
+            if mask is not None:
+                # Carried rows keep the default noise cap: a carried no-good row is
+                # not one the separator re-validates (``_oa_cut_row_mask``).
+                lazy_kwargs["relaxable_ub_rows"] = np.concatenate(
+                    [np.asarray(mask, dtype=bool), np.zeros(len(phase_rows), dtype=bool)]
+                )
+        if incumbent is not None:
+            lazy_kwargs["mip_start"] = _extend_master_mip_start(
+                master,
+                n_vars=n_vars,
+                mip_start=incumbent,
+                mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+            )
+        lazy_kwargs["time_limit"] = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
+        second = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+        # Count the phase's work, never its bound (``phase_result.bound`` is None).
+        master_result = _merge_master_runs(_merge_master_runs(first_master, phase_result), second)
     wall_time = time.perf_counter() - t_start
 
     bound = None
@@ -8996,6 +9181,7 @@ def solve_lp_nlp_bb(
     # means no fixed NLP improved the incumbent after a veto, NOT that offers failed.
     callback_stats["nlp_incumbent_offer_wired"] = bool(offer_nlp_incumbent)
     callback_stats["master_primal"] = master_primal_stats
+    callback_stats["highs_primal_phase"] = highs_phase_stats
     callback_stats["nlp_incumbent_offered"] = int(nlp_incumbent_offered[0])
     callback_stats["nlp_incumbent_adopted"] = int(nlp_incumbent_adopted[0])
     # Distinguish "the early exit never had a bound to judge" from "it judged and
