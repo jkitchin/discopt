@@ -11893,11 +11893,22 @@ class Model:
                     )
                     return bool(_vr.ok), _vr.objective
 
+            # Classify the model and size its deepest body before the pass's budget
+            # starts. The pass declines on an LP / QP / MILP by the class, the depth
+            # picks its recursion headroom below, and the solve computes both anyway
+            # (each memoised, so the later calls are cache hits). Inside the budget
+            # their first calls ate it: on pb351535 classification took 2.0 s and the
+            # depth walk 0.9 s of a 3 s budget, and the pass lost the point it found
+            # when they ran outside it.
+            from discopt._relax.factorable_reform import _max_expr_node_count as _ep_depth
+            from discopt._relax.problem_classifier import classify_problem as _ep_classify
+
+            _ep_classify(self)
+            _ep_d = _ep_depth(self)
             _ep_left = time_limit - (_time.perf_counter() - _t_solve0)
             _ep_budget = min(_ep.budget_seconds(time_limit), 0.5 * max(0.0, _ep_left))
             if _ep_budget > 0.0:
                 from discopt._relax.convexity.rules import _run_with_deep_recursion
-                from discopt._relax.factorable_reform import _max_expr_node_count as _ep_depth
                 from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
 
                 _ep_deadline = _time.perf_counter() + _ep_budget
@@ -11916,7 +11927,6 @@ class Model:
                 # its sub-NLP reaches the same recursive walkers (FBBT, nonlinear bound
                 # tightening), so a model with a deep expression gets the same headroom
                 # here (pedigree_ex1058 raised ``RecursionError`` in ``_poly_expand``).
-                _ep_d = _ep_depth(self)
                 if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
                     _early_seed = _ep_call()
                 else:

@@ -380,7 +380,8 @@ def run(
         # took the NN big-M oracles of ``test_nn_lp_bigm`` (vectorized affine rows)
         # for MINLPs and polished them with sub-NLPs: 0.75 s of failed NLPs on a
         # model the MILP route solves in 0.4 s. ``classify_problem`` is memoised on
-        # the model's structure, and the solve classifies it anyway.
+        # the model's structure; ``Model.solve`` classifies before it sets
+        # ``deadline``, so this is a cache hit there and costs the budget nothing.
         if classify_problem(model) in (ProblemClass.LP, ProblemClass.QP, ProblemClass.MILP):
             logger.debug("early primal: declined on an LP / QP / MILP")
             return None

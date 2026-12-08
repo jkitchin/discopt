@@ -447,6 +447,42 @@ def test_pass_gets_the_solves_recursion_headroom_on_a_deep_model(monkeypatch):
     assert limits and limits[0] >= min(4000 + 8 * depth, 1_000_000)
 
 
+def test_classification_and_depth_are_not_charged_to_the_pass_budget(monkeypatch):
+    # The pass declines on an LP / QP / MILP by ``classify_problem`` and picks its
+    # recursion headroom by ``_max_expr_node_count``. Both are memoised and slow on
+    # their first call on a large model (pb351535: 2.0 s and 0.9 s of the pass's 3 s
+    # budget, and the point it found was lost). The solve computes both before it
+    # sets the deadline, so the pass starts its work with its whole budget.
+    import discopt._relax.factorable_reform as fr
+    import discopt._relax.problem_classifier as pc
+
+    slow = 0.4
+    first: list = []
+
+    def slow_first(real, tag):
+        def wrapped(model):
+            if tag not in first:
+                first.append(tag)
+                time.sleep(slow)
+            return real(model)
+
+        return wrapped
+
+    left: list = []
+
+    def rows(model, *, deadline):
+        left.append(deadline - time.perf_counter())
+        return None
+
+    monkeypatch.setattr(pc, "classify_problem", slow_first(pc.classify_problem, "class"))
+    monkeypatch.setattr(fr, "_max_expr_node_count", slow_first(fr._max_expr_node_count, "depth"))
+    monkeypatch.setattr(ep, "linear_rows", rows)
+    monkeypatch.setattr(S, "solve_model", _no_incumbent_route([]))
+    _seed_model().solve(time_limit=20, heuristics=ON)
+    assert sorted(first) == ["class", "depth"] and len(left) == 1
+    assert left[0] > ep.budget_seconds(20) - slow / 2
+
+
 def test_polish_bounds_the_refutation_and_splits_its_budget(monkeypatch):
     # subnlp's node-FBBT refutation ran 78 s of nonlinear tightening inside a 3 s
     # pass on ``waste`` until ``bound_refutation`` bounded it, and the refutation and
