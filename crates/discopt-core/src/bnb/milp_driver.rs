@@ -1394,7 +1394,7 @@ impl IncProp {
                     // min/max, not clamp: clamp would propagate a NaN width.
                     #[allow(clippy::manual_clamp)]
                     let w = (hi - lo).min(1e9).max(1e-9);
-                    1e-3 * w
+                    incprop_cont_gain() * w
                 };
                 if nlo.is_finite() && nlo > lo + eps + cont_gain {
                     self.l[k] = nlo;
@@ -6126,6 +6126,40 @@ fn milp_presolve_enabled() -> bool {
 /// implied-integer column takes discopt's root bound from 486.5 (the LP bound) to 504
 /// (optimum 507), because the root separators may then round on it; HiGHS's own root
 /// with presolve gets 495. Garbage is refused.
+/// A positive finite number from `name`, or `default` when unset; garbage panics.
+fn env_positive_f64(name: &str, default: f64) -> f64 {
+    match std::env::var(name) {
+        Err(_) => default,
+        Ok(v) => match v.trim().parse::<f64>() {
+            Ok(x) if x.is_finite() && x > 0.0 => x,
+            _ => panic!("{name}={v:?} is not a positive number"),
+        },
+    }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_FEASTOL`: the MILP presolve's feasibility tolerance, default
+/// 1e-6, HiGHS's `HPresolve::primal_feastol` for a MIP (`mip_feasibility_tolerance`,
+/// `HPresolve::setInput`); `=1e-9` restores the earlier value. At 1e-9 presolve rounded
+/// an integer bound `ceil(lo - 1e-9)` up through roundoff and called sets infeasible that
+/// HiGHS, presolve on or off, at 1e-6 or 1e-9, finds feasible (#2225: 7 of 7 captured
+/// MIPcc27 IIS probes, `dell` and `kedron`; the search accepts points at 1e-6, so those
+/// sets were feasible to it).
+fn milp_presolve_feastol() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_positive_f64("DISCOPT_MILP_PRESOLVE_FEASTOL", 1e-6))
+}
+
+/// `DISCOPT_INCPROP_CONT_GAIN`: the least share of a continuous column's range a
+/// [`IncProp`] tightening must take to be applied, default 0.3, HiGHS's
+/// `HighsDomain` continuous acceptance (`adjustedLb/Ub`, `HighsDomain.cpp`; the port's
+/// `Domain::cont_accept`). `=1e-3` restores the earlier value, at which a `dell` IIS
+/// probe's presolve-off solve spent 74% of its samples propagating slivers (0.90 s;
+/// 0.16 s at 0.3, same 21 nodes and verdict; #2225).
+fn incprop_cont_gain() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_positive_f64("DISCOPT_INCPROP_CONT_GAIN", 0.3))
+}
+
 fn milp_implied_int_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_IMPLIED_INT") {
         Err(_) => crate::highs_config::enabled(),
@@ -6397,7 +6431,7 @@ fn solve_presolved(
     let mut p = {
         presolve_until(
             &rf,
-            1e-9,
+            milp_presolve_feastol(),
             20,
             milp_implied_int_enabled(),
             milp_sparsify_enabled(),
