@@ -197,6 +197,16 @@ def _mul_scalar(sl: float, sh: float, ol: float, oh: float) -> "Interval":
     ``np.errstate``. ``test_2469_interval_mul_scalar`` checks it against the array
     path bit for bit.
     """
+    lo, hi = mul_scalar_floats(sl, sh, ol, oh)
+    return Interval(np.float64(lo), np.float64(hi))
+
+
+def mul_scalar_floats(sl: float, sh: float, ol: float, oh: float) -> tuple[float, float]:
+    """The endpoints :func:`_mul_scalar` returns, as Python floats (#2469).
+
+    ``uniform_relax._Builder.bounds`` folds a product of plain variables with this
+    directly, skipping the reconstruct-and-evaluate walk that would land here anyway.
+    """
     a = sl * ol
     b = sl * oh
     c = sh * ol
@@ -216,13 +226,11 @@ def _mul_scalar(sl: float, sh: float, ol: float, oh: float) -> "Interval":
             or (d == 0.0 and sh != 0.0 and oh != 0.0)
         )
         if not underflowed:
-            return Interval(
-                np.float64(0.0 if lo == 0.0 else math.nextafter(lo, -math.inf)),
-                np.float64(0.0 if hi == 0.0 else math.nextafter(hi, math.inf)),
+            return (
+                0.0 if lo == 0.0 else math.nextafter(lo, -math.inf),
+                0.0 if hi == 0.0 else math.nextafter(hi, math.inf),
             )
-    return Interval(
-        np.float64(math.nextafter(lo, -math.inf)), np.float64(math.nextafter(hi, math.inf))
-    )
+    return math.nextafter(lo, -math.inf), math.nextafter(hi, math.inf)
 
 
 # ──────────────────────────────────────────────────────────────────────

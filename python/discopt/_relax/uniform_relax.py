@@ -56,6 +56,7 @@ from typing import Any, Callable, Optional, cast
 import numpy as np
 
 from discopt._relax.canonical_expr import (
+    _RECONSTRUCT_FOLD_WIDTH,
     ABORT_POLL_STRIDE,
     CanonicalDAG,
     CNode,
@@ -65,7 +66,7 @@ from discopt._relax.canonical_expr import (
     reconstruct,
     var_support,
 )
-from discopt._relax.convexity.interval import Interval
+from discopt._relax.convexity.interval import Interval, mul_scalar_floats
 from discopt._relax.convexity.interval_eval import evaluate_interval
 from discopt._relax.function_domains import affine_domain_rows, function_domains_enabled
 from discopt._relax.milp_relaxation import (
@@ -1917,6 +1918,11 @@ class _Builder:
         cached = self._bounds.get(id(node))
         if cached is not None:
             return cached
+        if node.kind == "prod":
+            fast = self._var_product_bounds(node)
+            if fast is not None:
+                self._bounds[id(node)] = fast
+                return fast
         # Cross-build cache (issue #632 EP1): keyed by (id(node), support-box bytes),
         # so branching on one variable invalidates only the enclosures of nodes that
         # depend on it. The reconstructed tree is pinned (``_expr``), which kills the
@@ -1955,6 +1961,41 @@ class _Builder:
         box_cache[key] = result
         self._bounds[id(node)] = result
         return result
+
+    def _var_product_bounds(self, node: CNode) -> Optional[tuple[float, float]]:
+        """:meth:`bounds` of a product of plain variables, without the walk (#2469).
+
+        ``x_i * x_j * ...`` (every factor a ``var`` at exponent 1, at most
+        ``_RECONSTRUCT_FOLD_WIDTH`` of them) reconstructs to the left fold
+        ``flat[i] * flat[j] * ...``, and ``evaluate_interval`` encloses that by
+        reading each factor's box entry, which ``_interval_box`` builds from the
+        same ``flat_lb``/``flat_ub`` as ``_flat_lb``/``_flat_ub``, and multiplying
+        left to right with the 0-d ``Interval.__mul__``. This does the same
+        multiplications in the same order with that product's float core, so the
+        result is the same bits; ``test_2469_var_product_bounds`` checks it. It
+        skips the reconstruct, the support-box key and the evaluator's walk: about
+        20% of the kernel build of a model whose atoms are all bilinear terms.
+        ``None`` for any other product: the general path handles it.
+        """
+        (exps,) = node.payload
+        children = node.children
+        if len(children) > _RECONSTRUCT_FOLD_WIDTH:
+            return None
+        for e, c in zip(exps, children):
+            if e != 1.0 or c.kind != "var":
+                return None
+        lb, ub = self._flat_lb, self._flat_ub
+        j = children[0].payload
+        lo, hi = float(lb[j]), float(ub[j])
+        for c in children[1:]:
+            k = c.payload
+            lo, hi = mul_scalar_floats(lo, hi, float(lb[k]), float(ub[k]))
+        # The general path's normalization: a non-finite end is the infinite one.
+        if not math.isfinite(lo):
+            lo = -math.inf
+        if not math.isfinite(hi):
+            hi = math.inf
+        return lo, hi
 
     def denominator_bounds(self, node: CNode) -> tuple[float, float]:
         """:meth:`bounds` of a negative power's BASE, narrowed by the linear rows.
