@@ -199,11 +199,13 @@ class Columns:
 
     @property
     def bins(self) -> np.ndarray:
-        return self.order[self.is_bin[self.order]]
+        out: np.ndarray = self.order[self.is_bin[self.order]]
+        return out
 
     @property
     def gen_ints(self) -> np.ndarray:
-        return self.order[~self.is_bin[self.order]]
+        out: np.ndarray = self.order[~self.is_bin[self.order]]
+        return out
 
     @classmethod
     def of(cls, model: Model, lb: Optional[np.ndarray] = None, ub=None) -> "Columns":
@@ -334,11 +336,11 @@ def dins_neighborhood(
     st.last_nsols_found = nsols_found
     rebound: dict[int, tuple[float, float]] = {}
     for i in cols.gen_ints:
-        lo, hi = dins_integer_bounds(float(x_lp[i]), float(x_inc[i]), cols.lb[i], cols.ub[i])
-        if hi - lo < 0.5:
-            fixed[int(i)] = lo
+        r_lo, r_hi = dins_integer_bounds(float(x_lp[i]), float(x_inc[i]), cols.lb[i], cols.ub[i])
+        if r_hi - r_lo < 0.5:
+            fixed[int(i)] = r_lo
         else:
-            rebound[int(i)] = (lo, hi)
+            rebound[int(i)] = (r_lo, r_hi)
     n_fixed = len(fixed)
     if n_fixed == cols.n_int:
         return None, "every integer column would be fixed"
@@ -906,7 +908,7 @@ class Bandit:
         raise NotImplementedError
 
 
-def _draw_cumulative(probs: Sequence[float], u: float) -> int:
+def _draw_cumulative(probs: Sequence[float] | np.ndarray, u: float) -> int:
     """SCIP's selection loop: the first arm whose cumulative probability reaches ``u``."""
     psum = 0.0
     for i in range(len(probs) - 1):
@@ -1053,7 +1055,7 @@ class EpsGreedy(Bandit):
             self.weights[arm] += (float(score) - self.weights[arm]) / self.sels[arm]
 
 
-BANDITS = {"i": Exp3IX, "e": Exp3, "u": Ucb, "g": EpsGreedy}
+BANDITS: dict[str, type[Bandit]] = {"i": Exp3IX, "e": Exp3, "u": Ucb, "g": EpsGreedy}
 
 
 def make_bandit(kind: str, n_arms: int, seed: int = ALNS_SEED) -> Bandit:

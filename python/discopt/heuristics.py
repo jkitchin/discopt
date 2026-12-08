@@ -1135,7 +1135,9 @@ def _lns_verified_obj(model, x) -> Optional[float]:
     return (-1.0 if _maximize(model) else 1.0) * float(vr.objective)
 
 
-def _lns_common(name, model, start, incumbent, time_limit, deterministic, options, known):
+def _lns_common(
+    name, model, start, incumbent, time_limit, deterministic, options, known
+) -> tuple[_Run, Any, Any, Any, int, float, dict]:
     """Shared prologue of the LNS wrappers: run, verified pool, options split."""
     pool_arg = options.pop("pool", None)
     lower_bound = options.pop("lower_bound", None)
