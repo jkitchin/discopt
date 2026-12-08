@@ -828,7 +828,12 @@ def solve_neighborhood(
     nlp_solver: Optional[str] = None,
 ) -> SubSolve:
     """Solve ``nb``'s sub-MINLP with a nested ``solve_model`` (the recursion-guarded
-    sub-SCIP). The model's box and rows are restored on exit."""
+    sub-SCIP). The model's box and rows are restored on exit.
+
+    An exception raised by the sub-solve propagates and fails the caller's solve. That
+    is deliberate (CLAUDE.md §7: a broken path must not read as "nothing found"), and it
+    differs on purpose from the older ``solver._local_branching_submip`` (#267), which
+    catches and returns ``None``. Do not make the two agree by adding a catch here."""
     from discopt import _heuristic_ledger
     from discopt._relax.nlp_diving import _write_box
     from discopt.modeling.core import objective_sense_sign

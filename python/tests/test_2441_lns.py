@@ -552,3 +552,20 @@ def test_dins_off_by_default_and_the_opt_out_holds():
     assert "dins" not in (r.solver_stats or {}).get("heuristics", {})
     r = _corpus("tspn05").solve(time_limit=30, heuristics={"gins": False, "alns": False})
     assert not {"dins", "gins", "alns"} & set((r.solver_stats or {}).get("heuristics", {}))
+
+
+@pytest.mark.slow
+def test_in_tree_lns_is_deterministic_under_deterministic_true(monkeypatch):
+    # #912: GINS and ALNS run by default, also under ``deterministic=True``, where their
+    # budgets are node counts and ALNS's reward uses nodes, not wall. With ALNS's
+    # waiting nodes dropped the hook fires 3 times in tspn08's first 45 nodes
+    # (measured); two solves must agree on the tree, the objective and the LNS calls.
+    # ``slow``: two native solves take ~12 s on a dev machine, ~3x that on CI.
+    monkeypatch.setattr(lns, "ALNS_WAITINGNODES", 0)
+    runs = []
+    for _ in range(2):
+        r = _corpus("tspn08").solve(time_limit=300, deterministic=True, max_nodes=45)
+        h = (r.solver_stats or {}).get("heuristics", {}).get("alns")
+        assert h is not None and h["calls"] >= 2, r.solver_stats.get("heuristics")
+        runs.append((r.status, r.node_count, r.objective, h["calls"], h["found"]))
+    assert runs[0] == runs[1], runs

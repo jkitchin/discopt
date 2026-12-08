@@ -27660,7 +27660,8 @@ def solve_model(
                     _record_improver(_HEUR_COST["lbranch"], _lb_improved, "lbranch")
 
                 # (4) #2441 item 7: DINS, GINS, ALNS (each switched by its
-                # heuristic key, default OFF). Their own SCIP schedules and node
+                # heuristic key; GINS and ALNS default ON since their §5 panel,
+                # DINS a documented opt-in). Their own SCIP schedules and node
                 # budgets decide when they run; every point is verified on the model
                 # before it is offered to the incumbent gate.
                 if (
