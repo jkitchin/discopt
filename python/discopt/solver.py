@@ -7113,6 +7113,27 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
 
 
+def _project_into_evaluator_box(evaluator, x, obj):
+    """``(x, obj)`` with ``x`` clipped onto the evaluator's variable box (#2483).
+
+    Returns the inputs unchanged (the same objects) when ``x`` is already inside
+    the box; otherwise the clipped point and the evaluator's objective there. A
+    non-finite objective at the clipped point keeps the inputs, so the caller's
+    own checks decide on the point as it came.
+    """
+    lb, ub = evaluator.variable_bounds
+    lb = np.asarray(lb, dtype=np.float64).ravel()
+    ub = np.asarray(ub, dtype=np.float64).ravel()
+    xv = np.asarray(x, dtype=np.float64).ravel()
+    xp = np.minimum(np.maximum(xv, lb), ub)
+    if np.array_equal(xp, xv):
+        return x, obj
+    obj_p = float(evaluator.evaluate_objective(xp))
+    if not np.isfinite(obj_p):
+        return x, obj
+    return xp, obj_p
+
+
 def _simplest_in_box(lo: np.ndarray, hi: np.ndarray, x: np.ndarray) -> np.ndarray:
     """Per coordinate, the "simplest" number in ``[lo, hi]``, nearest ``x``.
 
@@ -22806,6 +22827,20 @@ def solve_model(
                 obj_cand,
             )
             return None
+        # #2483: inside the 1e-6 tolerance is not inside the box. An interior-point
+        # NLP relaxes every bound by ~1e-8 and returns columns a few 1e-9 outside
+        # it; each passes the check above, but the objective is priced at the
+        # out-of-box point, and over many columns that buys real objective. On
+        # ``tricp`` (optimum 0, objective the sum of 110 columns with lb=0) the
+        # NLP-relaxation pump's point sat ~1e-8 below each bound and became a
+        # 1-node "optimal" at -1.089e-06, outside the 1e-6 absolute tolerance. The
+        # tree caps its bound at the incumbent, so the error cannot be undone
+        # after the search: the point is placed in the box here, before it prunes.
+        # The projection is kept only if the rows still pass the arbiter below;
+        # otherwise the point is judged exactly as it came.
+        _x_unprojected = (x_cand, obj_cand)
+        x_cand, obj_cand = _project_into_evaluator_box(evaluator, x_cand, obj_cand)
+        _moved_into_box = x_cand is not _x_unprojected[0]
         # #2252 follow-up: the rows, under the search's own arbiter -- the test the
         # #1659 exit gate holds the published point to, #1254 cap included. Without
         # it a heuristic's sub-NLP tolerance decided what became the incumbent:
@@ -22844,6 +22879,19 @@ def solve_model(
                 evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
             )
         _ia = _inj_arb[0]
+        if (
+            _moved_into_box
+            and _arb_has_rows(_ia)
+            and not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+        ):
+            # #2483: the move into the box broke a row; judge the point as it came.
+            x_cand, obj_cand = _x_unprojected
+            _x_int, _ = _round_incumbent_integers(x_cand, int_offsets, int_sizes)
+            if not np.array_equal(_x_int, np.asarray(x_cand, dtype=np.float64)):
+                _obj_int = float(evaluator.evaluate_objective(_x_int))
+                if not np.isfinite(_obj_int):
+                    return None
+                x_cand, obj_cand = _x_int, _obj_int
         if _arb_has_rows(_ia) and not _check_constraint_feasibility(
             _ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu
         ):
