@@ -185,6 +185,9 @@ class MilpIIS:
     confirm: str = "final"  # where the #1634 confirmation ran: "each" probe or the "final" set
     fallback: bool = False  # "final" confirmation failed; the result is a full "each" rerun
     complete: bool = True  # False: the overall budget stopped filtering (anytime result)
+    # An anytime answer that the post-pass proved irreducible by a checked certificate
+    # for every element (:func:`_polish`, #2225); ``complete`` is then True.
+    completed_by_certificates: bool = False
     n_interrupted: int = 0  # solves stopped by the wall-clock guard
     n_repairs: int = 0  # "feasible" verdicts checked for an exact-integer witness
     n_artifacts: int = 0  # ... whose point did not survive rounding (verdict -> undecided)
@@ -1884,8 +1887,23 @@ def _polish(
         # A checked witness for every element is the proof of irreducibility
         # under the checker's rule, whatever the filter left undecided.
         proven = True
+    complete, by_certs = res.complete, False
+    if not complete:
+        # The same proof on an anytime answer (#2225): the set is confirmed
+        # infeasible (by its member, or by the confirmation of any change above),
+        # and a strong witness for every element shows that dropping any one of them
+        # leaves it feasible, so it is irreducible although the filter stopped
+        # early. Measured on MIPcc27 kedron (4 threads, 120 s): the Rust engine's
+        # CIB-l answer, 12 elements with 12 certificates, the size HiGHS's complete
+        # filter reaches, was reported incomplete.
+        keys = _element_keys(cons, bounds, ints)
+        strong_final = _check_certificates(certs, eng, cons, bounds, ints, s_tol, _STRONG_OWN)
+        if keys and len(strong_final) == len(keys):
+            complete = by_certs = proven = True
     return replace(
         res,
+        complete=complete,
+        completed_by_certificates=by_certs,
         constraints=sorted(cons),
         bounds=sorted(bounds),
         integrality=sorted(ints),

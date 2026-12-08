@@ -107,3 +107,45 @@ def test_compaction_opt_out_solves_the_whole_model_2225(monkeypatch):
     monkeypatch.setenv("DISCOPT_IIS_RUST_COMPACT", "2")
     with pytest.raises(ValueError, match="DISCOPT_IIS_RUST_COMPACT"):
         _backend(DATA / "dell_probe.npz")
+
+
+def _two_row_arrays():
+    # x <= 0, x >= 1 (the IIS), and a redundant row x <= 5; x continuous in [-10, 10].
+    A = sp.csr_matrix(np.array([[1.0], [1.0], [1.0]]))
+    return (
+        A,
+        np.array([-1e20, 1.0, -1e20]),
+        np.array([0.0, 1e20, 5.0]),
+        {0: np.array([0]), 1: np.array([1]), 2: np.array([2])},
+        np.array([-10.0]),
+        np.array([10.0]),
+        np.array([False]),
+    )
+
+
+@pytest.mark.parametrize("engine", ["rust", "highs"])
+def test_anytime_answer_with_a_certificate_per_element_is_complete_2225(engine):
+    """An incomplete (anytime) answer whose every element gets a checked certificate
+    is irreducible: the post-pass reports it complete. Before #2225 it stayed
+    incomplete (MIPcc27 kedron: the Rust engine's 12-element answer, 12 certificates,
+    the size HiGHS's complete filter reaches). A set with a redundant element gets no
+    certificate for it and stays incomplete."""
+    import time
+
+    from discopt._iis_milp import MilpIIS, _polish
+
+    if engine == "highs":
+        pytest.importorskip("highspy")
+    kw = dict(cert_tol=1e-6, time_limit=30.0, engine=engine)
+    iis = MilpIIS(
+        constraints=[0, 1], bounds=[], integrality=[], complete=False, proven_irreducible=False
+    )
+    out = _polish(_two_row_arrays(), iis, deadline=time.perf_counter() + 30.0, **kw)
+    assert len(out.certificates) == 2
+    assert out.complete and out.completed_by_certificates and out.proven_irreducible
+
+    loose = MilpIIS(
+        constraints=[0, 1, 2], bounds=[], integrality=[], complete=False, proven_irreducible=False
+    )
+    out = _polish(_two_row_arrays(), loose, deadline=time.perf_counter() + 30.0, **kw)
+    assert not out.complete and not out.completed_by_certificates
