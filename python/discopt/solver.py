@@ -3553,6 +3553,46 @@ def _native_kernel_seed_candidates(
             for _pt in _nd:
                 yield from _seed_emit(origin, "nlp_diving", _pt)
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
+        # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
+        # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
+        # anything else at no cost. An extra source like the pump and the dive: not
+        # counted toward ``_seed_yielded``, and after the LP pump so it takes none of
+        # the pump's share of the window. The ``@attributed`` decorator on
+        # ``mpec_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("mpec"):
+            from discopt._relax.mpec_heuristic import mpec_candidates
+
+            _mp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _mp_nlp = _kernel_nlp_options(nlp_options, {}, _mp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _mp = mpec_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            else:
+                _mp = mpec_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            for _pt in _mp:
+                yield from _seed_emit(origin, "mpec", _pt)
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root

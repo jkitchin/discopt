@@ -124,6 +124,13 @@ NLP re-solve rule, the one-level backtracking and SCIP's default parameter value
 from that file into discopt's own components (Rust FBBT for propagation, the McCormick LP for
 the probing LP, discopt's NLP backend). Its module docstring lists the changes.
 
+`python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP's `src/scip/heur_mpec.c`
+(the same release), which implements Schewe and Schmidt (Math. Program. Comput. 11, 2019): its
+regularization loop (Scholtes's `z (1 - z) <= theta` with `theta` reduced after each feasible
+NLP), the re-initialization and fixing steps, the sub-NLP trigger, the NLP cost estimate and
+budget, the objective cutoff and SCIP's default parameter values are ported from that file
+onto discopt's NLP backend and sub-NLP. Its module docstring lists the changes.
+
 `python/discopt/_relax/consensus_multistart.py` is a derived work of SCIP's
 `src/scip/heur_multistart.c` (the same release): its random sampling, the constraint-consensus
 improvement loop with its stopping rules and gradient-cost limit, the geometric-mean filter,
