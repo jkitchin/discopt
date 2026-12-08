@@ -645,7 +645,7 @@ def round_and_fix(
             # hull: all 5 rounds refuted, 28.7 s of NLP and repair for nothing.
             if screen and (
                 _refuted_by_integer_rows(model, int_mask, x0, _PUMP_SCREEN_TOL)
-                or (evaluator.n_constraints > 0 and _implied_box(evaluator)[4])
+                or (evaluator.n_constraints > 0 and _implied_box(evaluator, deadline=deadline)[4])
             ):
                 if stats is not None:
                     stats["screened"] = stats.get("screened", 0) + 1

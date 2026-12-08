@@ -3324,30 +3324,42 @@ def _expression_upper_bound_for_lift(
 def _flatten_additive_terms(
     expr: Expression, scale: float, out: list[tuple[float, Expression]]
 ) -> None:
-    if isinstance(expr, BinaryOp) and expr.op == "+":
-        _flatten_additive_terms(expr.left, scale, out)
-        _flatten_additive_terms(expr.right, scale, out)
-        return
-    if isinstance(expr, BinaryOp) and expr.op == "-":
-        _flatten_additive_terms(expr.left, scale, out)
-        _flatten_additive_terms(expr.right, -scale, out)
-        return
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        _flatten_additive_terms(expr.operand, -scale, out)
-        return
-    if isinstance(expr, SumOverExpression):
-        for term in expr.terms:
-            _flatten_additive_terms(term, scale, out)
-        return
-    out.append((scale, expr))
+    """Append ``(scale, term)`` for every additive term of ``expr``, left to right.
+
+    An explicit stack, not recursion (#2469): a long sum read from ``.nl`` is a
+    left-leaning chain of ``+`` nodes as deep as it has terms, and the recursive
+    walk raised ``RecursionError`` on objectives past ~1000 terms (mpbp_07,
+    gabriel09, sonet23v4 in the nonconvex pump). Children are pushed in reverse so
+    the output order is the recursive walk's.
+    """
+    stack: list[tuple[Expression, float]] = [(expr, scale)]
+    while stack:
+        e, sc = stack.pop()
+        if isinstance(e, BinaryOp) and e.op == "+":
+            stack.append((e.right, sc))
+            stack.append((e.left, sc))
+        elif isinstance(e, BinaryOp) and e.op == "-":
+            stack.append((e.right, -sc))
+            stack.append((e.left, sc))
+        elif isinstance(e, UnaryOp) and e.op == "neg":
+            stack.append((e.operand, -sc))
+        elif isinstance(e, SumOverExpression):
+            for term in reversed(e.terms):
+                stack.append((term, sc))
+        else:
+            out.append((sc, e))
 
 
 def _flatten_product_factors(expr: Expression, out: list[Expression]) -> None:
-    if isinstance(expr, BinaryOp) and expr.op == "*":
-        _flatten_product_factors(expr.left, out)
-        _flatten_product_factors(expr.right, out)
-        return
-    out.append(expr)
+    """Append every factor of a ``*`` chain, left to right (explicit stack, #2469)."""
+    stack: list[Expression] = [expr]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, BinaryOp) and e.op == "*":
+            stack.append(e.right)
+            stack.append(e.left)
+        else:
+            out.append(e)
 
 
 def _monomial_power_term(expr: Expression, model: Model) -> Optional[tuple[int, int]]:

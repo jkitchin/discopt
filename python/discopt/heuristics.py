@@ -373,6 +373,15 @@ def subnlp(
     run = _Run(model, "subnlp", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
 
+    # #2469: ``time_limit`` bounds the node-FBBT refutation too. Without
+    # ``bound_refutation`` that pass runs to the solve's deadline, of which a
+    # standalone call has none: on densitymod a ``time_limit=8`` call ran 93 s in it.
+    # A caller's explicit ``bound_refutation`` option still wins.
+    run.options.setdefault("bound_refutation", run.deadline is not None)
+    # ``ph.subnlp`` reads ``time_budget <= 0`` as "no cap" (the NLP's and the
+    # refutation's), so a call whose start used the whole limit ran unbounded.
+    if run.deadline is not None and run.remaining() <= 0.0:
+        return run.finish(None)
     out = ph.subnlp(
         model,
         run.x0(),

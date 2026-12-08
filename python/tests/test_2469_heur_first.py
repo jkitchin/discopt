@@ -1,0 +1,191 @@
+"""#2469: the heuristics-first phase and the heuristic bugs its probe turned up.
+
+On the 181 MINLPLib instances where the 30 s solve found no point and SCIP does,
+discopt's standalone heuristics found a verified point on 93 when run on the model as
+stated. ``DISCOPT_HEUR_FIRST`` runs them before presolve. The probe also hit three
+bugs, each pinned here: a recursive term flattener that overflowed on long sums, the
+term classifier and the nonconvex pump reading ``.body`` off SOS constraints, and
+standalone heuristics running past their ``time_limit``.
+"""
+
+from __future__ import annotations
+
+import time
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import heuristics as H
+from discopt.modeling.core import BinaryOp
+
+
+def _deep_sum(n: int):
+    m = dm.Model("deep")
+    x = m.continuous("x", shape=(n,), lb=0.0, ub=1.0)
+    e = x[0]
+    for i in range(1, n):
+        e = e + x[i] if i % 3 else e - x[i]
+    return m, x, e
+
+
+def _recursive_flatten(expr, scale, out):
+    """The pre-#2469 recursive walk, for the order check on a shallow sum."""
+    from discopt.modeling.core import SumOverExpression, UnaryOp
+
+    if isinstance(expr, BinaryOp) and expr.op == "+":
+        _recursive_flatten(expr.left, scale, out)
+        _recursive_flatten(expr.right, scale, out)
+    elif isinstance(expr, BinaryOp) and expr.op == "-":
+        _recursive_flatten(expr.left, scale, out)
+        _recursive_flatten(expr.right, -scale, out)
+    elif isinstance(expr, UnaryOp) and expr.op == "neg":
+        _recursive_flatten(expr.operand, -scale, out)
+    elif isinstance(expr, SumOverExpression):
+        for t in expr.terms:
+            _recursive_flatten(t, scale, out)
+    else:
+        out.append((scale, expr))
+
+
+def test_flatten_additive_terms_matches_recursion_and_handles_deep_sums():
+    from discopt._relax.milp_relaxation import _flatten_additive_terms
+
+    _, _, shallow = _deep_sum(40)
+    shallow = -(shallow - 2.0 * shallow)
+    want: list = []
+    _recursive_flatten(shallow, 1.0, want)
+    got: list = []
+    _flatten_additive_terms(shallow, 1.0, got)
+    assert [(s, id(e)) for s, e in got] == [(s, id(e)) for s, e in want]
+
+    _, _, deep = _deep_sum(5000)
+    out: list = []
+    _flatten_additive_terms(deep, 1.0, out)  # raised RecursionError before #2469
+    assert len(out) == 5000
+    assert sum(1 for s, _ in out if s < 0) == sum(1 for i in range(1, 5000) if i % 3 == 0)
+
+
+def test_flatten_product_factors_order_and_depth():
+    from discopt._relax.milp_relaxation import _flatten_product_factors
+
+    m = dm.Model("p")
+    x = m.continuous("x", shape=(3000,), lb=1.0, ub=2.0)
+    e = x[0]
+    for i in range(1, 3000):
+        e = e * x[i]
+    out: list = []
+    _flatten_product_factors(e, out)
+    assert len(out) == 3000
+    assert [o.index for o in out[:3]] == [x[0].index, x[1].index, x[2].index]
+
+
+def _sos_model():
+    m = dm.Model("sos")
+    x = m.continuous("x", shape=(4,), lb=0.0, ub=3.0)
+    y = m.binary("y", shape=(2,))
+    m.subject_to(x[0] * x[1] + y[0] >= 1.0)
+    m.subject_to(dm.sum(x) <= 5.0)
+    m.sos1([x[0], x[1], x[2]])
+    m.minimize(x[0] * x[1] + x[3] + y[1])
+    return m
+
+
+def test_term_classifier_skips_sos_rows():
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+
+    terms = classify_nonlinear_terms(_sos_model())  # AttributeError before #2469
+    assert terms.bilinear, "the x0*x1 product is still catalogued"
+
+
+def test_nonconvex_pump_declines_sos_with_reason():
+    r = H.nonconvex_pump(_sos_model(), time_limit=10)
+    assert r.status == "declined"
+    assert "_SOSConstraint" in r.reason
+
+
+def test_subnlp_with_no_time_left_returns_time_limit_at_once():
+    m = dm.Model("s")
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    y = m.integer("y", lb=0, ub=3)
+    m.subject_to(x * y >= 1.5)
+    m.minimize(x + y)
+    t = time.perf_counter()
+    r = H.subnlp(m, start=np.array([1.0, 1.0]), time_limit=1e-9)
+    assert r.status == "time_limit"
+    assert time.perf_counter() - t < 2.0
+
+
+def _small_minlp():
+    m = dm.Model("hf")
+    x = m.continuous("x", shape=(3,), lb=0.0, ub=4.0)
+    y = m.integer("y", lb=0, ub=3)
+    m.subject_to(x[0] * x[1] + y >= 2.0)
+    m.subject_to(x[2] ** 2 + x[0] <= 6.0)
+    m.minimize((x[0] - 1.0) ** 2 + x[1] * x[2] + y)
+    return m
+
+
+def test_heur_first_point_is_verified():
+    from discopt.solver import _heur_first_point
+    from discopt.validation.feasibility import verify_point
+
+    m = _small_minlp()
+    out = _heur_first_point(m, 30.0)
+    assert out is not None
+    x, obj, name = out
+    vr = verify_point(m, x, with_objective=True)
+    assert vr.ok and vr.objective == pytest.approx(obj)
+    assert name in ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
+
+
+def test_flag_off_runs_no_phase(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST", raising=False)
+    before = sum(S.HEUR_FIRST_STATS.values())
+    _small_minlp().solve(time_limit=30)
+    assert sum(S.HEUR_FIRST_STATS.values()) == before
+
+
+def test_flag_on_certifies_same_optimum_on_the_kernel(monkeypatch):
+    """The point reaches the native kernel as a seed candidate and does not move the
+    solve onto the Python tree (passing it as ``initial_point`` did)."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+    off = _small_minlp().solve(time_limit=60)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    checked = S.HEUR_FIRST_STATS["kernel_seed_checked"]
+    on = _small_minlp().solve(time_limit=60)
+    assert off.status == on.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)
+    assert on.algorithm_route == off.algorithm_route
+    assert "Python tree" not in (on.algorithm_route or "")
+    assert S.HEUR_FIRST_STATS["kernel_seed_checked"] == checked + 1
+    assert S._HEUR_FIRST_SEED.get() is None, "the seed is scoped to the solve"
+
+
+def test_flag_on_reports_point_when_solve_has_none(monkeypatch):
+    """A limit exit with no point takes the phase's verified point; the bound stays."""
+    import discopt.solver as S
+
+    real = S.solve_model
+
+    def no_point(*a, **k):
+        r = real(*a, **k)
+        r.x, r.objective, r.status, r.gap_certified = None, None, "time_limit", False
+        return r
+
+    monkeypatch.setattr(S, "solve_model", no_point)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    m = _small_minlp()
+    r = m.solve(time_limit=60)
+    assert r.status == "feasible" and r.x and r.objective is not None
+    assert not r.gap_certified
+    assert "#2469 heuristics-first" in (r.algorithm_route or "")
+    from discopt.validation.feasibility import verify_point
+
+    flat = np.concatenate([np.atleast_1d(np.asarray(r.x[v.name])).ravel() for v in m._variables])
+    assert verify_point(m, flat).ok
+    if r.bound is not None:
+        assert r.bound <= r.objective + 1e-6

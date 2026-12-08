@@ -504,7 +504,7 @@ def _contains_expandable_square(model: Model) -> bool:
 
     if model._objective is not None and visit(model._objective.expression):
         return True
-    return any(visit(constraint.body) for constraint in model._constraints)
+    return any(visit(body) for body in _algebraic_bodies(model._constraints))
 
 
 # ---------------------------------------------------------------------------
@@ -1823,6 +1823,34 @@ def _terms_from_rust_payload(payload: dict[str, Any]) -> NonlinearTerms:
     )
 
 
+def _algebraic_bodies(constraints) -> list[Expression]:
+    """The algebraic row bodies among ``constraints`` (#2469).
+
+    Not every entry of ``Model._constraints`` is a :class:`Constraint`: an SOS or a
+    logical constraint has no algebraic body, and an indicator or a disjunction
+    holds its rows inside it. Reading ``.body`` off each entry raised
+    ``AttributeError`` on SOS models (waters, watersbp in the nonconvex pump). An
+    indicator contributes its inner row and a disjunction every row of every
+    disjunct, nested disjunctions included; SOS and logical constraints carry no
+    term to classify and contribute nothing.
+    """
+    from discopt.modeling.core import _DisjunctiveConstraint, _IndicatorConstraint
+
+    out: list[Expression] = []
+    stack = list(constraints)
+    stack.reverse()
+    while stack:
+        c = stack.pop()
+        if isinstance(c, Constraint):
+            out.append(c.body)
+        elif isinstance(c, _IndicatorConstraint):
+            stack.append(c.constraint)
+        elif isinstance(c, _DisjunctiveConstraint):
+            rows = [r for dd in c.disjuncts for r in dd]
+            stack.extend(reversed(rows))
+    return out
+
+
 def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
     """Walk the model's expression DAG and catalog nonlinear term structure.
 
@@ -2176,10 +2204,10 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
     # pattern and lands in ``general_nl``, so its variables never become
     # partition candidates and the spatial machinery sees no bilinear structure
     # at all. Expanded, each element is an ordinary bilinear term.
-    for constraint in model._constraints:
-        rows = scalar_elements(constraint.body)
+    for body in _algebraic_bodies(model._constraints):
+        rows = scalar_elements(body)
         if rows is None:
-            rows = [constraint.body]
+            rows = [body]
         bodies.extend(rows)
     for dist in distribute_bodies(bodies, pass_name="classify_nonlinear_terms"):
         _classify_node(dist)

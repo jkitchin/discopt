@@ -4584,6 +4584,21 @@ def _try_native_spatial_kernel(
         initial_incumbent is None or _trivial_seed[0] < initial_incumbent
     ):
         initial_incumbent, seed_point = _trivial_seed
+    # #2469: the heuristics-first point, re-verified here like the trivial point.
+    _hf = _HEUR_FIRST_SEED.get()
+    if _hf is not None and _hf[0] is not model:
+        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+    if _hf is not None and _hf[0] is model and np.asarray(_hf[1]).shape[0] >= n_orig:
+        _hf_x = np.asarray(_hf[1], dtype=np.float64)[:n_orig].copy()
+        _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
+        HEUR_FIRST_STATS["kernel_seed_checked"] += 1
+        if _hf_ok and _hf_obj is not None:
+            _hf_internal = sign * float(_hf_obj) - off
+            if math.isfinite(_hf_internal) and (
+                initial_incumbent is None or _hf_internal < initial_incumbent
+            ):
+                initial_incumbent, seed_point = _hf_internal, _hf_x
+                HEUR_FIRST_STATS["kernel_seed"] += 1
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -16249,6 +16264,113 @@ def _trivial_early_point(model: Model) -> Optional[tuple[np.ndarray, float]]:
         return None
     internal, point = best
     return point, sign * float(internal)
+
+
+#: ``DISCOPT_HEUR_FIRST`` (#2469): the heuristics-first phase's share of the time
+#: limit, its absolute cap, and its order. The order is the measured first-finder
+#: order on the 181 no-point MINLPLib instances, raw model, 8 s per heuristic:
+#: subnlp 48, nonconvex_pump 29, undercover 13, round_and_fix 2.
+_HEUR_FIRST_FRAC = 0.3
+_HEUR_FIRST_CAP_S = 10.0
+_HEUR_FIRST_START_FRAC = 0.4
+_HEUR_FIRST_ORDER = ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
+
+
+def _heur_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Default OFF until its
+    section 5 panel; ``=1`` runs the standalone primal heuristics on the model as
+    stated, before presolve and the relaxation build, and seeds the solve with the
+    first verified point."""
+    return os.environ.get("DISCOPT_HEUR_FIRST", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndarray, float, str]]:
+    """The first verified point of the heuristics-first phase (#2469), as
+    ``(x_flat, model_objective, heuristic)``, or ``None``.
+
+    On the 181 MINLPLib instances where the 30 s solve finds no point and SCIP does,
+    discopt's own heuristics found a verified point on 93 when run on the model as
+    stated, but the solve only reaches them after presolve, classification and the
+    relaxation build, which spend the budget first. This runs them first, under
+    ``min(_HEUR_FIRST_FRAC * time_limit, _HEUR_FIRST_CAP_S)`` in all, from one shared
+    NLP-relaxation start, and stops at the first point. A point is returned only if
+    :func:`discopt.validation.feasibility.verify_point` accepted it on the declared
+    model (the gate every :mod:`discopt.heuristics` function applies); the
+    heuristics restore any bound they tighten. A heuristic that raises is logged at
+    WARNING with its exception and the next one runs: a primal heuristic's failure
+    must not fail the solve, and must not be silent either.
+    """
+    from discopt import heuristics as _H
+
+    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    if not np.isfinite(budget) or budget <= 0.0:
+        return None
+    t0 = time.perf_counter()
+    deadline = t0 + budget
+    # The shared start (the NLP relaxation, as each heuristic would compute it) gets
+    # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran
+    # 10 s and failed, which left nothing for the heuristics, though subnlp finds a
+    # point there from the clipped midpoint. Without a start the heuristics would
+    # each redo the relaxation solve, so the midpoint is passed explicitly instead.
+    start = None
+    try:
+        start, _src = _H._relaxation_start(
+            model,
+            _H._evaluator(model),
+            _H._backend({}),
+            t0 + _HEUR_FIRST_START_FRAC * budget,
+        )
+    except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
+        logger.warning(
+            "heuristics-first (#2469): shared start failed (%s: %s)", type(exc).__name__, exc
+        )
+    if start is None:
+        start = _H._clipped_midpoint(model)
+    for name in _HEUR_FIRST_ORDER:
+        left = deadline - time.perf_counter()
+        if left <= 0.05:
+            break
+        try:
+            r = getattr(_H, name)(model, start=start, time_limit=left, deterministic=True)
+        except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
+            logger.warning(
+                "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
+            )
+            continue
+        HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
+        if r.status == "found" and r.x_flat is not None and r.objective is not None:
+            logger.info(
+                "heuristics-first (#2469): %s found obj=%.6g in %.2f s",
+                name,
+                r.objective,
+                budget - (deadline - time.perf_counter()),
+            )
+            return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name
+    logger.info(
+        "heuristics-first (#2469): no point in %.2f s of a %.2f s phase",
+        time.perf_counter() - t0,
+        budget,
+    )
+    return None
+
+
+#: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
+HEUR_FIRST_STATS: collections.Counter = collections.Counter()
+
+#: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
+#: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
+#: as a seed candidate (re-verified there, like the trivial point); it is not passed
+#: as ``initial_point``, which would move the solve off the kernel onto the Python
+#: tree. The model is held to check identity: a nested solve of another model
+#: ignores it.
+_HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "discopt_heur_first_seed", default=None
+)
 
 
 def _declare_strategy_ignored(ignored: Sequence[str]) -> None:

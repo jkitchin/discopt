@@ -11767,6 +11767,33 @@ class Model:
             if _trivial_early_enabled():
                 _trivial_early = _trivial_early_point(self)
 
+        # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default OFF). The
+        # standalone primal heuristics on the model as stated, before presolve and
+        # the relaxation build, under at most 30% of the limit (10 s cap). A verified
+        # point seeds the native kernel's incumbent (``_HEUR_FIRST_SEED``, re-verified
+        # there; not ``initial_point``, which moves a solve off the kernel) and is
+        # reported below if the solve ends with no point or an uncertified worse one. Charged to the
+        # prework. LP and MILP have their own engines' heuristics and are skipped.
+        _heur_first = None
+        if (
+            solver in (None, "bb")
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and self._objective is not None
+        ):
+            from discopt.solver import _heur_first_enabled, _heur_first_point
+
+            if _heur_first_enabled():
+                from discopt._relax.problem_classifier import (
+                    ProblemClass as _HFClass,
+                )
+                from discopt._relax.problem_classifier import (
+                    classify_problem as _hf_classify,
+                )
+
+                if _hf_classify(self) not in (_HFClass.LP, _HFClass.MILP):
+                    _heur_first = _heur_first_point(self, time_limit)
+
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
@@ -11855,6 +11882,9 @@ class Model:
         _lift_aux_names: set[str] = set()
         _soc_rows_by_model: dict = {}
         _t_primary0 = _time.perf_counter()
+        from discopt.solver import _HEUR_FIRST_SEED
+
+        _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
                 deadline_scope(_primary_tl),
@@ -11883,6 +11913,7 @@ class Model:
                     **kwargs,
                 )
         finally:
+            _HEUR_FIRST_SEED.reset(_hf_token)
             if _debug_guard is not None:
                 _debug_guard.__exit__(None, None, None)
             # Drop the wall-clock deadline ``solve_model`` stashes on the model
@@ -12421,6 +12452,51 @@ class Model:
             result.algorithm_route = (
                 f"{result.algorithm_route or 'unknown'} [#2469 early trivial point]"
             )
+
+        # --- #2469: report the heuristics-first point (``DISCOPT_HEUR_FIRST``) ---
+        # Same placement and rules as the early trivial point above: a limit exit
+        # with no point takes it; an uncertified solve whose own incumbent is worse
+        # takes it too (the point is verified on the declared model, and the bound
+        # is left as the solve proved it). A certified result, an infeasibility
+        # claim or an error is never overridden.
+        if _heur_first is not None and isinstance(result, SolveResult):
+            from discopt.modeling.core import objective_sense_sign as _hf_sign
+            from discopt.solver import _unpack_solution as _unpack_hf
+            from discopt.solvers._gap import reported_gap as _hf_gap
+
+            _hf_point, _hf_obj, _hf_name = _heur_first
+            _hf_s = float(_hf_sign(self))
+            _no_point = (
+                not result.x
+                and result.objective is None
+                and result.status in ("time_limit", "node_limit", "iteration_limit")
+            )
+            _worse = (
+                bool(result.x)
+                and result.objective is not None
+                and not result.gap_certified
+                and result.status in ("feasible", "time_limit", "node_limit", "iteration_limit")
+                and _hf_s * float(_hf_obj) < _hf_s * float(result.objective)
+            )
+            if _no_point or _worse:
+                _logging.getLogger("discopt.solver").info(
+                    "reporting the heuristics-first point from %s (#2469): obj=%.6g",
+                    _hf_name,
+                    _hf_obj,
+                )
+                if _no_point:
+                    result.status = "feasible"
+                result.objective = float(_hf_obj) + 0.0
+                result.x = _unpack_hf(self, _hf_point)
+                result.gap_certified = False
+                result.gap = _hf_gap(
+                    float(_hf_obj),
+                    result.bound,
+                    abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
+                )
+                result.algorithm_route = (
+                    f"{result.algorithm_route or 'unknown'} [#2469 heuristics-first {_hf_name}]"
+                )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self
