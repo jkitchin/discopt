@@ -520,3 +520,78 @@ Measurements (30 s per instance; output in the scratchpad, not the repo; standal
     - **p_ball_30b_5p_3d_h** ends in a cutoff at depth 144 after one backtrack: column 481 is refuted at both 0 and 1. The earlier fixings, mostly binaries rounded to 0, had already made an assignment row infeasible. Interval FBBT does not see that until the row has one free column left; SCIP's set-partitioning and clique propagation sees it earlier.
     - Both are differences in propagation strength and in where the dive starts (SCIP dives from a tree node, ours from the root). Neither is a defect of the port.
 - **Layer 4 (§5 panel):** PANEL.
+
+### Item 5: MPEC heuristic (panel pending)
+
+What landed:
+- `python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP 10.0.2 `heur_mpec.c` (Schewe and Schmidt 2019; Apache-2.0, `THIRD_PARTY_NOTICES.md`).
+  - **The method.** Each binary's integrality is written as the complementarity `z(1-z) = 0` and relaxed to the Scholtes row `z - z^2 <= theta`. A sequence of NLPs drives `theta` down by `sigma`.
+  - **The regularized NLP.** It is a wrapper evaluator (`_ScholtesEvaluator`) over the model's own evaluator. It appends an objective-cutoff row and one Scholtes row per unfixed binary, with exact Jacobian and Hessian entries (finite-difference checked). It is solved by POUNCE through `constraint_bounds`.
+  - **What is ported verbatim.**
+    - SCIP's defaults: `inittheta 0.125`, `sigma 0.5`, `maxiter 100`, `maxnlpiter 500`, `mingapleft 0.05`, `subnlptrigger 1e-3`, `maxnlpcost 1e8`, `minimprove 0.01`, and the NLP feasibility tolerance divided by 10.
+    - The state machine:
+      - a feasible, binary-integral point is offered and the run stops;
+      - a feasible point becomes the next start, `theta` shrinks and fixings are released;
+      - "infeasible with the regularization satisfied" stops the run;
+      - otherwise the violated binaries are re-initialised at the opposite rounding, and on the next failure they are fixed there;
+      - the sub-NLP runs once, when the largest binary violation falls below `subnlptrigger` or the cost budget is spent.
+    - The cutoff row, `min(UB - 1e-6, (1-minimprove)UB + minimprove LB)`.
+    - The decline rules: general integers, no binaries, SOS.
+    - The cost estimate, `iterations * cost_per_iteration * n_binaries`, with expressions counted in SCIP's canonical form (below).
+  - **Changes from SCIP.**
+    - **The start point** is the NLP relaxation, not SCIP's LP solution. The native kernel's seed has no LP solution at the point the heuristic runs.
+    - **An integral NLP point is polished.** As in item 4, its binaries are fixed and the continuous columns solved before it is offered.
+    - **Status mapping.** Ipopt statuses are mapped the way SCIP's `nlpi_ipopt.cpp` maps them. A POUNCE "maximum iterations" result counts as feasible only when the point passes `verify_point`.
+    - **It runs once,** in the seed. SCIP calls it every 50 nodes (`HEUR_FREQ 50`, after the LP).
+- **In the solve,** the native kernel's seed offers MPEC's candidates after NLP diving, on the source model with lift completion. It gets a `min(3 s, remaining)` role-2 budget. Like the other seed heuristics, it does not count toward `_seed_yielded`. The key is `heuristics={"mpec": ...}` / `DISCOPT_HEUR_MPEC`, default OFF until the panel below.
+- **The public entry point** is `discopt.heuristics.mpec(model, start=, incumbent=, time_limit=, **options)`. Its options are SCIP's parameters, and an unknown option raises `TypeError`.
+
+**Entry experiment (§4).**
+- **Hypothesis.** The port finds verified points on binary MINLPs, including some the existing heuristics miss.
+- **Kill criterion.** Stop on any SCIP `checkSol` disagreement, or if the port finds fewer than half of what SCIP's `mpec` alone finds on the corpus.
+- **Result: passed.** On the first standalone run (30 s per instance), MPEC found:
+  - 27 of 37 binary-only corpus instances;
+  - 11 of 46 binary-only instances on the 49 set;
+  - with 0 disagreements.
+- For comparison, the other standalone heuristics on the same instances (corpus / 49 set): Undercover 21/7, nonconvex pump 28/21, NLP diving 26/6, fractional diving 21/3.
+- MPEC alone finds autocorr_bern45-23. Only MPEC and Undercover find heatexch_gen2 and autocorr_bern35-26.
+
+Measurements (30 s per instance; output in the scratchpad, not the repo):
+- **Layer 1 (SCIP `checkSol` oracle), standalone on `f900fa9`:**
+
+  | set | found | not found | time limit | declined | disagreements |
+  |---|---|---|---|---|---|
+  | in-repo corpus (74) | 27 | 9 | 1 | 37 (12 have no binary, 25 have a general integer) | 0 |
+  | #2431 set (49) | 11 | 16 | 19 | 3 | 0 |
+
+  - Total standalone wall is 121 s on the corpus and 873 s on the 49 set; the longest single run is 34.4 s.
+  - On the 49 set's failures, the stops are:
+    - the cost budget: 15;
+    - the deadline: 12, mostly the NLP-relaxation start using the whole 30 s;
+    - an NLP that is neither solved nor feasible: 4;
+    - infeasible with the regularization satisfied: 3;
+    - a fixing that did not resolve the violation: 1.
+  - ghg_3veh, found on the first run, is lost on `f900fa9`. This is the cost-estimate change, not spread:
+    - the old literal count (8016 per iteration) spent the budget after one NLP and triggered the sub-NLP, which found the point;
+    - the canonical count (5283) leaves budget, so the run takes a second NLP, which returns neither solved nor feasible, and SCIP's state machine stops there.
+- **Layer 2 (Schewe and Schmidt's invariants, `test_2441_mpec.py`):**
+  - Every regularized NLP carries one Scholtes row per unfixed binary, at the current `theta`.
+  - `theta` follows `inittheta * sigma^k`.
+  - A converged point lies inside the Scholtes set.
+  - A scripted backend drives each branch of the state machine: re-init, fix, release after a feasible fixed solve, stop on infeasible with the regularization satisfied, stop on an unknown status, the cost-budget sub-NLP trigger, and an integral point offered.
+  - Fixed binaries are not regularized, and the model is not modified.
+- **Layer 3 (SCIP `mpec` alone, `scripts/scip_heuristic_reference.py --heuristic mpec`):**
+  - **Corpus: SCIP 25 of 37, ours 27; both find 20.**
+    - Ours only: ex1221, ex1222, ex1226, heatexch_gen2, st_miqp1, st_miqp5 and st_test1. SCIP did not call MPEC on most of these; on heatexch_gen2 it failed in 11 calls.
+    - SCIP only:
+      - **4stufen:** our NLP-relaxation start evaluates to NaN (POUNCE `Invalid_Number`).
+      - **hda:** ours is locally infeasible from the relaxation start. SCIP found its point on its first call, from the LP solution.
+      - **clay0303hfsg** (9 calls), **heatexch_gen1** (6 calls) and **casctanks:** SCIP found these at tree nodes, on repeated calls.
+  - **49 set: SCIP 9 of 46, ours 11; both find 5** (chp_shorttermplan2b, ghg_3veh, oil, sfacloc2_3_95, unitcommit2).
+    - Ours only: four autocorr instances, nuclear14a and transswitch0039r.
+    - SCIP only: blend146, crudeoil_lee1_06, p_ball_30b_5p_2d_h and p_ball_30b_5p_3d_h. On the two p_ball instances, the cost budget is spent after about 100 POUNCE iterations; Ipopt takes fewer iterations per NLP there.
+  - The differences are the start point (LP solution vs NLP relaxation), the NLP solver (Ipopt vs POUNCE) and SCIP's repeated in-tree calls. None is a defect of the port. The budget stays SCIP's, as in item 4.
+- **Two fixes from the standalone panels:**
+  - **The sub-NLP's time.** waterno2_18 ran 125.9 s at a 30 s limit: the sub-NLP's bound refutation (FBBT) ran to the solve's deadline rather than the time left. MPEC now calls the sub-NLP with `bound_refutation=True` inside its own budget, and the run ends at 34.6 s. The regression test is `test_the_subnlp_refutation_stays_inside_the_time_left`.
+  - **The cost estimate.** The first version counted the literal binary expression tree. SCIP counts the canonical form: constants are not nodes, a sum is one node, and negation and scalar products fold. The estimate for p_ball_30b_5p_3d_h falls from 21353 to 11903 per iteration. The regression test pins `(2 - x/(0.5+0.5z))^2` at 6 nodes.
+- **Layer 4 (§5 panel):** pending. The 123-instance ON vs OFF panel (30 s) is queued behind item 4's panel under the shared panel lock.
