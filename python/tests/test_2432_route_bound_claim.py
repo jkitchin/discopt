@@ -216,6 +216,7 @@ def test_finished_master_without_a_proven_bound_is_not_optimal():
         gap_tolerance=1e-4,
         hook_stopped_before_wall=False,
         infeasibility_proven=False,
+        wall_reached=False,
     )
     assert _lp_nlp_bb_exit_status(master_bound_valid=True, **kw)[0] == "optimal"
     assert _lp_nlp_bb_exit_status(master_bound_valid=False, **kw)[0] == "feasible"

@@ -1851,6 +1851,7 @@ def _solve_lazy_tree(
     relaxable_ub_rows: Optional[np.ndarray] = None,
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
     dual_pricing: Optional[str] = None,
+    incumbent_at_checkin: bool = False,
     _restarts_so_far: int = 0,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
@@ -2003,6 +2004,10 @@ def _solve_lazy_tree(
                         # #2432: nodes this tree has processed, so a caller can
                         # budget on search work (the OA route's primal trigger).
                         "nodes": state.get("nodes"),
+                        # #2470: the tree's frontier, so a caller can tell a flat
+                        # bound over a growing frontier (stuck) from one over a
+                        # shrinking frontier (closing).
+                        "open_nodes": state.get("open_nodes"),
                     }
                 )
             ):
@@ -2083,6 +2088,11 @@ def _solve_lazy_tree(
                 {}
                 if incumbent_callback is None
                 else {"lazy_incumbent_callback": _timing.as_interpreted(_offer_incumbent)}
+            ),
+            **(
+                {"lazy_checkin_offers": True}
+                if incumbent_at_checkin and incumbent_callback is not None
+                else {}
             ),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
         )
@@ -2236,6 +2246,8 @@ def solve_milp_with_lazy_cuts(
     relaxable_ub_rows: Optional[np.ndarray] = None,
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
     dual_pricing: Optional[str] = None,
+    incumbent_at_checkin: bool = False,
+    restart_allowed: Optional[Callable[[], bool]] = None,
 ) -> MILPResult:
     """Single-tree MILP solve with a lazy-constraint separator, on the Rust simplex.
 
@@ -2307,7 +2319,11 @@ def solve_milp_with_lazy_cuts(
     the caller has verified feasible for the problem the separator guards, or
     ``None``. The driver checks the point against the box, integrality and every
     current row, hands it to ``lazy_callback``, and adopts it as the tree's incumbent
-    only if that accepts it and it improves. It is how an LP/NLP-BB master learns
+    only if that accepts it and it improves. With ``incumbent_at_checkin`` (#2470)
+    it is also asked at every batch boundary, right after ``terminate_callback``'s
+    check-in, so a point the caller found outside the tree's own separations (a
+    primal phase run from that check-in) reaches the tree without a restart; off,
+    the search is unchanged. It is how an LP/NLP-BB master learns
     the fixed-NLP incumbent its separator found, so the tree prunes on it as
     Quesada--Grossmann prescribe; without it the tree only knows the points it
     accepted. ``callback_stats`` reports ``incumbent_offer_calls`` and
@@ -2324,6 +2340,12 @@ def solve_milp_with_lazy_cuts(
     driver actually folded in, after dedup and the cap). ``mipnode_calls == 0`` is
     the same kind of signal: the fractional separator never ran, which is NOT the
     same as it having found nothing to cut.
+
+    ``restart_allowed`` (#2470) is asked at each veto that would request a
+    #2223 restart; ``False`` keeps the running tree and folds the veto's rows into
+    it, as a single tree does. ``None`` (default) restarts exactly as before. The
+    LP/NLP-BB route uses it to keep a tree that has already run past its primal
+    phase: a restart there discards that tree's progress (measured on ``m7``).
 
     ``dual_pricing`` (#2415) pins the dual simplex pricing of every LP this call
     solves: ``"devex"`` or ``"dse"``. ``None`` keeps the process-wide default
@@ -2346,6 +2368,7 @@ def solve_milp_with_lazy_cuts(
         max_nodes=max_nodes,
         node_hook_rounds=node_hook_rounds,
         dual_pricing=dual_pricing,
+        incumbent_at_checkin=incumbent_at_checkin,
     )
     if max_restarts == 0:
         # One true single tree: exactly the pre-#2223 call.
@@ -2375,6 +2398,7 @@ def solve_milp_with_lazy_cuts(
         relaxable_ub_rows=relaxable_ub_rows,
         max_restarts=max_restarts,
         incumbent_callback=incumbent_callback,
+        restart_allowed=restart_allowed,
     )
 
 
@@ -2407,6 +2431,7 @@ def _solve_lazy_restarting(
     relaxable_ub_rows,
     max_restarts: int,
     incumbent_callback=None,
+    restart_allowed=None,
 ) -> MILPResult:
     """The ``DISCOPT_MILP_LAZY_RESTARTS > 0`` arm of :func:`solve_milp_with_lazy_cuts`;
     the contract is in :func:`_lazy_restarts`."""
@@ -2478,7 +2503,7 @@ def _solve_lazy_restarting(
                 return None
             if rows:
                 _sink.extend(rows)
-                if _may:
+                if _may and (restart_allowed is None or restart_allowed()):
                     _want[0] = True
             return rows
 

@@ -89,6 +89,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "nlp_diving",
     "consensus_multistart",
     "mpec",
+    "early_primal",
     "dins",
     "gins",
     "alns",
@@ -100,12 +101,12 @@ _HEUR_MODES = ("auto", "on", "off")
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2), ``nonconvex_pump`` (item 3), ``nlp_diving`` (item 4),
-#: ``mpec`` (item 5) and ``consensus_multistart`` (item 6) graduated on their panels.
-#: Of item 7's in-tree LNS heuristics, ``gins`` and ``alns`` graduated on their §5
-#: panel (2026-12-08); ``dins`` stays here as a documented opt-in: SCIP ships DINS off
-#: (``HEUR_FREQ`` -1), its neighbourhood already runs by default as an ALNS arm, and
-#: alone it gained one panel instance that ALNS matches. A panel where the ``dins``
-#: key improves on ALNS would change that.
+#: ``mpec`` (item 5), ``consensus_multistart`` (item 6) and ``early_primal`` (#2471)
+#: graduated on their panels. Of item 7's in-tree LNS heuristics, ``gins`` and ``alns``
+#: graduated on their §5 panel (2026-12-08); ``dins`` stays here as a documented opt-in:
+#: SCIP ships DINS off (``HEUR_FREQ`` -1), its neighbourhood already runs by default as
+#: an ALNS arm, and alone it gained one panel instance that ALNS matches. A panel where
+#: the ``dins`` key improves on ALNS would change that.
 DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
@@ -2729,6 +2730,11 @@ class SolverTuning:
     """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441
     item 5), in the native kernel's seed: ``"auto"`` (ON since its §5 panel,
     ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
+    heur_early_primal: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_EARLY_PRIMAL"))
+    """Cheap root primal pass before the setup phases (#2471): trivial and lock points,
+    Feasibility Jump, clique and shift-and-propagate dives over the linear rows, with
+    a sub-NLP polish (:mod:`discopt._early_primal`). ``"auto"`` (ON since its §5
+    panel, ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
 
     heur_dins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_DINS"))
     """DINS, ported from SCIP's ``heur_dins.c`` (#2441 item 7): ``"auto"`` (OFF, as in

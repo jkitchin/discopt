@@ -21,7 +21,7 @@ Jacobian, and Hessian evaluation.
 - **Algebraic modeling API** -- continuous, binary, and integer variables with operator overloading
 - **Spatial Branch and Bound** -- Rust-powered node pool, branching, and pruning; the native Rust spatial B&B kernel is the default engine (`DISCOPT_NATIVE_SPATIAL_KERNEL=0` opts back to the Python tree)
 - **Rust AD tape for NLP evaluation** -- objective, gradient, constraint Jacobian, and Lagrangian Hessian (dense and sparse) come from a POUNCE-backed tape with no JAX on the path; `DISCOPT_NLP_EVAL=jax` restores the legacy JAX evaluator
-- **In-house LP/MILP engine** -- pure-Rust primal/dual simplex with warm starts and a sparse LU basis (`feral`); it drives every MINLP node LP. Models classified as *pure* LP/MILP at entry are routed to HiGHS instead, with discopt-verified certificates and an automatic fallback to the Rust engine when the HiGHS route errors (`DISCOPT_LP_ENGINE=rust` selects the Rust engine throughout)
+- **In-house LP/MILP engine** -- pure-Rust primal/dual simplex with warm starts and a sparse LU basis (a Rust port of HiGHS's `HFactor` by default, `feral` as the opt-out); it drives every MINLP node LP. Models classified as *pure* LP/MILP at entry are routed to HiGHS instead, with discopt-verified certificates and an automatic fallback to the Rust engine when the HiGHS route errors (`DISCOPT_LP_ENGINE=rust` selects the Rust engine throughout)
 - **NLP backends** -- POUNCE (pure-Rust Ipopt port, the universal default) and cyipopt (Ipopt); `nlp_solver="simplex"` selects the pure-Rust warm-started-simplex MILP B&B. The pure-JAX IPM has been retired -- `"ipm"`/`"sparse_ipm"` remain as back-compat aliases
 - **Convex relaxations** -- an LP-form McCormick relaxation with lifted bilinear/multilinear terms (exact multilinear hull via RLT) plus a 22-intrinsic univariate envelope table in the uniform factorable engine (`exp`/`log` family, trig and inverse trig, hyperbolics and their inverses, `erf`, `log1p`, `sigmoid`/`softplus`, `entropy`, ...); every univariate function the API exposes except `sign` gets a certified dual bound. Rigorous alphaBB underestimators and G-convexity / convex-transformable relaxations; adaptive McCormick partitioning via AMP (below)
 - **Certified global MINLP** -- Adaptive Multivariate Partitioning (`solver="amp"`) for nonconvex bilinear/trilinear/signomial/trig models, and a signomial global optimizer (`DISCOPT_SGO`) for mixed-sign signomial and integer-signomial problems
@@ -477,9 +477,9 @@ against; see [Benchmarks](#benchmarks) above.
 | Project | Notes |
 |---|---|
 | [**BARON**](https://minlp.com/baron-solver) | The reference commercial global MINLP solver, and the one discopt's standard head-to-head panel compares against (run through GAMS, since the AMPL binary ships demo-licensed). |
-| [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. |
+| [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. Several of discopt's MINLP primal heuristics, its symmetry reductions and its dual-proof analysis are derived from SCIP 10.0.2; see [Third-party code](#third-party-code). |
 | [**Couenne**](https://github.com/coin-or/Couenne) | COIN-OR's spatial branch-and-bound global solver for nonconvex MINLPs, built on factorable reformulation and McCormick envelopes -- the same relaxation machinery discopt's `_relax/` layer implements. |
-| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt routes models it classifies as *pure* LP/MILP to HiGHS and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. |
+| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt routes models it classifies as *pure* LP/MILP to HiGHS and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
 | [**Alpine.jl**](https://github.com/lanl-ansi/Alpine.jl) | Julia/JuMP global solver built on adaptive multivariate partitioning -- the same AMP idea behind discopt's `solver="amp"`. |
 | [**EAGO.jl**](https://github.com/PSORLab/EAGO.jl) | Julia global and robust optimization with McCormick relaxations and an extensible B&B. |
 
@@ -534,6 +534,25 @@ weights are decision variables fit simultaneously with a physics model.
 
 See [ROADMAP.md](ROADMAP.md) for the full development roadmap and task history.
 
+## Third-party code
+
+discopt translates selected algorithms from other open-source solvers into Rust (or
+Python) instead of linking them, and credits each one:
+
+- **[HiGHS](https://github.com/ERGO-Code/HiGHS)** (MIT): the default LU factorization,
+  the MILP and LP presolves, the MILP cut separators and pool, the MILP search,
+  branching and primal heuristics, Feasibility Jump, the LP and MPS readers, and parts
+  of the primal and dual simplex.
+- **[SCIP](https://github.com/scipopt/scip)** 10.0.2 (Apache-2.0): NLP diving, the
+  MPEC heuristic, constraint-consensus multistart, orbital and orbitopal symmetry
+  reduction, and dual-proof analysis; the linear-shift repair and Undercover are
+  written from SCIP's description and the published method.
+- **[pdqsort](https://github.com/orlp/pdqsort)** (zlib), as vendored by HiGHS.
+
+Each derived file names its source, copyright and license in its header.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them with the license texts and
+ships in every sdist and wheel.
+
 ## License
 
-[Eclipse Public License 2.0 (EPL-2.0)](LICENSE)
+[Eclipse Public License 2.0 (EPL-2.0)](LICENSE); third-party parts as above.

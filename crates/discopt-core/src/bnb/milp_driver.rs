@@ -346,6 +346,16 @@ pub trait MilpLazyHook: Sync {
     fn incumbent_candidate(&self) -> Option<Vec<f64>> {
         None
     }
+
+    /// #2470: also ask [`Self::incumbent_candidate`] at every batch boundary, right
+    /// after the `AfterSelect` check-in, not only after a veto. A caller that finds
+    /// incumbents outside the tree's own separations (a primal phase run from the
+    /// check-in) hands them over here, so the tree adopts them without a restart.
+    /// The offer is held to the same tests as a post-veto offer. Default `false`:
+    /// the search is unchanged.
+    fn offers_at_checkin(&self) -> bool {
+        false
+    }
 }
 
 /// What a [`MilpNodeHook`] says about a **fractional** node relaxation solution.
@@ -10093,6 +10103,14 @@ fn solve_milp_node_search(
                 search_incomplete = true;
                 stop = MilpStop::Interrupted;
                 break 'search;
+            }
+        }
+
+        // #2470: an incumbent the separator's owner found since the last batch (a
+        // primal phase run from the check-in above), offered only on request.
+        if let Some(h) = lazy {
+            if h.offers_at_checkin() {
+                offer_lazy_candidate!(h);
             }
         }
 

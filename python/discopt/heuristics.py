@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import numpy as np
 
@@ -71,6 +71,7 @@ __all__ = [
     "round_and_fix",
     "subnlp",
     "trivial_points",
+    "early_primal",
 ]
 
 #: The keys ``Model.solve(heuristics=...)`` accepts (``SolverTuning.heur_<key>``).
@@ -1728,6 +1729,51 @@ def consensus_multistart(
         run.close()
 
 
+# ------------------------------------------------------------ early root pass
+def early_primal(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The cheap root pass ``Model.solve`` runs before its setup phases (#2471).
+
+    Trivial and lock points, Feasibility Jump, and the clique and
+    shift-and-propagate fix-and-propagate dives over the model's linear rows, each
+    candidate polished by a sub-NLP with the integers fixed when it does not verify
+    as is. Declines on a model whose rows are all linear and whose objective is
+    linear or has no integer column (the LP/MILP/QP routes have their own
+    heuristics). ``time_limit`` defaults to the pass's in-solve budget for a 30 s
+    solve. ``start``, ``incumbent`` and ``seed`` are unused.
+
+    ``deterministic`` is accepted for the shared signature and has no effect: the
+    pass's candidates and polish are bounded by its wall budget, so its result can
+    depend on machine speed. ``Model.solve(deterministic=True)`` does not run it.
+    """
+    from discopt import _early_primal as _ep
+
+    t0 = time.perf_counter()
+    if options:
+        raise TypeError(f"early_primal got unexpected options {sorted(options)}")
+    tl = _ep.budget_seconds(30.0) if time_limit is None else float(time_limit)
+    deadline = cast(float, _deadline(tl))
+    out = _ep.run(model, deadline=deadline, maximize=_maximize(model))
+    stats = {} if out is None else {"source": out.source}
+    return _finish(
+        model,
+        "early_primal",
+        None if out is None else out.x,
+        t0,
+        stats,
+        deadline,
+        reason_if_none="no candidate verified (or the model's rows and objective are linear)",
+    )
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -1749,6 +1795,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "alns": alns,
     "mpec": mpec,
     "consensus_multistart": consensus_multistart,
+    "early_primal": early_primal,
 }
 
 

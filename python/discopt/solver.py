@@ -4049,6 +4049,44 @@ def _tree_trivial_points_injected(
     return accepted
 
 
+def _tree_early_seed_fallback(
+    tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> bool:
+    """#2471: inject the early primal seed in the Python tree at the end of the root
+    when no root heuristic found a point (the #2436 rule, see
+    :func:`_tree_trivial_fallback`). The seed was found on the declared columns; it is
+    completed to this model's columns (:func:`discopt.warm_start.prepare_warm_start`,
+    as a warm start is) and passes the same gates: integrality,
+    ``_check_constraint_feasibility``, then ``inject`` (the tree's
+    ``_inject_incumbent``). Returns whether it was accepted."""
+    from discopt._early_primal import KEY, STATS, current_seed
+
+    seed = current_seed()
+    if seed is None or tree.incumbent() is not None:
+        return False
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return False
+    from discopt.warm_start import prepare_warm_start
+
+    pt = prepare_warm_start(model, seed.x, route="early primal", evaluator=evaluator)
+    if pt is None:
+        return False
+    for off, sz in zip(int_offsets, int_sizes):
+        seg = pt[off : off + sz]
+        if np.any(np.abs(seg - np.round(seg)) > 1e-5):
+            return False
+    obj = float(evaluator.evaluate_objective(pt))
+    if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+        return False
+    if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+        return False
+    if not inject(pt, obj, source=KEY):
+        return False
+    STATS["tree_injected"] += 1
+    logger.info("early primal seed injected at the end of the root (#2471): obj=%.6g", obj)
+    return True
+
+
 def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
     """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
     :func:`~discopt._relax.primal_heuristics.trivial_points`) as
@@ -4098,6 +4136,31 @@ def _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source):
         )
         return best_internal, best_point
     return None
+
+
+def _native_kernel_early_seed(model, sign, off, n_orig, source=None) -> Optional[tuple]:
+    """#2471: the early primal seed as ``(internal_value, point)`` for the native
+    kernel, or ``None``. Applies only when the kernel's model has the declared
+    columns the seed was found on (same names, ``n_orig`` of them); the point is
+    re-verified on that model like every other seed candidate."""
+    from discopt._early_primal import STATS as _EP_STATS
+    from discopt._early_primal import current_seed
+
+    seed = current_seed()
+    if seed is None or seed.x.shape[0] != n_orig:
+        return None
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return None
+    point = seed.x.copy()
+    ok, model_obj = _native_kernel_verify_point(model, point, source=source)
+    if not ok or model_obj is None:
+        logger.info("native kernel: early primal seed did not verify on the kernel model")
+        return None
+    internal = sign * float(model_obj) - off
+    if not math.isfinite(internal):
+        return None
+    _EP_STATS["kernel_seeded"] += 1
+    return internal, point
 
 
 def _native_kernel_seed(
@@ -4874,6 +4937,15 @@ def _try_native_spatial_kernel(
             source=source,
         )
         _native_jax_s += time.perf_counter() - _t_phase
+    # #2471: the early primal seed (``Model.solve``'s pre-setup pass) takes the trivial
+    # point's slot when it is better: tried at the root probe, and the fallback when
+    # the seed search below finds nothing better. With it an integer model skips the
+    # capped unseeded trial (#2421), which on the #2469 set ended with no point.
+    _early_kseed = _native_kernel_early_seed(model, sign, off, n_orig, source=source)
+    if _early_kseed is not None and (
+        _trivial_seed[0] is None or _early_kseed[0] < _trivial_seed[0]
+    ):
+        _trivial_seed = _early_kseed
     # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
     # probe and, on an unseeded integer model, the capped trial), fixed here. The
     # trial used to take half of what was left after the seed, which had taken half
@@ -13594,6 +13666,12 @@ def _convex_route_single_tree_trend_enabled() -> bool:
     ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
     untouched: the measurement is on the single-tree route only.
 
+    *Retracted for the current tree (#2470):* ``squfl015-060``'s fallback
+    certificate no longer reproduces. At 30 s and at 60 s neither arm certifies with
+    the reserve on, and the fallback's bound is below the route's (152.5 against
+    311.0 at 30 s); given the whole budget, the route certified it at 28.8 s of 30.
+    On the in-house master the reserve is now skipped (``_convex_route_simplex_hold_enabled``).
+
     **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
     interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
     corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
@@ -13654,6 +13732,63 @@ def _convex_route_bound_stall_enabled() -> bool:
 #: bound in 6/6 runs and one handed 5.3 s produced its root bound, so 0.2 (6 s)
 #: clears it; portfol_classical050_1 bounds with 2.4 s.
 _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION = 0.2
+
+
+class _RouteSetupClock(threading.local):
+    seconds: float = 0.0
+
+
+_ROUTE_SETUP = _RouteSetupClock()
+
+
+def last_route_setup_seconds() -> float:
+    """Wall ``solve_model`` spent on this thread before handing the convex-MINLP
+    route its budget (#2470): the amount the route's budget is short of the
+    ``time_limit`` ``solve_model`` received. 0.0 on a thread whose last solve did
+    not reach the route."""
+    return _ROUTE_SETUP.seconds
+
+
+def _convex_route_simplex_hold_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): an ``lp_nlp_bb`` route on the
+    in-house master keeps its budget until its dual bound stalls.
+
+    **Why.** The #1066 guard hands the route to the default-path fallback on four
+    verdicts: no trend (fewer than two gap observations), the #2013 fallback reserve,
+    no observation in the trailing window, and the #2013 bound stall. Over the 90
+    MINLPLib instances of #2470 (30 s), the fallback ran on 84 and improved the dual
+    bound on **none**, the incumbent on 3 (all after a bound-stall hand-over). The
+    first three verdicts fire on routes that are still proving bound:
+
+    * *No trend* fires on routes with no incumbent, whose master reported a finite
+      bound at every check-in (``fo9``: 24 of them). The fallback found no point on
+      any of the 15 such rows either.
+    * *The reserve* exists for the HiGHS master: run to the wall, its #1634
+      presolve-free cross-check gets no time and its bound is withdrawn
+      (``portfol_robust100_09`` measured it again here). The in-house master has no
+      cross-check and keeps its running bound at a limit exit.
+    * *No observation in the window* is a master between check-ins
+      (``batchs121208m`` went 16 s without one), not a stalled one.
+
+    **What.** With this on, a guard whose ``lp_nlp_bb`` master reports ``simplex``
+    skips those three verdicts and hands over only on the bound-stall verdict, and
+    only when the tree's frontier grew across the window (open and processed node
+    counts both up). The stall verdict is the one the fallback earns:
+    ``cvxnonsep_nsig30`` / ``cvxnonsep_psig30`` sit on a flat bound while their open
+    nodes climb 258 -> 638, and the fallback certifies both; keeping even that
+    budget (a measured variant that never handed over) lost those two certificates.
+    But a flat bound over a shrinking frontier is a tree about to close (rsyn0830m,
+    open nodes 380 -> 127, certified 0.9 s after the old verdict), and a flat bound
+    with no new nodes is a master separating at its root (squfl010-080). A route
+    on the HiGHS master, and the OA route, are untouched. Read per call.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _convex_route_fallback_reserve_enabled() -> bool:
@@ -13760,8 +13895,19 @@ class _RouteProgressGuard:
         window_fraction: Optional[float] = None,
         decision_point_eligible: bool = True,
         single_tree_trend: bool = False,
+        single_tree: bool = False,
     ) -> None:
         self.time_limit = float(time_limit)
+        #: #2470: the route is ``lp_nlp_bb``, whose hook context names its master.
+        self.single_tree = bool(single_tree)
+        #: The master the single tree reported at its last check-in.
+        self.master: Optional[str] = None
+        #: ``(elapsed, open_nodes, nodes)`` of the single tree's current tree, at
+        #: every check-in that reported them (#2470).
+        self.frontier: list[tuple[float, int, int]] = []
+        #: #2470: skip the no-trend, reserve and empty-window verdicts on the
+        #: in-house master (see `_convex_route_simplex_hold_enabled`).
+        self.simplex_hold = self.single_tree and _convex_route_simplex_hold_enabled()
         limit = self.time_limit
         #: #1143: reaching the checkpoint *is* the verdict when this is on.
         #:
@@ -13823,6 +13969,9 @@ class _RouteProgressGuard:
         self.fired_at: Optional[float] = None
         self.reason: Optional[str] = None
         self.call_count = 0
+        #: Check-ins that carried a finite dual bound, with or without an incumbent
+        #: (``history`` needs both). Tells "no bound" apart from "no incumbent".
+        self.dual_observations = 0
 
     def __call__(self, context: Mapping[str, Any]) -> bool:
         # Deliberately unguarded: this hook reads a context this package builds,
@@ -13831,6 +13980,13 @@ class _RouteProgressGuard:
         self.call_count += 1
         elapsed = float(context["elapsed"])
         gap = context["relative_gap"]
+        if context["current_dual_bound"] is not None:
+            self.dual_observations += 1
+        if self.single_tree:
+            self.master = str(context["milp_backend"])
+            open_nodes, nodes = context["open_nodes"], context["nodes"]
+            if open_nodes is not None and nodes is not None:
+                self.frontier.append((elapsed, int(open_nodes), int(nodes)))
         if (
             gap is not None
             and context["current_dual_bound"] is not None
@@ -13874,7 +14030,19 @@ class _RouteProgressGuard:
                 f"not certified by the {self.checkpoint:.2f}s decision point "
                 f"of a {self.time_limit:.1f}s budget (#1143)"
             )
+        hold = self.simplex_hold and self.master == "simplex"
         if len(self.history) < 2:
+            if hold:
+                return False, None
+            if self.dual_observations > len(self.history):
+                # #2470: the bound was there; the incumbent was not. Saying "no
+                # finite dual bound" here sent the diagnosis after the master's
+                # bound on fo9/tls4/pedigree, which reported one at every check-in.
+                return True, (
+                    f"no incumbent by {now:.1f}s ({self.dual_observations} finite "
+                    f"dual bound(s), {len(self.history)} gap observation(s)) -- no "
+                    f"trend to judge"
+                )
             return True, (
                 f"only {len(self.history)} finite dual-bound observation(s) by "
                 f"{now:.1f}s -- no trend to judge"
@@ -13883,7 +14051,11 @@ class _RouteProgressGuard:
         if latest_gap <= 0.0:
             # Converged; the loop's own termination test owns this.
             return False, None
-        if self.fallback_reserve is not None and self.time_limit - now <= self.fallback_reserve:
+        if (
+            not hold
+            and self.fallback_reserve is not None
+            and self.time_limit - now <= self.fallback_reserve
+        ):
             return True, (
                 f"{self.time_limit - now:.1f}s left of {self.time_limit:.1f}s -- the "
                 f"fallback's {self.fallback_reserve:.1f}s reserve (#2013)"
@@ -13891,11 +14063,23 @@ class _RouteProgressGuard:
         cutoff = now - self.window
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
+            if hold:
+                # No observation to measure a stall against: the master is between
+                # check-ins (batchs121208m went 16 s without one), not stalled.
+                return False, None
             return True, f"no gap observation inside the trailing {self.window:.1f}s window"
         if self.single_tree_trend and self.bound_stall:
             # #2432: a single tree still proving bound keeps the budget whatever
             # the gap's percentage trend; one whose bound stalled hands over.
-            return self._bound_stall_verdict(cutoff)
+            stop, reason = self._bound_stall_verdict(cutoff)
+            if stop and hold and not self._frontier_grew(cutoff):
+                # #2470: a flat bound is a stall only while the search is growing
+                # a frontier under it. A shrinking frontier is a tree about to
+                # close (rsyn0830m certified 0.9 s after this verdict used to hand
+                # it over); no new nodes is a master busy separating at its root
+                # (squfl010-080: 61 nodes for 7 s, then the bound jumped).
+                return False, None
+            return stop, reason
         reference = max(earlier)
         if latest_gap <= (1.0 - self.min_improvement) * reference:
             if self.bound_stall:
@@ -13906,6 +14090,22 @@ class _RouteProgressGuard:
             f"{self.window:.1f}s -- under the {self.min_improvement:.0%} improvement "
             f"the route must show to keep the budget"
         )
+
+    def _frontier_grew(self, cutoff: float) -> bool:
+        """Did the single tree's open-node count AND processed-node count both rise
+        across the trailing window (#2470)?
+
+        True means the search is expanding a frontier under a flat bound: the
+        signature of a stuck tree (``cvxnonsep_nsig30``: open nodes 258 -> 638 over
+        the window, bound unchanged, and the fallback certifies). With fewer than
+        two observations in the window, or none reported, the answer is True, so the
+        #2013 stall verdict stands exactly as before.
+        """
+        window = [obs for obs in self.frontier if obs[0] >= cutoff]
+        if len(window) < 2:
+            return True
+        (_, open0, nodes0), (_, open1, nodes1) = window[0], window[-1]
+        return open1 > open0 and nodes1 > nodes0
 
     def _bound_stall_verdict(self, cutoff: float) -> tuple[bool, Optional[str]]:
         """#2013: the gap shrank, but did the DUAL BOUND move inside the window?"""
@@ -13948,6 +14148,7 @@ def _route_progress_guard_options(
         time_limit,
         decision_point_eligible=(method_key == "oa"),
         single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+        single_tree=(method_key == "lp_nlp_bb"),
     )
     options = dict(mip_nlp_options or {})
     options["termination_hook"] = guard
@@ -13956,7 +14157,9 @@ def _route_progress_guard_options(
         # deadline to get the hook called -- and has no separate master to give one
         # to. The fixed split cost it ``rsyn0820m02m``, which certifies at 37.5s of
         # a 60s limit and was cut at the 30s wall (measured 2026-08-29, both arms
-        # back to back). The reserve is not waste, though: ``squfl015-060`` is
+        # back to back). [#2470: the squfl015-060 claim below no longer reproduces;
+        # see `_convex_route_single_tree_trend_enabled`.] The reserve is not waste,
+        # though: ``squfl015-060`` is
         # certified by the FALLBACK, not the route, and giving the route the whole
         # limit loses it (optimal -> feasible in the same panel). Progress is what
         # separates those two rows; the clock cannot.
@@ -18534,6 +18737,7 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+    _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
@@ -19419,18 +19623,28 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = time_limit
+        #
+        # #2470: the budget is what is LEFT of the caller's limit, not the limit.
+        # Everything before this point (cone rewrites, the convexity certificate,
+        # the box tightening, the GDP lowering) already ran on the caller's clock.
+        # Handing the route ``time_limit`` let it run past the wall by exactly that
+        # much: ``squfl030-100persp`` (``time_limit=30``) reached the route at 13 s,
+        # called its master at 18.9 s with 23.4 s to go, and returned at 43.6 s.
+        # The guard's hand-over hid it while the guard still handed over at the
+        # reserve.
+        _ROUTE_SETUP.seconds = time.perf_counter() - _solve_t0
+        _route_budget = max(0.0, float(time_limit) - _ROUTE_SETUP.seconds)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=time_limit,
+                time_limit=_route_budget,
             )
             if _route_guard is None:
                 _route_budget = max(
-                    time_limit * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(time_limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    (time_limit - _ROUTE_SETUP.seconds) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_route_budget, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -19541,7 +19755,8 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        _route_remaining = time_limit - _route_elapsed
+        # #2470: measured on the caller's clock, like the route's own budget.
+        _route_remaining = _remaining_budget()
         if _route_raised is None and (
             _auto_route_reason is None
             or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
@@ -28280,6 +28495,12 @@ def solve_model(
         # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
         # callables the JAX evaluator cannot trace, and that route evaluates them
         # through its own engine (test_1112's ``np.exp`` raised here).
+        # #2471: the early primal seed first, under the same rule (end of root, no
+        # incumbent yet); the trivial points then run only if it was not accepted.
+        if iteration == 0 and not _force_reduced_space:
+            _tree_early_seed_fallback(
+                tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, _inject_incumbent
+            )
         if iteration == 0 and not _force_reduced_space:
             _tree_trivial_fallback(
                 tree,

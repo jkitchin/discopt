@@ -194,15 +194,24 @@ class AffineEvaluator:
         Gated by the LP/QP family test the incumbent-verification snapshot already
         uses (``_is_fast_linear_quadratic_family``) and a degree-1 objective, both
         pure-Python degree walks, so a nonlinear model is declined before any
-        matrix is assembled.
+        matrix is assembled. Both come from the per-structure memo
+        (``_model_degree_profile``) the pre-route family check filled, so this
+        runs after the time limit without re-walking the objective (#2479).
         """
         from discopt._relax.affine_array import NotAffineError, affine_of, scalar_linear_of
-        from discopt.modeling.core import _expression_degree, _is_fast_linear_quadratic_family
+        from discopt.modeling.core import _expression_degree, _model_degree_profile
 
-        if model._objective is None or not _is_fast_linear_quadratic_family(model):
+        if model._objective is None:
+            return None
+        obj_degree, family = _model_degree_profile(model)
+        if not family:
             return None
         obj = model._objective_expression()
-        if _expression_degree(obj) > 1:
+        if getattr(model._objective, "_is_placeholder", False):
+            # A builder objective is rebuilt from its retained block, which need not
+            # be the expression the memo walked (``_objective_expression``).
+            obj_degree = _expression_degree(obj)
+        if obj_degree is None or obj_degree > 1:
             return None
         n = int(sum(int(v.size) for v in model._variables))
         memo: dict = {}

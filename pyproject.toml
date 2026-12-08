@@ -9,6 +9,8 @@ description = "MINLP solver with a Rust core: spatial branch and bound over conv
 requires-python = ">=3.12"
 authors = [{name = "John Kitchin"}]
 license = {text = "EPL-2.0"}
+# Shipped in the wheel's `.dist-info/licenses/` (not loose in site-packages).
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 readme = "README.md"
 keywords = [
     "optimization",
@@ -185,13 +187,16 @@ manifest-path = "crates/discopt-python/Cargo.toml"
 python-source = "python"
 module-name = "discopt._rust"
 features = ["pyo3/extension-module"]
+# Build inputs go in the sdist only: a bare path also lands at the wheel's root, i.e.
+# loose in site-packages (`site-packages/crates/...`, `site-packages/LICENSE`). The
+# license files reach the wheel through `license-files` above.
 include = [
-    "LICENSE",
-    "THIRD_PARTY_NOTICES.md",
-    "Cargo.toml",
-    "Cargo.lock",
-    "crates/**/*.rs",
-    "crates/**/*.toml",
+    { path = "LICENSE", format = "sdist" },
+    { path = "THIRD_PARTY_NOTICES.md", format = "sdist" },
+    { path = "Cargo.toml", format = "sdist" },
+    { path = "Cargo.lock", format = "sdist" },
+    { path = "crates/**/*.rs", format = "sdist" },
+    { path = "crates/**/*.toml", format = "sdist" },
     "python/discopt/gams/data/*.gms",
     "python/discopt/gams/data/manifest.json",
 ]

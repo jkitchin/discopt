@@ -2751,6 +2751,42 @@ class _ElasticFeasibilityEvaluator:
         # Slack layout: one per original row, or a single shared one for L∞.
         self._shared = feasibility_norm not in ("L1", "L2")
         self._k = 1 if self._shared else self._cl.shape[0]
+        self._row_orig = np.array([i for i, _ in rows], dtype=np.int64)
+        self._row_side = np.array([float(sd) for _, sd in rows], dtype=np.float64)
+        self._row_slack = (
+            np.zeros(len(rows), dtype=np.int64) if self._shared else self._row_orig.copy()
+        )
+        # #2470: the sparse protocol when the wrapped evaluator has it. The dense
+        # Hessian and Jacobian below are (n+k)^2 and rows x (n+k) doubles: on
+        # ``squfl030-100persp`` the restoration NLP reached 9.5 GB and ran 287 s
+        # against a 30 s limit (its wall check is per iteration, and one iteration
+        # outlived it), where the problem's own NLPs run in 0.8 GB.
+        self._sparse = bool(
+            hasattr(evaluator, "has_sparse_structure") and evaluator.has_sparse_structure()
+        )
+        if self._sparse:
+            jr, jc = (np.asarray(a, dtype=np.int64) for a in evaluator.jacobian_structure())
+            order = np.argsort(jr, kind="stable")
+            starts = np.searchsorted(jr[order], np.arange(self._cl.shape[0] + 1))
+            src, e_rows, e_cols = [], [], []
+            for r, i in enumerate(self._row_orig):
+                pos = order[starts[i] : starts[i + 1]]
+                src.append(pos)
+                e_rows.append(np.full(pos.shape[0], r, dtype=np.int64))
+                e_cols.append(jc[pos])
+            n_rows = len(rows)
+            self._jac_src = np.concatenate(src) if src else np.zeros(0, dtype=np.int64)
+            self._jac = (
+                np.concatenate(e_rows + [np.arange(n_rows, dtype=np.int64)]),
+                np.concatenate(e_cols + [self._n + self._row_slack]),
+            )
+            hr, hc = (np.asarray(a, dtype=np.int64) for a in evaluator.hessian_structure())
+            self._n_hbase = int(hr.shape[0])
+            if feasibility_norm == "L2":
+                u_idx = np.arange(self._n, self._n + self._k, dtype=np.int64)
+                self._hess = (np.concatenate([hr, u_idx]), np.concatenate([hc, u_idx]))
+            else:
+                self._hess = (hr, hc)
 
     # -- layout ----------------------------------------------------------------
     @property
@@ -2795,6 +2831,40 @@ class _ElasticFeasibilityEvaluator:
         else:
             u = np.asarray(violations, dtype=np.float64).copy()
         return np.concatenate([np.asarray(x0, dtype=np.float64), np.maximum(u, 0.0)])
+
+    # -- sparse protocol (only when the wrapped evaluator has it) ----------------
+    def has_sparse_structure(self) -> bool:
+        return self._sparse
+
+    def jacobian_structure(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._jac
+
+    def evaluate_jacobian_values(self, z):
+        x = np.asarray(z, dtype=np.float64)[: self._n]
+        base = np.asarray(self._eval.evaluate_jacobian_values(x), dtype=np.float64).ravel()
+        return np.concatenate([base[self._jac_src], -self._row_side])
+
+    def hessian_structure(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._hess
+
+    def _original_multipliers(self, lagrange) -> np.ndarray:
+        # Both sides write ``+g_i``, so a row's multiplier accumulates with the
+        # same sign whichever bound it came from.
+        lam = np.asarray(lagrange, dtype=np.float64).ravel()[: self._row_orig.shape[0]]
+        lam_orig = np.zeros(self._cl.shape[0], dtype=np.float64)
+        np.add.at(lam_orig, self._row_orig[: lam.shape[0]], lam)
+        return lam_orig
+
+    def evaluate_hessian_values(self, z, obj_factor, lagrange):
+        x = np.asarray(z, dtype=np.float64)[: self._n]
+        # ``obj_factor = 0`` for the x block: the elastic objective touches only u.
+        base = np.asarray(
+            self._eval.evaluate_hessian_values(x, 0.0, self._original_multipliers(lagrange)),
+            dtype=np.float64,
+        ).ravel()
+        if self._norm != "L2":
+            return base
+        return np.concatenate([base, np.full(self._k, 2.0 * float(obj_factor))])
 
     # -- objective -------------------------------------------------------------
     def evaluate_objective(self, z):
@@ -2842,10 +2912,7 @@ class _ElasticFeasibilityEvaluator:
         z = np.asarray(z, dtype=np.float64)
         x, u = z[: self._n], z[self._n :]
         g = np.asarray(self._eval.evaluate_constraints(x), dtype=np.float64)
-        out = np.empty(len(self._rows), dtype=np.float64)
-        for r, (i, side) in enumerate(self._rows):
-            out[r] = g[i] - side * u[self._slack_of(i)]
-        return out
+        return g[self._row_orig] - self._row_side * u[self._row_slack]
 
     def evaluate_jacobian(self, z):
         z = np.asarray(z, dtype=np.float64)
@@ -6060,6 +6127,7 @@ def _lp_nlp_bb_exit_status(
     gap_tolerance: float,
     hook_stopped_before_wall: bool,
     infeasibility_proven: bool,
+    wall_reached: bool,
 ) -> tuple[str, Optional[str]]:
     """The status and termination reason :func:`solve_lp_nlp_bb` exits with.
 
@@ -6092,6 +6160,12 @@ def _lp_nlp_bb_exit_status(
     21.555), which a false convexity certificate sent here: the OA cuts of the
     concave ``-x2**2`` emptied the master and the run reported ``infeasible``
     while also returning an incumbent of 54.53.
+
+    ``wall_reached`` (#2470): the in-house master reports every unfinished stop as
+    ``ITERATION_LIMIT`` (its node-limit status), including the clock, and this
+    driver sets no node limit. A master that ran to the wall with no incumbent was
+    therefore reported ``iteration_limit`` (``tls4``, ``fo9`` with the route given
+    the whole budget). With the wall reached the status is ``time_limit``.
     """
     from discopt.solvers import SolveStatus
 
@@ -6119,7 +6193,10 @@ def _lp_nlp_bb_exit_status(
     elif master_status == SolveStatus.TIME_LIMIT:
         status = "time_limit" if not has_incumbent else "feasible"
     elif master_status == SolveStatus.ITERATION_LIMIT:
-        status = "iteration_limit" if not has_incumbent else "feasible"
+        if has_incumbent:
+            status = "feasible"
+        else:
+            status = "time_limit" if wall_reached else "iteration_limit"
     elif master_status == SolveStatus.OPTIMAL and has_incumbent:
         # A finished master certifies only through a bound that is a proof: a
         # heuristic no-good cut (#2432) leaves the bound reported but unproven.
@@ -6526,6 +6603,114 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
         "no",
         "off",
     )
+
+
+#: #2470: share of the route's remaining budget the HiGHS primal phase may spend.
+_HIGHS_PRIMAL_PHASE_SHARE = 0.2
+#: #2470: share of the route's budget the in-house tree runs before the phase fires.
+#: An instance the tree certifies before it never runs the phase (``clay0303hfsg``,
+#: certified at ~4 s of 30, took 12 s with the phase run before the tree, and 13 s
+#: with the trigger at 0.1: its tree had processed 5 nodes by 3 s).
+_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE = 0.2
+
+
+def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`` (#2470): once the in-house lazy master's
+    tree has used ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget without closing
+    the gap, run the HiGHS lazy master with the same separator for
+    ``_HIGHS_PRIMAL_PHASE_SHARE`` of what is left, from inside the tree's check-in,
+    and hand its incumbent to the running tree. **Default ON**; ``=0`` opts out.
+
+    **Why.** On #2470's 90 instances (30 s) the in-house master is the better *bound*
+    engine and the worse *primal* one: run alone, the HiGHS master reaches 78
+    incumbents against 68 and a median primal gap of 5% against 33%, but a worse bound
+    on 50 instances against 17. The in-house master's batched search reaches almost no
+    integral node on these masters (``fo9``: 7,813 nodes, 0 points to the separator),
+    and on ``fo9``'s master HiGHS's root sub-MIP finds a point in 0.9 s that the
+    in-house engine does not find in 10 s.
+
+    **What.** The phase is a heuristic. Its points reach ``accept_incumbent`` only
+    through the route's own separator (fixed NLP, verified), and its HiGHS bound is
+    **discarded**. The incumbent reaches the in-house tree through the #2302 offer,
+    asked at every batch boundary while the phase is armed (``incumbent_at_checkin``),
+    so the tree keeps its frontier, rows and bound. After the phase a veto no longer
+    restarts the tree (``restart_allowed``): a #2223 restart exists because the first
+    tree is built before any OA row does, and one after the phase discarded a tree
+    that had run a fifth of the budget. An instance the tree certifies before the
+    trigger never runs the phase; while armed it replaces the #2432 no-incumbent
+    phase. Needs ``highspy``; off under ``deterministic`` (its trigger and budget are
+    wall-clock: no work metric spans HiGHS's tree and the fixed NLPs). Read per call.
+
+    **Graduated** (CLAUDE.md section 5, ``performance-plan.md`` section 136.1). The
+    first design stopped the tree for the phase and restarted it after; on ``m7`` the
+    restart cost the certificate (OFF 3/3, ON 0/3), so it failed bar 1. The in-tree
+    design's panel, the 134 routed instances, 30 s, OFF / ON / OFF2 interleaved,
+    every incumbent verified: 609 checks, no false bound or unverified point; on
+    #2470's 90, incumbents 71 / 80 / 72 and median primal gap 12.5% / 5.6% / 14.3%;
+    over the 134, certified 30 / 30 / 30, primal better on 50 / worse on 22 against
+    OFF (OFF2: 8 / 9), bound better on 37 / worse on 33 (OFF2: 15 / 20), total wall
+    +0.3%. The cost: 5 of the 29 instances both arms certify are 2-7 s slower
+    (``m7`` 15.2 -> 22.2 s), the phase's budget spent on a tree that would have
+    certified anyway; all still certify.
+    """
+    return os.environ.get("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _run_highs_primal_phase(
+    lazy_kwargs: dict[str, object],
+    lazy_callback: Callable[[np.ndarray], list[tuple[np.ndarray, float]]],
+    *,
+    budget: float,
+    highs_kwargs: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, object], list[tuple[np.ndarray, float]], "MILPResult"]:
+    """Run the HiGHS lazy master on the in-house master's data for ``budget`` seconds.
+
+    ``highs_kwargs`` carries the HiGHS-master options the route itself would pass
+    (its master-LP ECP rounds, its HiGHS options). Returns the trace stats, the rows the
+    separator returned (master space, ``row @ x <= rhs``), and the phase's result with
+    its bound removed.
+    """
+    from discopt.solvers.milp_highs import solve_milp_with_lazy_cuts as _highs_lazy
+
+    t0 = time.perf_counter()
+    rows: list[tuple[np.ndarray, float]] = []
+    stats: dict[str, object] = {"ran": True, "budget_s": round(budget, 3)}
+
+    def _sep(x: np.ndarray) -> list[tuple[np.ndarray, float]]:
+        out = lazy_callback(x)
+        out = [] if out is None else list(out)
+        rows.extend(out)
+        return out
+
+    def _stop(snapshot: dict[str, object]) -> Union[bool, str]:
+        # The bound is discarded, so the #1634 cross-solve is never worth its time.
+        return "abandon" if time.perf_counter() - t0 >= budget else False
+
+    data: dict[str, Any] = {
+        k: lazy_kwargs.get(k)
+        for k in ("c", "A_ub", "b_ub", "A_eq", "b_eq", "bounds", "integrality", "mip_start")
+    }
+    res = _highs_lazy(
+        **data,
+        time_limit=budget,
+        gap_tolerance=float(cast(float, lazy_kwargs["gap_tolerance"])),
+        lazy_callback=_sep,
+        terminate_callback=_stop,
+        **(highs_kwargs or {}),
+    )
+    stats.update(
+        status=res.status.value,
+        wall_s=round(time.perf_counter() - t0, 3),
+        rows=len(rows),
+        nodes=int(res.node_count or 0),
+    )
+    return stats, rows, dataclasses.replace(res, bound=None)
 
 
 def _lp_nlp_bb_claim_bound_enabled() -> bool:
@@ -8624,6 +8809,16 @@ def solve_lp_nlp_bb(
     #: former: by then the separator has fallen silent, so no restart remains to
     #: carry a check-in and there is nothing left to cut short.
     converged_observed = [False]
+    # #2470: the hook is shown the bound of the tree the check-in is in, NOT the
+    # best bound across trees. A restarted tree (a lazy-row restart, or the #2432
+    # master-point restart) starts again from its own root, so the hook sees the
+    # bound fall back (``fo9``: 6.67 at 5.2 s, then 2.62 at 17.7 s). Showing the
+    # running best instead was tried and falsified: the progress guard then read a
+    # restarted tree's catch-up as a flat bound and handed over just before the
+    # tree certified (``rsyn0830m`` at 30 s: certified at 17.5 s, 3/3 runs, with the
+    # per-tree bound; handed over at 16.8 s, 3/3 runs, with the running best). The
+    # guard judges whether the search is still moving, and the current tree is the
+    # search. performance-plan.md §136.
 
     def _master_bound_internal(raw) -> Optional[float]:
         """The master's dual bound in the internal minimization sense, or None."""
@@ -8693,6 +8888,15 @@ def solve_lp_nlp_bb(
             "n_constraints": int(n_cons),
             "restarts": int(cast(int, snapshot.get("restarts", 0) or 0)),
             "lazy_cuts": int(cast(int, snapshot.get("lazy_cuts", 0) or 0)),
+            # #2470: the master that is running, after the #2237 SOC move to HiGHS.
+            # A budget decision differs by master: the HiGHS one needs time after
+            # the tree for its #1634 presolve-free cross-check, the in-house one
+            # does not.
+            "milp_backend": str(lazy_backend),
+            # #2470: the current tree's processed and open node counts, where the
+            # master reports them (the in-house one does; ``None`` otherwise).
+            "nodes": snapshot.get("nodes"),
+            "open_nodes": snapshot.get("open_nodes"),
         }
         hook_calls[0] += 1
         try:
@@ -8795,6 +8999,93 @@ def solve_lp_nlp_bb(
     # no hook, what lets a driver notice its own certificate the moment the bound
     # meets the incumbent instead of at whatever later instant the separator runs
     # dry.
+    # #2470: the HiGHS primal phase (see ``_lp_nlp_bb_highs_primal_phase_enabled``).
+    # Armed here; it fires at the check-in where the in-house tree has run
+    # ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget without closing the gap,
+    # and replaces the #2432 no-incumbent phase while armed.
+    # Off under ``deterministic``: its trigger and budget are wall-clock (#912
+    # residuals), and the #2432 phase it replaces is armed by a node count.
+    from discopt.solver_tuning import deterministic_active
+
+    highs_phase_armed = (
+        lazy_backend == "simplex"
+        and not shot_profile
+        and _lp_nlp_bb_highs_primal_phase_enabled()
+        and highs_available()
+        and not deterministic_active()
+    )
+    highs_phase_stats: dict[str, object] = {"enabled": highs_phase_armed, "ran": False}
+    highs_phase_fired = [False]
+    if highs_phase_armed:
+        master_primal_armed = False
+        master_primal_stats["enabled"] = False
+        phase_route_terminate = callback_terminate
+        # The master as the tree starts it; the phase re-separates whatever rows
+        # the tree has gathered since.
+        phase_data = dict(lazy_kwargs)
+        # The phase's incumbent reaches the running tree through the #2302 offer,
+        # asked at every batch boundary while the phase is armed, so the tree keeps
+        # its frontier, rows and bound (a restart here cost ``m7`` its certificate).
+        if offer_nlp_incumbent:
+            lazy_kwargs["incumbent_at_checkin"] = True
+        # A #2223 restart exists because the first tree is built before any OA row
+        # does; one after the phase discards a tree that has run a fifth of the
+        # budget. Measured on ``m7`` (30 s): with the phase and restarts on, 0/1
+        # certified (the first veto after the phase restarted a 2,679-node tree);
+        # with restarts off after the phase, certified at 19.6 s.
+        lazy_kwargs["restart_allowed"] = lambda: not highs_phase_fired[0]
+
+        def _run_phase_in_tree(snapshot: dict[str, object]) -> None:
+            highs_phase_stats["trigger_s"] = round(time.perf_counter() - t_start, 3)
+            highs_phase_stats["first_tree_nodes"] = int(cast(int, snapshot.get("nodes") or 0))
+            highs_phase_stats["incumbent_before"] = incumbent_obj
+            budget = _HIGHS_PRIMAL_PHASE_SHARE * max(
+                float(time_limit) - (time.perf_counter() - t_start), 0.0
+            )
+            data = dict(phase_data)
+            data["mip_start"] = (
+                None
+                if incumbent is None
+                else _extend_master_mip_start(
+                    master,
+                    n_vars=n_vars,
+                    mip_start=incumbent,
+                    mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+                )
+            )
+            # The options the route gives a HiGHS master (#2013 master-LP ECP rows;
+            # without them the phase's point on m7_ar5_1 was 200.46 against the
+            # HiGHS route's 106.46).
+            phase_highs_kwargs: dict[str, Any] = {}
+            if _highs_master_lp_cuts_enabled() and _oa_node_cuts_enabled():
+                phase_highs_kwargs.update(
+                    node_callback=node_callback,
+                    node_lp_rounds=_highs_master_lp_cut_rounds(),
+                    node_hook_cut_cap=_oa_node_cut_cap(),
+                )
+            if _highs_master_no_submip():
+                phase_highs_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
+            ran_stats, _rows, _res = _run_highs_primal_phase(
+                data, lazy_callback, budget=budget, highs_kwargs=phase_highs_kwargs
+            )
+            # The phase's bound is dropped inside ``_run_highs_primal_phase``; its
+            # rows reach the tree only as the separator re-derives them.
+            highs_phase_stats.update(ran_stats)
+            highs_phase_stats["incumbent_after"] = incumbent_obj
+            highs_phase_stats["offer_pending"] = pending_offer[0] is not None
+
+        def _terminate_or_phase(snapshot: dict[str, object]) -> Union[bool, str]:
+            verdict = phase_route_terminate(snapshot)
+            if verdict or snapshot.get("context") == "final" or highs_phase_fired[0]:
+                return verdict
+            if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * float(
+                time_limit
+            ):
+                highs_phase_fired[0] = True
+                _run_phase_in_tree(snapshot)
+            return False
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_phase
     if master_primal_armed:
         route_terminate = callback_terminate
 
@@ -8967,6 +9258,7 @@ def solve_lp_nlp_bb(
     # means no fixed NLP improved the incumbent after a veto, NOT that offers failed.
     callback_stats["nlp_incumbent_offer_wired"] = bool(offer_nlp_incumbent)
     callback_stats["master_primal"] = master_primal_stats
+    callback_stats["highs_primal_phase"] = highs_phase_stats
     callback_stats["nlp_incumbent_offered"] = int(nlp_incumbent_offered[0])
     callback_stats["nlp_incumbent_adopted"] = int(nlp_incumbent_adopted[0])
     # Distinguish "the early exit never had a bound to judge" from "it judged and
@@ -8997,6 +9289,7 @@ def solve_lp_nlp_bb(
             hook is not None and (time.perf_counter() - t_start) < float(time_limit)
         ),
         infeasibility_proven=(master_feasible_set_valid and heuristic_nogood_cuts[0] == 0),
+        wall_reached=wall_time >= float(time_limit),
     )
     if early_exit_unconfirmed:
         # The master was stopped by the early exit, not by the clock or a hook;
