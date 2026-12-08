@@ -180,7 +180,23 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
     from discopt._repr_cache import readonly_model_repr
     from discopt.modeling.core import VarType
 
-    rep = readonly_model_repr(model)
+    if not model._variables:
+        # A variable-free model (#1385) has no point to find.
+        return None
+    try:
+        rep = readonly_model_repr(model)
+    except Exception as exc:  # noqa: BLE001 -- the arena tape's refusal, same reasons
+        # A model with no Rust repr (an opaque ``CustomCall``, an ndarray subscript,
+        # an operator the core IR does not carry) reports it with several exception
+        # types; ``_arena_tape.prepare_arena_tape`` records why an allowlist was wrong.
+        # Not swallowed (§7): the solve path calls ``model_to_repr`` again, unguarded,
+        # wherever it needs one, so a genuine defect still surfaces there. Only this
+        # speculative pass declines. ``Exception``, not ``BaseException``: a pyo3
+        # ``PanicException`` keeps propagating.
+        logger.debug(
+            "early primal: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc
+        )
+        return None
     n = int(rep.n_vars)
     sizes = [int(np.prod(v.shape)) if v.shape else 1 for v in model._variables]
     if n != sum(sizes):
@@ -383,8 +399,16 @@ def run(
             break
     if best is None and evaluator is not None:
         from discopt._relax.primal_heuristics import subnlp
+        from discopt.solvers.nlp_backend import available_backends
 
-        for name in _POLISH_ORDER:
+        # A minimal install may have no NLP backend (CI's AMP-coverage lane had
+        # neither POUNCE nor cyipopt); ``subnlp`` would raise ``ImportError`` and take
+        # the solve down with it. The candidates above need none, so only the polish
+        # is skipped.
+        polish_order = _POLISH_ORDER if available_backends() else ()
+        if not polish_order:
+            logger.debug("early primal: no NLP backend; polish skipped")
+        for name in polish_order:
             x0 = pool.get(name)
             left = deadline - time.perf_counter()
             if x0 is None or left <= 0.05:

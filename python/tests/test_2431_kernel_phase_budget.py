@@ -60,6 +60,8 @@ def _route_kernel_without_seed(monkeypatch, seed_s):
     monkeypatch.setattr(S, "_native_kernel_seed", seed)
     # The probe hook would supply the seed the stub withholds; this is the no-seed path.
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
+    # So would the early primal pass (#2471), which seeds the kernel before setup.
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", kernel)
     return seen
 

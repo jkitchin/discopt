@@ -30,6 +30,7 @@ from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, HEURISTIC_KEYS
 from discopt.validation.feasibility import verify_point
 
 ON = {"early_primal": True}
+OFF = {"early_primal": False}
 
 
 def _csr(rows):
@@ -171,9 +172,53 @@ def test_run_declines_on_a_milp_before_building_an_evaluator():
     assert ep.run(m, deadline=time.perf_counter() + 5.0) is None
 
 
-def test_key_is_registered_and_default_off():
+def test_run_declines_on_a_variable_free_model():
+    m = dm.Model("constant")
+    m.minimize(3.0)
+    assert ep.run(m, deadline=time.perf_counter() + 5.0) is None
+
+
+def test_run_declines_when_the_model_has_no_rust_repr(monkeypatch):
+    # An opaque CustomCall or an ndarray subscript has no Rust repr; ``model_to_repr``
+    # refuses with a TypeError or ValueError. The pass declines; the solve goes on.
+    import discopt._repr_cache as rc
+
+    def refuse(model):
+        raise TypeError("Unknown expression type: CustomCall")
+
+    monkeypatch.setattr(rc, "readonly_model_repr", refuse)
+    assert ep.run(_seed_model(), deadline=time.perf_counter() + 5.0) is None
+
+
+def test_polish_is_skipped_without_an_nlp_backend(monkeypatch):
+    # A minimal install with neither POUNCE nor cyipopt: ``subnlp`` would raise
+    # ``ImportError`` and crash the solve. The pass skips its polish instead.
+    import discopt._relax.primal_heuristics as ph
+    import discopt.solvers.nlp_backend as nb
+
+    monkeypatch.setattr(nb, "available_backends", lambda: [])
+    calls: list = []
+    monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1))
+    model = _seed_model()
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    def never(x):
+        return False, None
+
+    out = ep.run(
+        model,
+        evaluator=make_evaluator(model),
+        verify=never,
+        deadline=time.perf_counter() + 5.0,
+    )
+    assert out is None and calls == []
+
+
+def test_key_is_registered_and_default_on():
+    # Graduated on its §5 panel (docs/dev/minlp-primal-heuristics-plan.md, #2471);
+    # ``heuristics={"early_primal": False}`` / ``DISCOPT_HEUR_EARLY_PRIMAL=off`` opt out.
     assert "early_primal" in HEURISTIC_KEYS
-    assert "early_primal" in DEFAULT_OFF_HEURISTICS
+    assert "early_primal" not in DEFAULT_OFF_HEURISTICS
 
 
 # ------------------------------------------------------------ in the solve
@@ -194,7 +239,7 @@ def test_seed_is_adopted_when_the_route_returns_no_incumbent(monkeypatch):
     m = _seed_model()
     seen: list = []
     monkeypatch.setattr(S, "solve_model", _no_incumbent_route(seen))
-    off = m.solve(time_limit=20)
+    off = m.solve(time_limit=20, heuristics=OFF)
     assert off.x is None and seen == [None]
 
     before = ep.STATS["result_adopted"]
@@ -235,15 +280,20 @@ def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):
         {"initial_solution": "seed"},
         {"incumbent_callback": lambda *a, **k: None},
         {"heuristics": {"early_primal": False}},
-        {},  # default: OFF pending the §5 panel
+        # #912: the pass's work is wall-budgeted and it runs before ``deterministic``
+        # is published, so it stays out rather than making the tree machine-dependent.
+        {"deterministic": True},
+        {"env:DISCOPT_DETERMINISTIC": "1"},
     ],
-    ids=["initial_solution", "callback", "switched_off", "default"],
+    ids=["initial_solution", "callback", "switched_off", "deterministic", "deterministic_env"],
 )
 def test_pass_does_not_run_off_its_scope(monkeypatch, extra):
     m = _seed_model()
     seen: list = []
     monkeypatch.setattr(S, "solve_model", _no_incumbent_route(seen))
     kwargs = dict(extra)
+    for k in [k for k in kwargs if k.startswith("env:")]:
+        monkeypatch.setenv(k[4:], kwargs.pop(k))
     if kwargs.get("initial_solution") == "seed":
         y = m._variables[0]
         x = m._variables[1]
@@ -257,8 +307,19 @@ def test_pass_does_not_run_off_its_scope(monkeypatch, extra):
     assert seen == [None]
 
 
+def test_default_solve_runs_the_pass(monkeypatch):
+    m = _seed_model()
+    seen: list = []
+    monkeypatch.setattr(S, "solve_model", _no_incumbent_route(seen))
+    monkeypatch.delenv("DISCOPT_HEUR_EARLY_PRIMAL", raising=False)
+    runs = ep.STATS["runs"]
+    r = m.solve(time_limit=20)
+    assert ep.STATS["runs"] == runs + 1
+    assert seen[-1] is not None and r.x is not None
+
+
 def test_real_solve_reaches_the_same_certified_optimum_with_the_pass_on():
-    off = _seed_model().solve(time_limit=60)
+    off = _seed_model().solve(time_limit=60, heuristics=OFF)
     on = _seed_model().solve(time_limit=60, heuristics=ON)
     assert off.status == on.status == "optimal"
     assert on.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)

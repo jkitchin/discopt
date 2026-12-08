@@ -33,8 +33,9 @@ certificate, and can be used on its own. That is the rest of this document.
 6. Constraint-consensus multistart with clustering (`heur_multistart.c`).
 7. DINS, GINS, crossover; then an ALNS bandit (`heur_alns.c`) over all LNS arms.
 
-Out: shift-and-propagate and fix-and-infer (SCIP disables both on nonlinear
-models).
+Out: fix-and-infer (SCIP disables it on nonlinear models). Shift-and-propagate was
+out on the same grounds; #2471 added it to the early primal pass over the model's linear
+rows only, where its contribution is measured (below, "#2471").
 
 ## Where each heuristic lives: Rust or Python
 
@@ -472,3 +473,36 @@ Measurements (30 s per instance; scripts and output in the scratchpad, not the r
 Open, recorded for follow-up rather than fixed here:
 - **Relaxation build at the deadline.** 15 instances on the 49 set decline because `build_milp_relaxation` is aborted at the pump's deadline. Building the relaxation once per solve and sharing it with the LP pump would remove that cost.
 - **General-integer cycling.** No-good cuts cover binaries only. A pure general-integer model cycles until the perturbation escapes or the iteration cap. The paper's tabu list (rejecting tabu assignments inside the MILP search) would need a MILP-engine callback.
+
+### #2471: early primal pass before setup (graduated 2026-12-08)
+
+What landed:
+- `python/discopt/_early_primal.py` runs before `solve_model`, so before the classification, presolve and relaxation builds that use the whole limit on the #2469 set before any finder runs. Its budget is `min(5 s, 10% of the limit)`, and at most half of what is left. Candidates over the model's linear rows: the zero, lower and upper points, a lock point, Feasibility Jump (the HiGHS port), and two new Rust fix-and-propagate dives over the HiGHS `Domain` port (`crates/discopt-core/src/bnb/fix_propagate.rs`, `_rust.fix_and_propagate_rows`): a clique dive and shift-and-propagate (Berthold and Hendel 2015). When none verifies, each is polished by a sub-NLP with the integers fixed.
+- Every point goes through `verify_point` on the declared model before it counts. A verified point seeds the native kernel, is injected at the end of the Python tree's root, and is adopted when the route returns no incumbent, under the #1440 rules: never over an infeasibility proof, and the status is never upgraded.
+- The pass declines on a model whose rows and objective are all linear (the MILP engine runs its own trivial points and Feasibility Jump) and on a continuous model with no nonlinear row.
+- Standalone as `discopt.heuristics.early_primal`.
+- **Pump.** The issue also asked for a bounded feasibility pump. It is not in this pass: the LP pump (#2436) and the nonconvex pump (#2441 item 3) already run in the native kernel's seed stage, and both need the relaxation build this pass runs ahead of. An early pump was not measured.
+
+Found while building it, fixed in the same PR:
+- **Deep models.** The pass runs before `solve_model`'s deep-recursion guard; pedigree_ex1058 raised `RecursionError` in `_poly_expand`. The pass now gets the same headroom (`_run_with_deep_recursion` above `_DEEP_SOLVE_DEPTH_GATE`), and the recursive `_collect_square_sum` became iterative (bit-identical on the reference walk, pinned in the test).
+- **Budget overrun.** The polish's sub-NLP ran its node-FBBT refutation with no deadline: 78 s inside a 3 s budget on waste, 102 s on waterno2_24. It now passes `bound_refutation=True` (the #2431 kernel-seed precedent) and takes half of what is left, since the refutation and the NLP each run up to `time_budget`. On the 22 slowest instances the pass then stayed within 3.14 s.
+- **Models outside the panel's population.** Turning the default ON failed 20 smoke tests the corpus panel could not reach. A model with no variables (#1385) crashed `linear_rows`, and models with no Rust repr (an opaque `CustomCall`, an ndarray subscript) raised from `model_to_repr`. The pass now declines on both, the way `_arena_tape.prepare_arena_tape` declines an unrepresentable model. The non-slow suite found a third: with no NLP backend installed (POUNCE and cyipopt both absent) the polish's `subnlp` raised `ImportError` and crashed the solve; the pass now skips the polish there and keeps its candidates. None of the three reaches a panel instance (each is a `.nl` model with a repr, run with POUNCE), so the panel on `0c24169` stands for the final commit. The #2421 routing tests reach their no-seed path by stubbing the kernel seed and the probe hook, and now switch the pass off too, since it is a third seed source.
+- **`deterministic`.** The pass's polish runs to its own wall budget, and the pass runs before `solve_model` publishes `deterministic`, so the role-2 helpers (`_role2_deadline_inf`) cannot make it inert. Under `deterministic=True` / `DISCOPT_DETERMINISTIC` it does not run, rather than make the tree a function of machine speed; #912's inventory records its deadline as a residual gate (27 → 28). Running it there needs its candidates and polish budgeted by operation counts.
+- **Known limit, not fixed.** On telecomsp_metro the polish's NLP ran 9.9 s with `max_wall_time=1`: POUNCE reports `TIME_LIMIT` at iteration 0, so its first KKT setup (4284 columns, 271k Jacobian nonzeros) is not interruptible. The solve still ends at its limit (30.3 s), and neither arm finds a point there. Every sub-NLP caller has the same exposure.
+
+Measurements (30 s per instance; scripts and output in the scratchpad, not the repo):
+- **Entry experiment (before building).** Over the 181 instances with no point at 30 s, the candidates alone found a verified point on 76. By family (an instance can count for several): Feasibility Jump 38, trivial 36, clique 36, shift 35, lock 27. First to find: trivial 36, Feasibility Jump 28, clique 12. Shift found on 35 but was never first or the only source.
+- **§5 panel, on `0c24169`.** 273 instances (the 74-file in-repo corpus, the 181-instance no-point set and 19 more from the #2431 set), ON vs OFF interleaved per instance, three at a time, every incumbent re-verified on a fresh parse.
+  - **Cert-clean** over 546 runs: no bound past a known optimum, no false optimal, no unverified incumbent, no certification lost. Certified 60 = 60.
+  - **Incumbents** 88 → 145: 57 gained, 0 lost. On the no-point set 8 → 61, against the issue's kill line of 15.
+  - **Objective.** Same on 85, better ON on 2 (autocorr_bern35-26, autocorr_bern45-23), worse on 1 (heatexch_gen2, 699070 vs 652339): the pass found nothing there, so the difference is the tree's run-to-run spread with up to 3 s less time.
+  - **Time to first incumbent**, median: 1.47 s → 0.72 s over all instances with a point; 1.47 s → 0.18 s on the 54 with a point in both arms.
+  - **Solve wall** +0.13 s mean per instance (sd 1.67); total 6823 s OFF, 6857 s ON. Pass wall median 0.74 s, p90 3.03 s, max 13.4 s (telecomsp_metro, above).
+  - **Where the seed went.** The pass found a point on 121; the result adopted it on 47, the native kernel was seeded on 28, the tree injected it on 3.
+  - **Verdict.** Both bars pass (cert-clean; helpful on incumbents, neutral on wall). The pass graduated default ON in the same PR; `heuristics={"early_primal": False}` / `DISCOPT_HEUR_EARLY_PRIMAL=off` opts out.
+  - **Retraction.** The first panel on this branch (before the two fixes above) reported "wall mean +1.34 s, sd 7.29". That figure is not a measurement of the pass: the harness's wall included its own fresh re-parse and verify, which only an arm with an incumbent pays (about 30 s on densitymod), and it included the two overruns fixed above. The panel above records the solve's wall separately.
+- **Ablation.** The pass alone (standalone, its own evaluator, 3 s budget) on the 121 instances where it found a point in the panel, full and with one family removed (484 runs, 0 failures, every point re-verified on a fresh parse). The full pass found 115.
+  - Without Feasibility Jump: 8 lost (crossdock_15x8, ex1225, gasprod_sarawak81, p_ball_10b_5p_4d_h, pooling_sppa9pq, pooling_sppa9stp, pooling_sppa9tp, supplychainp1_053050).
+  - Without the clique dive: 2 lost (product, qapw). It is the source on 31.
+  - Without shift-and-propagate: 0 lost. It is the source on 3, and another candidate covers each. It stays: it costs one Rust dive over rows the clique dive already propagates, and it is SCIP's component; its marginal value on this population is zero, recorded here so the next reader does not take it for measured.
+  - Sources of the full pass: zero point 37, clique + polish 21, Feasibility Jump 18, lock + polish 10, clique 10, Feasibility Jump + polish 6, lower 5, shift 3, lower + polish 3, lock 1, upper + polish 1.

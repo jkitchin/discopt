@@ -495,6 +495,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "return time.perf_counter() + tl",
         "contract",
     ),
+    # #2471: the early primal pass before ``solve_model`` gets ``min(5 s, 10% of the
+    # limit)``, at most half of what is left, and stops its candidates and polish
+    # there: the clock decides how much work it does. It runs before the solve
+    # publishes ``deterministic``, so instead of a role-2 wrapper the pass does not
+    # run at all under ``deterministic`` (``test_2471_early_primal``).
+    (
+        "modeling/core.py",
+        "_ep_deadline = _time.perf_counter() + _ep_budget",
+        "residual",
+    ),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is
@@ -1093,8 +1103,12 @@ def test_residual_count_is_visible():
     # 26 -> 27: the #2432 master-point primal phase's 40% share
     # (``DISCOPT_LP_NLP_BB_MASTER_PRIMAL``, default ON since its section-5 panel). Its
     # per-round node budget doubles, so no count bounds the phase; see its KNOWN entry.
-    assert len(residual) == 27, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
+    # 27 -> 28: the #2471 early primal pass's budget (``heuristics={"early_primal":
+    # ...}``, default ON since its section-5 panel). Its candidates are count-bounded
+    # but its sub-NLP polish runs to the clock, and it runs before ``deterministic``
+    # is published, so it is skipped under ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 28, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 28). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

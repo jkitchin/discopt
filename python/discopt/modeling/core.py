@@ -64,6 +64,7 @@ import numpy as np
 from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
+from discopt.solver_tuning import deterministic_active as _deterministic_active
 
 
 def _lp_spatial_fallback_enabled() -> bool:
@@ -11862,6 +11863,11 @@ class Model:
             and incumbent_callback is None
             and cut_callback is None
             and not kwargs.get("decomposition")
+            # The pass's work is bounded by its own wall budget (#912's role 2), and
+            # it runs before ``solve_model`` publishes ``deterministic``, so the
+            # role-2 helpers cannot make it inert. Under ``deterministic`` its seed
+            # would make the tree a function of machine speed; it does not run.
+            and not (deterministic or _deterministic_active())
         ):
             from discopt import _early_primal as _ep
             from discopt.validation.feasibility import verify_point as _ep_verify_point

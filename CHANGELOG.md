@@ -12,16 +12,20 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
-- **Cheap root primal pass before setup (#2471), behind `heuristics={"early_primal": True}`
-  / `DISCOPT_HEUR_EARLY_PRIMAL=1` (default OFF pending the §5 decision recorded in
-  `docs/dev/flag-retirement-audit.md`).** `Model.solve` runs trivial and lock points,
-  Feasibility Jump, and two new Rust fix-and-propagate dives over the model's linear rows
-  (clique and shift-and-propagate, `_rust.fix_and_propagate_rows`, written from Berthold and
-  Hendel 2015 over the HiGHS `Domain` port), each polished by a sub-NLP, before the setup
-  phases, in `min(5 s, 10% of the limit)`. A point that `verify_point` accepts seeds the
-  native kernel, is injected at the end of the Python tree's root, and is adopted (never
-  over an infeasibility proof or a certificate) when the route returns no incumbent. Also
-  standalone as `discopt.heuristics.early_primal`.
+- **Cheap root primal pass before setup (#2471), default ON after its §5 panel
+  (`heuristics={"early_primal": False}` / `DISCOPT_HEUR_EARLY_PRIMAL=off` opt out).** On 273
+  corpus instances at 30 s it gave 145 instead of 88 instances an incumbent (57 gained, 0
+  lost), kept 60 certified, cut the median time to first incumbent from 1.47 s to 0.72 s,
+  and moved solve wall by +0.13 s (sd 1.67); `docs/dev/minlp-primal-heuristics-plan.md`.
+  `Model.solve` runs trivial and lock points, Feasibility Jump, and two new Rust
+  fix-and-propagate dives over the model's linear rows (clique and shift-and-propagate,
+  `_rust.fix_and_propagate_rows`, written from Berthold and Hendel 2015 over the HiGHS
+  `Domain` port), each polished by a sub-NLP, before the setup phases, in `min(5 s, 10% of
+  the limit)`. A point that `verify_point` accepts seeds the native kernel, is injected at
+  the end of the Python tree's root, and is adopted (never over an infeasibility proof or a
+  certificate) when the route returns no incumbent. It does not run under
+  `deterministic=True`, since its sub-NLP polish is wall-budgeted (#912). Also standalone
+  as `discopt.heuristics.early_primal`.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
