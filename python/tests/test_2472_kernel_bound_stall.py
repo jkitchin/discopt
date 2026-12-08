@@ -14,8 +14,9 @@ none of the 12 MINLPLib instances it was meant for: their bound stopped moving.
   sign-definite and ``(x_i - x_j)^2 >= 1`` never yielded ``x_j - x_i >= 1``.
   ``kall_congruentcircles_c41``: 935k nodes uncertified; 13 nodes with the flag.
 
-Both are default OFF until their section 5 panels; these tests pin the mechanism on
-the two MINLPLib files themselves (``data/issue_2472/``).
+Both graduated default ON after their section 5 panel (measurement in the flag
+docstrings in ``solver.py``); ``=0`` opts out. These tests pin the mechanism on the
+two MINLPLib files themselves (``data/issue_2472/``).
 """
 
 import math
@@ -58,22 +59,23 @@ def _route_is_kernel(r):
 
 
 @pytest.mark.parametrize("flag", [HELD, FORM])
-def test_flags_are_off_by_default_and_parse(monkeypatch, flag):
+def test_flags_are_on_by_default_and_parse(monkeypatch, flag):
     fn = {
         HELD: solver._kernel_held_width_share_enabled,
         FORM: solver._kernel_form_row_range_enabled,
     }[flag]
     monkeypatch.delenv(flag, raising=False)
-    assert fn() is False
+    assert fn() is True
     for on in ("1", "true", "yes", "on"):
         monkeypatch.setenv(flag, on)
         assert fn() is True
-    monkeypatch.setenv(flag, "0")
-    assert fn() is False
+    for off in ("0", "false", "no", "off"):
+        monkeypatch.setenv(flag, off)
+        assert fn() is False
 
 
 def test_held_width_share_certifies_mathopt4(monkeypatch):
-    monkeypatch.setenv(HELD, "1")
+    monkeypatch.delenv(HELD, raising=False)  # the default
     r = _solve(_mathopt4(), time_limit=60)
     _route_is_kernel(r)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.node_count)
@@ -83,8 +85,8 @@ def test_held_width_share_certifies_mathopt4(monkeypatch):
 
 
 def test_without_the_held_share_mathopt4_stalls(monkeypatch):
-    """The OFF arm, on a deterministic node budget: the bound is far below 0."""
-    monkeypatch.delenv(HELD, raising=False)
+    """The opt-out arm, on a deterministic node budget: the bound is far below 0."""
+    monkeypatch.setenv(HELD, "0")
     r = _solve(_mathopt4(), time_limit=60, max_nodes=2000)
     _route_is_kernel(r)
     assert not r.gap_certified
@@ -92,7 +94,7 @@ def test_without_the_held_share_mathopt4_stalls(monkeypatch):
 
 
 def test_form_row_range_certifies_c41(monkeypatch):
-    monkeypatch.setenv(FORM, "1")
+    monkeypatch.delenv(FORM, raising=False)  # the default
     r = _solve(_c41(), time_limit=60)
     _route_is_kernel(r)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.node_count)
@@ -103,7 +105,7 @@ def test_form_row_range_certifies_c41(monkeypatch):
 
 
 def test_without_the_form_row_range_c41_stalls(monkeypatch):
-    monkeypatch.delenv(FORM, raising=False)
+    monkeypatch.setenv(FORM, "0")
     r = _solve(_c41(), time_limit=60, max_nodes=2000)
     _route_is_kernel(r)
     assert not r.gap_certified

@@ -14962,7 +14962,7 @@ def _kernel_full_budget_enabled() -> bool:
 
 
 def _kernel_held_width_share_enabled() -> bool:
-    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; default OFF until its panel):
+    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out):
     share a held univariate term's branching gap among its argument's columns by
     ``|coeff| * width`` instead of equally (``SpatialTreeConfig::held_width_share``).
 
@@ -14970,18 +14970,30 @@ def _kernel_held_width_share_enabled() -> bool:
     equal share ties every operand, so the lowest column won whatever its width:
     on ``mathopt4`` (``sin(2 x1 + 3 x2)`` held) ``x1`` was split to width 1e-4
     while ``x2`` kept width 13.45, and the bound stayed at -454.76 (objective >= 0)
-    for 584k nodes. Branching order only. Read at call time.
+    for 584k nodes. Branching order only.
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: ``mathopt4`` certified in 261 nodes (OFF: 596k
+    nodes, bound -454.76), ``trigx`` in 31 (OFF: 542k nodes, bound 0); no other of
+    the 12 changes. Read at call time.
     """
-    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
 def _kernel_form_row_range_enabled() -> bool:
-    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; default OFF until its panel): clip
+    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; **graduated, default ON**, ``=0`` opts out): clip
     an affine-form product or square's operand interval to the range a fixed row
     places on the same linear form (``SpatialTreeConfig::form_row_range``).
 
@@ -14991,13 +15003,30 @@ def _kernel_form_row_range_enabled() -> bool:
     linear consequence ``x4 - x2 >= 1``. Adding those consequences by hand certifies
     c41 at the root (1 node) where the kernel ran 949k nodes uncertified.
     Bound-changing (tighter propagation and envelopes); sound because every feasible
-    point satisfies the row. Read at call time.
+    point satisfies the row. Differential bound test and feasible-point sampling on
+    fixed boxes: the Rust test
+    ``form_row_range_bound_is_tighter_and_valid_on_fixed_boxes_2472`` (``spatial_kernel``).
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: 7 of 12 certify that did not (OFF -> ON):
+    ``kall_congruentcircles_c41`` 935k nodes -> 1, ``c42`` -> 2,301, ``c52`` -> 55,
+    ``c62`` -> 211, ``c63`` -> 3, ``kall_diffcircles_5a`` -> 517 and ``5b`` -> 1,171
+    (both also find the optimum 5.116179, OFF stopped at 6.2228 / 5.2664); every
+    bound at or below the reference optimum. ``c51``, ``c61``, ``c72`` stay open.
+    Read at call time.
     """
-    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
