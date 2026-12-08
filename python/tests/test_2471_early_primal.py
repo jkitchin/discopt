@@ -214,6 +214,29 @@ def test_polish_is_skipped_without_an_nlp_backend(monkeypatch):
     assert out is None and calls == []
 
 
+def test_run_declines_on_a_milp_with_a_vectorized_row(monkeypatch):
+    # An array-valued linear row (``A @ x <= b``, as the NN big-M formulation
+    # writes its affine layers) is not read by the row scan, so the scan alone took
+    # this MILP for an MINLP and polished it with sub-NLPs (0.75 s per solve on the
+    # ``test_nn_lp_bigm`` oracles, which the MILP route solves in 0.4 s). The
+    # decline now follows ``classify_problem``, as the solve's routing does.
+    import discopt._relax.primal_heuristics as ph
+
+    m = dm.Model("vmilp")
+    x = m.continuous("x", shape=(3,), lb=0, ub=4)
+    y = m.binary("y", shape=(3,))
+    m.subject_to(np.array([[1.0, 2.0, 0.0], [0.0, 1.0, 3.0]]) @ x <= np.array([4.0, 5.0]))
+    m.subject_to(x[0] <= 4 * y[0])
+    m.subject_to(y[0] + y[1] + y[2] >= 1)
+    m.minimize(x[0] - x[1] + y[2])
+    r = ep.linear_rows(m)
+    assert r.A.shape[0] < r.m_all  # the scan misses the vectorized row
+    calls: list = []
+    monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1))
+    assert ep.run(m, deadline=time.perf_counter() + 5.0) is None
+    assert calls == []
+
+
 def test_key_is_registered_and_default_on():
     # Graduated on its §5 panel (docs/dev/minlp-primal-heuristics-plan.md, #2471);
     # ``heuristics={"early_primal": False}`` / ``DISCOPT_HEUR_EARLY_PRIMAL=off`` opt out.

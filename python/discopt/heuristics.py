@@ -1343,6 +1343,10 @@ def early_primal(
     linear or has no integer column (the LP/MILP/QP routes have their own
     heuristics). ``time_limit`` defaults to the pass's in-solve budget for a 30 s
     solve. ``start``, ``incumbent`` and ``seed`` are unused.
+
+    ``deterministic`` is accepted for the shared signature and has no effect: the
+    pass's candidates and polish are bounded by its wall budget, so its result can
+    depend on machine speed. ``Model.solve(deterministic=True)`` does not run it.
     """
     from discopt import _early_primal as _ep
 
@@ -1351,19 +1355,7 @@ def early_primal(
         raise TypeError(f"early_primal got unexpected options {sorted(options)}")
     tl = _ep.budget_seconds(30.0) if time_limit is None else float(time_limit)
     deadline = cast(float, _deadline(tl))
-    if deterministic:
-        from discopt import solver_tuning
-
-        tok = solver_tuning.set_current(solver_tuning.current().replace(deterministic=True))
-    else:
-        tok = None
-    try:
-        out = _ep.run(model, deadline=deadline, maximize=_maximize(model))
-    finally:
-        if tok is not None:
-            from discopt import solver_tuning
-
-            solver_tuning.reset_current(tok)
+    out = _ep.run(model, deadline=deadline, maximize=_maximize(model))
     stats = {} if out is None else {"source": out.source}
     return _finish(
         model,

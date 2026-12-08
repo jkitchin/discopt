@@ -24,7 +24,8 @@ The release procedure that produces these entries is documented in
   the limit)`. A point that `verify_point` accepts seeds the native kernel, is injected at
   the end of the Python tree's root, and is adopted (never over an infeasibility proof or a
   certificate) when the route returns no incumbent. It does not run under
-  `deterministic=True`, since its sub-NLP polish is wall-budgeted (#912). Also standalone
+  `deterministic=True`, since its sub-NLP polish is wall-budgeted (#912), and declines on
+  a model the solve classifies as LP, QP or MILP. Also standalone
   as `discopt.heuristics.early_primal`.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an

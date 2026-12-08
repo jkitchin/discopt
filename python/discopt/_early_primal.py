@@ -37,10 +37,12 @@ displaces a point the solve finds on its own:
   checks of the #1440 declined-incumbent adoption.
 
 Measured (entry experiment, standalone, 15 s per instance): on 181 of the 233 named
-in #2469, items 1-4 found a verified point on 76. See the PR for the in-solve panel.
+in #2469, items 1-4 found a verified point on 76. The in-solve §5 panel is in
+``docs/dev/minlp-primal-heuristics-plan.md`` ("#2471").
 
 Switch: ``Model.solve(heuristics={"early_primal": ...})`` /
-``DISCOPT_HEUR_EARLY_PRIMAL``; default OFF until its CLAUDE.md §5 panel passes.
+``DISCOPT_HEUR_EARLY_PRIMAL``; default ON since that panel, ``off`` opts out. It does not
+run under ``deterministic`` (its candidates and polish are wall-budgeted, #912).
 """
 
 from __future__ import annotations
@@ -364,10 +366,24 @@ def run(
     rows and objective are all linear (an LP/MILP: its engine runs its own trivial
     points and Feasibility Jump) and on a continuous model with no nonlinear row
     (routed to a direct LP/QP solve). Stops at ``deadline`` (``time.perf_counter()``),
-    up to one sub-NLP's cap past it.
+    up to one sub-NLP's cap past it, and further when POUNCE's first iteration
+    outlasts its ``max_wall_time`` (it checks the wall only between iterations;
+    telecomsp_metro: 9.9 s under a 1 s cap, #2476).
     """
     t0 = time.perf_counter()
     STATS["runs"] += 1
+    if model._variables:
+        from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+        # The LP/MILP/QP decline, decided the way the solve routes the model. The
+        # row scan below cannot read an array-valued linear row, so on its own it
+        # took the NN big-M oracles of ``test_nn_lp_bigm`` (vectorized affine rows)
+        # for MINLPs and polished them with sub-NLPs: 0.75 s of failed NLPs on a
+        # model the MILP route solves in 0.4 s. ``classify_problem`` is memoised on
+        # the model's structure, and the solve classifies it anyway.
+        if classify_problem(model) in (ProblemClass.LP, ProblemClass.QP, ProblemClass.MILP):
+            logger.debug("early primal: declined on an LP / QP / MILP")
+            return None
     r = linear_rows(model, deadline=deadline)
     if r is None:
         return None
@@ -380,6 +396,11 @@ def run(
         from discopt.validation.feasibility import verify_point
 
         evaluator = make_evaluator(model)
+        if time.perf_counter() >= deadline:
+            # The build is not interruptible; on a large model it can take the whole
+            # budget (telecomsp_metro standalone: 3.0 s of a 3 s budget).
+            logger.debug("early primal: evaluator build used the budget")
+            return None
         _ev = evaluator
 
         def verify(x: np.ndarray) -> tuple[bool, Optional[float]]:
