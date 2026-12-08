@@ -27,6 +27,7 @@ Cambridge University Press.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable, Union
 
@@ -181,6 +182,49 @@ def _nan_corner_to_zero(x: Number) -> np.ndarray:
     return np.nan_to_num(x, nan=0.0, posinf=np.inf, neginf=-np.inf)
 
 
+def _mul_scalar(sl: float, sh: float, ol: float, oh: float) -> "Interval":
+    """:meth:`Interval.__mul__` for two 0-d intervals, in Python floats (#2469).
+
+    The same computation step for step: Python's float ``*`` is the IEEE-754
+    double product numpy computes, ``0 * ±inf`` is NaN in both and is mapped to
+    ``0`` the same way (C-36), the min/max of four non-NaN values are the same
+    values (a signed zero can differ, and every rounding below maps ``±0`` to the
+    same result), the #957 underflow test reads the same corners, and
+    :func:`math.nextafter` is :func:`numpy.nextafter`. What it skips is the
+    ``np.errstate`` context and a dozen 0-d ufunc calls: the native kernel's
+    relaxation build makes one product enclosure per bilinear term (109,592 on
+    ``hadamard_8``), and those cost ~67 us each, ~18 us of it entering
+    ``np.errstate``. ``test_2469_interval_mul_scalar`` checks it against the array
+    path bit for bit.
+    """
+    a = sl * ol
+    b = sl * oh
+    c = sh * ol
+    d = sh * oh
+    if a != a or b != b or c != c or d != d:
+        a = 0.0 if a != a else a
+        b = 0.0 if b != b else b
+        c = 0.0 if c != c else c
+        d = 0.0 if d != d else d
+    lo = min(a, b, c, d)
+    hi = max(a, b, c, d)
+    if lo == 0.0 or hi == 0.0:
+        underflowed = (
+            (a == 0.0 and sl != 0.0 and ol != 0.0)
+            or (b == 0.0 and sl != 0.0 and oh != 0.0)
+            or (c == 0.0 and sh != 0.0 and ol != 0.0)
+            or (d == 0.0 and sh != 0.0 and oh != 0.0)
+        )
+        if not underflowed:
+            return Interval(
+                np.float64(0.0 if lo == 0.0 else math.nextafter(lo, -math.inf)),
+                np.float64(0.0 if hi == 0.0 else math.nextafter(hi, math.inf)),
+            )
+    return Interval(
+        np.float64(math.nextafter(lo, -math.inf)), np.float64(math.nextafter(hi, math.inf))
+    )
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Interval
 # ──────────────────────────────────────────────────────────────────────
@@ -303,6 +347,8 @@ class Interval:
 
     def __mul__(self, other: Union["Interval", Number]) -> "Interval":
         other = _as_interval(other)
+        if self.lo.ndim == 0 and other.lo.ndim == 0:
+            return _mul_scalar(float(self.lo), float(self.hi), float(other.lo), float(other.hi))
         # The four corner products enclose the result on any sign
         # combination; pick element-wise min/max to handle all cases.
         #
