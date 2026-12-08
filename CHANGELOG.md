@@ -17,6 +17,8 @@ The release procedure that produces these entries is documented in
   corpus instances at 30 s it gave 145 instead of 88 instances an incumbent (57 gained, 0
   lost), kept 60 certified, cut the median time to first incumbent from 1.47 s to 0.72 s,
   and moved solve wall by +0.13 s (sd 1.67); `docs/dev/minlp-primal-heuristics-plan.md`.
+  Re-run on the merged head over the 181 instances with no point at 30 s: 11 to 61 with an
+  incumbent (51 gained, 1 lost, gabriel01, whose tree find depends on timing in both arms).
   `Model.solve` runs trivial and lock points, Feasibility Jump, and two new Rust
   fix-and-propagate dives over the model's linear rows (clique and shift-and-propagate,
   `_rust.fix_and_propagate_rows`, written from Berthold and Hendel 2015 over the HiGHS
