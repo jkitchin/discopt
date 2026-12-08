@@ -28,7 +28,16 @@
 /// numpy's pairwise summation of a contiguous float64 array (`np.sum`, `ndarray.sum`),
 /// as in `numpy/_core/src/umath/loops_utils.h.src`: a plain loop below 8 elements, eight
 /// interleaved accumulators up to 128, and a split at a multiple of 8 beyond.
+///
+/// The reduction starts from add's identity `+0.0`, as `np.sum` does, so a sum whose
+/// terms are all `-0.0` is `+0.0` (`np.sum(np.full(10, -0.0))` is `0.0`). Adding `+0.0`
+/// changes no other value, bit for bit.
 pub fn numpy_pairwise_sum(a: &[f64]) -> f64 {
+    0.0 + pairwise(a)
+}
+
+/// The pairwise kernel itself (`pairwise_sum_DOUBLE`), without the reduction's identity.
+fn pairwise(a: &[f64]) -> f64 {
     let n = a.len();
     if n < 8 {
         let mut res = 0.0;
@@ -54,7 +63,7 @@ pub fn numpy_pairwise_sum(a: &[f64]) -> f64 {
     } else {
         let mut n2 = n / 2;
         n2 -= n2 % 8;
-        numpy_pairwise_sum(&a[..n2]) + numpy_pairwise_sum(&a[n2..])
+        pairwise(&a[..n2]) + pairwise(&a[n2..])
     }
 }
 
@@ -294,6 +303,19 @@ mod tests {
         let left = numpy_pairwise_sum(&v[..64]);
         let right = numpy_pairwise_sum(&v[64..]);
         assert_eq!(s, left + right);
+    }
+
+    #[test]
+    fn an_all_negative_zero_sum_is_positive_zero_as_in_numpy() {
+        // np.sum starts from +0.0: np.sum(np.full(n, -0.0)) is 0.0 for every n. Before the
+        // fix the kernel's own accumulators returned -0.0 for n >= 8.
+        for n in [1, 7, 8, 9, 64, 128, 129, 300] {
+            let s = numpy_pairwise_sum(&vec![-0.0; n]);
+            assert_eq!(s.to_bits(), 0.0f64.to_bits(), "n = {n}");
+        }
+        // A non-zero sum is unchanged by the +0.0 start.
+        let a: Vec<f64> = (0..200).map(|i| -(i as f64) * 0.1).collect();
+        assert_eq!(numpy_pairwise_sum(&a).to_bits(), pairwise(&a).to_bits());
     }
 
     #[test]
