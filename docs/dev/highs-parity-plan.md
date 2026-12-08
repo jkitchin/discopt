@@ -2188,6 +2188,20 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   presolve-off proves it infeasible in 0.45 s (HiGHS: infeasible). Regression test
   `test_undecided_presolve_on_probe_is_decided_presolve_off_2225` on the captured probe
   (`python/tests/data/iis_2225/dell_uncertifiable_probe.npz`, 10 KB).
+- *Entry panel at `62bfc58` (2026-12-08):* MIPcc27 smallset, 50 instances,
+  `python -m discopt.mipcc` at 120 s and 4 threads, Rust vs HiGHS IIS engine interleaved,
+  every answer through the official checker (HiGHS, 600 s). Checker PASS 49 vs 49 (the
+  50th in each arm is the whole-model answer). Whole-model fallback: Rust `no-ip-65059`
+  only, HiGHS also `neos859080`. Total wall 3,372 vs 2,831 s, ratio 1.19 (bar 1.5).
+  Complete and certified: **37 vs 41**, so this bar still fails. The four instances
+  HiGHS completes and Rust does not: `hole10` (651 elements, 90 uncertified; the
+  symmetry finder returns 8 generators where HiGHS finds 16), `misc05inf` (176, 24),
+  `normalized-vertexcover-grid10x19-hard` (366, 175) and `jjliu_clique` (HiGHS
+  completes at 99 s of 100, so it sits on the limit). `dell`, `kedron`, `otra`, `karun`
+  and `neos-942886`, the gap in the 2026-12-07 panel, now complete on Rust. (A first
+  tally of this panel read 32 vs 41: 18 of its records were stale rows from an older
+  output file that the harness's resume logic skipped as done. Retracted; the figures
+  above are from fresh runs only.)
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
