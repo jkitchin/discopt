@@ -530,3 +530,58 @@ Measurements (30 s per instance; output in the scratchpad, not the repo; standal
     - The dive ran on 44 instances and improved the incumbent on 3: nvs04, nvs08 and nvs21. It gave the final incumbent on nvs04 and nvs08.
     - Wall: 2226.4 s ON vs 2222.6 s OFF; mean +0.03 s per instance, sd 0.79.
   - **Decision: graduated, default ON, under bar 2(a).** The dive is cert-clean and neutral, and SCIP runs `nlpdiving` by default (`HEUR_FREQ` 10). `heuristics={"nlp_diving": False}` / `DISCOPT_HEUR_NLP_DIVING=0` opts out.
+
+### Item 6: constraint-consensus multistart (graduated 2026-12-08)
+
+What landed:
+- `python/discopt/_relax/consensus_multistart.py` is a derived work of SCIP 10.0.2 `heur_multistart.c` (Apache-2.0, `THIRD_PARTY_NOTICES.md`). It ports SCIP's four steps onto discopt's NLP evaluator and sub-NLP heuristic:
+  - **Sample** `nrndpoints` (100) points in the box, `maxboundsize` (2e4) standing in for an infinite bound, with SCIP's objective filter (`f(x) <= 0.95 f*`) when an incumbent is given.
+  - **Constraint consensus** (Chinneck 2004): each violated row proposes `-v_i / ||grad g_i||^2 * grad g_i`, the point moves by the sum divided by the number of violated differentiable rows and is clipped to the box. SCIP's stopping rules are ported verbatim: `maxiter` 300; every `minimpriter` (10) steps, stop when `minfeas <= -1e4` or it improved by less than `minimprfac` (0.05) relatively; a vanishing gradient ends the point; the gradient-cost limit `gradlimit` (5e6, a linear column costs 1 and an expression node 3) ends the loop over points.
+  - **Filter and cluster**: sort by `minfeas`, cut at the first infeasible point at or below 1.05 times the shifted geometric mean (or `-1e4`); greedy clusters by SCIP's relative distance, `maxreldist` 0.15, at most `maxncluster` 3.
+  - **One sub-NLP per cluster mean** (`subnlp`, integers rounded and fixed).
+  - **Changes from SCIP.** numpy's generator with SCIP's seed 131 (not SCIP's points); the objective is a function, not an epigraph row the consensus also pushes; one sparse Jacobian per step instead of one expression gradient per violated row (same step; the gradient budget is still charged per violated row); nearest rounding of the cluster mean (SCIP's fallback when lock rounding fails); a wall-clock deadline on top of SCIP's work limits; the standalone call first tightens the box with discopt's Rust FBBT (SCIP samples the root's propagated box; in the solve the presolved box is passed in).
+- **Where it runs.** SCIP runs it once at the root (`HEUR_FREQ 0`) and, with `onlynlps = TRUE`, only on problems without integer variables. discopt runs it in the same class: in the native kernel's seed (pure-continuous branch) and at the Python tree's root, in both places ahead of the stratified `continuous_multistart`, which still runs. The seed gives it a `min(4 s, remaining)` role-2 budget; its work is bounded by SCIP's counts as well (at most 100 points, 300 steps each, the gradient-cost limit and three sub-NLPs). `only_nlps=False` runs it on integer models standalone.
+- The key is `heuristics={"consensus_multistart": ...}` / `DISCOPT_HEUR_CONSENSUS_MULTISTART`. It was added default OFF and graduated default ON after the panel below; `off` / `=0` opts out.
+
+**Entry experiment (§4), on `0ed53a3`'s module before the solve wiring.** Pure-continuous nonconvex instances: 60 drawn from MINLPLib's `instancedata.csv` (no integers, `convex=False`, 2-300 columns, a primal bound, `.nl` available; `random.seed(2441)`) plus the in-repo corpus's 12 continuous instances, 70 after overlap. Each instance in its own process, three arms in turn, 12 s each (the seed window): A = `continuous_multistart` as the seed calls it (`min(64, max(16, 2n))` stratified starts), B = `consensus_multistart` with SCIP's defaults, B0 = B without the consensus (`max_iter=0`). Every point checked by `verify_point`.
+- **Hypothesis**, written before the run: B finds a verified point as often as A with far fewer NLP solves, and a better point on some instances. **Kill criterion:** B finds fewer instances than A *and* is strictly better (rel 1e-4) on fewer than 3; it is then recorded and not wired ahead of A.
+
+  | arm | found | at the MINLPLib reference | NLP solves (total / median) | wall (total / median) |
+  |---|---|---|---|---|
+  | A `continuous_multistart` | 66/70 | 60 | 2107 / 20 | 216.5 s / 0.68 s |
+  | B `consensus_multistart` | 55/70 | 45 | 147 / 3 | 30.3 s / 0.26 s |
+  | B0 (no consensus) | 53/70 | 45 | 153 / 3 | 7.8 s / 0.04 s |
+
+  - **As a replacement it is falsified**: A is strictly better on 22 instances, B on 3. 15 of B's misses end with no useful point: every sample stays at `minfeas <= -1e4`, because a column with an infinite or very wide bound is sampled across 2e4 (haverly, water, launch, wastewater*, ...). The stratified sampler of A clips such boxes far tighter.
+  - **As a complement it meets the bar exactly**: strictly better than A on 3 (powerflow0014p, powerflow0039p, qp3). On both powerflow instances A spent the whole 12 s on 4-6 starts without a point; B found the best known point (8082.58169, 41869.0515) in 0.2 s and 1.1 s. On qp3 B reached the optimum 0.000809 where A stopped at 0.001065 after 64 starts. B's wall never exceeded 3.1 s (polygon25).
+  - **The consensus itself** (Chinneck's claim) holds on discopt's rows: it raised the median `minfeas` of the samples on 63 of 70 instances, the samples satisfying every row went from 512 to 2204 of 6286, and the instances with at least one such sample from 9 to 28. It does **not** carry the sub-NLP result: B vs B0 is better on 5, worse on 4, and B0 finds the same three points A misses. The gain over A comes from SCIP's design as a whole (cluster means of many cheap samples, few NLPs), not from the consensus step alone.
+  - Decision: wired as a complement, ahead of `continuous_multistart` (cheap, and on the powerflow instances A's starts consume the window), default OFF pending layer 4 (since graduated; see layer 4).
+
+Measurements (30 s per instance; output in the scratchpad, not the repo; standalone on `85c155d`):
+- **Layer 1 (SCIP `checkSol` oracle, `scripts/heuristic_panel.py`, which gained `--option KEY=VALUE`):**
+
+  | set | consensus_multistart | `only_nlps=False` | disagreements |
+  |---|---|---|---|
+  | pure-continuous set (69 SCIP reads; ann_fermentation_tanh has `tanh`, which SCIP's `.nl` reader rejects) | 54 found | - | 0 |
+  | in-repo corpus (74) | 6 found, 62 declined (integers) | 48 found | 0 |
+  | #2431 set (49) | 49 declined (all have integers) | 0 found | 0 |
+
+  - Every miss on the continuous set is "no useful point" (15), above.
+  - Total standalone wall: 26.2 s on the 69, 2.8 s on the corpus.
+- **Layer 2 (the paper's and SCIP's invariants, `test_2441_consensus_multistart.py`):**
+  - One step lands a point exactly on a single violated linear row (the feasibility vector is exact for linear rows), and a step is the average of the violated rows' projections, hand-computed; the rhs side moves against the gradient, the lhs side along it.
+  - On a feasible linear system the consensus reaches a feasible point; points never leave the box.
+  - A vanishing gradient ends the point after charging its row; a point still at `-1e4` after 10 steps is abandoned after exactly 11 moves; the gradient limit stops the loop over points.
+  - Sampling respects the box, rounds integers and replaces infinite bounds; the objective filter and the `3 n` draw cap; the geometric-mean filter, SCIP's relative distance and the greedy clusters match hand computation; at most `maxncluster` sub-NLPs; runs are deterministic.
+  - On a nonconvex model the consensus raises the number of samples satisfying every row.
+- **Layer 3 (SCIP `multistart` alone, `scripts/scip_heuristic_reference.py --heuristic multistart --freq 0`, SCIP's root-only default):** on the 69, SCIP's multistart found a point on 47 and was SCIP's first solution there (SCIP found another way, or never called it, on the rest: it was not called on 9). Ours finds 54: 43 of SCIP's 47 plus 11 more (7 of them where SCIP never called multistart). It misses 4 SCIP finds: ex7_3_1, ex8_5_3, haverly and prolog, all "no useful point" on the FBBT box; SCIP samples a box its presolve has tightened further. Inside the solve, with the presolved box, ours finds haverly and ex8_5_3 (3 points each). At the MINLPLib reference: ours 45, SCIP's first multistart point 34. Median wall 0.26 s vs SCIP's 0.07 s.
+- **Regression fixture.** `test_regression_powerflow0014p_finds_the_best_known_point` (MINLPLib `powerflow0014p`, vendored under `python/tests/data/issue_2441/`): the heuristic reaches the best known 8082.58169 with at most 3 sub-NLPs; `continuous_multistart` found nothing there in 12 s. Before this change the function did not exist.
+- **Layer 4 (§5 panel), on `1b961a8` (this branch merged onto item 4's graduated `nlp_diving`, so the in-solve wiring is measured on top of it).** ON vs OFF, 30 s, every instance in its own process, at most two solves at a time: 178 instances (the in-repo corpus, the #2431 set and the pure-continuous set), 356 runs. autocorr_bern45-34 and autocorr_bern55-28 time out in both arms.
+  - **Cert-clean**: no incorrect status, no bound above its reference, no incumbent failing verification. Certification gained 0, lost 0.
+  - **Incumbents**: gained 1 (crudeoil_lee3_05), lost 1 (crudeoil_pooling_ct4). Both have integers, so the heuristic never ran on them (`onlynlps`); in both the point that differs comes from `nonconvex_pump` at about 20 s: load and run-to-run spread, not this change. Better ON on 1 (autocorr_bern35-26), worse ON on 1 (autocorr_bern45-23, a `linear_shift_repair` point, the spread recorded under item 3). The heuristic does not run on any of these four.
+  - **Where it ran**: it fired on 59 instances, found a verified point on 48, its point was adopted as an incumbent on 21, and it is the final incumbent's source on 4 (st_phex, st_e11, ex6_2_12, st_m1; same objective as OFF). On powerflow0014p, powerflow0039p and qp3, the entry experiment's three, both arms end at the same incumbent from `native_nlp_primal`: the in-solve route already reaches the point that standalone `continuous_multistart` missed.
+  - **Wall**: 2914.6 s ON vs 2892.6 s OFF in all; mean per-instance difference +0.12 s (sd 0.56), +0.25 s (sd 0.47) on the 59 where it fired. Time to first feasible on those 59: median +0.007 s.
+  - **Decision: graduated, default ON, under bar 2(a).** It is cert-clean and neutral (no incumbent or certificate moves that it caused, wall within spread), and SCIP runs `multistart` by default (`heuristics/multistart/freq` = 0, root only, `onlynlps` TRUE; checked on SCIP 10.0.2). `heuristics={"consensus_multistart": False}` / `DISCOPT_HEUR_CONSENSUS_MULTISTART=0` opts out. The crudeoil pair was not rerun in isolation; the evidence that it is noise is that the heuristic is not called on models with integers.
+
+Open, recorded for follow-up rather than fixed here:
+- **Wide boxes.** SCIP's `maxboundsize` (2e4) and `MINFEAS` (-1e4) together discard every sample on a model whose box is wide; that is 15 of the 69 continuous instances. A sampling box tied to the model's scale is the obvious change, but it is a change to SCIP's design and needs its own measurement against the faithful port recorded here.
