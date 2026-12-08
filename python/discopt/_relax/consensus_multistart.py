@@ -505,6 +505,10 @@ def consensus_multistart(
 
     best = math.inf
     if incumbent_obj is not None and math.isfinite(float(incumbent_obj)):
+        # SCIP's rule, kept as is (``heur_multistart.c``: ``MINIMPRFAC * cutoff``):
+        # with a negative incumbent, 0.95 f* is *above* f*, so the filter admits
+        # slightly worse points rather than demanding a 5% improvement. Deliberate:
+        # the filter only prunes sampled points, and SCIP's behaviour is the baseline.
         best = OBJ_IMPR_FAC * float(incumbent_obj)
 
     def objective(x: np.ndarray) -> float:

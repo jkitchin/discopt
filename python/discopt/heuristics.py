@@ -51,12 +51,16 @@ from discopt.solver_tuning import HEURISTIC_KEYS
 __all__ = [
     "HeuristicResult",
     "SOLVE_KEYS",
+    "alns",
     "available",
+    "crossover",
+    "dins",
     "consensus_multistart",
     "continuous_multistart",
     "feasibility_jump",
     "feasibility_pump",
     "fractional_diving",
+    "gins",
     "integer_local_search",
     "local_branching",
     "mpec",
@@ -1095,6 +1099,408 @@ def nlp_diving(
         run.close()
 
 
+# ------------------------------------------------------- LNS: DINS, GINS, crossover, ALNS
+def _lns_pool(model, incumbent, pool) -> tuple[list, list[str]]:
+    """Verify ``incumbent`` and ``pool``; best first, internal (minimisation) objectives.
+
+    Points the verifier rejects are dropped (their reasons are returned); a rejected
+    ``incumbent`` raises, since every LNS heuristic improves a feasible point.
+    """
+    from discopt._relax.lns import PoolSolution
+    from discopt.validation.feasibility import verify_point
+
+    sign = -1.0 if _maximize(model) else 1.0
+    out: list = []
+    dropped: list[str] = []
+    x_inc = _to_flat(model, incumbent, "incumbent")
+    vr = verify_point(model, x_inc, with_objective=True)
+    if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
+        raise ValueError(f"incumbent is not feasible: {vr.reason or 'objective not finite'}")
+    out.append(PoolSolution(x=x_inc, obj=sign * float(vr.objective), source="incumbent"))
+    for k, p in enumerate(pool or ()):
+        x = _to_flat(model, p, f"pool[{k}]")
+        vr = verify_point(model, x, with_objective=True)
+        if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
+            dropped.append(f"pool[{k}]: {vr.reason or 'objective not finite'}")
+            continue
+        out.append(PoolSolution(x=x, obj=sign * float(vr.objective), source=f"pool[{k}]"))
+    out.sort(key=lambda q: q.obj)
+    return out, dropped
+
+
+def _lns_verified_obj(model, x) -> Optional[float]:
+    """The internal objective of ``x`` when ``verify_point`` accepts it, else ``None``."""
+    from discopt.validation.feasibility import verify_point
+
+    vr = verify_point(model, np.asarray(x, dtype=np.float64), with_objective=True)
+    if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
+        return None
+    return (-1.0 if _maximize(model) else 1.0) * float(vr.objective)
+
+
+def _lns_common(
+    name, model, start, incumbent, time_limit, deterministic, options, known
+) -> tuple[_Run, Any, Any, Any, int, float, dict]:
+    """Shared prologue of the LNS wrappers: run, verified pool, options split."""
+    pool_arg = options.pop("pool", None)
+    lower_bound = options.pop("lower_bound", None)
+    root = options.pop("root", None)
+    max_nodes = int(options.pop("max_nodes", 5000))
+    minimprove = float(options.pop("minimprove", 0.01))
+    kw = {k: options.pop(k) for k in known if k in options}
+    run = _Run(model, name, start, time_limit, deterministic, options, need_start=False)
+    if run.options:
+        run.close()
+        raise TypeError(f"{name}: unknown options {sorted(run.options)}")
+    return run, pool_arg, lower_bound, root, max_nodes, minimprove, kw
+
+
+def _lns_solve_one(run, nb, cutoff, max_nodes) -> tuple[Optional[np.ndarray], dict]:
+    from discopt._relax.lns import solve_neighborhood
+
+    left = run.remaining()
+    tl = 3600.0 if left is None else left
+    sub = solve_neighborhood(run.model, nb, cutoff=cutoff, time_limit=tl, max_nodes=max_nodes)
+    return sub.x, {"sub_status": sub.status, "sub_nodes": sub.nodes, "sub_wall": sub.wall}
+
+
+def _lns_lower_bound(model, lower_bound) -> Optional[float]:
+    if lower_bound is None:
+        return None
+    return (-1.0 if _maximize(model) else 1.0) * float(lower_bound)
+
+
+def _lns_start(run, start, root):
+    """The relaxation point (``start``) and the root point (``root``, default ``start``)."""
+    if start is not None:
+        x_lp = _to_flat(run.model, start, "start")
+        run.stats["start"] = "given"
+    else:
+        x_lp, run.stats["start"] = _relaxation_start(
+            run.model, run.evaluator, run.backend, run.deadline
+        )
+    x_root = x_lp if root is None else _to_flat(run.model, root, "root")
+    return x_lp, x_root
+
+
+def dins(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """DINS, ported from SCIP's ``heur_dins.c`` (Ghosh 2007; #2441 item 7).
+
+    Fixes the binaries on which ``incumbent``, ``start`` (the node's relaxation
+    point; default the NLP relaxation) and ``root`` (the root relaxation point;
+    default ``start``) agree, and on which the first ``solnum`` ``pool`` points agree
+    too; re-bounds each general integer to ``[inc, 2 start - inc]`` (fixed when that
+    is narrower than one); adds a Hamming row of radius ``neighborhood_size`` when
+    more binaries stay free; and solves the sub-MINLP left with an objective cutoff
+    asking for ``minimprove`` of the gap to ``lower_bound`` (model units).
+
+    Options: ``pool`` (feasible points, any order), ``root``, ``lower_bound``,
+    ``max_nodes`` (5000), ``minimprove`` (0.01), ``neighborhood_size`` (18),
+    ``solnum`` (5), ``min_fixing_rate`` (0.3). ``seed`` is unused. Declines without
+    an incumbent, without integers, or when the fixing rate is below the minimum.
+    """
+    from discopt._relax import lns
+
+    run, pool_arg, lb, root, max_nodes, mi, kw = _lns_common(
+        "dins",
+        model,
+        start,
+        incumbent,
+        time_limit,
+        deterministic,
+        options,
+        ("neighborhood_size", "solnum", "min_fixing_rate"),
+    )
+    if incumbent is None:
+        return run.declined("DINS needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    try:
+        pool, dropped = _lns_pool(model, incumbent, pool_arg)
+        x_lp, x_root = _lns_start(run, start, root)
+        cols = lns.Columns.of(model)
+        nb, why = lns.dins_neighborhood(
+            cols,
+            pool[0].x,
+            x_lp,
+            x_root,
+            pool=[p.x for p in pool],
+            nsols_found=len(pool),
+            **kw,
+        )
+        run.stats.update(pool=len(pool), pool_dropped=dropped)
+        if nb is None:
+            return run.declined(why)
+        run.stats.update(
+            fixing_rate=nb.fixing_rate,
+            n_fixed=nb.n_fixed,
+            n_rebounded=nb.n_rebounded,
+            hamming=nb.hamming is not None,
+        )
+        cutoff = lns.cutoff_value(pool[0].obj, _lns_lower_bound(model, lb), mi)
+        x, st = _lns_solve_one(run, nb, cutoff, max_nodes)
+        run.stats.update(st)
+    except BaseException:
+        run.close()
+        raise
+    return run.finish(x, "no improving point in the neighbourhood")
+
+
+def gins(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """GINS, ported from SCIP's ``heur_gins.c`` (#2441 item 7).
+
+    Picks a centre column among a few random ones by its *potential* (the
+    objective's first-order change from ``root`` to ``incumbent`` over the centre's
+    neighbourhood), fixes every integer column further than ``max_distance`` from
+    it in the variable-constraint graph to ``incumbent``, and solves the sub-MINLP
+    left with an objective cutoff. With ``rolling`` (SCIP's default) it moves the
+    centre outward and solves again after each improvement, until the horizon has
+    covered ``0.4`` of the integer columns. ``root`` defaults to ``start`` (default:
+    the NLP relaxation).
+
+    Options: ``pool``, ``root``, ``lower_bound``, ``max_nodes`` (5000),
+    ``minimprove`` (0.01), ``max_distance`` (3), ``min_fixing_rate`` (0.66),
+    ``rolling`` (True). ``seed`` offsets SCIP's random seed (71).
+    """
+    from discopt._relax import lns
+
+    run, pool_arg, lb, root, max_nodes, mi, kw = _lns_common(
+        "gins",
+        model,
+        start,
+        incumbent,
+        time_limit,
+        deterministic,
+        options,
+        ("max_distance", "min_fixing_rate", "rolling"),
+    )
+    rolling_on = bool(kw.pop("rolling", True))
+    if incumbent is None:
+        return run.declined("GINS needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    best: Optional[np.ndarray] = None
+    try:
+        pool, dropped = _lns_pool(model, incumbent, pool_arg)
+        x_lp, x_root = _lns_start(run, start, root)
+        cols = lns.Columns.of(model)
+        graph = lns.VariableGraph.of(model, run.evaluator)
+        state = lns.GinsState(rng=np.random.default_rng(lns.GINS_RANDSEED + int(seed)))
+        x_inc, inc = pool[0].x, pool[0].obj
+        rh = None
+        subs: list[dict] = []
+        lbi = _lns_lower_bound(model, lb)
+        while True:
+            grad = np.asarray(run.evaluator.evaluate_gradient(x_inc), dtype=np.float64)
+            nb, why, rh = lns.gins_neighborhood(
+                graph, cols, x_inc, x_root, grad, state=state, rolling=rh, **kw
+            )
+            if nb is None:
+                if not subs:
+                    return run.declined(why)
+                break
+            cutoff = lns.cutoff_value(inc, lbi, mi)
+            x, st = _lns_solve_one(run, nb, cutoff, max_nodes)
+            st["fixing_rate"] = nb.fixing_rate
+            subs.append(st)
+            obj = _lns_verified_obj(model, x) if x is not None else None
+            if obj is None or not obj < inc:
+                break
+            best, x_inc, inc = x, x, obj
+            left = run.remaining()
+            if not rolling_on or rh is None or not rh.run_again(cols.n_int):
+                break
+            if left is not None and left <= 0.0:
+                break
+        run.stats.update(pool=len(pool), pool_dropped=dropped, sub_solves=subs)
+    except BaseException:
+        run.close()
+        raise
+    return run.finish(best, "no improving point in the neighbourhood")
+
+
+def crossover(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Crossover, ported from SCIP's ``heur_crossover.c`` (Rothberg 2007; #2441 item 7).
+
+    Fixes the integer columns on which ``nusedsols`` (3) feasible points agree (the
+    best three of ``incumbent`` + ``pool``) and solves the sub-MINLP left with an
+    objective cutoff. Declines with fewer than ``nusedsols`` distinct feasible points
+    or when they agree on less than ``min_fixing_rate`` (0.666) of the integers.
+
+    Options: ``pool`` (required in practice), ``lower_bound``, ``max_nodes`` (5000),
+    ``minimprove`` (0.01), ``nusedsols`` (3), ``min_fixing_rate``,
+    ``randomization`` (True). ``start`` and ``seed`` are unused.
+    """
+    from discopt._relax import lns
+
+    run, pool_arg, lb, _root, max_nodes, mi, kw = _lns_common(
+        "crossover",
+        model,
+        start,
+        incumbent,
+        time_limit,
+        deterministic,
+        options,
+        ("nusedsols", "min_fixing_rate", "randomization"),
+    )
+    if incumbent is None:
+        return run.declined("crossover needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    try:
+        pool, dropped = _lns_pool(model, incumbent, pool_arg)
+        cols = lns.Columns.of(model)
+        nb, why, sel = lns.crossover_neighborhood(cols, pool, **kw)
+        run.stats.update(pool=len(pool), pool_dropped=dropped, selected=sel)
+        if nb is None:
+            return run.declined(why)
+        run.stats.update(fixing_rate=nb.fixing_rate, n_fixed=nb.n_fixed)
+        cutoff = lns.cutoff_value(pool[0].obj, _lns_lower_bound(model, lb), mi)
+        x, st = _lns_solve_one(run, nb, cutoff, max_nodes)
+        run.stats.update(st)
+    except BaseException:
+        run.close()
+        raise
+    return run.finish(x, "no improving point in the neighbourhood")
+
+
+def alns(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Adaptive LNS, ported from SCIP's ``heur_alns.c`` (Hendel 2022; #2441 item 7).
+
+    Runs ``calls`` (default 6) ALNS steps: a bandit picks an arm (RENS, RINS, local
+    branching, crossover, DINS, GINS), its fixings are completed or trimmed to the
+    arm's adaptive target fixing rate, the sub-MINLP is solved with an objective
+    cutoff, and the reward (verified improvement, closed gap, effort) updates the
+    bandit. An improvement becomes the incumbent of the next step.
+
+    Options: ``pool``, ``root``, ``lower_bound``, ``minimprove`` (0.01), ``calls``,
+    ``arms`` (a subset of the six), ``bandit`` (``"i"`` Exp.3-IX, the default;
+    ``"e"`` Exp.3, ``"u"`` UCB, ``"g"`` epsilon-greedy), ``step_time`` (wall per
+    sub-solve; default an equal share of what is left). ``seed`` offsets SCIP's 113.
+    ``stats["steps"]`` lists each step's arm, status, reward and fixing rate.
+    """
+    from discopt._relax import lns
+
+    run, pool_arg, lb, root, _max_nodes, mi, kw = _lns_common(
+        "alns",
+        model,
+        start,
+        incumbent,
+        time_limit,
+        deterministic,
+        options,
+        ("calls", "arms", "bandit", "step_time"),
+    )
+    if incumbent is None:
+        return run.declined("ALNS needs an incumbent (pass incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    calls = int(kw.get("calls", 6))
+    best: Optional[np.ndarray] = None
+    try:
+        pool, dropped = _lns_pool(model, incumbent, pool_arg)
+        x_lp, x_root = _lns_start(run, start, root)
+        cols = lns.Columns.of(model)
+        al = lns.Alns(
+            kw.get("arms", lns.ALNS_ARMS),
+            bandit=kw.get("bandit", "i"),
+            seed=lns.ALNS_SEED + int(seed),
+        )
+        al.minimprove = mi
+        ctx = lns.LnsContext(
+            model=model,
+            cols=cols,
+            pool=pool,
+            x_lp=x_lp,
+            x_root=x_root,
+            lower_bound=_lns_lower_bound(model, lb),
+            nodes=0,
+            graph=lns.VariableGraph.of(model, run.evaluator),
+            nsols_found=len(pool),
+        )
+        steps: list[dict] = []
+        for k in range(calls):
+            left = run.remaining()
+            if left is not None and left <= 0.0:
+                break
+            ctx.obj_grad = np.asarray(run.evaluator.evaluate_gradient(ctx.x_inc), dtype=np.float64)
+            share = kw.get("step_time")
+            tl = (
+                float(share)
+                if share is not None
+                else (3600.0 if left is None else left / max(calls - k, 1))
+            )
+            if left is not None:
+                tl = min(tl, left)
+            stp = al.step(ctx, time_limit=tl, is_better=lambda x: _lns_verified_obj(model, x))
+            rec: dict = {
+                "arm": stp.arm,
+                "status": stp.status,
+                "reward": stp.reward,
+                "improved": stp.improved,
+            }
+            if stp.reason:
+                rec["reason"] = stp.reason
+            if stp.nb is not None:
+                rec["fixing_rate"] = stp.nb.fixing_rate
+            if stp.sub is not None:
+                rec["nodes"] = stp.sub.nodes
+            steps.append(rec)
+            if stp.improved and stp.sub is not None and stp.sub.x is not None:
+                obj = _lns_verified_obj(model, stp.sub.x)
+                if obj is not None:
+                    best = stp.sub.x
+                    pool.insert(0, lns.PoolSolution(x=best, obj=obj, source=f"alns:{stp.arm}"))
+            if stp.nb is None and stp.sub is None:
+                break
+        run.stats.update(
+            pool=len(pool),
+            pool_dropped=dropped,
+            steps=steps,
+            bandit_probabilities=al.bandit.probabilities().tolist(),
+        )
+    except BaseException:
+        run.close()
+        raise
+    return run.finish(best, "no improving point in any neighbourhood")
+
+
 def mpec(
     model,
     *,
@@ -1383,6 +1789,10 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "nlp_diving": nlp_diving,
+    "dins": dins,
+    "gins": gins,
+    "crossover": crossover,
+    "alns": alns,
     "mpec": mpec,
     "consensus_multistart": consensus_multistart,
     "early_primal": early_primal,
