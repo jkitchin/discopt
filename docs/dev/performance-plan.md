@@ -19125,3 +19125,11 @@ celar6-sub0, autocorr_bern50-50 and eg_int_s within run-to-run spread. What is l
 there is the generic walk itself: on faclay60, 341,990 nodes at about 25 us each, the
 largest single cost `_sum_node` (251k calls) and the scalarizer's shape inference. A
 further constant factor there means a native canonicalizer, not more Python tuning.
+
+End to end, the commit before the series (`13f7472`) against the series' last
+commit, kernel mode, two interleaved runs each at load 0.6-1.0, relaxation hash
+identical in every pair: maxcsp-ehi-85-297-12 20.1/21.2 -> 10.0/9.8 s, faclay60
+24.2/26.5 -> 14.2/16.0 s, celar6-sub0 12.8/13.4 -> 6.5/6.7 s, autocorr_bern50-50
+9.1/9.8 -> 4.5/4.6 s, eg_int_s 13.2/12.6 -> 9.8/11.2 s. About 2x on the
+bilinear-dominated builds; eg_int_s, whose time is in per-node curvature and
+interval work on a few large rows rather than in products, gains least.

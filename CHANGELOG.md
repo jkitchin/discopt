@@ -91,9 +91,11 @@ The release procedure that produces these entries is documented in
   reconstructing and walking the expression; the 0-d `Interval` product runs on
   Python floats; and `canonicalize` interns `x_i * x_j` directly and merges terms by
   node identity. Each change leaves the relaxation and the canonical form bit for
-  bit unchanged (hash-checked on the in-repo corpus). Measured step by step in
-  interleaved runs: the row buffer took maxcsp-ehi-85-297-12's kernel-mode build from
-  about 17.5 s to 13 s, and the direct product bounds from about 13.6 s to 11.2 s.
+  bit unchanged (hash-checked on the in-repo corpus). Kernel-mode build, before the
+  series against after, two interleaved runs each at load below 1:
+  maxcsp-ehi-85-297-12 20.1/21.2 s -> 10.0/9.8 s, faclay60 24.2/26.5 -> 14.2/16.0 s,
+  celar6-sub0 12.8/13.4 -> 6.5/6.7 s, autocorr_bern50-50 9.1/9.8 -> 4.5/4.6 s,
+  eg_int_s 13.2/12.6 -> 9.8/11.2 s.
   A shared setup budget for the optional pre-search passes (#2469 item 2) was built
   behind a flag and measured: 2 of 181 no-point instances gained a point and 2 lost
   one, against a kill bar of about 20, so it was removed.
