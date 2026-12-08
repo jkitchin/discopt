@@ -8634,15 +8634,16 @@ def solve_lp_nlp_bb(
     #: former: by then the separator has fallen silent, so no restart remains to
     #: carry a check-in and there is nothing left to cut short.
     converged_observed = [False]
-    #: #2470: the best internal-sense dual bound any check-in has carried, which is
-    #: what the caller's hook is shown. A check-in reports the bound of the tree it
-    #: is in, and a restarted tree (a lazy-row restart, or the #2432 master-point
-    #: restart) starts again from its own root: on ``fo9`` the hook saw 6.67 at
-    #: 5.2 s and then 2.62, the root bound, at 17.7 s. Every tree is a relaxation of
-    #: the same MINLP, so the earlier bound still holds; showing the drop made a
-    #: progress guard read a restart as the bound moving. Only the hook's context
-    #: uses it: the convergence test below keeps reading the check-in's own bound.
-    best_hook_lb: list[Optional[float]] = [None]
+    # #2470: the hook is shown the bound of the tree the check-in is in, NOT the
+    # best bound across trees. A restarted tree (a lazy-row restart, or the #2432
+    # master-point restart) starts again from its own root, so the hook sees the
+    # bound fall back (``fo9``: 6.67 at 5.2 s, then 2.62 at 17.7 s). Showing the
+    # running best instead was tried and falsified: the progress guard then read a
+    # restarted tree's catch-up as a flat bound and handed over just before the
+    # tree certified (``rsyn0830m`` at 30 s: certified at 17.5 s, 3/3 runs, with the
+    # per-tree bound; handed over at 16.8 s, 3/3 runs, with the running best). The
+    # guard judges whether the search is still moving, and the current tree is the
+    # search. performance-plan.md §136.
 
     def _master_bound_internal(raw) -> Optional[float]:
         """The master's dual bound in the internal minimization sense, or None."""
@@ -8699,11 +8700,6 @@ def solve_lp_nlp_bb(
                 return True
         if is_final or hook is None:
             return False
-        if lb is not None and (best_hook_lb[0] is None or lb > best_hook_lb[0]):
-            best_hook_lb[0] = lb
-        # ``_master_bound_internal`` withdraws every bound once a heuristic no-good
-        # cut exists (#2432), so a withdrawn ``lb`` withdraws the best one too.
-        lb = None if lb is None else best_hook_lb[0]
         context: dict[str, object] = {
             "event": "termination",
             "elapsed": float(time.perf_counter() - t_start),

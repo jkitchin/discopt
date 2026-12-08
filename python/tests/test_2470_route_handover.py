@@ -1,13 +1,15 @@
 """#2470: the convex-MINLP route's hand-over to the fallback, on the single-tree method.
 
-Four defects and one policy, each pinned here:
+Three defects, one policy and one falsified change, each pinned here:
 
 * The #1066 guard's "no finite dual bound" verdict fired on routes whose master
   reported a finite bound at every check-in but had no incumbent (``fo9``: 24
   bounds, 0 incumbents; ``tls4``: 38 and 0). The verdict now says which it was.
-* The hook was shown the bound of the *current* tree, so a restart read as the
-  bound falling back to the root (``fo9``: 6.67 at 5.2 s, 2.62 at 17.7 s). It is
-  now shown the best bound any check-in carried.
+* The hook is shown the bound of the *current* tree, which falls back to the
+  root on a restart (``fo9``: 6.67 at 5.2 s, 2.62 at 17.7 s). Showing the best
+  bound across trees instead was tried and falsified (``rsyn0830m`` lost its
+  certificate: the guard read the restarted tree's catch-up as a flat bound), so
+  that is pinned here as the contract.
 * A route that ran to the wall with no incumbent reported ``iteration_limit``:
   the in-house master reports every unfinished stop that way.
 * ``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD``: on the in-house master the route keeps
@@ -223,8 +225,13 @@ def _toy_convex_minlp():
     return m
 
 
-def test_the_hook_is_shown_the_best_bound_not_the_current_trees(monkeypatch):
-    """A restarted tree reports its own root bound; the hook must not see a drop."""
+def test_the_hook_is_shown_the_current_trees_bound(monkeypatch):
+    """A restarted tree reports its own root bound, and the hook sees it.
+
+    The guard judges whether the search is still moving; a restarted tree's
+    climb back is that movement. Hiding it behind the running best handed
+    ``rsyn0830m`` over at 16.8 s, a second before the tree certified (3/3 runs).
+    """
     import discopt.solvers.milp_simplex as ms
     from discopt.solvers.milp_simplex import MILPResult
     from discopt.solvers.oa import solve_lp_nlp_bb
@@ -248,7 +255,7 @@ def test_the_hook_is_shown_the_best_bound_not_the_current_trees(monkeypatch):
         termination_hook=lambda ctx: bool(seen.append(dict(ctx))),
     )
     assert len(seen) == len(tree_bounds), "the fake master's check-ins never reached the hook"
-    assert [c["current_dual_bound"] for c in seen] == [5.0, 7.0, 7.0, 7.0]
+    assert [c["current_dual_bound"] for c in seen] == tree_bounds
     assert {c["milp_backend"] for c in seen} == {"simplex"}
 
 

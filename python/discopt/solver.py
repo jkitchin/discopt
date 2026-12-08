@@ -13152,6 +13152,12 @@ def _convex_route_single_tree_trend_enabled() -> bool:
     ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
     untouched: the measurement is on the single-tree route only.
 
+    *Retracted for the current tree (#2470):* ``squfl015-060``'s fallback
+    certificate no longer reproduces. At 30 s and at 60 s neither arm certifies with
+    the reserve on, and the fallback's bound is below the route's (152.5 against
+    311.0 at 30 s); given the whole budget, the route certified it at 28.8 s of 30.
+    On the in-house master the reserve is now skipped (``_convex_route_simplex_hold_enabled``).
+
     **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
     interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
     corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
@@ -13637,7 +13643,9 @@ def _route_progress_guard_options(
         # deadline to get the hook called -- and has no separate master to give one
         # to. The fixed split cost it ``rsyn0820m02m``, which certifies at 37.5s of
         # a 60s limit and was cut at the 30s wall (measured 2026-08-29, both arms
-        # back to back). The reserve is not waste, though: ``squfl015-060`` is
+        # back to back). [#2470: the squfl015-060 claim below no longer reproduces;
+        # see `_convex_route_single_tree_trend_enabled`.] The reserve is not waste,
+        # though: ``squfl015-060`` is
         # certified by the FALLBACK, not the route, and giving the route the whole
         # limit loses it (optimal -> feasible in the same panel). Progress is what
         # separates those two rows; the clock cannot.
