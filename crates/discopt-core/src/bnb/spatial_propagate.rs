@@ -313,8 +313,7 @@ fn propagate_square(
     coeffs: &[f64],
     cst: f64,
     w: usize,
-    range: (f64, f64),
-    exact_roots: bool,
+    (range, exact_roots): ((f64, f64), bool),
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
@@ -421,7 +420,7 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             }
         }
         EnvTerm::AffineSquare { j, w, coeff, cst } => {
-            changed |= propagate_square(&[j], &[coeff], cst, w, NO_FORM_RANGE, false, lo, hi)?;
+            changed |= propagate_square(&[j], &[coeff], cst, w, (NO_FORM_RANGE, false), lo, hi)?;
         }
         EnvTerm::Sqrt { x, w, coeff, cst } => {
             // arg = coeff*x + cst >= 0; w = sqrt(arg) >= 0.
@@ -644,8 +643,7 @@ fn propagate_fixpoint_rounds(
                     a_coeffs,
                     *a_const,
                     *w,
-                    form_ranges[0],
-                    *clip_by_aux,
+                    (form_ranges[0], *clip_by_aux),
                     lo,
                     hi,
                 ) {

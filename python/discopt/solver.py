@@ -14086,6 +14086,10 @@ def _charge_probe_nodes(max_nodes: int, spent: int) -> int:
     spent``, which the native kernel (#2472) and the MILP engine (#1874) then
     honour as a caller's cap instead of reading it as uncapped. Floored at 1 so
     the lifted arm still runs.
+
+    Route-independent, so it also changes the Python tree's budget: after a losing
+    probe that tree now gets the full 100k default where it used to get ``100_000 -
+    spent``. A small, sound budget change (more nodes, same certificate rules).
     """
     if int(max_nodes) == _DEFAULT_MAX_NODES:
         return int(max_nodes)
