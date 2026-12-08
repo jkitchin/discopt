@@ -84,6 +84,19 @@ The release procedure that produces these entries is documented in
   gabriel09, waste and waterno2_24. On the 181 instances #2469 lists without a point
   at 30 s (measured before the sign-LP limit), points found 11 -> 15 and searches
   started 68 -> 73.
+- **The native kernel's relaxation build is faster (#2469).** The cold build keeps its
+  LP rows in a native buffer and builds each product's four McCormick rows in Rust,
+  through the same core the kernel regenerates them with per node; the interval
+  bounds of a product of plain variables are computed directly instead of by
+  reconstructing and walking the expression; the 0-d `Interval` product runs on
+  Python floats; and `canonicalize` interns `x_i * x_j` directly and merges terms by
+  node identity. Each change leaves the relaxation and the canonical form bit for
+  bit unchanged (hash-checked on the in-repo corpus). Measured step by step in
+  interleaved runs: the row buffer took maxcsp-ehi-85-297-12's kernel-mode build from
+  about 17.5 s to 13 s, and the direct product bounds from about 13.6 s to 11.2 s.
+  A shared setup budget for the optional pre-search passes (#2469 item 2) was built
+  behind a flag and measured: 2 of 181 no-point instances gained a point and 2 lost
+  one, against a kill bar of about 20, so it was removed.
 - **Kernel route defaults outside the #2420 flags.** These apply to every model the
   native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
   - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`

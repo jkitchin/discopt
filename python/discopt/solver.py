@@ -16217,35 +16217,6 @@ def _scoped_strategy(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
-#: #2469 item 2: the default share of ``time_limit`` for :func:`_setup_budget_frac`,
-#: the issue's proposal ("at most 30% of the limit across all of them").
-_SETUP_BUDGET_DEFAULT_FRAC = 0.3
-
-
-def _setup_budget_frac() -> float:
-    """The share of ``time_limit`` the optional pre-search passes may spend TOGETHER,
-    measured from the solve's start (#2469 item 2), or ``0.0`` when the shared budget
-    is off.
-
-    ``DISCOPT_SETUP_BUDGET=1`` turns it on (default OFF until its corpus panel
-    passes, ``docs/dev/flag-retirement-audit.md``); ``DISCOPT_SETUP_BUDGET_FRAC``
-    sets the share, default :data:`_SETUP_BUDGET_DEFAULT_FRAC`. Off, each pass keeps
-    only its own share and the whole-solve deadline, which is how setup used nearly
-    all of a 30 s limit on the no-point set. A share outside ``(0, 1]`` raises."""
-    on = os.environ.get("DISCOPT_SETUP_BUDGET", "0").strip().lower()
-    if on not in ("1", "true", "yes", "on"):
-        return 0.0
-    # A literal default: a numeric share, not an off-switch (CLAUDE.md §5 scope).
-    raw = os.environ.get("DISCOPT_SETUP_BUDGET_FRAC", "0.3").strip()
-    try:
-        frac = float(raw)
-    except ValueError:
-        frac = math.nan
-    if not (0.0 < frac <= 1.0):
-        raise ValueError(f"DISCOPT_SETUP_BUDGET_FRAC must be a number in (0, 1], got {raw!r}")
-    return frac
-
-
 def _trivial_early_enabled() -> bool:
     """``DISCOPT_TRIVIAL_PRIMAL_EARLY`` gate (#2469), read at call time. Default ON
     since its section 5 panel (``docs/dev/flag-retirement-audit.md``: points 79 ->
@@ -18119,29 +18090,6 @@ def solve_model(
             return _remaining_budget()
         return max(0.0, _remaining_budget() - _rr_reserve_s)
 
-    # #2469 item 2: ONE deadline for the optional pre-search passes, shared rather
-    # than each pass sizing its own share of ``time_limit`` (declared-box 15%,
-    # periodic 5%, root presolve 25%, OBBT 10%, plus the unbudgeted reformulations,
-    # which together used the whole limit). Off (``inf``) unless
-    # ``DISCOPT_SETUP_BUDGET=1``. Only passes whose omission merely leaves a
-    # looser box or an unreformulated model read it; routing and classification,
-    # which a route needs, do not, but their time counts against it.
-    _setup_frac = _setup_budget_frac()
-    _setup_cap_end = (
-        _solve_t0 + _setup_frac * float(time_limit)
-        if _setup_frac > 0.0 and math.isfinite(float(time_limit))
-        else math.inf
-    )
-
-    def _setup_cap_remaining() -> float:
-        """Seconds left in the shared setup budget (``inf`` when it is off)."""
-        return max(0.0, _setup_cap_end - time.perf_counter())
-
-    def _setup_exhausted() -> bool:
-        """``_deadline_exhausted`` for an optional setup pass: also true once the
-        shared setup budget is spent."""
-        return _deadline_exhausted() or _setup_cap_remaining() <= 0.0
-
     def _setup_abort_deadline() -> Optional[float]:
         """Abort deadline for a root-setup ``solve_at_node`` build (#1924).
 
@@ -18554,9 +18502,7 @@ def solve_model(
     # parameter. Same shape as the root presolve budget: a share of
     # ``time_limit``, clamped to what is actually left. Truncation only weakens
     # the box.
-    _nbt_budget_s = min(
-        min(max(0.15 * float(time_limit), 2.0), 30.0), _remaining_budget(), _setup_cap_remaining()
-    )
+    _nbt_budget_s = min(min(max(0.15 * float(time_limit), 2.0), 30.0), _remaining_budget())
     _declared_tightening = _declared_box_tightening(
         model, deadline=_role2_deadline(time.perf_counter() + _nbt_budget_s)
     )
@@ -18655,7 +18601,7 @@ def solve_model(
     from discopt._relax.presolve_deadline import PresolveDeadline
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
-    _presolve_deadline = PresolveDeadline(_setup_exhausted)
+    _presolve_deadline = PresolveDeadline(_deadline_exhausted)
     _soc_caller_model = model
     _soc_rows: list = []
     # #2387: the generic quadratic-cone detector rewrites rows only a convex
@@ -19954,9 +19900,7 @@ def solve_model(
     # run. The pass itself still runs: its box checks and its snapping of
     # sub-tolerance ``lb > ub`` crossovers do not depend on the rules.
     _per_rules = () if _already_linear else (PeriodicVariableBoundRule(), FunctionDomainBoundRule())
-    _per_budget_s = min(
-        min(max(0.05 * float(time_limit), 1.0), 10.0), _remaining_budget(), _setup_cap_remaining()
-    )
+    _per_budget_s = min(min(max(0.05 * float(time_limit), 1.0), 10.0), _remaining_budget())
     _per_lb, _per_ub, _per_stats = tighten_nonlinear_bounds(
         model,
         _origin_lb_chk,
@@ -20776,7 +20720,7 @@ def solve_model(
     ):
         logger.info("Root presolve skipped: the HiGHS LP/MILP route presolves internally")
         presolve = False
-    if _model_repr is not None and presolve and not _setup_exhausted():
+    if _model_repr is not None and presolve and not _deadline_exhausted():
         # #1514: no ``except``. The orchestrator declines by return value (a pass
         # with nothing to do, a spent ``time_limit_ms``), and ``propagate_bounds_to_model``
         # RAISES on purpose -- ``ValueError`` for an optimality-derived box that must not
@@ -20799,11 +20743,7 @@ def solve_model(
         # `NoProgress` instead of the cap and total root-presolve wall over
         # the corpus fell 58.5s -> 15.4s. Keep the cap anyway — a model
         # whose passes genuinely keep finding work must not starve search.
-        _presolve_budget_s = min(
-            min(max(0.25 * float(time_limit), 2.0), 30.0),
-            _remaining_budget(),
-            _setup_cap_remaining(),
-        )
+        _presolve_budget_s = min(min(max(0.25 * float(time_limit), 2.0), 30.0), _remaining_budget())
         _model_repr, _presolve_stats = run_root_presolve(
             _model_repr,
             eliminate=True,
@@ -20847,7 +20787,7 @@ def solve_model(
     # tightening is the one pass below that skip whose product HiGHS cannot
     # reproduce internally (see the note there). A user's explicit
     # ``presolve=False`` still disables it.
-    if presolve_requested and not _setup_exhausted():
+    if presolve_requested and not _deadline_exhausted():
         try:
             from discopt.solvers._root_presolve import (
                 coef_tighten_enabled,
@@ -20870,7 +20810,7 @@ def solve_model(
     # Disabled by default because it walks the Python expression DAG and
     # can be slow on very large models. Skipped once the budget is blown (#654):
     # it only tightens bounds, so declining it leaves a valid looser box.
-    if presolve and presolve_reverse_ad and not _setup_exhausted():
+    if presolve and presolve_reverse_ad and not _deadline_exhausted():
         # #1514/#1520: no ``except``. ``run_reverse_ad_tightening`` has no decline of its
         # own (it returns a count); a raise from it or ``tighten_box`` is a defect.
         from discopt._relax.presolve_pipeline import run_reverse_ad_tightening
@@ -20884,7 +20824,7 @@ def solve_model(
     # bound via spectral decomposition. Used only as an informational
     # diagnostic at the root; does not affect the B&B tree directly. Skipped
     # once the budget is blown (#654): purely diagnostic, safe to omit.
-    if eigenvalue_root_bound and not _setup_exhausted():
+    if eigenvalue_root_bound and not _deadline_exhausted():
         try:
             from discopt._relax.convexity.eigenvalue_arith import (
                 QuadraticForm,
@@ -22015,9 +21955,7 @@ def solve_model(
     # relaxation node is otherwise sentinel-pruned, which taints the spatial dual
     # bound so the (already-found) optimum cannot be certified. Runs before the root
     # OBBT below so OBBT's min/max LPs over the relaxation are themselves bounded.
-    lb, ub, _nl_root_infeasible = _apply_nonlinear_tightening_with_status(
-        model, lb, ub, deadline=_setup_cap_end if math.isfinite(_setup_cap_end) else None
-    )
+    lb, ub, _nl_root_infeasible = _apply_nonlinear_tightening_with_status(model, lb, ub)
     if _nl_root_infeasible:
         wall_time = time.perf_counter() - t_start
         return SolveResult(
@@ -22077,7 +22015,7 @@ def solve_model(
         # declining it leaves a valid looser envelope and lets the wall track
         # ``time_limit`` instead of paying a full clamped OBBT sweep past the
         # deadline. (When time remains, the budget below still clamps it.)
-        and not _setup_exhausted()
+        and not _deadline_exhausted()
         # Continuous (or mixed) models keep the original ≤500-var reach. The
         # pure-integer-nonlinear path is newer and capped tighter (≤50 vars, the
         # ``_AUTO_RLT_LEVEL1_MAX_VARS`` scale): there OBBT reaches a fixpoint in a
@@ -22098,11 +22036,7 @@ def solve_model(
         # #1152: ``_setup_remaining_budget`` withholds the root-fallback
         # reserve, so a root OBBT sweep entered near the deadline can no longer
         # spend the slice the last-ditch bound producer needs.
-        _obbt_budget = min(
-            min(max(time_limit * 0.1, 2.0), 15.0),
-            _setup_remaining_budget(),
-            _setup_cap_remaining(),
-        )
+        _obbt_budget = min(min(max(time_limit * 0.1, 2.0), 15.0), _setup_remaining_budget())
 
         # #282 iterate-to-convergence lever (default OFF). The ``rounds=3`` cap
         # stops the root OBBT far short of the fixpoint on a wide-box dense

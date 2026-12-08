@@ -19078,13 +19078,50 @@ interleaved with this branch before the sign-LP limit: points found 11 -> 15 (7 
 3 lost, the 3 losses timing flips at the deadline on rerun), searches started 68 -> 73,
 a bound 83 -> 88, total wall 5606 -> 5643 s.
 
-**Item 2 (shared setup budget): not built, and not yet falsified.** A cap can only
-skip the optional passes. On the 104 instances above, the median cap saving would be
-3.8 s while the mandatory structure passes (kernel spec build, convexity routing,
+**Item 2 (shared setup budget): built, measured, retired.** A cap can only skip the
+optional passes. On the 104 instances above, the median cap saving would be 3.8 s while
+the mandatory structure passes (kernel spec build, convexity routing,
 `has_factorable_work`, reformulations) take most of the rest: eg_int_s builds its
 uniform relaxation for 10.2 s on 8 variables and 28 rows of about 4170 nodes each, in
-per-node Python interval and curvature work. An upper-bound probe at 120 s found a
-point on 25 of the first 47 of these instances, so the gap is real, but closing it is
-constant-factor work in those passes rather than a budget. This is an estimate from
-the profile, not the experiment #2469 asks for (a cap behind a flag, killed if fewer
-than about 20 of 233 instances gain a point); that experiment remains open.
+per-node Python interval and curvature work. The experiment #2469 asks for was then
+run as `DISCOPT_SETUP_BUDGET` (one deadline at 0.3 of `time_limit` from the solve's
+start for the declared-box and periodic tightening, the `PresolveDeadline`
+reformulations, root presolve, reverse AD, the eigenvalue diagnostic, the root
+nonlinear tightening and root OBBT). Entry probe on maxcsp-ehi-85-297-12 at 30 s:
+`integer_bilinear` skipped and `factorable` abandoned at 11.2 s as designed, and still
+no point, because the kernel's relaxation build that follows did not finish. Panel
+(`flag_onoff_corpus_panel.py --time-limit 30 --jobs 3`, in-repo corpus plus the 181
+no-point instances, 254 rows): points 95 -> 95 (gained oil and qap, lost kan_r5_h1_n8
+and super3t, each by the solve switching between the native kernel and the Python
+tree), certified 60 -> 59 (tspn10, 29.4 s OFF against 30.1 s ON), 0 errors, 190
+feasibility checks. Kill criterion (fewer than about 20 instances gaining a point):
+met, so the flag and its implementation are deleted. The estimate above holds: the
+time is in passes a budget cannot skip.
+
+**Kernel relaxation build: constant-factor work.** That is where the same PR went
+instead, each change bound-neutral (relaxation or canonical-DAG hash identical to its
+parent on all 74 in-repo corpus instances in both build modes, with a bit-for-bit test
+against the code it replaces):
+
+| change (build mode) | maxcsp-ehi-85-297-12 | faclay60 | celar6-sub0 | autocorr_bern50-50 |
+|---|---|---|---|---|
+| scalar `Interval` product, inlined slack (default) | 26.0/23.5 -> 21.1/18.4 | 24.2/28.4 -> 20.7/23.4 | 15.4/19.2 -> 13.9/16.6 | 93.4/83.2 -> 77.4/75.8 |
+| native row buffer + McCormick rows in Rust (kernel) | 18.2/16.7 -> 12.0/13.9 | 18.9/20.5 -> 15.8/16.0 | 9.8/9.8 -> 7.4/7.5 | 7.1/7.8 -> 5.1/5.6 |
+| direct bounds of variable products (kernel) | 13.8/13.4 -> 11.3/11.2 | 16.0/19.2 -> 14.8/15.5 | 9.8/9.4 -> 8.0/7.6 | 6.5/5.4 -> 4.7/4.3 |
+
+Seconds of `build_uniform_relaxation`, parent -> change, two runs each, interleaved in
+alternating order. Each row is its own run: compare within a row, not across rows (the
+kernel mode skips the separable floor and convex lift, which is most of
+autocorr_bern50-50's default-mode build, and the last row ran at load 7-10 on 4
+cores beside the panel). Every pair had the same relaxation hash.
+
+`canonicalize` (one pass per solve) took a `x_i * x_j` shortcut in `_prod` and
+identity-keyed merge dicts, with the canonical DAG unchanged (node-by-node hash, all 74
+corpus instances and 279 of the 281 scratch MINLPLib instances; the other two, waters
+and watersbp, hold SOS constraints that a direct `canonicalize` call rejects in both
+arms): maxcsp-ehi-85-297-12
+5.1/5.0/5.3 -> 4.6/4.4/5.0 s, three interleaved runs; faclay60 (9.0 s),
+celar6-sub0, autocorr_bern50-50 and eg_int_s within run-to-run spread. What is left
+there is the generic walk itself: on faclay60, 341,990 nodes at about 25 us each, the
+largest single cost `_sum_node` (251k calls) and the scalarizer's shape inference. A
+further constant factor there means a native canonicalizer, not more Python tuning.

@@ -79,3 +79,17 @@ def test_shortcut_builds_the_same_dag(monkeypatch, idx):
     slow = _fingerprint(C.canonicalize(model))
     assert fast == slow
     assert len(fast[0]) > 20
+
+
+def test_the_sort_key_is_cached_and_equals_the_key_repr():
+    m = dm.Model("t2469_sortkey")
+    x = m.continuous("x", lb=0.0, ub=1.0)
+    y = m.continuous("y", lb=0.0, ub=1.0)
+    m.minimize(x * y + x * x + 3.0 * y)
+    dag = C.canonicalize(m)
+    node = dag.objective
+    assert C._SORT_KEY_ATTR not in node.__dict__
+    first = C._sort_key(node)
+    assert first == repr(node.key)
+    assert node.__dict__[C._SORT_KEY_ATTR] is first
+    assert C._sort_key(node) is first
