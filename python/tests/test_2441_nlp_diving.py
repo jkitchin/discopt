@@ -364,15 +364,21 @@ def test_unknown_option_raises():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_off():
+def test_default_on():
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
-    assert "nlp_diving" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("nlp_diving")
+    assert "nlp_diving" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("nlp_diving")
 
 
-def test_off_by_default_inside_the_solve():
+def test_runs_by_default_inside_the_solve():
     r = _corpus("tspn05").solve(time_limit=30)
+    h = (r.solver_stats or {}).get("heuristics", {}).get("nlp_diving")
+    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
+
+
+def test_off_opts_out():
+    r = _corpus("tspn05").solve(time_limit=30, heuristics={"nlp_diving": False})
     assert "nlp_diving" not in (r.solver_stats or {}).get("heuristics", {})
 
 

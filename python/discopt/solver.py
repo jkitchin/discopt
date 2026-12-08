@@ -3425,7 +3425,7 @@ def _native_kernel_seed_candidates(
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
     if xr is not None and ev is not None and time.perf_counter() < deadline:
-        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, default OFF until its §5
+        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, ON by default since its §5
         # panel): SCIP's NLP diving from the relaxation point, Rust FBBT between
         # bound changes, one-level backtracking. Like the pump it is an extra source
         # and does not count toward ``_seed_yielded``. The ``@attributed`` decorator
