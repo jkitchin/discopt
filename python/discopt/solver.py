@@ -3512,6 +3512,87 @@ def _native_kernel_seed_candidates(
             yield from _seed_emit(origin, "lp_feasibility_pump", _px)
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, ON by default since its §5
+        # panel): SCIP's NLP diving from the relaxation point, Rust FBBT between
+        # bound changes, one-level backtracking. Like the pump it is an extra source
+        # and does not count toward ``_seed_yielded``. The ``@attributed`` decorator
+        # on ``nlp_diving_candidates`` is the authoritative switch. After the LP pump,
+        # not before: ahead of it the dive's ~2 s came out of the pump's share of the
+        # window and ``supplychainr1_022020`` lost the pump's 3661847 (4277282 ON, 2/2
+        # runs alone). SCIP also runs it late (after the LP plunge).
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nlp_diving"):
+            from discopt._relax.nlp_diving import nlp_diving_candidates
+
+            _nd_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _nd_nlp = _kernel_nlp_options(nlp_options, {}, _nd_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _nd = nlp_diving_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            else:
+                _nd = nlp_diving_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            for _pt in _nd:
+                yield from _seed_emit(origin, "nlp_diving", _pt)
+
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
+        # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
+        # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
+        # anything else at no cost. An extra source like the pump and the dive: not
+        # counted toward ``_seed_yielded``, and after the LP pump so it takes none of
+        # the pump's share of the window. The ``@attributed`` decorator on
+        # ``mpec_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("mpec"):
+            from discopt._relax.mpec_heuristic import mpec_candidates
+
+            _mp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _mp_nlp = _kernel_nlp_options(nlp_options, {}, _mp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _mp = mpec_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            else:
+                _mp = mpec_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            for _pt in _mp:
+                yield from _seed_emit(origin, "mpec", _pt)
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3539,6 +3620,50 @@ def _native_kernel_seed_candidates(
         if ils is not None and ils[0] is not None:
             KERNEL_SEED_ILS_STATS["found"] += 1
             yield from _seed_emit(origin, "integer_local_search", ils[0])
+
+    if not int_pos and time.perf_counter() < deadline:
+        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default ON since
+        # its §5 panel): SCIP's ``heur_multistart.c``, its ``onlynlps`` class. 100
+        # random points moved by constraint consensus, clustered, at most 3 sub-NLPs.
+        # Ahead of the stratified multistart, not after it: in the entry experiment
+        # (70 pure-continuous instances, 12 s each) it never took more than 3.1 s
+        # (median 0.26 s), and on the three instances where it beat the stratified
+        # multistart (powerflow0014p, powerflow0039p, qp3) that one either ran the
+        # whole 12 s without a point or missed the optimum. The ``@attributed``
+        # decorator on ``consensus_multistart_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("consensus_multistart"):
+            from discopt._relax.consensus_multistart import consensus_multistart_candidates
+
+            _cm_budget = _role2_budget(max(1e-3, min(4.0, deadline - time.perf_counter())))
+            _cm_nlp = _kernel_nlp_options(nlp_options, {}, _cm_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _cm = consensus_multistart_candidates(
+                    _make_evaluator(_src_model),
+                    model=_src_model,
+                    lb=lb[:_src_n],
+                    ub=ub[:_src_n],
+                    lift=(ev, xr if xr is not None else midpoint),
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            else:
+                _cm = consensus_multistart_candidates(
+                    ev if ev is not None else _make_evaluator(model),
+                    model=model,
+                    lb=lb[:n_orig],
+                    ub=ub[:n_orig],
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            for _pt in _cm:
+                yield from _seed_emit(origin, "consensus_multistart", _pt)
 
     if not int_pos and time.perf_counter() < deadline:
         try:
@@ -26576,6 +26701,64 @@ def solve_model(
                         raise
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+            # --- Constraint-consensus multistart (#2441 item 6) ---
+            # SCIP's ``heur_multistart.c`` on the class it serves (``onlynlps``):
+            # random points moved by constraint consensus, clustered, one sub-NLP per
+            # cluster (at most 3). Ahead of the stratified multistart below, which
+            # runs either way: it is cheap (at most 3.1 s in its entry experiment) and
+            # its points then raise the bar the stratified multistart must beat.
+            # Default ON since its §5 panel; the ``@attributed`` decorator on
+            # ``consensus_multistart_candidates`` is the authoritative switch.
+            if (
+                _mc_lp_relaxer is not None
+                and not _model_is_convex
+                and not _lns_has_integers
+                and not _root_optimum_proven()
+                and _root_heur_nlp_entry_ok(evaluator)
+                and _tuning().heuristic_runs("consensus_multistart")
+            ):
+                try:
+                    from discopt._relax.consensus_multistart import (
+                        consensus_multistart_candidates,
+                    )
+
+                    _ccm_inc = tree.incumbent()
+                    _t_ccm = time.perf_counter()
+                    _ccm_budget = _role2_budget(
+                        max(1e-3, min(4.0, _deadline - time.perf_counter()))
+                    )
+                    _ccm = consensus_multistart_candidates(
+                        evaluator,
+                        model=model,
+                        lb=np.asarray(lb, dtype=np.float64),
+                        ub=np.asarray(ub, dtype=np.float64),
+                        backend=_resolve_heuristic_backend(nlp_solver),
+                        time_budget=_ccm_budget,
+                        deadline=_deadline,
+                        incumbent_obj=(
+                            float(_ccm_inc[1])
+                            if _ccm_inc is not None and _ccm_inc[1] < _SENTINEL_THRESHOLD
+                            else None
+                        ),
+                    )
+                    _observe_heur_nlp(time.perf_counter() - _t_ccm)
+                    for _x_ccm in _ccm:
+                        _obj_ccm = float(evaluator.evaluate_objective(_x_ccm))
+                        _ccm_feas = not cl_list or _check_constraint_feasibility(
+                            evaluator, _x_ccm, cl_list, cu_list
+                        )
+                        if np.isfinite(_obj_ccm) and _obj_ccm < _SENTINEL_THRESHOLD and _ccm_feas:
+                            _inject_incumbent(
+                                np.asarray(_x_ccm).copy(),
+                                _obj_ccm,
+                                source="consensus_multistart",
+                            )
+                except OpenMPRuntimeConflictError:
+                    # #2205: an NLP backend that cannot load here refuses the solve.
+                    raise
+                except Exception as e:
+                    logger.debug("Consensus multistart failed: %s", e)
 
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic
