@@ -1888,6 +1888,32 @@ fn parse_node_gmi_lazy(raw: &str) -> bool {
     }
 }
 
+/// `DISCOPT_MILP_CUT_LP_LAZY` (#2481 class 2), read per solve. Default OFF (§5 panel
+/// below); garbage is refused. ON extends [`cut_lp_enabled`] (pool cuts folded into the
+/// shared LP) to drivers with a lazy separator, the OA / LP-NLP-BB master, which until
+/// now ran the node-local re-solve only.
+///
+/// Entry experiment (plan §137): the 22 class-2 rows of #2481 (large masters whose
+/// bound is the gap), 30 s, two interleaved runs. Master bound better / worse on 13/5 and
+/// 11/7 instances, primal better / worse 10/7 and 13/4, `sssd18-06` certified in one run,
+/// no certificate lost, 0 soundness problems over 185 checks.
+fn cut_lp_lazy_enabled() -> bool {
+    let raw = std::env::var("DISCOPT_MILP_CUT_LP_LAZY").unwrap_or_default();
+    parse_cut_lp_lazy(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The parse table behind [`cut_lp_lazy_enabled`]; garbage is refused, not defaulted.
+fn parse_cut_lp_lazy(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" => Ok(false),
+        "1" | "true" | "yes" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_MILP_CUT_LP_LAZY={other:?} is not recognized (expected 1/true/yes or \
+             0/false/no). Refusing rather than silently picking an arm."
+        )),
+    }
+}
+
 /// The parse table behind `DISCOPT_MILP_ROOT_FULL_BASIS`; garbage is refused, not defaulted.
 fn parse_root_full_basis(raw: &str) -> bool {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2922,20 +2948,21 @@ fn lazy_heuristics_enabled() -> bool {
     if let Some(on) = LAZY_HEUR_OVERRIDE.with(|c| c.get()) {
         return on;
     }
-    match std::env::var("DISCOPT_MILP_LAZY_HEUR") {
-        Err(_) => LAZY_HEUR_DEFAULT,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            "" => LAZY_HEUR_DEFAULT,
-            other => panic!(
-                "DISCOPT_MILP_LAZY_HEUR={other:?} is not recognized (expected 1/true/yes/on or \
-                 0/false/no/off). Refusing rather than silently picking an arm."
-            ),
-        },
+    let raw = std::env::var("DISCOPT_MILP_LAZY_HEUR").unwrap_or_default();
+    parse_lazy_heur(&raw)
+}
+
+/// The parse table behind [`lazy_heuristics_enabled`]; garbage is refused, not defaulted.
+fn parse_lazy_heur(raw: &str) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        other => panic!(
+            "DISCOPT_MILP_LAZY_HEUR={other:?} is not recognized (expected 1/true/yes/on or \
+             0/false/no/off). Refusing rather than silently picking an arm."
+        ),
     }
 }
-const LAZY_HEUR_DEFAULT: bool = true;
 
 thread_local! {
     /// This thread's `DISCOPT_MILP_LAZY_HEUR` switch over the env default (`None`: the
@@ -8502,7 +8529,11 @@ fn solve_milp_node_search(
     let mut gmi_pool_sigs: HashSet<Vec<(u32, i64)>> = HashSet::new();
     // D2 W1 (`DISCOPT_MILP_CUT_LP`): pool cuts folded into the shared LP, their aging
     // state, and HiGHS's adaptive selection state.
-    let cut_lp_on = node_gmi_on && cut_lp_enabled() && lazy.is_none();
+    // Under a lazy separator only with `DISCOPT_MILP_CUT_LP_LAZY` (#2481 class 2): the
+    // folded rows are pool cuts, valid for the master's integer hull for the reason the
+    // node-GMI comment above gives, and the aging pass deletes only rows it folded
+    // (`cut_lp_rows`), never a lazy row.
+    let cut_lp_on = node_gmi_on && cut_lp_enabled() && (lazy.is_none() || cut_lp_lazy_enabled());
     let cut_lp_readmit_on = cut_lp_on && cut_lp_readmit_enabled();
     let mut cut_lp_rows: Vec<CutLpRow> = Vec::new();
     let mut cut_lp_fold: Vec<GomoryCut> = Vec::new();
@@ -17175,6 +17206,20 @@ mod tests {
         }
         for bad in ["2", "on", "y"] {
             assert!(parse_cut_lp(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn cut_lp_lazy_parse_refuses_garbage() {
+        // Default OFF until its §5 panel: unset/empty reads as off.
+        for off in ["", " ", "0", "false", "NO"] {
+            assert!(!parse_cut_lp_lazy(off).unwrap(), "{off:?} must read as off");
+        }
+        for on in ["1", "true", " yes "] {
+            assert!(parse_cut_lp_lazy(on).unwrap(), "{on:?} must read as on");
+        }
+        for bad in ["2", "on", "y"] {
+            assert!(parse_cut_lp_lazy(bad).is_err(), "{bad:?} must be refused");
         }
     }
 
