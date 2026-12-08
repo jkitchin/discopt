@@ -19,6 +19,7 @@ mod lp_file_bindings;
 mod milp_handle;
 mod mps_bindings;
 mod nl_bindings;
+mod relax_bindings;
 mod sat_bindings;
 mod spatial_bindings;
 mod tape_plan_bindings;
@@ -35,6 +36,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<sat_bindings::PySatSolver>()?;
+    m.add_class::<relax_bindings::PyRowBuffer>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<milp_handle::PyMilpHandle>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;

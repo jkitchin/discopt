@@ -78,9 +78,10 @@ from discopt._relax.milp_relaxation import (
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.outward_rounding import (
     envelope_1d_slack,
-    envelope_product_slack,
+    outward_rounding_enabled,
     relaxed_rhs,
 )
+from discopt._rust import PyRowBuffer
 from discopt.modeling.core import Model, ObjectiveSense, UnaryOp
 
 logger = logging.getLogger(__name__)
@@ -1145,7 +1146,10 @@ class _Builder:
         self.col_lb: list[float] = list(map(float, flat_lb))
         self.col_ub: list[float] = list(map(float, flat_ub))
         self.integrality: list[int] = [0] * self.n_orig
-        self.rows: list[tuple[dict[int, float], float]] = []
+        # #2469: the rows live in a native buffer (``discopt._rust.PyRowBuffer``),
+        # ``cols . vals <= rhs`` each, in emission order. ``len()``, indexing and
+        # iteration give the old ``({col: coeff}, rhs)`` entries.
+        self.rows = PyRowBuffer()
         # id(CNode) -> LinForm (memoized rep; CSE: shared subexpr relaxed once)
         self._rep: dict[int, LinForm] = {}
         # id(CNode) -> (lo, hi) sound interval enclosure
@@ -1384,7 +1388,7 @@ class _Builder:
         """A row is dropped: under ``keep_row_shape`` hold its index (#2142)."""
         if self.keep_row_shape:
             self.shape_placeholder_rows.append(len(self.rows))
-            self.rows.append(({}, 0.0))
+            self.rows.push_empty()
 
     def hold_pole_slots(self) -> None:
         """``DISCOPT_KERNEL_POLE_AUX``: an ``_emit_1d`` atom whose operand box holds a
@@ -1406,17 +1410,14 @@ class _Builder:
         if self.keep_tangent_shape:
             self.tangent_placeholder_rows.append(len(self.rows))
             self.shape_placeholder_rows.append(len(self.rows))
-            self.rows.append(({}, 0.0))
+            self.rows.push_empty()
 
     def add_row(self, coeffs: dict[int, float], rhs: float) -> None:
         # Drop rows whose payload is not finite/usable — the interval floor stands.
-        if not math.isfinite(rhs) or abs(rhs) >= _BIG:
+        # The buffer applies the old test (rhs and every coefficient finite and
+        # below ``_BIG``) and keeps only the nonzero coefficients.
+        if not self.rows.push_dict(coeffs, rhs):
             self.skip_row()
-            return
-        if any(not (math.isfinite(c) and abs(c) < _BIG) for c in coeffs.values()):
-            self.skip_row()
-            return
-        self.rows.append(({j: float(c) for j, c in coeffs.items() if c != 0.0}, float(rhs)))
 
     # -- box-independent analysis read-through helpers (issue #632 EP1) ------- #
     def _expr(self, node: CNode):
@@ -3960,39 +3961,39 @@ def _emit_mccormick(ctx: _Builder, w: int, la: LinForm, ba, lb_: LinForm, bb) ->
     )
     n0 = len(ctx.rows)
     held = False
-    for coef_a, coef_b, cc, sign in (
-        (bL, aL, -aL * bL, +1.0),  # w >= aL*b + bL*a - aL*bL
-        (bH, aH, -aH * bH, +1.0),  # w >= aH*b + bH*a - aH*bH
-        (bL, aH, -aH * bL, -1.0),  # w <= aH*b + bL*a - aH*bL
-        (bH, aL, -aL * bH, -1.0),  # w <= aL*b + bH*a - aL*bH
-    ):
-        if not _finite(coef_a, coef_b, cc):
-            if ctx.keep_blf_hold:
+    # #2469: the 4 rows are built natively, bit-identical to the old Python loop:
+    #   (coef_a, coef_b, cc, sign) = (bL, aL, -aL*bL, +1)  w >= aL*b + bL*a - aL*bL
+    #                                (bH, aH, -aH*bH, +1)  w >= aH*b + bH*a - aH*bH
+    #                                (bL, aH, -aH*bL, -1)  w <= aH*b + bL*a - aH*bL
+    #                                (bH, aL, -aL*bH, -1)  w <= aL*b + bH*a - aL*bH
+    # each as the ``<=`` row ``(-sign)*w + sign*E <= 0`` with E = coef_a*la +
+    # coef_b*lb_ + cc, relaxed outward (#956) by the same guard ``_bilinear_rows``
+    # and the Rust kernel use (``mccormick_patch::bilinear_linform_row_outcomes``).
+    # A row whose spec is not ``_finite`` is skipped (or its kernel slot held); a
+    # row whose payload fails ``add_row``'s test is dropped as ``add_row`` would.
+    codes = ctx.rows.mccormick(
+        int(w),
+        la.coeffs,
+        float(la.const),
+        lb_.coeffs,
+        float(lb_.const),
+        float(aL),
+        float(aH),
+        float(bL),
+        float(bH),
+        outward_rounding_enabled(),
+    )
+    if codes is not None:
+        for k, code in enumerate(codes):
+            if code == 0:
+                ctx.rows.push_pending(k)
+            elif code == 1 and ctx.keep_blf_hold:
                 # A factor bound open at a pole: the kernel's ``BlfTerm`` emits no row
                 # here either, until a node box bounds the factor. Hold the slot.
                 ctx.skip_tangent_row()
                 held = True
             else:
                 ctx.skip_row()
-            continue
-        # E = coef_a*a + coef_b*b + cc.  sign=+1 => w >= E (under); sign=-1 => w <= E
-        # (over).  As a `<=` row:  (-sign)*w + sign*E <= 0.
-        coeffs = {w: -sign}
-        for j, c in la.scaled(sign * coef_a).coeffs.items():
-            coeffs[j] = coeffs.get(j, 0.0) + c
-        for j, c in lb_.scaled(sign * coef_b).coeffs.items():
-            coeffs[j] = coeffs.get(j, 0.0) + c
-        rhs = -sign * (cc + coef_a * la.const + coef_b * lb_.const)
-        # #956: relax outward, sized from the two forms' enclosures — the same
-        # quantities `_bilinear_rows` and the Rust kernel use, so all three
-        # engines emit the same guarded row.
-        ctx.add_row(
-            coeffs,
-            relaxed_rhs(
-                rhs,
-                envelope_product_slack(coef_a, coef_b, aL, aH, bL, bH, la.const, lb_.const, rhs),
-            ),
-        )
     if held and len(ctx.rows) - n0 == 4:
         ctx.blf_held_rows[int(w)] = tuple(range(n0, n0 + 4))
     elif len(ctx.rows) - n0 == 4:
@@ -6049,9 +6050,7 @@ def build_uniform_relaxation(
     # objective. NOTE: the LP feasible region ⊆ the column box, so the LP optimum is
     # always ≥ ``obj_box_lb`` — this is why the separable floor below only helps
     # (and is only added) when it STRICTLY exceeds ``obj_box_lb``.
-    _row_cols: set[int] = set()
-    for _coeffs, _ in ctx.rows:
-        _row_cols.update(_coeffs)
+    _row_cols: set[int] = set(np.unique(ctx.rows.triplets()[1]).tolist())
     obj_bound_valid = True
     # Which test refused the bound (None when valid): ``free_cost`` (an unbounded
     # cost column in no row), ``inf_floor`` (the box floor is -inf) or
@@ -6141,18 +6140,10 @@ def build_uniform_relaxation(
     if ctx.rows:
         import scipy.sparse as sp
 
-        data: list[float] = []
-        rows_idx: list[int] = []
-        cols_idx: list[int] = []
-        b = np.zeros(len(ctx.rows), dtype=np.float64)
-        for i, (coeffs, rhs) in enumerate(ctx.rows):
-            b[i] = rhs
-            for j, coef in coeffs.items():
-                data.append(coef)
-                rows_idx.append(i)
-                cols_idx.append(j)
+        # Taken here, not above: the separable floor may have added its cut since.
+        _row_idx, _col_idx, _row_data, b = ctx.rows.triplets()
         A_ub = sp.csr_matrix(
-            (data, (rows_idx, cols_idx)), shape=(len(ctx.rows), n_cols), dtype=np.float64
+            (_row_data, (_row_idx, _col_idx)), shape=(len(ctx.rows), n_cols), dtype=np.float64
         )
     else:
         A_ub = None

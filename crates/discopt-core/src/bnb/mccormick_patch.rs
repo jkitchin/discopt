@@ -272,8 +272,28 @@ fn envelope_product_slack(
     b_const: f64,
     rhs: f64,
 ) -> f64 {
+    outward_slack(envelope_product_mag(
+        coef_a, coef_b, a_lo, a_hi, b_lo, b_hi, a_const, b_const, rhs,
+    ))
+}
+
+/// The term magnitude [`envelope_product_slack`] sizes its guard from; `0.0` on an
+/// unbounded form enclosure (the guard then degrades to its absolute floor).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn envelope_product_mag(
+    coef_a: f64,
+    coef_b: f64,
+    a_lo: f64,
+    a_hi: f64,
+    b_lo: f64,
+    b_hi: f64,
+    a_const: f64,
+    b_const: f64,
+    rhs: f64,
+) -> f64 {
     if !(box_finite(a_lo) && box_finite(a_hi) && box_finite(b_lo) && box_finite(b_hi)) {
-        return outward_slack(0.0); // unbounded form enclosure: absolute floor only
+        return 0.0; // unbounded form enclosure: absolute floor only
     }
     let (ca, cb) = (bounded_mag(coef_a), bounded_mag(coef_b));
     let amag = bounded_mag(a_lo).max(bounded_mag(a_hi));
@@ -282,14 +302,12 @@ fn envelope_product_slack(
         .max(bounded_mag(a_lo * b_hi))
         .max(bounded_mag(a_hi * b_lo))
         .max(bounded_mag(a_hi * b_hi));
-    outward_slack(
-        ca * amag
-            + ca * bounded_mag(a_const)
-            + cb * bmag
-            + cb * bounded_mag(b_const)
-            + wmag
-            + bounded_mag(rhs),
-    )
+    ca * amag
+        + ca * bounded_mag(a_const)
+        + cb * bmag
+        + cb * bounded_mag(b_const)
+        + wmag
+        + bounded_mag(rhs)
 }
 
 /// The 4 McCormick inequalities for `w = x_i * x_j` over `[li,ui] x [lj,uj]`.
@@ -1618,6 +1636,62 @@ pub fn bilinear_linform_rows(
 ) {
     let (a_lo, a_hi) = linform_interval(a_cols, a_coeffs, a_const, box_lo, box_hi);
     let (b_lo, b_hi) = linform_interval(b_cols, b_coeffs, b_const, box_lo, box_hi);
+    let rows = bilinear_linform_row_outcomes(
+        a_cols,
+        a_coeffs,
+        a_const,
+        b_cols,
+        b_coeffs,
+        b_const,
+        w,
+        (a_lo, a_hi),
+        (b_lo, b_hi),
+        outward_rounding_enabled(),
+    );
+    for r in rows {
+        if let LinformRow::Row(cols, coeffs, rhs) = r {
+            out.push((cols, coeffs, rhs));
+        }
+    }
+}
+
+/// What became of one of the 4 McCormick rows of `w = A*B` (#2469).
+///
+/// The cold build (`uniform_relax._emit_mccormick`) treats the two ways a row can
+/// be lost differently, so they are reported apart: a row whose *spec* (factor
+/// bounds, or their product) is not [`py_finite`] may hold a kernel slot, while a
+/// row whose finished payload is not usable is a plain `_Builder.add_row` drop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinformRow {
+    /// `coef_a`, `coef_b` or `cc` failed [`py_finite`]: no row was built.
+    SpecSkipped,
+    /// The row was built but its rhs or a coefficient failed [`py_finite`].
+    Dropped,
+    /// A usable `cols . coeffs <= rhs` row (zero coefficients kept).
+    Row(Vec<usize>, Vec<f64>, f64),
+}
+
+/// The 4 McCormick rows of `w = A*B`, `A = a_const + a_coeffs . x[a_cols]` (and
+/// `B` likewise), over the given factor enclosures `[a_lo, a_hi]`, `[b_lo, b_hi]`.
+///
+/// The core of [`bilinear_linform_rows`], which computes the enclosures from a box;
+/// the cold build passes the interval-evaluated ones instead. Every float is
+/// computed in the order `_emit_mccormick` used, so the rows are bit-identical to
+/// that Python loop. `guard` is `outward_rounding.outward_rounding_enabled()`,
+/// passed in so the Python build and this core cannot read the switch differently.
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_linform_row_outcomes(
+    a_cols: &[usize],
+    a_coeffs: &[f64],
+    a_const: f64,
+    b_cols: &[usize],
+    b_coeffs: &[f64],
+    b_const: f64,
+    w: usize,
+    (a_lo, a_hi): (f64, f64),
+    (b_lo, b_hi): (f64, f64),
+    guard: bool,
+) -> [LinformRow; 4] {
     // (coef_a, coef_b, cc, sign) — identical order/values to `_emit_mccormick`.
     let specs = [
         (b_lo, a_lo, -a_lo * b_lo, 1.0f64),
@@ -1625,14 +1699,14 @@ pub fn bilinear_linform_rows(
         (b_lo, a_hi, -a_hi * b_lo, -1.0),
         (b_hi, a_lo, -a_lo * b_hi, -1.0),
     ];
-    for (coef_a, coef_b, cc, sign) in specs {
+    specs.map(|(coef_a, coef_b, cc, sign)| {
         // #2142: mirror `uniform_relax._finite` (finite AND |v| < _BIG = 1e19), so
         // the kernel skips exactly the rows `_emit_mccormick` skips on a box whose
         // partial-product enclosures reach 1e19 (the hull eps-perspective's
         // `yc^-1` chains). Every quantity tested is a product of box endpoints, so
         // on a spec admitted with no skipped row at its root box it never fires.
         if !(py_finite(coef_a) && py_finite(coef_b) && py_finite(cc)) {
-            continue;
+            return LinformRow::SpecSkipped;
         }
         // Accumulate coefficients per column (a and b may share columns), plus w.
         // Column order in the emitted row: w, then a's columns, then any new b cols.
@@ -1661,17 +1735,23 @@ pub fn bilinear_linform_rows(
         // #956: outward guard sized from the two forms' enclosures — the exact
         // shape `_emit_mccormick` uses, so the cold build and this kernel emit the
         // same guarded row.
-        let slack = envelope_product_slack(
-            coef_a, coef_b, a_lo, a_hi, b_lo, b_hi, a_const, b_const, rhs,
-        );
+        let slack = if guard {
+            ULP_GUARD
+                * envelope_product_mag(
+                    coef_a, coef_b, a_lo, a_hi, b_lo, b_hi, a_const, b_const, rhs,
+                )
+                .max(1.0)
+        } else {
+            0.0
+        };
         let rhs = relaxed_rhs(rhs, slack);
         // #2142: mirror `_Builder.add_row`, which drops a row whose rhs or any
         // coefficient is non-finite or reaches `_BIG`.
         if !py_finite(rhs) || coeffs.iter().any(|&c| !py_finite(c)) {
-            continue;
+            return LinformRow::Dropped;
         }
-        out.push((cols, coeffs, rhs));
-    }
+        LinformRow::Row(cols, coeffs, rhs)
+    })
 }
 
 /// `uniform_relax._finite`: finite and strictly below the build's `_BIG = 1e19`.
