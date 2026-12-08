@@ -19328,3 +19328,41 @@ same incumbent in every arm.
 **Class 2 on the panel.** The 22 large-master rows (`batchs*`, `slay*`, `sssd*`,
 `rsyn*m0[34]m`), C vs D: `slay06h` and `slay08m` certify, the other 20 dual gaps split
 10 better / 10 worse. The heuristics do not move the tree's bound; H1's finding stands.
+
+**Class 2: the cut-LP fold under the lazy master (`DISCOPT_MILP_CUT_LP_LAZY`).** The
+master ran the node-GMI pool only as a node-local re-solve: the `DISCOPT_MILP_CUT_LP`
+policy (pool cuts folded into the shared LP, aged and deleted as HiGHS does), default
+ON for pure MILPs since D2 W1, was gated off under any lazy hook. Hypothesis: folding
+the pool lifts the master bound on the large-master rows. Kill: bound better on fewer
+of the 22 than worse, or any soundness problem. Soundness argument: a pool cut is valid
+for the master's integer hull, which contains the true feasible set as lazy rows
+tighten it (the `NODE_GMI_LAZY` argument); the aging pass deletes only rows in
+`cut_lp_rows`, which holds folded pool cuts and never a lazy row.
+
+Entry, the 22 at 30 s, two interleaved runs (`EXP` build, then the flag): bound
+better / worse 13/5 and 11/7, primal 10/7 and 13/4, `sssd18-06` certified in one run,
+none lost, 0 problems in 185 checks. Not killed.
+
+Section-5 panel, OFF vs ON interleaved, 30 s, every incumbent feasibility-verified
+against its `.nl`, the loaded `.so` asserted to carry the flag:
+
+| panel | checks | problems | certified OFF -> ON | bound better / worse | primal better / worse | median primal gap |
+|---|---|---|---|---|---|---|
+| #2470's 90 | 327 | 0 | 5 -> 6 (+`syn40m04m`) | 40 / 15 | 22 / 17 | 4.9% -> 3.1% |
+| in-repo corpus (74) | 362 | 0 | 59 -> 58 | 2 / 3 | 1 / 0 | = |
+
+The corpus loss is `tspn10`, which runs on the native spatial route and never enters
+the lazy master (every `Lazy*` and `CutLp*` counter 0); OFF certified at 23.7 s
+against the 30 s limit. At 60 s, three interleaved pairs: both arms 3/3 certified in
+29.3-32.6 s at 529-545 nodes. A timing edge, not a regression. Graduated default ON;
+`=0` opts out. Two tests whose mechanism the new defaults pre-empt pin them off with
+the measurement (`test_2470_lazy_master_checkin_offer`: the heuristics solve the small
+MILP before any check-in; `test_2302`'s gate-sizing bar: 10 fixed NLPs with the fold
+against 6, both certified at 106.26).
+
+**Status of #2481 after this.** Class 1 is met (bar reached with the phase off; the
+phase stays on because it is ahead with it). Class 3's no-good re-test was falsified
+and POUNCE's verdicts verified, so the remaining primal rows (`tls7`,
+`pedigree_ex485`; `fo9`'s in-house sub-MIP returns RENS-infeasible) are a primal-search
+question, not a correctness one. Class 2 moved on its lever, the MILP tree (bound
+40/15 on the 90), and the 22 large masters still end uncertified at 30 s.

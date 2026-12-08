@@ -118,10 +118,10 @@ def test_garbage_flag_is_refused():
 
 @pytest.fixture(scope="module")
 def tls2_cut_lp_runs() -> dict:
-    return {flag: _solve_tls2(None, cut_lp_lazy=flag) for flag in ("0", "1")}
+    return {flag: _solve_tls2(None, cut_lp_lazy=flag) for flag in ("0", "1", None)}
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("flag", ["0", "1", None])
 def test_tls2_certifies_with_and_without_cut_lp_under_lazy(tls2_cut_lp_runs, flag):
     out = tls2_cut_lp_runs[flag]
     assert out["status"] == "optimal"
@@ -135,6 +135,10 @@ def test_cut_lp_folds_rows_under_lazy_only_with_the_flag(tls2_cut_lp_runs):
     # lazy master folds none without the flag.
     assert tls2_cut_lp_runs["1"]["folded"] > 0
     assert tls2_cut_lp_runs["0"]["folded"] == 0
+
+
+def test_cut_lp_under_lazy_is_on_by_default(tls2_cut_lp_runs):
+    assert tls2_cut_lp_runs[None]["folded"] > 0
 
 
 def test_garbage_cut_lp_lazy_flag_is_refused():

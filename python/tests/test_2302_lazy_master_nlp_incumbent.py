@@ -218,7 +218,11 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     # hand the separator a point, which is a fixed NLP: measured 2026-12-08, 6 fixed
     # NLPs with them off and 11 with them on (4 adopted NLP incumbents against 1),
     # both certified at 106.26. Pinned off so the count isolates the pricing effect.
+    # Likewise the cut-LP fold under the lazy master (#2481, default ON) changes which
+    # vertex, and so which assignment, reaches the NLP: measured 2026-12-08, 10 fixed
+    # NLPs with it on, certified at 106.26. Pinned off for the same reason.
     monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
+    monkeypatch.setenv("DISCOPT_MILP_CUT_LP_LAZY", "0")
     r = _gate_sizing().solve()
     n = 0
     assert r.status == "optimal" and r.gap_certified

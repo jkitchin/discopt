@@ -108,6 +108,10 @@ def _offer_solve(monkeypatch, offer_point, *, at_checkin: bool):
     c, A, b, H, h, bounds, integ = _instance()
     A_all, b_all = np.vstack([A, H]), np.concatenate([b, h])
     monkeypatch.setenv("DISCOPT_MILP_LAZY_RESTARTS", "0")
+    # #2481: the engine's own heuristics (default ON under a lazy hook) solve this
+    # small MILP before the tree reaches a check-in, so the offer is never asked.
+    # Pinned off so the test exercises the check-in path it is about.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     log = {"calls": 0, "vetoes": 0, "offers": 0}
 
     def offer():
