@@ -488,6 +488,10 @@ counters!(
     LpPresolveDeclined,
     LpPresolveCleanupPivots,
     LazyNearIntegralBranch,
+    // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
+    // the ones it accepted that became the incumbent.
+    LazyHeurSeparated,
+    LazyHeurAccepted,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,

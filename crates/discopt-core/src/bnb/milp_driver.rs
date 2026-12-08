@@ -2896,6 +2896,53 @@ fn parse_sub_mip(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// `DISCOPT_MILP_LAZY_HEUR` (#2481): run the driver's primal heuristics under a lazy
+/// separator. Without it a lazy hook switched off the pre-root heuristics (trivial,
+/// feasibility jump) and every heuristic that runs on the sub-MIP base (central
+/// rounding, the feasibility pump, root RENS, randomized rounding, the stall re-dive,
+/// RENS/RINS), so an LP/NLP-BB master found a point only where a node LP came out
+/// integral (`fo9`: 0 separator calls in 7,813 master nodes).
+///
+/// Under it each heuristic point goes to the separator before it can become the
+/// incumbent, on the same terms as a node's own integral point: an accepted point is
+/// injected, a vetoed one leaves its rows staged for the next fold (they are globally
+/// valid) and asks the separator for its own verified point (#2302). The sub-MIP base
+/// carries every lazy row folded so far, so a sub-MIP does not re-propose points the
+/// separator has already cut off. A heuristic changes incumbents only, never a node
+/// bound, and an incumbent is adopted only after the separator accepts it.
+/// Read per solve; garbage is refused.
+fn lazy_heuristics_enabled() -> bool {
+    if let Some(on) = LAZY_HEUR_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    match std::env::var("DISCOPT_MILP_LAZY_HEUR") {
+        Err(_) => LAZY_HEUR_DEFAULT,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            "" => LAZY_HEUR_DEFAULT,
+            other => panic!(
+                "DISCOPT_MILP_LAZY_HEUR={other:?} is not recognized (expected 1/true/yes/on or \
+                 0/false/no/off). Refusing rather than silently picking an arm."
+            ),
+        },
+    }
+}
+const LAZY_HEUR_DEFAULT: bool = false;
+
+thread_local! {
+    /// This thread's `DISCOPT_MILP_LAZY_HEUR` switch over the env default (`None`: the
+    /// env decides). The flag is read once at the driver's entry, on the calling
+    /// thread, so a test can pin an arm without touching the process environment.
+    static LAZY_HEUR_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pin `DISCOPT_MILP_LAZY_HEUR` for solves started on this thread; returns the
+/// previous override.
+pub fn set_lazy_heuristics_override(on: Option<bool>) -> Option<bool> {
+    LAZY_HEUR_OVERRIDE.with(|c| c.replace(on))
+}
+
 /// The pristine base problem, captured once before the root cut loop.
 struct SubMipBase {
     csc: SparseCols,
@@ -2906,6 +2953,25 @@ struct SubMipBase {
     u: Vec<f64>,
     b: Vec<f64>,
     is_int_full: Vec<bool>,
+}
+
+/// Append globally valid rows (`coeffs . x >= rhs`, structural coefficients) to a
+/// heuristic base, each with its surplus column, as the working matrix's fold does.
+fn append_rows_to_base(base: &mut SubMipBase, cuts: &[GomoryCut]) {
+    let (csc, m, n) = augment_csc_with_cuts(
+        &base.csc,
+        &mut base.b,
+        &mut base.c,
+        &mut base.l,
+        &mut base.u,
+        &mut base.is_int_full,
+        base.m,
+        base.n,
+        cuts,
+    );
+    base.csc = csc;
+    base.m = m;
+    base.n = n;
 }
 
 /// Which neighbourhood a sub-MIP serves.
@@ -8024,6 +8090,8 @@ fn solve_milp_node_search(
     let mut node_failed = false;
     // Executed separator calls, for the caller's anti-vacuity check (§6).
     let mut lazy_calls: usize = 0;
+    // #2481 (`DISCOPT_MILP_LAZY_HEUR`): the primal heuristics run under the separator.
+    let lazy_heur = lazy.is_some() && lazy_heuristics_enabled();
     // Total re-queue events across all nodes (the per-node counts above are
     // consumed by the cap; this one is reported).
     let mut lazy_requeue_events: usize = 0;
@@ -8097,6 +8165,44 @@ fn solve_milp_node_search(
         }};
     }
 
+    // A primal heuristic's point `(x, value)` (structural, value with `obj_const`).
+    // Without a separator it is injected exactly as before. With one (#2481), an
+    // improving point goes to the separator first, as a node's integral point does:
+    // accepted, it is injected; vetoed, its rows are staged and the separator's own
+    // verified point is offered (#2302). A point that does not improve is not
+    // separated (a separation can cost an NLP solve).
+    macro_rules! adopt_heuristic_point {
+        ($x:expr, $v:expr) => {{
+            let (hx, hv): (Vec<f64>, f64) = ($x, $v);
+            match lazy {
+                None => {
+                    tm.inject_incumbent(hx, hv);
+                }
+                Some(h) => {
+                    let improves = tm.incumbent().is_none_or(|(_, v)| hv < v);
+                    if improves && hx.len() == ns {
+                        lazy_calls += 1;
+                        crate::profile::incr(crate::profile::Ctr::LazyHeurSeparated);
+                        match h.separate(&hx) {
+                            MilpLazyVerdict::Accept => {
+                                if tm.inject_incumbent(hx, hv) {
+                                    crate::profile::incr(crate::profile::Ctr::LazyHeurAccepted);
+                                }
+                            }
+                            MilpLazyVerdict::Reject(cuts) => {
+                                let _ = stage_lazy_cuts!(cuts);
+                                offer_lazy_candidate!(h);
+                            }
+                            MilpLazyVerdict::Failed => {
+                                lazy_failed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
     // Dedup + record a batch of fractional-separator rows into `node_pending`,
     // honouring `node_hook_cut_cap`. Shares `lazy_sigs` with the lazy separator
     // so a row already in the relaxation is never added twice, whichever hook
@@ -8151,7 +8257,7 @@ fn solve_milp_node_search(
     // seed below.
     let pre_root_seed: Option<(Vec<f64>, &'static str)> = (milp_depth == 0
         && opts.heuristics
-        && lazy.is_none()
+        && (lazy.is_none() || lazy_heur)
         && opts.initial_incumbent.is_none()
         && seed_file.is_none())
     .then(|| {
@@ -8269,17 +8375,19 @@ fn solve_milp_node_search(
 
     // --- D2: sub-MIP heuristic (`DISCOPT_MILP_SUBMIP`): snapshot the base problem ---
     // Before the root cut loop, so every sub-solve and re-validation runs against the
-    // original rows. Not under a lazy separator (a point must be screened there first)
-    // and not inside a sub-solve (no recursion).
+    // original rows (under a lazy separator, plus every lazy row folded since: #2481,
+    // `DISCOPT_MILP_LAZY_HEUR`, where each point is also screened by the separator
+    // before it is adopted; off that flag, not under a lazy separator at all) and not
+    // inside a sub-solve (no recursion).
     let mut sub_mip_spent: usize = 0;
     let mut sub_mip_fail_streak: u32 = 0;
     // Gap plan P1: the stall-point root re-solve runs at most once per solve.
     let mut stall_redive_done = false;
     let mut sub_mip_since: usize = SUB_MIP_BATCH_STRIDE;
-    let sub_mip_base: Option<SubMipBase> = (sub_mip_enabled()
+    let mut sub_mip_base: Option<SubMipBase> = (sub_mip_enabled()
         && opts.heuristics
         && (milp_depth == 0 || (milp_depth == 1 && crate::lp::cmir::root_cmir_mode().on()))
-        && lazy.is_none()
+        && (lazy.is_none() || lazy_heur)
         && !opts.integer_cols.is_empty())
     .then(|| SubMipBase {
         csc: csc_w.clone(),
@@ -8292,7 +8400,7 @@ fn solve_milp_node_search(
         is_int_full: is_int_full.clone(),
     });
     // D2 W2 (`DISCOPT_MILP_RAND_ROUND`): rounding locks over the base problem.
-    let rr_locks: Option<(Vec<u32>, Vec<u32>)> = sub_mip_base
+    let mut rr_locks: Option<(Vec<u32>, Vec<u32>)> = sub_mip_base
         .as_ref()
         .filter(|_| rand_round_enabled())
         .map(|b| rounding_locks(b, ns));
@@ -8557,7 +8665,7 @@ fn solve_milp_node_search(
                     deadline,
                     0,
                 ) {
-                    tm.inject_incumbent(sx, sobj);
+                    adopt_heuristic_point!(sx, sobj);
                 }
                 let after = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 let improved = match (before, after) {
@@ -8903,7 +9011,7 @@ fn solve_milp_node_search(
                             opts,
                             deadline,
                         ) {
-                            tm.inject_incumbent(x, v);
+                            adopt_heuristic_point!(x, v);
                         }
                     }
                 }
@@ -8930,7 +9038,7 @@ fn solve_milp_node_search(
                             opts,
                             deadline,
                         ) {
-                            tm.inject_incumbent(x, v);
+                            adopt_heuristic_point!(x, v);
                         }
                     }
                 }
@@ -9543,7 +9651,7 @@ fn solve_milp_node_search(
             if let Some((x, v)) =
                 try_central_rounding(base, locks, obj_const, ns, &heur_is_int, x0, opts, deadline)
             {
-                tm.inject_incumbent(x, v);
+                adopt_heuristic_point!(x, v);
             }
         }
     }
@@ -9568,7 +9676,7 @@ fn solve_milp_node_search(
                 deadline,
                 0x5EED_F00D,
             ) {
-                tm.inject_incumbent(x, v);
+                adopt_heuristic_point!(x, v);
             }
         }
     }
@@ -9766,7 +9874,7 @@ fn solve_milp_node_search(
     // Gap plan P3 (under `DISCOPT_MILP_ROOT_CMIR`): the post-root LP with its kept (tight) root cuts, for
     // the HiGHS RENS port ([`try_rens_highs`]).
     let p3_rens = sub_mip_base.is_some() && crate::lp::cmir::root_cmir_mode().on();
-    let rens_cut_base: Option<SubMipBase> = p3_rens.then(|| SubMipBase {
+    let mut rens_cut_base: Option<SubMipBase> = p3_rens.then(|| SubMipBase {
         csc: csc_w.clone(),
         m: m_w,
         n: n_w,
@@ -9806,7 +9914,7 @@ fn solve_milp_node_search(
         }
     });
     // P3: the post-root LP's basis, for the RENS/RINS dive's first LP (same matrix).
-    let rens_root_basis: Option<Basis> = if rens_cut_base.is_some() {
+    let mut rens_root_basis: Option<Basis> = if rens_cut_base.is_some() {
         root_warm_basis.clone()
     } else {
         None
@@ -11282,7 +11390,7 @@ fn solve_milp_node_search(
                         opts,
                         deadline,
                     ) {
-                        tm.inject_incumbent(x, v);
+                        adopt_heuristic_point!(x, v);
                     }
                 }
             }
@@ -11308,7 +11416,7 @@ fn solve_milp_node_search(
                         deadline,
                         &mut sub_mip_spent,
                     ) {
-                        tm.inject_incumbent(sx, sobj);
+                        adopt_heuristic_point!(sx, sobj);
                     }
                 }
             }
@@ -11384,7 +11492,7 @@ fn solve_milp_node_search(
                         )
                     }) {
                         Some((sx, sobj)) => {
-                            tm.inject_incumbent(sx, sobj);
+                            adopt_heuristic_point!(sx, sobj);
                             sub_mip_fail_streak = 0;
                         }
                         None => {
@@ -11453,6 +11561,20 @@ fn solve_milp_node_search(
         // would leave the vetoed point in the relaxation and the node would be
         // re-queued forever against a matrix that never changed.
         if !lazy_pending.is_empty() {
+            if lazy_heur {
+                // #2481: the heuristics' bases carry every lazy row too, so a sub-MIP
+                // or a rounding does not re-propose a point the separator cut off.
+                if let Some(bse) = sub_mip_base.as_mut() {
+                    append_rows_to_base(bse, &lazy_pending);
+                }
+                if let Some(cb) = rens_cut_base.as_mut() {
+                    append_rows_to_base(cb, &lazy_pending);
+                    rens_root_basis = rens_root_basis.take().map(|bs| extend_basis(bs, cb.n));
+                }
+                if rr_locks.is_some() {
+                    rr_locks = sub_mip_base.as_ref().map(|b| rounding_locks(b, ns));
+                }
+            }
             pending_cuts.append(&mut lazy_pending);
         }
         // Fractional-separator rows join the same fold. They are already capped
@@ -25305,5 +25427,232 @@ mod relaxable_rows_2223 {
             None,
             None,
         );
+    }
+}
+
+/// #2481 (`DISCOPT_MILP_LAZY_HEUR`): the driver's primal heuristics under a lazy
+/// separator. Every test pins the arm with the thread-local override and asserts
+/// the separator fired (CLAUDE.md §6) before asserting a verdict.
+#[cfg(test)]
+mod lazy_heur_2481 {
+    use super::*;
+    use crate::lp::simplex::sparse::SparseCols;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// `min -w.x` over `n` binaries, `a.x + s = cap` (`s >= 0`), as the driver's
+    /// equality form with an explicit slack column.
+    struct Knap {
+        n: usize,
+        w: Vec<f64>,
+        a: Vec<f64>,
+        cap: f64,
+    }
+
+    impl Knap {
+        fn random(seed: u64, n: usize) -> Knap {
+            let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next = || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) % 97) as f64 + 3.0
+            };
+            let w: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a: Vec<f64> = (0..n).map(|_| next()).collect();
+            let cap = (a.iter().sum::<f64>() * 0.55).floor() + 0.5;
+            Knap { n, w, a, cap }
+        }
+
+        fn solve(&self, lazy: &dyn MilpLazyHook, dbg: Option<&dyn MilpDebugHook>) -> MilpResult {
+            let (n, m) = (self.n + 1, 1);
+            let mut dense = self.a.clone();
+            dense.push(1.0);
+            let mut c: Vec<f64> = self.w.iter().map(|v| -v).collect();
+            c.push(0.0);
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            l[self.n] = 0.0;
+            u[self.n] = INF;
+            let opts = super::hook_stop_2223::opts(self.n, (0..self.n).collect());
+            solve_milp_lazy_hooked(
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &[self.cap],
+                0.0,
+                &opts,
+                dbg,
+                Some(lazy),
+            )
+        }
+
+        /// Brute-force optimum under the knapsack row and the hidden pairs.
+        fn brute(&self, pairs: &[(usize, usize)]) -> f64 {
+            let mut best = 0.0f64;
+            for mask in 0u32..(1u32 << self.n) {
+                let on = |j: usize| (mask >> j) & 1 == 1;
+                if pairs.iter().any(|&(i, k)| on(i) && on(k)) {
+                    continue;
+                }
+                let wt: f64 = (0..self.n).filter(|&j| on(j)).map(|j| self.a[j]).sum();
+                if wt > self.cap {
+                    continue;
+                }
+                let v: f64 = (0..self.n).filter(|&j| on(j)).map(|j| -self.w[j]).sum();
+                best = best.min(v);
+            }
+            best
+        }
+    }
+
+    /// The separator of a hidden constraint the master does not carry: at most one
+    /// of each pair. A vetoed point gets the globally valid row `-x_i - x_k >= -1`.
+    /// Records every point and whether it came before the first search check-in.
+    struct HiddenPairs {
+        n: usize,
+        pairs: Vec<(usize, usize)>,
+        calls: AtomicUsize,
+        before_search: AtomicUsize,
+        searching: AtomicBool,
+    }
+
+    impl HiddenPairs {
+        fn new(n: usize, pairs: Vec<(usize, usize)>) -> HiddenPairs {
+            HiddenPairs {
+                n,
+                pairs,
+                calls: AtomicUsize::new(0),
+                before_search: AtomicUsize::new(0),
+                searching: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl MilpLazyHook for HiddenPairs {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.searching.load(Ordering::SeqCst) {
+                self.before_search.fetch_add(1, Ordering::SeqCst);
+            }
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.5)
+                .map(|&(i, k)| {
+                    let mut coeffs = vec![0.0; self.n];
+                    coeffs[i] = -1.0;
+                    coeffs[k] = -1.0;
+                    GomoryCut { coeffs, rhs: -1.0 }
+                })
+                .collect();
+            if cuts.is_empty() {
+                MilpLazyVerdict::Accept
+            } else {
+                MilpLazyVerdict::Reject(cuts)
+            }
+        }
+    }
+
+    impl MilpDebugHook for HiddenPairs {
+        fn checkpoint(&self, _s: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.searching.store(true, Ordering::SeqCst);
+            MilpDebugControl::Continue
+        }
+    }
+
+    struct Pin(Option<bool>);
+    impl Pin {
+        fn new(on: bool) -> Pin {
+            Pin(set_lazy_heuristics_override(Some(on)))
+        }
+    }
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            set_lazy_heuristics_override(self.0);
+        }
+    }
+
+    /// Soundness: with the heuristics on, every certified optimum equals the brute-force
+    /// optimum under the hidden constraint, and the returned point satisfies it.
+    #[test]
+    fn heuristics_under_a_separator_certify_the_true_optimum() {
+        let pairs = vec![(0, 1), (2, 3), (4, 5), (1, 6)];
+        let mut fired = 0usize;
+        for seed in 0..12u64 {
+            let k = Knap::random(seed, 10);
+            let want = k.brute(&pairs);
+            for on in [false, true] {
+                let _p = Pin::new(on);
+                let h = HiddenPairs::new(10, pairs.clone());
+                let r = k.solve(&h, None);
+                fired += h.calls.load(Ordering::SeqCst);
+                assert_eq!(r.status, MilpStatus::Optimal, "seed {seed} on={on}");
+                assert!((r.obj - want).abs() < 1e-6, "seed {seed} on={on}: {} vs {want}", r.obj);
+                for &(i, j) in &pairs {
+                    assert!(r.x[i] + r.x[j] < 1.5, "seed {seed} on={on}: pair ({i},{j}) violated");
+                }
+            }
+        }
+        assert!(fired > 0, "the separator never fired");
+    }
+
+    /// The pre-root heuristics run under a separator only with the flag, and their
+    /// point goes to the separator before the search's first check-in. Off, the
+    /// separator sees nothing before the search starts (the pre-#2481 driver).
+    #[test]
+    fn pre_root_point_reaches_the_separator_only_under_the_flag() {
+        let pairs = vec![(0, 1), (2, 3)];
+        let k = Knap::random(7, 10);
+        for (on, want_early) in [(false, false), (true, true)] {
+            let _p = Pin::new(on);
+            let h = HiddenPairs::new(10, pairs.clone());
+            let r = k.solve(&h, Some(&h));
+            assert!(h.calls.load(Ordering::SeqCst) > 0, "on={on}: the separator never fired");
+            assert!(h.searching.load(Ordering::SeqCst), "on={on}: no check-in fired");
+            assert_eq!(r.status, MilpStatus::Optimal, "on={on}");
+            assert_eq!(
+                h.before_search.load(Ordering::SeqCst) > 0,
+                want_early,
+                "on={on}: separator calls before the search: {}",
+                h.before_search.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    /// A lazy row appended to a heuristic base is enforced by the base's own
+    /// validation: a point that violates it is refused, one that satisfies it passes.
+    #[test]
+    fn appended_lazy_row_is_enforced_by_the_heuristic_base() {
+        // x0 + x1 + s = 2, binaries, s >= 0.
+        let dense = vec![1.0, 1.0, 1.0];
+        let mut base = SubMipBase {
+            csc: SparseCols::from_dense(&dense, 1, 3),
+            m: 1,
+            n: 3,
+            c: vec![-1.0, -1.0, 0.0],
+            l: vec![0.0, 0.0, 0.0],
+            u: vec![1.0, 1.0, INF],
+            b: vec![2.0],
+            is_int_full: vec![true, true, false],
+        };
+        let is_int = [true, true];
+        let both = [1.0, 1.0];
+        let ok = |b: &SubMipBase, x: &[f64]| {
+            validate_seed_incumbent(x, 2, &is_int, &b.csc, &b.b, &b.c, &b.l, &b.u, b.m, b.n)
+                .is_some()
+        };
+        assert!(ok(&base, &both), "before the row, (1, 1) is feasible");
+        append_rows_to_base(
+            &mut base,
+            &[GomoryCut {
+                coeffs: vec![-1.0, -1.0],
+                rhs: -1.0,
+            }],
+        );
+        assert_eq!((base.m, base.n), (2, 4));
+        assert_eq!(base.is_int_full.len(), 4);
+        assert!(!ok(&base, &both), "the appended row must refuse (1, 1)");
+        assert!(ok(&base, &[1.0, 0.0]), "(1, 0) satisfies the appended row");
     }
 }
