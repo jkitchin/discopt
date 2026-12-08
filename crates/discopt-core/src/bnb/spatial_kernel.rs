@@ -246,6 +246,162 @@ pub struct BlfTerm {
     /// mirroring `uniform_relax._build_power`'s `_emit_1d` rows for the square of a
     /// multi-column affine form. `false` is the McCormick product.
     pub square: bool,
+    /// #2472: ranges fixed rows place on `A` (`[0]`) and `B` (`[1]`), set by
+    /// [`attach_form_row_ranges`]; [`mc::NO_FORM_RANGE`] when none (the default,
+    /// and always with `SpatialTreeConfig::form_row_range` off).
+    pub form_ranges: [(f64, f64); 2],
+    /// #2472: for a square, also clip `A`'s enclosure by the inverse of the aux
+    /// box (`|A| <= sqrt(w_hi)`, and `|A| >= sqrt(w_lo)` on the sign `A` keeps), the
+    /// node-LP mirror of the reverse step `spatial_propagate::propagate_square`
+    /// already takes. Set by [`attach_form_row_ranges`]; `false` by default.
+    pub clip_by_aux: bool,
+}
+
+impl BlfTerm {
+    /// The box enclosures of `A` and `B`, each clipped to its `form_ranges` entry.
+    pub fn form_intervals(&self, lo: &[f64], hi: &[f64]) -> [(f64, f64); 2] {
+        let a = mc::linform_interval(&self.a_cols, &self.a_coeffs, self.a_const, lo, hi);
+        let b = mc::linform_interval(&self.b_cols, &self.b_coeffs, self.b_const, lo, hi);
+        let mut a = mc::clip_form_interval(a, self.form_ranges[0]);
+        if self.square && self.clip_by_aux {
+            a = mc::clip_form_interval(a, square_root_range(a, lo[self.w], hi[self.w]));
+        }
+        [a, mc::clip_form_interval(b, self.form_ranges[1])]
+    }
+}
+
+/// #2472: the range `t = A` keeps given `w = t^2` in `[w_lo, w_hi]` and `t`'s
+/// enclosure `(t_lo, t_hi)`: `|t| <= sqrt(w_hi)`, and of the two branches
+/// `t <= -sqrt(w_lo)`, `t >= sqrt(w_lo)` the one the enclosure does not exclude. Roots are widened outward by a few ulps, so the range
+/// contains every exact root; a non-finite `w` bound leaves that side open.
+fn square_root_range((t_lo, t_hi): (f64, f64), w_lo: f64, w_hi: f64) -> (f64, f64) {
+    const UP: f64 = 1.0 + 8.0 * f64::EPSILON;
+    const DOWN: f64 = 1.0 - 8.0 * f64::EPSILON;
+    let (mut lo, mut hi) = mc::NO_FORM_RANGE;
+    if w_hi.is_finite() && w_hi >= 0.0 {
+        let r = w_hi.sqrt() * UP;
+        lo = -r;
+        hi = r;
+    }
+    if w_lo.is_finite() && w_lo > 0.0 {
+        // `t^2 >= w_lo` leaves `t <= -rl` or `t >= rl`; an enclosure that misses
+        // one branch keeps the other (no sign test: a row range widened by its
+        // slack ends at +1e-9, not 0).
+        let rl = w_lo.sqrt() * DOWN;
+        if t_hi < rl {
+            hi = hi.min(-rl);
+        } else if t_lo > -rl {
+            lo = lo.max(rl);
+        }
+    }
+    (lo, hi)
+}
+
+/// #2472: `t_lo <= cst + coeffs . x[cols] <= t_hi` as `<=` rows, each side only
+/// where it is tighter than the form's box enclosure and finite. Widened outward by
+/// `1e-12 (1 + |v|)` for the rounding of the enclosure.
+fn push_form_enclosure_rows(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    (t_lo, t_hi): (f64, f64),
+    lo: &[f64],
+    hi: &[f64],
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
+    let (b_lo, b_hi) = mc::linform_interval(cols, coeffs, cst, lo, hi);
+    if t_hi < b_hi && mc::py_finite(t_hi) {
+        let rhs = t_hi - cst + 1e-12 * (1.0 + t_hi.abs());
+        out.push((cols.to_vec(), coeffs.to_vec(), rhs));
+    }
+    if t_lo > b_lo && mc::py_finite(t_lo) {
+        let rhs = cst - t_lo + 1e-12 * (1.0 + t_lo.abs());
+        out.push((cols.to_vec(), coeffs.iter().map(|v| -v).collect(), rhs));
+    }
+}
+
+/// `form` merged by column (summing repeated entries), zero entries dropped, sorted.
+fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
+    let mut m: Vec<(usize, f64)> = Vec::with_capacity(cols.len());
+    for (&c, &v) in cols.iter().zip(coeffs) {
+        match m.iter_mut().find(|(k, _)| *k == c) {
+            Some(e) => e.1 += v,
+            None => m.push((c, v)),
+        }
+    }
+    m.retain(|&(_, v)| v != 0.0);
+    m.sort_unstable_by_key(|&(c, _)| c);
+    m
+}
+
+/// #2472 (`SpatialTreeConfig::form_row_range`): for every affine-form operand of a
+/// [`BlfTerm`] over two or more columns, the range a fixed row places on that same
+/// linear form. A row `sum r_k x_k <= rhs` whose columns are the form's and whose
+/// coefficients are a common multiple `a_k = lam * r_k` of the form's bounds the form
+/// `t = cst + sum a_k x_k` by `t <= cst + lam * rhs` (`lam > 0`) or `t >= cst + lam *
+/// rhs` (`lam < 0`); an equality is two such rows and bounds both sides. Sound: every
+/// feasible point satisfies every fixed row. Each bound is widened outward by `1e-9
+/// (1 + |bound|)` for the rounding of `lam * rhs`, and a multiple is accepted only
+/// when every ratio agrees to `1e-12` relative. Returns how many terms got a range.
+pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
+    use std::collections::HashMap;
+    let mut by_cols: HashMap<Vec<usize>, Vec<(Vec<f64>, f64)>> = HashMap::new();
+    for fr in &spec.fixed_rows {
+        let m = merged_form(&fr.cols, &fr.coeffs);
+        if m.len() < 2 || !fr.rhs.is_finite() {
+            continue;
+        }
+        let (cols, coeffs): (Vec<usize>, Vec<f64>) = m.into_iter().unzip();
+        by_cols.entry(cols).or_default().push((coeffs, fr.rhs));
+    }
+    let mut n_attached = 0usize;
+    for t in &mut spec.blf_terms {
+        let forms = [
+            (&t.a_cols, &t.a_coeffs, t.a_const),
+            (&t.b_cols, &t.b_coeffs, t.b_const),
+        ];
+        let mut ranges = [mc::NO_FORM_RANGE; 2];
+        for (side, (cols, coeffs, cst)) in forms.into_iter().enumerate() {
+            let m = merged_form(cols, coeffs);
+            if m.len() < 2 || !cst.is_finite() {
+                continue;
+            }
+            let (fcols, fco): (Vec<usize>, Vec<f64>) = m.into_iter().unzip();
+            let Some(rows) = by_cols.get(&fcols) else {
+                continue;
+            };
+            let (mut lo, mut hi) = mc::NO_FORM_RANGE;
+            for (rco, rhs) in rows {
+                let lam = fco[0] / rco[0];
+                if !lam.is_finite() || lam == 0.0 {
+                    continue;
+                }
+                let proportional = fco.iter().zip(rco).all(|(&a, &r)| {
+                    (a - lam * r).abs() <= 1e-12 * a.abs().max(lam.abs() * r.abs())
+                });
+                if !proportional {
+                    continue;
+                }
+                let bound = cst + lam * rhs;
+                if !bound.is_finite() {
+                    continue;
+                }
+                let slack = 1e-9 * (1.0 + bound.abs());
+                if lam > 0.0 {
+                    hi = hi.min(bound + slack);
+                } else {
+                    lo = lo.max(bound - slack);
+                }
+            }
+            ranges[side] = (lo, hi);
+        }
+        if ranges != [mc::NO_FORM_RANGE; 2] {
+            n_attached += 1;
+        }
+        t.form_ranges = ranges;
+        t.clip_by_aux = t.square;
+    }
+    n_attached
 }
 
 /// #2421: a univariate atom of an affine form, `w = atom(t)` with
@@ -681,19 +837,11 @@ fn assemble_lp_rows(
         }
     }
     for t in &spec.blf_terms {
+        let [ia, ib] = t.form_intervals(lo, hi);
         let (alo, ahi) = if t.square {
-            mc::linform_square_aux_bounds(&t.a_cols, &t.a_coeffs, t.a_const, lo, hi)
+            mc::square_aux_bounds(ia.0, ia.1)
         } else {
-            mc::bilinear_linform_aux_bounds(
-                &t.a_cols,
-                &t.a_coeffs,
-                t.a_const,
-                &t.b_cols,
-                &t.b_coeffs,
-                t.b_const,
-                lo,
-                hi,
-            )
+            mc::bilinear_interval_aux_bounds(ia, ib)
         };
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
@@ -735,11 +883,22 @@ fn assemble_lp_rows(
         t.push_rows(lo, hi, &mut rows);
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
+        let [ia, ib] = t.form_intervals(lo, hi);
+        if t.form_ranges != [mc::NO_FORM_RANGE; 2] || t.clip_by_aux {
+            // #2472: a clipped enclosure is also stated as rows on the form, so it
+            // binds the LP even where the envelope below is skipped (an enclosure
+            // narrower than `mc::MIN_WIDTH` emits no secant, and only the box ever
+            // pinned the form there). Valid: it contains every feasible value.
+            push_form_enclosure_rows(&t.a_cols, &t.a_coeffs, t.a_const, ia, lo, hi, &mut rows);
+            if !t.square {
+                push_form_enclosure_rows(&t.b_cols, &t.b_coeffs, t.b_const, ib, lo, hi, &mut rows);
+            }
+        }
         if t.square {
-            mc::linform_square_rows(&t.a_cols, &t.a_coeffs, t.a_const, t.w, lo, hi, &mut rows);
+            mc::linform_square_rows_on(&t.a_cols, &t.a_coeffs, t.a_const, t.w, ia, &mut rows);
             continue;
         }
-        mc::bilinear_linform_rows(
+        mc::bilinear_linform_rows_on(
             &t.a_cols,
             &t.a_coeffs,
             t.a_const,
@@ -747,8 +906,8 @@ fn assemble_lp_rows(
             &t.b_coeffs,
             t.b_const,
             t.w,
-            lo,
-            hi,
+            ia,
+            ib,
             &mut rows,
         );
     }
@@ -1527,6 +1686,8 @@ mod tests {
                 b_const: 0.0,
                 w: 2,
                 square: false,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
             }],
             obbt_candidates: vec![0, 1],
         };
@@ -1931,6 +2092,8 @@ mod tests {
                 b_const: 0.0,
                 w: 4,
                 square: false,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
             }],
             norm_terms: vec![],
             uni_terms: vec![UniTerm {
@@ -2106,5 +2269,196 @@ mod tests {
             }
         }
         assert!(checked > 100_000, "checked {checked}");
+    }
+
+    // ---- #2472: operand ranges from fixed rows (`attach_form_row_ranges`) ----
+
+    fn row(cols: &[usize], coeffs: &[f64], rhs: f64) -> FixedRow {
+        FixedRow {
+            cols: cols.to_vec(),
+            coeffs: coeffs.to_vec(),
+            rhs,
+        }
+    }
+
+    /// `w = (x0 - x1)^2 >= 1` with the ordering row `x0 - x1 <= 0`, minimise
+    /// `x1 - x0` (the 1-D core of `kall_congruentcircles_c41`): optimum 1 on [0,3]^2.
+    fn ordered_square_spec() -> SpatialKernelSpec {
+        SpatialKernelSpec {
+            n_cols: 3,
+            n_orig: 2,
+            c: vec![-1.0, 1.0, 0.0],
+            integrality: vec![false; 3],
+            global_lo: vec![0.0, 0.0, 0.0],
+            global_hi: vec![3.0, 3.0, 9.0],
+            fixed_rows: vec![row(&[0, 1], &[1.0, -1.0], 0.0), row(&[2], &[-1.0], -1.0)],
+            terms: vec![],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![BlfTerm {
+                a_cols: vec![0, 1],
+                a_coeffs: vec![1.0, -1.0],
+                a_const: 0.0,
+                b_cols: vec![0, 1],
+                b_coeffs: vec![1.0, -1.0],
+                b_const: 0.0,
+                w: 2,
+                square: true,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
+            }],
+            obbt_candidates: vec![],
+        }
+    }
+
+    #[test]
+    fn form_row_ranges_match_scaled_and_signed_rows_2472() {
+        let mut spec = ordered_square_spec();
+        // A scaled copy, a sign-flipped one, one that is not proportional, one on
+        // other columns: only the proportional rows on the form's columns count.
+        spec.fixed_rows.push(row(&[1, 0], &[-2.0, 2.0], 4.0)); // 2(x0 - x1) <= 4
+        spec.fixed_rows.push(row(&[0, 1], &[-1.0, 1.0], 3.0)); // x1 - x0 <= 3
+        spec.fixed_rows.push(row(&[0, 1], &[1.0, -2.0], -5.0)); // not a multiple
+        spec.fixed_rows.push(row(&[0, 2], &[1.0, -1.0], -7.0)); // other columns
+        assert_eq!(attach_form_row_ranges(&mut spec), 1);
+        let [(lo, hi), _] = spec.blf_terms[0].form_ranges;
+        // hi = min(0, 2) widened by 1e-9; lo = -3 widened.
+        assert!(hi >= 0.0 && hi <= 1e-8, "hi {hi}");
+        assert!(lo <= -3.0 && lo >= -3.0 - 1e-8, "lo {lo}");
+        assert!(spec.blf_terms[0].clip_by_aux);
+    }
+
+    #[test]
+    fn form_row_ranges_leave_unmatched_terms_alone_2472() {
+        let mut spec = ordered_square_spec();
+        spec.fixed_rows.remove(0);
+        assert_eq!(attach_form_row_ranges(&mut spec), 0);
+        assert_eq!(
+            spec.blf_terms[0].form_ranges,
+            [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2]
+        );
+    }
+
+    #[test]
+    fn square_root_range_contains_every_root_2472() {
+        let (lo, hi) = square_root_range((-3.0, 0.0), 1.0, 9.0);
+        assert!(lo <= -3.0 && hi >= -1.0 && hi < -0.999_999);
+        let (lo, hi) = square_root_range((0.5, 3.0), 2.0, 4.0);
+        assert!(lo <= 2f64.sqrt() && lo > 1.414 && hi >= 2.0);
+        // A straddling enclosure keeps no lower root.
+        let (lo, hi) = square_root_range((-1.0, 1.0), 0.25, 1.0);
+        assert!(lo <= -1.0 && hi >= 1.0);
+        // Open aux bounds leave it open.
+        assert_eq!(
+            square_root_range((-1.0, 0.0), f64::NEG_INFINITY, f64::INFINITY),
+            crate::bnb::mccormick_patch::NO_FORM_RANGE
+        );
+        // Every point of a dense grid with t in range and t^2 in [w_lo, w_hi] is kept.
+        for k in 0..=4000 {
+            let t = -3.0 + 6.0 * k as f64 / 4000.0;
+            let w = t * t;
+            for &(wl, wh) in &[(1.0, 9.0), (0.0, 4.0), (2.25, 2.25), (w, w)] {
+                if w < wl || w > wh {
+                    continue;
+                }
+                let enc = if t <= 0.0 { (-3.0, 0.0) } else { (0.0, 3.0) };
+                let (lo, hi) = square_root_range(enc, wl, wh);
+                assert!(
+                    lo <= t && t <= hi,
+                    "t {t} cut by [{lo}, {hi}] (w in [{wl}, {wh}])"
+                );
+            }
+        }
+    }
+
+    /// Row activities of `x` (structural columns) against the assembled `b`.
+    fn max_row_violation(lp: &AssembledLp, x: &[f64]) -> f64 {
+        let mut act = vec![0.0; lp.m];
+        for (j, &xj) in x.iter().enumerate() {
+            let (rows, vals) = lp.sp.col(j);
+            for (&i, &v) in rows.iter().zip(vals) {
+                act[i] += v * xj;
+            }
+        }
+        act.iter()
+            .zip(&lp.b)
+            .map(|(a, b)| a - b)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Differential bound test on fixed boxes, plus feasible-point sampling: with
+    /// the ranges attached the node bound is never below the old one and never above
+    /// the box's true optimum, and no feasible point violates an assembled row.
+    #[test]
+    fn form_row_range_bound_is_tighter_and_valid_on_fixed_boxes_2472() {
+        let base = ordered_square_spec();
+        let mut on = ordered_square_spec();
+        attach_form_row_ranges(&mut on);
+        let opts = SimplexOptions::default();
+        let grid: [f64; 7] = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+        let (mut n_boxes, mut n_tighter, mut n_points) = (0usize, 0usize, 0usize);
+        for (i0, &a0) in grid.iter().enumerate() {
+            for &b0 in &grid[i0 + 1..] {
+                for (i1, &a1) in grid.iter().enumerate() {
+                    for &b1 in &grid[i1 + 1..] {
+                        // True optimum of min x1 - x0 s.t. x1 - x0 >= 1 on the box.
+                        if b1 - a0 < 1.0 {
+                            continue; // infeasible box
+                        }
+                        let truth = (a1 - b0).max(1.0);
+                        // The aux box as propagation leaves it (w >= 1 from the row).
+                        let t_hi = b0 - a1;
+                        let t_lo = a0 - b1;
+                        let w_hi = t_lo.abs().max(t_hi.abs()).powi(2);
+                        let lo = vec![a0, a1, 1.0];
+                        let hi = vec![b0, b1, w_hi];
+                        let old = solve_spatial_node(&base, &lo, &hi, false, &opts);
+                        let new = solve_spatial_node(&on, &lo, &hi, false, &opts);
+                        assert_eq!(new.status, LpStatus::Optimal, "box {lo:?} {hi:?}");
+                        assert!(
+                            new.bound >= old.bound - 1e-7,
+                            "looser: {} < {} on {lo:?} {hi:?}",
+                            new.bound,
+                            old.bound
+                        );
+                        assert!(
+                            new.bound <= truth + 1e-7,
+                            "past the optimum: {} > {truth}",
+                            new.bound
+                        );
+                        n_boxes += 1;
+                        n_tighter += usize::from(new.bound > old.bound + 1e-6);
+                        let lp = assemble_node_lp(&on, &lo, &hi);
+                        for p in 0..=20 {
+                            for q in 0..=20 {
+                                let x0 = a0 + (b0 - a0) * p as f64 / 20.0;
+                                let x1 = a1 + (b1 - a1) * q as f64 / 20.0;
+                                if x1 - x0 < 1.0 {
+                                    continue;
+                                }
+                                let x = [x0, x1, (x0 - x1) * (x0 - x1)];
+                                let v = max_row_violation(&lp, &x);
+                                assert!(v <= 1e-7, "feasible {x:?} cut by {v} on {lo:?} {hi:?}");
+                                n_points += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // §6: the probe fired, and the change bit somewhere.
+        assert!(
+            n_boxes > 50 && n_points > 1000,
+            "{n_boxes} boxes, {n_points} points"
+        );
+        assert!(n_tighter > 0, "no box got a tighter bound");
+        // The root box: the old bound is 0, the new one is the optimum 1.
+        let (lo, hi) = (vec![0.0, 0.0, 1.0], vec![3.0, 3.0, 9.0]);
+        let old = solve_spatial_node(&base, &lo, &hi, false, &opts).bound;
+        let new = solve_spatial_node(&on, &lo, &hi, false, &opts).bound;
+        assert!(
+            old < 0.5 && (new - 1.0).abs() < 1e-6,
+            "root bound {old} -> {new}"
+        );
     }
 }

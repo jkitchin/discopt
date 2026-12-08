@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
     lns_hook=None, lns_hook_every=0,
 ))]
@@ -151,6 +151,11 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
+    // #2472: `SpatialTreeConfig::held_width_share` / `blf_width_share` /
+    // `form_row_range`.
+    held_width_share: bool,
+    blf_width_share: bool,
+    form_row_range: bool,
     // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
     // `term_kind`; `None` reads the integer `term_p`.
     term_pexp: Option<PyReadonlyArray1<'py, f64>>,
@@ -173,7 +178,7 @@ pub fn solve_spatial_tree_py<'py>(
     lns_hook: Option<PyObject>,
     lns_hook_every: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let spec = build_spec(
+    let mut spec = build_spec(
         n_cols,
         n_orig,
         &c,
@@ -212,6 +217,10 @@ pub fn solve_spatial_tree_py<'py>(
             branch_through: uni_branch_through,
         },
     )?;
+    // #2472: ranges fixed rows place on the affine-form operands (default OFF).
+    if form_row_range {
+        discopt_core::bnb::spatial_kernel::attach_form_row_ranges(&mut spec);
+    }
 
     // Budget semantics, deliberately explicit at the boundary rather than left to
     // the caller. Two spellings mean "no wall-clock cap" (`None` and `+inf`); a
@@ -323,6 +332,9 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             0
         },
+        held_width_share,
+        blf_width_share,
+        form_row_range,
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.
@@ -1262,6 +1274,8 @@ fn build_spec(
             b_const: b_const[t],
             w: blf_w[t] as usize,
             square: square.is_some_and(|sq| sq[t] != 0),
+            form_ranges: [discopt_core::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         });
     }
 

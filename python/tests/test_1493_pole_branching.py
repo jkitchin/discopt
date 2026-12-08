@@ -69,8 +69,15 @@ def test_an_incumbent_cutoff_that_excludes_the_pole_finds_the_optimum_uncertifie
 
 @pytest.mark.parametrize("sense", ["min", "max"])
 def test_reachable_pole_is_never_certified(sense):
-    """``min 1/x`` on [-3, 3] with no exclusion is unbounded: never certify."""
-    r = _model(lambda x, y: 1 / x, exclude=False, sense=sense).solve(time_limit=60.0)
+    """``min 1/x`` on [-3, 3] with no exclusion is unbounded: never certify.
+
+    A deterministic node budget, not the clock: the search never closes (it
+    branches toward the pole), so it ran until the 100k default node cap until
+    #2472 uncapped the native kernel's default, and then for the whole 60 s limit
+    (57.6 s on CI). 20k nodes reach the same exit (``node_limit``, no bound)."""
+    r = _model(lambda x, y: 1 / x, exclude=False, sense=sense).solve(
+        time_limit=60.0, max_nodes=20_000
+    )
     assert r.status != "optimal" and not r.gap_certified
     assert r.bound is None
 

@@ -1502,6 +1502,21 @@ pub fn linform_square_rows(
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
     let (t_lo, t_hi) = linform_interval(cols, coeffs, cst, box_lo, box_hi);
+    linform_square_rows_on(cols, coeffs, cst, w, (t_lo, t_hi), out);
+}
+
+/// [`linform_square_rows`] over a given enclosure `(t_lo, t_hi)` of the form (#2472:
+/// the box interval clipped to a fixed row's range on the same form). The secant is
+/// valid for every `t` in the enclosure, so the enclosure must contain the form's
+/// value at every feasible point of the node.
+pub fn linform_square_rows_on(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    (t_lo, t_hi): (f64, f64),
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
     if !(py_finite(t_lo) && py_finite(t_hi)) || t_hi - t_lo < MIN_WIDTH {
         return;
     }
@@ -1589,6 +1604,23 @@ pub fn linform_interval_outward(
     (next_down(lo - slack), next_up(hi + slack))
 }
 
+/// No range from a fixed row: [`clip_form_interval`] leaves the interval as it is.
+pub const NO_FORM_RANGE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+/// #2472: a form's box enclosure intersected with a range a fixed row places on the
+/// same form. An empty intersection (the node holds no point the row admits) keeps
+/// the box enclosure: the node is then infeasible, which propagation proves; an
+/// envelope over the box is still valid for it.
+#[inline]
+pub fn clip_form_interval((lo, hi): (f64, f64), (rlo, rhi): (f64, f64)) -> (f64, f64) {
+    let (l, h) = (lo.max(rlo), hi.min(rhi));
+    if l <= h {
+        (l, h)
+    } else {
+        (lo, hi)
+    }
+}
+
 /// The (up to) 4 McCormick rows for `w = A * B`, where `A` and `B` are affine forms
 /// `A = a_const + sum a_coeffs[k]*x[a_cols[k]]` and likewise `B`, over the node box.
 /// Mirrors `uniform_relax._emit_mccormick` byte-for-byte: with `A`/`B` interval
@@ -1616,8 +1648,28 @@ pub fn bilinear_linform_rows(
     box_hi: &[f64],
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
-    let (a_lo, a_hi) = linform_interval(a_cols, a_coeffs, a_const, box_lo, box_hi);
-    let (b_lo, b_hi) = linform_interval(b_cols, b_coeffs, b_const, box_lo, box_hi);
+    let a = linform_interval(a_cols, a_coeffs, a_const, box_lo, box_hi);
+    let b = linform_interval(b_cols, b_coeffs, b_const, box_lo, box_hi);
+    bilinear_linform_rows_on(
+        a_cols, a_coeffs, a_const, b_cols, b_coeffs, b_const, w, a, b, out,
+    );
+}
+
+/// [`bilinear_linform_rows`] over given enclosures of `A` and `B` (#2472). Each must
+/// contain its form's value at every feasible point of the node.
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_linform_rows_on(
+    a_cols: &[usize],
+    a_coeffs: &[f64],
+    a_const: f64,
+    b_cols: &[usize],
+    b_coeffs: &[f64],
+    b_const: f64,
+    w: usize,
+    (a_lo, a_hi): (f64, f64),
+    (b_lo, b_hi): (f64, f64),
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
     // (coef_a, coef_b, cc, sign) — identical order/values to `_emit_mccormick`.
     let specs = [
         (b_lo, a_lo, -a_lo * b_lo, 1.0f64),
@@ -1693,8 +1745,16 @@ pub fn bilinear_linform_aux_bounds(
     box_lo: &[f64],
     box_hi: &[f64],
 ) -> (f64, f64) {
-    let (a_lo, a_hi) = linform_interval(a_cols, a_coeffs, a_const, box_lo, box_hi);
-    let (b_lo, b_hi) = linform_interval(b_cols, b_coeffs, b_const, box_lo, box_hi);
+    let a = linform_interval(a_cols, a_coeffs, a_const, box_lo, box_hi);
+    let b = linform_interval(b_cols, b_coeffs, b_const, box_lo, box_hi);
+    bilinear_interval_aux_bounds(a, b)
+}
+
+/// [`bilinear_linform_aux_bounds`] of given enclosures of `A` and `B` (#2472).
+pub fn bilinear_interval_aux_bounds(
+    (a_lo, a_hi): (f64, f64),
+    (b_lo, b_hi): (f64, f64),
+) -> (f64, f64) {
     let p = [a_lo * b_lo, a_lo * b_hi, a_hi * b_lo, a_hi * b_hi];
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
