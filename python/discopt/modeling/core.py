@@ -4579,6 +4579,51 @@ def _constraint_getattr(self, name: str):
 Constraint.__getattr__ = _constraint_getattr  # type: ignore[attr-defined]
 
 
+def _validate_deadline(t_solve0: float, time_limit: Any, stream: bool) -> Optional[float]:
+    """The ``perf_counter`` deadline for ``Model.solve``'s validation (#2462), or ``None``.
+
+    ``None`` for a streaming solve (its iterator has no time-limit result to return
+    early) and for a ``time_limit`` that is not a finite non-negative number, which
+    ``_validate_solve_budgets`` refuses just after validation."""
+    if stream:
+        return None
+    try:
+        t = float(time_limit)
+    except (TypeError, ValueError):
+        return None
+    if not (t >= 0.0 and t != float("inf")):
+        return None
+    return t_solve0 + t
+
+
+def _time_limit_before_search(model: "Model", t_solve0: float, phase: str) -> "SolveResult":
+    """A ``time_limit`` result with no search, for a solve whose limit ran out in
+    ``phase`` before any solver saw the model (#2462). Fires the debugger's
+    ``TERMINATED`` checkpoint, as ``solve_model``'s own spent-before-search exit does."""
+    import logging
+
+    from discopt import debug as _debug
+
+    wall = _time.perf_counter() - t_solve0
+    logging.getLogger(__name__).info(
+        "time_limit spent in %s; returning time_limit with no search", phase
+    )
+    _debug.fire(
+        _debug.Checkpoint.TERMINATED,
+        model=model,
+        iteration=0,
+        elapsed=wall,
+        error="time_limit",
+    )
+    return SolveResult(
+        status="time_limit",
+        wall_time=wall,
+        node_count=0,
+        python_time=wall,
+        bound_valid=False,
+    )
+
+
 def _reject_unnormalized_rhs(constraint: "Constraint", *, where: str, index: int = -1) -> None:
     """Refuse a constraint whose ``rhs`` the solve path cannot represent.
 
@@ -10789,7 +10834,21 @@ class Model:
         # reaches this body; it is in the signature so ``help(Model.solve)`` shows it.
         if heuristics is not None:
             raise RuntimeError("heuristics= reached Model.solve's body unconsumed")
-        self.validate()
+        # #2462: the exact like-term collection in ``validate`` is part of the solve
+        # and is charged to ``time_limit`` (it runs after ``_t_solve0``). Past the
+        # limit it stops between rows and the solve returns ``time_limit`` with no
+        # search: a row it has not collected yet must not reach a solver.
+        # Deliberately broader than ``solve_model``'s own spent-before-search exit
+        # (default ``bb`` path only, off under ``DISCOPT_PRESOLVE_DEADLINE=0``): the
+        # collection runs for every ``solver=`` and is not an optional presolve pass
+        # that lever could skip, so once it stops no backend may run, whichever is
+        # selected.
+        from discopt.modeling._exact_polynomial import CanonicalizationExpired
+
+        try:
+            self.validate(_deadline=_validate_deadline(_t_solve0, time_limit, stream))
+        except CanonicalizationExpired as exc:
+            return _time_limit_before_search(self, _t_solve0, f"exact canonicalization ({exc})")
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
@@ -13586,7 +13645,7 @@ class Model:
             "certify an optimum for the relaxed problem:\n" + "\n".join(lines)
         )
 
-    def _canonicalize_like_terms(self) -> None:
+    def _canonicalize_like_terms(self, deadline: Optional[float] = None) -> None:
         """Exact like-term collection of every row and the objective (#2090).
 
         A body whose like terms binary64 would add inexactly (``t + x - t`` with
@@ -13594,13 +13653,14 @@ class Model:
         canonical form; every other body is left as the same object. See
         :mod:`discopt.modeling._exact_polynomial`. Run at both solve doors --
         :meth:`validate` and ``solve_model`` -- and cached per row, so a re-solve
-        pays one attribute check per row.
+        pays one attribute check per row. ``deadline`` is passed through to
+        :func:`~discopt.modeling._exact_polynomial.canonicalize_model` (#2462).
         """
         from discopt.modeling._exact_polynomial import canonicalize_model
 
-        canonicalize_model(self)
+        canonicalize_model(self, deadline)
 
-    def validate(self, *, for_solve: bool = True):
+    def validate(self, *, for_solve: bool = True, _deadline: Optional[float] = None):
         """
         Validate model consistency.
 
@@ -13635,7 +13695,7 @@ class Model:
         # anything reads a body, so no consumer sees a row binary64 rounded. Solve
         # path only: a ``for_solve=False`` call is a check, and must not edit rows.
         if for_solve:
-            self._canonicalize_like_terms()
+            self._canonicalize_like_terms(_deadline)
 
         # An atan2 rewrite whose sign assumption has since been widened away is
         # a model that differs from the one the user wrote by pi over part of

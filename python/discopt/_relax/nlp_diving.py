@@ -74,6 +74,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._heuristic_ledger import attributed
+from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt.modeling.core import Model
 
 #: SCIP's defaults (``heur_nlpdiving.c``).
@@ -528,7 +529,8 @@ def nlp_diving(
             fr = np.abs(v - np.round(v)) > _INT_TOL
             # Values outside the box (within the NLP's tolerance) count as at the bound.
             inside = (v >= prop.lb[free]) & (v <= prop.ub[free])
-            return free[fr & inside]
+            out: np.ndarray = free[fr & inside]
+            return out
 
         def at_integers(x: np.ndarray) -> np.ndarray:
             out = x.copy()
@@ -726,6 +728,8 @@ def nlp_diving(
                     start = x_first if backtracked else x_nlp
                     try:
                         x_new = solve_nlp(start, max_nlp_iterations - st.nlp_iterations)
+                    except OpenMPRuntimeConflictError:
+                        raise  # #2205: the refusal must reach the caller, not end the dive
                     except BaseException as exc:  # a backend panic ends the dive
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                             raise
@@ -873,8 +877,8 @@ class _ProbingLP:
             self.b,
             lb_std,
             ub_std,
-            self.basis[0] if warm else None,
-            self.basis[1] if warm else None,
+            self.basis[0] if self.basis is not None else None,
+            self.basis[1] if self.basis is not None else None,
             **kw,
         )
         if status == "infeasible":

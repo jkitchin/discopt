@@ -123,6 +123,7 @@ variable the row leaves free and certify a bound that excludes feasible points.
 
 from __future__ import annotations
 
+import time
 from fractions import Fraction
 from typing import Optional
 
@@ -2059,10 +2060,30 @@ def canonicalize_constraint(
         constraint.body = new
 
 
-def canonicalize_model(model) -> None:
-    """:func:`canonicalize_rows_in` over every row of ``model``, and its objective."""
+class CanonicalizationExpired(Exception):
+    """:func:`canonicalize_model` passed its ``deadline`` before every row was done.
+
+    The rows already done keep their exact form (each is value-identical to the row
+    as written, and cached on the row), the rest are unchanged, so the model is the
+    same model either way; the caller must not *solve* it, because a row not yet
+    collected may still be one binary64 would round (#2462).
+    """
+
+
+def canonicalize_model(model, deadline: Optional[float] = None) -> None:
+    """:func:`canonicalize_rows_in` over every row of ``model``, and its objective.
+
+    ``deadline`` (a ``time.perf_counter()`` value) is polled before each top-level
+    row after the first; past it this raises :class:`CanonicalizationExpired`.
+    (Not before the first, so a small model's collection never depends on the
+    clock: ``solve(time_limit=0)`` behaves as it did.) The pass is linear in
+    the model (#2094), but a large model is still large: telecomsp_nor_sun's 21,270
+    rows took 50 s here, before ``Model.solve``'s ``time_limit`` reached anything.
+    """
     memo: dict = {}
     for i, item in enumerate(model._constraints):
+        if i and deadline is not None and time.perf_counter() >= deadline:
+            raise CanonicalizationExpired(f"stopped before row {i} of {len(model._constraints)}")
         canonicalize_rows_in(item, memo, where=f"_constraints[{i}]")
     obj = model._objective
     if obj is not None:
