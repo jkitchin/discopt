@@ -98,9 +98,13 @@ _HEUR_MODES = ("auto", "on", "off")
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``nlp_diving`` (item 4)
-#: graduated on their panels. Item 7's in-tree LNS heuristics (``dins``, ``gins``,
-#: ``alns``) start here, behind their panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "gins", "alns"})
+#: graduated on their panels. Of item 7's in-tree LNS heuristics, ``gins`` and
+#: ``alns`` graduated on their §5 panel (2026-12-08); ``dins`` stays here as a
+#: documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its neighbourhood
+#: already runs by default as an ALNS arm, and alone it gained one panel instance
+#: that ALNS matches. A panel where the ``dins`` key improves on ALNS would
+#: change that.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2711,14 +2715,14 @@ class SolverTuning:
     native kernel's seed: ``"auto"`` (ON since its §5 panel,
     ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
     heur_dins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_DINS"))
-    """DINS, ported from SCIP's ``heur_dins.c`` (#2441 item 7): ``"auto"`` (OFF until
-    its §5 panel), ``"on"`` or ``"off"``."""
+    """DINS, ported from SCIP's ``heur_dins.c`` (#2441 item 7): ``"auto"`` (OFF, as in
+    SCIP; see :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or ``"off"``."""
     heur_gins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_GINS"))
-    """GINS, ported from SCIP's ``heur_gins.c`` (#2441 item 7): ``"auto"`` (OFF until
+    """GINS, ported from SCIP's ``heur_gins.c`` (#2441 item 7): ``"auto"`` (ON since
     its §5 panel), ``"on"`` or ``"off"``."""
     heur_alns: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_ALNS"))
     """Adaptive LNS, ported from SCIP's ``heur_alns.c`` (#2441 item 7): ``"auto"``
-    (OFF until its §5 panel), ``"on"`` or ``"off"``."""
+    (ON since its §5 panel), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

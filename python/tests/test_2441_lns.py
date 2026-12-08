@@ -394,14 +394,18 @@ def test_sub_solve_is_marked_and_never_nests():
 # --------------------------------------------------------------------------- solve
 
 
-@pytest.mark.parametrize("key", ["dins", "gins", "alns"])
-def test_registered_and_default_off(key):
+@pytest.mark.parametrize("key,default_on", [("dins", False), ("gins", True), ("alns", True)])
+def test_registered_and_defaults(key, default_on):
+    """GINS and ALNS graduated on their §5 panel (2026-12-08); DINS stays OFF, as in
+    SCIP, and is a documented opt-in."""
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
     assert key in heuristics.available()
     assert key in heuristics.SOLVE_KEYS
-    assert key in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs(key)
+    assert (key in DEFAULT_OFF_HEURISTICS) is not default_on
+    assert SolverTuning().heuristic_runs(key) is default_on
+    assert not SolverTuning().with_heuristics({key: False}).heuristic_runs(key)
+    assert SolverTuning().with_heuristics({key: True}).heuristic_runs(key)
 
 
 def test_crossover_is_standalone_only():
@@ -536,14 +540,15 @@ def test_on_runs_inside_the_native_solve_and_is_attributed(monkeypatch):
     # tspn08 solves on the native kernel in ~100 nodes; ALNS's 25 waiting nodes
     # are dropped so its node-20 slot fires.
     monkeypatch.setattr(lns, "ALNS_WAITINGNODES", 0)
-    r = _corpus("tspn08").solve(time_limit=60, heuristics={"alns": True})
+    r = _corpus("tspn08").solve(time_limit=60)  # ALNS is on by default
     h = (r.solver_stats or {}).get("heuristics", {}).get("alns")
     assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
     assert r.status == "optimal"
     assert r.objective == pytest.approx(290.5668539266471, rel=1e-6)
 
 
-def test_off_by_default_inside_the_solve():
+def test_dins_off_by_default_and_the_opt_out_holds():
     r = _corpus("tspn05").solve(time_limit=30)
-    hs = (r.solver_stats or {}).get("heuristics", {})
-    assert not {"dins", "gins", "alns"} & set(hs)
+    assert "dins" not in (r.solver_stats or {}).get("heuristics", {})
+    r = _corpus("tspn05").solve(time_limit=30, heuristics={"gins": False, "alns": False})
+    assert not {"dins", "gins", "alns"} & set((r.solver_stats or {}).get("heuristics", {}))
