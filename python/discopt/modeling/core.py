@@ -6323,7 +6323,10 @@ def _model_degree_profile(model) -> tuple[float | None, bool]:
     """
     from discopt._evaluator_cache import cached_by_fingerprint
 
-    return cached_by_fingerprint(model, "_degree_profile_cache", _walk_degree_profile)
+    profile: tuple[float | None, bool] = cached_by_fingerprint(
+        model, "_degree_profile_cache", _walk_degree_profile
+    )
+    return profile
 
 
 def _walk_degree_profile(model) -> tuple[float | None, bool]:
