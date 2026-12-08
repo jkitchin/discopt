@@ -1109,6 +1109,9 @@ struct PyMilpLazyHook {
     /// #2302: optional `f() -> ndarray | None`, asked after a veto for a point the
     /// caller has verified (`MilpLazyHook::incumbent_candidate`).
     candidate: Option<Py<PyAny>>,
+    /// #2470: also ask `candidate` at every batch boundary
+    /// (`MilpLazyHook::offers_at_checkin`).
+    checkin_offers: bool,
     /// Structural width; a returned row may not be longer (a longer row would
     /// spill into the driver's slack columns and mean something else entirely).
     n_struct: usize,
@@ -1172,6 +1175,10 @@ impl MilpLazyHook for PyMilpLazyHook {
             }
             MilpLazyVerdict::Reject(cuts)
         })
+    }
+
+    fn offers_at_checkin(&self) -> bool {
+        self.checkin_offers && self.candidate.is_some()
     }
 
     fn incumbent_candidate(&self) -> Option<Vec<f64>> {
@@ -1686,6 +1693,7 @@ pub fn solve_milp_csc_py<'py>(
             relaxable_rows: None,
             batched_search,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         },
     )?;
@@ -2061,6 +2069,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         },
     )?;
@@ -2130,7 +2139,8 @@ pub fn solve_milp_relu_csc_py<'py>(
                     debug_hook=None,
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
-                    lazy_incumbent_callback=None, dual_pricing=None))]
+                    lazy_incumbent_callback=None, dual_pricing=None,
+                    lazy_checkin_offers=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2178,6 +2188,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     relaxable_rows: Option<Vec<bool>>,
     lazy_incumbent_callback: Option<Py<PyAny>>,
     dual_pricing: Option<&str>,
+    lazy_checkin_offers: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2289,6 +2300,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             rel_gap_max_abs,
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
+            lazy_checkin_offers,
             dual_dse,
             ..MilpExtra::default()
         },
@@ -2313,6 +2325,8 @@ struct MilpExtra {
     batched_search: bool,
     /// #2302: the lazy separator's incumbent offer (lazy entry only).
     lazy_candidate: Option<Py<PyAny>>,
+    /// #2470: offer `lazy_candidate` at every batch boundary too (lazy entry only).
+    lazy_checkin_offers: bool,
     /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
     /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
     dual_dse: Option<bool>,
@@ -2334,6 +2348,7 @@ impl Default for MilpExtra {
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         }
     }
@@ -2673,9 +2688,11 @@ fn run_milp_hooked<'py>(
     // Same shape for the lazy separator (#1060): absent means the driver runs
     // its untouched, bound-neutral path.
     let lazy_candidate = extra.lazy_candidate;
+    let checkin_offers = extra.lazy_checkin_offers;
     let lazy = lazy_callback.map(|cb| PyMilpLazyHook {
         callback: cb,
         candidate: lazy_candidate,
+        checkin_offers,
         n_struct,
         pending: std::sync::Mutex::new(None),
     });

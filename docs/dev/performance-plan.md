@@ -19170,37 +19170,72 @@ master 20 s seeded with its incumbent, nothing else carried) on 75 instances: me
 primal gap 12.1% (in-house) / 1.0% (HiGHS) / 4.2% (hybrid), bound worse than in-house
 on 44, better on 20, certified 2 -> 0.
 
-**The shipped phase, `DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`.** Inside the route, sharing
-one separator: at 20% of the budget without a closed gap the in-house tree stops, the
-HiGHS lazy master runs for 20% of what is left with the route's HiGHS options (#2013
-master-LP ECP rounds; without them `m7_ar5_1`'s phase point was 200.46 against the
-optimum 106.46 it then found), its bound discarded, and a fresh in-house tree resumes
-from its incumbent and every row it separated. A trigger at 10% (or a pre-pass) cost
-`clay0303hfsg`, which the tree certifies at ~4 s alone, 12-13 s.
+**First design, rejected: a restart around the phase.** At 20% of the budget without
+a closed gap the in-house tree stopped, the HiGHS lazy master ran for 20% of what was
+left with the route's HiGHS options (#2013 master-LP ECP rounds; without them
+`m7_ar5_1`'s phase point was 200.46 against the optimum 106.46 it then found), its bound
+discarded, and a fresh in-house tree resumed from its incumbent and every row it
+separated. (A trigger at 10%, or a pre-pass, cost `clay0303hfsg`, which the tree
+certifies at ~4 s alone, 12-13 s.) Panel (commit `e8d8fd3`, the 134 routed instances,
+30 s, OFF/ON interleaved): no false bound; on #2470's 90 incumbents 69 -> 75; but `m7`
+lost its certificate (OFF 3/3 at ~17 s, ON 0/3) and the bound was worse on 43 against
+32 better. The restart discarded the tree's progress. Bar 1 failed.
 
-Panel (commit `e8d8fd3`, the 134 routed instances, 30 s, OFF/ON interleaved, three
-workers, one thread each, incumbents verified, loaded tree and flag state asserted per
-solve): 602 checks, no false bound, no unverified point.
+**The shipped design: the phase inside the tree.** The phase now runs from the
+in-house tree's `after_select` check-in and the tree continues afterwards. Two hooks
+make that work:
+
+- `incumbent_at_checkin` (`milp_simplex.solve_milp_with_lazy_cuts`, the Rust
+  `MilpLazyHook::offers_at_checkin`): the #2302 offer is also asked at every batch
+  boundary, so the phase's incumbent reaches the running tree. It is held to the same
+  tests as a post-veto offer (box, integrality, every row, then the separator).
+- `restart_allowed`: after the phase a veto no longer requests a #2223 restart.
+  Measured on `m7` (30 s): with the in-tree phase and restarts on, the first veto after
+  the phase restarted a 2,679-node tree and the route did not certify (bound 105.47);
+  with restarts off after the phase it certified at 19.6 s (OFF: 15.2 s).
+
+Off under `deterministic` (its trigger and budget are wall-clock, recorded as #912 /
+#1153 / #1187 residuals); the #2432 phase, armed by a node count, runs there.
+
+**Graduation panel** (the 134 routed instances, 30 s, OFF / ON / OFF2 interleaved,
+three workers, one thread each, every incumbent verified, loaded tree and flag state
+asserted per solve): 609 checks, no false bound, no unverified point.
 
 | population | arm | incumbents | median primal gap | gap < 1e-3 | certified | total wall |
 |---|---|---|---|---|---|---|
-| #2470's 90 | OFF | 69 | 25.1% | 12 | 1 | 2739 s |
-| #2470's 90 | ON | 75 | 9.6% | 17 | 3 | 2737 s |
-| all 134 | OFF | 110 | 11.5% | 41 | 29 | 3363 s |
-| all 134 | ON | 116 | 5.5% | 44 | 30 | 3386 s |
+| #2470's 90 | OFF | 71 | 12.5% | 16 | 2 | 2724 s |
+| #2470's 90 | OFF2 | 72 | 14.3% | 16 | 2 | 2730 s |
+| #2470's 90 | ON | 80 | 5.6% | 19 | 2 | 2726 s |
+| all 134 | OFF | 112 | 7.6% | 44 | 30 | 3332 s |
+| all 134 | OFF2 | 113 | 8.5% | 44 | 30 | 3337 s |
+| all 134 | ON | 121 | 3.5% | 48 | 30 | 3344 s |
 
-Over the 134: primal better on 49 / worse on 29, bound better on 32 / worse on 43;
-gained `m7_ar25_1` and `slay06h`, lost `m7` (re-run 3x per arm: OFF certified 3/3 at
-16.8-18.3 s, ON 0/3). The trigger discards the in-house tree's progress, and the fresh
-tree does not recover it. A certificate regression fails bar 1, so the flag is **kept
-as a documented opt-in, default OFF**: it serves a caller who wants a good incumbent
-within the limit more than a certificate. What would change it is a phase that keeps
-the in-house tree's progress (a resumable tree, or its rows and branching state carried
-across), measured on this panel without the `m7` loss.
+(The median counts an instance with no incumbent as an infinite gap; the first
+design's figures above were computed differently and are not comparable to these.)
 
-**Where #2470 stands.** The default route is unchanged on the primal side. The two
-levers this work isolated, each larger than a route change: (a) in-house MILP primal
-heuristics under a lazy separator, starting with sub-MIP/RENS parity on masters like
-`fo9`'s, where HiGHS finds a point in 0.9 s and the in-house engine none in 10 s; (b)
-a resumable in-house lazy tree, so a primal phase (this one) can run without the
-restart that cost `m7`.
+Against OFF: primal better on 50 / worse on 22 (OFF2 against OFF: 8 / 9), bound better
+on 37 / worse on 33 (OFF2: 15 / 20). Certificates: +`m7_ar25_1` (19.5 s); `clay0304hfsg`
+missed once at the 30 s edge and certified 3/3 per arm on re-run (OFF 28.5-30.0 s, ON
+29.4-30.6 s). The cost: 5 of the 29 instances both arms certify are 2-7 s slower (`m7`
+15.2 -> 22.2 s, `squfl010-080` +4.4 s, `rsyn0840m` +4.2 s), the phase's budget spent on
+a tree that would have certified anyway; all still certify. Cert-clean, primal clearly
+ahead of the spread, bound and total wall neutral: **graduated to default ON**, `=0`
+opts out.
+
+**Bug found on the panel: the elastic restoration NLP was dense.** One ON run of
+`squfl030-100persp` errored. Reproduced in both arms under three-way load: the
+restoration NLP (`_ElasticFeasibilityEvaluator`, run when a fixed NLP returns no point,
+which near the wall is often) built a dense `(n+k)^2` Hessian and a dense
+`rows x (n+k)` Jacobian per call, reached 9.5 GB and ran 287 s against a 30 s limit
+(pounce checks the wall per iteration; one iteration outlived it), where the problem's
+own NLPs use 0.8 GB. It now serves the sparse derivative protocol when the wrapped
+evaluator has it; 6/6 runs under the same load finish in 31.5-34 s at 0.5-0.65 GB.
+
+**Where #2470 stands.** H1-H3 are tested and their findings fixed (section 136); the
+route now gets an incumbent on 80 of the 90 at 30 s with a median primal gap of 5.6%.
+What remains is MILP-engine work, not route work: (a) in-house MILP primal heuristics
+under a lazy separator (sub-MIP/RENS parity: on `fo9`'s master HiGHS finds a point in
+0.9 s, the in-house engine none in 10 s); (b) the in-house tree's bound on large
+masters (`batchs*`, `slay*`, `sssd*`, `rsyn*m0[34]m`), where H1's proxy says the tree is
+doing what it can in 30 s; (c) `tls*`/`pedigree*`, whose fixed NLPs are infeasible
+at every point the master reaches (the assignment no-good, section 25.7).

@@ -1,10 +1,10 @@
 """#2470: the HiGHS primal phase on the in-house LP/NLP-BB master.
 
-``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``: once the in-house tree has run a share of
-the budget without closing the gap, the HiGHS lazy master runs with the same
-separator, and a fresh in-house tree resumes from its incumbent and rows. The phase
-is a heuristic: its points are verified by the route's separator and its bound is
-never reported. Both halves of that are pinned here.
+``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`` (default ON): once the in-house tree has run
+a share of the budget without closing the gap, the HiGHS lazy master runs with the
+same separator from inside the tree's check-in, and its incumbent is offered to the
+running tree. The phase is a heuristic: its points are verified by the route's
+separator and its bound is never reported. Both halves of that are pinned here.
 """
 
 from __future__ import annotations
@@ -121,8 +121,18 @@ def test_the_phase_bound_is_never_reported(monkeypatch):
     assert seen["terminate_callback"]({"elapsed": 0.0}) in (False, "abandon")
 
 
-def test_the_phase_is_off_by_default(monkeypatch):
+def test_the_phase_is_on_by_default_with_an_opt_out(monkeypatch):
     import discopt.solvers.oa as oa
 
     monkeypatch.delenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", raising=False)
+    assert oa._lp_nlp_bb_highs_primal_phase_enabled() is True
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "0")
     assert oa._lp_nlp_bb_highs_primal_phase_enabled() is False
+
+
+def test_the_phase_is_off_under_deterministic(monkeypatch):
+    """Its trigger and budget are wall-clock; ``deterministic`` keeps the #2432 phase."""
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
+    _, stats, calls = _solve(monkeypatch, "1")
+    assert calls == 0
+    assert stats["highs_primal_phase"]["enabled"] is False
