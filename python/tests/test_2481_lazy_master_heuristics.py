@@ -3,8 +3,8 @@
 Before #2481 a lazy hook switched off the driver's pre-root heuristics and every
 heuristic on its sub-MIP base, so the LP/NLP-BB master found a point only where a
 node LP came out integral (``fo9``: 0 separator calls in 7,813 master nodes).
-``DISCOPT_MILP_LAZY_HEUR`` runs them, and every point they find goes through the
-separator (the fixed NLP) before it can become the incumbent.
+``DISCOPT_MILP_LAZY_HEUR`` (default ON) runs them, and every point they find goes
+through the separator (the fixed NLP) before it can become the incumbent.
 
 The profile counters that show it are process-global and armed at start-up, so each
 solve runs in its own interpreter.
@@ -42,14 +42,16 @@ print("RESULT " + json.dumps(dict(
 """
 
 
-def _solve_tls2(flag: str) -> dict:
+def _solve_tls2(flag: str | None) -> dict:
     env = dict(
         os.environ,
         DISCOPT_PROFILE="1",
-        DISCOPT_MILP_LAZY_HEUR=flag,
         # The HiGHS primal phase is off so the in-house engine's own points are measured.
         DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE="0",
     )
+    env.pop("DISCOPT_MILP_LAZY_HEUR", None)
+    if flag is not None:
+        env["DISCOPT_MILP_LAZY_HEUR"] = flag
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,
@@ -66,22 +68,31 @@ def _solve_tls2(flag: str) -> dict:
     return out
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_tls2_certifies_with_a_verified_point_either_arm(flag):
-    out = _solve_tls2(flag)
+@pytest.fixture(scope="module")
+def tls2_runs() -> dict:
+    """One solve per arm, shared by the tests below (the solves are the setup)."""
+    return {flag: _solve_tls2(flag) for flag in ("0", "1", None)}
+
+
+@pytest.mark.parametrize("flag", ["0", "1", None])
+def test_tls2_certifies_with_a_verified_point_every_arm(tls2_runs, flag):
+    out = tls2_runs[flag]
     assert out["status"] == "optimal"
     assert out["feas"] is True
     assert out["obj"] == pytest.approx(_TLS2_OPT, abs=1e-4)
     assert out["bound"] <= _TLS2_OPT + 1e-4
 
 
-def test_heuristic_points_reach_the_separator_only_under_the_flag():
-    on = _solve_tls2("1")
-    off = _solve_tls2("0")
-    # §6: the counters fired, and a heuristic point became the incumbent.
+def test_heuristic_points_reach_the_separator_only_under_the_flag(tls2_runs):
+    on, off = tls2_runs["1"], tls2_runs["0"]
+    # Section 6: the counters fired, and a heuristic point became the incumbent.
     assert on["separated"] > 0
     assert 0 < on["accepted"] <= on["separated"]
     assert off["separated"] == 0 and off["accepted"] == 0
+
+
+def test_the_flag_is_on_by_default(tls2_runs):
+    assert tls2_runs[None]["separated"] > 0
 
 
 def test_garbage_flag_is_refused():

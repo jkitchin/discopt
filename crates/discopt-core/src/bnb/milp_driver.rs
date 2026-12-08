@@ -2910,7 +2910,14 @@ fn parse_sub_mip(raw: &str) -> Result<bool, String> {
 /// carries every lazy row folded so far, so a sub-MIP does not re-propose points the
 /// separator has already cut off. A heuristic changes incumbents only, never a node
 /// bound, and an incumbent is adopted only after the separator accepts it.
-/// Read per solve; garbage is refused.
+///
+/// **Default ON** (graduated in #2481's PR; `performance-plan.md` §137). Panel: #2470's
+/// 90 MINLPLib rows at 30 s, three arms interleaved, every incumbent feasibility-verified
+/// against its `.nl`: 490 checks, 0 problems; against the flag off (HiGHS primal phase
+/// on in both) incumbents 80 -> 82, median primal gap 9.9% -> 5.3%, primal better on 36
+/// / worse on 9, bound 31 / 29, certified 3 -> 6 (+`m7_ar4_1`, `slay06h`, `slay08m`), 0
+/// lost. In-repo corpus (74 rows): 364 checks, 0 problems, certified 60 = 60.
+/// `=0` opts out. Read per solve; garbage is refused.
 fn lazy_heuristics_enabled() -> bool {
     if let Some(on) = LAZY_HEUR_OVERRIDE.with(|c| c.get()) {
         return on;
@@ -2928,7 +2935,7 @@ fn lazy_heuristics_enabled() -> bool {
         },
     }
 }
-const LAZY_HEUR_DEFAULT: bool = false;
+const LAZY_HEUR_DEFAULT: bool = true;
 
 thread_local! {
     /// This thread's `DISCOPT_MILP_LAZY_HEUR` switch over the env default (`None`: the
@@ -2941,6 +2948,20 @@ thread_local! {
 /// previous override.
 pub fn set_lazy_heuristics_override(on: Option<bool>) -> Option<bool> {
     LAZY_HEUR_OVERRIDE.with(|c| c.replace(on))
+}
+
+/// Test helper: pins the override for the guard's lifetime, then restores it.
+#[cfg(test)]
+pub(crate) struct LazyHeurOverrideGuard(Option<bool>);
+#[cfg(test)]
+impl Drop for LazyHeurOverrideGuard {
+    fn drop(&mut self) {
+        set_lazy_heuristics_override(self.0);
+    }
+}
+#[cfg(test)]
+pub(crate) fn lazy_heur_override_guard(on: bool) -> LazyHeurOverrideGuard {
+    LazyHeurOverrideGuard(set_lazy_heuristics_override(Some(on)))
 }
 
 /// The pristine base problem, captured once before the root cut loop.
@@ -8350,20 +8371,18 @@ fn solve_milp_node_search(
             // valid and the first batch boundary folds them in.
             let accept = match lazy {
                 None => true,
-                Some(h) => {
-                    match separate_screened!(h, &sx) {
-                        MilpLazyVerdict::Accept => true,
-                        MilpLazyVerdict::Reject(cuts) => {
-                            let _ = stage_lazy_cuts!(cuts);
-                            offer_lazy_candidate!(h);
-                            false
-                        }
-                        MilpLazyVerdict::Failed => {
-                            lazy_failed = true;
-                            false
-                        }
+                Some(h) => match separate_screened!(h, &sx) {
+                    MilpLazyVerdict::Accept => true,
+                    MilpLazyVerdict::Reject(cuts) => {
+                        let _ = stage_lazy_cuts!(cuts);
+                        offer_lazy_candidate!(h);
+                        false
                     }
-                }
+                    MilpLazyVerdict::Failed => {
+                        lazy_failed = true;
+                        false
+                    }
+                },
             };
             if accept {
                 if seed_file.is_some() {
@@ -10945,20 +10964,18 @@ fn solve_milp_node_search(
                 // own result (fractional, or handled below) untouched.
                 let accept = match lazy {
                     None => true,
-                    Some(h) => {
-                        match separate_screened!(h, &cand) {
-                            MilpLazyVerdict::Accept => true,
-                            MilpLazyVerdict::Reject(cuts) => {
-                                let _ = stage_lazy_cuts!(cuts);
-                                offer_lazy_candidate!(h);
-                                false
-                            }
-                            MilpLazyVerdict::Failed => {
-                                lazy_failed = true;
-                                false
-                            }
+                    Some(h) => match separate_screened!(h, &cand) {
+                        MilpLazyVerdict::Accept => true,
+                        MilpLazyVerdict::Reject(cuts) => {
+                            let _ = stage_lazy_cuts!(cuts);
+                            offer_lazy_candidate!(h);
+                            false
                         }
-                    }
+                        MilpLazyVerdict::Failed => {
+                            lazy_failed = true;
+                            false
+                        }
+                    },
                 };
                 if accept {
                     tm.inject_incumbent(cand, cobj);
@@ -25097,6 +25114,9 @@ mod hook_stop_2223 {
                 *uj = INF;
             }
             let o = opts(ns, (0..ns).collect());
+            // #2481: with the heuristics on under a lazy hook the pre-root point arrives
+            // before any stop, and the no-incumbent stop this test needs never happens.
+            let _pin = super::lazy_heur_override_guard(false);
             let base = run(&a, m, n, &c, &l, &u, &b, &o, None, Some(&AcceptAll));
             assert_eq!(base.status, MilpStatus::Optimal, "reference status");
             let opt = base.obj;
@@ -25489,9 +25509,13 @@ mod lazy_heur_2481 {
 
     impl Knap {
         fn random(seed: u64, n: usize) -> Knap {
-            let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut st = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let mut next = || {
-                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((st >> 33) % 97) as f64 + 3.0
             };
             let w: Vec<f64> = (0..n).map(|_| next()).collect();
@@ -25627,9 +25651,16 @@ mod lazy_heur_2481 {
                 let r = k.solve(&h, None);
                 fired += h.calls.load(Ordering::SeqCst);
                 assert_eq!(r.status, MilpStatus::Optimal, "seed {seed} on={on}");
-                assert!((r.obj - want).abs() < 1e-6, "seed {seed} on={on}: {} vs {want}", r.obj);
+                assert!(
+                    (r.obj - want).abs() < 1e-6,
+                    "seed {seed} on={on}: {} vs {want}",
+                    r.obj
+                );
                 for &(i, j) in &pairs {
-                    assert!(r.x[i] + r.x[j] < 1.5, "seed {seed} on={on}: pair ({i},{j}) violated");
+                    assert!(
+                        r.x[i] + r.x[j] < 1.5,
+                        "seed {seed} on={on}: pair ({i},{j}) violated"
+                    );
                 }
             }
         }
@@ -25647,8 +25678,14 @@ mod lazy_heur_2481 {
             let _p = Pin::new(on);
             let h = HiddenPairs::new(10, pairs.clone());
             let r = k.solve(&h, Some(&h));
-            assert!(h.calls.load(Ordering::SeqCst) > 0, "on={on}: the separator never fired");
-            assert!(h.searching.load(Ordering::SeqCst), "on={on}: no check-in fired");
+            assert!(
+                h.calls.load(Ordering::SeqCst) > 0,
+                "on={on}: the separator never fired"
+            );
+            assert!(
+                h.searching.load(Ordering::SeqCst),
+                "on={on}: no check-in fired"
+            );
             assert_eq!(r.status, MilpStatus::Optimal, "on={on}");
             assert_eq!(
                 h.before_search.load(Ordering::SeqCst) > 0,
@@ -25715,9 +25752,16 @@ mod lazy_heur_2481 {
                 fired += h.calls.load(Ordering::SeqCst);
                 assert_eq!(r.status, MilpStatus::Optimal, "seed {seed} on={on}");
                 for &(i, j) in &pairs {
-                    assert!(r.x[i] + r.x[j] < 1.5, "seed {seed} on={on}: pair ({i},{j}) violated");
+                    assert!(
+                        r.x[i] + r.x[j] < 1.5,
+                        "seed {seed} on={on}: pair ({i},{j}) violated"
+                    );
                 }
-                assert!((r.obj - want).abs() < 1e-6, "seed {seed} on={on}: {} vs {want}", r.obj);
+                assert!(
+                    (r.obj - want).abs() < 1e-6,
+                    "seed {seed} on={on}: {} vs {want}",
+                    r.obj
+                );
             }
         }
         assert!(fired > 0, "the separator never fired");
@@ -25729,9 +25773,18 @@ mod lazy_heur_2481 {
             coeffs: vec![-1.0, -1.0],
             rhs: -1.0,
         };
-        assert!(violates_staged_rows(&[1.0, 1.0], std::slice::from_ref(&cut)));
-        assert!(!violates_staged_rows(&[1.0, 0.0], std::slice::from_ref(&cut)));
-        assert!(!violates_staged_rows(&[1.0, 1e-12], std::slice::from_ref(&cut)));
+        assert!(violates_staged_rows(
+            &[1.0, 1.0],
+            std::slice::from_ref(&cut)
+        ));
+        assert!(!violates_staged_rows(
+            &[1.0, 0.0],
+            std::slice::from_ref(&cut)
+        ));
+        assert!(!violates_staged_rows(
+            &[1.0, 1e-12],
+            std::slice::from_ref(&cut)
+        ));
         assert!(!violates_staged_rows(&[1.0, 1.0], &[]));
     }
 
