@@ -1069,10 +1069,13 @@ def nlp_diving(
     if st.stop == "no free integer column":
         return run.declined("no free integer column")
     try:
-        best = None
+        best: Optional[HeuristicResult] = None
+        sign = -1.0 if _maximize(model) else 1.0
         for cand in cands:
             res = _finish(model, "nlp_diving", cand, run.t0, run.stats, run.deadline)
-            if res.status == "found" and (best is None or res.objective < best.objective):
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best.objective:  # type: ignore[operator]
                 best = res
         if best is not None:
             return best

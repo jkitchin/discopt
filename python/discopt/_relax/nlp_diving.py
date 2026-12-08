@@ -528,7 +528,8 @@ def nlp_diving(
             fr = np.abs(v - np.round(v)) > _INT_TOL
             # Values outside the box (within the NLP's tolerance) count as at the bound.
             inside = (v >= prop.lb[free]) & (v <= prop.ub[free])
-            return free[fr & inside]
+            out: np.ndarray = free[fr & inside]
+            return out
 
         def at_integers(x: np.ndarray) -> np.ndarray:
             out = x.copy()
@@ -873,8 +874,8 @@ class _ProbingLP:
             self.b,
             lb_std,
             ub_std,
-            self.basis[0] if warm else None,
-            self.basis[1] if warm else None,
+            self.basis[0] if self.basis is not None else None,
+            self.basis[1] if self.basis is not None else None,
             **kw,
         )
         if status == "infeasible":
