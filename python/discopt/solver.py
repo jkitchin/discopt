@@ -2350,6 +2350,39 @@ _NATIVE_SEED_HEURISTIC_S = 12.0
 #: (see :func:`_kernel_seed_gate_enabled`).
 _KERNEL_SEED_BUDGET_FRAC = 0.5
 
+#: #2462: the share of the time left before ``outer_deadline`` that each pre-kernel
+#: spec pass (the presolve, the sign-symmetry breaking) may spend. A pass that runs
+#: out declines and the kernel gets the spec unchanged, with the rest of the limit:
+#: a pass bounded only by the overall deadline could spend all of it and leave the
+#: kernel nothing. The grant saturates (``saturate_role2``): at most 30 s per pass
+#: under ``DISCOPT_BUDGET_SATURATION``. Measured after #2462's fixes on the largest specs seen
+#: (autocorr_bern55-28, 39,686 columns; qspp_0_11_0_1_10_1): the presolve 1.0-1.6 s,
+#: the symmetry pass 0.1-0.6 s, so the cap binds only when the kernel is entered with
+#: a few seconds left (at ``time_limit=30`` both instances enter it ~25 s in, and
+#: both passes decline there; at 60 s both complete inside their budgets).
+_KERNEL_SPEC_PASS_BUDGET_FRAC = 0.2
+
+
+def _kernel_spec_pass_deadline(outer_deadline: Optional[float]) -> Optional[float]:
+    """The deadline of one pre-kernel spec pass (``_KERNEL_SPEC_PASS_BUDGET_FRAC``).
+
+    A role-2 carve: saturated (#1153, ``frac * ROLE2_SATURATION_S`` = 30 s under
+    ``DISCOPT_BUDGET_SATURATION``, unchanged with it off) and routed through
+    :func:`_role2_deadline`, so under ``deterministic`` the pass is bounded only by
+    the solve's own (role-1) deadline and the 20% clock never decides whether it
+    runs (#912/#1371)."""
+    if outer_deadline is None:
+        return None
+    from discopt.solver_tuning import saturate_role2
+
+    now = time.perf_counter()
+    grant: float = saturate_role2(
+        _KERNEL_SPEC_PASS_BUDGET_FRAC * max(0.0, float(outer_deadline) - now),
+        _KERNEL_SPEC_PASS_BUDGET_FRAC,
+    )
+    deadline: Optional[float] = _role2_deadline(now + grant)
+    return deadline
+
 
 def _kernel_seed_gate_enabled() -> bool:
     """#2421: an unseeded integer model gets a capped kernel trial, then the Python tree.
@@ -4815,11 +4848,15 @@ def _try_native_spatial_kernel(
     _main_spec = spec
     _presolve_expand = None
     if _tuning().kernel_presolve:
-        _main_spec, _presolve_expand = _kernel_presolve_main(spec, solve_kwargs)
+        _main_spec, _presolve_expand = _kernel_presolve_main(
+            spec, solve_kwargs, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     # #2430: break the spec's verified sign-flip symmetries (default ON). Returns a
     # new dict and array; ``spec`` (the probes' and the pricer's) is never touched.
     if _tuning().kernel_sign_symmetry:
-        _main_spec = _kernel_sign_symmetry_main(_main_spec)
+        _main_spec = _kernel_sign_symmetry_main(
+            _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
+        )
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
@@ -14981,7 +15018,7 @@ def _kernel_node_lp_slack_retry_enabled() -> bool:
 KERNEL_PRESOLVE_STATS: "collections.Counter[str]" = collections.Counter()
 
 
-def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
+def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[float] = None):
     """``(main_spec, expand_result)`` for the main kernel call under ``kernel_presolve``.
 
     Runs :func:`~discopt._relax.spatial_presolve.presolve_spec` (#2168, reopened by
@@ -15001,11 +15038,13 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     The presolve keeps every column with a nonzero objective coefficient, so the
     kernel's internal objective, the incumbent values and ``initial_incumbent`` keep
     their meaning unchanged.
+
+    ``deadline`` (#2462) bounds the presolve; past it the presolve declines.
     """
     from discopt._relax.spatial_presolve import presolve_spec
 
     KERNEL_PRESOLVE_STATS["calls"] += 1
-    out = presolve_spec(spec)
+    out = presolve_spec(spec, deadline=deadline)
     if out is None:
         KERNEL_PRESOLVE_STATS["declined"] += 1
         return spec, None
@@ -15063,15 +15102,15 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict):
     return reduced, _expand_result
 
 
-def _kernel_sign_symmetry_main(spec: dict) -> dict:
+def _kernel_sign_symmetry_main(spec: dict, deadline: Optional[float] = None) -> dict:
     """The main kernel call's spec under ``kernel_sign_symmetry`` (#2430): ``spec``
     with ``global_lo = 0`` on one private column of every verified sign-flip
     generator (``discopt._relax.spatial_symmetry``). Points the kernel hands back are
     in the restricted half space, so nothing maps back; see that module for why the
-    optimal value is unchanged."""
+    optimal value is unchanged. Past ``deadline`` (#2462) nothing is broken."""
     from discopt._relax.spatial_symmetry import break_sign_symmetries
 
-    out, info = break_sign_symmetries(spec)
+    out, info = break_sign_symmetries(spec, deadline=deadline)
     if info["generators"]:
         logger.info(
             "kernel sign symmetry: %d verified generator(s), private columns %s",
@@ -21988,6 +22027,11 @@ def solve_model(
             # sweep's LPs; this one reaches INSIDE the per-round envelope build,
             # the phase's only uninterruptible op.
             build_deadline=_root_setup_build_deadline(),
+            # #2462: ``build_deadline`` truncates only the constraint rows; the
+            # objective walk ran past ``time_limit`` on a 20,000-term objective.
+            # Past this one (a fallback reserve later) the round's build is
+            # discarded and OBBT keeps the tightening already proven.
+            abort_deadline=_setup_abort_deadline(),
             prefer_pounce=nlp_solver == "pounce",
             min_improvement=_obbt_min_impr,
         )
@@ -29245,7 +29289,36 @@ def _fraction_floor(q) -> float:
     return f
 
 
-def _exact_free_repair_bound(
+class _FreeRepairExpired(Exception):
+    """The solve's deadline passed during :func:`_exact_free_repair_bound` (#2462)."""
+
+
+def _free_repair_check_deadline() -> None:
+    """Raise :class:`_FreeRepairExpired` once the solve's (role-1) deadline has passed."""
+    d = _role1_deadline()
+    if d is not None and time.perf_counter() >= d:
+        raise _FreeRepairExpired
+
+
+def _exact_free_repair_bound(*args, **kwargs) -> float:
+    """:func:`_exact_free_repair_bound_body`, declined past the solve's deadline (#2462).
+
+    The repair runs after the search, inside the certificate, and its exact work
+    grows with the free columns (emfl100_3_3: 27 s per call, three calls, after a
+    30 s limit). Past the solve's role-1 deadline it is abandoned and returns
+    ``-inf``, which is sound: the caller takes the max with the bound it had, so
+    the certificate is only weaker. Polled once per curvature support, before
+    each exact solve, and every 256 columns of the exact evaluation.
+    """
+    try:
+        _free_repair_check_deadline()
+        return _exact_free_repair_bound_body(*args, **kwargs)
+    except _FreeRepairExpired:
+        _free_repair_declined("deadline")
+        return float(-np.inf)
+
+
+def _exact_free_repair_bound_body(
     f_s: float,
     c_s: np.ndarray,
     grad_f: np.ndarray,
@@ -29465,10 +29538,24 @@ def _exact_free_repair_bound(
             _register(r, coefs)
 
     supports: list[dict] = []  # per support: j, h, s_k, value, magnitudes
+    _lam_abs = np.abs(lam_r[lam_nz])
+    _side_abs = np.abs(side[lam_nz])
+    _base_val: list = []
+
+    def _base_value() -> Fraction:
+        """Exact ``sum_r lam_r (c_s[r] - side_r)`` over the multiplier rows."""
+        if not _base_val:
+            q = Fraction(0)
+            for r in lam_nz.tolist():
+                q += lam_fr[r] * (Fraction(float(c_s[r])) - Fraction(float(side[r])))
+            _base_val.append(q)
+        out: Fraction = _base_val[0]
+        return out
 
     def _add_support(j: int, need_sign: int) -> None:
         """Probe ``s + h e_j`` and register its weight as an unknown, if it shows
         curvature in column ``j`` of the needed sign."""
+        _free_repair_check_deadline()
         step = 1e-4 * max(1.0, abs(float(s[j])))
         first = 1.0 if need_sign >= 0 else -1.0  # convex: g_j grows with x_j
         for sgn in (first, -first):
@@ -29509,12 +29596,22 @@ def _exact_free_repair_bound(
             if cj == 0:
                 continue  # no curvature in this column's own direction here
             uid = m + len(supports)
-            val = Fraction(float(f_k))
-            vmag = abs(float(f_k))
-            for r in lam_nz:
-                b = float(side[r])
-                val += lam_fr[int(r)] * (Fraction(float(c_k[r])) - Fraction(b))
-                vmag += abs(float(lam_r[r])) * (abs(float(c_k[r])) + abs(b))
+            # ``f_k + sum_r lam_r (c_k[r] - side_r)`` over the multiplier rows, as
+            # the exact base sum plus ``lam_r (c_k[r] - c_s[r])`` on the rows whose
+            # value moved: equal as rationals, and linear in the rows a probe
+            # changes instead of in every multiplier row per support (#2462:
+            # emfl100_3_3, 2,704 supports x 2,620 rows, 27 s per repair).
+            val = Fraction(float(f_k)) + _base_value()
+            moved = lam_nz[c_k[lam_nz] != c_s[lam_nz]]
+            rows_log = _FREE_REPAIR_SUPPORT_ROWS.get()
+            if rows_log is not None:
+                rows_log.append((int(moved.size), int(lam_nz.size)))
+            for r in moved.tolist():
+                val += lam_fr[r] * (Fraction(float(c_k[r])) - Fraction(float(c_s[r])))
+            # The magnitude is a float sum: add.accumulate is sequential, so this
+            # is the same rounding as the per-row loop it replaces, term by term.
+            terms = _lam_abs * (np.abs(c_k[lam_nz]) + _side_abs)
+            vmag = float(np.add.accumulate(np.concatenate(([abs(float(f_k))], terms)))[-1])
             # T_k(y) = L(s_k) + g_k . (y - s0) + g_k . (s0 - s_k), and s0 - s_k = -h e_j
             val -= (Fraction(sj) - Fraction(float(s[j]))) * (_base(j) + cj)
             kmag = np.abs(gf_k) + np.asarray(abs(jk).T @ np.abs(lam_r), dtype=np.float64).ravel()
@@ -29926,6 +30023,7 @@ def _exact_free_repair_bound(
             supported.add(j)
             _add_support(j, 0)
         logger.debug("#2389 repair: LP with %d supports", len(supports))
+        _free_repair_check_deadline()
         ok, solved = _lp_path(set(unk_coef))
     lp_ok = ok
     if ok:
@@ -29936,6 +30034,7 @@ def _exact_free_repair_bound(
         # short (rank: arki0011's rows span 2,640 of its 2,896 far columns)
         # re-choosing pivots cannot help, so the sign retries are spent on the
         # system with curvature supports instead.
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef), retries=1 if probe is not None else _FREE_REPAIR_RETRIES)
         if not ok:
             vals.clear()
@@ -29962,6 +30061,7 @@ def _exact_free_repair_bound(
         )
         if len(supports) == n_before:
             break
+        _free_repair_check_deadline()
         ok, solved = _solve(set(unk_coef))
         if not ok:
             vals.clear()
@@ -30016,7 +30116,9 @@ def _exact_free_repair_bound(
             touched.update(unk_coef[u])
     e_mag_t = 0.0
     flipped: set[int] = set()
-    for j in touched:
+    for k_t, j in enumerate(touched):
+        if k_t % 256 == 0:
+            _free_repair_check_deadline()
         q, _ = _slope(j)
         if j in solved and q != 0:
             raise RuntimeError(f"#2389 repair: solved column {j} kept slope {float(q)}")
@@ -30255,6 +30357,12 @@ _CERT_PROOF_REGION: contextvars.ContextVar[Any] = contextvars.ContextVar(
 #: residual gate must not be re-solved until it passes). ``None`` outside one.
 _FREE_REPAIR_FACING: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
     "_FREE_REPAIR_FACING", default=None
+)
+#: Test instrument (#2462): when set to a list, each curvature support appends
+#: ``(rows summed for its value, multiplier rows)``. The value is summed over the
+#: rows the probe moved, not over every multiplier row.
+_FREE_REPAIR_SUPPORT_ROWS: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_FREE_REPAIR_SUPPORT_ROWS", default=None
 )
 
 
