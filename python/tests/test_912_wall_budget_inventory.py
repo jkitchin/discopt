@@ -946,6 +946,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
         "contract",
     ),
+    # #2441 item 4: the NLP dive's in-solve entry, the same contract as the pump's
+    # (``_nd_budget`` in the native seed, ``_role2_budget``-wrapped; the work is
+    # bounded by counts too: SCIP's NLP iteration budget and depth rule).
+    (
+        "_relax/nlp_diving.py",
+        "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
+        "contract",
+    ),
     (
         "_relax/root_reduce.py",
         "obbt_deadline = None if obbt_budget is None else time.perf_counter() + obbt_budget",

@@ -472,3 +472,61 @@ Measurements (30 s per instance; scripts and output in the scratchpad, not the r
 Open, recorded for follow-up rather than fixed here:
 - **Relaxation build at the deadline.** 15 instances on the 49 set decline because `build_milp_relaxation` is aborted at the pump's deadline. Building the relaxation once per solve and sharing it with the LP pump would remove that cost.
 - **General-integer cycling.** No-good cuts cover binaries only. A pure general-integer model cycles until the perturbation escapes or the iteration cap. The paper's tabu list (rejecting tabu assignments inside the MILP search) would need a MILP-engine callback.
+
+### Item 4: NLP diving (graduated 2026-12-08)
+
+What landed:
+- `python/discopt/_relax/nlp_diving.py` is a derived work of SCIP 10.0.2 `heur_nlpdiving.c` (Apache-2.0, `THIRD_PARTY_NOTICES.md`). It is a port of the dive loop, not of SCIP's data structures:
+  - **Probing tree.** A stack of boxes, with one bound change per depth.
+  - **Propagation.** `SCIPpropagateProbing` becomes discopt's Rust interval FBBT, Undercover's `_BoxPropagator`. It gained `trial_bounds` (one bound, not a fixing) and `reset` (a backtrack target). Undercover's `trial` is now `trial_bounds(j, v, v)`, with unchanged behaviour.
+  - **Probing LP.** It is the McCormick relaxation over the root box, with its structural column bounds narrowed to the dive's box. That is still a relaxation of the smaller box. It is solved cold on the Rust simplex.
+  - **What is ported verbatim.** SCIP's defaults: `varselrule 'd'` with the `'f'` fallback, `fixquot 0.2`, `maxfeasnlps 10`, one-level backtracking with `fixquot` halving, `prefercover`, the roundable shortcut, and the NLP iteration budget (310 on a first call). Also the scores of `chooseDoubleVar` and `chooseFracVar`, including SCIP's `bestcandmayround` update and the random tie at a fractionality of 0.01.
+  - **Changes from SCIP.**
+    - Locks are structural: a column a row holds nonlinearly is locked both ways.
+    - The cover is Undercover's.
+    - The sub-MIP (`solvesubmip`, off in SCIP's defaults) is not ported.
+- **An integral NLP point is re-solved before it is offered.** Its integers are fixed and the continuous columns solved (`subnlp`), and the snapped point is offered only when that fails. SCIP keeps the NLP's values (integral within its feastol); discopt's gate snaps the integers.
+  - The first standalone panel measured the snap moving an equality with ~1e4 terms by 6.4e-6 (nvs01) and 2.9e-5 (nvs05). `verify_point`, which scales its tolerance, accepted both; SCIP's absolute `checkSol` rejected both: **2 layer-1 disagreements**.
+  - Fixed, they are 0. `test_integral_points_pass_scips_absolute_check` is the regression fixture: it fails on the snapped point and passes after the fix.
+  - Offering only the re-solved point matters: on nvs05 the snapped point is 3e-9 cheaper, so a best-objective consumer would have taken it.
+- **In the solve,** the native kernel's seed offers the dive's candidates after the LP feasibility pump (the panel below explains why not earlier), on the source model with lift completion. The dive gets a `min(3 s, remaining)` role-2 budget, and SCIP's iteration budget and depth rule bound it by counts as well. Like the pump, it does not count toward `_seed_yielded`. The key is `heuristics={"nlp_diving": ...}` / `DISCOPT_HEUR_NLP_DIVING`, default ON since the panel below; `off` / `=0` opts out.
+
+Measurements (30 s per instance; output in the scratchpad, not the repo; standalone on `031cac0`, with the warm probing LP):
+- **Layer 1 (SCIP `checkSol` oracle):**
+
+  | set | nlp_diving | fractional_diving | disagreements |
+  |---|---|---|---|
+  | in-repo corpus (74) | 49 found | 39 found | 0 |
+  | #2431 set (49) | 6 found | 3 found | 0 |
+
+  - The dive declines on the 12 corpus instances with no integer column. Of the 13 others that find nothing, 6 end in a cutoff with no backtrack left, 5 have no feasible NLP relaxation, 1 hits the iteration limit and 1 the deadline.
+  - It finds 11 corpus instances that fractional diving misses: ex1225, ex1226, fac2, m3, nvs01, nvs02, nvs05, nvs07, nvs14, st_testgr3 and tanksize.
+  - Fractional diving finds one it misses: cvxnonsep_nsig30 (below).
+  - On the 38 found by both, the dive is better on 8 and worse on 8.
+  - Total standalone wall is 118 s vs 71 s on the corpus, and 960 s vs 724 s on the 49 set.
+  - On the 49 set, 21 dives end in a cutoff and 19 at the deadline. Building the McCormick relaxation is the cost there: 12.7 s on p_ball_30b_5p_3d_h.
+- **Probing LP warm start (`031cac0`).** On `635b5d3` each step solved the probing LP cold, at 0.50 s per step on p_ball_30b_5p_3d_h, and the dive hit the 30 s deadline. It now starts from the previous basis with SCIP's 100-pivot cap, and the same dive ends in 10 s. `test_warm_probing_lp_matches_a_cold_solve` checks that the warm optimum equals a cold solve's.
+- **Layer 2 (SCIP's invariants, `test_2441_nlp_diving.py`):**
+  - Every bound change names one integer column and a side inside the node box.
+  - Each step changes one column; a backtrack's retry is one more.
+  - Backtracking imposes the complementary side of the remembered change on the same column, once. nvs03 refutes `lb = 5`, backtracks, takes `ub = 4` and finds its point.
+  - The selection scores match SCIP's formulas by hand.
+  - Model bounds are restored.
+- **Layer 3 (SCIP `nlpdiving` alone, `scripts/scip_heuristic_reference.py --heuristic nlpdiving`):**
+  - Corpus: SCIP called it on 19 instances and it found a point on 7 (contvar, cvxnonsep_nsig30, flay03m, m3, nvs05, tspn08, tspn12). Ours finds 6 of the 7, plus 43 more.
+  - The miss, cvxnonsep_nsig30, is the iteration budget. Our dive takes 23 NLP solves and 317 POUNCE iterations, against SCIP's first-call budget of 310, so the last solve gets the minimum 10 iterations and stops short. With any budget of at least 317 the same dive finds 130.65; SCIP finds it in one call with Ipopt. The default stays SCIP's: the budget is the port's, and raising it to pass one instance is what CLAUDE.md §2 rules out.
+  - 49 set: SCIP called it on 26 instances and found a point on 2. Ours finds neither, plus 6 SCIP does not.
+    - **chp_shorttermplan2b** ends in a cutoff after 5 NLP solves (310 iterations). SCIP needed 4 calls, at tree nodes.
+    - **p_ball_30b_5p_3d_h** ends in a cutoff at depth 144 after one backtrack: column 481 is refuted at both 0 and 1. The earlier fixings, mostly binaries rounded to 0, had already made an assignment row infeasible. Interval FBBT does not see that until the row has one free column left; SCIP's set-partitioning and clique propagation sees it earlier.
+    - Both are differences in propagation strength and in where the dive starts (SCIP dives from a tree node, ours from the root). Neither is a defect of the port.
+- **Layer 4 (§5 panel).** ON vs OFF inside `Model.solve(time_limit=30)` on 120 instances (the in-repo corpus plus the #2431 set), interleaved per instance, 2 in parallel. autocorr_bern45-34 and autocorr_bern55-28 return no result in either arm.
+  - **First panel, on `031cac0`, with the dive ahead of the LP pump.** Cert-clean: no bound past its optimum, no false optimal, every incumbent verified. No certificate gained or lost.
+    - It showed 4 incumbents lost (crudeoil_lee3_05, crudeoil_pooling_ct2, crudeoil_pooling_ct4, qapw) and 6 worse. Each was rerun alone, 2 runs per arm, interleaved. On crudeoil_lee3_05, crudeoil_pooling_ct4 and qapw, ON and OFF are equal in all 4 runs; on crudeoil_pooling_ct2 one ON run is worse (9000 vs 8878.5), and the dive did not run in it. Those are spread.
+    - **supplychainr1_022020 was a real regression:** 4277282 ON vs 3661847 OFF in 2 of 2 runs alone. The dive ran about 2 s and found nothing. That time came out of the fixed 12 s seed window ahead of the LP feasibility pump, whose budget is half of what is left. The pump then stopped short of the point it finds with OFF.
+    - **The fix (`b1fc8cb`):** the dive runs after the LP pump, which is also where SCIP runs it (after the LP plunge). Run alone, supplychainr1_022020 then gives 3661847 ON, from the LP pump, as OFF does.
+  - **Graduation panel, on `b1fc8cb`.** Cert-clean over 240 runs. Certificates: none gained, none lost.
+    - Incumbents: none gained. One lost, crudeoil_pooling_ct4: OFF found 13149 at 22.8 s, from the nonconvex pump. The dive did not run in the ON arm, so that arm executed OFF's code. In the 4 runs alone above, neither arm found a point there. It is spread.
+    - Objective differences: better on 1 (autocorr_bern45-23) and worse on 1 (autocorr_bern35-26), both from `linear_shift_repair` in both arms. They are spread.
+    - The dive ran on 44 instances and improved the incumbent on 3: nvs04, nvs08 and nvs21. It gave the final incumbent on nvs04 and nvs08.
+    - Wall: 2226.4 s ON vs 2222.6 s OFF; mean +0.03 s per instance, sd 0.79.
+  - **Decision: graduated, default ON, under bar 2(a).** The dive is cert-clean and neutral, and SCIP runs `nlpdiving` by default (`HEUR_FREQ` 10). `heuristics={"nlp_diving": False}` / `DISCOPT_HEUR_NLP_DIVING=0` opts out.
