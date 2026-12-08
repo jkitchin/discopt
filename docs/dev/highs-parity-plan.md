@@ -2093,8 +2093,39 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   MIPLIB-38, old vs new build at 30 s interleaved: 33/33 certified in both, nodes and
   optima identical on all 33; the 4 that differ are time-limited runs (node counts
   follow wall time, objectives equal); total wall 240.5 vs 239.4 s.
-  On the nine-instance entry re-run (120 s), `dell` is unchanged: 1,145 elements, all
-  uncertified, vs HiGHS 157 (the rest of that re-run is recorded below when it ends).
+  On the nine-instance entry re-run (120 s, `MIPCC_THREADS=1`), `dell` is unchanged:
+  1,145 elements, all uncertified, vs HiGHS 157. That run is not the criterion's regime:
+  `mipcc.py` runs `min(threads, 6)` portfolio orders, so one thread gives the whole
+  budget to the first order (ICB). The evaluation uses 3600 s and at least 8 threads
+  (`PROGRAM_INTERFACE.md`); on this 4-core machine panels run with 4.
+- *Fixed (2026-12-08):* three causes measured on captured probes.
+  (1) The presolve's 1e-9 tolerance also rounds integer bounds, `ceil(lo - 1e-9)`, so
+  roundoff became a bound of 1 and the set infeasible: all 7 captured probes (`dell`,
+  `kedron`) were claimed infeasible at 1e-9, and HiGHS finds each feasible with
+  presolve on or off at 1e-6 or 1e-9. The presolve now runs at HiGHS's 1e-6
+  (`DISCOPT_MILP_PRESOLVE_FEASTOL`, `=1e-9` restores), which makes the verdict-only
+  widening above redundant there (it stays for other callers).
+  (2) `IncProp` applied continuous tightenings of 1e-3 of the range; HiGHS's domain
+  accepts 0.3 (`DISCOPT_INCPROP_CONT_GAIN`, `=1e-3` restores). A `dell` presolve-off
+  probe spent 74 % of its samples there: 0.90 -> 0.16 s, same 21 nodes and verdict.
+  (3) The Rust backend solved each probe on the whole model, the rows outside the set
+  left free: their slack columns make the driver refuse Farkas rays and its exact rescue
+  scales with the model (a `karun` probe with 12 of 932 rows active: interrupted at 40 s
+  with 18.7 s in exact Farkas; 2.7 s compacted). It now solves the probe's own rows and
+  columns, exactly, and maps the point back (`DISCOPT_IIS_RUST_COMPACT`, `=0` restores).
+  HiGHS gains as much from compaction (1.47 -> 0.014 s on that probe); it stays on the
+  Rust route only, so the HiGHS bar is the one the issue measured.
+  MIPLIB-38, (1)+(2) old vs new values at 30 s interleaved: 33/33 certified in both,
+  same optima; nodes 164,540 vs 164,590, wall 239.6 vs 237.1 s; certified instances
+  that moved: `p0201` 167 -> 105, `nexp-50-20-4-2` 3,547 -> 3,230, `neos17` 4,238 ->
+  4,087, `beavma` 1,173 -> 1,190, `jijia` 1,792 -> 1,791. Neutral to slightly helpful,
+  and both are HiGHS defaults (section 5 bar 2 reason (a)).
+  In-repo corpus (74 `.nl`, 20 s, 2 jobs, ON = new values vs OFF = old, oracle
+  `minlplib.solu`): 0 problems, certified 60 -> 60, none gained or lost, 134 incumbent
+  feasibility checks; 8 instances differ, `heatexch_gen2` with a worse incumbent at the
+  same 3 nodes (750,019 vs 699,069, both feasible, uncertified) and `tspn12` with a
+  lower bound at the time limit (237.8 vs 240.8, 284 vs 351 nodes, load near 4), the
+  rest in nodes or the last digits of the objective.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
