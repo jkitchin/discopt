@@ -2261,6 +2261,20 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   free columns (a p-adic or fraction-free basis solve in place of the rational
   elimination, or project-and-shift), plus HiGHS's per-node cost: engine work on the
   MILP parity roadmap, not an IIS fix.
+- *Entry panel at `e6e8776` (2026-12-08):* MIPcc27 smallset, 50 instances,
+  `python -m discopt.mipcc` at 120 s and 4 threads, Rust vs HiGHS IIS engine interleaved
+  (100 fresh runs), every answer through the official checker (HiGHS, 600 s). Against
+  the four bars of the issue: checker PASS 49 vs 49 (met; the 50th in each arm is the
+  whole-model answer on `no-ip-65059`); whole-model fallback Rust `no-ip-65059` only,
+  HiGHS also `neos859080` (met); total wall 3,241 vs 2,837 s, ratio 1.14 (met, bar
+  1.5); complete and certified **40 vs 41** (missed by one). The one instance HiGHS
+  completes and Rust does not is `misc05inf` (151 elements, 43 uncertified; HiGHS 127
+  at 98 s of its 100 s engine budget). `hole10`, `jjliu_clique` and
+  `normalized-vertexcover-grid10x19-hard`, the other three of the `62bfc58` panel, are
+  complete on Rust (642 / 279 / 200, the HiGHS sizes). Nothing HiGHS leaves incomplete
+  is complete on Rust. Sizes differ on complete answers where the two engines reach
+  different irreducible sets (`normalized-domset-hexgrid_03_052` 308 vs 171, `jnh10` 85
+  vs 79, `bell3binf` 121 vs 120, `osun` 19 vs 20, `otra` 22 vs 23).
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
