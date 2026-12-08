@@ -222,6 +222,7 @@ def _probe(name: str, mode: str, max_nodes: int, **env_set: str) -> dict:
             "DISCOPT_FARKAS_FLOAT_CERT",
             "DISCOPT_MILP_COMPLETION_WARM",
             "DISCOPT_HEUR_SKIP_DRIVE_OUT",
+            "DISCOPT_FARKAS_EXPORT_CERTIFIED",
         ):
             env.pop(k)
     env.update(env_set)
@@ -275,3 +276,34 @@ def test_heuristic_completion_lps_are_warm_and_take_the_dual_verdict_2225():
     assert on["ctr"]["HeurDualUncertifiedKept"] > 0
     assert on["ctr"]["Phase1Pivots"] < 50_000
     assert on["status"] == "infeasible"
+
+
+def test_exact_farkas_exports_the_ray_it_proved_2225():
+    """jjliu_clique, presolve off (128 rows, 283 columns, 37 binaries, 132 free columns):
+    the exact Farkas rung certified a corrected ray while the simplex exported the
+    candidate it started from, which the driver's own test then refused (one open
+    column with a reduced cost of 1 to 4 on its open side). Each such node LP was
+    re-solved twice over the tolerance-relaxed rows and left unresolved. The certified
+    ray is now the one exported, and a system proved once is not proved again one
+    frame up."""
+    on = _probe("jjliu_clique_off_probe.npz", "off", 400)
+    off = _probe("jjliu_clique_off_probe.npz", "off", 400, DISCOPT_FARKAS_EXPORT_CERTIFIED="0")
+    assert on["ctr"]["FarkasExactRayExported"] > 0
+    assert on["ctr"]["FarkasExactProvedAgain"] > 0
+    assert on["ctr"]["TolRobustRelaxedSolves"] == 0
+    assert on["ctr"]["TolRobustSidedRefused"] == 0
+    assert off["ctr"]["FarkasExactRayExported"] == 0
+    assert off["ctr"]["FarkasExactProvedAgain"] == 0
+    assert off["ctr"]["TolRobustSidedRefused"] > 0
+    # One exact proof per infeasible node LP instead of two.
+    assert on["ctr"]["FarkasExactAttempt"] < off["ctr"]["FarkasExactAttempt"]
+
+
+def test_probe_with_corrected_rays_is_proved_infeasible_2225():
+    """The same probe to the end: it came back undecided (``node_limit`` with no budget
+    spent, 9,657 nodes, the unresolved leaves of the refused rays) where HiGHS proves
+    it infeasible in 772 nodes; it is now proved infeasible (6,136 nodes)."""
+    res = _probe("jjliu_clique_off_probe.npz", "off", 1_000_000)
+    assert res["status"] == "infeasible"
+    assert res["ctr"]["TolRobustSidedRefused"] == 0
+    assert res["ctr"]["FarkasExactRayExported"] > 0

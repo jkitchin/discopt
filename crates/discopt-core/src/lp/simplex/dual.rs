@@ -1937,6 +1937,7 @@ fn cost_perturbed_warm_solve(
         {
             crate::profile::incr(crate::profile::Ctr::DualCostPerturbInfeasible);
             let mut sol = pert;
+            super::primal::adopt_certified_ray(&mut sol.dual);
             sol.obj = c.iter().zip(&sol.x).map(|(cj, xj)| cj * xj).sum();
             return Some(sol);
         }
@@ -2283,6 +2284,7 @@ fn shifted_cost_solve(
                 && super::primal::farkas_ray_certifies_cols(&sol.dual, sp, n, m, b, l, u)
             {
                 crate::profile::incr(crate::profile::Ctr::DualInfStartShiftOk);
+                super::primal::adopt_certified_ray(&mut sol.dual);
                 sol.obj = c.iter().zip(&sol.x).map(|(cj, xj)| cj * xj).sum();
                 sol.iters = pivots;
                 return Some(sol);
@@ -3580,6 +3582,9 @@ impl<'a> PreparedDual<'a> {
                         super::primal::farkas_ray_certifies_cols(&rho, sp, n, m, b, l, u)
                     };
                     if certified {
+                        // #2225: export the ray the exact rung proved, when it did.
+                        let mut ray = rho.clone();
+                        super::primal::adopt_certified_ray(&mut ray);
                         return Some(assemble(
                             n,
                             m,
@@ -3592,7 +3597,7 @@ impl<'a> PreparedDual<'a> {
                             u,
                             LpStatus::Infeasible,
                             pivots,
-                            rho.clone(),
+                            ray,
                             Vec::new(),
                         ));
                     }

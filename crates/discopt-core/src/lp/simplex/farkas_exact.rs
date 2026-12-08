@@ -124,14 +124,102 @@ impl Drop for BasisHint {
     }
 }
 
+thread_local! {
+    static CERT_RAY: std::cell::RefCell<Option<Vec<f64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `DISCOPT_FARKAS_EXPORT_CERTIFIED` (read once; default ON, `=0` opts out, garbage
+/// refused): a successful exact check hands its corrected ray back to the simplex,
+/// which exports it in place of the float ray it started from (#2225).
+///
+/// **Why.** The check certifies a *corrected* `y`; the simplex went on exporting the
+/// uncorrected one, and the MILP driver re-verifies whatever is exported before it
+/// fathoms a node (`robust_infeasible`). Where the correction was more than noise the
+/// exported ray fails that test although the LP holds an exact certificate. Measured
+/// on a MIPcc27 `jjliu_clique` IIS probe (128 rows, 283 columns, 37 binaries, 132 free
+/// columns, all coefficients +-1): 451 node LPs whose exported ray had one open column
+/// with a reduced cost of 1 to 4 on its open side, against a certified margin of about
+/// 2; each cost two tolerance-relaxed re-solves, ended as an unresolved leaf, and the
+/// presolve-off probe came back `node_limit` after 9,657 nodes with no budget spent
+/// (HiGHS: infeasible in 772 nodes).
+///
+/// **Why it is sound.** Only the candidate changes. Every consumer of an `Infeasible`
+/// LP's ray verifies it itself, and the ray handed back is the one the exact test
+/// proved (rounded to floats, so the consumer's own test still decides).
+fn export_certified_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DISCOPT_FARKAS_EXPORT_CERTIFIED") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_FARKAS_EXPORT_CERTIFIED must be 0 or 1, got {other:?}"),
+        },
+    })
+}
+
+/// Forget the last certified ray (each float-or-exact certification starts clean, so
+/// a ray is only ever adopted by the call that produced it).
+pub(crate) fn clear_certified_ray() {
+    CERT_RAY.with(|c| *c.borrow_mut() = None);
+}
+
+/// The ray the last successful exact check on this thread proved, in the orientation
+/// of the ray it was given; `None` when the check did not run, did not certify, the
+/// export is off, or the ray does not round to finite floats.
+pub(crate) fn take_certified_ray() -> Option<Vec<f64>> {
+    CERT_RAY.with(|c| c.borrow_mut().take())
+}
+
+/// Scope of one orientation's attempts in [`farkas_exact_open_try`].
+struct CandSign;
+
+impl CandSign {
+    fn set(sgn: f64) -> Self {
+        CAND_SIGN.with(|c| c.set(sgn));
+        Self
+    }
+}
+
+impl Drop for CandSign {
+    fn drop(&mut self) {
+        CAND_SIGN.with(|c| c.set(1.0));
+    }
+}
+
+/// Record `sgn * yq` as the certified ray (see [`take_certified_ray`]).
+fn stash_certified(yq: &[BigRational], sgn: f64) {
+    if !export_certified_enabled() {
+        return;
+    }
+    let ray = to_floats(yq).map(|mut v| {
+        if sgn < 0.0 {
+            for x in &mut v {
+                *x = -*x;
+            }
+        }
+        v
+    });
+    CERT_RAY.with(|c| *c.borrow_mut() = ray);
+}
+
+thread_local! {
+    /// The orientation (relative to the caller's ray) of the candidate
+    /// [`certify_rounds`] is working on, for [`stash_certified`].
+    static CAND_SIGN: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
 /// `DISCOPT_FARKAS_BASIS_SOLVE` (read once; default ON, `=0` opts out, garbage
 /// refused): use the [`BasisHint`] when there is one.
 fn basis_solve_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("DISCOPT_FARKAS_BASIS_SOLVE").as_deref() {
-        Err(_) | Ok("1") => true,
-        Ok("0") => false,
-        Ok(v) => panic!("DISCOPT_FARKAS_BASIS_SOLVE must be 0 or 1, got {v:?}"),
+    *V.get_or_init(|| match std::env::var("DISCOPT_FARKAS_BASIS_SOLVE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_FARKAS_BASIS_SOLVE must be 0 or 1, got {other:?}"),
+        },
     })
 }
 
@@ -157,7 +245,13 @@ fn certify_from_basis(
     }
     crate::profile::incr(crate::profile::Ctr::FarkasBasisTried);
     let rhs: Vec<BigRational> = (0..m)
-        .map(|k| if k == r { BigRational::one() } else { BigRational::zero() })
+        .map(|k| {
+            if k == r {
+                BigRational::one()
+            } else {
+                BigRational::zero()
+            }
+        })
         .collect();
     let mut spent = 0u64;
     let Some(sol) = solve_rect(cols, &basis, &rhs, &mut spent) else {
@@ -181,7 +275,10 @@ fn certify_from_basis(
             y0.iter().map(|v| -v).collect()
         };
         let mut sp = spent;
-        if certify_rounds(yq, held.clone(), cols, n, b, l, u, &mut sp) {
+        CAND_SIGN.with(|c| c.set(f64::from(sgn)));
+        let ok = certify_rounds(yq, held.clone(), cols, n, b, l, u, &mut sp);
+        CAND_SIGN.with(|c| c.set(1.0));
+        if ok {
             crate::profile::incr(crate::profile::Ctr::FarkasBasisCertified);
             return true;
         }
@@ -596,6 +693,25 @@ fn certify_one(
 #[allow(clippy::too_many_arguments)]
 fn certify_rounds(
     mut yq: Vec<BigRational>,
+    held: BTreeSet<usize>,
+    cols: &SparseCols,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    spent: &mut u64,
+) -> bool {
+    let ok = certify_rounds_on(&mut yq, held, cols, n, b, l, u, spent);
+    if ok {
+        stash_certified(&yq, CAND_SIGN.with(|c| c.get()));
+    }
+    ok
+}
+
+/// [`certify_rounds`] on a borrowed `yq`, left holding the corrected ray.
+#[allow(clippy::too_many_arguments)]
+fn certify_rounds_on(
+    yq: &mut [BigRational],
     mut held: BTreeSet<usize>,
     cols: &SparseCols,
     n: usize,
@@ -611,7 +727,7 @@ fn certify_rounds(
         // it cannot select an open side and is not re-evaluated. The others are
         // screened in floating point; only a column the float value cannot sign goes
         // exact (`float_sign`).
-        let yf = to_floats(&yq);
+        let yf = to_floats(yq);
         let wrong: Vec<usize> = open_cols
             .iter()
             .copied()
@@ -619,7 +735,7 @@ fn certify_rounds(
             .filter(
                 |&j| match yf.as_deref().and_then(|yf| float_sign(cols, j, yf)) {
                     Some(sg) => (sg > 0 && u[j] >= INF) || (sg < 0 && l[j] <= -INF),
-                    None => selects_open(&reduced(cols, j, &yq), l[j], u[j]),
+                    None => selects_open(&reduced(cols, j, yq), l[j], u[j]),
                 },
             )
             .collect();
@@ -645,7 +761,7 @@ fn certify_rounds(
             .iter()
             .map(|&j| {
                 if fresh.contains(&j) {
-                    -reduced(cols, j, &yq)
+                    -reduced(cols, j, yq)
                 } else {
                     BigRational::zero()
                 }
@@ -673,16 +789,16 @@ fn certify_rounds(
     // infeasible by ~1e-8 but feasible within tolerance (HiGHS solves it): a false
     // `Infeasible` that would fathom a node holding accepted points.
     let _tf = crate::profile::Timer::new(crate::profile::Phase::FarkasExactFinal);
-    if float_refutes(&yq, &held, cols, n, b, l, u) {
+    if float_refutes(yq, &held, cols, n, b, l, u) {
         crate::profile::incr(crate::profile::Ctr::FarkasExactFloatRefuted);
         crate::profile::incr(crate::profile::Ctr::FarkasFailFinal);
         return false;
     }
     let mode = float_cert_mode();
-    if mode != FloatCert::Off && float_certifies(&yq, &held, cols, n, b, l, u) {
+    if mode != FloatCert::Off && float_certifies(yq, &held, cols, n, b, l, u) {
         if mode == FloatCert::Check {
             assert!(
-                exact_final(&yq, cols, n, b, l, u),
+                exact_final(yq, cols, n, b, l, u),
                 "#2225 float Farkas certification disagrees with the exact test"
             );
         }
@@ -690,11 +806,11 @@ fn certify_rounds(
         return true;
     }
     if mode != FloatCert::Off {
-        if let Some(v) = final_by_rows(&yq, cols, n, b, l, u) {
+        if let Some(v) = final_by_rows(yq, cols, n, b, l, u) {
             if mode == FloatCert::Check {
                 assert_eq!(
                     v,
-                    exact_final(&yq, cols, n, b, l, u),
+                    exact_final(yq, cols, n, b, l, u),
                     "#2225 row-form exact Farkas test disagrees with the column form"
                 );
             }
@@ -707,7 +823,7 @@ fn certify_rounds(
         }
         crate::profile::incr(crate::profile::Ctr::FarkasRowFormUndecided);
     }
-    exact_final(&yq, cols, n, b, l, u)
+    exact_final(yq, cols, n, b, l, u)
 }
 
 /// `f` widened outward by `k` units in the last place: `(lo, hi)` with
@@ -929,11 +1045,92 @@ pub(crate) fn farkas_exact_open(
         crate::profile::incr(crate::profile::Ctr::FarkasExactBackoff);
         return false;
     }
+    // #2225: the same system proved empty by the previous check on this thread.
+    if proved_again(cols, n, b, l, u) {
+        crate::profile::incr(crate::profile::Ctr::FarkasExactProvedAgain);
+        return true;
+    }
     crate::profile::incr(crate::profile::Ctr::FarkasExactAttempt);
     let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactOpen);
     let ok = farkas_exact_open_try(y, cols, n, b, l, u);
     backoff_record(key, ok);
+    if ok {
+        remember_proved(cols, n, b, l, u);
+    }
     ok
+}
+
+/// The last system this thread's exact check proved empty, and the ray that did it.
+struct Proved {
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    vals: Vec<f64>,
+    b: Vec<f64>,
+    l: Vec<f64>,
+    u: Vec<f64>,
+    ray: Option<Vec<f64>>,
+}
+
+thread_local! {
+    static PROVED: std::cell::RefCell<Option<Proved>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The real columns' part of the CSC arrays.
+fn real_part(cols: &SparseCols, n: usize) -> (&[usize], &[usize], &[f64]) {
+    let (ptr, idx, vals) = cols.raw();
+    let nnz = ptr[n];
+    (&ptr[..=n], &idx[..nnz], &vals[..nnz])
+}
+
+/// #2225: record that `{A x = b, l <= x <= u}` was proved empty
+/// (`DISCOPT_FARKAS_EXPORT_CERTIFIED`). The dual simplex verifies an infeasible
+/// cost-perturbed solve's ray and then, one frame up, verifies the returned ray again
+/// on the same `A`, `b`, `l`, `u` (only the costs differ, and no certificate reads
+/// them); with open columns that second verification repeated the whole exact
+/// correction. Measured on a MIPcc27 `jjliu_clique` IIS probe: 5,952 exact attempts
+/// for 2,958 infeasible node LPs.
+fn remember_proved(cols: &SparseCols, n: usize, b: &[f64], l: &[f64], u: &[f64]) {
+    if !export_certified_enabled() {
+        return;
+    }
+    let (ptr, idx, vals) = real_part(cols, n);
+    let ray = CERT_RAY.with(|c| c.borrow().clone());
+    PROVED.with(|p| {
+        *p.borrow_mut() = Some(Proved {
+            col_ptr: ptr.to_vec(),
+            row_idx: idx.to_vec(),
+            vals: vals.to_vec(),
+            b: b.to_vec(),
+            l: l.to_vec(),
+            u: u.to_vec(),
+            ray,
+        });
+    });
+}
+
+/// Whether this exact system (every array equal, entry by entry) is the one
+/// [`remember_proved`] recorded; if so its ray is offered for export again. Emptiness
+/// is a property of the system, not of the candidate ray, so the earlier proof stands
+/// for any `y`.
+fn proved_again(cols: &SparseCols, n: usize, b: &[f64], l: &[f64], u: &[f64]) -> bool {
+    if !export_certified_enabled() {
+        return false;
+    }
+    let (ptr, idx, vals) = real_part(cols, n);
+    PROVED.with(|p| {
+        let p = p.borrow();
+        let Some(pr) = p.as_ref() else { return false };
+        let same = pr.b == b
+            && pr.l == l
+            && pr.u == u
+            && pr.col_ptr == ptr
+            && pr.row_idx == idx
+            && pr.vals == vals;
+        if same {
+            CERT_RAY.with(|c| *c.borrow_mut() = pr.ray.clone());
+        }
+        same
+    })
 }
 
 /// Consecutive refusals on one LP structure before the check backs off.
@@ -1022,6 +1219,8 @@ fn farkas_exact_open_try(
     crate::profile::incr_by(crate::profile::Ctr::FarkasExactSeedCols, seed.len() as u64);
     for sgn in [1.0f64, -1.0] {
         let ys: Vec<f64> = y.iter().map(|v| sgn * v).collect();
+        // The corrected ray goes back in the caller's orientation.
+        let _sign = CandSign::set(sgn);
         // #2225: hold the noise-level open columns from the start (one elimination
         // instead of a dozen growing ones); if that system is inconsistent, the
         // round-by-round correction decides, as before. Either way only the exact
@@ -1516,15 +1715,27 @@ mod tests {
             let slot = r.int(0, m as i64 - 1) as usize;
             let _h = BasisHint::set(&basis, slot);
             let rhs: Vec<BigRational> = (0..m)
-                .map(|k| if k == slot { BigRational::one() } else { BigRational::zero() })
+                .map(|k| {
+                    if k == slot {
+                        BigRational::one()
+                    } else {
+                        BigRational::zero()
+                    }
+                })
                 .collect();
             solved += solve_rect(&c, &basis, &rhs, &mut 0).is_some() as usize;
-            assert!(!certify_from_basis(&c, n, m, &b, &l, &u), "basis {basis:?} slot {slot}");
+            assert!(
+                !certify_from_basis(&c, n, m, &b, &l, &u),
+                "basis {basis:?} slot {slot}"
+            );
             assert!(!farkas_exact_open(&y, &c, n, m, &b, &l, &u));
             checked += 1;
         }
         // The probe fired: most random bases gave an exact ray to test.
-        assert!(checked > 2000 && solved > 1000, "checked {checked}, solved {solved}");
+        assert!(
+            checked > 2000 && solved > 1000,
+            "checked {checked}, solved {solved}"
+        );
         // A genuine one: x0 + x1 + 0.1 x2 - 0.1 x3 = -1 with x0, x1 >= 0 and x2 = x3
         // forced by the second row, x2 free. The basis {x0, x2} has the exact ray
         // y = (1, -0.1), whose reduced cost on the free x2 is exactly zero.
@@ -1604,6 +1815,109 @@ mod tests {
         let other =
             std::thread::spawn(move || farkas_ray_certifies_cols(&y2, &c2, n, m, &b2, &l2, &u2));
         assert!(other.join().unwrap());
+    }
+
+    /// #2225: when the exact rung certifies, the ray it proved is handed back (in the
+    /// caller's orientation) and is the one to export: here the candidate's reduced
+    /// cost on the free column `x1` is 0.1, the corrected ray's is exactly zero. A call
+    /// the float rungs decide, or one that does not certify, leaves nothing to adopt.
+    #[test]
+    fn exact_rung_hands_back_the_ray_it_proved_2225() {
+        use super::super::primal::{adopt_certified_ray, farkas_ray_certifies_cols};
+        if !farkas_exact_open_enabled() || !export_certified_enabled() {
+            return;
+        }
+        let (c, m, n, b, l, u) = probe();
+        // The true ray is (1, 2); this one misses `x1` (column 1) by 0.1.
+        let y = vec![1.0, 1.9];
+        assert!((c.dot(1, &y) - 0.1).abs() < 1e-12);
+        assert!(!super::super::primal::farkas_ray_certifies_raw(
+            &y, &c, n, m, &b, &l, &u
+        ));
+        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        let mut exported = y.clone();
+        adopt_certified_ray(&mut exported);
+        assert_ne!(exported, y, "the corrected ray replaces the candidate");
+        assert_eq!(c.dot(1, &exported), 0.0, "exactly zero on the free column");
+        let along: f64 = exported.iter().zip(&y).map(|(a, b)| a * b).sum();
+        assert!(along > 0.0, "same orientation as the candidate");
+        // Adopted once: nothing is left for a later, unrelated solve.
+        assert!(take_certified_ray().is_none());
+
+        // A ray the float rung certifies (x1 boxed, so no exact zero is needed) is
+        // exported as it is, and clears whatever an earlier call left behind.
+        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        let (mut lb, mut ub) = (l.clone(), u.clone());
+        (lb[1], ub[1]) = (-1.0, 1.0);
+        let good = vec![1.0, 2.0];
+        assert!(super::super::primal::farkas_ray_certifies_raw(
+            &good, &c, n, m, &b, &lb, &ub
+        ));
+        assert!(farkas_ray_certifies_cols(&good, &c, n, m, &b, &lb, &ub));
+        assert!(take_certified_ray().is_none());
+
+        // A refusal (the feasible variant of the system) leaves nothing either.
+        let mut uf = u.clone();
+        uf[5] = 2.5;
+        assert!(!farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &uf));
+        assert!(take_certified_ray().is_none());
+    }
+
+    /// #2225: a system the exact check proved empty is not proved again for another
+    /// candidate ray (emptiness belongs to the system), and the memo never answers for
+    /// a different system: one changed bound, side or coefficient is a fresh check.
+    #[test]
+    fn proved_system_is_remembered_exactly_2225() {
+        if !export_certified_enabled() {
+            return;
+        }
+        let (c, m, n, b, l, u) = probe();
+        let useless = vec![0.0, 0.0];
+        // Control, on a thread with no memo: the useless candidate proves nothing.
+        {
+            let (c2, b2, l2, u2, y2) =
+                (c.clone(), b.clone(), l.clone(), u.clone(), useless.clone());
+            let fresh =
+                std::thread::spawn(move || farkas_exact_open(&y2, &c2, n, m, &b2, &l2, &u2));
+            assert!(!fresh.join().unwrap());
+        }
+        assert!(farkas_exact_open(&[1.0, 1.9], &c, n, m, &b, &l, &u));
+        let first = take_certified_ray().expect("a certified ray");
+        // The same system again, whatever the candidate: proved, same ray offered.
+        assert!(farkas_exact_open(&useless, &c, n, m, &b, &l, &u));
+        assert_eq!(take_certified_ray().as_deref(), Some(&first[..]));
+        // Any other system is checked afresh. The feasible variant must be refused,
+        let mut uf = u.clone();
+        uf[5] = 2.5;
+        assert!(!farkas_exact_open(&useless, &c, n, m, &b, &l, &uf));
+        assert!(!farkas_exact_open(&[1.0, 1.9], &c, n, m, &b, &l, &uf));
+        // and so must the original system for the useless candidate once the memo
+        // holds something else (a refusal does not overwrite it, so re-prove first).
+        let mut b2 = b.clone();
+        b2[0] = -1.0;
+        let mut checked = 0;
+        for (bb, ll) in [
+            (&b2, &l),
+            (&b, &{
+                let mut l2 = l.clone();
+                l2[2] = 0.5;
+                l2
+            }),
+        ] {
+            // A different system: the memo is silent, the useless candidate proves nothing.
+            assert!(!farkas_exact_open(&useless, &c, n, m, bb, ll, &u));
+            checked += 1;
+        }
+        let other = csc(
+            &[
+                -3.0, 2.0, 3.0, 1.0, -1.0, 0.0, //
+                2.0, -1.0, 3.5, 0.0, 0.0, -1.0,
+            ],
+            m,
+            n,
+        );
+        assert!(!farkas_exact_open(&useless, &other, n, m, &b, &l, &u));
+        assert_eq!(checked + 1, 3);
     }
 
     #[test]

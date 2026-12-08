@@ -1643,6 +1643,8 @@ pub(super) fn farkas_ray_certifies_cols(
     l: &[f64],
     u: &[f64],
 ) -> bool {
+    // #2225: a certified ray is adopted only by the call that produced it.
+    super::farkas_exact::clear_certified_ray();
     if farkas_ray_certifies_raw(y, cols, n, m, b, l, u) {
         return true;
     }
@@ -1664,6 +1666,19 @@ pub(super) fn farkas_ray_certifies_cols(
         return false;
     }
     super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
+}
+
+/// #2225: after a `true` from [`farkas_ray_certifies_cols`] on `dual`, replace it by
+/// the ray the exact rung proved, when that rung is what certified
+/// (`DISCOPT_FARKAS_EXPORT_CERTIFIED`; see `farkas_exact::take_certified_ray`). A
+/// float-certified ray is left as it is.
+pub(super) fn adopt_certified_ray(dual: &mut Vec<f64>) {
+    if let Some(ray) = super::farkas_exact::take_certified_ray() {
+        if ray.len() == dual.len() {
+            crate::profile::incr(crate::profile::Ctr::FarkasExactRayExported);
+            *dual = ray;
+        }
+    }
 }
 
 /// Whether the phase-1 artificial drive-out is monotone in the artificial sum
@@ -2518,7 +2533,7 @@ impl<'a> Simplex<'a> {
             // on truly-infeasible LPs, so no fathom is lost).
             let ray = self.phase1_farkas_ray(&art_sign);
             if ray.as_ref().is_some_and(|y| self.farkas_ray_certifies(y)) {
-                return self.assemble(LpStatus::Infeasible, &art_sign);
+                return Self::with_certified_ray(self.assemble(LpStatus::Infeasible, &art_sign));
             }
             // (2) The ray does NOT certify: the `infeasible` verdict is unproven and
             // may be a numerical false-infeasible (discopt C-39 — the kall_circles /
@@ -2558,7 +2573,9 @@ impl<'a> Simplex<'a> {
                 // (non-fathoming), NEVER a false `Infeasible`.
                 let ray = self.phase1_farkas_ray(&art_sign);
                 if ray.as_ref().is_some_and(|y| self.farkas_ray_certifies(y)) {
-                    return self.assemble(LpStatus::Infeasible, &art_sign);
+                    return Self::with_certified_ray(
+                        self.assemble(LpStatus::Infeasible, &art_sign),
+                    );
                 }
                 // #956 follow-through: infeasible-looking but UNCERTIFIED. This is
                 // the bucket the spatial trees cannot act on.
@@ -3085,6 +3102,15 @@ impl<'a> Simplex<'a> {
     /// artificials are not part of the LP whose emptiness is claimed).
     fn farkas_ray_certifies(&self, y: &[f64]) -> bool {
         farkas_ray_certifies_cols(y, &self.cols, self.n, self.m, self.b, &self.lb, &self.ub)
+    }
+
+    /// #2225: an `Infeasible` solve whose ray the exact rung certified exports that
+    /// ray ([`adopt_certified_ray`]).
+    fn with_certified_ray(mut sol: LpSolve) -> LpSolve {
+        if sol.status == LpStatus::Infeasible {
+            adopt_certified_ray(&mut sol.dual);
+        }
+        sol
     }
 
     /// Warm-started phase-2-only run from an inherited `start` basis (cert:T1.4).

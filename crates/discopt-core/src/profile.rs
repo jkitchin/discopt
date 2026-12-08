@@ -538,6 +538,8 @@ counters!(
     FarkasBasisTried,
     FarkasBasisCertified,
     FarkasBasisSolveFail,
+    FarkasExactRayExported,
+    FarkasExactProvedAgain,
     FarkasExactFloatRefuted,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
