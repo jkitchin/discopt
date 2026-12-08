@@ -511,8 +511,96 @@ pub(crate) fn farkas_exact_open(
     if !y.iter().chain(b).chain(l).chain(u).all(|v| v.is_finite()) {
         return false;
     }
+    let key = (m, n, cols.raw().2.len());
+    if backoff_skips(key) {
+        crate::profile::incr(crate::profile::Ctr::FarkasExactBackoff);
+        return false;
+    }
     crate::profile::incr(crate::profile::Ctr::FarkasExactAttempt);
     let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactOpen);
+    let ok = farkas_exact_open_try(y, cols, n, b, l, u);
+    backoff_record(key, ok);
+    ok
+}
+
+/// Consecutive refusals on one LP structure before the check backs off.
+const BACKOFF_AFTER: u32 = 32;
+/// While backed off, one attempt in this many still runs (a success resets).
+const BACKOFF_EVERY: u32 = 32;
+
+thread_local! {
+    /// Per thread: the LP structure `(rows, columns, nonzeros)` last checked, its run of
+    /// consecutive refusals, and the attempts made since backing off.
+    static BACKOFF: std::cell::Cell<((usize, usize, usize), u32, u32)> =
+        const { std::cell::Cell::new(((0, 0, 0), 0, 0)) };
+}
+
+/// Whether the backoff work limit is on (`DISCOPT_FARKAS_EXACT_BACKOFF`, read once;
+/// default ON, `=0` opts out). See [`backoff_skips`].
+fn backoff_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_FARKAS_EXACT_BACKOFF") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_FARKAS_EXACT_BACKOFF={other:?}: expected 0 or 1"),
+        },
+    })
+}
+
+/// #2225: a deterministic work limit on the exact check. After [`BACKOFF_AFTER`]
+/// consecutive refusals on the same LP structure, only every [`BACKOFF_EVERY`]-th
+/// attempt runs until one certifies. A refusal is always sound (the LP stays
+/// `Numerical` and its node is not pruned), so skipping an attempt can only leave a
+/// node unpruned, never prune a wrong one.
+///
+/// Why it is needed. A float ray whose open columns are nearly but not exactly
+/// dependent has no exact certificate at all: the exact correction must zero more
+/// independent columns than the float rank suggests, and the ray it leaves is zero.
+/// Measured on MIPcc27 dell IIS probes: the presolved node LPs hold free columns whose
+/// float rank is 15 and exact rank 16 (singular values down to 1.7e-16); all 1,840
+/// exact attempts were refused and took 9.5 of the probe's 9.7 s, where the same
+/// probe without presolve certifies in 0.45 s. Structure is the key because the
+/// refusal is a property of the matrix, not of the node's bounds.
+fn backoff_skips(key: (usize, usize, usize)) -> bool {
+    if !backoff_enabled() {
+        return false;
+    }
+    BACKOFF.with(|c| {
+        let (k, fails, since) = c.get();
+        if k != key || fails < BACKOFF_AFTER {
+            return false;
+        }
+        let since = since + 1;
+        c.set((k, fails, since));
+        since % BACKOFF_EVERY != 0
+    })
+}
+
+fn backoff_record(key: (usize, usize, usize), ok: bool) {
+    BACKOFF.with(|c| {
+        let (k, fails, since) = c.get();
+        if ok {
+            c.set((key, 0, 0));
+        } else if k == key {
+            c.set((key, fails.saturating_add(1), since));
+        } else {
+            c.set((key, 1, 0));
+        }
+    });
+}
+
+/// The check itself, both orientations ([`farkas_exact_open`] adds the backoff).
+fn farkas_exact_open_try(
+    y: &[f64],
+    cols: &SparseCols,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> bool {
     let seed = noise_open_columns(y, cols, n, l, u);
     for sgn in [1.0f64, -1.0] {
         let ys: Vec<f64> = y.iter().map(|v| sgn * v).collect();
@@ -586,6 +674,38 @@ fn noise_open_columns(y: &[f64], cols: &SparseCols, n: usize, l: &[f64], u: &[f6
 
 #[cfg(test)]
 mod tests {
+
+    /// #2225: the backoff engages only after `BACKOFF_AFTER` consecutive refusals on
+    /// one structure, lets every `BACKOFF_EVERY`-th attempt through, and resets on a
+    /// success or on another structure.
+    #[test]
+    fn exact_backoff_counts_refusals_per_structure_2225() {
+        let (a, b) = ((3, 5, 9), (4, 5, 9));
+        backoff_record(b, true); // fresh state on this thread
+        for _ in 0..BACKOFF_AFTER {
+            assert!(!backoff_skips(a));
+            backoff_record(a, false);
+        }
+        let mut ran = 0;
+        for k in 1..=2 * BACKOFF_EVERY {
+            if !backoff_skips(a) {
+                ran += 1;
+                assert_eq!(k % BACKOFF_EVERY, 0, "only every BACKOFF_EVERY-th runs");
+                backoff_record(a, false);
+            }
+        }
+        assert_eq!(ran, 2);
+        assert!(!backoff_skips(b), "another structure is not backed off");
+        backoff_record(b, false);
+        assert!(!backoff_skips(a), "a different structure reset the run");
+        for _ in 0..BACKOFF_AFTER {
+            backoff_record(a, false);
+        }
+        assert!(backoff_skips(a));
+        backoff_record(a, true);
+        assert!(!backoff_skips(a), "a success resets the run");
+    }
+
     use super::*;
 
     /// The pre-#2225 `certify_one`, verbatim: every round re-evaluates every open

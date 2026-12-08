@@ -513,6 +513,8 @@ counters!(
     FarkasExactSeeded,
     // #2225: exact checks skipped under `ExactFarkasNotNeeded` (a heuristic LP).
     FarkasExactSkipped,
+    // #2225: exact checks skipped by the consecutive-refusal work limit.
+    FarkasExactBackoff,
     FarkasExactFloatRefuted,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.

@@ -3,7 +3,7 @@
 Two fixes, each pinned on a probe captured from the IIS engine (``python -m
 discopt.mipcc``) with the set it was solving:
 
-* ``DISCOPT_MILP_PRESOLVE_FEASTOL`` (default 1e-6, HiGHS's ``primal_feastol`` for a MIP).
+* ``DISCOPT_MILP_PRESOLVE_MIP_FEASTOL`` (default 1e-6, HiGHS's ``primal_feastol`` for a MIP).
   At the earlier 1e-9 the Rust MILP presolve called both sets infeasible; the
   presolve-off solve and HiGHS find them feasible, so the IIS engine's cross-check
   refuted the claim and restarted its filter with per-probe confirmation (on ``dell``,
@@ -42,9 +42,9 @@ print(json.dumps({"status": r.status}))
 
 def _claim(npz: Path, feastol: str | None) -> str:
     env = dict(os.environ)
-    env.pop("DISCOPT_MILP_PRESOLVE_FEASTOL", None)
+    env.pop("DISCOPT_MILP_PRESOLVE_MIP_FEASTOL", None)
     if feastol is not None:
-        env["DISCOPT_MILP_PRESOLVE_FEASTOL"] = feastol
+        env["DISCOPT_MILP_PRESOLVE_MIP_FEASTOL"] = feastol
     out = subprocess.run(
         [sys.executable, "-c", _SOLVE, str(npz)],
         env=env,
@@ -149,3 +149,46 @@ def test_anytime_answer_with_a_certificate_per_element_is_complete_2225(engine):
     )
     out = _polish(_two_row_arrays(), loose, deadline=time.perf_counter() + 30.0, **kw)
     assert not out.complete and not out.completed_by_certificates
+
+
+def _probe_engine(npz: Path):
+    from discopt._iis_milp import _Engine
+
+    z = np.load(npz)
+    A = sp.csc_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
+    m, n = A.shape
+    groups = {i: np.array([i]) for i in range(m)}
+    eng = _Engine(
+        A,
+        z["row_lo"],
+        z["row_hi"],
+        z["col_lb"],
+        z["col_ub"],
+        z["is_int"],
+        groups,
+        60.0,
+        True,
+        engine="rust",
+    )
+    cons = {i for i in range(m) if z["row_lo"][i] > -1e20 or z["row_hi"][i] < 1e20}
+    bounds = {(j, "lower") for j in range(n) if z["col_lb"][j] > -1e20}
+    bounds |= {(j, "upper") for j in range(n) if z["col_ub"][j] < 1e20}
+    ints = {j for j in range(n) if z["is_int"][j]}
+    return eng, cons, bounds, ints
+
+
+def test_undecided_presolve_on_probe_is_decided_presolve_off_2225():
+    """A MIPcc27 ``dell`` probe (infeasible: HiGHS, presolve on or off) on which the
+    Rust presolve-on search stops undecided (``OTHER``): its reduced problem's node
+    LPs have no exact Farkas certificate (free columns whose float rank is 15 and exact
+    rank 16). Before #2225 the probe answered "undecided" after about 10 s; the engine
+    now re-solves it presolve-off, which proves it infeasible."""
+    from discopt import _iis_backend as bk
+
+    eng, cons, bounds, ints = _probe_engine(DATA / "dell_uncertifiable_probe.npz")
+    eng._configure(cons, bounds, ints)
+    # The fixture still shows the situation: presolve-on undecided, presolve-off decides.
+    assert eng._solve("choose") == bk.OTHER
+    assert eng._solve("off") == bk.INFEASIBLE
+    assert eng._probe_plain(cons, bounds, ints) == (True, None)
+    assert eng.n_off_retries == 1

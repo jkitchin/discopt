@@ -908,6 +908,10 @@ struct Work {
     offset: f64,
     infeasible: bool,
     feastol: f64,
+    /// The absolute feasibility tolerance of the HiGHS-ported rules (integer rounding,
+    /// implied-bound tests, the probing domain); see [`presolve_mip_feastol`]. `feastol`
+    /// is the base of the relative reduction tolerance [`Self::tol`].
+    mip_feastol: f64,
     stats: PresolveStats,
     /// Bumped by every change the row rules make (and at the start of the row loop,
     /// after the column rules and propagation). The aggregator's implied-free test of a
@@ -1019,6 +1023,7 @@ impl Work {
             offset: 0.0,
             infeasible: false,
             feastol,
+            mip_feastol: presolve_mip_feastol(),
             stats: PresolveStats::default(),
             epoch: 0,
             implied_free_rejected: vec![u64::MAX; f.n],
@@ -1137,7 +1142,7 @@ impl Work {
     }
 
     fn tighten(&mut self, j: usize, lo: f64, up: f64) {
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let (mut lo, mut up) = (lo, up);
         if self.is_int[j] {
             if lo.is_finite() {
@@ -1427,7 +1432,7 @@ impl Work {
         use crate::lp::highs_cutgen::integers::{gcd, integral_scale};
         const SMALL: f64 = 1e-9;
         const EPS: f64 = 1e-9; // HiGHS `mipdata_->epsilon`
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let fmod = |x: f64, m: f64| x - m * (x / m).floor();
         let mut changed = false;
         let nrows = self.rows.len();
@@ -1602,7 +1607,7 @@ impl Work {
         // Sentinels for the bound rows.
         const UB_ROW: usize = usize::MAX - 1;
         const LB_ROW: usize = usize::MAX - 2;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let accept = |v: f64| v == 0.0 || (v.abs() >= 1.0 / MAX_COEF && v.abs() <= MAX_COEF);
         let is_candidate = |w: &Work, col: usize| -> bool {
             if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 {
@@ -2104,7 +2109,7 @@ impl Work {
             self.is_int.clone(),
         ));
         let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
-        let mut dom = Domain::new(Arc::clone(&model), &lb, &ub, self.feastol, 1e-9);
+        let mut dom = Domain::new(Arc::clone(&model), &lb, &ub, self.mip_feastol, 1e-9);
         dom.propagate();
         if dom.infeasible() {
             self.infeasible = true;
@@ -2123,13 +2128,13 @@ impl Work {
                 row_lower: &lo,
                 row_upper: &up,
                 num_orig_rows: lo.len(),
-                feastol: self.feastol,
+                feastol: self.mip_feastol,
                 epsilon: 1e-9,
             };
             let mut v = GlobalDomainView {
                 dom: &mut dom,
                 is_int: &self.is_int,
-                feastol: self.feastol,
+                feastol: self.mip_feastol,
                 num_model_nonzeros: nnz,
             };
             table.extract_cliques(&mut v, &cr, None, true);
@@ -2350,7 +2355,7 @@ impl Work {
         use crate::lp::highs_cutgen::integers::integral_scale;
         const MAX_DYNAMISM: f64 = 1e5;
         const SMALL_MATRIX_VALUE: f64 = 1e-9;
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let mut changed = false;
         let nrows = self.rows.len();
         for row in 0..nrows {
@@ -2578,7 +2583,7 @@ impl Work {
                 }
             }
             if cands.len() > 1 {
-                for clique in table.compute_maximal_cliques(&cands, self.feastol) {
+                for clique in table.compute_maximal_cliques(&cands, self.mip_feastol) {
                     let mut sc = CDouble::from(0.0);
                     let mut nfill = 0usize;
                     for cv in &clique {
@@ -2694,7 +2699,7 @@ impl Work {
         use crate::lp::highs_cutgen::vbound::strengthen;
         type Vb = (usize, VarBound, Option<usize>);
         let n = self.n;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let is_bin =
             |w: &Work, j: usize| w.col_alive[j] && w.is_int[j] && w.l[j] == 0.0 && w.u[j] == 1.0;
         let mut vlbs: Vec<Vec<Vb>> = vec![Vec::new(); n];
@@ -4207,9 +4212,9 @@ impl Work {
                     let implied_pre = self.domcol_fix_on && {
                         let (il, iu) = self.col_range_cached(j);
                         if sj > 0.0 {
-                            self.u[j].is_finite() && iu <= self.u[j] + self.feastol
+                            self.u[j].is_finite() && iu <= self.u[j] + self.mip_feastol
                         } else {
-                            self.l[j].is_finite() && il >= self.l[j] - self.feastol
+                            self.l[j].is_finite() && il >= self.l[j] - self.mip_feastol
                         }
                     };
                     if mixed && !cliques_usable && !implied_pre {
@@ -4284,9 +4289,9 @@ impl Work {
                         let implied = implied_pre && {
                             let (il, iu) = self.col_range(j, None, false);
                             if sj > 0.0 {
-                                iu <= self.u[j] + self.feastol
+                                iu <= self.u[j] + self.mip_feastol
                             } else {
-                                il >= self.l[j] - self.feastol
+                                il >= self.l[j] - self.mip_feastol
                             }
                         };
                         let clique = !implied
@@ -4898,7 +4903,7 @@ impl Work {
     /// pass's own redundancy test. Returns whether a coefficient changed.
     fn strengthen_inequalities(&mut self) -> bool {
         use crate::lp::highs_cutgen::cdouble::CDouble;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let cmax = |a: CDouble, b: CDouble| if a < b { b } else { a };
         let cmin = |a: CDouble, b: CDouble| if b < a { b } else { a };
         let alive_cols = self.col_alive.iter().filter(|&&a| a).count();
@@ -5119,7 +5124,7 @@ impl Work {
             val: f64,
             mult: f64,
         }
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let mut changed = false;
         let alive_count = |w: &Work, j: usize| -> (usize, usize) {
             let mut cnt = 0;
@@ -6020,7 +6025,7 @@ impl Work {
     fn int_rows(&mut self) -> bool {
         use crate::lp::highs_cutgen::integers::integral_scale;
         const SMALL: f64 = 1e-9;
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let mut changed = false;
         let nrows = self.rows.len();
         for r in 0..nrows {
@@ -6612,6 +6617,32 @@ fn presolve_forcing_cols_enabled() -> bool {
             other => panic!("DISCOPT_MILP_PRESOLVE_FORCING_COLS={other:?}: expected 0 or 1"),
         },
     }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_MIP_FEASTOL`: the absolute feasibility tolerance of the
+/// HiGHS-ported rules, default 1e-6, HiGHS's `mip_feasibility_tolerance`, which its MIP
+/// presolve uses as `primal_feastol` (`HPresolve::setInput`): integer bounds rounded
+/// `ceil(lo - t)` / `floor(up + t)` ([`Work::tighten`], `eq_gcd`, scaled rows),
+/// implied-bound and redundancy tests, Fourier-Motzkin, and the probing domain. `=1e-9`
+/// restores the earlier value. #2225: at 1e-9 a bound of `1e-8` from roundoff became
+/// `1`, and presolve called sets infeasible that HiGHS, presolve on or off, at 1e-6 or
+/// 1e-9, finds feasible (7 of 7 captured MIPcc27 IIS probes, `dell` and `kedron`).
+/// The relative reduction tolerance ([`Work::tol`], `feastol * (1 + |v|)`) keeps 1e-9:
+/// at 1e-6 it widened a row with a right-hand side of `2^40` by about 1e6 and returned a
+/// point violating it (`test_sweep_rust_presolve_fbbt_rounding.py`). Read once; garbage
+/// is refused.
+fn presolve_mip_feastol() -> f64 {
+    use std::sync::OnceLock;
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(
+        || match std::env::var("DISCOPT_MILP_PRESOLVE_MIP_FEASTOL") {
+            Err(_) => 1e-6,
+            Ok(v) => match v.trim().parse::<f64>() {
+                Ok(x) if x.is_finite() && x > 0.0 => x,
+                _ => panic!("DISCOPT_MILP_PRESOLVE_MIP_FEASTOL={v:?} is not a positive number"),
+            },
+        },
+    )
 }
 
 /// `DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`: turn inequality rows whose row-dual sign

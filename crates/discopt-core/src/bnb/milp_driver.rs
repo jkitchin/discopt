@@ -1315,6 +1315,24 @@ impl IncProp {
         self.propagate()
     }
 
+    /// Whether the term `a x_j` is open below and above, tested on the BOUNDS against
+    /// the `1e20` sentinel, never on the product: for `|a| < 1` the product of a
+    /// sentinel bound is an ordinary finite number (`0.75 * -1e20 = -7.5e19`), which
+    /// then entered the activity sums and handed out bounds near `1e19` as finite.
+    /// #2225: the RENS sub-MIP took such a box, its presolve widened rows by
+    /// `residual * 7.5e19` (a relaxation of 260 on a row), and an infeasible sub-MIP
+    /// read as feasible, failed postsolve verification and fell back to the original
+    /// (9 s per IIS probe on MIPcc27 dell).
+    fn term_open(a: f64, lo: f64, hi: f64) -> (bool, bool) {
+        let lo_open = !lo.is_finite() || lo <= -INF;
+        let hi_open = !hi.is_finite() || hi >= INF;
+        if a > 0.0 {
+            (lo_open, hi_open)
+        } else {
+            (hi_open, lo_open)
+        }
+    }
+
     fn propagate(&mut self) -> bool {
         while let Some(r) = self.queue.pop() {
             self.queued[r] = false;
@@ -1333,12 +1351,13 @@ impl IncProp {
                 } else {
                     (a * hi, a * lo)
                 };
-                if !cmin.is_finite() || cmin.abs() >= INF {
+                let (cmin_inf, cmax_inf) = Self::term_open(a, lo, hi);
+                if cmin_inf {
                     mn_inf += 1
                 } else {
                     mn += cmin
                 }
-                if !cmax.is_finite() || cmax.abs() >= INF {
+                if cmax_inf {
                     mx_inf += 1
                 } else {
                     mx += cmax
@@ -1358,8 +1377,7 @@ impl IncProp {
                 } else {
                     (a * hi, a * lo)
                 };
-                let cmin_inf = !cmin.is_finite() || cmin.abs() >= INF;
-                let cmax_inf = !cmax.is_finite() || cmax.abs() >= INF;
+                let (cmin_inf, cmax_inf) = Self::term_open(a, lo, hi);
                 // rest = sum over the others: [rest_min, rest_max].
                 let rest_min = if mn_inf - usize::from(cmin_inf) > 0 {
                     f64::NEG_INFINITY
@@ -6137,18 +6155,6 @@ fn env_positive_f64(name: &str, default: f64) -> f64 {
     }
 }
 
-/// `DISCOPT_MILP_PRESOLVE_FEASTOL`: the MILP presolve's feasibility tolerance, default
-/// 1e-6, HiGHS's `HPresolve::primal_feastol` for a MIP (`mip_feasibility_tolerance`,
-/// `HPresolve::setInput`); `=1e-9` restores the earlier value. At 1e-9 presolve rounded
-/// an integer bound `ceil(lo - 1e-9)` up through roundoff and called sets infeasible that
-/// HiGHS, presolve on or off, at 1e-6 or 1e-9, finds feasible (#2225: 7 of 7 captured
-/// MIPcc27 IIS probes, `dell` and `kedron`; the search accepts points at 1e-6, so those
-/// sets were feasible to it).
-fn milp_presolve_feastol() -> f64 {
-    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_positive_f64("DISCOPT_MILP_PRESOLVE_FEASTOL", 1e-6))
-}
-
 /// `DISCOPT_INCPROP_CONT_GAIN`: the least share of a continuous column's range a
 /// [`IncProp`] tightening must take to be applied, default 0.3, HiGHS's
 /// `HighsDomain` continuous acceptance (`adjustedLb/Ub`, `HighsDomain.cpp`; the port's
@@ -6431,7 +6437,7 @@ fn solve_presolved(
     let mut p = {
         presolve_until(
             &rf,
-            milp_presolve_feastol(),
+            1e-9,
             20,
             milp_implied_int_enabled(),
             milp_sparsify_enabled(),
@@ -24154,6 +24160,34 @@ mod p3_incprop_tests {
                 .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
+    }
+
+    /// #2225: a term with a sentinel bound is open even when `|a| < 1` makes the
+    /// product finite. Before the fix `0.75 * -1e20` counted as a finite activity and
+    /// the propagation gave `x` the bound `7.5e19`, which a sub-MIP then read as finite.
+    #[test]
+    fn incprop_sentinel_bound_stays_open_under_a_small_coefficient_2225() {
+        // x + 0.75 z + y = 0, x and z free (sentinels), y in [0, 1].
+        let (m, n) = (1usize, 3usize);
+        let csc = SparseCols::from_dense(&[1.0, 0.75, 1.0], m, n);
+        let (l, u) = (vec![-INF, -INF, 0.0], vec![INF, INF, 1.0]);
+        let mut p = IncProp::new(&csc, m, n, &[0.0], &[false, false, false], &l, &u);
+        assert!(p.set(2, 0.0, 0.5), "the box is not empty");
+        let mut checked = 0;
+        for j in 0..2 {
+            assert!(
+                p.l[j] <= -INF,
+                "col {j}: lower {:e} is a scaled sentinel",
+                p.l[j]
+            );
+            assert!(
+                p.u[j] >= INF,
+                "col {j}: upper {:e} is a scaled sentinel",
+                p.u[j]
+            );
+            checked += 2;
+        }
+        assert_eq!(checked, 4);
     }
 
     #[test]
