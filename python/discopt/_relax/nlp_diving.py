@@ -906,7 +906,7 @@ def nlp_diving_candidates(
     factorable lift whose first ``len(x)`` columns are the source model: each
     candidate's aux columns are recomputed from their defining rows, and one whose
     completion fails is dropped (as for the nonconvex pump). Inside a solve it runs
-    only when the ``nlp_diving`` heuristic is on (default OFF until its §5 panel);
+    only when the ``nlp_diving`` heuristic is on (ON by default since its §5 panel);
     the caller verifies.
 
     It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds,

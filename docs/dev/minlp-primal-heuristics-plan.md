@@ -473,7 +473,7 @@ Open, recorded for follow-up rather than fixed here:
 - **Relaxation build at the deadline.** 15 instances on the 49 set decline because `build_milp_relaxation` is aborted at the pump's deadline. Building the relaxation once per solve and sharing it with the LP pump would remove that cost.
 - **General-integer cycling.** No-good cuts cover binaries only. A pure general-integer model cycles until the perturbation escapes or the iteration cap. The paper's tabu list (rejecting tabu assignments inside the MILP search) would need a MILP-engine callback.
 
-### Item 4: NLP diving (default OFF, panel pending)
+### Item 4: NLP diving (graduated 2026-12-08)
 
 What landed:
 - `python/discopt/_relax/nlp_diving.py` is a derived work of SCIP 10.0.2 `heur_nlpdiving.c` (Apache-2.0, `THIRD_PARTY_NOTICES.md`). It is a port of the dive loop, not of SCIP's data structures:
@@ -489,7 +489,7 @@ What landed:
   - The first standalone panel measured the snap moving an equality with ~1e4 terms by 6.4e-6 (nvs01) and 2.9e-5 (nvs05). `verify_point`, which scales its tolerance, accepted both; SCIP's absolute `checkSol` rejected both: **2 layer-1 disagreements**.
   - Fixed, they are 0. `test_integral_points_pass_scips_absolute_check` is the regression fixture: it fails on the snapped point and passes after the fix.
   - Offering only the re-solved point matters: on nvs05 the snapped point is 3e-9 cheaper, so a best-objective consumer would have taken it.
-- **In the solve,** the native kernel's seed offers the dive's candidates after the nonconvex pump, on the source model with lift completion. The dive gets a `min(3 s, remaining)` role-2 budget, and SCIP's iteration budget and depth rule bound it by counts as well. Like the pump, it does not count toward `_seed_yielded`. The key is `heuristics={"nlp_diving": ...}` / `DISCOPT_HEUR_NLP_DIVING`, default OFF until the panel below.
+- **In the solve,** the native kernel's seed offers the dive's candidates after the LP feasibility pump (the panel below explains why not earlier), on the source model with lift completion. The dive gets a `min(3 s, remaining)` role-2 budget, and SCIP's iteration budget and depth rule bound it by counts as well. Like the pump, it does not count toward `_seed_yielded`. The key is `heuristics={"nlp_diving": ...}` / `DISCOPT_HEUR_NLP_DIVING`, default ON since the panel below; `off` / `=0` opts out.
 
 Measurements (30 s per instance; output in the scratchpad, not the repo; standalone on `031cac0`, with the warm probing LP):
 - **Layer 1 (SCIP `checkSol` oracle):**
@@ -519,4 +519,14 @@ Measurements (30 s per instance; output in the scratchpad, not the repo; standal
     - **chp_shorttermplan2b** ends in a cutoff after 5 NLP solves (310 iterations). SCIP needed 4 calls, at tree nodes.
     - **p_ball_30b_5p_3d_h** ends in a cutoff at depth 144 after one backtrack: column 481 is refuted at both 0 and 1. The earlier fixings, mostly binaries rounded to 0, had already made an assignment row infeasible. Interval FBBT does not see that until the row has one free column left; SCIP's set-partitioning and clique propagation sees it earlier.
     - Both are differences in propagation strength and in where the dive starts (SCIP dives from a tree node, ours from the root). Neither is a defect of the port.
-- **Layer 4 (§5 panel):** PANEL.
+- **Layer 4 (§5 panel).** ON vs OFF inside `Model.solve(time_limit=30)` on 120 instances (the in-repo corpus plus the #2431 set), interleaved per instance, 2 in parallel. autocorr_bern45-34 and autocorr_bern55-28 return no result in either arm.
+  - **First panel, on `031cac0`, with the dive ahead of the LP pump.** Cert-clean: no bound past its optimum, no false optimal, every incumbent verified. No certificate gained or lost.
+    - It showed 4 incumbents lost (crudeoil_lee3_05, crudeoil_pooling_ct2, crudeoil_pooling_ct4, qapw) and 6 worse. Each was rerun alone, 2 runs per arm, interleaved. On crudeoil_lee3_05, crudeoil_pooling_ct4 and qapw, ON and OFF are equal in all 4 runs; on crudeoil_pooling_ct2 one ON run is worse (9000 vs 8878.5), and the dive did not run in it. Those are spread.
+    - **supplychainr1_022020 was a real regression:** 4277282 ON vs 3661847 OFF in 2 of 2 runs alone. The dive ran about 2 s and found nothing. That time came out of the fixed 12 s seed window ahead of the LP feasibility pump, whose budget is half of what is left. The pump then stopped short of the point it finds with OFF.
+    - **The fix (`b1fc8cb`):** the dive runs after the LP pump, which is also where SCIP runs it (after the LP plunge). Run alone, supplychainr1_022020 then gives 3661847 ON, from the LP pump, as OFF does.
+  - **Graduation panel, on `b1fc8cb`.** Cert-clean over 240 runs. Certificates: none gained, none lost.
+    - Incumbents: none gained. One lost, crudeoil_pooling_ct4: OFF found 13149 at 22.8 s, from the nonconvex pump. The dive did not run in the ON arm, so that arm executed OFF's code. In the 4 runs alone above, neither arm found a point there. It is spread.
+    - Objective differences: better on 1 (autocorr_bern45-23) and worse on 1 (autocorr_bern35-26), both from `linear_shift_repair` in both arms. They are spread.
+    - The dive ran on 44 instances and improved the incumbent on 3: nvs04, nvs08 and nvs21. It gave the final incumbent on nvs04 and nvs08.
+    - Wall: 2226.4 s ON vs 2222.6 s OFF; mean +0.03 s per instance, sd 0.79.
+  - **Decision: graduated, default ON, under bar 2(a).** The dive is cert-clean and neutral, and SCIP runs `nlpdiving` by default (`HEUR_FREQ` 10). `heuristics={"nlp_diving": False}` / `DISCOPT_HEUR_NLP_DIVING=0` opts out.
