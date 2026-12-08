@@ -51,7 +51,12 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     FINITE bound it really has; a row with a nonzero coefficient on a column with
     no finite bound has no valid substitution and is declined (``None``). The
     integer columns' bounds must already be integral (``separate_cmir`` rounds
-    them): ``y_j = x_j - l_j`` is integer only when ``l_j`` is (#2262)."""
+    them): ``y_j = x_j - l_j`` is integer only when ``l_j`` is (#2262).
+
+    ``separate_cmir`` runs the Rust translation of this function,
+    ``discopt._rust.cmir_rows_py`` (``crates/discopt-core/src/lp/cmir_row.rs``, #2303),
+    which returns the same bits. This one is the reference it is tested against
+    (``test_2303_cmir_rust_parity.py``): change both together."""
     a = _snap(np.asarray(a, dtype=np.float64))
     nz = np.abs(a) > 0.0
     has_lb = np.isfinite(lb)
@@ -93,7 +98,10 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
         rhs = float(floor(br))
         if np.max(np.abs(gamma)) > _MAX_COEF:
             continue
-        viol = float(gamma @ ystar) - rhs
+        # A pairwise sum, not ``gamma @ ystar``: BLAS ``ddot``'s summation order depends
+        # on the OpenBLAS kernel, and ``discopt._rust.cmir_rows_py`` reproduces numpy's
+        # pairwise sum bit for bit (#2303).
+        viol = float(np.sum(gamma * ystar)) - rhs
         # also require the cut to be (weakly) violated in y>=0 space: bounded width
         if viol > _VIOL and (best is None or viol > best[2]):
             best = (gamma.copy(), rhs, viol)
@@ -177,8 +185,23 @@ def separate_cmir(
 
     found: list[tuple[float, tuple[float, ...], np.ndarray, float]] = []
     seen: set[tuple[int, ...]] = set()
-    for a_row, b_row in rows:
-        res = _cmir_row(a_row, b_row, xstar, lb, ub, is_int)
+    if not rows:
+        return []
+    # #2303: every row in one call to the Rust translation of ``_cmir_row``, which
+    # returns the same bits (``test_2303_cmir_rust_parity.py``). The Python loop over
+    # rows was ~85% of the NLP-BB root-cut stage. The first row on which ``_cmir_row``
+    # would raise raises here too, with the same exception type.
+    from discopt._rust import cmir_rows_py
+
+    results = cmir_rows_py(
+        np.ascontiguousarray(np.array([a_row for a_row, _ in rows], dtype=np.float64)),
+        np.array([b_row for _, b_row in rows], dtype=np.float64),
+        np.ascontiguousarray(xstar),
+        np.ascontiguousarray(lb),
+        np.ascontiguousarray(ub),
+        np.ascontiguousarray(is_int),
+    )
+    for res in results:
         if res is None:
             continue
         cx, crhs, viol = res
