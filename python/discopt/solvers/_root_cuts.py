@@ -73,6 +73,24 @@ ROUNDS = 200
 # between, so 2 is well clear of both. 2 rather than 1 because a round's cuts can
 # need the NEXT re-convergence to pay off.
 STALL_ROUNDS = 2
+# Tail-off exit (#2303, ``DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``, default ON; see
+# :func:`root_cuts_tailoff_enabled` for the panel). The stall exit above fires only after
+# STALL_ROUNDS rounds that each gain nothing; a loop in which EVERY round gains a
+# little never trips it and runs on until it finds no cut, the budget or ROUNDS.
+# The tail-off exit stops once the last TAILOFF_WINDOW rounds together closed less
+# than TAILOFF_FRAC of the bound movement since the OA-only baseline ``b0``.
+# 20 / 2%. First chosen as 10 / 2% on the stage's bound traces (#2303 GDP, flay02m,
+# syn05m, tls2, rsyn0805m, rsyn0810m, syn20m, syn40m); a 5-round window stopped the GDP
+# at 85% of its bound movement, and 0.5% left the GDP at 91 of 102 rounds. A held-out
+# panel at 10 (44 instance-configurations none of which were used to choose it, 856 checks,
+# 0 violations) fired the exit on 10 rows and harmed 2: sssd15-04 stopped at round 40 with
+# 98.7% of its bound movement closed and needed ~3100 nodes instead of ~1300 (it lost
+# certification at 60 s), and syn30m, stopped with 100% closed, still needed 927 nodes
+# instead of 641-691. The late rounds add cuts that help the tree without moving the root
+# bound, so the window, not the fraction, is the knob: at 20 both match the exit off
+# and syn05m02m keeps most of its gain (14.2 s -> 9.6 s).
+TAILOFF_WINDOW = 20
+TAILOFF_FRAC = 0.02
 # The round budget under ``deterministic`` (passed as ``max_rounds`` by NLP-BB). The
 # stage's working terminator is its wall budget, and that budget is role-2: it goes
 # inert under ``deterministic`` (#1371), leaving ``ROUNDS`` -- a runaway backstop --
@@ -238,7 +256,8 @@ class RootCutResult:
     bound_trace: list = field(default_factory=list)
     #: Rounds whose bound gain cleared the quality gate's own per-unit tolerance.
     improving_rounds: int = 0
-    #: Why the loop stopped: "budget" | "rounds" | "no_lp" | "no_cuts" | "stall".
+    #: Why the loop stopped: "budget" | "rounds" | "no_lp" | "no_cuts" | "stall" |
+    #: "tailoff" (``DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``, #2303).
     stop_reason: str = ""
 
 
@@ -540,6 +559,45 @@ def root_gmi_lp_basis_enabled() -> bool:
         "off",
         "no",
     )
+
+
+def root_cuts_tailoff_enabled() -> bool:
+    """``DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``: stop the root-cut loop on relative tail-off (#2303).
+
+    The loop also stops (``stop_reason == "tailoff"``) once the last ``TAILOFF_WINDOW``
+    rounds together moved the root LP bound by less than ``TAILOFF_FRAC`` of its
+    movement since the OA-only baseline. The stall exit (``STALL_ROUNDS``) never fires
+    while each round gains a little, which is how #2303's GDP ran 102 rounds on the Rust
+    root LP under OpenBLAS's SkylakeX kernel (162 in the issue's report) against 53 on
+    HiGHS, the count set by BLAS round-off at a dual-degenerate root LP (#2307).
+
+    **Default ON since the 2026-12-07 §5 panel** (CLAUDE.md §5 regime 2: stopping
+    earlier applies fewer cuts, so the root bound can be looser, never invalid). The
+    window was first 10; a held-out panel showed that too early (see ``TAILOFF_WINDOW``)
+    and it is 20. Panel at 20, flag OFF vs ON, 2 interleaved reps, 60 s,
+    ``root_cuts_engine_panel.py run --arm-var DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``, over the
+    48 instance-configurations (in-repo corpus, syn/rsyn/sssd from minlplib.org) whose
+    stage reaches 20 rounds; 38 of them played no part in choosing 20:
+
+    * *cert-clean*: 944 bound/feasibility checks, 0 violations, 0 errors.
+    * *not harmful*: on the 11 rows where the exit fired, certified runs 16 = 16 and wall
+      672 -> 608 s (sssd08-04, syn10m and syn15m, out of sample, all faster). Over all 48
+      rows certified runs 36 -> 32, all four on ``sssd20-04`` and ``syn15m02m``, where the
+      exit never fires: both run 55-60 s against the 60 s limit, and an A/B against a
+      window that cannot fire shows the same spread. Wall 4356 -> 4332 s. Looser bounds
+      at the time limit on rows where it fired (``rsyn0805m``, ``rsyn0810m``, ``syn40m``)
+      sit beside tighter ones on the same rows across reps, consistent with tree-path
+      spread.
+    * #2303's GDP: 98 rounds (stop ``tailoff``) instead of 102 on the Rust root LP, 99.0%
+      of the bound movement kept; 41 instead of 53 on ``DISCOPT_NLPBB_ROOT_CUTS_ENGINE=
+      highs``. 7 nodes and the same optimum in all four. Beyond the GDP the exit is
+      unmeasured on the HiGHS engine.
+
+    ``0``/``false``/``off``/``no`` opts out and takes the loop without the exit. Empty
+    is deliberately NOT an off-value (#993), as for ``nlpbb_root_cuts_enabled``.
+    """
+    val = os.environ.get("DISCOPT_NLPBB_ROOT_CUTS_TAILOFF", "").strip().lower()
+    return val not in ("0", "false", "off", "no")
 
 
 class _RustRootBasis:
@@ -1133,6 +1191,7 @@ def generate_root_cuts(
     # Flag ON: the round loop is bounded by what is LEFT of the stage budget.
     # Flag OFF: it restarts the clock here, exactly as it always did.
     t0 = t_stage if _deadline_enabled() else _time.perf_counter()
+    tailoff = root_cuts_tailoff_enabled()
 
     for _rnd in range(max_rounds):
         if _time.perf_counter() - t0 > time_budget_s:
@@ -1228,6 +1287,15 @@ def generate_root_cuts(
         if stalled >= STALL_ROUNDS:
             stop_reason = "stall"
             break
+        # Tail-off exit (#2303). ``trace[0]`` is ``b0``, the OA-only baseline. The
+        # window compares bounds TAILOFF_WINDOW rounds apart, so one flat round
+        # between two productive ones does not end the loop.
+        if tailoff and len(trace) > TAILOFF_WINDOW:
+            recent = abs(trace[-1] - trace[-1 - TAILOFF_WINDOW])
+            total = abs(trace[-1] - trace[0])
+            if recent < TAILOFF_FRAC * total:
+                stop_reason = "tailoff"
+                break
 
     # Quality gate: keep the stage's output only when the cutting loop actually
     # MOVED the root LP bound past the OA-only baseline. On instances where the
