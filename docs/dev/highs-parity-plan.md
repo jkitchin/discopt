@@ -2283,6 +2283,23 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   ahead of HiGHS, and 40 < 41). The `misc05inf` gap is the exact-certificate cost on LPs
   with free columns, recorded above; it belongs to the MILP parity roadmap (D2), not to
   #2225.
+- *Section-5 panel for the six default-on flags of `7a18e73` (2026-12-08, at `bc6da87`),
+  as one bundle, all `=0` vs all `=1`:* `DISCOPT_MILP_SYM_ROOT_SYMMETRIZE`,
+  `DISCOPT_HEUR_SKIP_DRIVE_OUT`, `DISCOPT_MILP_COMPLETION_WARM`,
+  `DISCOPT_MILP_FIX_COMPLETE_DIRECT`, `DISCOPT_FARKAS_FLOAT_CERT`,
+  `DISCOPT_FARKAS_BASIS_SOLVE`. MIPLIB-38 on the Rust engine, 30 s, interleaved: 33/33
+  certified in both arms, nodes (52,379) and optima identical on all 33, wall 240.5 vs
+  240.0 s; fired `FixCompleteDirect` 36, `FixCompleteWarm` 12, `FarkasRowFormRefused` 4,
+  `FarkasBasisTried` 1. In-repo corpus (74 `.nl`, 20 s, 2 jobs): 0 incorrect, no bound
+  past the oracle, 134 incumbent checks; fired `FarkasRowFormRefused` 2,000,
+  `FarkasBasisTried` 260, `FixCompleteDirect` 5. Certified 60 -> 59: `tspn10` hit the
+  20 s limit ON under load 4.3. Re-run alone at 60 s, 4 interleaved repetitions: 4/4
+  certified in both arms, wall 25.3 +- 2.1 (OFF) vs 25.6 +- 0.8 s (ON), nodes 521-563
+  vs 531-581 (the instance is not node-deterministic run to run), so the loss is the
+  time limit, not the bundle. The root symmetrization and the skipped drive-out fire on
+  neither panel (they act on IIS probes); `test_2225_iis_rust_probes.py` asserts each
+  fires on its captured probe and what it changes, and passes with
+  `DISCOPT_FARKAS_FLOAT_CERT=check` (13 passed). Graduated: cert-clean and not harmful.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
