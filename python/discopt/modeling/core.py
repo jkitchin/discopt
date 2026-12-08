@@ -6305,18 +6305,48 @@ def _expression_degree(root) -> float:
     return memo[id(root)]
 
 
-def _is_fast_linear_quadratic_family(model) -> bool:
-    """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
-    (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
-    snapshot on those paths so their cold start stays JAX-free."""
+def _model_degree_profile(model) -> tuple[float | None, bool]:
+    """``(objective degree, fast-family answer)`` of ``model``, walked once per structure.
+
+    The objective degree is that of ``model._objective.expression`` (``None`` with no
+    objective); the family answer is :func:`_is_fast_linear_quadratic_family`'s. Both
+    are degree walks over the whole objective, and ``Model.solve`` asked for them
+    before the route and again in the post-solve incumbent repair
+    (``AffineEvaluator.try_build``), after the time limit: measured 6.9 s of
+    re-walking on ``pb302055``'s ~1.5M-node objective (#2479).
+
+    Memoised under :func:`~discopt._evaluator_cache.evaluator_fingerprint`, which
+    pins the objective, its expression, every row and every row body, so a replaced
+    objective or row (or a body replaced in place, #2099) is a miss. The degree reads
+    only the expression structure and ``Constant`` exponents; nothing the fingerprint
+    leaves out (variable bounds, ``Parameter.value``) can change it.
+    """
+    from discopt._evaluator_cache import cached_by_fingerprint
+
+    profile: tuple[float | None, bool] = cached_by_fingerprint(
+        model, "_degree_profile_cache", _walk_degree_profile
+    )
+    return profile
+
+
+def _walk_degree_profile(model) -> tuple[float | None, bool]:
     obj = model._objective.expression if model._objective is not None else None
-    if obj is not None and _expression_degree(obj) > 2:
-        return False
+    obj_degree = None if obj is None else _expression_degree(obj)
+    if obj_degree is not None and obj_degree > 2:
+        return obj_degree, False
     for c in model._constraints:
         body = getattr(c, "body", None)
         if body is not None and _expression_degree(body) > 1:
-            return False
-    return True
+            return obj_degree, False
+    return obj_degree, True
+
+
+def _is_fast_linear_quadratic_family(model) -> bool:
+    """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
+    (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
+    snapshot on those paths so their cold start stays JAX-free. Memoised per model
+    structure (:func:`_model_degree_profile`, #2479)."""
+    return _model_degree_profile(model)[1]
 
 
 # Solve caches that ``Model.__init__`` itself declares. ``Model.__deepcopy__`` resets
