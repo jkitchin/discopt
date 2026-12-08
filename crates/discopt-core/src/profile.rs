@@ -515,6 +515,29 @@ counters!(
     FarkasExactSkipped,
     // #2225: exact checks skipped by the consecutive-refusal work limit.
     FarkasExactBackoff,
+    FarkasExactFloatCertified,
+    FixCompleteDirect,
+    FixCompleteWarm,
+    HeurDriveOutSkipped,
+    HeurDualUncertifiedKept,
+    FloatCertNoFloats,
+    FloatCertOpenUndecided,
+    FloatCertOpenSide,
+    FloatCertMargin,
+    FarkasRowFormCertified,
+    FarkasRowFormRefused,
+    FarkasRowFormUndecided,
+    FarkasExactSeedCols,
+    // #2225: why a `certify_one` attempt failed (seeded or not).
+    FarkasFailSeedSolve,
+    FarkasFailRoundSolve,
+    FarkasFailTooMany,
+    FarkasFailRoundsOut,
+    FarkasFailFinal,
+    FarkasRescueNeg,
+    FarkasBasisTried,
+    FarkasBasisCertified,
+    FarkasBasisSolveFail,
     FarkasExactFloatRefuted,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
@@ -1157,6 +1180,9 @@ counters!(
     MilpSymOrbBrokenCols,
     // Bound changes of orbital fixing on the global domain at the search's root.
     MilpSymOrbGlobalFixings,
+    MilpSymOrbRootSymmetrized,
+    MilpSymDeepSteps,
+    MilpSymDeepFound,
     // Strong-branching children that got symmetry reductions
     // (`DISCOPT_HIGHS_SYM_SB_CHILDREN`).
     MilpSymSbChildren,

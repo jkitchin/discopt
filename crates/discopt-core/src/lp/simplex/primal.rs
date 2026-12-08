@@ -1683,6 +1683,24 @@ fn drive_out_monotone_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_HEUR_SKIP_DRIVE_OUT` (read once; default ON, `=0` opts out, garbage
+/// refused): inside `ExactFarkasNotNeeded`, an uncertified infeasible verdict returns
+/// `Numerical` as is: in phase 1 without the C-39 drive-out (see its call), in the dual
+/// simplex without the cold primal re-solve. Only heuristic LPs enter that scope, so it
+/// changes which points a heuristic finds, never a bound.
+pub(super) fn heur_skip_drive_out_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_HEUR_SKIP_DRIVE_OUT") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
+            other => panic!("DISCOPT_HEUR_SKIP_DRIVE_OUT={other:?} is not 1 or 0"),
+        },
+    })
+}
+
 /// Relative threshold below which a Farkas-ray entry counts as rounding noise
 /// (#1355): `|y_i| ≤ τ·‖y‖∞`. The captured OA master certified all 10 of its
 /// cleanups at every τ in `{1e-12, 1e-10, 1e-8}` (5–9 entries zeroed each time),
@@ -2508,6 +2526,17 @@ impl<'a> Simplex<'a> {
             // phase-1 by expelling every removable artificial with
             // feasibility-preserving ratio-test pivots; only after that is a residual
             // a genuine (redundant-row) infeasibility.
+            //
+            // #2225: a caller inside `ExactFarkasNotNeeded` (a primal heuristic's
+            // completion LP) reads every non-`Optimal` status as "no point" and proves
+            // nothing with it, so a numerical false-infeasible costs it at most a missed
+            // point. The drive-out was 417,685 of 422,066 phase-1 pivots on a MIPcc27
+            // vertex-cover IIS probe (5 s of linesearch rounding). HiGHS, whose
+            // heuristics take its simplex's infeasible verdict as is, has no such pass.
+            if super::farkas_exact::exact_farkas_not_needed() && heur_skip_drive_out_enabled() {
+                crate::profile::incr(crate::profile::Ctr::HeurDriveOutSkipped);
+                return self.assemble(LpStatus::Numerical, &art_sign);
+            }
             if self.drive_out_basic_artificials(&art_sign).is_err() {
                 return self.failed();
             }

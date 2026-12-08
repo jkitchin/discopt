@@ -2925,6 +2925,10 @@ struct SubMipBase {
     u: Vec<f64>,
     b: Vec<f64>,
     is_int_full: Vec<bool>,
+    /// The first root LP's optimal basis on this matrix and its pivot count (HiGHS's
+    /// `firstrootbasis` / `firstrootlpiters`), set once when that LP is solved; the
+    /// warm start and iteration cap of [`fix_and_complete`]'s completion LP.
+    first_root: std::cell::OnceCell<(Basis, usize)>,
 }
 
 /// Which neighbourhood a sub-MIP serves.
@@ -4130,6 +4134,31 @@ fn try_feasibility_pump(
     Some((x, obj + obj_const))
 }
 
+/// `DISCOPT_MILP_FIX_COMPLETE_DIRECT`: [`fix_and_complete`] checks a point whose every
+/// structural column is an integer it fixed directly, as HiGHS's `tryRoundedPoint`
+/// does, instead of solving a completion LP over the slacks. Default ON (a faithful
+/// port; heuristic only, so it changes which point is tried first, never a bound);
+/// `=0` restores the LP. Read once, refusing garbage.
+fn fix_complete_direct_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_FIX_COMPLETE_DIRECT") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_FIX_COMPLETE_DIRECT", &v),
+    })
+}
+
+/// `DISCOPT_MILP_COMPLETION_WARM`: [`fix_and_complete`]'s completion LP starts from the
+/// first root basis with HiGHS's iteration cap when fewer than a fifth of the columns
+/// are integer (HiGHS `tryRoundedPoint`). Default ON (faithful port; heuristic only, so
+/// it changes which points are found, never a bound); `=0` restores the cold solve.
+fn completion_warm_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_COMPLETION_WARM") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_COMPLETION_WARM", &v),
+    })
+}
+
 /// Why [`fix_and_complete`] produced no point.
 enum FixFail {
     /// Propagating the fixings proved the box empty.
@@ -4208,6 +4237,32 @@ fn fix_and_complete(
             }
         }
     }
+    // HiGHS `tryRoundedPoint` (1.16.1, `if (numintcols != mipsolver.numCol())`): when
+    // every structural column is integer, the fixings are the whole point and there is
+    // nothing to complete, so it goes straight to `trySolution`. The LP over the slacks
+    // alone has that point as its only candidate; when the rows reject it, the LP is
+    // infeasible and its uncertified verdict took the cold primal route (#2225: a
+    // vertex-cover IIS probe spent most of its 5 s there). Same point, same check.
+    if ints.len() == ns && (0..ns).all(|j| sl[j] == su[j]) && fix_complete_direct_enabled() {
+        {
+            crate::profile::incr(crate::profile::Ctr::FixCompleteDirect);
+            return match validate_seed_incumbent(
+                &sl[..ns],
+                ns,
+                is_int,
+                &base.csc,
+                &base.b,
+                &base.c,
+                &base.l,
+                &base.u,
+                base.m,
+                base.n,
+            ) {
+                Some((x, obj)) => Ok((x, obj + obj_const)),
+                None => Err(FixFail::Rejected),
+            };
+        }
+    }
     let mut simplex = opts.simplex.clone();
     if let Some(d) = deadline {
         let left = d.saturating_duration_since(std::time::Instant::now());
@@ -4216,9 +4271,34 @@ fn fix_and_complete(
         }
         simplex.deadline = Some(std::time::Instant::now() + left.mul_f64(0.25));
     }
-    let sol = solve_lp_root_csc(
-        &base.csc, base.m, base.n, &base.c, &sl, &su, &base.b, &simplex,
-    );
+    // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
+    // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
+    // integer, starts from the first root LP's basis (with more, HiGHS presolves the
+    // LP instead; discopt keeps its cold solve there). #2225: on a MIPcc27 vertex-cover
+    // IIS probe (10 of 190 columns integer) the feasibility pump's linesearch solved
+    // 972 completion LPs cold, about 630 phase-1 pivots each, 616k pivots in all.
+    let warm = base
+        .first_root
+        .get()
+        .filter(|_| completion_warm_enabled() && 5 * ints.len() < ns);
+    let sol = match warm {
+        Some((basis, root_iters)) => {
+            crate::profile::incr(crate::profile::Ctr::FixCompleteWarm);
+            simplex.max_iter = simplex.max_iter.min(10_000usize.max(2 * root_iters));
+            let lp = LpView {
+                a: &[],
+                m: base.m,
+                n: base.n,
+                c: &base.c,
+                l: &sl,
+                u: &su,
+            };
+            solve_lp_warm_scaled_csc(&lp, &base.b, basis, &simplex, &base.csc)
+        }
+        None => solve_lp_root_csc(
+            &base.csc, base.m, base.n, &base.c, &sl, &su, &base.b, &simplex,
+        ),
+    };
     if sol.status != LpStatus::Optimal || sol.x.len() < ns {
         return Err(FixFail::LpFailed);
     }
@@ -8339,6 +8419,7 @@ fn solve_milp_node_search(
         u: u_w.clone(),
         b: b_w.clone(),
         is_int_full: is_int_full.clone(),
+        first_root: Default::default(),
     });
     // D2 W2 (`DISCOPT_MILP_RAND_ROUND`): rounding locks over the base problem.
     let rr_locks: Option<(Vec<u32>, Vec<u32>)> = sub_mip_base
@@ -8575,6 +8656,7 @@ fn solve_milp_node_search(
                     u: u_w.clone(),
                     b: b_w.clone(),
                     is_int_full: is_int_full.clone(),
+                    first_root: Default::default(),
                 };
                 let (up, dn) = rounding_locks(base, ns);
                 let mut order: Vec<usize> = (0..ns).filter(|&j| heur_is_int[j]).collect();
@@ -8961,6 +9043,14 @@ fn solve_milp_node_search(
                 // `CENTRAL_ROUNDING_AFTER_ROUNDS` rounds (or at the end of the root).
                 if root_pass == 0 && round == 0 {
                     first_root_x = Some(root.x.clone());
+                    if let Some(base) = sub_mip_base.as_ref() {
+                        if root.status == LpStatus::Optimal
+                            && root.basis.col_status.len() == base.n
+                            && root.basis.basic_vars.len() == base.m
+                        {
+                            let _ = base.first_root.set((root.basis.clone(), root.iters));
+                        }
+                    }
                 }
                 if central_pending && round + 1 >= CENTRAL_ROUNDING_AFTER_ROUNDS {
                     central_pending = false;
@@ -9824,6 +9914,7 @@ fn solve_milp_node_search(
         u: u_w.clone(),
         b: b_w.clone(),
         is_int_full: is_int_full.clone(),
+        first_root: Default::default(),
     });
     // The tree's first RENS is skipped when the root already ran it (§12.27).
     let mut rens_root_done = root_rens_ran;
@@ -16953,6 +17044,7 @@ mod tests {
             u: vec![10.0, 10.0, INF, INF, 0.0],
             b: vec![4.0, 1.0, 2.0],
             is_int_full: vec![true, true, false, false, false],
+            first_root: Default::default(),
         };
         let (up, down) = rounding_locks(&base, 2);
         assert_eq!(up, vec![1, 2], "x0 up-locked by r0; x1 by r0 and r2");
@@ -17026,6 +17118,7 @@ mod tests {
                 u: u.clone(),
                 b: b.clone(),
                 is_int_full,
+                first_root: Default::default(),
             };
             // Enumerated optimum over the structurals (slack = b - A x >= 0).
             let mut best: Option<f64> = None;

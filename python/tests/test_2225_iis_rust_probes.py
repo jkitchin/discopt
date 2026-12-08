@@ -192,3 +192,86 @@ def test_undecided_presolve_on_probe_is_decided_presolve_off_2225():
     assert eng._solve("off") == bk.INFEASIBLE
     assert eng._probe_plain(cons, bounds, ints) == (True, None)
     assert eng.n_off_retries == 1
+
+
+# --- #2225 round 3: hole10, misc05inf, vertex cover ------------------------------------
+#
+# Each probe is solved in a subprocess with ``DISCOPT_PROFILE=1`` (the counters are
+# armed at import) and the switches under test set in its environment. The counters
+# are the observable: each test shows the mechanism firing on the default and not on
+# its opt-out, under a node cap so the run is short and deterministic.
+
+_PROBE = r"""
+import json, sys, time, numpy as np, scipy.sparse as sp
+from discopt import _rust
+from discopt._iis_backend import make_backend
+z = np.load(sys.argv[1])
+A = sp.csc_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
+b = make_backend("rust", A, z["row_lo"], z["row_hi"], z["col_lb"], z["col_ub"], z["is_int"])
+b.configure(z["row_lo"], z["row_hi"], z["col_lb"], z["col_ub"], z["is_int"])
+st = b.run(sys.argv[2], time.perf_counter() + 120, max_nodes=int(sys.argv[3]))
+print(json.dumps({"status": st, "nodes": b.last_nodes(), "ctr": _rust.profile_counters_py()}))
+"""
+
+
+def _probe(name: str, mode: str, max_nodes: int, **env_set: str) -> dict:
+    env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_PROFILE_QUIET="1")
+    for k in list(env):
+        if k in (
+            "DISCOPT_MILP_SYM_ROOT_SYMMETRIZE",
+            "DISCOPT_FARKAS_FLOAT_CERT",
+            "DISCOPT_MILP_COMPLETION_WARM",
+            "DISCOPT_HEUR_SKIP_DRIVE_OUT",
+        ):
+            env.pop(k)
+    env.update(env_set)
+    out = subprocess.run(
+        [sys.executable, "-c", _PROBE, str(DATA / name), mode, str(max_nodes)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=True,
+    )
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_roundoff_no_longer_breaks_the_orbits_of_a_presolve_off_probe_2225():
+    """hole10, presolve off: propagation left an orbit's bounds a few ulps apart, every
+    generator was dropped as symmetry-broken and orbital fixing never fired (the probe
+    ran 59k nodes undecided at 60 s). The root box is now made exactly symmetric."""
+    on = _probe("hole10_off_probe.npz", "off", 300)
+    off = _probe("hole10_off_probe.npz", "off", 300, DISCOPT_MILP_SYM_ROOT_SYMMETRIZE="0")
+    assert on["ctr"]["MilpSymOrbRootSymmetrized"] > 0
+    assert on["ctr"]["MilpSymOrbBrokenCols"] == 0
+    assert on["ctr"]["MilpSymOrbFixings"] > 0
+    assert off["ctr"]["MilpSymOrbBrokenCols"] > 0
+    assert off["ctr"]["MilpSymOrbFixings"] == 0
+
+
+def test_row_form_exact_farkas_agrees_with_the_column_form_2225():
+    """misc05inf: the exact final Farkas inequality by rows, checked against the column
+    form on every call (``check`` panics on a disagreement), with the same search."""
+    chk = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FLOAT_CERT="check"
+    )
+    col = _probe("misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FLOAT_CERT="0")
+    assert chk["ctr"]["FarkasRowFormCertified"] > 0
+    assert chk["ctr"]["FarkasRowFormRefused"] > 0
+    assert col["ctr"]["FarkasRowFormCertified"] == 0
+    # Bound-neutral: the same verdict, nodes and exact rescues either way.
+    assert (chk["status"], chk["nodes"]) == (col["status"], col["nodes"])
+    assert chk["ctr"]["FarkasExactRescue"] == col["ctr"]["FarkasExactRescue"]
+
+
+def test_heuristic_completion_lps_are_warm_and_take_the_dual_verdict_2225():
+    """vertex cover: the feasibility pump's linesearch solved every completion LP cold and
+    re-solved each uncertified infeasible one with the cold primal (430,566 phase-1
+    pivots, 14 s, measured with ``DISCOPT_MILP_COMPLETION_WARM=0
+    DISCOPT_HEUR_SKIP_DRIVE_OUT=0``). HiGHS starts them from the first root basis and
+    takes its dual simplex's verdict: 4,769 pivots, 2.3 s, same 136 nodes."""
+    on = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000)
+    assert on["ctr"]["FixCompleteWarm"] > 0
+    assert on["ctr"]["HeurDualUncertifiedKept"] > 0
+    assert on["ctr"]["Phase1Pivots"] < 50_000
+    assert on["status"] == "infeasible"
