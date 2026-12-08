@@ -6060,6 +6060,7 @@ def _lp_nlp_bb_exit_status(
     gap_tolerance: float,
     hook_stopped_before_wall: bool,
     infeasibility_proven: bool,
+    wall_reached: bool,
 ) -> tuple[str, Optional[str]]:
     """The status and termination reason :func:`solve_lp_nlp_bb` exits with.
 
@@ -6092,6 +6093,12 @@ def _lp_nlp_bb_exit_status(
     21.555), which a false convexity certificate sent here: the OA cuts of the
     concave ``-x2**2`` emptied the master and the run reported ``infeasible``
     while also returning an incumbent of 54.53.
+
+    ``wall_reached`` (#2470): the in-house master reports every unfinished stop as
+    ``ITERATION_LIMIT`` (its node-limit status), including the clock, and this
+    driver sets no node limit. A master that ran to the wall with no incumbent was
+    therefore reported ``iteration_limit`` (``tls4``, ``fo9`` with the route given
+    the whole budget). With the wall reached the status is ``time_limit``.
     """
     from discopt.solvers import SolveStatus
 
@@ -6119,7 +6126,10 @@ def _lp_nlp_bb_exit_status(
     elif master_status == SolveStatus.TIME_LIMIT:
         status = "time_limit" if not has_incumbent else "feasible"
     elif master_status == SolveStatus.ITERATION_LIMIT:
-        status = "iteration_limit" if not has_incumbent else "feasible"
+        if has_incumbent:
+            status = "feasible"
+        else:
+            status = "time_limit" if wall_reached else "iteration_limit"
     elif master_status == SolveStatus.OPTIMAL and has_incumbent:
         # A finished master certifies only through a bound that is a proof: a
         # heuristic no-good cut (#2432) leaves the bound reported but unproven.
@@ -8624,6 +8634,15 @@ def solve_lp_nlp_bb(
     #: former: by then the separator has fallen silent, so no restart remains to
     #: carry a check-in and there is nothing left to cut short.
     converged_observed = [False]
+    #: #2470: the best internal-sense dual bound any check-in has carried, which is
+    #: what the caller's hook is shown. A check-in reports the bound of the tree it
+    #: is in, and a restarted tree (a lazy-row restart, or the #2432 master-point
+    #: restart) starts again from its own root: on ``fo9`` the hook saw 6.67 at
+    #: 5.2 s and then 2.62, the root bound, at 17.7 s. Every tree is a relaxation of
+    #: the same MINLP, so the earlier bound still holds; showing the drop made a
+    #: progress guard read a restart as the bound moving. Only the hook's context
+    #: uses it: the convergence test below keeps reading the check-in's own bound.
+    best_hook_lb: list[Optional[float]] = [None]
 
     def _master_bound_internal(raw) -> Optional[float]:
         """The master's dual bound in the internal minimization sense, or None."""
@@ -8680,6 +8699,11 @@ def solve_lp_nlp_bb(
                 return True
         if is_final or hook is None:
             return False
+        if lb is not None and (best_hook_lb[0] is None or lb > best_hook_lb[0]):
+            best_hook_lb[0] = lb
+        # ``_master_bound_internal`` withdraws every bound once a heuristic no-good
+        # cut exists (#2432), so a withdrawn ``lb`` withdraws the best one too.
+        lb = None if lb is None else best_hook_lb[0]
         context: dict[str, object] = {
             "event": "termination",
             "elapsed": float(time.perf_counter() - t_start),
@@ -8693,6 +8717,11 @@ def solve_lp_nlp_bb(
             "n_constraints": int(n_cons),
             "restarts": int(cast(int, snapshot.get("restarts", 0) or 0)),
             "lazy_cuts": int(cast(int, snapshot.get("lazy_cuts", 0) or 0)),
+            # #2470: the master that is running, after the #2237 SOC move to HiGHS.
+            # A budget decision differs by master: the HiGHS one needs time after
+            # the tree for its #1634 presolve-free cross-check, the in-house one
+            # does not.
+            "milp_backend": str(lazy_backend),
         }
         hook_calls[0] += 1
         try:
@@ -8997,6 +9026,7 @@ def solve_lp_nlp_bb(
             hook is not None and (time.perf_counter() - t_start) < float(time_limit)
         ),
         infeasibility_proven=(master_feasible_set_valid and heuristic_nogood_cuts[0] == 0),
+        wall_reached=wall_time >= float(time_limit),
     )
     if early_exit_unconfirmed:
         # The master was stopped by the early exit, not by the clock or a hook;

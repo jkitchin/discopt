@@ -13214,6 +13214,27 @@ def _convex_route_bound_stall_enabled() -> bool:
 _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION = 0.2
 
 
+def _convex_route_simplex_hold_mode() -> Optional[str]:
+    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): does an ``lp_nlp_bb`` route on the
+    in-house master keep the budget the #1066 guard would hand to the fallback?
+
+    ``"0"`` (off): the guard's rules as before. ``"all"``: the guard never hands an
+    ``lp_nlp_bb`` route on the in-house master to the fallback. ``"stall"``: it hands
+    over only on the #2013 bound-stall verdict, skipping the no-trend and reserve
+    rules. A route on the HiGHS master is never affected. Read per call.
+    """
+    raw = os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "0").strip().lower()
+    if raw in ("0", "", "off", "false", "no"):
+        return None
+    if raw in ("1", "all", "on", "true", "yes"):
+        return "all"
+    if raw == "stall":
+        return "stall"
+    raise ValueError(
+        f"DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD={raw!r}: expected 0, all (or 1) or stall"
+    )
+
+
 def _convex_route_fallback_reserve_enabled() -> bool:
     """Does the #1066 trend policy keep a reserve for the fallback (#2013)?
 
@@ -13318,8 +13339,14 @@ class _RouteProgressGuard:
         window_fraction: Optional[float] = None,
         decision_point_eligible: bool = True,
         single_tree_trend: bool = False,
+        single_tree: bool = False,
     ) -> None:
         self.time_limit = float(time_limit)
+        #: #2470: the route is ``lp_nlp_bb``, whose hook context names its master.
+        self.single_tree = bool(single_tree)
+        #: The master the single tree reported at its last check-in.
+        self.master: Optional[str] = None
+        self.simplex_hold = _convex_route_simplex_hold_mode() if self.single_tree else None
         limit = self.time_limit
         #: #1143: reaching the checkpoint *is* the verdict when this is on.
         #:
@@ -13381,6 +13408,9 @@ class _RouteProgressGuard:
         self.fired_at: Optional[float] = None
         self.reason: Optional[str] = None
         self.call_count = 0
+        #: Check-ins that carried a finite dual bound, with or without an incumbent
+        #: (``history`` needs both). Tells "no bound" apart from "no incumbent".
+        self.dual_observations = 0
 
     def __call__(self, context: Mapping[str, Any]) -> bool:
         # Deliberately unguarded: this hook reads a context this package builds,
@@ -13389,6 +13419,10 @@ class _RouteProgressGuard:
         self.call_count += 1
         elapsed = float(context["elapsed"])
         gap = context["relative_gap"]
+        if context["current_dual_bound"] is not None:
+            self.dual_observations += 1
+        if self.single_tree:
+            self.master = str(context["milp_backend"])
         if (
             gap is not None
             and context["current_dual_bound"] is not None
@@ -13432,7 +13466,21 @@ class _RouteProgressGuard:
                 f"not certified by the {self.checkpoint:.2f}s decision point "
                 f"of a {self.time_limit:.1f}s budget (#1143)"
             )
+        hold = self.simplex_hold if self.master == "simplex" else None
+        if hold == "all":
+            return False, None
         if len(self.history) < 2:
+            if hold == "stall":
+                return False, None
+            if self.dual_observations > len(self.history):
+                # #2470: the bound was there; the incumbent was not. Saying "no
+                # finite dual bound" here sent the diagnosis after the master's
+                # bound on fo9/tls4/pedigree, which reported one at every check-in.
+                return True, (
+                    f"no incumbent by {now:.1f}s ({self.dual_observations} finite "
+                    f"dual bound(s), {len(self.history)} gap observation(s)) -- no "
+                    f"trend to judge"
+                )
             return True, (
                 f"only {len(self.history)} finite dual-bound observation(s) by "
                 f"{now:.1f}s -- no trend to judge"
@@ -13441,7 +13489,11 @@ class _RouteProgressGuard:
         if latest_gap <= 0.0:
             # Converged; the loop's own termination test owns this.
             return False, None
-        if self.fallback_reserve is not None and self.time_limit - now <= self.fallback_reserve:
+        if (
+            hold is None
+            and self.fallback_reserve is not None
+            and self.time_limit - now <= self.fallback_reserve
+        ):
             return True, (
                 f"{self.time_limit - now:.1f}s left of {self.time_limit:.1f}s -- the "
                 f"fallback's {self.fallback_reserve:.1f}s reserve (#2013)"
@@ -13449,6 +13501,10 @@ class _RouteProgressGuard:
         cutoff = now - self.window
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
+            if hold == "stall":
+                # No observation to measure a stall against: the master is between
+                # check-ins (batchs121208m went 16 s without one), not stalled.
+                return False, None
             return True, f"no gap observation inside the trailing {self.window:.1f}s window"
         if self.single_tree_trend and self.bound_stall:
             # #2432: a single tree still proving bound keeps the budget whatever
@@ -13506,6 +13562,7 @@ def _route_progress_guard_options(
         time_limit,
         decision_point_eligible=(method_key == "oa"),
         single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+        single_tree=(method_key == "lp_nlp_bb"),
     )
     options = dict(mip_nlp_options or {})
     options["termination_hook"] = guard
