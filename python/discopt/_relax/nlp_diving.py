@@ -74,6 +74,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._heuristic_ledger import attributed
+from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt.modeling.core import Model
 
 #: SCIP's defaults (``heur_nlpdiving.c``).
@@ -727,6 +728,8 @@ def nlp_diving(
                     start = x_first if backtracked else x_nlp
                     try:
                         x_new = solve_nlp(start, max_nlp_iterations - st.nlp_iterations)
+                    except OpenMPRuntimeConflictError:
+                        raise  # #2205: the refusal must reach the caller, not end the dive
                     except BaseException as exc:  # a backend panic ends the dive
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                             raise
