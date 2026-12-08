@@ -412,16 +412,29 @@ def test_regression_powerflow0014p_finds_the_best_known_point():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_off():
+def test_default_on():
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
-    assert "consensus_multistart" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("consensus_multistart")
+    assert "consensus_multistart" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("consensus_multistart")
 
 
-def test_off_by_default_inside_the_solve():
+def test_runs_by_default_inside_the_solve():
     r = _corpus("st_e11").solve(time_limit=30)
+    h = (r.solver_stats or {}).get("heuristics", {}).get("consensus_multistart")
+    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
+
+
+def test_off_opts_out():
+    r = _corpus("st_e11").solve(time_limit=30, heuristics={"consensus_multistart": False})
     assert "consensus_multistart" not in (r.solver_stats or {}).get("heuristics", {})
+
+
+def test_env_off_opts_out(monkeypatch):
+    from discopt.solver_tuning import SolverTuning
+
+    monkeypatch.setenv("DISCOPT_HEUR_CONSENSUS_MULTISTART", "0")
+    assert not SolverTuning().heuristic_runs("consensus_multistart")
 
 
 def test_on_runs_inside_the_solve_and_is_attributed():

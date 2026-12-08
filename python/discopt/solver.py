@@ -3494,7 +3494,7 @@ def _native_kernel_seed_candidates(
             yield from _seed_emit(origin, "integer_local_search", ils[0])
 
     if not int_pos and time.perf_counter() < deadline:
-        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default OFF until
+        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default ON since
         # its §5 panel): SCIP's ``heur_multistart.c``, its ``onlynlps`` class. 100
         # random points moved by constraint consensus, clustered, at most 3 sub-NLPs.
         # Ahead of the stratified multistart, not after it: in the entry experiment
@@ -26356,7 +26356,7 @@ def solve_model(
             # cluster (at most 3). Ahead of the stratified multistart below, which
             # runs either way: it is cheap (at most 3.1 s in its entry experiment) and
             # its points then raise the bar the stratified multistart must beat.
-            # Default OFF until its §5 panel; the ``@attributed`` decorator on
+            # Default ON since its §5 panel; the ``@attributed`` decorator on
             # ``consensus_multistart_candidates`` is the authoritative switch.
             if (
                 _mc_lp_relaxer is not None

@@ -95,9 +95,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
-#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``nlp_diving`` (item 4)
-#: graduated on their panels; ``consensus_multistart`` awaits its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"consensus_multistart"})
+#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3), ``nlp_diving`` (item 4) and
+#: ``consensus_multistart`` (item 6) graduated on their panels.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2713,8 +2713,8 @@ class SolverTuning:
     """Constraint-consensus multistart, ported from SCIP's ``heur_multistart.c``
     (#2441 item 6), on models without integer variables, in the native kernel's seed
     and at the Python tree's root, ahead of ``continuous_multistart``: ``"auto"``
-    (OFF until its §5 panel; row in ``docs/dev/flag-retirement-audit.md``), ``"on"``
-    or ``"off"``."""
+    (ON since its §5 panel, under bar 2(a): neutral, a component SCIP runs by default;
+    row in ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

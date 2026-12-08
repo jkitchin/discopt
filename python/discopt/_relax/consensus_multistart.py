@@ -630,7 +630,7 @@ def consensus_multistart_candidates(
     the root. ``lift=(lift_evaluator, lift_x)`` is for a solve on a factorable lift
     whose first columns are the source model: each candidate's aux columns are
     recomputed from their defining rows, and one whose completion fails is dropped.
-    Inside a solve it runs only when the ``consensus_multistart`` heuristic is on;
+    Inside a solve it runs unless the ``consensus_multistart`` heuristic is off;
     the caller verifies. Stops at ``deadline`` or after ``time_budget`` seconds.
     """
     from discopt._relax.primal_heuristics import complete_dependent_columns
