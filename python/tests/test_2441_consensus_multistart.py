@@ -445,3 +445,24 @@ def test_on_runs_at_the_python_trees_root(monkeypatch):
 def test_registered():
     assert "consensus_multistart" in heuristics.available()
     assert "consensus_multistart" in heuristics.SOLVE_KEYS
+
+
+def test_best_candidate_follows_the_objective_sense(monkeypatch):
+    """The wrapper keeps the best verified candidate in the model's sense: on a
+    maximization the larger objective, not the smaller."""
+    m = dm.Model("cm_max")
+    x = m.continuous("x", lb=0, ub=4)
+    m.subject_to(x <= 3)
+    m.maximize(x)
+
+    def fake(model, deadline, **kw):
+        yield np.array([1.0])
+        yield np.array([2.5])
+        yield np.array([2.0])
+
+    monkeypatch.setattr(cm, "consensus_multistart", fake)
+    r = heuristics.consensus_multistart(m, time_limit=10)
+    assert r.status == "found" and r.objective == pytest.approx(2.5)
+    m.minimize(x)
+    r = heuristics.consensus_multistart(m, time_limit=10)
+    assert r.status == "found" and r.objective == pytest.approx(1.0)

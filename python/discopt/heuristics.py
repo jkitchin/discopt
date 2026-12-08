@@ -1182,16 +1182,16 @@ def consensus_multistart(
             candidates=len(cands),
             stop=st.stop,
         )
-    maximize = _maximize(model)
+    sign = -1.0 if _maximize(model) else 1.0
     try:
-        best = None
+        best: Optional[HeuristicResult] = None
+        best_obj = 0.0
         for cand in cands:
             res = _finish(model, "consensus_multistart", cand, run.t0, run.stats, run.deadline)
-            if res.status == "found" and (
-                best is None
-                or (res.objective > best.objective if maximize else res.objective < best.objective)
-            ):
-                best = res
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best_obj:
+                best, best_obj = res, float(res.objective)
         if best is not None:
             return best
         return _finish(
