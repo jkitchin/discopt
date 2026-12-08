@@ -4914,12 +4914,22 @@ def _try_native_spatial_kernel(
     # opts out; see the helper).
     if _kernel_node_lp_slack_retry_enabled():
         solve_kwargs["node_lp_slack_retry"] = True
+    # #2472: held-term shares by operand width; operand ranges from fixed rows.
+    if _kernel_held_width_share_enabled():
+        solve_kwargs["held_width_share"] = True
+    if _kernel_blf_width_share_enabled():
+        solve_kwargs["blf_width_share"] = True
+    if _kernel_form_row_range_enabled():
+        solve_kwargs["form_row_range"] = True
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
     _max_open = _kernel_max_open_nodes(spec)
     if _max_open is not None:
         solve_kwargs["max_open_nodes"] = int(_max_open)
+    # #2472: a caller who named no ``max_nodes`` gets the clock, the gap and the
+    # frontier budget above, not the 100k default (see the helper).
+    solve_kwargs["max_nodes"] = _kernel_node_budget(max_nodes, _max_open)
     # #917: hand the kernel the caller's withheld #844 reserve so it can reclaim
     # the slice at its own deadline — but only while it already holds an incumbent,
     # the one state in which that fallback has nothing to contribute. The kernel is
@@ -14193,6 +14203,24 @@ _IPX_PROBE_BUDGET_CAP_S = 30.0
 _IPX_PROBE_BUDGET_FRACTION = 0.40
 
 
+def _charge_probe_nodes(max_nodes: int, spent: int) -> int:
+    """``max_nodes`` left for the lifted arm after a losing #1236 probe spent ``spent``.
+
+    Only a cap the CALLER named is one budget for the call. The default is not a
+    cap they chose (#2010, ``_ipx_lift_race``): charged, it became ``100_000 -
+    spent``, which the native kernel (#2472) and the MILP engine (#1874) then
+    honour as a caller's cap instead of reading it as uncapped. Floored at 1 so
+    the lifted arm still runs.
+
+    Route-independent, so it also changes the Python tree's budget: after a losing
+    probe that tree now gets the full 100k default where it used to get ``100_000 -
+    spent``. A small, sound budget change (more nodes, same certificate rules).
+    """
+    if int(max_nodes) == _DEFAULT_MAX_NODES:
+        return int(max_nodes)
+    return max(1, int(max_nodes) - int(spent))
+
+
 def _ipx_unlifted_probe(
     model, time_limit, elapsed, **solve_kwargs
 ) -> tuple[Optional["SolveResult"], int]:
@@ -15029,6 +15057,154 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
+
+
+def _kernel_full_budget_enabled() -> bool:
+    """``DISCOPT_KERNEL_FULL_BUDGET`` (#2472): let the native spatial kernel use the
+    caller's time budget instead of stopping on the 100k-node ``max_nodes`` default.
+
+    The kernel took ``max_nodes`` straight from ``solve_model``, so on a solve given
+    only a ``time_limit`` the 100k default was the binding limit, which the caller
+    never asked for. Measured on main at 30 s, one thread: 12 MINLPLib instances
+    exit ``node_limit`` at exactly 100,000 nodes on the ``native-spatial`` route
+    (the ``kall_congruentcircles``/``kall_diffcircles`` family, ``mathopt4``,
+    ``trigx``) while SCIP 10, which has no default node limit, proves all 12 in
+    30 s. This is the kernel-side mirror of the MILP engine's #1874
+    (``_milp_engine_full_budget_enabled``).
+
+    With the gate on and no caller-named ``max_nodes``, the kernel is node-uncapped
+    and the clock, the gap and the open-frontier memory budget (#2092,
+    ``_kernel_max_open_nodes``) govern; the frontier budget is what bounds memory,
+    so with ``DISCOPT_FRONTIER_MEMORY_MB=0`` (no budget) the 100k default stays the
+    cap. An explicit ``max_nodes`` is passed through exactly as named; the default
+    cannot be told from an explicit ``100_000`` (``_DEFAULT_MAX_NODES``).
+
+    A budget, not solver math: bound-neutral on every run that finishes under 100k
+    nodes (same nodes, same objective), and a run that used to stop at the cap
+    searches on with the same certificate rules. Measurement in the #2472 PR.
+    Default ON; ``=0`` restores the 100k default cap.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FULL_BUDGET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_held_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out):
+    share a held univariate term's branching gap among its argument's columns by
+    ``|coeff| * width`` instead of equally (``SpatialTreeConfig::held_width_share``).
+
+    Held terms outrank every other violation in the kernel's spatial score, and an
+    equal share ties every operand, so the lowest column won whatever its width:
+    on ``mathopt4`` (``sin(2 x1 + 3 x2)`` held) ``x1`` was split to width 1e-4
+    while ``x2`` kept width 13.45, and the bound stayed at -454.76 (objective >= 0)
+    for 584k nodes. Branching order only.
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: ``mathopt4`` certified in 261 nodes (OFF: 596k
+    nodes, bound -454.76), ``trigx`` in 31 (OFF: 542k nodes, bound 0); no other of
+    the 12 changes. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_blf_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out): share
+    an affine-form product or square's branching gap among its forms' columns by how
+    much each widens the product, ``(|a_c| width(B) + |b_c| width(A)) * width(c)``,
+    instead of equally (``SpatialTreeConfig::blf_width_share``).
+
+    The same equal-share defect as ``DISCOPT_KERNEL_HELD_WIDTH_SHARE``, on the
+    ``BlfTerm`` path. On ``kall_congruentcircles_c51/c61/c72`` the weakest open
+    nodes held coordinates split to width 1e-3 or 0 while their partners in the
+    same non-overlap squares stayed 1 to 3 wide; at 60 s the bound sat at 0.118 /
+    0 / 0 after 310k / 161k / 15k nodes. With the flag all three certify in 60 s:
+    1,251 / 9,275 / 4,813 nodes, bounds at or below the reference. Branching order
+    only.
+
+    Section 5 panel (2026-12-08; in-repo corpus of 74 ``.nl`` files, 20 s, ON vs OFF
+    interleaved with the other #2472 flags at their defaults, incumbents re-checked
+    with ``verify_point``, bounds against ``minlplib.solu`` with the objective
+    sense): cert-clean, 362 checks, 0 problems. Certified 59 -> 60 (``tspn10``,
+    which certifies near the limit either way), none lost; the other 5 changed rows
+    differ by a few nodes or are time-limited. On the 12 #2472 instances at 30 s:
+    12/12 certified ON against 9/12 OFF (c51, c61, c72 gained), every bound at or
+    below the reference; ``c52`` 55 -> 111 nodes and ``kall_diffcircles_5b``
+    1,171 -> 2,573 nodes (1.5 -> 2.5 s) are the cost. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_BLF_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_form_row_range_enabled() -> bool:
+    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; **graduated, default ON**, ``=0`` opts out): clip
+    an affine-form product or square's operand interval to the range a fixed row
+    places on the same linear form (``SpatialTreeConfig::form_row_range``).
+
+    The interval came from the column box alone, so the ordering row ``x2 - x4 <= 0``
+    of ``kall_congruentcircles_c41`` never made the operand of ``(x2 - x4)^2``
+    sign-definite, and the non-overlap row ``(x2 - x4)^2 >= 1`` never yielded its
+    linear consequence ``x4 - x2 >= 1``. Adding those consequences by hand certifies
+    c41 at the root (1 node) where the kernel ran 949k nodes uncertified.
+    Bound-changing (tighter propagation and envelopes); sound because every feasible
+    point satisfies the row. Differential bound test and feasible-point sampling on
+    fixed boxes: the Rust test
+    ``form_row_range_bound_is_tighter_and_valid_on_fixed_boxes_2472`` (``spatial_kernel``).
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: 7 of 12 certify that did not (OFF -> ON):
+    ``kall_congruentcircles_c41`` 935k nodes -> 1, ``c42`` -> 2,301, ``c52`` -> 55,
+    ``c62`` -> 211, ``c63`` -> 3, ``kall_diffcircles_5a`` -> 517 and ``5b`` -> 1,171
+    (both also find the optimum 5.116179, OFF stopped at 6.2228 / 5.2664); every
+    bound at or below the reference optimum. ``c51``, ``c61``, ``c72`` stay open.
+    Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:
+    """The ``max_nodes`` handed to the native spatial kernel (#2472).
+
+    The caller's own value when they named one; uncapped when they did not and
+    a frontier memory budget (``max_open``) bounds the search; else the default.
+    """
+    max_nodes = int(max_nodes)
+    if max_nodes != _DEFAULT_MAX_NODES or max_open is None:
+        return max_nodes
+    if not _kernel_full_budget_enabled():
+        return max_nodes
+    return _MILP_ENGINE_UNCAPPED_NODES
 
 
 def _tree_max_open_nodes(n_vars: int) -> Optional[int]:
@@ -17492,7 +17668,12 @@ def solve_model(
         search, and an LP or convex QP is solved without branching, so on those
         routes a non-default value is not used and a ``UserWarning`` says so.
     max_nodes : int, default 100_000
-        Maximum number of B&B nodes before stopping.
+        Maximum number of B&B nodes before stopping. An explicit value is honoured
+        exactly. Left at the default, the native MILP engine (#1874) and the native
+        spatial kernel (#2472) are not node-capped: the time limit, the gap and the
+        open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``) govern. Since the
+        default cannot be told from an explicit ``100_000``, pass ``100_001`` or
+        ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
         environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
@@ -20648,7 +20829,7 @@ def solve_model(
                     # using it as a bound get up to 2x the nodes it asked for
                     # (review finding 6). Floored at 1 so the lifted arm still
                     # runs -- a probe cannot silently consume the whole search.
-                    max_nodes = max(1, max_nodes - _ipx_probe_nodes)
+                    max_nodes = _charge_probe_nodes(max_nodes, _ipx_probe_nodes)
                     # Surfaced as `cheap_first/probe_nodes`, because the
                     # `node_count` of the answer below covers only the winning
                     # arm and would otherwise hide this search entirely.
