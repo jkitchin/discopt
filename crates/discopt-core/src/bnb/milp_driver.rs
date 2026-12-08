@@ -2955,6 +2955,25 @@ struct SubMipBase {
     is_int_full: Vec<bool>,
 }
 
+/// #2481: does structural `x` violate one of `rows` (`coeffs . x >= rhs`, the lazy
+/// separator's rows staged for the next fold)? The tolerance is relative to the
+/// row's activity terms and far below the separator's own (`1e-6` per unit
+/// coefficient), so a point it reports violating is one the separator would cut.
+fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
+    rows.iter().any(|cut| {
+        let mut act = 0.0f64;
+        let mut scale = cut.rhs.abs().max(1.0);
+        for (j, &a) in cut.coeffs.iter().enumerate() {
+            if a != 0.0 {
+                let t = a * x.get(j).copied().unwrap_or(0.0);
+                act += t;
+                scale = scale.max(t.abs());
+            }
+        }
+        act < cut.rhs - 1e-9 * scale
+    })
+}
+
 /// Append globally valid rows (`coeffs . x >= rhs`, structural coefficients) to a
 /// heuristic base, each with its surplus column, as the working matrix's fold does.
 fn append_rows_to_base(base: &mut SubMipBase, cuts: &[GomoryCut]) {
@@ -8124,6 +8143,28 @@ fn solve_milp_node_search(
         }};
     }
 
+    // #2481: hand the separator `x` only if it satisfies every row the separator has
+    // already returned. Those rows wait in `lazy_pending` until the batch boundary
+    // folds them, so a point proposed in between (a second node of the same batch, a
+    // heuristic, a #2302 offer) can violate one; the separator re-derives the same
+    // row, finds nothing NEW to return, and accepts the point (measured: a vetoed
+    // master point re-proposed 0.14 s later was accepted, and the tree then pruned
+    // against a master value 20% below the true optimum). A point that violates a
+    // staged row is rejected here with no rows of its own: the staged rows already
+    // exclude it. Counts as a separator call only when the separator runs.
+    macro_rules! separate_screened {
+        ($h:expr, $x:expr) => {{
+            let sx: &[f64] = $x;
+            if violates_staged_rows(sx, &lazy_pending) {
+                crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
+                MilpLazyVerdict::Reject(Vec::new())
+            } else {
+                lazy_calls += 1;
+                $h.separate(sx)
+            }
+        }};
+    }
+
     // #2302: after a veto, ask the separator for a point it has verified on its
     // own terms (the LP/NLP-BB master's fixed-NLP solution). The point is held to
     // the same terms as a seed -- integral, in the box, every current row within
@@ -8147,8 +8188,7 @@ fn solve_milp_node_search(
                 ) {
                     let improves = tm.incumbent().is_none_or(|(_, v)| sobj + obj_const < v);
                     if improves {
-                        lazy_calls += 1;
-                        match $h.separate(&sx) {
+                        match separate_screened!($h, &sx) {
                             MilpLazyVerdict::Accept => {
                                 tm.inject_incumbent(sx, sobj + obj_const);
                             }
@@ -8181,9 +8221,8 @@ fn solve_milp_node_search(
                 Some(h) => {
                     let improves = tm.incumbent().is_none_or(|(_, v)| hv < v);
                     if improves && hx.len() == ns {
-                        lazy_calls += 1;
                         crate::profile::incr(crate::profile::Ctr::LazyHeurSeparated);
-                        match h.separate(&hx) {
+                        match separate_screened!(h, &hx) {
                             MilpLazyVerdict::Accept => {
                                 if tm.inject_incumbent(hx, hv) {
                                     crate::profile::incr(crate::profile::Ctr::LazyHeurAccepted);
@@ -8312,8 +8351,7 @@ fn solve_milp_node_search(
             let accept = match lazy {
                 None => true,
                 Some(h) => {
-                    lazy_calls += 1;
-                    match h.separate(&sx) {
+                    match separate_screened!(h, &sx) {
                         MilpLazyVerdict::Accept => true,
                         MilpLazyVerdict::Reject(cuts) => {
                             let _ = stage_lazy_cuts!(cuts);
@@ -10908,8 +10946,7 @@ fn solve_milp_node_search(
                 let accept = match lazy {
                     None => true,
                     Some(h) => {
-                        lazy_calls += 1;
-                        match h.separate(&cand) {
+                        match separate_screened!(h, &cand) {
                             MilpLazyVerdict::Accept => true,
                             MilpLazyVerdict::Reject(cuts) => {
                                 let _ = stage_lazy_cuts!(cuts);
@@ -11073,7 +11110,6 @@ fn solve_milp_node_search(
             }
             if let Some(h) = lazy {
                 if integral {
-                    lazy_calls += 1;
                     // #1561: the separator judges the vertex's INTEGRAL REALISATION
                     // (integers rounded), as every exit gate does. A raw vertex
                     // within `INT_TOL` of integral can satisfy a nonlinear row its
@@ -11104,7 +11140,10 @@ fn solve_milp_node_search(
                         })
                         .filter(|&(_, d)| d > 0.0)
                         .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-                    match h.separate(&realised) {
+                    // #2481: a vertex that violates a row another node of this batch
+                    // was just vetoed with comes back as an empty veto: re-queued, it
+                    // re-solves against the folded rows.
+                    match separate_screened!(h, &realised) {
                         MilpLazyVerdict::Accept => {}
                         MilpLazyVerdict::Reject(cuts)
                             if off.is_some() && lazy_requeues.get(&id).is_some_and(|&k| k >= 1) =>
@@ -25618,6 +25657,82 @@ mod lazy_heur_2481 {
                 h.before_search.load(Ordering::SeqCst)
             );
         }
+    }
+
+    /// Like [`HiddenPairs`], but it reports a row only the first time (the OA
+    /// separator's contract: it returns the rows it ADDS, judged against the point).
+    /// A point that violates only rows it already returned is accepted, so the
+    /// driver must never hand it such a point before those rows are folded.
+    struct ReturnsOnlyNewRows {
+        n: usize,
+        pairs: Vec<(usize, usize)>,
+        returned: std::sync::Mutex<HashSet<(usize, usize)>>,
+        calls: AtomicUsize,
+    }
+
+    impl MilpLazyHook for ReturnsOnlyNewRows {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut seen = self.returned.lock().unwrap();
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.5 && seen.insert((i, k)))
+                .map(|&(i, k)| {
+                    let mut coeffs = vec![0.0; self.n];
+                    coeffs[i] = -1.0;
+                    coeffs[k] = -1.0;
+                    GomoryCut { coeffs, rhs: -1.0 }
+                })
+                .collect();
+            if cuts.is_empty() {
+                MilpLazyVerdict::Accept
+            } else {
+                MilpLazyVerdict::Reject(cuts)
+            }
+        }
+    }
+
+    /// The staged-row screen: with a separator that returns each row once, the
+    /// certified answer is still the true optimum under the hidden pairs, in both
+    /// arms. Without the screen a point violating a staged row was accepted.
+    #[test]
+    fn a_point_violating_a_staged_row_never_reaches_the_separator() {
+        let pairs = vec![(0, 1), (2, 3), (4, 5), (1, 6), (7, 8)];
+        let mut fired = 0usize;
+        for seed in 0..24u64 {
+            let k = Knap::random(seed, 10);
+            let want = k.brute(&pairs);
+            for on in [false, true] {
+                let _p = Pin::new(on);
+                let h = ReturnsOnlyNewRows {
+                    n: 10,
+                    pairs: pairs.clone(),
+                    returned: std::sync::Mutex::new(HashSet::new()),
+                    calls: AtomicUsize::new(0),
+                };
+                let r = k.solve(&h, None);
+                fired += h.calls.load(Ordering::SeqCst);
+                assert_eq!(r.status, MilpStatus::Optimal, "seed {seed} on={on}");
+                for &(i, j) in &pairs {
+                    assert!(r.x[i] + r.x[j] < 1.5, "seed {seed} on={on}: pair ({i},{j}) violated");
+                }
+                assert!((r.obj - want).abs() < 1e-6, "seed {seed} on={on}: {} vs {want}", r.obj);
+            }
+        }
+        assert!(fired > 0, "the separator never fired");
+    }
+
+    #[test]
+    fn staged_row_test_is_strict_and_relative() {
+        let cut = GomoryCut {
+            coeffs: vec![-1.0, -1.0],
+            rhs: -1.0,
+        };
+        assert!(violates_staged_rows(&[1.0, 1.0], std::slice::from_ref(&cut)));
+        assert!(!violates_staged_rows(&[1.0, 0.0], std::slice::from_ref(&cut)));
+        assert!(!violates_staged_rows(&[1.0, 1e-12], std::slice::from_ref(&cut)));
+        assert!(!violates_staged_rows(&[1.0, 1.0], &[]));
     }
 
     /// A lazy row appended to a heuristic base is enforced by the base's own

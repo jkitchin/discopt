@@ -492,6 +492,9 @@ counters!(
     // the ones it accepted that became the incumbent.
     LazyHeurSeparated,
     LazyHeurAccepted,
+    // #2481: points not handed to the lazy separator because they violate a row it
+    // already returned that waits for the next fold.
+    LazyStagedRowScreened,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,
