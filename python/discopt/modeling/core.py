@@ -11749,6 +11749,23 @@ class Model:
         # own clock (``telecomsp_nor_sun``: ~9 s). The count is memoised by body
         # identity, so sizing ``self`` HERE charges that walk to this budget and
         # leaves the gate a cache hit.
+        # #2469: the trivial points (zero, lower bounds, upper bounds), verified now,
+        # before the solve's setup can spend the budget. #2436 tries them only at the
+        # native kernel's root, which setup never reached in 30 s on 12 of the 181
+        # no-point MINLPLib instances where one of them is feasible. Charged to the
+        # prework below; attached only if the solve ends on a limit with no point.
+        _trivial_early = None
+        if (
+            solver in (None, "bb")
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and self._objective is not None
+        ):
+            from discopt.solver import _trivial_early_enabled, _trivial_early_point
+
+            if _trivial_early_enabled():
+                _trivial_early = _trivial_early_point(self)
+
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
@@ -12367,6 +12384,42 @@ class Model:
                         float(_ck_declined_bound),
                         abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
                     )
+
+        # --- #2469: report the early trivial point when nothing else found one ---
+        # After the #844 fallback and the #1440 adoption, so neither is skipped
+        # because of it, and before the #772 screen and the #1561 backstop, which
+        # judge it like any other incumbent. Only a limit exit with no point: an
+        # infeasibility claim or an error is never overridden. The bound is left as
+        # the solve proved it; ``gap_certified`` stays False.
+        if (
+            _trivial_early is not None
+            and isinstance(result, SolveResult)
+            and not result.x
+            and result.objective is None
+            and result.status in ("time_limit", "node_limit", "iteration_limit")
+        ):
+            from discopt.solver import _unpack_solution as _unpack_trivial
+            from discopt.solvers._gap import reported_gap as _te_gap
+
+            _te_point, _te_obj = _trivial_early
+            _logging.getLogger("discopt.solver").info(
+                "no point from the solve (%s); reporting the verified trivial point "
+                "(#2469): obj=%.6g",
+                result.status,
+                _te_obj,
+            )
+            result.status = "feasible"
+            result.objective = float(_te_obj) + 0.0  # no "-0.0"
+            result.x = _unpack_trivial(self, _te_point)
+            result.gap_certified = False
+            result.gap = _te_gap(
+                float(_te_obj),
+                result.bound,
+                abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
+            )
+            result.algorithm_route = (
+                f"{result.algorithm_route or 'unknown'} [#2469 early trivial point]"
+            )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self

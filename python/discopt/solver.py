@@ -16217,6 +16217,39 @@ def _scoped_strategy(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+def _trivial_early_enabled() -> bool:
+    """``DISCOPT_TRIVIAL_PRIMAL_EARLY`` gate (#2469), read at call time. Default OFF
+    until its corpus panel passes (``docs/dev/flag-retirement-audit.md``)."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _trivial_early_point(model: Model) -> Optional[tuple[np.ndarray, float]]:
+    """The best verified trivial point of ``model`` as ``(x_flat, model_objective)``,
+    or ``None``. The points and their verification are #2436's
+    (:func:`_kernel_trivial_best`, charged to ``trivial`` in the heuristic ledger,
+    so ``heuristics={"trivial": False}`` and ``DISCOPT_TRIVIAL_PRIMAL=0`` switch it
+    off); the objective is the one :func:`_native_kernel_verify_point` reports, in
+    model units."""
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+    from discopt.modeling.core import objective_sense_sign
+
+    if not trivial_primal_enabled() or model._objective is None:
+        return None
+    lb, ub = flat_variable_bounds(model)
+    sign = float(objective_sense_sign(model))
+    best = _kernel_trivial_best(model, lb, ub, sign, 0.0, lb.shape[0], None)
+    if best is None:
+        return None
+    internal, point = best
+    return point, sign * float(internal)
+
+
 def _declare_strategy_ignored(ignored: Sequence[str]) -> None:
     """Record that a route's own warning already named ``strategy`` as ignored."""
     state = _STRATEGY_REQUEST.get()
