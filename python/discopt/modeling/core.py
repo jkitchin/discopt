@@ -11754,6 +11754,7 @@ class Model:
         # native kernel's root, which setup never reached in 30 s on 12 of the 181
         # no-point MINLPLib instances where one of them is feasible. Charged to the
         # prework below; attached only if the solve ends on a limit with no point.
+        # Default ON; ``DISCOPT_TRIVIAL_PRIMAL_EARLY=0`` opts out.
         _trivial_early = None
         if (
             solver in (None, "bb")

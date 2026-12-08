@@ -16247,13 +16247,14 @@ def _setup_budget_frac() -> float:
 
 
 def _trivial_early_enabled() -> bool:
-    """``DISCOPT_TRIVIAL_PRIMAL_EARLY`` gate (#2469), read at call time. Default OFF
-    until its corpus panel passes (``docs/dev/flag-retirement-audit.md``)."""
-    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    """``DISCOPT_TRIVIAL_PRIMAL_EARLY`` gate (#2469), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``: points 79 ->
+    94, certified 60 -> 60 over 254 instances at 30 s); ``=0`` opts out."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL_EARLY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

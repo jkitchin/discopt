@@ -55,6 +55,18 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **A solve that runs out of time with no point now reports a verified trivial one
+  (#2469).** `Model.solve` checks the zero, lower-bound and upper-bound points
+  (#2436's trivial heuristic) during its prework, with the same verification every
+  incumbent gets, and reports the best as status `feasible` when the solve ends on a
+  time, node or iteration limit with no point of its own. The bound is left as the
+  solve proved it, `gap_certified` stays False, and an `infeasible` or `error` result
+  is never overridden; it runs after the #844 fallback, so that fallback still gets
+  its turn. Before, #2436 tried these points only at the native kernel's root, which
+  setup did not reach in 30 s on most of the no-point set. Panel over the in-repo
+  corpus plus the 181 no-point MINLPLib instances at 30 s: points 79 -> 94,
+  certified 60 -> 60, no incumbent failed feasibility. `DISCOPT_TRIVIAL_PRIMAL_EARLY=0`,
+  `DISCOPT_TRIVIAL_PRIMAL=0` and `heuristics={"trivial": False}` switch it off.
 - **Less of the time limit goes to setup before search starts (#2469).** The Rust
   root presolve stops when a sweep changes nothing: a fixing of an already-fixed
   variable no longer counts as progress (carton9 ran 16 sweeps, now 2),

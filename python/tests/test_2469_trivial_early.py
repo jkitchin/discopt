@@ -47,7 +47,7 @@ def _stub(monkeypatch, status: str = "time_limit", bound=None) -> list:
 
 @pytest.fixture
 def early_on(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", "1")
+    monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", raising=False)  # default ON
     monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL", raising=False)
 
 
@@ -67,7 +67,7 @@ def test_a_limit_exit_with_no_point_reports_the_verified_trivial_point(monkeypat
 
 
 def test_flag_off_leaves_the_result_without_a_point(monkeypatch):
-    monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", raising=False)
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0")
     _stub(monkeypatch)
     r = _model().solve(time_limit=30.0)
     assert r.status == "time_limit" and not r.x and r.objective is None
