@@ -19135,3 +19135,72 @@ the lazy master, which runs no primal heuristics while a lazy hook is installed
 (#2432, #2441); and (b) a slow bound on large trees (`batchs*`, `slay*`, `sssd*`,
 `rsyn*m0[34]m`), where H1's proxy says the tree is doing what it can in 30 s and the
 lever is the node relaxation or cuts, not the hand-over.
+
+### 136.1 #2470, the primal side: a HiGHS primal phase, kept as an opt-in (2026-12-08)
+
+**Primal is the larger blocker.** Of the 89 uncertified issue instances at 30 s (route
+defaults after section 136), 21 have no incumbent, 58 have one more than 1e-4 from the
+`.solu` optimum (often a larger primal gap than dual: `m7_ar4_1` dual 0, primal 89%;
+`clay0205hfsg` primal 946%), and 10 are bound-limited only.
+
+**Cause: the in-house master reaches almost no integral node.** Separator calls over a
+30 s route: `fo9` 0 in 7,813 master nodes, `tls4` 0 in 2,861, `fo8_ar25_1` 1 in 10,230,
+`clay0205hfsg` 4 in 4,790. A point that arrives usually gives a feasible fixed NLP
+(`slay10m` 7/7, `sssd16-07` 33/33), except on `pedigree_*` and `tls*`, where every one
+is `infeasible_local` (on these convex models a proof; the assignment-level no-good is
+`DISCOPT_OA_INFEASIBLE_NOGOOD`, rejected in section 25.7 and not reopened). Under a lazy
+separator the driver runs no pre-root heuristics, no sub-MIP and no HiGHS-design search.
+The #2432 phase fires too late on slow masters (it was sized at ~900 nodes/s; `tls4`
+runs ~150 and reaches 1,000 nodes at 16 s, past its 25% window).
+
+**H5, killed.** "The #2432 phase finds no point because its private MILP runs on the
+in-house engine; on HiGHS it would." Kill criterion: fewer than 5 of the 21 no-incumbent
+instances gain one. Result: 4 (`fo9_ar25_1`, `fo9_ar2_1`, `fo9_ar4_1`, `fo9_ar5_1`), all
+poor. The engine gap is real but not the whole story: on `fo9`'s master HiGHS finds a
+point in 0.9 s (its root sub-MIP, source `L`); the in-house engine finds none in 10 s,
+55.3 at 30 s (its RENS fixes 61% of the free integers and nearly every sub-MIP is
+infeasible). That is MILP-engine parity work, not route work.
+
+**The HiGHS master as a primal engine.** The existing opt-in
+`DISCOPT_CONVEX_ROUTE_OA_MASTER=highs` on the 90 at 30 s: incumbents 68 -> 78, median
+primal gap 33% -> 5.2%, primal better on 55 / worse on 18, but bound better on 17 /
+worse on 50 (the #2237 finding). Its incumbents come early (first at 1-6 s on nine
+traced instances). A proxy hybrid by direct calls (HiGHS master 10 s, then the in-house
+master 20 s seeded with its incumbent, nothing else carried) on 75 instances: median
+primal gap 12.1% (in-house) / 1.0% (HiGHS) / 4.2% (hybrid), bound worse than in-house
+on 44, better on 20, certified 2 -> 0.
+
+**The shipped phase, `DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`.** Inside the route, sharing
+one separator: at 20% of the budget without a closed gap the in-house tree stops, the
+HiGHS lazy master runs for 20% of what is left with the route's HiGHS options (#2013
+master-LP ECP rounds; without them `m7_ar5_1`'s phase point was 200.46 against the
+optimum 106.46 it then found), its bound discarded, and a fresh in-house tree resumes
+from its incumbent and every row it separated. A trigger at 10% (or a pre-pass) cost
+`clay0303hfsg`, which the tree certifies at ~4 s alone, 12-13 s.
+
+Panel (commit `e8d8fd3`, the 134 routed instances, 30 s, OFF/ON interleaved, three
+workers, one thread each, incumbents verified, loaded tree and flag state asserted per
+solve): 602 checks, no false bound, no unverified point.
+
+| population | arm | incumbents | median primal gap | gap < 1e-3 | certified | total wall |
+|---|---|---|---|---|---|---|
+| #2470's 90 | OFF | 69 | 25.1% | 12 | 1 | 2739 s |
+| #2470's 90 | ON | 75 | 9.6% | 17 | 3 | 2737 s |
+| all 134 | OFF | 110 | 11.5% | 41 | 29 | 3363 s |
+| all 134 | ON | 116 | 5.5% | 44 | 30 | 3386 s |
+
+Over the 134: primal better on 49 / worse on 29, bound better on 32 / worse on 43;
+gained `m7_ar25_1` and `slay06h`, lost `m7` (re-run 3x per arm: OFF certified 3/3 at
+16.8-18.3 s, ON 0/3). The trigger discards the in-house tree's progress, and the fresh
+tree does not recover it. A certificate regression fails bar 1, so the flag is **kept
+as a documented opt-in, default OFF**: it serves a caller who wants a good incumbent
+within the limit more than a certificate. What would change it is a phase that keeps
+the in-house tree's progress (a resumable tree, or its rows and branching state carried
+across), measured on this panel without the `m7` loss.
+
+**Where #2470 stands.** The default route is unchanged on the primal side. The two
+levers this work isolated, each larger than a route change: (a) in-house MILP primal
+heuristics under a lazy separator, starting with sub-MIP/RENS parity on masters like
+`fo9`'s, where HiGHS finds a point in 0.9 s and the in-house engine none in 10 s; (b)
+a resumable in-house lazy tree, so a primal phase (this one) can run without the
+restart that cost `m7`.

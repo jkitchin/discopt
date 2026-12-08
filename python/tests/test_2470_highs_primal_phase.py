@@ -1,0 +1,128 @@
+"""#2470: the HiGHS primal phase on the in-house LP/NLP-BB master.
+
+``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``: once the in-house tree has run a share of
+the budget without closing the gap, the HiGHS lazy master runs with the same
+separator, and a fresh in-house tree resumes from its incumbent and rows. The phase
+is a heuristic: its points are verified by the route's separator and its bound is
+never reported. Both halves of that are pinned here.
+"""
+
+from __future__ import annotations
+
+import discopt.modeling as dm
+import pytest
+
+pytest.importorskip("highspy")
+
+
+def _model():
+    m = dm.Model("issue_2470_phase")
+    xs = [m.continuous(f"x{i}", lb=0.0, ub=5.0) for i in range(4)]
+    ys = [m.binary(f"y{i}") for i in range(4)]
+    for xi, yi in zip(xs, ys):
+        m.subject_to(xi <= 5.0 * yi)
+    m.subject_to(sum(xs) >= 6.0)
+    m.subject_to(sum(ys) <= 3)
+    m.minimize(sum((xi - 2.5) ** 2 for xi in xs) + sum(2.0 * yi for yi in ys))
+    return m
+
+
+def _solve(monkeypatch, flag: str, *, fake_bound: float | None = None):
+    import discopt.solvers.milp_highs as mh
+    import discopt.solvers.oa as oa
+    from discopt.solvers.oa import solve_lp_nlp_bb
+
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", flag)
+    # Fire at the first check-in, so the test does not depend on machine speed.
+    monkeypatch.setattr(oa, "_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE", 0.0)
+    phase_calls = [0]
+    real = mh.solve_milp_with_lazy_cuts
+
+    def _spy(**kw):
+        phase_calls[0] += 1
+        res = real(**kw)
+        if fake_bound is not None:
+            # A HiGHS bound far above the optimum: if it were ever merged, the
+            # route would report it.
+            import dataclasses
+
+            res = dataclasses.replace(res, bound=fake_bound)
+        return res
+
+    monkeypatch.setattr(mh, "solve_milp_with_lazy_cuts", _spy)
+    res = solve_lp_nlp_bb(
+        _model(),
+        time_limit=60.0,
+        milp_solver="simplex",
+        termination_hook=lambda ctx: False,
+    )
+    stats = res.mip_nlp_trace["summary"]["callback_stats"]
+    return res, stats, phase_calls[0]
+
+
+def test_the_phase_runs_and_the_route_still_certifies(monkeypatch):
+    ref, _, calls_off = _solve(monkeypatch, "0")
+    assert calls_off == 0
+    res, stats, calls = _solve(monkeypatch, "1")
+    phase = stats["highs_primal_phase"]
+    assert calls == 1 and phase["ran"], phase
+    assert phase["trigger_s"] >= 0.0 and phase["status"]
+    assert res.status == "optimal" and ref.status == "optimal"
+    assert res.objective == pytest.approx(ref.objective, rel=1e-6)
+    assert res.bound <= res.objective + 1e-6
+
+
+def test_the_phase_bound_is_never_reported(monkeypatch):
+    """The phase's HiGHS bound is dropped where the phase returns.
+
+    Pinned at the source: ``_merge_master_runs`` caps a merged bound at the second
+    tree's incumbent, so an end-to-end check cannot tell a dropped bound from a
+    clipped one.
+    """
+    import dataclasses
+
+    import discopt.solvers.milp_highs as mh
+    import numpy as np
+    from discopt.solvers import MILPResult, SolveStatus
+    from discopt.solvers.oa import _run_highs_primal_phase
+
+    seen: dict = {}
+
+    def _fake(**kw):
+        seen.update(kw)
+        rows = kw["lazy_callback"](np.array([1.0, 0.0]))
+        assert rows
+        return MILPResult(
+            status=SolveStatus.TIME_LIMIT, x=None, objective=None, bound=1e9, node_count=3
+        )
+
+    monkeypatch.setattr(mh, "solve_milp_with_lazy_cuts", _fake)
+    row = (np.array([1.0, 1.0]), 1.0)
+    stats, rows, res = _run_highs_primal_phase(
+        {
+            "c": np.ones(2),
+            "A_ub": None,
+            "b_ub": None,
+            "A_eq": None,
+            "b_eq": None,
+            "bounds": [(0, 1), (0, 1)],
+            "integrality": np.array([1, 1]),
+            "gap_tolerance": 1e-4,
+            "mip_start": None,
+        },
+        lambda x: [row],
+        budget=5.0,
+        highs_kwargs={"node_lp_rounds": 2},
+    )
+    assert res.bound is None and dataclasses.replace(res, bound=1.0).node_count == 3
+    assert rows == [row] and stats["rows"] == 1 and stats["ran"]
+    assert seen["node_lp_rounds"] == 2 and seen["time_limit"] == 5.0
+    # The phase must stop without the #1634 cross-solve once its budget is spent.
+    assert seen["terminate_callback"]({"elapsed": 0.0}) in (False, "abandon")
+
+
+def test_the_phase_is_off_by_default(monkeypatch):
+    import discopt.solvers.oa as oa
+
+    monkeypatch.delenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", raising=False)
+    assert oa._lp_nlp_bb_highs_primal_phase_enabled() is False

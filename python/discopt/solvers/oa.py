@@ -6566,8 +6566,25 @@ def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
     through the route's own separator (fixed NLP, verified), its HiGHS bound is
     **discarded** (never merged), and the rows it hands on are rows the separator
     returned, valid for the relaxation exactly as when the in-house tree adds them. The
-    in-house tree's bound is the only bound reported. A phase whose tree finishes early
-    ends early. Read per call.
+    in-house tree's bound is the only bound reported. It fires at the check-in where the
+    in-house tree has used ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget without
+    closing the gap, so an instance the tree certifies before that never runs it, and
+    while armed it replaces the #2432 no-incumbent phase. Read per call.
+
+    **Kept as a documented opt-in, default OFF** (CLAUDE.md section 5). Panel
+    2026-12-08, the 134 routed instances, 30 s, OFF/ON interleaved, every incumbent
+    verified (``performance-plan.md`` section 136.1): 602 checks, no false bound or
+    unverified point; on #2470's 90, incumbents 69 -> 75, median primal gap 25.1% ->
+    9.6%, certified 1 -> 3. Over the 134: certified 29 -> 30, primal better on 49 /
+    worse on 29, **bound better on 32 / worse on 43**, and ``m7`` lost its certificate
+    (OFF certified 3/3 at ~17 s, ON 0/3): the trigger interrupts the in-house tree and
+    the fresh tree does not recover its progress. A certificate regression fails bar 1,
+    so it is not the default. It suits a caller who wants a good incumbent within the
+    time limit more than a certificate.
+
+    *What would change that:* a phase that does not discard the in-house tree's
+    progress (a tree that can be resumed, or one that keeps its rows and branching
+    state across the phase), measured on the same panel without the ``m7`` loss.
     """
     return os.environ.get("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "0").strip().lower() not in (
         "0",
