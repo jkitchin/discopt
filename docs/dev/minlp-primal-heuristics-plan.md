@@ -530,3 +530,102 @@ Measurements (30 s per instance; output in the scratchpad, not the repo; standal
     - The dive ran on 44 instances and improved the incumbent on 3: nvs04, nvs08 and nvs21. It gave the final incumbent on nvs04 and nvs08.
     - Wall: 2226.4 s ON vs 2222.6 s OFF; mean +0.03 s per instance, sd 0.79.
   - **Decision: graduated, default ON, under bar 2(a).** The dive is cert-clean and neutral, and SCIP runs `nlpdiving` by default (`HEUR_FREQ` 10). `heuristics={"nlp_diving": False}` / `DISCOPT_HEUR_NLP_DIVING=0` opts out.
+
+### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
+
+What landed:
+- **`python/discopt/_relax/lns.py`** is a derived work of eight SCIP 10.0.2 files:
+  - `heur_dins.c`, `heur_gins.c`, `heur_crossover.c` and `heur_alns.c`;
+  - `bandit_exp3ix.c`, `bandit_exp3.c`, `bandit_ucb.c` and `bandit_epsgreedy.c`.
+
+  They are Apache-2.0; see `THIRD_PARTY_NOTICES.md`. What is ported verbatim, with SCIP's default values:
+  - the neighbourhood rules: DINS's agreement and `delta` flags, the general-integer re-bound and the Hamming row; GINS's graph distance, potential and rolling horizon; crossover's `nusedsols` tuples;
+  - the node budgets (`nodesofs`, `nodesquot`, setup charge), the waiting rules and GINS's failure back-off;
+  - ALNS's fixing-rate control, its reward and the four bandit updates.
+
+  The sub-MIP becomes a sub-MINLP, the same model with its box restricted, solved by discopt's own tree. That sub-problem gets a node limit, a wall slice, a `f(x) <= cutoff` row at SCIP's `minimprove` share of the gap, and the LNS switched off inside it. The module docstring lists the other changes. ALNS's arms are RENS, RINS, local branching, crossover, DINS and GINS.
+- **`discopt.heuristics`** gains `dins`, `gins`, `crossover` and `alns`. Each takes the shared signature plus `incumbent=` and `pool=`, and unknown options raise.
+- **In the solve,** the keys `dins`, `gins` and `alns` (`DISCOPT_HEUR_<NAME>`) run at SCIP's node frequencies once the tree holds an incumbent:
+  - GINS: frequency 10, offset 8.
+  - ALNS: frequency 20.
+  - DINS: frequency 15, because SCIP's is -1 (off).
+
+  They are wired in two places:
+  - **Native kernel.** A new Rust hook, `LnsHook` in `bnb/spatial_tree.rs` (`lns_hook`/`lns_hook_every` on `solve_spatial_tree_py`), hands Python the node count, the node's point, the incumbent and the global bound. A point it returns is adopted only on strict improvement. The sub-MINLP is a nested native tree with the integer box restricted, the Hamming row appended and `initial_incumbent` set to the cutoff. Points are verified by `_native_kernel_verify_point`. Test: `lns_hook_runs_on_schedule_and_is_adopted_only_on_improvement`.
+  - **Python tree.** The LNS runs as step (4) of the adaptive LNS layer (#267), after local branching.
+
+  Common to both:
+  - Each call gets a `_role2_budget(min(2 s, remaining))` slice.
+  - The sub-solve's effort is charged to SCIP's node budgets as `max(sub-tree nodes, sub wall / host-tree wall per node)`. A discopt sub-node is not one SCIP node; under `deterministic` only nodes are charged.
+  - Every call and every adopted point is attributed in `solver_stats["heuristics"]`.
+- **Defaults since the panel below:** `gins` and `alns` are ON, and `dins` is OFF, as in SCIP. `off` / `=0` opts out; `on` / `=1` opts in.
+- **Crossover is a standalone function and an ALNS arm, with no in-solve key.** Its entry experiment failed the kill criterion (below).
+- `scripts/heuristic_panel.py --incumbent-solve S` gives an improvement heuristic the incumbent of an S-second default solve, plus that solve's verified points as `pool`.
+
+Measurements (30 s per instance unless stated; output in the scratchpad, not the repo):
+- **Entry experiment (CLAUDE.md §4), run before the in-solve wiring.**
+  - Population: the 23 gap instances, 8 from the in-repo corpus and 15 from the #2431 set, where a 30 s default solve ends with a gap.
+  - Each arm was run once from the solve's final incumbent, with every point `verify_point` accepted during the solve as the pool. DINS, GINS and crossover got a 10 s sub-MINLP with 5000 nodes and SCIP's 1 % cutoff; ALNS got 4 steps of 8 s.
+  - Kill criterion, recorded after 2 of 23 results: an arm with fewer than 2 instances showing a verified strict improvement is not shipped in-solve. ALNS must also improve at least as many instances as its best single arm.
+  - Result: 21 instances had an incumbent (2 had none).
+
+    | Arm | Instances improved | Which |
+    |---|---|---|
+    | DINS | 2 | blend146, kport40 |
+    | GINS | 3 | blend146, blend531, contvar |
+    | crossover | 1 | sfacloc2_3_95 |
+    | ALNS | 5 | 4stufen, blend146, kport40, sfacloc2_3_95, supplychainr1_022020 |
+
+    For comparison, RENS improved 4 and RINS 2 as sub-MINLPs.
+  - **Crossover is killed as an in-solve key.** Its pool rarely holds 3 solutions that agree on two thirds of the integers: it declined on 20 of 21. It stays a standalone function and an ALNS arm.
+  - DINS, GINS and ALNS passed.
+- **Cost inside the tree, measured on 4stufen** (native kernel, 30 s, load about 9).
+  - With all three keys ON the tree processes 285 nodes against 16656–22022 in the four OFF runs, with the same incumbent and bound.
+  - A no-op hook (installed, never solving) leaves the node count at OFF's level: 22973 and 15634 against 19974 and 16656. So the hook itself costs nothing; the sub-solves are the cost.
+  - DINS takes seven 2 s calls early. SCIP's budget is `nodesofs` 5000 nodes, and the sub-tree's nodes (about 2.3 ms) are cheaper than the host tree's early ones (13–18 ms), so the node-equivalent charge does not bind before about 5000 sub-nodes. That is SCIP's default, and SCIP runs DINS off.
+- **Layer 1 (SCIP `checkSol` oracle, `scripts/heuristic_panel.py --incumbent-solve`)**, 10 s per heuristic.
+
+  | Panel | Instances | Points found | SCIP-checked | Disagreements |
+  |---|---|---|---|---|
+  | 10 s incumbent solve: corpus integer instances | 62 | gins 1 | 1 | 0 |
+  | 10 s incumbent solve: #2431 set | 49 | crossover 1, alns 1 | 2 | 0 |
+  | 30 s incumbent solve: #2431 gap instances | 15 | gins 3, dins 1, crossover 1, alns 1 | 6 | 0 |
+
+  On the 49 set a 10 s solve finds no incumbent on 43 instances, hence the 30 s re-run. Most standalone calls decline by SCIP's own rules: GINS finds no neighbourhood with positive potential, DINS's fixing rate is below 0.3 or every integer would be fixed, and crossover has fewer than 3 pool points.
+- **Layer 3 (SCIP reference, `scripts/scip_heuristic_reference.py --attribution`, 30 s, default SCIP)**, on the 62 corpus and 49 set integer instances.
+  - ALNS gives SCIP's best incumbent on 10 corpus and 17 #2431 instances.
+  - Crossover does so on 6 of the #2431 set (blend146, blend480, blend531, crudeoil_li01, p_ball_30b_5p_2d_h, p_ball_30b_5p_3d_h), and GINS on 3 (blend146, crudeoil_pooling_ct1, crudeoil_pooling_ct4).
+  - DINS is never called: it is off in SCIP.
+  - SCIP's in-tree crossover gains where our entry experiment's crossover declined, because SCIP's pool is fuller: it keeps every heuristic's solutions.
+- **Layer 4 (§5 panel).**
+  - Setup: ON vs OFF inside `Model.solve(time_limit=30)`, on `5b00d85` (`7f2ec4a` adds type annotations only). One arm per key, interleaved per instance (off, gins, alns, dins), 2 in parallel.
+  - Population: the 110 integer instances of the in-repo corpus plus the #2431 set. The 12 continuous ones are left out because the keys act only on models with integers. autocorr_bern45-34 and autocorr_bern55-28 return no result in any arm.
+  - Cert-clean over 432 runs: no bound past its optimum, no false optimal, every incumbent verified. No certificate gained or lost by any key.
+
+  | Key | Fired on | Adopted on | Better / worse | Wall ON-OFF, mean (sd) |
+  |---|---|---|---|---|
+  | `alns` | 17 | 5 (blend146, blend531, qapw, sfacloc2_3_95, supplychainr1_022020) | 7 / 1 | 0.00 s (3.97) |
+  | `dins` | 8 | 3 (kport40, supplychainr1_022020, tspn10) | 5 / 2 | -0.06 s (1.67) |
+  | `gins` | 3 | 1 (blend146) | 4 / 3 | -0.09 s (3.18) |
+
+  - **Every worse row and every lost incumbent was re-run alone,** 2 runs per arm, interleaved. Each is spread:
+    - casctanks: OFF itself gives 9.2076 and 9.1635.
+    - blend480: gins and dins are worse in 1 of 2 runs, and the LNS made no call in either.
+    - qapw: gins and dins equal OFF.
+    - crudeoil_lee1_08: OFF itself loses its incumbent in 1 of 2 runs.
+    - crudeoil_pooling_ct2: no arm finds a point in 7 of 8 runs.
+    - unitcommit2's gain: all arms equal.
+  - **The gains re-run alone** (2 runs per arm):
+    - ALNS is better than OFF on all 5 of its adoptions in 2 of 2 runs: blend146 40.78 vs 29.10, blend531 12.93 vs 6.98, kport40 40.67/40.16 vs 40.76, sfacloc2_3_95 16.15 vs 16.46, supplychainr1_022020 2.18e6/2.21e6 vs 3.66e6. qapw is 495710 vs 526964 in 2 of 2 runs.
+    - GINS is better on blend146 (33.77) in 2 of 2.
+    - DINS is better on supplychainr1_022020 (2.64e6/2.37e6) in 2 of 2, but not on kport40.
+  - **Combined panel** (`dins`, `gins` and `alns` all ON vs OFF, 108 instances, 216 runs, on the same commit): cert-clean.
+    - Better on 8 (autocorr_bern35-26, blend146, blend480, blend531, crudeoil_pooling_ct1, qapw, sfacloc2_3_95, supplychainr1_022020); worse on none.
+    - Incumbents: 3 gained (crudeoil_lee3_05, super3t, unitcommit2), none lost. Certificates: none gained, none lost.
+    - Wall +0.08 s mean (sd 1.41), 2093.8 s vs 2084.6 s.
+    - The one instance certified in both arms that is slower by more than 1.5x is tanksize: 7.7 s vs 3.4 s, both at 395 nodes. Those are the LNS calls' wall.
+  - **Decision.**
+    - **ALNS graduates** (default ON): it is measurably helpful, and SCIP runs it by default (`HEUR_FREQ` 20).
+    - **GINS graduates** under bar 2(a): it is cert-clean and neutral-to-helpful, and SCIP runs it by default (`HEUR_FREQ` 10).
+    - **DINS is kept as a documented opt-in** (`heuristics={"dins": True}` / `DISCOPT_HEUR_DINS=1`). SCIP ships it off (`HEUR_FREQ` -1). Its neighbourhood runs by default as an ALNS arm. Alone, its one confirmed gain (supplychainr1_022020) is matched by ALNS. A panel where the `dins` key improves on ALNS would change that.
+    - `off` / `=0` opts out of GINS and ALNS.
