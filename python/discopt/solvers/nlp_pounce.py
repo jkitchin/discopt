@@ -377,7 +377,9 @@ def _decline_unaffordable(
     """``TIME_LIMIT`` without solving when one factorization cannot fit (#2476).
 
     ``None`` means go ahead: no budget, the dense bound fits it, or FERAL's
-    estimate does.
+    estimate does. When the estimate ran and the solve goes ahead, the time it
+    took is taken off ``opts["max_wall_time"]`` (``opts`` is ``solve_nlp``'s own
+    copy), so the analysis and the solve together stay inside the caller's cap.
     """
     t0 = time.perf_counter()
     budget = _wall_budget(opts, hard_stop)
@@ -386,10 +388,22 @@ def _decline_unaffordable(
     pred = _factor_budget.predict(callbacks, lb, ub, cl, cu, budget)
     if pred is None:
         return None
-    # The analysis spends wall time an armed hard stop counts; POUNCE's own
-    # ``max_wall_time`` clock starts only when it does.
-    budget = _wall_budget(opts, hard_stop)
-    if budget is None or pred["seconds"] <= budget:
+    # The analysis spent wall time. An armed hard stop counts it by itself; the
+    # ``max_wall_time`` POUNCE will be given is cut by it here.
+    spent = time.perf_counter() - t0
+    cap = opts.get("max_wall_time")
+    cap_left: Optional[float] = None
+    if cap is not None and math.isfinite(float(cap)) and float(cap) > 0.0:
+        cap_left = float(cap) - spent
+    budget = cap_left
+    if hard_stop is not None:
+        left = hard_stop - time.perf_counter()
+        budget = left if budget is None else min(budget, left)
+    if budget is None:  # unreachable: ``_wall_budget`` found one above from these two
+        return None
+    if budget > 0.0 and pred["seconds"] <= budget:
+        if cap_left is not None:
+            opts["max_wall_time"] = cap_left
         return None
     _factor_budget.STATS["declined"] += 1
     _logger.info(
@@ -403,6 +417,9 @@ def _decline_unaffordable(
         pred["seconds"],
         pred["rate"],
     )
+    # NaN, deliberately, where POUNCE's own iteration-0 ``TIME_LIMIT`` reports ``f``
+    # at its (bound-pushed) start: nothing was evaluated here, and a ``TIME_LIMIT``
+    # objective is no verified value. #2143's ``expired_result`` does the same.
     return NLPResult(
         status=SolveStatus.TIME_LIMIT,
         x=np.asarray(x0, dtype=np.float64).copy(),

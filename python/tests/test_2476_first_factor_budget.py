@@ -166,17 +166,66 @@ def test_rate_calibrates_upward_from_reports(monkeypatch):
     # Too small to time: ignored.
     _factor_budget.record({"total_factor_flops": 1e6, "total_factor_secs": 1e-4})
     assert _factor_budget.rate() == _factor_budget.DEFAULT_RATE
+    # A slow machine's rate (2 x 4e9 < DEFAULT_RATE) must not make the guard
+    # stricter than it is uncalibrated: a bigger factorization can run faster than
+    # any observed, so a calibrated-down rate could decline a solve that fits.
     _factor_budget.record({"total_factor_flops": 4e10, "total_factor_secs": 10.0})
-    assert _factor_budget.rate() == pytest.approx(_factor_budget.RATE_HEADROOM * 4e9)
-    # A slower report does not lower it.
-    _factor_budget.record({"total_factor_flops": 4e10, "total_factor_secs": 20.0})
-    assert _factor_budget.rate() == pytest.approx(_factor_budget.RATE_HEADROOM * 4e9)
     assert _factor_budget.STATS["calibrations"] == 1
+    assert _factor_budget.rate() == _factor_budget.DEFAULT_RATE
+    # A fast one loosens it.
+    _factor_budget.record({"total_factor_flops": 1e11, "total_factor_secs": 1.0})
+    assert _factor_budget.rate() == pytest.approx(_factor_budget.RATE_HEADROOM * 1e11)
+    # A slower report afterwards does not lower it.
+    _factor_budget.record({"total_factor_flops": 4e10, "total_factor_secs": 20.0})
+    assert _factor_budget.rate() == pytest.approx(_factor_budget.RATE_HEADROOM * 1e11)
+    assert _factor_budget.STATS["calibrations"] == 2
     # Under ``deterministic`` nothing measured enters the decision.
     import discopt.solver_tuning as st
 
     monkeypatch.setattr(st, "deterministic_active", lambda: True)
     assert _factor_budget.rate() == _factor_budget.DEFAULT_RATE
+
+
+def test_analysis_time_comes_off_pounces_cap(dense_nlp, monkeypatch):
+    """A solve that goes ahead gets ``max_wall_time`` minus the analysis's time."""
+    import time
+
+    ev, x0 = dense_nlp
+    pause = 0.2
+
+    def slow_fit(*a, **k):
+        time.sleep(pause)
+        return {"seconds": 0.0, "factor_flops": 0.0, "rate": 1.0, "dim": 0, "nnz": 0}
+
+    monkeypatch.setattr(_factor_budget, "predict", slow_fit)
+    seen = {}
+    real_run = nlp_pounce._run_solve
+
+    def spy(problem, *a, **k):
+        seen.update(dict(problem.options_snapshot()[1]))
+        return real_run(problem, *a, **k)
+
+    monkeypatch.setattr(nlp_pounce, "_run_solve", spy)
+    nlp_pounce.solve_nlp(ev, x0, options={"max_wall_time": 5.0, "max_iter": 1})
+    assert 5.0 - pause - 1.0 < seen["max_wall_time"] <= 5.0 - pause
+
+
+def test_analysis_that_spends_the_cap_declines(dense_nlp, monkeypatch):
+    import time
+
+    ev, x0 = dense_nlp
+
+    def slow_fit(*a, **k):
+        time.sleep(0.05)
+        return {"seconds": 0.0, "factor_flops": 0.0, "rate": 1.0, "dim": 0, "nnz": 0}
+
+    monkeypatch.setattr(_factor_budget, "predict", slow_fit)
+    monkeypatch.setattr(
+        nlp_pounce, "_run_solve", lambda *a, **k: pytest.fail("POUNCE started with no cap left")
+    )
+    res = nlp_pounce.solve_nlp(ev, x0, options={"max_wall_time": 0.01})
+    assert res.status == SolveStatus.TIME_LIMIT
+    assert res.iterations == 0
 
 
 def test_malformed_structure_is_refused():

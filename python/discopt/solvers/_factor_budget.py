@@ -28,21 +28,31 @@ Why this is safe to skip:
   with the starting point. The one outcome it can differ from: a starting point
   that already passes POUNCE's convergence test at iteration 0, which POUNCE
   checks before the clock and would report ``OPTIMAL`` after the overrun. The
-  skip returns that same point, as ``TIME_LIMIT``.
-* The prediction errs toward running the solve. The rate is
-  :data:`RATE_HEADROOM` times the fastest rate observed in this process (or the
-  optimistic :data:`DEFAULT_RATE` before any is observed), so the predicted time
-  is below the real one unless FERAL's estimate overstates POUNCE's factor by
-  more than that headroom. Measured on ``telecomsp_metro``: estimate 5.17e10
-  flops against POUNCE's 3.84e10 (discopt links an older FERAL, whose ``Auto``
-  ordering resolved differently).
+  skip returns that same point, as ``TIME_LIMIT``. Its objective is NaN, where
+  POUNCE reports ``f`` at its start: see ``nlp_pounce._decline_unaffordable``.
+* The prediction errs toward running the solve. The rate is the optimistic
+  :data:`DEFAULT_RATE`, raised to :data:`RATE_HEADROOM` times the fastest rate
+  observed in this process when that is higher. Calibration only ever loosens
+  the guard: a slow machine's observed rate would make it stricter, and a larger
+  factorization than any observed so far can run faster than all of them (its
+  bigger fronts use multithreaded BLAS better), so a calibrated-down rate could
+  decline a solve that would have fit. Even uncalibrated the guard catches the
+  case it exists for: ``telecomsp_metro`` predicts 5.17e10 / 3e10 = 1.7 s against
+  a 1 s cap. FERAL's estimate there overstates POUNCE's factor (3.84e10 flops):
+  discopt links an older FERAL, whose ``Auto`` ordering resolved differently.
+* On a first analysis of a structure, the analysis time is taken off the cap
+  POUNCE is given when the solve goes ahead, so the caller's ``max_wall_time``
+  still bounds the two together. Repeat solves of a structure hit the cache.
 * A cheap dense bound gates the analysis: a KKT of order ``N`` costs at most
   ``N**3`` proxy flops, so when that bound fits the budget no analysis runs.
   Every model in the in-repo corpus stays under it.
 
 Under ``deterministic`` the rate is never calibrated from timings: the decision
-uses :data:`DEFAULT_RATE` only, so it depends on the budget POUNCE was given and
-nothing measured.
+uses :data:`DEFAULT_RATE` only. The budget it is compared with is still read off
+the wall clock there (``subsolve_wall_options`` makes ``max_wall_time`` the
+role-1 remainder, and an armed hard stop is a clock), so near the deadline
+whether a solve is declined can vary between runs, as POUNCE's own time limit
+does. No measured *rate* enters the decision.
 
 ``DISCOPT_NLP_FACTOR_BUDGET=0`` turns the guard off. It is an opt-out for a
 shipped default, kept so the guard can be A/B'd.
@@ -68,7 +78,8 @@ _logger = logging.getLogger(__name__)
 #: uncalibrated prediction under-states the time.
 DEFAULT_RATE = 3.0e10
 
-#: Factor applied to the fastest rate observed in this process. 2x keeps the
+#: Factor applied to the fastest rate observed in this process before it can
+#: replace :data:`DEFAULT_RATE` (only ever upward; see :func:`rate`). 2x keeps the
 #: prediction under the real time even where FERAL's estimate overstates POUNCE's
 #: factor (35% on ``telecomsp_metro``).
 RATE_HEADROOM = 2.0
@@ -93,12 +104,15 @@ def enabled() -> bool:
 
 
 def rate() -> float:
-    """The optimistic proxy-flop rate used to convert a prediction to seconds."""
+    """The optimistic proxy-flop rate used to convert a prediction to seconds.
+
+    Never below :data:`DEFAULT_RATE`: calibration may only loosen the guard.
+    """
     from discopt.solver_tuning import deterministic_active
 
     if _observed_rate is None or deterministic_active():
         return DEFAULT_RATE
-    return RATE_HEADROOM * _observed_rate
+    return max(DEFAULT_RATE, RATE_HEADROOM * _observed_rate)
 
 
 def record(linear_solver: Optional[dict]) -> None:
