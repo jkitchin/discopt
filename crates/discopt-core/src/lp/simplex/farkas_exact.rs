@@ -512,6 +512,10 @@ fn float_certifies(
         scale += (bi * yi).abs();
     }
     for j in 0..n {
+        // A held column is skipped on the premise that the correction rounds left its
+        // reduced cost exactly zero. `exact_final` recomputes it instead; here the
+        // premise supports a certificate, so `DISCOPT_FARKAS_FLOAT_CERT=check` is the
+        // mode that cross-checks it.
         if held.contains(&j) {
             continue;
         }

@@ -280,7 +280,7 @@ def _control(budget):
     return json.loads(lines[-1][len("CONTROL ") :])
 
 
-def test_the_gate_repairs_without_moving_the_answer():
+def test_the_gate_moves_the_answer_only_by_a_refusal():
     """Regime (a) as a DIFFERENTIAL, over deterministic iteration budgets.
 
     The gate has two outcomes (see :func:`_exit_verified_incumbent`), and each makes
@@ -345,6 +345,11 @@ def test_the_gate_repairs_without_moving_the_answer():
         assert r["sense"] * gated[0] >= r["sense"] * ungated[0], (
             f"max_nodes={budget}: the refusal improved the objective: "
             f"{ungated[0]!r} -> {gated[0]!r}"
+        )
+        # Nor may it strengthen the claim: a gated certificate the stub lacks would
+        # be a certificate issued on the strength of a refusal.
+        assert ungated[3] or not gated[3], (
+            f"max_nodes={budget}: the refusal added a certificate the stub lacks"
         )
 
     assert reproduced, (

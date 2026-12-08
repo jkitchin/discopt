@@ -2299,7 +2299,20 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   time limit, not the bundle. The root symmetrization and the skipped drive-out fire on
   neither panel (they act on IIS probes); `test_2225_iis_rust_probes.py` asserts each
   fires on its captured probe and what it changes, and passes with
-  `DISCOPT_FARKAS_FLOAT_CERT=check` (13 passed). Graduated: cert-clean and not harmful.
+  `DISCOPT_FARKAS_FLOAT_CERT=check` (13 passed). Graduated: cert-clean on both panels and
+  neutral there (identical nodes and optima), so by section 5 bar 2 each graduates as
+  *helpful on its class*, the IIS probes, where the full MIPcc27 entry panel went from
+  37 to 40 complete with them on: `MILP_SYM_ROOT_SYMMETRIZE` takes a presolve-off
+  `hole10` probe from undecided at 30 s to infeasible in 5.9 s (roundoff no longer drops
+  every generator); `HEUR_SKIP_DRIVE_OUT`, `MILP_COMPLETION_WARM` and
+  `MILP_FIX_COMPLETE_DIRECT` take a vertex-cover probe from 14.3 s to 2.2 s with the same
+  nodes (measured together; the first two are also HiGHS's behaviour, which starts
+  completion LPs from the root basis and takes its simplex's infeasible verdict);
+  `FARKAS_FLOAT_CERT` takes a `misc05inf` probe from 14.0 s to 6.0 s with the same nodes
+  and rescues; `FARKAS_BASIS_SOLVE` takes `misc05inf` probe m94 from 2.55 s to 2.32 s.
+  The panels compared the bundle only all-off against all-on, so one flag that hurts on
+  its own could hide inside it; the identical node counts on all 33 MIPLIB-38 instances
+  make that unlikely, and each flag keeps its `=0` opt-out.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
