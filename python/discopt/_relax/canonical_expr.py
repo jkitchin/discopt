@@ -147,9 +147,25 @@ class CNode:
         return self.kind == "opaque"
 
 
+#: Instance attribute that caches :func:`_sort_key` on a :class:`CNode` (#2469).
+_SORT_KEY_ATTR = "_sort_key_repr"
+
+
 def _sort_key(node: "CNode"):
-    """Total, deterministic ordering of CNodes (by their primitive key repr)."""
-    return repr(node.key)
+    """Total, deterministic ordering of CNodes (by their primitive key repr).
+
+    #2469: cached on the node. ``key`` is a nested tuple that embeds every
+    descendant's key, so ``repr`` costs the size of the subtree, and a node is
+    sorted once per sum or product it is merged into: on maxcsp-ehi-85-297-12
+    ``canonicalize`` made 1.08M ``repr`` calls (1.65 s of 13 s under cProfile) for
+    ~154k nodes. ``key`` is immutable, so the cached string is the one ``repr``
+    would return; the order is unchanged.
+    """
+    cached = node.__dict__.get(_SORT_KEY_ATTR)
+    if cached is None:
+        cached = repr(node.key)
+        object.__setattr__(node, _SORT_KEY_ATTR, cached)
+    return cached
 
 
 # Numpy-backed evaluators for constant-argument intrinsic calls. Deliberately the
