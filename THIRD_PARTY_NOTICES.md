@@ -128,6 +128,11 @@ implements: a covering MIP picks the variables to fix, then the sub-MIP left is 
 written from the paper, not translated from SCIP's source; its module docstring lists how it
 differs from SCIP's heuristic.
 
+`crates/discopt-core/src/bnb/fix_propagate.rs` implements the fix-and-propagate dives of
+SCIP's `clique` and `shiftandpropagate` heuristics (the latter published by Berthold and
+Hendel, J. Heuristics 21, 2015) from their published descriptions; no SCIP source was
+translated. Its bound propagation is the HiGHS-derived `Domain` above.
+
 `python/discopt/_relax/nonconvex_pump.py` implements the published nonconvex feasibility
 pump (D'Ambrosio, Frangioni, Liberti and Lodi, SEA 2010, LNCS 6049, pp. 350-360) from the
 paper's description; its perturbation on a cycle is the flip rule of the MIP pump
