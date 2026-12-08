@@ -3512,6 +3512,87 @@ def _native_kernel_seed_candidates(
             yield from _seed_emit(origin, "lp_feasibility_pump", _px)
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, ON by default since its §5
+        # panel): SCIP's NLP diving from the relaxation point, Rust FBBT between
+        # bound changes, one-level backtracking. Like the pump it is an extra source
+        # and does not count toward ``_seed_yielded``. The ``@attributed`` decorator
+        # on ``nlp_diving_candidates`` is the authoritative switch. After the LP pump,
+        # not before: ahead of it the dive's ~2 s came out of the pump's share of the
+        # window and ``supplychainr1_022020`` lost the pump's 3661847 (4277282 ON, 2/2
+        # runs alone). SCIP also runs it late (after the LP plunge).
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nlp_diving"):
+            from discopt._relax.nlp_diving import nlp_diving_candidates
+
+            _nd_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _nd_nlp = _kernel_nlp_options(nlp_options, {}, _nd_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _nd = nlp_diving_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            else:
+                _nd = nlp_diving_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            for _pt in _nd:
+                yield from _seed_emit(origin, "nlp_diving", _pt)
+
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
+        # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
+        # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
+        # anything else at no cost. An extra source like the pump and the dive: not
+        # counted toward ``_seed_yielded``, and after the LP pump so it takes none of
+        # the pump's share of the window. The ``@attributed`` decorator on
+        # ``mpec_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("mpec"):
+            from discopt._relax.mpec_heuristic import mpec_candidates
+
+            _mp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _mp_nlp = _kernel_nlp_options(nlp_options, {}, _mp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _mp = mpec_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            else:
+                _mp = mpec_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            for _pt in _mp:
+                yield from _seed_emit(origin, "mpec", _pt)
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3539,6 +3620,50 @@ def _native_kernel_seed_candidates(
         if ils is not None and ils[0] is not None:
             KERNEL_SEED_ILS_STATS["found"] += 1
             yield from _seed_emit(origin, "integer_local_search", ils[0])
+
+    if not int_pos and time.perf_counter() < deadline:
+        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default ON since
+        # its §5 panel): SCIP's ``heur_multistart.c``, its ``onlynlps`` class. 100
+        # random points moved by constraint consensus, clustered, at most 3 sub-NLPs.
+        # Ahead of the stratified multistart, not after it: in the entry experiment
+        # (70 pure-continuous instances, 12 s each) it never took more than 3.1 s
+        # (median 0.26 s), and on the three instances where it beat the stratified
+        # multistart (powerflow0014p, powerflow0039p, qp3) that one either ran the
+        # whole 12 s without a point or missed the optimum. The ``@attributed``
+        # decorator on ``consensus_multistart_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("consensus_multistart"):
+            from discopt._relax.consensus_multistart import consensus_multistart_candidates
+
+            _cm_budget = _role2_budget(max(1e-3, min(4.0, deadline - time.perf_counter())))
+            _cm_nlp = _kernel_nlp_options(nlp_options, {}, _cm_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _cm = consensus_multistart_candidates(
+                    _make_evaluator(_src_model),
+                    model=_src_model,
+                    lb=lb[:_src_n],
+                    ub=ub[:_src_n],
+                    lift=(ev, xr if xr is not None else midpoint),
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            else:
+                _cm = consensus_multistart_candidates(
+                    ev if ev is not None else _make_evaluator(model),
+                    model=model,
+                    lb=lb[:n_orig],
+                    ub=ub[:n_orig],
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            for _pt in _cm:
+                yield from _seed_emit(origin, "consensus_multistart", _pt)
 
     if not int_pos and time.perf_counter() < deadline:
         try:
@@ -4861,12 +4986,22 @@ def _try_native_spatial_kernel(
     # opts out; see the helper).
     if _kernel_node_lp_slack_retry_enabled():
         solve_kwargs["node_lp_slack_retry"] = True
+    # #2472: held-term shares by operand width; operand ranges from fixed rows.
+    if _kernel_held_width_share_enabled():
+        solve_kwargs["held_width_share"] = True
+    if _kernel_blf_width_share_enabled():
+        solve_kwargs["blf_width_share"] = True
+    if _kernel_form_row_range_enabled():
+        solve_kwargs["form_row_range"] = True
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
     _max_open = _kernel_max_open_nodes(spec)
     if _max_open is not None:
         solve_kwargs["max_open_nodes"] = int(_max_open)
+    # #2472: a caller who named no ``max_nodes`` gets the clock, the gap and the
+    # frontier budget above, not the 100k default (see the helper).
+    solve_kwargs["max_nodes"] = _kernel_node_budget(max_nodes, _max_open)
     # #917: hand the kernel the caller's withheld #844 reserve so it can reclaim
     # the slice at its own deadline — but only while it already holds an incumbent,
     # the one state in which that fallback has nothing to contribute. The kernel is
@@ -14140,6 +14275,24 @@ _IPX_PROBE_BUDGET_CAP_S = 30.0
 _IPX_PROBE_BUDGET_FRACTION = 0.40
 
 
+def _charge_probe_nodes(max_nodes: int, spent: int) -> int:
+    """``max_nodes`` left for the lifted arm after a losing #1236 probe spent ``spent``.
+
+    Only a cap the CALLER named is one budget for the call. The default is not a
+    cap they chose (#2010, ``_ipx_lift_race``): charged, it became ``100_000 -
+    spent``, which the native kernel (#2472) and the MILP engine (#1874) then
+    honour as a caller's cap instead of reading it as uncapped. Floored at 1 so
+    the lifted arm still runs.
+
+    Route-independent, so it also changes the Python tree's budget: after a losing
+    probe that tree now gets the full 100k default where it used to get ``100_000 -
+    spent``. A small, sound budget change (more nodes, same certificate rules).
+    """
+    if int(max_nodes) == _DEFAULT_MAX_NODES:
+        return int(max_nodes)
+    return max(1, int(max_nodes) - int(spent))
+
+
 def _ipx_unlifted_probe(
     model, time_limit, elapsed, **solve_kwargs
 ) -> tuple[Optional["SolveResult"], int]:
@@ -14976,6 +15129,154 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
+
+
+def _kernel_full_budget_enabled() -> bool:
+    """``DISCOPT_KERNEL_FULL_BUDGET`` (#2472): let the native spatial kernel use the
+    caller's time budget instead of stopping on the 100k-node ``max_nodes`` default.
+
+    The kernel took ``max_nodes`` straight from ``solve_model``, so on a solve given
+    only a ``time_limit`` the 100k default was the binding limit, which the caller
+    never asked for. Measured on main at 30 s, one thread: 12 MINLPLib instances
+    exit ``node_limit`` at exactly 100,000 nodes on the ``native-spatial`` route
+    (the ``kall_congruentcircles``/``kall_diffcircles`` family, ``mathopt4``,
+    ``trigx``) while SCIP 10, which has no default node limit, proves all 12 in
+    30 s. This is the kernel-side mirror of the MILP engine's #1874
+    (``_milp_engine_full_budget_enabled``).
+
+    With the gate on and no caller-named ``max_nodes``, the kernel is node-uncapped
+    and the clock, the gap and the open-frontier memory budget (#2092,
+    ``_kernel_max_open_nodes``) govern; the frontier budget is what bounds memory,
+    so with ``DISCOPT_FRONTIER_MEMORY_MB=0`` (no budget) the 100k default stays the
+    cap. An explicit ``max_nodes`` is passed through exactly as named; the default
+    cannot be told from an explicit ``100_000`` (``_DEFAULT_MAX_NODES``).
+
+    A budget, not solver math: bound-neutral on every run that finishes under 100k
+    nodes (same nodes, same objective), and a run that used to stop at the cap
+    searches on with the same certificate rules. Measurement in the #2472 PR.
+    Default ON; ``=0`` restores the 100k default cap.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FULL_BUDGET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_held_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out):
+    share a held univariate term's branching gap among its argument's columns by
+    ``|coeff| * width`` instead of equally (``SpatialTreeConfig::held_width_share``).
+
+    Held terms outrank every other violation in the kernel's spatial score, and an
+    equal share ties every operand, so the lowest column won whatever its width:
+    on ``mathopt4`` (``sin(2 x1 + 3 x2)`` held) ``x1`` was split to width 1e-4
+    while ``x2`` kept width 13.45, and the bound stayed at -454.76 (objective >= 0)
+    for 584k nodes. Branching order only.
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: ``mathopt4`` certified in 261 nodes (OFF: 596k
+    nodes, bound -454.76), ``trigx`` in 31 (OFF: 542k nodes, bound 0); no other of
+    the 12 changes. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_blf_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out): share
+    an affine-form product or square's branching gap among its forms' columns by how
+    much each widens the product, ``(|a_c| width(B) + |b_c| width(A)) * width(c)``,
+    instead of equally (``SpatialTreeConfig::blf_width_share``).
+
+    The same equal-share defect as ``DISCOPT_KERNEL_HELD_WIDTH_SHARE``, on the
+    ``BlfTerm`` path. On ``kall_congruentcircles_c51/c61/c72`` the weakest open
+    nodes held coordinates split to width 1e-3 or 0 while their partners in the
+    same non-overlap squares stayed 1 to 3 wide; at 60 s the bound sat at 0.118 /
+    0 / 0 after 310k / 161k / 15k nodes. With the flag all three certify in 60 s:
+    1,251 / 9,275 / 4,813 nodes, bounds at or below the reference. Branching order
+    only.
+
+    Section 5 panel (2026-12-08; in-repo corpus of 74 ``.nl`` files, 20 s, ON vs OFF
+    interleaved with the other #2472 flags at their defaults, incumbents re-checked
+    with ``verify_point``, bounds against ``minlplib.solu`` with the objective
+    sense): cert-clean, 362 checks, 0 problems. Certified 59 -> 60 (``tspn10``,
+    which certifies near the limit either way), none lost; the other 5 changed rows
+    differ by a few nodes or are time-limited. On the 12 #2472 instances at 30 s:
+    12/12 certified ON against 9/12 OFF (c51, c61, c72 gained), every bound at or
+    below the reference; ``c52`` 55 -> 111 nodes and ``kall_diffcircles_5b``
+    1,171 -> 2,573 nodes (1.5 -> 2.5 s) are the cost. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_BLF_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_form_row_range_enabled() -> bool:
+    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; **graduated, default ON**, ``=0`` opts out): clip
+    an affine-form product or square's operand interval to the range a fixed row
+    places on the same linear form (``SpatialTreeConfig::form_row_range``).
+
+    The interval came from the column box alone, so the ordering row ``x2 - x4 <= 0``
+    of ``kall_congruentcircles_c41`` never made the operand of ``(x2 - x4)^2``
+    sign-definite, and the non-overlap row ``(x2 - x4)^2 >= 1`` never yielded its
+    linear consequence ``x4 - x2 >= 1``. Adding those consequences by hand certifies
+    c41 at the root (1 node) where the kernel ran 949k nodes uncertified.
+    Bound-changing (tighter propagation and envelopes); sound because every feasible
+    point satisfies the row. Differential bound test and feasible-point sampling on
+    fixed boxes: the Rust test
+    ``form_row_range_bound_is_tighter_and_valid_on_fixed_boxes_2472`` (``spatial_kernel``).
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: 7 of 12 certify that did not (OFF -> ON):
+    ``kall_congruentcircles_c41`` 935k nodes -> 1, ``c42`` -> 2,301, ``c52`` -> 55,
+    ``c62`` -> 211, ``c63`` -> 3, ``kall_diffcircles_5a`` -> 517 and ``5b`` -> 1,171
+    (both also find the optimum 5.116179, OFF stopped at 6.2228 / 5.2664); every
+    bound at or below the reference optimum. ``c51``, ``c61``, ``c72`` stay open.
+    Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:
+    """The ``max_nodes`` handed to the native spatial kernel (#2472).
+
+    The caller's own value when they named one; uncapped when they did not and
+    a frontier memory budget (``max_open``) bounds the search; else the default.
+    """
+    max_nodes = int(max_nodes)
+    if max_nodes != _DEFAULT_MAX_NODES or max_open is None:
+        return max_nodes
+    if not _kernel_full_budget_enabled():
+        return max_nodes
+    return _MILP_ENGINE_UNCAPPED_NODES
 
 
 def _tree_max_open_nodes(n_vars: int) -> Optional[int]:
@@ -17439,7 +17740,12 @@ def solve_model(
         search, and an LP or convex QP is solved without branching, so on those
         routes a non-default value is not used and a ``UserWarning`` says so.
     max_nodes : int, default 100_000
-        Maximum number of B&B nodes before stopping.
+        Maximum number of B&B nodes before stopping. An explicit value is honoured
+        exactly. Left at the default, the native MILP engine (#1874) and the native
+        spatial kernel (#2472) are not node-capped: the time limit, the gap and the
+        open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``) govern. Since the
+        default cannot be told from an explicit ``100_000``, pass ``100_001`` or
+        ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
         environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
@@ -20595,7 +20901,7 @@ def solve_model(
                     # using it as a bound get up to 2x the nodes it asked for
                     # (review finding 6). Floored at 1 so the lifted arm still
                     # runs -- a probe cannot silently consume the whole search.
-                    max_nodes = max(1, max_nodes - _ipx_probe_nodes)
+                    max_nodes = _charge_probe_nodes(max_nodes, _ipx_probe_nodes)
                     # Surfaced as `cheap_first/probe_nodes`, because the
                     # `node_count` of the answer below covers only the winning
                     # arm and would otherwise hide this search entirely.
@@ -26467,6 +26773,64 @@ def solve_model(
                         raise
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+            # --- Constraint-consensus multistart (#2441 item 6) ---
+            # SCIP's ``heur_multistart.c`` on the class it serves (``onlynlps``):
+            # random points moved by constraint consensus, clustered, one sub-NLP per
+            # cluster (at most 3). Ahead of the stratified multistart below, which
+            # runs either way: it is cheap (at most 3.1 s in its entry experiment) and
+            # its points then raise the bar the stratified multistart must beat.
+            # Default ON since its §5 panel; the ``@attributed`` decorator on
+            # ``consensus_multistart_candidates`` is the authoritative switch.
+            if (
+                _mc_lp_relaxer is not None
+                and not _model_is_convex
+                and not _lns_has_integers
+                and not _root_optimum_proven()
+                and _root_heur_nlp_entry_ok(evaluator)
+                and _tuning().heuristic_runs("consensus_multistart")
+            ):
+                try:
+                    from discopt._relax.consensus_multistart import (
+                        consensus_multistart_candidates,
+                    )
+
+                    _ccm_inc = tree.incumbent()
+                    _t_ccm = time.perf_counter()
+                    _ccm_budget = _role2_budget(
+                        max(1e-3, min(4.0, _deadline - time.perf_counter()))
+                    )
+                    _ccm = consensus_multistart_candidates(
+                        evaluator,
+                        model=model,
+                        lb=np.asarray(lb, dtype=np.float64),
+                        ub=np.asarray(ub, dtype=np.float64),
+                        backend=_resolve_heuristic_backend(nlp_solver),
+                        time_budget=_ccm_budget,
+                        deadline=_deadline,
+                        incumbent_obj=(
+                            float(_ccm_inc[1])
+                            if _ccm_inc is not None and _ccm_inc[1] < _SENTINEL_THRESHOLD
+                            else None
+                        ),
+                    )
+                    _observe_heur_nlp(time.perf_counter() - _t_ccm)
+                    for _x_ccm in _ccm:
+                        _obj_ccm = float(evaluator.evaluate_objective(_x_ccm))
+                        _ccm_feas = not cl_list or _check_constraint_feasibility(
+                            evaluator, _x_ccm, cl_list, cu_list
+                        )
+                        if np.isfinite(_obj_ccm) and _obj_ccm < _SENTINEL_THRESHOLD and _ccm_feas:
+                            _inject_incumbent(
+                                np.asarray(_x_ccm).copy(),
+                                _obj_ccm,
+                                source="consensus_multistart",
+                            )
+                except OpenMPRuntimeConflictError:
+                    # #2205: an NLP backend that cannot load here refuses the solve.
+                    raise
+                except Exception as e:
+                    logger.debug("Consensus multistart failed: %s", e)
 
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic

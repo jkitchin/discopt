@@ -10932,6 +10932,11 @@ class Model:
         # and is charged to ``time_limit`` (it runs after ``_t_solve0``). Past the
         # limit it stops between rows and the solve returns ``time_limit`` with no
         # search: a row it has not collected yet must not reach a solver.
+        # Deliberately broader than ``solve_model``'s own spent-before-search exit
+        # (default ``bb`` path only, off under ``DISCOPT_PRESOLVE_DEADLINE=0``): the
+        # collection runs for every ``solver=`` and is not an optional presolve pass
+        # that lever could skip, so once it stops no backend may run, whichever is
+        # selected.
         from discopt.modeling._exact_polynomial import CanonicalizationExpired
 
         try:

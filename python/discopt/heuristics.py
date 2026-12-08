@@ -52,19 +52,22 @@ __all__ = [
     "HeuristicResult",
     "SOLVE_KEYS",
     "available",
+    "consensus_multistart",
     "continuous_multistart",
-    "early_primal",
     "feasibility_jump",
     "feasibility_pump",
     "fractional_diving",
     "integer_local_search",
     "local_branching",
+    "mpec",
+    "nlp_diving",
     "nonconvex_pump",
     "objective_diving",
     "rins",
     "round_and_fix",
     "subnlp",
     "trivial_points",
+    "early_primal",
 ]
 
 #: The keys ``Model.solve(heuristics=...)`` accepts (``SolverTuning.heur_<key>``).
@@ -984,6 +987,342 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+def nlp_diving(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4).
+
+    Dives from ``start`` (default the NLP relaxation's solution): each step tightens
+    one integer column's bound (SCIP's *double* rule: scored on the NLP point and the
+    McCormick LP point of the current box, unroundable columns, binaries and columns
+    of a minimal nonlinear cover first), propagates the box with discopt's Rust
+    FBBT, and re-solves the NLP once a fifth of the fractional columns have been
+    rounded. A cutoff (refuted box, infeasible LP or NLP) backtracks one level, once.
+    Every point the dive offers (a rounded NLP point, the last integral one) goes
+    through the shared verification gate; the best verified one is returned.
+    ``incumbent`` is unused (SCIP's search bound needs the dual bound too);
+    ``seed`` drives the tie-break at a fractionality of exactly 0.01.
+
+    Options (SCIP's names): ``var_select`` (``"double"``, the default, or
+    ``"fractional"``), ``prefer_cover``, ``backtrack``, ``max_feas_nlps``,
+    ``fix_quot``, ``max_nlp_iterations``. ``stats``: ``steps``, ``max_depth``,
+    ``nlp_solves``, ``feasible_nlps``, ``nlp_iterations``, ``lp_solves``,
+    ``propagations``, ``cutoffs`` (by source), ``backtracks``,
+    ``fractional_fallbacks``, ``roundings_tried``, ``candidates``, ``cover_size``,
+    ``lp_built``, ``stop`` and ``trace`` (one entry per bound change).
+    """
+    run = _Run(model, "nlp_diving", start, time_limit, deterministic, options)
+    from discopt._relax.nlp_diving import DiveStats
+    from discopt._relax.nlp_diving import nlp_diving as _dive
+
+    known = (
+        "var_select",
+        "prefer_cover",
+        "backtrack",
+        "max_feas_nlps",
+        "fix_quot",
+        "max_nlp_iterations",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"nlp_diving: unknown options {sorted(run.options)}")
+    st = DiveStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _dive(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            x_start=run.x0(),
+            seed=97 + int(seed),
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            steps=st.steps,
+            max_depth=st.max_depth,
+            nlp_solves=st.nlp_solves,
+            feasible_nlps=st.feasible_nlps,
+            nlp_iterations=st.nlp_iterations,
+            lp_solves=st.lp_solves,
+            propagations=st.propagations,
+            cutoffs=dict(st.cutoffs),
+            backtracks=st.backtracks,
+            fractional_fallbacks=st.fractional_fallbacks,
+            roundings_tried=st.roundings_tried,
+            polish_nlps=st.polish_nlps,
+            candidates=len(cands),
+            cover_size=st.cover_size,
+            lp_built=st.lp_built,
+            stop=st.stop,
+            trace=list(st.trace),
+        )
+    if st.stop == "no free integer column":
+        return run.declined("no free integer column")
+    try:
+        best: Optional[HeuristicResult] = None
+        sign = -1.0 if _maximize(model) else 1.0
+        for cand in cands:
+            res = _finish(model, "nlp_diving", cand, run.t0, run.stats, run.deadline)
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best.objective:  # type: ignore[operator]
+                best = res
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "nlp_diving",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
+def mpec(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441 item 5).
+
+    Each binary ``z`` becomes a continuous ``z in [0, 1]`` with Scholtes's
+    regularization ``z (1 - z) <= theta`` of the complementarity ``z (1 - z) = 0``
+    (Schewe and Schmidt 2019). Regularized NLPs are solved from ``start`` (default the
+    NLP relaxation's solution) with ``theta = 0.125`` halved after every feasible solve;
+    a failed solve re-starts the binaries at the opposite of their rounding, then fixes
+    the violating ones there, then gives up. Once the binaries are within 1e-3 of
+    integral their rounding is fixed and the continuous columns re-solved (sub-NLP).
+    Every point goes through the shared verification gate; the best verified one is
+    returned. ``incumbent`` sets SCIP's objective cutoff (1% better than it). Declines a
+    model with a free general integer, with no free binary, or with SOS constraints.
+    ``seed`` is unused (the method is deterministic).
+
+    Options (SCIP's names): ``init_theta``, ``sigma``, ``max_iter``, ``max_nlp_iter``,
+    ``subnlp_trigger``, ``max_nlp_cost``. ``stats``: ``n_binaries``, ``iterations``,
+    ``nlp_solves``, ``nlp_iterations``, ``reinits``, ``fixings``, ``unfixings``,
+    ``subnlp_calls``, ``polish_nlps``, ``candidates``, ``theta`` (the last one solved),
+    ``cost_per_iteration``, ``cost_left``, ``cutoff``, ``stop`` and ``trace`` (per
+    iteration: theta, NLP status, largest binary and regularization violation, event).
+    """
+    run = _Run(model, "mpec", start, time_limit, deterministic, options)
+    from discopt._relax.mpec_heuristic import MpecStats
+    from discopt._relax.mpec_heuristic import mpec as _mpec
+
+    known = (
+        "init_theta",
+        "sigma",
+        "max_iter",
+        "max_nlp_iter",
+        "subnlp_trigger",
+        "max_nlp_cost",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"mpec: unknown options {sorted(run.options)}")
+    inc_obj = None
+    if incumbent is not None:
+        from discopt.validation.feasibility import verify_point
+
+        vr = verify_point(model, _to_flat(model, incumbent, "incumbent"), with_objective=True)
+        if vr.ok and vr.objective is not None and np.isfinite(vr.objective):
+            inc_obj = -float(vr.objective) if _maximize(model) else float(vr.objective)
+    st = MpecStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _mpec(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            x_start=run.x0(),
+            incumbent_obj=inc_obj,
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            n_binaries=st.n_binaries,
+            iterations=st.iterations,
+            nlp_solves=st.nlp_solves,
+            nlp_iterations=st.nlp_iterations,
+            reinits=st.reinits,
+            fixings=st.fixings,
+            unfixings=st.unfixings,
+            subnlp_calls=st.subnlp_calls,
+            polish_nlps=st.polish_nlps,
+            candidates=len(cands),
+            theta=st.theta,
+            cost_per_iteration=st.cost_per_iteration,
+            cost_left=st.cost_left,
+            cutoff=st.cutoff,
+            stop=st.stop,
+            trace=list(st.trace),
+        )
+    if st.stop.startswith("declined: "):
+        return run.declined(st.stop[len("declined: ") :])
+    try:
+        best: Optional[HeuristicResult] = None
+        sign = -1.0 if _maximize(model) else 1.0
+        for cand in cands:
+            res = _finish(model, "mpec", cand, run.t0, run.stats, run.deadline)
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best.objective:  # type: ignore[operator]
+                best = res
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "mpec",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
+def consensus_multistart(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Constraint-consensus multistart, ported from SCIP's ``heur_multistart.c``
+    (#2441 item 6).
+
+    Samples ``n_rnd_points`` (100) points in the box (FBBT-tightened first; columns
+    with an infinite bound sampled within ``max_bound_size``), moves each toward
+    feasibility with constraint-consensus steps (Chinneck 2004: every violated row
+    proposes the Newton step onto its linearisation, the proposals are averaged),
+    keeps the points whose remaining violation is not far below the geometric mean,
+    clusters them greedily (relative distance ``max_rel_dist``, at most
+    ``max_n_cluster`` clusters) and solves one sub-NLP from each cluster's mean.
+    Every point goes through the shared verification gate; the best verified one is
+    returned. Like SCIP (``only_nlps``) it declines a model with integer variables
+    unless ``only_nlps=False``. ``incumbent`` enables SCIP's sampling filter (keep a
+    point only when its objective is within 0.95 of the incumbent's); ``start`` is
+    unused; ``seed`` offsets SCIP's random seed 131.
+
+    Options (SCIP's names): ``n_rnd_points``, ``max_bound_size``, ``max_iter``,
+    ``min_impr_fac``, ``min_impr_iter``, ``max_rel_dist``, ``grad_limit``,
+    ``max_n_cluster``, ``only_nlps``, and ``propagate``. ``stats``: ``sampled``,
+    ``draws``, ``improved``, ``consensus_steps``, ``grad_cost``,
+    ``feasible_before_consensus``, ``feasible_after_consensus``, ``useful``,
+    ``clusters``, ``cluster_sizes``, ``nlp_solves``, ``candidates`` and ``stop``.
+    """
+    run = _Run(model, "consensus_multistart", start, time_limit, deterministic, options, False)
+    from discopt._relax.consensus_multistart import RANDSEED, MultistartStats
+    from discopt._relax.consensus_multistart import consensus_multistart as _cms
+
+    known = (
+        "n_rnd_points",
+        "max_bound_size",
+        "max_iter",
+        "min_impr_fac",
+        "min_impr_iter",
+        "max_rel_dist",
+        "grad_limit",
+        "max_n_cluster",
+        "only_nlps",
+        "propagate",
+    )
+    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    if run.options:
+        run.close()
+        raise TypeError(f"consensus_multistart: unknown options {sorted(run.options)}")
+    if kw.get("only_nlps", True) and _int_mask(model).any():
+        return run.declined("consensus_multistart is for models without integer variables")
+    inc_obj = None
+    if incumbent is not None:
+        inc_obj = float(run.evaluator.evaluate_objective(_to_flat(model, incumbent, "incumbent")))
+    st = MultistartStats()
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    cands: list[np.ndarray] = []
+    try:
+        for cand in _cms(
+            model,
+            deadline,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            incumbent_obj=inc_obj,
+            seed=RANDSEED + int(seed),
+            stats=st,
+            **kw,
+        ):
+            cands.append(cand)
+    finally:
+        run.stats.update(
+            sampled=st.sampled,
+            draws=st.draws,
+            improved=st.improved,
+            consensus_steps=st.consensus_steps,
+            grad_cost=st.grad_cost,
+            feasible_before_consensus=sum(1 for f in st.minfeas_before if f >= -1e-6),
+            feasible_after_consensus=st.feasible_after_consensus,
+            useful=st.useful,
+            clusters=st.clusters,
+            cluster_sizes=list(st.cluster_sizes),
+            nlp_solves=st.nlp_solves,
+            candidates=len(cands),
+            stop=st.stop,
+        )
+    sign = -1.0 if _maximize(model) else 1.0
+    try:
+        best: Optional[HeuristicResult] = None
+        best_obj = 0.0
+        for cand in cands:
+            res = _finish(model, "consensus_multistart", cand, run.t0, run.stats, run.deadline)
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best_obj:
+                best, best_obj = res, float(res.objective)
+        if best is not None:
+            return best
+        return _finish(
+            model,
+            "consensus_multistart",
+            cands[-1] if cands else None,
+            run.t0,
+            run.stats,
+            run.deadline,
+            f"no point ({st.stop})",
+        )
+    finally:
+        run.close()
+
+
 # ------------------------------------------------------------ early root pass
 def early_primal(
     model,
@@ -1051,6 +1390,9 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
+    "nlp_diving": nlp_diving,
+    "mpec": mpec,
+    "consensus_multistart": consensus_multistart,
     "early_primal": early_primal,
 }
 
