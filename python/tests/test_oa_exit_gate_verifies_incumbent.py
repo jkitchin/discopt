@@ -130,6 +130,15 @@ _BUDGET = 6
 # verified 0.028601467 where the pass-through stub returns the rejected 0.028504987
 # (deterministic in either solve order). 12 and 13 repair the point with objective,
 # bound and status unchanged; they are the control.
+#
+# Re-measured on #2225's branch merged with main (2026-12-08): the control rejects
+# budget 12 only of 1-24, and it is a refusal: row 5 off by 6.71e-6 with no coordinate
+# near a bound, so the gated solve keeps the verified 0.028335221 where the stub
+# returns the rejected 0.028324391 (bound 0.028290210 in both). No budget 1-24 is a
+# repair end to end any more (the repair branch is covered by the unit tests below).
+# Every budget from 13 on refuses an in-loop candidate and still ends identical. The
+# test now classifies each budget by the gate's recorded outcome instead of relying on
+# the budget being a repair.
 _CONTROL_BUDGETS = (12, 13)
 _TL = 300.0  # deliberately non-binding; see above
 
@@ -194,6 +203,7 @@ import json, sys
 import numpy as np
 import discopt.solvers.oa as oa
 from discopt.modeling.core import from_nl
+from discopt.modeling.core import objective_sense_sign
 from discopt.validation.feasibility import verify_point
 
 nl, budget, tl = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
@@ -212,13 +222,24 @@ def _flat(model, x_dict):
 oa._exit_verified_incumbent = _identity
 m_u = from_nl(nl)
 u = m_u.solve(time_limit=tl, max_nodes=budget, solver="mip-nlp", mip_nlp_method="oa")
-oa._exit_verified_incumbent = real
+refused = []
+
+def _recording(model, x_flat, obj, obj_sign, *, warn=True):
+    out = real(model, x_flat, obj, obj_sign, warn=warn)
+    if out[2] is not None:
+        refused.append(out[2])
+    return out
+
+oa._exit_verified_incumbent = _recording
 m_g = from_nl(nl)
 g = m_g.solve(time_limit=tl, max_nodes=budget, solver="mip-nlp", mip_nlp_method="oa")
+oa._exit_verified_incumbent = real
 before = verify_point(m_u, handed[-1]) if handed else None
 after = verify_point(m_g, _flat(m_g, g.x)) if g.x is not None else None
 print("CONTROL " + json.dumps({
     "handed": bool(handed),
+    "refused": refused,
+    "sense": int(objective_sense_sign(m_g)),
     "before_ok": None if before is None else bool(before.ok),
     "before_reason": None if before is None else before.reason,
     "after_ok": None if after is None else bool(after.ok),
@@ -262,17 +283,28 @@ def _control(budget):
 def test_the_gate_repairs_without_moving_the_answer():
     """Regime (a) as a DIFFERENTIAL, over deterministic iteration budgets.
 
-    "The repair moves the point, never the answer" is a claim about the gate, so
-    it is tested by solving the same instance with the gate and with a
-    pass-through stub and comparing -- not by pinning a float from one machine.
+    The gate has two outcomes (see :func:`_exit_verified_incumbent`), and each makes
+    its own claim, so each budget is judged by what the real gate DID in the gated
+    solve, recorded there, rather than by which budgets happened to repair on one
+    path (the budgets have had to be re-picked after every change to the MILP
+    engine's path; see the notes above ``_CONTROL_BUDGETS``):
+
+    * **No refusal** (the point verified, or a round-off repair made it verify):
+      "the repair moves the point, never the answer", so objective, bound, status
+      and certificate are EXACTLY those of a pass-through stub.
+    * **A refusal** (a candidate neither verified nor repaired): the gated solve
+      keeps its last verified incumbent where the stub keeps the rejected point.
+      Its answer may then differ, but only in the safe direction: the gated point
+      verifies, its objective is no better than the stub's, and the dual bound,
+      which comes from the master relaxation, is unchanged.
 
     The two arms are stopped by an iteration count, so they do identical work on
     any machine; that is the whole reason this can be asserted with ``==``.
 
     The loop also carries its own positive control (CLAUDE.md §6). A gate that
-    never had anything to repair would pass every neutrality assertion here while
-    proving nothing, so the test additionally requires that at least one budget
-    produced a point the shipped verifier REJECTS before the gate ran.
+    never had anything to do would pass every assertion here while proving
+    nothing, so the test additionally requires that at least one budget produced
+    a point the shipped verifier REJECTS before the gate ran.
     """
     reproduced = []
     for budget in _CONTROL_BUDGETS:
@@ -288,24 +320,37 @@ def test_the_gate_repairs_without_moving_the_answer():
         if not r["before_ok"]:
             reproduced.append((budget, r["before_reason"]))
             assert r["after_ok"], (
-                f"max_nodes={budget}: the gate failed to repair a point the "
-                f"verifier rejects: {r['after_reason']}"
+                f"max_nodes={budget}: the gate returned a point the verifier "
+                f"rejects: {r['after_reason']}"
             )
 
-        # EXACTLY unchanged -- any drift, in either direction, means the gate is
-        # doing something other than clearing round-off. (JSON round-trips a float
-        # exactly: `repr` is shortest-round-trip.)
-        assert gated[0] == ungated[0], (
-            f"max_nodes={budget}: gate moved the objective: {ungated[0]!r} -> {gated[0]!r}"
+        # The master's dual bound never depends on the incumbent's verdict.
+        assert gated[1] == ungated[1], f"max_nodes={budget}: the gate moved the bound"
+        if gated[0] == ungated[0]:
+            # EXACTLY unchanged -- any drift, in either direction, means the gate
+            # is doing something other than clearing round-off. (JSON round-trips
+            # a float exactly: `repr` is shortest-round-trip.)
+            assert gated[2] == ungated[2]
+            assert gated[3] == ungated[3]
+            continue
+        # The answer moved: only a refusal may do that, and only toward the
+        # verified point, never to a better objective than the stub's.
+        assert r["refused"], (
+            f"max_nodes={budget}: gate moved the objective with no refusal: "
+            f"{ungated[0]!r} -> {gated[0]!r}"
         )
-        assert gated[1] == ungated[1]
-        assert gated[2] == ungated[2]
-        assert gated[3] == ungated[3]
+        assert not r["before_ok"], (
+            f"max_nodes={budget}: the answer moved although the stub's point verifies"
+        )
+        assert r["sense"] * gated[0] >= r["sense"] * ungated[0], (
+            f"max_nodes={budget}: the refusal improved the objective: "
+            f"{ungated[0]!r} -> {gated[0]!r}"
+        )
 
     assert reproduced, (
         "no budget in "
         f"{_CONTROL_BUDGETS} produced a verifier-rejected point, so the "
-        "neutrality assertions above compared a gate that had nothing to do. "
+        "assertions above compared a gate that had nothing to do. "
         "This is a probe failure, not a solver failure: re-pick the budgets."
     )
 
