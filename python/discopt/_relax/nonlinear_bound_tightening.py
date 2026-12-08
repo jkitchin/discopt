@@ -3326,6 +3326,28 @@ def _lp_sign_enabled() -> bool:
     )
 
 
+def _lp_sign_useless_limit_enabled() -> bool:
+    """#2469: stop the #1981 sign LPs after a run of ones that decide nothing
+    (``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT``, default OFF until its section 5 panel).
+
+    SCIP's probing ``maxuseless`` idea applied to this rule. Measured at 30 s with
+    the flag OFF: waste 555 sign LPs (20.2 s), gasprod_sarawak81 645 (22.2 s),
+    waterno2_24 118 (27.1 s), gabriel09 30 (6.2 s), and not one of the 1348 made a
+    factor sign-stable. Skipping an LP only forgoes a tightening (sound); it is
+    bound-changing, hence the flag.
+    """
+    return os.environ.get("DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+#: Consecutive sign LP ranges that decide nothing before the rule stops asking
+#: (``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT``). One that decides resets the count.
+_LP_SIGN_MAX_USELESS = 10
+
 #: Most LP ranges memoized per model (#2469). An entry holds two copies of the
 #: flat box, so the cap bounds memory at ``2 * 8 * n_vars * cap`` bytes.
 _LP_SIGN_MEMO_MAX = 256
@@ -3350,12 +3372,29 @@ class _LpRowsForSign:
         n_vars = sum(int(v.size) for v in model._variables)
         self.rows = None
         self.memo: dict = {}
+        #: Consecutive LP ranges (memo misses) that decided no sign; see
+        #: :func:`_lp_sign_useless_limit_enabled`.
+        self.n_useless = 0
+        #: Whether the last :meth:`range` call solved LPs (``False``: a memo hit or
+        #: no rows), so a memo hit is not counted as a useless LP.
+        self.last_solved = False
         if n_rows <= _LP_RANGE_MAX_SIZE and n_vars <= _LP_RANGE_MAX_SIZE:
             self.rows = _LinearRows(model)
 
-    def range(self, coeffs: dict, const: float, lb: np.ndarray, ub: np.ndarray):
+    def range(
+        self,
+        coeffs: dict,
+        const: float,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        deadline: Optional[float] = None,
+    ):
         """``(lo, hi)`` of ``coeffs . x + const`` over the rows and box, widened
-        outward by ``_LP_SIGN_MARGIN``; ``None`` when no finite side is shown."""
+        outward by ``_LP_SIGN_MARGIN``; ``None`` when no finite side is shown.
+
+        Each LP is bounded by ``deadline`` (absolute ``time.perf_counter()``); an end
+        it stops is no claim, and such a result is not memoized."""
+        self.last_solved = False
         if self.rows is None or not self.rows.has_rows:
             # #2431: with no linear rows the LP is the box, whose interval the
             # caller already has and found straddling 0.
@@ -3367,17 +3406,30 @@ class _LpRowsForSign:
         hit = self.memo.get(key)
         if hit is not None:
             return hit
-        result = self._solve(terms, float(const), lb, ub)
-        if len(self.memo) >= _LP_SIGN_MEMO_MAX:
-            self.memo.pop(next(iter(self.memo)))
-        self.memo[key] = result
+        result, complete = self._solve(terms, float(const), lb, ub, deadline)
+        self.last_solved = True
+        if complete:
+            if len(self.memo) >= _LP_SIGN_MEMO_MAX:
+                self.memo.pop(next(iter(self.memo)))
+            self.memo[key] = result
         return result
 
-    def _solve(self, terms: dict, const: float, lb: np.ndarray, ub: np.ndarray):
+    def _solve(
+        self,
+        terms: dict,
+        const: float,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        deadline: Optional[float],
+    ):
         assert self.rows is not None
         self.rows.lb = lb
         self.rows.ub = ub
-        lo, hi = self.rows.range(terms, const)
+        lo, hi, complete = self.rows.range_until(terms, const, deadline)
+        return self._widen(lo, hi), complete
+
+    @staticmethod
+    def _widen(lo: float, hi: float):
         if not (np.isfinite(lo) or np.isfinite(hi)):
             return None
         lo = lo - _LP_SIGN_MARGIN * (1.0 + abs(lo)) if np.isfinite(lo) else -np.inf
@@ -3544,6 +3596,7 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
         tightened_ub = flat_ub.copy()
         eps = 1e-9
         lp_rows = None  # #1981: built on first need
+        limited = False
 
         for constraint in _rule_rows(model, self.name, metadata, deadline):
             structure = _cached_row_structure(
@@ -3567,7 +3620,14 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 # an LP over those rows and the current box, widened outward.
                 if lp_rows is None:
                     lp_rows = _lp_rows_for_sign(model)
-                rng = lp_rows.range(f_coeffs, f_const, tightened_lb, tightened_ub)
+                    limited = _lp_sign_useless_limit_enabled()
+                rng = None
+                if not (limited and lp_rows.n_useless >= _LP_SIGN_MAX_USELESS):
+                    rng = lp_rows.range(f_coeffs, f_const, tightened_lb, tightened_ub, deadline)
+                    if rng is not None and (rng[0] > eps or rng[1] < -eps):
+                        lp_rows.n_useless = 0
+                    elif lp_rows.last_solved:
+                        lp_rows.n_useless += 1
                 if rng is not None:
                     f_lo, f_hi = rng
                     lp_range = True

@@ -35,9 +35,9 @@ def lp_calls(monkeypatch):
     calls = {"n": 0}
     real = poles._LinearRows._lp
 
-    def counting(self, c, bounds):
+    def counting(self, c, bounds, time_limit=None):
         calls["n"] += 1
-        return real(self, c, bounds)
+        return real(self, c, bounds, time_limit)
 
     monkeypatch.setattr(poles._LinearRows, "_lp", counting)
     return calls
@@ -110,3 +110,74 @@ def test_the_memo_is_bounded(lp_calls, monkeypatch):
     rows = N._lp_rows_for_sign(m)
     assert len(rows.memo) == 3
     assert lp_calls["n"] == 12
+
+
+@pytest.mark.unit
+def test_a_spent_deadline_solves_no_lp_claims_nothing_and_is_not_memoized(lp_calls):
+    import time
+
+    m = _hhfair_like()
+    lb, ub = np.array([-np.inf, 0.0, 100.0]), np.array([np.inf, 1e4, 200.0])
+    lo, hi = N.BilinearProductEqualityRule().tighten(
+        m, lb, ub, N._cached_flat_metadata(m), deadline=time.perf_counter() - 1.0
+    )
+    assert lp_calls["n"] == 0, "an LP was started past the deadline"
+    assert lo[0] == -np.inf and hi[0] == np.inf, "an unsolved range made a claim"
+    assert len(N._lp_rows_for_sign(m).memo) == 0, "a deadline-stopped range was memoized"
+    # Without the deadline the same range is solved and tightens: the stop forwent
+    # a bound, it did not record the absence of one.
+    lo2, _ = _tighten(m, lb, ub)
+    assert lp_calls["n"] == 2 and 0.0 < lo2[0]
+
+
+@pytest.mark.unit
+def test_range_until_reports_a_deadline_stop():
+    import time
+
+    m = _hhfair_like()
+    rows = poles._LinearRows(m)
+    lo, hi, complete = rows.range_until({1: 1.0, 2: -0.255905}, 0.0, None)
+    assert complete and lo > 0.0 and np.isfinite(hi)
+    lo, hi, complete = rows.range_until({1: 1.0, 2: -0.255905}, 0.0, time.perf_counter() - 1)
+    assert not complete and lo == -np.inf and hi == np.inf
+
+
+def _undecidable_rows(n_rows: int):
+    """``n_rows`` rows ``x_i * (y_i - z_i) == 1`` whose factor the linear rows
+    cannot keep away from 0, plus one hhfair-like row the LP decides."""
+    m = dm.Model("lp_sign_useless")
+    for i in range(n_rows):
+        x = m.continuous(f"x{i}")
+        y = m.continuous(f"y{i}", lb=0.0, ub=10.0)
+        z = m.continuous(f"z{i}", lb=0.0, ub=10.0)
+        m.subject_to(x * (y - z) == 1)
+        m.subject_to(y + z <= 15.0)  # a linear row on the factor's support
+    m.minimize(m._variables[0])
+    return m
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("limited", [False, True])
+def test_the_useless_limit_stops_the_sign_lps(lp_calls, monkeypatch, limited):
+    monkeypatch.setenv("DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT", "1" if limited else "0")
+    n_rows = N._LP_SIGN_MAX_USELESS + 7
+    m = _undecidable_rows(n_rows)
+    lb = np.array([v.lb for v in m._variables], dtype=np.float64).ravel()
+    ub = np.array([v.ub for v in m._variables], dtype=np.float64).ravel()
+    lo, hi = _tighten(m, lb, ub)
+    expect = N._LP_SIGN_MAX_USELESS if limited else n_rows
+    assert lp_calls["n"] == 2 * expect, (lp_calls["n"], expect)
+    # Nothing was decidable, so the limit changed no bound here.
+    np.testing.assert_array_equal(lo[0::3], lb[0::3])
+    np.testing.assert_array_equal(hi[0::3], ub[0::3])
+
+
+@pytest.mark.unit
+def test_a_deciding_range_resets_the_useless_count(lp_calls, monkeypatch):
+    monkeypatch.setenv("DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT", "1")
+    m = _hhfair_like()
+    rows = N._lp_rows_for_sign(m)
+    rows.n_useless = N._LP_SIGN_MAX_USELESS - 1
+    lb, ub = np.array([-np.inf, 0.0, 100.0]), np.array([np.inf, 1e4, 200.0])
+    lo, _ = _tighten(m, lb, ub)
+    assert 0.0 < lo[0] and rows.n_useless == 0
