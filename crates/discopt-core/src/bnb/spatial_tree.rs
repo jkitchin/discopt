@@ -477,6 +477,27 @@ pub struct SpatialTreeConfig {
     /// the first one, so it can turn "undecided" into a certificate, never one
     /// certificate into another. Off (the default) is the tree before it, bit for bit.
     pub node_lp_slack_retry: bool,
+    /// #2472 (`DISCOPT_KERNEL_HELD_WIDTH_SHARE`): share a HELD univariate term's
+    /// branching gap among its argument's columns in proportion to how much each
+    /// widens the argument (`|coeff| * width`), not equally. Equal shares tie, and
+    /// [`spatial_score_pick`] gives held operands priority over every other
+    /// violation and the tie to the lowest column, whatever its width: on MINLPLib
+    /// `mathopt4` (`sin(2 x1 + 3 x2)` held) the tree split `x1` to width 1e-4 while
+    /// `x2` kept its root width 13.45, so the `x2^2` secant gap (415) was never
+    /// reduced and the bound sat at -454.76 against a nonnegative objective for
+    /// 584k nodes. Branching order only: every child pair still covers its parent
+    /// box. Off (the default) is the tree before it, bit for bit.
+    pub held_width_share: bool,
+    /// #2472 (`DISCOPT_KERNEL_FORM_ROW_RANGE`): clip an affine-form product or
+    /// square's operand interval to the range a fixed row places on that same
+    /// linear form ([`crate::bnb::spatial_kernel::attach_form_row_ranges`]). The
+    /// interval was taken from the column box alone, so an ordering row
+    /// `x_i - x_j <= 0` never made the operand of `(x_i - x_j)^2` sign-definite:
+    /// the inverse square step and the secant then missed the linear consequence
+    /// of `(x_i - x_j)^2 >= 1` (`x_j - x_i >= 1`). Bound-changing (tighter
+    /// propagation and envelopes), sound because every feasible point satisfies the
+    /// row. Off (the default) is the tree before it, bit for bit.
+    pub form_row_range: bool,
     /// #2142: learn a dual-proof row from the Farkas ray of every certified-empty
     /// node LP (global rows only, [`crate::bnb::dual_proof`]) and propagate the
     /// tree-global pool of them at every node after the fixed rows. Never added to
@@ -517,6 +538,8 @@ impl Default for SpatialTreeConfig {
             spatial_midpull: 0.0,
             undecided_unpropagated_retry: false,
             node_lp_slack_retry: false,
+            held_width_share: false,
+            form_row_range: false,
             dual_proof_propagation: false,
         }
     }
@@ -2411,6 +2434,19 @@ fn branch_through_uni(
 /// Under `config.scale_free_branching` each gap is divided by its aux column's
 /// root width, as the legacy rule does, so the pick does not depend on units (the
 /// pseudocost estimate, a gain, already does not).
+/// #2472: how much column `c` widens a held term's argument over the box:
+/// `|coeff| * width`, summed over the argument's entries for `c`.
+fn held_operand_reach(t: &UniTerm, c: usize, lo: &[f64], hi: &[f64]) -> f64 {
+    let a: f64 = t
+        .cols
+        .iter()
+        .zip(&t.coeffs)
+        .filter(|(&k, _)| k == c)
+        .map(|(_, v)| v.abs())
+        .sum();
+    a * (hi[c] - lo[c])
+}
+
 fn spatial_score_pick(
     spec: &SpatialKernelSpec,
     x: &[f64],
@@ -2478,6 +2514,21 @@ fn spatial_score_pick(
                     .copied()
                     .filter(|&c| hi[c] - lo[c] > config.min_box_width)
                     .collect();
+                if config.held_width_share {
+                    // #2472: each column's share of the argument's width.
+                    let reach: Vec<f64> = split
+                        .iter()
+                        .map(|&c| held_operand_reach(t, c, lo, hi))
+                        .collect();
+                    let total: f64 = reach.iter().sum();
+                    if total.is_finite() && total > 0.0 {
+                        for (&c, r) in split.iter().zip(reach) {
+                            held_viol[c] += g * r / total;
+                        }
+                        add(&mut cols.into_iter(), gap, t.w);
+                        continue;
+                    }
+                }
                 let share = g / split.len().max(1) as f64;
                 for c in split {
                     held_viol[c] += share;
@@ -4798,6 +4849,8 @@ mod gap_criterion_tests {
                 b_const: 0.0,
                 w: 4,
                 square: false,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
             }],
             obbt_candidates: vec![],
         }

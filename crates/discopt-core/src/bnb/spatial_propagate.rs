@@ -38,6 +38,7 @@
 //! feasible points cut. Every endpoint below is now computed in directed rounding,
 //! so the margin is extra slack rather than the only guard.
 
+use crate::bnb::mccormick_patch::{clip_form_interval, NO_FORM_RANGE};
 use crate::bnb::spatial_kernel::{BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec};
 use crate::presolve::directed::{
     add_down, add_up, div_down, div_up, mul_down, mul_up, powi_down, powi_up, root_down, root_up,
@@ -264,11 +265,15 @@ fn propagate_product(
     b_coeffs: &[f64],
     b_const: f64,
     w: usize,
+    ranges: [(f64, f64); 2],
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
-    let (a_lo, a_hi) = form_interval(a_cols, a_coeffs, a_const, lo, hi);
-    let (b_lo, b_hi) = form_interval(b_cols, b_coeffs, b_const, lo, hi);
+    // #2472: each form's enclosure clipped to the range a fixed row places on it.
+    let (a_lo, a_hi) =
+        clip_form_interval(form_interval(a_cols, a_coeffs, a_const, lo, hi), ranges[0]);
+    let (b_lo, b_hi) =
+        clip_form_interval(form_interval(b_cols, b_coeffs, b_const, lo, hi), ranges[1]);
     let mut changed = false;
     // Forward: w ∈ [A]·[B].
     if a_lo.is_finite() && a_hi.is_finite() && b_lo.is_finite() && b_hi.is_finite() {
@@ -308,11 +313,15 @@ fn propagate_square(
     coeffs: &[f64],
     cst: f64,
     w: usize,
+    range: (f64, f64),
+    exact_roots: bool,
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
     let mut changed = false;
-    let (t_lo, t_hi) = form_interval(cols, coeffs, cst, lo, hi);
+    // #2472: clipped to the range a fixed row places on the form; a sign the row
+    // fixes then gets the lower root in the reverse step below.
+    let (t_lo, t_hi) = clip_form_interval(form_interval(cols, coeffs, cst, lo, hi), range);
     // Forward (exact square range).
     let (flo, fhi) = if t_lo >= 0.0 {
         (mul_down(t_lo, t_lo), mul_up(t_hi, t_hi))
@@ -337,6 +346,14 @@ fn propagate_square(
         nlo = nlo.max(rl);
     } else if t_hi <= 0.0 {
         nhi = nhi.min(-rl);
+    } else if exact_roots && rl > 0.0 {
+        // #2472: `t^2 >= rl^2` excludes `(-rl, rl)`; an enclosure that misses one
+        // branch keeps the other (a row range widened by its slack ends at +1e-9).
+        if t_hi < rl {
+            nhi = nhi.min(-rl);
+        } else if t_lo > -rl {
+            nlo = nlo.max(rl);
+        }
     }
     changed |= tighten_form_to(cols, coeffs, cst, nlo, nhi, lo, hi)?;
     Some(changed)
@@ -347,7 +364,18 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
     let mut changed = false;
     match *t {
         EnvTerm::Bilinear { i, j, w } => {
-            changed |= propagate_product(&[i], &[1.0], 0.0, &[j], &[1.0], 0.0, w, lo, hi)?;
+            changed |= propagate_product(
+                &[i],
+                &[1.0],
+                0.0,
+                &[j],
+                &[1.0],
+                0.0,
+                w,
+                [NO_FORM_RANGE; 2],
+                lo,
+                hi,
+            )?;
         }
         EnvTerm::Monomial { i, s, p } => {
             // Sign-definite boxes only (the engine's registration precondition;
@@ -393,7 +421,7 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             }
         }
         EnvTerm::AffineSquare { j, w, coeff, cst } => {
-            changed |= propagate_square(&[j], &[coeff], cst, w, lo, hi)?;
+            changed |= propagate_square(&[j], &[coeff], cst, w, NO_FORM_RANGE, false, lo, hi)?;
         }
         EnvTerm::Sqrt { x, w, coeff, cst } => {
             // arg = coeff*x + cst >= 0; w = sqrt(arg) >= 0.
@@ -607,16 +635,36 @@ fn propagate_fixpoint_rounds(
                 b_const,
                 w,
                 square,
+                form_ranges,
+                clip_by_aux,
             } = t;
             if *square {
-                match propagate_square(a_cols, a_coeffs, *a_const, *w, lo, hi) {
+                match propagate_square(
+                    a_cols,
+                    a_coeffs,
+                    *a_const,
+                    *w,
+                    form_ranges[0],
+                    *clip_by_aux,
+                    lo,
+                    hi,
+                ) {
                     None => return false,
                     Some(c) => changed |= c,
                 }
                 continue;
             }
             match propagate_product(
-                a_cols, a_coeffs, *a_const, b_cols, b_coeffs, *b_const, *w, lo, hi,
+                a_cols,
+                a_coeffs,
+                *a_const,
+                b_cols,
+                b_coeffs,
+                *b_const,
+                *w,
+                *form_ranges,
+                lo,
+                hi,
             ) {
                 None => return false,
                 Some(c) => changed |= c,
@@ -871,6 +919,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let mut lo = vec![1.0, 1.0, 0.0];
         let mut hi = vec![2.0, 3.0, 2.0];
@@ -894,6 +944,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: true,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let mut lo = vec![0.0, 0.0, -10.0];
         let mut hi = vec![4.0, 1.0, 1.0];
@@ -925,6 +977,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let mut lo = vec![0.0, 0.0, 1.0];
         let mut hi = vec![2.0, 3.0, 6.0];
@@ -999,6 +1053,8 @@ mod tests {
             b_const: 0.0,
             w: 3,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let mut lo = vec![0.0, 1.0, 1.0, 0.0];
         let mut hi = vec![10.0, 4.0, 4.0, 100.0];
@@ -1036,6 +1092,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let lo0 = vec![0.5, 0.5, 0.0];
         let hi0 = vec![1.5, 1.5, 5.0];
@@ -1122,6 +1180,8 @@ mod tests {
             b_const: 0.0,
             w: 2,
             square: false,
+            form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         }];
         let (x, y) = (-4e12_f64, -3e-13_f64);
         let w = x * y; // ~1.2, inside [1, 2]

@@ -4789,6 +4789,11 @@ def _try_native_spatial_kernel(
     # opts out; see the helper).
     if _kernel_node_lp_slack_retry_enabled():
         solve_kwargs["node_lp_slack_retry"] = True
+    # #2472: held-term shares by operand width; operand ranges from fixed rows.
+    if _kernel_held_width_share_enabled():
+        solve_kwargs["held_width_share"] = True
+    if _kernel_form_row_range_enabled():
+        solve_kwargs["form_row_range"] = True
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
@@ -14953,6 +14958,46 @@ def _kernel_full_budget_enabled() -> bool:
         "false",
         "no",
         "off",
+    )
+
+
+def _kernel_held_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; default OFF until its panel):
+    share a held univariate term's branching gap among its argument's columns by
+    ``|coeff| * width`` instead of equally (``SpatialTreeConfig::held_width_share``).
+
+    Held terms outrank every other violation in the kernel's spatial score, and an
+    equal share ties every operand, so the lowest column won whatever its width:
+    on ``mathopt4`` (``sin(2 x1 + 3 x2)`` held) ``x1`` was split to width 1e-4
+    while ``x2`` kept width 13.45, and the bound stayed at -454.76 (objective >= 0)
+    for 584k nodes. Branching order only. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _kernel_form_row_range_enabled() -> bool:
+    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; default OFF until its panel): clip
+    an affine-form product or square's operand interval to the range a fixed row
+    places on the same linear form (``SpatialTreeConfig::form_row_range``).
+
+    The interval came from the column box alone, so the ordering row ``x2 - x4 <= 0``
+    of ``kall_congruentcircles_c41`` never made the operand of ``(x2 - x4)^2``
+    sign-definite, and the non-overlap row ``(x2 - x4)^2 >= 1`` never yielded its
+    linear consequence ``x4 - x2 >= 1``. Adding those consequences by hand certifies
+    c41 at the root (1 node) where the kernel ran 949k nodes uncertified.
+    Bound-changing (tighter propagation and envelopes); sound because every feasible
+    point satisfies the row. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
