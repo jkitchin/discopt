@@ -19133,3 +19133,16 @@ identical in every pair: maxcsp-ehi-85-297-12 20.1/21.2 -> 10.0/9.8 s, faclay60
 9.1/9.8 -> 4.5/4.6 s, eg_int_s 13.2/12.6 -> 9.8/11.2 s. About 2x on the
 bilinear-dominated builds; eg_int_s, whose time is in per-node curvature and
 interval work on a few large rows rather than in products, gains least.
+
+Solve counts, same two trees (`13f7472` before, the series after), in-repo corpus
+plus the 181 instances on which discopt had no point, 254 rows, 30 s, 3 jobs, load
+about 4, each arm in a fresh process and checked to import its own tree: points
+92 -> 95 (gained catmix800, maxcsp-geo50-20-d4-75-36, rocket200; none lost),
+certified 59 -> 60 (gained tspn10, none lost), instances with a bound 164 -> 167,
+0 errors, 187 incumbent feasibility checks, no bound above its reference. SGM wall on
+the 59 certified by both 1.37 -> 1.25 s, nodes identical on 56 of them. Ten bounds
+are looser at the deadline and four tighter; the relaxation is hash-identical, so
+these are runs reaching different points in the same search, not a weaker bound. The
+gain is real but small: 3 of the 181 no-point instances, far short of the ~20 the
+issue hoped setup savings would buy. On the rest setup is no longer the main cost,
+or search starts and finds nothing in the time left.
