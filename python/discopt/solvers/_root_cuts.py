@@ -82,7 +82,8 @@ STALL_ROUNDS = 2
 # 20 / 2%. First chosen as 10 / 2% on the stage's bound traces (#2303 GDP, flay02m,
 # syn05m, tls2, rsyn0805m, rsyn0810m, syn20m, syn40m); a 5-round window stopped the GDP
 # at 85% of its bound movement, and 0.5% left the GDP at 91 of 102 rounds. A held-out
-# panel then showed 10 rounds stopping too early: sssd15-04 stopped at round 40 with
+# panel at 10 (44 instance-configurations none of which were used to choose it, 856 checks,
+# 0 violations) fired the exit on 10 rows and harmed 2: sssd15-04 stopped at round 40 with
 # 98.7% of its bound movement closed and needed ~3100 nodes instead of ~1300 (it lost
 # certification at 60 s), and syn30m, stopped with 100% closed, still needed 927 nodes
 # instead of 641-691. The late rounds add cuts that help the tree without moving the root
@@ -566,25 +567,31 @@ def root_cuts_tailoff_enabled() -> bool:
     The loop also stops (``stop_reason == "tailoff"``) once the last ``TAILOFF_WINDOW``
     rounds together moved the root LP bound by less than ``TAILOFF_FRAC`` of its
     movement since the OA-only baseline. The stall exit (``STALL_ROUNDS``) never fires
-    while each round gains a little, which is how #2303's GDP ran 102-162 rounds on the
-    Rust root LP against 53 on HiGHS, the count set by BLAS round-off at a
-    dual-degenerate root LP (#2307).
+    while each round gains a little, which is how #2303's GDP ran 102 rounds on the Rust
+    root LP under OpenBLAS's SkylakeX kernel (162 in the issue's report) against 53 on
+    HiGHS, the count set by BLAS round-off at a dual-degenerate root LP (#2307).
 
     **Default ON since the 2026-12-07 §5 panel** (CLAUDE.md §5 regime 2: stopping
-    earlier applies fewer cuts, so the root bound can be looser, never invalid). Flag
-    OFF vs ON, 2 interleaved reps, 60 s, ``root_cuts_engine_panel.py run --arm-var
-    DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``, over the 17 in-repo instance-configurations
-    where the stage fires, on two ``OPENBLAS_CORETYPE`` kernels, plus 8 syn/rsyn
-    instances from minlplib.org in both configurations:
+    earlier applies fewer cuts, so the root bound can be looser, never invalid). The
+    window was first 10; a held-out panel showed that too early (see ``TAILOFF_WINDOW``)
+    and it is 20. Panel at 20, flag OFF vs ON, 2 interleaved reps, 60 s,
+    ``root_cuts_engine_panel.py run --arm-var DISCOPT_NLPBB_ROOT_CUTS_TAILOFF``, over the
+    48 instance-configurations (in-repo corpus, syn/rsyn/sssd from minlplib.org) whose
+    stage reaches 20 rounds; 38 of them played no part in choosing 20:
 
-    * *cert-clean*: 920 bound/feasibility checks, 0 violations; no certification lost.
-    * *not harmful, measurably helpful*: SkylakeX certified runs 28 -> 30 (``tls2``
-      ``feasible`` at 60 s -> ``optimal`` in 39 s), wall 550 -> 497 s; Haswell 30 = 30,
-      512 -> 505 s; syn/rsyn 16 = 16, 1062 -> 1056 s. Where the exit fired it kept
-      >= 96.5% of the stage's root-bound movement on every corpus instance (86% on the
-      GDP). The one bound looser at the time limit, ``rsyn0810m@nlpbb`` (1823.5 vs
-      1783.0), is tree-path spread: its root bound is 1908.23 vs 1907.58, and
-      ``TAILOFF_FRAC`` 0.005 / 0.01 / 0.02 end at 1797.0 / 1830.4 / 1823.5.
+    * *cert-clean*: 944 bound/feasibility checks, 0 violations, 0 errors.
+    * *not harmful*: on the 11 rows where the exit fired, certified runs 16 = 16 and wall
+      672 -> 608 s (sssd08-04, syn10m and syn15m, out of sample, all faster). Over all 48
+      rows certified runs 36 -> 32, all four on ``sssd20-04`` and ``syn15m02m``, where the
+      exit never fires: both run 55-60 s against the 60 s limit, and an A/B against a
+      window that cannot fire shows the same spread. Wall 4356 -> 4332 s. Looser bounds
+      at the time limit on rows where it fired (``rsyn0805m``, ``rsyn0810m``, ``syn40m``)
+      sit beside tighter ones on the same rows across reps, consistent with tree-path
+      spread.
+    * #2303's GDP: 98 rounds (stop ``tailoff``) instead of 102 on the Rust root LP, 99.0%
+      of the bound movement kept; 41 instead of 53 on ``DISCOPT_NLPBB_ROOT_CUTS_ENGINE=
+      highs``. 7 nodes and the same optimum in all four. Beyond the GDP the exit is
+      unmeasured on the HiGHS engine.
 
     ``0``/``false``/``off``/``no`` opts out and takes the loop without the exit. Empty
     is deliberately NOT an off-value (#993), as for ``nlpbb_root_cuts_enabled``.
