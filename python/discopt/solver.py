@@ -4795,6 +4795,9 @@ def _try_native_spatial_kernel(
     _max_open = _kernel_max_open_nodes(spec)
     if _max_open is not None:
         solve_kwargs["max_open_nodes"] = int(_max_open)
+    # #2472: a caller who named no ``max_nodes`` gets the clock, the gap and the
+    # frontier budget above, not the 100k default (see the helper).
+    solve_kwargs["max_nodes"] = _kernel_node_budget(max_nodes, _max_open)
     # #917: hand the kernel the caller's withheld #844 reserve so it can reclaim
     # the slice at its own deadline — but only while it already holds an incumbent,
     # the one state in which that fallback has nothing to contribute. The kernel is
@@ -14068,6 +14071,20 @@ _IPX_PROBE_BUDGET_CAP_S = 30.0
 _IPX_PROBE_BUDGET_FRACTION = 0.40
 
 
+def _charge_probe_nodes(max_nodes: int, spent: int) -> int:
+    """``max_nodes`` left for the lifted arm after a losing #1236 probe spent ``spent``.
+
+    Only a cap the CALLER named is one budget for the call. The default is not a
+    cap they chose (#2010, ``_ipx_lift_race``): charged, it became ``100_000 -
+    spent``, which the native kernel (#2472) and the MILP engine (#1874) then
+    honour as a caller's cap instead of reading it as uncapped. Floored at 1 so
+    the lifted arm still runs.
+    """
+    if int(max_nodes) == _DEFAULT_MAX_NODES:
+        return int(max_nodes)
+    return max(1, int(max_nodes) - int(spent))
+
+
 def _ipx_unlifted_probe(
     model, time_limit, elapsed, **solve_kwargs
 ) -> tuple[Optional["SolveResult"], int]:
@@ -14904,6 +14921,53 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     m = (len(spec["fixed_row_ptr"]) - 1) + 4 * n_terms
     per_node = 9 * n + 3 * max(m, 0) + 256
     return max(1000, budget // per_node)
+
+
+def _kernel_full_budget_enabled() -> bool:
+    """``DISCOPT_KERNEL_FULL_BUDGET`` (#2472): let the native spatial kernel use the
+    caller's time budget instead of stopping on the 100k-node ``max_nodes`` default.
+
+    The kernel took ``max_nodes`` straight from ``solve_model``, so on a solve given
+    only a ``time_limit`` the 100k default was the binding limit, which the caller
+    never asked for. Measured on main at 30 s, one thread: 12 MINLPLib instances
+    exit ``node_limit`` at exactly 100,000 nodes on the ``native-spatial`` route
+    (the ``kall_congruentcircles``/``kall_diffcircles`` family, ``mathopt4``,
+    ``trigx``) while SCIP 10, which has no default node limit, proves all 12 in
+    30 s. This is the kernel-side mirror of the MILP engine's #1874
+    (``_milp_engine_full_budget_enabled``).
+
+    With the gate on and no caller-named ``max_nodes``, the kernel is node-uncapped
+    and the clock, the gap and the open-frontier memory budget (#2092,
+    ``_kernel_max_open_nodes``) govern; the frontier budget is what bounds memory,
+    so with ``DISCOPT_FRONTIER_MEMORY_MB=0`` (no budget) the 100k default stays the
+    cap. An explicit ``max_nodes`` is passed through exactly as named; the default
+    cannot be told from an explicit ``100_000`` (``_DEFAULT_MAX_NODES``).
+
+    A budget, not solver math: bound-neutral on every run that finishes under 100k
+    nodes (same nodes, same objective), and a run that used to stop at the cap
+    searches on with the same certificate rules. Measurement in the #2472 PR.
+    Default ON; ``=0`` restores the 100k default cap.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FULL_BUDGET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:
+    """The ``max_nodes`` handed to the native spatial kernel (#2472).
+
+    The caller's own value when they named one; uncapped when they did not and
+    a frontier memory budget (``max_open``) bounds the search; else the default.
+    """
+    max_nodes = int(max_nodes)
+    if max_nodes != _DEFAULT_MAX_NODES or max_open is None:
+        return max_nodes
+    if not _kernel_full_budget_enabled():
+        return max_nodes
+    return _MILP_ENGINE_UNCAPPED_NODES
 
 
 def _tree_max_open_nodes(n_vars: int) -> Optional[int]:
@@ -17367,7 +17431,12 @@ def solve_model(
         search, and an LP or convex QP is solved without branching, so on those
         routes a non-default value is not used and a ``UserWarning`` says so.
     max_nodes : int, default 100_000
-        Maximum number of B&B nodes before stopping.
+        Maximum number of B&B nodes before stopping. An explicit value is honoured
+        exactly. Left at the default, the native MILP engine (#1874) and the native
+        spatial kernel (#2472) are not node-capped: the time limit, the gap and the
+        open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``) govern. Since the
+        default cannot be told from an explicit ``100_000``, pass ``100_001`` or
+        ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
         environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
@@ -20523,7 +20592,7 @@ def solve_model(
                     # using it as a bound get up to 2x the nodes it asked for
                     # (review finding 6). Floored at 1 so the lifted arm still
                     # runs -- a probe cannot silently consume the whole search.
-                    max_nodes = max(1, max_nodes - _ipx_probe_nodes)
+                    max_nodes = _charge_probe_nodes(max_nodes, _ipx_probe_nodes)
                     # Surfaced as `cheap_first/probe_nodes`, because the
                     # `node_count` of the answer below covers only the winning
                     # arm and would otherwise hide this search entirely.
