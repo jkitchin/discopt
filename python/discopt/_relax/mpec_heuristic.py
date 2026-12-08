@@ -502,7 +502,7 @@ def mpec(
     cutoff = _cutoff(incumbent_obj, lower_bound)
     st.cutoff = cutoff
     obj_cols = None
-    if cutoff is not None:
+    if cutoff is not None and model._objective is not None:
         from discopt._relax.sparsity import _variable_indices_iterative
 
         try:
@@ -576,7 +576,7 @@ def mpec(
         # ``verify_point`` reports model units; the incumbent is minimisation sense.
         from discopt.modeling.core import ObjectiveSense
 
-        if model._objective.sense == ObjectiveSense.MAXIMIZE:
+        if model._objective is not None and model._objective.sense == ObjectiveSense.MAXIMIZE:
             obj = -obj
         return obj < incumbent_obj
 

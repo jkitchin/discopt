@@ -1184,13 +1184,13 @@ def mpec(
     if st.stop.startswith("declined: "):
         return run.declined(st.stop[len("declined: ") :])
     try:
-        best = None
+        best: Optional[HeuristicResult] = None
         sign = -1.0 if _maximize(model) else 1.0
         for cand in cands:
             res = _finish(model, "mpec", cand, run.t0, run.stats, run.deadline)
-            if res.status == "found" and (
-                best is None or sign * res.objective < sign * best.objective
-            ):
+            if res.status != "found" or res.objective is None:
+                continue
+            if best is None or sign * res.objective < sign * best.objective:  # type: ignore[operator]
                 best = res
         if best is not None:
             return best

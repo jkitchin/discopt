@@ -454,15 +454,15 @@ def test_incumbent_sets_the_cutoff():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_off():
+def test_default_on():
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
-    assert "mpec" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("mpec")
+    assert "mpec" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("mpec")
 
 
-def test_off_by_default_inside_the_solve():
-    r = _corpus("tspn05").solve(time_limit=30)
+def test_off_opts_out():
+    r = _corpus("tspn05").solve(time_limit=30, heuristics={"mpec": False})
     assert "mpec" not in (r.solver_stats or {}).get("heuristics", {})
 
 

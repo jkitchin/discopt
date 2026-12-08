@@ -531,7 +531,7 @@ Measurements (30 s per instance; output in the scratchpad, not the repo; standal
     - Wall: 2226.4 s ON vs 2222.6 s OFF; mean +0.03 s per instance, sd 0.79.
   - **Decision: graduated, default ON, under bar 2(a).** The dive is cert-clean and neutral, and SCIP runs `nlpdiving` by default (`HEUR_FREQ` 10). `heuristics={"nlp_diving": False}` / `DISCOPT_HEUR_NLP_DIVING=0` opts out.
 
-### Item 5: MPEC heuristic (panel pending)
+### Item 5: MPEC heuristic (graduated 2026-12-08)
 
 What landed:
 - `python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP 10.0.2 `heur_mpec.c` (Schewe and Schmidt 2019; Apache-2.0, `THIRD_PARTY_NOTICES.md`).
@@ -553,7 +553,7 @@ What landed:
     - **An integral NLP point is polished.** As in item 4, its binaries are fixed and the continuous columns solved before it is offered.
     - **Status mapping.** Ipopt statuses are mapped the way SCIP's `nlpi_ipopt.cpp` maps them. A POUNCE "maximum iterations" result counts as feasible only when the point passes `verify_point`.
     - **It runs once,** in the seed. SCIP calls it every 50 nodes (`HEUR_FREQ 50`, after the LP).
-- **In the solve,** the native kernel's seed offers MPEC's candidates after NLP diving, on the source model with lift completion. It gets a `min(3 s, remaining)` role-2 budget. Like the other seed heuristics, it does not count toward `_seed_yielded`. The key is `heuristics={"mpec": ...}` / `DISCOPT_HEUR_MPEC`, default OFF until the panel below.
+- **In the solve,** the native kernel's seed offers MPEC's candidates after NLP diving, on the source model with lift completion. It gets a `min(3 s, remaining)` role-2 budget. Like the other seed heuristics, it does not count toward `_seed_yielded`. The key is `heuristics={"mpec": ...}` / `DISCOPT_HEUR_MPEC`, default ON since the panel below; `off` / `=0` opts out.
 - **The public entry point** is `discopt.heuristics.mpec(model, start=, incumbent=, time_limit=, **options)`. Its options are SCIP's parameters, and an unknown option raises `TypeError`.
 
 **Entry experiment (§4).**
@@ -604,4 +604,10 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
 - **Two fixes from the standalone panels:**
   - **The sub-NLP's time.** waterno2_18 ran 125.9 s at a 30 s limit: the sub-NLP's bound refutation (FBBT) ran to the solve's deadline rather than the time left. MPEC now calls the sub-NLP with `bound_refutation=True` inside its own budget, and the run ends at 34.6 s. The regression test is `test_the_subnlp_refutation_stays_inside_the_time_left`.
   - **The cost estimate.** The first version counted the literal binary expression tree. SCIP counts the canonical form: constants are not nodes, a sum is one node, and negation and scalar products fold. The estimate for p_ball_30b_5p_3d_h falls from 21353 to 11903 per iteration. The regression test pins `(2 - x/(0.5+0.5z))^2` at 6 nodes.
-- **Layer 4 (§5 panel):** pending. The 123-instance ON vs OFF panel (30 s) is queued behind item 4's panel under the shared panel lock.
+- **Layer 4 (§5 panel), on `1b961a8` (item 4's graduated dive merged in).** ON vs OFF inside `Model.solve(time_limit=30)` on 122 instances (the in-repo corpus plus the #2431 set), interleaved per instance, 2 in parallel. autocorr_bern45-34 and autocorr_bern55-28 have no ON result: both ON runs hit the 300 s process timeout in the minutes after a container restart, while OFF finished. Rerun alone in parallel, autocorr_bern45-34 finishes in 34 s in both arms with the same incumbent (0.0, from `linear_shift_repair`), and MPEC is not called in either. The timeouts were load.
+  - Cert-clean over 240 runs: no bound past its optimum, no false optimal, every incumbent verified. Certificates: none gained, none lost.
+  - Incumbents: none gained. One lost, blend146: OFF found 29.104 at 15.8 s, from the tree. MPEC did not run in that ON arm, so the arm executed OFF's code. Rerun alone, 2 runs per arm, interleaved, both arms find 29.104 in all 4 runs. It is spread.
+  - Objective differences: better on 1 (autocorr_bern45-23, from `linear_shift_repair` in both arms), worse on none.
+  - MPEC ran on 31 instances and improved the incumbent on none. Inside the solve the seed's earlier sources already hold a point on the instances where it finds one.
+  - Wall: 2243.6 s ON vs 2241.9 s OFF; mean +0.01 s per instance, sd 2.24.
+  - **Decision: graduated, default ON, under bar 2(a).** It is cert-clean and neutral, and SCIP runs `heur_mpec` by default (`HEUR_FREQ 50`). It adopted no incumbent here because it runs once in the seed; SCIP's repeated in-tree calls are where its standalone advantage (layer 3) would show, and that placement is the change that would make it pay. `heuristics={"mpec": False}` / `DISCOPT_HEUR_MPEC=0` opts out.

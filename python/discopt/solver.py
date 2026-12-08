@@ -3554,7 +3554,7 @@ def _native_kernel_seed_candidates(
                 yield from _seed_emit(origin, "nlp_diving", _pt)
 
     if xr is not None and ev is not None and time.perf_counter() < deadline:
-        # #2441 item 5 (``heuristics={"mpec": ...}``, default OFF until its §5 panel):
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
         # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
         # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
         # anything else at no cost. An extra source like the pump and the dive: not
