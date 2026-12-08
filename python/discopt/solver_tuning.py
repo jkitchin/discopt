@@ -95,9 +95,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
-#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels;
-#: ``nlp_diving`` (item 4) awaits its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"nlp_diving", "mpec"})
+#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``nlp_diving`` (item 4)
+#: graduated on their panels; ``mpec`` awaits its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"mpec"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2705,8 +2705,8 @@ class SolverTuning:
     ``"on"`` or ``"off"``."""
     heur_nlp_diving: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NLP_DIVING"))
     """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4), in the
-    native kernel's seed: ``"auto"`` (OFF until its §5 panel; row in
-    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+    native kernel's seed: ``"auto"`` (ON since its §5 panel,
+    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
     heur_mpec: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MPEC"))
     """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441
     item 5), in the native kernel's seed: ``"auto"`` (OFF until its §5 panel; row in
