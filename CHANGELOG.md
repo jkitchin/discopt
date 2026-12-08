@@ -12,6 +12,16 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **Cheap root primal pass before setup (#2471), behind `heuristics={"early_primal": True}`
+  / `DISCOPT_HEUR_EARLY_PRIMAL=1` (default OFF pending the §5 decision recorded in
+  `docs/dev/flag-retirement-audit.md`).** `Model.solve` runs trivial and lock points,
+  Feasibility Jump, and two new Rust fix-and-propagate dives over the model's linear rows
+  (clique and shift-and-propagate, `_rust.fix_and_propagate_rows`, written from Berthold and
+  Hendel 2015 over the HiGHS `Domain` port), each polished by a sub-NLP, before the setup
+  phases, in `min(5 s, 10% of the limit)`. A point that `verify_point` accepts seeds the
+  native kernel, is injected at the end of the Python tree's root, and is adopted (never
+  over an infeasibility proof or a certificate) when the route returns no incumbent. Also
+  standalone as `discopt.heuristics.early_primal`.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
@@ -101,6 +111,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`RecursionError` in the square-difference bound rule on a deep sum (#2471).**
+  `SquareDifferenceLowerBoundRule._collect_square_sum` walked a `+` chain one Python frame
+  per term; it is now an explicit-stack walk with the same visiting order (results are
+  bit-identical, pinned by a test against the recursive form). Reachable only from a caller
+  outside the solve's deep-recursion guard; found through the early primal pass's sub-NLP on
+  pedigree_ex1058 (one row 289k nodes deep), which now also runs under that guard.
 - **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
   (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
   pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and

@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import numpy as np
 
@@ -53,6 +53,7 @@ __all__ = [
     "SOLVE_KEYS",
     "available",
     "continuous_multistart",
+    "early_primal",
     "feasibility_jump",
     "feasibility_pump",
     "fractional_diving",
@@ -983,6 +984,59 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+# ------------------------------------------------------------ early root pass
+def early_primal(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The cheap root pass ``Model.solve`` runs before its setup phases (#2471).
+
+    Trivial and lock points, Feasibility Jump, and the clique and
+    shift-and-propagate fix-and-propagate dives over the model's linear rows, each
+    candidate polished by a sub-NLP with the integers fixed when it does not verify
+    as is. Declines on a model whose rows are all linear and whose objective is
+    linear or has no integer column (the LP/MILP/QP routes have their own
+    heuristics). ``time_limit`` defaults to the pass's in-solve budget for a 30 s
+    solve. ``start``, ``incumbent`` and ``seed`` are unused.
+    """
+    from discopt import _early_primal as _ep
+
+    t0 = time.perf_counter()
+    if options:
+        raise TypeError(f"early_primal got unexpected options {sorted(options)}")
+    tl = _ep.budget_seconds(30.0) if time_limit is None else float(time_limit)
+    deadline = cast(float, _deadline(tl))
+    if deterministic:
+        from discopt import solver_tuning
+
+        tok = solver_tuning.set_current(solver_tuning.current().replace(deterministic=True))
+    else:
+        tok = None
+    try:
+        out = _ep.run(model, deadline=deadline, maximize=_maximize(model))
+    finally:
+        if tok is not None:
+            from discopt import solver_tuning
+
+            solver_tuning.reset_current(tok)
+    stats = {} if out is None else {"source": out.source}
+    return _finish(
+        model,
+        "early_primal",
+        None if out is None else out.x,
+        t0,
+        stats,
+        deadline,
+        reason_if_none="no candidate verified (or the model's rows and objective are linear)",
+    )
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -997,6 +1051,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
+    "early_primal": early_primal,
 }
 
 

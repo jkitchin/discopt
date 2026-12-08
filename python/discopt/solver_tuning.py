@@ -86,6 +86,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "linear_shift_repair",
     "undercover",
     "nonconvex_pump",
+    "early_primal",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -93,9 +94,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels,
-#: so the set is empty.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
+#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels.
+#: ``early_primal`` (#2471) is pending its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"early_primal"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2701,6 +2702,11 @@ class SolverTuning:
     """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
     ``"auto"`` (ON since its §5 panel, ``docs/dev/minlp-primal-heuristics-plan.md``),
     ``"on"`` or ``"off"``."""
+    heur_early_primal: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_EARLY_PRIMAL"))
+    """Cheap root primal pass before the setup phases (#2471): trivial and lock points,
+    Feasibility Jump, clique and shift-and-propagate dives over the linear rows, with
+    a sub-NLP polish (:mod:`discopt._early_primal`). ``"auto"`` (OFF pending its §5
+    panel), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:
