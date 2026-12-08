@@ -38,11 +38,12 @@ if r.x is not None:
     feas = check_feasibility(m, flat, tol=1e-5)[0]
 print("RESULT " + json.dumps(dict(
     status=r.status, obj=r.objective, bound=r.bound, route=r.algorithm_route, feas=feas,
-    separated=p["LazyHeurSeparated"], accepted=p["LazyHeurAccepted"])))
+    separated=p["LazyHeurSeparated"], accepted=p["LazyHeurAccepted"],
+    folded=p["CutLpFolded"])))
 """
 
 
-def _solve_tls2(flag: str | None) -> dict:
+def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None) -> dict:
     env = dict(
         os.environ,
         DISCOPT_PROFILE="1",
@@ -52,6 +53,9 @@ def _solve_tls2(flag: str | None) -> dict:
     env.pop("DISCOPT_MILP_LAZY_HEUR", None)
     if flag is not None:
         env["DISCOPT_MILP_LAZY_HEUR"] = flag
+    env.pop("DISCOPT_MILP_CUT_LP_LAZY", None)
+    if cut_lp_lazy is not None:
+        env["DISCOPT_MILP_CUT_LP_LAZY"] = cut_lp_lazy
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,
@@ -106,3 +110,41 @@ def test_garbage_flag_is_refused():
     )
     assert "RESULT " not in p.stdout
     assert "DISCOPT_MILP_LAZY_HEUR" in p.stderr
+
+
+# #2481 class 2: ``DISCOPT_MILP_CUT_LP_LAZY`` folds the node-GMI pool cuts into the
+# lazy master's shared LP (the ``DISCOPT_MILP_CUT_LP`` policy pure MILPs already run).
+
+
+@pytest.fixture(scope="module")
+def tls2_cut_lp_runs() -> dict:
+    return {flag: _solve_tls2(None, cut_lp_lazy=flag) for flag in ("0", "1")}
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_tls2_certifies_with_and_without_cut_lp_under_lazy(tls2_cut_lp_runs, flag):
+    out = tls2_cut_lp_runs[flag]
+    assert out["status"] == "optimal"
+    assert out["feas"] is True
+    assert out["obj"] == pytest.approx(_TLS2_OPT, abs=1e-4)
+    assert out["bound"] <= _TLS2_OPT + 1e-4
+
+
+def test_cut_lp_folds_rows_under_lazy_only_with_the_flag(tls2_cut_lp_runs):
+    # Section 6: the fold fired (44 rows on tls2 when this was written), and the
+    # lazy master folds none without the flag.
+    assert tls2_cut_lp_runs["1"]["folded"] > 0
+    assert tls2_cut_lp_runs["0"]["folded"] == 0
+
+
+def test_garbage_cut_lp_lazy_flag_is_refused():
+    env = dict(os.environ, DISCOPT_MILP_CUT_LP_LAZY="maybe")
+    p = subprocess.run(
+        [sys.executable, "-c", _PROBE, str(_TLS2)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert "RESULT " not in p.stdout
+    assert "DISCOPT_MILP_CUT_LP_LAZY" in p.stderr
