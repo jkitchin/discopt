@@ -811,3 +811,30 @@ Measurements (30 s per instance unless stated; output in the scratchpad, not the
     - **GINS graduates** under bar 2(a): it is cert-clean and neutral-to-helpful, and SCIP runs it by default (`HEUR_FREQ` 10).
     - **DINS is kept as a documented opt-in** (`heuristics={"dins": True}` / `DISCOPT_HEUR_DINS=1`). SCIP ships it off (`HEUR_FREQ` -1). Its neighbourhood runs by default as an ALNS arm. Alone, its one confirmed gain (supplychainr1_022020) is matched by ALNS. A panel where the `dins` key improves on ALNS would change that.
     - `off` / `=0` opts out of GINS and ALNS.
+- **Re-run on the merged head (`27bf032`, PR #2475 review).** The panels above ran before three changes that decide when the LNS runs: #2473 removed the native kernel's default `max_nodes` cap, items 5 and 6 joined the seed default ON, and #2474 put the early primal pass default ON. Same population (108 integer instances), 30 s, interleaved, 2 in parallel.
+  - **Shipped configuration (GINS and ALNS ON, DINS OFF) vs all three OFF.** Cert-clean: every incumbent verified, no bound past its optimum. Certified 50 = 50, none gained or lost.
+    - Better on 5: autocorr_bern35-26, blend146 (41.19 vs 29.10), heatexch_gen2, sfacloc2_3_95, supplychainr1_022020 (3.23e6 vs 4.28e6). Worse on 1 (autocorr_bern45-23). Incumbents: none gained, 2 lost (crudeoil_lee2_05, unitcommit2).
+    - Wall 1922.5 s vs 1918.5 s, mean +0.04 s per instance (sd 0.53).
+    - ALNS fired on 15 instances and improved the incumbent on 3; GINS fired on 1 and improved it there.
+  - **All three ON vs OFF.** Cert-clean. Better on 4 (blend146, kport40, supplychainr1_022020, unitcommit2), worse on 2 (both autocorr). One incumbent lost (crudeoil_lee2_05) and one certificate lost: tspn10, where DINS spent 7 s in three sub-solves and the tree stopped at 399 nodes instead of certifying at 531. Wall +0.17 s (sd 0.96). DINS stays OFF by default, so this does not reach the default.
+  - **Every flagged row re-run alone**, 2 runs per arm, OFF / GINS+ALNS / all three:
+    - tspn10: OFF does not certify alone either (0 of 2); GINS+ALNS certifies in 1 of 2; all three in 0 of 2. The panel's OFF certificate was at the 30 s edge.
+    - crudeoil_lee2_05: every arm finds 90.0 in every run, from the nonconvex pump.
+    - unitcommit2: GINS+ALNS finds 641815.93 in 2 of 2; OFF in 1 of 2. The LNS makes no call (3 nodes); the point comes from the early primal pass or the tree at about 2.2 s.
+    - autocorr_bern35-26 and bern45-23: the tree stops at 1 node, the LNS makes no call, and the incumbent comes from linear-shift repair in every arm. The arms overlap (bern45-23 OFF -83547.1 twice, GINS+ALNS -83267.8 / -83471.7, all -81768.8 / -83267.8).
+    - The gains hold: blend146 40.78 (GINS+ALNS) and 41.19 (all) vs 29.10 OFF, and supplychainr1_022020 2.21e6 vs 4.28e6, in 2 of 2 runs each, the point from ALNS.
+  - **The decision stands:** GINS and ALNS default ON, DINS a documented opt-in. The tspn10 row is one more measured reason DINS stays off: its early calls take tree time.
+
+### #2441 closing measurement: the #2431 49-instance count
+
+#2431 measured, at 30 s, a feasible point on 49/49 instances for SCIP and 6-7/49 for discopt. Re-measured on `27bf032` (all seven items and #2474 merged), at 30 s, the default solve against the same solve with every #2441 key off (`linear_shift_repair`, `undercover`, `nonconvex_pump`, `nlp_diving`, `mpec`, `consensus_multistart`, `dins`, `gins`, `alns`; #2474's early primal pass left at its default ON). Each point is re-verified with `verify_point` on a fresh model.
+
+| | Feasible point | Certified |
+|---|---|---|
+| All #2441 keys OFF | 10/49 | 0 |
+| Default | **17/49** | 0 |
+
+- Gained a point (7): blend146, crudeoil_lee1_06, crudeoil_pooling_ct1, crudeoil_pooling_ct2, crudeoil_pooling_ct4, kport40, unitcommit2. None lost.
+- Better objective where both have one (5): autocorr_bern35-26, autocorr_bern45-23, crossdock_15x7, sfacloc2_3_95 (16.15 vs 26.05), supplychainr1_022020 (2.21e6 vs 3.66e6). None worse.
+- Wall 1496.9 s vs 1495.9 s (mean +0.02 s, sd 0.50). No incumbent fails verification.
+- Single runs; the panels above give the run-to-run spread on these instances. The gap to SCIP's 49/49 remains: 32 of the 49 end with no point at 30 s.
