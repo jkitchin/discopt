@@ -3326,8 +3326,22 @@ def _lp_sign_enabled() -> bool:
     )
 
 
+#: Most LP ranges memoized per model (#2469). An entry holds two copies of the
+#: flat box, so the cap bounds memory at ``2 * 8 * n_vars * cap`` bytes.
+_LP_SIGN_MEMO_MAX = 256
+
+
 class _LpRowsForSign:
-    """The model's linear rows (``poles._LinearRows``) for an affine factor's range."""
+    """The model's linear rows (``poles._LinearRows``) for an affine factor's range.
+
+    #2469: one instance is kept per model (:func:`_lp_rows_for_sign`) with a memo
+    of the ranges it has solved, keyed on the factor, its constant and the exact
+    box bytes. The LP is a deterministic function of those and the rows, so a hit
+    returns the same floats a re-solve would (bound-neutral). Measured on gabriel09
+    (1868 vars, 10088 rows) at 30 s: 76 ranges at 233 ms each, 17.7 s, all of
+    setup, of which 52 repeated an earlier (factor, box) pair exactly: the root's
+    declared-box and nonlinear tightening scans ask the same questions.
+    """
 
     def __init__(self, model: Model):
         from discopt._relax.poles import _LP_RANGE_MAX_SIZE, _LinearRows
@@ -3335,6 +3349,7 @@ class _LpRowsForSign:
         n_rows = len(model._constraints)
         n_vars = sum(int(v.size) for v in model._variables)
         self.rows = None
+        self.memo: dict = {}
         if n_rows <= _LP_RANGE_MAX_SIZE and n_vars <= _LP_RANGE_MAX_SIZE:
             self.rows = _LinearRows(model)
 
@@ -3345,14 +3360,52 @@ class _LpRowsForSign:
             # #2431: with no linear rows the LP is the box, whose interval the
             # caller already has and found straddling 0.
             return None
-        self.rows.lb = np.asarray(lb, dtype=np.float64)
-        self.rows.ub = np.asarray(ub, dtype=np.float64)
-        lo, hi = self.rows.range({int(j): float(a) for j, a in coeffs.items()}, float(const))
+        lb = np.asarray(lb, dtype=np.float64)
+        ub = np.asarray(ub, dtype=np.float64)
+        terms = {int(j): float(a) for j, a in coeffs.items()}
+        key = (tuple(terms.items()), float(const), lb.tobytes(), ub.tobytes())
+        hit = self.memo.get(key)
+        if hit is not None:
+            return hit
+        result = self._solve(terms, float(const), lb, ub)
+        if len(self.memo) >= _LP_SIGN_MEMO_MAX:
+            self.memo.pop(next(iter(self.memo)))
+        self.memo[key] = result
+        return result
+
+    def _solve(self, terms: dict, const: float, lb: np.ndarray, ub: np.ndarray):
+        assert self.rows is not None
+        self.rows.lb = lb
+        self.rows.ub = ub
+        lo, hi = self.rows.range(terms, const)
         if not (np.isfinite(lo) or np.isfinite(hi)):
             return None
         lo = lo - _LP_SIGN_MARGIN * (1.0 + abs(lo)) if np.isfinite(lo) else -np.inf
         hi = hi + _LP_SIGN_MARGIN * (1.0 + abs(hi)) if np.isfinite(hi) else np.inf
         return lo, hi
+
+
+def _lp_rows_for_sign(model: Model) -> _LpRowsForSign:
+    """The model's cached :class:`_LpRowsForSign` (#2469), rebuilt when its rows change.
+
+    Kept in the structural cache (dropped with the token), and also checked against
+    the row list and every row's body identity, as ``_rule_rows`` does: the solve
+    door's exact pass replaces bodies in place (#2090), which the token misses.
+    """
+    cache = _get_struct_cache(model)
+    constraints = model._constraints
+    entry = cache.get("lp_sign_rows")
+    if (
+        entry is not None
+        and len(entry[0]) == len(constraints)
+        and all(map(operator.is_, entry[0], constraints))
+        and all(map(operator.is_, entry[1], map(_row_body, constraints)))
+    ):
+        rows: _LpRowsForSign = entry[2]
+        return rows
+    rows = _LpRowsForSign(model)
+    cache["lp_sign_rows"] = (list(constraints), list(map(_row_body, constraints)), rows)
+    return rows
 
 
 class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
@@ -3513,7 +3566,7 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 # x12 >= 0.2585 x5 and x5 >= 100 gives F >= 0.26). Take F's range by
                 # an LP over those rows and the current box, widened outward.
                 if lp_rows is None:
-                    lp_rows = _LpRowsForSign(model)
+                    lp_rows = _lp_rows_for_sign(model)
                 rng = lp_rows.range(f_coeffs, f_const, tightened_lb, tightened_ub)
                 if rng is not None:
                     f_lo, f_hi = rng
