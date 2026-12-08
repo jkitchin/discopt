@@ -1959,7 +1959,7 @@ gate was set to 7, not 4. Arms were interleaved, the relative wall sd was ≤ 0.
 | M (24 MILP) | 72/72 / 72/72 | 16 / 23 s | **0.76** | Rust faster; nodes 1,758 / 374 |
 | INF (16) | 45/48 / 45/48 | 13 / 3 s | 1.78 | `gas11` is correctly unbounded in both arms |
 | MIPLIB-38 | **90/114 / 111/114** | **727 / 325 s** | 1.42 | 7 instances only-H, none only-R; nodes on both-certified 26,753 / 3,382 |
-| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225: the Rust driver is 1.9-2.6x slower on the MIPcc27 smallset, with probes incomplete |
+| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225 (closed 2026-12-08): MIPcc27 smallset 40 vs 41 complete, wall 1.14x, all answers pass the checker; `misc05inf` is the one gap |
 
 **#2225 re-measurement, 2026-11-19** (commit `e3b12b4`, Linux, 4 cores, HiGHS 1.16.0;
 `python -m discopt.mipcc` per instance, `MIPCC_TIME_LIMIT=120 MIPCC_THREADS=2`, the two
@@ -2275,6 +2275,14 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   is complete on Rust. Sizes differ on complete answers where the two engines reach
   different irreducible sets (`normalized-domset-hexgrid_03_052` 308 vs 171, `jnh10` 85
   vs 79, `bell3binf` 121 vs 120, `osun` 19 vs 20, `otra` 22 vs 23).
+- *Owner decision (2026-12-08): accepted at 40 vs 41.* The complete-count bar is relaxed
+  by one instance, `misc05inf`, and #2225 is closed as completed: the Rust IIS engine is
+  the supported route without `highspy` (Pyodide, `DISCOPT_IIS_ENGINE=rust`), every
+  answer passes the checker, and on `misc05inf` it returns a valid but larger, not fully
+  certified subsystem. The IIS default stays HiGHS (a seam returns to Rust only at or
+  ahead of HiGHS, and 40 < 41). The `misc05inf` gap is the exact-certificate cost on LPs
+  with free columns, recorded above; it belongs to the MILP parity roadmap (D2), not to
+  #2225.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
