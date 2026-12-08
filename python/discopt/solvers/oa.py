@@ -8722,6 +8722,10 @@ def solve_lp_nlp_bb(
             # the tree for its #1634 presolve-free cross-check, the in-house one
             # does not.
             "milp_backend": str(lazy_backend),
+            # #2470: the current tree's processed and open node counts, where the
+            # master reports them (the in-house one does; ``None`` otherwise).
+            "nodes": snapshot.get("nodes"),
+            "open_nodes": snapshot.get("open_nodes"),
         }
         hook_calls[0] += 1
         try:

@@ -13214,24 +13214,60 @@ def _convex_route_bound_stall_enabled() -> bool:
 _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION = 0.2
 
 
-def _convex_route_simplex_hold_mode() -> Optional[str]:
-    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): does an ``lp_nlp_bb`` route on the
-    in-house master keep the budget the #1066 guard would hand to the fallback?
+class _RouteSetupClock(threading.local):
+    seconds: float = 0.0
 
-    ``"0"`` (off): the guard's rules as before. ``"all"``: the guard never hands an
-    ``lp_nlp_bb`` route on the in-house master to the fallback. ``"stall"``: it hands
-    over only on the #2013 bound-stall verdict, skipping the no-trend and reserve
-    rules. A route on the HiGHS master is never affected. Read per call.
+
+_ROUTE_SETUP = _RouteSetupClock()
+
+
+def last_route_setup_seconds() -> float:
+    """Wall ``solve_model`` spent on this thread before handing the convex-MINLP
+    route its budget (#2470): the amount the route's budget is short of the
+    ``time_limit`` ``solve_model`` received. 0.0 on a thread whose last solve did
+    not reach the route."""
+    return _ROUTE_SETUP.seconds
+
+
+def _convex_route_simplex_hold_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): an ``lp_nlp_bb`` route on the
+    in-house master keeps its budget until its dual bound stalls.
+
+    **Why.** The #1066 guard hands the route to the default-path fallback on four
+    verdicts: no trend (fewer than two gap observations), the #2013 fallback reserve,
+    no observation in the trailing window, and the #2013 bound stall. Over the 90
+    MINLPLib instances of #2470 (30 s), the fallback ran on 84 and improved the dual
+    bound on **none**, the incumbent on 3 (all after a bound-stall hand-over). The
+    first three verdicts fire on routes that are still proving bound:
+
+    * *No trend* fires on routes with no incumbent, whose master reported a finite
+      bound at every check-in (``fo9``: 24 of them). The fallback found no point on
+      any of the 15 such rows either.
+    * *The reserve* exists for the HiGHS master: run to the wall, its #1634
+      presolve-free cross-check gets no time and its bound is withdrawn
+      (``portfol_robust100_09`` measured it again here). The in-house master has no
+      cross-check and keeps its running bound at a limit exit.
+    * *No observation in the window* is a master between check-ins
+      (``batchs121208m`` went 16 s without one), not a stalled one.
+
+    **What.** With this on, a guard whose ``lp_nlp_bb`` master reports ``simplex``
+    skips those three verdicts and hands over only on the bound-stall verdict, and
+    only when the tree's frontier grew across the window (open and processed node
+    counts both up). The stall verdict is the one the fallback earns:
+    ``cvxnonsep_nsig30`` / ``cvxnonsep_psig30`` sit on a flat bound while their open
+    nodes climb 258 -> 638, and the fallback certifies both; keeping even that
+    budget (a measured variant that never handed over) lost those two certificates.
+    But a flat bound over a shrinking frontier is a tree about to close (rsyn0830m,
+    open nodes 380 -> 127, certified 0.9 s after the old verdict), and a flat bound
+    with no new nodes is a master separating at its root (squfl010-080). A route
+    on the HiGHS master, and the OA route, are untouched. Read per call.
     """
-    raw = os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "0").strip().lower()
-    if raw in ("0", "", "off", "false", "no"):
-        return None
-    if raw in ("1", "all", "on", "true", "yes"):
-        return "all"
-    if raw == "stall":
-        return "stall"
-    raise ValueError(
-        f"DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD={raw!r}: expected 0, all (or 1) or stall"
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
     )
 
 
@@ -13346,7 +13382,12 @@ class _RouteProgressGuard:
         self.single_tree = bool(single_tree)
         #: The master the single tree reported at its last check-in.
         self.master: Optional[str] = None
-        self.simplex_hold = _convex_route_simplex_hold_mode() if self.single_tree else None
+        #: ``(elapsed, open_nodes, nodes)`` of the single tree's current tree, at
+        #: every check-in that reported them (#2470).
+        self.frontier: list[tuple[float, int, int]] = []
+        #: #2470: skip the no-trend, reserve and empty-window verdicts on the
+        #: in-house master (see `_convex_route_simplex_hold_enabled`).
+        self.simplex_hold = self.single_tree and _convex_route_simplex_hold_enabled()
         limit = self.time_limit
         #: #1143: reaching the checkpoint *is* the verdict when this is on.
         #:
@@ -13423,6 +13464,9 @@ class _RouteProgressGuard:
             self.dual_observations += 1
         if self.single_tree:
             self.master = str(context["milp_backend"])
+            open_nodes, nodes = context["open_nodes"], context["nodes"]
+            if open_nodes is not None and nodes is not None:
+                self.frontier.append((elapsed, int(open_nodes), int(nodes)))
         if (
             gap is not None
             and context["current_dual_bound"] is not None
@@ -13466,11 +13510,9 @@ class _RouteProgressGuard:
                 f"not certified by the {self.checkpoint:.2f}s decision point "
                 f"of a {self.time_limit:.1f}s budget (#1143)"
             )
-        hold = self.simplex_hold if self.master == "simplex" else None
-        if hold == "all":
-            return False, None
+        hold = self.simplex_hold and self.master == "simplex"
         if len(self.history) < 2:
-            if hold == "stall":
+            if hold:
                 return False, None
             if self.dual_observations > len(self.history):
                 # #2470: the bound was there; the incumbent was not. Saying "no
@@ -13490,7 +13532,7 @@ class _RouteProgressGuard:
             # Converged; the loop's own termination test owns this.
             return False, None
         if (
-            hold is None
+            not hold
             and self.fallback_reserve is not None
             and self.time_limit - now <= self.fallback_reserve
         ):
@@ -13501,7 +13543,7 @@ class _RouteProgressGuard:
         cutoff = now - self.window
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
-            if hold == "stall":
+            if hold:
                 # No observation to measure a stall against: the master is between
                 # check-ins (batchs121208m went 16 s without one), not stalled.
                 return False, None
@@ -13509,7 +13551,15 @@ class _RouteProgressGuard:
         if self.single_tree_trend and self.bound_stall:
             # #2432: a single tree still proving bound keeps the budget whatever
             # the gap's percentage trend; one whose bound stalled hands over.
-            return self._bound_stall_verdict(cutoff)
+            stop, reason = self._bound_stall_verdict(cutoff)
+            if stop and hold and not self._frontier_grew(cutoff):
+                # #2470: a flat bound is a stall only while the search is growing
+                # a frontier under it. A shrinking frontier is a tree about to
+                # close (rsyn0830m certified 0.9 s after this verdict used to hand
+                # it over); no new nodes is a master busy separating at its root
+                # (squfl010-080: 61 nodes for 7 s, then the bound jumped).
+                return False, None
+            return stop, reason
         reference = max(earlier)
         if latest_gap <= (1.0 - self.min_improvement) * reference:
             if self.bound_stall:
@@ -13520,6 +13570,22 @@ class _RouteProgressGuard:
             f"{self.window:.1f}s -- under the {self.min_improvement:.0%} improvement "
             f"the route must show to keep the budget"
         )
+
+    def _frontier_grew(self, cutoff: float) -> bool:
+        """Did the single tree's open-node count AND processed-node count both rise
+        across the trailing window (#2470)?
+
+        True means the search is expanding a frontier under a flat bound: the
+        signature of a stuck tree (``cvxnonsep_nsig30``: open nodes 258 -> 638 over
+        the window, bound unchanged, and the fallback certifies). With fewer than
+        two observations in the window, or none reported, the answer is True, so the
+        #2013 stall verdict stands exactly as before.
+        """
+        window = [obs for obs in self.frontier if obs[0] >= cutoff]
+        if len(window) < 2:
+            return True
+        (_, open0, nodes0), (_, open1, nodes1) = window[0], window[-1]
+        return open1 > open0 and nodes1 > nodes0
 
     def _bound_stall_verdict(self, cutoff: float) -> tuple[bool, Optional[str]]:
         """#2013: the gap shrank, but did the DUAL BOUND move inside the window?"""
@@ -17961,6 +18027,7 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+    _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
@@ -18846,18 +18913,28 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = time_limit
+        #
+        # #2470: the budget is what is LEFT of the caller's limit, not the limit.
+        # Everything before this point (cone rewrites, the convexity certificate,
+        # the box tightening, the GDP lowering) already ran on the caller's clock.
+        # Handing the route ``time_limit`` let it run past the wall by exactly that
+        # much: ``squfl030-100persp`` (``time_limit=30``) reached the route at 13 s,
+        # called its master at 18.9 s with 23.4 s to go, and returned at 43.6 s.
+        # The guard's hand-over hid it while the guard still handed over at the
+        # reserve.
+        _ROUTE_SETUP.seconds = time.perf_counter() - _solve_t0
+        _route_budget = max(0.0, float(time_limit) - _ROUTE_SETUP.seconds)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=time_limit,
+                time_limit=_route_budget,
             )
             if _route_guard is None:
                 _route_budget = max(
-                    time_limit * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(time_limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    (time_limit - _ROUTE_SETUP.seconds) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_route_budget, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -18968,7 +19045,8 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        _route_remaining = time_limit - _route_elapsed
+        # #2470: measured on the caller's clock, like the route's own budget.
+        _route_remaining = _remaining_budget()
         if _route_raised is None and (
             _auto_route_reason is None
             or _route_result_is_certified(_mip_nlp_result, gap_tolerance)

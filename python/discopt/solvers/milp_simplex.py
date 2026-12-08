@@ -2003,6 +2003,10 @@ def _solve_lazy_tree(
                         # #2432: nodes this tree has processed, so a caller can
                         # budget on search work (the OA route's primal trigger).
                         "nodes": state.get("nodes"),
+                        # #2470: the tree's frontier, so a caller can tell a flat
+                        # bound over a growing frontier (stuck) from one over a
+                        # shrinking frontier (closing).
+                        "open_nodes": state.get("open_nodes"),
                     }
                 )
             ):
