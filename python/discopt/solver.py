@@ -4792,6 +4792,8 @@ def _try_native_spatial_kernel(
     # #2472: held-term shares by operand width; operand ranges from fixed rows.
     if _kernel_held_width_share_enabled():
         solve_kwargs["held_width_share"] = True
+    if _kernel_blf_width_share_enabled():
+        solve_kwargs["blf_width_share"] = True
     if _kernel_form_row_range_enabled():
         solve_kwargs["form_row_range"] = True
     if _bound_reserve > 0.0:
@@ -14985,6 +14987,38 @@ def _kernel_held_width_share_enabled() -> bool:
     the 12 changes. Read at call time.
     """
     return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_blf_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out): share
+    an affine-form product or square's branching gap among its forms' columns by how
+    much each widens the product, ``(|a_c| width(B) + |b_c| width(A)) * width(c)``,
+    instead of equally (``SpatialTreeConfig::blf_width_share``).
+
+    The same equal-share defect as ``DISCOPT_KERNEL_HELD_WIDTH_SHARE``, on the
+    ``BlfTerm`` path. On ``kall_congruentcircles_c51/c61/c72`` the weakest open
+    nodes held coordinates split to width 1e-3 or 0 while their partners in the
+    same non-overlap squares stayed 1 to 3 wide; at 60 s the bound sat at 0.118 /
+    0 / 0 after 310k / 161k / 15k nodes. With the flag all three certify in 60 s:
+    1,251 / 9,275 / 4,813 nodes, bounds at or below the reference. Branching order
+    only.
+
+    Section 5 panel (2026-12-08; in-repo corpus of 74 ``.nl`` files, 20 s, ON vs OFF
+    interleaved with the other #2472 flags at their defaults, incumbents re-checked
+    with ``verify_point``, bounds against ``minlplib.solu`` with the objective
+    sense): cert-clean, 362 checks, 0 problems. Certified 59 -> 60 (``tspn10``,
+    which certifies near the limit either way), none lost; the other 5 changed rows
+    differ by a few nodes or are time-limited. On the 12 #2472 instances at 30 s:
+    12/12 certified ON against 9/12 OFF (c51, c61, c72 gained), every bound at or
+    below the reference; ``c52`` 55 -> 111 nodes and ``kall_diffcircles_5b``
+    1,171 -> 2,573 nodes (1.5 -> 2.5 s) are the cost. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_BLF_WIDTH_SHARE", "1").strip().lower() not in (
         "0",
         "false",
         "no",

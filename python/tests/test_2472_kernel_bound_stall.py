@@ -13,6 +13,11 @@ none of the 12 MINLPLib instances it was meant for: their bound stopped moving.
   from the column box alone, so an ordering row ``x_i - x_j <= 0`` never made it
   sign-definite and ``(x_i - x_j)^2 >= 1`` never yielded ``x_j - x_i >= 1``.
   ``kall_congruentcircles_c41``: 935k nodes uncertified; 13 nodes with the flag.
+* ``DISCOPT_KERNEL_BLF_WIDTH_SHARE`` -- the same equal share on the affine-form
+  product/square path: the gap of ``(x_i - x_j)^2`` went half to each column, so
+  coordinates already 1e-3 wide kept being split while their partners stayed 1 to 3
+  wide. ``kall_congruentcircles_c51``: bound 0.118 after 310k nodes in 60 s;
+  certified in 1,251 nodes with the flag.
 
 Both graduated default ON after their section 5 panel (measurement in the flag
 docstrings in ``solver.py``); ``=0`` opts out. These tests pin the mechanism on the
@@ -31,6 +36,7 @@ pytestmark = pytest.mark.smoke
 
 HELD = "DISCOPT_KERNEL_HELD_WIDTH_SHARE"
 FORM = "DISCOPT_KERNEL_FORM_ROW_RANGE"
+BLF = "DISCOPT_KERNEL_BLF_WIDTH_SHARE"
 
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "issue_2472")
@@ -46,6 +52,11 @@ def _c41():
     the modeling API without its epigraph ``objvar`` it certifies in 3,677 nodes
     either way; the file's formulation is the one that stalls."""
     return from_nl(os.path.join(DATA, "kall_congruentcircles_c41.nl"))
+
+
+def _c51():
+    """MINLPLib ``kall_congruentcircles_c51``: optimum ``5 - 5 pi / 4``."""
+    return from_nl(os.path.join(DATA, "kall_congruentcircles_c51.nl"))
 
 
 def _solve(model, **kw):
@@ -105,8 +116,42 @@ def test_form_row_range_certifies_c41(monkeypatch):
 
 
 def test_without_the_form_row_range_c41_stalls(monkeypatch):
+    """The FORM mechanism alone: the blf width share also certifies c41 (a second,
+    independent route to the same bound), so it is held off here too."""
     monkeypatch.setenv(FORM, "0")
+    monkeypatch.setenv(BLF, "0")
     r = _solve(_c41(), time_limit=60, max_nodes=2000)
+    _route_is_kernel(r)
+    assert not r.gap_certified
+    assert r.bound < 0.5, r.bound
+
+
+def test_blf_flag_is_on_by_default_and_parses(monkeypatch):
+    fn = solver._kernel_blf_width_share_enabled
+    monkeypatch.delenv(BLF, raising=False)
+    assert fn() is True
+    for on in ("1", "true", "yes", "on"):
+        monkeypatch.setenv(BLF, on)
+        assert fn() is True
+    for off in ("0", "false", "no", "off"):
+        monkeypatch.setenv(BLF, off)
+        assert fn() is False
+
+
+def test_blf_width_share_certifies_c51(monkeypatch):
+    monkeypatch.delenv(BLF, raising=False)  # the default
+    r = _solve(_c51(), time_limit=60)
+    _route_is_kernel(r)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.node_count)
+    opt = 5.0 - 5.0 * math.pi / 4.0
+    assert abs(r.objective - opt) <= 1e-6
+    assert r.bound <= opt + 1e-6
+    assert r.node_count < 20000, r.node_count
+
+
+def test_without_the_blf_share_c51_stalls(monkeypatch):
+    monkeypatch.setenv(BLF, "0")
+    r = _solve(_c51(), time_limit=60, max_nodes=5000)
     _route_is_kernel(r)
     assert not r.gap_certified
     assert r.bound < 0.5, r.bound
