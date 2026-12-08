@@ -1,3 +1,9 @@
+//! Provenance: discopt's own primal simplex. Two rules in it follow HiGHS 1.15.1
+//! (<https://github.com/ERGO-Code/HiGHS>, Copyright (c) HiGHS, MIT License; see
+//! `THIRD_PARTY_NOTICES.md`), each cited where it is implemented: finishing a solve left
+//! with bound-shift infeasibilities on the dual simplex (`HEkkPrimal::cleanup`) and the
+//! treatment of fixed nonbasic columns (`nonbasicMove = 0`).
+//!
 //! Bounded-variable two-phase **primal** revised simplex (cold start).
 //!
 //! Solves `min cᵀx s.t. A x = b, l ≤ x ≤ u` (the crate's standard form via
