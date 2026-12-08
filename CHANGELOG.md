@@ -90,15 +90,40 @@ The release procedure that produces these entries is documented in
   The route's #1667 sparsify-off bit stays as a documented workaround until the
   re-measure in #2335. CI's HiGHS-version lane now runs 1.16.0 and the latest release.
 
+### Removed
+
+- **`DISCOPT_MILP_PREINC_SCORE` is retired (#2457 follow-up).** The Rust MILP engine's
+  HiGHS-design search branches with HiGHS's cutoff/inference weight (`1e-4`) throughout,
+  as HiGHS does; the variable is no longer read and the `PreIncScoreBranchings` profile
+  counter is gone. The #2457 re-panel found it no help (certified 177 = 177 on
+  MIPLIB-38 + M) and mostly worse where it fired (`enlight8` 81 -> 717 nodes). Users who
+  set `DISCOPT_MILP_PREINC_SCORE=0` get the same behaviour as before; `=1` is ignored.
+
 ### Fixed
 
+- **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
+  (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
+  pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and
+  cubically: autocorr_bern55-28 and qspp_0_11_0_1_10_1 did not return within 85 s at
+  `T=30`. Both passes were rewritten (presolve 348 s -> 1.1 s, symmetry > 85 s
+  -> 0.4 s, outputs bit-identical) and decline past a saturated role-2 deadline. Two
+  overruns of the same contract are fixed with it: canonicalizing a long left-folded
+  `+` chain built every prefix sum (O(n^2); a 20,000-term Python-built objective spent
+  over 45 s there), and root OBBT's per-round relaxation build had no abort deadline on
+  the objective walk; it now takes the root-setup abort deadline (#1924) and keeps the
+  tightening already proven. A full MINLPLib run then found three more passes inside
+  `solve()` with no deadline, now bounded too: the #2389 free-column repair summed every
+  curvature support's value over every multiplier row (emfl100_3_3: 27 s per repair,
+  three per solve; now summed over the rows a probe moves, bit-identical, and declined
+  past the solve's deadline; 88 s -> 20 s), the generic cone pre-gate tested every row
+  before the scan's deadline check (johnall: about 190 s; now polls the pass deadline),
+  and `Model.validate`'s exact like-term collection ran outside the limit
+  (telecomsp_nor_sun: 50 s; now stops between rows and the solve returns `time_limit`).
+
 - **MILP restarts no longer reset the solve's profile counters (#2457).** Each
-  `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the per-solve block `DISCOPT_PROFILE=1` prints, so
-  it reported only the last restarted search (the flag panels parse it; in-process
+  `DISCOPT_HIGHS_RESTART` restart (since that flag graduated default ON) reset the
+  per-solve block `DISCOPT_PROFILE=1` prints, so it reported only the last restarted search (the flag panels parse it; in-process
   `profile_counters_py` totals were unaffected). No solver result changes.
-- **`DISCOPT_MILP_PREINC_SCORE` acts only with no primal bound (#2457).** A restarted
-  search, which has the earlier incumbent's value as its cutoff, used the raised
-  pre-incumbent branching weight; it now uses HiGHS's weights there.
 
 - **A kernel-routed solve reported a point a barrier distance off its active bound
   (#2421).** The Python tree ends with a KKT re-solve of its incumbent in the declared box

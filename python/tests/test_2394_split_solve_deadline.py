@@ -350,7 +350,10 @@ def test_long_left_folded_sum_canonicalizes():
     assert canonicalize(flat).objective.key == root.key
 
 
-def test_additive_chain_memoizes_every_partial_sum():
+def test_additive_chain_reuses_partial_sums_soundly():
+    """#2462 changed the contract: the walk no longer builds or memoizes each
+    partial sum (that was O(n^2) on a long chain), only the chain's own root. A
+    partial sum reused later is re-walked to the node a fresh walk builds."""
     from discopt._relax.canonical_expr import _Canonicalizer
 
     m = dm.Model("chain")
@@ -361,8 +364,8 @@ def test_additive_chain_memoizes_every_partial_sum():
     s3 = s2 + a * d
     canon = _Canonicalizer(m)
     top = canon.canon(s3)
-    for e in (s1, s2, s3):
-        assert id(e) in canon._memo  # each partial sum, as the recursion memoized it
-    # A partial sum reused later is a memo hit with the node a fresh walk builds.
+    assert id(s3) in canon._memo
+    assert id(s1) not in canon._memo and id(s2) not in canon._memo
     assert canon.canon(s2).key == _Canonicalizer(m).canon(s2).key
+    assert canon.canon(s1).key == _Canonicalizer(m).canon(s1).key
     assert top.kind == "sum"

@@ -91,6 +91,7 @@ from __future__ import annotations
 
 import collections
 import math
+import time
 from fractions import Fraction
 from typing import Callable, Optional
 
@@ -135,6 +136,10 @@ _SPEC_ARRAY_KEYS = (
 
 class _Infeasible(Exception):
     """The reduction found an inconsistency; the presolve declines."""
+
+
+class _DeadlineExpired(Exception):
+    """The presolve's deadline passed; it declines (#2462)."""
 
 
 def _down(v: float) -> float:
@@ -231,10 +236,20 @@ def _term_value(kind: int, v: float, p: int, coeff: float, cst: float, pexp: flo
     raise ValueError(f"term kind {kind} has no single input")
 
 
+def _counter_discard(c: "collections.Counter[float]", v: float) -> None:
+    n = c[v] - 1
+    if n:
+        c[v] = n
+    else:
+        del c[v]
+
+
 class _Problem:
     """A mutable, dictionary-form copy of a kernel spec."""
 
-    def __init__(self, spec: dict):
+    def __init__(self, spec: dict, deadline: Optional[float] = None):
+        #: ``time.perf_counter()`` value past which ``check_deadline`` raises (#2462).
+        self.deadline = deadline
         self.n = int(spec["n_cols"])
         self.n_orig = int(spec["n_orig"])
         self.c = np.array(spec["c"], dtype=np.float64)
@@ -246,6 +261,12 @@ class _Problem:
         coefs = np.asarray(spec["fixed_coeffs"], dtype=np.float64)
         rhs = np.asarray(spec["fixed_rhs"], dtype=np.float64)
         self.rows: dict[int, list] = {}
+        # #2462: row -> multiset of its |coefficients|, kept in step with every
+        # change to the row, so ``_clean_row`` reads the row's largest and smallest
+        # magnitude without scanning it (a row over thousands of columns is rewritten
+        # by every substitution on autocorr_bern*; the scan made the presolve
+        # quadratic).
+        self.row_abs: dict[int, "collections.Counter[float]"] = {}
         self._next_row = 0
         self.col_rows: dict[int, set] = collections.defaultdict(set)
         for r in range(len(rhs)):
@@ -255,6 +276,13 @@ class _Problem:
             self._add_row(row, float(rhs[r]))
         self.terms: dict[int, dict] = {}
         self._next_term = 0
+        # #2462: column -> ids of the terms / BLFs that may reference it. A superset
+        # (an entry is added whenever a column enters a term or BLF and pruned lazily
+        # by ``_uses``), so ``_uses`` costs the column's degree, not a scan of every
+        # term and BLF: on autocorr_bern55-28 that scan, repeated per doubleton
+        # candidate and per substitution, kept the presolve running past 85 s.
+        self._col_terms: dict[int, set] = collections.defaultdict(set)
+        self._col_blfs: dict[int, set] = collections.defaultdict(set)
         self._has_pexp = spec.get("term_pexp") is not None
         pexp = (
             np.asarray(spec["term_pexp"], dtype=np.float64)
@@ -276,6 +304,7 @@ class _Problem:
                     else float(pexp[t])
                 ),
             )
+            self._note_term(self._next_term)
             self._next_term += 1
         self.blfs: dict[int, dict] = {}
         self._next_blf = 0
@@ -322,6 +351,10 @@ class _Problem:
         self.dead: set[int] = set()  # eliminated columns
         self.elim: list[tuple[int, dict[int, float], float]] = []
         self.stats: "collections.Counter[str]" = collections.Counter()
+        #: Deterministic work counts of the bookkeeping (#2462), kept apart from
+        #: ``stats`` (the reductions made): ``uses_visits`` (index entries ``_uses``
+        #: read) and ``clean_row_entries_scanned`` (row entries ``_clean_row`` read).
+        self.work: "collections.Counter[str]" = collections.Counter()
         self._dtypes = {k: np.asarray(spec[k]).dtype for k in _SPEC_ARRAY_KEYS}
         self._dtypes["term_pexp"] = np.dtype(np.float64)
         self._dtypes["blf_square"] = (
@@ -330,16 +363,22 @@ class _Problem:
 
     # -- bookkeeping -----------------------------------------------------------
 
+    def check_deadline(self) -> None:
+        if self.deadline is not None and time.perf_counter() >= self.deadline:
+            raise _DeadlineExpired()
+
     def _add_row(self, row: dict, rhs: float) -> None:
         row = {k: a for k, a in row.items() if a != 0.0}
         r = self._next_row
         self._next_row += 1
         self.rows[r] = [row, rhs]
+        self.row_abs[r] = collections.Counter(abs(a) for a in row.values())
         for k in row:
             self.col_rows[k].add(r)
 
     def _drop_row(self, r: int) -> None:
         row, _ = self.rows.pop(r)
+        del self.row_abs[r]
         for k in row:
             self.col_rows[k].discard(r)
 
@@ -352,21 +391,63 @@ class _Problem:
         # to both, so they stay equal (``w = A * A``), and its output is eliminated
         # only with a unit multiplier (``_elim_cost``), which rescales neither.
         self.blfs[self._next_blf] = dict(A=a_side, B=b_side, w=w, square=square)
+        self._note_blf(self._next_blf)
         self._next_blf += 1
 
+    def _note_term(self, t: int) -> None:
+        """Index every column term ``t`` references (call after any change to it)."""
+        d = self.terms[t]
+        self._col_terms[d["i"]].add(t)
+        self._col_terms[d["out"]].add(t)
+        if d["kind"] == 0:
+            self._col_terms[d["j"]].add(t)
+
+    def _note_blf(self, t: int) -> None:
+        """Index every column BLF ``t`` references (call after any change to it)."""
+        d = self.blfs[t]
+        for k in d["A"][0]:
+            self._col_blfs[k].add(t)
+        for k in d["B"][0]:
+            self._col_blfs[k].add(t)
+        self._col_blfs[d["w"]].add(t)
+
     def _uses(self, j: int) -> dict:
-        """Where column ``j`` occurs: term/BLF inputs and outputs."""
+        """Where column ``j`` occurs: term/BLF inputs and outputs.
+
+        Read from the column index (#2462) and listed in id order, which is the
+        terms' and BLFs' insertion order: the same lists, in the same order, as a
+        scan of ``self.terms`` and ``self.blfs``. Stale index entries are pruned."""
         out: dict[str, list[int]] = dict(t_in=[], t_out=[], b_in=[], b_out=[])
-        for t, d in self.terms.items():
-            if d["i"] == j or (d["kind"] == 0 and d["j"] == j):
-                out["t_in"].append(t)
-            if d["out"] == j:
-                out["t_out"].append(t)
-        for t, d in self.blfs.items():
-            if j in d["A"][0] or j in d["B"][0]:
-                out["b_in"].append(t)
-            if d["w"] == j:
-                out["b_out"].append(t)
+        cand = self._col_terms.get(j)
+        if cand:
+            self.work["uses_visits"] += len(cand)
+            for t in sorted(cand):
+                d = self.terms.get(t)
+                hit = False
+                if d is not None:
+                    if d["i"] == j or (d["kind"] == 0 and d["j"] == j):
+                        out["t_in"].append(t)
+                        hit = True
+                    if d["out"] == j:
+                        out["t_out"].append(t)
+                        hit = True
+                if not hit:
+                    cand.discard(t)
+        cand = self._col_blfs.get(j)
+        if cand:
+            self.work["uses_visits"] += len(cand)
+            for t in sorted(cand):
+                d = self.blfs.get(t)
+                hit = False
+                if d is not None:
+                    if j in d["A"][0] or j in d["B"][0]:
+                        out["b_in"].append(t)
+                        hit = True
+                    if d["w"] == j:
+                        out["b_out"].append(t)
+                        hit = True
+                if not hit:
+                    cand.discard(t)
         return out
 
     # -- substitution ----------------------------------------------------------
@@ -375,20 +456,26 @@ class _Problem:
         err_b = self.fix_err.get(j, 0.0) if not form else 0.0
         for r in list(self.col_rows.get(j, ())):
             row, rhs = self.rows[r]
+            ra = self.row_abs[r]
             a = row.pop(j)
+            _counter_discard(ra, abs(a))
             self.col_rows[j].discard(r)
             new_rhs = _rhs_minus(rhs, a, b, err_b)
             if new_rhs != rhs - a * b:
                 self.stats["rhs_rounded_out"] += 1
             rhs = new_rhs
             for k, s in form.items():
-                v = row.get(k, 0.0) + a * s
+                old = row.get(k)
+                v = (0.0 if old is None else old) + a * s
+                if old is not None:
+                    _counter_discard(ra, abs(old))
                 if v == 0.0:
-                    if k in row:
+                    if old is not None:
                         del row[k]
                         self.col_rows[k].discard(r)
                 else:
                     row[k] = v
+                    ra[abs(v)] += 1
                     self.col_rows[k].add(r)
             self.rows[r][1] = rhs
             self._clean_row(r)
@@ -396,7 +483,13 @@ class _Problem:
     def _clean_row(self, r: int) -> None:
         """Drop cancellation residue a x with |a| max|x| <= 1e-12, relaxing the rhs."""
         row, rhs = self.rows[r]
-        scale = max((abs(a) for a in row.values()), default=0.0)
+        ra = self.row_abs[r]
+        if not ra:
+            return
+        scale = max(ra)
+        if min(ra) > 1e-12 * scale:
+            return  # no entry is small enough to be residue: the scan finds nothing
+        self.work["clean_row_entries_scanned"] += len(row)
         relaxed = False
         for k in [k for k, a in row.items() if abs(a) <= 1e-12 * scale]:
             a = row[k]
@@ -407,6 +500,7 @@ class _Problem:
             rhs += max(-a * self.lo[k], -a * self.hi[k])
             relaxed = True
             del row[k]
+            _counter_discard(ra, abs(a))
             self.col_rows[k].discard(r)
             self.stats["residue_dropped"] += 1
         if relaxed:
@@ -459,8 +553,12 @@ class _Problem:
                     # a constant side: w = const * (affine form) is linear
                     self.blfs.pop(t)
                     self._linearise_product(d["A"], d["B"], d["w"])
+                else:
+                    self._note_blf(t)
             for t in uses["t_in"]:
                 self._subst_term_input(t, j, form, b)
+                if t in self.terms:
+                    self._note_term(t)
         # last: the linearisations above may have added rows over x_j
         self._subst_rows(j, form, b)
         if eliminate:
@@ -474,10 +572,12 @@ class _Problem:
                 else:
                     assert a == 1.0 and b == 0.0
                     d["out"] = k
+                    self._note_term(t)
             for t in self._uses(j)["b_out"]:
                 d = self.blfs[t]
                 d["A"] = [{c: s / a for c, s in d["A"][0].items()}, d["A"][1] / a]
                 d["w"] = k
+                self._note_blf(t)
             if self.c[j] != 0.0:
                 assert b == 0.0 or not form
                 for k2, s in form.items():
@@ -612,7 +712,8 @@ class _Problem:
         inward until ``u >= 0`` holds exactly is valid. Only rounding-level dips are
         moved; a genuine one is the kernel's to handle as before (#2171 review).
         """
-        for d in self.terms.values():
+        for t in self._uses(k)["t_in"]:  # id order, as a scan of self.terms
+            d = self.terms[t]
             if d["kind"] != 3 or d["i"] != k or d["coeff"] == 0.0:
                 continue
             a, c = d["coeff"], d["cst"]
@@ -788,7 +889,9 @@ class _Problem:
 
     def aggregate(self) -> int:
         n_new = 0
-        for r1, r2, row, row2, rhs in self.equalities(2):
+        for count, (r1, r2, row, row2, rhs) in enumerate(self.equalities(2)):
+            if count % 64 == 0:
+                self.check_deadline()
             if r1 not in self.rows or r2 not in self.rows:
                 continue
             if self.rows[r1][0] != row or self.rows[r2][0] != row2:
@@ -990,12 +1093,16 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
 
 def presolve_spec(
     spec: dict,
+    deadline: Optional[float] = None,
 ) -> Optional[tuple[dict, Callable[[np.ndarray], np.ndarray], dict]]:
     """Reduce a kernel spec; ``(reduced_spec, expand, info)`` or ``None``.
 
     ``spec`` holds the kernel arrays only (no ``meta_*`` keys). ``None`` means the
-    presolve eliminated nothing, found an inconsistency, or met a spec it does not
-    model (``_decline_reason``); the caller then hands the kernel the original spec.
+    presolve eliminated nothing, found an inconsistency, met a spec it does not
+    model (``_decline_reason``), or ran past ``deadline`` (a ``time.perf_counter()``
+    value, #2462: it is checked between reductions, and an expired presolve declines
+    rather than returning a partial reduction, so its output never depends on the
+    clock); the caller then hands the kernel the original spec.
 
     The reduced spec is compacted (module docstring, item 5): its ``n_cols`` and
     ``n_orig`` are at most the original's. ``expand(x)`` maps a reduced-space point
@@ -1008,9 +1115,10 @@ def presolve_spec(
     if why is not None:
         PRESOLVE_STATS[f"declined_{why}"] += 1
         return None
-    prob = _Problem(spec)
+    prob = _Problem(spec, deadline)
     try:
         for _ in range(_MAX_ROUNDS):
+            prob.check_deadline()
             before = (len(prob.fixed), len(prob.dead), len(prob.rows))
             box = _propagate(prob.to_spec())
             if box is None:
@@ -1019,6 +1127,8 @@ def presolve_spec(
                 return None
             plo, phi = box
             for j in range(prob.n):
+                if j % 1024 == 0:
+                    prob.check_deadline()
                 if j in prob.fixed or j in prob.dead:
                     continue
                 if plo[j] == phi[j]:
@@ -1030,6 +1140,9 @@ def presolve_spec(
             if (len(prob.fixed), len(prob.dead), len(prob.rows)) == before:
                 break
         reduced = prob.to_spec()
+    except _DeadlineExpired:
+        PRESOLVE_STATS["declined_deadline"] += 1
+        return None
     except _Infeasible:
         prob.stats["declined_inconsistent"] += 1
         PRESOLVE_STATS.update(prob.stats)
@@ -1068,6 +1181,7 @@ def presolve_spec(
 
     info = dict(
         stats=dict(prob.stats),
+        work=dict(prob.work),
         n_eliminated=len(prob.dead),
         n_fixed=len(prob.fixed),
         n_removed=n - n_red,

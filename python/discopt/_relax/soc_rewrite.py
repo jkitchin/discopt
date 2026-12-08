@@ -71,6 +71,7 @@ import contextvars
 import copy as _copy
 import logging
 import math
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Callable, Iterator, Optional
@@ -447,7 +448,9 @@ def rewrite_squared_soc_rows(
     return _keep_generic_rows_only_if_convex(model, new_model, rows)
 
 
-def _generic_can_make_model_convex(model: Model, qc: Any) -> Optional[list[bool]]:
+def _generic_can_make_model_convex(
+    model: Model, qc: Any, deadline: Optional[float] = None
+) -> Optional[list[bool]]:
     """Pre-gate for the generic detector: every row the classifier leaves
     unproven must at least be a cone candidate (:func:`.quadratic_cone.cone_candidate`).
 
@@ -464,9 +467,15 @@ def _generic_can_make_model_convex(model: Model, qc: Any) -> Optional[list[bool]
     as it was (neither pass rewrote it), the model cannot become convex. Being a
     candidate is necessary, not sufficient -- on nd_netgen-3000-1-1-b-b-ns_7 every
     unproven row is one, and the 1,665 sheet LPs cost 71 s before the cutoff.
-    """
-    from discopt.solver import _classify_model_convexity
 
+    ``deadline`` is the solve's deadline (a ``time.perf_counter()`` value, as
+    :func:`_objective_can_be_convex` reads it), polled before each row's candidate
+    test; past it this returns ``None`` (no generic detection), the "found
+    nothing" outcome, and the scan's first per-row check of the pass's abandon
+    hook then abandons the pass. A candidate test distributes the row's products
+    up to the per-call term budget, about 1 s for a row over it: johnall's 192
+    such rows cost 190 s here, before that check (#2462).
+    """
     # Classification is not free (an LP solve must never pay it, #1712), and with
     # no cone candidate at all the detector can rewrite nothing: decide that from
     # the LP-free candidate test first.
@@ -474,8 +483,27 @@ def _generic_can_make_model_convex(model: Model, qc: Any) -> Optional[list[bool]
 
     def _is_candidate(i: int, c: Any) -> bool:
         if i not in candidates:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise _PreGateExpired
             candidates[i] = isinstance(c, Constraint) and qc.cone_candidate(c, model) is not None
         return candidates[i]
+
+    try:
+        return _generic_pre_gate(model, candidates, _is_candidate)
+    except _PreGateExpired:
+        _LOG.debug("generic cone pre-gate stopped: deadline")
+        return None
+
+
+class _PreGateExpired(Exception):
+    """The pass deadline fired inside :func:`_generic_can_make_model_convex`."""
+
+
+def _generic_pre_gate(
+    model: Model, candidates: dict[int, bool], _is_candidate: Callable[[int, Any], bool]
+) -> Optional[list[bool]]:
+    """The body of :func:`_generic_can_make_model_convex` past its set-up."""
+    from discopt.solver import _classify_model_convexity
 
     if not any(_is_candidate(i, c) for i, c in enumerate(model._constraints)):
         return None
@@ -578,7 +606,11 @@ def _rewrite_squared_soc_rows_inner(
     # its LP certificates must not starve the structural pass.
     from . import quadratic_cone as _qc
 
-    proven = _generic_can_make_model_convex(model, _qc) if allow_generic and _qc.enabled() else None
+    proven = (
+        _generic_can_make_model_convex(model, _qc, getattr(model, "_solve_deadline", None))
+        if allow_generic and _qc.enabled()
+        else None
+    )
     generic = proven is not None
     qc_work = WorkCounter(_QUAD_CONE_WORK_BUDGET)
     qc_state: dict[str, Any] = {}
