@@ -7,6 +7,7 @@
 //! caller verifies it on the declared model.
 
 use discopt_core::bnb::feas_jump::{feasibility_jump_rows, trivial_points_rows};
+use discopt_core::bnb::fix_propagate::{fix_and_propagate_rows, DiveMode};
 use discopt_core::bnb::milp_driver::{pre_root_heur_totals, set_pre_root_heur_override};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
@@ -80,6 +81,100 @@ pub fn feasibility_jump_rows_py<'py>(
     };
     let out = feasibility_jump_rows(&rp, &ri, rv, lo, up, l, u, c, ii, st.as_deref(), deadline);
     Ok(out.map(|(x, effort)| (PyArray1::from_vec(py, x), effort)))
+}
+
+/// Fix-and-propagate dive (#2471) on `lo <= A x <= up`, `l <= x <= u` (CSR `A`,
+/// `f64` infinities). `mode` is `"clique"` or `"shift"`. Returns
+/// `(x or None, stats dict)`. The point is a candidate only.
+#[pyfunction]
+#[pyo3(name = "fix_and_propagate_rows", signature = (
+    row_ptr, row_idx, row_val, lo, up, l, u, c, is_int, mode, start=None, time_limit=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn fix_and_propagate_rows_py<'py>(
+    py: Python<'py>,
+    row_ptr: PyReadonlyArray1<'py, i64>,
+    row_idx: PyReadonlyArray1<'py, i64>,
+    row_val: PyReadonlyArray1<'py, f64>,
+    lo: PyReadonlyArray1<'py, f64>,
+    up: PyReadonlyArray1<'py, f64>,
+    l: PyReadonlyArray1<'py, f64>,
+    u: PyReadonlyArray1<'py, f64>,
+    c: PyReadonlyArray1<'py, f64>,
+    is_int: PyReadonlyArray1<'py, bool>,
+    mode: &str,
+    start: Option<PyReadonlyArray1<'py, f64>>,
+    time_limit: Option<f64>,
+) -> PyResult<(
+    Option<Bound<'py, PyArray1<f64>>>,
+    Bound<'py, pyo3::types::PyDict>,
+)> {
+    let rp = as_usize("row_ptr", &row_ptr)?;
+    let ri = as_usize("row_idx", &row_idx)?;
+    let (rv, lo, up, l, u, c, ii) = (
+        row_val.as_slice()?,
+        lo.as_slice()?,
+        up.as_slice()?,
+        l.as_slice()?,
+        u.as_slice()?,
+        c.as_slice()?,
+        is_int.as_slice()?,
+    );
+    check(&rp, &ri, rv, lo, up, l, u, c, ii)?;
+    let mode = match mode {
+        "clique" => DiveMode::Clique,
+        "shift" => DiveMode::Shift,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "mode must be 'clique' or 'shift', got {other:?}"
+            )))
+        }
+    };
+    let st = match &start {
+        Some(s) => {
+            let s = s.as_slice()?;
+            if s.len() != l.len() {
+                return Err(PyValueError::new_err(format!(
+                    "start has {} entries, expected {}",
+                    s.len(),
+                    l.len()
+                )));
+            }
+            Some(s.to_vec())
+        }
+        None => None,
+    };
+    let deadline = match time_limit {
+        Some(t) if !(t >= 0.0 && t.is_finite()) => {
+            return Err(PyValueError::new_err(format!(
+                "time_limit must be >= 0, got {t}"
+            )))
+        }
+        Some(t) => Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+        None => None,
+    };
+    let out = py.allow_threads(|| {
+        fix_and_propagate_rows(
+            &rp,
+            &ri,
+            rv,
+            lo,
+            up,
+            l,
+            u,
+            c,
+            ii,
+            st.as_deref(),
+            mode,
+            deadline,
+        )
+    });
+    let stats = pyo3::types::PyDict::new(py);
+    stats.set_item("cliques", out.cliques)?;
+    stats.set_item("fixings", out.fixings)?;
+    stats.set_item("backtracks", out.backtracks)?;
+    stats.set_item("stopped", out.stopped)?;
+    Ok((out.x.map(|x| PyArray1::from_vec(py, x)), stats))
 }
 
 /// HiGHS's trivial points (pure-integer models only; otherwise an empty list).
@@ -250,10 +345,14 @@ pub fn linear_shift_repair_py<'py>(
     );
     let (n, m) = (x.len(), g.len());
     if cp.len() != n + 1 || cp[0] != 0 || cp.windows(2).any(|w| w[0] > w[1]) {
-        return Err(PyValueError::new_err("col_ptr must be n + 1 non-decreasing offsets from 0"));
+        return Err(PyValueError::new_err(
+            "col_ptr must be n + 1 non-decreasing offsets from 0",
+        ));
     }
     if ri.len() != v.len() || cp[n] != ri.len() {
-        return Err(PyValueError::new_err("row_idx/val must hold col_ptr[n] entries"));
+        return Err(PyValueError::new_err(
+            "row_idx/val must hold col_ptr[n] entries",
+        ));
     }
     if ri.iter().any(|&r| r >= m) {
         return Err(PyValueError::new_err("row_idx entry out of range"));
@@ -266,7 +365,9 @@ pub fn linear_shift_repair_py<'py>(
         ("obj_grad", og.len()),
     ] {
         if len != n {
-            return Err(PyValueError::new_err(format!("{name} must have one entry per column")));
+            return Err(PyValueError::new_err(format!(
+                "{name} must have one entry per column"
+            )));
         }
     }
     if lo.len() != m || up.len() != m {

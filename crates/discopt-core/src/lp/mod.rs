@@ -14,6 +14,7 @@
 pub mod analytic_center;
 pub mod basis;
 pub mod cmir;
+pub mod cmir_row;
 pub mod cover;
 pub mod crossover;
 pub mod cut_select;

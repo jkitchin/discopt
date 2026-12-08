@@ -2772,3 +2772,71 @@ fn run_milp_hooked<'py>(
         res.node_cuts_added,
     ))
 }
+
+/// Single-row complemented MIR over a batch of rows (#2303): the per-row step of
+/// `discopt._relax.cmir_cuts.separate_cmir`, translated in
+/// [`discopt_core::lp::cmir_row`] so that it returns the same bits as the Python
+/// reference `_cmir_row`.
+///
+/// `rows` is a C-contiguous `R x n` array of `a` rows with right-hand sides `b`; `xstar`,
+/// `lb`, `ub` and `is_int` are length `n` (integer columns' bounds already rounded to
+/// integers). Returns a length-`R` list, each entry `None` or `(coeffs, rhs, violation)`
+/// for the cut `coeffs . x <= rhs`. Rows are evaluated in order, and the first row on
+/// which the reference raises raises here: `OverflowError` for an infinite value
+/// reaching `math.floor`, `ValueError` for NaN or a zero-column row.
+#[pyfunction]
+pub fn cmir_rows_py<'py>(
+    py: Python<'py>,
+    rows: PyReadonlyArray2<'py, f64>,
+    b: PyReadonlyArray1<'py, f64>,
+    xstar: PyReadonlyArray1<'py, f64>,
+    lb: PyReadonlyArray1<'py, f64>,
+    ub: PyReadonlyArray1<'py, f64>,
+    is_int: PyReadonlyArray1<'py, bool>,
+) -> PyResult<Vec<Option<(Bound<'py, PyArray1<f64>>, f64, f64)>>> {
+    use discopt_core::lp::cmir_row::{cmir_row, CmirRowError};
+    let dims = rows.shape();
+    let (r, n) = (dims[0], dims[1]);
+    let a = rows
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("`rows` must be C-contiguous"))?;
+    let (b, xs, lb, ub, ii) = (
+        b.as_slice()?,
+        xstar.as_slice()?,
+        lb.as_slice()?,
+        ub.as_slice()?,
+        is_int.as_slice()?,
+    );
+    if b.len() != r || xs.len() != n || lb.len() != n || ub.len() != n || ii.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "cmir_rows_py: {r} x {n} rows with b of {}, xstar {}, lb {}, ub {}, is_int {}",
+            b.len(),
+            xs.len(),
+            lb.len(),
+            ub.len(),
+            ii.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(r);
+    for i in 0..r {
+        match cmir_row(&a[i * n..(i + 1) * n], b[i], xs, lb, ub, ii) {
+            Ok(None) => out.push(None),
+            Ok(Some(cut)) => out.push(Some((
+                PyArray1::from_vec(py, cut.coeffs),
+                cut.rhs,
+                cut.viol,
+            ))),
+            Err(CmirRowError::Overflow) => {
+                return Err(pyo3::exceptions::PyOverflowError::new_err(
+                    "cannot convert float infinity to integer",
+                ))
+            }
+            Err(CmirRowError::Value) => {
+                return Err(PyValueError::new_err(
+                    "c-MIR row: NaN reached floor(), or a row with no columns",
+                ))
+            }
+        }
+    }
+    Ok(out)
+}

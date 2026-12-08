@@ -1,3 +1,17 @@
+//! Provenance: discopt's own dual simplex, with parts derived from HiGHS 1.15.1
+//! (<https://github.com/ERGO-Code/HiGHS>, Copyright (c) HiGHS, MIT License; see
+//! `THIRD_PARTY_NOTICES.md` at the repository root for the license text). Those parts,
+//! each cited where it is implemented: the row/column price switch
+//! (`HEkk::choosePriceTechnique`, `HighsSparseMatrix::priceByRowWithSwitch`), the
+//! warm-start dual correction (`correctDual`), the exact dual steepest-edge weights and
+//! their retention across bound changes (`HEkk::computeDualSteepestEdgeWeights`,
+//! `HEkk::updateStatus`), the dual phase-1 bounds (`HEkk::initialiseBound`), the
+//! near-optimal start and optimal clean-up of `HEkkDual::solve`, the Devex framework
+//! (`HEkkDual::initialiseDevexFramework`), the leaving-row candidate set (`HEkkDualRHS`),
+//! the grouped bound-flipping ratio test (`HEkkDualRow`), the DSE weight check
+//! (`HEkkDual::chooseRow`), the pivot verification (`HEkkDual::updateVerify`) and the
+//! iteration-limit bail-out (`HEkk::bailout`), all from `highs/simplex/`.
+//!
 //! Bounded-variable **dual** simplex — the warm-start engine.
 //!
 //! After a branch-and-bound node tightens one variable bound, the parent's
