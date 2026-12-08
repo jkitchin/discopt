@@ -364,8 +364,15 @@ class RustBackend:
         keep = ~drop
         val = np.where(drop, np.clip(0.0, lo, hi), 0.0)
         val = np.where(np.isfinite(val), val, 0.0)
-        key = (act.tobytes(), keep.tobytes(), lb.tobytes(), ub.tobytes(), integ.tobytes())
-        key += (rlo.tobytes(), rhi.tobytes())
+        key = (
+            act.tobytes(),
+            keep.tobytes(),
+            lb.tobytes(),
+            ub.tobytes(),
+            integ.tobytes(),
+            rlo.tobytes(),
+            rhi.tobytes(),
+        )
         if key != self._xc_key:
             handle = MilpHandle(
                 np.zeros(int(keep.sum())),
@@ -448,7 +455,7 @@ class RustBackend:
             keep, val = self._xc_map
             full = val.copy()
             full[keep] = x
-            return full
+            return np.asarray(full, dtype=np.float64)
         return x
 
     def last_nodes(self) -> int:
