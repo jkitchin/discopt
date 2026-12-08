@@ -454,6 +454,32 @@ def forwarded_budget():
     return _expected
 
 
+@pytest.fixture
+def route_budget():
+    """Expected ``time_limit`` reaching the convex-MINLP route (#2470).
+
+    ``forwarded_budget`` less the wall ``solve_model`` spent before the route:
+    since #2470 the route is handed what is left of the limit, not the limit
+    (``discopt.solver.last_route_setup_seconds`` reports the difference). Call it
+    after the solve, as ``forwarded_budget``.
+    """
+
+    def _expected(limit: float, fraction: float = 1.0, *, kernel_check: bool = True):
+        from discopt.modeling.core import last_solve_prework_seconds
+        from discopt.solver import last_route_setup_seconds
+
+        setup = last_route_setup_seconds()
+        assert 0.0 < setup < 0.25 * limit, setup
+        spent = last_solve_prework_seconds()
+        if kernel_check:
+            from discopt.solvers._convex_kernel import last_attempt_seconds
+
+            assert last_attempt_seconds() <= spent
+        return pytest.approx(fraction * (limit - spent - setup), rel=1e-6)
+
+    return _expected
+
+
 def rerun_with_env(request, env: dict) -> bool:
     """Run this test in a fresh interpreter with ``env`` applied, unless it already is.
 

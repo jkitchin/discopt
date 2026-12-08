@@ -439,29 +439,28 @@ class TestRouteBudgetWiring:
         monkeypatch.setattr(mn, "solve_mip_nlp", spy)
         return seen
 
-    def test_the_guarded_route_gets_the_whole_limit_and_the_hook(
-        self, monkeypatch, forwarded_budget
-    ):
-        """This is the #1066 change: no wall, a guard instead."""
+    def test_the_guarded_route_gets_the_whole_limit_and_the_hook(self, monkeypatch, route_budget):
+        """This is the #1066 change: no wall, a guard instead. "Whole" is what is
+        left of the limit when the route starts (#2470)."""
         monkeypatch.setenv(ROUTE_ENV, "1")
         monkeypatch.setenv(GUARD_ENV, "1")
         seen = self._capture(monkeypatch)
         _load("gbd").solve(time_limit=20.0)
         assert seen, "solve_mip_nlp was never called -- the router did not fire"
-        assert seen["time_limit"] == forwarded_budget(20.0)
+        assert seen["time_limit"] == route_budget(20.0)
         hook = seen["options"]["termination_hook"]
         assert isinstance(hook, _RouteProgressGuard)
-        assert hook.checkpoint == forwarded_budget(20.0, _CONVEX_ROUTE_BUDGET_FRACTION)
+        assert hook.checkpoint == route_budget(20.0, _CONVEX_ROUTE_BUDGET_FRACTION)
 
-    def test_the_flag_off_reproduces_the_1059_split_exactly(self, monkeypatch, forwarded_budget):
+    def test_the_flag_off_reproduces_the_1059_split_exactly(self, monkeypatch, route_budget):
         monkeypatch.setenv(ROUTE_ENV, "1")
         monkeypatch.setenv(GUARD_ENV, "0")
         seen = self._capture(monkeypatch)
         _load("gbd").solve(time_limit=20.0)
-        assert seen["time_limit"] == forwarded_budget(20.0, _CONVEX_ROUTE_BUDGET_FRACTION)
+        assert seen["time_limit"] == route_budget(20.0, _CONVEX_ROUTE_BUDGET_FRACTION)
         assert seen["options"] is None
 
-    def test_an_explicit_choice_is_never_guarded(self, monkeypatch):
+    def test_an_explicit_choice_is_never_guarded(self, monkeypatch, route_budget):
         """An explicit ``solver='mip-nlp'`` has no fallback to reserve for, so
         there is nothing for the guard to hand the budget back to."""
         monkeypatch.delenv(ROUTE_ENV, raising=False)
@@ -470,8 +469,8 @@ class TestRouteBudgetWiring:
         _load("gbd").solve(solver="mip-nlp", mip_nlp_method="oa", time_limit=20.0)
         from discopt.modeling.core import last_solve_prework_seconds
 
-        # The whole limit less only ``Model.solve``'s own pre-work.
-        assert seen["time_limit"] == pytest.approx(20.0 - last_solve_prework_seconds())
+        # The whole limit less only the pre-work already spent on it.
+        assert seen["time_limit"] == route_budget(20.0, kernel_check=False)
         assert last_solve_prework_seconds() < 1.0
         assert seen["options"] is None or "termination_hook" not in seen["options"]
 

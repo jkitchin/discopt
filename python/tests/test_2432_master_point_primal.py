@@ -32,6 +32,14 @@ DATA = Path(__file__).parent / "data" / "issue_2432"
 FLAG = "DISCOPT_LP_NLP_BB_MASTER_PRIMAL"
 
 
+@pytest.fixture(autouse=True)
+def _without_the_2470_phase(monkeypatch):
+    """The #2470 HiGHS primal phase (default ON) replaces this phase while armed;
+    these tests pin this phase alone, as it runs without ``highspy`` or under
+    ``deterministic``."""
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "0")
+
+
 def _master(c, a_ub=None, b_ub=None, bounds=None, integrality=None) -> _MasterMILPData:
     n = len(c)
     return _MasterMILPData(

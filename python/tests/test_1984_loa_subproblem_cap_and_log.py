@@ -42,9 +42,20 @@ def _nonconvex():
     return m
 
 
+#: What the spy hands the real subproblem once it has recorded the cap. The tests
+#: check the cap LOA *hands* the subproblem and, separately, the answer; a 0.75 s
+#: wall-clock cap as the quality bar made the answer depend on machine load
+#: (measured: 4.2426 instead of 3.0 once, under a concurrent pytest run; 5/5 alone).
+_SPY_FORWARD_LIMIT = 30.0
+
+
 @pytest.fixture
 def global_limits(monkeypatch):
-    """Record the time limit every global subproblem is handed."""
+    """Record the time limit every global subproblem is handed.
+
+    The real subproblem runs with ``_SPY_FORWARD_LIMIT``, so an assertion on the
+    result does not race the clock; the recorded value is what LOA passed.
+    """
     import discopt.gdp.algorithms.subproblem as sp
 
     limits: list[float] = []
@@ -52,7 +63,7 @@ def global_limits(monkeypatch):
 
     def spy(sub, limit, tol):
         limits.append(limit)
-        return real(sub, limit, tol)
+        return real(sub, max(float(limit), _SPY_FORWARD_LIMIT), tol)
 
     monkeypatch.setattr(sp, "_global", spy)
     return limits
