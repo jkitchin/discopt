@@ -451,3 +451,26 @@ def _a_of(lp):
 
     a = sp.csc_matrix((lp.data, lp.indices, lp.indptr), shape=(lp.m, lp.n_cols + lp.m))
     return a[:, : lp.n_cols]
+
+
+def test_best_candidate_follows_the_objective_sense(monkeypatch):
+    """``heuristics.nlp_diving`` keeps the best of the dive's verified points in the
+    model's own sense. It used to compare objectives with ``<`` alone, which keeps
+    the worse point of a maximization."""
+    m = dm.Model("dive_max")
+    a = m.integer("a", lb=0, ub=5)
+    b = m.continuous("b", lb=0, ub=5)
+    m.subject_to(a + b <= 6)
+    m.maximize(a + 0.5 * b)
+    yielded = []
+
+    def fake_dive(model, deadline, **kw):
+        for pt in (np.array([1.0, 1.0]), np.array([5.0, 1.0])):  # objective 1.5, then 5.5
+            yielded.append(pt)
+            yield pt
+
+    monkeypatch.setattr(nd, "nlp_diving", fake_dive)
+    res = heuristics.nlp_diving(m, time_limit=10)
+    assert len(yielded) == 2  # the fake dive ran, so the comparison was exercised
+    assert res.status == "found" and res.verified
+    assert res.objective == pytest.approx(5.5)
