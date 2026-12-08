@@ -79,12 +79,26 @@ _OWN_MIN = 2.0 * CHECK_TOL  # the certified element violated by more than this
 _INF = 1e20  # the engine's unbounded sentinel
 
 
+# Time kept free before the hard stop for writing the answer and exiting: the
+# checker-settings re-solve of the answer runs until this long before it.
+_EXIT_MARGIN_S = 5.0
+
+
 def budget(limit: float) -> tuple[float, float]:
     """``(engine_budget, hard_stop)`` in seconds after launch for a run limit of
     ``limit`` seconds. The margin covers container start-up before Python runs
     (unseen here), the final certificate check and write, and interpreter exit.
+
+    The checker-settings re-solve of the answer (:func:`_checked_answer`) gets
+    ``hard_stop - _EXIT_MARGIN_S - engine_budget = margin / 2 - 5`` seconds when the
+    engine uses its whole budget. With a 10 s floor on the margin that window was
+    0 s at every limit up to 200 s, so an answer the checker rejects was written
+    unchecked: measured on MIPcc27 ``dell`` at 120 s (#2225), the Rust engine ran to
+    its budget and its subsystem (797 elements) was one the checker's HiGHS solve
+    finds feasible within 1e-5. The 20 s floor keeps at least 5 s for it from 40 s
+    up; at the evaluation's 3600 s the budget is unchanged (55 s).
     """
-    margin = min(max(10.0, 0.05 * limit), 120.0)
+    margin = min(max(20.0, 0.05 * limit), 120.0)
     hard = max(limit - margin / 2.0, 1.0)
     return max(limit - margin, 0.5), hard
 
@@ -716,7 +730,7 @@ def _run(
     # The checker-settings verdict and, when it predicts a failure, the search
     # for a subsystem it passes (#2225 held-out run): everything until 5 s before
     # the hard stop.
-    deadline = t0 + hard_stop - 5.0
+    deadline = t0 + hard_stop - _EXIT_MARGIN_S
     from discopt._optional_highs import MissingHighsError
 
     log: dict = {}

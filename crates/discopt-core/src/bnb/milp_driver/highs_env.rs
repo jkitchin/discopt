@@ -3897,6 +3897,43 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
     }
 
+    /// #2225: the global box made exactly invariant under the generators just before
+    /// the shadow tree takes it as its root box. Propagation can leave an orbit's
+    /// bounds a few ulps apart, and [`OrbitalReduction::broken`] compares them exactly,
+    /// so roundoff alone dropped every generator (MIPcc27 `hole10`, presolve off: 0
+    /// orbital fixings in 12,432 nodes, against 94 in 159 with presolve on). One pass
+    /// of the exact orbit intersection, applied without propagating after it, so the
+    /// box the shadow tree records is the box the tightenings leave. Sound as
+    /// [`Self::global_orbital_fixing`]. `DISCOPT_MILP_SYM_ROOT_SYMMETRIZE=0` opts out.
+    fn symmetrize_root_box(&mut self) {
+        if !sym_root_symmetrize_enabled() {
+            return;
+        }
+        let Some(sh) = self.shadow.as_mut() else {
+            return;
+        };
+        let Some(orb) = sh.orb.as_ref() else {
+            return;
+        };
+        let ns = self.ctx.ns;
+        let dom = &mut self.eval.dom;
+        if dom.infeasible() {
+            return;
+        }
+        sh.out.clear();
+        let k = orb.global_fixing_at(
+            &dom.col_lower[..ns],
+            &dom.col_upper[..ns],
+            dom.feastol(),
+            0.0,
+            &mut sh.out,
+        );
+        crate::profile::incr_by(crate::profile::Ctr::MilpSymOrbRootSymmetrized, k as u64);
+        if k > 0 {
+            dom.apply_symmetry_tightenings(&sh.out);
+        }
+    }
+
     /// Turn on conflict analysis: register the pool on the local domain and take the
     /// global domain as a copy of its committed baseline.
     fn enable_conflicts(&mut self) {
@@ -4639,6 +4676,7 @@ pub(super) fn run<'a>(
         );
         // The shadow tree's root box is the global box after probing: generators
         // that do not map it onto itself are marked broken.
+        env.symmetrize_root_box();
         if let Some(sh) = env.shadow.as_mut() {
             sh.tree.insert(root_id, (None, None));
             let ns = ctx.ns;
@@ -4949,4 +4987,19 @@ mod ageing_tests {
         let ages: Vec<u32> = rows.iter().map(|r| r.age).collect();
         assert_eq!(ages, vec![10, 14, 0, 4]);
     }
+}
+
+/// `DISCOPT_MILP_SYM_ROOT_SYMMETRIZE` (default ON, `=0` opts out, garbage refused):
+/// [`HighsEnv::symmetrize_root_box`]. Bound-changing (it lets orbital reduction use
+/// generators roundoff used to drop); measured in `docs/dev/highs-parity-plan.md`.
+fn sym_root_symmetrize_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_SYM_ROOT_SYMMETRIZE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
+            other => panic!("DISCOPT_MILP_SYM_ROOT_SYMMETRIZE={other:?} is not 1 or 0"),
+        },
+    })
 }

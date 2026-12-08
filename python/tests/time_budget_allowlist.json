@@ -186,7 +186,7 @@
 "python/tests/test_nonlinear_to_pwl.py::test_outer_rows_never_cut_a_graph_point[log]": 7.36,
 "python/tests/test_nonlinear_to_pwl.py::test_outer_rows_never_cut_a_graph_point[tanh]": 6.93,
 "python/tests/test_nonlinear_to_pwl.py::test_valve_point_dispatch_bound_brackets_the_literature_optimum": 11.52,
-"python/tests/test_oa_exit_gate_verifies_incumbent.py::test_the_gate_repairs_without_moving_the_answer": 16.51,
+"python/tests/test_oa_exit_gate_verifies_incumbent.py::test_the_gate_moves_the_answer_only_by_a_refusal": 16.51,
 "python/tests/test_obbt_cascade_varmap.py::test_solve_certifies_the_true_optimum_with_an_integer_affine_variable": 20.75,
 "python/tests/test_optional_imports_declared.py::test_every_third_party_import_is_declared_or_guarded": 8.23,
 "python/tests/test_pounce_batch.py::test_miqp_batch_qp_matches_serial_fallback": 6.16,

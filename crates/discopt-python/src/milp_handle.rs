@@ -166,7 +166,7 @@ impl PyMilpHandle {
                         strong_branch=true, node_propagation=true, reduced_cost_fixing=true,
                         sb_max_cands=6, sb_node_budget=48, time_limit_s=None,
                         root_cut_time_s=None, root_cut_prune=true, abs_gap_tol=None,
-                        max_open_nodes=None))]
+                        max_open_nodes=None, presolve_infeasible_claim=false))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
         &self,
@@ -193,6 +193,7 @@ impl PyMilpHandle {
         root_cut_prune: bool,
         abs_gap_tol: Option<f64>,
         max_open_nodes: Option<usize>,
+        presolve_infeasible_claim: bool,
     ) -> PyResult<SolveTuple<'py>> {
         // n_struct, integer columns and the seed are the handle's; `options` fills
         // them in over these.
@@ -225,6 +226,9 @@ impl PyMilpHandle {
             root_cut_time_s,
             root_cut_prune,
         )?;
+        // #2225: see `MilpOptions::presolve_infeasible_claim` (an IIS probe's claim).
+        let mut base = base;
+        base.presolve_infeasible_claim = presolve_infeasible_claim;
         let inner = &self.inner;
         let res = py.allow_threads(|| {
             let r = inner.solve(&base);

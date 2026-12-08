@@ -263,6 +263,23 @@ impl OrbitalReduction {
         feastol: f64,
         out: &mut Vec<Tightening>,
     ) -> usize {
+        self.global_fixing_at(col_lower, col_upper, feastol, feastol, out)
+    }
+
+    /// [`Self::global_fixing`] with its own threshold `min_step` below which a
+    /// tightening is not appended. `0.0` appends every strict tightening, so the bounds
+    /// that result are exactly equal over each orbit (#2225: roundoff-level differences
+    /// left by propagation, `9.000000000000018` against `9.00000000000002` on a MIPcc27
+    /// `hole10` IIS probe, made [`Self::broken`] drop every generator). Same soundness:
+    /// the intersection of bounds that each hold for every improving point.
+    pub fn global_fixing_at(
+        &self,
+        col_lower: &[f64],
+        col_upper: &[f64],
+        feastol: f64,
+        min_step: f64,
+        out: &mut Vec<Tightening>,
+    ) -> usize {
         let start = out.len();
         if self.gens.is_empty() {
             return 0;
@@ -278,10 +295,10 @@ impl OrbitalReduction {
             return out.len() - start;
         }
         for (t, &j) in cols.iter().enumerate() {
-            if lo[t] > col_lower[j] + feastol {
+            if lo[t] > col_lower[j] + min_step {
                 out.push((j, true, lo[t]));
             }
-            if hi[t] < col_upper[j] - feastol {
+            if hi[t] < col_upper[j] - min_step {
                 out.push((j, false, hi[t]));
             }
         }
@@ -801,5 +818,30 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// #2225: bounds a few ulps apart within an orbit break it (exact comparison);
+    /// `global_fixing` with its `feastol` threshold leaves them so, while
+    /// `global_fixing_at(.., 0.0, ..)` appends the exact intersection, after which no
+    /// orbit is broken and the generators are used again.
+    #[test]
+    fn exact_root_intersection_repairs_roundoff_broken_orbits_2225() {
+        let o = OrbitalReduction::new(&[vec![1, 0, 2]], 3, &[0.0, 0.0, 0.0]);
+        let mut lo = vec![-8.000000000000002, -8.000000000000002, 0.0];
+        let mut hi = vec![9.000000000000018, 9.00000000000002, 1.0];
+        assert_eq!(o.broken(&lo, &hi), vec![true, true, false]);
+        let mut out = Vec::new();
+        assert_eq!(o.global_fixing(&lo, &hi, 1e-6, &mut out), 0);
+        let k = o.global_fixing_at(&lo, &hi, 1e-6, 0.0, &mut out);
+        assert_eq!(k, 1);
+        assert_eq!(out, vec![(1, false, 9.000000000000018)]);
+        for &(j, is_lo, v) in &out {
+            if is_lo {
+                lo[j] = v;
+            } else {
+                hi[j] = v;
+            }
+        }
+        assert!(o.broken(&lo, &hi).iter().all(|&b| !b));
     }
 }

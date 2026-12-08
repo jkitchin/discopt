@@ -24,8 +24,10 @@ pytest.importorskip("highspy")
 _ROOT = Path(__file__).resolve().parents[2]
 _DIR = _ROOT / "python" / "tests" / "data" / "highs_parity" / "iis"
 _EXPECTED = json.loads((_DIR / "expected.json").read_text())["models"]
-#: Fixtures whose IIS needs the exact open-column Farkas check: with
-#: ``DISCOPT_FARKAS_EXACT_OPEN=0`` the Rust set is a strict superset of the baseline.
+#: Fixtures whose IIS needed the exact open-column Farkas check: with
+#: ``DISCOPT_FARKAS_EXACT_OPEN=0`` the Rust set was a strict superset of the baseline,
+#: until the presolve-off cross-check of #2225 decided the probe without it (see
+#: ``test_opt_out_gap_is_closed_by_the_presolve_off_cross_check``).
 EXACT_FARKAS_FIXTURES = {"1ec8e0a9f8f1c72c", "97083706a8966d15"}
 
 
@@ -95,19 +97,22 @@ def test_exact_farkas_returns_the_baseline_iis(sha):
 
 
 @pytest.mark.parametrize("sha", sorted(EXACT_FARKAS_FIXTURES))
-def test_opt_out_reproduces_the_gap_and_reports_it(sha):
-    """``DISCOPT_FARKAS_EXACT_OPEN=0``: the probe stays undecided, the set is a strict
-    superset of the baseline IIS, still proven infeasible, and NOT claimed irreducible.
+def test_opt_out_gap_is_closed_by_the_presolve_off_cross_check(sha):
+    """``DISCOPT_FARKAS_EXACT_OPEN=0`` with ``DISCOPT_MILP_CONFLICT=0``, the search the
+    gap was recorded on: the baseline IIS, proven irreducible.
 
-    Measured with ``DISCOPT_MILP_CONFLICT=0``, the search the gap was recorded on:
-    since #2350 conflict analysis is on by default, and on ``1ec8e0a9f8f1c72c`` its
-    cuts decide the probe the Farkas opt-out leaves open (see the test below)."""
+    The gap was a presolve-on probe that the driver left undecided over free columns,
+    and an undecided presolve-on probe was the end of it. Since #2225 (``841b14d``) a
+    presolve-on probe returns MILP presolve's infeasible verdict as a claim, and the
+    engine acts on a claim only once the presolve-free solve agrees; that strict solve
+    proves the set infeasible without the exact rung. Measured 2026-12-08: both
+    fixtures, 3/3/1 and 4/1/1, proven irreducible and complete with the opt-out, where
+    before ``841b14d`` they returned a strict superset (a 4/2/1 on
+    ``97083706a8966d15``). The verdict that let an element drop is still the
+    presolve-free one, so nothing here rests on the presolve-on claim alone."""
     got = _worker_subprocess(sha, "0", {"DISCOPT_MILP_CONFLICT": "0"})
-    want = _sig(_EXPECTED[sha])
-    for k in want:
-        assert {json.dumps(e) for e in want[k]} <= {json.dumps(e) for e in got[k]}
-    assert _sig(got) != want
-    assert got["proven_irreducible"] is False
+    assert _sig(got) == _sig(_EXPECTED[sha])
+    assert got["proven_irreducible"] and got["complete"]
 
 
 #: Fixtures whose undecided probe under ``DISCOPT_FARKAS_EXACT_OPEN=0`` the default

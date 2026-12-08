@@ -249,6 +249,8 @@ counters!(
     DiveCapped,
     // Strong branching stopped probing because the solve's deadline had passed.
     StrongBranchDeadlineStop,
+    // #2225: root strong branching skipped because the HiGHS search takes over.
+    HighsRouteRootSbSkipped,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.
     RootCmirGmiHandover,
     // Gap plan P3 option A (`DISCOPT_MILP_ROOT_CMIR=highs`): a root round's reduced-cost
@@ -509,6 +511,35 @@ counters!(
     FarkasExactRounds,
     FarkasExactHeld,
     FarkasExactSeeded,
+    // #2225: exact checks skipped under `ExactFarkasNotNeeded` (a heuristic LP).
+    FarkasExactSkipped,
+    // #2225: exact checks skipped by the consecutive-refusal work limit.
+    FarkasExactBackoff,
+    FarkasExactFloatCertified,
+    FixCompleteDirect,
+    FixCompleteWarm,
+    HeurDriveOutSkipped,
+    HeurDualUncertifiedKept,
+    FloatCertNoFloats,
+    FloatCertOpenUndecided,
+    FloatCertOpenSide,
+    FloatCertMargin,
+    FarkasRowFormCertified,
+    FarkasRowFormRefused,
+    FarkasRowFormUndecided,
+    FarkasExactSeedCols,
+    // #2225: why a `certify_one` attempt failed (seeded or not).
+    FarkasFailSeedSolve,
+    FarkasFailRoundSolve,
+    FarkasFailTooMany,
+    FarkasFailRoundsOut,
+    FarkasFailFinal,
+    FarkasRescueNeg,
+    FarkasBasisTried,
+    FarkasBasisCertified,
+    FarkasBasisSolveFail,
+    FarkasExactRayExported,
+    FarkasExactProvedAgain,
     FarkasExactFloatRefuted,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
@@ -529,6 +560,9 @@ counters!(
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
     SubMipInfeasibleTrusted,
+    // Top-level solves whose presolve/reduced infeasible verdict was returned as a
+    // claim (`MilpOptions::presolve_infeasible_claim`, the IIS probes; #2225).
+    PresolveInfeasibleClaimed,
     // Backtracks taken by the RENS/RINS dive (`DISCOPT_MILP_DIVE_BACKTRACK`).
     SubMipDiveBacktracks,
     SubMipRinsRun,
@@ -1148,6 +1182,9 @@ counters!(
     MilpSymOrbBrokenCols,
     // Bound changes of orbital fixing on the global domain at the search's root.
     MilpSymOrbGlobalFixings,
+    MilpSymOrbRootSymmetrized,
+    MilpSymDeepSteps,
+    MilpSymDeepFound,
     // Strong-branching children that got symmetry reductions
     // (`DISCOPT_HIGHS_SYM_SB_CHILDREN`).
     MilpSymSbChildren,

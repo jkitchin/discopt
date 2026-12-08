@@ -86,6 +86,15 @@ OUT_OF_SCOPE = {
 #: stops the blind spot from reopening somewhere new.
 NOT_A_GATE = {
     "DISCOPT_DECOMP_STORE": "a filesystem path for the decomposition record store",
+    "DISCOPT_FARKAS_FLOAT_CERT": (
+        "a three-way selector for the exact Farkas check's final test (#2225): `1` (the "
+        "default) certifies in floating point first, `0` runs the exact test only, `check` "
+        "runs both and asserts they agree; not a gate"
+    ),
+    "DISCOPT_MILP_PRESOLVE_MIP_FEASTOL": (
+        "a tolerance value for the MILP presolve's HiGHS-ported absolute slacks (#2225; "
+        "default 1e-6, `1e-9` restores the earlier one); a number, not a gate"
+    ),
     "DISCOPT_LP_MILP_BACKEND": (
         "an engine selector for the pure LP/MILP route; unset defers to DISCOPT_LP_ENGINE "
         "(2026-11-17): no literal default to scan; not a gate"
