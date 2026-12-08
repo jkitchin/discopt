@@ -167,8 +167,9 @@ pub fn solve_spatial_tree_py<'py>(
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
     // #2441 item 7: `lns_hook(node_count, x, incumbent, incumbent_x, global_bound)
-    // -> None | (value, point_list)`, called every `lns_hook_every` nodes once an
-    // incumbent exists (`SpatialTreeConfig::lns_hook_every`; 0 = never).
+    // -> None | (value, point_list)`, called at node 1 (`incumbent` may be None) and
+    // every `lns_hook_every` nodes once an incumbent exists
+    // (`SpatialTreeConfig::lns_hook_every`; 0 = never).
     lns_hook: Option<PyObject>,
     lns_hook_every: usize,
 ) -> PyResult<Bound<'py, PyDict>> {

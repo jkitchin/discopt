@@ -790,8 +790,8 @@ pub struct LnsHookCall<'a> {
     pub node_count: usize,
     /// The node's LP point (all `n_cols` columns).
     pub x: &'a [f64],
-    /// The incumbent value (internal units).
-    pub incumbent: f64,
+    /// The incumbent value (internal units); `None` only at node 1.
+    pub incumbent: Option<f64>,
     /// The incumbent point, or empty when it is the caller's seed (the caller
     /// holds that point).
     pub incumbent_x: &'a [f64],
@@ -802,7 +802,8 @@ pub struct LnsHookCall<'a> {
 }
 
 /// The caller's large-neighbourhood search (#2441 item 7: DINS, GINS, crossover,
-/// ALNS), called every `lns_hook_every` nodes once an incumbent exists. Same
+/// ALNS), called at node 1 and every `lns_hook_every` nodes once an incumbent
+/// exists. Same
 /// contract as [`PrimalHook`]: a returned value must be the internal-units
 /// objective of a point the caller has VERIFIED feasible; it is adopted only on
 /// strict improvement and only prunes.
@@ -1988,21 +1989,25 @@ pub fn solve_spatial_tree_lns(
                 }
             }
         }
-        // #2441 item 7: the caller's LNS heuristics, on SCIP's node-count schedule.
-        if config.lns_hook_every > 0 && node_count % config.lns_hook_every == 0 {
-            if let (Some(h), Some(inc)) = (lns_hook.as_mut(), incumbent) {
+        // #2441 item 7: the caller's LNS heuristics, on SCIP's node-count schedule
+        // (every `lns_hook_every` nodes once an incumbent exists), plus node 1 so
+        // the caller sees the root LP point.
+        if config.lns_hook_every > 0
+            && (node_count == 1 || (node_count % config.lns_hook_every == 0 && incumbent.is_some()))
+        {
+            if let Some(h) = lns_hook.as_mut() {
                 n_lns_hook_calls += 1;
                 let call = LnsHookCall {
                     node_count,
                     x,
-                    incumbent: inc,
+                    incumbent,
                     incumbent_x: &incumbent_x,
                     global_bound: global_lb_closed
                         .min(heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min))
                         .min(parent_bound),
                 };
                 if let Some((v, xp)) = h(&call) {
-                    if v.is_finite() && v < inc - 1e-12 {
+                    if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
                         incumbent = Some(v);
                         incumbent_x = xp;
                         n_lns_hook_improvements += 1;
@@ -4548,7 +4553,10 @@ mod gap_criterion_tests {
         let mut bounds_ok = true;
         let mut nothing = |c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
             seen.push(c.node_count);
-            bounds_ok &= c.global_bound <= -2.25 + 1e-6 && c.incumbent >= -2.25 - 1e-9;
+            bounds_ok &= c.global_bound <= -2.25 + 1e-6
+                && c.incumbent
+                    .map(|v| v >= -2.25 - 1e-9)
+                    .unwrap_or(c.node_count == 1);
             None
         };
         let quiet = solve_spatial_tree_lns(
@@ -4562,8 +4570,9 @@ mod gap_criterion_tests {
         );
         assert_eq!(quiet.node_count, base.node_count);
         assert!(quiet.bound == base.bound && quiet.incumbent == base.incumbent);
+        assert_eq!(seen.first(), Some(&1), "node 1 is always offered: {seen:?}");
         assert!(
-            !seen.is_empty() && seen.iter().all(|n| n % 2 == 0),
+            seen.len() > 1 && seen[1..].iter().all(|n| n % 2 == 0),
             "{seen:?}"
         );
         assert_eq!(quiet.n_lns_hook_calls, seen.len());
