@@ -32,9 +32,9 @@
 //!   [`super::polynomial::try_polynomial`] has total degree exactly 1.
 //! - Constraints with a constant body or no recognised polynomial form
 //!   are left for `simplify` to handle.
-//! - Pairwise comparison is `O(n²)` in the number of linear
-//!   constraints. v0 ships this; a hash-keyed signature pass is
-//!   planned once profiling shows it is needed.
+//! - Rows are sorted by their normalised LHS and compared pairwise only
+//!   within a run of equal keys (`O(n log n)` plus the group sizes). The
+//!   all-pairs `O(n²)` scan v0 shipped took 38.7 s on faclay75 (#2469).
 //!
 //! ## Determinism
 //!
@@ -71,48 +71,70 @@ pub fn detect_row_redundancy(model: &ModelRepr) -> (ModelRepr, RedundancyStats) 
         sigs.push(canonical_signature(model, c.body, c.sense, c.rhs));
     }
 
-    // Pairwise scan. The constraint with the LARGER index is
-    // removed when dominated, so we mark a `dropped` set and rebuild.
+    // Only rows with the same normalised LHS can interact (`same_normalised_lhs`
+    // gates every comparison, and it is exact equality of `scaled`, the leaf ids
+    // and the coefficients: an equivalence relation). So sort the rows by that
+    // key and run the pairwise scan inside each run of equal keys, in index
+    // order. Each group's outcome depends only on its own members, so the
+    // dropped set is exactly the one the all-pairs scan produced (#2469: that
+    // scan was `O(n²)` in the linear rows and took 38.7 s on faclay75 against a
+    // 7.5 s presolve budget, with no deadline poll).
+    let mut order: Vec<usize> = (0..n)
+        .filter(|&i| match &sigs[i] {
+            // A NaN coefficient never compares equal, so such a row never
+            // matches another one; leave it out of the grouping entirely.
+            Some(s) => !s.coeffs_norm.iter().any(|(_, c)| c.is_nan()),
+            None => false,
+        })
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (sa, sb) = (sigs[a].as_ref().unwrap(), sigs[b].as_ref().unwrap());
+        lhs_key_cmp(sa, sb).then(a.cmp(&b))
+    });
+
+    // The constraint with the LARGER index is removed when dominated, so we
+    // mark a `dropped` set and rebuild.
     let mut dropped: HashSet<usize> = HashSet::new();
-    for i in 0..n {
-        if dropped.contains(&i) {
-            continue;
+    let mut start = 0;
+    while start < order.len() {
+        let lead = sigs[order[start]].as_ref().unwrap();
+        let mut end = start + 1;
+        while end < order.len() && same_normalised_lhs(lead, sigs[order[end]].as_ref().unwrap()) {
+            end += 1;
         }
-        let si = match &sigs[i] {
-            Some(s) => s,
-            None => continue,
-        };
-        for (j, sj_opt) in sigs.iter().enumerate().skip(i + 1) {
-            if dropped.contains(&j) {
+        let group = &order[start..end];
+        start = end;
+        for (gi, &i) in group.iter().enumerate() {
+            if dropped.contains(&i) {
                 continue;
             }
-            let sj = match sj_opt {
-                Some(s) => s,
-                None => continue,
-            };
-            stats.pairs_examined += 1;
-            if !same_normalised_lhs(si, sj) {
-                continue;
-            }
-            // Same canonical LHS direction. Compare senses & RHS.
-            // Note `rhs_after_norm` already accounts for sign-flip
-            // applied during normalisation: the effective sense is
-            // `si.sense_after_norm`.
-            let dominate = dominates(si, sj);
-            match dominate {
-                Dom::IDominatesJ => {
-                    dropped.insert(j);
+            let si = sigs[i].as_ref().unwrap();
+            for &j in &group[gi + 1..] {
+                if dropped.contains(&j) {
+                    continue;
                 }
-                Dom::JDominatesI => {
-                    dropped.insert(i);
-                    break;
+                let sj = sigs[j].as_ref().unwrap();
+                stats.pairs_examined += 1;
+                debug_assert!(same_normalised_lhs(si, sj));
+                // Same canonical LHS direction. Compare senses & RHS.
+                // Note `rhs_after_norm` already accounts for sign-flip
+                // applied during normalisation: the effective sense is
+                // `si.sense_after_norm`.
+                match dominates(si, sj) {
+                    Dom::IDominatesJ => {
+                        dropped.insert(j);
+                    }
+                    Dom::JDominatesI => {
+                        dropped.insert(i);
+                        break;
+                    }
+                    Dom::Equal => {
+                        // Identical → drop the larger index for stable
+                        // surviving order.
+                        dropped.insert(j);
+                    }
+                    Dom::Independent => {}
                 }
-                Dom::Equal => {
-                    // Identical → drop the larger index for stable
-                    // surviving order.
-                    dropped.insert(j);
-                }
-                Dom::Independent => {}
             }
         }
     }
@@ -255,6 +277,26 @@ fn flip_sense(s: ConstraintSense) -> ConstraintSense {
         ConstraintSense::Ge => ConstraintSense::Le,
         ConstraintSense::Eq => ConstraintSense::Eq,
     }
+}
+
+/// Total order on the normalised LHS, consistent with [`same_normalised_lhs`]
+/// on NaN-free signatures: `Equal` exactly when that returns `true`. Coefficients
+/// compare by value (`total_cmp`), which differs from `==` only on NaN and on
+/// `±0`, and neither occurs here (zeros are dropped in `canonical_signature`,
+/// NaN rows are not grouped).
+fn lhs_key_cmp(a: &Signature, b: &Signature) -> std::cmp::Ordering {
+    a.scaled
+        .cmp(&b.scaled)
+        .then(a.coeffs_norm.len().cmp(&b.coeffs_norm.len()))
+        .then_with(|| {
+            for (pa, pb) in a.coeffs_norm.iter().zip(b.coeffs_norm.iter()) {
+                let o = pa.0 .0.cmp(&pb.0 .0).then(pa.1.total_cmp(&pb.1));
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        })
 }
 
 /// True if both signatures have identical normalised LHS coefficient
@@ -410,6 +452,95 @@ mod tests {
             variables: vec![vinfo("x", 0.0, 10.0), vinfo("y", 0.0, 10.0)],
             n_vars: 2,
         }
+    }
+
+    /// The all-pairs scan the grouped one replaced (#2469), kept as the reference.
+    fn dropped_all_pairs(model: &ModelRepr) -> Vec<usize> {
+        let sigs: Vec<Option<Signature>> = model
+            .constraints
+            .iter()
+            .map(|c| canonical_signature(model, c.body, c.sense, c.rhs))
+            .collect();
+        let n = sigs.len();
+        let mut dropped: HashSet<usize> = HashSet::new();
+        for i in 0..n {
+            if dropped.contains(&i) {
+                continue;
+            }
+            let Some(si) = &sigs[i] else { continue };
+            for (j, sj) in sigs.iter().enumerate().skip(i + 1) {
+                if dropped.contains(&j) {
+                    continue;
+                }
+                let Some(sj) = sj else { continue };
+                if !same_normalised_lhs(si, sj) {
+                    continue;
+                }
+                match dominates(si, sj) {
+                    Dom::IDominatesJ | Dom::Equal => {
+                        dropped.insert(j);
+                    }
+                    Dom::JDominatesI => {
+                        dropped.insert(i);
+                        break;
+                    }
+                    Dom::Independent => {}
+                }
+            }
+        }
+        let mut v: Vec<usize> = dropped.into_iter().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// #2469: grouping rows by normalised LHS drops exactly the rows the
+    /// all-pairs scan dropped. Many small random models over a few coefficient
+    /// patterns (so parallel rows, scaled copies, sign flips, equalities and
+    /// chains of domination are all common), plus a NaN row.
+    #[test]
+    fn grouped_scan_matches_all_pairs_scan() {
+        use ConstraintSense::*;
+        let mut state: u64 = 0x2469_2469;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let pats = [
+            (1.0, 2.0),
+            (2.0, 4.0),
+            (-1.0, -2.0),
+            (1.0, 3.0),
+            (3.0, 1.0),
+            (0.1, 0.3),
+        ];
+        let senses = [Le, Ge, Eq];
+        let mut compared = 0;
+        let mut nontrivial = 0;
+        for _ in 0..400 {
+            let n = 2 + next() % 12;
+            let mut rows: Vec<(f64, f64, ConstraintSense, f64)> = (0..n)
+                .map(|_| {
+                    let (cx, cy) = pats[next() % pats.len()];
+                    (cx, cy, senses[next() % 3], (next() % 5) as f64)
+                })
+                .collect();
+            if next() % 10 == 0 {
+                rows.push((f64::NAN, 1.0, Le, 1.0));
+            }
+            let model = two_var_model(&rows);
+            let (_, stats) = detect_row_redundancy(&model);
+            let reference = dropped_all_pairs(&model);
+            assert_eq!(stats.removed_indices, reference, "rows {rows:?}");
+            compared += 1;
+            if !reference.is_empty() {
+                nontrivial += 1;
+            }
+        }
+        // Anti-vacuity: the comparison ran and most cases dropped something.
+        assert_eq!(compared, 400);
+        assert!(nontrivial > 200, "only {nontrivial} cases dropped a row");
     }
 
     // #1817: an equality dominated every parallel inequality whatever its RHS,

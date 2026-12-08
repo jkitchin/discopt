@@ -71,6 +71,10 @@ pub struct PresolveContext {
     /// loop over variables poll this to bail early with partial — and still
     /// sound — results.
     pub deadline: Option<Instant>,
+    /// Bumped by the orchestrator after every `RewritesModel` pass that reports
+    /// progress, so a pass can tell whether the model changed since it last ran
+    /// (#2469: probing skips a call whose model and box are both unchanged).
+    pub model_generation: u64,
 }
 
 impl PresolveContext {
@@ -92,6 +96,7 @@ impl PresolveContext {
             work_units_used: 0,
             time_used_ms: 0.0,
             deadline: None,
+            model_generation: 0,
         }
     }
 

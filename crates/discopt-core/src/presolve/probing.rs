@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use super::fbbt::{fbbt_until, fbbt_with_cutoff_until, Interval, FEAS_TOL};
+use super::fbbt::{fbbt_from_until, fbbt_with_cutoff_until, Interval, FEAS_TOL};
 use crate::expr::{ModelRepr, VarType};
 
 /// Result of probing all binary variables.
@@ -53,121 +53,265 @@ pub fn probe_binary_vars_until(
     var_bounds: &[Interval],
     deadline: Option<Instant>,
 ) -> ProbingResult {
-    let n = var_bounds.len();
-    let mut fixed_vars: Vec<(usize, f64)> = Vec::new();
-    let mut best_bounds = var_bounds.to_vec();
-    let mut implications: Vec<Implication> = Vec::new();
-
-    let max_fbbt_iter = 5;
-    let fbbt_tol = 1e-8;
-
+    let mut acc = ProbeAccumulator::new(var_bounds);
     for (i, vinfo) in model.variables.iter().enumerate() {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 break;
             }
         }
-        if vinfo.var_type != VarType::Binary {
+        if !is_probe_candidate(vinfo.var_type, var_bounds, i) {
             continue;
         }
-
-        // Probe y=0.
-        //
-        // `fbbt_until`, not `fbbt`: the per-binary poll above is far too coarse on a
-        // large model. watercontamination0202 has 107,209 constraints and only SEVEN
-        // binaries, so each of these calls was ~13 s of unpollable work and this pass
-        // overran a 7.5 s budget by >12x with the poll already in place (#863). The
-        // deadline has to reach the inner sweeps.
-        let mut bounds_zero = var_bounds.to_vec();
-        bounds_zero[i] = Interval::new(0.0, 0.0);
-        let model_zero = make_probing_model(model, &bounds_zero);
-        let result_zero = fbbt_until(&model_zero, max_fbbt_iter, fbbt_tol, deadline);
-        // Declare a fixing infeasible only when a bound is empty beyond the
-        // feasibility tolerance. An eps-scale inverted interval (e.g. from a
-        // GDP hull perspective residual) is numerical noise, not proof that
-        // the selector cannot take this value — treating it as such would fix
-        // the disjunction wrongly and yield an unsound bound.
-        let infeasible_zero = result_zero.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
-
-        // Probe y=1.
-        let mut bounds_one = var_bounds.to_vec();
-        bounds_one[i] = Interval::new(1.0, 1.0);
-        let model_one = make_probing_model(model, &bounds_one);
-        let result_one = fbbt_until(&model_one, max_fbbt_iter, fbbt_tol, deadline);
-        let infeasible_one = result_one.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
-
-        if infeasible_zero && infeasible_one {
-            // Both infeasible — model is infeasible. Mark bounds as empty.
-            for b in &mut best_bounds {
-                *b = Interval::empty();
-            }
-            return ProbingResult {
-                fixed_vars,
-                tightened_bounds: best_bounds,
-                implications,
-            };
-        } else if infeasible_zero {
-            // y=0 infeasible => y must be 1.
-            fixed_vars.push((i, 1.0));
-            best_bounds[i] = Interval::new(1.0, 1.0);
-            // Apply bounds from the y=1 case.
-            for j in 0..n {
-                best_bounds[j] = best_bounds[j].intersect(&result_one[j]);
-            }
-        } else if infeasible_one {
-            // y=1 infeasible => y must be 0.
-            fixed_vars.push((i, 0.0));
-            best_bounds[i] = Interval::new(0.0, 0.0);
-            // Apply bounds from the y=0 case.
-            for j in 0..n {
-                best_bounds[j] = best_bounds[j].intersect(&result_zero[j]);
-            }
-        } else {
-            // Both feasible: tighten bounds by intersection.
-            for j in 0..n {
-                if j == i {
-                    continue;
-                }
-                let combined = Interval::new(
-                    result_zero[j].lo.min(result_one[j].lo),
-                    result_zero[j].hi.max(result_one[j].hi),
-                );
-                let tightened = best_bounds[j].intersect(&combined);
-                best_bounds[j] = tightened;
-
-                // Record implications if one case produces tighter bounds.
-                if result_zero[j].lo > var_bounds[j].lo + fbbt_tol
-                    || result_zero[j].hi < var_bounds[j].hi - fbbt_tol
-                {
-                    implications.push(Implication {
-                        binary_var: i,
-                        binary_val: false,
-                        implied_var: j,
-                        implied_bound: result_zero[j],
-                    });
-                }
-                if result_one[j].lo > var_bounds[j].lo + fbbt_tol
-                    || result_one[j].hi < var_bounds[j].hi - fbbt_tol
-                {
-                    implications.push(Implication {
-                        binary_var: i,
-                        binary_val: true,
-                        implied_var: j,
-                        implied_bound: result_one[j],
-                    });
-                }
-            }
+        if probe_one(model, var_bounds, i, deadline, &mut acc) == ProbeOutcome::Infeasible {
+            break;
         }
     }
+    acc.finish()
+}
 
-    ProbingResult {
-        fixed_vars,
-        tightened_bounds: best_bounds,
-        implications,
+/// SCIP's `propagating/probing/maxtotaluseless` default: abort probing after
+/// this many successive probes that found nothing (#2469).
+pub const PROBING_MAX_USELESS: usize = 50;
+
+/// State the useless-probe limit carries across presolve sweeps (#2469).
+///
+/// A port of the idea, not the code, of SCIP's presolve probing
+/// (`prop_probing.c`, SCIP Optimization Suite, Apache-2.0): probing resumes from
+/// where the previous call stopped, counts successive probes that found nothing,
+/// stops once that count reaches the limit, forgives a tenth of the count at the
+/// start of every call, and does not run at all when no bound and no model row
+/// changed since its last call. Differences from SCIP: a probe counts as useful
+/// only for a fixing or a bound change (discopt does not consume implications, so
+/// SCIP's "or an implication" would only keep a useless probe alive), and
+/// binaries are probed in index order rather than sorted by locks.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeLimitState {
+    /// Index of the next variable to probe.
+    pub cursor: usize,
+    /// Successive probes that fixed nothing and tightened nothing.
+    pub n_useless: usize,
+    /// The box and model generation of the last call, for the "nothing changed"
+    /// skip.
+    last_input: Option<(Vec<Interval>, u64)>,
+}
+
+/// [`probe_binary_vars_until`] under the useless-probe limit (#2469); see
+/// [`ProbeLimitState`]. Stopping early is sound for the same reason the deadline
+/// exit is: probing only ever tightens, so probing fewer binaries performs fewer
+/// tightenings and invalidates none.
+pub fn probe_binary_vars_limited(
+    model: &ModelRepr,
+    var_bounds: &[Interval],
+    deadline: Option<Instant>,
+    state: &mut ProbeLimitState,
+    model_generation: u64,
+    max_useless: usize,
+) -> ProbingResult {
+    let mut acc = ProbeAccumulator::new(var_bounds);
+    let unchanged = match &state.last_input {
+        Some((b, g)) => {
+            *g == model_generation
+                && b.len() == var_bounds.len()
+                && b.iter().zip(var_bounds).all(|(x, y)| {
+                    x.lo.to_bits() == y.lo.to_bits() && x.hi.to_bits() == y.hi.to_bits()
+                })
+        }
+        None => false,
+    };
+    state.last_input = Some((var_bounds.to_vec(), model_generation));
+    if unchanged {
+        // Probing is deterministic in (model, box): the same input re-derives
+        // what the last call already applied.
+        return acc.finish();
+    }
+    state.n_useless -= state.n_useless / 10;
+    let nv = model.variables.len();
+    if nv == 0 {
+        return acc.finish();
+    }
+    let start = state.cursor % nv;
+    for step in 0..nv {
+        let i = (start + step) % nv;
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                state.cursor = i;
+                return acc.finish();
+            }
+        }
+        if !is_probe_candidate(model.variables[i].var_type, var_bounds, i) {
+            continue;
+        }
+        if state.n_useless >= max_useless {
+            state.cursor = i;
+            return acc.finish();
+        }
+        match probe_one(model, var_bounds, i, deadline, &mut acc) {
+            ProbeOutcome::Infeasible => {
+                state.cursor = i;
+                return acc.finish();
+            }
+            ProbeOutcome::Useful => state.n_useless = 0,
+            ProbeOutcome::Useless => state.n_useless += 1,
+        }
+    }
+    state.cursor = start;
+    acc.finish()
+}
+
+fn is_probe_candidate(ty: VarType, var_bounds: &[Interval], i: usize) -> bool {
+    // A binary the box already fixes IS probed: at its fixed value the probe is an
+    // FBBT seeded from the current box, which the `fbbt` pass (seeded from the
+    // declared bounds) does not run, and it tightens. Measured on beuster (#2469):
+    // skipping fixed binaries left 26 endpoints looser. What made such probes
+    // costly was re-reporting the fixing as progress every sweep; the orchestrator
+    // no longer counts a fixing of an already-fixed variable.
+    ty == VarType::Binary && i < var_bounds.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    /// Both values infeasible: the box is empty (already recorded).
+    Infeasible,
+    /// A fixing or a bound tightening.
+    Useful,
+    /// Nothing changed.
+    Useless,
+}
+
+struct ProbeAccumulator {
+    fixed_vars: Vec<(usize, f64)>,
+    best_bounds: Vec<Interval>,
+    implications: Vec<Implication>,
+}
+
+impl ProbeAccumulator {
+    fn new(var_bounds: &[Interval]) -> Self {
+        Self {
+            fixed_vars: Vec::new(),
+            best_bounds: var_bounds.to_vec(),
+            implications: Vec::new(),
+        }
+    }
+    fn finish(self) -> ProbingResult {
+        ProbingResult {
+            fixed_vars: self.fixed_vars,
+            tightened_bounds: self.best_bounds,
+            implications: self.implications,
+        }
     }
 }
 
-/// Create a model copy with modified variable bounds for probing.
+/// Probe binary `i` at 0 and at 1 from the box `var_bounds`, folding what it
+/// proves into `acc`.
+fn probe_one(
+    model: &ModelRepr,
+    var_bounds: &[Interval],
+    i: usize,
+    deadline: Option<Instant>,
+    acc: &mut ProbeAccumulator,
+) -> ProbeOutcome {
+    let n = var_bounds.len();
+    let max_fbbt_iter = 5;
+    let fbbt_tol = 1e-8;
+    let best_bounds = &mut acc.best_bounds;
+    let before: Vec<Interval> = best_bounds.clone();
+
+    // Probe y=0.
+    //
+    // `fbbt_until`, not `fbbt`: a per-binary poll is far too coarse on a
+    // large model. watercontamination0202 has 107,209 constraints and only SEVEN
+    // binaries, so each of these calls was ~13 s of unpollable work and this pass
+    // overran a 7.5 s budget by >12x with the poll already in place (#863). The
+    // deadline has to reach the inner sweeps.
+    let mut bounds_zero = probe_seed(model, var_bounds);
+    bounds_zero[i] = Interval::new(0.0, 0.0);
+    let result_zero = fbbt_from_until(model, bounds_zero, max_fbbt_iter, fbbt_tol, deadline);
+    // Declare a fixing infeasible only when a bound is empty beyond the
+    // feasibility tolerance. An eps-scale inverted interval (e.g. from a
+    // GDP hull perspective residual) is numerical noise, not proof that
+    // the selector cannot take this value — treating it as such would fix
+    // the disjunction wrongly and yield an unsound bound.
+    let infeasible_zero = result_zero.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
+
+    // Probe y=1.
+    let mut bounds_one = probe_seed(model, var_bounds);
+    bounds_one[i] = Interval::new(1.0, 1.0);
+    let result_one = fbbt_from_until(model, bounds_one, max_fbbt_iter, fbbt_tol, deadline);
+    let infeasible_one = result_one.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
+
+    if infeasible_zero && infeasible_one {
+        // Both infeasible — model is infeasible. Mark bounds as empty.
+        for b in best_bounds.iter_mut() {
+            *b = Interval::empty();
+        }
+        return ProbeOutcome::Infeasible;
+    } else if infeasible_zero {
+        // y=0 infeasible => y must be 1.
+        acc.fixed_vars.push((i, 1.0));
+        best_bounds[i] = Interval::new(1.0, 1.0);
+        // Apply bounds from the y=1 case.
+        for j in 0..n {
+            best_bounds[j] = best_bounds[j].intersect(&result_one[j]);
+        }
+        return ProbeOutcome::Useful;
+    } else if infeasible_one {
+        // y=1 infeasible => y must be 0.
+        acc.fixed_vars.push((i, 0.0));
+        best_bounds[i] = Interval::new(0.0, 0.0);
+        // Apply bounds from the y=0 case.
+        for j in 0..n {
+            best_bounds[j] = best_bounds[j].intersect(&result_zero[j]);
+        }
+        return ProbeOutcome::Useful;
+    }
+    // Both feasible: tighten bounds by intersection.
+    for j in 0..n {
+        if j == i {
+            continue;
+        }
+        let combined = Interval::new(
+            result_zero[j].lo.min(result_one[j].lo),
+            result_zero[j].hi.max(result_one[j].hi),
+        );
+        let tightened = best_bounds[j].intersect(&combined);
+        best_bounds[j] = tightened;
+
+        // Record implications if one case produces tighter bounds.
+        if result_zero[j].lo > var_bounds[j].lo + fbbt_tol
+            || result_zero[j].hi < var_bounds[j].hi - fbbt_tol
+        {
+            acc.implications.push(Implication {
+                binary_var: i,
+                binary_val: false,
+                implied_var: j,
+                implied_bound: result_zero[j],
+            });
+        }
+        if result_one[j].lo > var_bounds[j].lo + fbbt_tol
+            || result_one[j].hi < var_bounds[j].hi - fbbt_tol
+        {
+            acc.implications.push(Implication {
+                binary_var: i,
+                binary_val: true,
+                implied_var: j,
+                implied_bound: result_one[j],
+            });
+        }
+    }
+    let tightened = best_bounds
+        .iter()
+        .zip(&before)
+        .any(|(a, b)| a.lo > b.lo || a.hi < b.hi);
+    if tightened {
+        ProbeOutcome::Useful
+    } else {
+        ProbeOutcome::Useless
+    }
+}
+
+/// Create a model copy with modified variable bounds (per-node probing, which
+/// runs the cutoff-aware FBBT that reads its seed off the model).
 fn make_probing_model(model: &ModelRepr, var_bounds: &[Interval]) -> ModelRepr {
     let mut probe_model = model.clone();
     for (i, vinfo) in probe_model.variables.iter_mut().enumerate() {
@@ -177,6 +321,24 @@ fn make_probing_model(model: &ModelRepr, var_bounds: &[Interval]) -> ModelRepr {
         }
     }
     probe_model
+}
+
+/// The FBBT seed box for one probe: `var_bounds` for every block it covers, the
+/// model's own (block-union) bounds for any block past its end.
+///
+/// This is exactly the box `fbbt_until` used to read off the model clone the probe
+/// built (`lb = [var_bounds[i].lo]`, `ub = [var_bounds[i].hi]` for `i <
+/// var_bounds.len()`, untouched otherwise), without cloning the model (#2469).
+fn probe_seed(model: &ModelRepr, var_bounds: &[Interval]) -> Vec<Interval> {
+    model
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match var_bounds.get(i) {
+            Some(b) => Interval::new(b.lo, b.hi),
+            None => super::fbbt::seed_block_interval(v),
+        })
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -417,9 +579,166 @@ mod tests {
 
     #[test]
     fn test_probing_fixes_binary_var() {
-        // x + 10*y <= 5, x in [0, 10], y binary
-        // If y=1: x + 10 <= 5 => x <= -5. But x >= 0 => infeasible.
-        // Therefore y must be 0.
+        let model = fixable_model();
+        let var_bounds = vec![Interval::new(0.0, 10.0), Interval::new(0.0, 1.0)];
+        let result = probe_binary_vars(&model, &var_bounds);
+
+        // y should be fixed to 0.
+        assert_eq!(result.fixed_vars.len(), 1);
+        assert_eq!(result.fixed_vars[0].0, 1);
+        assert!((result.fixed_vars[0].1 - 0.0).abs() < 1e-15);
+    }
+
+    /// #2469, end to end: FBBT fixes y on sweep 0, so probing must not keep the
+    /// orchestrator sweeping by re-reporting that fixing. Before the fix this
+    /// ran to the iteration cap (carton9: 16 sweeps, 6.9 s of probing).
+    #[test]
+    fn test_probing_does_not_drive_sweeps_after_fixing() {
+        use super::super::delta::TerminationReason;
+        use super::super::orchestrator::{run, OrchestratorOptions};
+        use super::super::passes::{FbbtPass, ProbingPass};
+        let mut opts = OrchestratorOptions::with_passes(vec![
+            Box::new(FbbtPass::default()),
+            Box::new(ProbingPass::default()),
+        ]);
+        opts.max_iterations = 8;
+        let result = run(fixable_model(), opts);
+        assert_eq!(result.terminated_by, TerminationReason::NoProgress);
+        assert_eq!(result.iterations, 2);
+        // Anti-vacuity: the fixing itself happened.
+        assert_eq!((result.bounds[1].lo, result.bounds[1].hi), (0.0, 0.0));
+    }
+
+    /// `pad` free binaries (in no row), then x1, x2 in [0, 1] and binary y with
+    /// x1 - y >= 0, x2 - y >= 0, x1 + x2 <= 1.5. FBBT alone cannot fix y; probing
+    /// y = 1 forces x1 + x2 >= 2, so probing fixes y = 0.
+    fn padded_probe_model(pad: usize) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let mut variables = Vec::new();
+        let mut var = |arena: &mut ExprArena, name: String, ty: VarType, lb: f64, ub: f64| {
+            let idx = variables.len();
+            variables.push(VarInfo {
+                name: name.clone(),
+                var_type: ty,
+                offset: idx,
+                size: 1,
+                shape: vec![],
+                lb: vec![lb],
+                ub: vec![ub],
+            });
+            arena.add(ExprNode::Variable {
+                name,
+                index: idx,
+                size: 1,
+                shape: vec![],
+            })
+        };
+        for k in 0..pad {
+            var(&mut arena, format!("b{k}"), VarType::Binary, 0.0, 1.0);
+        }
+        let x1 = var(&mut arena, "x1".into(), VarType::Continuous, 0.0, 1.0);
+        let x2 = var(&mut arena, "x2".into(), VarType::Continuous, 0.0, 1.0);
+        let y = var(&mut arena, "y".into(), VarType::Binary, 0.0, 1.0);
+        let d1 = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: x1,
+            right: y,
+        });
+        let d2 = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: x2,
+            right: y,
+        });
+        let s12 = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: x1,
+            right: x2,
+        });
+        let n_vars = variables.len();
+        let row = |body, sense, rhs| ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name: None,
+        };
+        ModelRepr {
+            arena,
+            objective: x1,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![
+                row(d1, ConstraintSense::Ge, 0.0),
+                row(d2, ConstraintSense::Ge, 0.0),
+                row(s12, ConstraintSense::Le, 1.5),
+            ],
+            variables,
+            n_vars,
+        }
+    }
+
+    fn declared_box(model: &ModelRepr) -> Vec<Interval> {
+        model
+            .variables
+            .iter()
+            .map(|v| Interval::new(v.lb[0], v.ub[0]))
+            .collect()
+    }
+
+    /// #2469: with no limit in reach, the limited probe is the unlimited one.
+    #[test]
+    fn limited_probing_without_hitting_limit_matches_unlimited() {
+        let model = padded_probe_model(3);
+        let b = declared_box(&model);
+        let full = probe_binary_vars_until(&model, &b, None);
+        let mut st = ProbeLimitState::default();
+        let lim = probe_binary_vars_limited(&model, &b, None, &mut st, 0, usize::MAX);
+        assert_eq!(full.fixed_vars, vec![(5, 0.0)]);
+        assert_eq!(lim.fixed_vars, full.fixed_vars);
+        for (a, c) in lim.tightened_bounds.iter().zip(&full.tightened_bounds) {
+            assert_eq!(
+                (a.lo.to_bits(), a.hi.to_bits()),
+                (c.lo.to_bits(), c.hi.to_bits())
+            );
+        }
+    }
+
+    /// #2469: after `max_useless` useless probes the call stops, keeps its place,
+    /// skips a repeat call on an unchanged box, and resumes (with a tenth of the
+    /// count forgiven) when the box changes.
+    #[test]
+    fn limited_probing_stops_resumes_and_skips_unchanged() {
+        let model = padded_probe_model(10);
+        let b = declared_box(&model);
+        let mut st = ProbeLimitState::default();
+        // 10 useless pad binaries, limit 10: stops before y (index 12).
+        let r1 = probe_binary_vars_limited(&model, &b, None, &mut st, 0, 10);
+        assert!(r1.fixed_vars.is_empty());
+        assert_eq!(st.cursor, 12);
+        assert_eq!(st.n_useless, 10);
+        // Same box, same model: nothing to do, nothing moves.
+        let r2 = probe_binary_vars_limited(&model, &b, None, &mut st, 0, 10);
+        assert!(r2.fixed_vars.is_empty());
+        assert_eq!(st.cursor, 12);
+        // A changed box (pad binary 0 fixed): 10 - 10/10 = 9 < 10, so one more
+        // probe runs, from the cursor -- y, which probing fixes.
+        let mut b3 = b.clone();
+        b3[0] = Interval::new(0.0, 0.0);
+        let r3 = probe_binary_vars_limited(&model, &b3, None, &mut st, 0, 10);
+        assert_eq!(r3.fixed_vars, vec![(12, 0.0)]);
+        // The fixing reset the count; the call then wrapped through the 10 pad
+        // binaries (all useless) and completed the cycle back at its start.
+        assert_eq!(st.n_useless, 10);
+        assert_eq!(st.cursor, 12);
+        // A model change alone also re-runs the call.
+        let mut st2 = st.clone();
+        st2.last_input = Some((b3.clone(), 0));
+        let _ = probe_binary_vars_limited(&model, &b3, None, &mut st2, 1, 10);
+        assert!(st2.last_input.as_ref().is_some_and(|(_, g)| *g == 1));
+    }
+
+    /// x + 10*y <= 5, x in [0, 10], y binary.
+    /// If y=1: x + 10 <= 5 => x <= -5. But x >= 0 => infeasible.
+    /// Therefore y must be 0.
+    fn fixable_model() -> ModelRepr {
         let mut arena = ExprArena::new();
         let x = arena.add(ExprNode::Variable {
             name: "x".into(),
@@ -444,7 +763,7 @@ mod tests {
             left: x,
             right: prod,
         });
-        let model = ModelRepr {
+        ModelRepr {
             arena,
             objective: ExprId(0),
             objective_sense: ObjectiveSense::Minimize,
@@ -475,15 +794,7 @@ mod tests {
                 },
             ],
             n_vars: 2,
-        };
-
-        let var_bounds = vec![Interval::new(0.0, 10.0), Interval::new(0.0, 1.0)];
-        let result = probe_binary_vars(&model, &var_bounds);
-
-        // y should be fixed to 0.
-        assert_eq!(result.fixed_vars.len(), 1);
-        assert_eq!(result.fixed_vars[0].0, 1);
-        assert!((result.fixed_vars[0].1 - 0.0).abs() < 1e-15);
+        }
     }
 
     #[test]

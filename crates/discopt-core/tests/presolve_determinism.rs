@@ -202,7 +202,7 @@ fn default_passes() -> Vec<Box<dyn PresolvePass>> {
         Box::new(SimplifyPass),
         Box::new(ImpliedBoundsPass),
         Box::new(FbbtPass::default()),
-        Box::new(ProbingPass),
+        Box::new(ProbingPass::default()),
         Box::new(CliquePass),
     ]
 }
@@ -216,7 +216,7 @@ fn default_passes_with_polynomial() -> Vec<Box<dyn PresolvePass>> {
         Box::new(SimplifyPass),
         Box::new(ImpliedBoundsPass),
         Box::new(FbbtPass::default()),
-        Box::new(ProbingPass),
+        Box::new(ProbingPass::default()),
         Box::new(CliquePass),
     ]
 }

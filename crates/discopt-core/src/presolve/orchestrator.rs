@@ -104,6 +104,16 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
             // pass's own state but the category is stable per impl.
             let category = pass.category();
 
+            // #2469: a `BoundsOnly` pass may re-report a fixing that is already
+            // in the box (probing re-derives "y=1 is infeasible, so y=0" for a
+            // binary an earlier sweep fixed). Snapshot which variables are
+            // already points so such a re-report is not counted as progress.
+            let already_fixed: Option<Vec<bool>> = if matches!(category, PassCategory::BoundsOnly) {
+                Some(ctx.bounds.iter().map(|b| b.lo == b.hi).collect())
+            } else {
+                None
+            };
+
             let pass_started = Instant::now();
             let mut delta = pass.run(&mut ctx);
             let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
@@ -117,7 +127,21 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
 
             if matches!(category, PassCategory::RewritesModel) {
                 ctx.resync_bounds_after_rewrite();
+                if delta.made_progress() {
+                    ctx.model_generation += 1;
+                }
             } else {
+                // #2469. Same class as #1053: a fixing of a variable that was
+                // already fixed when the pass started changes nothing, and
+                // `made_progress()` reads `vars_fixed`. Measured on carton9
+                // (MINLPLib): probing re-reported the same 47 fixings on every
+                // sweep with zero bound changes after sweep 0, so the loop ran
+                // all 16 sweeps (6.9 s of probing) instead of stopping after 2.
+                if let Some(fixed_before) = &already_fixed {
+                    delta
+                        .vars_fixed
+                        .retain(|&(idx, _)| !fixed_before.get(idx).copied().unwrap_or(false));
+                }
                 // #1053. A `BoundsOnly` pass receives `&ctx.model`; it
                 // cannot have removed, rewritten, or added anything. If
                 // it claims otherwise the claim is false, and a false
@@ -356,6 +380,28 @@ mod tests {
         assert!(!result.deltas.is_empty());
         assert!(!result.deltas[0].structure.implications.is_empty());
         assert!(!result.deltas[0].structure.redundant_constraints.is_empty());
+    }
+
+    /// #2469: a fixing of a variable the box already fixes is not progress.
+    ///
+    /// Measured on MINLPLib carton9 at a 7.5 s budget: probing re-reported the
+    /// same 47 fixings on every sweep, with zero bound changes after sweep 0, and
+    /// the loop ran all 16 sweeps (6.9 s of probing, 0.44 s each) where 2 do the
+    /// same work.
+    #[test]
+    fn refixing_an_already_fixed_variable_does_not_drive_sweeps() {
+        const CAP: u32 = 8;
+        let mut opts = OrchestratorOptions::with_passes(vec![Box::new(passes::RefixingPass)]);
+        opts.max_iterations = CAP;
+        let result = run(trivial_model(), opts);
+        assert_eq!(result.terminated_by, TerminationReason::NoProgress);
+        // Sweep 0 fixes x (progress); sweep 1 only re-reports it.
+        assert_eq!(result.iterations, 2);
+        // Anti-vacuity: the first fixing is real and still reported.
+        assert_eq!(result.deltas[0].vars_fixed, vec![(0, -1.0)]);
+        assert!(result.deltas[0].made_progress());
+        assert!(result.deltas[1].vars_fixed.is_empty());
+        assert_eq!((result.bounds[0].lo, result.bounds[0].hi), (-1.0, -1.0));
     }
 
     /// ANTI-VACUITY CONTROL for the test above: the #1053 contract check

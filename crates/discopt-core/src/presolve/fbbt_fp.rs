@@ -45,8 +45,8 @@
 use std::collections::VecDeque;
 
 use super::fbbt::{
-    backward_propagate, forward_propagate_into, snap_integral_interval, FwdScratch, Interval,
-    FEAS_TOL,
+    backward_propagate_counted, forward_propagate_counted, reduce_count_table,
+    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
 };
 use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
@@ -133,6 +133,8 @@ pub fn fbbt_fixed_point(
 
     // One buffer for the whole pass, not one per constraint visit.
     let mut scratch = FwdScratch::new();
+    // #2469: built once per call, not once per propagated row.
+    let counts = reduce_count_table(&model.arena);
 
     while let Some(ci) = queue.pop_front() {
         in_queue[ci] = false;
@@ -143,7 +145,8 @@ pub fn fbbt_fixed_point(
         }
 
         let constr = &model.constraints[ci];
-        let node_bounds = forward_propagate_into(&model.arena, constr.body, bounds, &mut scratch);
+        let node_bounds =
+            forward_propagate_counted(&model.arena, constr.body, bounds, &mut scratch, &counts);
 
         let output_bound = match constr.sense {
             ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
@@ -176,7 +179,14 @@ pub fn fbbt_fixed_point(
             .filter_map(|&v| bounds.get(v).map(|b| (v, *b)))
             .collect();
 
-        backward_propagate(&model.arena, constr.body, output_bound, node_bounds, bounds);
+        backward_propagate_counted(
+            &model.arena,
+            constr.body,
+            output_bound,
+            node_bounds,
+            bounds,
+            &counts,
+        );
 
         // Detect changes; queue downstream constraints. Integer/binary vars
         // are snapped inward to integrality first, so an indicator fixing

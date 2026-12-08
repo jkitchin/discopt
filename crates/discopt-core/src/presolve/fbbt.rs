@@ -811,24 +811,10 @@ pub fn forward_propagate_into<'a>(
     var_bounds: &[Interval],
     scratch: &'a mut FwdScratch,
 ) -> &'a [Interval] {
-    scratch.begin(arena.len());
-
     // Collect the reachable node set. The arena appends children before
     // parents, so ascending index order over that set is a valid topological
     // order — the same order the whole-arena walk used.
-    scratch.order.clear();
-    scratch.stack.clear();
-    scratch.stack.push(id);
-    while let Some(nid) = scratch.stack.pop() {
-        let i = nid.0;
-        if scratch.seen[i] == scratch.epoch {
-            continue;
-        }
-        scratch.seen[i] = scratch.epoch;
-        scratch.order.push(i);
-        push_children(arena, nid, &mut scratch.stack);
-    }
-    scratch.order.sort_unstable();
+    collect_reachable(arena, id, scratch);
 
     // A reduction (`Sum`, single-argument `Prod`) needs to know how many elements
     // it folds; nothing else does, so the shape pass is paid only by arenas that
@@ -842,13 +828,57 @@ pub fn forward_propagate_into<'a>(
     } else {
         Vec::new()
     };
-    let empty: [Option<usize>; 0] = [];
-    let counts: &[Option<usize>] = if reduce_counts.is_empty() {
-        &empty
-    } else {
-        &reduce_counts
-    };
+    eval_collected(arena, var_bounds, scratch, &reduce_counts)
+}
 
+/// [`forward_propagate_into`] with the reduction-count table supplied by the
+/// caller (from [`reduce_count_table`] on the same arena) instead of rebuilt on
+/// every call.
+///
+/// The table is a function of the arena alone, and a loop that propagates every
+/// constraint of one model rebuilt it once per constraint per sweep: on
+/// MINLPLib elec200 (an arena with a `Sum`) one FBBT sweep over its 200 rows took
+/// 11.5 s, nearly all of it in that rebuild, and the deadline poll between rows
+/// could not interrupt a single rebuild (#2469). Only the entries of counted
+/// reductions reachable from `id` are read, so passing the whole-arena table
+/// gives exactly the result of [`forward_propagate_into`].
+pub fn forward_propagate_counted<'a>(
+    arena: &ExprArena,
+    id: ExprId,
+    var_bounds: &[Interval],
+    scratch: &'a mut FwdScratch,
+    reduce_counts: &[Option<usize>],
+) -> &'a [Interval] {
+    collect_reachable(arena, id, scratch);
+    eval_collected(arena, var_bounds, scratch, reduce_counts)
+}
+
+/// Collect the nodes reachable from `id` into `scratch.order`, in topological
+/// (ascending index) order.
+fn collect_reachable(arena: &ExprArena, id: ExprId, scratch: &mut FwdScratch) {
+    scratch.begin(arena.len());
+    scratch.order.clear();
+    scratch.stack.clear();
+    scratch.stack.push(id);
+    while let Some(nid) = scratch.stack.pop() {
+        let i = nid.0;
+        if scratch.seen[i] == scratch.epoch {
+            continue;
+        }
+        scratch.seen[i] = scratch.epoch;
+        scratch.order.push(i);
+        push_children(arena, nid, &mut scratch.stack);
+    }
+    scratch.order.sort_unstable();
+}
+
+/// Evaluate the nodes collected in `scratch.order` bottom-up.
+fn eval_collected<'a>(
+    arena: &ExprArena,
+    var_bounds: &[Interval],
+    scratch: &'a mut FwdScratch,
+    counts: &[Option<usize>],
+) -> &'a [Interval] {
     for k in 0..scratch.order.len() {
         let i = scratch.order[k];
         let v = eval_node_interval(arena, ExprId(i), var_bounds, &scratch.bounds, counts);
@@ -869,6 +899,23 @@ pub fn forward_propagate(arena: &ExprArena, id: ExprId, var_bounds: &[Interval])
     scratch.bounds
 }
 
+/// The reduction-count table for `arena`, built once: [`sum_reduce_counts`] when
+/// the arena holds any counted reduction, else empty.
+///
+/// This is the table [`forward_propagate_into`] and [`backward_propagate`] each
+/// rebuilt on every call (#2469). Forward reads only the entries of counted
+/// reductions it reaches; backward reads only `Sum` entries. The table depends on
+/// the arena alone, so a caller that propagates many roots of one arena builds it
+/// once and passes it to [`forward_propagate_counted`] and
+/// [`backward_propagate_counted`], with results identical to the uncounted calls.
+pub fn reduce_count_table(arena: &ExprArena) -> Vec<Option<usize>> {
+    if (0..arena.len()).any(|i| is_counted_reduction(arena, ExprId(i))) {
+        sum_reduce_counts(arena)
+    } else {
+        Vec::new()
+    }
+}
+
 /// How many elements each `Sum` node folds, or `None` where it cannot be said.
 ///
 /// `eval_node_interval` carries ONE scalar `Interval` per node, holding the hull
@@ -886,6 +933,8 @@ pub fn forward_propagate(arena: &ExprArena, id: ExprId, var_bounds: &[Interval])
 /// enclosure is the `n`-fold independent product of the argument's hull -- not
 /// the hull itself, which is what the forward rule returned before #1582.
 fn sum_reduce_counts(arena: &ExprArena) -> Vec<Option<usize>> {
+    #[cfg(test)]
+    REDUCE_TABLE_BUILDS.with(|c| c.set(c.get() + 1));
     let n = arena.len();
     let mut out = vec![None; n];
 
@@ -1462,6 +1511,12 @@ pub fn fbbt_sign_domain_enabled() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`sum_reduce_counts`] ran on this thread (#2469 test probe).
+    static REDUCE_TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// [`fbbt_sign_domain_enabled`] for the walk in progress, set by
     /// [`backward_propagate`] so the recursion need not thread it through.
@@ -1503,6 +1558,29 @@ pub fn backward_propagate(
         Vec::new()
     };
     backward_propagate_with(arena, id, output_bound, node_bounds, var_bounds, &counts);
+    SIGN_DOMAIN.with(|c| c.set(prev));
+}
+
+/// [`backward_propagate`] with the reduction-count table supplied by the caller
+/// (from [`reduce_count_table`] on the same arena). Identical result; see
+/// [`forward_propagate_counted`] for why the per-call rebuild had to go (#2469).
+pub fn backward_propagate_counted(
+    arena: &ExprArena,
+    id: ExprId,
+    output_bound: Interval,
+    node_bounds: &[Interval],
+    var_bounds: &mut [Interval],
+    reduce_counts: &[Option<usize>],
+) {
+    let prev = SIGN_DOMAIN.with(|c| c.replace(sign_domain_for_walk()));
+    backward_propagate_with(
+        arena,
+        id,
+        output_bound,
+        node_bounds,
+        var_bounds,
+        reduce_counts,
+    );
     SIGN_DOMAIN.with(|c| c.set(prev));
 }
 
@@ -1581,6 +1659,19 @@ pub fn impose_function_domains(
     node_bounds: &[Interval],
     var_bounds: &mut [Interval],
 ) {
+    let counts = reduce_count_table(arena);
+    impose_function_domains_counted(arena, root, node_bounds, var_bounds, &counts);
+}
+
+/// [`impose_function_domains`] with the reduction-count table supplied by the
+/// caller (from [`reduce_count_table`] on the same arena).
+pub fn impose_function_domains_counted(
+    arena: &ExprArena,
+    root: ExprId,
+    node_bounds: &[Interval],
+    var_bounds: &mut [Interval],
+    reduce_counts: &[Option<usize>],
+) {
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {
@@ -1589,7 +1680,7 @@ pub fn impose_function_domains(
         }
         let node = arena.get(id);
         if let Some((arg, dom)) = node_domain(arena, node) {
-            backward_propagate(arena, arg, dom, node_bounds, var_bounds);
+            backward_propagate_counted(arena, arg, dom, node_bounds, var_bounds, reduce_counts);
         }
         stack.extend(expr_children(node));
     }
@@ -1813,12 +1904,13 @@ fn backward_propagate_with(
                                 //   root_hi = hi^(1/n), root_lo = max(0, lo)^(1/n).
                                 // A negative upper bound on the output is infeasible.
                                 if tightened.hi < 0.0 {
-                                    backward_propagate(
+                                    backward_propagate_with(
                                         arena,
                                         *left,
                                         Interval::empty(),
                                         node_bounds,
                                         var_bounds,
+                                        reduce_counts,
                                     );
                                     return;
                                 }
@@ -2012,7 +2104,14 @@ fn backward_propagate_with(
                         |x| lib_up(x.tanh()),
                         |x| lib_down(x.tanh()),
                     );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        pre,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 MathFunc::Atanh => {
                     // atanh increasing on (-1, 1), inverse tanh.
@@ -2040,12 +2139,13 @@ fn backward_propagate_with(
                         // `k_pi` is a rounded multiple of pi: absolute error.
                         let new_lo = abs_down(tightened.lo.atan() + k_pi, k_pi.abs() + PI);
                         let new_hi = abs_up(tightened.hi.atan() + k_pi, k_pi.abs() + PI);
-                        backward_propagate(
+                        backward_propagate_with(
                             arena,
                             args[0],
                             Interval::new(new_lo, new_hi),
                             node_bounds,
                             var_bounds,
+                            reduce_counts,
                         );
                     }
                 }
@@ -2063,19 +2163,27 @@ fn backward_propagate_with(
                         |x| lib_up(x.atan()),
                         |x| lib_down(x.atan()),
                     );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        pre,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 MathFunc::Asin => {
                     // asin increasing onto [-pi/2, pi/2], inverse sin; preimage in [-1, 1].
                     use std::f64::consts::FRAC_PI_2;
                     let lo = lib_down(tightened.lo.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
                     let hi = lib_up(tightened.hi.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
-                    backward_propagate(
+                    backward_propagate_with(
                         arena,
                         args[0],
                         Interval::new(lo, hi),
                         node_bounds,
                         var_bounds,
+                        reduce_counts,
                     );
                 }
                 MathFunc::Acos => {
@@ -2084,36 +2192,39 @@ fn backward_propagate_with(
                     let lo_in = tightened.lo.clamp(0.0, PI);
                     let hi_in = tightened.hi.clamp(0.0, PI);
                     // decreasing: a in [cos(hi_in), cos(lo_in)]
-                    backward_propagate(
+                    backward_propagate_with(
                         arena,
                         args[0],
                         Interval::new(abs_down(hi_in.cos(), 1.0), abs_up(lo_in.cos(), 1.0)),
                         node_bounds,
                         var_bounds,
+                        reduce_counts,
                     );
                 }
                 MathFunc::Acosh => {
                     // acosh increasing onto [0, inf), inverse cosh; preimage in [1, inf).
                     let lo = lib_down(tightened.lo.max(0.0).cosh());
                     let hi = lib_up(tightened.hi.max(0.0).cosh());
-                    backward_propagate(
+                    backward_propagate_with(
                         arena,
                         args[0],
                         Interval::new(lo, hi),
                         node_bounds,
                         var_bounds,
+                        reduce_counts,
                     );
                 }
                 MathFunc::Cosh => {
                     // cosh(a) in [lo, hi] (hi >= 1) is even; conservative symmetric preimage
                     // a in [-acosh(hi), acosh(hi)].
                     let r = lib_up(tightened.hi.max(1.0).acosh());
-                    backward_propagate(
+                    backward_propagate_with(
                         arena,
                         args[0],
                         Interval::new(-r, r),
                         node_bounds,
                         var_bounds,
+                        reduce_counts,
                     );
                 }
                 MathFunc::Sigmoid => {
@@ -2129,7 +2240,14 @@ fn backward_propagate_with(
                         |x| abs_up(sig(x), 1.0),
                         |x| abs_down(sig(x), 1.0),
                     );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        pre,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 MathFunc::Softplus => {
                     // softplus increasing onto (0, inf), inverse a = s + ln(1 - e^{-s}), s > 0.
@@ -2148,7 +2266,14 @@ fn backward_propagate_with(
                         |x| lib_up(sp(x)),
                         |x| lib_down(sp(x)).max(0.0),
                     );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        pre,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 MathFunc::Entropy => {
                     // `x*ln(x)` is not monotone: it falls on [0, 1/e] and rises
@@ -2208,7 +2333,14 @@ fn backward_propagate_with(
                         |x| lib_up(libm::erf(x)),
                         |x| lib_down(libm::erf(x)),
                     );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        pre,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 MathFunc::Sin => {
                     // sin has extrema at pi/2 + k*pi; piece k = [e_k, e_{k+1}] is
@@ -2233,7 +2365,14 @@ fn backward_propagate_with(
                         }
                     });
                     if let Some(pre) = pre {
-                        backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                        backward_propagate_with(
+                            arena,
+                            args[0],
+                            pre,
+                            node_bounds,
+                            var_bounds,
+                            reduce_counts,
+                        );
                     }
                 }
                 MathFunc::Cos => {
@@ -2254,7 +2393,14 @@ fn backward_propagate_with(
                         }
                     });
                     if let Some(pre) = pre {
-                        backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
+                        backward_propagate_with(
+                            arena,
+                            args[0],
+                            pre,
+                            node_bounds,
+                            var_bounds,
+                            reduce_counts,
+                        );
                     }
                 }
                 _ => {
@@ -2588,6 +2734,8 @@ pub fn fbbt_with_cutoff_until(
     // Determine the objective cutoff constraint (if any).
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
+    // #2469: built once per call, not once per propagated root.
+    let counts = reduce_count_table(&model.arena);
     // #1979: the bodies (and objective) holding a function with a domain.
     let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
         model
@@ -2625,8 +2773,13 @@ pub fn fbbt_with_cutoff_until(
                     return var_bounds;
                 }
             }
-            let node_bounds =
-                forward_propagate_into(&model.arena, constr.body, &var_bounds, &mut scratch);
+            let node_bounds = forward_propagate_counted(
+                &model.arena,
+                constr.body,
+                &var_bounds,
+                &mut scratch,
+                &counts,
+            );
 
             let output_bound = match constr.sense {
                 ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
@@ -2645,19 +2798,25 @@ pub fn fbbt_with_cutoff_until(
                 return var_bounds;
             }
 
-            backward_propagate(
+            backward_propagate_counted(
                 &model.arena,
                 constr.body,
                 output_bound,
                 node_bounds,
                 &mut var_bounds,
+                &counts,
             );
         }
 
         // Propagate the objective cutoff constraint.
         if let Some((obj_expr, ref cutoff_bound)) = obj_cutoff {
-            let node_bounds =
-                forward_propagate_into(&model.arena, obj_expr, &var_bounds, &mut scratch);
+            let node_bounds = forward_propagate_counted(
+                &model.arena,
+                obj_expr,
+                &var_bounds,
+                &mut scratch,
+                &counts,
+            );
             let obj_bound = node_bounds[obj_expr.0];
             if obj_bound.intersect(cutoff_bound).is_empty_beyond(FEAS_TOL) {
                 for b in &mut var_bounds {
@@ -2665,20 +2824,22 @@ pub fn fbbt_with_cutoff_until(
                 }
                 return var_bounds;
             }
-            backward_propagate(
+            backward_propagate_counted(
                 &model.arena,
                 obj_expr,
                 *cutoff_bound,
                 node_bounds,
                 &mut var_bounds,
+                &counts,
             );
         }
 
         // #1979: function domains of every body and the objective (flag-gated;
         // `domain_roots` is empty when the flag is off).
         for &root in &domain_roots {
-            let nb = forward_propagate_into(&model.arena, root, &var_bounds, &mut scratch);
-            impose_function_domains(&model.arena, root, nb, &mut var_bounds);
+            let nb =
+                forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, &counts);
+            impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
         }
 
         // Snap derived bounds to integrality (indicator-aware propagation).
@@ -2717,12 +2878,33 @@ pub fn fbbt_until(
     tol: f64,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
-    let n_vars = model.variables.len();
     // C-31: seed each block from the element-wise union of its bounds (a valid
     // outer bound for every element), NOT element 0 — see `seed_block_interval`.
-    let mut var_bounds: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
+    let seed: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
+    fbbt_from_until(model, seed, max_iter, tol, deadline)
+}
+
+/// Like [`fbbt_until`] but propagates from the caller's box `seed` (one interval
+/// per variable block) instead of the model's declared bounds.
+///
+/// Probing runs FBBT on the same model with one binary pinned; it used to clone the
+/// whole model twice per binary just to write the pinned box into `VarInfo`. This
+/// entry point takes the box directly, so the result is identical to
+/// `fbbt_until` on such a clone (#2469).
+pub fn fbbt_from_until(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    max_iter: usize,
+    tol: f64,
+    deadline: Option<Instant>,
+) -> Vec<Interval> {
+    let n_vars = model.variables.len();
+    debug_assert_eq!(seed.len(), n_vars);
+    let mut var_bounds = seed;
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
+    // #2469: built once per call, not once per propagated root.
+    let counts = reduce_count_table(&model.arena);
     // #1979: the bodies (and objective) holding a function with a domain.
     let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
         model
@@ -2751,8 +2933,13 @@ pub fn fbbt_until(
                 }
             }
             // Forward propagation.
-            let node_bounds =
-                forward_propagate_into(&model.arena, constr.body, &var_bounds, &mut scratch);
+            let node_bounds = forward_propagate_counted(
+                &model.arena,
+                constr.body,
+                &var_bounds,
+                &mut scratch,
+                &counts,
+            );
 
             // Determine the output bound from the constraint sense and rhs.
             let output_bound = match constr.sense {
@@ -2776,20 +2963,22 @@ pub fn fbbt_until(
             }
 
             // Backward propagation.
-            backward_propagate(
+            backward_propagate_counted(
                 &model.arena,
                 constr.body,
                 output_bound,
                 node_bounds,
                 &mut var_bounds,
+                &counts,
             );
         }
 
         // #1979: function domains of every body and the objective (flag-gated;
         // `domain_roots` is empty when the flag is off).
         for &root in &domain_roots {
-            let nb = forward_propagate_into(&model.arena, root, &var_bounds, &mut scratch);
-            impose_function_domains(&model.arena, root, nb, &mut var_bounds);
+            let nb =
+                forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, &counts);
+            impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
         }
 
         // Snap derived bounds to integrality (indicator-aware propagation).
@@ -6650,5 +6839,116 @@ mod tests_trig_backward {
             }
         }
         assert!(checks > 20000, "only {checks} checks executed");
+    }
+}
+
+#[cfg(test)]
+mod reduce_table_tests {
+    use super::*;
+    use crate::expr::*;
+
+    /// 40 rows `k*x + sum(y) <= 40 + k` over a scalar `x` and a 3-element `y`.
+    fn sum_model() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let y = arena.add(ExprNode::Variable {
+            name: "y".into(),
+            index: 1,
+            size: 3,
+            shape: vec![3],
+        });
+        let sy = arena.add(ExprNode::Sum {
+            operand: y,
+            axis: None,
+        });
+        let mut constraints = Vec::new();
+        for k in 1..=40 {
+            let c = arena.add(ExprNode::Constant(k as f64));
+            let kx = arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: c,
+                right: x,
+            });
+            let body = arena.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: kx,
+                right: sy,
+            });
+            constraints.push(ConstraintRepr {
+                body,
+                sense: ConstraintSense::Le,
+                rhs: 40.0 + k as f64,
+                name: None,
+            });
+        }
+        ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables: vec![
+                VarInfo {
+                    name: "x".into(),
+                    var_type: VarType::Continuous,
+                    offset: 0,
+                    size: 1,
+                    shape: vec![],
+                    lb: vec![0.0],
+                    ub: vec![100.0],
+                },
+                VarInfo {
+                    name: "y".into(),
+                    var_type: VarType::Continuous,
+                    offset: 1,
+                    size: 3,
+                    shape: vec![3],
+                    lb: vec![1.0; 3],
+                    ub: vec![50.0; 3],
+                },
+            ],
+            n_vars: 4,
+        }
+    }
+
+    /// #2469: one FBBT call builds the reduction-count table once, not once per
+    /// propagated row (elec200: 11.5 s per sweep, nearly all of it rebuilding the
+    /// table), and the result equals the per-row-rebuild propagation it replaced.
+    #[test]
+    fn fbbt_builds_reduce_table_once_and_matches_per_row_rebuild() {
+        let model = sum_model();
+        let iters = 3;
+        REDUCE_TABLE_BUILDS.with(|c| c.set(0));
+        let got = fbbt_until(&model, iters, 0.0, None);
+        let builds = REDUCE_TABLE_BUILDS.with(|c| c.get());
+        assert_eq!(builds, 1, "table rebuilt {builds} times in one FBBT call");
+
+        // Reference: the same sweeps through the uncounted entry points, which
+        // rebuild the table on every call.
+        let mut vb: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
+        let mut scratch = FwdScratch::new();
+        REDUCE_TABLE_BUILDS.with(|c| c.set(0));
+        for _ in 0..iters {
+            for c in &model.constraints {
+                let nb = forward_propagate_into(&model.arena, c.body, &vb, &mut scratch);
+                let out = Interval::new(f64::NEG_INFINITY, c.rhs);
+                backward_propagate(&model.arena, c.body, out, nb, &mut vb);
+            }
+            snap_integral_bounds(&model, &mut vb);
+        }
+        // Anti-vacuity: the reference really did rebuild per call, and the
+        // propagation tightened something.
+        assert_eq!(REDUCE_TABLE_BUILDS.with(|c| c.get()), 2 * 40 * iters);
+        assert!(got[0].hi < 100.0, "{:?}", got[0]);
+        for (a, b) in got.iter().zip(&vb) {
+            assert_eq!(
+                (a.lo.to_bits(), a.hi.to_bits()),
+                (b.lo.to_bits(), b.hi.to_bits())
+            );
+        }
     }
 }
