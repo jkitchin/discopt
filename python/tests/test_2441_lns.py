@@ -394,7 +394,7 @@ def test_sub_solve_is_marked_and_never_nests():
 # --------------------------------------------------------------------------- solve
 
 
-@pytest.mark.parametrize("key", ["dins", "gins", "crossover", "alns"])
+@pytest.mark.parametrize("key", ["dins", "gins", "alns"])
 def test_registered_and_default_off(key):
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 
@@ -402,3 +402,148 @@ def test_registered_and_default_off(key):
     assert key in heuristics.SOLVE_KEYS
     assert key in DEFAULT_OFF_HEURISTICS
     assert not SolverTuning().heuristic_runs(key)
+
+
+def test_crossover_is_standalone_only():
+    """Crossover failed its entry experiment (one improved instance of 21): it is a
+    standalone function and an ALNS arm, not an in-solve heuristic."""
+    from discopt.solver_tuning import HEURISTIC_KEYS
+
+    assert "crossover" in heuristics.available()
+    assert "crossover" not in HEURISTIC_KEYS
+    assert "crossover" not in lns.TREE_FREQ
+    assert "crossover" in lns.ALNS_ARMS
+    with pytest.raises(ValueError, match="unknown heuristic"):
+        dm.Model("x").solve(heuristics={"crossover": True})
+
+
+# --------------------------------------------------------------------------- in-tree schedule
+
+
+class _FakeSub:
+    """A sub-solver that records its calls and finds nothing."""
+
+    def __init__(self, nodes=10, wall=0.0):
+        self.calls = []
+        self.nodes, self.wall = nodes, wall
+
+    def __call__(self, model, nb, *, cutoff, time_limit, max_nodes):
+        self.calls.append((nb.name, cutoff, max_nodes))
+        return lns.SubSolve("node_limit", nodes=self.nodes, wall=self.wall)
+
+
+def _tree_driver(keys):
+    m, x, y = _knap()
+    d = lns.InTreeLns(m, keys)
+    inc = _flat(m, _pt(x, y, np.zeros(N)))
+    lp = inc.copy()
+    lp[: N // 2] = 0.0
+    lp[N // 2 : N] = 0.5
+    pool = [lns.PoolSolution(inc, 0.0, "inc")]
+    return m, d, inc, lp, pool
+
+
+def test_in_tree_schedule_follows_scips_frequencies():
+    _, d, *_ = _tree_driver(["gins", "alns", "dins"])
+    due: dict[str, list[int]] = {k: [] for k in d.keys}
+    for n in range(1, 61):  # one checkpoint per node
+        d.last_nodes = n - 1
+        for k in d.keys:
+            if d._crossed(k, n):
+                due[k].append(n)
+    assert due["gins"][:3] == [8, 18, 28]
+    assert due["alns"][:2] == [20, 40]
+    assert due["dins"][:2] == [15, 30]
+    # a checkpoint that jumps over a multiple still fires once
+    d.last_nodes = 9
+    assert d._crossed("alns", 25) and not d._crossed("alns", 19)
+
+
+def test_dins_waits_for_its_nodes_and_its_budget():
+    m, d, inc, lp, pool = _tree_driver(["dins"])
+    sub = _FakeSub()
+    kw = dict(time_limit_per_call=1.0, verify=lambda x: None, solve=sub)
+    d.run(15, lp, lp, pool, incumbent_node=0, lower_bound=None, **kw)
+    assert sub.calls == []  # 15 - 0 < 200 waiting nodes
+    d.run(300, lp, lp, pool, incumbent_node=0, lower_bound=-10.0, **kw)
+    assert len(sub.calls) == 1
+    name, cutoff, max_nodes = sub.calls[0]
+    assert name == "dins" and cutoff == pytest.approx(0.99 * 0.0 + 0.01 * -10.0)
+    assert max_nodes == lns.dins_node_limit(lns._Budget(), 300)
+    # the budget runs out: the sub-solves' nodes are charged against it
+    d.budget["dins"].usednodes = 10**6
+    d.run(315, lp, lp, pool, incumbent_node=0, lower_bound=None, **kw)
+    assert len(sub.calls) == 1
+
+
+def test_node_equivalents_charge_wall_in_host_nodes():
+    s = lns.SubSolve("node_limit", nodes=10, wall=2.0)
+    assert lns.node_equivalents(s, 0.0) == 10
+    assert lns.node_equivalents(s, 0.01) == 200
+    assert lns.node_equivalents(s, 1.0) == 10
+
+
+def test_gins_failure_backs_off():
+    m, d, inc, lp, pool = _tree_driver(["gins"])
+    sub = _FakeSub()
+    d.run(
+        8,
+        lp,
+        lp,
+        pool,
+        incumbent_node=-1000,
+        lower_bound=None,
+        time_limit_per_call=1.0,
+        verify=lambda x: None,
+        solve=sub,
+    )
+    b = d.budget["gins"]
+    assert b.nfailures == 1 and b.nextnode == 8 + 100 * (2 << 1)
+
+
+def test_tree_step_offers_only_verified_improvements(monkeypatch):
+    """The Python tree's checkpoint: every point it offers verifies and improves."""
+    # the step records the first incumbent at this checkpoint; drop ALNS's
+    # waiting nodes so the node-100 slot fires.
+    monkeypatch.setattr(lns, "ALNS_WAITINGNODES", 0)
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _tree_lns_step
+
+    m, x, y = _knap()
+    ev = make_evaluator(m)
+    d = lns.InTreeLns(m, ["alns"], evaluator=ev)
+    inc = _flat(m, _pt(x, y, np.zeros(N)))
+    st = {"root": None, "pool": [], "inc": None, "inc_node": 0}
+    offered = []
+
+    def inject(xx, obj, *, source):
+        offered.append((source, obj))
+        assert verify_point(m, xx).ok
+        return True
+
+    import time as _t
+
+    inc_obj = float(ev.evaluate_objective(inc))
+    _tree_lns_step(
+        d, st, m, ev, 100, inc.copy(), inc, inc_obj, -1e9, _t.perf_counter() + 30, inject
+    )
+    assert d.log, "ALNS was not called"
+    for src, obj in offered:
+        assert src == "alns" and obj < inc_obj
+
+
+def test_on_runs_inside_the_native_solve_and_is_attributed(monkeypatch):
+    # tspn08 solves on the native kernel in ~100 nodes; ALNS's 25 waiting nodes
+    # are dropped so its node-20 slot fires.
+    monkeypatch.setattr(lns, "ALNS_WAITINGNODES", 0)
+    r = _corpus("tspn08").solve(time_limit=60, heuristics={"alns": True})
+    h = (r.solver_stats or {}).get("heuristics", {}).get("alns")
+    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(290.5668539266471, rel=1e-6)
+
+
+def test_off_by_default_inside_the_solve():
+    r = _corpus("tspn05").solve(time_limit=30)
+    hs = (r.solver_stats or {}).get("heuristics", {})
+    assert not {"dins", "gins", "alns"} & set(hs)

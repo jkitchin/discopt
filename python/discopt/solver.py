@@ -2629,7 +2629,7 @@ _NATIVE_LNS_CALL_MAX_S = 2.0
 def _native_kernel_lns_hook(
     model, source, sign, off, n_orig, outer_deadline, spec, sub_kwargs, keys, seed_point
 ):
-    """The kernel's in-tree LNS (#2441 item 7: DINS, GINS, crossover, ALNS).
+    """The kernel's in-tree LNS (#2441 item 7: DINS, GINS, ALNS).
 
     Returns ``hook(node_count, x, incumbent, incumbent_x, global_bound)`` for
     ``solve_spatial_tree_py(lns_hook=..., lns_hook_every=hook.every)``. The schedule
@@ -2768,9 +2768,9 @@ def _native_kernel_lns_hook(
         if not st["pool"]:
             return None
         cap = _NATIVE_LNS_CALL_MAX_S
-        if outer_deadline is not None:
-            cap = min(cap, float(outer_deadline) - time.perf_counter())
-        slice_s = _role2_budget(cap)
+        slice_s = _role2_budget(
+            cap if outer_deadline is None else min(cap, float(outer_deadline) - time.perf_counter())
+        )
         if slice_s is not None and slice_s <= 0.0:
             return None
         n_log = len(driver.log)
@@ -5062,13 +5062,13 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
-    # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, crossover, ALNS), on a
+    # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
     # original pricer and primal hook.
     from discopt._relax import lns as _lns_mod
 
-    _lns_keys = [k for k in ("dins", "gins", "crossover", "alns") if _tuning().heuristic_runs(k)]
+    _lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
     if (
         _lns_keys
         and not _lns_mod.in_sub_solve()
@@ -23840,9 +23840,7 @@ def solve_model(
     if _lns_enabled:
         from discopt._relax import lns as _lns_mod
 
-        _tree_lns_keys = [
-            k for k in ("dins", "gins", "crossover", "alns") if _tuning().heuristic_runs(k)
-        ]
+        _tree_lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
         if _tree_lns_keys and not _lns_mod.in_sub_solve():
             _tree_lns = _lns_mod.InTreeLns(model, _tree_lns_keys, evaluator=evaluator)
     # One-hot swap search throttle (issue #280): the assignment-structured swap
@@ -27203,7 +27201,7 @@ def solve_model(
                         logger.debug("LNS local-branching failed: %s", _e)
                     _record_improver(_HEUR_COST["lbranch"], _lb_improved, "lbranch")
 
-                # (4) #2441 item 7: DINS, GINS, crossover, ALNS (each switched by its
+                # (4) #2441 item 7: DINS, GINS, ALNS (each switched by its
                 # heuristic key, default OFF). Their own SCIP schedules and node
                 # budgets decide when they run; every point is verified on the model
                 # before it is offered to the incumbent gate.

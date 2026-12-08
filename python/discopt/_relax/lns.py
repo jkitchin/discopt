@@ -1463,7 +1463,10 @@ def lns_gins(
 # --------------------------------------------------------------------------- in-tree schedule
 #: ``(HEUR_FREQ, HEUR_FREQOFS)`` of each heuristic in SCIP. DINS is ``-1`` (off) in
 #: SCIP; switched on here it takes RINS's frequency (15), its closest relative.
-TREE_FREQ = {"gins": (10, 8), "crossover": (15, 0), "alns": (20, 0), "dins": (15, 0)}
+#: Crossover (SCIP: 15, 0) is not scheduled in the tree: it failed its entry
+#: experiment (``docs/dev/minlp-primal-heuristics-plan.md``, item 7), so it ships as
+#: the standalone :func:`discopt.heuristics.crossover` and as an ALNS arm only.
+TREE_FREQ = {"gins": (10, 8), "alns": (20, 0), "dins": (15, 0)}
 
 
 @dataclass
@@ -1502,14 +1505,6 @@ def dins_node_limit(b: _Budget, nodes: int) -> int:
     return min(n, DINS_MAXNODES)
 
 
-def crossover_node_limit(b: _Budget, nodes: int) -> int:
-    """``heurExecCrossover``'s stall-node limit (``nodesquot`` 0.1, offset 500)."""
-    n = int(CROSSOVER_NODESQUOT * nodes)
-    n = int(n * (1.0 + 2.0 * (b.nbest + 1.0) / (b.ncalls + 1.0)))
-    n += CROSSOVER_NODESOFS - SETUP_NODES * b.ncalls - b.usednodes
-    return min(n, CROSSOVER_MAXNODES)
-
-
 def gins_node_limit(b: _Budget, nodes: int) -> int:
     """GINS's ``determineLimits`` (confidence ``ncalls / (ncalls + 5)``)."""
     r = GINS_NODESQUOT * nodes
@@ -1520,7 +1515,7 @@ def gins_node_limit(b: _Budget, nodes: int) -> int:
 
 
 def _failure(b: _Budget, nodes: int) -> None:
-    """``updateFailureStatistic`` (GINS, crossover): back off ``100 * 2^(f+1)`` nodes."""
+    """``updateFailureStatistic`` (GINS): back off ``100 * 2^(f+1)`` nodes."""
     b.nfailures += 1
     b.nextnode = nodes + 100 * (2 << b.nfailures) if b.nfailures <= 25 else 2**62
 
@@ -1535,7 +1530,7 @@ class TreeCandidate:
 
 
 class InTreeLns:
-    """The per-solve schedule of DINS, GINS, crossover and ALNS inside a tree.
+    """The per-solve schedule of DINS, GINS and ALNS inside a tree.
 
     The host calls :meth:`run` at its node checkpoints with the tree's node count,
     the current node's relaxation point, the root relaxation point, the incumbent
@@ -1553,14 +1548,13 @@ class InTreeLns:
         if unknown:
             raise ValueError(f"unknown in-tree LNS key(s) {sorted(unknown)}")
         self.model = model
-        self.keys = [k for k in ("dins", "gins", "crossover", "alns") if k in keys]
+        self.keys = [k for k in ("dins", "gins", "alns") if k in keys]
         self.cols = Columns.of(model)
         self.evaluator = evaluator
         self._graph: Optional[VariableGraph] = None
         self.budget = {k: _Budget() for k in self.keys}
         self.dins_state = DinsState()
         self.gins_state = GinsState()
-        self.cross_state = CrossoverState()
         self.alns = Alns() if "alns" in self.keys else None
         self.last_nodes = -1
         self.log: list[dict] = []
@@ -1730,40 +1724,6 @@ class InTreeLns:
             _failure(b, nodes)
         return found
 
-    # -- crossover (heurExecCrossover)
-    def _run_crossover(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
-        b = self.budget["crossover"]
-        st = self.cross_state
-        k = CROSSOVER_NUSEDSOLS
-        if len(pool) < k:
-            return []
-        if st.prevlastsol != _sol_key(pool[k - 1]):
-            b.nextnode = nodes
-            if st.prevbestsol != _sol_key(pool[0]):
-                b.nfailures = 0
-        if nodes < b.nextnode or nodes - inc_node < CROSSOVER_NWAITINGNODES:
-            return []
-        limit = crossover_node_limit(b, nodes)
-        if limit < CROSSOVER_MINNODES:
-            return []
-        b.ncalls += 1
-        nb, why, _sel = crossover_neighborhood(self.cols, pool, state=st)
-        st.prevbestsol = _sol_key(pool[0])
-        st.prevlastsol = _sol_key(pool[k - 1])
-        if nb is None:
-            self.log.append({"key": "crossover", "declined": why})
-            _failure(b, nodes)
-            return []
-        sub, obj = self._sub(
-            "crossover", nb, pool[0].obj, lb, limit, tl, verify, solve, CROSSOVER_MINIMPROVE
-        )
-        b.usednodes += node_equivalents(sub, self.node_wall)
-        if obj is None:
-            _failure(b, nodes)
-            return []
-        b.nbest += 1
-        return [TreeCandidate("crossover", sub.x, obj)]  # type: ignore[arg-type]
-
     # -- ALNS (heurExecAlns)
     def _run_alns(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
         al = self.alns
@@ -1796,6 +1756,7 @@ class InTreeLns:
             rec["declined"] = step.reason
         if step.sub is not None:
             rec["nodes"] = step.sub.nodes
+            rec["wall"] = round(step.sub.wall, 3)
         self.log.append(rec)
         if not step.improved or step.sub is None or step.sub.x is None:
             return []

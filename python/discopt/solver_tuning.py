@@ -89,7 +89,6 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "nlp_diving",
     "dins",
     "gins",
-    "crossover",
     "alns",
 )
 _HEUR_MODES = ("auto", "on", "off")
@@ -99,9 +98,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``nlp_diving`` (item 4)
-#: graduated on their panels. Item 7's LNS heuristics (``dins``, ``gins``,
-#: ``crossover``, ``alns``) start here, behind their panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "gins", "crossover", "alns"})
+#: graduated on their panels. Item 7's in-tree LNS heuristics (``dins``, ``gins``,
+#: ``alns``) start here, behind their panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "gins", "alns"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2717,9 +2716,6 @@ class SolverTuning:
     heur_gins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_GINS"))
     """GINS, ported from SCIP's ``heur_gins.c`` (#2441 item 7): ``"auto"`` (OFF until
     its §5 panel), ``"on"`` or ``"off"``."""
-    heur_crossover: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_CROSSOVER"))
-    """Crossover, ported from SCIP's ``heur_crossover.c`` (#2441 item 7): ``"auto"``
-    (OFF until its §5 panel), ``"on"`` or ``"off"``."""
     heur_alns: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_ALNS"))
     """Adaptive LNS, ported from SCIP's ``heur_alns.c`` (#2441 item 7): ``"auto"``
     (OFF until its §5 panel), ``"on"`` or ``"off"``."""
