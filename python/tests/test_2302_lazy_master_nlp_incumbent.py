@@ -88,9 +88,14 @@ def test_an_infeasible_offer_is_never_adopted(monkeypatch):
         assert r.status == SolveStatus.OPTIMAL
         assert r.objective == pytest.approx(-9.0)
         assert r.x[0] + r.x[1] <= 9.0 + 1e-6
-    # (10, 10) violates x0 + x1 <= 12 and never reaches the separator; (6, 6) does,
-    # and is vetoed there.
-    assert any(np.allclose(p, [6.0, 6.0]) for p in seen)
+    # (10, 10) violates x0 + x1 <= 12 and never reaches the separator. (6, 6) violates
+    # the row x0 + x1 <= 9 the separator returned at the veto before the offer, and
+    # since #2481 the driver screens every point against such rows before separating
+    # it (a separator that reports only NEW rows would accept it): it never reaches the
+    # separator either. Both offers were made (``incumbent_offers`` above).
+    assert seen, "the separator never fired (CLAUDE.md section 6)"
+    assert not any(np.allclose(p, [6.0, 6.0]) for p in seen)
+    assert not any(np.allclose(p, [10.0, 10.0]) for p in seen)
 
 
 def test_offer_of_the_wrong_length_raises():
@@ -209,6 +214,15 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_DUAL_PRICING", raising=False)
+    # #2481: the bar measures pricing. The master's own heuristics (default ON) each
+    # hand the separator a point, which is a fixed NLP: measured 2026-12-08, 6 fixed
+    # NLPs with them off and 11 with them on (4 adopted NLP incumbents against 1),
+    # both certified at 106.26. Pinned off so the count isolates the pricing effect.
+    # Likewise the cut-LP fold under the lazy master (#2481, default ON) changes which
+    # vertex, and so which assignment, reaches the NLP: measured 2026-12-08, 10 fixed
+    # NLPs with it on, certified at 106.26. Pinned off for the same reason.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
+    monkeypatch.setenv("DISCOPT_MILP_CUT_LP_LAZY", "0")
     r = _gate_sizing().solve()
     n = 0
     assert r.status == "optimal" and r.gap_certified

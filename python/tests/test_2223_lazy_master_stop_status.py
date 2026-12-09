@@ -65,7 +65,11 @@ def test_unstopped_control_is_optimal():
     [lambda _v: True, lambda v: v > 0],
     ids=["stop_at_first_checkin", "stop_after_first_veto"],
 )
-def test_stop_without_incumbent_is_not_infeasible(rule):
+def test_stop_without_incumbent_is_not_infeasible(rule, monkeypatch):
+    # #2481: the engine's pre-root heuristics (default ON under a lazy hook) find a
+    # separator-accepted point (-3, bound -4) before the first check-in, so the
+    # no-incumbent state this test is about never arises. Pinned off.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     r = _solve(rule)
     stats = r.callback_stats
     # The probe fired: the check-in ran and the stop was honoured (CLAUDE.md §6).

@@ -236,6 +236,9 @@ def test_tree_that_finds_its_own_point_is_unchanged(monkeypatch):
 
 @pytest.mark.smoke
 def test_trigger_interrupts_runs_the_phase_and_restarts(monkeypatch):
+    # #2481: the driver's pre-root heuristics now run under a lazy separator and solve
+    # this small model before the mechanism under test is reached; pin them off.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     import discopt.solvers.oa as oa
 
     off = _route(_convex_layout_like(), monkeypatch, "0")

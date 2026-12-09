@@ -127,7 +127,16 @@ def test_tol_robust_opt_out_reproduces_the_defect():
     ) % os.path.dirname(__file__)
 
     def run(value: str) -> tuple[str, int, int]:
-        env = {**os.environ, "DISCOPT_PROFILE": "1", "DISCOPT_MILP_TOL_ROBUST": value}
+        # #2481: with the engine's heuristics on under the lazy hook (the default) the
+        # optimum is found before the tree meets the non-robust proofs this fixture
+        # exists to produce (measured 2026-12-08: 0 refused, 0 relaxed). Pinned off so
+        # the tree runs the trajectory the fix is about.
+        env = {
+            **os.environ,
+            "DISCOPT_PROFILE": "1",
+            "DISCOPT_MILP_TOL_ROBUST": value,
+            "DISCOPT_MILP_LAZY_HEUR": "0",
+        }
         p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
         assert p.returncode == 0, p.stderr[-3000:]
         lines = dict(ln.split(" ", 1) for ln in p.stdout.splitlines() if " " in ln)

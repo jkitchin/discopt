@@ -490,6 +490,16 @@ counters!(
     LpPresolveDeclined,
     LpPresolveCleanupPivots,
     LazyNearIntegralBranch,
+    // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
+    // the ones it accepted that became the incumbent.
+    LazyHeurSeparated,
+    LazyHeurAccepted,
+    // #2481: points not handed to the lazy separator because they violate a row it
+    // already returned that waits for the next fold.
+    LazyStagedRowScreened,
+    // #2481: improving heuristic points a lazy driver could not separate because
+    // they were not structural-length (dropped; expected 0).
+    LazyHeurWrongLength,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,
