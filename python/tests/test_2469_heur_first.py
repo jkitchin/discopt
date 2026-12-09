@@ -446,3 +446,26 @@ def test_phase_nlps_take_the_callers_numerical_options_but_not_output(monkeypatc
     assert be is not None
     be(None, None, options={"print_level": 0, "max_wall_time": 2.0, "max_iter": 30})
     assert seen == [{"print_level": 0, "max_wall_time": 0.5, "max_iter": 30, "tol": 1e-9}]
+
+
+def test_undercover_post_nlp_bounds_its_refutation(monkeypatch):
+    """Undercover's polishing sub-NLP passes ``bound_refutation`` with its budget, so
+    the node-FBBT refutation inside ``ph.subnlp`` stops at the budget too. Without it
+    that pass runs with no deadline (the densitymod overrun mechanism, 93 s on 8 s)."""
+    from discopt import heuristics as Hmod
+    from discopt._relax import primal_heuristics as ph
+
+    calls: list = []
+    real = ph.subnlp
+
+    def spy(model, x0, **kw):
+        calls.append(kw)
+        return real(model, x0, **kw)
+
+    monkeypatch.setattr(ph, "subnlp", spy)
+    m = _small_minlp()
+    Hmod.undercover(m, time_limit=5.0)
+    post = [kw for kw in calls if kw.get("time_budget") is not None]
+    assert post, "undercover never reached its post-NLP on the probe model"
+    for kw in post:
+        assert kw.get("bound_refutation") is True
