@@ -42,10 +42,14 @@ def _deep_equality_model(n: int = 3000):
     return m
 
 
-def test_heur_first_phase_gets_deep_recursion_headroom(caplog):
+def test_heur_first_phase_gets_deep_recursion_headroom(caplog, monkeypatch):
     """Before #2492 ``linear_rounding`` raised ``RecursionError`` in the phase (its
     sub-NLP's FBBT refutation) and was skipped with a WARNING."""
     import discopt.solver as S
+
+    # The LP pump (first in the phase by default) is not the subject here and would
+    # spend this small budget before linear_rounding is reached.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     from discopt import solver_tuning as st
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.validation.feasibility import verify_point

@@ -17142,11 +17142,13 @@ def _heur_first_schedule() -> tuple[tuple[str, float], ...]:
     """The heuristics-first order: :data:`_HEUR_FIRST_SCHEDULE`, with the LP
     feasibility pump inserted at position ``DISCOPT_HEUR_FIRST_LP_PUMP`` (#2492).
 
-    ``DISCOPT_HEUR_FIRST_LP_PUMP`` is unset or ``0`` by default (the pump runs only in
-    the native kernel's seed, late and on at most 6 s); ``k >= 1`` puts it before the
-    ``k``-th entry (``1``: first), with :data:`_HEUR_FIRST_LP_PUMP_SHARE` of the phase.
-    Read at call time. See ``docs/dev/flag-retirement-audit.md``."""
-    raw = os.environ.get("DISCOPT_HEUR_FIRST_LP_PUMP", "0").strip()
+    ``DISCOPT_HEUR_FIRST_LP_PUMP`` is ``1`` by default since its section 5 panel
+    (#2492): the pump runs first, before the shared NLP start, with
+    :data:`_HEUR_FIRST_LP_PUMP_SHARE` of the phase. ``k >= 1`` puts it before the
+    ``k``-th entry; ``0`` leaves it out of the phase (it then runs only in the native
+    kernel's seed, late and on at most 6 s). Read at call time. See
+    ``docs/dev/flag-retirement-audit.md``."""
+    raw = os.environ.get("DISCOPT_HEUR_FIRST_LP_PUMP", "1").strip()
     try:
         pos = int(raw)
     except ValueError as exc:

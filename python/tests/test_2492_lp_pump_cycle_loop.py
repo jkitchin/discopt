@@ -16,7 +16,7 @@ an LP or an NLP:
   ``nvs14`` and ``tls2`` (4.6-5.0 s, no integral projection) and, scheduled first in
   the heuristics-first phase, added about 4 s to their certified solves;
 * an LP solution with no fractional integer column is not pumped (SCIP);
-* the flag defaults to OFF and selects the loop.
+* the flag defaults to ON (graduated on its section 5 panel) and selects the loop.
 """
 
 from __future__ import annotations
@@ -141,9 +141,9 @@ def test_integral_lp_solution_is_not_pumped():
     assert lpfp._has_fractional(np.array([1.0, 0.0, 3.4, 0.0]), idx, lb, ub)
 
 
-def test_flag_default_off_and_selects_the_loop(monkeypatch):
+def test_flag_default_on_and_selects_the_loop(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_PUMP_CYCLE_LOOP", raising=False)
-    assert lpfp.lp_pump_cycle_loop_enabled() is False
+    assert lpfp.lp_pump_cycle_loop_enabled() is True
     monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", "1")
     assert lpfp.lp_pump_cycle_loop_enabled() is True
     monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", "0")
@@ -197,9 +197,9 @@ def test_pump_end_to_end_point_verifies(monkeypatch, flag):
 def test_heur_first_schedule_lp_pump_position(monkeypatch):
     from discopt import solver as S
 
-    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LP_PUMP", raising=False)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     assert S._heur_first_schedule() == S._HEUR_FIRST_SCHEDULE
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "1")
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LP_PUMP", raising=False)  # default: first
     names = [n for n, _ in S._heur_first_schedule()]
     assert names[0] == "lp_feasibility_pump"
     assert names[1:] == [n for n, _ in S._HEUR_FIRST_SCHEDULE]

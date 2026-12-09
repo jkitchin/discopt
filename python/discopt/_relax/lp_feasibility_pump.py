@@ -110,8 +110,9 @@ def lp_pump_cycle_loop_enabled() -> bool:
     """``DISCOPT_LP_PUMP_CYCLE_LOOP`` (#2492), read at call time. Selects the revised
     pump: ``1`` the loop of SCIP's ``heur_feaspump.c`` (:func:`_cycle_loop`, with its
     stall limit), the relaxation built without the convex lift, and the projection
-    engine cap / drop in ``_project``; ``0`` the #2436 pump. Default OFF until its
-    section 5 panel; see ``docs/dev/flag-retirement-audit.md``.
+    engine cap / drop in ``_project``; ``0`` the #2436 pump. Default ON since its
+    section 5 panel (#2492; with ``DISCOPT_HEUR_FIRST_LP_PUMP``, numbers in
+    ``docs/dev/flag-retirement-audit.md``); ``=0`` opts out.
 
     Revised pump, standalone at 30 s on the same 32 instances with the Rust deadline
     fix: 24 points; the cycle loop alone (no stall limit, cap or cheap build) 23. The
@@ -130,11 +131,11 @@ def lp_pump_cycle_loop_enabled() -> bool:
     without it, the numbers in the audit row (the blend lost ``nuclear14a``,
     ``nuclear25a`` and ``sfacloc2_3_95``, as #2436 measured it losing before).
     """
-    return os.environ.get("DISCOPT_LP_PUMP_CYCLE_LOOP", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_LP_PUMP_CYCLE_LOOP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
