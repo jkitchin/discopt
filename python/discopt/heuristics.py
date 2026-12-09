@@ -949,10 +949,10 @@ def nonconvex_pump(
 
     Alternates a MILP projection (L1-nearest point of the McCormick relaxation with
     the integers integral, visited binary assignments cut off by no-good cuts, on
-    discopt's Rust MILP engine) with an NLP projection (L2-nearest point of the
-    model's rows to that MILP point, integers relaxed, on the NLP backend). Each
-    MILP point's integers are fixed and the continuous columns solved
-    (fix-and-solve); the pump stops at the first verified point, at an integral NLP
+    the pure-MILP engine ``DISCOPT_LP_ENGINE`` selects) with an NLP projection
+    (L2-nearest point of the model's rows to that MILP point, integers relaxed, on
+    the NLP backend). Each MILP point's integers are fixed and the continuous columns
+    solved (fix-and-solve); the pump stops at the first verified point, at an integral NLP
     point, when no binary assignment is left, or after ``max_iterations`` (default
     :data:`discopt._relax.nonconvex_pump.MAX_ITERATIONS`). ``start`` is the first
     NLP point (default the NLP relaxation's); ``seed`` drives the perturbation of

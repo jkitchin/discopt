@@ -17152,6 +17152,30 @@ def _heur_first_enabled() -> bool:
     )
 
 
+def _heur_first_pump_midpoint_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_PUMP_MIDPOINT`` (#2491), read at call time. Default ON:
+    the heuristics-first phase starts ``nonconvex_pump`` from the clipped box
+    midpoint instead of the shared NLP-relaxation point the other heuristics take;
+    ``=0`` restores the shared start.
+
+    The pump's first MILP projection targets the start's integer values. From the
+    midpoint every binary's target is 1/2, so the L1 objective is flat on the binaries
+    and the projection returns a point of the McCormick relaxation with integral
+    integers, not the rounding of the relaxation optimum, which the subnlp and
+    linear_rounding entries before it have already tried. Measured alone, 10 s, HiGHS
+    projections, on #2491's instances: from the midpoint the pump found points on tls7,
+    deb9 and four of the five ``p_ball_*_h``; from the NLP relaxation on three
+    ``p_ball_*_h`` only. In the 30 s solve the relaxation-started pump missed tls7 and
+    p_ball_10b_7p_3d_h with 8.3 and 6.6 s of the phase.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_PUMP_MIDPOINT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _heur_first_point(
     model: Model, time_limit: float, nlp_options: Optional[dict] = None
 ) -> Optional[tuple[np.ndarray, float, str]]:
@@ -17286,9 +17310,12 @@ def _heur_first_run(
         if not tuning.heuristic_runs(name):
             continue
         cap = min(left, share * after_start)
+        h_start = start
+        if name == "nonconvex_pump" and _heur_first_pump_midpoint_enabled():
+            h_start = _H._clipped_midpoint(model)
         try:
             extra = {} if backend is None else {"backend": backend}
-            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
+            r = getattr(_H, name)(model, start=h_start, time_limit=cap, deterministic=True, **extra)
         except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc

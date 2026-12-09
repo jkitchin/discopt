@@ -19567,3 +19567,99 @@ move from the native kernel to the Python tree. Traced on 4stufen:
 - with no seed, the #2431 trial slice is already spent, so the kernel declines.
 
 This is a zero-sum time effect, not a routing defect. #2490 tracks it.
+
+## 139. #2491: the nonconvex pump's projection engine, start and relaxation (2026-12-09)
+
+**Question.** #2491 lists 32 MINLPLib instances where discopt finds no point in 30 s
+and SCIP does, and asks whether the integer choice or the nonlinear completion fails.
+
+**Entry experiment (lead 3).** The integers of each instance's MINLPLib best solution
+(`minlplib.org/sol/<name>.p1.sol`, mapped through the `.col` file) were fixed and
+`heuristics.subnlp` run for 10 s from three continuous starts (base `3c3bbb7`):
+
+- 31 instances have a solution file (not gastrans582_freezing27). Every one verifies
+  on the model.
+- With the oracle integers, the sub-NLP from the box midpoint finds a point within the
+  cap on 21 integer instances: carton9, deb9, the 10 `gastrans582_*` with a file,
+  nuclear49, all 5 `p_ball_*_h`, primary, routingdelay_bigm and tls7. On these **the
+  integer choice is what fails**. `linear_rounding` finds a point on none of them; its
+  sub-NLPs end in `ERROR` (local infeasibility) or at the time limit.
+- watercontamination0202/0303 complete too, but the sub-NLP takes 22-24 s on its
+  10 s cap (106k columns).
+- From the midpoint, the oracle integers do not complete on beuster or the two
+  `crudeoil_lee*_08`; the crudeoil ones do from the oracle's continuous values, so
+  this is sub-NLP difficulty. On waters and watersbp they do not complete from any
+  start, and `linear_rounding`'s candidate there is rejected by `verify_point` on an
+  SOS1 row.
+- elec200 and parabol5_2_2/2_3 have no integer column; they are NLP solves.
+
+**Lead 1 falsified on its probe set.** The McCormick relaxation's integers do not
+complete either. On gastrans582_cool12, carton9 and primary, the relaxation's LP point
+rounded, `linear_rounding` from it, and the relaxation solved as a MILP by HiGHS all
+gave integers whose sub-NLP fails, even when started from the oracle continuous
+values. The MILP optimum differs from the oracle integers in 116 of 250, 55 of 288 and
+14 of 60 columns. gastrans582_cool12's NLP relaxation does not converge in 90 s from
+the midpoint, while its sub-NLP with the oracle integers solves in 2 s.
+
+**What finds points: the nonconvex pump, under three changes.** The pump, alone for
+10 s on each instance, found carton9, tls7 and the two `crudeoil_lee*_08` from the
+midpoint. Three things limited it:
+
+1. **The MILP projection ran on the Rust engine.** On 7 instances it ended with
+   "MILP projection: no point". With HiGHS projections, alone from the midpoint, it found
+   tls7, deb9 and four of the five `p_ball_*_h`. The projection now follows the
+   pure-MILP engine switch (`DISCOPT_NCPUMP_PROJECTION_ENGINE`, default ON). On HiGHS
+   it calls `milp_highs.solve_milp_point`, one presolved solve. It does not go through
+   `solve_milp`, whose #1634 presolve-free cross-solve exists to certify a bound the
+   pump never reads. That cross-solve segfaulted highspy on the projection of the
+   `test_1858_disjunct_rhs` seed-41 hull model (coefficients 1e-8 to 8e16), which the
+   smoke suite caught.
+2. **The heuristics-first phase started it from the NLP relaxation.** From the midpoint
+   every binary's target is 1/2, so the first projection is any integral point of the
+   relaxation. From the relaxation point it is that point's rounding, which `subnlp` and
+   `linear_rounding` have already tried. With HiGHS projections the midpoint found 6 of
+   the instances above and the relaxation point found 3. The phase now starts the pump at
+   the midpoint (`DISCOPT_HEUR_FIRST_PUMP_MIDPOINT`, default ON).
+3. **The relaxation build spent the pump's share.** The first build proves multivariate
+   curvature certificates with interval Hessians: 3.99 s alone on p_ball_30b_5p_2d_h
+   and 7.0 s inside the solve, where the pump then declined. The pump only steers with
+   the relaxation, so it now builds with `skip_convex_lift=True`
+   (`DISCOPT_NCPUMP_LEAN_RELAXATION`, default ON). The build went from 3.99 s to 0.36 s,
+   and the same points were found in the same iterations on p_ball_30b_5p_2d_h,
+   p_ball_10b_7p_3d_h and tls7.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag` with the three flags bundled, final code,
+the in-repo corpus plus the 32, 105 instances, 30 s, 2 jobs, load 2.5-3.5):
+
+- 0 instances with a problem;
+- certified 60 -> 60, none gained or lost;
+- 142 incumbent feasibility checks, all feasible;
+- points 69 -> 73, none lost. All four gains are on the 32: tls7, crudeoil_lee2_08,
+  p_ball_30b_5p_2d_h and p_ball_30b_5p_3d_h;
+- bounds 94 -> 95 (crudeoil_lee2_08);
+- one objective better (casctanks 9.2076 -> 9.1635), none worse;
+- both-certified SGM wall 1.22 -> 1.20 s, nodes identical on 56 of 60;
+- total wall 1523 -> 1523 s.
+
+The bundle graduates default ON. Bar 1 holds. Bar 2 holds: helpful on the target set
+and neutral on the corpus. Earlier, with only the first two flags and the cross-solve
+still in place, the 32 gave 0 -> 1 (tls7), at both 3 jobs and 1 job.
+
+**A deadline the MILP driver did not honour.** On gastrans582_cool12 the pump's first
+projection took 60-86 s against a 5.6 s `time_limit_s`. The time went to the #2354
+fixed-integer repair of the postsolved point (`repair_postsolved`): one cold LP of the
+whole original problem, with no deadline, run twice, ending `IterLimit` and then
+`Numerical`. The repair LP now stops at the solve's deadline, and a stopped repair is
+refused like any non-`Optimal` one. The same replay now returns in 5.8 s. This fix
+gains no point on its own: an interleaved two-tree A/B of the 32 at 30 s gave 0 -> 0
+points and no problems.
+
+**Left open.** The `gastrans582_*` class (11 instances) gets no point from any
+heuristic tried, the pump included. Its integers appear only in big-M rows, its NLP
+relaxation does not converge, and a projection over its McCormick relaxation picks
+integers that do not complete. Overruns of standalone budgets were also seen and are
+not fixed here:
+
+- `integer_local_search`: 69-72 s on a 10 s cap (watercontamination0202/0303);
+- `round_and_fix`: 14.9 s on a 10 s cap;
+- deb9's `subnlp` in the phase: 2.7 s on a 1.0 s cap.
