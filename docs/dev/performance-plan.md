@@ -19821,8 +19821,8 @@ point. Alone on the machine the default route gives 48.15 at 30 s (two runs).
   incumbents improve (`autocorr_bern25-13` reaches the optimum -8148, base -7956).
 * `pedigree_sp_top4_250`, `sp_top4_300`, `sp_top4_350tr`, `sp_top5_250`: the bound is
   ~1% weaker. The convex route's root NLP bound is stronger than the MILP's LP. The
-  primal-dual gap still shrinks on all four. Taking the larger of the two bounds is
-  sound and is the obvious next step.
+  primal-dual gap still shrinks on all four. Fixed in section 141 (tangent rows of
+  the convex row), which makes all four better than the convex route.
 * Wall: the new arm's worst case is 37.7 s (`mbtd`; base's worst is
   `maxcsp-langford-3-11` at 59.9 s). Alone, `ising2_5-300_5555` takes 34.7 s. The rest
   is the HiGHS route's own verification of a 52k-row model (`post_solve_evaluator`,
@@ -19838,3 +19838,76 @@ two runs.
 **Status.** `pedigree_ex485` and `tls7` have verified incumbents at 30 s on the default
 route. `fo9` has one when unloaded (section 139). `tls12` and `pedigree_sim2000` still
 have none.
+
+## 141. #2487: tangent rows of the convex row restore the `pedigree_sp_*` bounds (2026-12-09)
+
+**Question.** Section 140 left four `pedigree_sp_*` bounds ~1% weaker on the exact MILP
+than on the convex route. The MILP's LP gives each `b_i b_j` its own Fortet column and
+loses the row's convexity, while the convex route's bound is the continuous relaxation.
+
+**Entry experiment** (`pedigree_sp_top4_250`, 30 s, HiGHS). One tangent row of the
+coancestry quadratic, taken at the relaxation optimum and added to the MILP:
+- MILP with the row: bound -23388.60, incumbent -23143.23.
+- MILP without it: bound -23498.66, incumbent -22922.12.
+- The convex route's bound: -23443.40, which is exactly the relaxation value.
+
+**Mechanism** (`_relax/convex_tangent_rows.py`, `DISCOPT_BML_CONVEX_TANGENT_ROWS`, default
+ON, `=0` opt-out). It applies to a nonlinear `<=`/`>=` row of the original model that the
+dispatch convexity certificate covers. The row gets its tangent at the relaxation optimum,
+written over the shared original columns. Soundness:
+- the anchor is clipped into the box, and the proof-region check applies;
+- each side is widened by the convex node bound's round-off charge;
+- validity never depends on the NLP solve.
+
+At the anchor the LP "MILP rows + tangents" satisfies the relaxation's KKT conditions, so
+its root equals the relaxation value. Measured: every `pedigree_*` root LP with the rows
+equals the relaxation to 1e-7 (`ex485` -24605.49 -> -22501.57; `sp_top4_250` -24517.99 ->
+-23443.40).
+
+**Where it applies.** A scan of every model the exact MILP fires on (194 of 385:
+MINLPLib binary polynomials, `tls*`, the in-repo corpus) finds rows only on the 9
+`pedigree_*` and the 6 `tls*`.
+
+**Gates.**
+- *Not after the finite-domain tabulation.* There, the MILP's LP already beats the
+  relaxation: `tls2`-`tls12` give 1.18-10.03 against 0.59-2.31, and the rows moved
+  only `tls12`, by 1%.
+- *Only when a nonlinear inequality row exists.* Only then is the dispatch
+  classification run. Without this, it would also run on every firing unconstrained
+  polynomial (`autocorr_bern*`).
+- *The certificate is the solve's memoized, budgeted dispatch classification.*
+  `classify_oa_cut_convexity` checks its deadline between rows. It spent 24.6 s on
+  `pedigree_ex1058`'s single 50k-term row.
+
+**Panel** (flag ON vs OFF, same frozen tree, 30 s, 3 jobs). Rows are judged as in
+section 140.
+
+| panel | checks | problems | bound better / worse | primal better / worse |
+|---|---|---|---|---|
+| the 15 instances, runs 3 / 4 / 5 / 6 | 77 / 80 / 76 / 77 | 0 | 6/3, 7/3, 7/3, 7/3 | 6/0, 6/1, 6/0, 4/1 |
+| in-repo corpus (74) | 444 | 0 | 2 / 2 (1e-9 level, or rows shown to vary between runs) | 0 / 0 |
+
+`pedigree_sp_*` bounds, flag ON, all four runs. Each is better than both the flag-OFF
+MILP and the convex route:
+
+| instance | convex route | flag OFF | flag ON |
+|---|---|---|---|
+| `sp_top4_250` | -23443.40 | -23646 to -23736 | -23388 to -23405 |
+| `sp_top4_300` | -23443.40 | -23494 to -23539 | -23383 to -23393 |
+| `sp_top4_350tr` | -23301.34 | -23409 to -23479 | -23229.37 |
+| `sp_top5_250` | -23464.99 | -23680 to -23701 | -23419 to -23429 |
+
+Incumbents improve with the rows as well, e.g. `sp_top5_250` -20132.84 -> -23142.83 in
+runs 3-4.
+
+**Costs.**
+- `pedigree_ex485`, every run: the bound is 0.2-0.6% weaker (-22268.95 -> -22308 to
+  -22400). It stays weaker at 60 s (-22290 vs -22128), while its incumbent is better
+  there (-21797 vs -21737). HiGHS's own cuts get past the relaxation value on this
+  instance, and the dense tangent row slows that down. The hypothesis "the loss is the
+  relaxation's set-up time" is falsified for `ex485`.
+- `pedigree_sim400`: -2658.9 -> -2664.4 at 30 s. That one is set-up time: at 60 s the
+  rows give bound -2620.53 vs -2658.83 and incumbent -2534.61 vs -2180.01.
+- The gated `tls*` rows run identical code in both arms and still vary: `tls5`'s bound
+  ranges 2.7-4.1, and `tls7` once had no incumbent at 30 s in the OFF arm. So
+  `tls7`'s 30 s incumbent is at the time edge under 3-job load.

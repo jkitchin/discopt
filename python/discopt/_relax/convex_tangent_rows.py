@@ -1,0 +1,254 @@
+"""Tangent rows of a convex model's nonlinear rows, added to its exact MILP (#2487).
+
+Why
+===
+A convex model whose every nonlinear term is a product of binaries (MINLPLib's
+``pedigree_*``: one PSD coancestry quadratic over 400+ binaries, ``sum b = k``) is
+solved as its exact pure-MILP linearization (#187, ``binary_multilinear_reform``).
+The linearization is exact on the integers, but its LP relaxation is weaker than
+the model's own convex continuous relaxation: each product ``b_i b_j`` gets its own
+Fortet column and the convexity of the row is lost. Measured on
+``pedigree_sp_top4_250`` at 30 s: the MILP's bound is -23498.66, while the convex
+relaxation alone gives -23443.40, which is what the convex LP/NLP-BB route reported
+before the MILP took the model over.
+
+The fix
+=======
+A tangent of a convex row at **any** point of the box is a valid linear outer
+approximation of that row, so it can be added to the MILP over the original columns
+(the reform shares them). At the convex relaxation's optimum ``x̂`` the tangents
+carry the relaxation's whole bound: ``x̂`` satisfies the KKT conditions of the LP
+"linear rows + tangents at x̂", so that LP's optimum equals the relaxation's. The
+MILP's LP is then at least as strong as both relaxations, at every node, not only
+in the reported number. Measured, same instance and limit, one row added: bound
+-23388.60 and incumbent -23143.23 (without it: -23498.66 / -22922.12).
+
+Validity rests only on the convexity certificate and the arithmetic, never on the
+NLP solve: a poor ``x̂`` only gives a weaker tangent.
+
+* Only rows that :func:`classify_oa_cut_convexity` certifies safe for tangent OA
+  (convex body below its side, concave body above it) get a row. An ``==`` row is
+  skipped, as is a row that is already affine (the MILP carries it exactly).
+* ``x̂`` is clipped into the box, and a tangent anchored outside the region a
+  convexity proof covers is refused (:func:`anchor_outside_proof_region`).
+* Each side is widened by the round-off charge :mod:`convex_node_bound` uses
+  (``ROUNDOFF_OPS * eps`` of ``|g| + |J| |x̂| + |J| width``), so floating-point error
+  in ``g``, ``J`` and forming the constant cannot cut a feasible point.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+
+from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
+from discopt.modeling.core import Model
+
+logger = logging.getLogger(__name__)
+
+# Columns whose bound is at or past this are open sides (the tape's 1e20 sentinel).
+_OPEN_SIDE = 1e19
+
+
+def convex_tangent_rows_enabled() -> bool:
+    """``DISCOPT_BML_CONVEX_TANGENT_ROWS`` (#2487, default ON; ``=0`` opts out).
+
+    ON, a certified-convex model solved as its exact binary-multilinear MILP also
+    gets the tangents of its convex nonlinear rows at the continuous relaxation's
+    optimum. Panel: ``performance-plan.md`` section 141."""
+    return os.environ.get("DISCOPT_BML_CONVEX_TANGENT_ROWS", "1") != "0"
+
+
+@dataclass(frozen=True)
+class TangentRowsReport:
+    """What :func:`add_convex_tangent_rows` did. ``rows`` is how many rows it added;
+    ``reason`` says why none were added, or is empty."""
+
+    rows: int
+    reason: str = ""
+    anchor_objective: Optional[float] = None
+    wall: float = 0.0
+
+
+def _linear_expression(model: Model, coeffs: dict[int, float], const: float):
+    """``sum coeffs[j] * x_j + const`` over the model's flat columns."""
+    import discopt.modeling as dm
+
+    terms = []
+    for v in model._variables:
+        off = model._flat_var_offset(v)
+        for j in range(v.size):
+            c = coeffs.get(off + j)
+            if c is None:
+                continue
+            leaf = v if v.shape == () else v[np.unravel_index(j, v.shape)]
+            terms.append(c * leaf)
+    if not terms:
+        return None
+    return dm.sum(terms) + const
+
+
+def nonlinear_inequality_rows(model: Model) -> list[int]:
+    """Indices of ``model._constraints`` that are nonlinear ``<=``/``>=`` rows: the
+    only rows that can get a tangent. Structural and cheap, so a caller can skip the
+    convexity classification when there are none (an unconstrained binary
+    polynomial such as ``autocorr_bern*`` has none)."""
+    from discopt._relax.problem_classifier import (
+        _extract_linear_coefficients_sparse,
+        _NotLinearError,
+    )
+    from discopt.modeling.core import Constraint
+
+    n = sum(v.size for v in model._variables)
+    out = []
+    for i, c in enumerate(model._constraints):
+        if not isinstance(c, Constraint) or c.sense not in ("<=", ">="):
+            continue
+        try:
+            _extract_linear_coefficients_sparse(c.body, model, n)
+        except _NotLinearError:
+            out.append(i)
+    return out
+
+
+def add_convex_tangent_rows(
+    original: Model,
+    target: Model,
+    *,
+    nlp_solver: str,
+    max_wall_time: float,
+    constraint_mask: Optional[list[bool]] = None,
+) -> TangentRowsReport:
+    """Add to ``target`` the tangents of ``original``'s convex nonlinear rows at the
+    continuous relaxation's optimum. ``target`` must share ``original``'s variables
+    (the exact MILP reform does); it is modified in place.
+
+    ``constraint_mask`` is a per-``original._constraints`` convexity certificate the
+    caller already holds (the solver passes its dispatch classification, which
+    runs the same certificate path and records the same proof region). Without
+    one the rows are classified here by :func:`classify_oa_cut_convexity`, whose
+    deadline is checked between rows: one large row can overrun it (24.6 s on
+    ``pedigree_ex1058``'s 50k-term quadratic), which is why a solve passes its own.
+
+    The convexity walks recurse one frame per node. A solve already raises the
+    limit by the deepest body; a direct call (a test, a script) does not, and
+    ``edgecross10-070``'s chained sums then overflow it. So the work runs with the
+    same depth-sized headroom :func:`soc_rewrite.rewrite_squared_soc_rows` uses."""
+    from discopt._relax.convexity.rules import (
+        _recursion_headroom_need,
+        _run_with_deep_recursion,
+    )
+    from discopt._relax.factorable_reform import _max_expr_node_count
+
+    deepest = _max_expr_node_count(original)
+    by_depth = min(4000 + 8 * deepest, 1_000_000) if deepest > 100 else 0
+    return _run_with_deep_recursion(
+        lambda: _add_convex_tangent_rows(
+            original,
+            target,
+            nlp_solver=nlp_solver,
+            max_wall_time=max_wall_time,
+            constraint_mask=constraint_mask,
+        ),
+        depth_need=max(_recursion_headroom_need(original), by_depth),
+    )
+
+
+def _add_convex_tangent_rows(
+    original: Model,
+    target: Model,
+    *,
+    nlp_solver: str,
+    max_wall_time: float,
+    constraint_mask: Optional[list[bool]],
+) -> TangentRowsReport:
+    from discopt._relax.convexity.rules import classify_oa_cut_convexity
+    from discopt._relax.cutting_planes import anchor_outside_proof_region
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solvers.oa import _solve_nlp_relaxation
+
+    t0 = time.perf_counter()
+    if len(target._variables) < len(original._variables) or any(
+        a is not b for a, b in zip(original._variables, target._variables)
+    ):
+        return TangentRowsReport(0, "target does not share the original's columns")
+    if max_wall_time <= 0.0:
+        return TangentRowsReport(0, "no time")
+
+    deadline = t0 + max_wall_time
+    n = sum(v.size for v in original._variables)
+    rows = nonlinear_inequality_rows(original)
+    if not rows:
+        return TangentRowsReport(0, "no nonlinear inequality row")
+    if constraint_mask is None:
+        constraint_mask = classify_oa_cut_convexity(original, deadline=deadline).constraint_mask
+    if len(constraint_mask) != len(original._constraints):
+        raise ValueError(
+            f"constraint_mask has {len(constraint_mask)} entries for "
+            f"{len(original._constraints)} constraints"
+        )
+    candidates = [original._constraints[i] for i in rows if constraint_mask[i]]
+    if not candidates:
+        return TangentRowsReport(0, "no certified-convex nonlinear row")
+
+    evaluator = make_evaluator(original)
+    lb, ub = evaluator.variable_bounds
+    lo = np.asarray(lb, dtype=np.float64).ravel()
+    hi = np.asarray(ub, dtype=np.float64).ravel()
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return TangentRowsReport(0, "no time for the relaxation")
+    x_hat, obj = _solve_nlp_relaxation(evaluator, lo, hi, nlp_solver, max_wall_time=left)
+    if x_hat is None:
+        return TangentRowsReport(
+            0, "the relaxation returned no point", wall=time.perf_counter() - t0
+        )
+    x_hat = np.minimum(np.maximum(np.asarray(x_hat, dtype=np.float64).ravel(), lo), hi)
+    if x_hat.shape != (n,) or not np.all(np.isfinite(x_hat)):
+        return TangentRowsReport(0, "the relaxation point is not finite")
+    if anchor_outside_proof_region(evaluator, x_hat):
+        return TangentRowsReport(0, "the anchor lies outside the convexity proof region")
+
+    g = np.asarray(evaluator.evaluate_constraints(x_hat), dtype=np.float64).ravel()
+    J = evaluator.evaluate_sparse_jacobian(x_hat).tocsr()
+    finite = (lo > -_OPEN_SIDE) & (hi < _OPEN_SIDE)
+    width = np.where(finite, hi - lo, 0.0)
+    unit = ROUNDOFF_OPS * FLOAT_EPS
+    wanted = {id(c) for c in candidates}
+    added = 0
+    for start, stop, c in evaluator.constraint_row_map():
+        if id(c) not in wanted:
+            continue
+        for r in range(start, stop):
+            row = J.getrow(r)
+            cols, vals = row.indices, row.data
+            if not np.isfinite(g[r]) or not np.all(np.isfinite(vals)):
+                continue
+            jx = float(vals @ x_hat[cols])
+            k = float(g[r]) - jx
+            slack = unit * (
+                abs(float(g[r]))
+                + float(np.abs(vals) @ np.abs(x_hat[cols]))
+                + float(np.abs(vals) @ width[cols])
+            )
+            coeffs = {int(j): float(a) for j, a in zip(cols, vals) if a != 0.0}
+            expr = _linear_expression(target, coeffs, k)
+            if expr is None:
+                continue
+            # body <= 0: the tangent underestimates the convex body, so
+            # J x + k <= 0 holds at every feasible point; widened by the slack.
+            if c.sense == "<=":
+                target.subject_to(expr <= slack, name=f"convex_tangent_{added}")
+            else:
+                target.subject_to(expr >= -slack, name=f"convex_tangent_{added}")
+            added += 1
+    wall = time.perf_counter() - t0
+    logger.info("convex tangent rows: %d added at the relaxation optimum (%.2f s)", added, wall)
+    return TangentRowsReport(
+        added, "" if added else "no finite tangent", anchor_objective=obj, wall=wall
+    )

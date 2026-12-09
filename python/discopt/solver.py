@@ -13241,6 +13241,9 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
         )
         if pure_milp and classify_problem(reformed) == ProblemClass.MILP:
             result = reformed
+            # Whether the finite-domain tabulation built it (read by the
+            # tangent-row step below; see ``convex_tangent_rows``).
+            result._bml_from_finite_domain = source is not model  # type: ignore[attr-defined]
     model._bml_exact_milp_cache = (key, result)  # type: ignore[attr-defined]
     return result
 
@@ -21191,6 +21194,44 @@ def solve_model(
                 len(model._constraints),
                 len(_bml._constraints),
             )
+            # #2487: the MILP's LP loses the convexity of the original's nonlinear
+            # rows (each product gets its own Fortet column). Their tangents at the
+            # convex relaxation's optimum are valid rows over the shared columns and
+            # restore that relaxation's bound inside the MILP. Added once per reform
+            # object (the reform is cached on the model).
+            from discopt._relax.convex_tangent_rows import (
+                add_convex_tangent_rows,
+                convex_tangent_rows_enabled,
+                nonlinear_inequality_rows,
+            )
+
+            # Not after the finite-domain tabulation: that MILP's LP already beats the
+            # convex relaxation (tls2-tls12: 1.18-10.03 against 0.59-2.31); the rows
+            # left it unchanged on five of the six and moved tls12's by 1%
+            # (performance-plan section 141).
+            if (
+                convex_tangent_rows_enabled()
+                and not getattr(_bml, "_convex_tangent_rows_added", False)
+                and not getattr(_bml, "_bml_from_finite_domain", False)
+                and nonlinear_inequality_rows(model)
+            ):
+                # The dispatch classification (memoized, bounded by the solve's
+                # convexity budget and deadline) is the certificate. Only a model
+                # with a nonlinear inequality row pays for it here; before #2487 the
+                # convex auto-route ran it on every discrete NLP.
+                _cvx_ok, _, _cvx_mask = _classify_model_convexity(model)
+                _bml._convex_tangent_rows_added = True  # type: ignore[attr-defined]
+                if _cvx_ok and _cvx_mask is not None:
+                    _left = float(time_limit) - (time.perf_counter() - _solve_t0)
+                    _tangents = add_convex_tangent_rows(
+                        model,
+                        _bml,
+                        nlp_solver="ipopt" if nlp_solver == "ipopt" else "pounce",
+                        max_wall_time=0.2 * _left,
+                        constraint_mask=_cvx_mask,
+                    )
+                    if not _tangents.rows:
+                        logger.info("convex tangent rows: none (%s)", _tangents.reason)
             model = _bml
             model._convexity_classification_cache = None
             model._convexity_time_budget = _convexity_time_budget

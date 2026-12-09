@@ -289,3 +289,138 @@ def test_heuristic_incumbent_uses_the_default_cap(monkeypatch):
     reformed = bml.reformulate_binary_multilinear(_dense_unconstrained(8))
     assert bml.heuristic_incumbent(reformed) is not None
     assert seen == [bml._HEURISTIC_MAX_WORK]
+
+
+# ── Tangent rows of the convex rows, added to the exact MILP ──────────────
+
+from discopt._point_eval import compile_point_fn  # noqa: E402
+from discopt._relax import convex_tangent_rows as ctr  # noqa: E402
+
+
+def _coupled_like(n: int = 10, k: int = 5, budget: float = 5.5):
+    """Pick k of n under a coupling-dominated PSD quadratic, ``(a.b)^2`` plus a small
+    diagonal. Fortet's LP loses the coupling (``z_ij >= b_i + b_j - 1`` is slack at
+    ``b = 1/2``); the convex relaxation keeps it, so the tangent rows bind."""
+    rng = np.random.default_rng(3)
+    a = rng.uniform(0.5, 1.5, size=n)
+    kin = np.outer(a, a) + 0.05 * np.eye(n)
+    merit = rng.uniform(1.0, 10.0, size=n)
+    m = dm.Model("coupled")
+    b = m.binary("b", shape=(n,))
+    q = None
+    for i in range(n):
+        for j in range(n):
+            t = 0.5 * kin[i, j] * b[i] * b[j]
+            q = t if q is None else q + t
+    m.subject_to(q <= budget)
+    m.subject_to(dm.sum(b) == k)
+    m.maximize(dm.sum(merit * b))
+    return m, kin, merit
+
+
+def _tangent_milp(n: int = 10, k: int = 5, budget: float = 5.5):
+    m, kin, merit = _coupled_like(n, k, budget)
+    milp = bml.reformulate_binary_multilinear(m)
+    assert milp is not m
+    n_before = len(milp._constraints)
+    report = ctr.add_convex_tangent_rows(m, milp, nlp_solver="pounce", max_wall_time=60.0)
+    return m, milp, kin, merit, report, milp._constraints[n_before:]
+
+
+def _feasible_points(kin, n, k, budget):
+    for sel in itertools.combinations(range(n), k):
+        x = np.zeros(n)
+        x[list(sel)] = 1.0
+        if 0.5 * x @ kin @ x <= budget + 1e-9:
+            yield x
+
+
+def test_tangent_rows_cut_no_feasible_point():
+    n, k, budget = 10, 5, 5.5
+    m, milp, kin, _, report, rows = _tangent_milp(n, k, budget)
+    assert report.rows >= 1 and len(rows) == report.rows, report
+    n_flat = sum(v.size for v in milp._variables)
+    fns = [(compile_point_fn(c.body, milp), c.sense) for c in rows]
+    checked = 0
+    for x in _feasible_points(kin, n, k, budget):
+        full = np.zeros(n_flat)
+        full[:n] = x  # the original columns come first in the reform
+        for fn, sense in fns:
+            val = float(np.asarray(fn(full)).reshape(()))
+            assert (val <= 0.0) if sense == "<=" else (val >= 0.0), (x, val)
+            checked += 1
+    assert checked > 0, "no feasible point was sampled"
+
+
+def _lp_bound(model):
+    from discopt.transformations import get
+
+    relaxed = get("core.relax_integrality").create_using(model)
+    r = relaxed.solve(time_limit=60)
+    assert r.status == "optimal", r.status
+    return float(r.objective)
+
+
+def test_tangent_rows_tighten_the_lp_and_keep_the_optimum():
+    n, k, budget = 10, 5, 5.5
+    m, _, _ = _coupled_like(n, k, budget)
+    plain = bml.reformulate_binary_multilinear(m)
+    _, milp, kin, merit, report, _ = _tangent_milp(n, k, budget)
+    assert report.rows >= 1
+    best = _brute_force(kin, merit, k, budget)
+    without, with_rows = _lp_bound(plain), _lp_bound(milp)
+    # maximize: a relaxation bound is an upper bound; tighter means smaller.
+    assert with_rows >= best - 1e-7, "the rows cut off the optimum"
+    assert with_rows < without - 0.5, (
+        without,
+        with_rows,
+    )  # measured 33.758 -> 30.094 (optimum 28.284)
+    r = milp.solve(time_limit=60)
+    assert r.status == "optimal" and abs(r.objective - best) <= 1e-6
+
+
+def test_a_nonconvex_row_gets_no_tangent():
+    mm = dm.Model("indefinite")
+    b = mm.binary("b", shape=(4,))
+    mm.subject_to(b[0] * b[1] - b[2] * b[3] <= 0.5)
+    mm.maximize(dm.sum(b))
+    milp = bml.reformulate_binary_multilinear(mm)
+    report = ctr.add_convex_tangent_rows(mm, milp, nlp_solver="pounce", max_wall_time=60.0)
+    assert report.rows == 0 and report.reason == "no certified-convex nonlinear row"
+
+
+def test_the_opt_out_adds_no_tangent_rows(monkeypatch):
+    calls = []
+    real = ctr.add_convex_tangent_rows
+
+    def spy(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ctr, "add_convex_tangent_rows", spy)
+    monkeypatch.setenv("DISCOPT_BML_CONVEX_TANGENT_ROWS", "0")
+    m, _, _ = _coupled_like()
+    m.solve(time_limit=60)
+    assert calls == []
+    monkeypatch.setenv("DISCOPT_BML_CONVEX_TANGENT_ROWS", "1")
+    m2, _, _ = _coupled_like()
+    m2.solve(time_limit=60)
+    assert calls == [1]
+
+
+def test_a_finite_domain_milp_gets_no_tangent_rows(monkeypatch):
+    """The tabulation's LP already beats the convex relaxation (tls2-tls12)."""
+    calls = []
+    real = ctr.add_convex_tangent_rows
+
+    def spy(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ctr, "add_convex_tangent_rows", spy)
+    m = _trim_loss_like()
+    milp = _exact_binary_multilinear_milp(m)
+    assert milp is not None and milp._bml_from_finite_domain
+    r = m.solve(time_limit=60)
+    assert r.status == "optimal"
+    assert calls == []
