@@ -17298,6 +17298,46 @@ def _heur_first_run(
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
+    from discopt.solver_tuning import current as _current_tuning_hf
+
+    tuning = _current_tuning_hf()
+    extra = {} if backend is None else {"backend": backend}
+
+    def _try(
+        name: str, start: Optional[np.ndarray], cap: float
+    ) -> Optional[tuple[np.ndarray, float, str]]:
+        try:
+            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
+        except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
+            logger.warning(
+                "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
+            )
+            return None
+        HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
+        if r.status == "found" and r.x_flat is not None and r.objective is not None:
+            logger.info(
+                "heuristics-first (#2469): %s found obj=%.6g in %.2f s",
+                name,
+                r.objective,
+                budget - (deadline - time.perf_counter()),
+            )
+            return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name
+        return None
+
+    schedule = _heur_first_schedule()
+    # #2492: the LP pump needs no NLP start (it projects onto the McCormick LP), so
+    # when it is scheduled first it runs before the shared start, on its share of the
+    # whole phase; the start then gets its usual share of what is left.
+    start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
+    if schedule and schedule[0][0] == "lp_feasibility_pump":
+        name, share = schedule[0]
+        schedule = schedule[1:]
+        if tuning.heuristic_runs(name):
+            got = _try(name, None, min(share * budget, max(0.0, deadline - time.perf_counter())))
+            if got is not None:
+                return got
+            now = time.perf_counter()
+            start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
 
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
     # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
@@ -17311,7 +17351,7 @@ def _heur_first_run(
             model,
             _H._evaluator(model),
             _H._backend({} if backend is None else {"backend": backend}),
-            t0 + _HEUR_FIRST_START_FRAC * budget,
+            start_deadline,
         )
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
         logger.warning(
@@ -17319,11 +17359,9 @@ def _heur_first_run(
         )
     if start is None:
         start = _H._clipped_midpoint(model)
-    from discopt.solver_tuning import current as _current_tuning_hf
 
-    tuning = _current_tuning_hf()
     after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _heur_first_schedule():
+    for name, share in schedule:
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
@@ -17331,24 +17369,9 @@ def _heur_first_run(
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
             continue
-        cap = min(left, share * after_start)
-        try:
-            extra = {} if backend is None else {"backend": backend}
-            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
-        except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
-            logger.warning(
-                "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
-            )
-            continue
-        HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
-        if r.status == "found" and r.x_flat is not None and r.objective is not None:
-            logger.info(
-                "heuristics-first (#2469): %s found obj=%.6g in %.2f s",
-                name,
-                r.objective,
-                budget - (deadline - time.perf_counter()),
-            )
-            return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name
+        got = _try(name, start, min(left, share * after_start))
+        if got is not None:
+            return got
     logger.info(
         "heuristics-first (#2469): no point in %.2f s of a %.2f s phase",
         time.perf_counter() - t0,
