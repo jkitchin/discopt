@@ -16269,11 +16269,24 @@ def _trivial_early_point(model: Model) -> Optional[tuple[np.ndarray, float]]:
 #: ``DISCOPT_HEUR_FIRST`` (#2469): the heuristics-first phase's share of the time
 #: limit, its absolute cap, and its order. The order is the measured first-finder
 #: order on the 181 no-point MINLPLib instances, raw model, 8 s per heuristic:
-#: subnlp 48, nonconvex_pump 29, undercover 13, round_and_fix 2.
+#: subnlp 48, nonconvex_pump 29, undercover 13, round_and_fix 2; ``linear_rounding``
+#: found points on 26 of the 100 instances none of those reached.
 _HEUR_FIRST_FRAC = 0.3
 _HEUR_FIRST_CAP_S = 10.0
-_HEUR_FIRST_START_FRAC = 0.4
-_HEUR_FIRST_ORDER = ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
+_HEUR_FIRST_START_FRAC = 0.25
+#: ``(heuristic, share)``: each runs under at most ``share`` of the time left after
+#: the shared start (1.0: whatever is left), so a slow one cannot starve the rest. With
+#: first-come budgets the phase missed 16 no-point instances its standalone probe had
+#: found; on 6 of them (carton7, color_lab2_4x0, color_lab6b_4x20, deb9, kan_r3_h1_n9,
+#: pooling_sppa9tp) the finder was undercover, which ran after the pump had taken
+#: what was left.
+_HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
+    ("subnlp", 0.15),
+    ("linear_rounding", 0.4),
+    ("undercover", 0.25),
+    ("nonconvex_pump", 1.0),
+    ("round_and_fix", 1.0),
+)
 
 
 def _heur_first_enabled() -> bool:
@@ -16314,10 +16327,11 @@ def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndar
     t0 = time.perf_counter()
     deadline = t0 + budget
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
-    # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran
-    # 10 s and failed, which left nothing for the heuristics, though subnlp finds a
-    # point there from the clipped midpoint. Without a start the heuristics would
-    # each redo the relaxation solve, so the midpoint is passed explicitly instead.
+    # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
+    # and failed, which left nothing for the heuristics, though subnlp finds a point
+    # there from the clipped midpoint; on 8 of those 16 missed instances it failed
+    # after 8 s. Without a start each heuristic would redo the relaxation solve, so
+    # the midpoint is passed explicitly instead.
     start = None
     try:
         start, _src = _H._relaxation_start(
@@ -16332,12 +16346,21 @@ def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndar
         )
     if start is None:
         start = _H._clipped_midpoint(model)
-    for name in _HEUR_FIRST_ORDER:
+    from discopt.solver_tuning import current as _current_tuning_hf
+
+    tuning = _current_tuning_hf()
+    after_start = max(0.0, deadline - time.perf_counter())
+    for name, share in _HEUR_FIRST_SCHEDULE:
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
+        # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
+        # as they do in the tree.
+        if not tuning.heuristic_runs(name):
+            continue
+        cap = min(left, share * after_start)
         try:
-            r = getattr(_H, name)(model, start=start, time_limit=left, deterministic=True)
+            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True)
         except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc

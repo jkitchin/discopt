@@ -57,6 +57,7 @@ __all__ = [
     "feasibility_pump",
     "fractional_diving",
     "integer_local_search",
+    "linear_rounding",
     "local_branching",
     "nonconvex_pump",
     "objective_diving",
@@ -992,6 +993,52 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+def linear_rounding(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Round ``start`` onto the model's linear rows with a MILP, then sub-NLP (#2469).
+
+    The integer point of every linear row of the model nearest ``start`` in L1 over
+    the integer columns (a node-capped MILP on discopt's Rust engine, at most 40% of
+    ``time_limit``), its integers fixed in :func:`subnlp`, started from the
+    continuous values of ``start`` and then from the MILP's. Unlike rounding ``start``
+    column by column it keeps assignment and cardinality rows satisfied. Wraps
+    :func:`discopt._relax.primal_heuristics.linear_rounding`. Declines on a model
+    with no integer column. ``incumbent`` and ``seed`` are unused.
+
+    ``stats``: ``milp_wall``, ``start`` (which start produced the point), the
+    sub-NLP outcome per start and ``stop``.
+    """
+    run = _Run(model, "linear_rounding", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if run.options:
+        run.close()
+        raise TypeError(f"linear_rounding: unknown options {sorted(run.options)}")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer column to round")
+    if run.deadline is not None and run.remaining() <= 0.0:
+        return run.finish(None)
+    st: dict = {}
+    out = ph.linear_rounding(
+        model,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        stats=st,
+    )
+    run.stats.update(st)
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
+
+
 _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "subnlp": subnlp,
     "fractional_diving": fractional_diving,
@@ -1006,6 +1053,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
+    "linear_rounding": linear_rounding,
 }
 
 

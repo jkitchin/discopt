@@ -5653,3 +5653,157 @@ def one_hot_swap_search(
     if not np.isfinite(obj_cand) or obj_cand >= inc_obj - 1e-9:
         return None
     return cand
+
+
+def _linear_rounding_milp(model: Model, ref: np.ndarray, int_mask: np.ndarray, deadline):
+    """The integer-feasible point of the model's linear rows nearest ``ref`` in the
+    integer columns (L1), from a node- and time-capped MILP, or ``None``.
+
+    Columns ``[x (n), d (one per integer)]``; ``min sum d`` with ``d_t >= |x_j - ref_j|``.
+    Every linear row of the model is kept (``_collect_linear_rows``: vector bodies
+    fanned out, nonlinear rows dropped), so the point satisfies them all; the
+    nonlinear rows are left to the sub-NLP that follows.
+    """
+    import scipy.sparse as sp
+
+    from discopt.solvers._root_presolve import _collect_linear_rows
+    from discopt.solvers.milp_simplex import solve_milp
+
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in _get_variable_bounds(model))
+    n = lb.size
+    ints = np.flatnonzero(int_mask[:n])
+    k = ints.size
+    r = np.clip(np.asarray(ref, dtype=np.float64)[:n], lb, ub)
+    ur: list[int] = []
+    uc: list[int] = []
+    uv: list[float] = []
+    ub_rhs: list[float] = []
+    er: list[int] = []
+    ec: list[int] = []
+    ev_: list[float] = []
+    eq_rhs: list[float] = []
+    for row in _collect_linear_rows(model, n):
+        cols = list(row.terms.keys())
+        vals = [float(v) for v in row.terms.values()]
+        rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
+        if row.sense == "==":
+            er += [len(eq_rhs)] * len(cols)
+            ec += cols
+            ev_ += vals
+            eq_rhs.append(rhs)
+        elif row.sense == "<=":
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += vals
+            ub_rhs.append(rhs)
+        else:  # ">="
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += [-v for v in vals]
+            ub_rhs.append(-rhs)
+    for t, j in enumerate(ints):
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [1.0, -1.0]
+        ub_rhs.append(float(r[j]))
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [-1.0, -1.0]
+        ub_rhs.append(-float(r[j]))
+    big = 1e19
+    bounds = [
+        (None if lb[j] <= -big else float(lb[j]), None if ub[j] >= big else float(ub[j]))
+        for j in range(n)
+    ] + [(0.0, None)] * k
+    A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), n + k))
+    A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), n + k)) if eq_rhs else None
+    left = None if deadline is None else max(1e-3, float(deadline) - _now())
+    res = solve_milp(
+        np.concatenate([np.zeros(n), np.ones(k)]),
+        A_ub,
+        np.asarray(ub_rhs, dtype=np.float64),
+        A_eq,
+        np.asarray(eq_rhs, dtype=np.float64) if eq_rhs else None,
+        bounds=bounds,
+        integrality=np.concatenate([int_mask[:n].astype(np.int64), np.zeros(k, np.int64)]),
+        time_limit=left,
+        max_nodes=LINEAR_ROUNDING_MAX_NODES,
+    )
+    if res.x is None:
+        return None
+    x = np.asarray(res.x, dtype=np.float64)[:n].copy()
+    x[ints] = np.round(x[ints])
+    return x
+
+
+#: Node cap of :func:`linear_rounding`'s MILP (#2469). The rounding wants a feasible
+#: point of the linear rows, not their optimum; 2000 nodes was enough on 88 of the 99
+#: no-point MINLPLib instances whose MILP returned in the entry experiment.
+LINEAR_ROUNDING_MAX_NODES = 2000
+
+
+@attributed("linear_rounding")
+def linear_rounding(
+    model: Model,
+    x_ref: np.ndarray,
+    *,
+    backend: Optional[Callable] = None,
+    evaluator=None,
+    deadline: Optional[float] = None,
+    stats: Optional[dict] = None,
+) -> Optional[tuple[np.ndarray, float]]:
+    """Round ``x_ref`` onto the model's linear rows with a MILP, then sub-NLP (#2469).
+
+    Rounding a fractional point integer by integer breaks the integer rows
+    (assignments, cardinalities): :func:`subnlp` from the NLP relaxation was refuted
+    by those rows before any NLP on most of the no-point MINLPLib instances, where
+    SCIP's sub-NLP started from a simplex vertex. This takes the integer point of the
+    linear rows nearest ``x_ref`` (:func:`_linear_rounding_milp`, at most 40% of the
+    time left), then runs :func:`subnlp` with those integers fixed, first from the
+    continuous values of ``x_ref`` and then from the MILP's. Returns ``(x, obj)`` from
+    :func:`subnlp` (its own verification), or ``None``.
+    """
+    st = stats if stats is not None else {}
+    int_mask = np.asarray(_get_integer_mask(model), dtype=bool)
+    if not int_mask.any():
+        st["declined"] = "no integer column"
+        return None
+    if evaluator is None:
+        evaluator = cached_evaluator(model)
+    if backend is None:
+        from discopt.solvers.nlp_backend import get_nlp_solver
+
+        backend = get_nlp_solver("auto")
+    t0 = _now()
+    left = None if deadline is None else float(deadline) - t0
+    milp_deadline = None if left is None else t0 + 0.4 * max(left, 0.0)
+    xm = _linear_rounding_milp(model, x_ref, int_mask, milp_deadline)
+    st["milp_wall"] = _now() - t0
+    if xm is None:
+        st["stop"] = "the linear rows' MILP returned no point"
+        return None
+    ref = np.asarray(x_ref, dtype=np.float64)[: xm.size]
+    starts = (("ref_continuous", np.where(int_mask[: xm.size], xm, ref)), ("milp", xm))
+    for k, (label, s0) in enumerate(starts):
+        budget = None
+        if deadline is not None:
+            budget = (float(deadline) - _now()) / (len(starts) - k)
+            if budget <= 0.0:
+                st["stop"] = "time limit"
+                return None
+        out: dict = {}
+        cand = subnlp(
+            model,
+            s0,
+            backend=backend,
+            evaluator=evaluator,
+            time_budget=budget,
+            bound_refutation=budget is not None,
+            outcome=out,
+        )
+        st[f"subnlp_{label}"] = str(out.get("refuted") or out.get("nlp_status") or "")
+        if cand is not None:
+            st["start"] = label
+            return cand
+    st["stop"] = "no sub-NLP point"
+    return None

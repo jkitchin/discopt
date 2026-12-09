@@ -135,7 +135,7 @@ def test_heur_first_point_is_verified():
     x, obj, name = out
     vr = verify_point(m, x, with_objective=True)
     assert vr.ok and vr.objective == pytest.approx(obj)
-    assert name in ("subnlp", "nonconvex_pump", "undercover", "round_and_fix")
+    assert name in ("subnlp", "linear_rounding", "nonconvex_pump", "undercover", "round_and_fix")
 
 
 def test_default_on_and_opt_out(monkeypatch):
@@ -235,3 +235,60 @@ def test_skip_convex_check_runs_no_phase(monkeypatch):
     before = sum(S.HEUR_FIRST_STATS.values())
     _small_minlp().solve(time_limit=30, skip_convex_check=True)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
+
+
+def test_phase_respects_heuristic_switches(monkeypatch):
+    """``heuristics={...}`` holds in the phase as in the tree: switched-off heuristics
+    do not run, and ``linear_rounding`` runs only when switched on."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    S.HEUR_FIRST_STATS.clear()
+    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False})
+    assert not any(k.startswith("subnlp:") for k in S.HEUR_FIRST_STATS)
+    assert not any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS)
+    S.HEUR_FIRST_STATS.clear()
+    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False, "linear_rounding": True})
+    assert any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS)
+
+
+def _assignment_minlp():
+    """Rounding the NLP relaxation column by column breaks the assignment rows; the
+    linear-row MILP keeps them."""
+    m = dm.Model("assign")
+    n = 6
+    y = m.binary("y", shape=(n, n))
+    x = m.continuous("x", shape=(n,), lb=0.0, ub=3.0)
+    for i in range(n):
+        m.subject_to(dm.sum(y[i, j] for j in range(n)) == 1)
+        m.subject_to(dm.sum(y[j, i] for j in range(n)) == 1)
+    for i in range(n):
+        m.subject_to(x[i] * x[(i + 1) % n] >= 0.5 * dm.sum(y[i, j] * j for j in range(n)) / n)
+    m.minimize(
+        dm.sum(x[i] ** 2 for i in range(n))
+        + dm.sum((i + j) % 3 * y[i, j] for i in range(n) for j in range(n))
+    )
+    return m
+
+
+def test_linear_rounding_keeps_assignment_rows():
+    from discopt.validation.feasibility import verify_point
+
+    m = _assignment_minlp()
+    half = np.full(H._n_vars(m), 0.5)
+    # The failure it fixes: rounding 0.5 column by column breaks the rows.
+    assert H.subnlp(m, start=half, time_limit=30).status != "found"
+    r = H.linear_rounding(m, start=half, time_limit=30)
+    assert r.status == "found", r.reason
+    assert verify_point(m, r.x_flat).ok
+    assert r.stats["start"] in ("ref_continuous", "milp")
+    y = r.x_flat[:36].reshape(6, 6)
+    assert np.allclose(y.sum(axis=0), 1) and np.allclose(y.sum(axis=1), 1)
+
+
+def test_linear_rounding_declines_without_integers():
+    m = dm.Model("c")
+    x = m.continuous("x", lb=0.0, ub=1.0)
+    m.minimize(x**2)
+    r = H.linear_rounding(m, time_limit=5)
+    assert r.status == "declined"
