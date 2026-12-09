@@ -9160,6 +9160,14 @@ def solve_lp_nlp_bb(
         )
         master_primal_stats["first_tree_nodes"] = int(first_master.node_count or 0)
         lazy_kwargs["terminate_callback"] = route_terminate
+        # #2487: as after #2470's HiGHS phase, a veto folds its rows into this tree
+        # instead of restarting it. A #2223 restart exists because the first tree is
+        # built before any OA row is; this one starts after the phase's separator
+        # calls, and each restart re-roots it. Measured at 60 s with the HiGHS phase
+        # off: ``o8_ar4_1`` restarted twice after the phase and ended at bound 113.4
+        # (128.4 with restarts off; 130-131 when the phase found a worse point and the
+        # tree restarted once). Section 138 of ``performance-plan.md``.
+        lazy_kwargs["restart_allowed"] = lambda: False
         lazy_kwargs["time_limit"] = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
         if incumbent is not None:
             lazy_kwargs["mip_start"] = _extend_master_mip_start(

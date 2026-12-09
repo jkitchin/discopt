@@ -302,6 +302,33 @@ def test_trigger_interrupts_runs_the_phase_and_restarts(monkeypatch):
 
 
 @pytest.mark.smoke
+def test_tree_after_the_phase_folds_vetoes_instead_of_restarting(monkeypatch):
+    # #2487: as after #2470's HiGHS phase, the tree started after this phase keeps
+    # its frontier on a veto (``restart_allowed`` -> False) rather than re-rooting.
+    # Measured at 60 s: ``o8_ar4_1`` restarted twice after the phase and ended at
+    # bound 113.4; folding instead, 127.6-128.2 (base, one restart: 130.6-131.3).
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
+    import discopt.solvers.milp_simplex as ms
+    import discopt.solvers.oa as oa
+
+    real = ms.solve_milp_with_lazy_cuts
+    allowed: list[object] = []
+
+    def spy(**kwargs):
+        hook = kwargs.get("restart_allowed")
+        allowed.append(None if hook is None else bool(hook()))
+        return real(**kwargs)
+
+    monkeypatch.setattr(ms, "solve_milp_with_lazy_cuts", spy)
+    monkeypatch.setattr(oa, "_MASTER_PRIMAL_TRIGGER_NODES", 0)
+    on = _route(_convex_layout_like(), monkeypatch, "1")
+    assert _primal_stats(on)["triggered"] is True
+    # First tree: restarts as before (no hook); the tree after the phase: none.
+    assert allowed == [None, False]
+    assert on.status == "optimal"
+
+
+@pytest.mark.smoke
 def test_late_trigger_does_not_fire(monkeypatch):
     # A tree that reaches the node threshold only after the trigger window (here the
     # window is empty) is left alone: interrupting it would leave the restarted tree

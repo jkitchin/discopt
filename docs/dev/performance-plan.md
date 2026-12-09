@@ -19483,3 +19483,46 @@ and the in-house path now finds the family's points at 60 s; the default route k
 its HiGHS-phase incumbent at 30 s. `tls7`, `pedigree_ex485`: explained as point
 evaluations whose master proposes infeasible integer points, with every existing
 NLP-side heuristic measured failing; no incumbent at 30 s.
+
+### 138.3 The bound losses: the tree after the phase stops restarting
+
+The 60 s bound losses in section 138.1 have two sources. #2223's restart loop already keeps
+the best bound across trees (`running_bound`), so a restart never lowers the reported
+bound; but each restart re-roots the tree and throws its search away. In the new arm
+`o8_ar4_1` restarted twice *after* the phase, against once in base, and ended at 114.0
+(131.3 in base); with `DISCOPT_MILP_LAZY_RESTARTS=0` the same arm reached 128.4. A #2223
+restart exists because the first tree is built before any OA row is. The tree after
+the phase starts after the phase's separator calls have folded rows in, which is the
+situation #2470 already handles for its HiGHS phase by folding a veto into the running
+tree. The route now does the same after the master-point phase (`restart_allowed`
+returns false for that tree; the first tree keeps its restarts).
+
+The remaining losses are not restarts: `fo9_ar4_1` restarts 0 times in both arms and its
+tree simply works differently once it holds an incumbent (fewer nodes in the same time).
+
+Panels (HiGHS phase off, set-up as in section 138.1):
+
+| panel | checks | problems | incumbents base -> new | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|
+| the 9 rows, 60 s, run 3 | 47 | 0 | 3 -> 7 | 6 / 1 | 3 / 4 |
+| same, run 4 | 47 | 0 | 3 -> 7 | 6 / 1 | 3 / 4 |
+| layout family + #2487 rows (41), 30 s | 237 | 0 | 32 -> 32 | 4 / 2 | 12 / 7 |
+| in-repo corpus (74), 30 s | 442 | 1 | 68 -> 68 | 0 / 1 | 2 / 2 |
+
+At 60 s, bounds against base (runs 3 / 4): `o8_ar4_1` 127.6 / 128.2 vs 130.6 / 131.3
+(was 114.0 / 115.0), `fo7_ar2_1` 20.15 vs 18.37, `fo8` 15.50 / 15.55 vs 14.25 / 14.28,
+`fo9_ar2_1` 22.98 vs 21.92; still lower: `fo9_ar5_1` 15.17 / 15.76 vs 16.51,
+`fo9_ar4_1` 16.25 vs 16.50 / 16.58, `fo9` 14.23 vs 14.27.
+
+**Retraction.** Section 138.1's "at 60 s `fo9` gains 46.50" did not reproduce in runs 3
+and 4: `fo9`'s phase reached the separator 3-4 times before its deadline (5 in runs 1
+and 2) and none of those points' fixed NLPs was feasible. The restart change sits after
+the phase and cannot reach it; this container was restarted between the two pairs of
+runs. `fo9`'s 60 s incumbent is at the phase-deadline edge and depends on host speed.
+`fo9_ar2_1` (71.02) gained one instead.
+
+The corpus problem is `tspn10` (`cert lost`: base certified in 24.6 s, new hit 30 s).
+The master-point phase triggers on no corpus instance in either arm, and the change
+only affects the tree after it, so it cannot reach `tspn10`. Re-run alone: base
+`time_limit` at 30 s, new certified in 21.1 s -- a timing edge near the limit (it
+certified in 18.4 s in both arms in section 138.1's run).
