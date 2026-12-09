@@ -10,7 +10,7 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
-## [0.15.0] - unreleased (in progress, #2497)
+## [0.15.0] - 2026-12-09
 
 ### Added
 
@@ -262,6 +262,15 @@ The release procedure that produces these entries is documented in
   default, none lost.
 
 ### Changed
+
+- **Third-party attribution completed, and the license files ship as license files
+  (#2478).** The HiGHS-derived parts of the in-house simplex (`dual.rs`, `primal.rs`,
+  `hfactor_lu.rs`) and the SCIP-derived dual-proof analysis (`bnb/dual_proof.rs`) now carry
+  provenance headers and `THIRD_PARTY_NOTICES.md` entries; `test_third_party_notices.py`
+  keeps that complete. The wheel no longer installs `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+  the Cargo files and the Rust sources loose into `site-packages/`: those entries are
+  sdist-only, and the license files are `[project] license-files` in `.dist-info/licenses/`.
+  No code was ported from a copyleft source.
 
 - **A solve that runs out of time with no point now reports a verified trivial one
   (#2469).** `Model.solve` checks the zero, lower-bound and upper-bound points
@@ -609,6 +618,15 @@ The release procedure that produces these entries is documented in
   set `DISCOPT_MILP_PREINC_SCORE=0` get the same behaviour as before; `=1` is ignored.
 
 ### Fixed
+
+- **False optimum from the Rust MILP presolve on a near-zero singleton row (#2498, #2499).**
+  Dual-fix probing can cancel a row down to a coefficient at rounding level, such as
+  `3.6e-9 * y <= 0`. The singleton-row rule divided by that coefficient and fixed `y`,
+  cutting off the optimum: a GBD master returned -87.51 as optimal where the optimum is
+  -125.27, so GBD certified a wrong answer. The rule now does what HiGHS's
+  `computeSingletonRowBounds` does and drops a row that is met within the feasibility
+  tolerance at every point of the box, instead of deriving a bound from it. Regression
+  test `test_2498_singleton_row_tolerance.py`, with an enumeration oracle.
 
 - **`RecursionError` in the square-difference bound rule on a deep sum (#2471).**
   `SquareDifferenceLowerBoundRule._collect_square_sum` walked a `+` chain one Python frame
