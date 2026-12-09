@@ -426,3 +426,23 @@ def test_a_raising_heuristic_leaks_no_tuning_scope(monkeypatch):
     assert st._current.get() is before
     S._heur_first_point(m, 3.0)
     assert st._current.get() is before
+
+
+def test_phase_nlps_take_the_callers_numerical_options_but_not_output(monkeypatch):
+    """Every NLP of a ``Model.solve`` takes the caller's options (the kernel route's
+    contract, #2421); the phase's are internal sub-solves, so a caller's
+    ``print_level`` does not print their tables ahead of the solve's own."""
+    import discopt.solver as S
+    from discopt.solvers import nlp_backend
+
+    seen: list = []
+
+    def fake_inner(evaluator, x0, *a, options=None, **k):
+        seen.append(dict(options or {}))
+
+    monkeypatch.setattr(nlp_backend, "get_nlp_solver", lambda name: fake_inner)
+    assert S._heur_first_backend({"print_level": 5, "output_file": "x"}) is None
+    be = S._heur_first_backend({"tol": 1e-9, "print_level": 5, "max_wall_time": 0.5})
+    assert be is not None
+    be(None, None, options={"print_level": 0, "max_wall_time": 2.0, "max_iter": 30})
+    assert seen == [{"print_level": 0, "max_wall_time": 0.5, "max_iter": 30, "tol": 1e-9}]

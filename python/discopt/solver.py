@@ -17194,7 +17194,18 @@ def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
     """The NLP backend for the phase's heuristics: the default one with the caller's
     ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
     only shortened (:func:`_kernel_nlp_options`, the kernel route's contract: every
-    NLP solve of a ``Model.solve`` takes the caller's options). ``None`` without any."""
+    NLP solve of a ``Model.solve`` takes the caller's options). ``None`` without any.
+
+    Output options (``print_level``, ``output_file``, ``print_*``, ``file_print_level``)
+    are not passed: the phase's NLPs are internal sub-solves, kept out of an attached
+    debugger for the same reason, and a caller's ``print_level`` would print their
+    iteration tables ahead of the solve's own."""
+    if nlp_options:
+        nlp_options = {
+            k: v
+            for k, v in nlp_options.items()
+            if not (k.startswith("print") or k in ("output_file", "file_print_level"))
+        }
     if not nlp_options:
         return None
     from discopt.solvers.nlp_backend import get_nlp_solver
