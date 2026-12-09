@@ -2073,20 +2073,29 @@ class _Builder:
         return lb, ub
 
     # -- the recursive representation walk (bottom-up) ---------------------- #
+    def poll_abort(self, what: str) -> None:
+        """Raise :class:`RelaxationBuildAborted` once ``abort_deadline`` has passed,
+        reading the clock every ``_ABORT_POLL_STRIDE`` calls. Polled by ``rep`` and by
+        the RLT passes, which add rows outside it (#2492: on
+        nd_netgen-3000-1-1-b-b-ns_7 the linear-equality RLT pass ran 16 s past a
+        4.5 s abort deadline, which the one check before the passes could not see)."""
+        if self._abort_deadline is None:
+            return
+        self._abort_polls += 1
+        if (
+            self._abort_polls % _ABORT_POLL_STRIDE == 0
+            and time.perf_counter() >= self._abort_deadline
+        ):
+            raise RelaxationBuildAborted(
+                f"relaxation build passed its abort deadline after "
+                f"{self._abort_polls} polls ({what})"
+            )
+
     def rep(self, node: CNode) -> LinForm:
         cached = self._rep.get(id(node))
         if cached is not None:
             return cached
-        if self._abort_deadline is not None:
-            self._abort_polls += 1
-            if (
-                self._abort_polls % _ABORT_POLL_STRIDE == 0
-                and time.perf_counter() >= self._abort_deadline
-            ):
-                raise RelaxationBuildAborted(
-                    f"relaxation build passed its abort deadline after "
-                    f"{self._abort_polls} node relaxations"
-                )
+        self.poll_abort("node relaxations")
         out = None if self.skip_convex_lift else self._try_convex_lift(node)
         # #2421: under ``skip_convex_lift`` the producer still asks which nodes the
         # cold build WOULD lift (an exact OA lift the native kernel does not have).
@@ -5030,6 +5039,7 @@ def _emit_quadratic_rlt(
         if not (support & nonconvex):
             continue
         for mm in sorted(support):
+            ctx.poll_abort("quadratic RLT")
             if not _finite_box(mm):
                 continue
             required: set[tuple[int, ...]] = set()
@@ -5058,6 +5068,7 @@ def _emit_quadratic_rlt(
         return i if 0 <= i < n_orig else None
 
     for quad, lin, const, mm, lm, um, sense, prod_map in specs:
+        ctx.poll_abort("quadratic RLT")
 
         def _prod_col(key: tuple[int, ...], _pm: dict = prod_map) -> Optional[int]:
             return _pm.get(tuple(sorted(key)))
@@ -5189,6 +5200,7 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
 
     for terms, const in rows:
         for j in sorted(multipliers):
+            ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True
             for i, coef in terms.items():
@@ -5304,6 +5316,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
         if not candidates:
             continue
         for j in sorted(candidates):
+            ctx.poll_abort("linear-inequality RLT")
             lo, hi = float(ctx.col_lb[j]), float(ctx.col_ub[j])
             # s(x) * x_j as {col: coef}: g x_j + sum_i a_i X_ij.
             sx: dict[int, float] = {j: g}
