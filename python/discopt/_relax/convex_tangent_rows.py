@@ -214,6 +214,61 @@ def _curvature_screen(model: Model, rows: list[int]) -> list[int]:
     return [i for i in rows if i in survivors]
 
 
+# A row whose quadratic part touches more columns than this is left to the dispatch
+# classification: the exact test materialises the support's dense Hessian.
+_EXACT_QUADRATIC_MAX_SUPPORT = 3000
+
+
+def exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
+    """The rows of ``rows`` proved tangent-safe by their exact, constant Hessian.
+
+    A row whose body is exactly quadratic (``_extract_quadratic_terms`` succeeds;
+    its coefficients are exact ``fsum`` sums, #1397) has a constant Hessian ``H``, so
+    ``H`` (of ``g`` for ``<=``, of ``-g`` for ``>=``) positive semidefinite proves the
+    side convex everywhere: no box, no proof region. ``eigvalsh`` is backward
+    stable, so its smallest eigenvalue is within ``c m eps ||H||`` of the true one
+    (Weyl); a row counts as proved only when the computed value clears
+    ``64 m eps ||H||_F``, which bounds that error. Anything else (not quadratic, a
+    support over ``_EXACT_QUADRATIC_MAX_SUPPORT``, a singular or indefinite ``H``)
+    is not proved here and is left to the dispatch classification.
+
+    Measured (section 141): the ``pedigree_*`` coancestry rows are positive definite
+    (smallest eigenvalue 0.02-0.06, margin ~1e-10) and prove in 0.06-0.25 s, where
+    the dispatch classification takes 1.5-6 s and, at 30 s, hits its 6 s budget on
+    ``pedigree_ex1058``, ``sim400`` and ``sp_top5_*`` (and on ``sp_top4_250`` under
+    load), leaving them without a tangent."""
+    return _with_depth_headroom(model, lambda: _exact_quadratic_convex_rows(model, rows))
+
+
+def _exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
+    from discopt._relax.problem_classifier import _extract_quadratic_terms, _NotQuadraticError
+
+    n = sum(v.size for v in model._variables)
+    proved = []
+    for i in rows:
+        c = model._constraints[i]
+        try:
+            terms, _, _ = _extract_quadratic_terms(c.body, model, n)
+        except _NotQuadraticError:
+            continue  # not quadratic: the classification decides
+        support = sorted({j for key in terms for j in key})
+        if not support or len(support) > _EXACT_QUADRATIC_MAX_SUPPORT:
+            continue
+        pos = {j: a for a, j in enumerate(support)}
+        H = np.zeros((len(support), len(support)), dtype=np.float64)
+        for (a, b), v in terms.items():
+            H[pos[a], pos[b]] += v
+        if not np.all(np.isfinite(H)):
+            continue
+        H = 0.5 * (H + H.T)
+        if c.sense == ">=":
+            H = -H
+        margin = 64.0 * len(support) * FLOAT_EPS * float(np.linalg.norm(H))
+        if float(np.linalg.eigvalsh(H)[0]) > margin:
+            proved.append(i)
+    return proved
+
+
 def add_convex_tangent_rows(
     original: Model,
     target: Model,

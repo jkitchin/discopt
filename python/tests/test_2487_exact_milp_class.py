@@ -470,6 +470,34 @@ def test_a_refuted_model_skips_the_convexity_classification(monkeypatch):
     r = mm.solve(time_limit=60)
     assert r.status == "optimal"
     assert calls == [], calls
+    # An exactly quadratic PSD row is proved by its Hessian: still no classification,
+    # and the row is added.
+    added = []
+    real_add = ctr.add_convex_tangent_rows
+
+    def add_spy(*a, **kw):
+        rep = real_add(*a, **kw)
+        added.append(rep.rows)
+        return rep
+
+    monkeypatch.setattr(ctr, "add_convex_tangent_rows", add_spy)
     m, _, _ = _coupled_like()
     m.solve(time_limit=60)
-    assert calls, "a surviving row must reach the classification"
+    assert calls == [] and added == [1], (calls, added)
+
+
+def test_the_exact_quadratic_proof():
+    """A PSD quadratic below its side and a concave one above it are proved; an
+    indefinite, a singular, a wrong-side and a non-quadratic row are not."""
+    mm = dm.Model("exact")
+    x = mm.continuous("x", shape=(3,), lb=-2.0, ub=3.0)
+    mm.subject_to(x[0] ** 2 + x[0] * x[1] + x[1] ** 2 + x[2] <= 4.0)  # 0: PD, proved
+    mm.subject_to(-(x[0] ** 2) - x[1] ** 2 - x[2] ** 2 >= -5.0)  # 1: concave >=, proved
+    mm.subject_to(x[0] ** 2 - x[1] ** 2 <= 1.0)  # 2: indefinite
+    mm.subject_to((x[0] + x[1]) ** 2 <= 1.0)  # 3: PSD but singular: not proved here
+    mm.subject_to(x[0] ** 2 + x[1] ** 2 >= 0.25)  # 4: convex on the wrong side
+    mm.subject_to(x[0] ** 4 + x[1] ** 2 <= 2.0)  # 5: not quadratic
+    mm.minimize(dm.sum(x))
+    rows = ctr.nonlinear_inequality_rows(mm)
+    assert rows == [0, 1, 2, 3, 4, 5]
+    assert ctr.exact_quadratic_convex_rows(mm, rows) == [0, 1]
