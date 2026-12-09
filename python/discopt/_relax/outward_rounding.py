@@ -233,20 +233,37 @@ def envelope_product_slack(
     """
     if not (box_finite(a_lo) and box_finite(a_hi) and box_finite(b_lo) and box_finite(b_hi)):
         return outward_slack(0.0)  # unbounded form enclosure: absolute floor only
-    ca, cb = bounded_mag(coef_a), bounded_mag(coef_b)
-    amag = max(bounded_mag(a_lo), bounded_mag(a_hi))
-    bmag = max(bounded_mag(b_lo), bounded_mag(b_hi))
+    # #2469: ``bounded_mag`` inlined (13 calls per row, 4 rows per product: 5.7M
+    # calls on hadamard_8's kernel build). Same floats in the same order.
+    _isf = math.isfinite
+    coef_a = float(coef_a)
+    coef_b = float(coef_b)
+    a_lo = float(a_lo)
+    a_hi = float(a_hi)
+    b_lo = float(b_lo)
+    b_hi = float(b_hi)
+    a_const = float(a_const)
+    b_const = float(b_const)
+    rhs = float(rhs)
+    ca = abs(coef_a) if _isf(coef_a) else 0.0
+    cb = abs(coef_b) if _isf(coef_b) else 0.0
+    amag = max(abs(a_lo) if _isf(a_lo) else 0.0, abs(a_hi) if _isf(a_hi) else 0.0)
+    bmag = max(abs(b_lo) if _isf(b_lo) else 0.0, abs(b_hi) if _isf(b_hi) else 0.0)
+    p1 = a_lo * b_lo
+    p2 = a_lo * b_hi
+    p3 = a_hi * b_lo
+    p4 = a_hi * b_hi
     wmag = max(
-        bounded_mag(a_lo * b_lo),
-        bounded_mag(a_lo * b_hi),
-        bounded_mag(a_hi * b_lo),
-        bounded_mag(a_hi * b_hi),
+        abs(p1) if _isf(p1) else 0.0,
+        abs(p2) if _isf(p2) else 0.0,
+        abs(p3) if _isf(p3) else 0.0,
+        abs(p4) if _isf(p4) else 0.0,
     )
     return outward_slack(
         ca * amag
-        + ca * bounded_mag(a_const)
+        + ca * (abs(a_const) if _isf(a_const) else 0.0)
         + cb * bmag
-        + cb * bounded_mag(b_const)
+        + cb * (abs(b_const) if _isf(b_const) else 0.0)
         + wmag
-        + bounded_mag(rhs)
+        + (abs(rhs) if _isf(rhs) else 0.0)
     )

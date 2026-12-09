@@ -266,7 +266,14 @@ def _full_box_build(monkeypatch, fresh_bytes: bool = False):
             "_shared_box_bytes",
             lambda self: (self._flat_lb.tobytes(), self._flat_ub.tobytes()),
         )
-    m = _bilinear(chained=False)
+    # Products with an affine operand: a product of two plain variables takes its
+    # bounds directly from the box since #2469 and never reaches the cache this
+    # probes (the plain ``_bilinear`` model left it empty).
+    m = dm.Model("bil_affine")
+    x = m.continuous("x", shape=(3, 3), lb=-1, ub=2)
+    for i in range(3):
+        m.subject_to(dm.sum([x[i, j] for j in range(3)]) == 1)
+    m.minimize(dm.sum([(x[i, j] + 1.0) * x[j, i] for i in range(3) for j in range(3) if i != j]))
     U.clear_analysis_cache(m)
     built = U.build_uniform_relaxation(m, (np.full(9, -1.0), np.full(9, 2.0)))
     return U, m, built

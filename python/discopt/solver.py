@@ -4720,7 +4720,21 @@ def _try_native_kernel_clamped(
     # margin so a floor equal to it up to rounding is refused before the kernel
     # runs (water4: slab floor 195.7521225427935 vs root floor 195.75212254273495).
     # The screen only decides whether to try; acceptance below is exact.
-    root = relaxation_floor(model, lb_c, ub_c)
+    # #2469: the screen LP is bounded by the solve deadline, as every slab LP in
+    # ``slab_floor`` is. It had none: on nuclear49 at 30 s with
+    # ``DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT=1`` (setup reaching the kernel earlier)
+    # this LP ran past 300 s. A screen the deadline stops is ``None``, which only
+    # means "no screen"; acceptance below is exact either way.
+    if outer_deadline is not None and time.perf_counter() >= outer_deadline:
+        return None
+    root = relaxation_floor(
+        model,
+        lb_c,
+        ub_c,
+        time_limit=None
+        if outer_deadline is None
+        else max(0.0, outer_deadline - time.perf_counter()),
+    )
     screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
     floor = slab_floor(
         model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
@@ -5048,6 +5062,21 @@ def _try_native_spatial_kernel(
         initial_incumbent is None or _trivial_seed[0] < initial_incumbent
     ):
         initial_incumbent, seed_point = _trivial_seed
+    # #2469: the heuristics-first point, re-verified here like the trivial point.
+    _hf = _HEUR_FIRST_SEED.get()
+    if _hf is not None and _hf[0] is not model:
+        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+    if _hf is not None and _hf[0] is model and np.asarray(_hf[1]).shape[0] >= n_orig:
+        _hf_x = np.asarray(_hf[1], dtype=np.float64)[:n_orig].copy()
+        _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
+        HEUR_FIRST_STATS["kernel_seed_checked"] += 1
+        if _hf_ok and _hf_obj is not None:
+            _hf_internal = sign * float(_hf_obj) - off
+            if math.isfinite(_hf_internal) and (
+                initial_incumbent is None or _hf_internal < initial_incumbent
+            ):
+                initial_incumbent, seed_point = _hf_internal, _hf_x
+                HEUR_FIRST_STATS["kernel_seed"] += 1
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -13226,7 +13255,7 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     integer point is only a yes/no evaluation of that point. ON, the route steps
     aside and the model is solved as the exact MILP. ``=0`` restores the old
     routing, kept so the two can be A/B'd. Panel: ``performance-plan.md`` section
-    139."""
+    140."""
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
 
 
@@ -17136,6 +17165,250 @@ def _scoped_strategy(fn: _F) -> _F:
         return result
 
     return cast(_F, wrapper)
+
+
+def _trivial_early_enabled() -> bool:
+    """``DISCOPT_TRIVIAL_PRIMAL_EARLY`` gate (#2469), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``: points 79 ->
+    94, certified 60 -> 60 over 254 instances at 30 s); ``=0`` opts out."""
+    return os.environ.get("DISCOPT_TRIVIAL_PRIMAL_EARLY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _trivial_early_point(model: Model) -> Optional[tuple[np.ndarray, float]]:
+    """The best verified trivial point of ``model`` as ``(x_flat, model_objective)``,
+    or ``None``. The points and their verification are #2436's
+    (:func:`_kernel_trivial_best`, charged to ``trivial`` in the heuristic ledger,
+    so ``heuristics={"trivial": False}`` and ``DISCOPT_TRIVIAL_PRIMAL=0`` switch it
+    off); the objective is the one :func:`_native_kernel_verify_point` reports, in
+    model units."""
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.primal_heuristics import trivial_primal_enabled
+    from discopt.modeling.core import objective_sense_sign
+
+    if not trivial_primal_enabled() or model._objective is None:
+        return None
+    lb, ub = flat_variable_bounds(model)
+    sign = float(objective_sense_sign(model))
+    best = _kernel_trivial_best(model, lb, ub, sign, 0.0, lb.shape[0], None)
+    if best is None:
+        return None
+    internal, point = best
+    return point, sign * float(internal)
+
+
+#: ``DISCOPT_HEUR_FIRST`` (#2469): the heuristics-first phase's share of the time
+#: limit, its absolute cap, and its order. The order is the measured first-finder
+#: order on the 181 no-point MINLPLib instances, raw model, 8 s per heuristic:
+#: subnlp 48, nonconvex_pump 29, undercover 13, round_and_fix 2; ``linear_rounding``
+#: found points on 26 of the 100 instances none of those reached.
+_HEUR_FIRST_FRAC = 0.3
+_HEUR_FIRST_CAP_S = 10.0
+_HEUR_FIRST_START_FRAC = 0.25
+#: ``(heuristic, share)``: each runs under at most ``share`` of the time left after
+#: the shared start (1.0: whatever is left), so a slow one cannot starve the rest. With
+#: first-come budgets the phase missed 16 no-point instances its standalone probe had
+#: found; on 6 of them (carton7, color_lab2_4x0, color_lab6b_4x20, deb9, kan_r3_h1_n9,
+#: pooling_sppa9tp) the finder was undercover, which ran after the pump had taken
+#: what was left.
+_HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
+    ("subnlp", 0.15),
+    ("linear_rounding", 0.4),
+    ("undercover", 0.25),
+    ("nonconvex_pump", 1.0),
+    ("round_and_fix", 1.0),
+)
+
+
+def _heur_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
+    primal heuristics on the model as stated, before presolve and the relaxation
+    build, and seeds the solve with the first verified point. Default ON since its
+    section 5 panel (``docs/dev/flag-retirement-audit.md``: points 100 -> 148,
+    certified 60 -> 60 over 254 instances at 30 s); ``=0`` opts out."""
+    return os.environ.get("DISCOPT_HEUR_FIRST", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _heur_first_point(
+    model: Model, time_limit: float, nlp_options: Optional[dict] = None
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """The first verified point of the heuristics-first phase (#2469), as
+    ``(x_flat, model_objective, heuristic)``, or ``None``.
+
+    On the 181 MINLPLib instances where the 30 s solve finds no point and SCIP does,
+    discopt's own heuristics found a verified point on 93 when run on the model as
+    stated, but the solve only reaches them after presolve, classification and the
+    relaxation build, which spend the budget first. This runs them first, under
+    ``min(_HEUR_FIRST_FRAC * time_limit, _HEUR_FIRST_CAP_S)`` in all, from one shared
+    NLP-relaxation start, and stops at the first point. A point is returned only if
+    :func:`discopt.validation.feasibility.verify_point` accepted it on the declared
+    model (the gate every :mod:`discopt.heuristics` function applies); the
+    heuristics restore any bound they tighten. A heuristic that raises is logged at
+    WARNING with its exception and the next one runs: a primal heuristic's failure
+    must not fail the solve, and must not be silent either.
+    """
+    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    if not np.isfinite(budget) or budget <= 0.0:
+        return None
+    t0 = time.perf_counter()
+    deadline = t0 + budget
+    # The phase runs before ``solve_model`` publishes a solve deadline, and the passes
+    # nested in its heuristics (node FBBT's nonlinear tightening reads
+    # ``model._solve_deadline``; the NLP hard stop reads ``_ROLE1_DEADLINE``) run to
+    # that deadline, so without one they ran unbounded: undercover's polishing
+    # sub-NLP took no refutation budget and could carry the phase past the solve's
+    # ``time_limit`` (the densitymod overrun, 93 s on an 8 s cap, by another caller).
+    # The phase deadline is published for its duration and the previous state
+    # restored.
+    # In a copy of the context, so nothing a heuristic publishes in a context
+    # variable (a tuning scope, a deadline) can outlive the phase.
+    return contextvars.copy_context().run(
+        _heur_first_scoped, model, budget, t0, deadline, nlp_options
+    )
+
+
+def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
+    """The NLP backend for the phase's heuristics: the default one with the caller's
+    ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
+    only shortened (:func:`_kernel_nlp_options`, the kernel route's contract: every
+    NLP solve of a ``Model.solve`` takes the caller's options). ``None`` without any.
+
+    Output options (``print_level``, ``output_file``, ``print_*``, ``file_print_level``)
+    are not passed: the phase's NLPs are internal sub-solves, kept out of an attached
+    debugger for the same reason, and a caller's ``print_level`` would print their
+    iteration tables ahead of the solve's own."""
+    if nlp_options:
+        nlp_options = {
+            k: v
+            for k, v in nlp_options.items()
+            if not (k.startswith("print") or k in ("output_file", "file_print_level"))
+        }
+    if not nlp_options:
+        return None
+    from discopt.solvers.nlp_backend import get_nlp_solver
+
+    inner = get_nlp_solver("auto")
+
+    def backend(evaluator, x0, *args, options=None, **kwargs):
+        base = dict(options or {})
+        cap = base.get("max_wall_time")
+        merged = _kernel_nlp_options(nlp_options, base, None if cap is None else float(cap))
+        return inner(evaluator, x0, *args, options=merged, **kwargs)
+
+    return backend
+
+
+def _heur_first_scoped(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    nlp_options: Optional[dict] = None,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_run` under the phase's published deadline."""
+    _had = "_solve_deadline" in model.__dict__
+    _prev = model.__dict__.get("_solve_deadline")
+    model._solve_deadline = deadline
+    _role1 = _ROLE1_DEADLINE.set(deadline)
+    try:
+        return _heur_first_run(model, budget, t0, deadline, _heur_first_backend(nlp_options))
+    finally:
+        _ROLE1_DEADLINE.reset(_role1)
+        if _had:
+            model._solve_deadline = _prev
+        else:
+            model.__dict__.pop("_solve_deadline", None)
+
+
+def _heur_first_run(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    backend: Optional[Callable] = None,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """The body of :func:`_heur_first_point`, under its published deadline."""
+    from discopt import heuristics as _H
+
+    # The shared start (the NLP relaxation, as each heuristic would compute it) gets
+    # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
+    # and failed, which left nothing for the heuristics, though subnlp finds a point
+    # there from the clipped midpoint; on 8 of those 16 missed instances it failed
+    # after 8 s. Without a start each heuristic would redo the relaxation solve, so
+    # the midpoint is passed explicitly instead.
+    start = None
+    try:
+        start, _src = _H._relaxation_start(
+            model,
+            _H._evaluator(model),
+            _H._backend({} if backend is None else {"backend": backend}),
+            t0 + _HEUR_FIRST_START_FRAC * budget,
+        )
+    except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
+        logger.warning(
+            "heuristics-first (#2469): shared start failed (%s: %s)", type(exc).__name__, exc
+        )
+    if start is None:
+        start = _H._clipped_midpoint(model)
+    from discopt.solver_tuning import current as _current_tuning_hf
+
+    tuning = _current_tuning_hf()
+    after_start = max(0.0, deadline - time.perf_counter())
+    for name, share in _HEUR_FIRST_SCHEDULE:
+        left = deadline - time.perf_counter()
+        if left <= 0.05:
+            break
+        # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
+        # as they do in the tree.
+        if not tuning.heuristic_runs(name):
+            continue
+        cap = min(left, share * after_start)
+        try:
+            extra = {} if backend is None else {"backend": backend}
+            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
+        except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
+            logger.warning(
+                "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
+            )
+            continue
+        HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
+        if r.status == "found" and r.x_flat is not None and r.objective is not None:
+            logger.info(
+                "heuristics-first (#2469): %s found obj=%.6g in %.2f s",
+                name,
+                r.objective,
+                budget - (deadline - time.perf_counter()),
+            )
+            return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name
+    logger.info(
+        "heuristics-first (#2469): no point in %.2f s of a %.2f s phase",
+        time.perf_counter() - t0,
+        budget,
+    )
+    return None
+
+
+#: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
+HEUR_FIRST_STATS: collections.Counter = collections.Counter()
+
+#: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
+#: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
+#: as a seed candidate (re-verified there, like the trivial point); it is not passed
+#: as ``initial_point``, which would move the solve off the kernel onto the Python
+#: tree. The model is held to check identity: a nested solve of another model
+#: ignores it.
+_HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "discopt_heur_first_seed", default=None
+)
 
 
 def _declare_strategy_ignored(ignored: Sequence[str]) -> None:

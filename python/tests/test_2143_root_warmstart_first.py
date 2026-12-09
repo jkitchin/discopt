@@ -78,6 +78,9 @@ def test_legacy_poses_the_warm_start_after_the_pumps(monkeypatch):
 
 
 def test_on_poses_the_warm_start_first_and_once(monkeypatch):
+    # #2469: DISCOPT_HEUR_FIRST (default ON) seeds the solve before this test's
+    # mechanism runs; pin it off so the test keeps exercising the unseeded path.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
     events, r = _solve(monkeypatch, "1")
     assert events[0] == "warm_start"
     assert events.count("warm_start") == 1

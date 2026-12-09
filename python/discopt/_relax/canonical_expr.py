@@ -147,9 +147,25 @@ class CNode:
         return self.kind == "opaque"
 
 
+#: Instance attribute that caches :func:`_sort_key` on a :class:`CNode` (#2469).
+_SORT_KEY_ATTR = "_sort_key_repr"
+
+
 def _sort_key(node: "CNode"):
-    """Total, deterministic ordering of CNodes (by their primitive key repr)."""
-    return repr(node.key)
+    """Total, deterministic ordering of CNodes (by their primitive key repr).
+
+    #2469: cached on the node. ``key`` is a nested tuple that embeds every
+    descendant's key, so ``repr`` costs the size of the subtree, and a node is
+    sorted once per sum or product it is merged into: on maxcsp-ehi-85-297-12
+    ``canonicalize`` made 1.08M ``repr`` calls (1.65 s of 13 s under cProfile) for
+    ~154k nodes. ``key`` is immutable, so the cached string is the one ``repr``
+    would return; the order is unchanged.
+    """
+    cached = node.__dict__.get(_SORT_KEY_ATTR)
+    if cached is None:
+        cached = repr(node.key)
+        object.__setattr__(node, _SORT_KEY_ATTR, cached)
+    return cached
 
 
 # Numpy-backed evaluators for constant-argument intrinsic calls. Deliberately the
@@ -294,7 +310,12 @@ class _Canonicalizer:
         children by summing coefficients, drops zero-coefficient terms, and orders
         terms deterministically. Collapses to a bare child/const when trivial.
         """
-        acc: dict[tuple, list] = {}  # child.key -> [coef, child]
+        # id(child) -> [coef, child]. #2469: keyed by identity, not ``child.key``:
+        # ``_mk`` interns every node, so within one canonicalization a key has
+        # exactly one node, and ``id`` groups the same terms without rehashing a
+        # nested key tuple (its whole subtree) on every lookup. Only ``values()``
+        # is ever read back.
+        acc: dict[int, list] = {}
         const_acc = float(const)
         stack = list(terms)
         while stack:
@@ -311,15 +332,15 @@ class _Canonicalizer:
                 for cc, ch in zip(child_coeffs, child.children):
                     stack.append((coef * cc, ch))
                 continue
-            slot = acc.get(child.key)
+            slot = acc.get(id(child))
             if slot is None:
-                acc[child.key] = [coef, child]
+                acc[id(child)] = [coef, child]
             else:
                 slot[0] += coef
         return self._sum_node(acc, const_acc)
 
     def _sum_node(self, acc: dict, const_acc: float) -> CNode:
-        """The interned node of merged ``child.key -> [coef, child]`` terms plus a
+        """The interned node of merged ``id(child) -> [coef, child]`` terms plus a
         constant: zero terms dropped, the rest ordered by ``_sort_key`` (a total
         order on distinct keys, so the insertion order of ``acc`` does not matter),
         collapsed to a bare child or constant when trivial."""
@@ -346,7 +367,12 @@ class _Canonicalizer:
         change the value at ``x = 0``). A leading scalar ``coef`` is emitted as a
         surrounding sum (``coef · prod``) so products stay monic.
         """
-        merged: dict[tuple, list] = {}  # base.key -> [exp_sum, base] (mergeable set)
+        if len(factors) == 2 and coef == 1.0:
+            fast = self._var_pair_prod(factors)
+            if fast is not None:
+                return fast
+        # id(base) -> [exp_sum, base] (mergeable set); identity keys, see ``_sum``.
+        merged: dict[int, list] = {}
         unmerged: list[tuple[CNode, float]] = []  # non-mergeable factors kept as-is
         coef_acc = float(coef)
         stack = list(factors)
@@ -432,9 +458,9 @@ class _Canonicalizer:
                     continue
             # Mergeable only when positive (see docstring).
             if exp > 0:
-                slot = merged.get(base.key)
+                slot = merged.get(id(base))
                 if slot is None:
-                    merged[base.key] = [exp, base]
+                    merged[id(base)] = [exp, base]
                 else:
                     slot[0] += exp
             else:
@@ -467,6 +493,24 @@ class _Canonicalizer:
         if coef_acc == 1.0:
             return prod_node
         return self._sum([(coef_acc, prod_node)], 0.0)
+
+    def _var_pair_prod(self, factors: list[tuple[CNode, float]]) -> Optional[CNode]:
+        """``x_i * x_j`` for two distinct variables at exponent 1, else ``None`` (#2469).
+
+        The bilinear term is most of the products a model has (101,333 of
+        maxcsp-ehi-85-297-12's), and for it the general :meth:`_prod` loop always
+        ends the same way: nothing folds or merges, both factors survive at exponent
+        ``1.0``, they are ordered by ``_sort_key`` (distinct keys, so the order is
+        total) and interned as a monic ``prod``. This builds that node directly: the
+        same key, children and payload, interned at the same point of the walk.
+        """
+        (a, ea), (b, eb) = factors
+        if a.kind != "var" or b.kind != "var" or a is b or ea != 1.0 or eb != 1.0:
+            return None
+        if _sort_key(b) < _sort_key(a):
+            a, b = b, a
+        key = ("prod", ((a.key, 1.0), (b.key, 1.0)))
+        return self._mk("prod", key, (a, b), ((1.0, 1.0),))
 
     @staticmethod
     def _affine_in_vars(node: CNode) -> Optional[tuple[list[tuple[float, CNode]], float]]:
@@ -681,7 +725,7 @@ class _Canonicalizer:
             spine.append(cur)
             cur = cur.left
         # The innermost operand, as the first level's ``_sum`` saw it (coef 1.0).
-        acc: dict[tuple, list] = {}
+        acc: dict[int, list] = {}  # id(child) -> [coef, child], see ``_sum``
         node = self.canon(cur)
         if node.kind == "const":
             const_acc = 1.0 * node.payload
@@ -689,10 +733,10 @@ class _Canonicalizer:
             coeffs, const0 = node.payload
             const_acc = 1.0 * const0
             for cc, ch in zip(coeffs, node.children):
-                acc[ch.key] = [1.0 * cc, ch]
+                acc[id(ch)] = [1.0 * cc, ch]
         else:
             const_acc = 0.0
-            acc[node.key] = [1.0, node]
+            acc[id(node)] = [1.0, node]
         for e in reversed(spine):
             if e is not expr:
                 self._poll_abort()  # ``canon(e)`` would have counted it
@@ -717,9 +761,9 @@ class _Canonicalizer:
     def _acc_add(acc: dict, coef: float, child: CNode) -> None:
         if coef == 0.0:
             return
-        slot = acc.get(child.key)
+        slot = acc.get(id(child))
         if slot is None:
-            acc[child.key] = [coef, child]
+            acc[id(child)] = [coef, child]
         else:
             slot[0] = slot[0] + coef
 

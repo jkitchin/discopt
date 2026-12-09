@@ -354,6 +354,12 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_relax/primal_heuristics.py",
+        "budget = (float(deadline) - _now()) / (len(starts) - k)",
+        1,
+        "split",  # #2469 linear_rounding: its own deadline shared by its two sub-NLP starts
+    ),
+    (
         "_relax/root_reduce.py",
         "obbt_budget = remaining * float(obbt_stage_frac)",
         1,

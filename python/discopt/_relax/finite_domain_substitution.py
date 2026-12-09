@@ -22,7 +22,7 @@ MINLPLib's trim-loss family is the motivating class. ``tls*`` write the bilinear
 (``i8 - 3*b64 - 8*b65 - 15*b66 - ... == 1``). The convex route proposes integer points
 whose fixed NLP is a yes/no evaluation of that point; ``tls7`` had no incumbent at
 30 s. Tabulated, ``tls7`` is a 4,184-row MILP with a verified incumbent at 30 s, and
-``tls2``/``tls4`` solve to optimality (``performance-plan.md`` section 139).
+``tls2``/``tls4`` solve to optimality (``performance-plan.md`` section 140).
 
 Exactness. Every row of the model is kept, the defining and at-most-one rows
 included, so the substituted model has the same feasible set and the same objective

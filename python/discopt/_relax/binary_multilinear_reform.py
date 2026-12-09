@@ -185,7 +185,7 @@ def _min_degree() -> int:
 # 648 / 701 MB under ``DISCOPT_LP_ENGINE=rust``; a dense matrix of the first
 # would be 20 GB. At 6,000 the pass refused the whole pedigree family, the
 # smallest of which (``pedigree_ex485``, 7,300 rows) solves as the exact MILP and
-# not on any other route (performance-plan section 139). The cap now only keeps
+# not on any other route (performance-plan section 140). The cap now only keeps
 # the emitted MILP within the sizes measured.
 _MAX_MONOMIALS = 200_000
 # #2487: 2,000,000 (was 10,000,000). The work charged changed (additions no longer

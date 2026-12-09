@@ -28,6 +28,9 @@ def _pin_python_route(monkeypatch):
     # exp/log vehicle models; the assertions here belong to the route they were
     # measured on.
     monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+    # #2469: DISCOPT_HEUR_FIRST (default ON) seeds the solve before this test's
+    # mechanism runs; pin it off so the test keeps exercising the unseeded path.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
 
 
 pytestmark = pytest.mark.smoke

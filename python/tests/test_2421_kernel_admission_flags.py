@@ -261,6 +261,8 @@ def test_norm_oa_certifies_nvs05(flags_off):
     # test over the fast lane's 15 s budget. The claim here is the norm rows'.
     flags_off.setenv("DISCOPT_HEUR_GINS", "0")
     flags_off.setenv("DISCOPT_HEUR_ALNS", "0")
+    # Likewise #2469's heuristics-first phase (CI: 17.1 s with it, against 15 s).
+    flags_off.setenv("DISCOPT_HEUR_FIRST", "0")
     r = from_nl(str(CORPUS / "nvs05.nl")).solve(time_limit=30)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal"
