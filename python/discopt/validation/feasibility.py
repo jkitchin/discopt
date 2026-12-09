@@ -1673,7 +1673,7 @@ def _noise_floor(J, x, r, rhs, step=None):
     return REPAIR_NOISE_ULPS * _EPS * (term + np.abs(r + rhs) + np.abs(rhs))
 
 
-def repair_point(model, x_flat, *, evaluator, variables=None) -> RepairResult:
+def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> RepairResult:
     """Project ``x_flat`` onto its own rows, in the units the model is written in (#1537 E).
 
     Why. :func:`verify_point` allows a row ``ABS_TOL * max(1, |rhs|, max_j |J_ij x_j|)``,
@@ -1707,6 +1707,15 @@ def repair_point(model, x_flat, *, evaluator, variables=None) -> RepairResult:
 
     ``variables`` is a :func:`declared_variables` snapshot, as in
     :func:`verify_point`; the evaluator must be built on the same declared model.
+
+    ``deadline`` is a :func:`time.perf_counter` reading (#2492): no Newton
+    iteration starts at or after it, and the bound-snap candidate is not tried.
+    The best iterate found by then is returned; with none, the repair declines
+    with reason ``"deadline"`` and the caller publishes the point unrepaired, as
+    it does for every other decline. The repair runs after the solve, so without
+    the deadline it ran past ``time_limit``: on MINLPLib ``waterno2_12`` its 8
+    sparse least-squares iterations took 8.6 s, ending a 30 s solve at 39.2 s.
+    A deadline overrun is now at most one iteration.
     """
     if variables is not None:
         model = _DeclaredModelView(model, variables)
@@ -1739,7 +1748,9 @@ def repair_point(model, x_flat, *, evaluator, variables=None) -> RepairResult:
         return RepairResult(None, 0.0, 0.0, 0, "already feasible to float noise")
 
     rows_ctx = (evaluator, senses, rhs, lb, ub, viol0, noise0)
-    best_x, best_excess, it, reason = _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0)
+    best_x, best_excess, it, reason = _newton_repair(
+        rows_ctx, x, r, viol, J, frozen, excess0, deadline
+    )
     if best_x is None:
         return RepairResult(None, excess0, excess0, it, reason)
 
@@ -1756,13 +1767,13 @@ def repair_point(model, x_flat, *, evaluator, variables=None) -> RepairResult:
     dist_lo, dist_hi = x - lb, ub - x
     snap_lo = ~frozen & (dist_lo > 0.0) & (dist_lo <= move) & (dist_lo <= dist_hi)
     snap_hi = ~frozen & (dist_hi > 0.0) & (dist_hi <= move) & ~snap_lo
-    if np.any(snap_lo | snap_hi):
+    if np.any(snap_lo | snap_hi) and not _past(deadline):
         xs = np.where(snap_lo, lb, np.where(snap_hi, ub, x))
         rs, vs = _signed_rows(evaluator, xs, senses, rhs)
         if np.all(np.isfinite(rs)):
             Js = _dense_jacobian(evaluator, xs)
             snap_x, snap_excess, it_s, _ = _newton_repair(
-                rows_ctx, xs, rs, vs, Js, frozen | snap_lo | snap_hi, excess0
+                rows_ctx, xs, rs, vs, Js, frozen | snap_lo | snap_hi, excess0, deadline
             )
             if snap_x is not None and snap_excess <= best_excess:
                 f_a = float(evaluator.evaluate_objective(best_x))
@@ -1813,18 +1824,30 @@ def _min_norm_lstsq_sparse(A, b: np.ndarray) -> np.ndarray:
     return np.asarray(out[0], dtype=np.float64)
 
 
-def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0):
+def _past(deadline) -> bool:
+    """``True`` once :func:`time.perf_counter` has reached ``deadline`` (``None``: never)."""
+    import time
+
+    return deadline is not None and time.perf_counter() >= deadline
+
+
+def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
     """The Newton loop of :func:`repair_point` from ``x`` with ``frozen`` columns.
 
     Returns ``(best_x, best_excess, iterations, reason)``; ``best_x`` is ``None``
     (with ``reason``) when no iterate kept every row within its start and strictly
-    lowered the largest violation-beyond-noise below ``excess0``.
+    lowered the largest violation-beyond-noise below ``excess0``. No iteration
+    starts once ``deadline`` (a :func:`time.perf_counter` reading) has passed.
     """
     evaluator, senses, rhs, lb, ub, viol0, noise0 = rows_ctx
     noise = _noise_floor(J, x, r, rhs)
     active = (senses == "==") | (viol > noise)
     best_x, best_excess, it = None, excess0, 0
+    timed_out = False
     for it in range(1, REPAIR_MAX_ITER + 1):
+        if _past(deadline):
+            timed_out, it = True, it - 1
+            break
         rows = np.nonzero(active)[0]
         cols = np.nonzero(~frozen)[0]
         if rows.size == 0 or cols.size == 0:
@@ -1875,7 +1898,7 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0):
         if excess <= 0.0:
             break
     if best_x is None:
-        return None, excess0, it, "no step reduced the violation"
+        return None, excess0, it, "deadline" if timed_out else "no step reduced the violation"
     return best_x, best_excess, it, ""
 
 

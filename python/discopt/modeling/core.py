@@ -11521,7 +11521,15 @@ class Model:
 
                 _view = _DeclaredModelView(self, declared)
                 _rows_ev = logic.realised_evaluator(_view, snap_integers(_view, _flat), evaluator)
-            rep = repair_point(self, _flat, evaluator=_rows_ev, variables=declared)
+            # #2492: the repair is part of the solve's wall budget. Without the
+            # deadline it ran after ``time_limit`` (waterno2_12: 8.6 s past 30 s).
+            rep = repair_point(
+                self,
+                _flat,
+                evaluator=_rows_ev,
+                variables=declared,
+                deadline=_t_solve0 + float(time_limit),
+            )
             if rep.x is None:
                 if rep.excess_before > 0.0:
                     stats["certificate/repair_declined"] = rep.reason
