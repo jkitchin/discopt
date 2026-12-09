@@ -17333,7 +17333,10 @@ def _heur_first_run(
         name, share = schedule[0]
         schedule = schedule[1:]
         if tuning.heuristic_runs(name):
-            got = _try(name, None, min(share * budget, max(0.0, deadline - time.perf_counter())))
+            # Routed (#1187): the phase is not armed under ``deterministic``, so
+            # ``_role2_budget`` passes the share through unchanged here.
+            cap = _role2_budget(min(share * budget, max(0.0, deadline - time.perf_counter())))
+            got = _try(name, None, cap)
             if got is not None:
                 return got
             now = time.perf_counter()
