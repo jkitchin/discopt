@@ -46,9 +46,15 @@ The release procedure that produces these entries is documented in
   with none, or uncertified with a worse one; the bound is unchanged. Skipped for LP
   and MILP. On the in-repo corpus plus the 181 MINLPLib instances where a 30 s solve
   found no point and SCIP 10 does: points 100 -> 148 (32 -> 81 on those 181),
-  certified 60 -> 60.
+  certified 60 -> 60, measured before main's #2471 pass merged in.
   `DISCOPT_HEUR_FIRST=0` opts out. It runs after the #2471 pass and only when that
-  pass found no point.
+  pass found no point. It is skipped for:
+  - QP classes and `deterministic=True`;
+  - an `initial_solution`, a warm start, or callbacks.
+
+  The point is adopted through #1440's verified-incumbent path, which refuses a point
+  that crosses a proved bound. On the merged tree (same 254 instances): points
+  148 -> 176 (34 gained, 6 lost), certified 60 -> 60, 79 -> 107 on the 181.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
@@ -188,6 +194,16 @@ The release procedure that produces these entries is documented in
   bit-identical, pinned by a test against the recursive form). Reachable only from a caller
   outside the solve's deep-recursion guard; found through the early primal pass's sub-NLP on
   pedigree_ex1058 (one row 289k nodes deep), which now also runs under that guard.
+- **Root probing could fix a binary outside its box (#2469).** The Rust presolve's
+  probing read a fixing from a probe on a value the box already excluded, and a later
+  pass overwrote a tightened bound instead of intersecting it. A model whose fixings
+  were contradictory could come back feasible. A fixing outside the box now makes the
+  probe infeasible, bounds are intersected, and a contradictory re-fixing reports the
+  model infeasible.
+- **A heuristic that raised leaked its tuning (#2469).** The heuristics' private
+  `deterministic=True` tuning stayed in force for the rest of the solve when a
+  heuristic raised (34 test failures on CI). Every registered heuristic now restores
+  the tuning on exit.
 - **Three heuristic bugs (#2469).** The additive and product term flatteners in
   `milp_relaxation` recursed per term and raised `RecursionError` on sums past ~1000
   terms (mpbp_07, gabriel09, sonet23v4 and three more in the nonconvex pump); they

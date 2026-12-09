@@ -19536,3 +19536,34 @@ schedule): points 149 -> 160 (20 gained, 9 lost, the losses mostly pump finds no
 started later), certified 60 -> 60, 0 problems, 309 feasibility checks, both-certified
 SGM wall 1.12 -> 1.12 s. The schedule alone, against the previous ON arm: 148 -> 149.
 On the 181: 32 (before the phase) -> 81 -> 92. Graduated default ON.
+
+**After merging main (#2471 early primal pass).** The numbers above were measured
+before main's #2471 merged in; they describe the branch, not the merged tree, and are
+qualified by this paragraph. On the merged tree the #2471 pass runs first and the two
+#2469 passes run only when it found nothing. Review changes in the same PR:
+- the phase is skipped under `deterministic=True` and on QP classes;
+- the phase deadline is published to the heuristics;
+- points are adopted through #1440's `_adopt_verified_incumbent`, which refuses one
+  that crosses a proved bound;
+- a leak of the heuristics' `deterministic` tuning into the rest of the solve is fixed.
+
+Panel (`--flag DISCOPT_HEUR_FIRST`, 254 rows, 30 s, 3 jobs; the container restarted at
+row 90 and the remaining 164 were rerun with `--only`):
+- points 148 -> 176 (34 gained, 6 lost);
+- bounds 162 -> 171;
+- certified 60 -> 60, none gained or lost;
+- 0 bounds above a reference optimum;
+- 324 incumbent feasibility checks, all feasible;
+- both-certified SGM wall 1.19 -> 1.19 s, nodes identical on 58 of 60;
+- total wall 6251 -> 6422 s.
+
+On the 181, points 79 -> 107 with the flag; 74 still have none, filed as #2490-#2493.
+
+Four of the six losses (4stufen, crudeoil_lee4_05, kan_r5_h1_n8, watertreatnd_flow)
+move from the native kernel to the Python tree. Traced on 4stufen:
+- the phase spends its full 9 s and finds nothing;
+- the native seed's LP feasibility pump (#2436) then starts at 18.2 s instead of 10.2 s
+  and stops one sub-NLP short of the point;
+- with no seed, the #2431 trial slice is already spent, so the kernel declines.
+
+This is a zero-sum time effect, not a routing defect. #2490 tracks it.
