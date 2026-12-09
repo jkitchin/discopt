@@ -21202,6 +21202,7 @@ def solve_model(
             from discopt._relax.convex_tangent_rows import (
                 add_convex_tangent_rows,
                 convex_tangent_rows_enabled,
+                curvature_screen,
                 nonlinear_inequality_rows,
             )
 
@@ -21209,18 +21210,23 @@ def solve_model(
             # convex relaxation (tls2-tls12: 1.18-10.03 against 0.59-2.31); the rows
             # left it unchanged on five of the six and moved tls12's by 1%
             # (performance-plan section 141).
+            _tangent_candidates: list[int] = []
             if (
                 convex_tangent_rows_enabled()
                 and not getattr(_bml, "_convex_tangent_rows_added", False)
                 and not getattr(_bml, "_bml_from_finite_domain", False)
-                and nonlinear_inequality_rows(model)
             ):
-                # The dispatch classification (memoized, bounded by the solve's
-                # convexity budget and deadline) is the certificate. Only a model
-                # with a nonlinear inequality row pays for it here; before #2487 the
-                # convex auto-route ran it on every discrete NLP.
-                _cvx_ok, _, _cvx_mask = _classify_model_convexity(model)
                 _bml._convex_tangent_rows_added = True  # type: ignore[attr-defined]
+                _tangent_candidates = curvature_screen(model, nonlinear_inequality_rows(model))
+            if _tangent_candidates:
+                # The dispatch classification (memoized, bounded by the solve's
+                # convexity budget and deadline) is the certificate. It costs 1.5-6 s
+                # on one large row, so it runs only when some nonlinear inequality
+                # row survives the curvature screen (a non-PSD Hessian at one box
+                # point refutes a row in well under a second); on the 177-instance
+                # panel paying it on refutable models lost bound on 22 and gained
+                # on 8 (performance-plan section 141).
+                _cvx_ok, _, _cvx_mask = _classify_model_convexity(model)
                 if _cvx_ok and _cvx_mask is not None:
                     _left = float(time_limit) - (time.perf_counter() - _solve_t0)
                     _tangents = add_convex_tangent_rows(

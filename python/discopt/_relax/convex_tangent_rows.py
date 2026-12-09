@@ -42,7 +42,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 
 import numpy as np
 
@@ -50,6 +50,8 @@ from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
 from discopt.modeling.core import Model
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Columns whose bound is at or past this are open sides (the tape's 1e20 sentinel).
 _OPEN_SIDE = 1e19
@@ -116,6 +118,102 @@ def nonlinear_inequality_rows(model: Model) -> list[int]:
     return out
 
 
+def _sample_point(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """A point inside the box: the midpoint of each finite side pair, one unit in
+    from a single finite side, zero on a free column."""
+    lo_f = lo > -_OPEN_SIDE
+    hi_f = hi < _OPEN_SIDE
+    lo = np.where(lo_f, lo, 0.0)
+    hi = np.where(hi_f, hi, 0.0)
+    return np.where(
+        lo_f & hi_f,
+        0.5 * (lo + hi),
+        np.where(lo_f, lo + 1.0, np.where(hi_f, hi - 1.0, 0.0)),
+    )
+
+
+def _refuted_by_curvature(
+    rows: np.ndarray, cols: np.ndarray, vals: np.ndarray, sign: float, n: int
+) -> bool:
+    """Whether the Hessian of ``sign * g`` (lower-triangle ``rows, cols, vals``) is
+    visibly not positive semidefinite: a clearly negative diagonal entry, or a
+    clearly negative 2x2 principal minor ``h_ii h_jj - h_ij^2``. A convex function
+    has a PSD Hessian at every point, so either one proves the row nonconvex.
+    The margin is relative to the row's largest entry, so round-off cannot refute
+    a convex row; a refutation is only ever used to skip work, never to prove."""
+    if vals.size == 0 or not np.all(np.isfinite(vals)):
+        return False
+    h = sign * vals
+    scale = float(np.max(np.abs(h)))
+    if scale == 0.0:
+        return False
+    tol = 1e-8 * scale
+    diag = np.zeros(n, dtype=np.float64)
+    on = rows == cols
+    np.add.at(diag, rows[on], h[on])
+    if np.any(diag < -tol):
+        return True
+    off = ~on
+    if not np.any(off):
+        return False
+    # Duplicate structure entries add (the evaluator's convention).
+    key = rows[off].astype(np.int64) * n + cols[off].astype(np.int64)
+    uniq, inv = np.unique(key, return_inverse=True)
+    hij = np.zeros(uniq.size, dtype=np.float64)
+    np.add.at(hij, inv, h[off])
+    i, j = uniq // n, uniq % n
+    return bool(np.any(diag[i] * diag[j] < hij * hij - tol * tol))
+
+
+def curvature_screen(model: Model, rows: list[int]) -> list[int]:
+    """The rows of ``rows`` (indices of ``model._constraints``) that a cheap
+    curvature test does not refute. A row is refuted when its side's body (``g``
+    for ``<=``, ``-g`` for ``>=``) shows a non-PSD Hessian at one interior point of
+    the box, which proves it nonconvex. Skipping a refuted row is always sound (it only forgoes a
+    tangent); the screen exists so a model whose nonlinear rows are plainly
+    nonconvex (a product ``b_i b_j`` has Hessian ``[[0, 1], [1, 0]]``) does not pay
+    for the dispatch convexity classification, which costs 1.5-6 s on a
+    single large row (performance-plan section 141). A surviving row is not thereby
+    convex; the classification still decides."""
+    return _with_depth_headroom(model, lambda: _curvature_screen(model, rows))
+
+
+def _curvature_screen(model: Model, rows: list[int]) -> list[int]:
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    if not rows:
+        return []
+    evaluator = make_evaluator(model)
+    lb, ub = evaluator.variable_bounds
+    lo = np.asarray(lb, dtype=np.float64).ravel()
+    hi = np.asarray(ub, dtype=np.float64).ravel()
+    n = lo.size
+    x0 = _sample_point(lo, hi)
+    h_rows, h_cols = evaluator.hessian_structure()
+    h_rows = np.asarray(h_rows)
+    h_cols = np.asarray(h_cols)
+    m = sum(stop - start for start, stop, _ in evaluator.constraint_row_map())
+    index = {id(c): i for i, c in enumerate(model._constraints)}
+    wanted = set(rows)
+    survivors: set[int] = set()
+    for start, stop, c in evaluator.constraint_row_map():
+        i = index.get(id(c))
+        if i not in wanted:
+            continue
+        sign = 1.0 if c.sense == "<=" else -1.0
+        refuted = False
+        for r in range(start, stop):
+            lam = np.zeros(m, dtype=np.float64)
+            lam[r] = 1.0
+            vals = np.asarray(evaluator.evaluate_hessian_values(x0, 0.0, lam), dtype=np.float64)
+            if _refuted_by_curvature(h_rows, h_cols, vals, sign, n):
+                refuted = True
+                break
+        if not refuted:
+            survivors.add(i)
+    return [i for i in rows if i in survivors]
+
+
 def add_convex_tangent_rows(
     original: Model,
     target: Model,
@@ -139,15 +237,8 @@ def add_convex_tangent_rows(
     limit by the deepest body; a direct call (a test, a script) does not, and
     ``edgecross10-070``'s chained sums then overflow it. So the work runs with the
     same depth-sized headroom :func:`soc_rewrite.rewrite_squared_soc_rows` uses."""
-    from discopt._relax.convexity.rules import (
-        _recursion_headroom_need,
-        _run_with_deep_recursion,
-    )
-    from discopt._relax.factorable_reform import _max_expr_node_count
-
-    deepest = _max_expr_node_count(original)
-    by_depth = min(4000 + 8 * deepest, 1_000_000) if deepest > 100 else 0
-    return _run_with_deep_recursion(
+    return _with_depth_headroom(
+        original,
         lambda: _add_convex_tangent_rows(
             original,
             target,
@@ -155,8 +246,19 @@ def add_convex_tangent_rows(
             max_wall_time=max_wall_time,
             constraint_mask=constraint_mask,
         ),
-        depth_need=max(_recursion_headroom_need(original), by_depth),
     )
+
+
+def _with_depth_headroom(model: Model, fn: Callable[[], _T]) -> _T:
+    from discopt._relax.convexity.rules import (
+        _recursion_headroom_need,
+        _run_with_deep_recursion,
+    )
+    from discopt._relax.factorable_reform import _max_expr_node_count
+
+    deepest = _max_expr_node_count(model)
+    by_depth = min(4000 + 8 * deepest, 1_000_000) if deepest > 100 else 0
+    return _run_with_deep_recursion(fn, depth_need=max(_recursion_headroom_need(model), by_depth))
 
 
 def _add_convex_tangent_rows(

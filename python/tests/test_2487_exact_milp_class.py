@@ -424,3 +424,52 @@ def test_a_finite_domain_milp_gets_no_tangent_rows(monkeypatch):
     r = m.solve(time_limit=60)
     assert r.status == "optimal"
     assert calls == []
+
+
+def test_the_curvature_screen_refutes_a_product_row_and_keeps_a_psd_row():
+    """A bilinear row's Hessian is ``[[0, 1], [1, 0]]``: refuted. A PSD quadratic
+    below its side, and a concave one above its side, survive."""
+    mm = dm.Model("screen")
+    b = mm.binary("b", shape=(4,))
+    x = mm.continuous("x", shape=(2,), lb=-2.0, ub=3.0)
+    mm.subject_to(b[0] * b[1] + b[2] <= 1.5)  # 0: bilinear, refuted
+    mm.subject_to(x[0] ** 2 + x[0] * x[1] + x[1] ** 2 <= 4.0)  # 1: PSD, kept
+    mm.subject_to(-(x[0] ** 2) - x[1] ** 2 >= -5.0)  # 2: concave >=, kept
+    mm.subject_to(x[0] ** 2 - x[1] ** 2 <= 1.0)  # 3: indefinite, refuted
+    mm.subject_to(x[0] ** 2 >= 0.25)  # 4: convex >= (nonconvex side), refuted
+    mm.subject_to(dm.sum(b) + x[0] <= 3.0)  # 5: linear, not a candidate
+    mm.maximize(dm.sum(b) + x[0])
+    rows = ctr.nonlinear_inequality_rows(mm)
+    assert rows == [0, 1, 2, 3, 4]
+    assert ctr.curvature_screen(mm, rows) == [1, 2]
+
+
+def test_the_curvature_screen_keeps_every_coupled_row():
+    m, _, _ = _coupled_like()
+    rows = ctr.nonlinear_inequality_rows(m)
+    assert rows and ctr.curvature_screen(m, rows) == rows
+
+
+def test_a_refuted_model_skips_the_convexity_classification(monkeypatch):
+    """The dispatch classification costs seconds on one large row; a model whose
+    every nonlinear row the screen refutes must not pay it for a tangent."""
+    import discopt.solver as solver_mod
+
+    calls = []
+    real = solver_mod._classify_model_convexity
+
+    def spy(model, *a, **kw):
+        calls.append(len(model._constraints))
+        return real(model, *a, **kw)
+
+    monkeypatch.setattr(solver_mod, "_classify_model_convexity", spy)
+    mm = dm.Model("indefinite")
+    b = mm.binary("b", shape=(4,))
+    mm.subject_to(b[0] * b[1] - b[2] * b[3] <= 0.5)
+    mm.maximize(dm.sum(b))
+    r = mm.solve(time_limit=60)
+    assert r.status == "optimal"
+    assert calls == [], calls
+    m, _, _ = _coupled_like()
+    m.solve(time_limit=60)
+    assert calls, "a surviving row must reach the classification"
