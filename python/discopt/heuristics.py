@@ -15,15 +15,16 @@ Common signature::
               deterministic=False, seed=0, **options) -> HeuristicResult
 
 ``start`` is the point the heuristic works from (for most of them, a relaxation
-point). When it is omitted, the NLP relaxation (integrality dropped) is solved
-from the box midpoint and its solution is used; if that solve fails, the clipped
-midpoint is. ``incumbent`` is a feasible point for the improvement heuristics
-(RINS, local branching); they decline without one. Both accept a flat array, a
-dict keyed by :class:`~discopt.modeling.core.Variable` or by variable name, a
-:class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so results compose:
-RINS from a diving point, a sub-NLP from a pump point. ``options`` pass through to
-the underlying implementation (``discopt._relax.primal_heuristics`` for the NLP
-heuristics, ``discopt._rust`` for the MILP ones).
+point). When it is omitted, the NLP relaxation (integrality dropped) is solved from
+the box midpoint and its solution is used; if that solve fails, the clipped midpoint
+is (with ``DISCOPT_HEUR_START_ITERATE=1``, a solve stopped on its time or iteration
+limit gives its last iterate instead, #2492). ``incumbent`` is a feasible point for
+the improvement heuristics (RINS, local branching); they decline without one. Both
+accept a flat array, a dict keyed by :class:`~discopt.modeling.core.Variable` or by
+variable name, a :class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so
+results compose: RINS from a diving point, a sub-NLP from a pump point. ``options``
+pass through to the underlying implementation (``discopt._relax.primal_heuristics``
+for the NLP heuristics, ``discopt._rust`` for the MILP ones).
 
 Soundness: the underlying functions verify their own points, but nothing they
 return is trusted here. A point is reported ``found`` only when
@@ -40,6 +41,7 @@ reported in ``result.solver_stats["heuristics"]``.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, cast
@@ -47,6 +49,7 @@ from typing import Any, Callable, Optional, cast
 import numpy as np
 
 from discopt.solver_tuning import HEURISTIC_KEYS
+from discopt.solvers import SolveStatus
 
 __all__ = [
     "HeuristicResult",
@@ -235,7 +238,45 @@ def _relaxation_start(model, evaluator, backend, deadline) -> tuple[np.ndarray, 
     res = backend(evaluator, x0, options=opts)
     if res is not None and _is_nlp_feasible(res) and np.all(np.isfinite(res.x)):
         return np.asarray(res.x, dtype=np.float64).copy(), "nlp_relaxation"
+    if (
+        _start_iterate_enabled()
+        and res is not None
+        and res.status in _ITERATE_STATUSES
+        and res.x is not None
+        and np.asarray(res.x).shape == x0.shape
+        and np.all(np.isfinite(res.x))
+    ):
+        lb, ub = _box(model)
+        return np.clip(np.asarray(res.x, dtype=np.float64), lb, ub), "nlp_relaxation_iterate"
     return x0, "midpoint"
+
+
+def _start_iterate_enabled() -> bool:
+    """``DISCOPT_HEUR_START_ITERATE`` (#2492), read at call time, default OFF.
+
+    When the NLP relaxation that :func:`_relaxation_start` solves stops on its time
+    or iteration limit, start the heuristic from the interior-point iterate it
+    stopped at (clipped into the box) instead of the clipped box midpoint. It is
+    only a start: every heuristic verifies its point on the declared model.
+    Measured (#2492, the 22 of SCIP's no-point instances whose relaxation did not
+    finish within the heuristics-first phase's 2.25 s share at ``time_limit=30``,
+    each heuristic at 3 s from the iterate vs from the midpoint): subnlp found 3 vs
+    0 (chp_shorttermplan2b, deb8, gams02), linear_rounding 2 vs 0, undercover 1 vs
+    0, and no instance found from the midpoint was lost. Default OFF until its
+    section 5 panel (``docs/dev/flag-retirement-audit.md``)."""
+    return os.environ.get("DISCOPT_HEUR_START_ITERATE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+#: Statuses whose iterate :func:`_relaxation_start` keeps under
+#: ``DISCOPT_HEUR_START_ITERATE``: a solve stopped by its own limit, still moving.
+#: Not ``ERROR`` (local infeasibility, a failed step: on transswitch0039r its
+#: iterate was no better than the midpoint) and not ``INFEASIBLE``.
+_ITERATE_STATUSES = (SolveStatus.TIME_LIMIT, SolveStatus.ITERATION_LIMIT)
 
 
 def _finish(

@@ -17175,6 +17175,7 @@ def _heur_first_point(
         return None
     t0 = time.perf_counter()
     deadline = t0 + budget
+
     # The phase runs before ``solve_model`` publishes a solve deadline, and the passes
     # nested in its heuristics (node FBBT's nonlinear tightening reads
     # ``model._solve_deadline``; the NLP hard stop reads ``_ROLE1_DEADLINE``) run to
@@ -17185,9 +17186,25 @@ def _heur_first_point(
     # restored.
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
-    return contextvars.copy_context().run(
-        _heur_first_scoped, model, budget, t0, deadline, nlp_options
-    )
+    def _run():
+        return contextvars.copy_context().run(
+            _heur_first_scoped, model, budget, t0, deadline, nlp_options
+        )
+
+    # #2492: the phase runs before ``solve_model``'s ``_scoped_deep_recursion``, and
+    # its sub-NLPs reach the same recursive walkers (node FBBT's nonlinear
+    # tightening in the sub-NLP's refutation), so a model with a deep expression
+    # gets the same headroom here, as the #2471 pass already does. On
+    # pedigree_ex1058 (depth 289441) ``linear_rounding`` raised ``RecursionError`` in
+    # the polynomial-root tightener and was skipped. Shallow models run inline,
+    # unchanged.
+    from discopt._relax.convexity.rules import _run_with_deep_recursion
+    from discopt._relax.factorable_reform import _max_expr_node_count
+
+    depth = _max_expr_node_count(model)
+    if depth <= _DEEP_SOLVE_DEPTH_GATE:
+        return _run()
+    return _run_with_deep_recursion(_run, depth_need=min(4000 + 8 * depth, 1_000_000))
 
 
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
