@@ -279,6 +279,18 @@ def nonconvex_pump(
     if idx.size == 0:
         st.stop = "no free integer column"
         return
+    # #2469: the McCormick relaxation reads every constraint's algebraic body, and
+    # an SOS, logical, indicator or disjunctive constraint has none (it raised
+    # ``AttributeError`` on waters/watersbp). Decline with the reason, before the
+    # build, rather than project onto a relaxation that drops those constraints.
+    from discopt.modeling.core import Constraint as _Constraint
+
+    _other = sorted(
+        {type(c).__name__ for c in model._constraints if not isinstance(c, _Constraint)}
+    )
+    if _other:
+        st.stop = f"non-algebraic constraints ({', '.join(_other)}) are not supported"
+        return
     lo_i = np.ceil(lb[idx] - 1e-9)
     hi_i = np.floor(ub[idx] + 1e-9)
     binary = hi_i - lo_i <= 1.0 + 1e-9

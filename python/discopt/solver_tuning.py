@@ -93,6 +93,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "dins",
     "gins",
     "alns",
+    "linear_rounding",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -101,12 +102,13 @@ _HEUR_MODES = ("auto", "on", "off")
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2), ``nonconvex_pump`` (item 3), ``nlp_diving`` (item 4),
-#: ``mpec`` (item 5), ``consensus_multistart`` (item 6) and ``early_primal`` (#2471)
-#: graduated on their panels. Of item 7's in-tree LNS heuristics, ``gins`` and ``alns``
-#: graduated on their §5 panel (2026-12-08); ``dins`` stays here as a documented opt-in:
-#: SCIP ships DINS off (``HEUR_FREQ`` -1), its neighbourhood already runs by default as
-#: an ALNS arm, and alone it gained one panel instance that ALNS matches. A panel where
-#: the ``dins`` key improves on ALNS would change that.
+#: ``mpec`` (item 5), ``consensus_multistart`` (item 6), ``early_primal`` (#2471) and
+#: ``linear_rounding`` (#2469) graduated on their panels. Of item 7's in-tree LNS
+#: heuristics, ``gins`` and ``alns`` graduated on their §5 panel (2026-12-08); ``dins``
+#: stays here as a documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its
+#: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
+#: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
+#: change that.
 DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
@@ -2745,6 +2747,13 @@ class SolverTuning:
     heur_alns: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_ALNS"))
     """Adaptive LNS, ported from SCIP's ``heur_alns.c`` (#2441 item 7): ``"auto"``
     (ON since its §5 panel), ``"on"`` or ``"off"``."""
+    heur_linear_rounding: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_ROUNDING")
+    )
+    """Linear-row MILP rounding then sub-NLP (#2469): the integer point of the model's
+    linear rows nearest the reference point, its integers fixed in a sub-NLP.
+    ``"auto"`` (ON since its §5 panel, ``docs/dev/flag-retirement-audit.md``), ``"on"``
+    or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

@@ -23,6 +23,7 @@ the model's linear rows implies, and :func:`describe_poles` says which it is.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
@@ -190,7 +191,7 @@ class _LinearRows:
         big = 1e20
         return bool(np.any(self.lb >= big) or np.any(self.ub <= -big))
 
-    def _lp(self, c: np.ndarray, bounds: list):
+    def _lp(self, c: np.ndarray, bounds: list, time_limit: Optional[float] = None):
         """``min c.x`` over the rows and ``bounds`` on discopt's Rust simplex.
 
         #2431: this used ``scipy.optimize.linprog(method="highs")``, which validates
@@ -210,6 +211,7 @@ class _LinearRows:
             A_eq=self.A_eq,
             b_eq=self.b_eq if self.A_eq is not None else None,
             bounds=bounds,
+            time_limit=time_limit,
         )
 
     def range(self, terms: dict[int, float], const: float) -> tuple[float, float]:
@@ -220,9 +222,25 @@ class _LinearRows:
         With no rows (#2431) the LP is the box itself: its optimum is the interval
         sum, computed here without one.
         """
+        lo, hi, _ = self.range_until(terms, const, None)
+        return lo, hi
+
+    def range_until(
+        self, terms: dict[int, float], const: float, deadline: Optional[float]
+    ) -> tuple[float, float, bool]:
+        """:meth:`range` with each LP bounded by ``deadline`` (#2469).
+
+        ``deadline`` is an absolute ``time.perf_counter()`` value or ``None``. An LP
+        stopped by it returns no objective, so its end is reported as the infinity
+        :meth:`range` reports for any unsolved end: no claim, never a wrong bound.
+        The third value is ``False`` when the deadline stopped (or skipped) an LP, so
+        a caller memoizing results can tell a time-dependent answer from the LP's.
+        hvb11 (9817 vars, 10251 rows) at 30 s: one such LP ran about 50 s, past the
+        whole solve's limit, because the budget never reached it.
+        """
         big = 1e20
         if self._box_unrepresentable():
-            return -np.inf, np.inf
+            return -np.inf, np.inf, True
         if not self.has_rows:
             lo = hi = float(const)
             for i, a in terms.items():
@@ -233,7 +251,7 @@ class _LinearRows:
                 hi_b = np.inf if ub_i >= big else ub_i
                 lo += a * lo_b if a > 0 else a * hi_b
                 hi += a * hi_b if a > 0 else a * lo_b
-            return lo, hi
+            return lo, hi, True
         c = np.zeros(self.n)
         for i, a in terms.items():
             c[i] = a
@@ -242,11 +260,21 @@ class _LinearRows:
             for lo, hi in zip(self.lb, self.ub)
         ]
         ends = []
+        complete = True
         for sgn in (1.0, -1.0):
-            res = self._lp(sgn * c, bounds)
+            time_limit = None
+            if deadline is not None:
+                time_limit = deadline - time.perf_counter()
+                if time_limit <= 0.0:
+                    complete = False
+                    ends.append(-sgn * np.inf)
+                    continue
+            res = self._lp(sgn * c, bounds, time_limit)
             ok = res.objective is not None and np.isfinite(res.objective)
+            if not ok and deadline is not None and time.perf_counter() >= deadline:
+                complete = False
             ends.append(sgn * float(res.objective) + const if ok else -sgn * np.inf)
-        return ends[0], ends[1]
+        return ends[0], ends[1], complete
 
     def safe_range(self, terms: dict[int, float], const: float) -> tuple[float, float]:
         """``(lo, hi)`` enclosing ``terms . x + const`` over the rows and the box,

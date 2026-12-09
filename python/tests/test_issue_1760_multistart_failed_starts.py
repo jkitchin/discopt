@@ -130,6 +130,8 @@ def _heuristic_order(monkeypatch, flag):
     # Since #2421 the native kernel takes this model, which runs neither root
     # heuristic; the order is the Python tree's, so pin the solve there.
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    # #2469's heuristics-first phase calls round_and_fix before the tree starts.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
     order: list[str] = []
     for name in ("round_and_fix", "one_hot_config_subnlp"):
         real = getattr(PH, name)

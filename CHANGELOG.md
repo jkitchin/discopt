@@ -29,6 +29,32 @@ The release procedure that produces these entries is documented in
   `deterministic=True`, since its sub-NLP polish is wall-budgeted (#912), and declines on
   a model the solve classifies as LP, QP or MILP. Also standalone
   as `discopt.heuristics.early_primal`.
+- **`linear_rounding` primal heuristic (#2469).** Rounds a reference point onto the
+  model's linear rows with a node-capped MILP (the integer point nearest it), then
+  fixes those integers in a sub-NLP. Rounding column by column broke assignment and
+  cardinality rows, so the sub-NLP was refuted before solving on most MINLPLib
+  instances that still had no point. Standalone as `discopt.heuristics.linear_rounding`;
+  in a solve it runs second in the heuristics-first phase, which now gives each
+  heuristic a capped share of its budget and respects `heuristics={...}`. Panel (254
+  instances, 30 s): points 149 -> 160 (20 gained, 9 lost), certified 60 -> 60.
+  `heuristics={"linear_rounding": False}` or `DISCOPT_HEUR_LINEAR_ROUNDING=0` opts out.
+- **Primal heuristics run first (#2469).** Before presolve and the relaxation build,
+  `Model.solve` now runs the standalone heuristics (subnlp, the nonconvex pump,
+  undercover, round-and-fix) on the model as stated, under at most 30% of the time
+  limit (10 s cap), and stops at the first point `verify_point` accepts. The point
+  seeds the native kernel's incumbent and is reported when the solve ends on a limit
+  with none, or uncertified with a worse one; the bound is unchanged. Skipped for LP
+  and MILP. On the in-repo corpus plus the 181 MINLPLib instances where a 30 s solve
+  found no point and SCIP 10 does: points 100 -> 148 (32 -> 81 on those 181),
+  certified 60 -> 60, measured before main's #2471 pass merged in.
+  `DISCOPT_HEUR_FIRST=0` opts out. It runs after the #2471 pass and only when that
+  pass found no point. It is skipped for:
+  - QP classes and `deterministic=True`;
+  - an `initial_solution`, a warm start, or callbacks.
+
+  The point is adopted through #1440's verified-incumbent path, which refuses a point
+  that crosses a proved bound. On the merged tree (same 254 instances): points
+  148 -> 176 (34 gained, 6 lost), certified 60 -> 60, 79 -> 107 on the 181.
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
@@ -72,6 +98,50 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **A solve that runs out of time with no point now reports a verified trivial one
+  (#2469).** `Model.solve` checks the zero, lower-bound and upper-bound points
+  (#2436's trivial heuristic) during its prework, with the same verification every
+  incumbent gets, and reports the best as status `feasible` when the solve ends on a
+  time, node or iteration limit with no point of its own. The bound is left as the
+  solve proved it, `gap_certified` stays False, and an `infeasible` or `error` result
+  is never overridden; it runs after the #844 fallback, so that fallback still gets
+  its turn. Before, #2436 tried these points only at the native kernel's root, which
+  setup did not reach in 30 s on most of the no-point set. Panel over the in-repo
+  corpus plus the 181 no-point MINLPLib instances at 30 s: points 79 -> 94,
+  certified 60 -> 60, no incumbent failed feasibility. `DISCOPT_TRIVIAL_PRIMAL_EARLY=0`,
+  `DISCOPT_TRIVIAL_PRIMAL=0` and `heuristics={"trivial": False}` switch it off.
+- **Less of the time limit goes to setup before search starts (#2469).** The Rust
+  root presolve stops when a sweep changes nothing: a fixing of an already-fixed
+  variable no longer counts as progress (carton9 ran 16 sweeps, now 2),
+  probing seeds each probe from the box instead of cloning the model, the redundancy
+  pass compares only rows with equal sorted left-hand sides (faclay75 41.4 s -> 7.5 s
+  at a 7.5 s budget), FBBT builds the reduction-count table once per call instead of
+  once per row and pass (elec200 11.4 s -> 0.2 s), and aggregation answers its
+  occurrence checks from one index per scan. On 125 setup-bound MINLPLib instances at
+  a 7.5 s presolve budget the total presolve wall fell from 999 s to 590 s; 121 had
+  hit the budget, now 56; no returned box is looser. The #1981 sign LP ranges in the
+  bilinear-equality rule are memoized per model (gabriel09: 76 ranges, 17.7 s ->
+  29, 6.5 s) and, new and default ON, stop after 10 consecutive ranges that decide
+  no sign (`DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT`, `=0` opts out): waste 20.3 s -> 0.3
+  s, waterno2_24 27.2 s -> 2.9 s; a bound where there was none on crudeoil_li05,
+  gabriel09, waste and waterno2_24. On the 181 instances #2469 lists without a point
+  at 30 s (measured before the sign-LP limit), points found 11 -> 15 and searches
+  started 68 -> 73.
+- **The native kernel's relaxation build is faster (#2469).** The cold build keeps its
+  LP rows in a native buffer and builds each product's four McCormick rows in Rust,
+  through the same core the kernel regenerates them with per node; the interval
+  bounds of a product of plain variables are computed directly instead of by
+  reconstructing and walking the expression; the 0-d `Interval` product runs on
+  Python floats; and `canonicalize` interns `x_i * x_j` directly and merges terms by
+  node identity. Each change leaves the relaxation and the canonical form bit for
+  bit unchanged (hash-checked on the in-repo corpus). Kernel-mode build, before the
+  series against after, two interleaved runs each at load below 1:
+  maxcsp-ehi-85-297-12 20.1/21.2 s -> 10.0/9.8 s, faclay60 24.2/26.5 -> 14.2/16.0 s,
+  celar6-sub0 12.8/13.4 -> 6.5/6.7 s, autocorr_bern50-50 9.1/9.8 -> 4.5/4.6 s,
+  eg_int_s 13.2/12.6 -> 9.8/11.2 s.
+  A shared setup budget for the optional pre-search passes (#2469 item 2) was built
+  behind a flag and measured: 2 of 181 no-point instances gained a point and 2 lost
+  one, against a kill bar of about 20, so it was removed.
 - **Kernel route defaults outside the #2420 flags.** These apply to every model the
   native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
   - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`
@@ -124,6 +194,32 @@ The release procedure that produces these entries is documented in
   bit-identical, pinned by a test against the recursive form). Reachable only from a caller
   outside the solve's deep-recursion guard; found through the early primal pass's sub-NLP on
   pedigree_ex1058 (one row 289k nodes deep), which now also runs under that guard.
+- **Root probing could fix a binary outside its box (#2469).** The Rust presolve's
+  probing read a fixing from a probe on a value the box already excluded, and a later
+  pass overwrote a tightened bound instead of intersecting it. A model whose fixings
+  were contradictory could come back feasible. A fixing outside the box now makes the
+  probe infeasible, bounds are intersected, and a contradictory re-fixing reports the
+  model infeasible.
+- **A heuristic that raised leaked its tuning (#2469).** The heuristics' private
+  `deterministic=True` tuning stayed in force for the rest of the solve when a
+  heuristic raised (34 test failures on CI). Every registered heuristic now restores
+  the tuning on exit.
+- **Three heuristic bugs (#2469).** The additive and product term flatteners in
+  `milp_relaxation` recursed per term and raised `RecursionError` on sums past ~1000
+  terms (mpbp_07, gabriel09, sonet23v4 and three more in the nonconvex pump); they
+  are iterative now, with the same output order. The term classifier read `.body`
+  off SOS constraints (waters, watersbp); it now takes the algebraic rows of
+  indicator and disjunctive constraints and skips SOS and logical ones, and the
+  nonconvex pump declines a model with such constraints, saying why.
+  `heuristics.subnlp` ran unbounded when its start used the whole `time_limit`, and
+  neither it nor `round_and_fix` bounded its FBBT refutation by its deadline
+  (densitymod: 93 s and 42 s on an 8 s cap; now 18 s, from the start solve, and 10 s).
+- **Two pre-search LPs ignored the solve deadline (#2469).** The #1981 sign LP in
+  the bilinear-equality rule got no time budget: on hvb11 (9817 vars, 10251 rows)
+  one LP ran about 50 s and a 30 s solve returned at 47.6 s; it now returns at
+  30.4 s. The native kernel's clamped-box screen LP (`relaxation_floor`) had none
+  either; on nuclear49 it ran past 300 s once setup reached it earlier. Both now take
+  the time left to the deadline, and an LP the deadline stops makes no claim.
 - **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
   (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
   pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and

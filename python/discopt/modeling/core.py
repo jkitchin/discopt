@@ -10942,6 +10942,12 @@ class Model:
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
         _t_solve0 = _time.perf_counter()
+        # #2469: the sign-LP useless count is per solve (the rows and memo persist).
+        from discopt._relax.nonlinear_bound_tightening import (
+            reset_lp_sign_counter as _reset_lp_sign_counter,
+        )
+
+        _reset_lp_sign_counter(self)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -11964,6 +11970,80 @@ class Model:
                         _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
                     )
 
+        # #2469: the trivial points (zero, lower bounds, upper bounds), verified now,
+        # before the solve's setup can spend the budget. #2436 tries them only at the
+        # native kernel's root, which setup never reached in 30 s on 12 of the 181
+        # no-point MINLPLib instances where one of them is feasible. Charged to the
+        # prework below; attached only if the solve ends on a limit with no point.
+        # Default ON; ``DISCOPT_TRIVIAL_PRIMAL_EARLY=0`` opts out.
+        # When the #2471 pass above already verified a point, neither runs.
+        # The exclusions are #2471's: a caller's own start or warm start, callbacks
+        # (a ``cut_callback`` may reject a point ``verify_point`` accepts, and these
+        # points can be the solve's answer) and a decomposition keep their behaviour.
+        _pre_setup_ok = (
+            _early_seed is None
+            and _x0_flat is None
+            and _warm_start_state is None
+            and solver in (None, "bb")
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and cut_callback is None
+            and not kwargs.get("decomposition")
+            and self._objective is not None
+        )
+        # LP, QP and MILP keep their own routes' heuristics and contracts (an LP
+        # solve builds no NLP evaluator, #1743), so neither finder runs on them, as
+        # #2471's pass does not.
+        if _pre_setup_ok:
+            from discopt._relax.problem_classifier import ProblemClass as _PSClass
+            from discopt._relax.problem_classifier import classify_problem as _ps_classify
+
+            _pre_setup_ok = _ps_classify(self) not in (
+                _PSClass.LP,
+                _PSClass.QP,
+                _PSClass.MILP,
+            )
+        _trivial_early = None
+        if _pre_setup_ok:
+            from discopt.solver import _trivial_early_enabled, _trivial_early_point
+
+            if _trivial_early_enabled():
+                _trivial_early = _trivial_early_point(self)
+
+        # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default ON, ``=0`` opts
+        # out). The standalone primal heuristics on the model as stated, before
+        # presolve and the relaxation build, under at most 30% of the limit (10 s
+        # cap). A verified point seeds the native kernel's incumbent
+        # (``_HEUR_FIRST_SEED``, re-verified there; not ``initial_point``, which moves
+        # a solve off the kernel) and is reported below if the solve ends with no
+        # point or an uncertified worse one. Charged to the prework. Skipped for LP
+        # and MILP, which have their own engines' heuristics, and under
+        # ``skip_convex_check=True``, the caller's request for one local solve.
+        # Not under ``deterministic``: the phase's budgets are wall-clock, so which
+        # point it finds depends on machine speed, and that point seeds the kernel's
+        # cutoff and so the tree (#2471's pass is skipped there for the same reason).
+        # The trivial point above has no wall budget and seeds nothing, so it stays.
+        _heur_first = None
+        if _pre_setup_ok and not (deterministic or _deterministic_active()):
+            from discopt.solver import _heur_first_enabled, _heur_first_point
+
+            if _heur_first_enabled():
+                if not skip_convex_check:
+                    from discopt import debug as _hf_debug
+
+                    # The phase's sub-NLPs are not the solve: keep them out of an
+                    # attached debugger, as nested sub-solves are.
+                    with _hf_debug.silenced():
+                        from discopt.solver import _resolve_pounce_options
+
+                        _heur_first = _heur_first_point(
+                            self,
+                            time_limit,
+                            _resolve_pounce_options(
+                                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                            ),
+                        )
+
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
@@ -12052,6 +12132,12 @@ class Model:
         _lift_aux_names: set[str] = set()
         _soc_rows_by_model: dict = {}
         _t_primary0 = _time.perf_counter()
+        from discopt.solver import _HEUR_FIRST_SEED
+
+        # The pre-setup heuristics' refutations may have advanced it; the solve
+        # starts from zero.
+        _reset_lp_sign_counter(self)
+        _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
                 deadline_scope(_primary_tl),
@@ -12081,6 +12167,7 @@ class Model:
                     **kwargs,
                 )
         finally:
+            _HEUR_FIRST_SEED.reset(_hf_token)
             if _debug_guard is not None:
                 _debug_guard.__exit__(None, None, None)
             # Drop the wall-clock deadline ``solve_model`` stashes on the model
@@ -12546,6 +12633,46 @@ class Model:
                         float(_ck_declined_bound),
                         abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
                     )
+
+        # --- #2469: the heuristics-first point and the early trivial point --------
+        # After the #844 fallback and the #1440 adoption, so neither is skipped
+        # because of them, and before the #772 screen and the #1561 backstop, which
+        # judge them like any other incumbent. An error result is left alone.
+        # Both go through #1440's ``_adopt_verified_incumbent``, as #2471's seed does:
+        # a point is installed only when it improves on the route's incumbent, and is
+        # refused, at ERROR, when it contradicts the result (an infeasibility claim, a
+        # certified optimum it improves on, a proved bound it crosses). The status is
+        # never changed and ``gap_certified`` never set.
+        if isinstance(result, SolveResult) and result.status != "error":
+            from discopt.solver import _unpack_solution as _unpack_pre
+
+            for _pre, _pre_name, _pre_issue in (
+                (
+                    None if _heur_first is None else _heur_first[:2],
+                    None if _heur_first is None else _heur_first[2],
+                    "heuristics-first",
+                ),
+                (_trivial_early, "trivial", "early trivial point"),
+            ):
+                if _pre is None:
+                    continue
+                _pre_point, _pre_obj = _pre
+                if _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_pre_obj),
+                    _unpack_pre(self, _pre_point),
+                    abs_gap_tolerance,
+                    what=f"#2469 {_pre_issue}: DISCARDING the verified point",
+                    issue="#2469",
+                    adopted_log=f"#2469 {_pre_issue}: adopted the verified point",
+                ):
+                    _tag = (
+                        f"heuristics-first {_pre_name}"
+                        if _pre_issue == "heuristics-first"
+                        else "early trivial point"
+                    )
+                    result.algorithm_route = f"{result.algorithm_route or 'unknown'} [#2469 {_tag}]"
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self

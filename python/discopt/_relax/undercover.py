@@ -726,6 +726,10 @@ def run_undercover(
             backend=backend,
             evaluator=evaluator,
             time_budget=rem,
+            # #2469: the node-FBBT refutation inside the sub-NLP stops at the budget
+            # too; without this it runs to the solve's deadline, of which a
+            # standalone call has none (densitymod: 93 s on an 8 s cap).
+            bound_refutation=rem is not None,
             nlp_options=nlp_options,
         )
         if polished is not None:

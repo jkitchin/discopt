@@ -99,6 +99,9 @@ def _box(m):
 @pytest.fixture(autouse=True)
 def _flag_on(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_REAL_POW", "1")
+    # #2469: DISCOPT_HEUR_FIRST (default ON) seeds the solve before this test's
+    # mechanism runs; pin it off so the test keeps exercising the unseeded path.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
 
 
 @pytest.mark.parametrize("build,p", CASES)

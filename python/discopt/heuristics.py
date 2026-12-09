@@ -62,6 +62,7 @@ __all__ = [
     "fractional_diving",
     "gins",
     "integer_local_search",
+    "linear_rounding",
     "local_branching",
     "mpec",
     "nlp_diving",
@@ -381,12 +382,24 @@ def subnlp(
     run = _Run(model, "subnlp", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
 
+    # #2469: ``time_limit`` bounds the node-FBBT refutation too. Without
+    # ``bound_refutation`` that pass runs to the solve's deadline, of which a
+    # standalone call has none: on densitymod a ``time_limit=8`` call ran 93 s in it.
+    # A caller's explicit ``bound_refutation`` option still wins.
+    run.options.setdefault("bound_refutation", run.deadline is not None)
+    # ``ph.subnlp`` reads ``time_budget <= 0`` as "no cap" (the NLP's and the
+    # refutation's), so a call whose start used the whole limit ran unbounded.
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None)
     out = ph.subnlp(
         model,
         run.x0(),
         backend=run.backend,
         evaluator=run.evaluator,
-        time_budget=run.remaining(),
+        # ``left``, not a fresh ``run.remaining()``: that can come back 0.0, which
+        # ``ph.subnlp`` reads as "no cap".
+        time_budget=left,
         **run.options,
     )
     return run.finish(_point(out))
@@ -989,6 +1002,53 @@ def nonconvex_pump(
     if not st.built and x is None:
         return run.declined(st.stop or "the relaxation could not be built")
     return run.finish(x, f"no point ({st.stop})")
+
+
+def linear_rounding(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Round ``start`` onto the model's linear rows with a MILP, then sub-NLP (#2469).
+
+    The integer point of every linear row of the model nearest ``start`` in L1 over
+    the integer columns (a node-capped MILP on discopt's Rust engine, at most 40% of
+    ``time_limit``), its integers fixed in :func:`subnlp`, started from the
+    continuous values of ``start`` and then from the MILP's. Unlike rounding ``start``
+    column by column it keeps assignment and cardinality rows satisfied. Wraps
+    :func:`discopt._relax.primal_heuristics.linear_rounding`. Declines on a model
+    with no integer column. ``incumbent`` and ``seed`` are unused.
+
+    ``stats``: ``milp_wall``, ``start`` (which start produced the point), the
+    sub-NLP outcome per start and ``stop``.
+    """
+    run = _Run(model, "linear_rounding", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if run.options:
+        run.close()
+        raise TypeError(f"linear_rounding: unknown options {sorted(run.options)}")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer column to round")
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None)
+    st: dict = {}
+    out = ph.linear_rounding(
+        model,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        stats=st,
+    )
+    run.stats.update(st)
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
 
 
 def nlp_diving(
@@ -1788,6 +1848,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_shift_repair": linear_shift_repair,
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
+    "linear_rounding": linear_rounding,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,
@@ -1797,6 +1858,36 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "consensus_multistart": consensus_multistart,
     "early_primal": early_primal,
 }
+
+
+def _restoring_tuning(fn: Callable[..., HeuristicResult]) -> Callable[..., HeuristicResult]:
+    """``fn`` with the ambient :class:`~discopt.solver_tuning.SolverTuning` restored
+    when it returns or raises.
+
+    ``_Run`` publishes ``deterministic=True`` for a deterministic call and resets it
+    in ``finish``/``close``; a heuristic that raised in between left it published for
+    the rest of the process (#2469: the heuristics-first phase catches a heuristic's
+    exception and goes on, and every later solve in that process then ran with
+    ``deterministic=True``).
+    """
+    import functools
+
+    from discopt import solver_tuning
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> HeuristicResult:
+        token = solver_tuning._current.set(solver_tuning._current.get())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            solver_tuning._current.reset(token)
+
+    return wrapper
+
+
+for _name, _fn in list(_REGISTRY.items()):
+    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(_fn)
+del _name, _fn
 
 
 def available() -> dict[str, Callable[..., HeuristicResult]]:

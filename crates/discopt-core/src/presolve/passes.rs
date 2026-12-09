@@ -164,7 +164,9 @@ impl PresolvePass for ProbingPass {
         // Also pin any fixed vars.
         for &(idx, val) in &result.fixed_vars {
             if idx < ctx.bounds.len() {
-                ctx.bounds[idx] = Interval::point(val);
+                // Intersect, never overwrite: a fixing outside the box must surface
+                // as an empty interval, not replace the box (#2469 review).
+                ctx.bounds[idx] = ctx.bounds[idx].intersect(&Interval::point(val));
             }
         }
 
@@ -735,6 +737,34 @@ impl PresolvePass for DiagnosticOnlyPass {
         }];
         delta.structure.cliques = vec![(0, 1)];
         delta.structure.redundant_constraints = vec![0];
+        delta
+    }
+}
+
+/// Test-only pass that fixes variable 0 to its lower bound on every sweep and
+/// reports the fixing every time — the shape probing had on carton9 before
+/// #2469 (the same 47 fixings re-reported each sweep, zero bound changes).
+/// The first sweep's fixing is real progress; every later one re-reports a
+/// variable the box already fixes and must not buy another sweep.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+pub struct RefixingPass;
+
+#[cfg(test)]
+impl PresolvePass for RefixingPass {
+    fn name(&self) -> &'static str {
+        "refixing"
+    }
+    fn category(&self) -> PassCategory {
+        PassCategory::BoundsOnly
+    }
+    fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
+        let mut delta = PresolveDelta::empty("refixing", ctx.iter);
+        let before = ctx.bounds.clone();
+        let lo = ctx.bounds[0].lo;
+        ctx.bounds[0] = Interval::point(lo);
+        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
+        delta.vars_fixed = vec![(0, lo)];
         delta
     }
 }

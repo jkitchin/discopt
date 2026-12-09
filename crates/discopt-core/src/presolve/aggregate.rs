@@ -161,6 +161,10 @@ fn try_one_aggregation(
 ) -> Option<(ModelRepr, AggregationRecord)> {
     // Build leaf → block index map for scalar continuous variables.
     let leaves = scalar_continuous_var_leaves(model);
+    let leaf_block: std::collections::HashMap<ExprId, usize> =
+        leaves.iter().map(|&(b, l)| (l, b)).collect();
+    // Built on the first candidate that needs it, once per scan (#2469).
+    let mut occ: Option<LeafOccurrence> = None;
 
     for (ci, c) in model.constraints.iter().enumerate() {
         // A single scan walks every constraint body against every candidate leaf, so
@@ -198,8 +202,8 @@ fn try_one_aggregation(
         // Both leaves must be scalar continuous variables we know about.
         let (leaf_a, ca) = linear[0];
         let (leaf_b, cb) = linear[1];
-        let block_a = leaves.iter().find(|(_, l)| *l == leaf_a).map(|(b, _)| *b);
-        let block_b = leaves.iter().find(|(_, l)| *l == leaf_b).map(|(b, _)| *b);
+        let block_a = leaf_block.get(&leaf_a).copied();
+        let block_b = leaf_block.get(&leaf_b).copied();
         let (block_a, block_b) = match (block_a, block_b) {
             (Some(a), Some(b)) if a != b => (a, b),
             _ => continue,
@@ -214,10 +218,14 @@ fn try_one_aggregation(
         // For each leaf, count its appearances in expressions OTHER
         // than this equality. Both must already be skipped — i.e.
         // appear nowhere else — for that leaf to be eliminable.
-        let appears_a_elsewhere =
-            leaf_appears_outside(model, ci, leaf_a) || leaf_block_aliased(model, block_a, leaf_a);
-        let appears_b_elsewhere =
-            leaf_appears_outside(model, ci, leaf_b) || leaf_block_aliased(model, block_b, leaf_b);
+        //
+        // #2469: answered from an occurrence index built once per scan. The
+        // per-candidate walks of every constraint body (and of the whole arena
+        // for the alias check) made one scan O(candidates x model): on
+        // gastrans582_* the pass used the whole 7.5 s presolve budget.
+        let occ = occ.get_or_insert_with(|| LeafOccurrence::build(model));
+        let appears_a_elsewhere = occ.appears_outside(ci, leaf_a) || occ.aliased(block_a);
+        let appears_b_elsewhere = occ.appears_outside(ci, leaf_b) || occ.aliased(block_b);
 
         // Pick the eliminable target: prefer the one with no other
         // appearances. If both qualify, choose the lower block index
@@ -351,8 +359,109 @@ fn scalar_continuous_var_leaves(model: &ModelRepr) -> Vec<(usize, ExprId)> {
     out
 }
 
+/// Where each scalar `Variable` leaf occurs: in the objective, and in which
+/// constraint bodies. Answers [`leaf_appears_outside`] and [`leaf_block_aliased`]
+/// for every candidate of one scan from a single walk of the model (#2469).
+struct LeafOccurrence {
+    /// Leaves reachable from the objective.
+    in_objective: HashSet<usize>,
+    /// Per constraint, the sorted, deduplicated leaves reachable from its body.
+    per_constraint: Vec<Vec<usize>>,
+    /// Per leaf, the number of constraint bodies it is reachable from.
+    n_constraints: std::collections::HashMap<usize, usize>,
+    /// Number of size-1 `Variable` nodes per block.
+    scalar_nodes_per_block: std::collections::HashMap<usize, usize>,
+}
+
+impl LeafOccurrence {
+    fn build(model: &ModelRepr) -> Self {
+        let mut scalar_nodes_per_block = std::collections::HashMap::new();
+        for nid in 0..model.arena.len() {
+            if let ExprNode::Variable { index, size, .. } = model.arena.get(ExprId(nid)) {
+                if *size == 1 {
+                    *scalar_nodes_per_block.entry(*index).or_insert(0) += 1;
+                }
+            }
+        }
+        let in_objective: HashSet<usize> = reachable_variable_nodes(&model.arena, model.objective)
+            .into_iter()
+            .collect();
+        let mut n_constraints = std::collections::HashMap::new();
+        let per_constraint: Vec<Vec<usize>> = model
+            .constraints
+            .iter()
+            .map(|c| {
+                let leaves = reachable_variable_nodes(&model.arena, c.body);
+                for &l in &leaves {
+                    *n_constraints.entry(l).or_insert(0) += 1;
+                }
+                leaves
+            })
+            .collect();
+        Self {
+            in_objective,
+            per_constraint,
+            n_constraints,
+            scalar_nodes_per_block,
+        }
+    }
+
+    /// [`leaf_appears_outside`]: in the objective, or in a body other than `skip_ci`'s.
+    fn appears_outside(&self, skip_ci: usize, leaf: ExprId) -> bool {
+        if self.in_objective.contains(&leaf.0) {
+            return true;
+        }
+        let total = self.n_constraints.get(&leaf.0).copied().unwrap_or(0);
+        let own = self
+            .per_constraint
+            .get(skip_ci)
+            .is_some_and(|v| v.binary_search(&leaf.0).is_ok()) as usize;
+        total > own
+    }
+
+    /// [`leaf_block_aliased`]: the block has more than one size-1 `Variable` node.
+    fn aliased(&self, block: usize) -> bool {
+        self.scalar_nodes_per_block
+            .get(&block)
+            .copied()
+            .unwrap_or(0)
+            > 1
+    }
+}
+
+/// Sorted ids of the `Variable` nodes reachable from `root` (the nodes
+/// [`expr_contains_leaf`] can find from it).
+fn reachable_variable_nodes(arena: &ExprArena, root: ExprId) -> Vec<usize> {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<ExprId> = vec![root];
+    let mut out = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id.0) {
+            continue;
+        }
+        match arena.get(id) {
+            ExprNode::Variable { .. } => out.push(id.0),
+            ExprNode::Constant(_) | ExprNode::ConstantArray(_, _) | ExprNode::Parameter { .. } => {}
+            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
+                stack.push(*operand);
+            }
+            ExprNode::FunctionCall { args, .. } => stack.extend(args.iter().copied()),
+            ExprNode::Index { base, .. } => stack.push(*base),
+            ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// True if the variable block has more than one `Variable` arena leaf.
-/// Alias situations are out of scope for v0.
+/// Alias situations are out of scope for v0. (The reference for
+/// [`LeafOccurrence::aliased`].)
+#[cfg(test)]
 fn leaf_block_aliased(model: &ModelRepr, block: usize, _leaf: ExprId) -> bool {
     let mut count = 0;
     for nid in 0..model.arena.len() {
@@ -369,7 +478,8 @@ fn leaf_block_aliased(model: &ModelRepr, block: usize, _leaf: ExprId) -> bool {
 }
 
 /// True if `leaf` appears in any constraint body except `skip_ci`,
-/// or in the objective.
+/// or in the objective. (The reference for [`LeafOccurrence::appears_outside`].)
+#[cfg(test)]
 fn leaf_appears_outside(model: &ModelRepr, skip_ci: usize, leaf: ExprId) -> bool {
     if expr_contains_leaf(&model.arena, model.objective, leaf) {
         return true;
@@ -385,6 +495,7 @@ fn leaf_appears_outside(model: &ModelRepr, skip_ci: usize, leaf: ExprId) -> bool
     false
 }
 
+#[cfg(test)]
 fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
     let mut visited: HashSet<usize> = HashSet::new();
     let mut stack: Vec<ExprId> = vec![root];
@@ -527,6 +638,63 @@ mod tests {
             rhs,
             name: None,
         }
+    }
+
+    /// #2469: the occurrence index answers exactly what the per-candidate walks
+    /// answered, for every (row, leaf) pair. Random chains of 2-variable
+    /// equalities over 8 variables, one variable duplicated as a second node
+    /// (an alias), a random objective variable.
+    #[test]
+    fn occurrence_index_matches_reference_walks() {
+        let mut state: u64 = 0x2469;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut checked = 0;
+        for _ in 0..200 {
+            let mut arena = ExprArena::new();
+            let mut leaves: Vec<ExprId> = (0..8)
+                .map(|i| scalar_var(&mut arena, &format!("v{i}"), i))
+                .collect();
+            // An alias node for block 3.
+            leaves.push(scalar_var(&mut arena, "v3", 3));
+            let n_rows = 1 + next() % 8;
+            let constraints: Vec<ConstraintRepr> = (0..n_rows)
+                .map(|_| {
+                    let a = leaves[next() % leaves.len()];
+                    let b = leaves[next() % leaves.len()];
+                    affine_eq(&mut arena, 1.0, a, 2.0, b, 1.0)
+                })
+                .collect();
+            let objective = leaves[next() % leaves.len()];
+            let model = ModelRepr {
+                arena,
+                objective,
+                objective_sense: ObjectiveSense::Minimize,
+                constraints,
+                variables: (0..8).map(|i| vinfo(&format!("v{i}"), 0.0, 1.0)).collect(),
+                n_vars: 8,
+            };
+            let occ = LeafOccurrence::build(&model);
+            for ci in 0..model.constraints.len() {
+                for &leaf in &leaves {
+                    assert_eq!(
+                        occ.appears_outside(ci, leaf),
+                        leaf_appears_outside(&model, ci, leaf),
+                        "row {ci} leaf {leaf:?}"
+                    );
+                    checked += 1;
+                }
+            }
+            for b in 0..8 {
+                assert_eq!(occ.aliased(b), leaf_block_aliased(&model, b, ExprId(0)));
+            }
+            assert!(occ.aliased(3));
+        }
+        assert!(checked > 1000, "only {checked} comparisons");
     }
 
     /// #2362 sweep. `0.1 + 0.2 + x + c y == 0.3`, `x` in `[0, 10]` only here, `y`

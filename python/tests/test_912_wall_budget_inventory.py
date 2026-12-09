@@ -356,6 +356,14 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # #2469: ``linear_rounding`` shares what is left of its own ``deadline`` (the
+    # caller's slice) between its two sub-NLP starts. Its only in-solve caller, the
+    # heuristics-first phase, does not run under ``deterministic``.
+    (
+        "_relax/primal_heuristics.py",
+        "(float(deadline) - _now()) / (len(starts) - k)",
+        "contract",
+    ),
     # ``compute_iis(total_time_limit=...)`` (#2093): each feasibility probe's
     # ``time_limit`` is the caller's own per-probe limit, cut to what is left of
     # the caller's own overall budget. Both numbers are the caller's; nothing is

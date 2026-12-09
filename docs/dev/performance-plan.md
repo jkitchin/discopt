@@ -19366,3 +19366,204 @@ and POUNCE's verdicts verified, so the remaining primal rows (`tls7`,
 `pedigree_ex485`; `fo9`'s in-house sub-MIP returns RENS-infeasible) are a primal-search
 question, not a correctness one. Class 2 moved on its lever, the MILP tree (bound
 40/15 on the 90), and the 22 large masters still end uncertified at 30 s.
+
+
+## 138. #2469: where the 30 s budget goes before search starts (2026-12-08)
+
+**Question.** #2469 (main `fc389f00c`) listed 233 MINLPLib instances with no point at
+30 s against SCIP, and proposed (1) a probing work limit, (2) one shared setup budget,
+(3) reusing root presolve in the native kernel's seed builder.
+
+**Item 3 is not reproduced** at `6a7d036`: a carton9 30 s solve makes exactly one
+`run_root_presolve` call (py-spy), with no samples under `_native_kernel_seed`.
+
+**Root presolve: defects, not a missing limit.** Presolve alone, 125 setup-bound
+instances, 7.5 s budget, main interleaved with this branch: total wall 999.2 -> 589.8 s,
+`TimeBudget` exits 121 -> 56, median 7.50 -> 5.81 s; no returned box looser (46
+identical, 62 tighter, 17 with a different column count after rewrites). In-repo corpus
+at a 120 s cap: 6.98 -> 2.65 s, 283 -> 156 sweeps, 73/74 boxes bit-identical; beuster
+differs by at most 1e-10 relative, and its deterministic 5-node solve is bit-identical
+(objective, bound, root bound). The causes, each bound-neutral:
+
+- A fixing of an already-fixed variable counted as progress (#1053's class): carton9
+  re-reported the same 47 probing fixings every sweep and ran 16 sweeps instead of 2.
+- Probing cloned the model per probe; it now seeds FBBT from the box.
+- Redundancy compared all row pairs: faclay75 41.4 s against a 7.5 s budget, now
+  grouped by sorted left-hand side (7.53 s, within budget).
+- FBBT rebuilt the reduction-count table per row and pass: elec200 11.4 s -> 0.22 s.
+- Aggregation walked the whole model per occurrence check (arki0005, gastrans582).
+
+**Probing limit (item 1): retired.** SCIP's `maxtotaluseless` idea behind
+`DISCOPT_PROBING_USELESS_LIMIT` cut presolve wall a further 590 -> 430 s, but on its
+panel (133 instances, 30 s) it was cert-clean and gained nothing: certified 60 -> 60,
+points 85 -> 85, and casctanks worse in 3/3 reps. The presolve time it saved never
+reached a solve result. *Falsified:* "presolve probing is what keeps search from
+starting".
+
+**Where setup goes after the presolve fixes.** The 104 instances whose search never
+started at 30 s on this branch, profiled at 30 s (py-spy, 20 Hz, 103 usable, about
+3090 s total): native kernel 750 s (spec build 520 s, of which `build_uniform_relaxation`
+508 s), the optional tightening passes 586 s (declared box 223, root presolve 192,
+nonlinear 116, OBBT 54), convexity routing 199 s, `has_factorable_work` 190 s,
+reformulations 145 s. The optional passes take a median 3.8 s per instance (at least
+10 s on 16). The largest single optional cost was the #1981 sign LP inside
+`BilinearProductEqualityRule`, 240 s, and it decided nothing: 0 of 1348 LP ranges on
+waste, gasprod_sarawak81, waterno2_24 and gabriel09 made a factor sign-stable.
+
+- Repeats: gabriel09 asked 76 ranges, 52 exact repeats; memoized per model
+  (bound-neutral), 17.7 -> 6.5 s.
+- `DISCOPT_FBBT_SIGN_LP_USELESS_LIMIT` (stop after 10 non-deciding ranges): graduated
+  default ON on its panel (94 instances, 30 s): cert-clean, a bound where OFF had none
+  on crudeoil_li05, gabriel09, waste and waterno2_24 in 3/3 reps, mpbp_30 lost its
+  bound in 3/3 (the Python tree starts earlier and ends without a root bound).
+- Two LPs had no deadline: the sign LP (hvb11: one LP ran ~50 s, the 30 s solve
+  returned at 47.6 s; now 30.4 s) and the kernel's clamped-box screen LP (nuclear49 ran
+  past 300 s once setup reached it). Both now take the time left.
+
+**Solve-level result.** The 181 no-point instances available here, 30 s, main
+interleaved with this branch before the sign-LP limit: points found 11 -> 15 (7 gained,
+3 lost, the 3 losses timing flips at the deadline on rerun), searches started 68 -> 73,
+a bound 83 -> 88, total wall 5606 -> 5643 s.
+
+**Item 2 (shared setup budget): built, measured, retired.** A cap can only skip the
+optional passes. On the 104 instances above, the median cap saving would be 3.8 s while
+the mandatory structure passes (kernel spec build, convexity routing,
+`has_factorable_work`, reformulations) take most of the rest: eg_int_s builds its
+uniform relaxation for 10.2 s on 8 variables and 28 rows of about 4170 nodes each, in
+per-node Python interval and curvature work. The experiment #2469 asks for was then
+run as `DISCOPT_SETUP_BUDGET` (one deadline at 0.3 of `time_limit` from the solve's
+start for the declared-box and periodic tightening, the `PresolveDeadline`
+reformulations, root presolve, reverse AD, the eigenvalue diagnostic, the root
+nonlinear tightening and root OBBT). Entry probe on maxcsp-ehi-85-297-12 at 30 s:
+`integer_bilinear` skipped and `factorable` abandoned at 11.2 s as designed, and still
+no point, because the kernel's relaxation build that follows did not finish. Panel
+(`flag_onoff_corpus_panel.py --time-limit 30 --jobs 3`, in-repo corpus plus the 181
+no-point instances, 254 rows): points 95 -> 95 (gained oil and qap, lost kan_r5_h1_n8
+and super3t, each by the solve switching between the native kernel and the Python
+tree), certified 60 -> 59 (tspn10, 29.4 s OFF against 30.1 s ON), 0 errors, 190
+feasibility checks. Kill criterion (fewer than about 20 instances gaining a point):
+met, so the flag and its implementation are deleted. The estimate above holds: the
+time is in passes a budget cannot skip.
+
+**Kernel relaxation build: constant-factor work.** That is where the same PR went
+instead, each change bound-neutral (relaxation or canonical-DAG hash identical to its
+parent on all 74 in-repo corpus instances in both build modes, with a bit-for-bit test
+against the code it replaces):
+
+| change (build mode) | maxcsp-ehi-85-297-12 | faclay60 | celar6-sub0 | autocorr_bern50-50 |
+|---|---|---|---|---|
+| scalar `Interval` product, inlined slack (default) | 26.0/23.5 -> 21.1/18.4 | 24.2/28.4 -> 20.7/23.4 | 15.4/19.2 -> 13.9/16.6 | 93.4/83.2 -> 77.4/75.8 |
+| native row buffer + McCormick rows in Rust (kernel) | 18.2/16.7 -> 12.0/13.9 | 18.9/20.5 -> 15.8/16.0 | 9.8/9.8 -> 7.4/7.5 | 7.1/7.8 -> 5.1/5.6 |
+| direct bounds of variable products (kernel) | 13.8/13.4 -> 11.3/11.2 | 16.0/19.2 -> 14.8/15.5 | 9.8/9.4 -> 8.0/7.6 | 6.5/5.4 -> 4.7/4.3 |
+
+Seconds of `build_uniform_relaxation`, parent -> change, two runs each, interleaved in
+alternating order. Each row is its own run: compare within a row, not across rows (the
+kernel mode skips the separable floor and convex lift, which is most of
+autocorr_bern50-50's default-mode build, and the last row ran at load 7-10 on 4
+cores beside the panel). Every pair had the same relaxation hash.
+
+`canonicalize` (one pass per solve) took a `x_i * x_j` shortcut in `_prod` and
+identity-keyed merge dicts, with the canonical DAG unchanged (node-by-node hash, all 74
+corpus instances and 279 of the 281 scratch MINLPLib instances; the other two, waters
+and watersbp, hold SOS constraints that a direct `canonicalize` call rejects in both
+arms): maxcsp-ehi-85-297-12
+5.1/5.0/5.3 -> 4.6/4.4/5.0 s, three interleaved runs; faclay60 (9.0 s),
+celar6-sub0, autocorr_bern50-50 and eg_int_s within run-to-run spread. What is left
+there is the generic walk itself: on faclay60, 341,990 nodes at about 25 us each, the
+largest single cost `_sum_node` (251k calls) and the scalarizer's shape inference. A
+further constant factor there means a native canonicalizer, not more Python tuning.
+
+End to end, the commit before the series (`13f7472`) against the series' last
+commit, kernel mode, two interleaved runs each at load 0.6-1.0, relaxation hash
+identical in every pair: maxcsp-ehi-85-297-12 20.1/21.2 -> 10.0/9.8 s, faclay60
+24.2/26.5 -> 14.2/16.0 s, celar6-sub0 12.8/13.4 -> 6.5/6.7 s, autocorr_bern50-50
+9.1/9.8 -> 4.5/4.6 s, eg_int_s 13.2/12.6 -> 9.8/11.2 s. About 2x on the
+bilinear-dominated builds; eg_int_s, whose time is in per-node curvature and
+interval work on a few large rows rather than in products, gains least.
+
+Solve counts, same two trees (`13f7472` before, the series after), in-repo corpus
+plus the 181 instances on which discopt had no point, 254 rows, 30 s, 3 jobs, load
+about 4, each arm in a fresh process and checked to import its own tree: points
+92 -> 95 (gained catmix800, maxcsp-geo50-20-d4-75-36, rocket200; none lost),
+certified 59 -> 60 (gained tspn10, none lost), instances with a bound 164 -> 167,
+0 errors, 187 incumbent feasibility checks, no bound above its reference. SGM wall on
+the 59 certified by both 1.37 -> 1.25 s, nodes identical on 56 of them. Ten bounds
+are looser at the deadline and four tighter; the relaxation is hash-identical, so
+these are runs reaching different points in the same search, not a weaker bound. The
+gain is real but small: 3 of the 181 no-point instances, far short of the ~20 the
+issue hoped setup savings would buy. On the rest setup is no longer the main cost,
+or search starts and finds nothing in the time left.
+
+**Heuristics first: measured, built, graduated.** SCIP 10 (`pyscipopt`, 30 s, one
+thread, `limits/solutions=1`) finds a point on 177 of the 181 no-point instances, at a
+median 2.0 s and at the root on 147; its first point came from subnlp (58), clique
+(25), undercover (17), trivial (16), ALNS (15), trysol (12) and others. discopt has
+subnlp, undercover, a nonconvex pump and round-and-fix as standalone functions
+(`discopt.heuristics`); its solve reaches them only after presolve, classification and
+the relaxation build. Entry experiment: those functions on each instance's model as
+read from `.nl`, no presolve, 8 s cap each in a fixed order, fresh process per
+instance, every point through `verify_point`: a point on 93 of 181, 89 within 30 s of
+process start (first finder subnlp 48, nonconvex_pump 29, undercover 13, other 3). The
+probe also raised on 8 instances and overran its cap on one; the three bugs behind
+those are fixed in the same PR. `DISCOPT_HEUR_FIRST` runs subnlp, nonconvex_pump,
+undercover and round_and_fix in that order before presolve under min(30% of the limit,
+10 s), from one shared NLP-relaxation start capped at 40% of that (on faclay60 the start
+alone ran 10 s and left nothing; subnlp finds the point from the midpoint). The first
+verified point is offered to the native kernel as a seed and reported if the solve ends
+without a better one. It is not passed as `initial_point`: that moves a solve off the
+native kernel onto the Python tree. Panel (in-repo corpus plus the 181, 254 rows, 30 s,
+3 jobs): points 100 -> 148, certified 60 -> 60, bounds 160 -> 172, 0 problems, 248
+feasibility checks; both-certified SGM wall 1.16 -> 1.21 s. On the 181 alone, points
+32 -> 81. Graduated default ON. The
+100 still without a point are mostly whole families (gastrans582, pooling_spp, pb30/35,
+p_ball, waterno2, nd_netgen, maxcsp-ehi); there SCIP's first point came from subnlp
+(25), undercover (13), ALNS (11) and clique (10), so the next step is why our subnlp
+and undercover miss where SCIP's do not, and a clique heuristic.
+
+**Linear-row rounding: measured, built, graduated.** On the 100 still without a point,
+our subnlp was refuted in 0.02-0.13 s on most: rounding the NLP relaxation (an interior
+point, 37-112 fractional integers) column by column broke assignment and cardinality
+rows (`refuted: integer_rows`). SCIP's sub-NLP starts from a simplex vertex. Entry
+experiment (scratch prototype, fresh process per instance): the integer point of the
+model's linear rows nearest the relaxation point, by a 2000-node MILP on the Rust
+engine, then subnlp with those integers fixed: a point on 26 of the 100, among them
+every pb30/pb35 and maxcsp-ehi instance, where SCIP's first point came from clique.
+Built as `linear_rounding` (key in `HEURISTIC_KEYS`), second in the phase; the phase
+now caps each heuristic at a share of the time after the start, since first-come
+budgets let the pump starve undercover on 6 instances the standalone probe solved.
+Panel (254 rows, 30 s, `DISCOPT_HEUR_LINEAR_ROUNDING` 0 vs 1, both arms on the new
+schedule): points 149 -> 160 (20 gained, 9 lost, the losses mostly pump finds now
+started later), certified 60 -> 60, 0 problems, 309 feasibility checks, both-certified
+SGM wall 1.12 -> 1.12 s. The schedule alone, against the previous ON arm: 148 -> 149.
+On the 181: 32 (before the phase) -> 81 -> 92. Graduated default ON.
+
+**After merging main (#2471 early primal pass).** The numbers above were measured
+before main's #2471 merged in; they describe the branch, not the merged tree, and are
+qualified by this paragraph. On the merged tree the #2471 pass runs first and the two
+#2469 passes run only when it found nothing. Review changes in the same PR:
+- the phase is skipped under `deterministic=True` and on QP classes;
+- the phase deadline is published to the heuristics;
+- points are adopted through #1440's `_adopt_verified_incumbent`, which refuses one
+  that crosses a proved bound;
+- a leak of the heuristics' `deterministic` tuning into the rest of the solve is fixed.
+
+Panel (`--flag DISCOPT_HEUR_FIRST`, 254 rows, 30 s, 3 jobs; the container restarted at
+row 90 and the remaining 164 were rerun with `--only`):
+- points 148 -> 176 (34 gained, 6 lost);
+- bounds 162 -> 171;
+- certified 60 -> 60, none gained or lost;
+- 0 bounds above a reference optimum;
+- 324 incumbent feasibility checks, all feasible;
+- both-certified SGM wall 1.19 -> 1.19 s, nodes identical on 58 of 60;
+- total wall 6251 -> 6422 s.
+
+On the 181, points 79 -> 107 with the flag; 74 still have none, filed as #2490-#2493.
+
+Four of the six losses (4stufen, crudeoil_lee4_05, kan_r5_h1_n8, watertreatnd_flow)
+move from the native kernel to the Python tree. Traced on 4stufen:
+- the phase spends its full 9 s and finds nothing;
+- the native seed's LP feasibility pump (#2436) then starts at 18.2 s instead of 10.2 s
+  and stops one sub-NLP short of the point;
+- with no seed, the #2431 trial slice is already spent, so the kernel declines.
+
+This is a zero-sum time effect, not a routing defect. #2490 tracks it.

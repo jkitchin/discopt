@@ -262,6 +262,9 @@ def test_seed_is_adopted_when_the_route_returns_no_incumbent(monkeypatch):
     m = _seed_model()
     seen: list = []
     monkeypatch.setattr(S, "solve_model", _no_incumbent_route(seen))
+    # #2469's own pre-setup finders would hand the OFF arm a point; pin them off.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0")
     off = m.solve(time_limit=20, heuristics=OFF)
     assert off.x is None and seen == [None]
 

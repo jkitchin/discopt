@@ -33,9 +33,10 @@ heuristic instead of the user's solve. See :func:`outermost_solve`.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Optional, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, ParamSpec, TypeVar
 
 from .checkpoints import Checkpoint
 from .context import DebugContext, NodeLineage
@@ -60,6 +61,7 @@ __all__ = [
     "rust_hook",
     "make_session",
     "outermost_solve",
+    "silenced",
 ]
 
 # Thread-local active session. ``None`` => detached => fire() is a no-op.
@@ -126,6 +128,23 @@ def current() -> Optional[DebugSession]:
 
 def is_attached() -> bool:
     return _active() is not None
+
+
+@contextlib.contextmanager
+def silenced() -> Iterator[None]:
+    """Run a block as a nested sub-solve: no checkpoint from inside reaches the session.
+
+    For work a solve does *before* :func:`outermost_solve` has raised the depth,
+    such as the #2469 heuristics-first phase in ``Model.solve``: its sub-NLPs would
+    otherwise fire ``iter_start``/``terminated`` into the user's session as if they
+    were the solve.
+    """
+    depth = getattr(_TLS, "depth", 0)
+    _TLS.depth = max(depth, 1) + 1
+    try:
+        yield
+    finally:
+        _TLS.depth = depth
 
 
 def instruments_this_solve() -> bool:
