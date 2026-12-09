@@ -2984,18 +2984,18 @@ fn lazy_heuristics_enabled() -> bool {
         return on;
     }
     let raw = std::env::var("DISCOPT_MILP_LAZY_HEUR").unwrap_or_default();
-    parse_lazy_heur(&raw)
+    parse_lazy_heur(&raw).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The parse table behind [`lazy_heuristics_enabled`]; garbage is refused, not defaulted.
-fn parse_lazy_heur(raw: &str) -> bool {
+fn parse_lazy_heur(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        other => panic!(
-            "DISCOPT_MILP_LAZY_HEUR={other:?} is not recognized (expected 1/true/yes/on or \
-             0/false/no/off). Refusing rather than silently picking an arm."
-        ),
+        "0" | "false" | "no" => Ok(false),
+        "" | "1" | "true" | "yes" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_MILP_LAZY_HEUR={other:?} is not recognized (expected 1/true/yes or \
+             0/false/no). Refusing rather than silently picking an arm."
+        )),
     }
 }
 
@@ -3043,9 +3043,14 @@ struct SubMipBase {
 }
 
 /// #2481: does structural `x` violate one of `rows` (`coeffs . x >= rhs`, the lazy
-/// separator's rows staged for the next fold)? The tolerance is relative to the
-/// row's activity terms and far below the separator's own (`1e-6` per unit
-/// coefficient), so a point it reports violating is one the separator would cut.
+/// separator's rows staged for the next fold)? The tolerance, `1e-9` relative to the
+/// row's largest activity term, is not the separator's own (the OA route's is
+/// `1e-6 * min(1, row norm)` on the raw activity, `oa.py` `collect_new_lazy_cuts`;
+/// `MilpLazyHook` is generic, so the driver does not copy one hook's constant). The
+/// screen therefore only errs one way: it can refuse a point the separator would accept
+/// within its tolerance (a lost heuristic incumbent, or a node re-queued until the
+/// fold), and it never passes a point that violates a staged row by more than its own
+/// tolerance. Refusing is always safe; the staged rows reach the LP at the fold.
 fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
     rows.iter().any(|cut| {
         let mut act = 0.0f64;
@@ -8424,7 +8429,11 @@ fn solve_milp_node_search(
                 }
                 Some(h) => {
                     let improves = tm.incumbent().is_none_or(|(_, v)| hv < v);
-                    if improves && hx.len() == ns {
+                    if improves && hx.len() != ns {
+                        // Measured 0 on 8 of #2481's panel rows (tls2, tls4, fo9, slay06h, syn40m04m,
+                        // squfl010-080, m7_ar4_1, batchs101006m); counted so a point is never lost silently.
+                        crate::profile::incr(crate::profile::Ctr::LazyHeurWrongLength);
+                    } else if improves {
                         crate::profile::incr(crate::profile::Ctr::LazyHeurSeparated);
                         match separate_screened!(h, &hx) {
                             MilpLazyVerdict::Accept => {
@@ -17449,6 +17458,20 @@ mod tests {
         }
         for bad in ["2", "on", "y"] {
             assert!(parse_cut_lp(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn lazy_heur_parse_refuses_garbage() {
+        // Graduated default ON: unset/empty reads as on; `0` is the opt-out.
+        for off in ["0", "false", "NO"] {
+            assert!(!parse_lazy_heur(off).unwrap(), "{off:?} must read as off");
+        }
+        for on in ["", " ", "1", "true", " yes "] {
+            assert!(parse_lazy_heur(on).unwrap(), "{on:?} must read as on");
+        }
+        for bad in ["2", "on", "off", "y"] {
+            assert!(parse_lazy_heur(bad).is_err(), "{bad:?} must be refused");
         }
     }
 
