@@ -65,9 +65,15 @@ _CYCLE_LENGTH = 3
 _PERTURB_FREQ = 100
 #: A column is fractional beyond this distance from its rounding.
 _FRAC_TOL = 1e-6
-#: SCIP ``heuristics/feaspump/maxstallloops``: rounds without a new fewest-fractional
-#: count before the pump stops.
-_MAX_STALL = 10
+#: SCIP ``heuristics/feaspump/maxstallloops`` (default 10 there): rounds without a new
+#: fewest-fractional count before the pump stops. 100 here, measured (#2492): at 10,
+#: 30 and 50 the pump lost ``crudeoil_lee1_06`` (found at round 78), at 10 also
+#: ``crudeoil_lee2_07``; at 100 it keeps both and stops on ``nvs02`` / ``tls2`` (no
+#: integral projection in 2000 rounds) after 0.3-0.4 s instead of 4.6-5.0 s.
+_MAX_STALL = 100
+#: Share of the pump's remaining time a projection engine gets when another engine
+#: follows it (#2492, see ``_project``).
+_FIRST_ENGINE_SHARE = 0.5
 
 
 def _projection_engines() -> tuple[str, ...]:
@@ -101,10 +107,17 @@ def lp_feasibility_pump_enabled() -> bool:
 
 
 def lp_pump_cycle_loop_enabled() -> bool:
-    """``DISCOPT_LP_PUMP_CYCLE_LOOP`` (#2492), read at call time. Selects the pump's
-    rounding loop: ``1`` the loop of SCIP's ``heur_feaspump.c`` (:func:`_cycle_loop`),
-    ``0`` the #2436 loop. Default OFF until its section 5 panel; see
-    ``docs/dev/flag-retirement-audit.md``.
+    """``DISCOPT_LP_PUMP_CYCLE_LOOP`` (#2492), read at call time. Selects the revised
+    pump: ``1`` the loop of SCIP's ``heur_feaspump.c`` (:func:`_cycle_loop`, with its
+    stall limit), the relaxation built without the convex lift, and the projection
+    engine cap / drop in ``_project``; ``0`` the #2436 pump. Default OFF until its
+    section 5 panel; see ``docs/dev/flag-retirement-audit.md``.
+
+    Revised pump, standalone at 30 s on the same 32 instances with the Rust deadline
+    fix: 24 points; the cycle loop alone (no stall limit, cap or cheap build) 23. The
+    cap gained ``chp_shorttermplan2b``; a stall limit of 10 lost ``crudeoil_lee1_06``
+    and ``crudeoil_lee2_07`` (kept at 100); the cheap build found the same points
+    sooner (``chp_shorttermplan1a`` 4.2 s -> 2.0 s).
 
     Entry measurement (standalone, 30 s, 32 instances: #2492's class A plus the
     ``crudeoil_*`` / ``nuclear*`` / ``waterno2_*`` / ``chp_shorttermplan*`` families the
@@ -162,6 +175,9 @@ def lp_feasibility_pump(
     idx = np.flatnonzero(np.asarray(int_mask, dtype=bool)[:n])
     if idx.size == 0 or time.perf_counter() >= deadline:
         return
+    # #2492: the revised pump (``DISCOPT_LP_PUMP_CYCLE_LOOP``) is the cycle loop plus
+    # the cheaper build and the engine cap below, measured together.
+    revised = lp_pump_cycle_loop_enabled()
     # A relaxation that cannot be built in the budget gives no projection:
     # RelaxationBuildAborted is that documented decline (see lp_spatial_bb).
     try:
@@ -172,6 +188,12 @@ def lp_feasibility_pump(
             bound_override=(lb, ub),
             build_deadline=deadline,
             abort_deadline=deadline,
+            # #2492: the projection polytope needs no curvature certificates; the
+            # pump's points are verified, never its LP. The convex lift's certificate
+            # search was 74% of the build on gastrans582_cold13 (3.7 s -> 0.8 s
+            # without it, same LP shape); on 32 instances the pump found the same 22
+            # points with and without it.
+            skip_convex_lift=revised,
         )
     except RelaxationBuildAborted:
         return
@@ -182,21 +204,32 @@ def lp_feasibility_pump(
         logger.debug("LP pump: relaxation has %d columns for %d variables", n_cols, n)
         return
 
-    engines = _projection_engines()
+    engines = list(_projection_engines())
 
     def _project(c: np.ndarray) -> Optional[np.ndarray]:
         st["rounds"] = st.get("rounds", 0) + 1
-        for k, engine in enumerate(engines):
+        for k, engine in enumerate(list(engines)):
             left = deadline - time.perf_counter()
             if left <= 0.0:
                 return None
             if k > 0:
                 st["engine_fallbacks"] = st.get("engine_fallbacks", 0) + 1
+            # #2492: an engine with a fallback behind it gets ``_FIRST_ENGINE_SHARE``
+            # of what is left, so one that grinds cannot spend the fallback's share,
+            # and one that stops on its time or iteration limit is dropped for the
+            # rest of the pump: every projection is the same LP with another
+            # objective. Measured on gastrans582_cold13 (16897 x 5243): the Rust
+            # entry stopped at its iteration limit on every projection (5 s each),
+            # HiGHS solved it in 0.69 s; the pump went from 2 rounds to 7 in 30 s.
+            cap = left * _FIRST_ENGINE_SHARE if revised and engine is not engines[-1] else left
             res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
-                time_limit=left if math.isfinite(left) else None, backend=engine
+                time_limit=cap if math.isfinite(cap) else None, backend=engine
             )
             if res.x is not None and np.ndim(res.x) == 1:
                 return np.asarray(res.x, dtype=np.float64)
+            if revised and res.status in ("time_limit", "iteration_limit") and len(engines) > 1:
+                engines.remove(engine)
+                st["engines_dropped"] = st.get("engines_dropped", 0) + 1
         return None
 
     x_lp = _project(np.asarray(relax._c, dtype=np.float64))
@@ -233,7 +266,7 @@ def lp_feasibility_pump(
             return np.asarray(cand[0], dtype=np.float64)
         return None
 
-    if lp_pump_cycle_loop_enabled():
+    if revised:
         yield from _cycle_loop(
             x_lp, idx, lb, ub, n_cols, deadline, max_rounds, seed, _project, _complete, st
         )
