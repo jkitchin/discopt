@@ -19526,3 +19526,114 @@ The master-point phase triggers on no corpus instance in either arm, and the cha
 only affects the tree after it, so it cannot reach `tspn10`. Re-run alone: base
 `time_limit` at 30 s, new certified in 21.1 s -- a timing edge near the limit (it
 certified in 18.4 s in both arms in section 138.1's run).
+
+## 139. #2487: `pedigree_*` and `tls*` have an exact pure-MILP form; the convex route steps aside for it (2026-12-09)
+
+**Question.** Section 138 explained `tls7` and `pedigree_ex485` as point evaluations: every
+continuous column is fixed or defined by the integers, so the convex route's fixed NLP
+can only accept or refuse the master's integer point, and no incumbent was found at
+30 s. #2487 asks for an incumbent, not an explanation. Both models are exactly a MILP.
+`pedigree_*`'s rows are quadratics in binaries. `tls*`'s `sqrt(i*x)`, with
+`i = (m+1)^2` and `x = (n+1)^2` written as unary sums of binaries, takes finitely many
+values. The pure-MILP route (HiGHS under `auto`) runs MIP heuristics on the
+linearization; the convex route never asked for one.
+
+**Entry experiment.** `pedigree_ex485` written as a per-pair one-sided Fortet MILP
+and passed straight to HiGHS: optimal -21931.57 in 25 s. Glover's compact form:
+-21359 with a weak bound. On the default route, measured before the change: no
+incumbent, bound -22501.57.
+
+**What kept the class off the exact MILP (#187, `binary_multilinear_reform.py`).**
+
+* The convex auto-route (`_convex_minlp_auto_route`) claimed the model before the
+  linearization block ran. Now it steps aside when `_exact_binary_multilinear_milp`
+  returns a pure-MILP model. That helper is cached on the model, and the
+  linearization block reuses it. Opt-out: `DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST=0`.
+* A fixed column inside a product (`b*x` or `x**2` with `x.fx = 0`; `.nl` files keep
+  the 59 fixed columns of `pedigree_ex485`) was refused as a repeated non-binary
+  factor. It now folds into the coefficient.
+* Expanding a sum of `N` products cost `O(N^2)`: `_poly_add` copied the running
+  sum once per addend. It now accumulates in place, at linear cost. The #1456 budget
+  (`_MAX_EXPAND_OPS`, now 2,000,000) charges each expression node. Over the 188
+  instances where the pass fires, the largest charge is 1,279,832
+  (`telecomsp_metro`).
+* The 6,000-row cap. It existed for a dense-marshaling premise that no longer holds.
+  It is now 100,000 rows: `pedigree_ex1058` reforms to 50k rows and peaks at 813 MB
+  RSS on HiGHS (648 MB on the Rust engine). A row estimate is kept as the expansion
+  runs, so a model over the cap is refused early.
+* Fortet rows are now one-sided by sign. A product that only pushes up needs
+  `z >= sum b - (n-1)`. One that only pushes down needs `z <= b_i`. Equality rows, the
+  objvar row and square links keep both. The LP value is unchanged, and the
+  linearization has about half the rows. Opt-out:
+  `DISCOPT_BML_ONE_SIDED_FORTET=0`.
+* `discrete.finite_domain` (`finite_domain_substitution.py`, new, registered in
+  `transformations.py`). A column defined by an equality over binaries in one
+  at-most-one group takes `1 + |group|` values, so a nonlinear term over such columns,
+  binaries and fixed columns is tabulated as a polynomial in the indicators. The
+  tabulation is exact on the feasible set (module docstring). The substituted model is
+  kept only if the multilinear pass then makes it a pure MILP. A scan of 413 MINLPLib
+  instances with a FunctionCall or a division gives an exact MILP only for `tls2`,
+  `tls4`, `tls5`, `tls6`, `tls7` and `tls12`.
+* `extract_quadratic_support(max_support=...)` refuses before its dense allocation.
+  The SOC detector's dense `n x n` matrix on the 34k-column reformed `pedigree_ex1058`
+  asked for 18.8 GiB.
+
+**A time-limit overrun the larger cap exposed.** `heuristic_incumbent` is clock-free
+by design (deterministic). Its 1-flip search was capped only in probes, and a probe
+costs one visit per monomial containing the bit. Once larger models fired, it ran
+53 s on `ising2_5-300_5555` and 76 s on `autocorr_bern45-45` (30 s limit). It is now
+also capped in monomial visits (`_HEURISTIC_MAX_WORK = 20,000,000`, checked per
+sweep). Measured over the 188 firing instances (searches run uncapped): every
+instance that fired before the cap was raised uses at most 19.2M
+(`chimera_mgw-c8-507-onc8-01`), so its search is unchanged. 24 instances used more,
+up to 465M.
+
+**Panels.** 30 s, base `6b2b03a`, new = frozen snapshot of the final tree, 3 jobs on
+4 cores, each arm's code verified by `__file__` and a marker. Incumbents are checked
+with `verify_point`. "Problems" means wrong optimal, bound past the reference, or
+lost certification.
+
+| panel | checks | problems | incumbents base -> new | certified | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|---|
+| `tls*` + `fo9` rows (9) | 36 | 0 | 5 -> 6 | 1 -> 2 | 4 / 0 | 5 / 1 |
+| `pedigree_*` + `color_lab` (12) | 60 | 0 | 9 -> 11 | 0 -> 1 | 9 / 0 | 2 / 4 |
+| in-repo corpus (74) | 442 | 0 | 68 -> 68 | 59 -> 60 | 1 / 0 | 1 / 2 |
+| newly-firing or re-formed binary polynomials (177) | 923 | 0 | 171 -> 174 | 44 -> 46 | 72 / 23 | 55 / 16 |
+| all | 1454 | 0 | 252 -> 258 | 103 -> 108 | 86 / 23 | 63 / 23 |
+
+The 24 instances the work cap reaches are counted after the cap. Before it, the same
+24 were primal better 13 / worse 4, and the worse ones had incumbents of 0 because the
+search overran the limit. After it: primal
+better 23 / worse 1 (`ising2_5-300_5555` 7617562 vs 8204037, maximize).
+
+The #2487 rows at 30 s: `pedigree_ex485` -21520.69 / bound -22268.95 (base: none /
+-22501.57). `tls7` 21.4 / 2.0 (base: none / 0.9). `tls4` and `pedigree_ex485_2` are
+now certified. `tls5` and `tls6` halve their incumbents (21.2 -> 10.3, 32.8 -> 16.0).
+`fo9` is not touched by this change. Under the panel's 3-job load neither arm finds a
+point. Alone on the machine the default route gives 48.15 at 30 s (two runs).
+
+**What it costs.**
+
+* `autocorr_bern*`, 6k-18k rows (8 instances): the MILP root bound is about twice the
+  spatial kernel's (`autocorr_bern25-13`: -124744 vs -60314, optimum -8148). Both are
+  far from certifying, and HiGHS spends the 30 s at its root. The same instances'
+  incumbents improve (`autocorr_bern25-13` reaches the optimum -8148, base -7956).
+* `pedigree_sp_top4_250`, `sp_top4_300`, `sp_top4_350tr`, `sp_top5_250`: the bound is
+  ~1% weaker. The convex route's root NLP bound is stronger than the MILP's LP. The
+  primal-dual gap still shrinks on all four. Taking the larger of the two bounds is
+  sound and is the obvious next step.
+* Wall: the new arm's worst case is 37.7 s (`mbtd`; base's worst is
+  `maxcsp-langford-3-11` at 59.9 s). Alone, `ising2_5-300_5555` takes 34.7 s. The rest
+  is the HiGHS route's own verification of a 52k-row model (`post_solve_evaluator`,
+  4.8 s), which runs after HiGHS returns at its limit. Verification is part of the
+  certificate.
+* A firing model's set-up is slower: `pedigree_sim2000` 3.07 s vs 1.63 s,
+  `hadamard_9` 5.68 s vs 5.54 s.
+
+The tspn12 bound difference in the corpus run is not this change. With
+`max_nodes=300, deterministic=True` the base arm alone returns 243.31 and 242.31 on
+two runs.
+
+**Status.** `pedigree_ex485` and `tls7` have verified incumbents at 30 s on the default
+route. `fo9` has one when unloaded (section 138). `tls12` and `pedigree_sim2000` still
+have none.

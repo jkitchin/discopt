@@ -689,7 +689,7 @@ def cone_candidate(c: Constraint, model: Model, work: Any = None) -> Optional[tu
         return None
     if getattr(c.body, "shape", ()) not in ((), (1,)):
         return None
-    ext = extract_quadratic_support(c.body, model)
+    ext = extract_quadratic_support(c.body, model, max_support=_MAX_SUPPORT)
     if ext is None:
         return None
     support, Qs, cs, d0 = ext

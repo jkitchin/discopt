@@ -13158,6 +13158,78 @@ def _objective_syntactically_convex(model: Model) -> bool:
         return False
 
 
+def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
+    """The exact pure-MILP linearization of *model* (#187), or ``None``.
+
+    ``binary.multilinear`` returns the model itself when it abstains; a reformed
+    model is adopted ONLY when it is a genuine pure MILP, confirmed by BOTH the
+    ``extract_lp_data``-based classifier and the DAG-walking term classifier (the
+    adoption guard of the integer-bilinear reform; issue #286).
+
+    The answer is cached on *model* (#2487): the convex-MINLP auto-route asks it
+    first, to step aside for the exact MILP, and the reformulation block asks it
+    again later in the same solve. The cache is keyed on the identity of the
+    objective and of every constraint, so a model a pass rebuilt in between is
+    reformulated afresh. In-place bound tightening between the two calls cannot
+    make the cached answer wrong: the reform shares the model's ``Variable``
+    objects, and a tighter box only keeps a fixed column fixed and a binary-valued
+    column binary-valued."""
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
+    from discopt.transformations import get as _get_transformation
+
+    key = (model._objective, tuple(model._constraints))
+    cached = getattr(model, "_bml_exact_milp_cache", None)
+    if (
+        cached is not None
+        and cached[0][0] is key[0]
+        and len(cached[0][1]) == len(key[1])
+        and all(a is b for a, b in zip(cached[0][1], key[1], strict=True))
+    ):
+        hit: Optional[Model] = cached[1]
+        return hit
+    result: Optional[Model] = None
+    # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
+    # polynomials in their binaries first; the substituted model is used only if
+    # the multilinear pass then makes it a pure MILP.
+    source = model
+    if has_finite_domain_work(model):
+        source = _get_transformation("discrete.finite_domain").apply(model)
+    reformed = _get_transformation("binary.multilinear").apply(source)
+    if reformed is not source:
+        from discopt._relax.problem_classifier import ProblemClass, classify_problem
+        from discopt._relax.term_classifier import classify_nonlinear_terms
+
+        nl = classify_nonlinear_terms(reformed)
+        pure_milp = not (
+            nl.bilinear
+            or nl.trilinear
+            or nl.multilinear
+            or nl.monomial
+            or nl.fractional_power
+            or nl.bilinear_with_fp
+            or nl.ratio_of_products
+            or nl.general_nl
+        )
+        if pure_milp and classify_problem(reformed) == ProblemClass.MILP:
+            result = reformed
+    model._bml_exact_milp_cache = (key, result)  # type: ignore[attr-defined]
+    return result
+
+
+def _convex_route_exact_milp_first_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST`` (#2487, default ON).
+
+    A convex model whose every nonlinear term is a product or power of
+    binary-valued (or fixed) columns has an exact pure-MILP linearization (#187).
+    The convex-MINLP auto-route used to claim such a model before the
+    linearization was asked, and solved it by LP/NLP-BB, where the fixed NLP at an
+    integer point is only a yes/no evaluation of that point. ON, the route steps
+    aside and the model is solved as the exact MILP. ``=0`` restores the old
+    routing, kept so the two can be A/B'd. Panel: ``performance-plan.md`` section
+    139."""
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
+
+
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
     """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
 
@@ -13299,6 +13371,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
         return None, "not routed: problem classification returned an unknown value", {}
     if problem_class.value not in _CONVEX_MINLP_ROUTE_CLASSES:
         return None, f"not routed: problem class {problem_class.value} is not a discrete NLP", {}
+
+    if _convex_route_exact_milp_first_enabled():
+        from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+        from discopt._relax.finite_domain_substitution import has_finite_domain_work
+
+        if (
+            has_binary_multilinear_work(model) or has_finite_domain_work(model)
+        ) and _exact_binary_multilinear_milp(model) is not None:
+            return (
+                None,
+                "not routed: the model has an exact pure-MILP linearization (binary "
+                "multilinear, #187); DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST=0 routes it here",
+                {},
+            )
 
     known, is_convex, _mask = _classify_model_convexity(
         model, failure_label="convex-MINLP route convexity detection failed"
@@ -20809,7 +20895,7 @@ def solve_model(
         binary_quadratic_milp_enabled,
         has_binary_multilinear_work,
     )
-    from discopt.transformations import get as _get_transformation
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
 
     # #1614 A-21: a product whose exact arena coefficient is zero (``0*x*y``) is
     # still a syntactic product, and the three product reforms below would lift
@@ -20820,76 +20906,57 @@ def solve_model(
     if (
         not _already_linear
         and _presolve_deadline.afford("binary_multilinear")
-        and has_binary_multilinear_work(model)
+        and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
     ):
-        _bml = _get_transformation("binary.multilinear").apply(model)
-        if _bml is not model:
-            from discopt._relax.problem_classifier import ProblemClass, classify_problem
-            from discopt._relax.term_classifier import classify_nonlinear_terms
-
-            # Same adoption guard as the integer-bilinear reform below:
-            # adopt ONLY a genuinely pure MILP, confirmed by BOTH the
-            # extract_lp_data-based classifier and the DAG-walking term
-            # classifier (see that block's rationale / issue #286).
-            _bml_nl = classify_nonlinear_terms(_bml)
-            _bml_pure_milp = not (
-                _bml_nl.bilinear
-                or _bml_nl.trilinear
-                or _bml_nl.multilinear
-                or _bml_nl.monomial
-                or _bml_nl.fractional_power
-                or _bml_nl.bilinear_with_fp
-                or _bml_nl.ratio_of_products
-                or _bml_nl.general_nl
+        _bml = _exact_binary_multilinear_milp(model)
+        if _bml is not None:
+            logger.info(
+                "binary-multilinear linearization: exact pure-MILP "
+                "reformulation adopted (%d -> %d vars, %d -> %d rows)",
+                len(model._variables),
+                len(_bml._variables),
+                len(model._constraints),
+                len(_bml._constraints),
             )
-            if _bml_pure_milp and classify_problem(_bml) == ProblemClass.MILP:
-                logger.info(
-                    "binary-multilinear linearization: exact pure-MILP "
-                    "reformulation adopted (%d -> %d vars, %d -> %d rows)",
-                    len(model._variables),
-                    len(_bml._variables),
-                    len(model._constraints),
-                    len(_bml._constraints),
-                )
-                model = _bml
-                model._convexity_classification_cache = None
-                model._convexity_time_budget = _convexity_time_budget
-                # Carry the absolute deadline onto the reformulated model too,
-                # or its classification (and the engines that read this stash)
-                # would run against no wall clamp at all (#654 / #875).
-                model._solve_deadline = _solve_t0 + float(time_limit)
-                # Route like the integer-bilinear reform: skip the (slow,
-                # redundant) FBBT root presolve on the lifted rows and use
-                # the monolithic Rust simplex MILP engine, unless the
-                # cert:P3.1c cut-reachability experiment keeps the solve
-                # on the cut-carrying path. #1619 C-01b: under
-                # DISCOPT_BINARY_QUADRATIC_MILP the exact MILP instead takes the
-                # default pure-MILP route (the Rust MILP engine), like any user MILP.
-                presolve = False
-                if nlp_solver == "pounce" and not binary_quadratic_milp_enabled():
-                    nlp_solver = "simplex"
-                # Incumbent seeding. A user warm start is over the ORIGINAL
-                # variables; the aux columns (z = prod b, y = E(b),
-                # t = y**2) are determined by it, so extend it to the
-                # reformed vector. Without one, run the class-gated
-                # deterministic local search (any bit assignment is
-                # feasible on this class, so its best point is a valid
-                # incumbent). Purely primal: the Rust MILP driver
-                # re-validates the seed and recomputes its objective, so a
-                # bad point is dropped, never trusted (the dual bound and
-                # the certified optimum are unaffected either way).
-                from discopt._relax.binary_multilinear_reform import (
-                    extend_initial_point,
-                    heuristic_incumbent,
-                )
+            model = _bml
+            model._convexity_classification_cache = None
+            model._convexity_time_budget = _convexity_time_budget
+            # Carry the absolute deadline onto the reformulated model too,
+            # or its classification (and the engines that read this stash)
+            # would run against no wall clamp at all (#654 / #875).
+            model._solve_deadline = _solve_t0 + float(time_limit)
+            # Route like the integer-bilinear reform: skip the (slow,
+            # redundant) FBBT root presolve on the lifted rows and use
+            # the monolithic Rust simplex MILP engine, unless the
+            # cert:P3.1c cut-reachability experiment keeps the solve
+            # on the cut-carrying path. #1619 C-01b: under
+            # DISCOPT_BINARY_QUADRATIC_MILP the exact MILP instead takes the
+            # default pure-MILP route (the Rust MILP engine), like any user MILP.
+            presolve = False
+            if nlp_solver == "pounce" and not binary_quadratic_milp_enabled():
+                nlp_solver = "simplex"
+            # Incumbent seeding. A user warm start is over the ORIGINAL
+            # variables; the aux columns (z = prod b, y = E(b),
+            # t = y**2) are determined by it, so extend it to the
+            # reformed vector. Without one, run the class-gated
+            # deterministic local search (any bit assignment is
+            # feasible on this class, so its best point is a valid
+            # incumbent). Purely primal: the Rust MILP driver
+            # re-validates the seed and recomputes its objective, so a
+            # bad point is dropped, never trusted (the dual bound and
+            # the certified optimum are unaffected either way).
+            from discopt._relax.binary_multilinear_reform import (
+                extend_initial_point,
+                heuristic_incumbent,
+            )
 
-                _bml_x0 = None
-                if initial_point is not None:
-                    _bml_x0 = extend_initial_point(model, initial_point)
-                if _bml_x0 is None:
-                    _bml_x0 = heuristic_incumbent(model)
-                if _bml_x0 is not None:
-                    initial_point = _bml_x0
+            _bml_x0 = None
+            if initial_point is not None:
+                _bml_x0 = extend_initial_point(model, initial_point)
+            if _bml_x0 is None:
+                _bml_x0 = heuristic_incumbent(model)
+            if _bml_x0 is not None:
+                initial_point = _bml_x0
 
     # Pre-reform model + original variable count, set only when the factorable
     # lift actually fires (see below). Used by the per-node interval bound to
