@@ -19872,12 +19872,25 @@ MINLPLib binary polynomials, `tls*`, the in-repo corpus) finds rows only on the 
 - *Not after the finite-domain tabulation.* There, the MILP's LP already beats the
   relaxation: `tls2`-`tls12` give 1.18-10.03 against 0.59-2.31, and the rows moved
   only `tls12`, by 1%.
-- *Only when a nonlinear inequality row exists.* Only then is the dispatch
-  classification run. Without this, it would also run on every firing unconstrained
-  polynomial (`autocorr_bern*`).
-- *The certificate is the solve's memoized, budgeted dispatch classification.*
-  `classify_oa_cut_convexity` checks its deadline between rows. It spent 24.6 s on
-  `pedigree_ex1058`'s single 50k-term row.
+- *Only when a nonlinear inequality row survives a curvature screen.* A row's side
+  (`g` for `<=`, `-g` for `>=`) is refuted when its Hessian at one interior box point
+  has a clearly negative diagonal entry or 2x2 principal minor. That proves the row
+  nonconvex, and skipping a row only forgoes a tangent. The first 177-instance
+  firerest panel (below) paid the dispatch classification on every firing model
+  with such a row and lost bound on 22 of them, against 8 gains, while adding a row
+  to none. The screen refutes 21 of those 22 (all `autocorr_bern*`, `edgecross*`,
+  `faclay*`, `sonet*`, `sporttournament*`) in under 0.35 s each, and keeps every
+  `pedigree_*` and `tls*` row.
+- *An exactly quadratic candidate is proved by its constant Hessian.* `eigvalsh`'s
+  smallest eigenvalue must clear `64 m eps ||H||_F`, which bounds its backward error.
+  That is a global proof, so there is no box and no proof region. The `pedigree_*` rows
+  are positive definite (lambda_min 0.02-0.06) and prove in 0.06-0.25 s. The
+  dispatch classification takes 1.5-6 s on them, and at 30 s it hits its 6 s budget on
+  `ex1058`, `sim400` and `sp_top5_*`; under 3-job load it also hit it on `sp_top4_250`
+  (firerest run 2, where that instance lost its row). Any other candidate still goes
+  through the solve's memoized, budgeted dispatch classification.
+  `classify_oa_cut_convexity` checks its deadline only between rows: it spent 24.6 s
+  on `pedigree_ex1058`'s single 50k-term row.
 
 **Panel** (flag ON vs OFF, same frozen tree, 30 s, 3 jobs). Rows are judged as in
 section 140.
@@ -19886,19 +19899,31 @@ section 140.
 |---|---|---|---|---|
 | the 15 instances, runs 3 / 4 / 5 / 6 | 77 / 80 / 76 / 77 | 0 | 6/3, 7/3, 7/3, 7/3 | 6/0, 6/1, 6/0, 4/1 |
 | in-repo corpus (74) | 444 | 0 | 2 / 2 (1e-9 level, or rows shown to vary between runs) | 0 / 0 |
+| firerest (177 firing models), no screen | 944 | 0 | 13 / 31 (22 / 8 on models with a nonlinear row; 5 / 7 without, the spread) | 2 / 8 |
+| firerest + the 15, with the screen (`483456c`) | 1017 | 0 | 24 / 22 | 9 / 9 |
+| the 15, screen + exact proof (`27e9cff`), runs 7 / 8 | 77 / 77 | 0 | 8/3, 8/2 | 8/1, 9/1 |
+| in-repo corpus (74), `27e9cff` | 444 | 0 | 2 / 3 (1e-9 level) | 2 / 0 |
 
-`pedigree_sp_*` bounds, flag ON, all four runs. Each is better than both the flag-OFF
-MILP and the convex route:
+Wall was equal in every panel: the firerest runs total 3955 vs 3967 s without the
+screen and 4373 vs 4368 s with it. Certifications were 48 -> 49, 53 = 53 and 60 = 60.
+The rows added are zero on every firerest instance. With the screen the remaining
+24 / 22 is the same run-to-run spread the row-free models show.
 
-| instance | convex route | flag OFF | flag ON |
-|---|---|---|---|
-| `sp_top4_250` | -23443.40 | -23646 to -23736 | -23388 to -23405 |
-| `sp_top4_300` | -23443.40 | -23494 to -23539 | -23383 to -23393 |
-| `sp_top4_350tr` | -23301.34 | -23409 to -23479 | -23229.37 |
-| `sp_top5_250` | -23464.99 | -23680 to -23701 | -23419 to -23429 |
+`pedigree_*` bounds, flag ON. Runs 3-6 were made before the exact proof. Runs 7-8
+(`27e9cff`) add `sp_top5_200` and `sim400`, whose classification had timed out. Every
+flag-ON bound is better than the flag-OFF MILP:
 
-Incumbents improve with the rows as well, e.g. `sp_top5_250` -20132.84 -> -23142.83 in
-runs 3-4.
+| instance | convex route | flag OFF | flag ON, runs 3-6 | flag ON, runs 7-8 |
+|---|---|---|---|---|
+| `sp_top4_250` | -23443.40 | -23646 to -23736 | -23388 to -23405 | -23387 / -23396 |
+| `sp_top4_300` | -23443.40 | -23494 to -23539 | -23383 to -23393 | -23383 / -23393 |
+| `sp_top4_350tr` | -23301.34 | -23333 to -23479 | -23229.37 | -23225.04 |
+| `sp_top5_250` | -23464.99 | -23680 to -23701 | -23419 to -23429 | -23428.14 |
+| `sp_top5_200` | | -23803 to -23895 | no row | -23436 / -23439 |
+| `sim400` | | -2658.92 | no row at 30 s | -2620.53 |
+
+Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -> -23133.68,
+`sp_top5_250` -17556 / -20133 -> -23142.83, and `sim400` -2180.01 -> -2534.61 / -2547.88.
 
 **Costs.**
 - `pedigree_ex485`, every run: the bound is 0.2-0.6% weaker (-22268.95 -> -22308 to
@@ -19906,8 +19931,9 @@ runs 3-4.
   there (-21797 vs -21737). HiGHS's own cuts get past the relaxation value on this
   instance, and the dense tangent row slows that down. The hypothesis "the loss is the
   relaxation's set-up time" is falsified for `ex485`.
-- `pedigree_sim400`: -2658.9 -> -2664.4 at 30 s. That one is set-up time: at 60 s the
-  rows give bound -2620.53 vs -2658.83 and incumbent -2534.61 vs -2180.01.
+- `pedigree_sim400` (before the exact proof): -2658.9 -> -2664.4 at 30 s, which was the
+  classification's set-up time. With the exact proof it gets its row at 30 s (above).
+- `pedigree_ex1058` has no incumbent and no bound in either arm at 30 s.
 - The gated `tls*` rows run identical code in both arms and still vary: `tls5`'s bound
   ranges 2.7-4.1, and `tls7` once had no incumbent at 30 s in the OFF arm. So
   `tls7`'s 30 s incumbent is at the time edge under 3-job load.
