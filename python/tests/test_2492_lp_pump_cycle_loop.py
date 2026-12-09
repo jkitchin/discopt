@@ -158,3 +158,45 @@ def test_pump_end_to_end_point_verifies(monkeypatch, flag):
     assert st.get("rounds", 0) >= 1
     if flag == "1":
         assert n_points == 1, st
+
+
+def test_heur_first_schedule_lp_pump_position(monkeypatch):
+    from discopt import solver as S
+
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LP_PUMP", raising=False)
+    assert S._heur_first_schedule() == S._HEUR_FIRST_SCHEDULE
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "1")
+    names = [n for n, _ in S._heur_first_schedule()]
+    assert names[0] == "lp_feasibility_pump"
+    assert names[1:] == [n for n, _ in S._HEUR_FIRST_SCHEDULE]
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "3")
+    assert [n for n, _ in S._heur_first_schedule()].index("lp_feasibility_pump") == 2
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "99")
+    assert S._heur_first_schedule()[-1][0] == "lp_feasibility_pump"
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "yes")
+    with pytest.raises(ValueError, match="integer position"):
+        S._heur_first_schedule()
+
+
+def test_standalone_lp_pump_heuristic(monkeypatch):
+    import discopt.modeling as dm
+    from discopt import heuristics as H
+
+    monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", "1")
+    assert "lp_feasibility_pump" in H.available()
+    m = dm.Model("pump2492h")
+    y = m.binary("y", shape=(4,))
+    x = m.continuous("x", shape=(4,), lb=0.0, ub=4.0)
+    for i in range(4):
+        m.subject_to(x[i] <= 4.0 * y[i])
+    m.subject_to(x[0] * x[1] + x[2] * x[3] >= 3.0)
+    m.subject_to(y[0] + y[1] + y[2] + y[3] <= 2)
+    m.minimize(x[0] + x[1] + x[2] + x[3] + y[0] + y[1] + y[2] + y[3])
+    r = H.lp_feasibility_pump(m, deterministic=True, max_rounds=200)
+    assert r.status == "found", (r.status, r.reason, r.stats)
+    assert r.stats["rounds"] >= 1
+
+    c = dm.Model("nointeger")
+    z = c.continuous("z", lb=0.0, ub=1.0)
+    c.minimize(z * z)
+    assert H.lp_feasibility_pump(c).status == "declined"

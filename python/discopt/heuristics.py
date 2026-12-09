@@ -1046,6 +1046,74 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+def lp_feasibility_pump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The LP feasibility pump on the McCormick relaxation (#2436, #2492).
+
+    Projects onto the uniform McCormick LP relaxation in the L1 distance to a
+    rounding of its integer columns, re-rounds, and completes a rounding with a
+    fixed-integer sub-NLP (:func:`discopt._relax.lp_feasibility_pump.lp_feasibility_pump`;
+    its rounding loop is chosen by ``DISCOPT_LP_PUMP_CYCLE_LOOP``). The first candidate
+    that verifies on the model is returned. Needs no NLP start: ``start`` and
+    ``incumbent`` are unused. Declines on a model with no integer column. ``seed``
+    drives the cycle perturbations; ``max_rounds`` (default
+    :data:`~discopt._relax.lp_feasibility_pump.MAX_ROUNDS`) bounds the projections,
+    so a call with no ``time_limit`` ends.
+
+    ``stats``: the pump's counters (``built``, ``rounds``, ``subnlps``, ``yielded``,
+    ``restarts``, ...) and ``candidates_rejected``.
+    """
+    run = _Run(
+        model, "lp_feasibility_pump", start, time_limit, deterministic, options, need_start=False
+    )
+    from discopt._relax.lp_feasibility_pump import MAX_ROUNDS
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump as _pump
+    from discopt.validation.feasibility import verify_point
+
+    max_rounds = int(run.options.pop("max_rounds", MAX_ROUNDS))
+    if run.options:
+        run.close()
+        raise TypeError(f"lp_feasibility_pump: unknown options {sorted(run.options)}")
+    im = _int_mask(model)
+    if not im.any():
+        return run.declined("the model has no integer column to round")
+    lb, ub = _box(model)
+    st: dict = {}
+    rejected = 0
+    x = None
+    try:
+        for cand in _pump(
+            model,
+            lb,
+            ub,
+            im,
+            run.deadline if run.deadline is not None else float("inf"),
+            evaluator=run.evaluator,
+            backend=run.backend,
+            seed=seed,
+            max_rounds=max_rounds,
+            stats=st,
+        ):
+            if verify_point(model, cand).ok:
+                x = cand
+                break
+            rejected += 1
+    finally:
+        run.stats.update(st)
+        run.stats["candidates_rejected"] = rejected
+    if not st.get("built"):
+        return run.declined("the relaxation could not be built in the time limit")
+    return run.finish(x)
+
+
 def linear_rounding(
     model,
     *,
@@ -1891,6 +1959,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "linear_rounding": linear_rounding,
+    "lp_feasibility_pump": lp_feasibility_pump,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,

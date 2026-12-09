@@ -17138,6 +17138,32 @@ _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
 )
 
 
+def _heur_first_schedule() -> tuple[tuple[str, float], ...]:
+    """The heuristics-first order: :data:`_HEUR_FIRST_SCHEDULE`, with the LP
+    feasibility pump inserted at position ``DISCOPT_HEUR_FIRST_LP_PUMP`` (#2492).
+
+    ``DISCOPT_HEUR_FIRST_LP_PUMP`` is unset or ``0`` by default (the pump runs only in
+    the native kernel's seed, late and on at most 6 s); ``k >= 1`` puts it before the
+    ``k``-th entry (``1``: first), with :data:`_HEUR_FIRST_LP_PUMP_SHARE` of the phase.
+    Read at call time. See ``docs/dev/flag-retirement-audit.md``."""
+    raw = os.environ.get("DISCOPT_HEUR_FIRST_LP_PUMP", "0").strip()
+    try:
+        pos = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"DISCOPT_HEUR_FIRST_LP_PUMP must be an integer position, got {raw!r}"
+        ) from exc
+    if pos <= 0:
+        return _HEUR_FIRST_SCHEDULE
+    sched = list(_HEUR_FIRST_SCHEDULE)
+    sched.insert(min(pos, len(sched) + 1) - 1, ("lp_feasibility_pump", _HEUR_FIRST_LP_PUMP_SHARE))
+    return tuple(sched)
+
+
+#: The LP pump's share of the phase after the shared start, when scheduled.
+_HEUR_FIRST_LP_PUMP_SHARE = 0.5
+
+
 def _heur_first_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
     primal heuristics on the model as stated, before presolve and the relaxation
@@ -17297,7 +17323,7 @@ def _heur_first_run(
 
     tuning = _current_tuning_hf()
     after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _HEUR_FIRST_SCHEDULE:
+    for name, share in _heur_first_schedule():
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
