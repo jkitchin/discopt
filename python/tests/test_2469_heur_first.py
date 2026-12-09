@@ -19,6 +19,13 @@ from discopt import heuristics as H
 from discopt.modeling.core import BinaryOp
 
 
+@pytest.fixture(autouse=True)
+def _no_early_primal(monkeypatch):
+    """The #2471 pass runs first and, when it finds a point, this mechanism does not
+    run; these tests exercise the mechanism, so the pass is off."""
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
+
+
 def _deep_sum(n: int):
     m = dm.Model("deep")
     x = m.continuous("x", shape=(n,), lb=0.0, ub=1.0)

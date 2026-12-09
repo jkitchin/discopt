@@ -13,6 +13,15 @@ import numpy as np
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_early_primal(monkeypatch):
+    """The #2471 pass runs first and, when it finds a point, this mechanism does not
+    run; the heuristics-first phase would report its own point. These tests exercise
+    the trivial point alone, so both are off."""
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+
+
 def _model(zero_feasible: bool = True) -> dm.Model:
     """Nonconvex MINLP whose zero point is feasible (or, if not, whose lb/ub points
     are also infeasible), so the trivial heuristic has exactly one answer."""
