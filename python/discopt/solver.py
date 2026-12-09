@@ -17186,7 +17186,7 @@ def _heur_first_point(
     # restored.
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
-    def _run():
+    def _run() -> tuple[np.ndarray, float, str] | None:
         return contextvars.copy_context().run(
             _heur_first_scoped, model, budget, t0, deadline, nlp_options
         )
@@ -17204,7 +17204,10 @@ def _heur_first_point(
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
         return _run()
-    return _run_with_deep_recursion(_run, depth_need=min(4000 + 8 * depth, 1_000_000))
+    out: tuple[np.ndarray, float, str] | None = _run_with_deep_recursion(
+        _run, depth_need=min(4000 + 8 * depth, 1_000_000)
+    )
+    return out
 
 
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
