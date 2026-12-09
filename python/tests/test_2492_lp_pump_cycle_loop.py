@@ -1,0 +1,160 @@
+"""#2492: the LP feasibility pump's SCIP-style rounding loop (``DISCOPT_LP_PUMP_CYCLE_LOOP``).
+
+The loop is driven here through stub ``project`` / ``complete`` callables, so each
+test pins one rule of :func:`discopt._relax.lp_feasibility_pump._cycle_loop` without
+an LP or an NLP:
+
+* an integral projection is completed, with its rounding unperturbed, even when the
+  same rounding was produced before (the #2436 loop perturbed such a target first and
+  completed the perturbed assignment: on ``waterno2_09`` every distance-0 sub-NLP it
+  ran was refuted by an integer-only row for that reason);
+* a failed integral projection restarts the pump instead of ending it;
+* a 1-cycle flips fractional columns only, never an integral one (SCIP's
+  ``handle1Cycle``);
+* the flag defaults to OFF and selects the loop.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from discopt._relax import lp_feasibility_pump as lpfp
+
+
+def _targets_from_costs(c: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """The 0/1 target a distance objective encodes: +1 pulls to 0, -1 pulls to 1."""
+    return np.where(c[idx] > 0, 0.0, 1.0)
+
+
+def _run(points, *, completes=None, max_rounds=10, n_int=4, seed=0):
+    """Drive ``_cycle_loop`` over binaries ``0..n_int-1``; ``points`` gives each
+    projection in turn (the last repeats). Returns (yielded, completed targets,
+    projected targets, stats)."""
+    idx = np.arange(n_int)
+    lb = np.zeros(n_int)
+    ub = np.ones(n_int)
+    seq = [np.asarray(p, dtype=np.float64) for p in points]
+    projected: list[np.ndarray] = []
+    completed: list[np.ndarray] = []
+
+    def project(c):
+        projected.append(_targets_from_costs(c, idx))
+        return seq[min(len(projected), len(seq) - 1)].copy()
+
+    def complete(x_proj, target):
+        completed.append(target.copy())
+        if completes is not None and completes(target):
+            return np.asarray(target, dtype=np.float64)
+        return None
+
+    st: dict = {}
+    out = list(
+        lpfp._cycle_loop(
+            seq[0].copy(),
+            idx,
+            lb,
+            ub,
+            n_int,
+            float("inf"),
+            max_rounds,
+            seed,
+            project,
+            complete,
+            st,
+        )
+    )
+    return out, completed, projected, st
+
+
+def test_integral_projection_is_completed_unperturbed():
+    x = [1.0, 0.0, 1.0, 0.0]
+    out, completed, _, _ = _run([x], completes=lambda t: True, max_rounds=3)
+    assert completed, "the integral projection was never completed"
+    np.testing.assert_array_equal(completed[0], x)
+    assert len(out) >= 1
+
+
+def test_seen_integral_rounding_is_still_completed_once():
+    # The pump first projects fractionally to a point whose rounding is r, then onto
+    # r itself (integral). The #2436 loop flagged r as seen and perturbed it before
+    # the sub-NLP; this loop completes r itself.
+    r = [1.0, 0.0, 1.0, 0.0]
+    frac = [0.9, 0.1, 0.8, 0.2]  # rounds to r, distance 0.6
+    out, completed, _, _ = _run([frac, r], max_rounds=4)
+    assert any(np.array_equal(t, r) for t in completed), completed
+    # Each distinct integral assignment is completed at most once.
+    keys = [t.tobytes() for t in completed]
+    assert len(keys) == len(set(keys))
+
+
+def test_failed_integral_projection_restarts():
+    x = [1.0, 0.0, 1.0, 0.0]
+    out, completed, projected, st = _run([x], completes=lambda t: False, max_rounds=5)
+    assert out == []
+    assert st.get("restarts", 0) >= 1
+    # After the restart the next projection's target differs from the failed one.
+    assert any(not np.array_equal(p, x) for p in projected)
+
+
+def test_one_cycle_flips_fractional_columns_only():
+    # Columns 0-2 integral, column 3 fractional; the projection never moves, so the
+    # second round is a 1-cycle. Only column 3 may change in the flipped target.
+    x = [1.0, 0.0, 1.0, 0.3]
+    _, _, projected, st = _run([x], max_rounds=3, n_int=4)
+    assert st.get("one_cycles", 0) >= 1
+    for p in projected:
+        np.testing.assert_array_equal(p[:3], [1.0, 0.0, 1.0])
+    assert any(p[3] == 1.0 for p in projected), "the fractional column was never flipped"
+
+
+def test_flag_default_off_and_selects_the_loop(monkeypatch):
+    monkeypatch.delenv("DISCOPT_LP_PUMP_CYCLE_LOOP", raising=False)
+    assert lpfp.lp_pump_cycle_loop_enabled() is False
+    monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", "1")
+    assert lpfp.lp_pump_cycle_loop_enabled() is True
+    monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", "0")
+    assert lpfp.lp_pump_cycle_loop_enabled() is False
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_pump_end_to_end_point_verifies(monkeypatch, flag):
+    """Both loops on a small nonconvex MINLP; whatever either yields verifies. The
+    cycle loop must find a point. The #2436 loop finds none here: its projection stays
+    at one point with two fractional binaries, its 1-cycle flips integral columns too,
+    and its four sub-NLPs run on those non-integral roundings (refuted or locally
+    infeasible); measured, 200 rounds, 4 sub-NLPs, no point."""
+    import discopt.modeling as dm
+    from discopt import heuristics as H
+    from discopt.validation.feasibility import verify_point
+
+    monkeypatch.setenv("DISCOPT_LP_PUMP_CYCLE_LOOP", flag)
+    m = dm.Model("pump2492")
+    y = m.binary("y", shape=(4,))
+    x = m.continuous("x", shape=(4,), lb=0.0, ub=4.0)
+    for i in range(4):
+        m.subject_to(x[i] <= 4.0 * y[i])
+    m.subject_to(x[0] * x[1] + x[2] * x[3] >= 3.0)
+    m.subject_to(y[0] + y[1] + y[2] + y[3] <= 2)
+    m.minimize(x[0] + x[1] + x[2] + x[3] + y[0] + y[1] + y[2] + y[3])
+    ev = H._evaluator(m)
+    im = H._int_mask(m)
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in ev.variable_bounds)
+    st: dict = {}
+    n_points = 0
+    for px in lpfp.lp_feasibility_pump(
+        m,
+        lb,
+        ub,
+        im,
+        float("inf"),
+        evaluator=ev,
+        backend=H._backend({}),
+        max_rounds=200,
+        stats=st,
+    ):
+        assert verify_point(m, px).ok
+        n_points += 1
+        break
+    assert st.get("rounds", 0) >= 1
+    if flag == "1":
+        assert n_points == 1, st
