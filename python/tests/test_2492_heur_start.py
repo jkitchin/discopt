@@ -82,7 +82,7 @@ def _stub(status, x):
 
 
 @pytest.mark.parametrize("status", [SolveStatus.TIME_LIMIT, SolveStatus.ITERATION_LIMIT])
-def test_relaxation_start_keeps_limited_iterate_when_on(monkeypatch, status):
+def test_relaxation_start_keeps_limited_iterate(monkeypatch, status):
     m = _box_model()
     ev = H._evaluator(m)
     monkeypatch.setenv("DISCOPT_HEUR_START_ITERATE", "1")
@@ -92,10 +92,14 @@ def test_relaxation_start_keeps_limited_iterate_when_on(monkeypatch, status):
     np.testing.assert_array_equal(x, [1.5, 4.0])
 
 
-def test_relaxation_start_default_off_uses_midpoint(monkeypatch):
+def test_relaxation_start_iterate_default_on_and_opt_out(monkeypatch):
     m = _box_model()
     ev = H._evaluator(m)
     monkeypatch.delenv("DISCOPT_HEUR_START_ITERATE", raising=False)
+    x, src = H._relaxation_start(m, ev, _stub(SolveStatus.TIME_LIMIT, [1.5, 3.0]), None)
+    assert src == "nlp_relaxation_iterate"
+    np.testing.assert_array_equal(x, [1.5, 3.0])
+    monkeypatch.setenv("DISCOPT_HEUR_START_ITERATE", "0")
     x, src = H._relaxation_start(m, ev, _stub(SolveStatus.TIME_LIMIT, [1.5, 3.0]), None)
     assert src == "midpoint"
     np.testing.assert_array_equal(x, [2.0, 2.0])

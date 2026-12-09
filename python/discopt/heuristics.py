@@ -17,8 +17,8 @@ Common signature::
 ``start`` is the point the heuristic works from (for most of them, a relaxation
 point). When it is omitted, the NLP relaxation (integrality dropped) is solved from
 the box midpoint and its solution is used; if that solve fails, the clipped midpoint
-is (with ``DISCOPT_HEUR_START_ITERATE=1``, a solve stopped on its time or iteration
-limit gives its last iterate instead, #2492). ``incumbent`` is a feasible point for
+is; a solve stopped on its time or iteration limit gives its last iterate instead
+(#2492, ``DISCOPT_HEUR_START_ITERATE=0`` opts out). ``incumbent`` is a feasible point for
 the improvement heuristics (RINS, local branching); they decline without one. Both
 accept a flat array, a dict keyed by :class:`~discopt.modeling.core.Variable` or by
 variable name, a :class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so
@@ -252,23 +252,24 @@ def _relaxation_start(model, evaluator, backend, deadline) -> tuple[np.ndarray, 
 
 
 def _start_iterate_enabled() -> bool:
-    """``DISCOPT_HEUR_START_ITERATE`` (#2492), read at call time, default OFF.
+    """``DISCOPT_HEUR_START_ITERATE`` (#2492), read at call time. Default ON; ``=0``
+    opts out.
 
     When the NLP relaxation that :func:`_relaxation_start` solves stops on its time
     or iteration limit, start the heuristic from the interior-point iterate it
     stopped at (clipped into the box) instead of the clipped box midpoint. It is
     only a start: every heuristic verifies its point on the declared model.
-    Measured (#2492, the 22 of SCIP's no-point instances whose relaxation did not
-    finish within the heuristics-first phase's 2.25 s share at ``time_limit=30``,
-    each heuristic at 3 s from the iterate vs from the midpoint): subnlp found 3 vs
-    0 (chp_shorttermplan2b, deb8, gams02), linear_rounding 2 vs 0, undercover 1 vs
-    0, and no instance found from the midpoint was lost. Default OFF until its
-    section 5 panel (``docs/dev/flag-retirement-audit.md``)."""
-    return os.environ.get("DISCOPT_HEUR_START_ITERATE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    Entry experiment (the 22 #2492 instances whose relaxation did not finish within
+    the heuristics-first phase's 2.25 s share at ``time_limit=30``, each heuristic
+    at 3 s from the iterate vs from the midpoint): subnlp found 3 vs 0
+    (chp_shorttermplan2b, deb8, gams02), linear_rounding 2 vs 0, undercover 1 vs 0,
+    and nothing found from the midpoint was lost. Graduated on its section 5 panel
+    (``docs/dev/flag-retirement-audit.md``)."""
+    return os.environ.get("DISCOPT_HEUR_START_ITERATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
