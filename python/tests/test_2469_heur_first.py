@@ -238,18 +238,19 @@ def test_skip_convex_check_runs_no_phase(monkeypatch):
 
 
 def test_phase_respects_heuristic_switches(monkeypatch):
-    """``heuristics={...}`` holds in the phase as in the tree: switched-off heuristics
-    do not run, and ``linear_rounding`` runs only when switched on."""
+    """``heuristics={...}`` holds in the phase as in the tree: a switched-off
+    heuristic does not run there."""
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
     S.HEUR_FIRST_STATS.clear()
-    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False})
-    assert not any(k.startswith("subnlp:") for k in S.HEUR_FIRST_STATS)
-    assert not any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS)
+    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False, "linear_rounding": False})
+    assert not any(k.startswith(("subnlp:", "linear_rounding:")) for k in S.HEUR_FIRST_STATS)
     S.HEUR_FIRST_STATS.clear()
-    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False, "linear_rounding": True})
-    assert any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS)
+    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False})
+    assert any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS), (
+        "linear_rounding runs by default"
+    )
 
 
 def _assignment_minlp():

@@ -19172,3 +19172,20 @@ feasibility checks; both-certified SGM wall 1.16 -> 1.21 s. On the 181 alone, po
 p_ball, waterno2, nd_netgen, maxcsp-ehi); there SCIP's first point came from subnlp
 (25), undercover (13), ALNS (11) and clique (10), so the next step is why our subnlp
 and undercover miss where SCIP's do not, and a clique heuristic.
+
+**Linear-row rounding: measured, built, graduated.** On the 100 still without a point,
+our subnlp was refuted in 0.02-0.13 s on most: rounding the NLP relaxation (an interior
+point, 37-112 fractional integers) column by column broke assignment and cardinality
+rows (`refuted: integer_rows`). SCIP's sub-NLP starts from a simplex vertex. Entry
+experiment (scratch prototype, fresh process per instance): the integer point of the
+model's linear rows nearest the relaxation point, by a 2000-node MILP on the Rust
+engine, then subnlp with those integers fixed: a point on 26 of the 100, among them
+every pb30/pb35 and maxcsp-ehi instance, where SCIP's first point came from clique.
+Built as `linear_rounding` (key in `HEURISTIC_KEYS`), second in the phase; the phase
+now caps each heuristic at a share of the time after the start, since first-come
+budgets let the pump starve undercover on 6 instances the standalone probe solved.
+Panel (254 rows, 30 s, `DISCOPT_HEUR_LINEAR_ROUNDING` 0 vs 1, both arms on the new
+schedule): points 149 -> 160 (20 gained, 9 lost, the losses mostly pump finds now
+started later), certified 60 -> 60, 0 problems, 309 feasibility checks, both-certified
+SGM wall 1.12 -> 1.12 s. The schedule alone, against the previous ON arm: 148 -> 149.
+On the 181: 32 (before the phase) -> 81 -> 92. Graduated default ON.

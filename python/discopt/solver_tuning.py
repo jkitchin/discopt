@@ -94,9 +94,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2) and ``nonconvex_pump`` (item 3) graduated on their panels.
-#: ``linear_rounding`` (#2469) is here until its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"linear_rounding"})
+#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``linear_rounding``
+#: (#2469) graduated on their panels, so the set is empty.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2707,7 +2707,7 @@ class SolverTuning:
     )
     """Linear-row MILP rounding then sub-NLP (#2469): the integer point of the model's
     linear rows nearest the reference point, its integers fixed in a sub-NLP.
-    ``"auto"`` (OFF until its §5 panel, in :data:`DEFAULT_OFF_HEURISTICS`), ``"on"``
+    ``"auto"`` (ON since its §5 panel, ``docs/dev/flag-retirement-audit.md``), ``"on"``
     or ``"off"``."""
 
     def __post_init__(self) -> None:

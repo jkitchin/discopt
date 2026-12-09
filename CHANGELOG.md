@@ -12,6 +12,15 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **`linear_rounding` primal heuristic (#2469).** Rounds a reference point onto the
+  model's linear rows with a node-capped MILP (the integer point nearest it), then
+  fixes those integers in a sub-NLP. Rounding column by column broke assignment and
+  cardinality rows, so the sub-NLP was refuted before solving on most MINLPLib
+  instances that still had no point. Standalone as `discopt.heuristics.linear_rounding`;
+  in a solve it runs second in the heuristics-first phase, which now gives each
+  heuristic a capped share of its budget and respects `heuristics={...}`. Panel (254
+  instances, 30 s): points 149 -> 160 (20 gained, 9 lost), certified 60 -> 60.
+  `heuristics={"linear_rounding": False}` or `DISCOPT_HEUR_LINEAR_ROUNDING=0` opts out.
 - **Primal heuristics run first (#2469).** Before presolve and the relaxation build,
   `Model.solve` now runs the standalone heuristics (subnlp, the nonconvex pump,
   undercover, round-and-fix) on the model as stated, under at most 30% of the time
