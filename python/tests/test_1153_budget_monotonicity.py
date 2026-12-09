@@ -360,6 +360,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "split",  # #2469 linear_rounding: its own deadline shared by its two sub-NLP starts
     ),
     (
+        "solver.py",
+        "start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))",
+        1,
+        # #2492: the heuristics-first shared start after a first-scheduled LP pump;
+        # ``deadline`` is ``t0 + budget`` with ``budget`` capped at ``_HEUR_FIRST_CAP_S``
+        "derived",
+    ),
+    (
         "_relax/root_reduce.py",
         "obbt_budget = remaining * float(obbt_stage_frac)",
         1,
