@@ -267,6 +267,15 @@ def lp_feasibility_pump(
         return None
 
     if revised:
+        if not _has_fractional(x_lp, idx, lb, ub):
+            # SCIP's ``heur_feaspump.c`` does not run when the LP solution has no
+            # fractional integer column. Measured (#2492): scheduled first in the
+            # heuristics-first phase, the pump otherwise spent its share completing
+            # that integral vertex (one failed sub-NLP, then a restart) on gams02 and
+            # deb8, and the sub-NLP from the NLP start that finds their point had no
+            # time left.
+            st["lp_integral"] = st.get("lp_integral", 0) + 1
+            return
         yield from _cycle_loop(
             x_lp, idx, lb, ub, n_cols, deadline, max_rounds, seed, _project, _complete, st
         )
@@ -337,6 +346,14 @@ def lp_feasibility_pump(
         if nxt is None:
             return
         x_lp = nxt
+
+
+def _has_fractional(x: np.ndarray, idx: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> bool:
+    """Whether a projection ``x`` has an integer column (``idx``) farther than
+    ``_FRAC_TOL`` from its rounding, the rounding clipped to the column's box."""
+    xi = x[idx]
+    target = np.clip(np.floor(xi + 0.5), np.ceil(lb[idx] - 1e-9), np.floor(ub[idx] + 1e-9))
+    return bool(np.any(np.abs(xi - target) > _FRAC_TOL))
 
 
 def _cycle_loop(

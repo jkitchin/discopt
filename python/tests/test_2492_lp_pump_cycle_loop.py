@@ -15,6 +15,7 @@ an LP or an NLP:
   (SCIP's ``maxstallloops``): without it the loop ran all 2000 rounds on ``nvs02``,
   ``nvs14`` and ``tls2`` (4.6-5.0 s, no integral projection) and, scheduled first in
   the heuristics-first phase, added about 4 s to their certified solves;
+* an LP solution with no fractional integer column is not pumped (SCIP);
 * the flag defaults to OFF and selects the loop.
 """
 
@@ -128,6 +129,16 @@ def test_progress_resets_the_stall_count():
     _, _, projected, st = _run(pts, max_rounds=1000)
     assert st.get("stalled") == 1
     assert len(projected) == 2 + lpfp._MAX_STALL
+
+
+def test_integral_lp_solution_is_not_pumped():
+    # SCIP's rule: no fractional integer column in the LP solution, no pump.
+    idx = np.arange(3)
+    lb, ub = np.zeros(4), np.array([1.0, 1.0, 3.0, 5.0])
+    assert not lpfp._has_fractional(np.array([1.0, 0.0, 2.0, 0.3]), idx, lb, ub)
+    assert lpfp._has_fractional(np.array([1.0, 0.4, 2.0, 0.0]), idx, lb, ub)
+    # A rounding outside the box is measured from the clipped rounding.
+    assert lpfp._has_fractional(np.array([1.0, 0.0, 3.4, 0.0]), idx, lb, ub)
 
 
 def test_flag_default_off_and_selects_the_loop(monkeypatch):
