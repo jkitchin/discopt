@@ -3078,6 +3078,12 @@ fn append_rows_to_base(base: &mut SubMipBase, cuts: &[GomoryCut]) {
     base.csc = csc;
     base.m = m;
     base.n = n;
+    // The first root basis (#2225's completion-LP warm start) gains the new rows'
+    // slacks as basic, so it stays a basis of the grown matrix instead of being
+    // declined by the warm solve on every later completion.
+    if let Some((basis, iters)) = base.first_root.take() {
+        let _ = base.first_root.set((extend_basis(basis, n), iters));
+    }
 }
 
 /// Which neighbourhood a sub-MIP serves.
@@ -26225,7 +26231,13 @@ mod lazy_heur_2481 {
             u: vec![1.0, 1.0, INF],
             b: vec![2.0],
             is_int_full: vec![true, true, false],
+            first_root: Default::default(),
         };
+        let root = Basis {
+            col_status: vec![BASIC, AT_LOWER, AT_LOWER],
+            basic_vars: vec![0],
+        };
+        base.first_root.set((root, 3)).unwrap();
         let is_int = [true, true];
         let both = [1.0, 1.0];
         let ok = |b: &SubMipBase, x: &[f64]| {
@@ -26244,5 +26256,10 @@ mod lazy_heur_2481 {
         assert_eq!(base.is_int_full.len(), 4);
         assert!(!ok(&base, &both), "the appended row must refuse (1, 1)");
         assert!(ok(&base, &[1.0, 0.0]), "(1, 0) satisfies the appended row");
+        // The first root basis grew with the matrix: the new slack is basic.
+        let (root, iters) = base.first_root.get().expect("first root basis kept");
+        assert_eq!(*iters, 3);
+        assert_eq!(root.col_status, vec![BASIC, AT_LOWER, AT_LOWER, BASIC]);
+        assert_eq!(root.basic_vars, vec![0, 3]);
     }
 }
