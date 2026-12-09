@@ -7078,7 +7078,10 @@ fn solve_presolved(
     let mut res = res2;
     if has_x {
         let x = p.postsolve(&res.x, ns);
-        let x = match settle_postsolved(csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, opts) {
+        // #2492: the repair LP inside honors the solve's deadline (`settle_options`).
+        let opts_s = settle_options(opts, t0);
+        let x = match settle_postsolved(csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, &opts_s)
+        {
             Ok(x) => x,
             Err(s) => {
                 *seed = s;
@@ -7385,6 +7388,28 @@ fn abs_check_enabled() -> bool {
 /// The tolerance [`settle_postsolved`] verifies a postsolved point at on the original
 /// rows (it predates #2354 as a literal; named so the repair LP can match it).
 const PRESOLVE_VERIFY_TOL: f64 = 1e-6;
+
+/// #2492: `opts` for [`settle_postsolved`] inside a solve that started at `t0`, with
+/// `simplex.deadline` capped at `t0 + time_limit_s`. The fixed-integer repair LP there
+/// runs on `opts.simplex`, whose deadline [`solve_presolved`]'s caller leaves unset (the
+/// search derives its own from `time_limit_s`), so without this it was the one LP of a
+/// deadline-carrying solve that ignored the deadline. Measured on the
+/// `gastrans582_cold13` McCormick LP (16897 x 5243, no integers): a 5 s `time_limit`
+/// ran 79 s, all of it in that cold primal re-solve, which ended at `max_iter`. A repair
+/// cut short returns `None`, which `settle_postsolved` already handles (keep a point
+/// that passes the relative check, else re-decide on the original, whose search has
+/// the same deadline).
+fn settle_options(opts: &MilpOptions, t0: std::time::Instant) -> std::borrow::Cow<'_, MilpOptions> {
+    match opts.time_limit_s.filter(|t| t.is_finite() && *t >= 0.0) {
+        Some(t) => {
+            let dl = t0 + std::time::Duration::from_secs_f64(t);
+            let mut o = opts.clone();
+            o.simplex.deadline = Some(o.simplex.deadline.map_or(dl, |d| d.min(dl)));
+            std::borrow::Cow::Owned(o)
+        }
+        None => std::borrow::Cow::Borrowed(opts),
+    }
+}
 
 /// #2354: the verification step of [`solve_presolved`]. `x` is the postsolved
 /// incumbent of the reduced search `res` (structural columns of the original). `Ok`
@@ -16415,6 +16440,27 @@ mod tests {
 
     /// The tolerance-accepted reduced point, postsolved.
     const REPAIR_BAD_X: [f64; 3] = [78000.0, 0.05, 0.0];
+
+    /// #2492: the repair LP of [`settle_postsolved`] runs under the solve's deadline,
+    /// `t0 + time_limit_s`, kept at an earlier `simplex.deadline` and absent with no
+    /// limit. Before the fix the repair ran on the caller's deadline-free `simplex`.
+    #[test]
+    fn settle_options_carries_the_solve_deadline() {
+        let t0 = std::time::Instant::now();
+        let mut opts = cover_opts(3);
+        opts.simplex.deadline = None;
+        opts.time_limit_s = None;
+        assert!(settle_options(&opts, t0).simplex.deadline.is_none());
+        opts.time_limit_s = Some(5.0);
+        let got = settle_options(&opts, t0).simplex.deadline;
+        assert_eq!(got, Some(t0 + std::time::Duration::from_secs(5)));
+        let early = t0 + std::time::Duration::from_secs(1);
+        opts.simplex.deadline = Some(early);
+        assert_eq!(settle_options(&opts, t0).simplex.deadline, Some(early));
+        opts.simplex.deadline = Some(t0 + std::time::Duration::from_secs(9));
+        let got = settle_options(&opts, t0).simplex.deadline;
+        assert_eq!(got, Some(t0 + std::time::Duration::from_secs(5)));
+    }
 
     /// #2354: a postsolved point that misses an original row is repaired (integers
     /// fixed, the LP re-solved for the continuous columns) instead of discarding the
