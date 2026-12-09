@@ -11,6 +11,10 @@ an LP or an NLP:
 * a failed integral projection restarts the pump instead of ending it;
 * a 1-cycle flips fractional columns only, never an integral one (SCIP's
   ``handle1Cycle``);
+* the pump stops after ``_MAX_STALL`` rounds without fewer fractional columns
+  (SCIP's ``maxstallloops``): without it the loop ran all 2000 rounds on ``nvs02``,
+  ``nvs14`` and ``tls2`` (4.6-5.0 s, no integral projection) and, scheduled first in
+  the heuristics-first phase, added about 4 s to their certified solves;
 * the flag defaults to OFF and selects the loop.
 """
 
@@ -105,6 +109,25 @@ def test_one_cycle_flips_fractional_columns_only():
     for p in projected:
         np.testing.assert_array_equal(p[:3], [1.0, 0.0, 1.0])
     assert any(p[3] == 1.0 for p in projected), "the fractional column was never flipped"
+
+
+def test_stall_stops_the_pump():
+    # Every projection has the same two fractional columns: the fewest-fractional
+    # count never drops after the first round, so the pump ends at the stall limit.
+    x = [0.4, 0.6, 1.0, 0.0]
+    out, completed, projected, st = _run([x], max_rounds=1000)
+    assert out == [] and completed == []
+    assert st.get("stalled") == 1
+    assert len(projected) == lpfp._MAX_STALL
+
+
+def test_progress_resets_the_stall_count():
+    # Fractional counts 3, 2, 1, then stuck at 1: the stall count starts at the
+    # last improvement, so the pump runs _MAX_STALL rounds past it.
+    pts = [[0.4, 0.4, 0.4, 0.0], [0.4, 0.4, 0.0, 0.0], [0.4, 0.0, 0.0, 0.0]]
+    _, _, projected, st = _run(pts, max_rounds=1000)
+    assert st.get("stalled") == 1
+    assert len(projected) == 2 + lpfp._MAX_STALL
 
 
 def test_flag_default_off_and_selects_the_loop(monkeypatch):

@@ -65,6 +65,9 @@ _CYCLE_LENGTH = 3
 _PERTURB_FREQ = 100
 #: A column is fractional beyond this distance from its rounding.
 _FRAC_TOL = 1e-6
+#: SCIP ``heuristics/feaspump/maxstallloops``: rounds without a new fewest-fractional
+#: count before the pump stops.
+_MAX_STALL = 10
 
 
 def _projection_engines() -> tuple[str, ...]:
@@ -332,6 +335,8 @@ def _cycle_loop(
       (``handle1Cycle``); an older repeat, and every ``_PERTURB_FREQ``-th round, flips
       each fractional column whose ``min(f, 1 - f) + max(U(-0.3, 0.7), 0) > 0.5``
       (``handleCycle``). Only fractional columns are flipped.
+    * The pump stops after ``_MAX_STALL`` rounds that do not lower the fewest
+      fractional columns seen (``maxstallloops``); a restart starts that count anew.
 
     Two differences from SCIP, both measured (#2492): no blend of the original
     objective into the distance (SCIP's ``alpha``; with it 3 instances the #2436 loop
@@ -345,6 +350,7 @@ def _cycle_loop(
     rng = np.random.default_rng(seed)
     hist: list[np.ndarray] = []  # last _CYCLE_LENGTH targets, newest first
     tried: set[bytes] = set()
+    best_nfrac, stall = idx.size + 1, 0
     for rnd in range(1, max_rounds + 1):
         if time.perf_counter() >= deadline:
             return
@@ -358,7 +364,19 @@ def _cycle_loop(
         frac = np.flatnonzero(dev > _FRAC_TOL)
         key = target.tobytes()
 
+        if frac.size:
+            # SCIP's stall rule: a round that does not lower the fewest fractional
+            # columns seen since the (re)start counts towards ``_MAX_STALL``.
+            if frac.size < best_nfrac:
+                best_nfrac, stall = int(frac.size), 0
+            else:
+                stall += 1
+                if stall >= _MAX_STALL:
+                    st["stalled"] = st.get("stalled", 0) + 1
+                    return
+
         if frac.size == 0:
+            best_nfrac, stall = idx.size + 1, 0
             if key not in tried:
                 tried.add(key)
                 point = complete(x_lp, target)
