@@ -1649,6 +1649,8 @@ pub(super) fn farkas_ray_certifies_cols(
     l: &[f64],
     u: &[f64],
 ) -> bool {
+    // #2225: a certified ray is adopted only by the call that produced it.
+    super::farkas_exact::clear_certified_ray();
     if farkas_ray_certifies_raw(y, cols, n, m, b, l, u) {
         return true;
     }
@@ -1661,8 +1663,28 @@ pub(super) fn farkas_ray_certifies_cols(
     // have an exactly-zero reduced cost on an open column cannot certify in floating
     // point at all; decide it over the rationals (`farkas_exact`). Sound either way:
     // the exact check is a proof or a refusal.
-    super::farkas_exact::farkas_exact_open_enabled()
-        && super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
+    // A caller that cannot use the proof (a heuristic's completion LP) skips it.
+    if !super::farkas_exact::farkas_exact_open_enabled() {
+        return false;
+    }
+    if super::farkas_exact::exact_farkas_not_needed() {
+        crate::profile::incr(crate::profile::Ctr::FarkasExactSkipped);
+        return false;
+    }
+    super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
+}
+
+/// #2225: after a `true` from [`farkas_ray_certifies_cols`] on `dual`, replace it by
+/// the ray the exact rung proved, when that rung is what certified
+/// (`DISCOPT_FARKAS_EXPORT_CERTIFIED`; see `farkas_exact::take_certified_ray`). A
+/// float-certified ray is left as it is.
+pub(super) fn adopt_certified_ray(dual: &mut Vec<f64>) {
+    if let Some(ray) = super::farkas_exact::take_certified_ray() {
+        if ray.len() == dual.len() {
+            crate::profile::incr(crate::profile::Ctr::FarkasExactRayExported);
+            *dual = ray;
+        }
+    }
 }
 
 /// Whether the phase-1 artificial drive-out is monotone in the artificial sum
@@ -1679,6 +1701,24 @@ fn drive_out_monotone_enabled() -> bool {
             .filter(|v| !v.trim().is_empty())
             .map(|v| !matches!(v.trim(), "0" | "false" | "False"))
             .unwrap_or(true)
+    })
+}
+
+/// `DISCOPT_HEUR_SKIP_DRIVE_OUT` (read once; default ON, `=0` opts out, garbage
+/// refused): inside `ExactFarkasNotNeeded`, an uncertified infeasible verdict returns
+/// `Numerical` as is: in phase 1 without the C-39 drive-out (see its call), in the dual
+/// simplex without the cold primal re-solve. Only heuristic LPs enter that scope, so it
+/// changes which points a heuristic finds, never a bound.
+pub(super) fn heur_skip_drive_out_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_HEUR_SKIP_DRIVE_OUT") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
+            other => panic!("DISCOPT_HEUR_SKIP_DRIVE_OUT={other:?} is not 1 or 0"),
+        },
     })
 }
 
@@ -2499,7 +2539,7 @@ impl<'a> Simplex<'a> {
             // on truly-infeasible LPs, so no fathom is lost).
             let ray = self.phase1_farkas_ray(&art_sign);
             if ray.as_ref().is_some_and(|y| self.farkas_ray_certifies(y)) {
-                return self.assemble(LpStatus::Infeasible, &art_sign);
+                return Self::with_certified_ray(self.assemble(LpStatus::Infeasible, &art_sign));
             }
             // (2) The ray does NOT certify: the `infeasible` verdict is unproven and
             // may be a numerical false-infeasible (discopt C-39 — the kall_circles /
@@ -2507,6 +2547,17 @@ impl<'a> Simplex<'a> {
             // phase-1 by expelling every removable artificial with
             // feasibility-preserving ratio-test pivots; only after that is a residual
             // a genuine (redundant-row) infeasibility.
+            //
+            // #2225: a caller inside `ExactFarkasNotNeeded` (a primal heuristic's
+            // completion LP) reads every non-`Optimal` status as "no point" and proves
+            // nothing with it, so a numerical false-infeasible costs it at most a missed
+            // point. The drive-out was 417,685 of 422,066 phase-1 pivots on a MIPcc27
+            // vertex-cover IIS probe (5 s of linesearch rounding). HiGHS, whose
+            // heuristics take its simplex's infeasible verdict as is, has no such pass.
+            if super::farkas_exact::exact_farkas_not_needed() && heur_skip_drive_out_enabled() {
+                crate::profile::incr(crate::profile::Ctr::HeurDriveOutSkipped);
+                return self.assemble(LpStatus::Numerical, &art_sign);
+            }
             if self.drive_out_basic_artificials(&art_sign).is_err() {
                 return self.failed();
             }
@@ -2528,7 +2579,9 @@ impl<'a> Simplex<'a> {
                 // (non-fathoming), NEVER a false `Infeasible`.
                 let ray = self.phase1_farkas_ray(&art_sign);
                 if ray.as_ref().is_some_and(|y| self.farkas_ray_certifies(y)) {
-                    return self.assemble(LpStatus::Infeasible, &art_sign);
+                    return Self::with_certified_ray(
+                        self.assemble(LpStatus::Infeasible, &art_sign),
+                    );
                 }
                 // #956 follow-through: infeasible-looking but UNCERTIFIED. This is
                 // the bucket the spatial trees cannot act on.
@@ -3055,6 +3108,15 @@ impl<'a> Simplex<'a> {
     /// artificials are not part of the LP whose emptiness is claimed).
     fn farkas_ray_certifies(&self, y: &[f64]) -> bool {
         farkas_ray_certifies_cols(y, &self.cols, self.n, self.m, self.b, &self.lb, &self.ub)
+    }
+
+    /// #2225: an `Infeasible` solve whose ray the exact rung certified exports that
+    /// ray ([`adopt_certified_ray`]).
+    fn with_certified_ray(mut sol: LpSolve) -> LpSolve {
+        if sol.status == LpStatus::Infeasible {
+            adopt_certified_ray(&mut sol.dual);
+        }
+        sol
     }
 
     /// Warm-started phase-2-only run from an inherited `start` basis (cert:T1.4).

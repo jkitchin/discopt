@@ -1325,6 +1325,24 @@ impl IncProp {
         self.propagate()
     }
 
+    /// Whether the term `a x_j` is open below and above, tested on the BOUNDS against
+    /// the `1e20` sentinel, never on the product: for `|a| < 1` the product of a
+    /// sentinel bound is an ordinary finite number (`0.75 * -1e20 = -7.5e19`), which
+    /// then entered the activity sums and handed out bounds near `1e19` as finite.
+    /// #2225: the RENS sub-MIP took such a box, its presolve widened rows by
+    /// `residual * 7.5e19` (a relaxation of 260 on a row), and an infeasible sub-MIP
+    /// read as feasible, failed postsolve verification and fell back to the original
+    /// (9 s per IIS probe on MIPcc27 dell).
+    fn term_open(a: f64, lo: f64, hi: f64) -> (bool, bool) {
+        let lo_open = !lo.is_finite() || lo <= -INF;
+        let hi_open = !hi.is_finite() || hi >= INF;
+        if a > 0.0 {
+            (lo_open, hi_open)
+        } else {
+            (hi_open, lo_open)
+        }
+    }
+
     fn propagate(&mut self) -> bool {
         while let Some(r) = self.queue.pop() {
             self.queued[r] = false;
@@ -1343,12 +1361,13 @@ impl IncProp {
                 } else {
                     (a * hi, a * lo)
                 };
-                if !cmin.is_finite() || cmin.abs() >= INF {
+                let (cmin_inf, cmax_inf) = Self::term_open(a, lo, hi);
+                if cmin_inf {
                     mn_inf += 1
                 } else {
                     mn += cmin
                 }
-                if !cmax.is_finite() || cmax.abs() >= INF {
+                if cmax_inf {
                     mx_inf += 1
                 } else {
                     mx += cmax
@@ -1368,8 +1387,7 @@ impl IncProp {
                 } else {
                     (a * hi, a * lo)
                 };
-                let cmin_inf = !cmin.is_finite() || cmin.abs() >= INF;
-                let cmax_inf = !cmax.is_finite() || cmax.abs() >= INF;
+                let (cmin_inf, cmax_inf) = Self::term_open(a, lo, hi);
                 // rest = sum over the others: [rest_min, rest_max].
                 let rest_min = if mn_inf - usize::from(cmin_inf) > 0 {
                     f64::NEG_INFINITY
@@ -1404,7 +1422,7 @@ impl IncProp {
                     // min/max, not clamp: clamp would propagate a NaN width.
                     #[allow(clippy::manual_clamp)]
                     let w = (hi - lo).min(1e9).max(1e-9);
-                    1e-3 * w
+                    incprop_cont_gain() * w
                 };
                 if nlo.is_finite() && nlo > lo + eps + cont_gain {
                     self.l[k] = nlo;
@@ -2650,6 +2668,17 @@ pub struct MilpOptions {
     /// point but the OA lazy master, behind `DISCOPT_OA_MASTER_RELAX_CUT_NOISE`) is
     /// bit-for-bit the unmasked behaviour.
     pub relaxable_rows: Option<Vec<bool>>,
+    /// #2225: MILP presolve's infeasible verdict (presolve's own flag, or its reduced
+    /// search's) is returned as this solve's `Infeasible` instead of being re-decided
+    /// on the original. That verdict is a CLAIM, not a certificate: an infeasible one
+    /// can rest on presolve's floating-point shifts ([`solve_presolved`]). Only a
+    /// caller that treats `Infeasible` as a claim and confirms what it acts on by an
+    /// independent route may set it: the IIS engine's presolve-on probes
+    /// (`discopt._iis_milp`, where every presolve-on `Infeasible` is cross-checked
+    /// presolve-off and the final subsystem is confirmed by `confirm_infeasible`), as
+    /// HiGHS's presolve verdict is there. `false` at every other call site: a
+    /// certificate path never sees it.
+    pub presolve_infeasible_claim: bool,
     /// #2235: run the batched tree search (rayon-parallel node evaluation) even where
     /// the HiGHS-design search (`DISCOPT_HIGHS_MIP_SEARCH`, default ON) would run.
     /// That search is a faithful port of HiGHS's default serial search: it evaluates
@@ -3007,6 +3036,10 @@ struct SubMipBase {
     u: Vec<f64>,
     b: Vec<f64>,
     is_int_full: Vec<bool>,
+    /// The first root LP's optimal basis on this matrix and its pivot count (HiGHS's
+    /// `firstrootbasis` / `firstrootlpiters`), set once when that LP is solved; the
+    /// warm start and iteration cap of [`fix_and_complete`]'s completion LP.
+    first_root: std::cell::OnceCell<(Basis, usize)>,
 }
 
 /// #2481: does structural `x` violate one of `rows` (`coeffs . x >= rhs`, the lazy
@@ -4250,6 +4283,31 @@ fn try_feasibility_pump(
     Some((x, obj + obj_const))
 }
 
+/// `DISCOPT_MILP_FIX_COMPLETE_DIRECT`: [`fix_and_complete`] checks a point whose every
+/// structural column is an integer it fixed directly, as HiGHS's `tryRoundedPoint`
+/// does, instead of solving a completion LP over the slacks. Default ON (a faithful
+/// port; heuristic only, so it changes which point is tried first, never a bound);
+/// `=0` restores the LP. Read once, refusing garbage.
+fn fix_complete_direct_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_FIX_COMPLETE_DIRECT") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_FIX_COMPLETE_DIRECT", &v),
+    })
+}
+
+/// `DISCOPT_MILP_COMPLETION_WARM`: [`fix_and_complete`]'s completion LP starts from the
+/// first root basis with HiGHS's iteration cap when fewer than a fifth of the columns
+/// are integer (HiGHS `tryRoundedPoint`). Default ON (faithful port; heuristic only, so
+/// it changes which points are found, never a bound); `=0` restores the cold solve.
+fn completion_warm_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_COMPLETION_WARM") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_COMPLETION_WARM", &v),
+    })
+}
+
 /// Why [`fix_and_complete`] produced no point.
 enum FixFail {
     /// Propagating the fixings proved the box empty.
@@ -4281,6 +4339,8 @@ fn fix_and_complete(
     // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
     // weights it stores must not reach the solves after it (`DseCarryScope`).
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
+    // Its LP's infeasible verdict is only "no point": no exact certificate (#2225).
+    let _no_exact = crate::lp::simplex::farkas_exact::ExactFarkasNotNeeded::enter();
     let nnz = base.csc.raw().2.len().max(1);
     let stride = (ints.len() * nnz).div_ceil(RAND_ROUND_WORK).max(1);
     let (mut sl, mut su) = (base.l.clone(), base.u.clone());
@@ -4326,6 +4386,32 @@ fn fix_and_complete(
             }
         }
     }
+    // HiGHS `tryRoundedPoint` (1.16.1, `if (numintcols != mipsolver.numCol())`): when
+    // every structural column is integer, the fixings are the whole point and there is
+    // nothing to complete, so it goes straight to `trySolution`. The LP over the slacks
+    // alone has that point as its only candidate; when the rows reject it, the LP is
+    // infeasible and its uncertified verdict took the cold primal route (#2225: a
+    // vertex-cover IIS probe spent most of its 5 s there). Same point, same check.
+    if ints.len() == ns && (0..ns).all(|j| sl[j] == su[j]) && fix_complete_direct_enabled() {
+        {
+            crate::profile::incr(crate::profile::Ctr::FixCompleteDirect);
+            return match validate_seed_incumbent(
+                &sl[..ns],
+                ns,
+                is_int,
+                &base.csc,
+                &base.b,
+                &base.c,
+                &base.l,
+                &base.u,
+                base.m,
+                base.n,
+            ) {
+                Some((x, obj)) => Ok((x, obj + obj_const)),
+                None => Err(FixFail::Rejected),
+            };
+        }
+    }
     let mut simplex = opts.simplex.clone();
     if let Some(d) = deadline {
         let left = d.saturating_duration_since(std::time::Instant::now());
@@ -4334,9 +4420,34 @@ fn fix_and_complete(
         }
         simplex.deadline = Some(std::time::Instant::now() + left.mul_f64(0.25));
     }
-    let sol = solve_lp_root_csc(
-        &base.csc, base.m, base.n, &base.c, &sl, &su, &base.b, &simplex,
-    );
+    // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
+    // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
+    // integer, starts from the first root LP's basis (with more, HiGHS presolves the
+    // LP instead; discopt keeps its cold solve there). #2225: on a MIPcc27 vertex-cover
+    // IIS probe (10 of 190 columns integer) the feasibility pump's linesearch solved
+    // 972 completion LPs cold, about 630 phase-1 pivots each, 616k pivots in all.
+    let warm = base
+        .first_root
+        .get()
+        .filter(|_| completion_warm_enabled() && 5 * ints.len() < ns);
+    let sol = match warm {
+        Some((basis, root_iters)) => {
+            crate::profile::incr(crate::profile::Ctr::FixCompleteWarm);
+            simplex.max_iter = simplex.max_iter.min(10_000usize.max(2 * root_iters));
+            let lp = LpView {
+                a: &[],
+                m: base.m,
+                n: base.n,
+                c: &base.c,
+                l: &sl,
+                u: &su,
+            };
+            solve_lp_warm_scaled_csc(&lp, &base.b, basis, &simplex, &base.csc)
+        }
+        None => solve_lp_root_csc(
+            &base.csc, base.m, base.n, &base.c, &sl, &su, &base.b, &simplex,
+        ),
+    };
     if sol.status != LpStatus::Optimal || sol.x.len() < ns {
         return Err(FixFail::LpFailed);
     }
@@ -6262,6 +6373,28 @@ fn milp_presolve_enabled() -> bool {
 /// implied-integer column takes discopt's root bound from 486.5 (the LP bound) to 504
 /// (optimum 507), because the root separators may then round on it; HiGHS's own root
 /// with presolve gets 495. Garbage is refused.
+/// A positive finite number from `name`, or `default` when unset; garbage panics.
+fn env_positive_f64(name: &str, default: f64) -> f64 {
+    match std::env::var(name) {
+        Err(_) => default,
+        Ok(v) => match v.trim().parse::<f64>() {
+            Ok(x) if x.is_finite() && x > 0.0 => x,
+            _ => panic!("{name}={v:?} is not a positive number"),
+        },
+    }
+}
+
+/// `DISCOPT_INCPROP_CONT_GAIN`: the least share of a continuous column's range a
+/// [`IncProp`] tightening must take to be applied, default 0.3, HiGHS's
+/// `HighsDomain` continuous acceptance (`adjustedLb/Ub`, `HighsDomain.cpp`; the port's
+/// `Domain::cont_accept`). `=1e-3` restores the earlier value, at which a `dell` IIS
+/// probe's presolve-off solve spent 74% of its samples propagating slivers (0.90 s;
+/// 0.16 s at 0.3, same 21 nodes and verdict; #2225).
+fn incprop_cont_gain() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_positive_f64("DISCOPT_INCPROP_CONT_GAIN", 0.3))
+}
+
 fn milp_implied_int_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_IMPLIED_INT") {
         Err(_) => crate::highs_config::enabled(),
@@ -6394,17 +6527,23 @@ thread_local! {
     static FORCE_SUBMIP_TRUST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// The infeasible answer a heuristic sub-MIP takes from presolve
-/// ([`submip_trust_infeasible_enabled`]); `None` outside a sub-MIP or with the flag off.
+/// The infeasible answer taken from presolve instead of a re-decision on the original:
+/// a heuristic sub-MIP's ([`submip_trust_infeasible_enabled`]), or a top-level solve's
+/// that asked for the verdict as a claim ([`MilpOptions::presolve_infeasible_claim`]).
+/// `None` otherwise.
 fn trusted_sub_mip_infeasible(
     ns: usize,
     reduced_nodes: usize,
     lp_iters: usize,
+    opts: &MilpOptions,
 ) -> Option<MilpResult> {
-    if !(in_sub_mip() && submip_trust_infeasible_enabled()) {
+    if opts.presolve_infeasible_claim && !in_sub_mip() {
+        crate::profile::incr(crate::profile::Ctr::PresolveInfeasibleClaimed);
+    } else if in_sub_mip() && submip_trust_infeasible_enabled() {
+        crate::profile::incr(crate::profile::Ctr::SubMipInfeasibleTrusted);
+    } else {
         return None;
     }
-    crate::profile::incr(crate::profile::Ctr::SubMipInfeasibleTrusted);
     Some(MilpResult {
         status: MilpStatus::Infeasible,
         stop: MilpStop::None,
@@ -6560,7 +6699,7 @@ fn solve_presolved(
     if p.infeasible {
         // Never trusted as a certificate: the original is solved instead.
         *reduced_infeasible = Some(0);
-        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, 0) {
+        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, 0, opts) {
             return Some(r);
         }
         return None;
@@ -6912,7 +7051,7 @@ fn solve_presolved(
         }
         if res2.status == MilpStatus::Infeasible {
             *reduced_infeasible = Some(res2.nodes);
-            if let Some(r) = trusted_sub_mip_infeasible(ns, res2.nodes, res2.lp_iters) {
+            if let Some(r) = trusted_sub_mip_infeasible(ns, res2.nodes, res2.lp_iters, opts) {
                 return Some(r);
             }
         }
@@ -7128,6 +7267,7 @@ fn search_with_restarts(
     let mut seed = None;
     let mut reduced_infeasible = None;
     RESTART_NEST.with(|d| d.set(d.get() + 1));
+    let t_r = std::time::Instant::now();
     let r = solve_presolved(
         &csc3,
         m3,
@@ -7138,16 +7278,20 @@ fn search_with_restarts(
         &b3,
         obj_const,
         &o3,
-        std::time::Instant::now(),
+        t_r,
         &mut seed,
         &mut reduced_infeasible,
     );
     let r = match r {
         Some(r) => r,
         // Presolve declined (claimed infeasibility, or the reduced verdict did not
-        // verify): search the box as it is, carried cuts as model rows.
+        // verify): search the box as it is, carried cuts as model rows, with what is
+        // left of the budget after the declined reduced search, as the top level
+        // does. Passing `o3` itself restarted the clock (#2225: MIPcc27
+        // neos-1461051, a 30 s solve returned at 49 s, 60 s at 80 s).
         None => {
             RESTART_MODEL_ROWS.with(|r| r.set(r.get().max(m3)));
+            let o3 = clock_from(&o3, t_r);
             let mut r = search_with_restarts(csc3, m3, n3, &c3, &l3, &u3, &b3, obj_const, &o3);
             r.presolved_infeasible_nodes = reduced_infeasible;
             r
@@ -8488,6 +8632,7 @@ fn solve_milp_node_search(
         u: u_w.clone(),
         b: b_w.clone(),
         is_int_full: is_int_full.clone(),
+        first_root: Default::default(),
     });
     // D2 W2 (`DISCOPT_MILP_RAND_ROUND`): rounding locks over the base problem.
     let mut rr_locks: Option<(Vec<u32>, Vec<u32>)> = sub_mip_base
@@ -8728,6 +8873,7 @@ fn solve_milp_node_search(
                     u: u_w.clone(),
                     b: b_w.clone(),
                     is_int_full: is_int_full.clone(),
+                    first_root: Default::default(),
                 };
                 let (up, dn) = rounding_locks(base, ns);
                 let mut order: Vec<usize> = (0..ns).filter(|&j| heur_is_int[j]).collect();
@@ -9114,6 +9260,14 @@ fn solve_milp_node_search(
                 // `CENTRAL_ROUNDING_AFTER_ROUNDS` rounds (or at the end of the root).
                 if root_pass == 0 && round == 0 {
                     first_root_x = Some(root.x.clone());
+                    if let Some(base) = sub_mip_base.as_ref() {
+                        if root.status == LpStatus::Optimal
+                            && root.basis.col_status.len() == base.n
+                            && root.basis.basic_vars.len() == base.m
+                        {
+                            let _ = base.first_root.set((root.basis.clone(), root.iters));
+                        }
+                    }
                 }
                 if central_pending && round + 1 >= CENTRAL_ROUNDING_AFTER_ROUNDS {
                     central_pending = false;
@@ -9977,6 +10131,7 @@ fn solve_milp_node_search(
         u: u_w.clone(),
         b: b_w.clone(),
         is_int_full: is_int_full.clone(),
+        first_root: Default::default(),
     });
     // The tree's first RENS is skipped when the root already ran it (§12.27).
     let mut rens_root_done = root_rens_ran;
@@ -10361,6 +10516,22 @@ fn solve_milp_node_search(
             }
             crate::bnb::branching::BranchRule::Strong => true,
             _ => false,
+        };
+        // #2225: a root batch the HiGHS search is about to take over discards its
+        // strong-branching hint and pseudocost samples (the search branches by its own
+        // budgeted rule), so probing it is dead work. Measured on a MIPcc27
+        // `neos-5115982-kedron` IIS probe (4410 x 4251, zero objective): 88.8 s of a
+        // 95.7 s solve in this one root call, 12 probe LPs of up to 13,268 iterations;
+        // HiGHS decides the probe in 0.15 s.
+        let sb_active = if sb_active
+            && highs_route
+            && batch.node_ids.len() == 1
+            && skip_root_sb_on_highs_route()
+        {
+            crate::profile::incr(crate::profile::Ctr::HighsRouteRootSbSkipped);
+            false
+        } else {
+            sb_active
         };
         let mut results = Vec::with_capacity(batch.node_ids.len());
         let mut point_values: Vec<f64> = Vec::with_capacity(batch.node_ids.len());
@@ -13660,6 +13831,55 @@ fn strong_branch(
     (best, pivots, obs, n_probes)
 }
 
+/// `DISCOPT_DIVE_DSE_CARRY` (#2225; default on, `=0` opts out): the repair dive's LP
+/// solves carry their dual steepest-edge weights from step to step (`SimplexOptions::
+/// dual_dse_carry`, inside the dive's own `DseCarryScope`) instead of recomputing them
+/// exactly at every step. Pricing only: it changes which optimal vertex a step may land
+/// on, never a verdict, a bound or a certificate (every point the dive returns is
+/// re-validated). The general carry (`DISCOPT_LP_DUAL_DSE_CARRY`) stays off because a
+/// thread-wide cache made trees follow the scheduler; this one sees only the dive.
+///
+/// Measured on a MIPcc27 `neos-5115982-kedron` presolve-off IIS probe (4410 x 4251):
+/// exact-weight starts 118 -> 21, the dive 2.04 -> 0.81 s, the solve 7.08 -> 5.59 s.
+/// MIPLIB-38 (30 s, opt-out vs default): 33/33 certified in both, same optima, nodes
+/// identical on 31 of 33 (`fiber` 114 -> 283, `supportcase14` 4 -> 2), wall 240 -> 242 s.
+/// Neutral; default on as HiGHS's own behaviour (it keeps DSE weights across bound
+/// changes), per CLAUDE.md section 5 bar 2 reason (a).
+fn dive_dse_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_DIVE_DSE_CARRY") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" | "true" | "on" => true,
+            "0" | "false" | "off" => false,
+            other => panic!(
+                "DISCOPT_DIVE_DSE_CARRY={other:?} is not recognized (expected 1/on or 0/off)"
+            ),
+        },
+    })
+}
+
+/// `DISCOPT_HIGHS_ROUTE_ROOT_SB` (#2225; default `0`, skip): whether the root batch
+/// that the HiGHS search takes over still runs the batched search's strong branching.
+/// Its output (branch hint, pseudocost samples) is used only when that search declines
+/// (an unbounded LP), and its pivots are not counted in the iterations the search
+/// starts from, so skipping it changes no bound and no search decision on the route;
+/// it changes wall time and the LU/exact work an enclosing sub-MIP's work budget sees.
+/// `=1` restores the probing, for an A/B.
+fn skip_root_sb_on_highs_route() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| match std::env::var("DISCOPT_HIGHS_ROUTE_ROOT_SB") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "0" | "false" | "off" => true,
+            "1" | "true" | "on" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_ROUTE_ROOT_SB={other:?} is not recognized (expected 0/off or 1/on)"
+            ),
+        },
+    })
+}
+
 /// Opt-out (`DISCOPT_MILP_RC_FIX_REFACTOR=1`) that forces reduced-cost fixing to
 /// re-derive the node duals from a fresh sparse LU instead of reusing the ones the
 /// LP solve already exported. Off by default; it exists so the reuse path and the
@@ -14903,7 +15123,7 @@ fn try_dive_repair(
         let cap = ROOT_DIVE_MAX_S;
         now + std::time::Duration::from_secs_f64((left * share).min(cap))
     });
-    let dive_simplex = match dive_deadline {
+    let mut dive_simplex = match dive_deadline {
         Some(d) => {
             let mut o = ctx.simplex.clone();
             o.deadline = Some(o.deadline.map_or(d, |e| e.min(d)));
@@ -14911,6 +15131,14 @@ fn try_dive_repair(
         }
         None => ctx.simplex.clone(),
     };
+    // #2225: each step re-solves from the previous step's optimal basis with one bound
+    // changed, the case where HiGHS keeps its dual steepest-edge weights. Without the
+    // carry every step recomputed them exactly (one BTRAN per row). The carry is scoped
+    // to this dive (`_dse_carry` above starts it empty), so what a step reuses depends
+    // only on the dive's own earlier steps, never on the thread's history.
+    if dive_dse_carry_enabled() {
+        dive_simplex.dual_dse_carry = true;
+    }
     for _ in 0..max_steps {
         // Gap plan P3: the dive is a heuristic; past its wall cap it gives up (no
         // point, never a wrong one).
@@ -16097,6 +16325,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -17052,6 +17281,7 @@ mod tests {
             u: vec![10.0, 10.0, INF, INF, 0.0],
             b: vec![4.0, 1.0, 2.0],
             is_int_full: vec![true, true, false, false, false],
+            first_root: Default::default(),
         };
         let (up, down) = rounding_locks(&base, 2);
         assert_eq!(up, vec![1, 2], "x0 up-locked by r0; x1 by r0 and r2");
@@ -17125,6 +17355,7 @@ mod tests {
                 u: u.clone(),
                 b: b.clone(),
                 is_int_full,
+                first_root: Default::default(),
             };
             // Enumerated optimum over the structurals (slack = b - A x >= 0).
             let mut best: Option<f64> = None;
@@ -17563,6 +17794,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -18608,6 +18840,107 @@ mod tests {
         }
         assert!(compared >= 20, "only {compared} compared");
         assert!(stopped >= 1, "the stall rule never fired");
+    }
+
+    /// #2225: `MilpOptions::presolve_infeasible_claim` returns a top-level solve's
+    /// presolve/reduced infeasible verdict without the re-decision on the original, and
+    /// changes nothing else. Random integer programs (a fixed column and a singleton
+    /// row, so presolve reduces something), each solved with and without the claim:
+    /// under an objective cutoff below the optimum both arms answer Infeasible and only
+    /// the claiming arm skips the re-decision; without a cutoff both return the same
+    /// optimum. Counts what it checked (CLAUDE.md §6).
+    #[test]
+    fn presolve_infeasible_claim_skips_only_the_re_decision_2225() {
+        let _guard = crate::profile::test_guard();
+        let mut seed = 0x2225_u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ctr = |c| crate::profile::counter(c);
+        let (mut claimed, mut optima) = (0usize, 0usize);
+        for _ in 0..40 {
+            let ns = rnd(4, 7) as usize;
+            let m = rnd(2, 4) as usize + 1;
+            let n = ns + m;
+            let mut a = vec![0.0; m * n];
+            for i in 0..m - 1 {
+                for j in 0..ns {
+                    a[i * n + j] = rnd(-2, 4) as f64;
+                }
+            }
+            a[(m - 1) * n] = 1.0;
+            for i in 0..m {
+                a[i * n + ns + i] = 1.0;
+            }
+            let mut b: Vec<f64> = (0..m - 1).map(|_| rnd(3, 12) as f64).collect();
+            b.push(2.0);
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(1, 5) as f64))
+                .chain(std::iter::repeat_n(0.0, m))
+                .collect();
+            let mut l = vec![0.0; n];
+            let mut u: Vec<f64> = (0..ns).map(|_| rnd(1, 4) as f64).collect();
+            u.extend(std::iter::repeat_n(INF, m));
+            l[ns - 1] = 1.0;
+            u[ns - 1] = 1.0;
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let run = |o: &MilpOptions, claim: bool| {
+                let mut o = o.clone();
+                o.presolve_infeasible_claim = claim;
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = solve_milp(&lp, &b, 0.0, &o);
+                let k = (
+                    ctr(crate::profile::Ctr::PresolveInfeasibleClaimed),
+                    ctr(crate::profile::Ctr::MilpPresolveVerifyFallback),
+                );
+                crate::profile::set_enabled(false);
+                (r, k)
+            };
+            let (plain, k_plain) = run(&o, false);
+            let (with, _) = run(&o, true);
+            assert_eq!(k_plain.0, 0, "claimed without being asked");
+            assert_eq!(plain.status, with.status, "{plain:?} vs {with:?}");
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            assert!(
+                (plain.obj - with.obj).abs() <= 1e-9,
+                "{plain:?} vs {with:?}"
+            );
+            optima += 1;
+            // Nothing is better than the optimum by 0.5 (integer data).
+            o.objective_cutoff = Some(plain.obj - 0.5);
+            let (off, k_off) = run(&o, false);
+            let (on, k_on) = run(&o, true);
+            assert_eq!(off.status, MilpStatus::Infeasible, "{off:?}");
+            assert_eq!(on.status, MilpStatus::Infeasible, "{on:?}");
+            assert_eq!(k_off.0, 0, "claimed without being asked");
+            if k_on.0 >= 1 {
+                claimed += 1;
+                assert_eq!(k_on.1, 0, "a claimed verdict was still re-decided");
+                assert!(
+                    k_off.1 >= 1,
+                    "without the claim the verdict was not re-decided"
+                );
+            }
+        }
+        assert!(
+            optima >= 20 && claimed >= 5,
+            "optima {optima}, claimed {claimed}"
+        );
     }
 
     /// #2454 (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`): inside a heuristic sub-MIP, an
@@ -21165,6 +21498,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -21319,6 +21653,7 @@ pub(crate) mod sparse_milp_diff {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -21673,6 +22008,7 @@ pub(crate) mod sparse_milp_diff {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             // The recorded counts are Devex's pivot path (DSE graduated 2026-12-02).
@@ -22004,6 +22340,7 @@ mod lazy_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -22388,6 +22725,7 @@ mod node_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                presolve_infeasible_claim: false,
                 batched_search: false,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
@@ -22688,6 +23026,7 @@ mod lazy_infeasible_node {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -22844,6 +23183,7 @@ mod root_cut_budget_tests {
             root_cut_time_s,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -23777,6 +24117,7 @@ mod tiny_entry_tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -23981,6 +24322,34 @@ mod p3_incprop_tests {
                 .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
+    }
+
+    /// #2225: a term with a sentinel bound is open even when `|a| < 1` makes the
+    /// product finite. Before the fix `0.75 * -1e20` counted as a finite activity and
+    /// the propagation gave `x` the bound `7.5e19`, which a sub-MIP then read as finite.
+    #[test]
+    fn incprop_sentinel_bound_stays_open_under_a_small_coefficient_2225() {
+        // x + 0.75 z + y = 0, x and z free (sentinels), y in [0, 1].
+        let (m, n) = (1usize, 3usize);
+        let csc = SparseCols::from_dense(&[1.0, 0.75, 1.0], m, n);
+        let (l, u) = (vec![-INF, -INF, 0.0], vec![INF, INF, 1.0]);
+        let mut p = IncProp::new(&csc, m, n, &[0.0], &[false, false, false], &l, &u);
+        assert!(p.set(2, 0.0, 0.5), "the box is not empty");
+        let mut checked = 0;
+        for j in 0..2 {
+            assert!(
+                p.l[j] <= -INF,
+                "col {j}: lower {:e} is a scaled sentinel",
+                p.l[j]
+            );
+            assert!(
+                p.u[j] >= INF,
+                "col {j}: upper {:e} is a scaled sentinel",
+                p.u[j]
+            );
+            checked += 2;
+        }
+        assert_eq!(checked, 4);
     }
 
     #[test]
@@ -24973,6 +25342,7 @@ mod hook_stop_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
@@ -25375,6 +25745,7 @@ mod relaxable_rows_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            presolve_infeasible_claim: false,
             batched_search: false,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),

@@ -1579,7 +1579,7 @@
 "python/tests/test_oa.py::TestOADeadlineAndNoIncumbentContract::test_expired_deadline_skips_feasibility_restoration": 1.0,
 "python/tests/test_oa_exit_gate_verifies_incumbent.py::test_a_refusal_downgrades_the_solve_result": 2.65,
 "python/tests/test_oa_exit_gate_verifies_incumbent.py::test_oa_returned_incumbent_passes_the_shipped_verifier": 10.71,
-"python/tests/test_oa_exit_gate_verifies_incumbent.py::test_the_gate_repairs_without_moving_the_answer": 21.51,
+"python/tests/test_oa_exit_gate_verifies_incumbent.py::test_the_gate_moves_the_answer_only_by_a_refusal": 21.51,
 "python/tests/test_oa_no_duplicate_cuts_for_exact_rows.py::test_no_cut_duplicates_a_row_the_master_already_carries": 0.32,
 "python/tests/test_oa_no_duplicate_cuts_for_exact_rows.py::test_oa_does_not_declare_bchoco07_infeasible": 2.87,
 "python/tests/test_obbt_cascade_varmap.py::test_cascade_keeps_the_optimum_when_the_rebuild_changes_layout[False]": 0.45,

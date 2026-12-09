@@ -1951,6 +1951,7 @@ fn cost_perturbed_warm_solve(
         {
             crate::profile::incr(crate::profile::Ctr::DualCostPerturbInfeasible);
             let mut sol = pert;
+            super::primal::adopt_certified_ray(&mut sol.dual);
             sol.obj = c.iter().zip(&sol.x).map(|(cj, xj)| cj * xj).sum();
             return Some(sol);
         }
@@ -2297,6 +2298,7 @@ fn shifted_cost_solve(
                 && super::primal::farkas_ray_certifies_cols(&sol.dual, sp, n, m, b, l, u)
             {
                 crate::profile::incr(crate::profile::Ctr::DualInfStartShiftOk);
+                super::primal::adopt_certified_ray(&mut sol.dual);
                 sol.obj = c.iter().zip(&sol.x).map(|(cj, xj)| cj * xj).sum();
                 sol.iters = pivots;
                 return Some(sol);
@@ -3589,9 +3591,14 @@ impl<'a> PreparedDual<'a> {
                     let certified = if noise_row {
                         super::primal::farkas_ray_certifies_cols_float(&rho, sp, n, m, b, l, u)
                     } else {
+                        // #2225: the exact rung may start from this basis's own ray.
+                        let _hint = super::farkas_exact::BasisHint::set(&basis, r);
                         super::primal::farkas_ray_certifies_cols(&rho, sp, n, m, b, l, u)
                     };
                     if certified {
+                        // #2225: export the ray the exact rung proved, when it did.
+                        let mut ray = rho.clone();
+                        super::primal::adopt_certified_ray(&mut ray);
                         return Some(assemble(
                             n,
                             m,
@@ -3604,7 +3611,7 @@ impl<'a> PreparedDual<'a> {
                             u,
                             LpStatus::Infeasible,
                             pivots,
-                            rho.clone(),
+                            ray,
                             Vec::new(),
                         ));
                     }
@@ -3637,6 +3644,33 @@ impl<'a> PreparedDual<'a> {
                         &self.basis,
                         &self.stat,
                     );
+                    // #2225: a caller inside `ExactFarkasNotNeeded` (a primal heuristic's
+                    // completion LP) reads every non-`Optimal` status as "no point", so
+                    // the cold primal re-solve that guards against a false infeasible
+                    // verdict buys it nothing it uses. HiGHS's `tryRoundedPoint` takes
+                    // its dual simplex's infeasible verdict as is. Measured on a MIPcc27
+                    // vertex-cover IIS probe: the warm completion LPs ended here and
+                    // each cold re-solve took about 5,000 phase-1 pivots.
+                    if super::farkas_exact::exact_farkas_not_needed()
+                        && super::primal::heur_skip_drive_out_enabled()
+                    {
+                        crate::profile::incr(crate::profile::Ctr::HeurDualUncertifiedKept);
+                        return Some(assemble(
+                            n,
+                            m,
+                            &basis,
+                            &slot_of,
+                            &stat,
+                            &xb,
+                            c,
+                            l,
+                            u,
+                            LpStatus::Numerical,
+                            pivots,
+                            rho.clone(),
+                            Vec::new(),
+                        ));
+                    }
                     return None;
                 }
             }

@@ -14,6 +14,7 @@ mod convex_bindings;
 mod decomp_bindings;
 mod expr_bindings;
 mod heuristics_bindings;
+mod kkt_work_bindings;
 mod lp_bindings;
 mod lp_file_bindings;
 mod milp_handle;
@@ -33,6 +34,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<sat_bindings::PySatSolver>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;

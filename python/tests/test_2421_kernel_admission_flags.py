@@ -256,6 +256,11 @@ def test_norm_oa_certifies_nvs05(flags_off):
     for f in FLAGS:
         flags_off.delenv(f, raising=False)
     flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "1")
+    # #2441 item 7: GINS and ALNS run by default; on nvs05 ALNS makes one 2 s call that
+    # finds nothing (359 nodes and the optimum either way, measured), which took this
+    # test over the fast lane's 15 s budget. The claim here is the norm rows'.
+    flags_off.setenv("DISCOPT_HEUR_GINS", "0")
+    flags_off.setenv("DISCOPT_HEUR_ALNS", "0")
     r = from_nl(str(CORPUS / "nvs05.nl")).solve(time_limit=30)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal"

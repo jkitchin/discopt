@@ -992,6 +992,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))",
         "contract",
     ),
+    # #2441 item 7: GINS's rolling horizon inside one in-tree LNS call stops at the
+    # caller's per-call slice (``_NATIVE_LNS_CALL_MAX_S`` / ``_TREE_LNS_CALL_MAX_S``,
+    # ``_role2_budget``-wrapped at the host; under ``deterministic`` the role-1
+    # remainder). The work is bounded by SCIP's node budgets and the horizon's
+    # coverage limit.
+    (
+        "_relax/lns.py",
+        "t_end = time.perf_counter() + tl",
+        "contract",
+    ),
     # #2441 item 5: the MPEC heuristic's in-solve entry, the same contract (``_mp_budget``
     # in the native seed, ``_role2_budget``-wrapped; the work is bounded by counts too:
     # SCIP's iteration cap and NLP cost budget).

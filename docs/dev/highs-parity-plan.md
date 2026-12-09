@@ -1959,7 +1959,7 @@ gate was set to 7, not 4. Arms were interleaved, the relative wall sd was ≤ 0.
 | M (24 MILP) | 72/72 / 72/72 | 16 / 23 s | **0.76** | Rust faster; nodes 1,758 / 374 |
 | INF (16) | 45/48 / 45/48 | 13 / 3 s | 1.78 | `gas11` is correctly unbounded in both arms |
 | MIPLIB-38 | **90/114 / 111/114** | **727 / 325 s** | 1.42 | 7 instances only-H, none only-R; nodes on both-certified 26,753 / 3,382 |
-| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225: the Rust driver is 1.9-2.6x slower on the MIPcc27 smallset, with probes incomplete |
+| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225 (closed 2026-12-08): MIPcc27 smallset 40 vs 41 complete, wall 1.14x, all answers pass the checker; `misc05inf` is the one gap |
 
 **#2225 re-measurement, 2026-11-19** (commit `e3b12b4`, Linux, 4 cores, HiGHS 1.16.0;
 `python -m discopt.mipcc` per instance, `MIPCC_TIME_LIMIT=120 MIPCC_THREADS=2`, the two
@@ -2007,6 +2007,312 @@ several causes, measured one instance at a time with a per-probe log:
   (switching heuristics off makes the feasible probes 6x slower, net worse) and the exact
   Farkas rung most of the rest. (d) `dell`'s Rust subsystem was found feasible within
   1e-5 by the checker-settings re-solve, so the entry wrote the whole model.
+
+**#2225 follow-up, 2026-12-07** (branch `claude/busy-hamilton-40422r`, Linux, 4 cores;
+same entry settings, 120 s / 2 threads, the arms interleaved, every answer re-checked
+with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
+
+- *Fixed:* `strengthen_inequalities` looped forever on a degenerate cover (`slackupper
+  < 0`, where HiGHS asserts `>= 0`); `neos-5115982-kedron` hung in presolve. The row
+  loop now stops there and checks the deadline every 64 rows.
+- *Fixed:* the restart path's fallback re-search took the whole budget again from the
+  restart, not what was left: `neos-1461051` returned at 49 s on a 30 s limit (80 s on
+  60 s). Regression test `test_2225_restart_fallback_deadline.py`.
+- *Fixed:* every presolve-on `Infeasible` of an IIS probe was re-decided on the original
+  problem, 5-45 s each on `kedron`, `otra`, `neos-807454`, `sumineq`, `dijle`, `dingo`.
+  The IIS engine already treats that verdict as a claim and confirms it presolve-off,
+  so the Rust backend now asks for the claim (`presolve_infeasible_claim`, IIS only;
+  every other caller still re-decides). Full panel, 50 instances: Rust answers 47 -> 50,
+  complete and certified 25 -> 32, whole-model answers 3 -> 0, total wall 4,171 ->
+  3,833 s; HiGHS 50 / 41 / 0 / 3,170 s.
+- *Fixed:* randomized rounding's completion LP ran the exact rational Farkas check
+  (P3.2) though it maps every non-optimal status to "no point". On a captured
+  `misc05inf` probe (301 x 136, 7 binaries) 134 exact attempts, 112 refused at ~125 ms
+  each, took 11.6 s of 18.2 s; skipping it there (`ExactFarkasNotNeeded`) gives 8.6 s,
+  same verdict and 16 nodes (HiGHS: 0.04 s). Bound-neutral check, MIPLIB-38 on the Rust
+  engine, old vs new build interleaved at 30 s: 33/33 certified in both, node counts and
+  objectives identical on all 33.
+- *Fixed:* `mipcc.budget` left the checker-settings re-solve `margin/2 - 5` s, which the
+  10 s margin floor made 0 s at every limit up to 200 s. At 120 s both Rust answers on
+  `dell` (657 and 797 elements) were written with `checker: unchecked` and fail the
+  official checker (its HiGHS solve finds a point within 1e-5). With a 20 s floor the
+  guard runs (`dell`: two candidates rejected, the third passes); 3600 s is unchanged.
+  At the evaluation's 3600 s the window was always 55 s, so this affected short runs only.
+- *Open:* on the nine instances where HiGHS is complete and Rust is not (`dell`,
+  `hole10`, `misc05inf`, `otra`, `karun`, `warta`, `kedron`, `neos-942886`,
+  `vertexcover-grid10x19`), the new build is still incomplete on all nine: `kedron`
+  8,128 vs 12, `otra` 364 vs 23, `dell` 1,144 vs 157 (`warta` was incomplete under HiGHS too in this re-run, whose
+  engine budget is 100 s after the margin change). All 18 answers pass the checker.
+- *Fixed (2026-12-08):* the root batch that the HiGHS search takes over ran the batched
+  search's strong branching, whose hint and pseudocost samples that search discards. On
+  a `kedron` presolve-off confirmation probe (4410 x 4251, zero objective) that one call
+  took 88.8 s of 95.7 s: 12 probe LPs of up to 13,268 iterations, four ending
+  `Numerical`. Skipped by default (`DISCOPT_HIGHS_ROUTE_ROOT_SB=1` restores it): the probe
+  takes 7.0 s (HiGHS 0.15 s). MIPLIB-38, opt-out vs default at 30 s interleaved: 33/33
+  certified in both, node counts and objectives identical on all 33, the skip fired on
+  37 of 38. On the nine-instance re-run it moved only `neos-942886` (124 -> 48 elements);
+  `kedron` stays at 8,128.
+- *Open, measured:* `kedron`'s CIB order (90 s, per-probe log) now spends 54 s on ten
+  presolve-off confirmations of presolve-on infeasible claims, 5-7 s each at 0 nodes
+  (HiGHS's run takes another path through the deletion filter and needs none). Of one
+  such solve, 2.4 s are exact DSE weight recomputations (120 calls, mostly the root
+  repair dive's 97 steps) and 2.1 s the repair dive itself, whose incumbent the search
+  does use. `otra`'s presolve-off confirmation (4770 x 254, big-M coefficients to 5e5)
+  takes 105 nodes and 66 s where HiGHS needs 1 node and 202 LP iterations: of 546 warm
+  dual solves 242 fall back to cold, with 928 `FarkasRejectMargin` and 219
+  `DualExitFarkasUncertified`. The exact check runs on those rays (227 attempts) and
+  rescues none, so they are not certificates: the dual simplex reports infeasible on
+  node LPs that are borderline at tolerance. That is a dual-simplex robustness problem;
+  accepting uncertified verdicts is not the fix.
+- *Fixed (2026-12-08):* the root repair dive recomputed exact DSE weights at every step,
+  though each step re-solves from the previous step's optimal basis with one bound
+  changed (where HiGHS keeps its weights). The dive now carries them inside its own
+  `DseCarryScope` (`DISCOPT_DIVE_DSE_CARRY`, default on, `=0` opts out); the general
+  `DISCOPT_LP_DUAL_DSE_CARRY` stays off, since its thread-wide cache made trees follow
+  the scheduler, and this one sees only the dive's own steps. On the `kedron` probe:
+  exact-weight starts 118 -> 21 (136 carry hits, 1 miss), the dive 2.04 -> 0.81 s, the
+  solve 7.08 -> 5.59 s; three repeats each, the dive took 135 steps every time with the
+  carry and 99/101/103 without (the exact-weight cost pushed it into its wall-clock cap).
+  Pricing only, so tree paths change. MIPLIB-38, opt-out vs default at 30 s interleaved:
+  33/33 certified in both, same optima; nodes identical on 31 of 33, `fiber` 114 -> 283
+  and `supportcase14` 4 -> 2 (both repeatable in 3 runs per arm); total nodes 52,726 ->
+  52,893, wall 240 -> 242 s. Neutral, and default-on under section 5 bar 2 reason (a):
+  keeping DSE weights across bound changes is HiGHS's default.
+- *Fixed (2026-12-08):* MILP presolve declared infeasibility at its 1e-9 relative
+  reduction tolerance, 1000x stricter than the 1e-6 the search accepts a point at;
+  HiGHS's MIP presolve compares against `mip_feasibility_tolerance`
+  (`HPresolve::setInput`, `emptyRow`, `checkRowPrimalInfeasible`). On `dell` the Rust
+  engine's presolve-off confirmation refuted 246 presolve-on infeasible claims. One,
+  captured (500 x 626, 105 integers): an empty row left with `lo = 4.4e-9` made the
+  verdict, while presolve-off found a point violating no row by more than 4.4e-9. The
+  verdict sites (column bound crossing, empty row, row activity, parallel rows,
+  Fourier-Motzkin's derived rows) now use `VERDICT_FEASTOL = 1e-6`; inside that band the
+  bounds or sides collapse to one value, as `tighten` already did. Reductions keep 1e-9,
+  and the change only removes verdicts. The `Domain` propagation's own infeasibility
+  test (probing, clique extraction) still runs at 1e-9 and is the remaining site.
+  MIPLIB-38, old vs new build at 30 s interleaved: 33/33 certified in both, nodes and
+  optima identical on all 33; the 4 that differ are time-limited runs (node counts
+  follow wall time, objectives equal); total wall 240.5 vs 239.4 s.
+  On the nine-instance entry re-run (120 s, `MIPCC_THREADS=1`), `dell` is unchanged:
+  1,145 elements, all uncertified, vs HiGHS 157. That run is not the criterion's regime:
+  `mipcc.py` runs `min(threads, 6)` portfolio orders, so one thread gives the whole
+  budget to the first order (ICB). The evaluation uses 3600 s and at least 8 threads
+  (`PROGRAM_INTERFACE.md`); on this 4-core machine panels run with 4.
+- *Fixed (2026-12-08):* three causes measured on captured probes.
+  (1) The presolve's 1e-9 tolerance also rounds integer bounds, `ceil(lo - 1e-9)`, so
+  roundoff became a bound of 1 and the set infeasible: all 7 captured probes (`dell`,
+  `kedron`) were claimed infeasible at 1e-9, and HiGHS finds each feasible with
+  presolve on or off at 1e-6 or 1e-9. The presolve now runs at HiGHS's 1e-6
+  (`DISCOPT_MILP_PRESOLVE_FEASTOL`, `=1e-9` restores), which makes the verdict-only
+  widening above redundant there (it stays for other callers).
+  (2) `IncProp` applied continuous tightenings of 1e-3 of the range; HiGHS's domain
+  accepts 0.3 (`DISCOPT_INCPROP_CONT_GAIN`, `=1e-3` restores). A `dell` presolve-off
+  probe spent 74 % of its samples there: 0.90 -> 0.16 s, same 21 nodes and verdict.
+  (3) The Rust backend solved each probe on the whole model, the rows outside the set
+  left free: their slack columns make the driver refuse Farkas rays and its exact rescue
+  scales with the model (a `karun` probe with 12 of 932 rows active: interrupted at 40 s
+  with 18.7 s in exact Farkas; 2.7 s compacted). It now solves the probe's own rows and
+  columns, exactly, and maps the point back (`DISCOPT_IIS_RUST_COMPACT`, `=0` restores).
+  HiGHS gains as much from compaction (1.47 -> 0.014 s on that probe); it stays on the
+  Rust route only, so the HiGHS bar is the one the issue measured.
+  MIPLIB-38, (1)+(2) old vs new values at 30 s interleaved: 33/33 certified in both,
+  same optima; nodes 164,540 vs 164,590, wall 239.6 vs 237.1 s; certified instances
+  that moved: `p0201` 167 -> 105, `nexp-50-20-4-2` 3,547 -> 3,230, `neos17` 4,238 ->
+  4,087, `beavma` 1,173 -> 1,190, `jijia` 1,792 -> 1,791. Neutral to slightly helpful,
+  and both are HiGHS defaults (section 5 bar 2 reason (a)).
+  In-repo corpus (74 `.nl`, 20 s, 2 jobs, ON = new values vs OFF = old, oracle
+  `minlplib.solu`): 0 problems, certified 60 -> 60, none gained or lost, 134 incumbent
+  feasibility checks; 8 instances differ, `heatexch_gen2` with a worse incumbent at the
+  same 3 nodes (750,019 vs 699,069, both feasible, uncertified) and `tspn12` with a
+  lower bound at the time limit (237.8 vs 240.8, 284 vs 351 nodes, load near 4), the
+  rest in nodes or the last digits of the objective.
+- *Retracted and corrected (2026-12-08):* fix (1) above raised the presolve's whole
+  `feastol` to 1e-6, but `Work::tol` is relative, `feastol * (1 + |v|)`, so every
+  reduction on a large row loosened with it: on `x0 + z + sum y = 2^40` (the smoke test
+  `test_sweep_rust_presolve_fbbt_rounding.py`) the band was about 1e6, and the Rust
+  engine returned an "optimal" point violating the row (discopt's verification refused
+  it, so no false bound was reported, but the solve was lost). HiGHS's tolerance at the
+  sites that mattered is absolute. Now the relative reduction tolerance is back at 1e-9
+  and the HiGHS-ported absolute slacks (integer rounding in `tighten`, `eq_gcd` and the
+  scaled rows; implied-bound and redundancy tests; Fourier-Motzkin; the probing domain)
+  use `mip_feastol`, default 1e-6 (`DISCOPT_MILP_PRESOLVE_MIP_FEASTOL`, `=1e-9` restores;
+  the earlier `DISCOPT_MILP_PRESOLVE_FEASTOL` is gone). Rounding alone was not enough:
+  with only `tighten` at 1e-6 the `kedron` probe was still claimed infeasible. Both
+  captured probes and the smoke test pass. The MIPLIB-38 and corpus panels quoted for
+  (1) measured the retracted setting; re-run on the split:
+  MIPLIB-38, `MIP_FEASTOL=1e-9` vs default at 30 s interleaved: 33/33 certified in both,
+  same optima; certified instances that moved: `p0201` 167 -> 105, `beavma` 1,212 ->
+  1,190, `jijia` 1,792 -> 1,791; wall 235.4 vs 234.7 s.
+  In-repo corpus (as above): 0 problems, 134 feasibility checks, certified 60 -> 59, the
+  one loss `tspn10` at the 20 s limit under load 3.9 to 4.7. A quiet interleaved rerun,
+  3 per arm at 20 s: the default certified all 3 (531 nodes, 16.1 to 17.0 s), the old
+  value 2 of 3 (531 nodes; the third time-limited at 506 nodes). Boundary noise, not
+  the change. The backoff's corpus run lost the same instance the same way; at 60 s,
+  5 runs per arm, all certified and no exact rescue fired in either arm.
+- *Fixed (2026-12-08):* an anytime (incomplete) IIS answer whose every element gets a
+  checked deletion certificate in the post-pass is irreducible, and is now reported
+  complete (`MilpIIS.completed_by_certificates`). `kedron`'s Rust answer was 12
+  elements with 12 certificates, the size HiGHS's complete filter reaches, and was
+  still flagged incomplete.
+- *Fixed (2026-12-08):* `IncProp` (the primal heuristics' propagation) decided whether a
+  term `a x_j` was infinite with `|a * bound| >= 1e20`, on the product. For `|a| < 1`
+  the product of the sentinel is finite (`0.75 * -1e20 = -7.5e19`), so it entered the
+  activity sums and handed out bounds near `1e19` as finite (CLAUDE.md's sentinel rule).
+  On a `dell` probe (500 x 626, compacted to 40 x 155) the RENS sub-MIP took such a box;
+  its presolve's near-parallel column merge widened two rows by `residual * reach`
+  (260 and 1,124), so an infeasible sub-MIP read as feasible, failed postsolve
+  verification and fell back to the original. Found by tracing the presolve stage by
+  stage (the dumped reduced problem: HiGHS feasible; the probe: infeasible at every
+  tolerance, smallest row-normalised violation 9e-5). Openness is now tested on the
+  bound. Rust regression test
+  `incprop_sentinel_bound_stays_open_under_a_small_coefficient_2225` (fails before).
+- *Fixed (2026-12-08):* with that gone the probe still took 9.6 s: 1,840 exact Farkas
+  attempts (P3.2) took 9.5 s and certified none. They cannot: the presolved node LPs
+  hold free columns whose float rank is 15 and exact rank 16 (singular values down to
+  1.7e-16), so zeroing their reduced costs exactly also zeroes the ray (`g = 0`,
+  `margin = 0` on all 8 dumped LPs, HiGHS: infeasible, primal violation 0.5 to 413). The
+  exact LP is in fact feasible far out along that direction, so the refusal is right.
+  (An orthogonal-projection correction, which keeps the part of `y` the held columns
+  do not see, certifies 7 of 8 in floating point and 0 of 8 exactly, for the same
+  reason; not shipped.) The exact check now backs off: after 32 consecutive refusals
+  on one LP structure (rows, columns, nonzeros) it runs one attempt in 32 until one
+  certifies (`DISCOPT_FARKAS_EXACT_BACKOFF`, default on, `=0` opts out). A refusal
+  leaves the node unpruned, so skipping one can never prune a wrong node. The probe:
+  9.6 -> 1.0 s, still undecided, as presolve-on.
+  MIPLIB-38, opt-out vs default at 30 s interleaved: 33/33 certified in both, nodes and
+  optima identical on all 33; the backoff never fired (one exact attempt in the whole
+  panel); total wall 234.9 vs 237.2 s, the 4 runs that differ all time-limited.
+- *Fixed (2026-12-08):* the IIS engine dropped a probe whose presolve-on solve stopped
+  undecided (`OTHER`); it now re-solves it presolve-off, the strict route whose
+  infeasible verdict already stands alone (`MilpIIS.n_off_retries`). On that probe:
+  presolve-off proves it infeasible in 0.45 s (HiGHS: infeasible). Regression test
+  `test_undecided_presolve_on_probe_is_decided_presolve_off_2225` on the captured probe
+  (`python/tests/data/iis_2225/dell_uncertifiable_probe.npz`, 10 KB).
+- *Entry panel at `62bfc58` (2026-12-08):* MIPcc27 smallset, 50 instances,
+  `python -m discopt.mipcc` at 120 s and 4 threads, Rust vs HiGHS IIS engine interleaved,
+  every answer through the official checker (HiGHS, 600 s). Checker PASS 49 vs 49 (the
+  50th in each arm is the whole-model answer). Whole-model fallback: Rust `no-ip-65059`
+  only, HiGHS also `neos859080`. Total wall 3,372 vs 2,831 s, ratio 1.19 (bar 1.5).
+  Complete and certified: **37 vs 41**, so this bar still fails. The four instances
+  HiGHS completes and Rust does not: `hole10` (651 elements, 90 uncertified; the
+  symmetry finder returns 8 generators where HiGHS finds 16), `misc05inf` (176, 24),
+  `normalized-vertexcover-grid10x19-hard` (366, 175) and `jjliu_clique` (HiGHS
+  completes at 99 s of 100, so it sits on the limit). `dell`, `kedron`, `otra`, `karun`
+  and `neos-942886`, the gap in the 2026-12-07 panel, now complete on Rust. (A first
+  tally of this panel read 32 vs 41: 18 of its records were stale rows from an older
+  output file that the harness's resume logic skipped as done. Retracted; the figures
+  above are from fresh runs only.)
+- *Fixed (2026-12-08):* the exact Farkas rung certified a corrected ray while the
+  simplex exported the float candidate it started from, and the driver re-verifies the
+  exported ray before fathoming (`robust_infeasible`). On a `jjliu_clique` presolve-off
+  confirmation probe (128 x 283, 37 binaries, 132 free columns, coefficients +-1) 451
+  node LPs were refused that way (one open column with a reduced cost of 1 to 4 on its
+  open side against a certified margin of about 2), each re-solved twice over the
+  tolerance-relaxed rows and left as an unresolved leaf: `node_limit` with no budget
+  spent after 9,657 nodes and 10.4 s (HiGHS: infeasible, 772 nodes, 1.96 s). That one
+  confirmation kept `jjliu_clique` at 326 elements with 164 uncertified, at 120 s and
+  at 240 s. The certified ray is now the one exported, and a system proved empty is
+  not proved again one frame up (the cost-perturbed dual solve's ray was re-verified on
+  the same `A`, `b`, `l`, `u`: 5,952 exact attempts for 2,958 infeasible node LPs)
+  (`DISCOPT_FARKAS_EXPORT_CERTIFIED`, default on, `=0` opts out; every consumer still
+  verifies the ray). The probe: infeasible in 3.6 s, 6,136 nodes. Order ICB-r alone
+  (90 s): complete, 279 elements, 61 s (HiGHS 279, 66 s). MIPLIB-38 on the Rust engine,
+  opt-out vs default at 30 s interleaved: 33/33 certified in both, nodes (52,379) and
+  optima identical on all 33; it fired 0 times (one exact attempt in the panel). Corpus
+  (74 `.nl`, 20 s, 2 jobs): 0 problems, certified 60 = 60, 134 incumbent checks.
+  Regression tests `exact_rung_hands_back_the_ray_it_proved_2225`,
+  `proved_system_is_remembered_exactly_2225` and the captured probe
+  (`python/tests/data/iis_2225/jjliu_clique_off_probe.npz`, 3 kB).
+- *Graduated (2026-12-08):* `DISCOPT_SYM_DEEP_FIND` (the generator search keeps
+  individualising until its pairing verifies) is default on, `=0` opts out. A
+  vertex-cover probe: 0 -> 1 generators of 9 tried, 134 -> 98 nodes; a `hole10` probe
+  8 -> 16 of 16 (HiGHS: 16). MIPLIB-38, `=0` vs `=1` at 30 s interleaved: 33/33
+  certified in both, nodes and optima identical on all 33 (it fired on `b-ball`).
+  Corpus: 0 problems, certified 60 = 60, 134 checks.
+- *Four-instance entry panel at `05a57ca`* (120 s, 4 threads, interleaved, official
+  checker; arms Rust default, Rust with `DISCOPT_SYM_DEEP_FIND=1`, HiGHS): `hole10`
+  complete in all three (642; 99.2 / 99.4 / 74.2 s); `jjliu_clique` complete in all
+  three (279; 98.5 / 98.6 / 99.0 s); `normalized-vertexcover-grid10x19-hard` complete
+  with the deep search (200, 88.7 s; HiGHS 200, 92.6 s) and not without (257, 107
+  uncertified); `misc05inf` incomplete on Rust (151, 42 uncertified; HiGHS 127, 97.1 s).
+  All 12 answers pass the checker.
+- *Not reached, measured: `misc05inf`.* HiGHS's ICB order is complete at 17.6 s in the
+  panel (3,609 probes when run alone, 33 s). The Rust engine runs 424 probes of that
+  order in 90 s; with a 240 s limit its first complete order came at 171 s (163
+  elements, before the fix above). Three causes, none small:
+  (1) *Per-node cost of a proof.* Every probe deletes bounds, so its node LPs hold free
+  columns (65 of 136 on a typical probe) and a float ray cannot certify them; the exact
+  rung runs once per infeasible node LP at about 50 ms. Over a 90 s ICB run it takes
+  53.8 s (5,921 calls). On that probe (301 x 136, 7 binaries): Rust 1.31 s and 12 nodes
+  (0.76 s exact), HiGHS 0.02 s at the root with presolve and 0.11 s / 15 nodes without.
+  (2) *Not the presolve.* Falsified: "HiGHS's presolve leaves a model our root closes".
+  Its presolved model (280 x 128, free columns 65 -> 5) given to the Rust engine takes
+  16 nodes and 1.17 s presolve off, 12 nodes and 1.07 s on; HiGHS takes 11 nodes and
+  0.13 s on it with presolve off. With the exact check free the run would still spend
+  about 36 s on those 424 probes, three times HiGHS's 12 s on the first 353.
+  (3) *Tolerance-borderline node LPs.* Three probes of the run end `node_limit` with no
+  budget spent (80 nodes, 4 s; HiGHS infeasible in 13 nodes, 0.05 s): their node LPs
+  are infeasible exactly but the corrected ray fails the tolerance margin of the exact
+  test (1,837 refusals on one probe, LP verdict `Numerical` 1,293 times), so the
+  elements stay uncertified whatever the budget. Loosening that margin is the #2142
+  false-infeasible guard and is not on the table.
+  The root cut budget of the pure-MILP route was already falsified for IIS probes
+  (2026-11-19 above). What would close it is a cheaper exact certificate for LPs with
+  free columns (a p-adic or fraction-free basis solve in place of the rational
+  elimination, or project-and-shift), plus HiGHS's per-node cost: engine work on the
+  MILP parity roadmap, not an IIS fix.
+- *Entry panel at `e6e8776` (2026-12-08):* MIPcc27 smallset, 50 instances,
+  `python -m discopt.mipcc` at 120 s and 4 threads, Rust vs HiGHS IIS engine interleaved
+  (100 fresh runs), every answer through the official checker (HiGHS, 600 s). Against
+  the four bars of the issue: checker PASS 49 vs 49 (met; the 50th in each arm is the
+  whole-model answer on `no-ip-65059`); whole-model fallback Rust `no-ip-65059` only,
+  HiGHS also `neos859080` (met); total wall 3,241 vs 2,837 s, ratio 1.14 (met, bar
+  1.5); complete and certified **40 vs 41** (missed by one). The one instance HiGHS
+  completes and Rust does not is `misc05inf` (151 elements, 43 uncertified; HiGHS 127
+  at 98 s of its 100 s engine budget). `hole10`, `jjliu_clique` and
+  `normalized-vertexcover-grid10x19-hard`, the other three of the `62bfc58` panel, are
+  complete on Rust (642 / 279 / 200, the HiGHS sizes). Nothing HiGHS leaves incomplete
+  is complete on Rust. Sizes differ on complete answers where the two engines reach
+  different irreducible sets (`normalized-domset-hexgrid_03_052` 308 vs 171, `jnh10` 85
+  vs 79, `bell3binf` 121 vs 120, `osun` 19 vs 20, `otra` 22 vs 23).
+- *Owner decision (2026-12-08): accepted at 40 vs 41.* The complete-count bar is relaxed
+  by one instance, `misc05inf`, and #2225 is closed as completed: the Rust IIS engine is
+  the supported route without `highspy` (Pyodide, `DISCOPT_IIS_ENGINE=rust`), every
+  answer passes the checker, and on `misc05inf` it returns a valid but larger, not fully
+  certified subsystem. The IIS default stays HiGHS (a seam returns to Rust only at or
+  ahead of HiGHS, and 40 < 41). The `misc05inf` gap is the exact-certificate cost on LPs
+  with free columns, recorded above; it belongs to the MILP parity roadmap (D2), not to
+  #2225.
+- *Section-5 panel for the six default-on flags of `7a18e73` (2026-12-08, at `bc6da87`),
+  as one bundle, all `=0` vs all `=1`:* `DISCOPT_MILP_SYM_ROOT_SYMMETRIZE`,
+  `DISCOPT_HEUR_SKIP_DRIVE_OUT`, `DISCOPT_MILP_COMPLETION_WARM`,
+  `DISCOPT_MILP_FIX_COMPLETE_DIRECT`, `DISCOPT_FARKAS_FLOAT_CERT`,
+  `DISCOPT_FARKAS_BASIS_SOLVE`. MIPLIB-38 on the Rust engine, 30 s, interleaved: 33/33
+  certified in both arms, nodes (52,379) and optima identical on all 33, wall 240.5 vs
+  240.0 s; fired `FixCompleteDirect` 36, `FixCompleteWarm` 12, `FarkasRowFormRefused` 4,
+  `FarkasBasisTried` 1. In-repo corpus (74 `.nl`, 20 s, 2 jobs): 0 incorrect, no bound
+  past the oracle, 134 incumbent checks; fired `FarkasRowFormRefused` 2,000,
+  `FarkasBasisTried` 260, `FixCompleteDirect` 5. Certified 60 -> 59: `tspn10` hit the
+  20 s limit ON under load 4.3. Re-run alone at 60 s, 4 interleaved repetitions: 4/4
+  certified in both arms, wall 25.3 +- 2.1 (OFF) vs 25.6 +- 0.8 s (ON), nodes 521-563
+  vs 531-581 (the instance is not node-deterministic run to run), so the loss is the
+  time limit, not the bundle. The root symmetrization and the skipped drive-out fire on
+  neither panel (they act on IIS probes); `test_2225_iis_rust_probes.py` asserts each
+  fires on its captured probe and what it changes, and passes with
+  `DISCOPT_FARKAS_FLOAT_CERT=check` (13 passed). Graduated: cert-clean on both panels and
+  neutral there (identical nodes and optima), so by section 5 bar 2 each graduates as
+  *helpful on its class*, the IIS probes, where the full MIPcc27 entry panel went from
+  37 to 40 complete with them on: `MILP_SYM_ROOT_SYMMETRIZE` takes a presolve-off
+  `hole10` probe from undecided at 30 s to infeasible in 5.9 s (roundoff no longer drops
+  every generator); `HEUR_SKIP_DRIVE_OUT`, `MILP_COMPLETION_WARM` and
+  `MILP_FIX_COMPLETE_DIRECT` take a vertex-cover probe from 14.3 s to 2.2 s with the same
+  nodes (measured together; the first two are also HiGHS's behaviour, which starts
+  completion LPs from the root basis and takes its simplex's infeasible verdict);
+  `FARKAS_FLOAT_CERT` takes a `misc05inf` probe from 14.0 s to 6.0 s with the same nodes
+  and rescues; `FARKAS_BASIS_SOLVE` takes `misc05inf` probe m94 from 2.55 s to 2.32 s.
+  The panels compared the bundle only all-off against all-on, so one flag that hurts on
+  its own could hide inside it; the identical node counts on all 33 MIPLIB-38 instances
+  make that unlikely, and each flag keeps its `=0` opt-out.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route

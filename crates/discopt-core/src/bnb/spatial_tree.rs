@@ -515,11 +515,16 @@ pub struct SpatialTreeConfig {
     /// tree-global pool of them at every node after the fixed rows. Never added to
     /// the LP. Off (the default) is the tree before it, bit for bit.
     pub dual_proof_propagation: bool,
+    /// #2441 item 7: call the caller's [`LnsHook`] at every node whose count is a
+    /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
+    /// which is the tree before it, bit for bit.
+    pub lns_hook_every: usize,
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
+            lns_hook_every: 0,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -674,6 +679,10 @@ pub struct SpatialTreeResult {
     pub n_primal_hook_calls: usize,
     /// #1522: primal-hook calls that replaced the incumbent (see above).
     pub n_primal_hook_improvements: usize,
+    /// #2441 item 7: [`LnsHook`] calls.
+    pub n_lns_hook_calls: usize,
+    /// #2441 item 7: [`LnsHook`] calls that replaced the incumbent.
+    pub n_lns_hook_improvements: usize,
     /// #1656: how many McCormick-tight LP points the caller's
     /// [`IncumbentValueFn`] priced, and how many of those it priced ABOVE `cᵀx`
     /// (the point's lifted objective was optimistic). Both 0 with no function.
@@ -810,6 +819,31 @@ fn hook_integral_points_enabled() -> bool {
 /// but a value that no feasible point attains would prune regions that hold the
 /// optimum, which is why the contract demands a verified point.
 pub type PrimalHook<'a> = dyn FnMut(&[f64], Option<f64>) -> Option<(f64, Vec<f64>)> + 'a;
+
+/// What the tree hands an [`LnsHook`] (#2441 item 7).
+pub struct LnsHookCall<'a> {
+    /// Nodes processed so far (SCIP's `SCIPgetNNodes`).
+    pub node_count: usize,
+    /// The node's LP point (all `n_cols` columns).
+    pub x: &'a [f64],
+    /// The incumbent value (internal units); `None` only at node 1.
+    pub incumbent: Option<f64>,
+    /// The incumbent point, or empty when it is the caller's seed (the caller
+    /// holds that point).
+    pub incumbent_x: &'a [f64],
+    /// The tree's global lower bound at this node: the min of the closed regions'
+    /// bounds, the frontier's and this node's parent bound (internal units). The
+    /// caller uses it for its objective cutoff only.
+    pub global_bound: f64,
+}
+
+/// The caller's large-neighbourhood search (#2441 item 7: DINS, GINS, crossover,
+/// ALNS), called at node 1 and every `lns_hook_every` nodes once an incumbent
+/// exists. Same
+/// contract as [`PrimalHook`]: a returned value must be the internal-units
+/// objective of a point the caller has VERIFIED feasible; it is adopted only on
+/// strict improvement and only prunes.
+pub type LnsHook<'a> = dyn FnMut(&LnsHookCall<'_>) -> Option<(f64, Vec<f64>)> + 'a;
 
 /// The caller's objective at a McCormick-tight LP point, for
 /// [`solve_spatial_tree_with_hooks`] (#1656).
@@ -1040,10 +1074,27 @@ pub fn solve_spatial_tree_observed(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_lns(spec, config, opts, hook, value_fn, observer, None)
+}
+
+/// [`solve_spatial_tree_observed`] with an optional [`LnsHook`] (#2441 item 7),
+/// called every `config.lns_hook_every` nodes. `None` (or `lns_hook_every == 0`)
+/// is exactly [`solve_spatial_tree_observed`].
+pub fn solve_spatial_tree_lns(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
+    mut lns_hook: Option<&mut LnsHook<'_>>,
 ) -> SpatialTreeResult {
+    let mut n_lns_hook_calls = 0usize;
+    let mut n_lns_hook_improvements = 0usize;
     // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut n_primal_hook_calls = 0usize;
@@ -1231,6 +1282,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -1287,6 +1340,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -1809,6 +1864,8 @@ pub fn solve_spatial_tree_observed(
                                     root_status,
                                     n_primal_hook_calls,
                                     n_primal_hook_improvements,
+                                    n_lns_hook_calls,
+                                    n_lns_hook_improvements,
                                     n_incumbent_value_calls,
                                     n_incumbent_value_raised,
                                     n_pseudocost_picks,
@@ -1968,6 +2025,32 @@ pub fn solve_spatial_tree_observed(
                 }
             }
         }
+        // #2441 item 7: the caller's LNS heuristics, on SCIP's node-count schedule
+        // (every `lns_hook_every` nodes once an incumbent exists), plus node 1 so
+        // the caller sees the root LP point.
+        if config.lns_hook_every > 0
+            && (node_count == 1 || (node_count % config.lns_hook_every == 0 && incumbent.is_some()))
+        {
+            if let Some(h) = lns_hook.as_mut() {
+                n_lns_hook_calls += 1;
+                let call = LnsHookCall {
+                    node_count,
+                    x,
+                    incumbent,
+                    incumbent_x: &incumbent_x,
+                    global_bound: global_lb_closed
+                        .min(heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min))
+                        .min(parent_bound),
+                };
+                if let Some((v, xp)) = h(&call) {
+                    if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
+                        incumbent = Some(v);
+                        incumbent_x = xp;
+                        n_lns_hook_improvements += 1;
+                    }
+                }
+            }
+        }
         // CLOSE the region ONLY when its rigorous bound certifies that no point in
         // it beats the incumbent by more than the gap. A feasible point does NOT
         // prove the region optimal — with a loose bound the region may hold BETTER
@@ -2112,6 +2195,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -2165,6 +2250,8 @@ pub fn solve_spatial_tree_observed(
             root_status,
             n_primal_hook_calls,
             n_primal_hook_improvements,
+            n_lns_hook_calls,
+            n_lns_hook_improvements,
             n_incumbent_value_calls,
             n_incumbent_value_raised,
             n_pseudocost_picks,
@@ -4547,6 +4634,96 @@ mod gap_criterion_tests {
             "z = {}",
             r.incumbent_x[2]
         );
+    }
+
+    /// #2441 item 7: the LNS hook runs only on its node schedule and only with an
+    /// incumbent; a better verified point is adopted, a hook returning nothing (or
+    /// `lns_hook_every == 0`) leaves the search node-for-node unchanged.
+    #[test]
+    fn lns_hook_runs_on_schedule_and_is_adopted_only_on_improvement() {
+        let spec = xy_max_spec();
+        let cfg = SpatialTreeConfig {
+            max_nodes: 5000,
+            gap_tol: 1e-5,
+            initial_incumbent: Some(-1.0),
+            ..SpatialTreeConfig::default()
+        };
+        let base = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+        assert!(base.node_count > 4, "the control must branch: {base:?}");
+
+        // Off: the hook is never called and the tree is the control's.
+        let mut never = |_c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> { panic!("called") };
+        let off = solve_spatial_tree_lns(
+            &spec,
+            &cfg,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut never),
+        );
+        assert_eq!(off.node_count, base.node_count);
+        assert_eq!(off.n_lns_hook_calls, 0);
+
+        // On, finding nothing: called at multiples of 2 only, search unchanged.
+        let every = SpatialTreeConfig {
+            lns_hook_every: 2,
+            ..cfg
+        };
+        let mut seen: Vec<usize> = Vec::new();
+        let mut bounds_ok = true;
+        let mut nothing = |c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
+            seen.push(c.node_count);
+            bounds_ok &= c.global_bound <= -2.25 + 1e-6
+                && c.incumbent
+                    .map(|v| v >= -2.25 - 1e-9)
+                    .unwrap_or(c.node_count == 1);
+            None
+        };
+        let quiet = solve_spatial_tree_lns(
+            &spec,
+            &every,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut nothing),
+        );
+        assert_eq!(quiet.node_count, base.node_count);
+        assert!(quiet.bound == base.bound && quiet.incumbent == base.incumbent);
+        assert_eq!(seen.first(), Some(&1), "node 1 is always offered: {seen:?}");
+        assert!(
+            seen.len() > 1 && seen[1..].iter().all(|n| n % 2 == 0),
+            "{seen:?}"
+        );
+        assert_eq!(quiet.n_lns_hook_calls, seen.len());
+        assert!(
+            bounds_ok,
+            "a global bound above the optimum reached the hook"
+        );
+
+        // On, returning the optimum: adopted, counted, bound still valid.
+        let mut good = |_c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
+            Some((-2.25, vec![1.5, 1.5, 2.25]))
+        };
+        let res = solve_spatial_tree_lns(
+            &spec,
+            &every,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut good),
+        );
+        assert_eq!(res.status, TreeStatus::Optimal);
+        assert!((res.incumbent.expect("incumbent") + 2.25).abs() < 1e-9);
+        assert_eq!(res.n_lns_hook_improvements, 1);
+        assert!(
+            res.bound <= -2.25 + 1e-6,
+            "bound {} above the optimum",
+            res.bound
+        );
+        assert!(res.node_count <= base.node_count);
     }
 
     /// #1522: a hook handing back the optimum at the root is adopted, recorded as

@@ -41,6 +41,21 @@ OTHER = "other"
 
 #: The sentinel the IIS arrays use for "no bound" (``discopt._iis_milp._INF``).
 _INF = 1e20
+
+
+def _rust_compact_enabled() -> bool:
+    """``DISCOPT_IIS_RUST_COMPACT``: solve each Rust probe on its own rows and columns
+    (:meth:`RustBackend._compact`, #2225). Default on; ``=0`` solves the whole model,
+    as before. Exact either way: the dropped rows are free and the dropped columns are
+    met by a point of their box."""
+    import os
+
+    v = os.environ.get("DISCOPT_IIS_RUST_COMPACT", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"DISCOPT_IIS_RUST_COMPACT must be 0 or 1, got {v!r}")
+    return v == "1"
+
+
 #: The engine's wall-clock guard lets a run overrun its budget by this much before
 #: interrupting it (``discopt._iis_milp._GRACE_S``; kept in step by the import there).
 GRACE_S = 0.5
@@ -261,6 +276,17 @@ class RustBackend:
     node cap); ``unbounded`` cannot hold with a zero objective and is :data:`OTHER`.
     The driver honours ``time_limit`` itself (P0.7 bounded its per-node overrun), so
     there is no interrupt callback.
+
+    Presolve. ``"choose"`` asks for the driver's MILP presolve verdict as a claim
+    (``presolve_infeasible_claim``, #2225): when presolve or its reduced search proves
+    the set infeasible, that is the answer, as HiGHS's presolve verdict is for
+    :class:`HighsBackend`. Without it the driver re-decides every such verdict on the
+    original, so a presolve-on probe cost the strict solve twice (once here, once in
+    the presolve-free cross-check every presolve-on ``Infeasible`` gets). The engine
+    never acts on a presolve-on ``Infeasible`` alone: ``_Engine._probe_plain``
+    cross-checks it presolve-off, and ``confirm_infeasible`` and the block / lex
+    routes need both configurations. ``"off"`` (``presolve=False``) is the strict
+    route and is unchanged.
     """
 
     name = "rust"
@@ -283,6 +309,11 @@ class RustBackend:
         self._last: Any = None
         self._A = __import__("scipy.sparse").sparse.csc_matrix(A, dtype=np.float64)
         self._ladder_x: Optional[np.ndarray] = None
+        self._compact_on = _rust_compact_enabled()
+        self._Acsr: Any = None
+        self._xc_key: Any = None
+        self._xc: Any = None
+        self._xc_map: Any = None
 
     def configure(self, rlo, rhi, lb, ub, integ) -> None:
         self._cfg = [
@@ -301,12 +332,78 @@ class RustBackend:
         self._cfg[4][idx] = integer
         self.handle.configure(*self._cfg)
 
+    def _compact(self) -> Any:
+        """The probe's own model, or ``None`` when it is the whole one (#2225).
+
+        A probe leaves the rows outside its set free and the columns outside it
+        unbounded, and the driver solves the whole model with them: free slack columns
+        make it refuse Farkas rays (``FarkasRejectOpen``) and its exact rescue scales
+        with the model (measured on a ``karun`` probe with 12 of 932 rows active:
+        presolve-off interrupted at 40 s, 18.7 s of it exact Farkas; 2.7 s compacted).
+        Dropped, exactly: a row with both sides infinite constrains nothing, and a column
+        with no entry in a kept row is met by any point of its box, which it keeps when
+        the box holds one (an empty box stays, so the probe still sees it). Returns
+        ``(handle, keep, value)``: the kept columns and the value of each dropped one.
+        """
+        from discopt.solvers.milp_handle import MilpHandle
+
+        rlo, rhi, lb, ub, integ = self._cfg
+        act = (rlo > -_INF) | (rhi < _INF)
+        if self._Acsr is None:
+            self._Acsr = self._A.tocsr()
+        sub = self._Acsr[act]
+        used = np.zeros(self.n, dtype=bool)
+        used[sub.indices] = True
+        lo = np.where(integ, np.ceil(lb - 1e-9), lb)
+        hi = np.where(integ, np.floor(ub + 1e-9), ub)
+        drop = ~used & (lo <= hi)
+        if act.all() and not drop.any():
+            return None
+        if drop.all():
+            drop[0] = False
+        keep = ~drop
+        val = np.where(drop, np.clip(0.0, lo, hi), 0.0)
+        val = np.where(np.isfinite(val), val, 0.0)
+        key = (
+            act.tobytes(),
+            keep.tobytes(),
+            lb.tobytes(),
+            ub.tobytes(),
+            integ.tobytes(),
+            rlo.tobytes(),
+            rhi.tobytes(),
+        )
+        if key != self._xc_key:
+            handle = MilpHandle(
+                np.zeros(int(keep.sum())),
+                sub.tocsc()[:, keep],
+                rlo[act],
+                rhi[act],
+                lb[keep],
+                ub[keep],
+                integ[keep],
+            )
+            self._xc = (handle, keep, val)
+            self._xc_key = key
+        return self._xc
+
     def run(self, presolve: str, stop: float, max_nodes: Optional[int] = None) -> str:
+        on = presolve != "off"
+        xc = self._compact() if self._compact_on else None
         left = max(stop - time.perf_counter(), 1e-3)
-        kw: dict[str, Any] = {"time_limit": left, "presolve": presolve != "off"}
+        kw: dict[str, Any] = {
+            "time_limit": left,
+            "presolve": on,
+            "presolve_infeasible_claim": on,
+        }
         if max_nodes is not None:
             kw["max_nodes"] = int(max_nodes)
-        r = self.handle.solve(**kw)
+        if xc is None:
+            r = self.handle.solve(**kw)
+            self._xc_map = None
+        else:
+            r = xc[0].solve(**kw)
+            self._xc_map = (xc[1], xc[2])
         self._last = r
         self._ladder_x = None
         if r.status in ("optimal", "feasible"):
@@ -353,7 +450,13 @@ class RustBackend:
     def point(self) -> np.ndarray:
         if self._ladder_x is not None:
             return self._ladder_x.copy()
-        return np.asarray(self._last.x, dtype=np.float64).copy()
+        x = np.asarray(self._last.x, dtype=np.float64).copy()
+        if self._xc_map is not None:
+            keep, val = self._xc_map
+            full = val.copy()
+            full[keep] = x
+            return np.asarray(full, dtype=np.float64)
+        return x
 
     def last_nodes(self) -> int:
         return 0 if self._last is None else int(self._last.nodes)

@@ -10,6 +10,7 @@ pub mod decomp;
 pub mod expand;
 pub mod expr;
 pub mod highs_config;
+pub mod kkt_work;
 pub mod lp;
 pub mod lp_file;
 pub mod mps;

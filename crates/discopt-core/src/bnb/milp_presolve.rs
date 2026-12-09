@@ -69,6 +69,16 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// rows the search sees move by less than any point is judged on.
 const CANCEL_MAX_RELAX: f64 = 1e-9;
 
+/// The tolerance a presolve infeasibility verdict needs: HiGHS 1.16's
+/// `HPresolve::primal_feastol`, which is `mip_feasibility_tolerance` (1e-6) for a MIP
+/// (`HPresolve::setInput`) and is what `emptyRow`, `rowPresolve`'s
+/// `checkRowPrimalInfeasible` and `checkFixedColumn` compare against. The reductions
+/// here run at a 1e-9 relative tolerance; declaring infeasibility at that one called a
+/// problem infeasible that the search, at 1e-6, solves (#2225, measured on a 500 x 626
+/// IIS probe of MIPcc27 `dell`: an empty row left with `lo = 4.4e-9`, while presolve-off
+/// found a point violating no row by more than 4.4e-9).
+const VERDICT_FEASTOL: f64 = 1e-6;
+
 /// Whether [`Work::cancel_entry`] removes a nonzero leftover `v` on a column whose box
 /// reaches `reach = max(|l|, |u|)`: `|v| <= 1e-12` on a bounded column, or `|v| <=`
 /// [`SMALL_MATRIX_VALUE`] with `|v| reach <=` [`CANCEL_MAX_RELAX`].
@@ -210,6 +220,9 @@ pub struct PresolveStats {
     pub enum_bounds: usize,
     /// Coefficients changed by `Work::strengthen_inequalities`.
     pub strengthened_coefs: usize,
+    /// Rows `Work::strengthen_inequalities` stopped on a degenerate cover: every cover
+    /// coefficient rounded to 0, HiGHS's `slackupper >= 0` assert (#2225).
+    pub strengthen_degenerate_covers: usize,
     /// Zero-cost singleton columns projected out of their ranged row.
     pub zero_cost_singletons: usize,
     /// Probing calls (more than one with `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`).
@@ -895,6 +908,10 @@ struct Work {
     offset: f64,
     infeasible: bool,
     feastol: f64,
+    /// The absolute feasibility tolerance of the HiGHS-ported rules (integer rounding,
+    /// implied-bound tests, the probing domain); see [`presolve_mip_feastol`]. `feastol`
+    /// is the base of the relative reduction tolerance [`Self::tol`].
+    mip_feastol: f64,
     stats: PresolveStats,
     /// Bumped by every change the row rules make (and at the start of the row loop,
     /// after the column rules and propagation). The aggregator's implied-free test of a
@@ -1006,6 +1023,7 @@ impl Work {
             offset: 0.0,
             infeasible: false,
             feastol,
+            mip_feastol: presolve_mip_feastol(),
             stats: PresolveStats::default(),
             epoch: 0,
             implied_free_rejected: vec![u64::MAX; f.n],
@@ -1088,6 +1106,13 @@ impl Work {
         }
     }
 
+    /// The excess at `v` past which presolve declares the problem infeasible:
+    /// [`VERDICT_FEASTOL`], or [`Self::tol`] where that is larger. Reductions keep
+    /// [`Self::tol`]; only the verdict is widened (#2225).
+    fn verdict_tol(&self, v: f64) -> f64 {
+        self.tol(v).max(VERDICT_FEASTOL)
+    }
+
     fn fix_col(&mut self, j: usize, v: f64) {
         if !self.col_alive[j] {
             return;
@@ -1117,7 +1142,7 @@ impl Work {
     }
 
     fn tighten(&mut self, j: usize, lo: f64, up: f64) {
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let (mut lo, mut up) = (lo, up);
         if self.is_int[j] {
             if lo.is_finite() {
@@ -1133,7 +1158,7 @@ impl Work {
         if up < self.u[j] {
             self.u[j] = up;
         }
-        if self.l[j] > self.u[j] + self.tol(self.u[j]) {
+        if self.l[j] > self.u[j] + self.verdict_tol(self.u[j]) {
             self.infeasible = true;
         } else if self.l[j] > self.u[j] {
             // Within tolerance: collapse to one value.
@@ -1407,7 +1432,7 @@ impl Work {
         use crate::lp::highs_cutgen::integers::{gcd, integral_scale};
         const SMALL: f64 = 1e-9;
         const EPS: f64 = 1e-9; // HiGHS `mipdata_->epsilon`
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let fmod = |x: f64, m: f64| x - m * (x / m).floor();
         let mut changed = false;
         let nrows = self.rows.len();
@@ -1582,7 +1607,7 @@ impl Work {
         // Sentinels for the bound rows.
         const UB_ROW: usize = usize::MAX - 1;
         const LB_ROW: usize = usize::MAX - 2;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let accept = |v: f64| v == 0.0 || (v.abs() >= 1.0 / MAX_COEF && v.abs() <= MAX_COEF);
         let is_candidate = |w: &Work, col: usize| -> bool {
             if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 {
@@ -1769,7 +1794,7 @@ impl Work {
             // Filter, then add.
             #[allow(clippy::type_complexity)]
             let mut kept: Vec<(Vec<usize>, Vec<f64>, f64, BTreeSet<i64>)> = Vec::new();
-            for (ent, upper, pr, mr) in new_rows {
+            for (ent, mut upper, pr, mr) in new_rows {
                 // HiGHS `checkNewRow`.
                 let (mut ilo, mut iup) = (CDouble::from(0.0), CDouble::from(0.0));
                 let (mut lof, mut upf) = (true, true);
@@ -1801,10 +1826,13 @@ impl Work {
                 if lof || upf {
                     let lower = if lof { ilo.to_f64() } else { -INF };
                     let up_act = if upf { iup.to_f64() } else { INF };
-                    if lower > upper + feastol {
+                    if lower > upper + feastol.max(VERDICT_FEASTOL) {
                         self.infeasible = true;
                         return true;
                     }
+                    // Inside the verdict tolerance the derived row is met at its least
+                    // activity; it is implied, so relaxing it to that is valid (#2225).
+                    upper = upper.max(lower);
                     if up_act <= upper + feastol {
                         continue;
                     }
@@ -2081,7 +2109,7 @@ impl Work {
             self.is_int.clone(),
         ));
         let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
-        let mut dom = Domain::new(Arc::clone(&model), &lb, &ub, self.feastol, 1e-9);
+        let mut dom = Domain::new(Arc::clone(&model), &lb, &ub, self.mip_feastol, 1e-9);
         dom.propagate();
         if dom.infeasible() {
             self.infeasible = true;
@@ -2100,13 +2128,13 @@ impl Work {
                 row_lower: &lo,
                 row_upper: &up,
                 num_orig_rows: lo.len(),
-                feastol: self.feastol,
+                feastol: self.mip_feastol,
                 epsilon: 1e-9,
             };
             let mut v = GlobalDomainView {
                 dom: &mut dom,
                 is_int: &self.is_int,
-                feastol: self.feastol,
+                feastol: self.mip_feastol,
                 num_model_nonzeros: nnz,
             };
             table.extract_cliques(&mut v, &cr, None, true);
@@ -2327,7 +2355,7 @@ impl Work {
         use crate::lp::highs_cutgen::integers::integral_scale;
         const MAX_DYNAMISM: f64 = 1e5;
         const SMALL_MATRIX_VALUE: f64 = 1e-9;
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let mut changed = false;
         let nrows = self.rows.len();
         for row in 0..nrows {
@@ -2555,7 +2583,7 @@ impl Work {
                 }
             }
             if cands.len() > 1 {
-                for clique in table.compute_maximal_cliques(&cands, self.feastol) {
+                for clique in table.compute_maximal_cliques(&cands, self.mip_feastol) {
                     let mut sc = CDouble::from(0.0);
                     let mut nfill = 0usize;
                     for cv in &clique {
@@ -2671,7 +2699,7 @@ impl Work {
         use crate::lp::highs_cutgen::vbound::strengthen;
         type Vb = (usize, VarBound, Option<usize>);
         let n = self.n;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let is_bin =
             |w: &Work, j: usize| w.col_alive[j] && w.is_int[j] && w.l[j] == 0.0 && w.u[j] == 1.0;
         let mut vlbs: Vec<Vec<Vb>> = vec![Vec::new(); n];
@@ -4184,9 +4212,9 @@ impl Work {
                     let implied_pre = self.domcol_fix_on && {
                         let (il, iu) = self.col_range_cached(j);
                         if sj > 0.0 {
-                            self.u[j].is_finite() && iu <= self.u[j] + self.feastol
+                            self.u[j].is_finite() && iu <= self.u[j] + self.mip_feastol
                         } else {
-                            self.l[j].is_finite() && il >= self.l[j] - self.feastol
+                            self.l[j].is_finite() && il >= self.l[j] - self.mip_feastol
                         }
                     };
                     if mixed && !cliques_usable && !implied_pre {
@@ -4261,9 +4289,9 @@ impl Work {
                         let implied = implied_pre && {
                             let (il, iu) = self.col_range(j, None, false);
                             if sj > 0.0 {
-                                iu <= self.u[j] + self.feastol
+                                iu <= self.u[j] + self.mip_feastol
                             } else {
-                                il >= self.l[j] - self.feastol
+                                il >= self.l[j] - self.mip_feastol
                             }
                         };
                         let clique = !implied
@@ -4875,13 +4903,18 @@ impl Work {
     /// pass's own redundancy test. Returns whether a coefficient changed.
     fn strengthen_inequalities(&mut self) -> bool {
         use crate::lp::highs_cutgen::cdouble::CDouble;
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let cmax = |a: CDouble, b: CDouble| if a < b { b } else { a };
         let cmin = |a: CDouble, b: CDouble| if b < a { b } else { a };
         let alive_cols = self.col_alive.iter().filter(|&&a| a).count();
         let size_limit = 1000usize.max(alive_cols / 20);
         let mut changed = false;
         for row in 0..self.rows.len() {
+            // HiGHS checks its time limit every `check_time_frequency` rows; a row
+            // left unvisited is only a row not strengthened.
+            if row % 64 == 0 && self.out_of_time() {
+                break;
+            }
             if !self.row_alive[row] || self.rows[row].0.len() <= 1 {
                 continue;
             }
@@ -4996,6 +5029,18 @@ impl Work {
                     slackupper += upper[c] * coefs[k];
                     step = cmin(step, reducedcost[c] / coefs[k]);
                 }
+                // HiGHS asserts `slackupper >= 0` here. It fails when `lambda` is below
+                // `al * SMALL_MATRIX_VALUE`, so every cover coefficient rounds to 0
+                // (#2225, MIPcc27 neos-5115982-kedron: `x - 8e6 y >= -7999999.037`,
+                // `x` in [0, 0.9625], gives lambda 5e-4). Past it, `small` turns
+                // negative, `maxviolation` reaches 0 and `step` with it, and the loop
+                // never exits (HiGHS's release build has the same loop). The cover is
+                // degenerate: stop on this row before any state changes, as the
+                // `cover.is_empty()` exit above does. It can only strengthen less.
+                if slackupper < 0.0 {
+                    self.stats.strengthen_degenerate_covers += 1;
+                    break;
+                }
                 step = cmin(step, maxviolation / coverrhs);
                 maxviolation -= step * coverrhs;
                 for (k, &c) in cover.iter().enumerate() {
@@ -5079,7 +5124,7 @@ impl Work {
             val: f64,
             mult: f64,
         }
-        let feastol = self.feastol;
+        let feastol = self.mip_feastol;
         let mut changed = false;
         let alive_count = |w: &Work, j: usize| -> (usize, usize) {
             let mut cnt = 0;
@@ -5629,8 +5674,8 @@ impl Work {
             }
             let len = self.rows[r].0.len();
             if len == 0 {
-                if 0.0 < self.lo[r] - self.tol(self.lo[r])
-                    || 0.0 > self.up[r] + self.tol(self.up[r])
+                if 0.0 < self.lo[r] - self.verdict_tol(self.lo[r])
+                    || 0.0 > self.up[r] + self.verdict_tol(self.up[r])
                 {
                     self.infeasible = true;
                     return false;
@@ -5672,8 +5717,8 @@ impl Work {
             }
             let (mn, nmn, mx, nmx) = self.activity(r);
             let (lo, up) = (self.lo[r], self.up[r]);
-            if (nmn == 0 && up.is_finite() && mn > up + self.tol(up))
-                || (nmx == 0 && lo.is_finite() && mx < lo - self.tol(lo))
+            if (nmn == 0 && up.is_finite() && mn > up + self.verdict_tol(up))
+                || (nmx == 0 && lo.is_finite() && mx < lo - self.verdict_tol(lo))
             {
                 self.infeasible = true;
                 return false;
@@ -5924,9 +5969,15 @@ impl Work {
                 let nup = if nup.is_nan() { INF } else { nup };
                 self.lo[r0] = self.lo[r0].max(nlo);
                 self.up[r0] = self.up[r0].min(nup);
-                if self.lo[r0] > self.up[r0] + self.tol(self.up[r0]) {
+                if self.lo[r0] > self.up[r0] + self.verdict_tol(self.up[r0]) {
                     self.infeasible = true;
                     return false;
+                } else if self.lo[r0] > self.up[r0] {
+                    // Within the verdict tolerance: one side, as `tighten` collapses a
+                    // column's bounds.
+                    let v = 0.5 * (self.lo[r0] + self.up[r0]);
+                    self.lo[r0] = v;
+                    self.up[r0] = v;
                 }
                 self.row_alive[r] = false;
                 self.stats.parallel_rows += 1;
@@ -5974,7 +6025,7 @@ impl Work {
     fn int_rows(&mut self) -> bool {
         use crate::lp::highs_cutgen::integers::integral_scale;
         const SMALL: f64 = 1e-9;
-        let ft = self.feastol;
+        let ft = self.mip_feastol;
         let mut changed = false;
         let nrows = self.rows.len();
         for r in 0..nrows {
@@ -6566,6 +6617,32 @@ fn presolve_forcing_cols_enabled() -> bool {
             other => panic!("DISCOPT_MILP_PRESOLVE_FORCING_COLS={other:?}: expected 0 or 1"),
         },
     }
+}
+
+/// `DISCOPT_MILP_PRESOLVE_MIP_FEASTOL`: the absolute feasibility tolerance of the
+/// HiGHS-ported rules, default 1e-6, HiGHS's `mip_feasibility_tolerance`, which its MIP
+/// presolve uses as `primal_feastol` (`HPresolve::setInput`): integer bounds rounded
+/// `ceil(lo - t)` / `floor(up + t)` ([`Work::tighten`], `eq_gcd`, scaled rows),
+/// implied-bound and redundancy tests, Fourier-Motzkin, and the probing domain. `=1e-9`
+/// restores the earlier value. #2225: at 1e-9 a bound of `1e-8` from roundoff became
+/// `1`, and presolve called sets infeasible that HiGHS, presolve on or off, at 1e-6 or
+/// 1e-9, finds feasible (7 of 7 captured MIPcc27 IIS probes, `dell` and `kedron`).
+/// The relative reduction tolerance ([`Work::tol`], `feastol * (1 + |v|)`) keeps 1e-9:
+/// at 1e-6 it widened a row with a right-hand side of `2^40` by about 1e6 and returned a
+/// point violating it (`test_sweep_rust_presolve_fbbt_rounding.py`). Read once; garbage
+/// is refused.
+fn presolve_mip_feastol() -> f64 {
+    use std::sync::OnceLock;
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(
+        || match std::env::var("DISCOPT_MILP_PRESOLVE_MIP_FEASTOL") {
+            Err(_) => 1e-6,
+            Ok(v) => match v.trim().parse::<f64>() {
+                Ok(x) if x.is_finite() && x > 0.0 => x,
+                _ => panic!("DISCOPT_MILP_PRESOLVE_MIP_FEASTOL={v:?} is not a positive number"),
+            },
+        },
+    )
 }
 
 /// `DISCOPT_MILP_PRESOLVE_DUAL_IMPLIED_EQ`: turn inequality rows whose row-dual sign
@@ -7462,6 +7539,63 @@ mod tests {
     /// `[0, inf)`. The optimum is 0 (all on `x_k`). An absolute 1e-9 cost tolerance reads
     /// `1e-9 <= 0 + 1e-9` as "j dominates k", fixes `x_k` at its lower bound 0, and the
     /// reduced optimum is 1 -- feasible, so no postsolve check could catch it.
+    /// #2225: presolve declares infeasibility at HiGHS's `mip_feasibility_tolerance`
+    /// (`VERDICT_FEASTOL`), not at its 1e-9 reduction tolerance. Two rows a point meets
+    /// to 5e-9 (feasible for the search, at 1e-6) must not be called infeasible; the
+    /// same rows 1e-3 short must be. Measured before the fix: both 5e-9 models came back
+    /// `infeasible = true` (an IIS probe of MIPcc27 `dell` was claimed infeasible the
+    /// same way, by an empty row left with `lo = 4.4e-9`).
+    #[test]
+    fn infeasibility_verdict_uses_the_mip_feasibility_tolerance_2225() {
+        // Empty row: x fixed at 1, row x >= 1 + gap.
+        let empty = |gap: f64| RowForm {
+            n: 2,
+            rows: vec![(vec![0], vec![1.0]), (vec![0, 1], vec![1.0, 1.0])],
+            lo: vec![1.0 + gap, 0.0],
+            up: vec![INF, 3.0],
+            c: vec![0.0, 1.0],
+            l: vec![1.0, 0.0],
+            u: vec![1.0, 2.0],
+            is_int: vec![false, false],
+        };
+        // Activity: x, y in [0.5, 1], x + y <= 1 - gap.
+        let activity = |gap: f64| RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![1.0, 1.0])],
+            lo: vec![-INF],
+            up: vec![1.0 - gap],
+            c: vec![1.0, 1.0],
+            l: vec![0.5, 0.5],
+            u: vec![1.0, 1.0],
+            is_int: vec![false, false],
+        };
+        for (name, model) in [
+            ("empty", &empty as &dyn Fn(f64) -> RowForm),
+            ("activity", &activity),
+        ] {
+            let tight = presolve(&model(5e-9), 1e-9, 20);
+            assert!(
+                !tight.infeasible,
+                "{name}: a 5e-9 gap was called infeasible"
+            );
+            let wide = presolve(&model(1e-3), 1e-9, 20);
+            assert!(
+                wide.infeasible,
+                "{name}: a 1e-3 gap was not called infeasible"
+            );
+        }
+        // Column bounds crossing by 5e-9: collapsed, not infeasible.
+        let mut w = Work::new(&empty(0.0), 1e-9);
+        w.tighten(1, 1.0 + 5e-9, 1.0);
+        assert!(
+            !w.infeasible && w.l[1] == w.u[1],
+            "crossing by 5e-9: {:?}",
+            (w.l[1], w.u[1])
+        );
+        w.tighten(1, 1.1, 1.0);
+        assert!(w.infeasible, "crossing by 0.1 must be infeasible");
+    }
+
     #[test]
     fn a_tiny_cost_difference_on_wide_columns_is_not_a_domination() {
         let f = RowForm {
@@ -9118,6 +9252,55 @@ mod tests {
     /// eliminated system says (the projection); the whole presolve with the rule on must
     /// keep the optimum (`exact_min_one_continuous`) and return a feasible postsolved
     /// point. `XSEED` reseeds.
+    /// #2225: a cover whose coefficients all round to 0 (`lambda < al *
+    /// SMALL_MATRIX_VALUE`, HiGHS's `slackupper >= 0` assert) stops the row instead of
+    /// spinning. The row is MIPcc27 neos-5115982-kedron's row 2334 as presolve held
+    /// it: `x - 8e6 y >= -7999999.037`, `x` in [0, 0.9625], `y` binary. Before the fix
+    /// `strengthen_inequalities` never returned on it.
+    #[test]
+    fn strengthen_inequalities_stops_on_a_degenerate_cover() {
+        let (lo, a, b) = (-7_999_999.037, 1.0, -8.0e6);
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![a, b])],
+            lo: vec![lo],
+            up: vec![INF],
+            c: vec![0.0; 2],
+            l: vec![0.0, 0.0],
+            u: vec![0.9625, 1.0],
+            is_int: vec![false, true],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut w = Work::new(&f, 1e-9);
+            w.strengthen_inequalities();
+            let _ = tx.send(w);
+        });
+        let w = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("strengthen_inequalities did not return on a degenerate cover");
+        assert_eq!(
+            w.stats.strengthen_degenerate_covers, 1,
+            "the guard did not fire"
+        );
+        // The row still accepts exactly the points the original does: y = 1 needs
+        // x >= 0.963 > 0.9625 (infeasible); y = 0 accepts every x in [0, 0.9625].
+        let (ri, rv) = &w.rows[0];
+        let mut checked = 0;
+        for y in [0.0, 1.0] {
+            for k in 0..=100 {
+                let x = 0.9625 * k as f64 / 100.0;
+                let pt = [x, y];
+                let orig = a * x + b * y >= lo - 1e-9;
+                let act: f64 = ri.iter().zip(rv).map(|(&j, c)| c * pt[j]).sum();
+                let new = act >= w.lo[0] - 1e-9 && act <= w.up[0] + 1e-9;
+                assert_eq!(orig, new, "point ({x}, {y})");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 202);
+    }
+
     #[test]
     fn fourier_motzkin_keeps_the_projection() {
         let mut r = Lcg(std::env::var("XSEED")

@@ -145,6 +145,13 @@ NLP re-solve rule, the one-level backtracking and SCIP's default parameter value
 from that file into discopt's own components (Rust FBBT for propagation, the McCormick LP for
 the probing LP, discopt's NLP backend). Its module docstring lists the changes.
 
+`python/discopt/_relax/lns.py` is a derived work of SCIP's `src/scip/heur_dins.c`,
+`heur_gins.c`, `heur_crossover.c`, `heur_alns.c`, `bandit_exp3ix.c`, `bandit_exp3.c`,
+`bandit_ucb.c` and `bandit_epsgreedy.c` (the same release): the neighbourhood rules, the
+node budgets and waiting rules, ALNS's fixing-rate control and reward, and the four bandit
+updates, with SCIP's default parameter values, are ported into a sub-MINLP solved by
+discopt's own tree. Its module docstring lists the changes.
+
 `python/discopt/_relax/mpec_heuristic.py` is a derived work of SCIP's `src/scip/heur_mpec.c`
 (the same release), which implements Schewe and Schmidt (Math. Program. Comput. 11, 2019): its
 regularization loop (Scholtes's `z (1 - z) <= theta` with `theta` reduced after each feasible

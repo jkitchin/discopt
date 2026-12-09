@@ -182,9 +182,13 @@ class MilpIIS:
     n_cross_checks: int = 0  # infeasibility claims re-solved with presolve off (#1634)
     n_refuted: int = 0  # ... that the presolve-free solve found feasible
     n_cross_inconclusive: int = 0  # ... that the presolve-free solve could not decide
+    n_off_retries: int = 0  # undecided presolve-on probes re-solved presolve-off (#2225)
     confirm: str = "final"  # where the #1634 confirmation ran: "each" probe or the "final" set
     fallback: bool = False  # "final" confirmation failed; the result is a full "each" rerun
     complete: bool = True  # False: the overall budget stopped filtering (anytime result)
+    # An anytime answer that the post-pass proved irreducible by a checked certificate
+    # for every element (:func:`_polish`, #2225); ``complete`` is then True.
+    completed_by_certificates: bool = False
     n_interrupted: int = 0  # solves stopped by the wall-clock guard
     n_repairs: int = 0  # "feasible" verdicts checked for an exact-integer witness
     n_artifacts: int = 0  # ... whose point did not survive rounding (verdict -> undecided)
@@ -285,6 +289,7 @@ class _Engine:
         self.n_cross_checks = 0  # infeasibility claims re-solved with presolve off
         self.n_refuted = 0  # ... of which the presolve-free solve found feasible
         self.n_cross_inconclusive = 0  # ... of which the presolve-free solve was undecided
+        self.n_off_retries = 0  # undecided presolve-on probes re-solved presolve-off (#2225)
         self.confirm_each = confirm_each
         # ``time.perf_counter()`` instant after which no solve may run (None: no
         # overall budget), and the wall instant the current run must stop by.
@@ -690,6 +695,24 @@ class _Engine:
         if ms == _bk.OPTIMAL:
             x = self._witness()
             return (False, x) if x is not None else (None, None)
+        if ms == _bk.OTHER:
+            # #2225: the presolve-on search stopped undecided with time left (the Rust
+            # driver gives up on a reduced problem whose node LPs it cannot certify).
+            # The presolve-free solve is the strict route whose infeasible verdict
+            # stands alone below (the ``UNBOUNDED_OR_INFEASIBLE`` case), so it decides
+            # the set. Measured on a MIPcc27 ``dell`` probe (155 columns compacted):
+            # presolve-on gave up after 48 nodes and 9.5 s; presolve-off proved it
+            # infeasible in 1.4 s. The HiGHS backend reaches this only on a stop
+            # HiGHS reports as neither a verdict nor a time limit.
+            self.n_off_retries += 1
+            ms2 = self._solve("off")
+            if ms2 == _bk.INFEASIBLE:
+                return True, None
+            if ms2 == _bk.OPTIMAL:
+                x = self._witness()
+                if x is not None:
+                    return False, x
+            return None, None
         if ms not in (_bk.INFEASIBLE, _bk.UNBOUNDED_OR_INFEASIBLE):
             return None, None
         if ms == _bk.INFEASIBLE and not self.confirm_each:
@@ -1884,8 +1907,23 @@ def _polish(
         # A checked witness for every element is the proof of irreducibility
         # under the checker's rule, whatever the filter left undecided.
         proven = True
+    complete, by_certs = res.complete, False
+    if not complete:
+        # The same proof on an anytime answer (#2225): the set is confirmed
+        # infeasible (by its member, or by the confirmation of any change above),
+        # and a strong witness for every element shows that dropping any one of them
+        # leaves it feasible, so it is irreducible although the filter stopped
+        # early. Measured on MIPcc27 kedron (4 threads, 120 s): the Rust engine's
+        # CIB-l answer, 12 elements with 12 certificates, the size HiGHS's complete
+        # filter reaches, was reported incomplete.
+        keys = _element_keys(cons, bounds, ints)
+        strong_final = _check_certificates(certs, eng, cons, bounds, ints, s_tol, _STRONG_OWN)
+        if keys and len(strong_final) == len(keys):
+            complete = by_certs = proven = True
     return replace(
         res,
+        complete=complete,
+        completed_by_certificates=by_certs,
         constraints=sorted(cons),
         bounds=sorted(bounds),
         integrality=sorted(ints),
@@ -4088,6 +4126,7 @@ def _milp_iis_arrays(
         n_cross_checks=eng.n_cross_checks,
         n_refuted=eng.n_refuted,
         n_cross_inconclusive=eng.n_cross_inconclusive,
+        n_off_retries=eng.n_off_retries,
         confirm=confirm,
         complete=complete,
         n_interrupted=eng.n_interrupted,
