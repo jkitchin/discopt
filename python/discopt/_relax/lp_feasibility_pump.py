@@ -27,6 +27,13 @@ bound of its column: ``x_j - lb_j`` or ``ub_j - x_j``. A general integer whose t
 interior to its box is pulled toward the target from the side the projection is on,
 ``sign(x_j - x~_j) * x_j``, the usual linearization of ``|x_j - x~_j|`` at the
 current point.
+
+Provenance: :func:`_cycle_loop` (#2492) is a derived work of SCIP's
+``src/scip/heur_feaspump.c`` (SCIP Optimization Suite 10.0.2, Copyright (c) 2002-2026
+Zuse Institute Berlin, Apache License 2.0): its pumping loop, the 1-cycle and longer
+cycle flip rules, the stall and integral-LP exits and SCIP's default parameter values
+were written in Python after reading that file; no code was copied. Its docstring lists
+the changes. See ``THIRD_PARTY_NOTICES.md``.
 """
 
 from __future__ import annotations
@@ -372,9 +379,9 @@ def _cycle_loop(
 ) -> Iterator[np.ndarray]:
     """The pumping loop of SCIP's ``heur_feaspump.c`` (#2492), over the projection LP.
 
-    Independent implementation of the loop as SCIP 10.0.2 runs it by default (SCIP
-    Optimization Suite, Copyright (c) 2002-2026 Zuse Institute Berlin, Apache License
-    2.0; see ``THIRD_PARTY_NOTICES.md``); no source was translated. Per round:
+    A derived work of the loop as SCIP 10.0.2 runs it by default (SCIP Optimization
+    Suite, Copyright (c) 2002-2026 Zuse Institute Berlin, Apache License 2.0; see the
+    module docstring and ``THIRD_PARTY_NOTICES.md``). Per round:
 
     * Round the projection (a value at ``.5`` either way at random).
     * The sub-NLP runs only on an **integral** projection (SCIP tries the LP point
@@ -435,9 +442,14 @@ def _cycle_loop(
                     yield point
                     # The caller stops at the first point; a caller that goes on
                     # gets a restart, as after a failed completion.
-            # Integral and tried: nothing is fractional to flip, so restart.
-            n_flip = min(idx.size, int(rng.integers(_FLIPS[0], _FLIPS[1] + 1)))
-            sel = rng.choice(idx.size, size=n_flip, replace=False)
+            # Integral and tried: nothing is fractional to flip, so restart, flipping
+            # only columns whose box leaves another value (a fixed column would be
+            # clipped back, so the flip would change fewer columns than drawn).
+            movable = np.flatnonzero(hi_i > lo_i + 0.5)
+            if movable.size == 0:
+                return
+            n_flip = min(movable.size, int(rng.integers(_FLIPS[0], _FLIPS[1] + 1)))
+            sel = rng.choice(movable, size=n_flip, replace=False)
             up = target[sel] < hi_i[sel] - 0.5
             target[sel] = np.where(up, target[sel] + 1.0, target[sel] - 1.0)
             st["restarts"] = st.get("restarts", 0) + 1

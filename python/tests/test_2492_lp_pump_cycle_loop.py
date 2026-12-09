@@ -31,13 +31,13 @@ def _targets_from_costs(c: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return np.where(c[idx] > 0, 0.0, 1.0)
 
 
-def _run(points, *, completes=None, max_rounds=10, n_int=4, seed=0):
+def _run(points, *, completes=None, max_rounds=10, n_int=4, seed=0, lb=None, ub=None):
     """Drive ``_cycle_loop`` over binaries ``0..n_int-1``; ``points`` gives each
     projection in turn (the last repeats). Returns (yielded, completed targets,
     projected targets, stats)."""
     idx = np.arange(n_int)
-    lb = np.zeros(n_int)
-    ub = np.ones(n_int)
+    lb = np.zeros(n_int) if lb is None else np.asarray(lb, dtype=np.float64)
+    ub = np.ones(n_int) if ub is None else np.asarray(ub, dtype=np.float64)
     seq = [np.asarray(p, dtype=np.float64) for p in points]
     projected: list[np.ndarray] = []
     completed: list[np.ndarray] = []
@@ -99,6 +99,20 @@ def test_failed_integral_projection_restarts():
     assert st.get("restarts", 0) >= 1
     # After the restart the next projection's target differs from the failed one.
     assert any(not np.array_equal(p, x) for p in projected)
+
+
+def test_restart_flips_only_movable_columns():
+    # Review of #2496: a restart that drew a fixed column flipped it and clipped it
+    # back, so fewer columns changed than were drawn. With 35 of 40 binaries fixed at
+    # 0, a restart now flips all 5 free ones (it draws at least _FLIPS[0] = 10).
+    n, n_fixed = 40, 35
+    ub = np.ones(n)
+    ub[:n_fixed] = 0.0
+    _, _, projected, st = _run(
+        [np.zeros(n)], completes=lambda t: False, max_rounds=3, n_int=n, ub=ub
+    )
+    assert st.get("restarts", 0) >= 1
+    np.testing.assert_array_equal(projected[0][n_fixed:], np.ones(n - n_fixed))
 
 
 def test_one_cycle_flips_fractional_columns_only():
