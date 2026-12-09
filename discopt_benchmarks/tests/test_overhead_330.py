@@ -119,13 +119,18 @@ def _solve_counting_nlp(path: str, budget_on: bool):
 
 
 @pytest.mark.regression
-def test_heuristic_budget_cuts_solves_without_changing_optimum():
+def test_heuristic_budget_cuts_solves_without_changing_optimum(monkeypatch):
     """The success-weighted node-proportional budget must defer the heavy
     standalone-strength improvers on an easy nonconvex MINLP — fewer sub-NLP
     solves — while returning the *same* certified optimum (it changes speed, not
     the answer). ex1226 (3 nodes, optimum -17) fires the enumeration phase + LNS
     unconditionally without the budget."""
     _require(_EX1226)
+    # DISCOPT_HEUR_BUDGET is read on the Python spatial tree only. Since #764 ex1226
+    # runs on the native Rust kernel (1 node), where the budget is never consulted:
+    # 21 sub-NLP solves either way (measured 2026-12-09, v0.15.0 release check). Pin
+    # the Python tree so this test measures the budget it is about (there: 67 -> 49).
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     obj_off, n_off = _solve_counting_nlp(_EX1226, budget_on=False)
     obj_on, n_on = _solve_counting_nlp(_EX1226, budget_on=True)
     # Same optimum either way — soundness/correctness is never traded.
