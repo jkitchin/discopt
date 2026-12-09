@@ -17152,7 +17152,9 @@ def _heur_first_enabled() -> bool:
     )
 
 
-def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndarray, float, str]]:
+def _heur_first_point(
+    model: Model, time_limit: float, nlp_options: Optional[dict] = None
+) -> Optional[tuple[np.ndarray, float, str]]:
     """The first verified point of the heuristics-first phase (#2469), as
     ``(x_flat, model_objective, heuristic)``, or ``None``.
 
@@ -17181,12 +17183,47 @@ def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndar
     # ``time_limit`` (the densitymod overrun, 93 s on an 8 s cap, by another caller).
     # The phase deadline is published for its duration and the previous state
     # restored.
+    # In a copy of the context, so nothing a heuristic publishes in a context
+    # variable (a tuning scope, a deadline) can outlive the phase.
+    return contextvars.copy_context().run(
+        _heur_first_scoped, model, budget, t0, deadline, nlp_options
+    )
+
+
+def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
+    """The NLP backend for the phase's heuristics: the default one with the caller's
+    ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
+    only shortened (:func:`_kernel_nlp_options`, the kernel route's contract: every
+    NLP solve of a ``Model.solve`` takes the caller's options). ``None`` without any."""
+    if not nlp_options:
+        return None
+    from discopt.solvers.nlp_backend import get_nlp_solver
+
+    inner = get_nlp_solver("auto")
+
+    def backend(evaluator, x0, *args, options=None, **kwargs):
+        base = dict(options or {})
+        cap = base.get("max_wall_time")
+        merged = _kernel_nlp_options(nlp_options, base, None if cap is None else float(cap))
+        return inner(evaluator, x0, *args, options=merged, **kwargs)
+
+    return backend
+
+
+def _heur_first_scoped(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    nlp_options: Optional[dict] = None,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_run` under the phase's published deadline."""
     _had = "_solve_deadline" in model.__dict__
     _prev = model.__dict__.get("_solve_deadline")
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        return _heur_first_run(model, budget, t0, deadline)
+        return _heur_first_run(model, budget, t0, deadline, _heur_first_backend(nlp_options))
     finally:
         _ROLE1_DEADLINE.reset(_role1)
         if _had:
@@ -17196,7 +17233,11 @@ def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndar
 
 
 def _heur_first_run(
-    model: Model, budget: float, t0: float, deadline: float
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    backend: Optional[Callable] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
@@ -17212,7 +17253,7 @@ def _heur_first_run(
         start, _src = _H._relaxation_start(
             model,
             _H._evaluator(model),
-            _H._backend({}),
+            _H._backend({} if backend is None else {"backend": backend}),
             t0 + _HEUR_FIRST_START_FRAC * budget,
         )
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
@@ -17235,7 +17276,8 @@ def _heur_first_run(
             continue
         cap = min(left, share * after_start)
         try:
-            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True)
+            extra = {} if backend is None else {"backend": backend}
+            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
         except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc

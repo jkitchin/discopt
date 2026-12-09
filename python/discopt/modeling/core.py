@@ -11991,6 +11991,18 @@ class Model:
             and not kwargs.get("decomposition")
             and self._objective is not None
         )
+        # LP, QP and MILP keep their own routes' heuristics and contracts (an LP
+        # solve builds no NLP evaluator, #1743), so neither finder runs on them, as
+        # #2471's pass does not.
+        if _pre_setup_ok:
+            from discopt._relax.problem_classifier import ProblemClass as _PSClass
+            from discopt._relax.problem_classifier import classify_problem as _ps_classify
+
+            _pre_setup_ok = _ps_classify(self) not in (
+                _PSClass.LP,
+                _PSClass.QP,
+                _PSClass.MILP,
+            )
         _trivial_early = None
         if _pre_setup_ok:
             from discopt.solver import _trivial_early_enabled, _trivial_early_point
@@ -12016,23 +12028,21 @@ class Model:
             from discopt.solver import _heur_first_enabled, _heur_first_point
 
             if _heur_first_enabled():
-                from discopt._relax.problem_classifier import (
-                    ProblemClass as _HFClass,
-                )
-                from discopt._relax.problem_classifier import (
-                    classify_problem as _hf_classify,
-                )
-
-                if not skip_convex_check and _hf_classify(self) not in (
-                    _HFClass.LP,
-                    _HFClass.MILP,
-                ):
+                if not skip_convex_check:
                     from discopt import debug as _hf_debug
 
                     # The phase's sub-NLPs are not the solve: keep them out of an
                     # attached debugger, as nested sub-solves are.
                     with _hf_debug.silenced():
-                        _heur_first = _heur_first_point(self, time_limit)
+                        from discopt.solver import _resolve_pounce_options
+
+                        _heur_first = _heur_first_point(
+                            self,
+                            time_limit,
+                            _resolve_pounce_options(
+                                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                            ),
+                        )
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 
@@ -12624,110 +12634,45 @@ class Model:
                         abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
                     )
 
-        # --- #2469: report the early trivial point when nothing else found one ---
+        # --- #2469: the heuristics-first point and the early trivial point --------
         # After the #844 fallback and the #1440 adoption, so neither is skipped
-        # because of it, and before the #772 screen and the #1561 backstop, which
-        # judge it like any other incumbent. Only a limit exit with no point: an
-        # infeasibility claim or an error is never overridden. The bound is left as
-        # the solve proved it; ``gap_certified`` stays False.
-        if (
-            _trivial_early is not None
-            and isinstance(result, SolveResult)
-            and not result.x
-            and result.objective is None
-            and result.status in ("time_limit", "node_limit", "iteration_limit")
-        ):
-            from discopt.solver import _unpack_solution as _unpack_trivial
-            from discopt.solvers._gap import reported_gap as _te_gap
+        # because of them, and before the #772 screen and the #1561 backstop, which
+        # judge them like any other incumbent. An error result is left alone.
+        # Both go through #1440's ``_adopt_verified_incumbent``, as #2471's seed does:
+        # a point is installed only when it improves on the route's incumbent, and is
+        # refused, at ERROR, when it contradicts the result (an infeasibility claim, a
+        # certified optimum it improves on, a proved bound it crosses). The status is
+        # never changed and ``gap_certified`` never set.
+        if isinstance(result, SolveResult) and result.status != "error":
+            from discopt.solver import _unpack_solution as _unpack_pre
 
-            _te_point, _te_obj = _trivial_early
-            _logging.getLogger("discopt.solver").info(
-                "no point from the solve (%s); reporting the verified trivial point "
-                "(#2469): obj=%.6g",
-                result.status,
-                _te_obj,
-            )
-            result.status = "feasible"
-            result.objective = float(_te_obj) + 0.0  # no "-0.0"
-            result.x = _unpack_trivial(self, _te_point)
-            result.gap_certified = False
-            result.gap = _te_gap(
-                float(_te_obj),
-                result.bound,
-                abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
-            )
-            result.algorithm_route = (
-                f"{result.algorithm_route or 'unknown'} [#2469 early trivial point]"
-            )
-
-        # --- #2469: report the heuristics-first point (``DISCOPT_HEUR_FIRST``) ---
-        # Same placement and rules as the early trivial point above: a limit exit
-        # with no point takes it; an uncertified solve whose own incumbent is worse
-        # takes it too (the point is verified on the declared model, and the bound
-        # is left as the solve proved it). A certified result, an infeasibility
-        # claim or an error is never overridden.
-        if _heur_first is not None and isinstance(result, SolveResult):
-            from discopt.modeling.core import objective_sense_sign as _hf_sign
-            from discopt.solver import _unpack_solution as _unpack_hf
-            from discopt.solvers._gap import reported_gap as _hf_gap
-
-            _hf_point, _hf_obj, _hf_name = _heur_first
-            _hf_s = float(_hf_sign(self))
-            _no_point = (
-                not result.x
-                and result.objective is None
-                and result.status in ("time_limit", "node_limit", "iteration_limit")
-            )
-            _worse = (
-                bool(result.x)
-                and result.objective is not None
-                and not result.gap_certified
-                and result.status in ("feasible", "time_limit", "node_limit", "iteration_limit")
-                and _hf_s * float(_hf_obj) < _hf_s * float(result.objective)
-            )
-            if _no_point or _worse:
-                _logging.getLogger("discopt.solver").info(
-                    "reporting the heuristics-first point from %s (#2469): obj=%.6g",
-                    _hf_name,
-                    _hf_obj,
-                )
-                if _no_point:
-                    result.status = "feasible"
-                result.objective = float(_hf_obj) + 0.0
-                result.x = _unpack_hf(self, _hf_point)
-                result.gap_certified = False
-                result.gap = _hf_gap(
-                    float(_hf_obj),
-                    result.bound,
-                    abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
-                )
-                result.algorithm_route = (
-                    f"{result.algorithm_route or 'unknown'} [#2469 heuristics-first {_hf_name}]"
-                )
-
-        # #2469: an infeasibility claim while a pre-setup point passed ``verify_point``
-        # contradicts itself. It is logged at ERROR and the result is left alone: the
-        # verifier's tolerance is looser than an infeasibility proof's, so a point it
-        # accepts on a model proved infeasible at the solve's tolerance is possible
-        # without a bug, and overriding the claim would be a guess either way.
-        if (
-            isinstance(result, SolveResult)
-            and result.status == "infeasible"
-            and (_heur_first is not None or _trivial_early is not None)
-        ):
-            _held = _heur_first if _heur_first is not None else _trivial_early
-            assert _held is not None
-            _logging.getLogger("discopt.solver").error(
-                "solve reports infeasible, but a pre-setup point (%s) passed "
-                "verify_point with obj=%.6g (#2469): the infeasibility claim or the "
-                "point is wrong at the solver's tolerances",
-                _heur_first[2] if _heur_first is not None else "trivial",
-                _held[1],
-            )
-            result.algorithm_route = (
-                f"{result.algorithm_route or 'unknown'} "
-                "[#2469 WARNING: a verified pre-setup point contradicts the infeasibility claim]"
-            )
+            for _pre, _pre_name, _pre_issue in (
+                (
+                    None if _heur_first is None else _heur_first[:2],
+                    None if _heur_first is None else _heur_first[2],
+                    "heuristics-first",
+                ),
+                (_trivial_early, "trivial", "early trivial point"),
+            ):
+                if _pre is None:
+                    continue
+                _pre_point, _pre_obj = _pre
+                if _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_pre_obj),
+                    _unpack_pre(self, _pre_point),
+                    abs_gap_tolerance,
+                    what=f"#2469 {_pre_issue}: DISCARDING the verified point",
+                    issue="#2469",
+                    adopted_log=f"#2469 {_pre_issue}: adopted the verified point",
+                ):
+                    _tag = (
+                        f"heuristics-first {_pre_name}"
+                        if _pre_issue == "heuristics-first"
+                        else "early trivial point"
+                    )
+                    result.algorithm_route = f"{result.algorithm_route or 'unknown'} [#2469 {_tag}]"
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self

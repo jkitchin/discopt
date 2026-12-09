@@ -289,6 +289,10 @@ class TestTheAdoptionGuards:
         default path return ``fake``."""
         import discopt.solver as _solver
 
+        # The #2469 pre-setup finders would install their own point over the block
+        # under test.
+        monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+        monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0")
         monkeypatch.setattr(ck, "last_attempt_seconds", lambda: 0.0)
         monkeypatch.setattr(ck, "last_attempt_rust_seconds", lambda: 0.0)
         monkeypatch.setattr(ck, "last_declined_bound", lambda: None)

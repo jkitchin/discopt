@@ -62,6 +62,7 @@ def _route_kernel_without_seed(monkeypatch, seed_s):
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     # So would the early primal pass (#2471), which seeds the kernel before setup.
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")  # #2469's phase seeds the kernel too
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", kernel)
     return seen
 

@@ -197,7 +197,8 @@ def test_flag_on_reports_point_when_solve_has_none(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
     m = _small_minlp()
     r = m.solve(time_limit=60)
-    assert r.status == "feasible" and r.x and r.objective is not None
+    # #1440's adoption: the point is installed, the status is never upgraded.
+    assert r.status == "time_limit" and r.x and r.objective is not None
     assert not r.gap_certified
     assert "#2469 heuristics-first" in (r.algorithm_route or "")
     from discopt.validation.feasibility import verify_point
@@ -397,6 +398,31 @@ def test_infeasible_claim_against_a_verified_point_is_logged(monkeypatch, caplog
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         r = _small_minlp().solve(time_limit=30)
-    assert r.status == "infeasible"
-    assert "contradicts the infeasibility claim" in (r.algorithm_route or "")
-    assert any("solve reports infeasible" in rec.getMessage() for rec in caplog.records)
+    assert r.status == "infeasible" and not r.x  # the claim stands, the point is refused
+    assert any(
+        "#2469 heuristics-first" in rec.getMessage() and "status='infeasible'" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno >= logging.ERROR
+    )
+
+
+def test_a_raising_heuristic_leaks_no_tuning_scope(monkeypatch):
+    """A deterministic heuristic call publishes ``deterministic=True`` and resets it in
+    ``finish``; one that raised in between left it set for the rest of the process,
+    and the heuristics-first phase, which catches a heuristic's exception and goes on,
+    turned every later solve deterministic (CI on #2489)."""
+    import discopt.solver as S
+    from discopt import solver_tuning as st
+    from discopt._relax import primal_heuristics as ph
+
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(ph, "subnlp", boom)
+    m = _small_minlp()
+    before = st._current.get()
+    with pytest.raises(RuntimeError, match="injected"):
+        H.subnlp(m, start=np.array([1.0, 1.0, 1.0, 1.0]), time_limit=5.0, deterministic=True)
+    assert st._current.get() is before
+    S._heur_first_point(m, 3.0)
+    assert st._current.get() is before

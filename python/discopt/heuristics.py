@@ -1860,6 +1860,36 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
 }
 
 
+def _restoring_tuning(fn: Callable[..., HeuristicResult]) -> Callable[..., HeuristicResult]:
+    """``fn`` with the ambient :class:`~discopt.solver_tuning.SolverTuning` restored
+    when it returns or raises.
+
+    ``_Run`` publishes ``deterministic=True`` for a deterministic call and resets it
+    in ``finish``/``close``; a heuristic that raised in between left it published for
+    the rest of the process (#2469: the heuristics-first phase catches a heuristic's
+    exception and goes on, and every later solve in that process then ran with
+    ``deterministic=True``).
+    """
+    import functools
+
+    from discopt import solver_tuning
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> HeuristicResult:
+        token = solver_tuning._current.set(solver_tuning._current.get())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            solver_tuning._current.reset(token)
+
+    return wrapper
+
+
+for _name, _fn in list(_REGISTRY.items()):
+    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(_fn)
+del _name, _fn
+
+
 def available() -> dict[str, Callable[..., HeuristicResult]]:
     """Name -> function for every standalone heuristic in this module."""
     return dict(_REGISTRY)

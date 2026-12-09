@@ -65,7 +65,7 @@ def test_a_limit_exit_with_no_point_reports_the_verified_trivial_point(monkeypat
     m = _model()
     r = m.solve(time_limit=30.0)
     assert calls, "the stubbed solve_model never ran"
-    assert r.status == "feasible"
+    assert r.status == "time_limit"  # a recovered point never upgrades the status
     # zero is the only trivial point that verifies: obj = 0*0*0 + cos(0) = 1.
     assert r.objective == pytest.approx(1.0)
     assert {k: float(np.asarray(v)) for k, v in r.x.items()} == {"x": 0.0, "y": 0.0, "z": 0.0}
@@ -117,7 +117,7 @@ def test_a_maximize_reports_the_objective_in_model_units(monkeypatch, early_on):
     m.maximize(dm.cos(x * y) - x)
     r = m.solve(time_limit=30.0)
     # zero (= lb) gives cos(0) - 0 = 1; ub gives x*y = 4 > 1, infeasible.
-    assert r.status == "feasible"
+    assert r.status == "time_limit"
     assert r.objective == pytest.approx(1.0)
 
 
