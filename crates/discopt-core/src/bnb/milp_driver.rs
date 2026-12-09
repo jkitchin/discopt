@@ -2425,6 +2425,16 @@ pub struct MilpOptions {
     /// Stop after this many leaves (HiGHS `mip_max_leaves`; 0 = no limit). Honoured by
     /// the HiGHS search; set for heuristic sub-MIPs.
     pub max_leaves: usize,
+    /// Stop once the search holds this many improving solutions (HiGHS
+    /// `mip_max_improving_sols`; 0 = no limit). Counted by the HiGHS search, every
+    /// strict improvement it adopts -- the incumbent it starts from included, so a
+    /// point the root heuristics found already counts. Honoured by the HiGHS search
+    /// only, like `max_leaves`; a search that stops on it reports `MilpStop::Work`
+    /// and no certificate. Never inherited by a heuristic sub-MIP
+    /// ([`sub_solve_options`]). #2487: the LP/NLP-BB master-point phase asks for the
+    /// first integral point of a master instead of re-running it under a doubled
+    /// node budget.
+    pub max_improving_sols: usize,
     /// Stop, uncertified, once the search has spent this much deterministic work
     /// ([`sub_mip_work`]: LP iterations, nodes and exact arithmetic). `None` = no
     /// limit. Set for heuristic sub-MIPs ([`submip_work_budget`]), where a wall-clock
@@ -3111,6 +3121,9 @@ fn sub_solve_options(opts: &MilpOptions, max_nodes: usize, seed: Option<Vec<f64>
     sub.initial_incumbent = seed;
     sub.extend_no_incumbent_s = None;
     sub.stall_time_s = None;
+    // A sub-MIP's own leaf/stall limits are set below; a caller's solution limit is a
+    // policy of the parent run, not of its heuristics (#2487).
+    sub.max_improving_sols = 0;
     if submip_limits_enabled() {
         // `HighsPrimalHeuristics::RENS/RINS` -> `solveSubMip(.., 500, 200 + nodes/20, 12)`.
         sub.max_leaves = 500;
@@ -10831,6 +10844,7 @@ fn solve_milp_node_search(
                     heur_effort: highs_env::heur_effort_enabled(),
                     max_stall_nodes: opts.max_stall_nodes,
                     max_leaves: opts.max_leaves,
+                    max_improving_sols: opts.max_improving_sols,
                     max_work: opts.max_work,
                     work_size: m + n,
                     nodes_before: tm.stats().total_nodes,
@@ -12180,6 +12194,7 @@ fn highs_search_result(
                     | highs_env::Stop::OpenNodes
                     | highs_env::Stop::StallNodes
                     | highs_env::Stop::Leaves
+                    | highs_env::Stop::ImprovingSols
                     | highs_env::Stop::Work
                     | highs_env::Stop::Restart
             )
@@ -12197,9 +12212,12 @@ fn highs_search_result(
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
-            Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
-                MilpStop::Work
-            }
+            Some(
+                highs_env::Stop::StallNodes
+                | highs_env::Stop::Leaves
+                | highs_env::Stop::ImprovingSols
+                | highs_env::Stop::Work,
+            ) => MilpStop::Work,
         },
         x,
         obj,
@@ -16302,6 +16320,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -17785,6 +17804,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -21489,6 +21509,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 5_000,
             max_open_nodes: None,
@@ -21644,6 +21665,7 @@ pub(crate) mod sparse_milp_diff {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -21999,6 +22021,7 @@ pub(crate) mod sparse_milp_diff {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -22331,6 +22354,7 @@ mod lazy_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -22716,6 +22740,7 @@ mod node_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -23017,6 +23042,7 @@ mod lazy_infeasible_node {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -23174,6 +23200,7 @@ mod root_cut_budget_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 200_000,
             max_open_nodes: None,
@@ -24108,6 +24135,7 @@ mod tiny_entry_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,
@@ -25333,6 +25361,7 @@ mod hook_stop_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -25736,6 +25765,7 @@ mod relaxable_rows_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,

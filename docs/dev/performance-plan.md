@@ -19366,3 +19366,120 @@ and POUNCE's verdicts verified, so the remaining primal rows (`tls7`,
 `pedigree_ex485`; `fo9`'s in-house sub-MIP returns RENS-infeasible) are a primal-search
 question, not a correctness one. Class 2 moved on its lever, the MILP tree (bound
 40/15 on the 90), and the 22 large masters still end uncertified at 30 s.
+
+## 138. #2487: the remaining primal rows -- fo9's master never reaches a point the in-house way, and tls7 / pedigree_ex485 are point evaluations (2026-12-09)
+
+**Question.** #2487 leaves three row groups from section 137 with no incumbent, or a
+poor one, on the convex route: `fo9` (incumbents only from the HiGHS primal phase; with
+it off the in-house sub-MIP returns RENS-infeasible), `tls7` and `pedigree_ex485` (no
+incumbent in any arm). Done means a verified incumbent at 30 s on the default route or
+a measured explanation of why the master cannot propose one. Baseline on this machine
+(`6b2b03a`, 30 s, defaults): `fo9` 48.15 (optimum 23.46), `tls7` none, `pedigree_ex485`
+none. SCIP 10 (pyscipopt, same `.nl`, 30 s) for scale: `fo9` 37.5 (first point at
+19.7 s), `tls7` 28.6 (first at 20.5 s, adaptive diving), `pedigree_ex485` -21905 (first
+at 7.0 s, Farkas diving). All three are hard primal rows for a mature solver too.
+
+### 138.1 `fo9`: what keeps the in-house master from a point
+
+Not RENS. With the HiGHS phase off, the trace at 30 s shows `mipsol_calls = 0`: in
+12,372 master nodes the tree never reached an integral node, and the master's own
+heuristics found no integral point of the *linear* master either (`LazyHeurSeparated
+0`: feasibility pump 15 rounds, 6 dives all `DiveAbandonedInfeasible`, 6 RENS). The
+fixed NLP was never asked.
+
+Replay on the captured initial master (361 rows x 182 columns, the MILP the tree
+starts from, 20 s): `solve_milp` finds 48.25; the same data through
+`solve_milp_with_lazy_cuts` with a separator that returns no rows finds nothing (0 lazy
+calls). The difference is the search: any lazy hook drops the driver from the
+HiGHS-design search to the batched search (`highs_route` requires `lazy.is_none()`,
+`milp_driver.rs`). With `DISCOPT_HIGHS_MIP_SEARCH=0` the plain solve finds nothing too
+(bound 16.2); depth-first or best-estimate selection on the batched search does not
+help (no point, 20 s each); presolve is not it (`DISCOPT_MILP_PRESOLVE=0` plain: 49.8;
+lazy: none). This is #2432's mechanism, on a master where #2432's phase also fails.
+
+The RENS question as asked: the in-house verdicts are real. With
+`DISCOPT_SUBMIP_TRUST_INFEASIBLE=0` (re-decided on the original) the lazy replay still
+improves 0 times (13 RENS runs). The neighbourhood depends on which vertex of a
+degenerate root LP the sub-MIP fixes from (root objective 0.0): from HiGHS's vertex,
+35 of 72 integers are integral (49 %, all at 0) and HiGHS solves that neighbourhood to
+41.26; the in-house root fixes 61 % (section 137) and it is empty. A RENS
+neighbourhood property, not a defect.
+
+Why #2432's phase failed here: the first integral point of the initial master needs
+**4,661** plain-MILP nodes (5.2 s; 4,000 nodes: none, 5,000: 50.61). The phase ran
+rounds of 1,000, 2,000 and 4,000 nodes, each an identical MILP from scratch (a round
+with no point adds no row), then an 8,000-node round the 0.4 share cut off: 15,000
+nodes spent, none past 4,000 in one search.
+
+**Fix.** HiGHS's `mip_max_improving_sols`, ported to the HiGHS-design search
+(`MilpOptions::max_improving_sols`, counted in `accept`, stop `ImprovingSols` mapped
+to `MilpStop::Work`; never inherited by a sub-MIP; 0 = no limit, the default, leaves
+every solve as it was) and exposed as `solve_milp(max_improving_sols=)`. The phase's
+first round keeps its 1,000-node budget; once a round comes back empty, every later
+round asks for the first improving point within the phase deadline instead of
+doubling. On `fo9`'s initial master `max_improving_sols=1` stops at 4,661 nodes.
+
+**Panels** (HiGHS phase off, the regime where this phase runs: no `highspy`, or
+`deterministic`; with the phase on, #2470's HiGHS phase replaces it and nothing here
+runs). Arms interleaved, three workers, one thread each, the loaded module asserted
+to carry (new) / lack (base) the change, every incumbent verified on a fresh parse of
+its `.nl`, judged against `minlplib.solu`:
+
+| panel | checks | problems | incumbents base -> new | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|
+| layout family + #2487 rows (41), 30 s | 237 | 0 | 32 -> 32 | 1 / 1 | 4 / 6 |
+| the 9 rows where a first-point round runs, 60 s, run 1 | 49 | 0 | 3 -> 8 | 7 / 1 | 2 / 5 |
+| same, run 2 | 51 | 0 | 4 -> 8 | 6 / 1 | 2 / 5 |
+| in-repo corpus (74), 30 s | 444 | 0 | 69 -> 69 | 0 / 0 | 2 / 1 |
+
+At 60 s `fo9` gains 46.50, `fo9_ar25_1` 90.38, `fo9_ar4_1` 49.02, `fo9_ar5_1` 50.94
+(none in base, both runs), `fo7_ar2_1` 45.23 -> 27.88, `o8_ar4_1` 305.97 -> 259.80;
+`fo8` is worse (35.30 -> 41.34). The phase spends less time on all 9 rows (`o8_ar4_1`
+7.6 -> 2.7 s, the `fo9` family ~24 s -> 13-20 s). The bound losses reproduce exactly in
+both runs (`o8_ar4_1` 131.3 -> 114.0/115.0, `fo9_ar5_1` 16.70 -> 15.08), so they are not
+noise: the restarted tree starts from a different incumbent and runs a different,
+deterministic trajectory. None of the 9 certifies in either arm. On the corpus the phase
+triggered on no instance in either arm (certified 60 = 60), so its two bound differences
+are run-to-run. At 30 s the change is
+neutral on the family: the `fo9` rows reach the separator 0-4 times in the phase and
+every point's fixed NLP is infeasible before the budget ends.
+
+### 138.2 `tls7` and `pedigree_ex485`: the fixed NLP is a point evaluation
+
+In both, fixing the integers fixes every continuous variable: `pedigree_ex485`'s 59
+continuous columns are fixed in the `.nl` (section 137), and `tls7`'s
+`x = 1 + 3b + 8b + 15b + ...` equalities pin each `x` to `(n+1)^2` of its binaries. The
+route's "fixed NLP" can only say yes or no, so the master must itself propose an
+integer point that satisfies the nonlinear rows (`pedigree_ex485`: one convex
+coancestry row, 426 binaries, `sum b = 50`; `tls7`: `sqrt(m_j x_ij)` demand rows).
+Measured on this machine at 30 s (defaults): `pedigree_ex485` 39 integral master points
+reached the separator, 0 feasible, bound = the root NLP relaxation (-22501.57)
+throughout; ~4.1 s of the 30 s pass before the route starts (classification).
+
+Levers tried, none of which produced a feasible point (kill: no incumbent):
+
+* SCIP's NLP diving (`_relax/nlp_diving.py`), 6 arms (`double`/`fractional` selection x
+  3 seeds, `max_feas_nlps` 100): every dive ends in a cutoff (`pedigree_ex485` after
+  202-237 steps, `tls7` after 40-61).
+* The MPEC heuristic: 0 candidates on both.
+* The convex-MINLP feasibility pump as the route's start (`init_strategy="fp"`): no
+  incumbent on either (and none on `fo9`, where `rNLP` reaches 36.4 in the direct call).
+* The fractional-node cut cap (`DISCOPT_OA_NODE_CUT_CAP` 500 -> 20,000): no change on
+  all three rows.
+* A diagonal (QCR) shift of `pedigree_ex485`'s quadratic using `b^2 = b`: its smallest
+  Hessian eigenvalue over the 426 free binaries is 0.046 (diagonal 1.0, largest 16.8),
+  so a uniform shift strengthens the row by at most 0.046 per unit of fractionality.
+  Not built.
+
+What finds points on these rows is diving on a relaxation that carries the nonlinear
+rows' cuts at the LP points it visits (SCIP's first points come from Farkas diving and
+adaptive diving on its LP relaxation). The in-house master's heuristics dive on the
+rows folded so far and never separate at a dive's LP points. That is the hypothesis
+for a next step, untested here.
+
+**Status after this.** `fo9`: explained (batched search under the lazy hook; RENS's
+emptiness is a neighbourhood property; the #2432 phase's doubling repeated its prefix),
+and the in-house path now finds the family's points at 60 s; the default route keeps
+its HiGHS-phase incumbent at 30 s. `tls7`, `pedigree_ex485`: explained as point
+evaluations whose master proposes infeasible integer points, with every existing
+NLP-side heuristic measured failing; no incumbent at 30 s.

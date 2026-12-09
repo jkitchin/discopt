@@ -6487,11 +6487,22 @@ def _oa_master_nlp_incumbent_enabled() -> bool:
 #: #2432: share of the route's ``time_limit`` the master-point primal phase may spend,
 #: counted from when the trigger fires (and never past the route's own deadline).
 _MASTER_PRIMAL_SHARE = 0.4
-#: #2432: first per-round node budget of the plain master MILP; doubled after a round
-#: that returned no integral point. A node budget rather than a wall cap, so which
-#: points the phase proposes does not depend on machine speed. Measured on the
-#: ``fo7``/``o7_ar5_1`` initial masters: no point at 200 nodes, a point at 1,000.
+#: #2432: per-round node budget of the plain master MILP while rounds keep finding
+#: points. A node budget rather than a wall cap, so which points the phase proposes
+#: does not depend on machine speed. Measured on the ``fo7``/``o7_ar5_1`` initial
+#: masters: no point at 200 nodes, a point at 1,000.
+#:
+#: #2487: a round that spends it with no point leaves the private master unchanged,
+#: so re-running it under a doubled budget (the #2432 schedule) repeated the whole
+#: search prefix. Every later round instead asks the HiGHS-design search for its
+#: first improving point (``max_improving_sols=1``) within the phase's deadline.
+#: Measured on the ``fo9`` initial master: the first point needs 4,661 nodes (5.2 s),
+#: and the doubling rounds (1k, 2k, 4k, then 8k cut by the deadline after ~11.9 s)
+#: never reached it.
 _MASTER_PRIMAL_ROUND_NODES = 1000
+#: #2487: node cap of a first-point round: the plain driver's own default, so only
+#: the phase deadline and the first point end it.
+_MASTER_PRIMAL_FIRST_POINT_NODES = 1_000_000
 #: #2432: rounds before the phase gives up, whatever time is left.
 _MASTER_PRIMAL_MAX_ROUNDS = 12
 #: #2432: master nodes the single tree runs with no incumbent before the phase
@@ -6562,8 +6573,10 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
 
     **What.** The route's check-in stops the tree once it has processed the trigger's
     node count with no incumbent. :func:`_run_master_point_primal` then solves a
-    private copy of the master as a plain MILP under a node budget, hands its point
-    to the route's own lazy separator (fixed NLP, verified ``accept_incumbent``, and
+    private copy of the master as a plain MILP under a node budget (after a round that
+    spends it with no point, asking for the first improving point instead, #2487),
+    hands its point to the route's own lazy separator (fixed NLP, verified
+    ``accept_incumbent``, and
     only the rows the single tree would add for that point), adds the returned rows
     plus a no-good over the binary columns to the private copy, and repeats. A fresh
     tree then searches the rest of the budget, seeded with the incumbent as
@@ -6795,12 +6808,17 @@ def _run_master_point_primal(
         "found": False,
         "wall_s": 0.0,
     }
-    nodes = _MASTER_PRIMAL_ROUND_NODES
+    # #2487: once a node-budgeted round comes back empty, every later round is a
+    # first-point round (see ``_MASTER_PRIMAL_ROUND_NODES``).
+    first_point = False
+    stats["first_point_rounds"] = 0
     for _ in range(_MASTER_PRIMAL_MAX_ROUNDS):
         left = deadline - time.perf_counter()
         if left <= 0.0 or has_incumbent():
             break
         stats["rounds"] = int(cast(int, stats["rounds"])) + 1
+        if first_point:
+            stats["first_point_rounds"] = int(cast(int, stats["first_point_rounds"])) + 1
         a_ub = sp.vstack(a_rows).tocsr() if a_rows else None
         b_ub = np.concatenate(b_parts) if b_parts else None
         res = _plain_milp(
@@ -6812,7 +6830,10 @@ def _run_master_point_primal(
             bounds=master.bounds,
             integrality=master.integrality,
             time_limit=left,
-            max_nodes=nodes,
+            max_nodes=(
+                _MASTER_PRIMAL_FIRST_POINT_NODES if first_point else _MASTER_PRIMAL_ROUND_NODES
+            ),
+            max_improving_sols=1 if first_point else 0,
         )
         if res.x is None:
             if res.status == SolveStatus.INFEASIBLE:
@@ -6830,7 +6851,11 @@ def _run_master_point_primal(
                 )
                 break
             stats["milp_without_point"] = int(cast(int, stats["milp_without_point"])) + 1
-            nodes *= 2
+            if first_point:
+                # A first-point round stops only at a point or at the deadline: it
+                # came back empty because the phase's time is spent.
+                break
+            first_point = True
             continue
         x = np.asarray(res.x, dtype=np.float64).ravel()
         stats["separator_calls"] = int(cast(int, stats["separator_calls"])) + 1

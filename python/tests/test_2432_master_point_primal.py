@@ -149,11 +149,13 @@ class _NoPointMILP:
     def __init__(self, status):
         self.status = status
         self.node_caps: list[int] = []
+        self.sol_caps: list[int] = []
 
     def __call__(self, **kwargs):
         from types import SimpleNamespace
 
         self.node_caps.append(int(kwargs["max_nodes"]))
+        self.sol_caps.append(int(kwargs.get("max_improving_sols", 0)))
         return SimpleNamespace(x=None, status=self.status)
 
 
@@ -175,7 +177,13 @@ def test_failed_milp_round_stops_the_phase_and_is_counted_apart(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_budget_stopped_round_doubles_the_node_budget(monkeypatch):
+def test_budget_stopped_round_is_followed_by_a_first_point_round(monkeypatch):
+    # #2487: a round that spends its node budget with no point leaves the private
+    # master unchanged, so the #2432 schedule (rerun under a doubled budget) repeated
+    # the whole search prefix: on ``fo9`` 1k, 2k and 4k nodes came back empty and the
+    # 8k round hit the deadline, while the first point needed 4,661 nodes. The next
+    # round asks for the first improving point instead, and an empty first-point
+    # round ends the phase: it stops only at a point or at the deadline.
     import discopt.solvers.oa as oa
     from discopt.solvers import milp_simplex
 
@@ -188,9 +196,47 @@ def test_budget_stopped_round_doubles_the_node_budget(monkeypatch):
         has_incumbent=lambda: False,
         deadline=1e18,
     )
-    base = oa._MASTER_PRIMAL_ROUND_NODES
-    assert fake.node_caps == [base, 2 * base, 4 * base]
-    assert stats["milp_without_point"] == 3 and stats["milp_failed"] == 0
+    assert fake.node_caps == [oa._MASTER_PRIMAL_ROUND_NODES, oa._MASTER_PRIMAL_FIRST_POINT_NODES]
+    assert fake.sol_caps == [0, 1]
+    assert stats["rounds"] == 2 and stats["first_point_rounds"] == 1
+    assert stats["milp_without_point"] == 2 and stats["milp_failed"] == 0
+
+
+class _PointAfterEmptyRound:
+    """``solve_milp`` whose first round comes back empty and whose later rounds solve
+    the master for real (so the private no-goods move them)."""
+
+    def __init__(self, real):
+        self.real = real
+        self.calls: list[tuple[int, int]] = []
+
+    def __call__(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.calls.append((int(kwargs["max_nodes"]), int(kwargs.get("max_improving_sols", 0))))
+        if len(self.calls) == 1:
+            return SimpleNamespace(x=None, status=SolveStatus.ITERATION_LIMIT)
+        return self.real(**kwargs)
+
+
+@pytest.mark.smoke
+def test_first_point_rounds_continue_after_a_rejected_point(monkeypatch):
+    # Once a node budget has come back empty, every later round of the phase is a
+    # first-point round: here the first point (1, 1) is rejected, its no-good moves
+    # the next first-point round, and that one is accepted.
+    import discopt.solvers.oa as oa
+    from discopt.solvers import milp_simplex
+
+    fake = _PointAfterEmptyRound(milp_simplex.solve_milp)
+    monkeypatch.setattr(milp_simplex, "solve_milp", fake)
+    sep = _Separator(rejected=[(1, 1)])
+    stats = _run_master_point_primal(
+        _master([-1.0, -1.0]), sep, has_incumbent=lambda: sep.incumbent is not None, deadline=1e18
+    )
+    first = (oa._MASTER_PRIMAL_FIRST_POINT_NODES, 1)
+    assert fake.calls == [(oa._MASTER_PRIMAL_ROUND_NODES, 0), first, first]
+    assert stats["first_point_rounds"] == 2 and stats["separator_calls"] == 2
+    assert stats["found"] is True and sep.incumbent in {(0, 1), (1, 0)}
 
 
 def _convex_layout_like(n: int = 6) -> Model:
