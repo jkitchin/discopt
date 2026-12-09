@@ -10,7 +10,6 @@ from __future__ import annotations
 import itertools
 
 import numpy as np
-
 from discopt._relax.convexity.interval import Interval
 
 SPECIAL = [

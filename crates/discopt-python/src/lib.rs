@@ -14,6 +14,7 @@ mod convex_bindings;
 mod decomp_bindings;
 mod expr_bindings;
 mod heuristics_bindings;
+mod kkt_work_bindings;
 mod lp_bindings;
 mod lp_file_bindings;
 mod milp_handle;
@@ -34,6 +35,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<sat_bindings::PySatSolver>()?;
     m.add_class::<relax_bindings::PyRowBuffer>()?;
@@ -51,6 +53,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lp_bindings::crossover_to_vertex_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::recover_basis_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::gomory_cuts_py, m)?)?;
+    m.add_function(wrap_pyfunction!(lp_bindings::cmir_rows_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::profile_counters_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::profile_reset_py, m)?)?;
     m.add_function(wrap_pyfunction!(lp_bindings::milp_last_solve_stats_py, m)?)?;
@@ -60,6 +63,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(
         heuristics_bindings::trivial_points_rows_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        heuristics_bindings::fix_and_propagate_rows_py,
         m
     )?)?;
     m.add_function(wrap_pyfunction!(

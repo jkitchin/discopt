@@ -421,8 +421,115 @@ impl<'a> Graph<'a> {
                 pi[p] = q;
             }
         }
-        self.verify(&pi).then_some(pi)
+        if self.verify(&pi) {
+            return Some(pi);
+        }
+        if deep_find_enabled() {
+            return self.find_deep(base, v, w);
+        }
+        None
     }
+
+    /// #2225: the pairing above after more individualisation. When one
+    /// individualise-refine step leaves cells that the "common members stay, the rest
+    /// ascend" pairing does not turn into an automorphism, keep individualising in
+    /// lockstep, the first non-singleton cell (by colour) at a time, its smallest
+    /// member in the first copy and, in the second, the same column when the matching
+    /// cell holds it (so common columns stay fixed) or else its smallest member, until
+    /// the pairing verifies or every cell is a singleton. Only a candidate: `verify`
+    /// still decides, so a wrong choice loses a generator, never adds a false one.
+    fn find_deep(
+        &self,
+        base: &(Vec<u64>, Vec<u64>, usize),
+        v: usize,
+        w: usize,
+    ) -> Option<Vec<usize>> {
+        let n = self.f.n;
+        let mut a = base.0.clone();
+        a[v] = h(("individualised", a[v]));
+        let mut b = base.0.clone();
+        b[w] = h(("individualised", b[w]));
+        let (mut ra, mut rb) = (base.1.clone(), base.1.clone());
+        for depth in 0..n {
+            let r1 = self.refine(a, ra);
+            let r2 = self.refine(b, rb);
+            let mut g1: HashMap<u64, Vec<usize>> = HashMap::new();
+            let mut g2: HashMap<u64, Vec<usize>> = HashMap::new();
+            for j in 0..n {
+                g1.entry(r1.0[j]).or_default().push(j);
+                g2.entry(r2.0[j]).or_default().push(j);
+            }
+            if g1.len() != g2.len() {
+                return None;
+            }
+            let mut pi = vec![usize::MAX; n];
+            let mut open: Option<(u64, usize, usize)> = None;
+            for (k, x) in &g1 {
+                let y = g2.get(k)?;
+                if x.len() != y.len() {
+                    return None;
+                }
+                let iny: std::collections::HashSet<usize> = y.iter().copied().collect();
+                let inx: std::collections::HashSet<usize> = x.iter().copied().collect();
+                let xs: Vec<usize> = x.iter().copied().filter(|j| !iny.contains(j)).collect();
+                let ys: Vec<usize> = y.iter().copied().filter(|j| !inx.contains(j)).collect();
+                for &j in x.iter().filter(|j| iny.contains(j)) {
+                    pi[j] = j;
+                }
+                for (&p, &q) in xs.iter().zip(&ys) {
+                    pi[p] = q;
+                }
+                if x.len() > 1 && open.is_none_or(|(c, _, _)| *k < c) {
+                    let p = *x.iter().min().unwrap();
+                    let q = if iny.contains(&p) {
+                        p
+                    } else {
+                        *y.iter().min().unwrap()
+                    };
+                    open = Some((*k, p, q));
+                }
+            }
+            crate::profile::incr(crate::profile::Ctr::MilpSymDeepSteps);
+            if depth > 0 && self.verify(&pi) {
+                crate::profile::incr(crate::profile::Ctr::MilpSymDeepFound);
+                return Some(pi);
+            }
+            let (_, p, q) = open?;
+            a = r1.0;
+            b = r2.0;
+            a[p] = h(("individualised", depth, a[p]));
+            b[q] = h(("individualised", depth, b[q]));
+            ra = r1.1;
+            rb = r2.1;
+        }
+        None
+    }
+}
+
+/// `DISCOPT_SYM_DEEP_FIND` (#2225; read once, garbage refused; **default ON** since
+/// 2026-12-08, `=0` opts out): look for a generator past the first individualise-refine
+/// step ([`Graph::find_deep`]).
+///
+/// Only the candidate changes: `verify` accepts a permutation only if it is an
+/// automorphism of the model, with or without this. Measured on MIPcc27 IIS probes: a
+/// vertex-cover probe 0 -> 1 generators of 9 tried and 134 -> 98 nodes; a `hole10`
+/// probe 8 -> 16 of 16 (HiGHS finds 16); the vertex-cover instance's IIS completes in
+/// the 120 s entry panel with it (2 of 2 runs, 88.7 and 95.0 s) and not without
+/// (0 of 2). Section 5 panels, `=0` vs `=1`: MIPLIB-38 on the Rust engine at 30 s
+/// interleaved, 33/33 certified in both, nodes (52,379) and optima identical on all 33
+/// (it fired on `b-ball`, 7 -> 17 generators); in-repo corpus (74 `.nl`, 20 s), 0
+/// problems, certified 60 = 60, 134 incumbent checks.
+fn deep_find_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_SYM_DEEP_FIND") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_SYM_DEEP_FIND={other:?}: expected 0 or 1"),
+        },
+    })
 }
 
 fn distinct(v: &[u64]) -> usize {

@@ -122,6 +122,7 @@ pub fn options() -> MilpOptions {
         root_cut_time_s: None,
         root_cut_noinc_time_s: None,
         relaxable_rows: None,
+        presolve_infeasible_claim: false,
         batched_search: false,
         root_cut_prune: true,
         simplex: SimplexOptions::default(),

@@ -477,16 +477,54 @@ pub struct SpatialTreeConfig {
     /// the first one, so it can turn "undecided" into a certificate, never one
     /// certificate into another. Off (the default) is the tree before it, bit for bit.
     pub node_lp_slack_retry: bool,
+    /// #2472 (`DISCOPT_KERNEL_HELD_WIDTH_SHARE`): share a HELD univariate term's
+    /// branching gap among its argument's columns in proportion to how much each
+    /// widens the argument (`|coeff| * width`), not equally. Equal shares tie, and
+    /// [`spatial_score_pick`] gives held operands priority over every other
+    /// violation and the tie to the lowest column, whatever its width: on MINLPLib
+    /// `mathopt4` (`sin(2 x1 + 3 x2)` held) the tree split `x1` to width 1e-4 while
+    /// `x2` kept its root width 13.45, so the `x2^2` secant gap (415) was never
+    /// reduced and the bound sat at -454.76 against a nonnegative objective for
+    /// 584k nodes. Branching order only: every child pair still covers its parent
+    /// box. Off (the default) is the tree before it, bit for bit.
+    pub held_width_share: bool,
+    /// #2472 (`DISCOPT_KERNEL_BLF_WIDTH_SHARE`): share an affine-form product or
+    /// square's (`BlfTerm`) branching gap among its forms' columns in proportion to
+    /// how much each widens the product ([`blf_operand_reach`]), not equally. The
+    /// McCormick and secant gaps of `A * B` scale with the widths of `A` and `B`, and
+    /// splitting a column that adds almost nothing to them barely moves the bound;
+    /// equal shares ignore that. On MINLPLib `kall_congruentcircles_c51/c61/c72`
+    /// (non-overlap rows `(x_i - x_j)^2 + (y_i - y_j)^2 >= 1`) the tree split
+    /// coordinates already 1e-3 wide while their partners stayed 1 to 3 wide, and
+    /// the bound sat at 0.118 / 0 / 0 for 310k / 161k / 15k nodes in 60 s. Branching
+    /// order only: every child pair still covers its parent box. Off (the default)
+    /// is the tree before it, bit for bit.
+    pub blf_width_share: bool,
+    /// #2472 (`DISCOPT_KERNEL_FORM_ROW_RANGE`): clip an affine-form product or
+    /// square's operand interval to the range a fixed row places on that same
+    /// linear form ([`crate::bnb::spatial_kernel::attach_form_row_ranges`]). The
+    /// interval was taken from the column box alone, so an ordering row
+    /// `x_i - x_j <= 0` never made the operand of `(x_i - x_j)^2` sign-definite:
+    /// the inverse square step and the secant then missed the linear consequence
+    /// of `(x_i - x_j)^2 >= 1` (`x_j - x_i >= 1`). Bound-changing (tighter
+    /// propagation and envelopes), sound because every feasible point satisfies the
+    /// row. Off (the default) is the tree before it, bit for bit.
+    pub form_row_range: bool,
     /// #2142: learn a dual-proof row from the Farkas ray of every certified-empty
     /// node LP (global rows only, [`crate::bnb::dual_proof`]) and propagate the
     /// tree-global pool of them at every node after the fixed rows. Never added to
     /// the LP. Off (the default) is the tree before it, bit for bit.
     pub dual_proof_propagation: bool,
+    /// #2441 item 7: call the caller's [`LnsHook`] at every node whose count is a
+    /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
+    /// which is the tree before it, bit for bit.
+    pub lns_hook_every: usize,
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
+            lns_hook_every: 0,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -517,6 +555,9 @@ impl Default for SpatialTreeConfig {
             spatial_midpull: 0.0,
             undecided_unpropagated_retry: false,
             node_lp_slack_retry: false,
+            held_width_share: false,
+            blf_width_share: false,
+            form_row_range: false,
             dual_proof_propagation: false,
         }
     }
@@ -638,6 +679,10 @@ pub struct SpatialTreeResult {
     pub n_primal_hook_calls: usize,
     /// #1522: primal-hook calls that replaced the incumbent (see above).
     pub n_primal_hook_improvements: usize,
+    /// #2441 item 7: [`LnsHook`] calls.
+    pub n_lns_hook_calls: usize,
+    /// #2441 item 7: [`LnsHook`] calls that replaced the incumbent.
+    pub n_lns_hook_improvements: usize,
     /// #1656: how many McCormick-tight LP points the caller's
     /// [`IncumbentValueFn`] priced, and how many of those it priced ABOVE `cᵀx`
     /// (the point's lifted objective was optimistic). Both 0 with no function.
@@ -774,6 +819,31 @@ fn hook_integral_points_enabled() -> bool {
 /// but a value that no feasible point attains would prune regions that hold the
 /// optimum, which is why the contract demands a verified point.
 pub type PrimalHook<'a> = dyn FnMut(&[f64], Option<f64>) -> Option<(f64, Vec<f64>)> + 'a;
+
+/// What the tree hands an [`LnsHook`] (#2441 item 7).
+pub struct LnsHookCall<'a> {
+    /// Nodes processed so far (SCIP's `SCIPgetNNodes`).
+    pub node_count: usize,
+    /// The node's LP point (all `n_cols` columns).
+    pub x: &'a [f64],
+    /// The incumbent value (internal units); `None` only at node 1.
+    pub incumbent: Option<f64>,
+    /// The incumbent point, or empty when it is the caller's seed (the caller
+    /// holds that point).
+    pub incumbent_x: &'a [f64],
+    /// The tree's global lower bound at this node: the min of the closed regions'
+    /// bounds, the frontier's and this node's parent bound (internal units). The
+    /// caller uses it for its objective cutoff only.
+    pub global_bound: f64,
+}
+
+/// The caller's large-neighbourhood search (#2441 item 7: DINS, GINS, crossover,
+/// ALNS), called at node 1 and every `lns_hook_every` nodes once an incumbent
+/// exists. Same
+/// contract as [`PrimalHook`]: a returned value must be the internal-units
+/// objective of a point the caller has VERIFIED feasible; it is adopted only on
+/// strict improvement and only prunes.
+pub type LnsHook<'a> = dyn FnMut(&LnsHookCall<'_>) -> Option<(f64, Vec<f64>)> + 'a;
 
 /// The caller's objective at a McCormick-tight LP point, for
 /// [`solve_spatial_tree_with_hooks`] (#1656).
@@ -1004,10 +1074,27 @@ pub fn solve_spatial_tree_observed(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_lns(spec, config, opts, hook, value_fn, observer, None)
+}
+
+/// [`solve_spatial_tree_observed`] with an optional [`LnsHook`] (#2441 item 7),
+/// called every `config.lns_hook_every` nodes. `None` (or `lns_hook_every == 0`)
+/// is exactly [`solve_spatial_tree_observed`].
+pub fn solve_spatial_tree_lns(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
+    mut lns_hook: Option<&mut LnsHook<'_>>,
 ) -> SpatialTreeResult {
+    let mut n_lns_hook_calls = 0usize;
+    let mut n_lns_hook_improvements = 0usize;
     // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut n_primal_hook_calls = 0usize;
@@ -1195,6 +1282,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -1251,6 +1340,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -1773,6 +1864,8 @@ pub fn solve_spatial_tree_observed(
                                     root_status,
                                     n_primal_hook_calls,
                                     n_primal_hook_improvements,
+                                    n_lns_hook_calls,
+                                    n_lns_hook_improvements,
                                     n_incumbent_value_calls,
                                     n_incumbent_value_raised,
                                     n_pseudocost_picks,
@@ -1932,6 +2025,32 @@ pub fn solve_spatial_tree_observed(
                 }
             }
         }
+        // #2441 item 7: the caller's LNS heuristics, on SCIP's node-count schedule
+        // (every `lns_hook_every` nodes once an incumbent exists), plus node 1 so
+        // the caller sees the root LP point.
+        if config.lns_hook_every > 0
+            && (node_count == 1 || (node_count % config.lns_hook_every == 0 && incumbent.is_some()))
+        {
+            if let Some(h) = lns_hook.as_mut() {
+                n_lns_hook_calls += 1;
+                let call = LnsHookCall {
+                    node_count,
+                    x,
+                    incumbent,
+                    incumbent_x: &incumbent_x,
+                    global_bound: global_lb_closed
+                        .min(heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min))
+                        .min(parent_bound),
+                };
+                if let Some((v, xp)) = h(&call) {
+                    if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
+                        incumbent = Some(v);
+                        incumbent_x = xp;
+                        n_lns_hook_improvements += 1;
+                    }
+                }
+            }
+        }
         // CLOSE the region ONLY when its rigorous bound certifies that no point in
         // it beats the incumbent by more than the gap. A feasible point does NOT
         // prove the region optimal — with a loose bound the region may hold BETTER
@@ -2076,6 +2195,8 @@ pub fn solve_spatial_tree_observed(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_lns_hook_calls,
+                n_lns_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
                 n_pseudocost_picks,
@@ -2129,6 +2250,8 @@ pub fn solve_spatial_tree_observed(
             root_status,
             n_primal_hook_calls,
             n_primal_hook_improvements,
+            n_lns_hook_calls,
+            n_lns_hook_improvements,
             n_incumbent_value_calls,
             n_incumbent_value_raised,
             n_pseudocost_picks,
@@ -2411,6 +2534,47 @@ fn branch_through_uni(
 /// Under `config.scale_free_branching` each gap is divided by its aux column's
 /// root width, as the legacy rule does, so the pick does not depend on units (the
 /// pseudocost estimate, a gain, already does not).
+/// #2472: how much column `c` widens a held term's argument over the box:
+/// `|coeff| * width`, summed over the argument's entries for `c`.
+fn held_operand_reach(t: &UniTerm, c: usize, lo: &[f64], hi: &[f64]) -> f64 {
+    let a: f64 = t
+        .cols
+        .iter()
+        .zip(&t.coeffs)
+        .filter(|(&k, _)| k == c)
+        .map(|(_, v)| v.abs())
+        .sum();
+    a * (hi[c] - lo[c])
+}
+
+/// #2472: how much column `c` widens an affine-form product `w = A * B` over the
+/// box: `(|a_c| * width(B) + |b_c| * width(A)) * width(c)`, the first-order change
+/// in the McCormick gap `width(A) * width(B)` (and, for a square, the secant gap
+/// `width(A)^2 / 4`) per unit of `c`'s width, times that width. `width(F)` is
+/// `sum |coeff| * width` over the form's columns.
+fn blf_operand_reach(
+    t: &crate::bnb::spatial_kernel::BlfTerm,
+    c: usize,
+    lo: &[f64],
+    hi: &[f64],
+) -> f64 {
+    let width = |cols: &[usize], coeffs: &[f64]| -> f64 {
+        cols.iter()
+            .zip(coeffs)
+            .map(|(&k, a)| a.abs() * (hi[k] - lo[k]))
+            .sum()
+    };
+    let coeff = |cols: &[usize], coeffs: &[f64]| -> f64 {
+        cols.iter()
+            .zip(coeffs)
+            .filter(|(&k, _)| k == c)
+            .map(|(_, a)| a.abs())
+            .sum()
+    };
+    let (wa, wb) = (width(&t.a_cols, &t.a_coeffs), width(&t.b_cols, &t.b_coeffs));
+    (coeff(&t.a_cols, &t.a_coeffs) * wb + coeff(&t.b_cols, &t.b_coeffs) * wa) * (hi[c] - lo[c])
+}
+
 fn spatial_score_pick(
     spec: &SpatialKernelSpec,
     x: &[f64],
@@ -2420,6 +2584,9 @@ fn spatial_score_pick(
     (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
 ) -> Option<usize> {
     let mut viol = vec![0.0f64; spec.n_cols];
+    // #2472: blf gaps shared by operand reach (`blf_width_share`), merged into
+    // `viol` once `add`, which holds it, is done.
+    let mut blf_viol = vec![0.0f64; spec.n_cols];
     let mut add = |cols: &mut dyn Iterator<Item = usize>, gap: f64, aux: usize| {
         let gap = if config.scale_free_branching {
             gap / root_w[aux]
@@ -2455,6 +2622,29 @@ fn spatial_score_pick(
             let mut cols: Vec<usize> = t.a_cols.iter().chain(t.b_cols.iter()).copied().collect();
             cols.sort_unstable();
             cols.dedup();
+            if config.blf_width_share {
+                let split: Vec<usize> = cols
+                    .iter()
+                    .copied()
+                    .filter(|&c| hi[c] - lo[c] > config.min_box_width)
+                    .collect();
+                let reach: Vec<f64> = split
+                    .iter()
+                    .map(|&c| blf_operand_reach(t, c, lo, hi))
+                    .collect();
+                let total: f64 = reach.iter().sum();
+                if total.is_finite() && total > 0.0 {
+                    let g = if config.scale_free_branching {
+                        gap / root_w[t.w]
+                    } else {
+                        gap
+                    };
+                    for (&c, r) in split.iter().zip(reach) {
+                        blf_viol[c] += g * r / total;
+                    }
+                    continue;
+                }
+            }
             add(&mut cols.into_iter(), gap, t.w);
         }
     }
@@ -2478,6 +2668,21 @@ fn spatial_score_pick(
                     .copied()
                     .filter(|&c| hi[c] - lo[c] > config.min_box_width)
                     .collect();
+                if config.held_width_share {
+                    // #2472: each column's share of the argument's width.
+                    let reach: Vec<f64> = split
+                        .iter()
+                        .map(|&c| held_operand_reach(t, c, lo, hi))
+                        .collect();
+                    let total: f64 = reach.iter().sum();
+                    if total.is_finite() && total > 0.0 {
+                        for (&c, r) in split.iter().zip(reach) {
+                            held_viol[c] += g * r / total;
+                        }
+                        add(&mut cols.into_iter(), gap, t.w);
+                        continue;
+                    }
+                }
                 let share = g / split.len().max(1) as f64;
                 for c in split {
                     held_viol[c] += share;
@@ -2485,6 +2690,9 @@ fn spatial_score_pick(
             }
             add(&mut cols.into_iter(), gap, t.w);
         }
+    }
+    for (v, b) in viol.iter_mut().zip(&blf_viol) {
+        *v += b;
     }
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
     if cands.is_empty() {
@@ -4428,6 +4636,96 @@ mod gap_criterion_tests {
         );
     }
 
+    /// #2441 item 7: the LNS hook runs only on its node schedule and only with an
+    /// incumbent; a better verified point is adopted, a hook returning nothing (or
+    /// `lns_hook_every == 0`) leaves the search node-for-node unchanged.
+    #[test]
+    fn lns_hook_runs_on_schedule_and_is_adopted_only_on_improvement() {
+        let spec = xy_max_spec();
+        let cfg = SpatialTreeConfig {
+            max_nodes: 5000,
+            gap_tol: 1e-5,
+            initial_incumbent: Some(-1.0),
+            ..SpatialTreeConfig::default()
+        };
+        let base = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+        assert!(base.node_count > 4, "the control must branch: {base:?}");
+
+        // Off: the hook is never called and the tree is the control's.
+        let mut never = |_c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> { panic!("called") };
+        let off = solve_spatial_tree_lns(
+            &spec,
+            &cfg,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut never),
+        );
+        assert_eq!(off.node_count, base.node_count);
+        assert_eq!(off.n_lns_hook_calls, 0);
+
+        // On, finding nothing: called at multiples of 2 only, search unchanged.
+        let every = SpatialTreeConfig {
+            lns_hook_every: 2,
+            ..cfg
+        };
+        let mut seen: Vec<usize> = Vec::new();
+        let mut bounds_ok = true;
+        let mut nothing = |c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
+            seen.push(c.node_count);
+            bounds_ok &= c.global_bound <= -2.25 + 1e-6
+                && c.incumbent
+                    .map(|v| v >= -2.25 - 1e-9)
+                    .unwrap_or(c.node_count == 1);
+            None
+        };
+        let quiet = solve_spatial_tree_lns(
+            &spec,
+            &every,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut nothing),
+        );
+        assert_eq!(quiet.node_count, base.node_count);
+        assert!(quiet.bound == base.bound && quiet.incumbent == base.incumbent);
+        assert_eq!(seen.first(), Some(&1), "node 1 is always offered: {seen:?}");
+        assert!(
+            seen.len() > 1 && seen[1..].iter().all(|n| n % 2 == 0),
+            "{seen:?}"
+        );
+        assert_eq!(quiet.n_lns_hook_calls, seen.len());
+        assert!(
+            bounds_ok,
+            "a global bound above the optimum reached the hook"
+        );
+
+        // On, returning the optimum: adopted, counted, bound still valid.
+        let mut good = |_c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
+            Some((-2.25, vec![1.5, 1.5, 2.25]))
+        };
+        let res = solve_spatial_tree_lns(
+            &spec,
+            &every,
+            &SimplexOptions::default(),
+            None,
+            None,
+            None,
+            Some(&mut good),
+        );
+        assert_eq!(res.status, TreeStatus::Optimal);
+        assert!((res.incumbent.expect("incumbent") + 2.25).abs() < 1e-9);
+        assert_eq!(res.n_lns_hook_improvements, 1);
+        assert!(
+            res.bound <= -2.25 + 1e-6,
+            "bound {} above the optimum",
+            res.bound
+        );
+        assert!(res.node_count <= base.node_count);
+    }
+
     /// #1522: a hook handing back the optimum at the root is adopted, recorded as
     /// the incumbent point, never moves the bound above the optimum, and costs no
     /// nodes; a hook that finds nothing is consulted but leaves the search
@@ -4798,9 +5096,64 @@ mod gap_criterion_tests {
                 b_const: 0.0,
                 w: 4,
                 square: false,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
             }],
             obbt_candidates: vec![],
         }
+    }
+
+    /// #2472: a square of a two-column form, `w = (x0 - x1)^2`, at a box where `x0` is
+    /// 1e-3 wide and `x1` is 2 wide. Equal shares tie and the lowest column, the
+    /// narrow one, wins; splitting it cannot shrink the secant gap (`width^2 / 4`
+    /// of `x0 - x1`, almost all of it from `x1`). `blf_width_share` picks `x1`.
+    #[test]
+    fn blf_width_share_branches_the_wide_operand_2472() {
+        use crate::bnb::spatial_kernel::BlfTerm;
+        let spec = SpatialKernelSpec {
+            n_cols: 3,
+            n_orig: 2,
+            c: vec![0.0, 0.0, 1.0],
+            integrality: vec![false; 3],
+            global_lo: vec![0.0, 0.0, 0.0],
+            global_hi: vec![3.0, 3.0, 9.0],
+            fixed_rows: vec![],
+            terms: vec![],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![BlfTerm {
+                a_cols: vec![0, 1],
+                a_coeffs: vec![1.0, -1.0],
+                a_const: 0.0,
+                b_cols: vec![0, 1],
+                b_coeffs: vec![1.0, -1.0],
+                b_const: 0.0,
+                w: 2,
+                square: true,
+                form_ranges: [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+                clip_by_aux: false,
+            }],
+            obbt_candidates: vec![],
+        };
+        let lo = [1.0, 0.0, 0.0];
+        let hi = [1.001, 2.0, 9.0];
+        // LP point: x0 - x1 = 0, but the secant lets w sit at 1.
+        let x = [1.0, 1.0, 1.0];
+        let root_w = [3.0, 3.0, 9.0];
+        let sums = [vec![0.0; 3], vec![0.0; 3]];
+        let cnts = [vec![0usize; 3], vec![0usize; 3]];
+        let mut cfg = SpatialTreeConfig::default();
+        let off = spatial_score_pick(&spec, &x, (&lo, &hi), &root_w, &cfg, (&sums, &cnts));
+        assert_eq!(off, Some(0), "equal shares tie to the lowest column");
+        cfg.blf_width_share = true;
+        let on = spatial_score_pick(&spec, &x, (&lo, &hi), &root_w, &cfg, (&sums, &cnts));
+        assert_eq!(on, Some(1));
+        // Each column's reach: |coeff| * width(form) * width(c), twice for a square.
+        let t = &spec.blf_terms[0];
+        let r0 = blf_operand_reach(t, 0, &lo, &hi);
+        let r1 = blf_operand_reach(t, 1, &lo, &hi);
+        assert!((r0 - 2.0 * 2.001 * 0.001).abs() < 1e-12, "{r0}");
+        assert!((r1 - 2.0 * 2.001 * 2.0).abs() < 1e-12, "{r1}");
     }
 
     /// #1990: on a model with integer columns the hook runs only at LP points

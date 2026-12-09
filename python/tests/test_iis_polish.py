@@ -225,8 +225,11 @@ def test_relax_drops_a_general_integer_from_an_anytime_answer(monkeypatch):
     arr = _arrays([[1, 1], [1, 1]], [3, -INF], [INF, 2], 2, [0, 0], [10, 10], [True, False])
     out = _post(arr, _anytime([0, 1], [], [0]))
     assert out.integrality == [] and out.bounds == [] and sorted(out.constraints) == [0, 1]
-    assert out.n_relaxed == 1 and not out.complete
+    assert out.n_relaxed == 1
     assert _checked(arr, out) == 2
+    # A certificate for each of its two elements proves the relaxed set irreducible:
+    # since #2225 the anytime answer is then reported complete.
+    assert out.complete and out.completed_by_certificates
 
 
 def test_relax_trades_an_uncertifiable_binary_integrality_for_one_bound(monkeypatch):

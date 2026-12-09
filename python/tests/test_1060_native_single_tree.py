@@ -173,7 +173,10 @@ def test_accept_all_separator_is_bound_neutral():
 
 
 @pytest.mark.smoke
-def test_veto_of_the_optimum_returns_the_next_best_point():
+def test_veto_of_the_optimum_returns_the_next_best_point(monkeypatch):
+    # #2481: the driver's pre-root heuristics now run under a lazy separator and solve
+    # this small model before the mechanism under test is reached; pin them off.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     c, A_ub, b_ub, bounds, integrality = _knapsack()
 
     def veto_x0(x):
@@ -246,6 +249,9 @@ def test_a_terminate_callback_is_honoured_and_counted(monkeypatch):
     counted but not obeyed, and one that is obeyed but never counted, would each
     pass half of this.
     """
+    # #2481: the driver's pre-root heuristics now run under a lazy separator and solve
+    # this small model before the mechanism under test is reached; pin them off.
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     # Pinned to the single tree: #2223's restarts (``DISCOPT_MILP_LAZY_RESTARTS``,
     # default 3) make ``restarts`` count rebuilt trees; ``0`` is the single tree.
     monkeypatch.setenv("DISCOPT_MILP_LAZY_RESTARTS", "0")

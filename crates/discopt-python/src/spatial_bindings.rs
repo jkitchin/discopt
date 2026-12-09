@@ -35,8 +35,8 @@ use discopt_core::bnb::spatial_kernel::{
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
-    solve_spatial_tree_observed, IncumbentPrice, IncumbentValueFn, NodeObservation, NodeObserver,
-    PrimalHook, SpatialTreeConfig, TreeStatus,
+    solve_spatial_tree_lns, IncumbentPrice, IncumbentValueFn, LnsHook, LnsHookCall,
+    NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -71,8 +71,9 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+    lns_hook=None, lns_hook_every=0,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -150,6 +151,11 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
+    // #2472: `SpatialTreeConfig::held_width_share` / `blf_width_share` /
+    // `form_row_range`.
+    held_width_share: bool,
+    blf_width_share: bool,
+    form_row_range: bool,
     // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
     // `term_kind`; `None` reads the integer `term_p`.
     term_pexp: Option<PyReadonlyArray1<'py, f64>>,
@@ -165,8 +171,14 @@ pub fn solve_spatial_tree_py<'py>(
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // #2441 item 7: `lns_hook(node_count, x, incumbent, incumbent_x, global_bound)
+    // -> None | (value, point_list)`, called at node 1 (`incumbent` may be None) and
+    // every `lns_hook_every` nodes once an incumbent exists
+    // (`SpatialTreeConfig::lns_hook_every`; 0 = never).
+    lns_hook: Option<PyObject>,
+    lns_hook_every: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let spec = build_spec(
+    let mut spec = build_spec(
         n_cols,
         n_orig,
         &c,
@@ -205,6 +217,10 @@ pub fn solve_spatial_tree_py<'py>(
             branch_through: uni_branch_through,
         },
     )?;
+    // #2472: ranges fixed rows place on the affine-form operands (default OFF).
+    if form_row_range {
+        discopt_core::bnb::spatial_kernel::attach_form_row_ranges(&mut spec);
+    }
 
     // Budget semantics, deliberately explicit at the boundary rather than left to
     // the caller. Two spellings mean "no wall-clock cap" (`None` and `+inf`); a
@@ -311,6 +327,14 @@ pub fn solve_spatial_tree_py<'py>(
         max_open_nodes: max_open_nodes.unwrap_or(usize::MAX),
         dual_proof_propagation,
         node_lp_slack_retry,
+        lns_hook_every: if lns_hook.is_some() {
+            lns_hook_every
+        } else {
+            0
+        },
+        held_width_share,
+        blf_width_share,
+        form_row_range,
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.
@@ -354,6 +378,8 @@ pub fn solve_spatial_tree_py<'py>(
     // result -- so the node-LP sequence can be replayed through another engine.
     // It observes only; same GIL and first-error rule as the hooks above.
     let mut observer_err: Option<PyErr> = None;
+    // #2441 item 7: the LNS hook; same GIL and first-error rule as the primal hook.
+    let mut lns_err: Option<PyErr> = None;
     // Release the GIL for the (potentially long) solve.
     let res = py.allow_threads(|| {
         let mut call = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
@@ -492,8 +518,36 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        solve_spatial_tree_observed(&spec, &cfg, &opts, hook, value_fn, observer)
+        let mut lns_call = |c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
+            if lns_err.is_some() {
+                return None;
+            }
+            let cb = lns_hook.as_ref()?;
+            Python::with_gil(|py| {
+                let x = PyArray1::from_slice(py, c.x);
+                let xi = PyArray1::from_slice(py, c.incumbent_x);
+                match cb
+                    .call1(py, (c.node_count, x, c.incumbent, xi, c.global_bound))
+                    .and_then(|r| r.extract::<Option<(f64, Vec<f64>)>>(py))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        lns_err = Some(e);
+                        None
+                    }
+                }
+            })
+        };
+        let lns: Option<&mut LnsHook<'_>> = if lns_hook.is_some() {
+            Some(&mut lns_call)
+        } else {
+            None
+        };
+        solve_spatial_tree_lns(&spec, &cfg, &opts, hook, value_fn, observer, lns)
     });
+    if let Some(e) = lns_err {
+        return Err(e);
+    }
     if let Some(e) = hook_err {
         return Err(e);
     }
@@ -537,6 +591,9 @@ pub fn solve_spatial_tree_py<'py>(
     // #1522: whether the primal hook fired and how often it replaced the incumbent.
     out.set_item("n_primal_hook_calls", res.n_primal_hook_calls)?;
     out.set_item("n_primal_hook_improvements", res.n_primal_hook_improvements)?;
+    // #2441 item 7: LNS hook calls and the incumbents it supplied.
+    out.set_item("n_lns_hook_calls", res.n_lns_hook_calls)?;
+    out.set_item("n_lns_hook_improvements", res.n_lns_hook_improvements)?;
     out.set_item("n_incumbent_value_calls", res.n_incumbent_value_calls)?;
     out.set_item("n_incumbent_value_raised", res.n_incumbent_value_raised)?;
     out.set_item("n_pseudocost_picks", res.n_pseudocost_picks)?;
@@ -1217,6 +1274,8 @@ fn build_spec(
             b_const: b_const[t],
             w: blf_w[t] as usize,
             square: square.is_some_and(|sq| sq[t] != 0),
+            form_ranges: [discopt_core::bnb::mccormick_patch::NO_FORM_RANGE; 2],
+            clip_by_aux: false,
         });
     }
 

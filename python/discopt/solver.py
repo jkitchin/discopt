@@ -2652,6 +2652,283 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
     return hook
 
 
+#: Per-call wall cap for one in-tree LNS call on the native kernel (#2441 item 7):
+#: SCIP bounds its sub-MIPs by nodes only; the cap keeps one call's sub-tree from
+#: taking a large share of a short solve. Role 2 (``_role2_budget``): under
+#: ``deterministic`` only the node limits and the role-1 deadline bind.
+_NATIVE_LNS_CALL_MAX_S = 2.0
+
+
+def _native_kernel_lns_hook(
+    model, source, sign, off, n_orig, outer_deadline, spec, sub_kwargs, keys, seed_point
+):
+    """The kernel's in-tree LNS (#2441 item 7: DINS, GINS, ALNS).
+
+    Returns ``hook(node_count, x, incumbent, incumbent_x, global_bound)`` for
+    ``solve_spatial_tree_py(lns_hook=..., lns_hook_every=hook.every)``. The schedule
+    and the neighbourhoods are :class:`discopt._relax.lns.InTreeLns` (SCIP's
+    frequencies, waiting nodes, node budgets and failure back-off). Its sub-MINLP is
+    a nested kernel solve of the same ``spec`` with the neighbourhood's box on the
+    integer columns, a local-branching row when the neighbourhood has one, and the
+    objective cutoff as the sub-tree's initial incumbent (SCIP's cutoff bound); the
+    pricer and primal hook in ``sub_kwargs`` are the main tree's own. Every point is
+    verified on the lift and on ``source`` (:func:`_native_kernel_verify_point`)
+    before it is pooled or returned; the kernel adopts a returned value only on
+    strict improvement. ``seed_point`` is the verified seed the main tree starts from
+    (the kernel's ``incumbent_x`` is empty while the seed is the incumbent).
+    """
+    import math as _math
+
+    from discopt import _rust
+    from discopt._relax import lns as _lns
+
+    driver = _lns.InTreeLns(model, keys)
+    every = 0
+    for k in driver.keys:
+        f, o = _lns.TREE_FREQ[k]
+        every = math.gcd(every, f)
+        if o:
+            every = math.gcd(every, o)
+    st: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0, "t0": None}
+    st["t0"], st["lns_wall"] = time.perf_counter(), 0.0
+    int_idx = driver.cols.order
+    glo = np.asarray(spec["global_lo"], dtype=np.float64)
+    ghi = np.asarray(spec["global_hi"], dtype=np.float64)
+
+    def verify(x):
+        if x is None:
+            return None
+        xf = np.asarray(x, dtype=np.float64)[:n_orig]
+        ok, obj = _native_kernel_verify_point(model, xf, source=source)
+        if not ok or obj is None:
+            return None
+        v = sign * float(obj) - off
+        return v if _math.isfinite(v) else None
+
+    def pool_add(x, v, src, node):
+        xf = np.asarray(x, dtype=np.float64)[:n_orig].copy()
+        key = tuple(np.round(xf[int_idx]).astype(np.int64).tolist())
+        for p in st["pool"]:
+            if p.node == -1 and p.source == str(key):
+                return
+        st["pool"].append(_lns.PoolSolution(x=xf, obj=float(v), source=str(key), node=-1))
+        st["pool"].sort(key=lambda p: p.obj)
+
+    if seed_point is not None and np.asarray(seed_point).shape[0] >= n_orig:
+        v0 = verify(seed_point)
+        if v0 is not None:
+            pool_add(seed_point, v0, "seed", 0)
+
+    def sub_solve(_model, nb, *, cutoff, time_limit, max_nodes):
+        t0 = time.perf_counter()
+        lo, hi = glo.copy(), ghi.copy()
+        nlo = np.maximum(lo[int_idx], nb.lo[int_idx])
+        nhi = np.minimum(hi[int_idx], nb.hi[int_idx])
+        if np.any(nlo > nhi + 1e-9):
+            return _lns.SubSolve("infeasible", wall=time.perf_counter() - t0)
+        lo[int_idx], hi[int_idx] = nlo, np.maximum(nhi, nlo)
+        sp = dict(spec)
+        sp["global_lo"], sp["global_hi"] = lo, hi
+        if nb.hamming is not None:
+            idx, ref, rhs = nb.hamming
+            coef = np.where(np.asarray(ref) >= 0.5, -1.0, 1.0)
+            ptr = np.asarray(spec["fixed_row_ptr"], dtype=np.int64)
+            sp["fixed_row_ptr"] = np.append(ptr, ptr[-1] + len(idx))
+            sp["fixed_cols"] = np.concatenate(
+                [np.asarray(spec["fixed_cols"], dtype=np.int64), np.asarray(idx, np.int64)]
+            )
+            sp["fixed_coeffs"] = np.concatenate(
+                [np.asarray(spec["fixed_coeffs"], dtype=np.float64), coef]
+            )
+            sp["fixed_rhs"] = np.append(
+                np.asarray(spec["fixed_rhs"], dtype=np.float64),
+                float(rhs) - float(np.count_nonzero(np.asarray(ref) >= 0.5)),
+            )
+        kw = dict(sub_kwargs)
+        for drop in ("incumbent_time_extension_s", "bound_time_extension_s", "node_observer"):
+            kw.pop(drop, None)
+        tl = None if not _math.isfinite(time_limit) else float(time_limit)
+        if outer_deadline is not None:
+            left = max(0.0, float(outer_deadline) - time.perf_counter())
+            tl = left if tl is None else min(tl, left)
+        kw.update(max_nodes=int(max_nodes), time_limit_s=tl, initial_incumbent=float(cutoff))
+        main_hook = kw.get("primal_hook")
+        if main_hook is not None:
+            # One local NLP per sub-tree (from its first LP point): the main tree's
+            # hook fires at nodes 1, 2, 4, ... at up to 1 s each, which would make a
+            # 10-node sub-tree cost seconds. SCIP's sub-SCIPs run cheap heuristics only.
+            budget = [1]
+
+            def _sub_hook(xx, inc):
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                return main_hook(xx, inc)
+
+            kw["primal_hook"] = _timing.as_interpreted(_sub_hook)
+        res = _rust.solve_spatial_tree_py(**sp, **kw)
+        wall = time.perf_counter() - t0
+        if res is None:
+            return _lns.SubSolve("unknown", wall=wall)
+        nodes = int(res.get("node_count") or 0)
+        status = str(res.get("status") or "unknown")
+        inc = res.get("incumbent")
+        xs = np.asarray(res.get("incumbent_x") if res.get("incumbent_x") is not None else [])
+        if inc is None or xs.shape[0] < n_orig or not float(inc) < float(cutoff):
+            if status == "optimal":
+                status = "infeasible"  # nothing below the cutoff (SCIP's view)
+            return _lns.SubSolve(status, nodes=nodes, wall=wall)
+        return _lns.SubSolve(status, x=xs[:n_orig].copy(), obj=float(inc), nodes=nodes, wall=wall)
+
+    def hook(node_count, x, incumbent, incumbent_x, global_bound):
+        # No ``except``: the binding re-raises after the tree returns (CLAUDE.md §7).
+        xv = np.asarray(x, dtype=np.float64)
+        if node_count == 1 or st["root"] is None:
+            st["root"] = xv[:n_orig].copy()
+            st["t0"], st["lns_wall"] = time.perf_counter(), 0.0
+        if incumbent is None:
+            return None
+        if outer_deadline is not None and time.perf_counter() >= outer_deadline:
+            return None
+        if st["inc"] is None or float(incumbent) < st["inc"] - 1e-12:
+            st["inc"] = float(incumbent)
+            st["inc_node"] = int(node_count)
+            ix = np.asarray(incumbent_x, dtype=np.float64)
+            if ix.shape[0] >= n_orig:
+                v = verify(ix)
+                if v is not None:
+                    pool_add(ix, v, "tree", node_count)
+        if not st["pool"]:
+            return None
+        cap = _NATIVE_LNS_CALL_MAX_S
+        slice_s = _role2_budget(
+            cap if outer_deadline is None else min(cap, float(outer_deadline) - time.perf_counter())
+        )
+        if slice_s is not None and slice_s <= 0.0:
+            return None
+        n_log = len(driver.log)
+        gb = float(global_bound)
+        t_call = time.perf_counter()
+        # The tree's own seconds per node (LNS time excluded), for the node budgets;
+        # under ``deterministic`` (no slice) the budgets count sub-tree nodes only.
+        driver.node_wall = (
+            0.0
+            if slice_s is None
+            else max(0.0, t_call - st["t0"] - st["lns_wall"]) / max(int(node_count), 1)
+        )
+        cands = driver.run(
+            int(node_count),
+            xv[:n_orig],
+            st["root"],
+            st["pool"],
+            st["inc_node"],
+            gb if _math.isfinite(gb) else None,
+            time_limit_per_call=_math.inf if slice_s is None else float(slice_s),
+            verify=verify,
+            solve=sub_solve,
+        )
+        st["lns_wall"] += time.perf_counter() - t_call
+        _led = _heuristic_ledger.current()
+        if _led is not None:
+            for rec in driver.log[n_log:]:
+                if "wall" in rec:
+                    _led.record_call(rec["key"], float(rec["wall"]))
+        if not cands:
+            return None
+        best = cands[0]
+        if not best.obj < float(incumbent) - 1e-12:
+            return None
+        for c in cands:
+            pool_add(c.x, c.obj, c.key, node_count)
+        st["inc"] = float(best.obj)
+        st["inc_node"] = int(node_count)
+        if _led is not None:
+            _led.record_found(best.key, sign * (float(best.obj) + off))
+            _led.record_counts(best.key, improvements=1)
+        return float(best.obj), [float(v) for v in best.x]
+
+    hook.every = max(1, every)  # type: ignore[attr-defined]
+    hook.driver = driver  # type: ignore[attr-defined]
+    return hook
+
+
+#: Per-call wall cap for one in-tree LNS call on the Python tree (#2441 item 7); the
+#: same role-2 budget as :data:`_NATIVE_LNS_CALL_MAX_S`.
+_TREE_LNS_CALL_MAX_S = 2.0
+
+
+def _tree_lns_step(
+    driver, st, model, evaluator, nodes, x_node, x_inc, inc, lower_bound, deadline, inject
+):
+    """One checkpoint of the Python tree's in-tree LNS (#2441 item 7).
+
+    ``st`` keeps the root relaxation point, the verified pool (best first, the
+    tree's internal objective) and the node at which the incumbent last moved. The
+    sub-MINLP is :func:`discopt._relax.lns.solve_neighborhood` (a nested,
+    recursion-guarded ``solve_model``). Points go through ``inject`` (the tree's
+    incumbent gate) after :func:`~discopt.validation.feasibility.verify_point`.
+    """
+    from discopt._relax import lns as _lns
+    from discopt.validation.feasibility import verify_point
+
+    def verify(x):
+        if x is None:
+            return None
+        xf = np.asarray(x, dtype=np.float64)
+        if not verify_point(model, xf).ok:
+            return None
+        v = float(evaluator.evaluate_objective(xf))
+        return v if math.isfinite(v) else None
+
+    if st["root"] is None:
+        st["root"] = x_node.copy()
+        st["t0"], st["n0"], st["lns_wall"] = time.perf_counter(), nodes, 0.0
+    if st["inc"] is None or inc < st["inc"] - 1e-12:
+        st["inc"], st["inc_node"] = inc, nodes
+        v = verify(x_inc)
+        if v is not None:
+            st["pool"].append(_lns.PoolSolution(x=x_inc.copy(), obj=v, source="tree"))
+            st["pool"].sort(key=lambda p: p.obj)
+    if not st["pool"]:
+        return
+    slice_s = _role2_budget(min(_TREE_LNS_CALL_MAX_S, deadline - time.perf_counter() - 0.2))
+    if slice_s is not None and slice_s <= 0.0:
+        return
+    n_log = len(driver.log)
+    t_call = time.perf_counter()
+    # The tree's own seconds per node since the first checkpoint (LNS excluded);
+    # under ``deterministic`` (no slice) the budgets count sub-tree nodes only.
+    driver.node_wall = (
+        0.0
+        if slice_s is None
+        else max(0.0, t_call - st["t0"] - st["lns_wall"]) / max(nodes - st["n0"], 1)
+    )
+    cands = driver.run(
+        nodes,
+        x_node,
+        st["root"],
+        st["pool"],
+        st["inc_node"],
+        lower_bound if math.isfinite(lower_bound) else None,
+        # Under ``deterministic`` the role-1 remainder bounds the sub-solve.
+        time_limit_per_call=(
+            max(0.0, deadline - time.perf_counter()) if slice_s is None else float(slice_s)
+        ),
+        verify=verify,
+    )
+    st["lns_wall"] += time.perf_counter() - t_call
+    led = _heuristic_ledger.current()
+    if led is not None:
+        for rec in driver.log[n_log:]:
+            if "wall" in rec:
+                led.record_call(rec["key"], float(rec["wall"]))
+    for c in cands:
+        if inject(np.asarray(c.x).copy(), float(c.obj), source=c.key):
+            st["pool"].append(_lns.PoolSolution(x=np.asarray(c.x).copy(), obj=c.obj, source=c.key))
+            st["pool"].sort(key=lambda p: p.obj)
+            st["inc"], st["inc_node"] = float(c.obj), nodes
+
+
 def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance, abs_gap_tol):
     """``(x, model_objective)`` for ``x_flat`` repaired to float noise, or ``None`` (#2000).
 
@@ -3512,6 +3789,87 @@ def _native_kernel_seed_candidates(
             yield from _seed_emit(origin, "lp_feasibility_pump", _px)
         logger.info("LP feasibility pump (native seed, #2436): %s", dict(LP_PUMP_STATS))
 
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 4 (``heuristics={"nlp_diving": ...}``, ON by default since its §5
+        # panel): SCIP's NLP diving from the relaxation point, Rust FBBT between
+        # bound changes, one-level backtracking. Like the pump it is an extra source
+        # and does not count toward ``_seed_yielded``. The ``@attributed`` decorator
+        # on ``nlp_diving_candidates`` is the authoritative switch. After the LP pump,
+        # not before: ahead of it the dive's ~2 s came out of the pump's share of the
+        # window and ``supplychainr1_022020`` lost the pump's 3661847 (4277282 ON, 2/2
+        # runs alone). SCIP also runs it late (after the LP plunge).
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("nlp_diving"):
+            from discopt._relax.nlp_diving import nlp_diving_candidates
+
+            _nd_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _nd_nlp = _kernel_nlp_options(nlp_options, {}, _nd_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _nd = nlp_diving_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            else:
+                _nd = nlp_diving_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_nd_budget,
+                    deadline=deadline,
+                    nlp_options=_nd_nlp,
+                )
+            for _pt in _nd:
+                yield from _seed_emit(origin, "nlp_diving", _pt)
+
+    if xr is not None and ev is not None and time.perf_counter() < deadline:
+        # #2441 item 5 (``heuristics={"mpec": ...}``, ON by default since its §5 panel):
+        # SCIP's MPEC heuristic from the relaxation point (Scholtes-regularized NLPs
+        # with theta driven to 0, then a sub-NLP). Binary MINLPs only; it declines
+        # anything else at no cost. An extra source like the pump and the dive: not
+        # counted toward ``_seed_yielded``, and after the LP pump so it takes none of
+        # the pump's share of the window. The ``@attributed`` decorator on
+        # ``mpec_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("mpec"):
+            from discopt._relax.mpec_heuristic import mpec_candidates
+
+            _mp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
+            _mp_nlp = _kernel_nlp_options(nlp_options, {}, _mp_budget)
+            if source is not None:
+                _src_model, _src_n = source
+                _mp = mpec_candidates(
+                    _make_evaluator(_src_model),
+                    xr[:_src_n],
+                    model=_src_model,
+                    lift=(ev, xr),
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            else:
+                _mp = mpec_candidates(
+                    ev,
+                    xr[: ev.n_variables],
+                    model=model,
+                    backend=backend,
+                    time_budget=_mp_budget,
+                    deadline=deadline,
+                    nlp_options=_mp_nlp,
+                )
+            for _pt in _mp:
+                yield from _seed_emit(origin, "mpec", _pt)
+
     # #1871: the enumeration repairs only the continuous variables around each
     # bracketed integer assignment, and on ``nous1`` all four sub-NLPs end
     # infeasible. The Python tree's first incumbent there comes from its root
@@ -3539,6 +3897,54 @@ def _native_kernel_seed_candidates(
         if ils is not None and ils[0] is not None:
             KERNEL_SEED_ILS_STATS["found"] += 1
             yield from _seed_emit(origin, "integer_local_search", ils[0])
+
+    if not int_pos and time.perf_counter() < deadline:
+        # #2441 item 6 (``heuristics={"consensus_multistart": ...}``, default ON since
+        # its §5 panel): SCIP's ``heur_multistart.c``, its ``onlynlps`` class. 100
+        # random points moved by constraint consensus, clustered, at most 3 sub-NLPs.
+        # Ahead of the stratified multistart, not after it: in the entry experiment
+        # (70 pure-continuous instances, 12 s each) it never took more than 3.1 s
+        # (median 0.26 s), and on the three instances where it beat the stratified
+        # multistart (powerflow0014p, powerflow0039p, qp3) that one either ran the
+        # whole 12 s without a point or missed the optimum. The ``@attributed``
+        # decorator on ``consensus_multistart_candidates`` is the authoritative switch.
+        from discopt.solver_tuning import current as _current_tuning
+
+        if _current_tuning().heuristic_runs("consensus_multistart"):
+            from discopt._relax.consensus_multistart import consensus_multistart_candidates
+
+            _cm_budget = _role2_budget(max(1e-3, min(4.0, deadline - time.perf_counter())))
+            _cm_nlp = _kernel_nlp_options(nlp_options, {}, _cm_budget)
+            # No ``incumbent_obj`` here, on purpose: the seed's points so far are not a
+            # verified incumbent, so the 0.95 f* sampling filter stays off in the seed,
+            # as measured in its entry experiment and §5 panel. The Python tree's root
+            # call passes the tree incumbent.
+            if source is not None:
+                _src_model, _src_n = source
+                _cm = consensus_multistart_candidates(
+                    _make_evaluator(_src_model),
+                    model=_src_model,
+                    lb=lb[:_src_n],
+                    ub=ub[:_src_n],
+                    lift=(ev, xr if xr is not None else midpoint),
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            else:
+                _cm = consensus_multistart_candidates(
+                    ev if ev is not None else _make_evaluator(model),
+                    model=model,
+                    lb=lb[:n_orig],
+                    ub=ub[:n_orig],
+                    backend=backend,
+                    time_budget=_cm_budget,
+                    deadline=deadline,
+                    nlp_options=_cm_nlp,
+                )
+            for _pt in _cm:
+                yield from _seed_emit(origin, "consensus_multistart", _pt)
 
     if not int_pos and time.perf_counter() < deadline:
         try:
@@ -3643,6 +4049,44 @@ def _tree_trivial_points_injected(
     return accepted
 
 
+def _tree_early_seed_fallback(
+    tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, inject
+) -> bool:
+    """#2471: inject the early primal seed in the Python tree at the end of the root
+    when no root heuristic found a point (the #2436 rule, see
+    :func:`_tree_trivial_fallback`). The seed was found on the declared columns; it is
+    completed to this model's columns (:func:`discopt.warm_start.prepare_warm_start`,
+    as a warm start is) and passes the same gates: integrality,
+    ``_check_constraint_feasibility``, then ``inject`` (the tree's
+    ``_inject_incumbent``). Returns whether it was accepted."""
+    from discopt._early_primal import KEY, STATS, current_seed
+
+    seed = current_seed()
+    if seed is None or tree.incumbent() is not None:
+        return False
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return False
+    from discopt.warm_start import prepare_warm_start
+
+    pt = prepare_warm_start(model, seed.x, route="early primal", evaluator=evaluator)
+    if pt is None:
+        return False
+    for off, sz in zip(int_offsets, int_sizes):
+        seg = pt[off : off + sz]
+        if np.any(np.abs(seg - np.round(seg)) > 1e-5):
+            return False
+    obj = float(evaluator.evaluate_objective(pt))
+    if not (np.isfinite(obj) and obj < _SENTINEL_THRESHOLD):
+        return False
+    if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
+        return False
+    if not inject(pt, obj, source=KEY):
+        return False
+    STATS["tree_injected"] += 1
+    logger.info("early primal seed injected at the end of the root (#2471): obj=%.6g", obj)
+    return True
+
+
 def _native_kernel_trivial_seed(model, lb, ub, sign, off, n_orig, source=None):
     """#2436: the best verified trivial point (zero, lower bounds, upper bounds; see
     :func:`~discopt._relax.primal_heuristics.trivial_points`) as
@@ -3692,6 +4136,31 @@ def _kernel_trivial_best(model, lb, ub, sign, off, n_orig, source):
         )
         return best_internal, best_point
     return None
+
+
+def _native_kernel_early_seed(model, sign, off, n_orig, source=None) -> Optional[tuple]:
+    """#2471: the early primal seed as ``(internal_value, point)`` for the native
+    kernel, or ``None``. Applies only when the kernel's model has the declared
+    columns the seed was found on (same names, ``n_orig`` of them); the point is
+    re-verified on that model like every other seed candidate."""
+    from discopt._early_primal import STATS as _EP_STATS
+    from discopt._early_primal import current_seed
+
+    seed = current_seed()
+    if seed is None or seed.x.shape[0] != n_orig:
+        return None
+    if tuple(v.name for v in model._variables[: len(seed.names)]) != seed.names:
+        return None
+    point = seed.x.copy()
+    ok, model_obj = _native_kernel_verify_point(model, point, source=source)
+    if not ok or model_obj is None:
+        logger.info("native kernel: early primal seed did not verify on the kernel model")
+        return None
+    internal = sign * float(model_obj) - off
+    if not math.isfinite(internal):
+        return None
+    _EP_STATS["kernel_seeded"] += 1
+    return internal, point
 
 
 def _native_kernel_seed(
@@ -4482,6 +4951,15 @@ def _try_native_spatial_kernel(
             source=source,
         )
         _native_jax_s += time.perf_counter() - _t_phase
+    # #2471: the early primal seed (``Model.solve``'s pre-setup pass) takes the trivial
+    # point's slot when it is better: tried at the root probe, and the fallback when
+    # the seed search below finds nothing better. With it an integer model skips the
+    # capped unseeded trial (#2421), which on the #2469 set ended with no point.
+    _early_kseed = _native_kernel_early_seed(model, sign, off, n_orig, source=source)
+    if _early_kseed is not None and (
+        _trivial_seed[0] is None or _early_kseed[0] < _trivial_seed[0]
+    ):
+        _trivial_seed = _early_kseed
     # #2431: ONE slice for the #2421 kernel phases that end in a hand-off (the root
     # probe and, on an unseeded integer model, the capped trial), fixed here. The
     # trial used to take half of what was left after the seed, which had taken half
@@ -4818,12 +5296,22 @@ def _try_native_spatial_kernel(
     # opts out; see the helper).
     if _kernel_node_lp_slack_retry_enabled():
         solve_kwargs["node_lp_slack_retry"] = True
+    # #2472: held-term shares by operand width; operand ranges from fixed rows.
+    if _kernel_held_width_share_enabled():
+        solve_kwargs["held_width_share"] = True
+    if _kernel_blf_width_share_enabled():
+        solve_kwargs["blf_width_share"] = True
+    if _kernel_form_row_range_enabled():
+        solve_kwargs["form_row_range"] = True
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
     _max_open = _kernel_max_open_nodes(spec)
     if _max_open is not None:
         solve_kwargs["max_open_nodes"] = int(_max_open)
+    # #2472: a caller who named no ``max_nodes`` gets the clock, the gap and the
+    # frontier budget above, not the 100k default (see the helper).
+    solve_kwargs["max_nodes"] = _kernel_node_budget(max_nodes, _max_open)
     # #917: hand the kernel the caller's withheld #844 reserve so it can reclaim
     # the slice at its own deadline — but only while it already holds an incumbent,
     # the one state in which that fallback has nothing to contribute. The kernel is
@@ -4870,6 +5358,32 @@ def _try_native_spatial_kernel(
                 model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
             )
         )
+    # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
+    # node-count schedule through the kernel's LNS hook. Built before the presolve
+    # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
+    # original pricer and primal hook.
+    from discopt._relax import lns as _lns_mod
+
+    _lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
+    if (
+        _lns_keys
+        and not _lns_mod.in_sub_solve()
+        and any(bool(b) for b in np.asarray(spec["integrality"])[:n_orig])
+    ):
+        _lns_hook = _native_kernel_lns_hook(
+            model,
+            source,
+            sign,
+            off,
+            n_orig,
+            outer_deadline,
+            spec,
+            {k: v for k, v in solve_kwargs.items()},
+            _lns_keys,
+            seed_point,
+        )
+        solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns_hook)
+        solve_kwargs["lns_hook_every"] = int(_lns_hook.every)
     # #2168/#2430: the MAIN call may see a reduced, compacted spec (default OFF).
     # ``spec`` itself stays the original for the pricer's exact-lift check and every
     # probe call; the callbacks and the returned point are mapped back by
@@ -7005,6 +7519,27 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
             f"evaluator's box has {lb.size}."
         )
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
+
+
+def _project_into_evaluator_box(evaluator, x, obj):
+    """``(x, obj)`` with ``x`` clipped onto the evaluator's variable box (#2483).
+
+    Returns the inputs unchanged (the same objects) when ``x`` is already inside
+    the box; otherwise the clipped point and the evaluator's objective there. A
+    non-finite objective at the clipped point keeps the inputs, so the caller's
+    own checks decide on the point as it came.
+    """
+    lb, ub = evaluator.variable_bounds
+    lb = np.asarray(lb, dtype=np.float64).ravel()
+    ub = np.asarray(ub, dtype=np.float64).ravel()
+    xv = np.asarray(x, dtype=np.float64).ravel()
+    xp = np.minimum(np.maximum(xv, lb), ub)
+    if np.array_equal(xp, xv):
+        return x, obj
+    obj_p = float(evaluator.evaluate_objective(xp))
+    if not np.isfinite(obj_p):
+        return x, obj
+    return xp, obj_p
 
 
 def _simplest_in_box(lo: np.ndarray, hi: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -13181,6 +13716,12 @@ def _convex_route_single_tree_trend_enabled() -> bool:
     ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
     untouched: the measurement is on the single-tree route only.
 
+    *Retracted for the current tree (#2470):* ``squfl015-060``'s fallback
+    certificate no longer reproduces. At 30 s and at 60 s neither arm certifies with
+    the reserve on, and the fallback's bound is below the route's (152.5 against
+    311.0 at 30 s); given the whole budget, the route certified it at 28.8 s of 30.
+    On the in-house master the reserve is now skipped (``_convex_route_simplex_hold_enabled``).
+
     **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
     interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
     corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
@@ -13241,6 +13782,63 @@ def _convex_route_bound_stall_enabled() -> bool:
 #: bound in 6/6 runs and one handed 5.3 s produced its root bound, so 0.2 (6 s)
 #: clears it; portfol_classical050_1 bounds with 2.4 s.
 _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION = 0.2
+
+
+class _RouteSetupClock(threading.local):
+    seconds: float = 0.0
+
+
+_ROUTE_SETUP = _RouteSetupClock()
+
+
+def last_route_setup_seconds() -> float:
+    """Wall ``solve_model`` spent on this thread before handing the convex-MINLP
+    route its budget (#2470): the amount the route's budget is short of the
+    ``time_limit`` ``solve_model`` received. 0.0 on a thread whose last solve did
+    not reach the route."""
+    return _ROUTE_SETUP.seconds
+
+
+def _convex_route_simplex_hold_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): an ``lp_nlp_bb`` route on the
+    in-house master keeps its budget until its dual bound stalls.
+
+    **Why.** The #1066 guard hands the route to the default-path fallback on four
+    verdicts: no trend (fewer than two gap observations), the #2013 fallback reserve,
+    no observation in the trailing window, and the #2013 bound stall. Over the 90
+    MINLPLib instances of #2470 (30 s), the fallback ran on 84 and improved the dual
+    bound on **none**, the incumbent on 3 (all after a bound-stall hand-over). The
+    first three verdicts fire on routes that are still proving bound:
+
+    * *No trend* fires on routes with no incumbent, whose master reported a finite
+      bound at every check-in (``fo9``: 24 of them). The fallback found no point on
+      any of the 15 such rows either.
+    * *The reserve* exists for the HiGHS master: run to the wall, its #1634
+      presolve-free cross-check gets no time and its bound is withdrawn
+      (``portfol_robust100_09`` measured it again here). The in-house master has no
+      cross-check and keeps its running bound at a limit exit.
+    * *No observation in the window* is a master between check-ins
+      (``batchs121208m`` went 16 s without one), not a stalled one.
+
+    **What.** With this on, a guard whose ``lp_nlp_bb`` master reports ``simplex``
+    skips those three verdicts and hands over only on the bound-stall verdict, and
+    only when the tree's frontier grew across the window (open and processed node
+    counts both up). The stall verdict is the one the fallback earns:
+    ``cvxnonsep_nsig30`` / ``cvxnonsep_psig30`` sit on a flat bound while their open
+    nodes climb 258 -> 638, and the fallback certifies both; keeping even that
+    budget (a measured variant that never handed over) lost those two certificates.
+    But a flat bound over a shrinking frontier is a tree about to close (rsyn0830m,
+    open nodes 380 -> 127, certified 0.9 s after the old verdict), and a flat bound
+    with no new nodes is a master separating at its root (squfl010-080). A route
+    on the HiGHS master, and the OA route, are untouched. Read per call.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _convex_route_fallback_reserve_enabled() -> bool:
@@ -13347,8 +13945,19 @@ class _RouteProgressGuard:
         window_fraction: Optional[float] = None,
         decision_point_eligible: bool = True,
         single_tree_trend: bool = False,
+        single_tree: bool = False,
     ) -> None:
         self.time_limit = float(time_limit)
+        #: #2470: the route is ``lp_nlp_bb``, whose hook context names its master.
+        self.single_tree = bool(single_tree)
+        #: The master the single tree reported at its last check-in.
+        self.master: Optional[str] = None
+        #: ``(elapsed, open_nodes, nodes)`` of the single tree's current tree, at
+        #: every check-in that reported them (#2470).
+        self.frontier: list[tuple[float, int, int]] = []
+        #: #2470: skip the no-trend, reserve and empty-window verdicts on the
+        #: in-house master (see `_convex_route_simplex_hold_enabled`).
+        self.simplex_hold = self.single_tree and _convex_route_simplex_hold_enabled()
         limit = self.time_limit
         #: #1143: reaching the checkpoint *is* the verdict when this is on.
         #:
@@ -13410,6 +14019,9 @@ class _RouteProgressGuard:
         self.fired_at: Optional[float] = None
         self.reason: Optional[str] = None
         self.call_count = 0
+        #: Check-ins that carried a finite dual bound, with or without an incumbent
+        #: (``history`` needs both). Tells "no bound" apart from "no incumbent".
+        self.dual_observations = 0
 
     def __call__(self, context: Mapping[str, Any]) -> bool:
         # Deliberately unguarded: this hook reads a context this package builds,
@@ -13418,6 +14030,13 @@ class _RouteProgressGuard:
         self.call_count += 1
         elapsed = float(context["elapsed"])
         gap = context["relative_gap"]
+        if context["current_dual_bound"] is not None:
+            self.dual_observations += 1
+        if self.single_tree:
+            self.master = str(context["milp_backend"])
+            open_nodes, nodes = context["open_nodes"], context["nodes"]
+            if open_nodes is not None and nodes is not None:
+                self.frontier.append((elapsed, int(open_nodes), int(nodes)))
         if (
             gap is not None
             and context["current_dual_bound"] is not None
@@ -13461,7 +14080,19 @@ class _RouteProgressGuard:
                 f"not certified by the {self.checkpoint:.2f}s decision point "
                 f"of a {self.time_limit:.1f}s budget (#1143)"
             )
+        hold = self.simplex_hold and self.master == "simplex"
         if len(self.history) < 2:
+            if hold:
+                return False, None
+            if self.dual_observations > len(self.history):
+                # #2470: the bound was there; the incumbent was not. Saying "no
+                # finite dual bound" here sent the diagnosis after the master's
+                # bound on fo9/tls4/pedigree, which reported one at every check-in.
+                return True, (
+                    f"no incumbent by {now:.1f}s ({self.dual_observations} finite "
+                    f"dual bound(s), {len(self.history)} gap observation(s)) -- no "
+                    f"trend to judge"
+                )
             return True, (
                 f"only {len(self.history)} finite dual-bound observation(s) by "
                 f"{now:.1f}s -- no trend to judge"
@@ -13470,7 +14101,11 @@ class _RouteProgressGuard:
         if latest_gap <= 0.0:
             # Converged; the loop's own termination test owns this.
             return False, None
-        if self.fallback_reserve is not None and self.time_limit - now <= self.fallback_reserve:
+        if (
+            not hold
+            and self.fallback_reserve is not None
+            and self.time_limit - now <= self.fallback_reserve
+        ):
             return True, (
                 f"{self.time_limit - now:.1f}s left of {self.time_limit:.1f}s -- the "
                 f"fallback's {self.fallback_reserve:.1f}s reserve (#2013)"
@@ -13478,11 +14113,23 @@ class _RouteProgressGuard:
         cutoff = now - self.window
         earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
         if not earlier:
+            if hold:
+                # No observation to measure a stall against: the master is between
+                # check-ins (batchs121208m went 16 s without one), not stalled.
+                return False, None
             return True, f"no gap observation inside the trailing {self.window:.1f}s window"
         if self.single_tree_trend and self.bound_stall:
             # #2432: a single tree still proving bound keeps the budget whatever
             # the gap's percentage trend; one whose bound stalled hands over.
-            return self._bound_stall_verdict(cutoff)
+            stop, reason = self._bound_stall_verdict(cutoff)
+            if stop and hold and not self._frontier_grew(cutoff):
+                # #2470: a flat bound is a stall only while the search is growing
+                # a frontier under it. A shrinking frontier is a tree about to
+                # close (rsyn0830m certified 0.9 s after this verdict used to hand
+                # it over); no new nodes is a master busy separating at its root
+                # (squfl010-080: 61 nodes for 7 s, then the bound jumped).
+                return False, None
+            return stop, reason
         reference = max(earlier)
         if latest_gap <= (1.0 - self.min_improvement) * reference:
             if self.bound_stall:
@@ -13493,6 +14140,22 @@ class _RouteProgressGuard:
             f"{self.window:.1f}s -- under the {self.min_improvement:.0%} improvement "
             f"the route must show to keep the budget"
         )
+
+    def _frontier_grew(self, cutoff: float) -> bool:
+        """Did the single tree's open-node count AND processed-node count both rise
+        across the trailing window (#2470)?
+
+        True means the search is expanding a frontier under a flat bound: the
+        signature of a stuck tree (``cvxnonsep_nsig30``: open nodes 258 -> 638 over
+        the window, bound unchanged, and the fallback certifies). With fewer than
+        two observations in the window, or none reported, the answer is True, so the
+        #2013 stall verdict stands exactly as before.
+        """
+        window = [obs for obs in self.frontier if obs[0] >= cutoff]
+        if len(window) < 2:
+            return True
+        (_, open0, nodes0), (_, open1, nodes1) = window[0], window[-1]
+        return open1 > open0 and nodes1 > nodes0
 
     def _bound_stall_verdict(self, cutoff: float) -> tuple[bool, Optional[str]]:
         """#2013: the gap shrank, but did the DUAL BOUND move inside the window?"""
@@ -13535,6 +14198,7 @@ def _route_progress_guard_options(
         time_limit,
         decision_point_eligible=(method_key == "oa"),
         single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+        single_tree=(method_key == "lp_nlp_bb"),
     )
     options = dict(mip_nlp_options or {})
     options["termination_hook"] = guard
@@ -13543,7 +14207,9 @@ def _route_progress_guard_options(
         # deadline to get the hook called -- and has no separate master to give one
         # to. The fixed split cost it ``rsyn0820m02m``, which certifies at 37.5s of
         # a 60s limit and was cut at the 30s wall (measured 2026-08-29, both arms
-        # back to back). The reserve is not waste, though: ``squfl015-060`` is
+        # back to back). [#2470: the squfl015-060 claim below no longer reproduces;
+        # see `_convex_route_single_tree_trend_enabled`.] The reserve is not waste,
+        # though: ``squfl015-060`` is
         # certified by the FALLBACK, not the route, and giving the route the whole
         # limit loses it (optimal -> feasible in the same panel). Progress is what
         # separates those two rows; the clock cannot.
@@ -14095,6 +14761,24 @@ _IPX_PROBE_BUDGET_CAP_S = 30.0
 #: 2.3 s (``ex1265``, 1883 nodes), so spending 40 % of the budget proving the
 #: un-lifted path cannot close them still leaves ~25x what the lift needs.
 _IPX_PROBE_BUDGET_FRACTION = 0.40
+
+
+def _charge_probe_nodes(max_nodes: int, spent: int) -> int:
+    """``max_nodes`` left for the lifted arm after a losing #1236 probe spent ``spent``.
+
+    Only a cap the CALLER named is one budget for the call. The default is not a
+    cap they chose (#2010, ``_ipx_lift_race``): charged, it became ``100_000 -
+    spent``, which the native kernel (#2472) and the MILP engine (#1874) then
+    honour as a caller's cap instead of reading it as uncapped. Floored at 1 so
+    the lifted arm still runs.
+
+    Route-independent, so it also changes the Python tree's budget: after a losing
+    probe that tree now gets the full 100k default where it used to get ``100_000 -
+    spent``. A small, sound budget change (more nodes, same certificate rules).
+    """
+    if int(max_nodes) == _DEFAULT_MAX_NODES:
+        return int(max_nodes)
+    return max(1, int(max_nodes) - int(spent))
 
 
 def _ipx_unlifted_probe(
@@ -14935,6 +15619,154 @@ def _kernel_max_open_nodes(spec: dict) -> Optional[int]:
     return max(1000, budget // per_node)
 
 
+def _kernel_full_budget_enabled() -> bool:
+    """``DISCOPT_KERNEL_FULL_BUDGET`` (#2472): let the native spatial kernel use the
+    caller's time budget instead of stopping on the 100k-node ``max_nodes`` default.
+
+    The kernel took ``max_nodes`` straight from ``solve_model``, so on a solve given
+    only a ``time_limit`` the 100k default was the binding limit, which the caller
+    never asked for. Measured on main at 30 s, one thread: 12 MINLPLib instances
+    exit ``node_limit`` at exactly 100,000 nodes on the ``native-spatial`` route
+    (the ``kall_congruentcircles``/``kall_diffcircles`` family, ``mathopt4``,
+    ``trigx``) while SCIP 10, which has no default node limit, proves all 12 in
+    30 s. This is the kernel-side mirror of the MILP engine's #1874
+    (``_milp_engine_full_budget_enabled``).
+
+    With the gate on and no caller-named ``max_nodes``, the kernel is node-uncapped
+    and the clock, the gap and the open-frontier memory budget (#2092,
+    ``_kernel_max_open_nodes``) govern; the frontier budget is what bounds memory,
+    so with ``DISCOPT_FRONTIER_MEMORY_MB=0`` (no budget) the 100k default stays the
+    cap. An explicit ``max_nodes`` is passed through exactly as named; the default
+    cannot be told from an explicit ``100_000`` (``_DEFAULT_MAX_NODES``).
+
+    A budget, not solver math: bound-neutral on every run that finishes under 100k
+    nodes (same nodes, same objective), and a run that used to stop at the cap
+    searches on with the same certificate rules. Measurement in the #2472 PR.
+    Default ON; ``=0`` restores the 100k default cap.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FULL_BUDGET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_held_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_HELD_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out):
+    share a held univariate term's branching gap among its argument's columns by
+    ``|coeff| * width`` instead of equally (``SpatialTreeConfig::held_width_share``).
+
+    Held terms outrank every other violation in the kernel's spatial score, and an
+    equal share ties every operand, so the lowest column won whatever its width:
+    on ``mathopt4`` (``sin(2 x1 + 3 x2)`` held) ``x1`` was split to width 1e-4
+    while ``x2`` kept width 13.45, and the bound stayed at -454.76 (objective >= 0)
+    for 584k nodes. Branching order only.
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: ``mathopt4`` certified in 261 nodes (OFF: 596k
+    nodes, bound -454.76), ``trigx`` in 31 (OFF: 542k nodes, bound 0); no other of
+    the 12 changes. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_HELD_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_blf_width_share_enabled() -> bool:
+    """``DISCOPT_KERNEL_BLF_WIDTH_SHARE`` (#2472; **graduated, default ON**, ``=0`` opts out): share
+    an affine-form product or square's branching gap among its forms' columns by how
+    much each widens the product, ``(|a_c| width(B) + |b_c| width(A)) * width(c)``,
+    instead of equally (``SpatialTreeConfig::blf_width_share``).
+
+    The same equal-share defect as ``DISCOPT_KERNEL_HELD_WIDTH_SHARE``, on the
+    ``BlfTerm`` path. On ``kall_congruentcircles_c51/c61/c72`` the weakest open
+    nodes held coordinates split to width 1e-3 or 0 while their partners in the
+    same non-overlap squares stayed 1 to 3 wide; at 60 s the bound sat at 0.118 /
+    0 / 0 after 310k / 161k / 15k nodes. With the flag all three certify in 60 s:
+    1,251 / 9,275 / 4,813 nodes, bounds at or below the reference. Branching order
+    only.
+
+    Section 5 panel (2026-12-08; in-repo corpus of 74 ``.nl`` files, 20 s, ON vs OFF
+    interleaved with the other #2472 flags at their defaults, incumbents re-checked
+    with ``verify_point``, bounds against ``minlplib.solu`` with the objective
+    sense): cert-clean, 362 checks, 0 problems. Certified 59 -> 60 (``tspn10``,
+    which certifies near the limit either way), none lost; the other 5 changed rows
+    differ by a few nodes or are time-limited. On the 12 #2472 instances at 30 s:
+    12/12 certified ON against 9/12 OFF (c51, c61, c72 gained), every bound at or
+    below the reference; ``c52`` 55 -> 111 nodes and ``kall_diffcircles_5b``
+    1,171 -> 2,573 nodes (1.5 -> 2.5 s) are the cost. Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_BLF_WIDTH_SHARE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_form_row_range_enabled() -> bool:
+    """``DISCOPT_KERNEL_FORM_ROW_RANGE`` (#2472; **graduated, default ON**, ``=0`` opts out): clip
+    an affine-form product or square's operand interval to the range a fixed row
+    places on the same linear form (``SpatialTreeConfig::form_row_range``).
+
+    The interval came from the column box alone, so the ordering row ``x2 - x4 <= 0``
+    of ``kall_congruentcircles_c41`` never made the operand of ``(x2 - x4)^2``
+    sign-definite, and the non-overlap row ``(x2 - x4)^2 >= 1`` never yielded its
+    linear consequence ``x4 - x2 >= 1``. Adding those consequences by hand certifies
+    c41 at the root (1 node) where the kernel ran 949k nodes uncertified.
+    Bound-changing (tighter propagation and envelopes); sound because every feasible
+    point satisfies the row. Differential bound test and feasible-point sampling on
+    fixed boxes: the Rust test
+    ``form_row_range_bound_is_tighter_and_valid_on_fixed_boxes_2472`` (``spatial_kernel``).
+
+    Section 5 panel (2026-12-08, this branch; in-repo corpus of 74 ``.nl`` files,
+    20 s, flag ON vs OFF interleaved per instance, every incumbent re-checked with
+    ``verify_point`` on a fresh model, bounds against ``minlplib.solu`` with the
+    objective sense): cert-clean, 543 checks, 0 problems in either arm. Not
+    harmful: certified 60 = 60 OFF/ON, none lost once ``tspn10`` (18.6 s of a 20 s
+    limit in the panel, run under contention) was re-run 3x per arm: certified in
+    all six, 557-559 nodes either way. The other changed rows are time-limited or
+    vary run to run with no flag set (``cvxnonsep_psig30``: 1137-1493 nodes OFF).
+    On the 12 #2472 instances at 30 s: 7 of 12 certify that did not (OFF -> ON):
+    ``kall_congruentcircles_c41`` 935k nodes -> 1, ``c42`` -> 2,301, ``c52`` -> 55,
+    ``c62`` -> 211, ``c63`` -> 3, ``kall_diffcircles_5a`` -> 517 and ``5b`` -> 1,171
+    (both also find the optimum 5.116179, OFF stopped at 6.2228 / 5.2664); every
+    bound at or below the reference optimum. ``c51``, ``c61``, ``c72`` stay open.
+    Read at call time.
+    """
+    return os.environ.get("DISCOPT_KERNEL_FORM_ROW_RANGE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:
+    """The ``max_nodes`` handed to the native spatial kernel (#2472).
+
+    The caller's own value when they named one; uncapped when they did not and
+    a frontier memory budget (``max_open``) bounds the search; else the default.
+    """
+    max_nodes = int(max_nodes)
+    if max_nodes != _DEFAULT_MAX_NODES or max_open is None:
+        return max_nodes
+    if not _kernel_full_budget_enabled():
+        return max_nodes
+    return _MILP_ENGINE_UNCAPPED_NODES
+
+
 def _tree_max_open_nodes(n_vars: int) -> Optional[int]:
     """Open-node cap for a Python-tree loop under the frontier budget (#2092).
 
@@ -15117,6 +15949,23 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[flo
             return got
 
         solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+    lns_hook = solve_kwargs.get("lns_hook")
+    if lns_hook is not None:
+
+        def _lns(node_count, x, incumbent, incumbent_x, global_bound):
+            # The tree's incumbent point is a reduced LP point unless a hook supplied
+            # it (an original-space point, named by its value as in ``_hook``).
+            ix = np.asarray(incumbent_x, dtype=np.float64)
+            if ix.shape[0] and not (incumbent is not None and float(incumbent) in hook_values):
+                ix = np.asarray(expand(ix), dtype=np.float64)
+            got = lns_hook(node_count, expand(x), incumbent, ix, global_bound)
+            if got is not None:
+                v = float(got[0])
+                if np.isfinite(v) and (incumbent is None or v < float(incumbent) - 1e-12):
+                    hook_values.add(v)
+            return got
+
+        solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns)
 
     def _expand_result(res):
         x = res.get("incumbent_x")
@@ -17561,7 +18410,12 @@ def solve_model(
         search, and an LP or convex QP is solved without branching, so on those
         routes a non-default value is not used and a ``UserWarning`` says so.
     max_nodes : int, default 100_000
-        Maximum number of B&B nodes before stopping.
+        Maximum number of B&B nodes before stopping. An explicit value is honoured
+        exactly. Left at the default, the native MILP engine (#1874) and the native
+        spatial kernel (#2472) are not node-capped: the time limit, the gap and the
+        open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``) govern. Since the
+        default cannot be told from an explicit ``100_000``, pass ``100_001`` or
+        ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
         environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
@@ -18098,6 +18952,7 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+    _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
@@ -18983,18 +19838,28 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = time_limit
+        #
+        # #2470: the budget is what is LEFT of the caller's limit, not the limit.
+        # Everything before this point (cone rewrites, the convexity certificate,
+        # the box tightening, the GDP lowering) already ran on the caller's clock.
+        # Handing the route ``time_limit`` let it run past the wall by exactly that
+        # much: ``squfl030-100persp`` (``time_limit=30``) reached the route at 13 s,
+        # called its master at 18.9 s with 23.4 s to go, and returned at 43.6 s.
+        # The guard's hand-over hid it while the guard still handed over at the
+        # reserve.
+        _ROUTE_SETUP.seconds = time.perf_counter() - _solve_t0
+        _route_budget = max(0.0, float(time_limit) - _ROUTE_SETUP.seconds)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=time_limit,
+                time_limit=_route_budget,
             )
             if _route_guard is None:
                 _route_budget = max(
-                    time_limit * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(time_limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    (time_limit - _ROUTE_SETUP.seconds) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_route_budget, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -19105,7 +19970,8 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        _route_remaining = time_limit - _route_elapsed
+        # #2470: measured on the caller's clock, like the route's own budget.
+        _route_remaining = _remaining_budget()
         if _route_raised is None and (
             _auto_route_reason is None
             or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
@@ -20717,7 +21583,7 @@ def solve_model(
                     # using it as a bound get up to 2x the nodes it asked for
                     # (review finding 6). Floored at 1 so the lifted arm still
                     # runs -- a probe cannot silently consume the whole search.
-                    max_nodes = max(1, max_nodes - _ipx_probe_nodes)
+                    max_nodes = _charge_probe_nodes(max_nodes, _ipx_probe_nodes)
                     # Surfaced as `cheap_first/probe_nodes`, because the
                     # `node_count` of the answer below covers only the winning
                     # arm and would otherwise hide this search entirely.
@@ -22694,6 +23560,20 @@ def solve_model(
                 obj_cand,
             )
             return None
+        # #2483: inside the 1e-6 tolerance is not inside the box. An interior-point
+        # NLP relaxes every bound by ~1e-8 and returns columns a few 1e-9 outside
+        # it; each passes the check above, but the objective is priced at the
+        # out-of-box point, and over many columns that buys real objective. On
+        # ``tricp`` (optimum 0, objective the sum of 110 columns with lb=0) the
+        # NLP-relaxation pump's point sat ~1e-8 below each bound and became a
+        # 1-node "optimal" at -1.089e-06, outside the 1e-6 absolute tolerance. The
+        # tree caps its bound at the incumbent, so the error cannot be undone
+        # after the search: the point is placed in the box here, before it prunes.
+        # The projection is kept only if the rows still pass the arbiter below;
+        # otherwise the point is judged exactly as it came.
+        _x_unprojected = (x_cand, obj_cand)
+        x_cand, obj_cand = _project_into_evaluator_box(evaluator, x_cand, obj_cand)
+        _moved_into_box = x_cand is not _x_unprojected[0]
         # #2252 follow-up: the rows, under the search's own arbiter -- the test the
         # #1659 exit gate holds the published point to, #1254 cap included. Without
         # it a heuristic's sub-NLP tolerance decided what became the incumbent:
@@ -22732,6 +23612,19 @@ def solve_model(
                 evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
             )
         _ia = _inj_arb[0]
+        if (
+            _moved_into_box
+            and _arb_has_rows(_ia)
+            and not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+        ):
+            # #2483: the move into the box broke a row; judge the point as it came.
+            x_cand, obj_cand = _x_unprojected
+            _x_int, _ = _round_incumbent_integers(x_cand, int_offsets, int_sizes)
+            if not np.array_equal(_x_int, np.asarray(x_cand, dtype=np.float64)):
+                _obj_int = float(evaluator.evaluate_objective(_x_int))
+                if not np.isfinite(_obj_int):
+                    return None
+                x_cand, obj_cand = _x_int, _obj_int
         if _arb_has_rows(_ia) and not _check_constraint_feasibility(
             _ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu
         ):
@@ -23797,6 +24690,16 @@ def solve_model(
     _lns_lb_calls = 0
     _lns_dive_calls = 0
     _lns_k_schedule = (2, 5, 10)
+    # #2441 item 7: DINS / GINS / crossover / ALNS on SCIP's node schedule
+    # (``discopt._relax.lns.InTreeLns``), each behind its heuristic key.
+    _tree_lns = None
+    _tree_lns_state: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0}
+    if _lns_enabled:
+        from discopt._relax import lns as _lns_mod
+
+        _tree_lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
+        if _tree_lns_keys and not _lns_mod.in_sub_solve():
+            _tree_lns = _lns_mod.InTreeLns(model, _tree_lns_keys, evaluator=evaluator)
     # One-hot swap search throttle (issue #280): the assignment-structured swap
     # improver self-gates to no-op on models without one-hot rows, but where it DOES
     # apply we still cap wasted effort — disable it after a few consecutive misses
@@ -26590,6 +27493,64 @@ def solve_model(
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
 
+            # --- Constraint-consensus multistart (#2441 item 6) ---
+            # SCIP's ``heur_multistart.c`` on the class it serves (``onlynlps``):
+            # random points moved by constraint consensus, clustered, one sub-NLP per
+            # cluster (at most 3). Ahead of the stratified multistart below, which
+            # runs either way: it is cheap (at most 3.1 s in its entry experiment) and
+            # its points then raise the bar the stratified multistart must beat.
+            # Default ON since its §5 panel; the ``@attributed`` decorator on
+            # ``consensus_multistart_candidates`` is the authoritative switch.
+            if (
+                _mc_lp_relaxer is not None
+                and not _model_is_convex
+                and not _lns_has_integers
+                and not _root_optimum_proven()
+                and _root_heur_nlp_entry_ok(evaluator)
+                and _tuning().heuristic_runs("consensus_multistart")
+            ):
+                try:
+                    from discopt._relax.consensus_multistart import (
+                        consensus_multistart_candidates,
+                    )
+
+                    _ccm_inc = tree.incumbent()
+                    _t_ccm = time.perf_counter()
+                    _ccm_budget = _role2_budget(
+                        max(1e-3, min(4.0, _deadline - time.perf_counter()))
+                    )
+                    _ccm = consensus_multistart_candidates(
+                        evaluator,
+                        model=model,
+                        lb=np.asarray(lb, dtype=np.float64),
+                        ub=np.asarray(ub, dtype=np.float64),
+                        backend=_resolve_heuristic_backend(nlp_solver),
+                        time_budget=_ccm_budget,
+                        deadline=_deadline,
+                        incumbent_obj=(
+                            float(_ccm_inc[1])
+                            if _ccm_inc is not None and _ccm_inc[1] < _SENTINEL_THRESHOLD
+                            else None
+                        ),
+                    )
+                    _observe_heur_nlp(time.perf_counter() - _t_ccm)
+                    for _x_ccm in _ccm:
+                        _obj_ccm = float(evaluator.evaluate_objective(_x_ccm))
+                        _ccm_feas = not cl_list or _check_constraint_feasibility(
+                            evaluator, _x_ccm, cl_list, cu_list
+                        )
+                        if np.isfinite(_obj_ccm) and _obj_ccm < _SENTINEL_THRESHOLD and _ccm_feas:
+                            _inject_incumbent(
+                                np.asarray(_x_ccm).copy(),
+                                _obj_ccm,
+                                source="consensus_multistart",
+                            )
+                except OpenMPRuntimeConflictError:
+                    # #2205: an NLP backend that cannot load here refuses the solve.
+                    raise
+                except Exception as e:
+                    logger.debug("Consensus multistart failed: %s", e)
+
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic
             # suite above leaves bare: with no integers to round/flip/dive on,
@@ -27154,6 +28115,32 @@ def solve_model(
                     except Exception as _e:
                         logger.debug("LNS local-branching failed: %s", _e)
                     _record_improver(_HEUR_COST["lbranch"], _lb_improved, "lbranch")
+
+                # (4) #2441 item 7: DINS, GINS, ALNS (each switched by its
+                # heuristic key; GINS and ALNS default ON since their §5 panel,
+                # DINS a documented opt-in). Their own SCIP schedules and node
+                # budgets decide when they run; every point is verified on the model
+                # before it is offered to the incumbent gate.
+                if (
+                    _tree_lns is not None
+                    and _lns_have_inc
+                    and _lns_gap_open
+                    and _lns_best_idx is not None
+                    and (_deadline - time.perf_counter()) > _DEADLINE_NODE_FLOOR_S
+                ):
+                    _tree_lns_step(
+                        _tree_lns,
+                        _tree_lns_state,
+                        model,
+                        evaluator,
+                        int(_lns_stats.get("total_nodes", 0)),
+                        np.asarray(result_sols[_lns_best_idx], dtype=np.float64),
+                        np.asarray(_lns_inc[0], dtype=np.float64),
+                        float(_lns_inc[1]),
+                        _lns_lb,
+                        _deadline,
+                        _inject_incumbent,
+                    )
 
         # --- User cut callback at EVERY node (#1278 D) ---
         if cut_callback is not None and _cut_pool is not None:
@@ -27750,6 +28737,12 @@ def solve_model(
         # Not on a reduced-space (``dm.custom``) model: its user functions are numpy
         # callables the JAX evaluator cannot trace, and that route evaluates them
         # through its own engine (test_1112's ``np.exp`` raised here).
+        # #2471: the early primal seed first, under the same rule (end of root, no
+        # incumbent yet); the trivial points then run only if it was not accepted.
+        if iteration == 0 and not _force_reduced_space:
+            _tree_early_seed_fallback(
+                tree, model, evaluator, int_offsets, int_sizes, cl_list, cu_list, _inject_incumbent
+            )
         if iteration == 0 and not _force_reduced_space:
             _tree_trivial_fallback(
                 tree,

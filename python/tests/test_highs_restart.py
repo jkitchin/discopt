@@ -173,8 +173,14 @@ def test_restart_does_not_reset_the_solve_profile():
     assert len(blocks) == 1, (len(blocks), out.stderr[-2000:])
     b = blocks[0]
     searches = b["HighsRestartsRoot"] + b.get("HighsRestartsTree", 0) + 1
-    # Every top-level root ran the pre-root heuristics, and the restart's own telemetry
-    # (incremented before the restarted search begins) survived.
-    assert b.get("PreRootHeurRuns", 0) == searches, (b.get("PreRootHeurRuns"), searches)
+    # Every top-level root ran the pre-root heuristics, so the block counts at least
+    # one per search (the #2457 block held only the last search's: 1 for 2). Not
+    # ``==``: a top-level fallback search on the unreduced box (a restarted problem
+    # whose reduced answer did not verify) is a further top-level root and runs them
+    # too unless a repaired point seeds it. Measured on this instance: main 2 runs for 2
+    # searches (the fallback was seeded); #2225's branch 3 (an unseeded fallback).
+    assert b.get("PreRootHeurRuns", 0) >= searches, (b.get("PreRootHeurRuns"), searches)
+    # The restart's own telemetry (incremented before the restarted search begins)
+    # survived.
     assert b.get("HighsRestartCutsCarried", 0) > 0, b.get("HighsRestartCutsCarried")
     assert r["cert"], r

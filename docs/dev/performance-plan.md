@@ -19021,7 +19021,354 @@ Graduated default ON (bar 1 clean; bar 2: +1 certificate, lower total wall, one
 instance 1.9x slower, no regression elsewhere). `test_2059_soc_outer`'s portfol test now
 runs the default route.
 
-## 136. #2469: where the 30 s budget goes before search starts (2026-12-08)
+## 136. #2470: the convex route's hand-over on the in-house master, and its time-limit overrun (2026-12-08)
+
+**Question.** #2470 lists 90 MINLPLib instances that SCIP certifies and the #1059 route
+(`mip-nlp/lp_nlp_bb` on the in-house lazy master) does not: 33 handed over on the #2013
+fallback reserve, 29 on a stalled bound, 21 on "no finite dual bound", 7 other. It names
+three hypotheses: H1 the master's bound is weak, H2 no finite bound is reported, H3 the
+fallback never improves on the route.
+
+**H2, falsified.** The "no finite dual bound" rows reported a finite bound at every
+check-in (`fo9` 24, `tls4` 38) and had no incumbent. The verdict fired on "fewer than
+two gap observations" and named the wrong missing piece. The guard now counts dual
+observations apart from gap observations and says "no incumbent by Xs (N finite dual
+bound(s), M gap observation(s))". (A second H2 finding, that the hook's bound falls back
+to the root on a lazy-master restart, is real but is *not* a defect; see "falsified"
+below.)
+
+**H3, confirmed.** 30 s, the 90: the fallback ran on 84 and improved the dual bound on
+**0**, the incumbent on 3 (`sssd15-06`, `sssd18-06`, `stockcycle`, all after a
+bound-stall hand-over). The reserve, the no-trend verdict and the empty-window verdict
+hand the budget to a component that contributes nothing on this class.
+
+**H1, not the bottleneck.** `batchs121208m`, the in-house master alone with the whole
+budget: bound 1,235,906 against the route's ~1.21e6 at hand-over; a HiGHS master on the
+same model returned no bound at 30 s.
+
+**Why the reserve exists, and why it does not apply here.** The reserve keeps 20% of
+the limit for the HiGHS master's #1634 presolve-free cross-check, without which its
+bound is withdrawn (`portfol_robust100_09` reproduces that). The in-house master has no
+cross-check and keeps its running bound at a limit exit.
+
+**First variant, falsified (`all`).** Skip every hand-over on the in-house master.
+192 instances (the 90, 28 extra, the 74 in-repo), 30 s: certified 65 -> 68, but
+`cvxnonsep_nsig30` and `cvxnonsep_psig30` lost their certificates. Their bound is
+genuinely flat and the fallback certifies both. Rejected.
+
+**Second variant (`stall`), and H4.** Keep the bound-stall verdict, skip the other
+three. Same panel: certified 64, lost only `tspn10` (native spatial, not routed;
+3 reps show it is run-to-run), bound better on 50 / worse on 7. The stall verdict
+itself misfires on two shapes, read off open-node traces at the decision point:
+
+- a flat bound over a **shrinking** frontier is a tree about to close (`rsyn0830m`,
+  open nodes 156 -> 21; certified 0.9 s after the verdict used to hand it over);
+- a flat bound with **no new nodes** is a master separating at its root
+  (`squfl010-080`: 61 nodes for 7 s, then the bound jumped).
+
+A genuinely stuck tree grows its frontier under the flat bound (`cvxnonsep_nsig30`:
+258 -> 638 open nodes). H4: hand over on a stall only when open AND processed node
+counts both rose across the window. 6 of 7 traced rows are classified correctly. The
+in-house master's check-in now carries `open_nodes`, and the hook context `nodes`,
+`open_nodes` and `milp_backend`.
+
+**Falsified: the running-best hook bound.** A restarted lazy-master tree starts from
+its own root, so the hook sees the bound fall back (`fo9`: 6.67 at 5.2 s, 2.62 at
+17.7 s). Showing the hook the best bound across trees instead looked like a fix for a
+misleading signal. On the f30 panel it cost `rsyn0830m` its certificate, 3/3 runs: after
+a restart at 9.6 s the new tree's bound climbs 689 -> 510.29 while the running best sits
+at 510.167, the guard reads "moved 0 over 7.4 s" and hands over at 16.8 s, and the tree
+would have certified at 17.5 s (main, 3/3). The main -> off comparison on that panel
+(the running best plus the budget fix, flag off) also had 23 bounds worse against 13
+better, clustered on restarting instances (`fo*`, `o7*`, `m7*`). The guard judges
+whether the search is moving, and the restarted tree is the search. Reverted; the
+per-tree contract is pinned in `test_2470_route_handover.py`.
+
+**Bug: the route overran the time limit.** `solve_model` handed the route the caller's
+whole `time_limit` after convexity detection, the cone rewrite and the box tightening
+had already run. `squfl030-100persp` at `time_limit=30` reached the route at 13 s and
+returned at 43.6 s. The route is now handed what is left (`_remaining_budget()`), the
+guard's limit is the same figure, and `last_route_setup_seconds()` exposes the
+difference so tests can compute the exact budget (`route_budget` fixture).
+
+**Bug: `iteration_limit` at the wall.** The in-house master reports every unfinished
+stop as `ITERATION_LIMIT`, its node-limit status, including the clock; the driver sets no
+node limit. A route that ran to the wall with no incumbent was reported
+`iteration_limit`. With the wall reached it is now `time_limit`.
+
+**Retracted.** #2432's §124.5 credited the single-tree trend verdict with
+`squfl015-060`'s certificate at 60 s, via the fallback. On the current tree neither arm
+certifies it at 30 s or 60 s with the reserve on; the fallback's bound is below the
+route's (152.5 against 311.0 at 30 s). Recorded in the
+`_convex_route_single_tree_trend_enabled` docstring.
+
+**Graduation panel.** Commit `933bdf5` (on base `6a7d036`) against `6a7d036`, the 134
+routed instances of the 192 above, 30 s, three arms interleaved (main / `=0` / default),
+three workers, one thread each, every incumbent feasibility-verified against its `.nl`,
+the loaded tree asserted per solve (path plus a marker unique to the commit). Probe:
+`scratchpad/probe/one2.py`, judged by `judge.py` (not committed; run data stays out of
+the repo).
+
+| pair | checks | problems | certified | bound better / worse | primal better / worse | total wall |
+|---|---|---|---|---|---|---|
+| main -> `=0` | 595 | 0 | 28 -> 28 | 8 / 20 | 3 / 8 | 3362 -> 3335 s |
+| `=0` -> default | 594 | 0 | 28 -> 29 (+`squfl010-080`) | 58 / 3 | 5 / 5 | 3335 -> 3332 s |
+| main -> default | 595 | 0 | 28 -> 29 | 57 / 7 | 3 / 8 | 3362 -> 3332 s |
+
+No certificate lost in any pair; `rsyn0830m` certifies in all three arms. Overruns past
+31 s: main 11 (`portfol_robust200_03` 43.9 s, `portfol_shortfall200_05` 43.6 s), default 8,
+none above 33.2 s (`topopt-zhou-rozvany_75`, 34.7 s on main; it also shows the status
+fix: `iteration_limit` on main, `time_limit` in both branch arms). The
+`=0` arm's 20 worse bounds are reserve hand-overs at the same point as main (within
+0.5 s on the 12 largest) with a route budget shorter by its setup: the cost of honouring
+the limit, plus run-to-run spread, not a change of decision. Bar 1 clean; bar 2
+measurably helpful (+1 certificate, 58 / 3 bounds). `DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`
+**graduates default ON** in the PR that introduces it; `=0` restores the four-verdict
+guard on the in-house master. The earlier three-arm panel on the running-best commit
+(192 instances, 30 s) had the same shape for the flag (`=0` -> default: 820 checks,
+0 problems, certified 65 -> 66, bound 51 / 7) and is superseded by this one.
+
+**What #2470 still needs.** The hand-over policy, the reporting and the overrun are
+fixed; the population is not certified. The remaining rows split into (a) no incumbent
+from the master in 30 s (`fo*`, `o7*`, `m7*`, `tls*`, `pedigree*`): a primal problem on
+the lazy master, which runs no primal heuristics while a lazy hook is installed
+(#2432, #2441); and (b) a slow bound on large trees (`batchs*`, `slay*`, `sssd*`,
+`rsyn*m0[34]m`), where H1's proxy says the tree is doing what it can in 30 s and the
+lever is the node relaxation or cuts, not the hand-over.
+
+### 136.1 #2470, the primal side: a HiGHS primal phase, kept as an opt-in (2026-12-08)
+
+**Primal is the larger blocker.** Of the 89 uncertified issue instances at 30 s (route
+defaults after section 136), 21 have no incumbent, 58 have one more than 1e-4 from the
+`.solu` optimum (often a larger primal gap than dual: `m7_ar4_1` dual 0, primal 89%;
+`clay0205hfsg` primal 946%), and 10 are bound-limited only.
+
+**Cause: the in-house master reaches almost no integral node.** Separator calls over a
+30 s route: `fo9` 0 in 7,813 master nodes, `tls4` 0 in 2,861, `fo8_ar25_1` 1 in 10,230,
+`clay0205hfsg` 4 in 4,790. A point that arrives usually gives a feasible fixed NLP
+(`slay10m` 7/7, `sssd16-07` 33/33), except on `pedigree_*` and `tls*`, where every one
+is `infeasible_local` (on these convex models a proof; the assignment-level no-good is
+`DISCOPT_OA_INFEASIBLE_NOGOOD`, rejected in section 25.7 and not reopened). Under a lazy
+separator the driver runs no pre-root heuristics, no sub-MIP and no HiGHS-design search.
+The #2432 phase fires too late on slow masters (it was sized at ~900 nodes/s; `tls4`
+runs ~150 and reaches 1,000 nodes at 16 s, past its 25% window).
+
+**H5, killed.** "The #2432 phase finds no point because its private MILP runs on the
+in-house engine; on HiGHS it would." Kill criterion: fewer than 5 of the 21 no-incumbent
+instances gain one. Result: 4 (`fo9_ar25_1`, `fo9_ar2_1`, `fo9_ar4_1`, `fo9_ar5_1`), all
+poor. The engine gap is real but not the whole story: on `fo9`'s master HiGHS finds a
+point in 0.9 s (its root sub-MIP, source `L`); the in-house engine finds none in 10 s,
+55.3 at 30 s (its RENS fixes 61% of the free integers and nearly every sub-MIP is
+infeasible). That is MILP-engine parity work, not route work.
+
+**The HiGHS master as a primal engine.** The existing opt-in
+`DISCOPT_CONVEX_ROUTE_OA_MASTER=highs` on the 90 at 30 s: incumbents 68 -> 78, median
+primal gap 33% -> 5.2%, primal better on 55 / worse on 18, but bound better on 17 /
+worse on 50 (the #2237 finding). Its incumbents come early (first at 1-6 s on nine
+traced instances). A proxy hybrid by direct calls (HiGHS master 10 s, then the in-house
+master 20 s seeded with its incumbent, nothing else carried) on 75 instances: median
+primal gap 12.1% (in-house) / 1.0% (HiGHS) / 4.2% (hybrid), bound worse than in-house
+on 44, better on 20, certified 2 -> 0.
+
+**First design, rejected: a restart around the phase.** At 20% of the budget without
+a closed gap the in-house tree stopped, the HiGHS lazy master ran for 20% of what was
+left with the route's HiGHS options (#2013 master-LP ECP rounds; without them
+`m7_ar5_1`'s phase point was 200.46 against the optimum 106.46 it then found), its bound
+discarded, and a fresh in-house tree resumed from its incumbent and every row it
+separated. (A trigger at 10%, or a pre-pass, cost `clay0303hfsg`, which the tree
+certifies at ~4 s alone, 12-13 s.) Panel (commit `e8d8fd3`, the 134 routed instances,
+30 s, OFF/ON interleaved): no false bound; on #2470's 90 incumbents 69 -> 75; but `m7`
+lost its certificate (OFF 3/3 at ~17 s, ON 0/3) and the bound was worse on 43 against
+32 better. The restart discarded the tree's progress. Bar 1 failed.
+
+**The shipped design: the phase inside the tree.** The phase now runs from the
+in-house tree's `after_select` check-in and the tree continues afterwards. Two hooks
+make that work:
+
+- `incumbent_at_checkin` (`milp_simplex.solve_milp_with_lazy_cuts`, the Rust
+  `MilpLazyHook::offers_at_checkin`): the #2302 offer is also asked at every batch
+  boundary, so the phase's incumbent reaches the running tree. It is held to the same
+  tests as a post-veto offer (box, integrality, every row, then the separator).
+- `restart_allowed`: after the phase a veto no longer requests a #2223 restart.
+  Measured on `m7` (30 s): with the in-tree phase and restarts on, the first veto after
+  the phase restarted a 2,679-node tree and the route did not certify (bound 105.47);
+  with restarts off after the phase it certified at 19.6 s (OFF: 15.2 s).
+
+Off under `deterministic` (its trigger and budget are wall-clock, recorded as #912 /
+#1153 / #1187 residuals); the #2432 phase, armed by a node count, runs there.
+
+**Graduation panel** (the 134 routed instances, 30 s, OFF / ON / OFF2 interleaved,
+three workers, one thread each, every incumbent verified, loaded tree and flag state
+asserted per solve): 609 checks, no false bound, no unverified point.
+
+| population | arm | incumbents | median primal gap | gap < 1e-3 | certified | total wall |
+|---|---|---|---|---|---|---|
+| #2470's 90 | OFF | 71 | 12.5% | 16 | 2 | 2724 s |
+| #2470's 90 | OFF2 | 72 | 14.3% | 16 | 2 | 2730 s |
+| #2470's 90 | ON | 80 | 5.6% | 19 | 2 | 2726 s |
+| all 134 | OFF | 112 | 7.6% | 44 | 30 | 3332 s |
+| all 134 | OFF2 | 113 | 8.5% | 44 | 30 | 3337 s |
+| all 134 | ON | 121 | 3.5% | 48 | 30 | 3344 s |
+
+(The median counts an instance with no incumbent as an infinite gap; the first
+design's figures above were computed differently and are not comparable to these.)
+
+Against OFF: primal better on 50 / worse on 22 (OFF2 against OFF: 8 / 9), bound better
+on 37 / worse on 33 (OFF2: 15 / 20). Certificates: +`m7_ar25_1` (19.5 s); `clay0304hfsg`
+missed once at the 30 s edge and certified 3/3 per arm on re-run (OFF 28.5-30.0 s, ON
+29.4-30.6 s). The cost: 5 of the 29 instances both arms certify are 2-7 s slower (`m7`
+15.2 -> 22.2 s, `squfl010-080` +4.4 s, `rsyn0840m` +4.2 s), the phase's budget spent on
+a tree that would have certified anyway; all still certify. Cert-clean, primal clearly
+ahead of the spread, bound and total wall neutral: **graduated to default ON**, `=0`
+opts out.
+
+**Bug found on the panel: the elastic restoration NLP was dense.** One ON run of
+`squfl030-100persp` errored. Reproduced in both arms under three-way load: the
+restoration NLP (`_ElasticFeasibilityEvaluator`, run when a fixed NLP returns no point,
+which near the wall is often) built a dense `(n+k)^2` Hessian and a dense
+`rows x (n+k)` Jacobian per call, reached 9.5 GB and ran 287 s against a 30 s limit
+(pounce checks the wall per iteration; one iteration outlived it), where the problem's
+own NLPs use 0.8 GB. It now serves the sparse derivative protocol when the wrapped
+evaluator has it; 6/6 runs under the same load finish in 31.5-34 s at 0.5-0.65 GB.
+
+**Where #2470 stands.** H1-H3 are tested and their findings fixed (section 136); the
+route now gets an incumbent on 80 of the 90 at 30 s with a median primal gap of 5.6%.
+What remains is MILP-engine work, not route work: (a) in-house MILP primal heuristics
+under a lazy separator (sub-MIP/RENS parity: on `fo9`'s master HiGHS finds a point in
+0.9 s, the in-house engine none in 10 s); (b) the in-house tree's bound on large
+masters (`batchs*`, `slay*`, `sssd*`, `rsyn*m0[34]m`), where H1's proxy says the tree is
+doing what it can in 30 s; (c) `tls*`/`pedigree*`, whose fixed NLPs are infeasible
+at every point the master reaches (the assignment no-good, section 25.7).
+
+## 137. #2481: the in-house lazy master's own primal heuristics, a staged-row hole, and the two classes that remain (2026-12-08)
+
+**Question.** #2481 splits #2470's remainder into three classes: (1) no primal
+heuristics under a lazy separator, (2) a slow bound on large masters, (3) `tls*` /
+`pedigree*`, whose fixed NLPs are infeasible at every point the master reaches. Class
+1's bar: with `DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0`, reach section 136.1's phase-ON
+numbers on the 90 (80 incumbents, median primal gap 5.6%).
+
+**The mechanism.** Under a lazy hook the driver ran no pre-root heuristic (trivial,
+feasibility jump) and built no sub-MIP base, so central rounding, the feasibility pump,
+root RENS, randomized rounding, the stall re-dive and RENS/RINS never ran.
+`DISCOPT_MILP_LAZY_HEUR` runs them all; every point goes through the separator before
+it can become the incumbent (`adopt_heuristic_point!`: accepted, injected; vetoed, its
+rows staged and the separator's own point offered, #2302), and the heuristic bases
+carry every lazy row folded so far. Profile counters `LazyHeurSeparated` /
+`LazyHeurAccepted`.
+
+**Bug found on the first panel: a staged row did not exclude a point.** The OA
+separator returns the rows it *adds* at a point; a point that violates only rows it
+returned earlier gets no new row and is accepted. The driver keeps returned rows in
+`lazy_pending` until the batch boundary folds them, so a point proposed in between (a
+second node of the batch, a heuristic, a #2302 offer) could be accepted while
+violating them. `squfl010-080`, flag on: a master point vetoed at 4.61 s (240 rows) was
+accepted at 4.75 s (0 rows) with master value 408.9 against the optimum 509.7; the tree
+pruned against it, closed "optimal" at 415.8, and the route lost its certificate. The
+hole predates the flag (two nodes of one batch, or an offer, reach it); the heuristics
+made it frequent. Every separator call site now screens the point against the staged
+rows first (`separate_screened!`, counter `LazyStagedRowScreened`); a violating point
+is an empty veto (a node re-queues and re-solves against the folded rows). After the
+fix the master tree certifies `squfl010-080` at 509.706 by itself. The first panel's
+bound regression (flag on vs off, phase off: bound better 27 / worse 37) was this bug:
+on the fixed build the same comparison is neutral (below).
+
+**Panel** (commit `6705db0` plus the default flip; the 90 of #2470, 30 s, three arms
+interleaved, three workers, one thread each, every incumbent verified against its
+`.nl`, the loaded `.so` asserted to carry the fix's marker; probe and judge in the
+scratchpad, not committed). 490 checks, 0 problems.
+
+| arm | HiGHS phase | `LAZY_HEUR` | incumbents | median primal gap | gap < 1e-3 | certified | total wall |
+|---|---|---|---|---|---|---|---|
+| C (old default) | on | off | 80 | 9.9% | 16 | 3 | 2721 s |
+| B | off | on | 80 | 4.5% | 22 | 5 | 2680 s |
+| D (new default) | on | on | 82 | 5.3% | 24 | 6 | 2680 s |
+
+C -> D: primal better on 36 / worse on 9, bound 31 / 29, certificates +`m7_ar4_1`,
++`slay06h`, +`slay08m`, none lost. B -> D: primal 23 / 18, bound 30 / 27, D adds
+`m7_ar25_1` and the `fo9`, `fo9_ar25_1`, `fo9_ar5_1` incumbents (48-57, optimum
+23.5-32.2). The phase-ON arm measures 9.9% here against section 136.1's 5.6% (a slower
+four-core machine); the bar is met by B on the same machine either way.
+
+In-repo corpus (74 rows, 30 s, C vs D): 364 checks, 0 problems, certified 60 = 60,
+primal better 1 / worse 0, bound worse on 6, of which 5 are native-spatial or
+spatial-bb rows that run no lazy master (run-to-run) and 1 (`cvxnonsep_psig30`) is
+certified in both arms with bounds 7e-5 apart.
+
+**Decision.** `DISCOPT_MILP_LAZY_HEUR` graduates **default ON** (cert-clean, clearly
+helpful). The HiGHS primal phase **stays ON**: class 1's bar is met without it (B),
+but D is ahead of B on incumbents and certificates, so retiring it would cost
+measured points. What would retire it: an in-house sub-MIP that finds the `fo9`
+masters' points (RENS there fixes 61% of the free integers and every sub-MIP is
+infeasible, `SubMipInfeasibleTrusted` 14 on `fo9`).
+
+Cost on small models: each heuristic point is a fixed NLP. #2302's gate-sizing model
+spends 11 fixed NLPs with the flag (4 adopted NLP incumbents) against 6 without; its
+pricing test pins the flag off.
+
+**Class 3 entry experiment: the no-good, falsified again.** Kill criterion: fewer than
+3 of the 10 `tls4-7`, `pedigree*` rows gain an incumbent or a better primal or dual.
+Arms (flag on): default; `DISCOPT_OA_INFEASIBLE_NOGOOD=1`; the same with `[0, 1]`
+integers classified as binaries (the `pedigree*` variables are declared INTEGER, so
+the no-good, which needs binaries or an expansion, could not fire on them). 45 checks,
+0 problems, 0 of 10 improved (`tls6`'s bound 2.8 -> 2.5, `pedigree_ex485_2`'s primal
+-25767 -> -25745: worse). Section 25.7 stands.
+
+The infeasibility is real, not a subsolver failure. Independent check: every captured
+assignment's continuous subproblem re-solved with SciPy SLSQP from four starts on the
+original `.nl`. `pedigree_ex485` (every continuous variable is fixed by the `.nl`
+itself, so the "fixed NLP" is a point evaluation): 12 of 12 assignments violate the
+nonlinear row by 7.5-23.5. `tls4`: 8 of 9 infeasible (violation 1-12); the feasible one
+is the point the separator accepted. POUNCE's `infeasible_local` verdicts agree on all
+21. The class is primal: the master proposes assignments that are infeasible, and the
+heuristics now reach the feasible ones on `tls4` (15.3-22, optimum 8.3), `tls5`,
+`tls6` (none before), not on `tls7` or `pedigree_ex485`; `pedigree_sp_*` sit at the
+same incumbent in every arm.
+
+**Class 2 on the panel.** The 22 large-master rows (`batchs*`, `slay*`, `sssd*`,
+`rsyn*m0[34]m`), C vs D: `slay06h` and `slay08m` certify, the other 20 dual gaps split
+10 better / 10 worse. The heuristics do not move the tree's bound; H1's finding stands.
+
+**Class 2: the cut-LP fold under the lazy master (`DISCOPT_MILP_CUT_LP_LAZY`).** The
+master ran the node-GMI pool only as a node-local re-solve: the `DISCOPT_MILP_CUT_LP`
+policy (pool cuts folded into the shared LP, aged and deleted as HiGHS does), default
+ON for pure MILPs since D2 W1, was gated off under any lazy hook. Hypothesis: folding
+the pool lifts the master bound on the large-master rows. Kill: bound better on fewer
+of the 22 than worse, or any soundness problem. Soundness argument: a pool cut is valid
+for the master's integer hull, which contains the true feasible set as lazy rows
+tighten it (the `NODE_GMI_LAZY` argument); the aging pass deletes only rows in
+`cut_lp_rows`, which holds folded pool cuts and never a lazy row.
+
+Entry, the 22 at 30 s, two interleaved runs (`EXP` build, then the flag): bound
+better / worse 13/5 and 11/7, primal 10/7 and 13/4, `sssd18-06` certified in one run,
+none lost, 0 problems in 185 checks. Not killed.
+
+Section-5 panel, OFF vs ON interleaved, 30 s, every incumbent feasibility-verified
+against its `.nl`, the loaded `.so` asserted to carry the flag:
+
+| panel | checks | problems | certified OFF -> ON | bound better / worse | primal better / worse | median primal gap |
+|---|---|---|---|---|---|---|
+| #2470's 90 | 327 | 0 | 5 -> 6 (+`syn40m04m`) | 40 / 15 | 22 / 17 | 4.9% -> 3.1% |
+| in-repo corpus (74) | 362 | 0 | 59 -> 58 | 2 / 3 | 1 / 0 | = |
+
+The corpus loss is `tspn10`, which runs on the native spatial route and never enters
+the lazy master (every `Lazy*` and `CutLp*` counter 0); OFF certified at 23.7 s
+against the 30 s limit. At 60 s, three interleaved pairs: both arms 3/3 certified in
+29.3-32.6 s at 529-545 nodes. A timing edge, not a regression. Graduated default ON;
+`=0` opts out. Two tests whose mechanism the new defaults pre-empt pin them off with
+the measurement (`test_2470_lazy_master_checkin_offer`: the heuristics solve the small
+MILP before any check-in; `test_2302`'s gate-sizing bar: 10 fixed NLPs with the fold
+against 6, both certified at 106.26).
+
+**Status of #2481 after this.** Class 1 is met (bar reached with the phase off; the
+phase stays on because it is ahead with it). Class 3's no-good re-test was falsified
+and POUNCE's verdicts verified, so the remaining primal rows (`tls7`,
+`pedigree_ex485`; `fo9`'s in-house sub-MIP returns RENS-infeasible) are a primal-search
+question, not a correctness one. Class 2 moved on its lever, the MILP tree (bound
+40/15 on the 90), and the 22 large masters still end uncertified at 30 s.
+
+
+## 138. #2469: where the 30 s budget goes before search starts (2026-12-08)
 
 **Question.** #2469 (main `fc389f00c`) listed 233 MINLPLib instances with no point at
 30 s against SCIP, and proposed (1) a probing work limit, (2) one shared setup budget,

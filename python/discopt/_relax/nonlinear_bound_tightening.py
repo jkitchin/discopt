@@ -531,6 +531,11 @@ def _constant_value(expr) -> Optional[float]:
     return float(values[0])
 
 
+#: Marker in ``SquareDifferenceLowerBoundRule._collect_square_sum``'s walk: add the
+#: two subtotals on top of the value stack.
+_COMBINE = object()
+
+
 class _ScaledExpressionMatcher:
     """Shared scale/negation matcher for rule-specific expression leaves."""
 
@@ -2633,62 +2638,58 @@ class SquareDifferenceLowerBoundRule(NonlinearBoundTighteningRule):
         a constant that cancelled to ~0 from two 1e12 leaves is indistinguishable
         from a genuine 0 -- and #1397 needs it to bound the sum's round-off.
         """
-        const_val = _constant_value(expr)
-        if const_val is not None:
-            const_absum[0] += abs(scale * const_val)
-            return scale * const_val
-
-        match = _match_scaled_square_var(expr, scale, metadata)
-        if match is not None:
-            flat_idx, coeff = match
-            square_coeffs[flat_idx] = square_coeffs.get(flat_idx, 0.0) + coeff
-            return 0.0
-
-        if isinstance(expr, UnaryOp) and expr.op == "neg":
-            return self._collect_square_sum(
-                expr.operand, -scale, metadata, square_coeffs, const_absum
-            )
-
-        if isinstance(expr, BinaryOp):
-            if expr.op == "+":
-                left = self._collect_square_sum(
-                    expr.left, scale, metadata, square_coeffs, const_absum
-                )
-                right = self._collect_square_sum(
-                    expr.right, scale, metadata, square_coeffs, const_absum
-                )
-                if left is None or right is None:
-                    return None
-                return left + right
-            if expr.op == "-":
-                left = self._collect_square_sum(
-                    expr.left, scale, metadata, square_coeffs, const_absum
-                )
-                right = self._collect_square_sum(
-                    expr.right, -scale, metadata, square_coeffs, const_absum
-                )
-                if left is None or right is None:
-                    return None
-                return left + right
-            if expr.op == "*":
-                left_const = _constant_value(expr.left)
-                if left_const is not None:
-                    return self._collect_square_sum(
-                        expr.right, scale * left_const, metadata, square_coeffs, const_absum
-                    )
-                right_const = _constant_value(expr.right)
-                if right_const is not None:
-                    return self._collect_square_sum(
-                        expr.left, scale * right_const, metadata, square_coeffs, const_absum
-                    )
-            if expr.op == "/":
-                right_const = _constant_value(expr.right)
-                if right_const is not None:
-                    return self._collect_square_sum(
-                        expr.left, scale / right_const, metadata, square_coeffs, const_absum
-                    )
-
-        return None
+        # An explicit-stack post-order walk, not recursion (#2471): a row whose body
+        # is a long ``+`` chain (MINLPLib pedigree_ex1058) overflowed Python's stack
+        # here, through the sub-NLP's node FBBT, and the RecursionError escaped the
+        # solve. Nodes are visited in the recursive form's order (left subtree, then
+        # right) and each ``+``/``-`` node adds its two subtotals, so the constant,
+        # ``square_coeffs`` and ``const_absum`` are bit-identical to it.
+        vals: list[Optional[float]] = []
+        todo: list = [(expr, scale)]
+        while todo:
+            item = todo.pop()
+            if item is _COMBINE:
+                right = vals.pop()
+                left = vals.pop()
+                vals.append(None if left is None or right is None else left + right)
+                continue
+            e, s = item
+            const_val = _constant_value(e)
+            if const_val is not None:
+                const_absum[0] += abs(s * const_val)
+                vals.append(s * const_val)
+                continue
+            match = _match_scaled_square_var(e, s, metadata)
+            if match is not None:
+                flat_idx, coeff = match
+                square_coeffs[flat_idx] = square_coeffs.get(flat_idx, 0.0) + coeff
+                vals.append(0.0)
+                continue
+            if isinstance(e, UnaryOp) and e.op == "neg":
+                todo.append((e.operand, -s))
+                continue
+            if isinstance(e, BinaryOp):
+                if e.op in ("+", "-"):
+                    todo.append(_COMBINE)
+                    todo.append((e.right, s if e.op == "+" else -s))
+                    todo.append((e.left, s))
+                    continue
+                if e.op == "*":
+                    left_const = _constant_value(e.left)
+                    if left_const is not None:
+                        todo.append((e.right, s * left_const))
+                        continue
+                    right_const = _constant_value(e.right)
+                    if right_const is not None:
+                        todo.append((e.left, s * right_const))
+                        continue
+                if e.op == "/":
+                    right_const = _constant_value(e.right)
+                    if right_const is not None:
+                        todo.append((e.left, s / right_const))
+                        continue
+            vals.append(None)
+        return vals[0]
 
     def _decompose_row(
         self,

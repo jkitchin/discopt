@@ -89,9 +89,7 @@ def _model(scalar: bool):
 @pytest.mark.parametrize("scalar", [True, False])
 @pytest.mark.parametrize("kernel", [True, False])
 def test_var_product_bounds_bit_identical(spy, scalar, kernel):
-    U.build_uniform_relaxation(
-        _model(scalar), skip_separable_floor=kernel, skip_convex_lift=kernel
-    )
+    U.build_uniform_relaxation(_model(scalar), skip_separable_floor=kernel, skip_convex_lift=kernel)
     n = len(_BOXES)
     # Every pairwise and every chained triple product is answered directly.
     assert spy["checked"] >= n * (n - 1) // 2 + (n - 2)

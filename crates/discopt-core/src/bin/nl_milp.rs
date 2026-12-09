@@ -369,6 +369,7 @@ fn run() -> Result<(), String> {
         root_cut_time_s: Some(args.time_limit * 0.5),
         root_cut_noinc_time_s: None,
         relaxable_rows: None,
+        presolve_infeasible_claim: false,
         batched_search: false,
         root_cut_prune: true,
         simplex: SimplexOptions {

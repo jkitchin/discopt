@@ -1109,6 +1109,9 @@ struct PyMilpLazyHook {
     /// #2302: optional `f() -> ndarray | None`, asked after a veto for a point the
     /// caller has verified (`MilpLazyHook::incumbent_candidate`).
     candidate: Option<Py<PyAny>>,
+    /// #2470: also ask `candidate` at every batch boundary
+    /// (`MilpLazyHook::offers_at_checkin`).
+    checkin_offers: bool,
     /// Structural width; a returned row may not be longer (a longer row would
     /// spill into the driver's slack columns and mean something else entirely).
     n_struct: usize,
@@ -1172,6 +1175,10 @@ impl MilpLazyHook for PyMilpLazyHook {
             }
             MilpLazyVerdict::Reject(cuts)
         })
+    }
+
+    fn offers_at_checkin(&self) -> bool {
+        self.checkin_offers && self.candidate.is_some()
     }
 
     fn incumbent_candidate(&self) -> Option<Vec<f64>> {
@@ -1686,6 +1693,7 @@ pub fn solve_milp_csc_py<'py>(
             relaxable_rows: None,
             batched_search,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         },
     )?;
@@ -2061,6 +2069,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         },
     )?;
@@ -2130,7 +2139,8 @@ pub fn solve_milp_relu_csc_py<'py>(
                     debug_hook=None,
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
-                    lazy_incumbent_callback=None, dual_pricing=None))]
+                    lazy_incumbent_callback=None, dual_pricing=None,
+                    lazy_checkin_offers=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2178,6 +2188,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     relaxable_rows: Option<Vec<bool>>,
     lazy_incumbent_callback: Option<Py<PyAny>>,
     dual_pricing: Option<&str>,
+    lazy_checkin_offers: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2289,6 +2300,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             rel_gap_max_abs,
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
+            lazy_checkin_offers,
             dual_dse,
             ..MilpExtra::default()
         },
@@ -2313,6 +2325,8 @@ struct MilpExtra {
     batched_search: bool,
     /// #2302: the lazy separator's incumbent offer (lazy entry only).
     lazy_candidate: Option<Py<PyAny>>,
+    /// #2470: offer `lazy_candidate` at every batch boundary too (lazy entry only).
+    lazy_checkin_offers: bool,
     /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
     /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
     dual_dse: Option<bool>,
@@ -2334,6 +2348,7 @@ impl Default for MilpExtra {
             relaxable_rows: None,
             batched_search: false,
             lazy_candidate: None,
+            lazy_checkin_offers: false,
             dual_dse: None,
         }
     }
@@ -2483,6 +2498,7 @@ pub(crate) fn milp_options(
         root_cut_noinc_time_s: None,
         root_cut_prune,
         relaxable_rows: None,
+        presolve_infeasible_claim: false,
         batched_search: false,
         objective_cutoff: None,
         simplex: SimplexOptions {
@@ -2635,6 +2651,7 @@ fn run_milp_hooked<'py>(
         branch_rule: extra.branch_rule.unwrap_or(opts.branch_rule),
         rel_gap_max_abs: extra.rel_gap_max_abs || opts.rel_gap_max_abs,
         relaxable_rows: extra.relaxable_rows,
+        presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         ..opts
     };
@@ -2673,9 +2690,11 @@ fn run_milp_hooked<'py>(
     // Same shape for the lazy separator (#1060): absent means the driver runs
     // its untouched, bound-neutral path.
     let lazy_candidate = extra.lazy_candidate;
+    let checkin_offers = extra.lazy_checkin_offers;
     let lazy = lazy_callback.map(|cb| PyMilpLazyHook {
         callback: cb,
         candidate: lazy_candidate,
+        checkin_offers,
         n_struct,
         pending: std::sync::Mutex::new(None),
     });
@@ -2754,4 +2773,72 @@ fn run_milp_hooked<'py>(
         res.node_calls,
         res.node_cuts_added,
     ))
+}
+
+/// Single-row complemented MIR over a batch of rows (#2303): the per-row step of
+/// `discopt._relax.cmir_cuts.separate_cmir`, translated in
+/// [`discopt_core::lp::cmir_row`] so that it returns the same bits as the Python
+/// reference `_cmir_row`.
+///
+/// `rows` is a C-contiguous `R x n` array of `a` rows with right-hand sides `b`; `xstar`,
+/// `lb`, `ub` and `is_int` are length `n` (integer columns' bounds already rounded to
+/// integers). Returns a length-`R` list, each entry `None` or `(coeffs, rhs, violation)`
+/// for the cut `coeffs . x <= rhs`. Rows are evaluated in order, and the first row on
+/// which the reference raises raises here: `OverflowError` for an infinite value
+/// reaching `math.floor`, `ValueError` for NaN or a zero-column row.
+#[pyfunction]
+pub fn cmir_rows_py<'py>(
+    py: Python<'py>,
+    rows: PyReadonlyArray2<'py, f64>,
+    b: PyReadonlyArray1<'py, f64>,
+    xstar: PyReadonlyArray1<'py, f64>,
+    lb: PyReadonlyArray1<'py, f64>,
+    ub: PyReadonlyArray1<'py, f64>,
+    is_int: PyReadonlyArray1<'py, bool>,
+) -> PyResult<Vec<Option<(Bound<'py, PyArray1<f64>>, f64, f64)>>> {
+    use discopt_core::lp::cmir_row::{cmir_row, CmirRowError};
+    let dims = rows.shape();
+    let (r, n) = (dims[0], dims[1]);
+    let a = rows
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("`rows` must be C-contiguous"))?;
+    let (b, xs, lb, ub, ii) = (
+        b.as_slice()?,
+        xstar.as_slice()?,
+        lb.as_slice()?,
+        ub.as_slice()?,
+        is_int.as_slice()?,
+    );
+    if b.len() != r || xs.len() != n || lb.len() != n || ub.len() != n || ii.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "cmir_rows_py: {r} x {n} rows with b of {}, xstar {}, lb {}, ub {}, is_int {}",
+            b.len(),
+            xs.len(),
+            lb.len(),
+            ub.len(),
+            ii.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(r);
+    for i in 0..r {
+        match cmir_row(&a[i * n..(i + 1) * n], b[i], xs, lb, ub, ii) {
+            Ok(None) => out.push(None),
+            Ok(Some(cut)) => out.push(Some((
+                PyArray1::from_vec(py, cut.coeffs),
+                cut.rhs,
+                cut.viol,
+            ))),
+            Err(CmirRowError::Overflow) => {
+                return Err(pyo3::exceptions::PyOverflowError::new_err(
+                    "cannot convert float infinity to integer",
+                ))
+            }
+            Err(CmirRowError::Value) => {
+                return Err(PyValueError::new_err(
+                    "c-MIR row: NaN reached floor(), or a row with no columns",
+                ))
+            }
+        }
+    }
+    Ok(out)
 }

@@ -444,6 +444,26 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solvers/oa.py",
+        "budget = _HIGHS_PRIMAL_PHASE_SHARE * max(",
+        1,
+        # #2470: the LP/NLP-BB HiGHS primal phase's share of what is left at its
+        # trigger, against the in-house tree's. A division of the role-1 budget
+        # between two engines on one master, like the #2432 phase's share; a
+        # constant ceiling would starve it on long runs, where its incumbents
+        # matter most. Off under ``deterministic``.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
+        "if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * float(",
+        1,
+        # #2470: the same phase starts once the in-house tree has had a fifth of the
+        # caller's budget. A division of the role-1 budget, like the #2432 trigger's
+        # latest start above.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
         "deadline=min(",
         1,
         # #2432: the same phase's stop, ``min(wall, now + 0.4 * time_limit)``: the

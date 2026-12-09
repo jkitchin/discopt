@@ -86,6 +86,13 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "linear_shift_repair",
     "undercover",
     "nonconvex_pump",
+    "nlp_diving",
+    "consensus_multistart",
+    "mpec",
+    "early_primal",
+    "dins",
+    "gins",
+    "alns",
     "linear_rounding",
 )
 _HEUR_MODES = ("auto", "on", "off")
@@ -93,10 +100,16 @@ _HEUR_MODES = ("auto", "on", "off")
 #: Heuristics whose ``"auto"`` means OFF: new ones behind a CLAUDE.md §5 graduation
 #: panel (#2441). ``"on"`` runs them; graduating one removes it from this set (and
 #: keeps ``"off"`` as the opt-out). Each has a row in
-#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1) and
-#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3) and ``linear_rounding``
-#: (#2469) graduated on their panels, so the set is empty.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset()
+#: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
+#: ``undercover`` (item 2), ``nonconvex_pump`` (item 3), ``nlp_diving`` (item 4),
+#: ``mpec`` (item 5), ``consensus_multistart`` (item 6), ``early_primal`` (#2471) and
+#: ``linear_rounding`` (#2469) graduated on their panels. Of item 7's in-tree LNS
+#: heuristics, ``gins`` and ``alns`` graduated on their §5 panel (2026-12-08); ``dins``
+#: stays here as a documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its
+#: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
+#: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
+#: change that.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2702,6 +2715,38 @@ class SolverTuning:
     """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
     ``"auto"`` (ON since its §5 panel, ``docs/dev/minlp-primal-heuristics-plan.md``),
     ``"on"`` or ``"off"``."""
+    heur_nlp_diving: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NLP_DIVING"))
+    """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4), in the
+    native kernel's seed: ``"auto"`` (ON since its §5 panel,
+    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
+    heur_consensus_multistart: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_CONSENSUS_MULTISTART")
+    )
+    """Constraint-consensus multistart, ported from SCIP's ``heur_multistart.c``
+    (#2441 item 6), on models without integer variables, in the native kernel's seed
+    and at the Python tree's root, ahead of ``continuous_multistart``: ``"auto"``
+    (ON since its §5 panel, under bar 2(a): neutral, a component SCIP runs by default;
+    row in ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
+
+    heur_mpec: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MPEC"))
+    """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441
+    item 5), in the native kernel's seed: ``"auto"`` (ON since its §5 panel,
+    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
+    heur_early_primal: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_EARLY_PRIMAL"))
+    """Cheap root primal pass before the setup phases (#2471): trivial and lock points,
+    Feasibility Jump, clique and shift-and-propagate dives over the linear rows, with
+    a sub-NLP polish (:mod:`discopt._early_primal`). ``"auto"`` (ON since its §5
+    panel, ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
+
+    heur_dins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_DINS"))
+    """DINS, ported from SCIP's ``heur_dins.c`` (#2441 item 7): ``"auto"`` (OFF, as in
+    SCIP; see :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or ``"off"``."""
+    heur_gins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_GINS"))
+    """GINS, ported from SCIP's ``heur_gins.c`` (#2441 item 7): ``"auto"`` (ON since
+    its §5 panel), ``"on"`` or ``"off"``."""
+    heur_alns: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_ALNS"))
+    """Adaptive LNS, ported from SCIP's ``heur_alns.c`` (#2441 item 7): ``"auto"``
+    (ON since its §5 panel), ``"on"`` or ``"off"``."""
     heur_linear_rounding: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_ROUNDING")
     )

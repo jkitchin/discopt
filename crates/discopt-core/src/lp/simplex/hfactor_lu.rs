@@ -1,3 +1,8 @@
+//! Provenance: discopt code adapting its port of HiGHS's `HFactor` (`crate::lp::hfactor`)
+//! to the simplex; its numerical-trouble handling and constants are derived from HiGHS
+//! 1.15.1's `HEkk::reinvertOnNumericalTrouble` (<https://github.com/ERGO-Code/HiGHS>,
+//! Copyright (c) HiGHS, MIT License; see `THIRD_PARTY_NOTICES.md` at the repository root).
+//!
 //! The basis factorization through discopt's port of HiGHS's `HFactor`
 //! (`crate::lp::hfactor`), behind the slot-ordered interface the simplex uses
 //! (`FeralLU`'s `factorize_basis` / `ftran` / `btran` / `ftran_sparse` / `btran_sparse`
