@@ -10942,6 +10942,12 @@ class Model:
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
         _t_solve0 = _time.perf_counter()
+        # #2469: the sign-LP useless count is per solve (the rows and memo persist).
+        from discopt._relax.nonlinear_bound_tightening import (
+            reset_lp_sign_counter as _reset_lp_sign_counter,
+        )
+
+        _reset_lp_sign_counter(self)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -11971,14 +11977,22 @@ class Model:
         # prework below; attached only if the solve ends on a limit with no point.
         # Default ON; ``DISCOPT_TRIVIAL_PRIMAL_EARLY=0`` opts out.
         # When the #2471 pass above already verified a point, neither runs.
-        _trivial_early = None
-        if (
+        # The exclusions are #2471's: a caller's own start or warm start, callbacks
+        # (a ``cut_callback`` may reject a point ``verify_point`` accepts, and these
+        # points can be the solve's answer) and a decomposition keep their behaviour.
+        _pre_setup_ok = (
             _early_seed is None
+            and _x0_flat is None
+            and _warm_start_state is None
             and solver in (None, "bb")
             and lazy_constraints is None
             and incumbent_callback is None
+            and cut_callback is None
+            and not kwargs.get("decomposition")
             and self._objective is not None
-        ):
+        )
+        _trivial_early = None
+        if _pre_setup_ok:
             from discopt.solver import _trivial_early_enabled, _trivial_early_point
 
             if _trivial_early_enabled():
@@ -11993,14 +12007,12 @@ class Model:
         # point or an uncertified worse one. Charged to the prework. Skipped for LP
         # and MILP, which have their own engines' heuristics, and under
         # ``skip_convex_check=True``, the caller's request for one local solve.
+        # Not under ``deterministic``: the phase's budgets are wall-clock, so which
+        # point it finds depends on machine speed, and that point seeds the kernel's
+        # cutoff and so the tree (#2471's pass is skipped there for the same reason).
+        # The trivial point above has no wall budget and seeds nothing, so it stays.
         _heur_first = None
-        if (
-            _early_seed is None
-            and solver in (None, "bb")
-            and lazy_constraints is None
-            and incumbent_callback is None
-            and self._objective is not None
-        ):
+        if _pre_setup_ok and not (deterministic or _deterministic_active()):
             from discopt.solver import _heur_first_enabled, _heur_first_point
 
             if _heur_first_enabled():
@@ -12112,6 +12124,9 @@ class Model:
         _t_primary0 = _time.perf_counter()
         from discopt.solver import _HEUR_FIRST_SEED
 
+        # The pre-setup heuristics' refutations may have advanced it; the solve
+        # starts from zero.
+        _reset_lp_sign_counter(self)
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
@@ -12689,6 +12704,30 @@ class Model:
                 result.algorithm_route = (
                     f"{result.algorithm_route or 'unknown'} [#2469 heuristics-first {_hf_name}]"
                 )
+
+        # #2469: an infeasibility claim while a pre-setup point passed ``verify_point``
+        # contradicts itself. It is logged at ERROR and the result is left alone: the
+        # verifier's tolerance is looser than an infeasibility proof's, so a point it
+        # accepts on a model proved infeasible at the solve's tolerance is possible
+        # without a bug, and overriding the claim would be a guess either way.
+        if (
+            isinstance(result, SolveResult)
+            and result.status == "infeasible"
+            and (_heur_first is not None or _trivial_early is not None)
+        ):
+            _held = _heur_first if _heur_first is not None else _trivial_early
+            assert _held is not None
+            _logging.getLogger("discopt.solver").error(
+                "solve reports infeasible, but a pre-setup point (%s) passed "
+                "verify_point with obj=%.6g (#2469): the infeasibility claim or the "
+                "point is wrong at the solver's tolerances",
+                _heur_first[2] if _heur_first is not None else "trivial",
+                _held[1],
+            )
+            result.algorithm_route = (
+                f"{result.algorithm_route or 'unknown'} "
+                "[#2469 WARNING: a verified pre-setup point contradicts the infeasibility claim]"
+            )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self

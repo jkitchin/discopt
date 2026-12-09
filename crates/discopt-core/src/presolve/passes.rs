@@ -29,9 +29,7 @@ use super::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
 use super::implied_bounds::propagate_implied_bounds;
 use super::pass::{PassCategory, PresolveContext, PresolvePass};
 use super::polynomial::reformulate_polynomial;
-use super::probing::{
-    probe_binary_vars_until,
-};
+use super::probing::probe_binary_vars_until;
 use super::reduction_constraints::detect_reduction_constraints;
 use super::redundancy::detect_row_redundancy;
 use super::scaling::compute_equilibration;
@@ -166,7 +164,9 @@ impl PresolvePass for ProbingPass {
         // Also pin any fixed vars.
         for &(idx, val) in &result.fixed_vars {
             if idx < ctx.bounds.len() {
-                ctx.bounds[idx] = Interval::point(val);
+                // Intersect, never overwrite: a fixing outside the box must surface
+                // as an empty interval, not replace the box (#2469 review).
+                ctx.bounds[idx] = ctx.bounds[idx].intersect(&Interval::point(val));
             }
         }
 

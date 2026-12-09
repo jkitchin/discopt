@@ -17168,13 +17168,39 @@ def _heur_first_point(model: Model, time_limit: float) -> Optional[tuple[np.ndar
     WARNING with its exception and the next one runs: a primal heuristic's failure
     must not fail the solve, and must not be silent either.
     """
-    from discopt import heuristics as _H
-
     budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
     if not np.isfinite(budget) or budget <= 0.0:
         return None
     t0 = time.perf_counter()
     deadline = t0 + budget
+    # The phase runs before ``solve_model`` publishes a solve deadline, and the passes
+    # nested in its heuristics (node FBBT's nonlinear tightening reads
+    # ``model._solve_deadline``; the NLP hard stop reads ``_ROLE1_DEADLINE``) run to
+    # that deadline, so without one they ran unbounded: undercover's polishing
+    # sub-NLP took no refutation budget and could carry the phase past the solve's
+    # ``time_limit`` (the densitymod overrun, 93 s on an 8 s cap, by another caller).
+    # The phase deadline is published for its duration and the previous state
+    # restored.
+    _had = "_solve_deadline" in model.__dict__
+    _prev = model.__dict__.get("_solve_deadline")
+    model._solve_deadline = deadline
+    _role1 = _ROLE1_DEADLINE.set(deadline)
+    try:
+        return _heur_first_run(model, budget, t0, deadline)
+    finally:
+        _ROLE1_DEADLINE.reset(_role1)
+        if _had:
+            model._solve_deadline = _prev
+        else:
+            model.__dict__.pop("_solve_deadline", None)
+
+
+def _heur_first_run(
+    model: Model, budget: float, t0: float, deadline: float
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """The body of :func:`_heur_first_point`, under its published deadline."""
+    from discopt import heuristics as _H
+
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
     # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
     # and failed, which left nothing for the heuristics, though subnlp finds a point

@@ -143,13 +143,19 @@ fn probe_one(
     // GDP hull perspective residual) is numerical noise, not proof that
     // the selector cannot take this value — treating it as such would fix
     // the disjunction wrongly and yield an unsound bound.
-    let infeasible_zero = result_zero.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
+    // A value outside the box the probe starts from is not a value the binary can
+    // take, whatever its probe shows (#2469 review): with `y` in [0, 0], a refuted
+    // y=0 probe and a feasible y=1 probe used to record the fixing y=1, outside the
+    // box, and the infeasible model left presolve "feasible" with y pinned to 1.
+    let can_zero = var_bounds[i].lo <= FEAS_TOL;
+    let can_one = var_bounds[i].hi >= 1.0 - FEAS_TOL;
+    let infeasible_zero = !can_zero || result_zero.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
 
     // Probe y=1.
     let mut bounds_one = probe_seed(model, var_bounds);
     bounds_one[i] = Interval::new(1.0, 1.0);
     let result_one = fbbt_from_until(model, bounds_one, max_fbbt_iter, fbbt_tol, deadline);
-    let infeasible_one = result_one.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
+    let infeasible_one = !can_one || result_one.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
 
     if infeasible_zero && infeasible_one {
         // Both infeasible — model is infeasible. Mark bounds as empty.
@@ -159,6 +165,16 @@ fn probe_one(
         return ProbeOutcome::Infeasible;
     } else if infeasible_zero {
         // y=0 infeasible => y must be 1.
+        if best_bounds[i]
+            .intersect(&Interval::point(1.0))
+            .is_empty_beyond(FEAS_TOL)
+        {
+            // An earlier probe of this pass already excluded the only value left.
+            for b in best_bounds.iter_mut() {
+                *b = Interval::empty();
+            }
+            return ProbeOutcome::Infeasible;
+        }
         acc.fixed_vars.push((i, 1.0));
         best_bounds[i] = Interval::new(1.0, 1.0);
         // Apply bounds from the y=1 case.
@@ -168,6 +184,16 @@ fn probe_one(
         return ProbeOutcome::Useful;
     } else if infeasible_one {
         // y=1 infeasible => y must be 0.
+        if best_bounds[i]
+            .intersect(&Interval::point(0.0))
+            .is_empty_beyond(FEAS_TOL)
+        {
+            // An earlier probe of this pass already excluded the only value left.
+            for b in best_bounds.iter_mut() {
+                *b = Interval::empty();
+            }
+            return ProbeOutcome::Infeasible;
+        }
         acc.fixed_vars.push((i, 0.0));
         best_bounds[i] = Interval::new(0.0, 0.0);
         // Apply bounds from the y=0 case.
@@ -604,6 +630,44 @@ mod tests {
             let r = probe_binary_vars_until(&model, &b, None);
             assert_eq!(r.fixed_vars, vec![(pad + 2, 0.0)]);
         }
+    }
+
+    /// #2469 review: x in [0, 10], y binary fixed to 0 by its bounds, and
+    /// x + 10*y >= 15. The model is infeasible: y = 0 needs x >= 15. Probing used to
+    /// see the y=0 probe refuted and the y=1 probe feasible, record the fixing y = 1
+    /// outside y's box, and pin it, so presolve ended feasible with y = 1.
+    fn fixed_binary_infeasible_model() -> ModelRepr {
+        let mut m = fixable_model();
+        m.constraints[0].sense = ConstraintSense::Ge;
+        m.constraints[0].rhs = 15.0;
+        m.variables[1].ub = vec![0.0];
+        m
+    }
+
+    #[test]
+    fn probing_never_fixes_a_binary_outside_its_box() {
+        let model = fixed_binary_infeasible_model();
+        let b = declared_box(&model);
+        assert_eq!((b[1].lo, b[1].hi), (0.0, 0.0));
+        let r = probe_binary_vars_until(&model, &b, None);
+        assert!(r.fixed_vars.is_empty(), "fixings: {:?}", r.fixed_vars);
+        assert!(
+            r.tightened_bounds
+                .iter()
+                .all(|t| t.is_empty_beyond(FEAS_TOL)),
+            "an infeasible box must come back empty: {:?}",
+            r.tightened_bounds
+        );
+    }
+
+    #[test]
+    fn presolve_with_probing_reports_the_fixed_binary_model_infeasible() {
+        use super::super::delta::TerminationReason;
+        use super::super::orchestrator::{run, OrchestratorOptions};
+        use super::super::passes::ProbingPass;
+        let opts = OrchestratorOptions::with_passes(vec![Box::new(ProbingPass)]);
+        let result = run(fixed_binary_infeasible_model(), opts);
+        assert_eq!(result.terminated_by, TerminationReason::Infeasible);
     }
 
     /// x + 10*y <= 5, x in [0, 10], y binary.

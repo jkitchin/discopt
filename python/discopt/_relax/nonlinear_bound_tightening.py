@@ -3464,6 +3464,21 @@ def _lp_rows_for_sign(model: Model) -> _LpRowsForSign:
     return rows
 
 
+def reset_lp_sign_counter(model: Model) -> None:
+    """Restart the useless-LP count of ``model``'s cached sign-LP rows (#2469).
+
+    The rows and the memo are kept across solves (a hit returns the same floats a
+    re-solve would), but the count is per solve: carried over, a second ``solve()``
+    of the same model, or the main solve after the heuristics-first phase's
+    deadline-stopped refutations, could start at the limit and skip every #1981 sign
+    LP, so solving one model twice would not give the same bound. ``Model.solve``
+    calls this at its start and again before ``solve_model``.
+    """
+    entry = _get_struct_cache(model).get("lp_sign_rows")
+    if entry is not None:
+        entry[2].n_useless = 0
+
+
 class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
     """Reverse-divide ``v * affine = c`` equalities to bound an otherwise-free ``v``.
 

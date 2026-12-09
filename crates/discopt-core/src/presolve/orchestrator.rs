@@ -108,11 +108,17 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
             // in the box (probing re-derives "y=1 is infeasible, so y=0" for a
             // binary an earlier sweep fixed). Snapshot which variables are
             // already points so such a re-report is not counted as progress.
-            let already_fixed: Option<Vec<bool>> = if matches!(category, PassCategory::BoundsOnly) {
-                Some(ctx.bounds.iter().map(|b| b.lo == b.hi).collect())
-            } else {
-                None
-            };
+            let already_fixed: Option<Vec<Option<f64>>> =
+                if matches!(category, PassCategory::BoundsOnly) {
+                    Some(
+                        ctx.bounds
+                            .iter()
+                            .map(|b| (b.lo == b.hi).then_some(b.lo))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
 
             let pass_started = Instant::now();
             let mut delta = pass.run(&mut ctx);
@@ -135,9 +141,11 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
                 // sweep with zero bound changes after sweep 0, so the loop ran
                 // all 16 sweeps (6.9 s of probing) instead of stopping after 2.
                 if let Some(fixed_before) = &already_fixed {
-                    delta
-                        .vars_fixed
-                        .retain(|&(idx, _)| !fixed_before.get(idx).copied().unwrap_or(false));
+                    // Only a re-fixing to the SAME value is dropped; one to another
+                    // value is a contradiction and stays visible.
+                    delta.vars_fixed.retain(|&(idx, val)| {
+                        fixed_before.get(idx).copied().flatten() != Some(val)
+                    });
                 }
                 // #1053. A `BoundsOnly` pass receives `&ctx.model`; it
                 // cannot have removed, rewritten, or added anything. If

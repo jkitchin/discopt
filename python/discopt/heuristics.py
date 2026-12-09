@@ -397,7 +397,9 @@ def subnlp(
         run.x0(),
         backend=run.backend,
         evaluator=run.evaluator,
-        time_budget=run.remaining(),
+        # ``left``, not a fresh ``run.remaining()``: that can come back 0.0, which
+        # ``ph.subnlp`` reads as "no cap".
+        time_budget=left,
         **run.options,
     )
     return run.finish(_point(out))

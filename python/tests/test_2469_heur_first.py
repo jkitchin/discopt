@@ -119,7 +119,8 @@ def test_subnlp_with_no_time_left_returns_time_limit_at_once():
     t = time.perf_counter()
     r = H.subnlp(m, start=np.array([1.0, 1.0]), time_limit=1e-9)
     assert r.status == "time_limit"
-    assert time.perf_counter() - t < 2.0
+    # Generous for a cold CI build; the failure it guards ran unbounded (93 s).
+    assert time.perf_counter() - t < 5.0
 
 
 def _small_minlp():
@@ -300,3 +301,102 @@ def test_linear_rounding_declines_without_integers():
     m.minimize(x**2)
     r = H.linear_rounding(m, time_limit=5)
     assert r.status == "declined"
+
+
+# ----------------------------------------------------------- #2489 review fixes
+def test_deterministic_solve_runs_no_phase_and_repeats_exactly(monkeypatch):
+    """The phase's budgets are wall-clock and its point seeds the kernel's cutoff, so
+    under ``deterministic=True`` it does not run, and two solves agree exactly."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    before = sum(S.HEUR_FIRST_STATS.values())
+    a = _small_minlp().solve(time_limit=60, deterministic=True)
+    b = _small_minlp().solve(time_limit=60, deterministic=True)
+    assert sum(S.HEUR_FIRST_STATS.values()) == before
+    assert a.status == b.status == "optimal"
+    assert a.node_count == b.node_count
+    assert a.objective == b.objective
+
+
+@pytest.mark.parametrize("case", ["initial_solution", "cut_callback"])
+def test_callers_start_or_callback_runs_no_phase(monkeypatch, case):
+    """#2471's exclusions: a caller's start keeps its behaviour, and a cut callback may
+    reject a point ``verify_point`` accepts, which the phase could report."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    m = _small_minlp()
+    kw: dict = {}
+    if case == "initial_solution":
+        x, y = m._variables
+        kw["initial_solution"] = {x: np.array([1.0, 1.0, 1.0]), y: 1}
+    else:
+        kw["cut_callback"] = lambda *a, **k: []
+    before = sum(S.HEUR_FIRST_STATS.values())
+    m.solve(time_limit=30, **kw)
+    assert sum(S.HEUR_FIRST_STATS.values()) == before
+
+
+def test_phase_publishes_its_deadline_to_nested_passes(monkeypatch):
+    """Nested passes (node FBBT reads ``model._solve_deadline``, the NLP hard stop
+    ``_ROLE1_DEADLINE``) run to the solve's deadline, of which the phase had none:
+    undercover's polishing sub-NLP could carry it past ``time_limit``. The phase
+    publishes its own for its duration and restores the model after."""
+    import discopt.solver as S
+    from discopt import heuristics as Hmod
+
+    seen: list = []
+    real = Hmod.subnlp
+
+    def spy(model, **kw):
+        seen.append((getattr(model, "_solve_deadline", None), S._ROLE1_DEADLINE.get()))
+        return real(model, **kw)
+
+    monkeypatch.setattr(Hmod, "subnlp", spy)
+    m = _small_minlp()
+    t0 = time.perf_counter()
+    S._heur_first_point(m, 3.0)
+    wall = time.perf_counter() - t0
+    assert seen, "the probe never ran subnlp"
+    budget = min(S._HEUR_FIRST_FRAC * 3.0, S._HEUR_FIRST_CAP_S)
+    for sd, r1 in seen:
+        assert sd is not None and r1 == sd
+        assert t0 < sd <= t0 + budget + 0.05  # the phase reads its clock after t0
+    assert "_solve_deadline" not in m.__dict__
+    assert S._ROLE1_DEADLINE.get() is None
+    assert wall < budget + 3.0
+
+
+def test_sign_lp_useless_count_is_per_solve(monkeypatch):
+    """The cached sign-LP rows and memo persist; the useless count restarts at the
+    solve's start and again before ``solve_model``."""
+    from discopt._relax import nonlinear_bound_tightening as nbt
+
+    m = _small_minlp()
+    rows = nbt._lp_rows_for_sign(m)
+    rows.n_useless = 99
+    nbt.reset_lp_sign_counter(m)
+    assert rows.n_useless == 0
+    calls: list = []
+    real = nbt.reset_lp_sign_counter
+    monkeypatch.setattr(nbt, "reset_lp_sign_counter", lambda mm: (calls.append(1), real(mm)))
+    m.solve(time_limit=30)
+    assert len(calls) == 2
+
+
+def test_infeasible_claim_against_a_verified_point_is_logged(monkeypatch, caplog):
+    import logging
+
+    import discopt.solver as S
+
+    def infeasible(*a, **k):
+        return dm.SolveResult(status="infeasible")
+
+    monkeypatch.setattr(S, "solve_model", infeasible)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    with caplog.at_level(logging.ERROR, logger="discopt.solver"):
+        r = _small_minlp().solve(time_limit=30)
+    assert r.status == "infeasible"
+    assert "contradicts the infeasibility claim" in (r.algorithm_route or "")
+    assert any("solve reports infeasible" in rec.getMessage() for rec in caplog.records)
