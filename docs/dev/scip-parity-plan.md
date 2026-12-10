@@ -609,7 +609,10 @@ min set: 3.
 
 ### SP-4. Convex route: how much root gap does the master's cut loop close?
 
-Status: open. Prerequisite: SP-0. This is the largest single bucket (64).
+Status: done 2026-12-10 by `DISCOPT_OA_NODE_CUT_CAP_SCALE` (graduated); see §6
+SP-4. The separator-family work below was not built; it stays open here for a
+later iteration (rsyn*m, clay, no7, sssd are not moved by the cap).
+Was: open. Prerequisite: SP-0. This is the largest single bucket (64).
 
 Hypothesis: on convex MINLPs the in-house lazy master closes less of the root
 integrality gap than SCIP's separation does, so its tree is larger at equal or
@@ -1054,7 +1057,7 @@ Item status board:
 | SP-1 | open | DISCOPT_MILP_PRIMARY_FULL_BUDGET | | |
 | SP-2 | open | DISCOPT_EXIT_RESUME | | |
 | SP-3 | open | - | | |
-| SP-4 | open | DISCOPT_LP_NLP_BB_ROOT_SEPARATORS | | |
+| SP-4 | done (graduated) | DISCOPT_OA_NODE_CUT_CAP_SCALE | +2 new (squfl020-040, squfl025-025), 0 lost; separator families not built | not yet run |
 | SP-5 | open | DISCOPT_KERNEL_MIP_CUTS | | |
 | SP-6 | open | DISCOPT_KERNEL_BESTBOUND_NLP | | |
 | SP-7 | open | DISCOPT_KERNEL_ADMIT_* | | |
@@ -1138,6 +1141,22 @@ what changes in the plan. Newest last.
   escalation: the bucket estimate "budget and exit defects, 5-10" (§2) is
   wrong, now measured at about 0. The cut-closure buckets behind SP-4 and SP-5
   are not contradicted by this.
+
+- **2026-12-10, SP-4. "The master's cut loop closes less root gap than SCIP's."**
+  Confirmed, and one cause converts instances. Root gap closed on 19 pairs:
+  median 0.513 (discopt) vs 0.648 (SCIP default); kill criterion not met. The
+  statement above that the lazy master's root loop is c-MIR only is wrong: it
+  runs Gomory, knapsack cover and c-MIR. Entry step 4 (existing knobs) found the
+  lever: the fractional-node ECP row cap is a flat 500 rows per solve, while the
+  hook cuts each nonlinear row and each disaggregated epigraph column
+  separately. Built `cap = max(500, 8 * n_objects)` (unchanged at 62 objects or
+  fewer), not the `ROOT_SEPARATORS` selector the item proposed. Panels (30 s, 2
+  reps, OFF vs ON, every incumbent verified): the 39 instances the rule fires on
+  (by a census of the corpus), solved runs 27 -> 33, newly solved squfl020-040
+  and squfl025-025, none lost, 0 wrong; protect panel (81), 157 -> 158, none
+  lost. Graduated default ON. Measurement in `performance-plan.md` §143. The
+  remaining SP-4 bucket (rsyn*m, clay, no7, sssd, the layout instances) is not
+  moved by this; the separator-family part stays open in SP-4. Next: SP-5.
 
 ## 7. Standing gates (every PR from this plan)
 
