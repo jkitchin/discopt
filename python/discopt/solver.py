@@ -17286,6 +17286,7 @@ def _heur_first_run(
         if not tuning.heuristic_runs(name):
             continue
         cap = min(left, share * after_start)
+        _t_h = time.perf_counter()
         try:
             extra = {} if backend is None else {"backend": backend}
             r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
@@ -17294,6 +17295,8 @@ def _heur_first_run(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
             )
             continue
+        finally:
+            HEUR_FIRST_WALLS[name] += time.perf_counter() - _t_h
         HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
         if r.status == "found" and r.x_flat is not None and r.objective is not None:
             logger.info(
@@ -17313,6 +17316,9 @@ def _heur_first_run(
 
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
 HEUR_FIRST_STATS: collections.Counter = collections.Counter()
+#: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490): the
+#: per-class cost record lead 3 of #2490 (order the phase by model class) needs.
+HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it

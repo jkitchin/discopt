@@ -19589,8 +19589,8 @@ LP pump 3.7 s (4 sub-NLPs), no point. ON: phase 9.0 s (its `nonconvex_pump` 7.16
 The seed re-ran, on the same model, a heuristic the phase had just run for more than
 twice the seed's cap without a point.
 
-**Change: `DISCOPT_HEUR_FIRST_SEED_SKIP` (default OFF, documented opt-out).** The phase
-now records each heuristic's status and wall (`HEUR_FIRST_WALLS`, and an outcomes dict
+**Tried: `DISCOPT_HEUR_FIRST_SEED_SKIP` (retired in the same PR).** The phase
+recorded each heuristic's status and wall (`HEUR_FIRST_WALLS`, and an outcomes dict
 handed to the kernel through `_HEUR_FIRST_OUTCOMES` only when the phase found nothing).
 Under the flag the seed skips `undercover` and `nonconvex_pump` when the phase ran them
 to `not_found`, or to `time_limit` after at least the seed's own cap. On 4stufen the LP
@@ -19603,7 +19603,21 @@ the in-repo corpus plus the #2469 instances, 280 rows, 30 s, 3 jobs, interleaved
 identical code, and they still differ by 5 points gained / 5 lost, one certificate
 (tspn10) and 4/4 bounds: that is this machine's run-to-run spread at 30 s. Re-run of the
 20 where it fired, 3 reps each: points 12/60 -> 13/60 (mpbp_46 0/3 -> 1/3), certified
-3 -> 3. Cert-clean and neutral, so kept OFF (audit row).
+3 -> 3. Cert-clean and neutral.
+
+**The six at 45 s** (a stand-in for the 30 s panel machine: here heuristics-first OFF
+finds most of them only at 45 s), three arms, 3 reps each, points per instance
+off / on / on+skip: 4stufen 1/1/2, crudeoil_lee4_05 2/3/2, arki0006 0/2/0,
+kan_r5_h1_n8 3/2/3, watertreatnd_flow 3/3/2, portfol_classical200_2 3/3/3; totals
+12 / 14 / 12 of 18. With the time scaled the phase does not lose these six to the
+phase-off arm, and the skip gives back what the phase gained (arki0006). The skip was
+retired (audit row); the per-heuristic wall record (`HEUR_FIRST_WALLS`) is kept.
+
+*Panel-checker note, not a solver defect:* at 45 s watertreatnd_flow returned, in the
+off and on arms alike, a certified incumbent at 348337.040858 that the panel's 1e-5
+*absolute* check flags: `x60 = 1500 x55^0.7 + 8000 x55` off by 8.2e-4 with `x60`
+about 3.2e5 (2.6e-9 relative). The certified bound, 348337.04086, is below the
+reference optimum 348337.0417.
 
 **Falsified / not pursued.**
 - *Lead 2 (decide the #2431 trial slice after the phase)*: already so;
@@ -19612,7 +19626,16 @@ identical code, and they still differ by 5 points gained / 5 lost, one certifica
   the pump alone on 4stufen for 15 s ran 33 rounds and 32 sub-NLPs with no point, so
   more pump time is not what 4stufen lacks on this machine.
 
-**Open.** #2490's criterion needs a machine where its losses reproduce with the phase
-OFF; there, the three-arm panel above decides the flag (graduate if on+skip wins them
-back with no loss, retire otherwise). The per-heuristic walls now recorded are the
-input lead 3 (order heuristics by model class) needs.
+**Lead 3 (order the phase by model class), read from the 30 s panel's walls.** The
+phase ran on 148 instances, found a point on 66 and nothing on 82 (median 6.7 s spent,
+90th percentile 8.8 s). By free integer columns: at <= 10, `linear_rounding` found
+nothing in 17 runs (24 s) and `round_and_fix` nothing in 6; at 11-100, `undercover`
+nothing in 18; over all, `round_and_fix` nothing in 12. Reordering only moves *when*
+a successful phase finds its point; a phase that finds nothing runs every heuristic
+whatever the order, which is the #2490 case, so lead 3 cannot recover these losses.
+Dropping the zero-yield heuristics per class would save about 1-2 s on a failed
+phase, a cut read off one panel; not shipped on this evidence. Every point the phase
+found came by 6.9 s (9 of the 40 that mattered after 5 s).
+
+**Status.** At 3 reps the scaled-time measurement points to a machine-speed effect of
+the phase's fixed share of a 30 s limit, not a defect the seed can fix.
