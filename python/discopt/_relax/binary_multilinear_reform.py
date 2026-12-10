@@ -101,7 +101,9 @@ recursive walkers (term classifier, LP extractor) at O(log n) depth.
 
 from __future__ import annotations
 
+import math
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -175,13 +177,25 @@ def _min_degree() -> int:
 
 
 # Budget caps: abort (fall back to the existing paths) rather than emit an
-# intractable MILP. The row cap is calibrated to the in-house MILP engines'
-# dense LP marshaling (extract_lp_data materializes an (m, n+m) float64
-# matrix): autocorr_bern25-25 needs ~1.6k rows under the squared-form encoding
-# and fits comfortably; a 15k-row flat expansion of the same model would OOM.
+# intractable MILP. The row cap was 6,000, calibrated to a dense LP marshaling
+# (an (m, n+m) float64 matrix) that no MILP route performs any more: measured
+# 2026-12-09 (#2487) through ``Model.solve`` on the reformed MINLPLib
+# ``pedigree_ex1058`` (50,119 rows x 50,310 columns) and ``color_lab2_4x0``
+# (74,462 x 45,150), peak RSS was 813 / 835 MB on the default (HiGHS) route and
+# 648 / 701 MB under ``DISCOPT_LP_ENGINE=rust``; a dense matrix of the first
+# would be 20 GB. At 6,000 the pass refused the whole pedigree family, the
+# smallest of which (``pedigree_ex485``, 7,300 rows) solves as the exact MILP and
+# not on any other route (performance-plan section 140). The cap now only keeps
+# the emitted MILP within the sizes measured.
 _MAX_MONOMIALS = 200_000
-_MAX_EXPAND_OPS = 10_000_000
-_MAX_ROWS = 6_000
+# #2487: 2,000,000 (was 10,000,000). The work charged changed (additions no longer
+# pay for a copy of the accumulator; every node visited is charged), so the old
+# value no longer bounded the time: refusals took up to 4x longer than before.
+# Measured over the 308 MINLPLib instances whose nonlinear terms involve binaries
+# only: the 188 the pass fires on need at most 1,279,832 (``telecomsp_metro``);
+# the refusals it bounds are ``hadamard_9``, ``pedigree_sim2000`` and ``pb*``.
+_MAX_EXPAND_OPS = 2_000_000
+_MAX_ROWS = 100_000
 # Largest constant integer exponent expanded by repeated multiplication.
 _MAX_POW = 16
 # Syntactic degree values in the cheap gate saturate here (avoids overflow on
@@ -214,6 +228,20 @@ def _binary_like(var: Variable, elem: int) -> bool:
     lo = float(np.asarray(var.lb).flat[elem])
     hi = float(np.asarray(var.ub).flat[elem])
     return lo > -1.0 and hi < 2.0
+
+
+def _fixed_value(var: Variable, elem: int) -> Optional[float]:
+    """The value of ``var[elem]`` when its bounds fix it (``lb == ub``, finite), else
+    ``None``. A fixed column is a constant at every point of the model's box, so the
+    expansion reads it as one (#2487): MINLPLib's ``pedigree_*`` write fixed
+    continuous columns into products with binaries (``b*x``, ``x**2`` with
+    ``x.fx = 0``), and reading ``x**2`` as a repeated non-binary factor made the
+    whole exact linearization abstain."""
+    lo = float(np.asarray(var.lb).flat[elem])
+    hi = float(np.asarray(var.ub).flat[elem])
+    if lo == hi and math.isfinite(lo):
+        return lo
+    return None
 
 
 def _integer_valued(var: Variable) -> bool:
@@ -373,10 +401,12 @@ def _gate_eval(
     affine = affine_array_sum(node)
     if affine is not None:
         var, coefs = affine
-        live = np.flatnonzero(coefs)
-        return (1 if live.size else 0, all(_binary_like(var, int(e)) for e in live), True)
+        live = [int(e) for e in np.flatnonzero(coefs) if _fixed_value(var, int(e)) is None]
+        return (1 if live else 0, all(_binary_like(var, e) for e in live), True)
     ref = _leaf_ref(node)
     if ref is not None:
+        if _fixed_value(ref[0], ref[1]) is not None:
+            return (0, True, True)
         return (1, _binary_like(ref[0], ref[1]), True)
     if isinstance(node, (IndexExpression, Variable)):
         return (0, True, False)  # vector/opaque reference
@@ -424,12 +454,31 @@ class _ExpandCtx:
     """Shared state of one reformulation attempt: the (var, elem) -> reference
     registry, the binary/integer-likeness caches, and the expansion-work budget."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_monomials: int = _MAX_MONOMIALS) -> None:
+        # The largest polynomial worth building: a body with more monomials than
+        # this is refused as soon as it has them (see ``_poly_accumulate``).
+        self.max_monomials = max_monomials
+        self.fixed: dict[tuple[int, int], Optional[float]] = {}
+        self.spines: dict[int, list[tuple[float, Expression]]] = {}
         self.refs: dict[tuple[int, int], Expression] = {}
         self.is_bin: dict[tuple[int, int], bool] = {}
         self.is_int: dict[tuple[int, int], bool] = {}
         self.ops = 0
         self.matmul: _MatMulCache = {}
+
+    def fixed_value(self, var: Variable, elem: int) -> Optional[float]:
+        key = (var._index, elem)
+        if key not in self.fixed:
+            self.fixed[key] = _fixed_value(var, elem)
+        return self.fixed[key]
+
+    def spine(self, node: Expression) -> list[tuple[float, Expression]]:
+        # Computed for the walk's children and again for the node's value. Nodes
+        # are the model's own, alive for the whole pass, so an ``id`` is stable.
+        key = id(node)
+        if key not in self.spines:
+            self.spines[key] = _additive_spine(node)
+        return self.spines[key]
 
     def register(self, var: Variable, elem: int, ref: Expression) -> tuple[int, int]:
         key = (var._index, elem)
@@ -440,39 +489,33 @@ class _ExpandCtx:
         return key
 
 
-def _poly_add(p: dict, q: dict, ctx: _ExpandCtx, sign: float = 1.0) -> dict:
-    # #1456: ``_MAX_MONOMIALS`` bounds the SIZE of the result and the old
-    # product-op budget bounded the work of ONE ``_poly_mul``; nothing bounded
-    # the cumulative WORK of the accumulate loop. ``out = dict(p)`` copies the
-    # whole accumulator on every call, so accumulating a polynomial that sits
-    # just under the size budget is quadratic in the number of addends -- and
-    # every individual call passes every existing check.
-    #
-    # Measured on hadamard_9 with this budget lifted out of the way: 200,000
-    # adds copying 2.0e10 entries over 154 s, ending in
-    # ``_Unsupported("monomial budget exceeded")``. It never had a
-    # reformulation to deliver; the whole 154 s bought the answer "unchanged".
-    # This is a pre-solve pass, so a ``time_limit`` cannot reach it.
-    #
-    # So charge adds to the same running total as products. The budget VALUE is
-    # unchanged -- only what counts against it -- and that is what makes the
-    # change free: surveyed over all 1610 MINLPLib instances the pass fires on
-    # 52, and the most cumulative work any instance that actually receives a
-    # reformulation asks for is 959,794 (``autocorr_bern35-09``), a 10.4x
-    # margin. The 1610-instance A/B changed no instance's outcome.
-    ctx.ops += len(p) + len(q)
+def _poly_accumulate(out: dict, q: dict, ctx: _ExpandCtx, sign: float) -> None:
+    """``out += sign * q`` in place (``sign`` any scalar factor).
+
+    #1456: ``_MAX_MONOMIALS`` bounds the SIZE of a polynomial and a product's
+    charge bounds the work of ONE ``_poly_mul``; additions are charged to the same
+    running total so the cumulative work of a sum is bounded too. Measured on
+    hadamard_9 before that: 200,000 adds copying 2.0e10 entries over 154 s, ending
+    in ``_Unsupported("monomial budget exceeded")``. This is a pre-solve pass, so a
+    ``time_limit`` cannot reach it.
+
+    #2487: the add was then ``out = dict(p); out += q``, a copy of the accumulator
+    per addend, and charged ``len(p) + len(q)``, so a sum of ``N`` products cost
+    ``O(N**2)`` and ``pedigree_ex485``'s one row of ~7,000 products exceeded
+    ``_MAX_EXPAND_OPS``. Accumulating in place costs and charges ``len(q)``; the
+    size check stays after every add, as it was, so a sum that outgrows
+    ``_MAX_MONOMIALS`` is refused as soon as it does."""
+    ctx.ops += len(q)
     if ctx.ops > _MAX_EXPAND_OPS:
         raise _Unsupported("expansion work budget exceeded")
-    out = dict(p)
     for m, c in q.items():
         nc = out.get(m, 0.0) + sign * c
         if nc == 0.0:
             out.pop(m, None)
         else:
             out[m] = nc
-    if len(out) > _MAX_MONOMIALS:
+    if len(out) > ctx.max_monomials:
         raise _Unsupported("monomial budget exceeded")
-    return out
 
 
 def _poly_scale(p: dict, c: float) -> dict:
@@ -502,7 +545,7 @@ def _poly_mul(p: dict, q: dict, ctx: _ExpandCtx) -> dict:
                 out.pop(m, None)
             else:
                 out[m] = nc
-    if len(out) > _MAX_MONOMIALS:
+    if len(out) > ctx.max_monomials:
         raise _Unsupported("monomial budget exceeded")
     return out
 
@@ -524,6 +567,8 @@ def _expand_children(node: Expression, ctx: _ExpandCtx) -> list[Expression]:
         return [contraction]
     if affine_array_sum(node) is not None:
         return []
+    if _is_additive(node):
+        return [child for _, child in ctx.spine(node)]
     if isinstance(node, BinaryOp):
         return [node.left, node.right]
     if isinstance(node, UnaryOp):
@@ -532,13 +577,102 @@ def _expand_children(node: Expression, ctx: _ExpandCtx) -> list[Expression]:
         return [node.operand]
     if isinstance(node, SumExpression):
         return [node.operand]
-    if isinstance(node, SumOverExpression):
-        return list(node.terms)
     if isinstance(node, (Constant, Parameter)):
         return []
     if _leaf_ref(node) is not None:
         return []
     raise _Unsupported(f"unsupported node {type(node).__name__}")
+
+
+def _is_additive(node: Expression) -> bool:
+    return isinstance(node, SumOverExpression) or (
+        isinstance(node, BinaryOp) and node.op in ("+", "-")
+    )
+
+
+def _additive_spine(node: Expression) -> list[tuple[float, Expression]]:
+    """The addends of the ``+``/``-``/``neg``/``sum`` spine under *node*, with their
+    signs, left to right. An expression ``a + b + c + ...`` arrives as a left-deep
+    chain of binary ``+`` nodes; expanding it node by node built a new polynomial
+    at every node, a copy of everything summed so far, so a row of ``N`` products
+    cost ``O(N**2)`` and ran into ``_MAX_EXPAND_OPS`` (#2487: ``pedigree_ex485``'s
+    one quadratic row, ~4,000 products). Summing the spine's addends into one
+    accumulator costs the size of the addends."""
+    out: list[tuple[float, Expression]] = []
+    stack: list[tuple[float, Expression]] = [(1.0, node)]
+    while stack:
+        sign, cur = stack.pop()
+        if isinstance(cur, SumOverExpression):
+            stack.extend((sign, t) for t in reversed(cur.terms))
+        elif isinstance(cur, BinaryOp) and cur.op in ("+", "-"):
+            stack.append((-sign if cur.op == "-" else sign, cur.right))
+            stack.append((sign, cur.left))
+        elif isinstance(cur, UnaryOp) and cur.op == "neg" and cur is not node:
+            stack.append((-sign, cur.operand))
+        else:
+            out.append((sign, cur))
+    return out
+
+
+def _leaf_product_poly(node: Expression, ctx: _ExpandCtx) -> Optional[dict]:
+    """The expansion of a product chain of leaves and constants, or ``None``.
+
+    A chain is ``*`` nodes over leaves, scalar constants and ``leaf ** k`` for a
+    small non-negative integer ``k``; anything else returns ``None`` and is left
+    to :func:`_expand_to_multilinear`. The arithmetic is that function's: a
+    repeated binary factor collapses (``b**2 == b``), a repeated non-binary one is
+    refused, a fixed leaf is its value. What it saves is a walk per addend: a
+    body of ``N`` monomials paid a memo, a stack and a children list ``N`` times
+    (#2487: ``pedigree_sim2000``'s row has 913,710 addends, ``hadamard_9``'s
+    objective 362,881 eight-factor chains, ``pb302095``'s 331,200)."""
+    coef = 1.0
+    keys: set = set()
+    stack: list[Expression] = [node]
+    visited = 0
+    while stack:
+        cur = stack.pop()
+        visited += 1
+        if isinstance(cur, BinaryOp) and cur.op == "*":
+            stack.append(cur.right)
+            stack.append(cur.left)
+            continue
+        if isinstance(cur, Constant):
+            coef *= _scalar_constant(cur)
+            continue
+        power = 1
+        if isinstance(cur, BinaryOp) and cur.op == "**" and isinstance(cur.right, Constant):
+            k = _scalar_constant(cur.right)
+            if k != int(k) or not (0 <= k <= _MAX_POW):
+                return None
+            power, cur = int(k), cur.left
+        ref = _leaf_ref(cur)
+        if ref is None:
+            return None
+        if power == 0:
+            continue
+        var, elem, ref_expr = ref
+        fixed = ctx.fixed_value(var, elem)
+        if fixed is not None:
+            coef *= fixed**power
+            continue
+        key = ctx.register(var, elem, ref_expr)
+        if (power > 1 or key in keys) and not ctx.is_bin[key]:
+            raise _Unsupported("repeated non-binary factor")
+        keys.add(key)
+    ctx.ops += visited
+    if ctx.ops > _MAX_EXPAND_OPS:
+        raise _Unsupported("expansion work budget exceeded")
+    if coef == 0.0:
+        return {}
+    return {_Mono(tuple(keys)) if keys else _EMPTY: coef}
+
+
+def _leaf_poly(ref: tuple[Variable, int, Expression], ctx: _ExpandCtx) -> dict:
+    var, elem, ref_expr = ref
+    fixed = ctx.fixed_value(var, elem)
+    if fixed is not None:
+        return {_EMPTY: fixed} if fixed != 0.0 else {}
+    return {_Mono((ctx.register(var, elem, ref_expr),)): 1.0}
 
 
 def _expand_to_multilinear(root: Expression, ctx: _ExpandCtx) -> dict:
@@ -559,6 +693,13 @@ def _expand_to_multilinear(root: Expression, ctx: _ExpandCtx) -> dict:
             stack.extend(pending)
             continue
         stack.pop()
+        # #2487: every node visited is charged too. With additions charged only
+        # their size, a model of many small addends (hadamard_9: 362,882) did
+        # little counted work and much uncounted walking, and took 4x longer to
+        # be refused.
+        ctx.ops += 1
+        if ctx.ops > _MAX_EXPAND_OPS:
+            raise _Unsupported("expansion work budget exceeded")
         memo[id(node)] = _expand_eval(node, memo, ctx)
     return memo[id(root)]
 
@@ -578,31 +719,30 @@ def _expand_eval(node: Expression, memo: dict[int, dict], ctx: _ExpandCtx) -> di
         return memo[id(_matmul_contraction(node, ctx.matmul))]
     ref = _leaf_ref(node)
     if ref is not None:
-        var, elem, ref_expr = ref
-        key = ctx.register(var, elem, ref_expr)
-        return {_Mono((key,)): 1.0}
+        return _leaf_poly(ref, ctx)
     affine = affine_array_sum(node)
     if affine is not None:
         poly: dict = {}
         for var, elem, ref_expr, coef in _affine_entries(*affine):
+            fixed = ctx.fixed_value(var, elem)
+            if fixed is not None:
+                if fixed != 0.0:
+                    poly[_EMPTY] = poly.get(_EMPTY, 0.0) + coef * fixed
+                continue
             poly[_Mono((ctx.register(var, elem, ref_expr),))] = coef
-        return poly
+        return {m: c for m, c in poly.items() if c != 0.0}
     if isinstance(node, UnaryOp):  # only "neg" reaches here
         return _poly_scale(memo[id(node.operand)], -1.0)
     if isinstance(node, SumExpression):
         return memo[id(node.operand)]
-    if isinstance(node, SumOverExpression):
+    if _is_additive(node):
         out: dict = {}
-        for t in node.terms:
-            out = _poly_add(out, memo[id(t)], ctx)
+        for sign, child in ctx.spine(node):
+            _poly_accumulate(out, memo[id(child)], ctx, sign)
         return out
     if isinstance(node, BinaryOp):
         left = memo[id(node.left)]
         right = memo[id(node.right)]
-        if node.op == "+":
-            return _poly_add(left, right, ctx)
-        if node.op == "-":
-            return _poly_add(left, right, ctx, sign=-1.0)
         if node.op == "*":
             return _poly_mul(left, right, ctx)
         if node.op == "/":
@@ -940,8 +1080,10 @@ def _process_body(root: Expression, ctx: _ExpandCtx, eff: Optional[float]) -> _P
             if grid is not None and grid[1] - grid[0] >= 2 and len(inner) >= 2:
                 squares.append(_SquareTerm(coef, inner, grid[0], grid[1], grid[2]))
                 continue
-        poly = _expand_to_multilinear(node, ctx)
-        flat = _poly_add(flat, _poly_scale(poly, coef), ctx)
+        poly = _leaf_product_poly(node, ctx)
+        if poly is None:
+            poly = _expand_to_multilinear(node, ctx)
+        _poly_accumulate(flat, poly, ctx, coef)
     return _ProcessedBody(flat=flat, squares=squares)
 
 
@@ -1104,16 +1246,30 @@ def _reformulate(model: Model) -> Model:
         return model
     if _model_carries_unsupported_state(model):
         return model
+    # Every row is kept and every product adds at least one: a model past the row
+    # cap on its own rows is refused before anything is expanded (#2487: on
+    # ``faclay80``, 164,322 rows, the expansion otherwise ran to the end first).
+    if len(model._constraints) > _MAX_ROWS:
+        return model
 
     mu = 1.0 if obj.sense == ObjectiveSense.MINIMIZE else -1.0
     objvar_row = _detect_objvar_row(model, mu)
 
-    ctx = _ExpandCtx()
+    # A sum with more than ``_MAX_ROWS + n + 1`` monomials has more than
+    # ``_MAX_ROWS`` products (at most ``n + 1`` are constant or linear), and each
+    # product emits a row, so it can never fit: refuse it when it gets there, not
+    # after it is built (#2487: ``pb302095``'s objective has 165,900 products, and
+    # expanding all of them took 4 s only to be refused at the row cap).
+    n_flat = sum(v.size for v in model._variables)
+    ctx = _ExpandCtx(min(_MAX_MONOMIALS, _MAX_ROWS + n_flat + 1))
     if objvar_row is None:
         obj_body = _process_body(obj.expression, ctx, eff=mu)
     else:
         obj_body = _process_body(obj.expression, ctx, eff=None)
     con_bodies: list[_ProcessedBody] = []
+    # A lower bound on the emitted rows, kept as the bodies are expanded: the
+    # model's rows plus one Fortet row per distinct product seen so far.
+    seen_products: set = {m for m in obj_body.flat if len(m) >= 2}
     for i, c in enumerate(model._constraints):
         if objvar_row is not None and i == objvar_row[0]:
             # The defining row transmits the objective pressure to its squares
@@ -1123,6 +1279,9 @@ def _reformulate(model: Model) -> Model:
             con_bodies.append(_process_body(c.body, ctx, eff=-mu / objvar_row[1]))
         else:
             con_bodies.append(_process_body(c.body, ctx, eff=None))
+        seen_products.update(m for m in con_bodies[-1].flat if len(m) >= 2)
+        if len(model._constraints) + len(seen_products) > _MAX_ROWS:
+            return model
 
     all_bodies = [obj_body, *con_bodies]
 
@@ -1151,9 +1310,12 @@ def _reformulate(model: Model) -> Model:
             n_squares += 1
     if max_degree < _min_degree():
         return model
+    sides = _fortet_sides(monos, obj_body, mu, objvar_row, model._constraints, con_bodies)
     n_rows = (
         len(model._constraints)
-        + sum(len(m) + 1 for m in monos)  # Fortet rows per monomial
+        + sum(  # Fortet rows per monomial: len(m) upper rows, 1 lower row
+            (len(m) if sides[m][1] else 0) + (1 if sides[m][0] else 0) for m in monos
+        )
         + n_squares  # y == L linking rows
         + n_secant_rows
     )
@@ -1193,17 +1355,20 @@ def _reformulate(model: Model) -> Model:
         aux[mono] = z
         aux_spec.append(("z", tuple(_flat(k) for k in sorted(mono))))
         refs = [ctx.refs[k] for k in sorted(mono)]
+        need_lower, need_upper = sides[mono]
         # z <= b_i for every factor (z >= 0 is the variable's lower bound).
-        for r in refs:
-            aux_rows.append(Constraint(BinaryOp("-", z, r), "<=", 0.0))
+        if need_upper:
+            for r in refs:
+                aux_rows.append(Constraint(BinaryOp("-", z, r), "<=", 0.0))
         # z >= sum_i b_i - (n-1)  <=>  z - sum_i b_i + (n-1) >= 0. RHS kept at
         # 0 with the constant folded into the body (the LP extractor folds the
         # body against a zero RHS; see integer_product_reform's note).
-        lower: Expression = z
-        for r in refs:
-            lower = BinaryOp("-", lower, r)
-        lower = BinaryOp("+", lower, Constant(float(len(refs) - 1)))
-        aux_rows.append(Constraint(lower, ">=", 0.0))
+        if need_lower:
+            lower: Expression = z
+            for r in refs:
+                lower = BinaryOp("-", lower, r)
+            lower = BinaryOp("+", lower, Constant(float(len(refs) - 1)))
+            aux_rows.append(Constraint(lower, ">=", 0.0))
 
     # Secant epigraphs: per encodable square, y == linearized(E) plus the
     # integer-point secants t >= (2j+1)*y - j*(j+1). At every integer y their
@@ -1289,6 +1454,75 @@ def _reformulate(model: Model) -> Model:
     carry_complementarities(model, new_model, pass_name="binary-multilinear linearization")
     carry_validation_guards(model, new_model)  # #1498
     return new_model
+
+
+def _one_sided_fortet_enabled() -> bool:
+    """``DISCOPT_BML_ONE_SIDED_FORTET`` (#2487, default ON): emit only the Fortet
+    rows a monomial's uses can exploit. ``=0`` emits both sides for every monomial,
+    the encoding before #2487; it is kept so the two can be A/B'd."""
+    return os.environ.get("DISCOPT_BML_ONE_SIDED_FORTET", "1") != "0"
+
+
+def _fortet_sides(
+    monos: set,
+    obj_body: _ProcessedBody,
+    mu: float,
+    objvar_row: Optional[tuple[int, float]],
+    constraints: list,
+    con_bodies: list[_ProcessedBody],
+) -> dict:
+    """``{monomial: (need_lower, need_upper)}`` -- which Fortet rows each aux needs.
+
+    ``z = prod b`` is pinned by two sides: ``z >= sum b - (n-1)`` (lower) and
+    ``z <= b_i`` (upper). A use of ``z`` that is hurt by a larger ``z`` (a positive
+    coefficient in a ``<=`` row, negative in a ``>=`` row, positive objective
+    pressure) can only be exploited by pushing ``z`` *below* the product, so it needs
+    the lower side alone; the opposite sign needs the upper side alone; an equality,
+    the objective-variable row and a square's linking row need both. With every
+    use on one side, each feasible point of the reformed model satisfies the
+    original rows at its ``b`` (the row only loosens with ``z`` on that side's
+    product) and every original point extends with ``z = prod b``, so the
+    projection onto ``b`` is exact -- and the LP value too: moving ``z`` onto the
+    kept side's envelope never violates the dropped side (``sum b - (n-1) <=
+    min b_i`` on ``[0, 1]``) and only helps every use.
+
+    Measured (#2487): ``pedigree_ex485``'s one quadratic ``<=`` row has 7,004
+    pair products with positive coefficients, 21,012 Fortet rows with both sides
+    (past ``_MAX_ROWS``) and 7,004 with one."""
+    both = (True, True)
+    if not _one_sided_fortet_enabled():
+        return dict.fromkeys(monos, both)
+    need: dict = {m: [False, False] for m in monos}
+
+    def _mark(poly: dict, direction: Optional[float]) -> None:
+        # direction > 0: a larger value of the body is worse; < 0: better;
+        # None: both sides matter.
+        for m, c in poly.items():
+            if m not in need:
+                continue
+            if direction is None:
+                need[m][0] = need[m][1] = True
+            elif direction * c > 0.0:
+                need[m][0] = True
+            elif direction * c < 0.0:
+                need[m][1] = True
+
+    def _mark_body(pb: _ProcessedBody, direction: Optional[float]) -> None:
+        _mark(pb.flat, direction)
+        for sq in pb.squares:  # y == L(E): an equality
+            _mark(sq.poly, None)
+
+    _mark_body(obj_body, mu)
+    for i, (c, pb) in enumerate(zip(constraints, con_bodies, strict=True)):
+        if objvar_row is not None and i == objvar_row[0]:
+            _mark_body(pb, None)
+        elif c.sense == "<=":
+            _mark_body(pb, 1.0)
+        elif c.sense == ">=":
+            _mark_body(pb, -1.0)
+        else:
+            _mark_body(pb, None)
+    return {m: (lo, hi) for m, (lo, hi) in need.items()}
 
 
 def _heuristic_meta(
@@ -1482,11 +1716,14 @@ class _FlipSearch:
                 for j in set(idxs) & bitset:
                     others = tuple(k for k in idxs if k != j)
                     self.sq_by_bit[j].append((q, c2, others))
+        self.cost = {j: 1 + len(self.flat_by_bit[j]) + len(self.sq_by_bit[j]) for j in self.bits}
 
     def descend(self, xb: dict[int, float], budget: list) -> float:
         """Steepest-descend *xb* in place; returns the raw objective value.
-        ``budget`` is a single-element mutable flip-probe countdown shared
-        across restarts (deterministic work cap)."""
+        ``budget`` is ``[flip probes, work]``, two mutable countdowns shared
+        across restarts (deterministic work caps). A probe of bit ``j`` charges
+        one probe and ``1 + (monomials containing j)`` work, so the work cap
+        bounds the time whatever the model's density (#2487)."""
         meta = self.meta
         e_vals = []
         for _, iterms, iconst in meta["squares"]:
@@ -1498,10 +1735,11 @@ class _FlipSearch:
                 e += term
             e_vals.append(e)
         mu = meta["sense_mul"]
-        while budget[0] > 0:
+        while budget[0] > 0 and budget[1] > 0:
             best_j, best_d, best_des = None, -1e-9, None
             for j in self.bits:
                 budget[0] -= 1
+                budget[1] -= self.cost[j]
                 f = 1.0 - 2.0 * xb[j]
                 d_flat = 0.0
                 for coef, others in self.flat_by_bit[j]:
@@ -1529,7 +1767,7 @@ class _FlipSearch:
         # steer the descent; the reported value is recomputed from scratch).
         return _heuristic_value(meta, xb)
 
-    def run(self, restarts: int, max_flip_probes: int, seed: int):
+    def run(self, restarts: int, max_flip_probes: int, seed: int, max_work: int = 0):
         import random
 
         rng = random.Random(seed)
@@ -1540,10 +1778,10 @@ class _FlipSearch:
         ]
         while len(starts) < restarts:
             starts.append({j: float(rng.getrandbits(1)) for j in self.bits})
-        budget = [max_flip_probes]
+        budget = [max_flip_probes, max_work if max_work > 0 else sys.maxsize]
         best_val, best_bits = None, None
         for xb in starts:
-            if budget[0] <= 0:
+            if budget[0] <= 0 or budget[1] <= 0:
                 break
             for jf, vf in self.meta["fixed"]:
                 xb[jf] = vf
@@ -1553,8 +1791,23 @@ class _FlipSearch:
         return best_val, best_bits
 
 
+# Work cap of the flip search, in monomial visits (#2487). The probe cap alone
+# let a probe's cost grow with the model's density: once the row cap was raised,
+# the search ran 53 s on ising2_5-300_5555 and 76 s on autocorr_bern45-45 under a
+# 30 s time limit (it reads no clock). Measured over the 188 binary-polynomial
+# MINLPLib instances the pass fires on: every instance it fired on before the cap
+# was raised uses at most 19.2M (chimera_mgw-c8-507-onc8-01), so their searches
+# are unchanged; the rest stop after a few seconds (~3-6M visits/s).
+_HEURISTIC_MAX_WORK = 20_000_000
+
+
 def heuristic_incumbent(
-    reformed: Model, *, restarts: int = 512, max_flip_probes: int = 2_000_000, seed: int = 0
+    reformed: Model,
+    *,
+    restarts: int = 512,
+    max_flip_probes: int = 2_000_000,
+    seed: int = 0,
+    max_work: int = _HEURISTIC_MAX_WORK,
 ) -> Optional[np.ndarray]:
     """Deterministic 1-flip steepest-descent local search over the binary
     variables of a reformed model whose recorded structure proves EVERY bit
@@ -1563,8 +1816,8 @@ def heuristic_incumbent(
     extended over the reformed variable vector, or ``None`` when the class
     argument does not apply. Purely a primal seed: the MILP driver re-validates
     it, and a better incumbent only prunes — it never changes the certified
-    optimum. Fixed ``seed``/``restarts``/``max_flip_probes`` keep the search
-    deterministic unconditionally — this routine reads no clock, so it does not
+    optimum. Fixed ``seed``/``restarts``/``max_flip_probes``/``max_work`` keep
+    the search deterministic unconditionally — this routine reads no clock, so it does not
     depend on ``solve(deterministic=...)``, whose default is ``False``."""
     meta = getattr(reformed, "_bml_heuristic", None)
     if not meta:
@@ -1572,7 +1825,7 @@ def heuristic_incumbent(
     bits: list[int] = meta["bits"]
     if not bits or len(bits) > 1024:
         return None
-    best_val, best_bits = _FlipSearch(meta).run(restarts, max_flip_probes, seed)
+    best_val, best_bits = _FlipSearch(meta).run(restarts, max_flip_probes, seed, max_work)
     if best_bits is None:
         return None
     x0 = np.zeros(meta["n_orig_flat"], dtype=np.float64)

@@ -56,9 +56,17 @@ def _declining_attempt(monkeypatch):
     """
     import discopt.solvers._convex_kernel as ck
 
-    def _fake_try(model, *, time_limit=3600.0, gap_tolerance=1e-4):
+    calls = []
+
+    def _fake_try(model, *, time_limit=3600.0, gap_tolerance=1e-4, defer_to=None):
+        # ``defer_to`` (#1624) is part of the real signature. Without it every call
+        # raised ``TypeError``, which ``Model.solve`` treats as a declined attempt,
+        # so the sleep never ran and the tests passed on the fake clocks alone.
+        calls.append(time_limit)
         time.sleep(_FAKE_ATTEMPT_S)
         return None  # declined: the caller keeps the default path
+
+    ck._fake_calls = calls
 
     monkeypatch.setattr(ck, "try_convex_solve", _fake_try)
     monkeypatch.setattr(ck, "last_attempt_seconds", lambda: _FAKE_ATTEMPT_S)
@@ -83,6 +91,7 @@ def test_declined_attempt_is_billed_to_wall_time(_declining_attempt):
     """
     res = _tiny_model().solve(time_limit=20.0)
 
+    assert _declining_attempt._fake_calls, "the faked attempt never ran"
     assert res.wall_time >= _FAKE_ATTEMPT_S, (
         f"the {_FAKE_ATTEMPT_S}s convex-kernel attempt is missing from the reported "
         f"wall ({res.wall_time}s) -- the #1422 under-report"
@@ -97,6 +106,7 @@ def test_the_rust_python_partition_survives_the_charge(_declining_attempt):
     / convexity classification and the #779 incumbent verification are Python.
     """
     res = _tiny_model().solve(time_limit=20.0)
+    assert _declining_attempt._fake_calls, "the faked attempt never ran"
     assert res.rust_time + res.python_time == pytest.approx(res.wall_time, rel=1e-6, abs=1e-6)
     assert res.rust_time >= _FAKE_RUST_S
     assert res.python_time >= _FAKE_ATTEMPT_S - _FAKE_RUST_S

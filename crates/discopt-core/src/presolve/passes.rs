@@ -186,6 +186,7 @@ impl PresolvePass for ProbingPass {
             })
             .collect();
         delta.work_units = result.implications.len() as u64;
+        delta.probe_stats = Some(result.stats);
         delta
     }
 }

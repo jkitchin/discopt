@@ -127,12 +127,83 @@ def block_flat_columns(x, offsets: dict[int, int]) -> np.ndarray:
     return cols
 
 
+class _BuilderBlockRows:
+    """One builder block's arrays, shared by its :class:`BuilderLinearRow` rows."""
+
+    __slots__ = ("flat", "col_vars", "col_pos", "col_local", "indptr", "indices", "data")
+
+    def __init__(self, A, x, offsets: dict[int, int]) -> None:
+        self.flat = block_flat_columns(x, offsets)
+        self.col_vars, self.col_pos, self.col_local = block_columns(x)
+        self.indptr = A.indptr
+        self.indices = A.indices
+        self.data = A.data
+
+
+class BuilderLinearRow(LinearRow):
+    """A builder-resident :class:`LinearRow` whose ``coeffs`` and ``terms`` are read
+    off its block on first access.
+
+    ``Model.solve``'s post-solve affine evaluator lists every builder row as a lazy
+    :class:`Constraint` but reads only each row's name and sense; building every
+    row's coefficient dict and term list up front cost ~1.2 s after the time limit
+    on a 130k-row MILP, a per-nonzero Python loop. The values are the ones the eager
+    loop built, in the same order.
+    """
+
+    def __init__(self, blk: _BuilderBlockRows, r: int, sense: str, rhs: float, name: str):
+        self._blk = blk
+        self._r = r
+        self._coeffs: dict[int, float] | None = None
+        self._terms: list[tuple[Variable, int, float]] | None = None
+        self.sense = sense
+        self.rhs = rhs
+        self.name = name
+
+    def _decompose(self) -> None:
+        b = self._blk
+        coeffs: dict[int, float] = {}
+        terms: list[tuple[Variable, int, float]] = []
+        for k in range(int(b.indptr[self._r]), int(b.indptr[self._r + 1])):
+            coeff = float(b.data[k])
+            if coeff == 0.0:
+                continue
+            col = int(b.indices[k])
+            gidx = int(b.flat[col])
+            coeffs[gidx] = coeffs.get(gidx, 0.0) + coeff
+            terms.append((b.col_vars[int(b.col_pos[col])], int(b.col_local[col]), coeff))
+        self._coeffs, self._terms = coeffs, terms
+
+    @property  # type: ignore[override]
+    def coeffs(self) -> dict[int, float]:
+        if self._coeffs is None:
+            self._decompose()
+        assert self._coeffs is not None
+        return self._coeffs
+
+    @coeffs.setter
+    def coeffs(self, value: dict[int, float]) -> None:
+        self._coeffs = value
+
+    @property  # type: ignore[override]
+    def terms(self) -> list[tuple[Variable, int, float]]:
+        if self._terms is None:
+            self._decompose()
+        assert self._terms is not None
+        return self._terms
+
+    @terms.setter
+    def terms(self, value: list[tuple[Variable, int, float]]) -> None:
+        self._terms = value
+
+
 def iter_builder_linear_rows(model: Model) -> list[LinearRow]:
     """Decompose ``model._builder_linear_blocks`` into per-row :class:`LinearRow`.
 
     Mirrors ``export/nl.py:_decompose_builder_blocks`` but resolves coefficients
     into the export flat-variable coordinate system (rather than the ``.nl`` global
-    index) so MPS/LP/GAMS and the examiner see the same rows the solver does.
+    index) so MPS/LP/GAMS and the examiner see the same rows the solver does. Each
+    row is a :class:`BuilderLinearRow`: its coefficients are decomposed on first read.
     """
     blocks = getattr(model, "_builder_linear_blocks", None)
     if not blocks:
@@ -140,33 +211,11 @@ def iter_builder_linear_rows(model: Model) -> list[LinearRow]:
     offsets = variable_flat_offsets(model)
     rows: list[LinearRow] = []
     for A, x, sense, b, name in blocks:
-        flat = block_flat_columns(x, offsets)
-        col_vars, col_pos, col_local = block_columns(x)
-        indptr = A.indptr
-        indices = A.indices
-        data = A.data
-        b_arr = np.broadcast_to(np.asarray(b, dtype=np.float64), (A.shape[0],))
+        blk = _BuilderBlockRows(A, x, offsets)
+        rhs = np.broadcast_to(np.asarray(b, dtype=np.float64), (A.shape[0],)).tolist()
         for r in range(A.shape[0]):
-            coeffs: dict[int, float] = {}
-            terms: list[tuple[Variable, int, float]] = []
-            for k in range(int(indptr[r]), int(indptr[r + 1])):
-                coeff = float(data[k])
-                if coeff == 0.0:
-                    continue
-                col = int(indices[k])
-                gidx = int(flat[col])
-                coeffs[gidx] = coeffs.get(gidx, 0.0) + coeff
-                terms.append((col_vars[int(col_pos[col])], int(col_local[col]), coeff))
             row_name = f"{name}_{r}" if name else f"blk{len(rows)}"
-            rows.append(
-                LinearRow(
-                    coeffs=coeffs,
-                    sense=sense,
-                    rhs=float(b_arr[r]),
-                    name=row_name,
-                    terms=terms,
-                )
-            )
+            rows.append(BuilderLinearRow(blk, r, sense, float(rhs[r]), row_name))
     return rows
 
 

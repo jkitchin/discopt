@@ -170,7 +170,7 @@ def test_trajectory_off_by_default():
 
 
 @pytest.mark.smoke
-def test_reduction_separation_timers_present_and_bounded():
+def test_reduction_separation_timers_present_and_bounded(monkeypatch):
     """On a spatial instance ``solver_stats`` carries the instrumentation schema:
     per-family reduction/separation *timers* (``reduce/`` / ``separate/``,
     cumulative seconds) and per-source cut *counts* (``cuts/``, added by the P3.1b
@@ -196,6 +196,10 @@ def test_reduction_separation_timers_present_and_bounded():
     nl = runner._find_nl_file(_SPATIAL_INSTANCE)
     if nl is None:
         pytest.skip(f"{_SPATIAL_INSTANCE}.nl not vendored")
+    # The reduce/ and separate/ timers are the Python spatial tree's instrumentation.
+    # Since #764 gear runs on the native Rust kernel (1 node, 0.29 s, measured
+    # 2026-12-09), which emits neither, so pin the tree whose timers this test is about.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     result = dm.from_nl(nl).solve(time_limit=30, gap_tolerance=1e-4, max_nodes=100_000)
 
     stats = result.solver_stats
@@ -227,6 +231,9 @@ def test_reduction_separation_timers_present_and_bounded():
         "recentre/",
         "tree/",
         "rlt_strip/",
+        # ``budget/`` (#1870 and later) is seconds the budget *reserved or extended*,
+        # not time measured, so it is not a timer family.
+        "budget/",
     )
     _KNOWN = _TIMER_FAMILIES + _NON_TIMER_FAMILIES
     # ``gap_criterion`` (#1243) is the one documented non-numeric entry: which arm
@@ -244,8 +251,32 @@ def test_reduction_separation_timers_present_and_bounded():
     for key in ("certificate/repair_skipped", "certificate/repair_declined", "recentre/skipped"):
         why = stats.pop(key, None)
         assert why is None or isinstance(why, str), f"{key}={why!r}"
+    # ``root/status`` (#1236 review finding 8) names the kernel's root arm as a string.
+    root_status = stats.pop("root/status", None)
+    assert root_status is None or isinstance(root_status, str), f"root/status={root_status!r}"
+    # ``heuristics`` (#2441) is the per-heuristic ledger, a nested dict: one dict of
+    # non-negative counters per heuristic, plus two summary entries.
+    heur = stats.pop("heuristics", None)
+    assert heur is None or isinstance(heur, dict), f"heuristics={heur!r}"
+    n_heur = 0
+    for name, entry in (heur or {}).items():
+        if name == "incumbent_source":
+            assert entry is None or isinstance(entry, str), f"incumbent_source={entry!r}"
+        elif name == "time_to_first_feasible":
+            assert entry is None or (isinstance(entry, float) and entry >= 0.0), entry
+        elif name == "switches_not_applied":
+            assert isinstance(entry, (list, tuple)), f"switches_not_applied={entry!r}"
+        else:
+            assert isinstance(entry, dict), f"heuristics[{name!r}]={entry!r}"
+            n_heur += 1
+            assert all(isinstance(v, (int, float)) and v >= 0 for v in entry.values()), (
+                f"heuristics[{name!r}]={entry!r}"
+            )
+    assert heur is None or n_heur > 0, "the heuristics ledger names no heuristic"
     # Every other entry is a non-negative float in a known instrumentation family.
-    assert all(isinstance(v, float) and v >= 0.0 for v in stats.values())
+    assert all(isinstance(v, float) and v >= 0.0 for v in stats.values()), (
+        f"non-float solver_stats: { {k: v for k, v in stats.items() if not isinstance(v, float)} }"
+    )
     assert all(k.startswith(_KNOWN) for k in stats), (
         f"unexpected solver_stats keys: {[k for k in stats if not k.startswith(_KNOWN)]}"
     )

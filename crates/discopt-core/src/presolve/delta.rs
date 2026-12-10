@@ -174,6 +174,9 @@ pub struct PresolveDelta {
     /// Pass-defined work units (e.g. LP solves for OBBT, propagator
     /// invocations for FBBT). Used by the orchestrator's global budget.
     pub work_units: u64,
+    /// The probing pass's counts (#2507); `None` for every other pass.
+    /// Diagnostic only: not read by [`PresolveDelta::made_progress`].
+    pub probe_stats: Option<super::probing::ProbeStats>,
 }
 
 impl PresolveDelta {
@@ -198,6 +201,7 @@ impl PresolveDelta {
             worst_col_dynamic_range: None,
             wall_time_ms: 0.0,
             work_units: 0,
+            probe_stats: None,
         }
     }
 

@@ -3570,11 +3570,13 @@ impl<'a> Simplex<'a> {
             // prune, gap left uncertified). Checks at _iter == 0 too, so a cold
             // fallback entered already past the deadline returns immediately.
             // Likewise a heuristic sub-MIP's work budget (`crate::work::Limit`).
-            if (_iter & 255) == 0
-                && (self
+            // Wall deadline on the finer `DEADLINE_POLL_PIVOTS` cadence, the work
+            // budget on the deterministic 256 one (see the dual loop's poll).
+            if ((_iter & (super::DEADLINE_POLL_PIVOTS - 1)) == 0
+                && self
                     .deadline
-                    .is_some_and(|d| std::time::Instant::now() >= d)
-                    || crate::work::over_limit())
+                    .is_some_and(|d| std::time::Instant::now() >= d))
+                || ((_iter & 255) == 0 && crate::work::over_limit())
             {
                 return Err(LpStatus::IterLimit);
             }

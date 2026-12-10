@@ -25,6 +25,7 @@ import pytest
 from discopt import mpec
 from discopt._relax import (
     binary_multilinear_reform,
+    finite_domain_substitution,
     gdp_reformulate,
     integer_product_reform,
     nonsmooth_lift,
@@ -151,6 +152,8 @@ EXPECTED = {
     "integer.bilinear": integer_product_reform.reformulate_integer_bilinear,
     "integer.multilinear": integer_product_reform.reformulate_integer_multilinear,
     "binary.multilinear": binary_multilinear_reform.reformulate_binary_multilinear,
+    # #2487: tabulates nonlinear terms of unary-defined discrete columns.
+    "discrete.finite_domain": finite_domain_substitution.substitute_finite_domain,
     "mpec.gdp": mpec.reformulate_gdp,
     "mpec.sos1": mpec.reformulate_sos1,
     "mpec.native": mpec.reformulate_native,

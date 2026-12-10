@@ -120,7 +120,7 @@ def extract_quadratic(
 
 
 def extract_quadratic_support(
-    expr: Expression, model: Model
+    expr: Expression, model: Model, *, max_support: Optional[int] = None
 ) -> Optional[tuple[tuple[int, ...], np.ndarray, np.ndarray, float]]:
     """Support-restricted :func:`extract_quadratic`: ``(support, Q, c, d)`` or ``None``.
 
@@ -140,6 +140,8 @@ def extract_quadratic_support(
         expr: A scalar :class:`~discopt.modeling.core.Expression`.
         model: The model defining the flat variable layout (prefix-sum over
             ``model._variables`` by declaration order).
+        max_support: When given, a support wider than this returns ``None``
+            before the dense ``(m, m)`` matrix is allocated.
 
     Returns:
         ``(support, Q, c, d)``, or ``None`` when ``expr`` is not purely
@@ -173,6 +175,12 @@ def extract_quadratic_support(
             return None
         for raw in monomial:
             support_set.add(int(raw))
+    if max_support is not None and len(support_set) > max_support:
+        # The caller refuses a support this wide anyway; refuse before the dense
+        # (m, m) allocation. A linear row over 50,251 columns asked for 18.8 GiB
+        # here from the cone detector, which tests the width only afterwards
+        # (#2487, the reformed ``pedigree_ex1058`` solved directly).
+        return None
     support = tuple(sorted(support_set))
     position = {flat_idx: pos for pos, flat_idx in enumerate(support)}
 

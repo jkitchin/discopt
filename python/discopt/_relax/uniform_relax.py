@@ -169,6 +169,28 @@ def perspective_oa_enabled() -> bool:
     )
 
 
+def dcp_exact_quadratic_enabled() -> bool:
+    """``DISCOPT_DCP_EXACT_QUADRATIC`` (#2487): prove a quadratic node's curvature by
+    its constant Hessian before the DCP rule walk in ``_Builder._dcp``.
+
+    Default ON. A definite constant Hessian proves global convexity (concavity),
+    which is exactly the DCP verdict, with ``eigvalsh`` and a round-off margin
+    (``convex_tangent_rows._positive_definite_with_margin``). Measured on
+    ``pedigree_ex485``: the walk of its 485-column row took 5.4 s of a 30 s solve's
+    relaxation build, uninterruptibly, overrunning the heuristics-first phase's
+    budget; the proof takes ~0.03 s. It can also prove a quadratic the rule walk
+    leaves UNKNOWN, which adds a sound composite lift. ``=0`` restores the walk
+    alone (an opt-out for the shipped default, for A/B). Read at call time.
+    """
+    return os.environ.get("DISCOPT_DCP_EXACT_QUADRATIC", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
 #: #1662: set while a bound-tightening pass (root/node OBBT, DBBT) builds its
 #: relaxation. The perspective OA rows then stay out of that relaxation, so the
 #: flag changes only the node LP and the tightening passes see exactly the OFF
@@ -1448,7 +1470,22 @@ class _Builder:
         v = cache.get(key, _UNSET)
         if v is not _UNSET:
             return v
+        from discopt._relax.convexity import Curvature as _Curv
         from discopt._relax.convexity import classify_expr
+
+        if dcp_exact_quadratic_enabled():
+            from discopt._relax.convex_tangent_rows import exact_quadratic_curvature
+
+            # #2487: a quadratic with a constant definite Hessian is globally convex
+            # (concave) -- the DCP verdict itself -- so no rule walk is needed. The
+            # walk of a dense quadratic is one long, uninterruptible pass (5.4 s on
+            # ``pedigree_ex485``'s coancestry row inside a 30 s solve); this is ~0.03 s.
+            # ``None`` proves nothing and falls through to the walk.
+            fast = exact_quadratic_curvature(self._expr(node), self.model)
+            if fast is not None:
+                v = _Curv.CONVEX if fast == "convex" else _Curv.CONCAVE
+                cache[key] = v
+                return v
         from discopt._relax.convexity.rules import (
             _DEADLINE_KEY,
             _VISIT_COUNT_KEY,

@@ -594,6 +594,23 @@ def _binary_multilinear_source():
     return m
 
 
+def _finite_domain_source():
+    """``sqrt(i*x)`` over unary-encoded ``i`` and ``x``, as MINLPLib's ``tls*``
+    write it: ``discrete.finite_domain`` tabulates the term (#2487)."""
+    m = dm.Model("fd")
+    u = m.binary("u", shape=(3,))
+    w = m.binary("w", shape=(2,))
+    i = m.integer("i", lb=1, ub=100)
+    x = m.continuous("x", lb=1.0, ub=50.0)
+    m.subject_to(i - 3 * u[0] - 8 * u[1] - 15 * u[2] == 1)
+    m.subject_to(x - 3 * w[0] - 8 * w[1] == 1)
+    m.subject_to(u[0] + u[1] + u[2] <= 1)
+    m.subject_to(w[0] + w[1] <= 1)
+    m.subject_to(dm.sqrt(i * x) >= 7)
+    m.minimize(u[0] + 2 * u[1] + 3 * u[2] + 1.5 * w[0] + 3 * w[1])
+    return m
+
+
 def _nonsmooth_source():
     m = dm.Model("ns")
     x = m.continuous("x", shape=(2,), lb=-3, ub=3)
@@ -696,6 +713,9 @@ _TRANSFORM_ROUND_TRIPS = {
     "transform:core.relax_integrality": _transform(
         "core.relax_integrality", _binary_multilinear_source
     )[0],
+    "transform:discrete.finite_domain": _transform("discrete.finite_domain", _finite_domain_source)[
+        0
+    ],
 }
 
 

@@ -1141,6 +1141,41 @@ impl Work {
         }
     }
 
+    /// Remove singleton row `r` (`a x_j` within `[lo_r, up_r]`, `|a| > NOISE_REL`),
+    /// moving what it says onto `x_j`'s bounds. HiGHS `computeSingletonRowBounds`
+    /// (`HPresolveUtils.cpp`, HiGHS 1.16, MIT; see `THIRD_PARTY_NOTICES.md`) first asks
+    /// whether the row already holds at both column bounds to within the feasibility
+    /// tolerance *in row units* and, if so, only drops it. Without that test a
+    /// coefficient left tiny by cancellation turned a row violated by 3.6e-9 at the
+    /// optimum into `y <= 0` on a binary and returned a false optimum (#2498: a
+    /// probing substitution `eta = c0 + f y` cancelled a GBD master cut to
+    /// `3.59e-9 y <= 0`). For an integer column with `|a| < 1`, the rounding
+    /// tolerance is that row tolerance in column units, `mip_feastol / |a|`, where
+    /// HiGHS uses `mip_feastol`: the bound then cuts off no point the row admits within
+    /// tolerance (a departure that only keeps points).
+    fn singleton_row(&mut self, r: usize) {
+        let (j, a) = (self.rows[r].0[0], self.rows[r].1[0]);
+        let ft = self.mip_feastol;
+        let (l, u, rlo, rup) = (self.l[j], self.u[j], self.lo[r], self.up[r]);
+        let redundant = if a > 0.0 {
+            u * a <= rup + ft && l * a >= rlo - ft
+        } else {
+            l * a <= rup + ft && u * a >= rlo - ft
+        };
+        if !redundant {
+            let (lo, up) = (rlo / a, rup / a);
+            let (blo, bup) = if a > 0.0 { (lo, up) } else { (up, lo) };
+            let widen = if self.is_int[j] && a.abs() < 1.0 {
+                ft / a.abs() - ft
+            } else {
+                0.0
+            };
+            self.tighten(j, blo - widen, bup + widen);
+        }
+        self.row_alive[r] = false;
+        self.stats.singleton_rows += 1;
+    }
+
     fn tighten(&mut self, j: usize, lo: f64, up: f64) {
         let ft = self.mip_feastol;
         let (mut lo, mut up) = (lo, up);
@@ -5620,12 +5655,7 @@ impl Work {
                 match self.rows[q].0.len() {
                     // A lone noise coefficient bounds nothing (as in `pass`): the row stays.
                     1 if self.rows[q].1[0].abs() > NOISE_REL => {
-                        let (j, a) = (self.rows[q].0[0], self.rows[q].1[0]);
-                        let (lo, up) = (self.lo[q] / a, self.up[q] / a);
-                        let (blo, bup) = if a > 0.0 { (lo, up) } else { (up, lo) };
-                        self.tighten(j, blo, bup);
-                        self.row_alive[q] = false;
-                        self.stats.singleton_rows += 1;
+                        self.singleton_row(q);
                         cleaned = true;
                     }
                     2 if self.lo[q] == self.up[q] && self.doubleton_eq(q) => cleaned = true,
@@ -5687,17 +5717,12 @@ impl Work {
                 continue;
             }
             if len == 1 {
-                let (j, a) = (self.rows[r].0[0], self.rows[r].1[0]);
-                if a.abs() <= NOISE_REL {
+                if self.rows[r].1[0].abs() <= NOISE_REL {
                     // A lone noise coefficient bounds nothing it can be trusted for
                     // (`is_noise`): the row stays as it is.
                     continue;
                 }
-                let (lo, up) = (self.lo[r] / a, self.up[r] / a);
-                let (blo, bup) = if a > 0.0 { (lo, up) } else { (up, lo) };
-                self.tighten(j, blo, bup);
-                self.row_alive[r] = false;
-                self.stats.singleton_rows += 1;
+                self.singleton_row(r);
                 changed = true;
                 self.epoch += 1;
                 continue;
@@ -8360,6 +8385,107 @@ mod tests {
             std::panic::catch_unwind(|| presolve_probing_preserves_the_optimum_with(true));
         PROBING_REPEAT_TEST.with(|t| t.set(None));
         assert_eq!(repeats.unwrap(), 0);
+    }
+
+    /// #2498: the GBD master on which dual-fix probing substitutes `eta = c0 + f y2`
+    /// (exact to 3.6e-9) and cancellation leaves row 0 as `3.59e-9 y2 <= 0`. The
+    /// singleton rule turned that into `y2 <= 0` and presolve fixed the binary at the
+    /// wrong value: offset -87.5085 with nothing left, against the optimum -125.2714
+    /// at `y = (0, 1, 1)` (highspy 1.16 agrees). Each arm of the probing flags must
+    /// keep the optimum.
+    #[test]
+    fn issue_2498_singleton_after_dual_fix_substitution_keeps_the_optimum() {
+        let a = [
+            [
+                62.477711346409244,
+                -87.50850299359075,
+                -37.76290922359075,
+                -1.0,
+            ],
+            [
+                62.477711337333226,
+                62.477711337333226,
+                62.477711337333226,
+                -1.0,
+            ],
+        ];
+        let mut rows: Vec<(Vec<usize>, Vec<f64>)> =
+            a.iter().map(|r| ((0..4).collect(), r.to_vec())).collect();
+        rows.push((vec![3], vec![-1.0]));
+        let f = RowForm {
+            n: 4,
+            rows,
+            lo: vec![-INF; 3],
+            up: vec![3.423281214054441e-09, 250.2268348861952, 125.27141222419601],
+            c: vec![0.0, 0.0, 0.0, 1.0],
+            l: vec![0.0, 0.0, 0.0, -1e12],
+            u: vec![1.0, 1.0, 1.0, INF],
+            is_int: vec![true, true, true, false],
+        };
+        let want = -125.27141222419601;
+        let mut checked = 0usize;
+        for dfp in [false, true] {
+            let p = presolve_impl(
+                &f, 1e-9, 20, false, false, None, true, true, dfp, false, None,
+            );
+            assert!(!p.infeasible, "dfp={dfp}: declared infeasible");
+            match p.keep_cols.iter().position(|&j| j == 2) {
+                // y2 survives: its domain must still contain 1.
+                Some(k) => assert!(p.form.u[k] >= 1.0, "dfp={dfp}: y2 <= {}", p.form.u[k]),
+                // Everything went: the postsolved point is the optimum.
+                None => {
+                    assert!(p.form.n == 0 && p.form.rows.is_empty(), "dfp={dfp}");
+                    let x = p.postsolve(&[], f.n);
+                    assert_eq!(x[2], 1.0, "dfp={dfp}: y2 fixed at {}", x[2]);
+                    assert!((p.offset - want).abs() <= 1e-6, "dfp={dfp}: {}", p.offset);
+                    assert!(row_form_feasible(&f, &x, 1e-6), "dfp={dfp}: {x:?}");
+                }
+            }
+            if dfp {
+                // The reduction that set the trap must still fire, or this test no
+                // longer reaches the singleton rule through it.
+                assert_eq!(p.stats.probing_substituted, 1, "dfp arm: {:?}", p.stats);
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+
+    /// The singleton-row rule on its own (#2498): a row already met to within the
+    /// feasibility tolerance at the column's bounds is only dropped (HiGHS
+    /// `computeSingletonRowBounds`), an integer column with `|a| < 1` rounds with the
+    /// tolerance in row units, and a real violation still tightens.
+    #[test]
+    fn singleton_row_respects_the_row_tolerance() {
+        // (coefficient, row upper side, column upper bound, expected column upper).
+        let cases = [
+            (3.5912250950786984e-9, 0.0, 1.0, 1.0), // redundant within 1e-6
+            (1e-3, 1e-3 - 5e-7, 2.0, 1.0),          // y = 1 violates by 5e-7 only
+            (1e-3, 1e-3 - 1e-5, 2.0, 0.0),          // y = 1 violates by 1e-5: cut
+            (1.0, 0.5, 3.0, 0.0),                   // ordinary rounding unchanged
+            (4.0, 4.0 + 4e-7, 3.0, 1.0),            // floor(1 + 1e-7) = 1
+        ];
+        let mut checked = 0usize;
+        for &(a, up, u, want_u) in &cases {
+            // min -y over a y <= up, plus an unrelated row so the problem is not empty.
+            let f = RowForm {
+                n: 2,
+                rows: vec![(vec![0], vec![a]), (vec![0, 1], vec![1.0, 1.0])],
+                lo: vec![-INF, -INF],
+                up: vec![up, 10.0],
+                c: vec![-1.0, -1.0],
+                l: vec![0.0, 0.0],
+                u: vec![u, 1.0],
+                is_int: vec![true, true],
+            };
+            let mut w = Work::new(&f, 1e-9);
+            w.singleton_row(0);
+            assert!(!w.infeasible, "a={a}");
+            assert!(!w.row_alive[0]);
+            assert_eq!(w.u[0], want_u, "a={a} up={up}");
+            checked += 1;
+        }
+        assert_eq!(checked, cases.len());
     }
 
     /// The same with HiGHS's repeated probing (`DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`):

@@ -12055,6 +12055,18 @@ class Model:
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
+        # The post-solve consumers of an all-affine model (the #1537 E incumbent
+        # repair, the HiGHS route's point check, objective reconciliation) all read
+        # the memoized ``AffineEvaluator``. Built for the first time after the
+        # search, it ran past ``time_limit``: 0.3 s on a 130k-row MILP (1.3 s
+        # before its rows were made lazy). Built here, it is charged to the budget
+        # like the rest of the pre-work, and the consumers get a cache hit. A
+        # nonlinear model is declined by the cached degree walk, at no cost. A
+        # model the solve changes misses the cache and is rebuilt, as before.
+        if self._objective is not None:
+            from discopt._affine_evaluator import _affine_evaluator
+
+            _affine_evaluator(self)
         _prework_s = _time.perf_counter() - _t_solve0
         _PREWORK.seconds = _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
@@ -12239,10 +12251,18 @@ class Model:
         # so the documented ``rust_time + python_time == wall_time`` partition
         # survives: the native tree is Rust, the spec build / convexity classification
         # and the #779 incumbent verification are Python.
-        if _ck_elapsed > 0.0:
-            result.wall_time += _ck_elapsed
-            result.rust_time += _ck_rust_elapsed
-            result.python_time += _ck_elapsed - _ck_rust_elapsed
+        #
+        # The rest of the pre-work is billed with it: everything from this method's
+        # entry to ``solve_model`` (validation, the verification snapshot, the #2471
+        # early primals, body sizing, the affine evaluator build) is already charged
+        # to the budget as ``_prework_s``, which contains the attempt, but only the
+        # attempt was reported. 0.9 s of a 56 s solve went unreported on a 130k-row
+        # MILP. Everything but the attempt's native tree is Python.
+        if isinstance(result, SolveResult) and _prework_s > 0.0:
+            _pre_rust = min(_ck_rust_elapsed, _prework_s)
+            result.wall_time += _prework_s
+            result.rust_time += _pre_rust
+            result.python_time += _prework_s - _pre_rust
 
         # --- No-incumbent fallback to the LP-per-node spatial engine (#844) ---
         # A class of pure-integer MINLPs (tln4/tln5/tln6, ball_mk2_30) returns NO
@@ -12755,6 +12775,7 @@ class Model:
         # caller is handed, not the pre-withdrawal one. Idempotent: a withdrawn
         # certificate is not re-tested. The convex-kernel fast path returns early
         # and calls the same guard at its own return.
+        _t_guard0 = _time.perf_counter()
         if isinstance(result, SolveResult):
             # #1561: after the #772 screen (which may already have withheld the
             # point) and on the same pre-solve snapshot of the declared rows. It
@@ -12792,6 +12813,14 @@ class Model:
                 _declared_names = {v.name for v in self._variables}
                 for _aux_name in _lift_aux_names - _declared_names:
                     result.x.pop(_aux_name, None)
+            # These guards are part of the solve, so their time is billed to it the
+            # way the #1422 and #844 phases above are. On a linear model they build
+            # the affine evaluator for the first time (the route did not need it):
+            # 2.0 s, unreported, on a 125k-column stochastic facility-location MILP
+            # on the Rust MILP engine. Python-driven, so it is ``python_time``.
+            _guard_elapsed = _time.perf_counter() - _t_guard0
+            result.wall_time += _guard_elapsed
+            result.python_time += _guard_elapsed
 
         if llm:
             try:
@@ -13427,11 +13456,14 @@ class Model:
 
         import numpy as _np
 
+        # Broadcast each bound to the variable's own shape, then flatten: a
+        # ``(3, 4)`` bound array cannot broadcast to the flat ``(12,)`` (#2506),
+        # and the ValueError skipped the whole reconciliation for every N-D
+        # variable (every DAE collocation state).
         lbs, ubs = [], []
         for v in self._variables:
-            size = int(getattr(v, "size", 1))
-            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), (size,)).ravel())
-            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), (size,)).ravel())
+            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
+            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
         lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
         ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
         if lb.shape != flat.shape or not _np.all(_np.isfinite(flat)):
