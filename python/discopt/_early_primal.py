@@ -180,14 +180,14 @@ class LinearRows:
     #: Whether the objective is linear (``c`` is then all of it).
     obj_linear: bool = False
     #: Auxiliary columns after the model's ``n`` (#2493): one per distinct product
-    #: ``x_i * x_j`` in a linearized row (a binary times a binary or bounded
-    #: column). ``A``, ``lb``, ``ub``, ``int_mask`` and ``c`` cover ``n + n_aux``
-    #: columns; a point of the model is the first ``n`` entries.
+    #: ``x_i * x_j`` of two binary columns in a linearized row. ``A``, ``lb``, ``ub``,
+    #: ``int_mask`` and ``c`` cover ``n + n_aux`` columns; a point of the model is the
+    #: first ``n`` entries.
     n_aux: int = 0
     #: Rows of the model that are linear as written (``None``: every row of ``A``).
     #: ``A`` also holds the linearized binary-product rows and their product rows.
     m_lin: Optional[int] = None
-    #: Model rows linearized exactly as products with a binary factor (#2493).
+    #: Model rows linearized exactly as binary products (#2493).
     m_binprod: int = 0
 
     @property
@@ -212,25 +212,16 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
     """The linear rows of ``model`` read off its Rust repr, or ``None`` when the repr's
     columns do not match the declared flat columns.
 
-    A row whose quadratic terms each multiply a binary column by a binary or a
-    bounded column is linearized exactly and joins the rows (#2493). Each distinct
-    product ``x_i * x_j`` (``i != j``) becomes an auxiliary column ``y``:
-
-    * two binaries: ``y`` in ``[0, 1]`` with ``y <= x_i``, ``y <= x_j`` and
-      ``y >= x_i + x_j - 1``;
-    * a binary ``z`` times a column ``x`` in a finite ``[L, U]`` (integer or
-      continuous): ``y`` in ``[min(L, 0), max(U, 0)]`` with ``L z <= y <= U z`` and
-      ``x - U (1 - z) <= y <= x - L (1 - z)``;
-
-    and ``x_i * x_i`` of a binary is ``x_i``. At a binary point these rows force
-    ``y = x_i x_j``, so a point whose binary entries are integral satisfies the
-    linearized row exactly when it satisfies the model's row. A row with any other
-    quadratic term (two non-binary columns, an unbounded factor, the square of a
-    non-binary column) is left out. SCIP's nonlinear constraint handler does the same
+    A row whose quadratic terms all multiply two binary columns is linearized exactly
+    and joins the rows (#2493): each distinct product ``x_i * x_j`` (``i != j``)
+    becomes an auxiliary column ``y`` in ``[0, 1]`` with the product rows
+    ``y <= x_i``, ``y <= x_j`` and ``y >= x_i + x_j - 1``, and ``x_i * x_i`` is
+    ``x_i``. At a binary point the product rows force ``y = x_i x_j``, so a point
+    whose first ``n`` entries are integral satisfies the linearized row exactly when
+    it satisfies the model's row. SCIP's nonlinear constraint handler does the same
     reformulation in presolve by default (``constraints/nonlinear/reformbinprods``,
-    ``cons_nonlinear.c``, which also covers a binary times a bounded expression);
-    here it only widens the rows the heuristics below read, and every candidate is
-    still judged on the declared model.
+    ``cons_nonlinear.c``); here it only widens the rows the heuristics below read,
+    and every candidate is still judged on the declared model.
     """
     import scipy.sparse as sp
 
@@ -267,10 +258,8 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
             for v, sz in zip(model._variables, sizes)
         ]
     )
-    # Binary columns: integer with a box inside [0, 1]. Bounded columns: a finite
-    # box, the other factor a product with a binary column may have.
+    # Binary columns: integer with a box inside [0, 1].
     binary = int_mask & (lb >= 0.0) & (ub <= 1.0)
-    bounded = (lb > -DEFAULT_VARIABLE_BOUND) & (ub < DEFAULT_VARIABLE_BOUND)
     m_all = int(rep.n_constraints)
     indptr = [0]
     cols: list = []
@@ -322,7 +311,7 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
                 continue
             qi = np.asarray(form[0], dtype=np.int64)
             qj = np.asarray(form[1], dtype=np.int64)
-            if not _products_linearizable(qi, qj, binary, bounded):
+            if not (binary[qi].all() and binary[qj].all()):
                 continue
             rhs = float(rep.constraint_rhs(i)) - float(form[5])
             if not math.isfinite(rhs):
@@ -339,16 +328,12 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
         shape=(m_lin, n),
     )
     n_aux = 0
-    aux_lb = aux_ub = np.zeros(0)
     if bp_q:
-        A, aux_lb, aux_ub, prod_lo, prod_up = _append_binary_products(
-            A, n, bp_lin_cols, bp_lin_vals, bp_q, binary, lb, ub
-        )
-        n_aux = int(aux_lb.shape[0])
+        A, n_aux = _append_binary_products(A, n, bp_lin_cols, bp_lin_vals, bp_q)
         lo.extend(bp_lo)
         up.extend(bp_up)
-        lo.extend(prod_lo.tolist())
-        up.extend(prod_up.tolist())
+        lo.extend([-np.inf, -np.inf, -1.0] * n_aux)
+        up.extend([0.0, 0.0, np.inf] * n_aux)
     A.sum_duplicates()
     A.eliminate_zeros()
     c = np.zeros(n)
@@ -361,8 +346,8 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
     lb_f = _as_inf(lb)
     ub_f = _as_inf(ub)
     if n_aux:
-        lb_f = np.concatenate([lb_f, aux_lb])
-        ub_f = np.concatenate([ub_f, aux_ub])
+        lb_f = np.concatenate([lb_f, np.zeros(n_aux)])
+        ub_f = np.concatenate([ub_f, np.ones(n_aux)])
         int_mask = np.concatenate([int_mask, np.zeros(n_aux, dtype=bool)])
         c = np.concatenate([c, np.zeros(n_aux)])
     return LinearRows(
@@ -383,23 +368,10 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
     )
 
 
-def _products_linearizable(qi, qj, binary, bounded) -> bool:
-    """Whether every quadratic term ``x_i * x_j`` of a row has an exact linearization
-    over the row's columns: ``x_i * x_i`` of a binary column, or a product of two
-    distinct columns of which one is binary and the other bounded (#2493)."""
-    diag = qi == qj
-    if not binary[qi[diag]].all():
-        return False
-    a, b = qi[~diag], qj[~diag]
-    return bool(((binary[a] & bounded[b]) | (binary[b] & bounded[a])).all())
-
-
-def _append_binary_products(A, n: int, lin_cols, lin_vals, quads, binary, lb, ub):
-    """``A`` (the linear rows over ``n`` columns) with the product rows appended:
-    each linearized model row, then the rows that tie each auxiliary column to its
-    product. Returns ``(A, aux_lb, aux_ub, row_lo, row_up)`` for the auxiliary columns
-    and the tie rows. See :func:`linear_rows`; every term passed
-    :func:`_products_linearizable`."""
+def _append_binary_products(A, n: int, lin_cols: list, lin_vals: list, quads: list):
+    """``A`` (the linear rows over ``n`` columns) with the binary-product rows and the
+    product rows of their auxiliary columns appended, and the number of auxiliary
+    columns. See :func:`linear_rows`."""
     import scipy.sparse as sp
 
     m_bp = len(quads)
@@ -421,52 +393,17 @@ def _append_binary_products(A, n: int, lin_cols, lin_vals, quads, binary, lb, ub
     cols = np.concatenate([np.concatenate(lin_cols), a[diag], n + aux_of])
     vals = np.concatenate([np.concatenate(lin_vals), qv[diag], qv[off]])
     B = sp.csr_matrix((vals, (rows, cols)), shape=(m_bp, n + n_aux))
+    # y - x_i <= 0, y - x_j <= 0, y - x_i - x_j >= -1, three rows per product.
     k = np.arange(n_aux, dtype=np.int64)
     y = n + k
-    bb = binary[pa] & binary[pb]
-    # Binary x binary: y - x_i <= 0, y - x_j <= 0, y - x_i - x_j >= -1, y in [0, 1].
-    kb = k[bb]
-    # Binary z times a bounded column x in [L, U] (the other pair member): y in
-    # [min(L, 0), max(U, 0)] with y - L z >= 0, y - U z <= 0, y - x - U z >= -U and
-    # y - x - L z <= -L. At z = 0 they force y = 0 (x anywhere in [L, U]), at z = 1
-    # y = x: exact at a binary z.
-    kc = k[~bb]
-    zc = np.where(binary[pa[~bb]], pa[~bb], pb[~bb])
-    xc = np.where(binary[pa[~bb]], pb[~bb], pa[~bb])
-    L = lb[xc].astype(np.float64)
-    U = ub[xc].astype(np.float64)
-    nb, nc = kb.shape[0], kc.shape[0]
-    r_b = 3 * np.arange(nb, dtype=np.int64)
-    r_c = 3 * nb + 4 * np.arange(nc, dtype=np.int64)
-    one_b, one_c = np.ones(nb), np.ones(nc)
-    mc_rows = np.concatenate(
-        [r_b, r_b, r_b + 1, r_b + 1, r_b + 2, r_b + 2, r_b + 2]
-        + [r_c, r_c, r_c + 1, r_c + 1, r_c + 2, r_c + 2, r_c + 2, r_c + 3, r_c + 3, r_c + 3]
-    )
-    mc_cols = np.concatenate(
-        [y[kb], pa[kb], y[kb], pb[kb], y[kb], pa[kb], pb[kb]]
-        + [y[kc], zc, y[kc], zc, y[kc], xc, zc, y[kc], xc, zc]
-    )
-    mc_vals = np.concatenate(
-        [one_b, -one_b, one_b, -one_b, one_b, -one_b, -one_b]
-        + [one_c, -L, one_c, -U, one_c, -one_c, -U, one_c, -one_c, -L]
-    )
-    m_tie = 3 * nb + 4 * nc
-    M = sp.csr_matrix((mc_vals, (mc_rows, mc_cols)), shape=(m_tie, n + n_aux))
-    row_lo = np.empty(m_tie)
-    row_up = np.empty(m_tie)
-    row_lo[: 3 * nb] = np.tile([-np.inf, -np.inf, -1.0], nb)
-    row_up[: 3 * nb] = np.tile([0.0, 0.0, np.inf], nb)
-    tail_lo = np.stack([np.zeros(nc), np.full(nc, -np.inf), -U, np.full(nc, -np.inf)], axis=1)
-    tail_up = np.stack([np.full(nc, np.inf), np.zeros(nc), np.full(nc, np.inf), -L], axis=1)
-    row_lo[3 * nb :] = tail_lo.ravel()
-    row_up[3 * nb :] = tail_up.ravel()
-    aux_lb = np.zeros(n_aux)
-    aux_ub = np.ones(n_aux)
-    aux_lb[kc] = np.minimum(L, 0.0)
-    aux_ub[kc] = np.maximum(U, 0.0)
+    r0, r1, r2 = 3 * k, 3 * k + 1, 3 * k + 2
+    mc_rows = np.concatenate([r0, r0, r1, r1, r2, r2, r2])
+    mc_cols = np.concatenate([y, pa, y, pb, y, pa, pb])
+    one = np.ones(n_aux)
+    mc_vals = np.concatenate([one, -one, one, -one, one, -one, -one])
+    M = sp.csr_matrix((mc_vals, (mc_rows, mc_cols)), shape=(3 * n_aux, n + n_aux))
     A = sp.csr_matrix(sp.hstack([A, sp.csr_matrix((A.shape[0], n_aux))]))
-    return sp.csr_matrix(sp.vstack([A, B, M])), aux_lb, aux_ub, row_lo, row_up
+    return sp.csr_matrix(sp.vstack([A, B, M])), n_aux
 
 
 # ---------------------------------------------------------------- candidates
