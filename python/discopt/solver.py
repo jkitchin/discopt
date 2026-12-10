@@ -17297,7 +17297,7 @@ def _heur_first_run(
 
     tuning = _current_tuning_hf()
     after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _heur_first_schedule_x(model):
+    for name, share in _HEUR_FIRST_SCHEDULE:
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
@@ -17340,32 +17340,8 @@ def _heur_first_run(
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
 HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 #: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490).
-HEUR_FIRST_WALLS: collections.Counter = collections.Counter()
+HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
 
-
-def _heur_first_schedule_x(model):  # EXPERIMENT (#2490), replaced before commit
-    pos = os.environ.get("X_LPPUMP_POS", "off")
-    share = float(os.environ.get("X_LPPUMP_SHARE", "0.4"))
-    sched = list(_HEUR_FIRST_SCHEDULE)
-    if pos == "off":
-        return sched
-    from discopt import heuristics as _H
-
-    lb, ub = _H._box(model)
-    mask = _H._int_mask(model)
-    nfree = int(np.count_nonzero(mask & ((ub - lb) > 0.5)))
-    if nfree <= _NATIVE_SEED_MAX_FREE_INTEGERS:
-        return sched
-    item = ("lp_feasibility_pump", share)
-    if pos == "first":
-        sched.insert(0, item)
-    elif pos == "second":
-        sched.insert(1, item)
-    elif pos == "third":
-        sched.insert(2, item)
-    elif pos == "last":
-        sched.append(item)
-    return sched
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
@@ -17390,7 +17366,18 @@ def _heur_first_seed_skip_enabled() -> bool:
     heuristics-first phase found no point, the native kernel's seed does not run
     again a heuristic the phase already ran to the end without a point (see
     :func:`_heur_first_spent`), so the seed's later sources, the LP feasibility pump
-    first, start that much sooner. Primal only."""
+    first, start that much sooner. Primal only.
+
+    Default OFF: kept as a documented opt-out (CLAUDE.md §5), not a stalled
+    graduation. The three-arm panel (heuristics-first off / on / on+skip, 280
+    instances: the in-repo corpus plus the #2469 instances, 30 s, 3 jobs, 2026-12-10)
+    was cert-clean (every incumbent feasible, no error, no certificate lost on an
+    instance where the skip fired) and neutral: the skip fired on 20 instances, and
+    3 reps of each arm on those 20 found 13/60 points with it and 12/60 without.
+    4stufen, the instance that motivated it, found no point in either arm, and on that
+    machine heuristics-first OFF does not find one at 30 s either. What would make it
+    the default: the same panel on a machine where #2490's six losses reproduce
+    with the phase OFF, showing the skip wins them back."""
     return os.environ.get("DISCOPT_HEUR_FIRST_SEED_SKIP", "0").strip().lower() not in (
         "0",
         "false",
@@ -17420,7 +17407,7 @@ def _heur_first_spent(model, name: str, seed_cap: float) -> bool:
     if out is None:
         return False
     status, wall = out
-    spent = status == "not_found" or (status == "time_limit" and wall >= seed_cap)
+    spent = bool(status == "not_found" or (status == "time_limit" and wall >= seed_cap))
     if spent:
         HEUR_FIRST_STATS[f"seed_skip:{name}"] += 1
     return spent

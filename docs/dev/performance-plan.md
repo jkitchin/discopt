@@ -19567,3 +19567,52 @@ move from the native kernel to the Python tree. Traced on 4stufen:
 - with no seed, the #2431 trial slice is already spent, so the kernel declines.
 
 This is a zero-sum time effect, not a routing defect. #2490 tracks it.
+
+## 139. #2490: a failed heuristics-first phase and the native seed's duplicate work (2026-12-10)
+
+**Question.** #2490: on the merged-tree #2469 panel the heuristics-first phase lost 6
+points (4stufen, crudeoil_lee4_05, kan_r5_h1_n8, watertreatnd_flow, arki0006,
+portfol_classical200_2) because a phase that finds nothing takes time from the native
+seed's LP feasibility pump. Done means the 6 come back with none of the 34 lost.
+
+**The losses mostly do not reproduce here.** On the machine used (4 cores, load 4-6
+during panels, slower than the #2469 panel machine), 3 reps per arm at 30 s:
+4stufen 0/3 OFF vs 0/3 ON, kan_r5_h1_n8 0/3 vs 0/3, arki0006 0/2 vs 0/2,
+crudeoil_lee4_05 0/3 vs 1/3, watertreatnd_flow 2/2 vs 2/2. Only portfol_classical200_2
+reproduces (2/2 vs 0/2), and it is a convex MIQCP on the LP/NLP-BB route, which has no
+native seed: no seed-side change can reach it. At 45 s OFF finds arki0006,
+crudeoil_lee4_05, kan_r5 and watertreatnd; 4stufen not even then.
+
+**Mechanism (4stufen, 30 s, traced).** OFF: seed at 3.95 s, its `nonconvex_pump` 3.0 s,
+LP pump 3.7 s (4 sub-NLPs), no point. ON: phase 9.0 s (its `nonconvex_pump` 7.16 s,
+`time_limit`), seed at 13 s, the seed's `nonconvex_pump` 3.0 s again, LP pump 1.4 s.
+The seed re-ran, on the same model, a heuristic the phase had just run for more than
+twice the seed's cap without a point.
+
+**Change: `DISCOPT_HEUR_FIRST_SEED_SKIP` (default OFF, documented opt-out).** The phase
+now records each heuristic's status and wall (`HEUR_FIRST_WALLS`, and an outcomes dict
+handed to the kernel through `_HEUR_FIRST_OUTCOMES` only when the phase found nothing).
+Under the flag the seed skips `undercover` and `nonconvex_pump` when the phase ran them
+to `not_found`, or to `time_limit` after at least the seed's own cap. On 4stufen the LP
+pump's time goes 1.4 -> 2.9 s (3 sub-NLPs); still no point.
+
+**Panel** (three arms off / on / on+skip, the `flag_onoff_corpus_panel.py` child over
+the in-repo corpus plus the #2469 instances, 280 rows, 30 s, 3 jobs, interleaved):
+0 errors; every incumbent feasible; points off 165, on 202, on+skip 202; certified 62,
+62, 61. The skip fired on 20 of the 280; on the other 260 the on and on+skip solves run
+identical code, and they still differ by 5 points gained / 5 lost, one certificate
+(tspn10) and 4/4 bounds: that is this machine's run-to-run spread at 30 s. Re-run of the
+20 where it fired, 3 reps each: points 12/60 -> 13/60 (mpbp_46 0/3 -> 1/3), certified
+3 -> 3. Cert-clean and neutral, so kept OFF (audit row).
+
+**Falsified / not pursued.**
+- *Lead 2 (decide the #2431 trial slice after the phase)*: already so;
+  `_kernel_phase_deadline` is computed at kernel entry, after the phase.
+- *Putting the LP feasibility pump into the phase* (an experiment arm, not shipped):
+  the pump alone on 4stufen for 15 s ran 33 rounds and 32 sub-NLPs with no point, so
+  more pump time is not what 4stufen lacks on this machine.
+
+**Open.** #2490's criterion needs a machine where its losses reproduce with the phase
+OFF; there, the three-arm panel above decides the flag (graduate if on+skip wins them
+back with no loss, retire otherwise). The per-heuristic walls now recorded are the
+input lead 3 (order heuristics by model class) needs.
