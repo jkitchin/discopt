@@ -84,6 +84,9 @@ _BUDGET_MAX_S = 5.0
 _FJ_CAP_S = 1.0
 _DIVE_CAP_S = 1.0
 _SUBNLP_CAP_S = 2.0
+#: Share of the time left that the last-resort MILP (:func:`milp_point`) may use;
+#: the rest is kept for polishing its point.
+_MILP_SHARE = 0.75
 
 #: Polish order when no raw candidate verifies: the dives first (their integer part
 #: satisfies every linear row), then Feasibility Jump, then the trivial points.
@@ -508,6 +511,63 @@ def candidates(r: LinearRows, deadline: float) -> Iterator[tuple[str, np.ndarray
             yield mode, clip_round(np.asarray(x)[:n], r)
 
 
+def _highs_available() -> bool:
+    from discopt._optional_highs import highs_available
+
+    return highs_available()
+
+
+def milp_point(r: LinearRows, deadline: float) -> Optional[np.ndarray]:
+    """The first feasible point HiGHS finds for ``r``'s rows with their integrality,
+    minimising the objective's linear part, over the model's ``n`` columns; ``None``
+    when it finds none by ``deadline`` (#2493).
+
+    ``mip_max_improving_sols = 1`` stops HiGHS at its first incumbent, which its own
+    presolve and heuristics usually reach long before the MILP is solved. On
+    crudeoil_lee2_09 that point (1.4 s standalone) verifies as is on the declared
+    model, while Feasibility Jump and both dives find nothing over the same rows. The
+    objective matters: with a zero objective the first point violated a nonlinear row.
+    """
+    from discopt._optional_highs import require_highspy
+
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    highspy = require_highspy("the early primal pass's MILP candidate")
+    inf = highspy.kHighsInf
+    A = r.A.tocsc()
+    n_cols = int(A.shape[1])
+    lp = highspy.HighsLp()
+    lp.num_col_ = n_cols
+    lp.num_row_ = int(A.shape[0])
+    lp.col_cost_ = np.ascontiguousarray(r.c, dtype=np.float64)
+    lp.col_lower_ = np.where(np.isfinite(r.lb), r.lb, -inf)
+    lp.col_upper_ = np.where(np.isfinite(r.ub), r.ub, inf)
+    lp.row_lower_ = np.where(np.isfinite(r.lo), r.lo, -inf)
+    lp.row_upper_ = np.where(np.isfinite(r.up), r.up, inf)
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = A.indptr
+    lp.a_matrix_.index_ = A.indices
+    lp.a_matrix_.value_ = A.data
+    lp.integrality_ = [
+        highspy.HighsVarType.kInteger if b else highspy.HighsVarType.kContinuous for b in r.int_mask
+    ]
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.passModel(lp)
+    h.setOptionValue("mip_max_improving_sols", 1)
+    # HiGHS's ``time_limit`` counts from the object's creation, so the set-up above is
+    # charged to it.
+    h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() + h.getRunTime()))
+    h.run()
+    if h.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
+        return None
+    x = np.asarray(h.getSolution().col_value, dtype=np.float64)
+    if x.shape[0] != n_cols:
+        return None
+    return clip_round(x[: r.n], r)
+
+
 # --------------------------------------------------------------------- pass
 Verify = Callable[[np.ndarray], tuple[bool, Optional[float]]]
 
@@ -590,10 +650,10 @@ def run(
                 best = (float(obj), x, name)
         if time.perf_counter() >= deadline:
             break
-    if best is None and evaluator is not None:
-        from discopt._relax.primal_heuristics import subnlp
-        from discopt.solvers.nlp_backend import available_backends
+    from discopt._relax.primal_heuristics import subnlp
+    from discopt.solvers.nlp_backend import available_backends
 
+    if best is None and evaluator is not None:
         # A minimal install may have no NLP backend (CI's AMP-coverage lane had
         # neither POUNCE nor cyipopt); ``subnlp`` would raise ``ImportError`` and take
         # the solve down with it. The candidates above need none, so only the polish
@@ -628,6 +688,34 @@ def run(
             if ok and obj is not None and math.isfinite(float(obj)):
                 best = (float(obj), xp, name + "+subnlp")
                 break
+    if best is None and r.nint and r.A.shape[0] and _highs_available():
+        # Last resort, so the candidates and polishes above run exactly as before
+        # wherever they find a point: a MILP over the same rows, stopped at its first
+        # incumbent (#2493), then polished like the others when it does not verify.
+        now = time.perf_counter()
+        left = deadline - now
+        if left > 0.05:
+            xm = milp_point(r, now + _MILP_SHARE * left)
+            if xm is not None:
+                ok, obj = verify(xm)
+                if ok and obj is not None and math.isfinite(float(obj)):
+                    best = (float(obj), xm, "milp")
+                elif evaluator is not None and available_backends():
+                    left = deadline - time.perf_counter()
+                    if left > 0.05:
+                        out = subnlp(
+                            model,
+                            xm,
+                            evaluator=evaluator,
+                            time_budget=0.5 * min(_SUBNLP_CAP_S, left),
+                            bound_refutation=True,
+                        )
+                        if out is not None:
+                            xp = np.asarray(out[0], dtype=np.float64).ravel()
+                            if xp.shape[0] == r.n:
+                                ok, obj = verify(xp)
+                                if ok and obj is not None and math.isfinite(float(obj)):
+                                    best = (float(obj), xp, "milp+subnlp")
     wall = time.perf_counter() - t0
     if best is None:
         logger.info("early primal: no verified point in %.2f s", wall)
