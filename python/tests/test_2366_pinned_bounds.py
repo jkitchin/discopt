@@ -68,6 +68,15 @@ def _solve(model, **opts):
     return r, [str(w.message) for w in caught if "#2366" in str(w.message)]
 
 
+# The two tests below force a limit stop with ``tol=1e-14``, which only works
+# while the barrier parameter is floored above it. POUNCE >= gh#1336 (pounce
+# main c3a0803, after the 0.20.0 release) caps a *defaulted* ``mu_min`` at
+# ``tol/(barrier_tol_factor+1)``, so ``tol=1e-14`` converges there and both tests
+# saw ``local_optimal``. An explicit ``mu_min`` is honoured as given, so pinning
+# the old default keeps ``tol=1e-14`` unreachable on every POUNCE version.
+_UNREACHABLE_TOL_FLOOR = {"mu_min": 1e-11}
+
+
 @pytest.fixture
 def no_retry(monkeypatch):
     monkeypatch.setenv("DISCOPT_POUNCE_PINNED_RETRY", "0")
@@ -141,7 +150,12 @@ def test_relaxation_cap_at_constr_viol_tol_is_named():
     """``bound_relax_factor=1e-8`` under ``constr_viol_tol=1e-10`` relaxes by 1e-10
     (POUNCE/Ipopt cap it), which is why the issue's case D still stalled."""
     r, msgs = _solve(
-        _pulse_fit(0.0), bound_relax_factor=1e-8, constr_viol_tol=1e-10, tol=1e-14, max_iter=60
+        _pulse_fit(0.0),
+        bound_relax_factor=1e-8,
+        constr_viol_tol=1e-10,
+        tol=1e-14,
+        max_iter=60,
+        **_UNREACHABLE_TOL_FLOOR,
     )
     assert r.status != "local_optimal"
     assert r.pinned_bounds is not None
@@ -156,7 +170,7 @@ def test_relaxation_cap_at_constr_viol_tol_is_named():
 @pytest.mark.smoke
 def test_unconverged_solve_off_the_bound_is_not_reported():
     """A limit stop whose iterate is nowhere near a bound gets no #2366 hint."""
-    r, msgs = _solve(_pulse_fit(-0.05), tol=1e-14, max_iter=60)
+    r, msgs = _solve(_pulse_fit(-0.05), tol=1e-14, max_iter=60, **_UNREACHABLE_TOL_FLOOR)
     assert r.status != "local_optimal"
     assert r.pinned_bounds is None and not msgs
 

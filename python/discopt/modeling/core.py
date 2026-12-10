@@ -13419,11 +13419,14 @@ class Model:
 
         import numpy as _np
 
+        # Broadcast each bound to the variable's own shape, then flatten: a
+        # ``(3, 4)`` bound array cannot broadcast to the flat ``(12,)`` (#2506),
+        # and the ValueError skipped the whole reconciliation for every N-D
+        # variable (every DAE collocation state).
         lbs, ubs = [], []
         for v in self._variables:
-            size = int(getattr(v, "size", 1))
-            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), (size,)).ravel())
-            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), (size,)).ravel())
+            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
+            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
         lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
         ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
         if lb.shape != flat.shape or not _np.all(_np.isfinite(flat)):
