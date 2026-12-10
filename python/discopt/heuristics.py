@@ -458,6 +458,28 @@ def nl_dive(
     )
     run.stats.update({f"dive_{key}": val for key, val in dict(dstats).items()})
     run.stats["leaves"] = len(leaves)
+    # Under ``deterministic`` each leaf NLP's ``max_wall_time`` is swapped for the
+    # role-1 remainder (#2120), which inside the solve's heuristics-first phase is the
+    # PHASE's deadline: on heatexch_gen3 one leaf NLP took a 3.4 s call to 6.8 s, the
+    # whole phase, and ``linear_rounding`` -- which finds that instance's point in
+    # 2.7 s -- never ran. ``time_limit`` is this call's own role-1 budget, so the
+    # remainder the leaf NLPs see is narrowed to it (never widened).
+    from discopt.solver_tuning import ROLE1_DEADLINE
+
+    outer = ROLE1_DEADLINE.get()
+    narrowed = run.deadline
+    if outer is not None and (narrowed is None or outer < narrowed):
+        narrowed = outer
+    role1_tok = ROLE1_DEADLINE.set(narrowed)
+    try:
+        found = _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible)
+    finally:
+        ROLE1_DEADLINE.reset(role1_tok)
+    return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
+
+
+def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np.ndarray]:
+    """Solve the NLP on each dive leaf in turn; the first verified point, else None."""
     found = None
     for li, (llo, lhi) in enumerate(leaves):
         llo = np.asarray(llo, dtype=np.float64)
@@ -502,7 +524,7 @@ def nl_dive(
             break
         if run.remaining() is not None and run.remaining() <= 0.05:
             break
-    return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
+    return found
 
 
 def _diving(mode: str, model, start, time_limit, deterministic, options) -> HeuristicResult:

@@ -130,3 +130,28 @@ def test_unconverged_leaf_nlp_is_not_offered(monkeypatch):
     assert SolveStatus.OPTIMAL in calls  # the unpatched solve would have been accepted
     assert r.status != "found" and r.x_flat is None
     assert r.stats["unconverged"] == len(calls)
+
+
+def test_deterministic_dive_keeps_its_own_time_limit():
+    """Under ``deterministic`` a leaf NLP's wall cap becomes the role-1 remainder
+    (#2120). Inside the heuristics-first phase that remainder was the PHASE's: on
+    heatexch_gen3 a 3.4 s dive ran 6.8 s and starved the heuristic after it. The
+    dive narrows the remainder to its own ``time_limit``."""
+    import time
+    from pathlib import Path
+
+    from discopt.modeling.core import from_nl
+    from discopt.solver_tuning import ROLE1_DEADLINE
+
+    nl = Path(__file__).parent / "data" / "minlplib_nl" / "heatexch_gen3.nl"
+    m = from_nl(str(nl))
+    tok = ROLE1_DEADLINE.set(time.perf_counter() + 120.0)
+    try:
+        t = time.perf_counter()
+        r = heuristics.nl_dive(m, time_limit=2.0, deterministic=True)
+        wall = time.perf_counter() - t
+    finally:
+        ROLE1_DEADLINE.reset(tok)
+    assert r.stats["leaves"] >= 1, r.stats
+    assert ROLE1_DEADLINE.get() is None  # restored
+    assert wall < 4.0, (wall, r.stats)
