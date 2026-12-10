@@ -20046,3 +20046,41 @@ refuted by propagation once the integers are fixed, and 150 LPs (110 s) find not
 
 To fit 30 s, two costs must fall. The relaxation rebuild is 0.6 s per node (25 s over 41
 nodes), against SCIP's 2.5 ms per LP. The OBBT round is 20 s, against SCIP's 6.6 s.
+
+### 139.9 Cost of the LP-guided dive, and what fitting it in 30 s takes (2026-12-10)
+
+**Per-node cost.** One shared `MccormickLPRelaxer`, a `build_uniform_relaxation` per node, and
+HiGHS warm-started from the parent's basis.
+- 0.665 s per node on gastrans582_cool12. The Python build takes about 0.6 s of it, in
+  `_rep_impl`, `_lift_certificate` and canonical-expression support walks; HiGHS is a small
+  share.
+- Rebuilding the relaxer per node, as 139.8 did, cost 2.3 s per node.
+- The equality-RLT rows are not emitted at default either way: the row counts match.
+- With this build the prototype reaches its first integral LP point after 44 LPs (23 s) and a
+  verified point at 54 s. The NLP on the first assignment failed twice at its 10 s cap
+  before the second assignment succeeded.
+
+**The incremental engine does not cover gastrans.** `IncrementalMcCormickLP` declines with
+`pattern missing entry (153,556)`: the cold build drops a McCormick coefficient that is 0
+because a factor is fixed at 0 in the root box. Beyond that, the engine patches only bilinear,
+monomial and affine-square rows, and gastrans' 1155 general atoms (`c * x**2 / y`, signpower)
+make its validation fail by design.
+
+**The LP-guided dive outside gastrans.** From the FBBT box, 90 s each, it finds nothing on:
+- crudeoil_lee2_08 and tls7: 300 LPs without an integral point;
+- beuster: two integral LP points, both NLPs fail;
+- routingdelay_bigm: the root LP is integral, the NLP fails;
+- nuclear49: stops after the root LP;
+- waters and watersbp: not run, because the prototype does not handle their SOS constraints.
+
+So the mechanism is for the gastrans class, and it needs OBBT.
+
+**Remaining work for gastrans at 30 s,** each item measured above:
+1. A per-node relaxation in milliseconds. Either extend the incremental engine to the
+   ratio and signpower atoms, with a structural slot for coefficients that are zero at the
+   probe box, or build the per-node rows in Rust.
+2. An OBBT pass of about 5 s. The restricted HiGHS round takes 20 s for 625 LPs.
+3. A more robust NLP on the integer-fixed box. On one feasible assignment POUNCE failed
+   within its 10 s cap, while SCIP completes the same assignment in 0.3 s.
+4. A place for the heuristic in the budget. The heuristics-first phase is 9 s at a 30 s
+   limit, and the pipeline needs about 15 s even after items 1-3.
