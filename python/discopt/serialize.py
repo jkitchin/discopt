@@ -2441,6 +2441,10 @@ _LAZY_NOT_CARRIED = frozenset(
         # means its next solve classifies it afresh.
         "_termwise_proof_box_memo",
         "_termwise_proof_region",
+        # #2487: the number of terms ``discrete.finite_domain`` tabulated. A
+        # diagnostic count read by no solve path; the tabulated rows themselves are
+        # ordinary model rows and are carried.
+        "_finite_domain_terms",
     }
 )
 

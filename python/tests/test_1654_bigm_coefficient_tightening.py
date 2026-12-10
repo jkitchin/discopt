@@ -144,3 +144,23 @@ def test_flag_off_skips_the_rescue(monkeypatch):
     monkeypatch.setenv("DISCOPT_MILP_COEF_TIGHTEN", "0")
     r = _solve(_fixed_charge(1e10))
     assert not (r.solver_stats or {}).get("milp/coef_tighten_ran")
+
+
+@pytest.mark.requires_highs
+def test_rescue_builds_nothing_once_the_budget_is_spent(monkeypatch):
+    """With the caller's time limit already used up, the rescue cannot re-solve, so it
+    must not build the tightened form first: that build ran 3.7 s past the deadline on a
+    125k-column stochastic facility-location MILP. The result is ``out``, unchanged."""
+    import time
+
+    def must_not_run(*a, **k):
+        raise AssertionError("tightened form built with no budget left")
+
+    monkeypatch.setattr(L, "coefficient_tightened", must_not_run)
+    monkeypatch.setattr(L, "fold_fixed_columns", must_not_run)
+    out = L.HighsOutcome(status="feasible", objective=3.0, bound=1.0)
+    t0 = time.monotonic() - 10.0  # the primary already used 10 s of a 5 s limit
+    got = L._coefficient_tightening_rescue(None, out, {"time_limit": 5.0}, t0)
+    assert got is out
+    assert (got.status, got.objective, got.bound) == ("feasible", 3.0, 1.0)
+    assert got.stats["milp/coef_tighten_skipped"] == 1.0
