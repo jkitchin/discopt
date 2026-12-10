@@ -473,7 +473,7 @@ Expected gain: none. It is the instrument.
 
 ### SP-1. Pure-MILP route returns at two thirds of the time limit
 
-Status: open. Prerequisite: SP-0.
+Status: falsified (2026-12-10, §6). Prerequisite: SP-0.
 
 Hypothesis: on `highs-milp`, the primary HiGHS solve is given about two thirds
 of `time_limit` so that the presolve-free cross-solve has a reserve, and when the
@@ -1089,6 +1089,24 @@ what changes in the plan. Newest last.
   monkeypatched `discopt._early_primal.run`, HEAD `d899cbc76`, 3 workers. SP-6
   dropped from rank 4 to rank 8 and its gain from 5-9 to 3-6; the evidence for
   SP-5 (kernel bound) is stronger for it.
+
+- **2026-12-10, SP-1. "Giving the MILP route its full budget converts 2-5."**
+  Falsified by its kill criterion; nothing built. Selection (v0.15 rows,
+  uncertified with an incumbent, wall < 24 s) gave 15 rows, 7 on `highs-milp`.
+  graphpart_clique-30 already certifies on main (16.9 s), leaving 6. The 20 s exit
+  is real (HiGHS got `time_limit=19.19` of 30), but its cause is not the #1634
+  cross-solve that the item named. `Model.solve` withholds the 35% #844
+  `lp_spatial` fallback reserve because the original binary QP is in scope. The
+  reformulated MILP then goes to HiGHS, which has no #917 incumbent-gated reclaim
+  point (`incumbent_time_extension` is not passed to `_solve_milp_highs`).
+  Entry run with `DISCOPT_LP_SPATIAL_FALLBACK=0` (HiGHS gets the whole budget),
+  2 reps per arm, `d899cbc76`-based main at `0f1b0415e`: certified in both
+  full-budget reps on 0 of 6; graphpart_3pm-0344-0344 certified in 1 of 2. Kill
+  criterion "fewer than 2 of the selected solve with the full 30 s" fires. These
+  instances are bounded by HiGHS's search on the linearized binary QP, not by
+  the withheld 10 s. The missing reclaim point is a real budget defect, but by the
+  owner rule it ships only with a solved instance; record it, do not build it
+  here. Next: SP-2.
 
 ## 7. Standing gates (every PR from this plan)
 

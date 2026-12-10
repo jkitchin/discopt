@@ -20002,3 +20002,27 @@ Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -
 - The gated `tls*` rows run identical code in both arms and still vary: `tls5`'s bound
   ranges 2.7-4.1, and `tls7` once had no incumbent at 30 s in the OFF arm. So
   `tls7`'s 30 s incumbent is at the time edge under 3-job load.
+
+## 142. SCIP parity SP-1: the MILP route's 20 s exit is the #844 reserve, and the budget converts nothing (2026-12-10)
+
+**Question.** `docs/dev/scip-parity-plan.md` SP-1: does the pure-MILP HiGHS route stop
+at ~20 s of a 30 s limit, and do those instances certify when it gets the whole budget?
+
+**Cause.** A HiGHS call trace (`highspy.Highs.run` wrapped, `time_limit` option read)
+on graphpart_3pm-0344-0344 shows the primary MILP solve handed `time_limit=19.19`.
+The cut is not the #1634 cross-solve. `Model.solve` deducts the 35% #844 `lp_spatial`
+fallback reserve because the original binary QP is in scope, and the reformulated MILP
+then runs on HiGHS, which has no #917 incumbent-gated reclaim point. The native MILP
+engine (#1874) and the spatial kernel have one.
+
+**Measurement.** 6 instances (uncertified `highs-milp` exits at ~20 s), 30 s, 2 reps
+per arm, `DISCOPT_LP_SPATIAL_FALLBACK=0` (full budget) vs default:
+
+- full budget: certified in both reps on 0 of 6 (graphpart_3pm-0344-0344 1 of 2)
+- default: 0 of 6, every exit at 19.7-21.0 s
+
+**Verdict.** Falsified as a solve-count lever at 30 s. The reclaim point is a real
+defect, but HiGHS's search on the linearized binary QP is what bounds these
+instances. Do not build the reclaim for solve count without new evidence (for
+example, a population where HiGHS certifies between 0.65T and T).
+
