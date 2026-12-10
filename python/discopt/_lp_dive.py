@@ -220,6 +220,33 @@ def obbt_round(
     return np.minimum(nl, nu), np.maximum(nl, nu)
 
 
+def _branch_integral(stack, lo, hi, basis, ints, free, v) -> None:
+    """Keep the rest of an integral node's box after its assignment ``v`` failed.
+
+    Dropping the node would discard every other assignment in its box: on
+    gastrans582_warm15_95 that emptied the tree ("search exhausted") although the
+    reference point lies in the OBBT box and its assignment passes the LP guard
+    (section 139.12). Split the first free integer ``j`` at ``v_j`` into ``< v_j``,
+    ``> v_j`` and ``= v_j``; the three children cover the box, and the one that moves
+    ``j`` off ``v_j`` is explored first, so the next leaf is a different assignment.
+    """
+    k = np.flatnonzero(free)
+    if not k.size:
+        return
+    j, vj = int(ints[k[0]]), float(v[k[0]])
+    eq_l, eq_u = lo.copy(), hi.copy()
+    eq_l[j] = eq_u[j] = vj
+    stack.append((eq_l, eq_u, basis))
+    if lo[j] <= vj - 1.0:
+        dn = hi.copy()
+        dn[j] = vj - 1.0
+        stack.append((lo, dn, basis))
+    if hi[j] >= vj + 1.0:
+        up = lo.copy()
+        up[j] = vj + 1.0
+        stack.append((up, hi, basis))
+
+
 def search(
     model,
     deadline: float,
@@ -294,7 +321,7 @@ def search(
     cont = ~im
     stats["box_logvol"] = round(float(np.sum(np.log(np.clip(ub - lb, 1e-9, 1e6)[cont]))), 1)
 
-    nodes = refuted = completions = 0
+    nodes = refuted = completions = dropped = 0
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
         lo, hi, basis = stack.pop()
@@ -306,7 +333,12 @@ def search(
         st, x, basis2 = node_lp.solve(lo, hi, basis, deadline)
         nodes += 1
         if st != "optimal":
-            refuted += st == "infeasible"
+            if st == "infeasible":
+                refuted += 1
+            else:
+                # Not proved empty: the subtree is dropped, so the search is no
+                # longer exhaustive.
+                dropped += 1
             continue
         xi = x[ints]
         frac = np.abs(xi - np.round(xi))
@@ -319,12 +351,35 @@ def search(
             rc = rep.propagate_box(fl, fu)
             if rc is None:
                 refuted += 1
+                _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                continue
+            # Refute the assignment on the steering box before paying for an NLP: the
+            # node box with the integers fixed, propagated, and its LP rebuilt. On
+            # gastrans this refuted all 6 assignments SCIP proves infeasible, at
+            # 0.25-1.6 s each, and passed the feasible one; the NLP spent up to
+            # 3 x nlp_cap failing on each (section 139.12).
+            sl, su = lo.copy(), hi.copy()
+            sl[ints] = v
+            su[ints] = v
+            rs = rep.propagate_box(sl, su)
+            if rs is None:
+                refuted += 1
+                _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                continue
+            st2, _, _ = node_lp.solve(
+                np.asarray(rs[0], float), np.asarray(rs[1], float), None, deadline
+            )
+            if st2 == "infeasible":
+                refuted += 1
+                stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
+                _branch_integral(stack, lo, hi, basis2, ints, free, v)
                 continue
             completions += 1
             pt = complete(np.asarray(rc[0], float), np.asarray(rc[1], float), x)
             if pt is not None:
                 stats.update(nodes=nodes, refuted=refuted, completions=completions)
                 return pt
+            _branch_integral(stack, lo, hi, basis2, ints, free, v)
             continue
         j = int(ints[int(np.argmax(np.where(free, frac, -1.0)))])
         xj = float(x[j])
@@ -344,7 +399,14 @@ def search(
             bl[ints[batch]] = vals
             bu[ints[batch]] = vals
             stack.append((bl, bu, basis2))
-    stats.update(nodes=nodes, refuted=refuted, completions=completions)
+    stats.update(nodes=nodes, refuted=refuted, completions=completions, dropped=dropped)
     if "reason" not in stats:
-        stats["reason"] = "time limit" if time.perf_counter() >= deadline else "search exhausted"
+        if time.perf_counter() >= deadline:
+            stats["reason"] = "time limit"
+        elif nodes >= max_nodes:
+            stats["reason"] = "node limit"
+        elif dropped:
+            stats["reason"] = f"tree done, {dropped} unsolved node LPs dropped"
+        else:
+            stats["reason"] = "search exhausted"
     return None

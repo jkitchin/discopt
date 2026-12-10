@@ -86,3 +86,44 @@ def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch)
     r = _model().solve(time_limit=20.0)
     assert bool(calls) is on
     assert r.objective is not None
+
+
+def test_failed_assignment_keeps_the_rest_of_its_box():
+    """A failed integral leaf must not discard the other assignments in its box: the
+    dive used to drop the node and report "search exhausted" on gastrans582_warm15_95,
+    whose reference point was inside the box (section 139.12)."""
+    import time
+
+    from discopt import _lp_dive
+
+    # The root LP is integral (y = 0), so a dropped root ends the search.
+    m = Model("lp_dive_integral_root")
+    x = m.continuous("x", lb=0.0, ub=3.0)
+    y = m.integer("y", lb=0, ub=5)
+    m.subject_to(x * x == y)
+    m.minimize(y)
+    seen = []
+
+    def complete(lo, hi, x_lp):
+        seen.append(int(round(lo[1])))
+        if len(seen) == 1:
+            return None  # reject the first assignment the dive reaches
+        return np.clip(x_lp, lo, hi)
+
+    stats: dict = {}
+    pt = _lp_dive.search(m, time.perf_counter() + 30.0, complete, threads=1, stats=stats)
+    assert pt is not None, stats
+    assert len(seen) == 2 and seen[0] != seen[1], seen
+
+
+def test_branch_integral_children_cover_the_box():
+    from discopt._lp_dive import _branch_integral
+
+    lo, hi = np.array([0.0, 0.0, 3.0]), np.array([1.0, 1.0, 10.0])
+    ints = np.array([1, 2])
+    stack: list = []
+    _branch_integral(stack, lo, hi, None, ints, np.array([False, True]), np.array([1.0, 5.0]))
+    boxes = sorted((float(a[2]), float(b[2])) for a, b, _ in stack)
+    assert boxes == [(3.0, 4.0), (5.0, 5.0), (6.0, 10.0)]
+    # The child that moves the integer off its failed value is explored first.
+    assert stack[-1][0][2] == 6.0
