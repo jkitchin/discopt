@@ -17152,6 +17152,133 @@ def _heur_first_enabled() -> bool:
     )
 
 
+#: Share of the heuristics-first phase the convexity proof may spend (#2490).
+_HEUR_FIRST_CONVEX_FRAC = 0.25
+#: Cap on the whole convexity proof (#2490): every model of the #2490 panel that
+#: went to a convex route was proven within 0.2 s.
+_HEUR_FIRST_CONVEX_PROOF_S = 0.25
+#: A quadratic row past this many expression nodes is not extracted (#2490): the
+#: convex-routed quadratic models' rows have at most ~800; faclay75's first has
+#: 940k and took 1.5 s to extract and test.
+_HEUR_FIRST_CONVEX_MAX_ROW_NODES = 50_000
+
+
+def _heur_first_convex_skip_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_CONVEX_SKIP`` gate (#2490), read at call time: the
+    heuristics-first phase does not run on a model the syntactic convexity walker
+    proves convex (:func:`discopt._relax.convexity.rules.proven_convex_quick`, within
+    ``_HEUR_FIRST_CONVEX_FRAC`` of the phase). Primal only."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _heur_first_quadratic_convex(model: Model, deadline: float) -> bool:
+    """The exact quadratic arm of :func:`_heur_first_proven_convex` (#2490).
+
+    One row at a time, each Hessian kept sparse (``_FORCE_SPARSE_Q``): the
+    whole-model extractor builds a dense vector, and a dense ``(n, n)`` matrix, per
+    row, which ran out of memory on cont6-qq (80k columns, 40k rows). Stops at the
+    first row that is not proven, and at ``deadline``.
+    """
+    from discopt._relax.convexity.eigenvalue import psd_certified
+    from discopt._relax.problem_classifier import (
+        _EXTRACTION_DECLINES,
+        _FORCE_SPARSE_Q,
+        _extract_quadratic_terms,
+        _materialise_Q,
+    )
+    from discopt.modeling.core import ObjectiveSense
+
+    if model._objective is None:
+        return False
+    from discopt._relax.factorable_reform import _expr_node_count_children
+
+    def too_large(expr) -> bool:
+        # A tree count that stops at the cap, so a 940k-node row costs 50k visits.
+        seen, stack = 0, [expr]
+        while stack:
+            seen += 1
+            if seen > _HEUR_FIRST_CONVEX_MAX_ROW_NODES:
+                return True
+            stack.extend(_expr_node_count_children(stack.pop()))
+        return False
+
+    rows = [c for c in model._constraints if isinstance(c, Constraint)]
+    if len(rows) != len(model._constraints) or too_large(model._objective.expression):
+        return False
+    for c in rows:
+        if time.perf_counter() > deadline or too_large(c.body):
+            return False
+    n = sum(int(v.size) for v in model._variables)
+    token = _FORCE_SPARSE_Q.set(True)
+    try:
+        for c in rows:
+            if time.perf_counter() > deadline:
+                return False
+            terms, _c, _k = _extract_quadratic_terms(c.body, model, n)
+            if not any(v != 0.0 for v in terms.values()):
+                continue
+            Q = _materialise_Q(terms, n)
+            if c.sense == "<=":
+                ok = psd_certified(Q)
+            elif c.sense == ">=":
+                ok = psd_certified(-Q)
+            else:
+                ok = False
+            if not ok:
+                return False
+        terms, _c, _k = _extract_quadratic_terms(model._objective.expression, model, n)
+        if not any(v != 0.0 for v in terms.values()):
+            return True
+        Q = _materialise_Q(terms, n)
+        if model._objective.sense == ObjectiveSense.MAXIMIZE:
+            Q = -Q
+        return bool(psd_certified(Q))
+    except _EXTRACTION_DECLINES as exc:
+        # The extractor's own decline: it reads products of variables, not a power
+        # of an affine expression such as ``(x - 1) ** 2``. The syntactic walker
+        # proves those; any other exception is a defect and raises.
+        logger.debug("heuristics-first (#2490): not read as quadratic (%s)", exc)
+    finally:
+        _FORCE_SPARSE_Q.reset(token)
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    return proven_convex_quick(model, deadline=deadline)
+
+
+def _heur_first_proven_convex(model: Model, deadline: float) -> bool:
+    """Whether the heuristics-first phase may skip ``model`` as convex (#2490).
+
+    ``True`` only on a proof; ``False`` means "not proven". QP and MIQP are never
+    proven here (see the body). Any other quadratic class is
+    decided exactly, by :func:`~discopt._relax.convexity.eigenvalue.psd_certified` on
+    the extracted Hessians (minimize-form objective PSD; a ``<=`` row PSD, a ``>=``
+    row NSD, an ``==`` row linear), because the syntactic walker is slow on a large
+    quadratic expression: 5 s on pb302035's objective, where the extraction takes
+    1.6 s; a row past ``_HEUR_FIRST_CONVEX_MAX_ROW_NODES`` is not proven. Any other
+    class goes through the walker, stopped at the first row it cannot prove. The
+    caller bounds both by ``_HEUR_FIRST_CONVEX_PROOF_S``.
+    """
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    cls = classify_problem(model)
+    if cls in (ProblemClass.QP, ProblemClass.MIQP):
+        # Not proven here: the exact objective test cannot be stopped (2-3 s on the
+        # pb30/pb35 objectives, where the phase finds points), and a proven-convex
+        # MIQP still went to spatial branch and bound on color_lab2_4x0.
+        return False
+    if cls in (ProblemClass.QCP, ProblemClass.QCQP, ProblemClass.MIQCP, ProblemClass.MIQCQP):
+        return _heur_first_quadratic_convex(model, deadline)
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    return proven_convex_quick(model, deadline=deadline)
+
+
 def _heur_first_point(
     model: Model, time_limit: float, nlp_options: Optional[dict] = None
 ) -> Optional[tuple[np.ndarray, float, str]]:
@@ -17252,6 +17379,26 @@ def _heur_first_run(
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
+
+    # #2490: not on a model the syntactic walker proves convex. Its solve takes the
+    # convex NLP path or the convex-MINLP route, whose own primal machinery finds the
+    # points, and the phase's heuristics (built for nonconvex models) only spend its
+    # budget first. The proof is charged to the phase: at most
+    # ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
+    if _heur_first_convex_skip_enabled():
+        if _heur_first_proven_convex(
+            model,
+            min(
+                t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
+                time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,
+            ),
+        ):
+            HEUR_FIRST_STATS["skipped:convex"] += 1
+            logger.info(
+                "heuristics-first (#2490): skipped, model proven convex in %.2f s",
+                time.perf_counter() - t0,
+            )
+            return None
 
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
     # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s

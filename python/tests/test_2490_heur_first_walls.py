@@ -58,3 +58,106 @@ def test_phase_with_a_point_records_its_finder():
     assert S._heur_first_point(_small_minlp(), 30.0) is not None
     found = [k.rsplit(":", 1)[0] for k in S.HEUR_FIRST_STATS if k.endswith(":found")]
     assert len(found) == 1 and S.HEUR_FIRST_WALLS[found[0]] > 0.0
+
+
+# --- #2490: the phase does not run on a model it proves convex -------------------
+
+
+def _convex_miqcp():
+    """A convex MIQCP: a PSD ``<=`` row and a convex objective."""
+    m = dm.Model("cvx2490")
+    x = m.continuous("x", shape=(2,), lb=-3.0, ub=3.0)
+    y = m.binary("y")
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[0] * x[1] <= 4.0 + y)
+    m.subject_to(x[0] + x[1] >= 0.5 * y)
+    m.minimize((x[0] - 1.0) ** 2 + (x[1] + 0.5) ** 2 - y)
+    return m
+
+
+def _nonconvex_miqcp():
+    """The same shape with a bilinear ``<=`` row (indefinite Hessian)."""
+    m = dm.Model("ncvx2490")
+    x = m.continuous("x", shape=(2,), lb=-3.0, ub=3.0)
+    y = m.binary("y")
+    m.subject_to(x[0] * x[1] <= 1.0 + y)
+    m.subject_to(x[0] + x[1] >= 0.5 * y)
+    m.minimize((x[0] - 1.0) ** 2 + (x[1] + 0.5) ** 2 - y)
+    return m
+
+
+def _convex_minlp():
+    m = dm.Model("cvxminlp2490")
+    x = m.continuous("x", lb=0.1, ub=4.0)
+    y = m.integer("y", lb=0, ub=3)
+    m.subject_to(dm.exp(x) + y <= 10.0)
+    m.minimize((x - 2.0) ** 2 - dm.log(x) + y)
+    return m
+
+
+def test_proof_verdicts():
+    import time
+
+    import discopt.solver as S
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    far = time.perf_counter() + 30.0
+    checks = 0
+    assert S._heur_first_proven_convex(_convex_miqcp(), far) is True
+    checks += 1
+    assert S._heur_first_proven_convex(_nonconvex_miqcp(), far) is False
+    checks += 1
+    assert S._heur_first_proven_convex(_convex_minlp(), far) is True
+    checks += 1
+    assert S._heur_first_proven_convex(_small_minlp(), far) is False  # bilinear row
+    checks += 1
+    # A passed deadline is "not proven", never an error.
+    past = time.perf_counter() - 1.0
+    assert S._heur_first_proven_convex(_convex_miqcp(), past) is False
+    assert proven_convex_quick(_convex_minlp(), deadline=past) is False
+    checks += 2
+    assert checks == 6
+
+
+def test_proof_declines_miqp():
+    """A proven-convex MIQP still went to spatial B&B (color_lab2_4x0): not skipped."""
+    import time
+
+    import discopt.solver as S
+
+    m = dm.Model("miqp2490")
+    x = m.continuous("x", shape=(2,), lb=-2.0, ub=2.0)
+    y = m.binary("y")
+    m.subject_to(x[0] + x[1] + y <= 2.0)
+    m.minimize(x[0] ** 2 + x[1] ** 2 - y)
+    assert S._heur_first_proven_convex(m, time.perf_counter() + 30.0) is False
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_phase_skips_a_proven_convex_model(monkeypatch, flag):
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_CONVEX_SKIP", flag)
+    S.HEUR_FIRST_STATS.clear()
+    S.HEUR_FIRST_WALLS.clear()
+    S._heur_first_point(_convex_miqcp(), 30.0)
+    skipped = S.HEUR_FIRST_STATS.get("skipped:convex", 0)
+    if flag == "1":
+        assert skipped == 1 and not S.HEUR_FIRST_WALLS, dict(S.HEUR_FIRST_STATS)
+    else:
+        assert skipped == 0 and S.HEUR_FIRST_WALLS, dict(S.HEUR_FIRST_STATS)
+
+
+def test_skip_keeps_the_certified_optimum(monkeypatch):
+    """Primal only: the convex solve certifies the same optimum with the phase skipped."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    out = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_HEUR_FIRST_CONVEX_SKIP", flag)
+        S.HEUR_FIRST_STATS.clear()
+        r = _convex_miqcp().solve(time_limit=60)
+        out[flag] = (r.status, r.objective, S.HEUR_FIRST_STATS.get("skipped:convex", 0))
+    assert out["0"][0] == out["1"][0] == "optimal"
+    assert out["0"][1] == pytest.approx(out["1"][1], rel=1e-6, abs=1e-6)
+    assert (out["0"][2], out["1"][2]) == (0, 1)
