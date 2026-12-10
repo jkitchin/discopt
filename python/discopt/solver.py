@@ -38303,8 +38303,8 @@ def _mip_recover_relaxation_duals(
     (issue #356) — both expose HiGHS-convention duals. This is reporting only:
     the recovered duals populate SolveResult sensitivity, they are not consumed
     for bound tightening. Returns ``(None, None, None)`` if recovery is
-    unavailable (solver missing, the fix-and-resolve LP/QP itself fails, or
-    layout mismatch).
+    unavailable (no time left in ``time_limit``, solver missing, the
+    fix-and-resolve LP/QP itself fails, or layout mismatch).
 
     Bound multipliers on the fixing bounds for integer columns are zeroed in
     the returned dicts — they reflect the act of fixing, not feasibility of
@@ -38312,6 +38312,12 @@ def _mip_recover_relaxation_duals(
     """
     if backend not in (None, "highs"):
         raise ValueError(f"unknown dual-recovery backend {backend!r}")
+    if time_limit is not None and time_limit <= 0.0:
+        # The caller's time limit is spent. Duals are reporting only, so recovering
+        # them would only run the solve past its deadline (measured 2.0 s on a
+        # 125k-column stochastic facility-location MILP that used its whole limit).
+        logger.info("MIP dual recovery skipped: no time left in the solve's time limit")
+        return None, None, None
     try:
         if Q_orig is not None:
             # QP/MIQP dual recovery is HiGHS-free (issue #359): always POUNCE.
@@ -44496,7 +44502,7 @@ def _solve_milp_highs(
             b_ub=b_ub,
             A_eq=A_eq,
             b_eq=b_eq,
-            time_limit=max(0.1, float(time_limit) - (time.perf_counter() - t_start)),
+            time_limit=float(time_limit) - (time.perf_counter() - t_start),
             backend="highs",
         )
         return SolveResult(
@@ -46110,7 +46116,7 @@ def _solve_milp_simplex(
                 b_ub=_b_ub_m,
                 A_eq=_A_eq_m,
                 b_eq=_b_eq_m,
-                time_limit=max(0.1, time_limit - (time.perf_counter() - t_start)),
+                time_limit=time_limit - (time.perf_counter() - t_start),
                 prefer_pounce=prefer_pounce,
             )
         except Exception as _exc:  # pragma: no cover - defensive
@@ -46122,7 +46128,10 @@ def _solve_milp_simplex(
             bound=bound_val,
             gap=gap_val,
             x=x_dict,
-            wall_time=wall_time,
+            # The whole solve, dual recovery included. ``wall_time`` (read when the
+            # engine returned) still decides ``termination`` below: it asks whether
+            # the engine stopped on the clock, not how long the epilogue took.
+            wall_time=time.perf_counter() - t_start,
             node_count=nodes,
             root_bound=root_bound_val,
             root_gap=root_gap_val,
@@ -47028,7 +47037,7 @@ def _solve_miqp_bb(
                 b_ub=b_ub_,
                 A_eq=A_eq_,
                 b_eq=b_eq_,
-                time_limit=max(0.1, time_limit - (time.perf_counter() - t_start)),
+                time_limit=time_limit - (time.perf_counter() - t_start),
                 Q_orig=Q_orig,
                 prefer_pounce=prefer_pounce,
             )
@@ -47234,17 +47243,21 @@ def _solve_miqp_bb(
         )
     )
 
+    # ``wall_time`` above was read when the search stopped, for the status and
+    # termination tests. The result reports the whole solve, dual recovery and
+    # the rest of the epilogue included; that time is Python's.
+    _epilogue = (time.perf_counter() - t_start) - wall_time
     return SolveResult(
         status=status,
         objective=obj_val,
         bound=bound_val,
         gap=gap_val,
         x=x_dict,
-        wall_time=wall_time,
+        wall_time=wall_time + _epilogue,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
         jax_time=jax_time,
-        python_time=python_time,
+        python_time=python_time + _epilogue,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
         root_time=_root_time,

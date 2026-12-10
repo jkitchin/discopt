@@ -16,6 +16,14 @@
 //! a dense oracle [`linsolve::DenseLU`]. The primal/dual simplex drivers build
 //! on this in subsequent increments.
 
+/// How often (in pivots) the primal and dual loops read the wall clock against
+/// `SimplexOptions::deadline`. A power of two (the loops mask with it). At 256, a
+/// node LP whose pivots cost milliseconds (a 125k-column MILP) could run that many
+/// past its deadline; 16 bounds the lag to 16 pivots for one clock read per 16.
+/// The deterministic work budget keeps its own 256 cadence.
+pub(crate) const DEADLINE_POLL_PIVOTS: usize = 16;
+const _: () = assert!(DEADLINE_POLL_PIVOTS.is_power_of_two());
+
 pub mod batch;
 pub(crate) mod dse_switch;
 pub mod dual;
