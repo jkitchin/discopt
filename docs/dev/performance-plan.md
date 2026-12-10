@@ -19731,3 +19731,47 @@ hook fires only at all-integral LP points, which a best-bound frontier with all 
 rarely reaches; the node-1 ALNS call is charged against a near-zero node time. Fixing all
 three behind flags found no point on gastrans582_cool12 in 300 s, because the LP's integers
 are infeasible in the same way. That patch was not landed.
+
+### 139.2 gastrans582: the propagation gap is `x * x`, not aggregation (2026-12-10)
+
+Two statements in 139.1 are retracted. "SCIP aggregates the network's linear equalities before
+it propagates" is wrong: SCIP 10 (pyscipopt 6.3.0) still refutes the sampled assignments of
+gastrans582_cool12 at node 1 in about 0.08 s with `presolving/maxrounds=0`, `lp/solvefreq=-1`
+and dual reductions off, so propagation alone proves them infeasible; with propagation off
+(`constraints/{nonlinear,linear}/propfreq=-1`) it does not in 60 s (1200-1900 nodes). And the
+"exact signpower 0/16" line ran on node FBBT (`_implied_box`), which is the Python rule set
+of `nonlinear_bound_tightening.py`, not DAG propagation, so it did not test signpower
+inversion. On the Rust DAG FBBT, exact signpower also changes nothing (below).
+
+**Where the gap is.** ddmin over row indices (`ddmin_scip.py`, SCIP propagation-only as the
+oracle, 2943 SCIP calls) shrinks one refuted assignment to a 1-minimal set of 50 rows:
+Weymouth rows, flow balances and big-M rows with their binaries fixed. Rust `fbbt` (200
+rounds) and `run_root_presolve` do not refute it. With one row dropped, SCIP's root box and
+discopt's differ first at row 231, `x682*x682 - x597*x597 + T = 0` with `T` a point:
+SCIP gives `x597 in [74.088, 81.081]`, discopt `[63.8, 86.0]`. The `.nl` reader writes
+`x^2` as `x * x`, and FBBT inverted it as two independent factors: `x in t / x` gives
+`lo = 5489 / 86 = 63.8` and `hi = 6574 / 63.8 > 86`, a fixpoint. The relaxation layer
+already reads `x * x` as a monomial (`term_classifier.py`); only FBBT missed it.
+
+**Fix (default OFF, panel owed):** `DISCOPT_FBBT_SQUARE_MUL` treats `a * a` as `a^2` in both
+passes (`c7d9f09`). `DISCOPT_FBBT_FUNC_ABS_BACKWARD` adds the missing backward rule for the
+function-call `abs` (`5a2cf20`; flows `[-1e4, 1e4]` to about `[-100, 100]`, but on its own
+refutes the same 3/16). With both ON, `run_root_presolve` refutes 16/16 assignments in
+0.4-0.5 s each (3/16 before, up to 60 s), and the MINLPLib solution's integer assignment is
+not refuted (presolve runs to its 60 s budget, `TimeBudget`). Exact signpower substitution
+alternated with Rust FBBT on the 50 rows, square rule OFF: fixpoint after 1 round, not
+refuted. So signpower was never the gap.
+
+**What it does not do yet.** `Model.solve` at 60 s with both ON finds 0 of the 10 feasible
+gastrans instances (3-7 nodes each; setup takes most of the budget). Measured on the 60 s
+cool12 profile: root presolve 11 s (probing 14.4 s of a 15 s standalone budget), kernel spec
+10 s, heuristics-first 10 s, convexity 7 s. A prototype fix-and-propagate dive over the Rust
+DAG FBBT (`nl_dive.py`) guided by the MINLPLib solution's integers reaches a leaf with 58
+decisions (180 binaries forced by propagation), 0 backtracks, and a verified point; guided by
+the relaxed NLP (219 of 250 binaries in (0.1, 0.9), 99 rounded wrong, the first decision
+already wrong) it reaches no leaf in 600 s, chronological (min 54 free) or with lookahead
+probing (min 32 free). The relaxed NLP itself: POUNCE's exact-Hessian default solves 3 of 11
+gastrans relaxations in 40 s from the box midpoint, POUNCE with
+`hessian_approximation=limited-memory` 11 of 11 (2.8-34.9 s), Ipopt 3.11/MUMPS 7 of 11.
+discopt's MPEC port spends its whole budget on that start-point NLP (0 iterations in 120 s);
+from the midpoint its first regularized NLP fails with POUNCE and with Ipopt alike.
