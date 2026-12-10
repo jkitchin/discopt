@@ -305,6 +305,17 @@ def _kernel_engine_enabled() -> bool:
     return _env_flag("DISCOPT_LP_DIVE_KERNEL", default=True)
 
 
+def _steer_with_kernel() -> bool:
+    """``DISCOPT_LP_DIVE_STEER=kernel``: steer the dive with the kernel's LP as well
+    as refuting with it. Default ``python``: the full build steers (it keeps the
+    convex-lift rows the kernel omits) and the kernel refutes. Measured on the 10
+    feasible gastrans instances at 120 s (section 139.13): kernel steering 5 of 10,
+    Python steering 7 of 10 before the kernel refutation existed."""
+    import os
+
+    return os.environ.get("DISCOPT_LP_DIVE_STEER", "python").strip().lower() == "kernel"
+
+
 def make_node_lp(model, highspy, flb: np.ndarray, fub: np.ndarray, stats: dict) -> _NodeLP:
     """The kernel engine when its producer takes ``model`` at the FBBT box, else the
     Python engine. ``stats["engine"]`` records which, and why not the kernel."""
@@ -491,7 +502,13 @@ def search(
         stats["reason"] = "no integer columns"
         return None
 
-    node_lp = make_node_lp(model, highspy, flb, fub, stats)
+    eng = make_node_lp(model, highspy, flb, fub, stats)
+    refuter: Optional[_KernelNodeLP] = eng if isinstance(eng, _KernelNodeLP) else None
+    if refuter is not None and not _steer_with_kernel():
+        node_lp: _NodeLP = _NodeLP(model, highspy)
+    else:
+        node_lp = eng
+    stats["steer"] = node_lp.engine
     n0 = flb.size
     if isinstance(node_lp, _KernelNodeLP):
         # Boxes are over the lifted columns; the original ones are the first n0.
@@ -589,14 +606,20 @@ def search(
                 refuted += 1
                 _branch_integral(stack, lo, hi, basis2, ints, free, v)
                 continue
-            if isinstance(node_lp, _KernelNodeLP):
+            if refuter is not None:
                 # Refute by spatial branch and bound on the kernel's relaxation
                 # before paying for an NLP (up to 3 x ``nlp_cap`` per failure).
+                if refuter is node_lp:
+                    ra, rb = rs
+                else:
+                    ra, rb = refuter.lo0.copy(), refuter.hi0.copy()
+                    ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
+                    rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
                 left = deadline - time.perf_counter()
                 verdict, _, rn = refute_box(
-                    node_lp,
-                    rs[0],
-                    rs[1],
+                    refuter,
+                    ra,
+                    rb,
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
                     orig_propagate=node_lp_orig_propagate,

@@ -20183,3 +20183,68 @@ per-node cost on gastrans (139.9: 0.3 s of Python relaxation build per node) is 
 too slow. Each failed NLP costs up to 3 x `nlp_cap`. The lever is the same as at 30 s: a
 millisecond per-node relaxation for these atoms. A cheaper NLP cap only shortens a cycle that
 refutes nothing.
+
+### 139.13 A Rust per-node relaxation for the dive: the kernel's patcher (2026-12-10)
+
+**The atoms were already covered.** The native spatial kernel's producer
+(`build_spatial_kernel_spec`) takes gastrans582_cool12 at the bound-propagated box: 5243
+lifted columns (2186 original), 6447 fixed rows, 1492 `EnvTerm`s (360 monomials, 568
+affine powers, 564 affine abs) and 1487 affine-form products. Its Rust patcher
+(`mccormick_patch.rs`, `assemble_node_lp`) regenerates every box-dependent row in closed
+form. What was missing was a way to use it outside the kernel's own tree.
+`discopt._rust.SpatialNodeLp` decodes the spec once and exposes `assemble(lo, hi)` (the node
+LP as CSC, rhs and column bounds), `propagate(lo, hi)` (the kernel's lifted FBBT fixpoint)
+and `branch(x, lo, hi, root_w)` (`spatial_branch_pick`, the tree's default spatial branch
+choice).
+
+**Per-node cost on gastrans582_cool12:**
+
+| step | before (Python build) | kernel |
+|---|---|---|
+| relaxation of a box | 0.3-0.6 s | 5-7 ms (16,923 rows, 42,713 nonzeros) |
+| propagation | 20-40 ms (DAG FBBT, original columns) | 7-8 ms (lifted) |
+| HiGHS cold / warm child | about 0.15 s | 0.11 s / 0.03-0.04 s |
+| spec build (once) | - | 3.6-4.3 s |
+
+The kernel's own node solve on the in-house simplex is 4.3 s cold (8103 pivots), and its tree
+completes 1 node in 20 s on an assignment box, with or without OBBT and cuts. So the kernel's
+LP is solved on HiGHS here.
+
+**A HiGHS defect in the dive, fixed.** HiGHS compares `time_limit` with its run time
+accumulated over every `run()` of the object, and `clearModel` does not reset it. The dive
+and its OBBT threads set `time_limit = left`, so once one object's accumulated time passed
+the remaining budget, every later solve ended at once with `kTimeLimit` and was skipped.
+Limits are now offsets from `getRunTime()`. At 120 s no OBBT probe went unsolved either way.
+The other `time_limit` call sites (`_iis_backend.py`, `_iis_reduce.py`, `mipcc.py`) either
+offset already or use a fresh object per solve.
+
+**Refutation by spatial branch and bound.** With nodes this cheap, an integer assignment
+can be refuted the way SCIP refutes it, by a small spatial tree on the assignment box
+(`_lp_dive.refute_box`). On the three cool12 assignments the dive reaches and SCIP proves
+infeasible, it refutes each in 12 nodes (under 1 s). On the four cool14_95 assignments
+(SCIP: 13-17 nodes each), 300-node cap, from the propagated box:
+
+| split | per-node propagation | refuted | nodes |
+|---|---|---|---|
+| tree's rule (at the LP point) | kernel | 0 of 4 | - |
+| tree's rule, from the OBBT box | kernel | 0 of 4 | - |
+| midpoint | kernel | 4 of 4 | 220-282 |
+| 3/4 midpoint, 1/4 LP point | kernel | 0 of 4 | - |
+| midpoint | kernel + DAG FBBT | 3 of 4 | 103-143 |
+
+The MINLPLib assignment is never refuted (open at the cap) on either instance. We still need
+roughly 10 times SCIP's node count on cool14_95.
+
+**End to end, 10 feasible gastrans, standalone `lp_dive` at 120 s:**
+
+| engine | found | instances |
+|---|---|---|
+| Python build steers and checks by LP (139.12) | 7 | cool12, cold13_95, freezing30_95, mild11, mild11_95, warm15, warm31_95 |
+| kernel steers and refutes | 5 | cold13_95, cool12, mild11, warm15, warm15_95 |
+| Python build steers, kernel refutes | 7 | the 139.12 set |
+
+Kernel steering reached many more infeasible assignments (freezing30_95: 298 refuted in 947
+nodes, no point), so the full build's convex-lift rows, which the kernel omits, matter for
+steering on this class. It did find warm15_95, which no other run has. With hybrid steering,
+each feasible assignment first spends the 200-node refutation cap (about 10 s), and OBBT
+still costs 18-22 s, so the times (51-73 s) are no better than 139.12's.
