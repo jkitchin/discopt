@@ -192,12 +192,15 @@ def undercover_substitute_enabled() -> bool:
 
     Measured before building (hand-rewritten rows, then both changes): standalone
     undercover with the LP reference found a verified point on all three nd_netgen
-    instances of #2492 (5-7 s); without them, on none.
+    instances of #2492 (5-7 s); without them, on none. Both changes apply only when
+    some column is defined; otherwise undercover runs exactly as with ``=0``.
 
     Panel (``flag_onoff_corpus_panel.py --time-limit 30``, in-repo corpus plus the 33
     #2492 instances, 107 rows): certified 60 -> 60, no bound where OFF had none,
     points 83 -> 86 (+ the three nd_netgen instances), both-certified wall geometric
-    ratio ON/OFF 0.988. The panel's absolute 1e-5 check flags two nd_netgen
+    ratio ON/OFF 0.988. That panel ran ``free_boxed`` on every model; 10 of its 107
+    instances have a defined column, and on those ten (the ones the flag now touches)
+    it lost nothing. The panel's absolute 1e-5 check flags two nd_netgen
     incumbents: their cone rows hold terms of 1e13-1e18 that cancel, so a double
     point misses an absolute 1e-5 by rounding alone. ``verify_point`` (row-scaled)
     accepts them, and SCIP's own points on the same two instances fail the absolute
@@ -1203,12 +1206,16 @@ def run_undercover(
     # #2492 (DISCOPT_UNDERCOVER_SUBSTITUTE): the cover on the rows with their
     # linearly defined columns substituted; the boxed-column sub-MIP goes with it.
     # The cover, the fixing and the sub-MIP then run on that copy (same feasible set);
-    # the post-NLP and the caller's verification stay on ``model``.
-    substitute = undercover_substitute_enabled()
+    # the post-NLP and the caller's verification stay on ``model``. With no defined
+    # column nothing changes, ``free_boxed`` included: it was measured only together
+    # with the substitution, and on its own it changed a solve that has no defined
+    # column (``test_issue_1970_spatial_branching``'s chain model lost its certificate).
+    substitute = False
     work, work_ev = model, evaluator
-    if substitute:
+    if undercover_substitute_enabled():
         defs = defined_columns(model, {j for cl in clauses for st in cl for j in st})
         stats["defined_columns"] = len(defs)
+        substitute = bool(defs)
         if defs:
             from discopt._tape_nlp_evaluator import make_evaluator
 

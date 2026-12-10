@@ -156,3 +156,26 @@ def test_free_boxed_lets_the_sub_mip_move_inside_a_fixing_box():
     assert on.x is not None, on.status
     assert abs(on.x[0] - 2.000005) <= 1e-9
     assert verify_point(m, on.x).ok
+
+
+def test_flag_changes_nothing_without_a_defined_column(monkeypatch):
+    """With no linearly defined column the sub-MIP is the ``=0`` one: ``free_boxed``
+    was measured only with the substitution, and alone it changed the chain model of
+    ``test_issue_1970_spatial_branching`` (certified OFF, uncertified ON)."""
+    m = dm.Model("chain")
+    x, y, z, w, v = (m.continuous(n, lb=0, ub=2) for n in "xyzwv")
+    m.subject_to(x + y + z + w + v <= 4)
+    m.minimize(-x * y - y * z - z * w - w * v + 0.3 * x * v)
+    seen = []
+    real = UC.solve_sub_mip
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("free_boxed", False))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(UC, "solve_sub_mip", spy)
+    monkeypatch.setenv(FLAG, "1")
+    out = UC.run_undercover(m, make_evaluator(m), [], time_budget=10.0, lp_reference=True)
+    assert out.stats["defined_columns"] == 0
+    assert seen, "no sub-MIP ran, so the probe measured nothing"
+    assert seen == [False] * len(seen)
