@@ -64,6 +64,7 @@ __all__ = [
     "integer_local_search",
     "linear_rounding",
     "local_branching",
+    "lp_feasibility_pump",
     "mpec",
     "nlp_diving",
     "nonconvex_pump",
@@ -1004,6 +1005,68 @@ def nonconvex_pump(
     return run.finish(x, f"no point ({st.stop})")
 
 
+def lp_feasibility_pump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The LP feasibility pump on the McCormick relaxation (#2436, #2490).
+
+    Fischetti et al.'s pump with the projection taken over the linear McCormick
+    relaxation of the declared box (no integrality), as SCIP's ``feaspump`` does on
+    its LP: round the integer columns, project back in L1, and once a projection is
+    within distance 1 of an untried rounding fix those integers and complete the
+    continuous columns with a sub-NLP. Stops at the first verified point, or after
+    ``max_rounds`` projections (default
+    :data:`discopt._relax.lp_feasibility_pump.MAX_ROUNDS`). Wraps
+    :func:`discopt._relax.lp_feasibility_pump.lp_feasibility_pump`, the pump the
+    native kernel's seed runs. ``seed`` drives the cycle perturbation. Declines on a
+    model with no integer column. ``start`` and ``incumbent`` are unused: the pump
+    starts from the relaxation's own LP vertex.
+
+    ``stats``: ``built`` (relaxations), ``rounds`` (projection LPs), ``subnlps``,
+    ``engine_fallbacks``.
+    """
+    run = _Run(model, "lp_feasibility_pump", start, time_limit, deterministic, options, False)
+    from discopt._relax.lp_feasibility_pump import MAX_ROUNDS
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump as _pump
+
+    max_rounds = int(run.options.pop("max_rounds", MAX_ROUNDS))
+    if run.options:
+        run.close()
+        raise TypeError(f"lp_feasibility_pump: unknown options {sorted(run.options)}")
+    mask = _int_mask(model)
+    if not mask.any():
+        return run.declined("the model has no integer column to round")
+    lb, ub = _box(model)
+    st: dict = {}
+    x = None
+    deadline = run.deadline if run.deadline is not None else float("inf")
+    for cand in _pump(
+        model,
+        lb,
+        ub,
+        mask,
+        deadline,
+        evaluator=run.evaluator,
+        backend=run.backend,
+        seed=seed,
+        max_rounds=max_rounds,
+        stats=st,
+    ):
+        x = cand
+        break
+    run.stats.update(st)
+    if not st.get("built") and x is None:
+        return run.declined("the relaxation could not be built in the time limit")
+    return run.finish(x, "no point")
+
+
 def linear_rounding(
     model,
     *,
@@ -1849,6 +1912,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "linear_rounding": linear_rounding,
+    "lp_feasibility_pump": lp_feasibility_pump,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,

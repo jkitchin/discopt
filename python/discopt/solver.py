@@ -3556,7 +3556,12 @@ def _native_kernel_seed_candidates(
         # avoids building the source evaluator for a call that would decline.
         from discopt.solver_tuning import current as _current_tuning
 
-        if _current_tuning().heuristic_runs("undercover"):
+        # #2490: not when the failed heuristics-first phase already ran it.
+        if _current_tuning().heuristic_runs("undercover") and not _heur_first_spent(
+            model if source is None else source[0],
+            "undercover",
+            min(3.0, deadline - time.perf_counter()),
+        ):
             from discopt._relax.undercover import undercover_candidates
 
             # A role-2 slice (#912/#1187): under ``deterministic`` the 3 s carve is
@@ -3601,7 +3606,12 @@ def _native_kernel_seed_candidates(
         # decorator on ``nonconvex_pump_candidates`` is the authoritative switch.
         from discopt.solver_tuning import current as _current_tuning
 
-        if _current_tuning().heuristic_runs("nonconvex_pump"):
+        # #2490: not when the failed heuristics-first phase already ran it.
+        if _current_tuning().heuristic_runs("nonconvex_pump") and not _heur_first_spent(
+            model if source is None else source[0],
+            "nonconvex_pump",
+            min(3.0, deadline - time.perf_counter()),
+        ):
             from discopt._relax.nonconvex_pump import nonconvex_pump_candidates
 
             _fp_budget = _role2_budget(max(1e-3, min(3.0, deadline - time.perf_counter())))
@@ -17153,7 +17163,10 @@ def _heur_first_enabled() -> bool:
 
 
 def _heur_first_point(
-    model: Model, time_limit: float, nlp_options: Optional[dict] = None
+    model: Model,
+    time_limit: float,
+    nlp_options: Optional[dict] = None,
+    outcomes: Optional[dict] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The first verified point of the heuristics-first phase (#2469), as
     ``(x_flat, model_objective, heuristic)``, or ``None``.
@@ -17169,6 +17182,9 @@ def _heur_first_point(
     heuristics restore any bound they tighten. A heuristic that raises is logged at
     WARNING with its exception and the next one runs: a primal heuristic's failure
     must not fail the solve, and must not be silent either.
+
+    ``outcomes`` (optional, #2490): filled with ``heuristic -> (status, wall)`` for
+    every heuristic the phase ran to a status (see :func:`_heur_first_spent`).
     """
     budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
     if not np.isfinite(budget) or budget <= 0.0:
@@ -17186,7 +17202,7 @@ def _heur_first_point(
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
     return contextvars.copy_context().run(
-        _heur_first_scoped, model, budget, t0, deadline, nlp_options
+        _heur_first_scoped, model, budget, t0, deadline, nlp_options, outcomes
     )
 
 
@@ -17227,6 +17243,7 @@ def _heur_first_scoped(
     t0: float,
     deadline: float,
     nlp_options: Optional[dict] = None,
+    outcomes: Optional[dict] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """:func:`_heur_first_run` under the phase's published deadline."""
     _had = "_solve_deadline" in model.__dict__
@@ -17234,7 +17251,9 @@ def _heur_first_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        return _heur_first_run(model, budget, t0, deadline, _heur_first_backend(nlp_options))
+        return _heur_first_run(
+            model, budget, t0, deadline, _heur_first_backend(nlp_options), outcomes
+        )
     finally:
         _ROLE1_DEADLINE.reset(_role1)
         if _had:
@@ -17249,6 +17268,7 @@ def _heur_first_run(
     t0: float,
     deadline: float,
     backend: Optional[Callable] = None,
+    outcomes: Optional[dict] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
@@ -17277,7 +17297,7 @@ def _heur_first_run(
 
     tuning = _current_tuning_hf()
     after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _HEUR_FIRST_SCHEDULE:
+    for name, share in _heur_first_schedule_x(model):
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
@@ -17286,6 +17306,7 @@ def _heur_first_run(
         if not tuning.heuristic_runs(name):
             continue
         cap = min(left, share * after_start)
+        _t_h = time.perf_counter()
         try:
             extra = {} if backend is None else {"backend": backend}
             r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
@@ -17294,7 +17315,12 @@ def _heur_first_run(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
             )
             continue
+        finally:
+            _wall_h = time.perf_counter() - _t_h
+            HEUR_FIRST_WALLS[name] += _wall_h
         HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
+        if outcomes is not None:
+            outcomes[name] = (r.status, _wall_h)
         if r.status == "found" and r.x_flat is not None and r.objective is not None:
             logger.info(
                 "heuristics-first (#2469): %s found obj=%.6g in %.2f s",
@@ -17313,6 +17339,33 @@ def _heur_first_run(
 
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
 HEUR_FIRST_STATS: collections.Counter = collections.Counter()
+#: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490).
+HEUR_FIRST_WALLS: collections.Counter = collections.Counter()
+
+
+def _heur_first_schedule_x(model):  # EXPERIMENT (#2490), replaced before commit
+    pos = os.environ.get("X_LPPUMP_POS", "off")
+    share = float(os.environ.get("X_LPPUMP_SHARE", "0.4"))
+    sched = list(_HEUR_FIRST_SCHEDULE)
+    if pos == "off":
+        return sched
+    from discopt import heuristics as _H
+
+    lb, ub = _H._box(model)
+    mask = _H._int_mask(model)
+    nfree = int(np.count_nonzero(mask & ((ub - lb) > 0.5)))
+    if nfree <= _NATIVE_SEED_MAX_FREE_INTEGERS:
+        return sched
+    item = ("lp_feasibility_pump", share)
+    if pos == "first":
+        sched.insert(0, item)
+    elif pos == "second":
+        sched.insert(1, item)
+    elif pos == "third":
+        sched.insert(2, item)
+    elif pos == "last":
+        sched.append(item)
+    return sched
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
@@ -17323,6 +17376,54 @@ HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 _HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
     "discopt_heur_first_seed", default=None
 )
+
+#: ``(model, {heuristic: (status, wall)})`` of a heuristics-first phase that found no
+#: point, for the solve in progress (#2490), set by ``Model.solve`` beside
+#: :data:`_HEUR_FIRST_SEED`. Read by :func:`_heur_first_spent`.
+_HEUR_FIRST_OUTCOMES: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "discopt_heur_first_outcomes", default=None
+)
+
+
+def _heur_first_seed_skip_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_SEED_SKIP`` gate (#2490), read at call time. When the
+    heuristics-first phase found no point, the native kernel's seed does not run
+    again a heuristic the phase already ran to the end without a point (see
+    :func:`_heur_first_spent`), so the seed's later sources, the LP feasibility pump
+    first, start that much sooner. Primal only."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_SEED_SKIP", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _heur_first_spent(model, name: str, seed_cap: float) -> bool:
+    """Whether the failed heuristics-first phase of the solve in progress already ran
+    ``name`` on ``model`` and got no point from it, with at least ``seed_cap`` seconds
+    (the seed's own cap for it) or to its own end (``not_found``) (#2490).
+
+    Measured on 4stufen at 30 s (#2490): the phase's ``nonconvex_pump`` ran 7.2 s to
+    its time limit with no point, the seed then ran the same pump for its full 3 s
+    with none, and the LP feasibility pump after it got 1.4 s where it gets 3.7 s
+    with the phase off. A run the phase cut shorter than the seed's cap does not
+    count: the seed's longer run is new work. Records ``seed_skip:<name>`` in
+    :data:`HEUR_FIRST_STATS`."""
+    if not _heur_first_seed_skip_enabled():
+        return False
+    rec = _HEUR_FIRST_OUTCOMES.get()
+    if rec is None or rec[0] is not model:
+        return False
+    out = rec[1].get(name)
+    if out is None:
+        return False
+    status, wall = out
+    spent = status == "not_found" or (status == "time_limit" and wall >= seed_cap)
+    if spent:
+        HEUR_FIRST_STATS[f"seed_skip:{name}"] += 1
+    return spent
 
 
 def _declare_strategy_ignored(ignored: Sequence[str]) -> None:
