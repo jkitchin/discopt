@@ -28,9 +28,9 @@
 //!
 //! So does the external node bound (`MilpBoundHook`, [`HighsEnv::apply_bound_hook`]).
 //!
-//! Lazy constraints and node hooks run here only under
-//! `DISCOPT_MILP_LAZY_HIGHS_SEARCH` (#2494, default OFF; [`LazyHooks`]); without it
-//! the driver keeps the batched search for them. Not re-hosted: an unbounded LP
+//! Lazy constraints and node hooks: the driver keeps the batched search for them; this
+//! search runs under the lazy separator only as the batched search's root primal phase
+//! (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`, #2494; [`LazyHooks`]). Not re-hosted: an unbounded LP
 //! relaxation. Also routed there, as
 //! options this search does not implement: a branching rule other than reliability,
 //! a selection other than best-first, `node_propagation = false`, and the off-root
@@ -556,21 +556,23 @@ pub(super) struct Outcome {
     /// `DISCOPT_MILP_CONFLICT`: (conflict cuts `generateConflict` added to the cut
     /// pool, pool cuts the search's domains propagate).
     pub conflict_cuts: (u64, u64),
-    /// #2494 ([`LazyHooks`]): lazy separator calls, node re-evaluations after a veto,
-    /// node-hook calls and the node-hook rows that entered the LP.
+    /// #2494 ([`LazyHooks`]): lazy separator calls, and node re-evaluations after a
+    /// veto.
     pub lazy_calls: usize,
     pub lazy_requeues: usize,
-    pub node_calls: usize,
-    pub node_cuts_added: usize,
+    /// #2494: every row the hooks returned (structural coefficients, globally valid).
+    pub hook_rows: Vec<GomoryCut>,
 }
 
-/// #2494: the caller's lazy separator and node hook, run by this search under
-/// `DISCOPT_MILP_LAZY_HIGHS_SEARCH`. See [`HighsEnv::lazy_adopt`] and the
+/// #2494: the caller's lazy separator and node hook, run by this search in the batched
+/// lazy search's root primal phase (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`). See [`HighsEnv::lazy_adopt`] and the
 /// re-evaluation loop in `SearchEnv::evaluate`.
 #[derive(Clone, Copy)]
 pub(super) struct LazyHooks<'h> {
-    pub lazy: Option<&'h dyn MilpLazyHook>,
-    pub node: Option<&'h dyn MilpNodeHook>,
+    pub lazy: &'h dyn MilpLazyHook,
+    /// The driver's initial point has passed the separator already (it is the tree's
+    /// incumbent): adopted without a second separation.
+    pub initial_verified: bool,
 }
 
 /// The separator's verdict on the integral point a node's own LP ended on.
@@ -1831,8 +1833,6 @@ pub(super) struct HighsEnv<'a, 'b> {
     node_verdict: Option<NodeVerdict>,
     pub lazy_calls: usize,
     pub lazy_requeues: usize,
-    pub node_calls: usize,
-    pub node_cuts_added: usize,
 }
 
 /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL`: the model's verified
@@ -2546,7 +2546,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             let (x, v) = self.eval.found[self.nseen].clone();
             let idx = self.nseen;
             self.nseen += 1;
-            if self.hooks.is_some_and(|h| h.lazy.is_some()) {
+            if self.hooks.is_some() {
                 // Every point in `found` comes from the search's LP (a node, a
                 // strong-branching probe, the safety layer's realisation on its rows).
                 let verdict = self.lazy_adopt(x, v, true);
@@ -2563,7 +2563,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// A point from outside `found` (the driver's initial incumbent, a heuristic):
     /// through the lazy separator when there is one.
     fn adopt(&mut self, x: Vec<f64>, v: f64) {
-        if self.hooks.is_some_and(|h| h.lazy.is_some()) {
+        if self.hooks.is_some() {
             let _ = self.lazy_adopt(x, v, false);
         } else {
             self.accept(x, v);
@@ -2579,7 +2579,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// staged ones are screened. A veto stages its rows (globally valid) and asks the
     /// separator for its own verified point (#2302).
     fn lazy_adopt(&mut self, x: Vec<f64>, v: f64, from_lp: bool) -> NodeVerdict {
-        let Some(h) = self.hooks.and_then(|h| h.lazy) else {
+        let Some(h) = self.hooks.map(|h| h.lazy) else {
             self.accept(x, v);
             return NodeVerdict::Done;
         };
@@ -3147,15 +3147,14 @@ impl SearchEnv for HighsEnv<'_, '_> {
         let Some(hooks) = self.hooks else {
             return self.evaluate_once(node, parent, depth);
         };
-        // #2494: the batched search's hook protocol on this node. Rows staged since the
+        // #2494: the batched search's lazy protocol on this node. Rows staged since the
         // last flush (a heuristic's veto) enter the LP first.
         self.flush_hook_rows();
-        if let Some(h) = hooks.lazy.filter(|h| h.offers_at_checkin()) {
-            self.offer_lazy_candidate(h);
+        if hooks.lazy.offers_at_checkin() {
+            self.offer_lazy_candidate(hooks.lazy);
             self.flush_hook_rows();
         }
         let mut reevals = 0u32;
-        let mut rounds = 0usize;
         loop {
             let rows0 = self.hook_rows.len();
             let r = self.evaluate_once(node, parent, depth);
@@ -3188,44 +3187,6 @@ impl SearchEnv for HighsEnv<'_, '_> {
                 }
                 Some(NodeVerdict::Failed) => unreachable!("handled above"),
                 None => {}
-            }
-            // A fractional node: the node hook (ECP rows), within the per-node round and
-            // the solve's row budgets (`node_hook_rounds`, `node_hook_cut_cap`).
-            if let Some(nh) = hooks.node {
-                let opts = self.ctx.opts;
-                let ns = self.ctx.ns;
-                let fractional = self.eval.point.as_ref().is_some_and(|x| {
-                    x.len() >= ns && (0..ns).any(|j| self.ctx.is_int[j] && frac(x[j]) > INT_TOL)
-                });
-                if r == SearchResult::Open
-                    && fractional
-                    && node.lower_bound <= self.optlim()
-                    && rounds < opts.node_hook_rounds
-                    && self.node_cuts_added < opts.node_hook_cut_cap
-                {
-                    rounds += 1;
-                    self.node_calls += 1;
-                    let x = self.eval.point.as_ref().expect("checked")[..ns].to_vec();
-                    match nh.separate_node(&x) {
-                        MilpNodeVerdict::None => {}
-                        MilpNodeVerdict::Cuts(cuts) => {
-                            let cap = opts.node_hook_cut_cap - self.node_cuts_added;
-                            let fresh = self.stage_hook_rows(cuts, cap);
-                            self.node_cuts_added += fresh;
-                            if fresh > 0 {
-                                self.flush_hook_rows();
-                                self.nodes -= 1;
-                                continue;
-                            }
-                        }
-                        MilpNodeVerdict::Failed => {
-                            self.stop = Some(Stop::HookFailed);
-                            self.eval.unresolved_floor =
-                                self.eval.unresolved_floor.min(node.lower_bound);
-                            return SearchResult::BoundExceeding;
-                        }
-                    }
-                }
             }
             return r;
         }
@@ -3815,8 +3776,6 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             node_verdict: None,
             lazy_calls: 0,
             lazy_requeues: 0,
-            node_calls: 0,
-            node_cuts_added: 0,
             ctx,
             lim,
             sub_mip,
@@ -4844,7 +4803,7 @@ pub(super) fn run<'a>(
         // rows the driver staged before the hand-off (pre-root heuristics' vetoes)
         // enter the search's LP now.
         env.hooks = Some(h);
-        env.eval.lazy_defer = h.lazy.is_some();
+        env.eval.lazy_defer = true;
         let _ = env.stage_hook_rows(hook_rows, usize::MAX);
         env.flush_hook_rows();
     }
@@ -4948,7 +4907,11 @@ pub(super) fn run<'a>(
     }
     if let Some((x, v)) = initial {
         // `IncumbentFound` when it improves on the last one the driver reported.
-        env.adopt(x, v);
+        if env.hooks.is_some_and(|h| h.initial_verified) {
+            env.accept(x, v);
+        } else {
+            env.adopt(x, v);
+        }
         env.flush_hook_rows();
     }
     // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
@@ -5159,8 +5122,7 @@ pub(super) fn run<'a>(
             .map_or((0, 0), |c| (c.conflict_cuts, c.pool_cuts)),
         lazy_calls: env.lazy_calls,
         lazy_requeues: env.lazy_requeues,
-        node_calls: env.node_calls,
-        node_cuts_added: env.node_cuts_added,
+        hook_rows: std::mem::take(&mut env.hook_rows),
     })
 }
 

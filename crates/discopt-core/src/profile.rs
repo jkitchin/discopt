@@ -500,6 +500,10 @@ counters!(
     // #2481: improving heuristic points a lazy driver could not separate because
     // they were not structural-length (dropped; expected 0).
     LazyHeurWrongLength,
+    // #2494 DISCOPT_MILP_LAZY_HIGHS_PRIMAL: hooked HiGHS-design primal phases run
+    // inside the batched lazy search, and those whose incumbent the tree adopted.
+    LazyHighsPrimalRuns,
+    LazyHighsPrimalHits,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,

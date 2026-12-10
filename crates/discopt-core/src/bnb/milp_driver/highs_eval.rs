@@ -126,7 +126,7 @@ pub(super) struct HighsEval {
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
     pub ray: Option<Vec<f64>>,
-    /// #2494: a lazy separator guards incumbents (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`). An
+    /// #2494: a lazy separator guards incumbents (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`). An
     /// integral node LP then does not close its node: the point is offered (index in
     /// [`Self::last_integral`]) and the node stays `Open` until the search environment
     /// has the separator's verdict. Closing it here would fathom a subtree on a point
