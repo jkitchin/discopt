@@ -36,6 +36,7 @@ on the original model anyway.
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import time
@@ -151,6 +152,194 @@ def _expression_requirements(expr: Expression, model: Model, out: list[Clause]) 
         raise TypeError(
             f"undercover: unhandled expression type {type(e).__name__}; refusing to call it affine"
         )
+
+
+#: A definition with more right-hand-side columns than this is not used: substituting
+#: it into a square makes ``O(k^2)`` monomials, and the class it serves (a column that
+#: is a short linear combination of others, as in a rotated cone written with
+#: ``y = (s - b) / 2``, ``z = (s + b) / 2``) needs a handful.
+_MAX_DEFINITION_TERMS = 8
+
+
+def undercover_substitute_enabled() -> bool:
+    """``DISCOPT_UNDERCOVER_SUBSTITUTE`` (#2492), read at call time. Default OFF (panel
+    pending); ``=1`` enables.
+
+    Two changes, both for a cover column that a linear equality defines:
+
+    * **Cover on the substituted rows** (:func:`defined_columns`,
+      :func:`cover_requirements`). A column ``v`` with ``v = sum a_w w + c`` on a
+      linear equality row is replaced by that combination in every quadratic row it
+      enters, and the clauses come from the expanded monomials (``x_i^2``: fix ``i``;
+      ``x_i x_j``: fix ``i`` or ``j``). nd_netgen writes each rotated cone
+      ``a f^2 <= s b`` as ``a f^2 + y^2 - z^2 <= 0`` with ``y = (s - b)/2``,
+      ``z = (s + b)/2``: the row as written needs ``{f, y, z}``, whose fixing pins
+      ``b = z - y`` at a fractional value, and every LP-reference fixing was refuted;
+      substituted it is ``a f^2 - s b`` and needs ``{f}`` and one of ``{s}, {b}``.
+    * **Boxed cover columns stay free in the sub-MIP** (:func:`solve_sub_mip`'s
+      ``free_boxed``). :func:`fix_and_propagate_batched` fixes a continuous column to
+      a box of relative width ``1e-7`` around its reference, and FBBT accepts the box
+      when some point in it is feasible; the sub-MIP then evaluated the reference
+      itself, which on nd_netgen violated a cone by 0.004 at the box corner and a flow
+      balance by the LP's own 2.1e-6. Free inside its box, such a column lets the
+      sub-MIP move within the box. The sub-MIP's linearization is then not exact in
+      those columns (the error is the row's curvature times the box width squared);
+      the caller's ``verify_point`` still decides.
+
+    Measured before building (hand-rewritten rows, then both changes): standalone
+    undercover with the LP reference found a verified point on all three nd_netgen
+    instances of #2492 (5-7 s); without them, on none.
+    """
+    return os.environ.get("DISCOPT_UNDERCOVER_SUBSTITUTE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _row_polynomial(expr: Expression, model: Model):
+    from discopt._relax.milp_relaxation import _expr_to_polynomial
+    from discopt._relax.term_classifier import distribute_products
+
+    return _expr_to_polynomial(distribute_products(expr), model)
+
+
+#: ``v -> ({w: a_w}, c, k)``: on every point of the model, ``x_v = sum a_w x_w + c``,
+#: by its row ``k`` (an index into ``model._constraints``).
+Definitions = dict[int, tuple[dict[int, float], float, int]]
+
+
+def defined_columns(model: Model, nonlinear: set[int]) -> Definitions:
+    """Columns of ``nonlinear`` that a linear equality row of ``model`` defines.
+
+    Each equality row whose body is affine defines at most one column ``v`` (the
+    lowest-index column of the row that is in ``nonlinear``, has no finite declared
+    bound and has a nonzero coefficient), as ``v = -(sum_{w != v} a_w x_w + c) / a_v``.
+    Only a free column is defined, as in SCIP's aggregation of a free variable: it has
+    no bound for the substitution to carry, and a bounded column (a flow in a demand
+    row) would turn a short square into a dense one. Chains are refused:
+    a definition's right-hand side holds no defined column, and a column on some
+    right-hand side is not defined later. A row with more than
+    :data:`_MAX_DEFINITION_TERMS` other columns defines nothing.
+    """
+    defs: Definitions = {}
+    on_rhs: set[int] = set()
+    lo = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in model._variables])
+    hi = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
+    unbounded = (lo <= -1e20) & (hi >= 1e20)
+    for k, c in enumerate(model._constraints):
+        if type(c) is not Constraint or c.sense != "==":
+            continue
+        cols = set(_variable_indices_iterative(c.body, model))
+        if not cols & nonlinear or len(cols) > _MAX_DEFINITION_TERMS + 1:
+            continue
+        if cols & defs.keys():
+            continue
+        poly = _row_polynomial(c.body, model)
+        if poly is None:
+            continue
+        const, terms = poly
+        parts: dict[int, list[float]] = {}
+        affine = True
+        for coef, mono in terms:
+            if len(mono) == 0:
+                const += float(coef)
+            elif len(mono) == 1:
+                parts.setdefault(int(mono[0]), []).append(float(coef))
+            else:
+                affine = False
+                break
+        if not affine:
+            continue
+        lin = {j: math.fsum(v) for j, v in parts.items()}
+        lin = {j: a for j, a in lin.items() if a != 0.0}
+        pick = [j for j in sorted(lin) if j in nonlinear and unbounded[j] and j not in on_rhs]
+        if not pick:
+            continue
+        v = pick[0]
+        av = lin[v]
+        rhs = {w: -a / av for w, a in lin.items() if w != v}
+        defs[v] = (rhs, -float(const) / av, k)
+        on_rhs |= rhs.keys()
+    return defs
+
+
+def _flat_columns(model: Model) -> list[Expression]:
+    """The expression of each flat column, in flat order."""
+    out: list[Expression] = []
+    for v in model._variables:
+        if v.size == 1 and v.shape in ((), (1,)):
+            out.append(v if v.shape == () else v[0])
+            continue
+        for k in range(v.size):
+            out.append(v[tuple(int(i) for i in np.unravel_index(k, v.shape))])
+    return out
+
+
+def substituted_model(model: Model, defs: Definitions) -> tuple[Model, int]:
+    """A copy of ``model`` whose rows holding a defined column are rewritten with the
+    definitions substituted and expanded; ``(copy, rows rewritten)``.
+
+    A row is rewritten only when its body is a polynomial of degree <= 2 (degree is
+    kept by an affine substitution); the defining rows themselves are kept, so the
+    copy has the same feasible set and every rewritten row equals the original on it.
+    Each expanded coefficient is summed with ``fsum`` and dropped only when exactly
+    zero. The objective is not rewritten.
+    """
+    import dataclasses
+
+    sub = model.clone()
+    X = _flat_columns(sub)
+    def_rows = {k for (_rhs, _c, k) in defs.values()}
+    rewritten = 0
+    for k, c in enumerate(sub._constraints):
+        if k in def_rows or type(c) is not Constraint:
+            continue
+        if not set(_variable_indices_iterative(c.body, sub)) & defs.keys():
+            continue
+        poly = _row_polynomial(c.body, sub)
+        if poly is None:
+            continue
+        const, terms = poly
+        if any(len(mono) > 2 for _coef, mono in terms):
+            continue
+        acc: dict[tuple[int, ...], list[float]] = {(): [float(const)]}
+        for coef, mono in terms:
+            factors: list[list[tuple[Optional[int], float]]] = []
+            for j in mono:
+                j = int(j)
+                if j in defs:
+                    rhs, c0, _k = defs[j]
+                    f: list[tuple[Optional[int], float]] = list(rhs.items())
+                    if c0 != 0.0:
+                        f.append((None, c0))
+                    factors.append(f)
+                else:
+                    factors.append([(j, 1.0)])
+            for combo in itertools.product(*factors):
+                key = tuple(sorted(w for w, _ in combo if w is not None))
+                val = float(coef)
+                for _, a in combo:
+                    val *= a
+                acc.setdefault(key, []).append(val)
+        body: Expression = Constant(0.0)
+        for key, vals in acc.items():
+            coef = math.fsum(vals)
+            if coef == 0.0:
+                continue
+            if len(key) == 0:
+                term: Expression = Constant(coef)
+            elif len(key) == 1:
+                term = coef * X[key[0]]
+            elif key[0] == key[1]:
+                term = coef * X[key[0]] ** 2
+            else:
+                term = coef * X[key[0]] * X[key[1]]
+            body = body + term
+        sub._constraints[k] = dataclasses.replace(c, body=body)
+        rewritten += 1
+    return sub, rewritten
 
 
 def cover_requirements(model: Model) -> list[Clause]:
@@ -838,6 +1027,7 @@ def solve_sub_mip(
     is_int: np.ndarray,
     time_limit: Optional[float] = None,
     max_nodes: int = 1_000_000,
+    free_boxed: bool = False,
 ) -> SubMipOutcome:
     """Fix ``cover`` at ``x_fix`` and solve the remaining problem as an exact MILP.
 
@@ -847,6 +1037,11 @@ def solve_sub_mip(
     the objective gradient on ``U``, ``U``'s box and its integrality. Rows that do
     not depend on ``U`` must already hold at ``x0`` (else the alternative is
     infeasible and no MILP is solved).
+
+    ``free_boxed`` (#2492, ``DISCOPT_UNDERCOVER_SUBSTITUTE``): a continuous cover
+    column whose propagated box still has width (a batched fixing's ``1e-7`` box)
+    joins ``U`` inside that box. The MILP is then a linearization in those columns,
+    not exact; the caller verifies every point.
     """
     from discopt.solvers.milp_simplex import solve_milp
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
@@ -858,6 +1053,8 @@ def solve_sub_mip(
     x0 = np.clip(x0, lb, ub)
     free = np.ones(n, dtype=bool)
     free[list(cover)] = False
+    if free_boxed:
+        free |= ~is_int
     free &= lb < ub
     U = np.flatnonzero(free)
     g0 = np.asarray(evaluator.evaluate_constraints(x0), dtype=np.float64)
@@ -990,6 +1187,21 @@ def run_undercover(
     if not clauses:
         stats["declined"] = "nothing is nonlinear: the model is already a MILP"
         return UndercoverResult([], stats)
+    # #2492 (DISCOPT_UNDERCOVER_SUBSTITUTE): the cover on the rows with their
+    # linearly defined columns substituted; the boxed-column sub-MIP goes with it.
+    # The cover, the fixing and the sub-MIP then run on that copy (same feasible set);
+    # the post-NLP and the caller's verification stay on ``model``.
+    substitute = undercover_substitute_enabled()
+    work, work_ev = model, evaluator
+    if substitute:
+        defs = defined_columns(model, {j for cl in clauses for st in cl for j in st})
+        stats["defined_columns"] = len(defs)
+        if defs:
+            from discopt._tape_nlp_evaluator import make_evaluator
+
+            work, stats["rows_substituted"] = substituted_model(model, defs)
+            work_ev = make_evaluator(work)
+            clauses = cover_requirements(work)
     lb, ub = (np.asarray(v, dtype=np.float64) for v in evaluator.variable_bounds)
     n = lb.shape[0]
     is_int = np.asarray(model_integer_mask(model), dtype=bool)
@@ -1033,14 +1245,14 @@ def run_undercover(
             continue
         fixer = fix_and_propagate_batched if batched else fix_and_propagate
         t_fix = time.perf_counter()
-        fx = fixer(model, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline)
+        fx = fixer(work, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline)
         fix_s = time.perf_counter() - t_fix
         if isinstance(fx, str):
             tried.append({"fixing": tag, "status": fx, "fix_s": fix_s})
             continue
         out = solve_sub_mip(
-            evaluator,
-            model,
+            work_ev,
+            work,
             fx.x,
             cov.columns,
             lb=fx.lb,
@@ -1048,6 +1260,7 @@ def run_undercover(
             is_int=is_int,
             time_limit=left(),
             max_nodes=max_nodes,
+            free_boxed=substitute,
         )
         tried.append(
             {
