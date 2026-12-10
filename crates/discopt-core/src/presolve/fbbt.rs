@@ -1693,7 +1693,7 @@ pub fn backward_propagate_counted(
 }
 
 /// Children of an expression node (the operands its value is computed from).
-fn expr_children(node: &ExprNode) -> Vec<ExprId> {
+pub(crate) fn expr_children(node: &ExprNode) -> Vec<ExprId> {
     match node {
         ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
             vec![*left, *right]

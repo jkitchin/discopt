@@ -19799,3 +19799,50 @@ each finds 131.84 alone. So the bundle is cert-clean and neutral on the corpus. 
 under section 5 bar 2 (b): it is the prerequisite of the #2491 work on propagation-driven
 dives and in-tree pruning (section 139.2: 16 of 16 refutations vs 3 of 16), and SCIP does both
 (its expression handlers read `x*x` as a square and invert `abs`). `=0` opts out of each.
+
+### 139.4 gastrans582: what SCIP needs, and where discopt's dive stalls (2026-12-10)
+
+Measured on gastrans582_cool12 (2186 vars: 232 binary, 18 integer; 3732 rows; zero objective,
+so any feasible point is optimal). Scripts in the session scratchpad, not committed.
+
+**SCIP 10 (pyscipopt 6.3), `limits/solutions=1`:** first point at node 40, 10.0 s, found by
+ALNS (0.32 s in total over 2 calls). The time goes to presolve 0.5 s and root OBBT 6.58 s; the
+LPs are cheap (152 dual LPs, 0.38 s). Knockouts, same 120 s limit: OBBT off -> 114.3 s and
+10,652 nodes; ALNS off -> 20.2 s and 276 nodes; all heuristics off -> no point in 120 s
+(10,747 nodes); heuristics and OBBT off -> no point (11,517 nodes). So SCIP's route is: root
+OBBT, then an LP tree, then a sub-solve heuristic. Without OBBT it takes 11x longer, and
+without heuristics it finds nothing.
+
+**Rust nonlinear fix-and-propagate dive (`presolve/nl_dive.rs`, `PyModelRepr.nl_dive`):** a
+worklist FBBT plus a CP dive. At each node it probes K=6 integer columns both ways, fixes
+forced values, branches fail-first on the least constraining value, and backtracks
+chronologically. From the FBBT box it reaches 4 leaves in 1.42 s (8,317 propagations, 48
+backtracks). The Python prototype of the same dive (section 139.2) took about 290 s per leaf.
+Every leaf's sub-NLP fails (POUNCE exact, then L-BFGS), and SCIP proves each leaf infeasible
+in 0.3 s at node 1. 3B bisection shaving at the leaves (3 rounds) refutes 71 leaves in 115 s,
+but the first leaf that survives shaving is still infeasible per SCIP. Propagation and shaving
+are too weak to judge a leaf here.
+
+**The LP refutes leaves only on an OBBT box.** `obbt_tighten_root` (3 rounds, 300 s, still
+running at the deadline) takes the continuous log-volume from 7319 to -1733. From that box the
+dive reaches 4 leaves in 0.24 s, and the sparse McCormick LP (`DISCOPT_SPARSE_LARGE_LP=1`)
+proves all 4 infeasible in about 1.2 s each. On the leaves of the FBBT-box dive the same LP is
+feasible (bound 0) on all 4. Without the flag the LP is declined as "too large to solve
+densely" (5243 x 16605 > 1e8 cells), so discopt's tree runs these instances with no LP at all.
+An LP-guided dive from the OBBT box: each round fixes the integers the LP has integral, halves
+the batch on a refutation, and propagates. Free integers went 228 -> 136 -> 105 -> 93 -> 89,
+then dead-ended (no backtracking in the prototype) after 5 LPs in 37 s.
+
+**The in-house simplex is 25x slower than HiGHS on this LP.** On the root McCormick LP at the
+OBBT box (16,605 x 5,243, 38,935 nonzeros, c = 0): HiGHS dual simplex 0.19 s / 2,390 iterations.
+`solve_lp_warm_std` takes 12.1 s cold, 4.72 s cold with the deadline route (a dual start) and
+0.05 s warm from its own basis. `lp_simplex.solve_lp` takes 3.5 s, with or without `cold_dual`:
+6,671 pivots, of which PriceSweep is 0.97 s, refactorize 0.50 s (138 times, about every 48
+pivots) and AlphaFtran 0.46 s. `MccormickLPRelaxer.solve_at_node` re-solved the same box at
+4.7 s in the simplex plus a 1.6 s rebuild. The warm basis was not carried across calls, so
+every node solve is cold.
+
+Consequences for #2491:
+- A heuristic may run its guiding LPs and its OBBT on HiGHS. It publishes no bound, and every
+  point it finds is verified, so the engine choice cannot affect a certificate.
+- The OBBT that matters must take seconds, not 300 s. SCIP's takes 6.6 s.

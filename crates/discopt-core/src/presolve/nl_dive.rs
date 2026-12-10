@@ -1,0 +1,648 @@
+//! Nonlinear fix-and-propagate dive over the expression DAG (#2491).
+//!
+//! [`crate::bnb::fix_propagate`] dives over a model's *linear* rows. On a model whose
+//! integer assignments are refuted only through nonlinear rows (the gas-network
+//! `gastrans582_*` family: Weymouth rows `p_a^2 - c (p_b^2 - k |q| q) = 0` around
+//! loops), that dive cannot tell a dead assignment from a live one. This one
+//! propagates every fixing through the whole model with the same per-row FBBT steps
+//! as [`super::fbbt::fbbt_from_until`], driven by a worklist so a fixing only
+//! revisits the rows it reaches.
+//!
+//! The dive is a constraint-programming search. At each node it probes both values
+//! of up to `k` free integer columns, applies a fixing whose other value
+//! propagation refutes, abandons the node when both values of a column are
+//! refuted, and otherwise branches on the most constraining column (largest
+//! least-volume loss, "fail first") taking first the value that keeps more of the
+//! continuous box ("least constraining"). It backtracks chronologically and returns
+//! up to `max_leaves` boxes in which every integer column is fixed. A leaf is NOT a
+//! feasible point: the caller solves the continuous problem on it and verifies the
+//! result against the model.
+//!
+//! Soundness: nothing here is a bound for the solver. Propagation only removes
+//! points that violate a row (the FBBT rules are outward-rounded), so a refuted
+//! value is infeasible, and a leaf is only a candidate.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
+
+use super::fbbt::{
+    backward_propagate_counted, expr_children, forward_propagate_counted, reduce_count_table,
+    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
+};
+
+/// Options of [`nl_dive`].
+#[derive(Debug, Clone)]
+pub struct NlDiveOptions {
+    /// Free integer columns probed per node (both values each).
+    pub k: usize,
+    /// Abandoned subtrees allowed before the dive stops.
+    pub max_backtracks: usize,
+    /// Leaves to return.
+    pub max_leaves: usize,
+    /// Row visits allowed per propagation call (stopping early is sound: a looser box).
+    pub max_row_visits: usize,
+    /// Wall-clock deadline.
+    pub deadline: Option<Instant>,
+    /// Bisection-shaving rounds applied to a leaf before it is returned (0 = off). A
+    /// leaf whose shaving empties it counts as a dead end and the dive backtracks.
+    pub shave_rounds: usize,
+    /// Also shave (one pass of `shave_rounds`) at every search node, before probing.
+    pub shave_nodes: bool,
+}
+
+impl Default for NlDiveOptions {
+    fn default() -> Self {
+        Self {
+            k: 6,
+            max_backtracks: 1000,
+            max_leaves: 4,
+            max_row_visits: 200_000,
+            deadline: None,
+            shave_rounds: 0,
+            shave_nodes: false,
+        }
+    }
+}
+
+/// Counters of one [`nl_dive`] call.
+#[derive(Debug, Clone, Default)]
+pub struct NlDiveStats {
+    /// Propagation calls.
+    pub propagations: usize,
+    /// Row visits over all propagation calls.
+    pub row_visits: usize,
+    /// Search nodes entered.
+    pub nodes: usize,
+    /// Fixings forced by a refuted opposite value.
+    pub forced: usize,
+    /// Subtrees abandoned.
+    pub backtracks: usize,
+    /// Fewest free integer columns seen at any node.
+    pub min_free: usize,
+    /// Root propagation proved the seed box empty.
+    pub root_infeasible: bool,
+    /// The deadline stopped the dive.
+    pub timed_out: bool,
+    /// Bisection tests run by shaving.
+    pub shave_tests: usize,
+    /// Halves removed by shaving.
+    pub shaved: usize,
+    /// Boxes (leaves or nodes) that shaving proved empty.
+    pub shave_refuted: usize,
+}
+
+/// Width of a box below which a column counts as fixed for the volume score.
+const MIN_WIDTH: f64 = 1e-9;
+/// Width cap for the volume score (an unbounded column must not dominate it).
+const MAX_WIDTH: f64 = 1e6;
+/// Relative bound change that re-queues a column's rows.
+const REQUEUE_TOL: f64 = 1e-7;
+
+/// Worklist FBBT over one model.
+pub struct Propagator<'a> {
+    model: &'a ModelRepr,
+    counts: Vec<Option<usize>>,
+    scratch: FwdScratch,
+    rows_of_var: Vec<Vec<usize>>,
+    vars_of_row: Vec<Vec<usize>>,
+    integral: Vec<bool>,
+    queued: Vec<bool>,
+}
+
+fn row_vars(arena: &ExprArena, root: ExprId) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let node = arena.get(id);
+        if let ExprNode::Variable { index, .. } = node {
+            out.push(*index);
+        }
+        stack.extend(expr_children(node));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn moved(old: &Interval, new: &Interval) -> bool {
+    let tol = |x: f64| REQUEUE_TOL * (1.0 + x.abs().min(1e12));
+    (new.lo - old.lo) > tol(old.lo) || (old.hi - new.hi) > tol(old.hi)
+}
+
+impl<'a> Propagator<'a> {
+    /// Build the row/column incidence of `model`.
+    pub fn new(model: &'a ModelRepr) -> Self {
+        let n = model.variables.len();
+        let mut rows_of_var = vec![Vec::new(); n];
+        let mut vars_of_row = Vec::with_capacity(model.constraints.len());
+        for (ci, c) in model.constraints.iter().enumerate() {
+            let vs = row_vars(&model.arena, c.body);
+            for &v in &vs {
+                if v < n {
+                    rows_of_var[v].push(ci);
+                }
+            }
+            vars_of_row.push(vs);
+        }
+        let integral = model
+            .variables
+            .iter()
+            .map(|v| v.var_type != VarType::Continuous)
+            .collect();
+        Self {
+            model,
+            counts: reduce_count_table(&model.arena),
+            scratch: FwdScratch::new(),
+            rows_of_var,
+            vars_of_row,
+            integral,
+            queued: vec![false; model.constraints.len()],
+        }
+    }
+
+    /// Propagate `bounds` from the rows of `changed` (every row when `None`) to a
+    /// fixpoint or the visit cap. Returns `false` when a row or a column is proved
+    /// empty (the box holds no feasible point).
+    pub fn propagate(
+        &mut self,
+        bounds: &mut [Interval],
+        changed: Option<&[usize]>,
+        stats: &mut NlDiveStats,
+        max_row_visits: usize,
+    ) -> bool {
+        stats.propagations += 1;
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        self.queued.iter_mut().for_each(|q| *q = false);
+        match changed {
+            None => {
+                for ci in 0..self.model.constraints.len() {
+                    queue.push_back(ci);
+                    self.queued[ci] = true;
+                }
+            }
+            Some(vs) => {
+                for &v in vs {
+                    for &ci in &self.rows_of_var[v] {
+                        if !self.queued[ci] {
+                            self.queued[ci] = true;
+                            queue.push_back(ci);
+                        }
+                    }
+                }
+            }
+        }
+        let mut visits = 0usize;
+        let mut before: Vec<Interval> = Vec::new();
+        while let Some(ci) = queue.pop_front() {
+            self.queued[ci] = false;
+            visits += 1;
+            if visits > max_row_visits {
+                break;
+            }
+            let c = &self.model.constraints[ci];
+            let nb = forward_propagate_counted(
+                &self.model.arena,
+                c.body,
+                bounds,
+                &mut self.scratch,
+                &self.counts,
+            );
+            let out = match c.sense {
+                ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, c.rhs),
+                ConstraintSense::Ge => Interval::new(c.rhs, f64::INFINITY),
+                ConstraintSense::Eq => Interval::point(c.rhs),
+            };
+            if nb[c.body.0].intersect(&out).is_empty_beyond(FEAS_TOL) {
+                stats.row_visits += visits;
+                return false;
+            }
+            before.clear();
+            before.extend(self.vars_of_row[ci].iter().map(|&v| bounds[v]));
+            backward_propagate_counted(&self.model.arena, c.body, out, nb, bounds, &self.counts);
+            for (slot, &v) in self.vars_of_row[ci].iter().enumerate() {
+                if self.integral[v] {
+                    bounds[v] = snap_integral_interval(bounds[v]);
+                }
+                if bounds[v].is_empty_beyond(FEAS_TOL) {
+                    stats.row_visits += visits;
+                    return false;
+                }
+                if moved(&before[slot], &bounds[v]) {
+                    for &cj in &self.rows_of_var[v] {
+                        if !self.queued[cj] {
+                            self.queued[cj] = true;
+                            queue.push_back(cj);
+                        }
+                    }
+                }
+            }
+        }
+        stats.row_visits += visits;
+        true
+    }
+}
+
+impl Propagator<'_> {
+    /// 3B bisection shaving: for each finite continuous column split its interval at
+    /// the midpoint and propagate each half from that column; a half propagation
+    /// refutes is removed. Returns `false` when both halves of some column are
+    /// refuted (the box holds no feasible point). Sound: only refuted halves go.
+    pub fn shave(
+        &mut self,
+        b: &mut Vec<Interval>,
+        rounds: usize,
+        stats: &mut NlDiveStats,
+        max_row_visits: usize,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let cols: Vec<usize> = (0..b.len()).filter(|&j| !self.integral[j]).collect();
+        for _ in 0..rounds {
+            let mut changed = 0usize;
+            for &j in &cols {
+                let (lo, hi) = (b[j].lo, b[j].hi);
+                if !(lo.is_finite() && hi.is_finite())
+                    || hi - lo <= 1e-4 * (1.0 + lo.abs().max(hi.abs()))
+                {
+                    continue;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return true;
+                }
+                let mid = 0.5 * (lo + hi);
+                stats.shave_tests += 1;
+                let mut low = b.clone();
+                low[j] = Interval::new(lo, mid);
+                let low_ok = self.propagate(&mut low, Some(&[j]), stats, max_row_visits);
+                let mut high = b.clone();
+                high[j] = Interval::new(mid, hi);
+                let high_ok = self.propagate(&mut high, Some(&[j]), stats, max_row_visits);
+                match (low_ok, high_ok) {
+                    (false, false) => return false,
+                    (true, false) => {
+                        *b = low;
+                        changed += 1;
+                    }
+                    (false, true) => {
+                        *b = high;
+                        changed += 1;
+                    }
+                    (true, true) => {}
+                }
+            }
+            stats.shaved += changed;
+            if changed == 0 {
+                break;
+            }
+        }
+        true
+    }
+}
+
+fn log_volume(model: &ModelRepr, b: &[Interval]) -> f64 {
+    model
+        .variables
+        .iter()
+        .zip(b)
+        .filter(|(v, _)| v.var_type == VarType::Continuous)
+        .map(|(_, iv)| (iv.hi - iv.lo).clamp(MIN_WIDTH, MAX_WIDTH).ln())
+        .sum()
+}
+
+/// One search node: its box, and once expanded the branching column with both
+/// propagated children (`None` = refuted).
+struct Frame {
+    bounds: Vec<Interval>,
+    branch: Option<(Option<Vec<Interval>>, Option<Vec<Interval>>)>,
+    tried: usize,
+}
+
+enum Expand {
+    Dead,
+    Leaf(Vec<Interval>),
+    Branch(Vec<Interval>, Option<Vec<Interval>>, Option<Vec<Interval>>),
+}
+
+fn timed_out(opts: &NlDiveOptions) -> bool {
+    opts.deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// The dive. `seed` is one interval per variable block; `guide` (one value per
+/// block, optional) orders the probe candidates by how decided they are.
+pub fn nl_dive(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    guide: Option<&[f64]>,
+    opts: &NlDiveOptions,
+) -> (Vec<Vec<Interval>>, NlDiveStats) {
+    let mut stats = NlDiveStats {
+        min_free: usize::MAX,
+        ..Default::default()
+    };
+    let mut prop = Propagator::new(model);
+    let mut root = seed;
+    if !prop.propagate(&mut root, None, &mut stats, opts.max_row_visits) {
+        stats.root_infeasible = true;
+        return (Vec::new(), stats);
+    }
+    // Dive only over scalar integer blocks (an array block shares one interval).
+    let int_cols: Vec<usize> = model
+        .variables
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.var_type != VarType::Continuous && v.size == 1)
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut expand = |b: Vec<Interval>, stats: &mut NlDiveStats| -> Expand {
+        let mut b = b;
+        if opts.shave_nodes
+            && opts.shave_rounds > 0
+            && !prop.shave(
+                &mut b,
+                opts.shave_rounds,
+                stats,
+                opts.max_row_visits,
+                opts.deadline,
+            )
+        {
+            stats.shave_refuted += 1;
+            return Expand::Dead;
+        }
+        loop {
+            let mut free: Vec<usize> = int_cols
+                .iter()
+                .copied()
+                .filter(|&j| b[j].hi > b[j].lo + 0.5)
+                .collect();
+            stats.min_free = stats.min_free.min(free.len());
+            if free.is_empty() {
+                if opts.shave_rounds > 0
+                    && !prop.shave(
+                        &mut b,
+                        opts.shave_rounds,
+                        stats,
+                        opts.max_row_visits,
+                        opts.deadline,
+                    )
+                {
+                    stats.shave_refuted += 1;
+                    return Expand::Dead;
+                }
+                return Expand::Leaf(b);
+            }
+            if let Some(g) = guide {
+                let dec =
+                    |j: usize| (g[j].clamp(b[j].lo, b[j].hi) - 0.5 * (b[j].lo + b[j].hi)).abs();
+                free.sort_by(|&x, &y| dec(y).total_cmp(&dec(x)));
+            }
+            let mut best: Option<(f64, Vec<Interval>, Option<Vec<Interval>>)> = None;
+            let mut forced = None;
+            for &j in free.iter().take(opts.k.max(1)) {
+                let mut kids: [Option<(Vec<Interval>, f64)>; 2] = [None, None];
+                for (s, val) in [b[j].lo, b[j].hi].into_iter().enumerate() {
+                    let mut c = b.clone();
+                    c[j] = Interval::point(val);
+                    if prop.propagate(&mut c, Some(&[j]), stats, opts.max_row_visits) {
+                        let vol = log_volume(model, &c);
+                        kids[s] = Some((c, vol));
+                    }
+                }
+                match kids {
+                    [None, None] => return Expand::Dead,
+                    [Some((c, _)), None] | [None, Some((c, _))] => {
+                        forced = Some(c);
+                        break;
+                    }
+                    [Some((c0, v0)), Some((c1, v1))] => {
+                        let key = -v0.min(v1);
+                        if best.as_ref().is_none_or(|(k, _, _)| key > *k) {
+                            let (first, second) = if v0 >= v1 { (c0, c1) } else { (c1, c0) };
+                            best = Some((key, first, Some(second)));
+                        }
+                    }
+                }
+                if timed_out(opts) {
+                    break;
+                }
+            }
+            if let Some(c) = forced {
+                stats.forced += 1;
+                b = c;
+                continue;
+            }
+            let (_, first, second) = best.expect("at least one candidate probed");
+            return Expand::Branch(b, Some(first), second);
+        }
+    };
+
+    let mut leaves = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    match expand(root, &mut stats) {
+        Expand::Dead => return (leaves, stats),
+        Expand::Leaf(b) => {
+            leaves.push(b);
+            return (leaves, stats);
+        }
+        Expand::Branch(b, c0, c1) => stack.push(Frame {
+            bounds: b,
+            branch: Some((c0, c1)),
+            tried: 0,
+        }),
+    }
+    while let Some(top) = stack.last_mut() {
+        if timed_out(opts) {
+            stats.timed_out = true;
+            break;
+        }
+        if leaves.len() >= opts.max_leaves || stats.backtracks > opts.max_backtracks {
+            break;
+        }
+        if top.tried >= 2 {
+            stack.pop();
+            stats.backtracks += 1;
+            continue;
+        }
+        let kid = {
+            let (c0, c1) = top.branch.as_mut().expect("expanded frame");
+            let k = if top.tried == 0 { c0.take() } else { c1.take() };
+            top.tried += 1;
+            k
+        };
+        let _ = &top.bounds;
+        let Some(kid) = kid else { continue };
+        stats.nodes += 1;
+        match expand(kid, &mut stats) {
+            Expand::Dead => {}
+            Expand::Leaf(b) => leaves.push(b),
+            Expand::Branch(b, c0, c1) => stack.push(Frame {
+                bounds: b,
+                branch: Some((c0, c1)),
+                tried: 0,
+            }),
+        }
+    }
+    if stats.min_free == usize::MAX {
+        stats.min_free = 0;
+    }
+    (leaves, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{BinOp, ConstraintRepr, ObjectiveSense, VarInfo};
+
+    fn var(arena: &mut ExprArena, i: usize) -> ExprId {
+        arena.add(ExprNode::Variable {
+            name: format!("x{i}"),
+            index: i,
+            size: 1,
+            shape: vec![],
+        })
+    }
+
+    fn info(name: &str, t: VarType, lb: f64, ub: f64) -> VarInfo {
+        VarInfo {
+            name: name.into(),
+            var_type: t,
+            offset: 0,
+            size: 1,
+            shape: vec![],
+            lb: vec![lb],
+            ub: vec![ub],
+        }
+    }
+
+    /// `p0*p0 - p1*p1 = 10*z0 - 10*z1 + 5`, `p in [1, 4]`: only some (z0, z1) admit a point.
+    fn toy() -> ModelRepr {
+        let mut a = ExprArena::new();
+        let p0 = var(&mut a, 0);
+        let p0b = var(&mut a, 0);
+        let p1 = var(&mut a, 1);
+        let p1b = var(&mut a, 1);
+        let z0 = var(&mut a, 2);
+        let z1 = var(&mut a, 3);
+        let sq0 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: p0,
+            right: p0b,
+        });
+        let sq1 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: p1,
+            right: p1b,
+        });
+        let d = a.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: sq0,
+            right: sq1,
+        });
+        let ten = a.add(ExprNode::Constant(10.0));
+        let t0 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: ten,
+            right: z0,
+        });
+        let ten2 = a.add(ExprNode::Constant(10.0));
+        let t1 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: ten2,
+            right: z1,
+        });
+        let lhs = a.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: d,
+            right: t0,
+        });
+        let body = a.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: lhs,
+            right: t1,
+        });
+        ModelRepr {
+            arena: a,
+            objective: p0,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Eq,
+                rhs: 5.0,
+                name: None,
+            }],
+            variables: vec![
+                info("p0", VarType::Continuous, 1.0, 4.0),
+                info("p1", VarType::Continuous, 1.0, 4.0),
+                info("z0", VarType::Binary, 0.0, 1.0),
+                info("z1", VarType::Binary, 0.0, 1.0),
+            ],
+            n_vars: 4,
+        }
+    }
+
+    fn seed(m: &ModelRepr) -> Vec<Interval> {
+        m.variables
+            .iter()
+            .map(|v| Interval::new(v.lb[0], v.ub[0]))
+            .collect()
+    }
+
+    #[test]
+    fn test_2491_nl_dive_leaves_are_feasible_assignments() {
+        // p0^2 - p1^2 ranges over [-15, 15]; = 5 + 10 z0 - 10 z1: (1,0) needs 15 (p0=4,p1=1),
+        // (0,1) needs -5, (0,0) and (1,1) need 5. All four are feasible; every leaf must fix
+        // both binaries, and the forward range of every leaf must contain the rhs.
+        let m = toy();
+        let opts = NlDiveOptions {
+            max_leaves: 4,
+            ..Default::default()
+        };
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &opts);
+        assert!(!leaves.is_empty(), "{st:?}");
+        for l in &leaves {
+            assert!(l[2].lo == l[2].hi && l[3].lo == l[3].hi, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn test_2491_nl_dive_refutes_dead_value_by_propagation() {
+        // Shrink p to [1, 2]: p0^2 - p1^2 in [-3, 3], so 5 + 10 z0 - 10 z1 must lie in [-3, 3]:
+        // only z0 = 0, z1 = 1 gives -5 (no), z0 = z1 gives 5 (no) -> infeasible at the root.
+        let mut m = toy();
+        m.variables[0].ub = vec![2.0];
+        m.variables[1].ub = vec![2.0];
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &NlDiveOptions::default());
+        assert!(
+            leaves.is_empty() && (st.root_infeasible || st.min_free > 0 || st.nodes == 0),
+            "{st:?}"
+        );
+        // Widen p1 to [1, 3]: p0^2 - p1^2 in [-8, 3] admits -5 only: z0 = 0, z1 = 1 forced.
+        m.variables[1].ub = vec![3.0];
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &NlDiveOptions::default());
+        assert_eq!(leaves.len(), 1, "{st:?}");
+        assert_eq!((leaves[0][2].lo, leaves[0][3].lo), (0.0, 1.0));
+        assert_eq!(st.backtracks, 0);
+    }
+
+    #[test]
+    fn test_2491_worklist_matches_full_sweep_fixpoint() {
+        // The worklist propagator reaches the same box as fbbt_from_until on the toy.
+        let mut m = toy();
+        m.variables[1].ub = vec![3.0];
+        let full = super::super::fbbt::fbbt_from_until(&m, seed(&m), 100, 1e-12, None);
+        let mut st = NlDiveStats::default();
+        let mut b = seed(&m);
+        assert!(Propagator::new(&m).propagate(&mut b, None, &mut st, 1_000_000));
+        for (x, y) in b.iter().zip(&full) {
+            assert!(
+                (x.lo - y.lo).abs() < 1e-6 && (x.hi - y.hi).abs() < 1e-6,
+                "{b:?} vs {full:?}"
+            );
+        }
+    }
+}

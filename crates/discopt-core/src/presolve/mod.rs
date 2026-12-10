@@ -35,6 +35,7 @@ pub mod fbbt;
 pub mod fbbt_fp;
 pub mod implied_bounds;
 mod leaf_occurrence;
+pub mod nl_dive;
 pub mod obbt;
 pub mod orchestrator;
 pub mod pass;
