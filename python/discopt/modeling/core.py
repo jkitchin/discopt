@@ -12047,6 +12047,18 @@ class Model:
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
+        # The post-solve consumers of an all-affine model (the #1537 E incumbent
+        # repair, the HiGHS route's point check, objective reconciliation) all read
+        # the memoized ``AffineEvaluator``. Built for the first time after the
+        # search, it ran past ``time_limit``: 0.3 s on a 130k-row MILP (1.3 s
+        # before its rows were made lazy). Built here, it is charged to the budget
+        # like the rest of the pre-work, and the consumers get a cache hit. A
+        # nonlinear model is declined by the cached degree walk, at no cost. A
+        # model the solve changes misses the cache and is rebuilt, as before.
+        if self._objective is not None:
+            from discopt._affine_evaluator import _affine_evaluator
+
+            _affine_evaluator(self)
         _prework_s = _time.perf_counter() - _t_solve0
         _PREWORK.seconds = _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
@@ -12231,10 +12243,18 @@ class Model:
         # so the documented ``rust_time + python_time == wall_time`` partition
         # survives: the native tree is Rust, the spec build / convexity classification
         # and the #779 incumbent verification are Python.
-        if _ck_elapsed > 0.0:
-            result.wall_time += _ck_elapsed
-            result.rust_time += _ck_rust_elapsed
-            result.python_time += _ck_elapsed - _ck_rust_elapsed
+        #
+        # The rest of the pre-work is billed with it: everything from this method's
+        # entry to ``solve_model`` (validation, the verification snapshot, the #2471
+        # early primals, body sizing, the affine evaluator build) is already charged
+        # to the budget as ``_prework_s``, which contains the attempt, but only the
+        # attempt was reported. 0.9 s of a 56 s solve went unreported on a 130k-row
+        # MILP. Everything but the attempt's native tree is Python.
+        if isinstance(result, SolveResult) and _prework_s > 0.0:
+            _pre_rust = min(_ck_rust_elapsed, _prework_s)
+            result.wall_time += _prework_s
+            result.rust_time += _pre_rust
+            result.python_time += _prework_s - _pre_rust
 
         # --- No-incumbent fallback to the LP-per-node spatial engine (#844) ---
         # A class of pure-integer MINLPs (tln4/tln5/tln6, ball_mk2_30) returns NO
