@@ -56,6 +56,13 @@ _T = TypeVar("_T")
 # Columns whose bound is at or past this are open sides (the tape's 1e20 sentinel).
 _OPEN_SIDE = 1e19
 
+# Tangent coefficients at or below ``max(_TINY_ABS, _TINY_REL * max|a|)`` are folded
+# into the row's slack instead of written (HiGHS drops |a| <= 1e-9 on input).
+# Measured on ``pedigree_ex485``: 4 such entries, 1.8e-10 to 5.5e-10, in a row whose
+# largest is ~8.
+_TINY_ABS = 1e-9
+_TINY_REL = 1e-9
+
 
 def convex_tangent_rows_enabled() -> bool:
     """``DISCOPT_BML_CONVEX_TANGENT_ROWS`` (#2487, default ON; ``=0`` opts out).
@@ -417,7 +424,21 @@ def _add_convex_tangent_rows(
                 + float(np.abs(vals) @ np.abs(x_hat[cols]))
                 + float(np.abs(vals) @ width[cols])
             )
-            coeffs = {int(j): float(a) for j, a in zip(cols, vals) if a != 0.0}
+            # A coefficient far below the row's largest is dropped and its worst
+            # case over the box moved into the slack: a MILP engine ignores such
+            # entries outright (HiGHS: |a| <= 1e-9), which would silently tighten
+            # the row by up to |a| * |x|. Only on a finite box side.
+            big = float(np.max(np.abs(vals))) if vals.size else 0.0
+            tiny = max(_TINY_ABS, _TINY_REL * big)
+            coeffs = {}
+            for j, a in zip(cols, vals):
+                a = float(a)
+                if a == 0.0:
+                    continue
+                if abs(a) <= tiny and finite[j]:
+                    slack += abs(a) * max(abs(float(lo[j])), abs(float(hi[j])))
+                    continue
+                coeffs[int(j)] = a
             expr = _linear_expression(target, coeffs, k)
             if expr is None:
                 continue

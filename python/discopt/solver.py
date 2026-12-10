@@ -17241,6 +17241,27 @@ def _heur_first_enabled() -> bool:
     )
 
 
+def _heur_first_skips_exact_milp(model: Model) -> bool:
+    """Whether the heuristics-first phase (#2469) steps aside because the model will
+    be solved as its exact pure-MILP linearization (#187 / #2487).
+
+    The phase already skips LP and MILP models, whose engines run their own
+    heuristics. A model with an exact MILP reform is in the same position: HiGHS
+    solves it, with its own heuristics, after the phase. Measured on
+    ``pedigree_ex485`` at 30 s: the phase ran 11.3 s of its 9 s cap and found no
+    point, and HiGHS then had 15 s of the limit instead of 26 s
+    (performance-plan section 141). The reform is memoized on the model, so the
+    solve reuses it. ``DISCOPT_HEUR_FIRST_EXACT_MILP_SKIP=0`` opts out."""
+    if os.environ.get("DISCOPT_HEUR_FIRST_EXACT_MILP_SKIP", "1") == "0":
+        return False
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
+
+    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
+        return False
+    return _exact_binary_multilinear_milp(model) is not None
+
+
 def _heur_first_point(
     model: Model, time_limit: float, nlp_options: Optional[dict] = None
 ) -> Optional[tuple[np.ndarray, float, str]]:
