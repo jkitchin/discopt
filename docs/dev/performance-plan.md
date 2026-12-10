@@ -20111,3 +20111,39 @@ factorization; function evaluations take 0.18 s.
 - FERAL is already parallel by default; `FERAL_PARALLEL=0` makes it 11.5 s.
 - This POUNCE build offers no other linear solver: only `feral`, `ma57` with a separate
   build, or `custom`.
+
+### 139.11 Parallel OBBT, NLP options, and the remaining floor (2026-12-10)
+
+**OBBT parallelizes.** highspy releases the GIL during `run()`. With 200 OBBT LPs split
+statically over separate HiGHS models in threads: 4.78 s on 1 thread, 2.75 s on 2, 1.97 s on 4
+(4 cores). A full 625-LP round therefore costs about 6 s, close to SCIP's 6.6 s. A static split
+keeps the result deterministic.
+
+**A bolder batch does not shorten the dive.** Also fixing every free integer within 0.1, 0.25
+or 0.4 of an integer reaches the first integral LP point after 48 LPs in every case, the same as
+single-variable branching.
+
+**POUNCE's default options miss feasible completions.** SCIP completes the first assignment
+(LP 48) in 0.6 s. POUNCE on the integer-fixed, propagated box, at most 10 s per solve:
+
+| start | default | `mu_strategy=adaptive` | limited-memory Hessian |
+|---|---|---|---|
+| midpoint | TIME_LIMIT | OPTIMAL 3.9 s | OPTIMAL 4.5 s |
+| lower quartile | TIME_LIMIT | OPTIMAL 3.1 s | OPTIMAL 3.5 s |
+| upper quartile | TIME_LIMIT | TIME_LIMIT | OPTIMAL 4.5 s |
+| random | TIME_LIMIT | OPTIMAL 3.8 s | OPTIMAL 2.5 s |
+
+Every OPTIMAL point passes `verify_point`. `nl_dive` already falls back to the limited-memory
+Hessian. An LP-guided dive should try that first on such boxes, or try adaptive mu.
+
+**The floor at 30 s.** Even with each piece at its best measured cost:
+- OBBT: about 6 s (parallel);
+- dive: about 44 nodes x 0.45 s = 20 s, of which the Python relaxation build is 0.29-0.30 s per
+  node with no single hotspot, and HiGHS (`passModel` plus a warm solve) is about 0.15 s;
+- NLP: about 4 s;
+- setup: about 3 s, mostly building the relaxer.
+
+That totals about 33 s before the rest of the solve gets anything. Fitting 30 s needs the
+per-node relaxation in milliseconds: a Rust builder for the signpower, ratio and compressor
+atoms, or an incremental engine that covers them (139.9). The Python pipeline as it stands
+finds a gastrans point in about 60 s.
