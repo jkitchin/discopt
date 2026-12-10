@@ -1,8 +1,10 @@
 """#2493: two more candidate sources for the #2471 early primal pass.
 
-1. **Binary-product rows.** A row whose quadratic terms all multiply two binary
-   columns is linearized exactly (one auxiliary column per product, with the three
-   product rows; ``b*b = b``) and joins the rows Feasibility Jump and the dives read.
+1. **Binary-product rows.** A row whose quadratic terms each multiply a binary
+   column by a binary or bounded column is linearized exactly (one auxiliary column
+   per product, with three tie rows for two binaries and four for a binary times a
+   bounded column; ``b*b = b``) and joins the rows Feasibility Jump and the dives
+   read.
    On telecomsp_metro every one of its 3528 nonlinear rows is of this kind; the pass
    saw only its 1550 linear rows, and the integer points it built violated the
    others (the polishes ran 15-20 s and failed). Over the linearized rows Feasibility
@@ -80,15 +82,87 @@ def test_binary_product_rows_are_linearized_exactly():
     assert checked == 16
 
 
-def test_a_row_with_a_continuous_product_is_not_linearized():
-    m = dm.Model("mixed_product")
+def _bc_model():
+    """Products of a binary with bounded integer and continuous columns. The first
+    row forces ``z0 = 1`` and ``x >= 1``; the second ``z1 = 1`` and ``k >= 3``; the
+    zero point violates both, and with ``z`` fixed at zero (the trivial, lock and
+    zero-relaxation points) no polish can repair them; the third rules out the
+    all-upper point."""
+    m = dm.Model("binary_bounded_2493")
+    z = m.binary("z", shape=(2,))
+    x = m.continuous("x", lb=-2.0, ub=3.0)
+    k = m.integer("k", lb=1, ub=4)
+    m.subject_to(z[0] * x >= 1.0)
+    m.subject_to(2 * z[1] * k + z[0] * z[1] >= 7.0)
+    m.subject_to(z[0] * x + z[1] * k <= 6.0)  # rules out the all-upper point
+    m.minimize((x - 2.0) ** 2 + k + z[0] + z[1])
+    return m
+
+
+def test_binary_times_bounded_products_are_linearized_exactly():
+    m = _bc_model()
+    r = ep.linear_rows(m)
+    assert r.m_binprod == 3 and r.n_linear == 0
+    # Products z0*x, z1*k (four tie rows each) and z0*z1 (three).
+    assert r.n_aux == 3
+    assert r.A.shape == (3 + 4 + 4 + 3, r.n + r.n_aux)
+    # Auxiliary boxes: [min(L, 0), max(U, 0)] for a bounded factor, [0, 1] for two
+    # binaries. Pair keys are ordered (z0, z1), (z0, x), (z1, k).
+    np.testing.assert_array_equal(r.lb[r.n :], [0.0, -2.0, 0.0])
+    np.testing.assert_array_equal(r.ub[r.n :], [1.0, 3.0, 4.0])
+
+    A = r.A.toarray()
+    tie = slice(3, None)
+    checked = 0
+    for z0, z1 in itertools.product((0.0, 1.0), repeat=2):
+        for xv in np.linspace(-2.0, 3.0, 11):
+            for kv in (1.0, 2.0, 3.0, 4.0):
+                x = np.array([z0, z1, xv, kv])
+                aux = np.array([z0 * z1, z0 * xv, z1 * kv])
+                v = np.concatenate([x, aux])
+                act = A @ v
+                lin_ok = bool(np.all(act >= r.lo - 1e-9) and np.all(act <= r.up + 1e-9))
+                assert lin_ok == bool(verify_point(m, x).ok), (z0, z1, xv, kv)
+                # The tie rows and the auxiliary box admit no other auxiliary
+                # value at a binary point.
+                for a in range(r.n_aux):
+                    for d in (-0.5, 0.5):
+                        v2 = v.copy()
+                        v2[r.n + a] += d
+                        act2 = A[tie] @ v2
+                        in_box = r.lb[r.n + a] <= v2[r.n + a] <= r.ub[r.n + a]
+                        assert not (
+                            in_box
+                            and np.all((act2 >= r.lo[tie] - 1e-9) & (act2 <= r.up[tie] + 1e-9))
+                        ), (z0, z1, xv, kv, a, d)
+                checked += 1
+    assert checked == 176
+
+
+def test_unbounded_and_continuous_products_are_not_linearized():
+    m = dm.Model("not_linearized")
     y = m.binary("y", shape=(2,))
     x = m.continuous("x", lb=0.0, ub=2.0)
+    w = m.continuous("w", lb=0.0)  # no finite upper bound
     m.subject_to(y[0] * y[1] >= 1.0)
-    m.subject_to(x * y[0] <= 1.5)
-    m.minimize(x + y[0] + y[1])
+    m.subject_to(x * w <= 1.5)  # continuous x continuous
+    m.subject_to(w * y[0] <= 1.5)  # binary x unbounded
+    m.subject_to(x * x + y[1] <= 3.0)  # square of a non-binary column
+    m.minimize(x + w + y[0] + y[1])
     r = ep.linear_rows(m)
     assert r.m_binprod == 1 and r.n_aux == 1
+
+
+def test_run_finds_a_point_through_binary_times_bounded_rows(monkeypatch):
+    import discopt._relax.primal_heuristics as ph
+
+    m = _bc_model()
+    monkeypatch.setattr(ph, "subnlp", lambda *a, **k: None)
+    seed = ep.run(m, deadline=time.perf_counter() + 5.0)
+    assert seed is not None
+    assert seed.source in ("fj", "clique", "shift"), seed.source
+    vr = verify_point(m, seed.x, with_objective=True)
+    assert vr.ok
 
 
 def test_run_finds_a_point_through_the_linearized_rows(monkeypatch):
