@@ -20084,3 +20084,30 @@ So the mechanism is for the gastrans class, and it needs OBBT.
    within its 10 s cap, while SCIP completes the same assignment in 0.3 s.
 4. A place for the heuristic in the budget. The heuristics-first phase is 9 s at a 30 s
    limit, and the pipeline needs about 15 s even after items 1-3.
+
+### 139.10 Cheaper variants of the gastrans pipeline, all falsified (2026-12-10)
+
+Each was tried on gastrans582_cool12 in the session's scratchpad prototypes. Each failed, and
+so did the cheaper parts of the per-node build.
+
+| Variant | LPs | Result |
+|---|---|---|
+| Root relaxation only, bound changes per node (one HiGHS model on the OBBT box) | 1010 | First integral LP point after 31 LPs (5 s). SCIP proves all 6 assignments checked infeasible in about 0.4 s each, so the NLPs failed correctly, at 20 s apiece. 591 integral leaves refuted, no point in 240 s |
+| Same, with a rebuilt LP to refute each integral point before the NLP | 1010 | The rebuilt LP (OBBT bounds, integers fixed, propagated) refutes all 6 SCIP-infeasible assignments in 0.25-1.6 s, and passes the SCIP-feasible one. Still 591 refuted leaves, no point |
+| Rebuilt LP at the root and at batch-fix nodes, root relaxation elsewhere | 933 | 298 refuted, no point |
+| Rebuilt LP everywhere, from a 5 s OBBT box (80 LPs, log-volume -7033) | 100 | no point |
+| Rebuilt LP everywhere, from a 10 s OBBT box (247 LPs, log-volume -7105) | 99 | no point |
+
+The full 20 s round (625 LPs, log-volume -7976) is the only box that led to a point (139.8).
+The dive needs the rebuilt LP's guidance at every node, and OBBT run to completion.
+
+**The per-node build.** Without the profiler it costs 0.29-0.30 s per build on the dive's boxes.
+cProfile inflated the recursive support walk, so caching the support on the node bought
+nothing measurable: 0.297 vs 0.291 s per build, identical relaxations (hash over 20 boxes).
+The cache was not kept.
+
+**Linear solver.** The parabol leaf's 8.75 s NLP spends 7.36 s in POUNCE's FERAL
+factorization; function evaluations take 0.18 s.
+- FERAL is already parallel by default; `FERAL_PARALLEL=0` makes it 11.5 s.
+- This POUNCE build offers no other linear solver: only `feral`, `ma57` with a separate
+  build, or `custom`.
