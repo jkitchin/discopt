@@ -472,7 +472,7 @@ def search(
     obbt_rounds: int = 2,
     max_nodes: int = 10_000,
     stats: Optional[dict] = None,
-    refute_nodes: int = 200,
+    refute_nodes: int = 60,
     refute_share: float = 0.25,
 ) -> Optional[np.ndarray]:
     """Run FBBT, OBBT and the dive; return the first point ``complete`` accepts.

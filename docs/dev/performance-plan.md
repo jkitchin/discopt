@@ -20248,3 +20248,24 @@ nodes, no point), so the full build's convex-lift rows, which the kernel omits, 
 steering on this class. It did find warm15_95, which no other run has. With hybrid steering,
 each feasible assignment first spends the 200-node refutation cap (about 10 s), and OBBT
 still costs 18-22 s, so the times (51-73 s) are no better than 139.12's.
+
+**The refutation cap and OBBT rounds** (hybrid steering, 120 s, same 10 instances):
+
+| OBBT rounds | refutation cap | found | wall of the finds | OBBT |
+|---|---|---|---|---|
+| 2 | 200 nodes | 7 | 51-73 s | 18-22 s |
+| 2 | 60 nodes | 8 (adds warm15_95) | 43-67 s | 17-21 s |
+| 1 | 60 nodes | 6 (loses cool12 and freezing30_95) | 31-84 s | 7-8 s |
+
+60 nodes is the default. No configuration finds cold17_95 or cool14_95: their
+assignments need more refutation nodes than the cap allows (139.12), and each one the cap
+lets through costs a failed NLP. Across all runs in 139.12-139.13, every feasible instance
+except those two has been found at least once.
+
+**Where this leaves 30 s.** The fastest find is 31.3 s (cold13_95, one OBBT round). The
+fixed costs are the spec build (about 4 s), OBBT (7-8 s for one round, 17-21 s for two) and
+the Python-steered nodes (0.3-0.6 s each, 26-80 of them). The kernel made the nodes and the
+refutation cheap, but it steers worse, so the per-node cost that remains is the full build's.
+The next lever is to steer with the kernel's LP plus the rows it lacks: the convex-lift
+outer approximations of the quadratic-over-linear and signpower terms, as cuts valid on the
+OBBT box.
