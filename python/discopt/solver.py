@@ -17129,13 +17129,21 @@ _HEUR_FIRST_START_FRAC = 0.25
 #: found; on 6 of them (carton7, color_lab2_4x0, color_lab6b_4x20, deb9, kan_r3_h1_n9,
 #: pooling_sppa9tp) the finder was undercover, which ran after the pump had taken
 #: what was left.
+#: ``rens`` (#2493) searches the relaxation's rounding neighbourhood with the same
+#: linear rounding, so it follows ``linear_rounding``: on gabriel02 that heuristic
+#: finds nothing on the full box and a verified point inside the neighbourhood.
 _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
     ("subnlp", 0.15),
     ("linear_rounding", 0.4),
+    ("rens", 0.2),
     ("undercover", 0.25),
     ("nonconvex_pump", 1.0),
     ("round_and_fix", 1.0),
 )
+
+#: Schedule entries that run only when the shared start is the NLP relaxation's
+#: solution (not the midpoint fallback).
+_HEUR_FIRST_NEEDS_RELAXATION = frozenset({"rens"})
 
 
 def _heur_first_enabled() -> bool:
@@ -17260,6 +17268,7 @@ def _heur_first_run(
     # after 8 s. Without a start each heuristic would redo the relaxation solve, so
     # the midpoint is passed explicitly instead.
     start = None
+    _src = "midpoint"
     try:
         start, _src = _H._relaxation_start(
             model,
@@ -17284,6 +17293,10 @@ def _heur_first_run(
         # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
+            continue
+        # RENS fixes what is integral in the relaxation; at the midpoint fallback
+        # that would fix arbitrary columns, so it runs only on a relaxation start.
+        if name in _HEUR_FIRST_NEEDS_RELAXATION and _src != "nlp_relaxation":
             continue
         cap = min(left, share * after_start)
         try:
