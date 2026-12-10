@@ -6985,14 +6985,80 @@ def _oa_node_cut_rounds() -> int:
     return max(1, int(os.environ.get("DISCOPT_OA_NODE_CUT_ROUNDS", "2")))
 
 
-def _oa_node_cut_cap() -> int:
+_OA_NODE_CUT_CAP_DEFAULT = 500
+#: Fractional-node rows per separately cut object under ``DISCOPT_OA_NODE_CUT_CAP_SCALE``.
+_OA_NODE_CUT_ROWS_PER_OBJECT = 8
+
+
+def _oa_node_cut_cap_scale_enabled() -> bool:
+    """``DISCOPT_OA_NODE_CUT_CAP_SCALE``: size the fractional-node row budget by the
+    number of objects the master cuts separately (SCIP-parity SP-4).
+
+    The flat cap (:func:`_oa_node_cut_cap`, 500 rows per solve) is a budget for
+    *the whole model*, but the ECP hook adds rows *per object*: one tangent per
+    nonlinear row (``decomp.oa_cut_mask``) and one per disaggregated epigraph
+    column (#1066 separable perspective terms, #2021 split-row coordinates). A
+    model with more objects than the cap cannot receive even one fractional tangent
+    per object before the budget is gone, and every later node is left on the
+    tangents of the first few hundred nodes. With this on, the cap is
+    ``max(500, 8 * n_objects)``: unchanged for a model with at most 62 objects,
+    so the instances where the flat cap was the right trade (one epigraph column,
+    a few dozen rows) are untouched by construction.
+
+    Measured before building (SCIP-parity plan §6, SP-4), on the 64 MINLPLib
+    instances SCIP solves at 30 s and discopt does not on the ``lp_nlp_bb`` route:
+    raising the cap to 5000 for every model (rounds 20) certified two separable
+    facility-location models with 625-1000 perspective terms and weakened the
+    bound on models with 1-60 objects (``batchs`` 1900 -> 116 nodes). The
+    object-scaled rule fires on 8 of the 64; at 8 rows per object it certifies
+    three of them in both reps that certify in neither OFF rep, and changes
+    nothing else in the population.
+
+    Bound-changing (CLAUDE.md §5 regime 2): more valid tangents can only tighten
+    the master, but they can slow its nodes. Default OFF until the flag panel
+    runs; an explicit ``DISCOPT_OA_NODE_CUT_CAP`` overrides it. Row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_OA_NODE_CUT_CAP_SCALE", "0").strip() not in ("", "0")
+
+
+def _oa_node_cut_cap(n_objects: int = 0) -> int:
     """Cap on fractional-node rows per solve (``DISCOPT_OA_NODE_CUT_CAP``).
 
     A fractional cut only tightens, so it is optional and budgeted: an unbounded
     stream of gradient cuts densifies every node LP and trades the node win back
-    for wall time.
+    for wall time. ``n_objects`` is the number of objects the master cuts
+    separately; it only matters under ``DISCOPT_OA_NODE_CUT_CAP_SCALE``
+    (:func:`_oa_node_cut_cap_scale_enabled`). An explicit
+    ``DISCOPT_OA_NODE_CUT_CAP`` always wins.
     """
-    return max(1, int(os.environ.get("DISCOPT_OA_NODE_CUT_CAP", "500")))
+    explicit = os.environ.get("DISCOPT_OA_NODE_CUT_CAP")
+    if explicit is not None and explicit.strip():
+        return max(1, int(explicit))
+    if _oa_node_cut_cap_scale_enabled():
+        return max(_OA_NODE_CUT_CAP_DEFAULT, _OA_NODE_CUT_ROWS_PER_OBJECT * int(n_objects))
+    return _OA_NODE_CUT_CAP_DEFAULT
+
+
+def _oa_cut_object_count(
+    oa_cut_mask: Optional[list[bool]],
+    n_nonlinear_rows: int,
+    perspective_epigraph: Optional["_PerspectiveEpigraph"],
+    perspective_row_epigraph: Optional["_PerspectiveRowEpigraph"],
+) -> int:
+    """Objects the fractional ECP hook cuts separately: nonlinear rows it may
+    linearise plus disaggregated epigraph columns (see
+    :func:`_oa_node_cut_cap_scale_enabled`)."""
+    if oa_cut_mask is None:
+        rows = int(n_nonlinear_rows)
+    else:
+        rows = sum(1 for eligible in oa_cut_mask if eligible)
+    cols = 0
+    if perspective_epigraph is not None:
+        cols += len(perspective_epigraph.terms)
+    if perspective_row_epigraph is not None:
+        cols += int(perspective_row_epigraph.n_cols)
+    return rows + cols
 
 
 def _highs_master_lp_cuts_enabled() -> bool:
@@ -8098,6 +8164,16 @@ def solve_lp_nlp_bb(
             perspective_row_epigraph = candidate_epigraph
             evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
+    # SP-4: the fractional-node row budget, sized by the objects the ECP hook cuts
+    # separately when ``DISCOPT_OA_NODE_CUT_CAP_SCALE`` is on (flat 500 otherwise).
+    node_cut_objects = _oa_cut_object_count(
+        decomp.oa_cut_mask,
+        len(decomp.nonlinear_indices),
+        perspective_epigraph,
+        perspective_row_epigraph,
+    )
+    node_cut_cap = _oa_node_cut_cap(node_cut_objects)
+
     # #2059: the Ben-Tal--Nemirovski outer approximation of every convex norm-ball
     # row, added to the HiGHS master once, at build. Purely additive (the rows' OA
     # tangents stay). Only on the HiGHS master, where it was measured; not under a
@@ -8955,7 +9031,7 @@ def solve_lp_nlp_bb(
         # the master's LP relaxation before each tree instead.
         lazy_kwargs["node_callback"] = node_callback
         lazy_kwargs["node_lp_rounds"] = _highs_master_lp_cut_rounds()
-        lazy_kwargs["node_hook_cut_cap"] = _oa_node_cut_cap()
+        lazy_kwargs["node_hook_cut_cap"] = node_cut_cap
     highs_no_submip = lazy_backend == "highs" and _highs_master_no_submip()
     if highs_no_submip:
         lazy_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
@@ -9014,7 +9090,7 @@ def solve_lp_nlp_bb(
         if shot_profile or _oa_node_cuts_enabled():
             lazy_kwargs["node_callback"] = node_callback
             lazy_kwargs["node_hook_rounds"] = _oa_node_cut_rounds()
-            lazy_kwargs["node_hook_cut_cap"] = _oa_node_cut_cap()
+            lazy_kwargs["node_hook_cut_cap"] = node_cut_cap
         # #2415: the master's dual pricing is a per-seam choice (Devex by default).
         master_pricing = _oa_master_dual_pricing()
         if master_pricing is not None:
@@ -9086,7 +9162,7 @@ def solve_lp_nlp_bb(
                 phase_highs_kwargs.update(
                     node_callback=node_callback,
                     node_lp_rounds=_highs_master_lp_cut_rounds(),
-                    node_hook_cut_cap=_oa_node_cut_cap(),
+                    node_hook_cut_cap=node_cut_cap,
                 )
             if _highs_master_no_submip():
                 phase_highs_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
@@ -9486,6 +9562,11 @@ def solve_lp_nlp_bb(
         route_stats["oa/independent_confirm_engine"] = {"simplex": 1.0, "scip": 2.0}.get(
             str(indep.get("confirmed_by")), 0.0
         )
+
+    # SP-4: what the fractional-node budget was sized from (the anti-vacuity record
+    # for ``DISCOPT_OA_NODE_CUT_CAP_SCALE``: a panel row shows whether it fired).
+    route_stats["oa/node_cut_objects"] = float(node_cut_objects)
+    route_stats["oa/node_cut_cap"] = float(node_cut_cap)
 
     if soc_outer is not None:
         # #2059: norm-ball rows given the outer approximation, and its size.
