@@ -17,6 +17,7 @@ import threading
 import time
 
 import discopt.modeling as dm
+import pytest
 from discopt._relax.presolve_pipeline import run_root_presolve
 from discopt._rust import model_to_repr
 
@@ -46,16 +47,29 @@ def _probing_deltas(stats):
     return deltas
 
 
-def test_probe_stats_count_every_binary():
+@pytest.mark.parametrize("worklist", [False, True])
+def test_probe_stats_count_every_binary(monkeypatch, worklist):
+    """Both probe modes probe every binary and fix only y (#2507)."""
+    if worklist:
+        monkeypatch.setenv("DISCOPT_PROBE_WORKLIST", "1")
+    else:
+        monkeypatch.delenv("DISCOPT_PROBE_WORKLIST", raising=False)
     n_pad = 6
     stats = run_root_presolve(model_to_repr(_padded_model(n_pad)))[1]
-    first = _probing_deltas(stats)[0]["probe_stats"]
+    first = dict(_probing_deltas(stats)[0]["probe_stats"])
+    visits = first.pop("worklist_row_visits")
     assert first == {
         "candidates": n_pad + 1,
         "probed": n_pad + 1,
         "useful": 1,
         "last_useful": n_pad + 1,
     }
+    # The worklist probe ran (and only under its flag): the base propagation
+    # visits all three rows, and y's probe visits rows y appears in.
+    if worklist:
+        assert visits >= 3
+    else:
+        assert visits == 0
 
 
 def _wide_model(n: int):

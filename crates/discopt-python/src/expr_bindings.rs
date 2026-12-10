@@ -1404,6 +1404,7 @@ impl PyModelRepr {
                 pd.set_item("probed", ps.probed)?;
                 pd.set_item("useful", ps.useful)?;
                 pd.set_item("last_useful", ps.last_useful)?;
+                pd.set_item("worklist_row_visits", ps.worklist_row_visits)?;
                 dd.set_item("probe_stats", pd)?;
             }
             deltas_list.append(dd)?;
