@@ -1089,6 +1089,19 @@ const LAZY_HIGHS_PRIMAL_NODES: usize = 5000;
 /// The phase's share of the remaining time: [`LAZY_HIGHS_PRIMAL_SHARE`], or the numeric
 /// tuning knob `DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE` (a value in `(0, 1)`; anything
 /// else is refused loudly).
+/// When the phase runs, as a fraction of the tree's time limit
+/// (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT`, a number in `[0, 1)`): `0` (default) is the
+/// root batch; otherwise the first batch boundary past that share of the budget.
+fn lazy_highs_primal_at() -> f64 {
+    match std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT") {
+        Err(_) => 0.0,
+        Ok(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if (0.0..1.0).contains(&v) => v,
+            _ => panic!("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT={raw:?}: expected a number in [0, 1)"),
+        },
+    }
+}
+
 fn lazy_highs_primal_share() -> f64 {
     match std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE") {
         Err(_) => LAZY_HIGHS_PRIMAL_SHARE,
@@ -10939,7 +10952,13 @@ fn solve_milp_node_search(
             if highs_route && outs.iter().any(|o| o.unbounded) {
                 highs_route = false;
             }
-            if lazy_primal_due && batch.node_ids.len() == 1 && !outs.iter().any(|o| o.unbounded) {
+            let primal_at = lazy_highs_primal_at();
+            let primal_now = if primal_at <= 0.0 {
+                batch.node_ids.len() == 1
+            } else {
+                eff_time_limit.is_some_and(|tl| t_start.elapsed().as_secs_f64() >= primal_at * tl)
+            };
+            if lazy_primal_due && primal_now && !outs.iter().any(|o| o.unbounded) {
                 lazy_primal_due = false;
                 let now = std::time::Instant::now();
                 let lim = highs_env::Limits {

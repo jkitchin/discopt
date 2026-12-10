@@ -1855,6 +1855,7 @@ def _solve_lazy_tree(
     _restarts_so_far: int = 0,
     _phase_callback: Optional[Callable[[bool], None]] = None,
     _reserve_rows: Optional[list] = None,
+    _phase_allowed: bool = True,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
     """One tree of :func:`solve_milp_with_lazy_cuts` (the whole call when
@@ -2098,7 +2099,7 @@ def _solve_lazy_tree(
             ),
             # #2494: the hooked primal phase runs in the first tree only; a restarted
             # tree carries its rows and its incumbent (as ``mip_start``) already.
-            **({} if _restarts_so_far == 0 else {"lazy_primal_phase": False}),
+            **({} if _phase_allowed else {"lazy_primal_phase": False}),
             **({} if _phase_callback is None else {"lazy_phase_callback": _phase_callback}),
             **({} if not _reserve_rows else {"lazy_reserve_rows": _reserve_rows}),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
@@ -2500,8 +2501,12 @@ def _solve_lazy_restarting(
     reserve_rows: list[tuple[np.ndarray, float]] = []
     reserve_keys: set[bytes] = set()
 
+    phase_ran = [False]
+
     def _phase_mark(on: bool) -> None:
         phase_on[0] = bool(on)
+        if on:
+            phase_ran[0] = True
 
     while True:
         new_lazy: list[tuple[np.ndarray, float]] = []
@@ -2576,6 +2581,7 @@ def _solve_lazy_restarting(
             _restarts_so_far=restarts,
             _root_cut_time_cap=carve_cap,
             _phase_callback=_phase_mark,
+            _phase_allowed=not phase_ran[0],
             _reserve_rows=[(r, b) for r, b in reserve_rows if _row_key(r, b) not in seen],
         )
         stats = dict(res.callback_stats or {})
