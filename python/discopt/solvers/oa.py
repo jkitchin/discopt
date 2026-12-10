@@ -7015,11 +7015,19 @@ def _oa_node_cut_cap_scale_enabled() -> bool:
     nothing else in the population.
 
     Bound-changing (CLAUDE.md §5 regime 2): more valid tangents can only tighten
-    the master, but they can slow its nodes. Default OFF until the flag panel
-    runs; an explicit ``DISCOPT_OA_NODE_CUT_CAP`` overrides it. Row in
+    the master, but they can slow its nodes. **Default ON (graduated with SP-4).**
+    Flag panel, every MINLPLib instance the rule fires on (39, by a census of the
+    590 large enough to cross 62 objects), OFF vs ON, 2 reps, 30 s, shuffled,
+    every incumbent verified on a fresh parse: 156 checks, 0 problems; solved runs
+    27 -> 33, none lost, wall 1876 -> 1817 s; squfl020-040 and squfl025-025
+    certify in both ON reps and neither OFF rep. One looser bound: syn40m04m
+    (uncertified either way). Protect panel (81 instances: the 62 SCIP does not
+    solve plus every v0.15 solve above 20 s): solved runs 157 -> 158, none lost,
+    320 checks, 0 problems. ``DISCOPT_OA_NODE_CUT_CAP_SCALE=0`` restores the flat
+    cap; an explicit ``DISCOPT_OA_NODE_CUT_CAP`` overrides both. Row in
     ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_OA_NODE_CUT_CAP_SCALE", "0").strip() not in ("", "0")
+    return os.environ.get("DISCOPT_OA_NODE_CUT_CAP_SCALE", "1").strip() not in ("", "0")
 
 
 def _oa_node_cut_cap(n_objects: int = 0) -> int:
@@ -7028,7 +7036,7 @@ def _oa_node_cut_cap(n_objects: int = 0) -> int:
     A fractional cut only tightens, so it is optional and budgeted: an unbounded
     stream of gradient cuts densifies every node LP and trades the node win back
     for wall time. ``n_objects`` is the number of objects the master cuts
-    separately; it only matters under ``DISCOPT_OA_NODE_CUT_CAP_SCALE``
+    separately; it only matters under ``DISCOPT_OA_NODE_CUT_CAP_SCALE`` (default ON)
     (:func:`_oa_node_cut_cap_scale_enabled`). An explicit
     ``DISCOPT_OA_NODE_CUT_CAP`` always wins.
     """
@@ -8165,7 +8173,7 @@ def solve_lp_nlp_bb(
             evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
     # SP-4: the fractional-node row budget, sized by the objects the ECP hook cuts
-    # separately when ``DISCOPT_OA_NODE_CUT_CAP_SCALE`` is on (flat 500 otherwise).
+    # separately (``DISCOPT_OA_NODE_CUT_CAP_SCALE``, default ON; flat 500 with =0).
     node_cut_objects = _oa_cut_object_count(
         decomp.oa_cut_mask,
         len(decomp.nonlinear_indices),

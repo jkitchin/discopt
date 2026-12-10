@@ -41,9 +41,15 @@ def _facility_model(n_fac: int, n_cust: int, seed: int = 0) -> Model:
     return m
 
 
-def test_cap_is_flat_without_the_flag(monkeypatch):
+def test_cap_scales_by_default(monkeypatch):
     monkeypatch.delenv("DISCOPT_OA_NODE_CUT_CAP", raising=False)
     monkeypatch.delenv("DISCOPT_OA_NODE_CUT_CAP_SCALE", raising=False)
+    assert oa._oa_node_cut_cap(1000) == 8000
+
+
+def test_cap_is_flat_with_the_opt_out(monkeypatch):
+    monkeypatch.delenv("DISCOPT_OA_NODE_CUT_CAP", raising=False)
+    monkeypatch.setenv("DISCOPT_OA_NODE_CUT_CAP_SCALE", "0")
     assert oa._oa_node_cut_cap(1000) == 500
     assert oa._oa_node_cut_cap() == 500
 
