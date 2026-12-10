@@ -1060,6 +1060,21 @@ fn parse_lazy_highs_primal(raw: &str) -> Result<bool, String> {
 const LAZY_HIGHS_PRIMAL_SHARE: f64 = 0.2;
 const LAZY_HIGHS_PRIMAL_NODES: usize = 5000;
 
+/// The phase's share of the remaining time: [`LAZY_HIGHS_PRIMAL_SHARE`], or the numeric
+/// tuning knob `DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE` (a value in `(0, 1)`; anything
+/// else is refused loudly).
+fn lazy_highs_primal_share() -> f64 {
+    match std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE") {
+        Err(_) => LAZY_HIGHS_PRIMAL_SHARE,
+        Ok(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if v > 0.0 && v < 1.0 => v,
+            _ => {
+                panic!("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE={raw:?}: expected a number in (0, 1)")
+            }
+        },
+    }
+}
+
 /// Under the sequential search: node boxes from the persistent incremental `HighsDomain`
 /// instead of per-node FBBT (gap plan §12.31). Default OFF, a documented opt-in: the
 /// HiGHS-faithful domain (30 % acceptance rule for continuous columns, change-triggered
@@ -10880,7 +10895,7 @@ fn solve_milp_node_search(
                     deadline: deadline.map(|d| {
                         now + d
                             .saturating_duration_since(now)
-                            .mul_f64(LAZY_HIGHS_PRIMAL_SHARE)
+                            .mul_f64(lazy_highs_primal_share())
                     }),
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
