@@ -1397,6 +1397,17 @@ impl PyModelRepr {
             }
             dd.set_item("work_units", d.work_units)?;
             dd.set_item("wall_time_ms", d.wall_time_ms)?;
+            if let Some(ps) = &d.probe_stats {
+                // #2507: what the probing pass did, and whether its work limit ended it.
+                let pd = PyDict::new(py);
+                pd.set_item("candidates", ps.candidates)?;
+                pd.set_item("probed", ps.probed)?;
+                pd.set_item("useful", ps.useful)?;
+                pd.set_item("last_useful", ps.last_useful)?;
+                pd.set_item("start", ps.start)?;
+                pd.set_item("stopped_by_useless", ps.stopped_by_useless)?;
+                dd.set_item("probe_stats", pd)?;
+            }
             deltas_list.append(dd)?;
         }
         stats.set_item("deltas", deltas_list)?;

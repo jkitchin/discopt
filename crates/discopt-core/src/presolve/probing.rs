@@ -17,6 +17,26 @@ pub struct ProbingResult {
     pub tightened_bounds: Vec<Interval>,
     /// Discovered implications.
     pub implications: Vec<Implication>,
+    /// What the pass did, for the work limit and its diagnostics (#2507).
+    pub stats: ProbeStats,
+}
+
+/// Counts from one call of [`probe_binary_vars_limited`] (#2507).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeStats {
+    /// Binaries eligible for probing.
+    pub candidates: u32,
+    /// Binaries actually probed (fewer than `candidates` when a deadline or the
+    /// useless-probe limit stopped the call).
+    pub probed: u32,
+    /// Probes that fixed the binary or tightened a bound.
+    pub useful: u32,
+    /// 1-based position, in probe order, of the last useful probe (0: none).
+    pub last_useful: u32,
+    /// Position in the candidate list the call started at.
+    pub start: u32,
+    /// Whether the useless-probe limit ended the call.
+    pub stopped_by_useless: bool,
 }
 
 /// An implication discovered during probing.
@@ -53,21 +73,67 @@ pub fn probe_binary_vars_until(
     var_bounds: &[Interval],
     deadline: Option<Instant>,
 ) -> ProbingResult {
+    probe_binary_vars_limited(model, var_bounds, deadline, 0, 0)
+}
+
+/// Like [`probe_binary_vars_until`], with a work limit (#2507).
+///
+/// The candidates are probed in index order, starting at position `start` of the
+/// candidate list and wrapping around once. With `max_useless > 0` the call stops
+/// after that many consecutive probes that neither fix the binary nor tighten a
+/// bound (SCIP's `propagating/probing/maxuseless`). `max_useless == 0` and
+/// `start == 0` is exactly [`probe_binary_vars_until`]'s historical loop.
+///
+/// Sound for the same reason the deadline is: stopping early only performs fewer
+/// tightenings, and every one already made stays valid.
+pub fn probe_binary_vars_limited(
+    model: &ModelRepr,
+    var_bounds: &[Interval],
+    deadline: Option<Instant>,
+    max_useless: usize,
+    start: usize,
+) -> ProbingResult {
     let mut acc = ProbeAccumulator::new(var_bounds);
-    for (i, vinfo) in model.variables.iter().enumerate() {
+    let candidates: Vec<usize> = model
+        .variables
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| is_probe_candidate(v.var_type, var_bounds, *i))
+        .map(|(i, _)| i)
+        .collect();
+    let n = candidates.len();
+    let start = if n == 0 { 0 } else { start % n };
+    let mut stats = ProbeStats {
+        candidates: n as u32,
+        start: start as u32,
+        ..ProbeStats::default()
+    };
+    let mut useless_run = 0usize;
+    for k in 0..n {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 break;
             }
         }
-        if !is_probe_candidate(vinfo.var_type, var_bounds, i) {
-            continue;
-        }
-        if probe_one(model, var_bounds, i, deadline, &mut acc) == ProbeOutcome::Infeasible {
+        let i = candidates[(start + k) % n];
+        let outcome = probe_one(model, var_bounds, i, deadline, &mut acc);
+        stats.probed += 1;
+        if outcome == ProbeOutcome::Infeasible {
             break;
         }
+        if outcome == ProbeOutcome::Useful {
+            stats.useful += 1;
+            stats.last_useful = stats.probed;
+            useless_run = 0;
+        } else {
+            useless_run += 1;
+            if max_useless > 0 && useless_run >= max_useless {
+                stats.stopped_by_useless = k + 1 < n;
+                break;
+            }
+        }
     }
-    acc.finish()
+    acc.finish(stats)
 }
 
 fn is_probe_candidate(ty: VarType, var_bounds: &[Interval], i: usize) -> bool {
@@ -104,11 +170,12 @@ impl ProbeAccumulator {
             implications: Vec::new(),
         }
     }
-    fn finish(self) -> ProbingResult {
+    fn finish(self, stats: ProbeStats) -> ProbingResult {
         ProbingResult {
             fixed_vars: self.fixed_vars,
             tightened_bounds: self.best_bounds,
             implications: self.implications,
+            stats,
         }
     }
 }
@@ -536,7 +603,7 @@ mod tests {
         use super::super::passes::{FbbtPass, ProbingPass};
         let mut opts = OrchestratorOptions::with_passes(vec![
             Box::new(FbbtPass::default()),
-            Box::new(ProbingPass),
+            Box::new(ProbingPass::with_max_useless(0)),
         ]);
         opts.max_iterations = 8;
         let result = run(fixable_model(), opts);
@@ -665,7 +732,8 @@ mod tests {
         use super::super::delta::TerminationReason;
         use super::super::orchestrator::{run, OrchestratorOptions};
         use super::super::passes::ProbingPass;
-        let opts = OrchestratorOptions::with_passes(vec![Box::new(ProbingPass)]);
+        let opts =
+            OrchestratorOptions::with_passes(vec![Box::new(ProbingPass::with_max_useless(0))]);
         let result = run(fixed_binary_infeasible_model(), opts);
         assert_eq!(result.terminated_by, TerminationReason::Infeasible);
     }
