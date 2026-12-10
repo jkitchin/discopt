@@ -29,7 +29,7 @@ use super::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
 use super::implied_bounds::propagate_implied_bounds;
 use super::pass::{PassCategory, PresolveContext, PresolvePass};
 use super::polynomial::reformulate_polynomial;
-use super::probing::probe_binary_vars_limited;
+use super::probing::probe_binary_vars_until;
 use super::reduction_constraints::detect_reduction_constraints;
 use super::redundancy::detect_row_redundancy;
 use super::scaling::compute_equilibration;
@@ -142,49 +142,8 @@ impl PresolvePass for SimplifyPass {
 // ─────────────────────────────────────────────────────────────────
 
 /// Adapter for `probing::probe_binary_vars`.
-///
-/// `max_useless` is the #2507 work limit, `DISCOPT_PROBE_MAX_USELESS` (see
-/// [`probe_max_useless_from_env`]); `0` probes every binary each sweep, the
-/// historical behaviour. With a limit, a sweep that stops early is resumed by the
-/// next sweep at the candidate after the last one probed (SCIP's `startidx`),
-/// so the binaries past the stop are not starved by re-probing the same prefix.
-#[derive(Debug, Clone)]
-pub struct ProbingPass {
-    /// Consecutive useless probes after which a sweep stops; `0` for no limit.
-    pub max_useless: usize,
-    next_start: usize,
-}
-
-impl Default for ProbingPass {
-    fn default() -> Self {
-        Self::with_max_useless(probe_max_useless_from_env())
-    }
-}
-
-impl ProbingPass {
-    /// A probing pass with an explicit work limit, independent of the environment.
-    pub fn with_max_useless(max_useless: usize) -> Self {
-        Self {
-            max_useless,
-            next_start: 0,
-        }
-    }
-}
-
-/// `DISCOPT_PROBE_MAX_USELESS` (#2507): consecutive probes without a fixing or a
-/// bound tightening after which a probing sweep stops. Unset, empty or `0` means
-/// no limit (default while the flag is measured; see the #2507 PR for its panel).
-/// A value that is not a non-negative integer is refused loudly rather than read
-/// as "off".
-pub fn probe_max_useless_from_env() -> usize {
-    match std::env::var("DISCOPT_PROBE_MAX_USELESS") {
-        Err(_) => 0,
-        Ok(v) if v.trim().is_empty() => 0,
-        Ok(v) => v.trim().parse::<usize>().unwrap_or_else(|_| {
-            panic!("DISCOPT_PROBE_MAX_USELESS must be a non-negative integer, got {v:?}")
-        }),
-    }
-}
+#[derive(Debug, Default, Clone)]
+pub struct ProbingPass;
 
 impl PresolvePass for ProbingPass {
     fn name(&self) -> &'static str {
@@ -195,19 +154,7 @@ impl PresolvePass for ProbingPass {
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
         let before = ctx.bounds.clone();
-        let result = probe_binary_vars_limited(
-            &ctx.model,
-            &ctx.bounds,
-            ctx.deadline,
-            self.max_useless,
-            self.next_start,
-        );
-        let st = result.stats;
-        self.next_start = if st.stopped_by_useless {
-            (st.start + st.probed) as usize
-        } else {
-            0
-        };
+        let result = probe_binary_vars_until(&ctx.model, &ctx.bounds, ctx.deadline);
         // probing returns full tightened-bounds vector; intersect with
         // existing.
         let n = ctx.bounds.len().min(result.tightened_bounds.len());

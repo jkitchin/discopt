@@ -1,12 +1,14 @@
-"""#2507: root probing's work limit (``DISCOPT_PROBE_MAX_USELESS``) and the GIL.
+"""#2507: root presolve releases the GIL, and probing reports what it did.
 
-Root presolve's probing pass probed every binary on every sweep, with only the
-presolve wall budget to stop it, and held the GIL for the whole run. These tests pin:
+Root presolve's probing pass can use the whole presolve budget on a large model and
+held the GIL for the whole run, stopping every other Python thread. These tests pin:
 
-* the per-sweep ``probe_stats`` the probing deltas now carry;
-* the limit: unset (the default) probes every binary; ``N`` stops a sweep after
-  ``N`` consecutive useless probes; a malformed value is refused loudly;
+* the per-sweep ``probe_stats`` the probing deltas carry (candidates, probes run,
+  useful probes, position of the last useful one);
 * that presolve releases the GIL, so another Python thread keeps running.
+
+A useless-probe work limit was measured and retired (see the #2507 issue): useful
+probes are spread through the whole probe order.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import threading
 import time
 
 import discopt.modeling as dm
-import pytest
 from discopt._relax.presolve_pipeline import run_root_presolve
 from discopt._rust import model_to_repr
 
@@ -45,45 +46,16 @@ def _probing_deltas(stats):
     return deltas
 
 
-def _presolve(model, monkeypatch, limit):
-    if limit is None:
-        monkeypatch.delenv("DISCOPT_PROBE_MAX_USELESS", raising=False)
-    else:
-        monkeypatch.setenv("DISCOPT_PROBE_MAX_USELESS", limit)
-    return run_root_presolve(model_to_repr(model))[1]
-
-
-def test_default_probes_every_binary(monkeypatch):
+def test_probe_stats_count_every_binary():
     n_pad = 6
-    stats = _presolve(_padded_model(n_pad), monkeypatch, None)
+    stats = run_root_presolve(model_to_repr(_padded_model(n_pad)))[1]
     first = _probing_deltas(stats)[0]["probe_stats"]
-    assert first["candidates"] == n_pad + 1
-    assert first["probed"] == n_pad + 1
-    assert not first["stopped_by_useless"]
-    assert first["useful"] >= 1
-
-
-def test_limit_stops_a_sweep_after_a_useless_run(monkeypatch):
-    n_pad = 6
-    stats = _presolve(_padded_model(n_pad), monkeypatch, "3")
-    first = _probing_deltas(stats)[0]["probe_stats"]
-    assert first["stopped_by_useless"]
-    assert first["probed"] == 3
-    assert first["useful"] == 0
-
-
-def test_limit_zero_is_no_limit(monkeypatch):
-    model = _padded_model(6)
-    base = _presolve(model, monkeypatch, None)
-    zero = _presolve(model, monkeypatch, "0")
-    assert list(base["bounds_lo"]) == list(zero["bounds_lo"])
-    assert list(base["bounds_hi"]) == list(zero["bounds_hi"])
-    assert not _probing_deltas(zero)[0]["probe_stats"]["stopped_by_useless"]
-
-
-def test_malformed_limit_is_refused(monkeypatch):
-    with pytest.raises(BaseException, match="DISCOPT_PROBE_MAX_USELESS"):
-        _presolve(_padded_model(2), monkeypatch, "lots")
+    assert first == {
+        "candidates": n_pad + 1,
+        "probed": n_pad + 1,
+        "useful": 1,
+        "last_useful": n_pad + 1,
+    }
 
 
 def _wide_model(n: int):
@@ -100,8 +72,7 @@ def _wide_model(n: int):
     return m
 
 
-def test_presolve_releases_the_gil(monkeypatch):
-    monkeypatch.delenv("DISCOPT_PROBE_MAX_USELESS", raising=False)
+def test_presolve_releases_the_gil():
     repr_ = model_to_repr(_wide_model(400))
     count = [0]
     stop = [False]
