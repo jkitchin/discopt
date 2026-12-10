@@ -3201,11 +3201,19 @@ impl<'a> PreparedDual<'a> {
             // 256 pivots to keep the now() cost negligible.
             // A heuristic sub-MIP's work budget (`crate::work::Limit`) stops the
             // loop the same way: deterministic, and only inside such a sub-MIP.
-            if (pivots & 255) == 0
-                && (opts
+            //
+            // The wall deadline is polled every `DEADLINE_POLL_PIVOTS`, not every 256:
+            // a pivot on a 125k-column node LP costs milliseconds, so the 256 cadence
+            // let a solve run on past its deadline (measured: finer polling took
+            // ~0.1-0.2 s off a 125k-column MILP's overrun). `Instant::now()` is a
+            // vDSO read (tens of ns), negligible against any pivot. The work
+            // budget stays on the 256 cadence: it is deterministic, and moving where it
+            // stops would move a sub-MIP's search (#912).
+            if ((pivots & (super::DEADLINE_POLL_PIVOTS - 1)) == 0
+                && opts
                     .deadline
-                    .is_some_and(|d| std::time::Instant::now() >= d)
-                    || crate::work::over_limit())
+                    .is_some_and(|d| std::time::Instant::now() >= d))
+                || ((pivots & 255) == 0 && crate::work::over_limit())
             {
                 if opts.bank_deadline_duals {
                     return Some(banked_deadline_solve(

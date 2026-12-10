@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use super::fbbt::{fbbt_from_until, fbbt_with_cutoff_until, Interval, FEAS_TOL};
+use super::probe_worklist::{probe_worklist_enabled, PropEnd, WorklistCtx};
 use crate::expr::{ModelRepr, VarType};
 
 /// Result of probing all binary variables.
@@ -17,6 +18,26 @@ pub struct ProbingResult {
     pub tightened_bounds: Vec<Interval>,
     /// Discovered implications.
     pub implications: Vec<Implication>,
+    /// What the pass did, for diagnostics (#2507).
+    pub stats: ProbeStats,
+}
+
+/// Counts from one call of [`probe_binary_vars_until`] (#2507): where probing's
+/// time goes and how much of it finds something.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeStats {
+    /// Binaries eligible for probing.
+    pub candidates: u32,
+    /// Binaries actually probed (fewer than `candidates` when the deadline or an
+    /// infeasible probe stopped the call).
+    pub probed: u32,
+    /// Probes that fixed the binary or tightened a bound.
+    pub useful: u32,
+    /// 1-based position, in probe order, of the last useful probe (0: none).
+    pub last_useful: u32,
+    /// Row visits of the worklist probe (`DISCOPT_PROBE_WORKLIST`), base
+    /// propagation included; 0 when the sweep probe ran.
+    pub worklist_row_visits: u64,
 }
 
 /// An implication discovered during probing.
@@ -53,7 +74,24 @@ pub fn probe_binary_vars_until(
     var_bounds: &[Interval],
     deadline: Option<Instant>,
 ) -> ProbingResult {
+    probe_binary_vars_mode(model, var_bounds, deadline, probe_worklist_enabled())
+}
+
+/// [`probe_binary_vars_until`] with the propagation chosen by the caller:
+/// `use_worklist` runs the worklist probe of [`super::probe_worklist`], otherwise
+/// the historical five-sweep probe.
+pub fn probe_binary_vars_mode(
+    model: &ModelRepr,
+    var_bounds: &[Interval],
+    deadline: Option<Instant>,
+    use_worklist: bool,
+) -> ProbingResult {
     let mut acc = ProbeAccumulator::new(var_bounds);
+    let mut stats = ProbeStats::default();
+    // Worklist mode (#2507): the probing box propagated to a fixed point once,
+    // and the incidence structure, shared by every probe of this pass. Built on
+    // the first candidate so a model with no binary pays nothing.
+    let mut worklist: Option<(WorklistCtx<'_>, Vec<Interval>)> = None;
     for (i, vinfo) in model.variables.iter().enumerate() {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -63,11 +101,51 @@ pub fn probe_binary_vars_until(
         if !is_probe_candidate(vinfo.var_type, var_bounds, i) {
             continue;
         }
-        if probe_one(model, var_bounds, i, deadline, &mut acc) == ProbeOutcome::Infeasible {
+        if use_worklist && worklist.is_none() {
+            let mut ctx = WorklistCtx::new(model, 0, PROBE_FBBT_TOL);
+            ctx.max_visits = BASE_VISITS_PER_ROW * ctx.n_rows() + 1024;
+            let mut base = probe_seed(model, var_bounds);
+            if ctx.propagate_all(&mut base, deadline) == PropEnd::Infeasible {
+                // FBBT of the probing box alone refutes it: every probe would too.
+                for b in acc.best_bounds.iter_mut() {
+                    *b = Interval::empty();
+                }
+                stats.worklist_row_visits = ctx.visits;
+                break;
+            }
+            ctx.max_visits = PROBE_VISITS_PER_ROW * ctx.n_rows() + 64;
+            worklist = Some((ctx, base));
+        }
+        let (result_zero, result_one) = match worklist.as_mut() {
+            Some((ctx, base)) => (
+                probe_worklist_side(ctx, base, i, 0.0, deadline),
+                probe_worklist_side(ctx, base, i, 1.0, deadline),
+            ),
+            None => (
+                probe_sweep_side(model, var_bounds, i, 0.0, deadline),
+                probe_sweep_side(model, var_bounds, i, 1.0, deadline),
+            ),
+        };
+        let outcome = fold_probe(var_bounds, i, &result_zero, &result_one, &mut acc);
+        stats.probed += 1;
+        if outcome == ProbeOutcome::Infeasible {
             break;
         }
+        if outcome == ProbeOutcome::Useful {
+            stats.useful += 1;
+            stats.last_useful = stats.probed;
+        }
     }
-    acc.finish()
+    stats.candidates = model
+        .variables
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| is_probe_candidate(v.var_type, var_bounds, *i))
+        .count() as u32;
+    if let Some((ctx, _)) = &worklist {
+        stats.worklist_row_visits = ctx.visits;
+    }
+    acc.finish(stats)
 }
 
 fn is_probe_candidate(ty: VarType, var_bounds: &[Interval], i: usize) -> bool {
@@ -104,40 +182,74 @@ impl ProbeAccumulator {
             implications: Vec::new(),
         }
     }
-    fn finish(self) -> ProbingResult {
+    fn finish(self, stats: ProbeStats) -> ProbingResult {
         ProbingResult {
             fixed_vars: self.fixed_vars,
             tightened_bounds: self.best_bounds,
             implications: self.implications,
+            stats,
         }
     }
 }
 
-/// Probe binary `i` at 0 and at 1 from the box `var_bounds`, folding what it
-/// proves into `acc`.
-fn probe_one(
+/// FBBT tolerance of a probe (convergence for the sweep probe, re-queue threshold
+/// for the worklist probe, and the margin an implication must clear).
+const PROBE_FBBT_TOL: f64 = 1e-8;
+/// Whole-model sweeps per side of a sweep probe.
+const PROBE_SWEEPS: usize = 5;
+/// Worklist visit cap per side of a probe, in rows: the sweep probe's worst case.
+const PROBE_VISITS_PER_ROW: usize = PROBE_SWEEPS;
+/// Worklist visit cap of the once-per-pass base propagation, in rows.
+const BASE_VISITS_PER_ROW: usize = 10;
+
+/// One side of a sweep probe: `var_bounds` with binary `i` fixed to `value`,
+/// after up to [`PROBE_SWEEPS`] whole-model FBBT sweeps.
+fn probe_sweep_side(
     model: &ModelRepr,
     var_bounds: &[Interval],
     i: usize,
+    value: f64,
     deadline: Option<Instant>,
-    acc: &mut ProbeAccumulator,
-) -> ProbeOutcome {
-    let n = var_bounds.len();
-    let max_fbbt_iter = 5;
-    let fbbt_tol = 1e-8;
-    let best_bounds = &mut acc.best_bounds;
-    let before: Vec<Interval> = best_bounds.clone();
-
-    // Probe y=0.
-    //
+) -> Vec<Interval> {
     // `fbbt_until`, not `fbbt`: a per-binary poll is far too coarse on a
     // large model. watercontamination0202 has 107,209 constraints and only SEVEN
     // binaries, so each of these calls was ~13 s of unpollable work and this pass
     // overran a 7.5 s budget by >12x with the poll already in place (#863). The
     // deadline has to reach the inner sweeps.
-    let mut bounds_zero = probe_seed(model, var_bounds);
-    bounds_zero[i] = Interval::new(0.0, 0.0);
-    let result_zero = fbbt_from_until(model, bounds_zero, max_fbbt_iter, fbbt_tol, deadline);
+    let mut seed = probe_seed(model, var_bounds);
+    seed[i] = Interval::point(value);
+    fbbt_from_until(model, seed, PROBE_SWEEPS, PROBE_FBBT_TOL, deadline)
+}
+
+/// One side of a worklist probe: the pass's fixed-point box `base` with binary
+/// `i` fixed to `value`, propagated from the rows that mention `i`.
+fn probe_worklist_side(
+    ctx: &mut WorklistCtx<'_>,
+    base: &[Interval],
+    i: usize,
+    value: f64,
+    deadline: Option<Instant>,
+) -> Vec<Interval> {
+    let mut b = base.to_vec();
+    b[i] = Interval::point(value);
+    ctx.propagate_from_var(&mut b, i, deadline);
+    b
+}
+
+/// Fold the two sides of the probe of binary `i` from the box `var_bounds` into
+/// `acc`.
+fn fold_probe(
+    var_bounds: &[Interval],
+    i: usize,
+    result_zero: &[Interval],
+    result_one: &[Interval],
+    acc: &mut ProbeAccumulator,
+) -> ProbeOutcome {
+    let n = var_bounds.len();
+    let fbbt_tol = PROBE_FBBT_TOL;
+    let best_bounds = &mut acc.best_bounds;
+    let before: Vec<Interval> = best_bounds.clone();
+
     // Declare a fixing infeasible only when a bound is empty beyond the
     // feasibility tolerance. An eps-scale inverted interval (e.g. from a
     // GDP hull perspective residual) is numerical noise, not proof that
@@ -150,11 +262,6 @@ fn probe_one(
     let can_zero = var_bounds[i].lo <= FEAS_TOL;
     let can_one = var_bounds[i].hi >= 1.0 - FEAS_TOL;
     let infeasible_zero = !can_zero || result_zero.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
-
-    // Probe y=1.
-    let mut bounds_one = probe_seed(model, var_bounds);
-    bounds_one[i] = Interval::new(1.0, 1.0);
-    let result_one = fbbt_from_until(model, bounds_one, max_fbbt_iter, fbbt_tol, deadline);
     let infeasible_one = !can_one || result_one.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
 
     if infeasible_zero && infeasible_one {
@@ -629,6 +736,28 @@ mod tests {
             let b = declared_box(&model);
             let r = probe_binary_vars_until(&model, &b, None);
             assert_eq!(r.fixed_vars, vec![(pad + 2, 0.0)]);
+        }
+    }
+
+    /// #2507: the probing stats count every candidate, every probe and the
+    /// position of the last useful one.
+    #[test]
+    fn probe_stats_count_the_sweep() {
+        for pad in [0, 3, 10] {
+            let model = padded_probe_model(pad);
+            let b = declared_box(&model);
+            let st = probe_binary_vars_until(&model, &b, None).stats;
+            let n = pad as u32 + 1;
+            assert_eq!(
+                st,
+                ProbeStats {
+                    candidates: n,
+                    probed: n,
+                    useful: 1,
+                    last_useful: n,
+                    worklist_row_visits: st.worklist_row_visits,
+                }
+            );
         }
     }
 
@@ -1171,6 +1300,61 @@ mod tests {
         assert_eq!(result.fixed_vars.len(), 1);
         assert_eq!(result.fixed_vars[0].0, 1);
         assert!((result.fixed_vars[0].1 - 0.0).abs() < 1e-15);
+    }
+
+    /// #2507: the worklist probe reaches the same fixings as the sweep probe on
+    /// the probing test models, and none of its bounds is looser.
+    #[test]
+    fn worklist_probe_matches_sweep_on_test_models() {
+        let mut models = vec![fixable_model(), fixed_binary_infeasible_model()];
+        for pad in [0, 3, 10] {
+            models.push(padded_probe_model(pad));
+        }
+        for model in &models {
+            let b = declared_box(model);
+            let sweep = probe_binary_vars_mode(model, &b, None, false);
+            let wl = probe_binary_vars_mode(model, &b, None, true);
+            assert_eq!(sweep.stats.worklist_row_visits, 0);
+            assert!(wl.stats.worklist_row_visits > 0);
+            let empty = |r: &ProbingResult| {
+                r.tightened_bounds
+                    .iter()
+                    .any(|x| x.is_empty_beyond(FEAS_TOL))
+            };
+            assert_eq!(empty(&sweep), empty(&wl));
+            if empty(&sweep) {
+                continue;
+            }
+            assert_eq!(sweep.fixed_vars, wl.fixed_vars);
+            for (s, w) in sweep.tightened_bounds.iter().zip(&wl.tightened_bounds) {
+                assert!(
+                    w.lo >= s.lo - 1e-12 && w.hi <= s.hi + 1e-12,
+                    "{s:?} vs {w:?}"
+                );
+            }
+        }
+    }
+
+    /// #2507: a box FBBT alone refutes is reported empty by the worklist probe's
+    /// base propagation, as by the sweep probe.
+    #[test]
+    fn worklist_probe_reports_a_refuted_box_empty() {
+        let model = padded_probe_model(2);
+        let mut b = declared_box(&model);
+        // x1 >= y with x1 fixed to 0 and y fixed to 1: no point.
+        let x1 = 2;
+        let y = 4;
+        b[x1] = Interval::point(0.0);
+        b[y] = Interval::point(1.0);
+        for mode in [false, true] {
+            let r = probe_binary_vars_mode(&model, &b, None, mode);
+            assert!(
+                r.tightened_bounds
+                    .iter()
+                    .all(|x| x.is_empty_beyond(FEAS_TOL)),
+                "worklist={mode}"
+            );
+        }
     }
 
     // ── Per-node probing (P3 branch-and-reduce) ───────────────────

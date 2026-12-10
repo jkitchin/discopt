@@ -40,6 +40,7 @@ pub mod orchestrator;
 pub mod pass;
 pub mod passes;
 pub mod polynomial;
+pub mod probe_worklist;
 pub mod probing;
 pub mod reduction_constraints;
 pub mod redundancy;
