@@ -746,6 +746,23 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
   - An earlier panel on the branch, before the MILP candidate, gave the same verdict with two gains (arki0011, telecomsp_metro), wall +0.07 s mean (sd 0.85).
 - **#2493's own bar** ("a verified point on a clear majority" of its four) is met: 3 of 4 in the panel and in repeat runs. gabriel02 remains, above.
 
+**RENS as a heuristics-first step, aimed at gabriel02: falsified, not built (2026-12-10).** On gabriel02, a cheap RENS variant finds a verified point (21.66) in 0.86 s. That variant takes the shared NLP-relaxation start, fixes the integers that are integral there, restricts the fractional ones to {floor, ceil}, then runs `linear_rounding` inside that box.
+- **Hypothesis, stated before measuring:** this step, added to `_HEUR_FIRST_SCHEDULE`, finds points the phase misses on a class, not just on gabriel02.
+- **Kill criterion, set in advance:** the step must find a verified point where the phase finds none on at least 5 population instances besides gabriel02.
+- **Population:** the 207 instances of #2469's lists, 178 of them with integers. Both arms ran per instance at 30 s:
+  - the phase arm ran `_heur_first_point`;
+  - the RENS arm ran the step inside the phase's budget, with SCIP's `minfixingrate` 0.5 gate;
+  - every RENS point was re-verified on a freshly read model.
+- **Result: the criterion fails.**
+  - The phase found 102 points and RENS found 18, 16 of them on the same instances. The 2 RENS-only instances are gabriel02 and deb8: 1 besides gabriel02.
+  - The fixing-rate gate turned away 143 of the 178.
+  - RENS wall time was 1.36 s median where it ran.
+- **Exploratory, post hoc:** the same step without the gate, on those 143 instances.
+  - It found 68 points at a median of 5.1 s per instance, more than half the phase's 9 s budget.
+  - Only 2 were not found by the phase: crudeoil_lee3_05 and crudeoil_pooling_ct2. This branch's early pass already finds crudeoil_pooling_ct2 (`milp+subnlp`, 10209.05, 1.2 s).
+- **Total:** beyond what this branch already finds, RENS adds deb8 and crudeoil_lee3_05, and gabriel02. That is short of the bar even with the post-hoc arm counted, and the ungated version is costly.
+- **Decision:** the step is not built. SCIP's sub-MINLP RENS in the tree's root heuristics, recorded above, remains the faithful route for gabriel02's class. The entry experiment's scripts and output stay in the scratchpad.
+
 ### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
 
 What landed:
