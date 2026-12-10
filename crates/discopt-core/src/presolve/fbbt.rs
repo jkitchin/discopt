@@ -1514,8 +1514,9 @@ pub fn fbbt_sign_domain_enabled() -> bool {
     }
 }
 
-/// Is `a * a` treated as the square `a^2` (#2491)? `DISCOPT_FBBT_SQUARE_MUL`, default OFF
-/// until its CLAUDE.md §5 panel. The `.nl` reader writes `x^2` as `x * x`, and as a product
+/// Is `a * a` treated as the square `a^2` (#2491)? `DISCOPT_FBBT_SQUARE_MUL`, **default ON**
+/// since its CLAUDE.md §5 panel (`docs/dev/performance-plan.md` §139.3); `=0` restores the
+/// two-independent-factors rule. The `.nl` reader writes `x^2` as `x * x`, and as a product
 /// of two independent factors neither FBBT pass sees the square: forward, `[-2, 3] * [-2, 3]`
 /// is `[-6, 9]` instead of `[0, 9]`; backward, `x * x = 5489` with `x in [8, 86]` stalls at
 /// `x >= 5489 / 86 = 63.8` instead of `x >= 74.09` (gastrans Weymouth rows).
@@ -1536,7 +1537,7 @@ pub fn square_mul_enabled() -> bool {
                     "0" | "false" | "off" | "no" | ""
                 )
             })
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -1565,12 +1566,12 @@ fn same_scalar_operand(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
 }
 
 /// Backward rule for `MathFunc::Abs` (#2491): `DISCOPT_FBBT_FUNC_ABS_BACKWARD`,
-/// default OFF until its CLAUDE.md §5 corpus panel. `UnOp::Abs` already had a
-/// backward rule; the function-call form (what `.nl` and `dm.abs` produce) had none.
+/// **default ON** since its CLAUDE.md §5 panel (`performance-plan.md` §139.3); `=0` opts
+/// out. `UnOp::Abs` already had a backward rule; the function-call form (what `.nl` and `dm.abs` produce) had none.
 /// ON only ever adds tightenings.
 pub fn fbbt_func_abs_backward_enabled() -> bool {
     match std::env::var("DISCOPT_FBBT_FUNC_ABS_BACKWARD") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no" | ""

@@ -19775,3 +19775,27 @@ gastrans relaxations in 40 s from the box midpoint, POUNCE with
 `hessian_approximation=limited-memory` 11 of 11 (2.8-34.9 s), Ipopt 3.11/MUMPS 7 of 11.
 discopt's MPEC port spends its whole budget on that start-point NLP (0 iterations in 120 s);
 from the midpoint its first regularized NLP fails with POUNCE and with Ipopt alike.
+
+### 139.3 The two FBBT rules graduate (2026-12-10)
+
+`DISCOPT_FBBT_SQUARE_MUL` and `DISCOPT_FBBT_FUNC_ABS_BACKWARD` ran as one bundle on
+`flag_onoff_corpus_panel.py --time-limit 30 --jobs 2` over the in-repo corpus plus #2491's 32
+(105 rows; measured on `9af3601`, where both were default OFF, with each arm's flags set in
+the solve's environment):
+
+- cert-clean: 0 problems, 0 errors, 141 incumbent feasibility checks; certified 59 -> 60
+  (tspn10), none lost; no bound past a reference.
+- neutral: nodes identical on 97 of 105; both-certified SGM wall 1.51 -> 1.53 s; total wall
+  1582 -> 1585 s; points 71 -> 70 (crudeoil_lee4_08); tspn12's time-limited bound 239.66 ->
+  237.64.
+
+The 13 instances that differed at all, plus crudeoil_lee4_08, ran 3 more times each (arm order
+alternating, 44 more checks; one `certification lost ON` row is tspn10, certified 2 of 3 in
+both arms). Every difference is inside the run-to-run spread: tspn12's bounds span 226.2-237.6
+OFF and 236.3-237.8 ON; casctanks 6.9-7.6 OFF. crudeoil_lee4_08's point (OFF 2 of 3, ON 0 of 3
+in the panel) depends on load, not on the flags: its kernel seed lands near its budget, and
+with both arms solved concurrently, as the panel does, neither finds it (0/4 and 0/4), while
+each finds 131.84 alone. So the bundle is cert-clean and neutral on the corpus. It graduates
+under section 5 bar 2 (b): it is the prerequisite of the #2491 work on propagation-driven
+dives and in-tree pruning (section 139.2: 16 of 16 refutations vs 3 of 16), and SCIP does both
+(its expression handlers read `x*x` as a square and invert `abs`). `=0` opts out of each.
