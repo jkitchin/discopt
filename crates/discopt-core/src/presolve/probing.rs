@@ -699,6 +699,91 @@ mod tests {
         }
     }
 
+    /// #2507: with no limit and from position 0, the limited loop is the historical
+    /// one: same fixings, same box, every candidate probed.
+    #[test]
+    fn probe_limit_zero_is_the_unlimited_loop() {
+        for pad in [0, 3, 10] {
+            let model = padded_probe_model(pad);
+            let b = declared_box(&model);
+            let old = probe_binary_vars_until(&model, &b, None);
+            let new = probe_binary_vars_limited(&model, &b, None, 0, 0);
+            assert_eq!(old.fixed_vars, new.fixed_vars);
+            assert_eq!(old.tightened_bounds.len(), new.tightened_bounds.len());
+            for (a, c) in old.tightened_bounds.iter().zip(&new.tightened_bounds) {
+                assert_eq!(
+                    (a.lo.to_bits(), a.hi.to_bits()),
+                    (c.lo.to_bits(), c.hi.to_bits())
+                );
+            }
+            let st = new.stats;
+            assert_eq!((st.candidates, st.probed), (pad as u32 + 1, pad as u32 + 1));
+            assert_eq!((st.useful, st.last_useful), (1, pad as u32 + 1));
+            assert!(!st.stopped_by_useless);
+        }
+    }
+
+    /// #2507: `pad` useless binaries come before the one useful probe (y). A limit
+    /// of `pad` stops the sweep before y; resuming at the reported position probes
+    /// y and fixes it. A limit above `pad` reaches y in one sweep.
+    #[test]
+    fn probe_limit_stops_after_useless_run_and_resumes() {
+        let pad = 5;
+        let model = padded_probe_model(pad);
+        let b = declared_box(&model);
+        let y = pad + 2;
+
+        let first = probe_binary_vars_limited(&model, &b, None, pad, 0);
+        assert!(first.stats.stopped_by_useless);
+        assert_eq!((first.stats.probed, first.stats.useful), (pad as u32, 0));
+        assert!(
+            first.fixed_vars.is_empty(),
+            "stopped before y: {:?}",
+            first.fixed_vars
+        );
+
+        let next = (first.stats.start + first.stats.probed) as usize;
+        let second = probe_binary_vars_limited(&model, &b, None, pad, next);
+        assert_eq!(second.stats.start, pad as u32);
+        assert_eq!(second.fixed_vars, vec![(y, 0.0)]);
+
+        let wide = probe_binary_vars_limited(&model, &b, None, pad + 1, 0);
+        assert_eq!(wide.fixed_vars, vec![(y, 0.0)]);
+        assert!(!wide.stats.stopped_by_useless);
+    }
+
+    /// #2507, through the orchestrator: a probing sweep that the limit stops
+    /// without finding anything is "no progress", so when probing is the only pass
+    /// presolve ends there and y stays free (fewer tightenings, never a wrong one).
+    /// The resume at the stop position happens only on a later sweep that some
+    /// pass's progress triggers, as SCIP resumes at `startidx` only if presolving
+    /// continues; [`probe_limit_stops_after_useless_run_and_resumes`] checks that
+    /// resume itself.
+    #[test]
+    fn probing_pass_limit_stop_is_no_progress() {
+        use super::super::delta::TerminationReason;
+        use super::super::orchestrator::{run, OrchestratorOptions};
+        use super::super::passes::ProbingPass;
+        let pad = 5;
+        let y = pad + 2;
+        let mut opts =
+            OrchestratorOptions::with_passes(vec![Box::new(ProbingPass::with_max_useless(pad))]);
+        opts.max_iterations = 8;
+        let result = run(padded_probe_model(pad), opts);
+        assert_eq!(result.terminated_by, TerminationReason::NoProgress);
+        let stats: Vec<ProbeStats> = result.deltas.iter().filter_map(|d| d.probe_stats).collect();
+        assert_eq!(stats.len(), 1, "{stats:?}");
+        assert!(stats[0].stopped_by_useless, "{stats:?}");
+        assert_eq!((result.bounds[y].lo, result.bounds[y].hi), (0.0, 1.0));
+
+        // Unlimited, the same presolve fixes y.
+        let mut opts =
+            OrchestratorOptions::with_passes(vec![Box::new(ProbingPass::with_max_useless(0))]);
+        opts.max_iterations = 8;
+        let result = run(padded_probe_model(pad), opts);
+        assert_eq!((result.bounds[y].lo, result.bounds[y].hi), (0.0, 0.0));
+    }
+
     /// #2469 review: x in [0, 10], y binary fixed to 0 by its bounds, and
     /// x + 10*y >= 15. The model is infeasible: y = 0 needs x >= 15. Probing used to
     /// see the y=0 probe refuted and the y=1 probe feasible, record the fixing y = 1
