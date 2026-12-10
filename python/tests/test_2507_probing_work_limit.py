@@ -16,8 +16,8 @@ import time
 
 import discopt.modeling as dm
 import pytest
-from discopt._rust import model_to_repr
 from discopt._relax.presolve_pipeline import run_root_presolve
+from discopt._rust import model_to_repr
 
 
 def _padded_model(n_pad: int):
@@ -132,4 +132,6 @@ def test_presolve_releases_the_gil(monkeypatch):
     # (measured on v0.15.0: 52 thousand/s, ~0.2% of its idle rate); released, it
     # runs at close to its idle rate.
     rate = during / dt
-    assert rate > 0.1 * idle_rate, f"spinner ran {rate:.0f}/s during presolve, idle {idle_rate:.0f}/s"
+    assert rate > 0.1 * idle_rate, (
+        f"spinner ran {rate:.0f}/s during presolve, idle {idle_rate:.0f}/s"
+    )
