@@ -21230,12 +21230,15 @@ def solve_model(
                 # 22 and gained on 8 (performance-plan section 141).
                 _proved = exact_quadratic_convex_rows(model, _tangent_candidates)
                 _cvx_mask = [False] * len(model._constraints)
+                for _i in _proved:
+                    _cvx_mask[_i] = True
                 if len(_proved) < len(_tangent_candidates):
                     _cvx_ok, _, _dispatch_mask = _classify_model_convexity(model)
                     if _cvx_ok and _dispatch_mask is not None:
-                        _cvx_mask = list(_dispatch_mask)
-                for _i in _proved:
-                    _cvx_mask[_i] = True
+                        # Only the screened candidates: the screen's budget bounds
+                        # how many tangents are formed.
+                        for _i in _tangent_candidates:
+                            _cvx_mask[_i] = _cvx_mask[_i] or bool(_dispatch_mask[_i])
                 if any(_cvx_mask[_i] for _i in _tangent_candidates):
                     _left = float(time_limit) - (time.perf_counter() - _solve_t0)
                     _tangents = add_convex_tangent_rows(

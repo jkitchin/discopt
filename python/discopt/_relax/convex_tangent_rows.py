@@ -165,6 +165,13 @@ def _refuted_by_curvature(
     return bool(np.any(diag[i] * diag[j] < hij * hij - tol * tol))
 
 
+#: Deterministic work budget of :func:`curvature_screen`: one Hessian evaluation
+#: of the model's tape per constraint row screened (#1456). A row left unscreened
+#: when it runs out gets no tangent, which only forgoes the row. The measured
+#: users screen 1-25 rows (``tls12``: 12, ``sonet25v5``: 25).
+_SCREEN_MAX_HESSIAN_EVALS = 64
+
+
 def curvature_screen(model: Model, rows: list[int]) -> list[int]:
     """The rows of ``rows`` (indices of ``model._constraints``) that a cheap
     curvature test does not refute. A row is refuted when its side's body (``g``
@@ -174,7 +181,8 @@ def curvature_screen(model: Model, rows: list[int]) -> list[int]:
     nonconvex (a product ``b_i b_j`` has Hessian ``[[0, 1], [1, 0]]``) does not pay
     for the dispatch convexity classification, which costs 1.5-6 s on a
     single large row (performance-plan section 141). A surviving row is not thereby
-    convex; the classification still decides."""
+    convex; the classification still decides. At most
+    ``_SCREEN_MAX_HESSIAN_EVALS`` rows are evaluated; the rest are dropped."""
     return _with_depth_headroom(model, lambda: _curvature_screen(model, rows))
 
 
@@ -196,13 +204,17 @@ def _curvature_screen(model: Model, rows: list[int]) -> list[int]:
     index = {id(c): i for i, c in enumerate(model._constraints)}
     wanted = set(rows)
     survivors: set[int] = set()
+    evals = 0
     for start, stop, c in evaluator.constraint_row_map():
         i = index.get(id(c))
         if i not in wanted:
             continue
+        if evals + (stop - start) > _SCREEN_MAX_HESSIAN_EVALS:
+            break  # out of budget: this row and the rest get no tangent
         sign = 1.0 if c.sense == "<=" else -1.0
         refuted = False
         for r in range(start, stop):
+            evals += 1
             lam = np.zeros(m, dtype=np.float64)
             lam[r] = 1.0
             vals = np.asarray(evaluator.evaluate_hessian_values(x0, 0.0, lam), dtype=np.float64)
@@ -214,9 +226,15 @@ def _curvature_screen(model: Model, rows: list[int]) -> list[int]:
     return [i for i in rows if i in survivors]
 
 
-# A row whose quadratic part touches more columns than this is left to the dispatch
-# classification: the exact test materialises the support's dense Hessian.
-_EXACT_QUADRATIC_MAX_SUPPORT = 3000
+#: A row whose quadratic part touches more columns than this is left to the dispatch
+#: classification: the exact test materialises the support's dense Hessian. The
+#: largest measured, ``pedigree_ex1058``, has 1058.
+_EXACT_QUADRATIC_MAX_SUPPORT = 1500
+
+#: Deterministic work budget of :func:`exact_quadratic_convex_rows` (#1456), in
+#: ``support**3`` units (the ``eigvalsh`` cost): a row that would overrun it is left
+#: to the dispatch classification. ``pedigree_ex1058``'s row spends 1.2e9.
+_EXACT_QUADRATIC_WORK = 4_000_000_000
 
 
 def exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
@@ -229,8 +247,9 @@ def exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
     stable, so its smallest eigenvalue is within ``c m eps ||H||`` of the true one
     (Weyl); a row counts as proved only when the computed value clears
     ``64 m eps ||H||_F``, which bounds that error. Anything else (not quadratic, a
-    support over ``_EXACT_QUADRATIC_MAX_SUPPORT``, a singular or indefinite ``H``)
-    is not proved here and is left to the dispatch classification.
+    support over ``_EXACT_QUADRATIC_MAX_SUPPORT`` or past ``_EXACT_QUADRATIC_WORK``,
+    a singular or indefinite ``H``) is not proved here and is left to the dispatch
+    classification.
 
     Measured (section 141): the ``pedigree_*`` coancestry rows are positive definite
     (smallest eigenvalue 0.02-0.06, margin ~1e-10) and prove in 0.06-0.25 s, where
@@ -245,6 +264,7 @@ def _exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
 
     n = sum(v.size for v in model._variables)
     proved = []
+    work = 0
     for i in rows:
         c = model._constraints[i]
         try:
@@ -254,6 +274,10 @@ def _exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
         support = sorted({j for key in terms for j in key})
         if not support or len(support) > _EXACT_QUADRATIC_MAX_SUPPORT:
             continue
+        cost = len(support) ** 3
+        if work + cost > _EXACT_QUADRATIC_WORK:
+            continue
+        work += cost
         pos = {j: a for a, j in enumerate(support)}
         H = np.zeros((len(support), len(support)), dtype=np.float64)
         for (a, b), v in terms.items():
