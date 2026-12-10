@@ -140,14 +140,17 @@ def test_slightly_negative_bound_converges_without_a_report():
 def test_relaxation_cap_at_constr_viol_tol_is_named():
     """``bound_relax_factor=1e-8`` under ``constr_viol_tol=1e-10`` relaxes by 1e-10
     (POUNCE/Ipopt cap it), which is why the issue's case D still stalled."""
+    # max_iter=10, not 60: since pounce c3a0803 (2026-12) this fit converges within
+    # 20 iterations under the capped relaxation, where 0.19/0.20 stalled; 10 stops it
+    # on the pinned iterate under both, which is the report this test pins.
     r, msgs = _solve(
-        _pulse_fit(0.0), bound_relax_factor=1e-8, constr_viol_tol=1e-10, tol=1e-14, max_iter=60
+        _pulse_fit(0.0), bound_relax_factor=1e-8, constr_viol_tol=1e-10, tol=1e-14, max_iter=10
     )
     assert r.status != "local_optimal"
     assert r.pinned_bounds is not None
     assert r.pinned_bounds.effective_relaxation == pytest.approx(1e-10)
     assert "capped at constr_viol_tol=1e-10" in msgs[0]
-    # The retry ran under the same 60-iteration cap and tol=1e-14, did not
+    # The retry ran under the same 10-iteration cap and tol=1e-14, did not
     # converge, and was not adopted: the first solve's result is reported.
     assert "did not help" in msgs[0]
     assert r.algorithm_route == "pounce:nlp"
@@ -156,7 +159,8 @@ def test_relaxation_cap_at_constr_viol_tol_is_named():
 @pytest.mark.smoke
 def test_unconverged_solve_off_the_bound_is_not_reported():
     """A limit stop whose iterate is nowhere near a bound gets no #2366 hint."""
-    r, msgs = _solve(_pulse_fit(-0.05), tol=1e-14, max_iter=60)
+    # max_iter=5: pounce c3a0803 converges this fit within 10 iterations.
+    r, msgs = _solve(_pulse_fit(-0.05), tol=1e-14, max_iter=5)
     assert r.status != "local_optimal"
     assert r.pinned_bounds is None and not msgs
 
