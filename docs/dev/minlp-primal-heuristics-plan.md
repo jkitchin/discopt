@@ -763,6 +763,32 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
 - **Total:** beyond what this branch already finds, RENS adds deb8 and crudeoil_lee3_05, and gabriel02. That is short of the bar even with the post-hoc arm counted, and the ungated version is costly.
 - **Decision:** the step is not built. SCIP's sub-MINLP RENS in the tree's root heuristics, recorded above, remains the faithful route for gabriel02's class. The entry experiment's scripts and output stay in the scratchpad.
 
+**The gain is the class's, not the four instances' (2026-12-10).** The §5 panel's three gains were all on #2493's own instances, so it could not tell a class fix from an instance fix. A second measurement ran the early pass alone over the 207-instance #2469 population.
+- **Set-up:** 3 s deadline, the budget at a 30 s limit. Three arms, each a frozen package copy with its marker verified on every row:
+  - main;
+  - this branch;
+  - this branch plus the binary × bounded change below.
+  - The arms ran back to back per instance, in an order rotated by name, two instances at a time.
+- **206 instances completed.** pedigree_ex1058 raised `RecursionError` in the sub-NLP polish in all three arms, main included. This comes from the probe: it calls `run` without the extra recursion headroom `Model.solve` gives a deep model. The 20 s solve of it ends `time_limit` without raising on main and on the branch.
+- **Result:**
+  - main finds a point on 65 instances, the branch on 81.
+  - **Gained, confirmed on re-runs (16), and their sources:**
+    - the declared start: arki0011, elec100, elec200;
+    - the last-resort MILP: crudeoil_lee1_06 to _10, crudeoil_lee2_05, crudeoil_lee2_07, crudeoil_pooling_ct2, mpbp_06;
+    - Feasibility Jump over the linearized binary-product rows: sonet23v4, sonet24v5, sonet25v6;
+    - shift-and-propagate plus a polish: ghg_3veh, which main misses in 3 of 3 re-runs.
+  - **Lost: 0.** The one apparent loss, eg_disc_s, was load: it was found in 3 of 3 unloaded re-runs of each arm.
+  - **Excluded:** unitcommit2 was also counted as a gain, but main finds it in 3 of 3 unloaded re-runs, so it is not counted.
+  - 15 of the 16 gains are outside #2493's four.
+- **Wall time** of the pass, branch minus main: mean +0.18 s, sd 0.60, median +0.06 s. That is the cost of the new candidates where nothing verifies, within the 3 s budget.
+
+**Binary × bounded products: falsified, reverted (2026-12-10).**
+- **Hypothesis:** extending the linearization to rows whose products multiply a binary by a bounded integer or continuous column finds points the pass misses. Each such product gets an exact four-row tie: `L z <= y <= U z`, `x - U(1-z) <= y <= x - L(1-z)`. SCIP's `reformbinprods` covers the same case.
+- **Kill criterion, set in advance:** new points on at least 3 population instances, none lost.
+- **Result:** 26 of the 206 instances have such rows. The change found a point on none of them that the branch misses. The only apparent gain, eg_disc_s, was load, as above.
+- Where both arms found a point, the objective changed on 2 of 80 (chp_shorttermplan2a worse, ghg_3veh better). Wall time was unchanged (mean -0.02 s, sd 0.47).
+- **Decision:** reverted. The tie rows were checked exact over a grid of assignments before the measurement, so the negative result is about usefulness, not soundness. On these instances, rows that are linear given the binaries do not seem to be what blocks a first point.
+
 ### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
 
 What landed:
