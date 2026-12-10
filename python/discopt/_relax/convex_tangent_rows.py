@@ -267,37 +267,79 @@ def exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
 
 
 def _exact_quadratic_convex_rows(model: Model, rows: list[int]) -> list[int]:
-    from discopt._relax.problem_classifier import _extract_quadratic_terms, _NotQuadraticError
-
     n = sum(v.size for v in model._variables)
     proved = []
     work = 0
     for i in rows:
         c = model._constraints[i]
-        try:
-            terms, _, _ = _extract_quadratic_terms(c.body, model, n)
-        except _NotQuadraticError:
-            continue  # not quadratic: the classification decides
-        support = sorted({j for key in terms for j in key})
-        if not support or len(support) > _EXACT_QUADRATIC_MAX_SUPPORT:
-            continue
-        cost = len(support) ** 3
+        H = _exact_quadratic_hessian(c.body, model, n)
+        if H is None:
+            continue  # not quadratic, or too wide: the classification decides
+        cost = H.shape[0] ** 3
         if work + cost > _EXACT_QUADRATIC_WORK:
             continue
         work += cost
-        pos = {j: a for a, j in enumerate(support)}
-        H = np.zeros((len(support), len(support)), dtype=np.float64)
-        for (a, b), v in terms.items():
-            H[pos[a], pos[b]] += v
-        if not np.all(np.isfinite(H)):
-            continue
-        H = 0.5 * (H + H.T)
-        if c.sense == ">=":
-            H = -H
-        margin = 64.0 * len(support) * FLOAT_EPS * float(np.linalg.norm(H))
-        if float(np.linalg.eigvalsh(H)[0]) > margin:
+        if _positive_definite_with_margin(-H if c.sense == ">=" else H):
             proved.append(i)
     return proved
+
+
+def _exact_quadratic_hessian(expr, model: Model, n: int) -> Optional[np.ndarray]:
+    """The constant Hessian of ``expr`` on its support, or ``None``.
+
+    ``None`` when ``expr`` is not exactly quadratic (``_extract_quadratic_terms``
+    refuses it; its coefficients are exact ``fsum`` sums, #1397), has no quadratic
+    part, touches more than ``_EXACT_QUADRATIC_MAX_SUPPORT`` columns, or has a
+    non-finite coefficient."""
+    from discopt._relax.problem_classifier import _extract_quadratic_terms, _NotQuadraticError
+
+    try:
+        terms, _, _ = _extract_quadratic_terms(expr, model, n)
+    except _NotQuadraticError:
+        return None
+    support = sorted({j for key in terms for j in key})
+    if not support or len(support) > _EXACT_QUADRATIC_MAX_SUPPORT:
+        return None
+    pos = {j: a for a, j in enumerate(support)}
+    H = np.zeros((len(support), len(support)), dtype=np.float64)
+    for (a, b), v in terms.items():
+        H[pos[a], pos[b]] += v
+    if not np.all(np.isfinite(H)):
+        return None
+    return 0.5 * (H + H.T)
+
+
+def _positive_definite_with_margin(H: np.ndarray) -> bool:
+    """``eigvalsh(H)``'s smallest value clears ``64 m eps ||H||_F``: backward
+    stability (Weyl) puts the computed value within ``c m eps ||H||`` of the true
+    one, so clearing the margin proves ``H`` positive definite."""
+    margin = 64.0 * H.shape[0] * FLOAT_EPS * float(np.linalg.norm(H))
+    return bool(float(np.linalg.eigvalsh(H)[0]) > margin)
+
+
+def exact_quadratic_curvature(expr, model: Model) -> Optional[str]:
+    """``"convex"`` / ``"concave"`` when ``expr`` is exactly quadratic and its
+    constant Hessian is proved positive / negative definite, else ``None``.
+
+    The global-curvature fast path of the relaxation build's DCP check (#2487,
+    ``uniform_relax._Builder._dcp``). A quadratic with a constant definite Hessian
+    is convex (concave) on all of R^n, which is exactly what the DCP verdict
+    asserts, so the verdict needs no rule walk. ``None`` (not quadratic, too wide,
+    semidefinite, indefinite, or inside the round-off margin) proves nothing and
+    the caller runs the walk. Measured on ``pedigree_ex485``: the walk of its
+    485-column coancestry row takes 1.3 s standalone and 5.4 s inside a 30 s solve,
+    uninterruptibly; the extraction plus ``eigvalsh`` takes ~0.03 s."""
+    # No ``_with_depth_headroom``: that sizes the whole model on every call, and the
+    # extractor walks on an explicit stack (#1064), so one expression needs none.
+    n = sum(v.size for v in model._variables)
+    H = _exact_quadratic_hessian(expr, model, n)
+    if H is None:
+        return None
+    if _positive_definite_with_margin(H):
+        return "convex"
+    if _positive_definite_with_margin(-H):
+        return "concave"
+    return None
 
 
 def add_convex_tangent_rows(

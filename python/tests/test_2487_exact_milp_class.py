@@ -501,3 +501,51 @@ def test_the_exact_quadratic_proof():
     rows = ctr.nonlinear_inequality_rows(mm)
     assert rows == [0, 1, 2, 3, 4, 5]
     assert ctr.exact_quadratic_convex_rows(mm, rows) == [0, 1]
+
+
+def test_exact_quadratic_curvature():
+    """A definite constant Hessian proves the global verdict; a singular, an
+    indefinite and a non-quadratic expression prove nothing (``None``)."""
+    mm = dm.Model("curv")
+    x = mm.continuous("x", shape=(3,), lb=-2.0, ub=3.0)
+    mm.minimize(dm.sum(x))
+    f = ctr.exact_quadratic_curvature
+    assert f(x[0] ** 2 + x[0] * x[1] + x[1] ** 2 + 3.0 * x[2], mm) == "convex"
+    assert f(-(x[0] ** 2) - x[1] ** 2 + x[0] * x[1], mm) == "concave"
+    assert f(x[0] ** 2 - x[1] ** 2, mm) is None
+    assert f((x[0] + x[1]) ** 2, mm) is None
+    assert f(x[0] ** 4 + x[1] ** 2, mm) is None
+    assert f(x[0] + 2.0 * x[1], mm) is None
+
+
+def _dcp_walks(monkeypatch, flag: str):
+    """The expressions the relaxation build's DCP check walks, and the build."""
+    import discopt._relax.convexity as cvx
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    monkeypatch.setenv("DISCOPT_DCP_EXACT_QUADRATIC", flag)
+    from discopt._relax.convexity.rules import classify_expr as orig
+
+    walked = []
+
+    def spy(expr, *a, **k):
+        walked.append(expr)
+        return orig(expr, *a, **k)
+
+    monkeypatch.setattr(cvx, "classify_expr", spy)
+    mm = dm.Model("lift")
+    x = mm.continuous("x", shape=(3,), lb=-2.0, ub=3.0)
+    mm.subject_to(x[0] ** 2 + x[0] * x[1] + 2.0 * x[1] ** 2 + x[1] * x[2] + x[2] ** 2 <= 4.0)
+    mm.minimize(x[0] - x[1] + x[2])
+    return walked, build_uniform_relaxation(mm)
+
+
+def test_the_relaxation_dcp_check_proves_a_quadratic_without_the_walk(monkeypatch):
+    """#2487: the convex-lift certificate proves a definite quadratic by its
+    Hessian (``pedigree_ex485``'s row: 5.4 s walked, ~0.03 s proved); ``=0`` walks
+    it again, and both verdicts give the same relaxation."""
+    walked_on, on = _dcp_walks(monkeypatch, "1")
+    walked_off, off = _dcp_walks(monkeypatch, "0")
+    assert walked_on == [] and len(walked_off) == 1, (walked_on, walked_off)
+    assert len(on.composite_multivar_specs) == len(off.composite_multivar_specs) == 1
+    assert (on.n_aux, len(on.coverage)) == (off.n_aux, len(off.coverage))
