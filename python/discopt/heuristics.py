@@ -405,6 +405,99 @@ def subnlp(
     return run.finish(_point(out))
 
 
+def _block_box(model, lb: np.ndarray, ub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-block hull of a flat box (the Rust repr keeps one interval per block)."""
+    blo, bhi, off = [], [], 0
+    for v in model._variables:
+        k = int(np.size(v.lb))
+        blo.append(float(np.min(lb[off : off + k])))
+        bhi.append(float(np.max(ub[off : off + k])))
+        off += k
+    return np.asarray(blo), np.asarray(bhi)
+
+
+def nl_dive(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    max_leaves: int = 8,
+    k: int = 6,
+    dive_share: float = 0.25,
+    **options,
+) -> HeuristicResult:
+    """Nonlinear fix-and-propagate dive, then a sub-NLP on each leaf (#2491).
+
+    The dive (Rust ``presolve/nl_dive.rs``, ``PyModelRepr.nl_dive``) fixes the scalar
+    integer blocks one at a time, propagating every fixing through all rows with
+    worklist FBBT: it probes ``k`` free columns both ways, applies a value whose
+    alternative propagation refutes, branches fail-first on the least constraining
+    value, and backtracks chronologically. It returns up to ``max_leaves`` boxes in
+    which every scalar integer is fixed, within ``dive_share`` of the time limit. Each
+    leaf's continuous problem is solved from the leaf box's clipped midpoint (the
+    default NLP options, then a limited-memory Hessian), and the first point the
+    shared :func:`_finish` gate verifies on the declared model is returned. A leaf is
+    a candidate only; nothing here is a bound. ``start``, ``incumbent`` and ``seed``
+    are unused.
+    """
+    run = _Run(model, "nl_dive", start, time_limit, deterministic, options, need_start=False)
+    from discopt._repr_cache import readonly_model_repr
+
+    lb, ub = _box(model)
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    blo, bhi = _block_box(model, lb, ub)
+    left = run.remaining()
+    dive_ms = None if left is None else max(1, int(1000.0 * dive_share * left))
+    leaves, dstats = readonly_model_repr(model).nl_dive(
+        blo, bhi, None, k, 100_000, max_leaves, dive_ms
+    )
+    run.stats.update({f"dive_{key}": val for key, val in dict(dstats).items()})
+    run.stats["leaves"] = len(leaves)
+    found = None
+    for li, (llo, lhi) in enumerate(leaves):
+        llo = np.asarray(llo, dtype=np.float64)
+        lhi = np.asarray(lhi, dtype=np.float64)
+        sizes = [int(np.size(v.lb)) for v in model._variables]
+        flo = np.maximum(lb, np.repeat(llo, sizes))
+        fhi = np.minimum(ub, np.repeat(lhi, sizes))
+        if np.any(flo > fhi):
+            continue
+        with model.saved_bounds():
+            off = 0
+            for v, kk in zip(model._variables, sizes):
+                shape = np.shape(v.lb)
+                v.lb = flo[off : off + kk].reshape(shape)
+                v.ub = fhi[off : off + kk].reshape(shape)
+                off += kk
+            evaluator = _evaluator(model)
+            x0 = _clipped_midpoint(model)
+            for extra in ({}, {"hessian_approximation": "limited-memory"}):
+                left = run.remaining()
+                if left is not None and left <= 0.05:
+                    break
+                opts = {**extra}
+                if left is not None:
+                    opts["max_wall_time"] = float(left if extra else 0.5 * left)
+                out = run.backend(evaluator, x0, options=opts)
+                x = None if out is None or getattr(out, "x", None) is None else out.x
+                if x is None:
+                    continue
+                res = _finish(model, "nl_dive", np.asarray(x), run.t0, {}, None)
+                if res.status == "found":
+                    found = np.asarray(x, dtype=np.float64)
+                    run.stats["leaf"] = li
+                    break
+        if found is not None:
+            break
+        if run.remaining() is not None and run.remaining() <= 0.05:
+            break
+    return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
+
+
 def _diving(mode: str, model, start, time_limit, deterministic, options) -> HeuristicResult:
     run = _Run(model, f"{mode}_diving", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
@@ -1857,6 +1950,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "mpec": mpec,
     "consensus_multistart": consensus_multistart,
     "early_primal": early_primal,
+    "nl_dive": nl_dive,
 }
 
 

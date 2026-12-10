@@ -17130,6 +17130,8 @@ _HEUR_FIRST_START_FRAC = 0.25
 #: pooling_sppa9tp) the finder was undercover, which ran after the pump had taken
 #: what was left.
 _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
+    # #2491: default OFF (``DISCOPT_HEUR_NL_DIVE``), so it costs nothing until its panel.
+    ("nl_dive", 0.5),
     ("subnlp", 0.15),
     ("linear_rounding", 0.4),
     ("undercover", 0.25),

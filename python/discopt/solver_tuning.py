@@ -94,6 +94,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "gins",
     "alns",
     "linear_rounding",
+    "nl_dive",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -109,7 +110,7 @@ _HEUR_MODES = ("auto", "on", "off")
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
 #: change that.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "nl_dive"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2754,6 +2755,14 @@ class SolverTuning:
     linear rows nearest the reference point, its integers fixed in a sub-NLP.
     ``"auto"`` (ON since its §5 panel, ``docs/dev/flag-retirement-audit.md``), ``"on"``
     or ``"off"``."""
+
+    heur_nl_dive: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NL_DIVE"))
+    """Nonlinear fix-and-propagate dive then sub-NLP (#2491,
+    :func:`discopt.heuristics.nl_dive`): a constraint-programming dive over the
+    integers that propagates every fixing through all rows with worklist FBBT (Rust
+    ``presolve/nl_dive.rs``), then solves the continuous problem on each leaf box.
+    ``"auto"`` (OFF pending its section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS`
+    and ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

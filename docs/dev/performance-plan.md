@@ -19846,3 +19846,67 @@ Consequences for #2491:
 - A heuristic may run its guiding LPs and its OBBT on HiGHS. It publishes no bound, and every
   point it finds is verified, so the engine choice cannot affect a certificate.
 - The OBBT that matters must take seconds, not 300 s. SCIP's takes 6.6 s.
+
+### 139.5 The dive on the other 21, and the #2090 rewrite that hid p_ball (2026-12-10)
+
+**The dive plus a sub-NLP on #2491's 21 non-gastrans instances** (standalone probe, 60 s
+each; the Rust `nl_dive` returns 8 leaves, and each leaf is solved by POUNCE from the leaf
+box's midpoint, then by L-BFGS, with every point checked by `verify_point`). Verified points
+on 13:
+
+| instance | dive | wall to the point |
+|---|---|---|
+| p_ball_10b_7p_3d_h, p_ball_30b_5p_2d_h, p_ball_30b_5p_3d_h, p_ball_30b_7p_2d_h, p_ball_40b_5p_3d_h | 0.13-0.30 s | 0.3-0.5 s |
+| carton9 | 0.11 s | 0.4 s |
+| deb9 | 0.01 s | 7.9 s |
+| watercontamination0202, watercontamination0303 | 0.8-1.3 s | 25-28 s |
+| parabol5_2_2, parabol5_2_3 (no integers: one leaf, the FBBT box) | 0.3-0.5 s | 25-30 s |
+| elec200 (no integers; L-BFGS only) | 0.01 s | 43 s |
+| primary | 50 s (2,119 backtracks) | 50 s |
+
+No point on: crudeoil_lee2_08 and crudeoil_lee4_08 (no leaf in 50 s, min free 9-11), tls7 (no
+leaf, min free 56), beuster, nuclear49, routingdelay_bigm, waters, watersbp (8 leaves, every
+sub-NLP fails). The 30 s default solve found a point on 1 of the 32 (tls7). The first run
+probed and branched a general-integer column only at its two end values, which loses the
+interior. That declared carton9's tree exhausted, and SCIP finds a point there. Splitting such
+a column into `[lo, m]` and `[m + 1, hi]` fixed it (Rust test
+`test_2491_nl_dive_reaches_interior_integer_value`), and carton9 and primary were then found.
+
+SCIP 10's first-point finders on the same 21 (`limits/solutions=1`):
+- at the root: feasibility pump (crudeoil x2, under 1 s), clique (carton9 6.3 s; nuclear49
+  60 s), mpec (deb9 7.1 s), the initial point (elec200), trysol, i.e. a constraint handler's
+  local NLP (parabol x2 0.35 s, watercontamination x2 1.0-1.4 s), shift-and-propagate
+  (primary 0.2 s), RENS (p_ball_30b_5p_3d_h 4.0 s, p_ball_40b_5p_3d_h 18.5 s);
+- in the tree: ALNS (beuster 1.8 s, p_ball_30b_5p_2d_h 12.2 s, p_ball_30b_7p_2d_h 26.9 s),
+  relaxation solutions (p_ball_10b_7p_3d_h 26.9 s, waters 4.9 s, watersbp 10.1 s),
+  pscostdiving (routingdelay_bigm 13.3 s), adaptivediving (tls7 28.9 s).
+
+**In the solve, the same dive found nothing on p_ball: the #2090 rewrite.** Run inside the
+heuristics-first phase of `Model.solve`, the dive on p_ball_10b_7p_3d_h forced 0 values
+instead of 107 and no leaf's sub-NLP succeeded. The phase sees the model after
+`canonicalize_model` (#2090/#2462), which had replaced every row in place. A row
+`(sum_k (c_k - x_k / s)**2 - 1) * s + a*y - a`, with `s = 0.0001 + 0.9999 y` and `a` the float
+that cancels the constant `0.0001 (sum c_k**2 - 1)`, has an exact constant remainder of
+-5.2e-18. That is a catastrophic cancellation in relative terms, so the body was rewritten as
+its fully expanded 14-monomial sum, and FBBT on that form loses the squares. Instrumenting
+`_needs_rewrite`:
+- in-repo corpus: 0 of 509 bodies rewritten;
+- #2491's 32: only the five `p_ball_*_h`, 70 to 203 bodies each, and in every one the
+  constant monomial alone triggered the rewrite.
+
+The constant's any-order binary64 error is at most `(n - 1) * 2**-53 * sum|q|`, about 1e-17
+here. That is an absolute shift of the row, not a coefficient on a variable.
+
+`DISCOPT_EXACT_CONSTANT_ABS` (default OFF) keeps such a body as written when that bound is at
+most 1e-12 and at most 2**-40 of the row's largest non-constant coefficient. 30 s solves of
+the five (one run each):
+
+| arm | points | objectives |
+|---|---|---|
+| as written | 0 of 5 | -- |
+| `DISCOPT_EXACT_CONSTANT_ABS=1` | 3 of 5 | 146.40, 3.32, 91.26 |
+| both flags | 5 of 5 | 122.63, 39.86, 46.95, 135.12, 91.07 |
+
+Every objective is above its MINLPLib reference (109.80 opt, 0.29, 8.22, 13.93, 9.78 best).
+Several solves overran the 30 s limit (31-41 s wall), which happens without the flags too. The
+two flags go to one bundled section 5 panel.
