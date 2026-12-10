@@ -19985,10 +19985,14 @@ Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -
     each: the fast path answered 3586 times on 38 models and agreed with the walk
     every time (no UNKNOWN the walk would have kept, no conflict), so on this
     population it changes no verdict and no relaxation. Bound-neutral panel on those
-    38 models, flag ON vs OFF, `deterministic=True`, `max_nodes=200`: see the PR.
-    Its two differences so far are noise: `chp_shorttermplan1a` differs between two
-    OFF runs as well (bound 196.354 / 196.630, ON 196.295), and on `pedigree_ex485`
-    the fast path fired 0 times in both arms (the bound there is HiGHS's own spread).
+    38 models, flag ON vs OFF, `deterministic=True`, `max_nodes=200`
+    (`transswitch0030r`/`0039r` re-run at `max_nodes=20`, as both hit the 600 s limit
+    at 200 nodes): 33/38 pairs identical in status, objective, bound and node count.
+    The other 5 are noise, each moving as much between two OFF runs: `chp_shorttermplan1a`
+    (OFF bound 196.354 / 196.630, ON 196.295), `tspn10` (OFF 214.65 / 215.01 / 216.06,
+    ON 215.01), `tspn12` (OFF 238.48 / 238.21 / 238.37, ON 237.70 / 238.31),
+    `waterno2_04` (objective at 1e-5; OFF repeats equal ON), and `pedigree_ex485`,
+    where the fast path fired 0 times in both arms (HiGHS's own spread).
     On its own, this did not move ex485's 30 s bound (6 seeds: 4 equal, 1 better,
     1 worse): the heuristics-first phase still took 11.8 s of its 9 s cap until the
     symmetry fix.
