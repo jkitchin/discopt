@@ -17165,6 +17165,20 @@ def _heur_first_schedule() -> tuple[tuple[str, float], ...]:
 #: The LP pump's share of the phase after the shared start, when scheduled.
 _HEUR_FIRST_LP_PUMP_SHARE = 0.5
 
+#: Undercover at the linear-rows LP optimum (``DISCOPT_UNDERCOVER_LP_REF``, #2492):
+#: its share of the phase, run first. The whole phase: measured on the 33 #2492
+#: instances at ``time_limit=30`` (one run per arm, interleaved), points 9 with the
+#: flag off, 11 at share 0.5 and 14 at 1.0, none of the 9 lost in either; LP-only
+#: undercover needs 4.3-7.3 s on the large pooling models (cover, LP, two FBBTs,
+#: sub-MIP), and fails in well under that where it finds nothing.
+_HEUR_FIRST_UC_LP_SHARE = 1.0
+
+
+def _uc_lp_ref_enabled() -> bool:
+    from discopt._relax.undercover import undercover_lp_ref_enabled
+
+    return undercover_lp_ref_enabled()
+
 
 def _heur_first_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
@@ -17306,10 +17320,12 @@ def _heur_first_run(
     extra = {} if backend is None else {"backend": backend}
 
     def _try(
-        name: str, start: Optional[np.ndarray], cap: float
+        name: str, start: Optional[np.ndarray], cap: float, **opts: Any
     ) -> Optional[tuple[np.ndarray, float, str]]:
         try:
-            r = getattr(_H, name)(model, start=start, time_limit=cap, deterministic=True, **extra)
+            r = getattr(_H, name)(
+                model, start=start, time_limit=cap, deterministic=True, **extra, **opts
+            )
         except Exception as exc:  # noqa: BLE001 - logged at WARNING, next heuristic runs
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
@@ -17329,20 +17345,33 @@ def _heur_first_run(
     schedule = _heur_first_schedule()
     # #2492: the LP pump needs no NLP start (it projects onto the McCormick LP), so
     # when it is scheduled first it runs before the shared start, on its share of the
-    # whole phase; the start then gets its usual share of what is left.
+    # whole phase; the start then gets its usual share of what is left. Undercover
+    # at the linear-rows LP optimum (``DISCOPT_UNDERCOVER_LP_REF``) needs no start
+    # either and runs ahead of the pump; the later undercover slot then skips the LP
+    # reference it already tried.
     start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
+    uc_lp_tried = False
+    pre: list[tuple[str, float]] = []
+    if tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
+        pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
-        name, share = schedule[0]
+        pre.append(schedule[0])
         schedule = schedule[1:]
-        if tuning.heuristic_runs(name):
-            # Routed (#1187): the phase is not armed under ``deterministic``, so
-            # ``_role2_budget`` passes the share through unchanged here.
-            cap = _role2_budget(min(share * budget, max(0.0, deadline - time.perf_counter())))
+    for name, share in pre:
+        if not tuning.heuristic_runs(name):
+            continue
+        # Routed (#1187): the phase is not armed under ``deterministic``, so
+        # ``_role2_budget`` passes the share through unchanged here.
+        cap = _role2_budget(min(share * budget, max(0.0, deadline - time.perf_counter())))
+        if name == "undercover":
+            uc_lp_tried = True
+            got = _try(name, None, cap, lp_reference="only")
+        else:
             got = _try(name, None, cap)
-            if got is not None:
-                return got
-            now = time.perf_counter()
-            start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
+        if got is not None:
+            return got
+        now = time.perf_counter()
+        start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
 
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
     # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
@@ -17374,7 +17403,8 @@ def _heur_first_run(
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
             continue
-        got = _try(name, start, min(left, share * after_start))
+        opts = {"lp_reference": "off"} if name == "undercover" and uc_lp_tried else {}
+        got = _try(name, start, min(left, share * after_start), **opts)
         if got is not None:
             return got
     logger.info(

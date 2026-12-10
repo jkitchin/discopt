@@ -937,17 +937,27 @@ def undercover(
     term), ``n_columns``, ``fixing`` (which alternative worked), ``sub_mips`` (per
     alternative: status, free columns, rows), and the sub-MIP / post-NLP
     objectives. Options: ``post_nlp``, ``max_nodes`` (the sub-MIP's node cap),
-    ``backend`` (the NLP backend).
+    ``backend`` (the NLP backend), ``lp_reference`` (#2492): ``"first"`` tries the
+    optimum of the LP over the linear rows before ``start``, ``"only"`` tries it
+    alone (no start is computed, so no NLP relaxation is solved), ``"off"`` never;
+    the default follows ``DISCOPT_UNDERCOVER_LP_REF`` (``"first"`` when it is on).
     """
-    run = _Run(model, "undercover", start, time_limit, deterministic, options)
-    from discopt._relax.undercover import run_undercover
+    from discopt._relax.undercover import run_undercover, undercover_lp_ref_enabled
 
+    lp_mode = options.pop("lp_reference", None)
+    if lp_mode is None:
+        lp_mode = "first" if undercover_lp_ref_enabled() else "off"
+    if lp_mode not in ("first", "only", "off"):
+        raise ValueError(f"undercover: lp_reference must be first, only or off, got {lp_mode!r}")
+    run = _Run(
+        model, "undercover", start, time_limit, deterministic, options, need_start=lp_mode != "only"
+    )
     post_nlp = bool(run.options.pop("post_nlp", True))
     max_nodes = int(run.options.pop("max_nodes", 1_000_000))
     if run.options:
         run.close()
         raise TypeError(f"undercover: unknown options {sorted(run.options)}")
-    refs = [(str(run.stats.get("start", "start")), run.x0())]
+    refs = [] if lp_mode == "only" else [(str(run.stats.get("start", "start")), run.x0())]
     if incumbent is not None:
         refs.append(("incumbent", _to_flat(model, incumbent, "incumbent")))
     out = run_undercover(
@@ -958,6 +968,7 @@ def undercover(
         time_budget=run.remaining(),
         post_nlp=post_nlp,
         max_nodes=max_nodes,
+        lp_reference=lp_mode != "off",
     )
     run.stats.update(out.stats)
     if "declined" in out.stats:

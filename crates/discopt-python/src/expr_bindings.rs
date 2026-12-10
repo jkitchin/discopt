@@ -860,6 +860,55 @@ impl PyModelRepr {
         Ok((lb_arr.into_any().unbind(), ub_arr.into_any().unbind()))
     }
 
+    /// FBBT from the caller's box ``[lb, ub]`` (one entry per variable block),
+    /// leaving the repr's own bounds untouched (#2492). The same propagation as
+    /// :meth:`fbbt` on a repr whose bounds were tightened to that box
+    /// (`fbbt_until` seeds `fbbt_from_until` with the declared bounds), so a caller
+    /// that fixes and unfixes columns can share one repr instead of rebuilding it.
+    /// Returns ``(lb, ub)`` numpy arrays.
+    #[pyo3(signature = (lb, ub, max_iter=20, tol=1e-9, time_limit_ms=None))]
+    fn fbbt_from(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        max_iter: usize,
+        tol: f64,
+        time_limit_ms: Option<u64>,
+    ) -> PyResult<(PyObject, PyObject)> {
+        use discopt_core::presolve::fbbt::fbbt_from_until;
+        use discopt_core::presolve::fbbt::Interval;
+        let lb = lb.as_slice()?;
+        let ub = ub.as_slice()?;
+        let n = self.inner.variables.len();
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "fbbt_from: box has {} / {} entries, the repr has {} variable blocks",
+                lb.len(),
+                ub.len(),
+                n
+            )));
+        }
+        let deadline = match time_limit_ms {
+            Some(ms) if ms > 0 => {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+            }
+            _ => None,
+        };
+        let seed: Vec<Interval> = lb
+            .iter()
+            .zip(ub)
+            .map(|(&a, &b)| Interval::new(a, b))
+            .collect();
+        let bounds = fbbt_from_until(&self.inner, seed, max_iter, tol, deadline);
+        let lbs: Vec<f64> = bounds.iter().map(|b| b.lo).collect();
+        let ubs: Vec<f64> = bounds.iter().map(|b| b.hi).collect();
+        Ok((
+            numpy::PyArray1::from_vec(py, lbs).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, ubs).into_any().unbind(),
+        ))
+    }
+
     /// Curtis-Reid equilibration diagnostics for the linear part of the
     /// model, without running the presolve orchestrator.
     ///

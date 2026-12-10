@@ -37,6 +37,7 @@ on the original model anyway.
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -436,6 +437,154 @@ class _BoxPropagator:
             raise RuntimeError("undercover: model_to_repr declined on a rebuild")
 
 
+class _SeedBoxPropagator:
+    """:class:`_BoxPropagator`'s interface without a private repr (#2492), for undercover.
+
+    The committed box is ``(lb, ub)``; :meth:`trial` runs FBBT with one more
+    column fixed and commits the result when it is not empty. Propagation is
+    ``PyModelRepr.fbbt_from`` on the model's shared read-only repr
+    (:func:`discopt._repr_cache.readonly_model_repr`), seeded with the box, so a
+    refuted trial is undone by restoring two arrays. Until #2492 each propagator
+    built its own repr, wrote the box into it and rebuilt it on every undo: about
+    1 s per build on the large pooling models, paid again per refuted fixing.
+    ``fbbt_from`` is the same Rust propagation as ``fbbt`` on a repr tightened to
+    the box, and the seed follows ``tighten_var_bounds``' rule, so undercover's
+    fixings are bit-identical to :class:`_BoxPropagator`'s on the in-repo corpus.
+
+    NLP diving and consensus multistart keep :class:`_BoxPropagator`: they write
+    each box into the model's own bounds (``_write_box``), and that class's undo
+    rebuilds its repr from those, so its seed after a backtrack is the last box
+    written rather than the box backtracked to. Moving them here changes their
+    results (ex1226's dive finds a point it misses today) and needs its own
+    measurement; it is not part of this change.
+
+    ``usable`` is ``False`` when the model has no Rust repr or the repr's columns
+    are not the flat columns (array blocks): the caller then fixes without
+    propagation, which is sound, only weaker (every point is verified anyway).
+    """
+
+    def __init__(self, model: Model, lb: np.ndarray, ub: np.ndarray, is_int: np.ndarray):
+        from discopt._relax.problem_classifier import MODEL_TO_REPR_DECLINES
+        from discopt._repr_cache import readonly_model_repr
+
+        self.model = model
+        self.is_int = is_int
+        self.lb = np.asarray(lb, dtype=np.float64).copy()
+        self.ub = np.asarray(ub, dtype=np.float64).copy()
+        self.calls = 0
+        self.timed_out = False
+        self.usable = all(int(v.size) == 1 for v in model._variables) and len(
+            model._variables
+        ) == len(self.lb)
+        self.rep: Any = None
+        if self.usable:
+            try:
+                rep = readonly_model_repr(model)
+            except MODEL_TO_REPR_DECLINES:
+                rep = None
+            if rep is not None and int(rep.n_var_blocks) == len(self.lb):
+                self.rep = rep
+        if self.rep is None:
+            self.usable = False
+            return
+        # The seed FBBT starts from: what a private repr tightened with
+        # ``tighten_var_bounds`` would hold. That call intersects with the repr's
+        # declared bounds and ignores a move of at most 1e-12, so the seed is kept
+        # by the same rule; with it every propagation is bit-identical to the
+        # private-repr propagator this replaced (#2492, in-repo corpus).
+        n = len(self.lb)
+        self._decl_lo = np.array([float(np.min(self.rep.var_lb(j))) for j in range(n)])
+        self._decl_hi = np.array([float(np.max(self.rep.var_ub(j))) for j in range(n)])
+        self._seed_lo = self._decl_lo.copy()
+        self._seed_hi = self._decl_hi.copy()
+        self._tighten_seed(np.arange(n), self.lb, self.ub)
+
+    def _tighten_seed(self, idx: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> None:
+        """``tighten_var_bounds`` on the seed: columns ``idx`` to ``[lo, hi]`` (aligned
+        with ``idx``)."""
+        cur_lo, cur_hi = self._seed_lo[idx], self._seed_hi[idx]
+        self._seed_lo[idx] = np.where(lo > cur_lo + 1e-12, lo, cur_lo)
+        self._seed_hi[idx] = np.where(hi < cur_hi - 1e-12, hi, cur_hi)
+
+    def _run(self, deadline: Optional[float]) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """FBBT from the committed box; ``None`` when it proves the box empty."""
+        from discopt.solvers._root_presolve import fbbt_budget_ms
+
+        ms = fbbt_budget_ms(deadline)
+        self.calls += 1
+        fl, fu = self.rep.fbbt_from(self._seed_lo, self._seed_hi, 20, 1e-9, ms)
+        tl = np.asarray(fl, dtype=np.float64).ravel()
+        tu = np.asarray(fu, dtype=np.float64).ravel()
+        if tl.shape != self.lb.shape:
+            raise RuntimeError("undercover: FBBT returned a box of the wrong length")
+        tl = np.maximum(tl, self.lb)
+        tu = np.minimum(tu, self.ub)
+        tl[self.is_int] = np.ceil(tl[self.is_int] - 1e-9)
+        tu[self.is_int] = np.floor(tu[self.is_int] + 1e-9)
+        if np.any(tl > tu + 1e-9) or np.any(np.isnan(tl)) or np.any(np.isnan(tu)):
+            return None
+        return np.minimum(tl, tu), tu
+
+    def start(self, deadline: Optional[float]) -> bool:
+        """Propagate the initial box; ``False`` when FBBT refutes it."""
+        if not self.usable:
+            return True
+        out = self._run(deadline)
+        if out is None:
+            return False
+        self._commit(*out)
+        return True
+
+    def _commit(self, lb: np.ndarray, ub: np.ndarray) -> None:
+        """Make ``[lb, ub]`` the committed box (the seed takes the columns that moved)."""
+        moved = np.flatnonzero((lb != self.lb) | (ub != self.ub))
+        self.lb, self.ub = lb, ub
+        self._tighten_seed(moved, lb[moved], ub[moved])
+
+    def fix(self, j: int, lo: float, hi: float) -> None:
+        """Narrow column ``j`` to ``[lo, hi]`` without propagating (a batched fixing
+        propagates once for the block)."""
+        self.lb[j], self.ub[j] = lo, hi
+        if self.usable:
+            self._tighten_seed(np.array([j]), np.array([lo]), np.array([hi]))
+
+    def trial(self, j: int, val: float, deadline: Optional[float]) -> bool:
+        """Fix column ``j`` at ``val``; commit and return ``True`` unless refuted."""
+        return self.trial_bounds(j, val, val, deadline)
+
+    def trial_bounds(self, j: int, lo: float, hi: float, deadline: Optional[float]) -> bool:
+        """Intersect column ``j``'s box with ``[lo, hi]`` and propagate; commit and
+        return ``True`` unless refuted (the committed box is then unchanged). NLP
+        diving (#2441 item 4) tightens one bound per step through this; a fixing is
+        ``lo == hi``."""
+        new_lo = max(float(self.lb[j]), float(lo))
+        new_hi = min(float(self.ub[j]), float(hi))
+        if not self.usable:
+            if new_lo > new_hi + 1e-9:
+                return False
+            self.lb[j], self.ub[j] = new_lo, new_hi
+            return True
+        lo_box, hi_box = self.lb.copy(), self.ub.copy()
+        self.fix(j, new_lo, new_hi)
+        out = self._run(deadline) if new_lo <= new_hi + 1e-9 else None
+        if out is None:
+            self.reset(lo_box, hi_box)
+            return False
+        self._commit(*out)
+        return True
+
+    def reset(self, lb: np.ndarray, ub: np.ndarray) -> None:
+        """Make ``[lb, ub]`` the committed box without propagating it (a box this
+        propagator committed before: a refuted trial's, or a dive's backtrack
+        target)."""
+        self.lb = np.asarray(lb, dtype=np.float64).copy()
+        self.ub = np.asarray(ub, dtype=np.float64).copy()
+        if self.usable:
+            self._seed_lo = self._decl_lo.copy()
+            self._seed_hi = self._decl_hi.copy()
+            self._tighten_seed(np.arange(len(self.lb)), self.lb, self.ub)
+
+
 def fix_and_propagate(
     model: Model,
     ref: np.ndarray,
@@ -452,7 +601,7 @@ def fix_and_propagate(
     propagation in between, so a later column is fixed inside the box the earlier
     fixings imply instead of at a reference value they have already ruled out.
     Here the propagation is discopt's Rust interval FBBT over the current box
-    (:class:`_BoxPropagator`). A fixing it refutes is replaced by the next value of
+    (:class:`_SeedBoxPropagator`). A fixing it refutes is replaced by the next value of
     :func:`_value_choices`; when every value is refuted the alternative fails, with
     no deeper backtracking (SCIP's ``maxbacktracks`` allows 6 single-step
     backtracks; one level is what this does). Integers are fixed first, then
@@ -463,7 +612,7 @@ def fix_and_propagate(
     of ``[lb, ub]`` that keeps every feasible point of the fixing, so a sub-MIP over
     it loses nothing; no point is trusted anyway.
     """
-    prop = _BoxPropagator(model, lb, ub, is_int)
+    prop = _SeedBoxPropagator(model, lb, ub, is_int)
     if not prop.start(deadline):
         return "refuted by propagation"
     order = sorted(cover, key=lambda j: (not bool(is_int[j]), j))
@@ -482,6 +631,186 @@ def fix_and_propagate(
             return "refuted by propagation"
     clb, cub = prop.lb, prop.ub
     x = np.clip(np.asarray(ref, dtype=np.float64), clb, cub)
+    x[is_int] = np.clip(np.round(x[is_int]), clb[is_int], cub[is_int])
+    return Fixing(x, clb, cub, changed, prop.calls, prop.usable)
+
+
+def undercover_lp_ref_enabled() -> bool:
+    """``DISCOPT_UNDERCOVER_LP_REF`` (#2492), read at call time. Default OFF.
+
+    ON: :func:`run_undercover` tries one more fixing alternative ahead of the
+    caller's: the optimum of the LP over the model's *linear* rows
+    (:func:`linear_reference`), fixed by :func:`fix_and_propagate_batched`. The
+    caller's references follow unchanged, with the sequential fixing.
+
+    Why. SCIP's undercover fixes the cover at the LP solution first
+    (``fixingalts="li"``); discopt's references are the NLP relaxation point or,
+    when that solve fails, the box midpoint (SCIP's ``n``). On the #2492 instances
+    the NLP relaxation times out and the midpoint fixing is refuted; SCIP itself
+    fails there with ``n`` and succeeds with ``l``. Sequential fix-and-propagate
+    runs one whole-model FBBT per cover column, which alone exceeded the budget on
+    the large pooling models; the batched fixing runs one FBBT per block.
+    Bound-changing only through the incumbent (every point is verified), so it is
+    default OFF until its section 5 panel; see ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_UNDERCOVER_LP_REF", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def linear_reference(model: Model, deadline: Optional[float] = None) -> Optional[np.ndarray]:
+    """An optimum of the LP over ``model``'s linear rows, its declared box, and the
+    objective's linear part (minimisation sense), as a flat point; ``None`` when the
+    model has no linear row, the rows cannot be read, or the LP has no optimum.
+
+    The nonlinear rows are left out, not relaxed: the point is only a fixing
+    reference, and the fixing's propagation and sub-MIP see every row. When the
+    objective's linear part makes the LP unbounded, a zero objective gives a
+    feasible vertex instead (as the pumps do).
+
+    It is a pure LP, so it goes where ``DISCOPT_LP_ENGINE`` sends pure LPs
+    (:func:`discopt.solver._engine_default`: HiGHS under ``auto`` when ``highspy``
+    imports, retried on the Rust simplex when the HiGHS route returns ``error``).
+    The engine matters beyond speed because the LP optimum is rarely unique and the
+    vertex is the fixing: measured on the six #2492 instances (3 reps each), the
+    HiGHS vertex leads to a verified point on all six, the Rust simplex's on five
+    (arki0009's sub-MIP is infeasible at its vertex).
+    """
+    from discopt._early_primal import linear_rows
+    from discopt.solver import _engine_default, _lp_engine_falls_back
+    from discopt.solvers.lp_backend import get_lp_solver
+    from discopt.solvers.lp_milp_highs import solve_lp as solve_lp_std_form
+
+    rows = linear_rows(model, deadline)
+    if rows is None or rows.truncated or rows.A.shape[0] == 0:
+        return None
+    lo, up, A = rows.lo, rows.up, rows.A
+    fin_lo, fin_up = np.isfinite(lo), np.isfinite(up)
+    eq = fin_lo & fin_up & (lo == up)
+    A_ub = sp.vstack([A[fin_up & ~eq], -A[fin_lo & ~eq]]).tocsr()
+    b_ub = np.concatenate([up[fin_up & ~eq], -lo[fin_lo & ~eq]])
+    big = 1e20  # the LP layer's infinity sentinel (CLAUDE.md, Key Constraints)
+    bounds = [
+        (float(a) if np.isfinite(a) else -big, float(b) if np.isfinite(b) else big)
+        for a, b in zip(rows.lb, rows.ub)
+    ]
+    use_highs = _engine_default() == "highs"
+    rust = get_lp_solver()
+    for c in (rows.c, np.zeros(rows.n)):
+        left = None if deadline is None else deadline - time.perf_counter()
+        if left is not None and left <= 0.0:
+            return None
+        lp = dict(
+            A_ub=A_ub if A_ub.shape[0] else None,
+            b_ub=b_ub if A_ub.shape[0] else None,
+            A_eq=A[eq] if eq.any() else None,
+            b_eq=lo[eq] if eq.any() else None,
+            bounds=bounds,
+            time_limit=left,
+        )
+        cc = np.asarray(c, dtype=np.float64)
+        if use_highs:
+            res = solve_lp_std_form(cc, engine="highs", **lp)
+            if "error" in str(getattr(res, "status", "")).lower() and _lp_engine_falls_back():
+                res = rust(cc, **lp)
+        else:
+            res = rust(cc, **lp)
+        x = getattr(res, "x", None)
+        if x is not None and "optimal" in str(getattr(res, "status", "")).lower():
+            out = np.asarray(x, dtype=np.float64)[: rows.n]
+            if np.all(np.isfinite(out)):
+                return out
+        if not np.any(c):
+            break
+    return None
+
+
+#: Relative half-width of a continuous column's fixing in the batched fixing. An
+#: exact fixing of a continuous column is refuted by FBBT round-off against the
+#: propagator's 1e-9 emptiness test at points that are feasible (#2492: SCIP's
+#: verified point on transswitch0039r and nuclear14a). The sub-MIP still fixes the
+#: column at one value, inside this box.
+_FIX_REL_WIDTH = 1e-7
+
+
+def fix_and_propagate_batched(
+    model: Model,
+    ref: np.ndarray,
+    cover: frozenset[int],
+    *,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    is_int: np.ndarray,
+    deadline: Optional[float] = None,
+) -> Fixing | str:
+    """:func:`fix_and_propagate`'s contract, with the cover fixed in blocks (#2492).
+
+    Every cover column of a block is fixed at its reference value clipped into the
+    committed box (integers rounded; a continuous column to a box of relative
+    half-width :data:`_FIX_REL_WIDTH`), then one FBBT runs. A refuted block is
+    undone and bisected; a refuted single column tries the remaining values of
+    :func:`_value_choices` as the sequential fixing does. The first block is the
+    whole cover (integers first, then continuous, each in column order), so a
+    reference that propagation accepts costs one FBBT instead of one per column:
+    on the large pooling models of #2492 the sequential fixing ran out of time
+    after thousands of FBBT calls, and this needs two.
+    """
+    prop = _SeedBoxPropagator(model, lb, ub, is_int)
+    if not prop.start(deadline):
+        return "refuted by propagation"
+    ref = np.asarray(ref, dtype=np.float64)
+    changed = 0
+
+    def fixing_box(j: int, v: float) -> tuple[float, float]:
+        v = float(min(max(v, prop.lb[j]), prop.ub[j]))
+        if is_int[j]:
+            v = float(np.round(v))
+            return v, v
+        w = _FIX_REL_WIDTH * max(1.0, abs(v))
+        return max(float(prop.lb[j]), v - w), min(float(prop.ub[j]), v + w)
+
+    def fix_block(cols: list[int]) -> Optional[str]:
+        nonlocal changed
+        if deadline is not None and time.perf_counter() > deadline:
+            return "time limit"
+        cols = [j for j in cols if prop.lb[j] < prop.ub[j]]
+        if not cols:
+            return None
+        if not prop.usable:
+            for j in cols:
+                prop.fix(j, *fixing_box(j, float(ref[j])))
+            return None
+        lo0, hi0 = prop.lb.copy(), prop.ub.copy()
+        for j in cols:
+            prop.fix(j, *fixing_box(j, float(ref[j])))
+        out = prop._run(deadline)
+        if out is not None:
+            prop._commit(*out)
+            return None
+        prop.reset(lo0, hi0)
+        if len(cols) > 1:
+            h = len(cols) // 2
+            return fix_block(cols[:h]) or fix_block(cols[h:])
+        j = cols[0]
+        for val in _value_choices(float(ref[j]), prop.lb[j], prop.ub[j], bool(is_int[j]))[1:]:
+            if deadline is not None and time.perf_counter() > deadline:
+                return "time limit"
+            lo, hi = fixing_box(j, val)
+            if prop.trial_bounds(j, lo, hi, deadline):
+                changed += 1
+                return None
+        return "refuted by propagation"
+
+    order = sorted(cover, key=lambda j: (not bool(is_int[j]), j))
+    why = fix_block(order)
+    if why is not None:
+        return why
+    clb, cub = prop.lb, prop.ub
+    x = np.clip(ref, clb, cub)
     x[is_int] = np.clip(np.round(x[is_int]), clb[is_int], cub[is_int])
     return Fixing(x, clb, cub, changed, prop.calls, prop.usable)
 
@@ -622,6 +951,7 @@ def run_undercover(
     post_nlp: bool = True,
     nlp_options: Optional[dict] = None,
     max_nodes: int = 1_000_000,
+    lp_reference: Optional[bool] = None,
 ) -> UndercoverResult:
     """Cover, then for each reference point in turn (SCIP's fixing alternatives:
     the relaxation solution, then the incumbent): fix the cover there and solve
@@ -632,6 +962,10 @@ def run_undercover(
     Each fixing is made by :func:`fix_and_propagate`. When the cover is every
     free column the propagated fixing is itself the candidate (SCIP checks it the
     same way).
+
+    ``lp_reference`` puts the linear-rows LP optimum (:func:`linear_reference`,
+    fixed by :func:`fix_and_propagate_batched`) ahead of ``references``; ``None``
+    reads ``DISCOPT_UNDERCOVER_LP_REF`` (:func:`undercover_lp_ref_enabled`).
 
     Declines (``x=None``, ``stats["declined"]``) when the model has a row the
     cover analysis refuses (non-algebraic, an unknown node) or when nothing is
@@ -662,7 +996,9 @@ def run_undercover(
     # fixed there costs nothing. A node box would give a cheaper cover for that
     # node only, and the in-solve call runs once, at the root's relaxation point.
     cost = np.where(lb == ub, 0.0, 1.0)
+    t_cov = time.perf_counter()
     cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
+    stats["cover_s"] = time.perf_counter() - t_cov
     if cov is None:
         stats["declined"] = "the covering MIP found no cover"
         return UndercoverResult([], stats)
@@ -674,18 +1010,32 @@ def run_undercover(
     )
     best: Optional[np.ndarray] = None
     tried: list[dict] = []
-    for tag, ref in references:
+    # #2492: the linear-rows LP optimum first, fixed in blocks, when the flag is on
+    # (:func:`undercover_lp_ref_enabled`); the caller's references follow unchanged.
+    alternatives: list[tuple[str, Any, bool]] = [(t, r, False) for t, r in references]
+    if lp_reference is None:
+        lp_reference = undercover_lp_ref_enabled()
+    if lp_reference:
+        t_lp = time.perf_counter()
+        lp_ref = linear_reference(model, deadline)
+        stats["linear_lp_s"] = time.perf_counter() - t_lp
+        if lp_ref is not None and lp_ref.shape[0] == n:
+            alternatives.insert(0, ("linear_lp", np.clip(lp_ref, lb, ub), True))
+        else:
+            tried.append({"fixing": "linear_lp", "status": "no LP optimum over the linear rows"})
+    for tag, ref, batched in alternatives:
         rem = left()
         if rem is not None and rem <= 0.0:
             break
         ref = np.asarray(ref, dtype=np.float64)
         if ref.shape[0] != n or not np.all(np.isfinite(ref)):
             continue
-        fx = fix_and_propagate(
-            model, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline
-        )
+        fixer = fix_and_propagate_batched if batched else fix_and_propagate
+        t_fix = time.perf_counter()
+        fx = fixer(model, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline)
+        fix_s = time.perf_counter() - t_fix
         if isinstance(fx, str):
-            tried.append({"fixing": tag, "status": fx})
+            tried.append({"fixing": tag, "status": fx, "fix_s": fix_s})
             continue
         out = solve_sub_mip(
             evaluator,
@@ -707,6 +1057,8 @@ def run_undercover(
                 "values_changed": fx.changed,
                 "propagations": fx.propagations,
                 "propagated": fx.propagated,
+                "fix_s": fix_s,
+                "sub_mip_s": out.wall,
             }
         )
         if out.x is not None:
