@@ -6158,6 +6158,25 @@ pub fn solve_milp_node_hooked(
     res
 }
 
+/// Wall budget of formulation-symmetry detection: at most `SYMMETRY_DETECTION_CAP`,
+/// and never past the caller's remaining `time_limit_s` (#2487). The cap alone let
+/// detection run its full 5 s after the solve's own deadline had passed: measured on
+/// `pedigree_ex485`'s nonconvex-pump MILP projection (31751 x 8408, presolved to
+/// 19574 x 6710), a `time_limit_s` of 5.5 s returned after 8.8 s, and the same solve
+/// with symmetry handling off returned at 4.4 s against 4.2 s. Detection is anytime
+/// (each generator is verified before it is kept), so stopping it early only finds
+/// fewer automorphisms; it never adds an unverified one.
+fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
+    let cap = SYMMETRY_DETECTION_CAP;
+    match time_limit_s {
+        Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
+        _ => cap,
+    }
+}
+
+/// Upper bound on the wall time of one formulation-symmetry detection.
+const SYMMETRY_DETECTION_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`solve_milp_node_search`] with `DISCOPT_MILP_SYM_LEX`: the verified formulation
 /// symmetry's lexicographic-leader rows ([`crate::bnb::milp_symmetry`]) appended to the
 /// model this search solves (the caller's, or the presolved one in
@@ -6219,7 +6238,7 @@ fn solve_milp_node_search_sym(
         b,
         is_int: &is_int,
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
     let orbs = if orb || orbitopal {
         crate::bnb::milp_symmetry::orbitopes(&f, &s)
@@ -20422,6 +20441,26 @@ mod tests {
             least.nodes,
             least.lp_iters
         );
+    }
+
+    /// #2487: symmetry detection's 5 s cap never runs past the caller's own budget.
+    #[test]
+    fn symmetry_detection_stops_at_the_callers_deadline() {
+        use std::time::Duration;
+        assert_eq!(symmetry_detection_budget(None), SYMMETRY_DETECTION_CAP);
+        assert_eq!(
+            symmetry_detection_budget(Some(f64::INFINITY)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(60.0)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(1.5)),
+            Duration::from_secs_f64(1.5)
+        );
+        assert_eq!(symmetry_detection_budget(Some(0.0)), Duration::ZERO);
     }
 
     /// The caller's budgets run from the entry of `solve_milp_node_hooked`: what
