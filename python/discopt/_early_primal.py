@@ -27,10 +27,15 @@ file's ``x`` segment) is the first candidate (:func:`start_point`). Every point 
 candidate: it becomes the :class:`EarlySeed` only when the caller's verifier
 (``verify_point`` on the declared model) accepts it.
 
+When nothing above verifies, a last resort (#2493): HiGHS's first incumbent of the
+MILP over the same rows (:func:`milp_point`), verified and polished like the others.
+
 #2493, measured at 30 s on the four instances it names: telecomsp_metro (all 3528
-nonlinear rows are binary products; the pass saw only its 1550 linear rows) now gets
-a Feasibility Jump point over the linearized rows, and arki0011's own starting point
-is feasible at the best known objective. Neither had a point before.
+nonlinear rows are binary products; the pass saw only its 1550 linear rows) gets a
+Feasibility Jump point over the linearized rows, arki0011's own starting point is
+feasible at the best known objective, and crudeoil_lee2_09 gets the MILP point in
+1.7 s. gabriel02 is still missed. The §5 panel is in
+``docs/dev/minlp-primal-heuristics-plan.md`` ("#2493").
 
 The seed is published on a context variable for the rest of the solve. Three
 consumers read it, each the way the #2436 trivial point is read, so a seed never
