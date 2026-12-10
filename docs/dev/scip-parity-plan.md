@@ -523,7 +523,7 @@ min set: 4.
 
 ### SP-2. Uncertified exit with time left: withdrawn certificate or failed exit gate
 
-Status: open. Prerequisite: SP-0.
+Status: stale (2026-12-10, §6). Prerequisite: SP-0.
 
 Hypothesis: when the certificate guard withdraws `gap_certified` or the exit
 gate rejects the incumbent, and wall time remains, the solve can close the last
@@ -568,7 +568,7 @@ min set: 3.
 
 ### SP-3. Solves that end without a search, or overrun
 
-Status: open. Prerequisite: SP-0.
+Status: falsified (2026-12-10, §6). Prerequisite: SP-0.
 
 Hypothesis: a handful of instances lose the whole budget before any tree node:
 setup that exceeds the limit, a route that ends in an error, or a local solve
@@ -1107,6 +1107,37 @@ what changes in the plan. Newest last.
   the withheld 10 s. The missing reclaim point is a real budget defect, but by the
   owner rule it ships only with a solved instance; record it, do not build it
   here. Next: SP-2.
+
+- **2026-12-10, SP-2. Stale.** Selection rule on v0.15 rows and re-measured on main
+  (`0f1b0415e`): 2 rows (alkyl, gap 1.00e-4; maxmineig2, 1.68e-3), below
+  `min set` 3. ex8_5_1 misses the rule (absolute gap 1.4e-6 at an optimum near
+  zero, so relative gap 0.78). Not built.
+- **2026-12-10, SP-3. "Removing one setup cause converts 1-3."** Falsified for
+  solve count at 30 s. Selection: v0.15 rows with zero nodes or wall > 35 s that
+  SCIP solves, 8 rows. Re-measured on main, all 8 still unsolved. Per-instance
+  entry results:
+  - johnall: the #2462 generic cone pre-gate holds 26 of 31 s
+    (`extract_quadratic_support` distributing products of 16M terms). A degree
+    gate in `cone_candidate` (abstain when `_expression_degree > 2`, 190 rows)
+    removes it, but the solve still ends with 0 nodes. Factorable-work scan 12 s,
+    convexity termwise rules 6 s, objective convexity 5 s, OBBT 4 s and
+    `validate` 4 s follow.
+  - ibs2: the convex kernel's tree holds 30 s and returns no point.
+    `DISCOPT_CONVEX_KERNEL=0` gives the convex route: feasible, 4 nodes, gap open.
+    The route pre-check also raised `RecursionError` (logged, not fatal).
+  - emfl050_3_3: `convex-nlp` POUNCE solve ends at its iteration limit; no
+    alternative NLP solver is installed here to test.
+  - arki0003: `local-nlp`, no dual bound by design, no point in 30 s.
+  - watercontamination0202: setup spread over heuristics-first 15 s, kernel trivial
+    point 8 s (`verify_point` 4 s per call), linear rounding 7.5 s, degree profile
+    6 s; no single phase above 60%.
+
+  The defects are real (an unbounded pre-gate, a `RecursionError` in a pre-check,
+  per-call `verify_point` cost), but none converts an instance on its own. By the
+  owner rule, nothing ships. SP-1 and SP-3 are two falsified items in a row, a §0
+  escalation: the bucket estimate "budget and exit defects, 5-10" (§2) is
+  wrong, now measured at about 0. The cut-closure buckets behind SP-4 and SP-5
+  are not contradicted by this.
 
 ## 7. Standing gates (every PR from this plan)
 
