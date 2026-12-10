@@ -20009,3 +20009,40 @@ at the timeout. The change was not kept.
   judging finished leaves. That is SCIP's route (OBBT, an LP tree, a sub-solve heuristic).
 - Two costs stand in the way: the relaxation rebuild per node (0.6 s, against SCIP's 2.5 ms
   per LP) and the OBBT round (20 s, against SCIP's 6.6 s).
+
+### 139.8 gastrans582: an LP-guided dive finds a point (2026-12-10)
+
+The 139.7 measurement suggested letting the LP guide the dive. A Python prototype does this:
+- A depth-first dive from the box of one restricted OBBT round.
+- At each node: `propagate_box`, then the McCormick LP rebuilt on the node's box (HiGHS). A
+  refutation backtracks.
+- Otherwise push, in this order: a child that fixes every free integer the LP has integral, the
+  near side of the most fractional integer, then the far side. The next node popped is the
+  batch child.
+- When every free integer is integral in the LP, fix them and solve the NLP.
+
+**Finding 1: from the OBBT box the dive finds integer assignments that are feasible.** The first
+integral LP point comes after 41 LPs (35 s). SCIP, with the integers of each of the first 6
+assignments fixed, finds a completion for all six in 0.2-0.3 s.
+
+**Finding 2: the NLP box matters.**
+- On the dive node's box, which keeps the OBBT bounds, POUNCE reaches TIME_LIMIT after 1072
+  iterations.
+- With the original bounds, the integers fixed and then `propagate_box`, it reaches OPTIMAL in
+  1.7 s (129 iterations, max violation 1e-8), and `verify_point` accepts the point.
+- With that box the prototype returns a verified point on gastrans582_cool12 at 47 s (41 LPs,
+  2 NLPs), after a 20 s OBBT round. This is the first point discopt has found on a gastrans
+  instance.
+
+**Soundness check on the way.** The completion lies outside the FBBT box by up to 2.8e-4 (9.2e-5
+before the integers are fixed). That looked like an FBBT cut. It is not:
+- FBBT fixes x834 and x1605 to 0; the NLP point has them at 9.2e-5 and 6.9e-5, feasible only
+  within tolerance.
+- SCIP proves x834 >= 1e-3 infeasible, and x1605 >= 1e-3 and x1605 <= -1e-3 infeasible, in
+  presolve.
+
+**Finding 3: OBBT is needed.** From the FBBT box with no OBBT, the dive's integral LP point is
+refuted by propagation once the integers are fixed, and 150 LPs (110 s) find nothing.
+
+To fit 30 s, two costs must fall. The relaxation rebuild is 0.6 s per node (25 s over 41
+nodes), against SCIP's 2.5 ms per LP. The OBBT round is 20 s, against SCIP's 6.6 s.
