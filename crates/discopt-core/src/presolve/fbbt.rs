@@ -1174,6 +1174,9 @@ fn eval_node_interval(
             match op {
                 BinOp::Add => interval_add(&l, &r),
                 BinOp::Sub => interval_sub(&l, &r),
+                BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
+                    interval_pow(&l, &Interval::point(2.0))
+                }
                 BinOp::Mul => interval_mul(&l, &r),
                 BinOp::Div => interval_div(&l, &r),
                 BinOp::Pow => interval_pow(&l, &r),
@@ -1511,6 +1514,56 @@ pub fn fbbt_sign_domain_enabled() -> bool {
     }
 }
 
+/// Is `a * a` treated as the square `a^2` (#2491)? `DISCOPT_FBBT_SQUARE_MUL`, default OFF
+/// until its CLAUDE.md §5 panel. The `.nl` reader writes `x^2` as `x * x`, and as a product
+/// of two independent factors neither FBBT pass sees the square: forward, `[-2, 3] * [-2, 3]`
+/// is `[-6, 9]` instead of `[0, 9]`; backward, `x * x = 5489` with `x in [8, 86]` stalls at
+/// `x >= 5489 / 86 = 63.8` instead of `x >= 74.09` (gastrans Weymouth rows).
+/// ON only ever tightens (both images are exact squares, outward-rounded).
+pub fn square_mul_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SQUARE_MUL_FORCE.with(|c| c.get()) {
+        return on;
+    }
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_FBBT_SQUARE_MUL")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | ""
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SQUARE_MUL_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Both operands of a product are the same scalar: one node, or two scalar
+/// `Variable` nodes for the same column (#2491).
+fn same_scalar_operand(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (arena.get(a), arena.get(b)) {
+        (
+            ExprNode::Variable {
+                index: i, size: 1, ..
+            },
+            ExprNode::Variable {
+                index: j, size: 1, ..
+            },
+        ) => i == j,
+        _ => false,
+    }
+}
+
 /// Backward rule for `MathFunc::Abs` (#2491): `DISCOPT_FBBT_FUNC_ABS_BACKWARD`,
 /// default OFF until its CLAUDE.md §5 corpus panel. `UnOp::Abs` already had a
 /// backward rule; the function-call form (what `.nl` and `dm.abs` produce) had none.
@@ -1823,6 +1876,26 @@ fn backward_propagate_with(
                         var_bounds,
                         reduce_counts,
                     );
+                }
+                BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
+                    // #2491: `a * a` in [lo, hi] is `a^2`: |a| in [sqrt(max(lo, 0)), sqrt(hi)],
+                    // verified outward like the `Pow` even-root branch. As two independent
+                    // factors, `a in t / a` stalls at `lo = t.lo / a.hi`.
+                    if tightened.hi >= 0.0 {
+                        let root = Interval::new(
+                            root_down(tightened.lo.max(0.0), 2),
+                            root_up(tightened.hi, 2),
+                        );
+                        let new = abs_preimage_hull(&root, &l);
+                        backward_propagate_with(
+                            arena,
+                            *left,
+                            new,
+                            node_bounds,
+                            var_bounds,
+                            reduce_counts,
+                        );
+                    }
                 }
                 BinOp::Mul => {
                     // a * b in [lo, hi]
@@ -7136,5 +7209,127 @@ mod reduce_table_tests {
             }
         }
         assert!(checked > 1000, "probe barely fired: {checked}");
+    }
+
+    /// `x * x + c <sense> rhs` with `x` in `[lb, ub]`, the product written as `.nl` writes it.
+    fn mul_square_row(sense: ConstraintSense, rhs: f64, lb: f64, ub: f64, on: bool) -> Interval {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let x2 = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: x,
+            right: x2,
+        });
+        let model = ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            }],
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 1,
+                shape: vec![],
+                lb: vec![lb],
+                ub: vec![ub],
+            }],
+            n_vars: 1,
+        };
+        SQUARE_MUL_FORCE.with(|f| f.set(Some(on)));
+        let out = fbbt(&model, 50, 1e-12);
+        SQUARE_MUL_FORCE.with(|f| f.set(None));
+        out[0]
+    }
+
+    #[test]
+    fn test_2491_mul_square_backward_does_not_stall() {
+        // x*x == 5489 on [8, 86]: the product rule stalls at 5489/86; the square gives sqrt.
+        let off = mul_square_row(ConstraintSense::Eq, 5489.0, 8.0, 86.0, false);
+        assert!(
+            off.lo < 64.0,
+            "OFF control: the stall this fixes, got {off:?}"
+        );
+        let on = mul_square_row(ConstraintSense::Eq, 5489.0, 8.0, 86.0, true);
+        let r = 5489f64.sqrt();
+        assert!(
+            on.lo <= r && on.lo > r - 1e-9 && on.hi >= r && on.hi < r + 1e-9,
+            "{on:?}"
+        );
+    }
+
+    #[test]
+    fn test_2491_mul_square_straddling_box() {
+        // x*x <= 4 on [-10, 10] => [-2, 2]; x*x >= 4 on [-1, 10] => [2, 10] (one branch);
+        // x*x >= 4 on [-10, 10] keeps the box (both branches meet it).
+        let le = mul_square_row(ConstraintSense::Le, 4.0, -10.0, 10.0, true);
+        assert!(
+            le.lo <= -2.0 && le.lo > -2.0 - 1e-12 && le.hi >= 2.0 && le.hi < 2.0 + 1e-12,
+            "{le:?}"
+        );
+        let one = mul_square_row(ConstraintSense::Ge, 4.0, -1.0, 10.0, true);
+        assert!(
+            one.lo <= 2.0 && one.lo > 2.0 - 1e-12 && one.hi == 10.0,
+            "{one:?}"
+        );
+        let both = mul_square_row(ConstraintSense::Ge, 4.0, -10.0, 10.0, true);
+        assert!(both.lo == -10.0 && both.hi == 10.0, "{both:?}");
+        // x*x <= -1 has no point; ON must not tighten to a wrong non-empty box either.
+        let neg = mul_square_row(ConstraintSense::Le, -1.0, -3.0, 3.0, true);
+        assert!(neg.lo >= -3.0 && neg.hi <= 3.0, "{neg:?}");
+    }
+
+    #[test]
+    fn test_2491_mul_square_never_cuts_a_feasible_point() {
+        // Sampled: every x in the box with x*x in [lo, hi] survives the ON pass.
+        let mut seed: u64 = 0x5a5a;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 20.0 - 10.0
+        };
+        let mut checked = 0usize;
+        for _ in 0..400 {
+            let (u, v, w) = (rnd(), rnd(), rnd().abs() * 5.0);
+            let (lb, ub) = (u.min(v), u.max(v));
+            let sense = if checked % 2 == 0 {
+                ConstraintSense::Le
+            } else {
+                ConstraintSense::Ge
+            };
+            let b = mul_square_row(sense, w, lb, ub, true);
+            for j in 0..=40 {
+                let x = (lb + (ub - lb) * (j as f64) / 40.0).clamp(lb, ub);
+                let ok = match sense {
+                    ConstraintSense::Le => x * x <= w,
+                    _ => x * x >= w,
+                };
+                if ok {
+                    assert!(
+                        b.lo <= x && x <= b.hi,
+                        "x={x} lb={lb} ub={ub} w={w} {sense:?} -> {b:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 2000, "probe barely fired: {checked}");
     }
 }
