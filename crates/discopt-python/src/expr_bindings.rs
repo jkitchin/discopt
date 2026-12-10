@@ -1223,11 +1223,7 @@ impl PyModelRepr {
         reduced_cost_info: Option<Bound<'_, PyDict>>,
     ) -> PyResult<(PyModelRepr, PyObject)> {
         use discopt_core::presolve::{
-            run_orchestrator, AggregatePass, CliquePass, CoefficientStrengtheningPass,
-            EliminatePass, FactorableElimPass, FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass,
-            OrchestratorOptions, PolynomialReformPass, PresolvePass, ProbingPass,
-            ReducedCostFixingPass, ReducedCostInfo, ReductionConstraintsPass, RedundancyPass,
-            ScalingPass, SimplifyPass,
+            run_orchestrator, OrchestratorOptions, PresolvePass, ReducedCostInfo,
         };
 
         // Parse the optional reduced-cost-fixing info dict once, up
@@ -1306,50 +1302,34 @@ impl PyModelRepr {
             ]
         });
 
-        let mut pass_objs: Vec<Box<dyn PresolvePass>> = Vec::with_capacity(pass_names.len());
-        for name in &pass_names {
-            let p: Box<dyn PresolvePass> = match name.as_str() {
-                "eliminate" => Box::new(EliminatePass::default()),
-                "aggregate" => Box::new(AggregatePass),
-                "redundancy" => Box::new(RedundancyPass),
-                "implied_bounds" => Box::new(ImpliedBoundsPass),
-                "polynomial_reform" => Box::new(PolynomialReformPass::default()),
-                "simplify" => Box::new(SimplifyPass::default()),
-                "fbbt" => Box::new(FbbtPass {
-                    max_iter: fbbt_max_iter,
-                    tol: fbbt_tol,
-                    incumbent_bound: None,
-                }),
-                "fbbt_fixed_point" => Box::new(FbbtFixedPointPass {
-                    tol: fbbt_tol,
-                    max_visits: 0,
-                }),
-                "scaling" => Box::new(ScalingPass),
-                "cliques" => Box::new(CliquePass),
-                "reduced_cost_fixing" => Box::new(ReducedCostFixingPass {
-                    info: rc_info.clone(),
-                }),
-                "reduction_constraints" => Box::new(ReductionConstraintsPass),
-                "coefficient_strengthening" => Box::new(CoefficientStrengtheningPass),
-                "factorable_elim" => Box::new(FactorableElimPass),
-                "probing" => Box::new(ProbingPass::default()),
-                other => {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "unknown presolve pass: {}",
-                        other
-                    )));
-                }
-            };
-            pass_objs.push(p);
+        let build =
+            |name: &str| build_presolve_pass(name, fbbt_max_iter, fbbt_tol, rc_info.clone());
+        // Unknown names are refused here, with the GIL held; the passes are then
+        // built again and run below with it released (#2507).
+        if let Some(other) = pass_names.iter().find(|n| build(n.as_str()).is_none()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown presolve pass: {}",
+                other
+            )));
         }
-
-        let opts = OrchestratorOptions {
-            max_iterations,
-            time_limit_ms,
-            work_unit_budget,
-            pass_order: pass_objs,
-        };
-        let result = run_orchestrator(self.inner.clone(), opts);
+        let inner = self.inner.clone();
+        // #2507: presolve is pure Rust over an owned copy of the model, and probing
+        // can run for the whole presolve budget on a large model. Holding the GIL
+        // for that long stops every other Python thread (the heuristic threads
+        // started before it), so it is released for the run.
+        let result = py.allow_threads(move || {
+            let pass_objs: Vec<Box<dyn PresolvePass>> = pass_names
+                .iter()
+                .map(|n| build(n.as_str()).expect("presolve pass name checked above"))
+                .collect();
+            let opts = OrchestratorOptions {
+                max_iterations,
+                time_limit_ms,
+                work_unit_budget,
+                pass_order: pass_objs,
+            };
+            run_orchestrator(inner, opts)
+        });
 
         // Build stats dict.
         let stats = PyDict::new(py);
@@ -2711,4 +2691,44 @@ fn flat_slot(shape: &[usize], index: &IndexSpec) -> Option<usize> {
         flat = flat * *d + *i;
     }
     Some(flat)
+}
+
+/// One root-presolve pass by its `PyModelRepr.presolve(passes=...)` name, or `None`
+/// for a name no pass has.
+fn build_presolve_pass(
+    name: &str,
+    fbbt_max_iter: usize,
+    fbbt_tol: f64,
+    rc_info: Option<discopt_core::presolve::ReducedCostInfo>,
+) -> Option<Box<dyn discopt_core::presolve::PresolvePass>> {
+    use discopt_core::presolve::{
+        AggregatePass, CliquePass, CoefficientStrengtheningPass, EliminatePass, FactorableElimPass,
+        FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass, PolynomialReformPass, ProbingPass,
+        ReducedCostFixingPass, ReductionConstraintsPass, RedundancyPass, ScalingPass, SimplifyPass,
+    };
+    Some(match name {
+        "eliminate" => Box::new(EliminatePass::default()),
+        "aggregate" => Box::new(AggregatePass),
+        "redundancy" => Box::new(RedundancyPass),
+        "implied_bounds" => Box::new(ImpliedBoundsPass),
+        "polynomial_reform" => Box::new(PolynomialReformPass::default()),
+        "simplify" => Box::new(SimplifyPass::default()),
+        "fbbt" => Box::new(FbbtPass {
+            max_iter: fbbt_max_iter,
+            tol: fbbt_tol,
+            incumbent_bound: None,
+        }),
+        "fbbt_fixed_point" => Box::new(FbbtFixedPointPass {
+            tol: fbbt_tol,
+            max_visits: 0,
+        }),
+        "scaling" => Box::new(ScalingPass),
+        "cliques" => Box::new(CliquePass),
+        "reduced_cost_fixing" => Box::new(ReducedCostFixingPass { info: rc_info }),
+        "reduction_constraints" => Box::new(ReductionConstraintsPass),
+        "coefficient_strengthening" => Box::new(CoefficientStrengtheningPass),
+        "factorable_elim" => Box::new(FactorableElimPass),
+        "probing" => Box::new(ProbingPass::default()),
+        _ => return None,
+    })
 }
