@@ -405,9 +405,15 @@ pub fn nl_dive(
             let mut forced = None;
             for &j in free.iter().take(opts.k.max(1)) {
                 let mut kids: [Option<(Vec<Interval>, f64)>; 2] = [None, None];
-                for (s, val) in [b[j].lo, b[j].hi].into_iter().enumerate() {
+                // The two children cover the column's whole integer domain: a binary
+                // splits into its two values, a general integer into [lo, m] and
+                // [m + 1, hi]. Probing only the end values would lose the interior.
+                let (lo, hi) = (b[j].lo, b[j].hi);
+                let m = (0.5 * (lo + hi)).floor();
+                let halves = [Interval::new(lo, m), Interval::new(m + 1.0, hi)];
+                for (s, half) in halves.into_iter().enumerate() {
                     let mut c = b.clone();
-                    c[j] = Interval::point(val);
+                    c[j] = half;
                     if prop.propagate(&mut c, Some(&[j]), stats, opts.max_row_visits) {
                         let vol = log_volume(model, &c);
                         kids[s] = Some((c, vol));
@@ -627,6 +633,48 @@ mod tests {
         assert_eq!(leaves.len(), 1, "{st:?}");
         assert_eq!((leaves[0][2].lo, leaves[0][3].lo), (0.0, 1.0));
         assert_eq!(st.backtracks, 0);
+    }
+
+    #[test]
+    fn test_2491_nl_dive_reaches_interior_integer_value() {
+        // y integer in [0, 10] with y == 5 (as y - 5 = 0): the only feasible value is
+        // interior, so a dive that probes only the end values declares the box dead.
+        let mut a = ExprArena::new();
+        let y = var(&mut a, 0);
+        let five = a.add(ExprNode::Constant(5.0));
+        let body = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: y,
+            right: five,
+        });
+        let y2 = var(&mut a, 0);
+        let yy = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: y2,
+            right: y,
+        });
+        let d = a.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: yy,
+            right: body,
+        });
+        let m = ModelRepr {
+            arena: a,
+            objective: y,
+            objective_sense: ObjectiveSense::Minimize,
+            // y*y - 5y = 0 has roots 0 and 5; with y >= 1 only 5 is left.
+            constraints: vec![ConstraintRepr {
+                body: d,
+                sense: ConstraintSense::Eq,
+                rhs: 0.0,
+                name: None,
+            }],
+            variables: vec![info("y", VarType::Integer, 1.0, 10.0)],
+            n_vars: 1,
+        };
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &NlDiveOptions::default());
+        assert_eq!(leaves.len(), 1, "{st:?}");
+        assert_eq!((leaves[0][0].lo, leaves[0][0].hi), (5.0, 5.0));
     }
 
     #[test]
