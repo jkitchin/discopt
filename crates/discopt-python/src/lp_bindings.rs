@@ -1114,10 +1114,41 @@ struct PyMilpLazyHook {
     checkin_offers: bool,
     /// #2494: `MilpLazyHook::primal_phase_allowed`.
     primal_phase: bool,
+    /// #2494: optional `f(on: bool)`, told when the primal phase starts and ends
+    /// (`MilpLazyHook::primal_phase_mark`).
+    phase_callback: Option<Py<PyAny>>,
+    /// #2494: rows of an earlier tree's phase, enforced from the driver's reserve
+    /// (`MilpLazyHook::reserve_rows`), already in the driver's `>=` form.
+    reserve: Vec<GomoryCut>,
     /// Structural width; a returned row may not be longer (a longer row would
     /// spill into the driver's slack columns and mean something else entirely).
     n_struct: usize,
     pending: std::sync::Mutex<Option<PyErr>>,
+}
+
+/// #2494: `lazy_reserve_rows` (`coeffs @ x <= rhs`, as a `lazy_callback` returns
+/// them) into the driver's `coeffs @ x >= rhs` rows, refused on the same terms as a
+/// separator's rows.
+fn lazy_rows_to_cuts(rows: Vec<(Vec<f64>, f64)>, n_struct: usize) -> PyResult<Vec<GomoryCut>> {
+    rows.into_iter()
+        .map(|(coeffs, rhs)| {
+            if coeffs.len() > n_struct {
+                return Err(PyValueError::new_err(format!(
+                    "lazy_reserve_rows has a row of length {} over {n_struct} structural columns",
+                    coeffs.len()
+                )));
+            }
+            if !rhs.is_finite() || coeffs.iter().any(|v| !v.is_finite()) {
+                return Err(PyValueError::new_err(
+                    "lazy_reserve_rows has a row with a non-finite entry",
+                ));
+            }
+            Ok(GomoryCut {
+                coeffs: coeffs.iter().map(|v| -v).collect(),
+                rhs: -rhs,
+            })
+        })
+        .collect()
 }
 
 impl PyMilpLazyHook {
@@ -1185,6 +1216,26 @@ impl MilpLazyHook for PyMilpLazyHook {
 
     fn primal_phase_allowed(&self) -> bool {
         self.primal_phase
+    }
+
+    fn primal_phase_mark(&self, on: bool) {
+        let Some(cb) = self.phase_callback.as_ref() else {
+            return;
+        };
+        Python::with_gil(|py| {
+            if let Err(e) = cb.bind(py).call1((on,)) {
+                // Surfaced after the solve, like a separator failure; the driver goes
+                // on (the mark only routes rows on the caller's side).
+                let mut slot = self.pending.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+            }
+        });
+    }
+
+    fn reserve_rows(&self) -> Vec<GomoryCut> {
+        self.reserve.clone()
     }
 
     fn incumbent_candidate(&self) -> Option<Vec<f64>> {
@@ -1701,6 +1752,8 @@ pub fn solve_milp_csc_py<'py>(
             lazy_candidate: None,
             lazy_checkin_offers: false,
             lazy_primal_phase: true,
+            lazy_phase_callback: None,
+            lazy_reserve: Vec::new(),
             dual_dse: None,
         },
     )?;
@@ -2078,6 +2131,8 @@ pub fn solve_milp_relu_csc_py<'py>(
             lazy_candidate: None,
             lazy_checkin_offers: false,
             lazy_primal_phase: true,
+            lazy_phase_callback: None,
+            lazy_reserve: Vec::new(),
             dual_dse: None,
         },
     )?;
@@ -2148,7 +2203,8 @@ pub fn solve_milp_relu_csc_py<'py>(
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
                     lazy_incumbent_callback=None, dual_pricing=None,
-                    lazy_checkin_offers=false, lazy_primal_phase=true))]
+                    lazy_checkin_offers=false, lazy_primal_phase=true,
+                    lazy_phase_callback=None, lazy_reserve_rows=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2198,6 +2254,8 @@ pub fn solve_milp_lazy_csc_py<'py>(
     dual_pricing: Option<&str>,
     lazy_checkin_offers: bool,
     lazy_primal_phase: bool,
+    lazy_phase_callback: Option<Py<PyAny>>,
+    lazy_reserve_rows: Option<Vec<(Vec<f64>, f64)>>,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2311,6 +2369,8 @@ pub fn solve_milp_lazy_csc_py<'py>(
             lazy_candidate: lazy_incumbent_callback,
             lazy_checkin_offers,
             lazy_primal_phase,
+            lazy_phase_callback,
+            lazy_reserve: lazy_rows_to_cuts(lazy_reserve_rows.unwrap_or_default(), n_struct)?,
             dual_dse,
             ..MilpExtra::default()
         },
@@ -2339,6 +2399,10 @@ struct MilpExtra {
     lazy_checkin_offers: bool,
     /// #2494: the lazy entry's `lazy_primal_phase` (`MilpLazyHook::primal_phase_allowed`).
     lazy_primal_phase: bool,
+    /// #2494: `lazy_phase_callback` (`MilpLazyHook::primal_phase_mark`).
+    lazy_phase_callback: Option<Py<PyAny>>,
+    /// #2494: `lazy_reserve_rows`, converted (`MilpLazyHook::reserve_rows`).
+    lazy_reserve: Vec<GomoryCut>,
     /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
     /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
     dual_dse: Option<bool>,
@@ -2362,6 +2426,8 @@ impl Default for MilpExtra {
             lazy_candidate: None,
             lazy_checkin_offers: false,
             lazy_primal_phase: true,
+            lazy_phase_callback: None,
+            lazy_reserve: Vec::new(),
             dual_dse: None,
         }
     }
@@ -2705,11 +2771,15 @@ fn run_milp_hooked<'py>(
     let lazy_candidate = extra.lazy_candidate;
     let checkin_offers = extra.lazy_checkin_offers;
     let primal_phase = extra.lazy_primal_phase;
+    let phase_callback = extra.lazy_phase_callback;
+    let reserve = extra.lazy_reserve;
     let lazy = lazy_callback.map(|cb| PyMilpLazyHook {
         callback: cb,
         candidate: lazy_candidate,
         checkin_offers,
         primal_phase,
+        phase_callback,
+        reserve,
         n_struct,
         pending: std::sync::Mutex::new(None),
     });

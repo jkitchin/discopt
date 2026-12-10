@@ -504,6 +504,8 @@ counters!(
     // inside the batched lazy search, and those whose incumbent the tree adopted.
     LazyHighsPrimalRuns,
     LazyHighsPrimalHits,
+    // #2494: reserve rows moved into the LP by a violating integral point.
+    LazyReserveActivated,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,
