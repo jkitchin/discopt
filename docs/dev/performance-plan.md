@@ -19663,3 +19663,71 @@ not fixed here:
 - `integer_local_search`: 69-72 s on a 10 s cap (watercontamination0202/0303);
 - `round_and_fix`: 14.9 s on a 10 s cap;
 - deb9's `subnlp` in the phase: 2.7 s on a 1.0 s cap.
+
+Those overruns are filed as #2504, with a reproducer. The `integer_local_search` one comes
+from the node FBBT in its repair `subnlp`, which runs without a deadline.
+
+### 139.1 gastrans582: the signpower-envelope hypothesis, falsified (2026-12-10)
+
+**Hypothesis.** discopt picks gastrans integers that do not complete because it relaxes the
+Weymouth rows' `k*abs(a*q)*q` as a plain product (abs envelope times McCormick). SCIP treats
+the term as a signpower, with exact interval inversion and the convex/concave envelope.
+**Kill criterion.** The envelope and exact bounds leave the share of completing assignments
+sampled from the relaxation unchanged.
+
+**What SCIP does** (SCIP 10 through pyscipopt, gastrans582_cool12):
+
+| setup | found by | node | depth | time |
+|---|---|---|---|---|
+| default | ALNS | 40 | 20 | 8.0 s |
+| ALNS off | MPEC | 276 | 62 | 15.4 s |
+| only subnlp | a feasible LP solution | 4582 | 192 | 38.6 s |
+| no heuristics | nothing | 9357 | - | 90 s limit |
+
+gastrans582_freezing27 is `=inf=` in `minlplib.solu`, so 10 of the 11 have a point.
+
+**Experiment** (gastrans582_cool12; probes in the session scratchpad):
+
+1. *Exact bounds.* 277 of the 286 rows holding one `abs(a*q)*q` term take it linearly
+   (`body = R + g*T`, with g the same at three random points). The other 9 have it under a
+   variable denominator and are excluded. Inverting `q|q|` from the interval of R,
+   alternated with node FBBT, narrows the flow columns' median width. It goes from 20000
+   declared, and 10120 after node FBBT, to 518. It converges in 2 rounds. The MINLPLib
+   solution lies inside the tightened box.
+2. *Envelope.* On a model copy used only for the relaxation, each linear-entry T becomes
+   `k*|a|*s_q`, with `s_q = abs(q)*q` kept as a row. The envelope's tangents go on
+   `(s_q, q)`, 9 per side, 3274 cuts in all. Every row holds at the MINLPLib point, and the
+   relaxation is feasible with its integers fixed.
+3. *Sampling.* Eight integer assignments came from the McCormick MILP relaxation with
+   random +-1 objectives on the integer columns, per arm. `subnlp` (10 s) completed 0/8
+   over the declared box, 0/8 over the tightened box and 0/8 over the tightened box with
+   the envelope.
+4. *Are the integers wrong, or the sub-NLP weak?* SCIP, with each assignment's integers
+   fixed, proves all 16 (declared and envelope arms) infeasible in 0.1 s each. The
+   MINLPLib integers solve in 0.5 s. The integers are wrong in both arms.
+
+**The hypothesis is falsified.** The envelope does not change which integers the relaxation
+admits. Every sampled assignment is infeasible with or without it.
+
+**Where SCIP's 0.1 s proof comes from.** It comes from presolve. In two fast rounds SCIP
+deletes 1770 of 2186 variables, mostly by aggregating linear equalities, and tightens 2155
+bounds; then its nonlinear handler detects infeasibility. Deleting families of rows in SCIP
+locates the contradiction. Dropping the 278 Weymouth rows or the linear rows makes the
+assignment feasible; dropping any other nonlinear family leaves it infeasible. On discopt's
+side, with the same 16 assignments fixed:
+
+- node FBBT (`_implied_box`) refutes 0/16. The MINLPLib control is not refuted either.
+- node FBBT alternated with exact two-way signpower propagation refutes 0/16. Here
+  `s_q <- [f(lq), f(uq)]` and `q <- finv(s range)`, on the substituted copy, for 10 rounds.
+- the Rust root presolve (`run_root_presolve`, aggregation and FBBT, the solve's own call)
+  refutes 3/16. Two hit its 60 s budget and 11 end with `NoProgress` after 5-27 s; the
+  control ends with `NoProgress`.
+
+So the gap on this class is presolve and propagation strength. SCIP aggregates the network's
+linear equalities before it propagates through the nonlinear rows; discopt mostly does not
+catch the contradiction. The relaxation's envelope is not the gap. Separately, in-tree
+heuristics were checked on the kernel at 240 s. The LNS waits for an incumbent; the primal
+hook fires only at all-integral LP points, which a best-bound frontier with all bounds 0
+rarely reaches; the node-1 ALNS call is charged against a near-zero node time. Fixing all
+three behind flags found no point on gastrans582_cool12 in 300 s, because the LP's integers
+are infeasible in the same way. That patch was not landed.
