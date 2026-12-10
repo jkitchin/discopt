@@ -501,38 +501,3 @@ def test_the_exact_quadratic_proof():
     rows = ctr.nonlinear_inequality_rows(mm)
     assert rows == [0, 1, 2, 3, 4, 5]
     assert ctr.exact_quadratic_convex_rows(mm, rows) == [0, 1]
-
-
-def test_heuristics_first_steps_aside_for_an_exact_milp(monkeypatch):
-    """#2469's phase skips LP/MILP models; a model solved as its exact MILP is skipped
-    the same way (it spent 11.3 s of ex485's 30 s and found nothing)."""
-    import discopt.solver as solver_mod
-
-    calls = []
-    real = solver_mod._heur_first_point
-
-    def spy(*a, **kw):
-        calls.append(1)
-        return real(*a, **kw)
-
-    monkeypatch.setattr(solver_mod, "_heur_first_point", spy)
-    m, _, _ = _coupled_like()
-    assert solver_mod._heur_first_skips_exact_milp(m)
-    r = m.solve(time_limit=60)
-    assert r.status == "optimal" and calls == []
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST_EXACT_MILP_SKIP", "0")
-    m2, _, _ = _coupled_like()
-    assert not solver_mod._heur_first_skips_exact_milp(m2)
-    m2.solve(time_limit=60)
-    assert calls == [1]
-
-
-def test_heuristics_first_still_runs_without_an_exact_milp():
-    import discopt.solver as solver_mod
-
-    mm = dm.Model("continuous")
-    x = mm.continuous("x", shape=(2,), lb=-2.0, ub=3.0)
-    b = mm.binary("b")
-    mm.subject_to(x[0] * x[1] + b <= 1.5)
-    mm.minimize(x[0] ** 2 - x[1])
-    assert not solver_mod._heur_first_skips_exact_milp(mm)

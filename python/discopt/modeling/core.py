@@ -12025,14 +12025,9 @@ class Model:
         # The trivial point above has no wall budget and seeds nothing, so it stays.
         _heur_first = None
         if _pre_setup_ok and not (deterministic or _deterministic_active()):
-            from discopt.solver import (
-                _heur_first_enabled,
-                _heur_first_point,
-                _heur_first_skips_exact_milp,
-            )
+            from discopt.solver import _heur_first_enabled, _heur_first_point
 
-            # A model solved as its exact MILP is skipped like a MILP (#2487).
-            if _heur_first_enabled() and not _heur_first_skips_exact_milp(self):
+            if _heur_first_enabled():
                 if not skip_convex_check:
                     from discopt import debug as _hf_debug
 

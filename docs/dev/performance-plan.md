@@ -19926,11 +19926,38 @@ Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -
 `sp_top5_250` -17556 / -20133 -> -23142.83, and `sim400` -2180.01 -> -2534.61 / -2547.88.
 
 **Costs.**
-- `pedigree_ex485`, every run: the bound is 0.2-0.6% weaker (-22268.95 -> -22308 to
-  -22400). It stays weaker at 60 s (-22290 vs -22128), while its incumbent is better
-  there (-21797 vs -21737). HiGHS's own cuts get past the relaxation value on this
-  instance, and the dense tangent row slows that down. The hypothesis "the loss is the
-  relaxation's set-up time" is falsified for `ex485`.
+- `pedigree_ex485`: at the default settings the 30 s bound reads 0.3-0.6% weaker
+  (-22268.95 -> -22308 to -22400). That reading is HiGHS's seed, not the row. Over
+  8 seeds in discopt's own configuration at 30 s (HiGHS `random_seed` set per solve),
+  the bound is -22355.4 +/- 79.0 without the row and -22370.1 +/- 21.9 with it
+  (Welch t ~ 0.5), and the incumbent is better with the row (mean -21684 vs -21468).
+  The default seed's -22268.95 without the row beats 7 of those 8 draws.
+  At 60 s the cost is real: on every one of 6 seeds the bound is better without the
+  row (mean about -22046 vs -22195, optimum -21931.57).
+  **Retraction:** the earlier statement here, "HiGHS's own cuts get past the
+  relaxation value on this instance, and the dense tangent row slows that down",
+  was a hypothesis. Measured, the row neither breaks a symmetry (HiGHS reports none
+  on either model) nor costs much per node: standalone HiGHS, single thread, 60 s,
+  nearly closes the gap with or without it (bound -21933, at 493-658 nodes), on
+  13-25% fewer nodes with the row. Two things were measured:
+  * *The route gives HiGHS half the limit on this class.* At 30 s each of the two
+    concurrent HiGHS solves (presolved and presolve-free, reported as their
+    `min`, the #1634 rule) ran ~15 s. The #2469 heuristics-first phase took 11.3 s
+    of its 9 s cap and found no point, almost all of it in `nonconvex_pump` (9.4 s on a
+    7 s cap). The pump's McCormick build spends 5.3 s of that in one
+    uninterruptible syntactic convexity walk of the coancestry row
+    (`uniform_relax._dcp`): the same walk the dispatch classification pays 1.5-6 s
+    for, which the exact quadratic proof above sidesteps only for the tangent rows.
+  * *Skipping the phase for an exact-MILP model fails bar 2.* Flag panel, skip ON vs
+    OFF, same tree, 30 s, the 192 firing models: 1016 checks, 0 problems, certified
+    49 = 49, incumbents 186 -> 187, bound better/worse 29/21. But primal is 5 better
+    and 10 worse, and the worst are `sonet*`, where the phase's `nonconvex_pump` finds
+    the point in 1.6-4.7 s and HiGHS alone does not (`sonet24v5` -28080 -> -17600,
+    `sonet22v5` -21760 -> -16656). The skip was reverted. ex485 with it was bound
+    -22261.28, incumbent -21790.91.
+  The open lever is the walk itself: an exact-quadratic fast path in the convexity
+  classifier would shorten the dispatch classification, the McCormick build and the
+  pump on this whole class.
 - `pedigree_sim400` (before the exact proof): -2658.9 -> -2664.4 at 30 s, which was the
   classification's set-up time. With the exact proof it gets its row at 30 s (above).
 - `pedigree_ex1058` has no incumbent and no bound in either arm at 30 s.
