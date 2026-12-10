@@ -19955,9 +19955,43 @@ Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -
     the point in 1.6-4.7 s and HiGHS alone does not (`sonet24v5` -28080 -> -17600,
     `sonet22v5` -21760 -> -16656). The skip was reverted. ex485 with it was bound
     -22261.28, incumbent -21790.91.
-  The open lever is the walk itself: an exact-quadratic fast path in the convexity
-  classifier would shorten the dispatch classification, the McCormick build and the
-  pump on this whole class.
+  * **Retraction (2026-12-10):** the first bullet's diagnosis of the overrun was
+    wrong. The walk is real (4.7 s of the pump's McCormick build) but it is not what
+    took the pump past its cap: the build has an abort deadline. The overrun was the
+    pump's MILP projection on the Rust engine. Given `time_limit_s` 5.5 s it returned
+    after 8.8 s, because formulation-symmetry detection
+    (`solve_milp_node_search_sym`) had a fixed 5 s deadline that ignored the caller's
+    budget: presolve stopped at the deadline (5.5 s), and detection then ran past it.
+    With symmetry handling off the same call returned at 4.4 s on a 4.2 s limit.
+  Both are fixed:
+  * *Symmetry detection stops at the caller's deadline* (`symmetry_detection_budget`,
+    96f72a5): the earlier of the 5 s cap and the remaining `time_limit_s`. Detection
+    is anytime, so this only finds fewer automorphisms when the budget is already
+    spent; with more than 5 s left nothing changes. After it, the projection overran
+    by ~0.25 s and the pump ended within 0.3 s of its cap. Seed A/B on ex485, flag
+    ON, old vs new extension, 30 s, interleaved, 6 HiGHS seeds: bound -22403.3 ->
+    -22383.2 (better on 4, equal on 1, worse on 1), incumbent -19775.3 -> -21157.9
+    (better on 3, equal on 2, worse on 1; optimum -21931.57). Measured with the box
+    loaded (4 jobs on 4 cores), which is when the overrun costs HiGHS most.
+  * *Exact-quadratic DCP verdict* (`DISCOPT_DCP_EXACT_QUADRATIC`, default ON,
+    51d4f33): `uniform_relax._Builder._dcp` proves a quadratic node by its constant
+    Hessian before the rule walk (`convex_tangent_rows.exact_quadratic_curvature`, the
+    same `eigvalsh` margin test as above). On ex485 the walk took 4.7 s inside the
+    solve and the proof 0.12-0.26 s on an idle box. On a fully loaded box,
+    multithreaded OpenBLAS `eigvalsh` of the 485 x 485 Hessian took 1.5-3.8 s (with
+    `OPENBLAS_NUM_THREADS=1`, 0.2-0.26 s): three BLAS threads spinning against other
+    processes, not against discopt's own threads (the process had 4 threads, all
+    BLAS). Agreement scan, 419 instances (in-repo corpus and the #2487 sets), 10 s
+    each: the fast path answered 3586 times on 38 models and agreed with the walk
+    every time (no UNKNOWN the walk would have kept, no conflict), so on this
+    population it changes no verdict and no relaxation. Bound-neutral panel on those
+    38 models, flag ON vs OFF, `deterministic=True`, `max_nodes=200`: see the PR.
+    Its two differences so far are noise: `chp_shorttermplan1a` differs between two
+    OFF runs as well (bound 196.354 / 196.630, ON 196.295), and on `pedigree_ex485`
+    the fast path fired 0 times in both arms (the bound there is HiGHS's own spread).
+    On its own, this did not move ex485's 30 s bound (6 seeds: 4 equal, 1 better,
+    1 worse): the heuristics-first phase still took 11.8 s of its 9 s cap until the
+    symmetry fix.
 - `pedigree_sim400` (before the exact proof): -2658.9 -> -2664.4 at 30 s, which was the
   classification's set-up time. With the exact proof it gets its row at 30 s (above).
 - `pedigree_ex1058` has no incumbent and no bound in either arm at 30 s.
