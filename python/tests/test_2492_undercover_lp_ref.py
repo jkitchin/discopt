@@ -33,11 +33,11 @@ def lp_ref_off(monkeypatch):
     monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
 
 
-def test_flag_default_off(monkeypatch):
+def test_flag_default_on(monkeypatch):
     monkeypatch.delenv("DISCOPT_UNDERCOVER_LP_REF", raising=False)
-    assert not UC.undercover_lp_ref_enabled()
-    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "1")
     assert UC.undercover_lp_ref_enabled()
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    assert not UC.undercover_lp_ref_enabled()
 
 
 @pytest.mark.parametrize("name", ["alan", "chance", "m3"])

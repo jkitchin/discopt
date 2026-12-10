@@ -636,7 +636,9 @@ def fix_and_propagate(
 
 
 def undercover_lp_ref_enabled() -> bool:
-    """``DISCOPT_UNDERCOVER_LP_REF`` (#2492), read at call time. Default OFF.
+    """``DISCOPT_UNDERCOVER_LP_REF`` (#2492), read at call time. Default ON since its
+    section 5 panel (in-repo corpus plus the 33 #2492 instances, 30 s: 0 problems,
+    certified 60 -> 60, points 77 -> 83, none lost); ``=0`` opts out.
 
     ON: :func:`run_undercover` tries one more fixing alternative ahead of the
     caller's: the optimum of the LP over the model's *linear* rows
@@ -650,11 +652,10 @@ def undercover_lp_ref_enabled() -> bool:
     fails there with ``n`` and succeeds with ``l``. Sequential fix-and-propagate
     runs one whole-model FBBT per cover column, which alone exceeded the budget on
     the large pooling models; the batched fixing runs one FBBT per block.
-    Bound-changing only through the incumbent (every point is verified), so it is
-    default OFF until its section 5 panel; see ``docs/dev/flag-retirement-audit.md``.
+    Bound-changing only through the incumbent (every point is verified); see
+    ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_UNDERCOVER_LP_REF", "0").strip().lower() not in (
-        "",
+    return os.environ.get("DISCOPT_UNDERCOVER_LP_REF", "1").strip().lower() not in (
         "0",
         "false",
         "no",
