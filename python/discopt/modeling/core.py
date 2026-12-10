@@ -12747,6 +12747,7 @@ class Model:
         # caller is handed, not the pre-withdrawal one. Idempotent: a withdrawn
         # certificate is not re-tested. The convex-kernel fast path returns early
         # and calls the same guard at its own return.
+        _t_guard0 = _time.perf_counter()
         if isinstance(result, SolveResult):
             # #1561: after the #772 screen (which may already have withheld the
             # point) and on the same pre-solve snapshot of the declared rows. It
@@ -12784,6 +12785,14 @@ class Model:
                 _declared_names = {v.name for v in self._variables}
                 for _aux_name in _lift_aux_names - _declared_names:
                     result.x.pop(_aux_name, None)
+            # These guards are part of the solve, so their time is billed to it the
+            # way the #1422 and #844 phases above are. On a linear model they build
+            # the affine evaluator for the first time (the route did not need it):
+            # 2.0 s, unreported, on a 125k-column stochastic facility-location MILP
+            # on the Rust MILP engine. Python-driven, so it is ``python_time``.
+            _guard_elapsed = _time.perf_counter() - _t_guard0
+            result.wall_time += _guard_elapsed
+            result.python_time += _guard_elapsed
 
         if llm:
             try:
