@@ -7317,7 +7317,9 @@ class Model:
         # "guess 0.0". Populated by ``from_nl`` from a ``.nl`` file's ``x``
         # segment and by ``set_initial_point``; read back by ``to_nl`` when no
         # explicit ``initial_point=`` is passed. It is a hint for an exporter,
-        # not solver input — nothing on the solve path reads it.
+        # not a warm start. The one solve-path reader is the #2471 early primal
+        # pass, which tries it as one more candidate, adopted only if
+        # ``verify_point`` accepts it on the declared model (#2493).
         self._initial_point: dict[tuple[str, int], float] = {}
         self._aux_counter = 0  # monotonic suffix for if_else auxiliary names
         # How each if_else auxiliary's box was derived (#2061 review).
@@ -14452,10 +14454,15 @@ class Model:
         Notes
         -----
         The point is a hint carried to the exporters -- :meth:`to_nl` writes it
-        as the ``.nl`` ``x`` segment. Nothing on the solve path reads it; warm
-        starting is still ``solve(initial_solution=...)``, deliberately, so that
-        reading a model from a file does not silently change how it is solved
-        (#1225).
+        as the ``.nl`` ``x`` segment. It is not a warm start: warm starting is
+        still ``solve(initial_solution=...)``, deliberately, so that reading a
+        model from a file does not move the NLP starts, the tree or the
+        presolve (#1225). The one solve-path reader is the early primal pass
+        (``discopt._early_primal``, #2493), which tries the point as one more
+        candidate before the setup phases. It becomes an incumbent only if
+        ``verify_point`` accepts it on the declared model, as SCIP tries a
+        solution it is handed. ``heuristics={"early_primal": False}`` turns that
+        off.
 
         A point attached by :func:`from_nl` instead carries the source file's
         values **verbatim**, unclamped, so a round-trip reproduces the file; only
