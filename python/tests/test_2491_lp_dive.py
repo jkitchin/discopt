@@ -127,3 +127,78 @@ def test_branch_integral_children_cover_the_box():
     assert boxes == [(3.0, 4.0), (5.0, 5.0), (6.0, 10.0)]
     # The child that moves the integer off its failed value is explored first.
     assert stack[-1][0][2] == 6.0
+
+
+def _kernel_engine(m):
+    import highspy
+    from discopt._lp_dive import _KernelNodeLP, make_node_lp
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    lb, ub = flat_variable_bounds(m)
+    stats: dict = {}
+    eng = make_node_lp(m, highspy, np.asarray(lb, float), np.asarray(ub, float), stats)
+    assert isinstance(eng, _KernelNodeLP), stats
+    return eng
+
+
+def test_kernel_node_lp_is_the_kernels_lp():
+    """``SpatialNodeLp.assemble`` solved on HiGHS reaches the optimum the kernel's own
+    node solve reports on the same box (the same polytope, another engine)."""
+    import inspect
+
+    from discopt import _rust
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+
+    m = _model()
+    eng = _kernel_engine(m)
+    spec = build_spatial_kernel_spec(m)
+    keys = set(inspect.signature(_rust.solve_spatial_node_py).parameters)
+    lo, hi = eng.lo0.copy(), eng.hi0.copy()
+    hi[0] = 2.0  # a sub-box, so the envelopes are regenerated
+    ref = _rust.solve_spatial_node_py(
+        **{k: v for k, v in spec.items() if k in keys},
+        lo=lo,
+        hi=hi,
+        cut_ptr=np.zeros(1, np.int64),
+        cut_cols=np.zeros(0, np.int64),
+        cut_coeffs=np.zeros(0),
+        cut_rhs=np.zeros(0),
+    )
+    st, x, _ = eng.solve(lo, hi, None, float("inf"))
+    assert st == "optimal" and str(ref["status"]).lower().endswith("optimal")
+    assert abs(float(eng.c @ x) - float(ref["obj"])) <= 1e-7 * (1 + abs(ref["obj"]))
+
+
+def test_refute_box_refutes_only_an_empty_box():
+    import time
+
+    from discopt._lp_dive import refute_box
+
+    m = Model("refute")
+    x = m.continuous("x", lb=-3.0, ub=3.0)
+    y = m.integer("y", lb=0, ub=9)
+    m.subject_to(x * x == y + 0.5)  # y = 9 needs |x| = 2.9; y = 8.5 is not integral
+    m.minimize(x)
+    eng = _kernel_engine(m)
+
+    def box(yv, xlo):
+        lo, hi = eng.lo0.copy(), eng.hi0.copy()
+        lo[1] = hi[1] = yv
+        lo[0] = xlo
+        return lo, hi
+
+    dl = time.perf_counter() + 30.0
+    # x in [2.95, 3]: x*x >= 8.70 > 0.5 + 8 = 8.5, so y = 8 has no point there.
+    verdict, _, n = refute_box(eng, *box(8, 2.95), dl, 200)
+    assert verdict == "refuted", (verdict, n)
+    # y = 8 with x free: x = +-sqrt(8.5) is feasible, so it must not be refuted.
+    verdict, _, n = refute_box(eng, *box(8, -3.0), dl, 200)
+    assert verdict != "refuted", (verdict, n)
+
+
+def test_dive_uses_the_kernel_engine_when_the_producer_takes_the_model(monkeypatch):
+    r = heuristics.lp_dive(_model(), time_limit=20.0)
+    assert r.stats.get("engine") == "kernel", r.stats
+    monkeypatch.setenv("DISCOPT_LP_DIVE_KERNEL", "0")
+    r = heuristics.lp_dive(_model(), time_limit=20.0)
+    assert r.stats.get("engine") == "python", r.stats

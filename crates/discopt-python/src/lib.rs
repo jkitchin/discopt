@@ -100,6 +100,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(spatial_bindings::propagate_spec_py, m)?)?;
+    m.add_class::<spatial_bindings::PySpatialNodeLp>()?;
     m.add_function(wrap_pyfunction!(
         spatial_bindings::solve_spatial_node_py,
         m
