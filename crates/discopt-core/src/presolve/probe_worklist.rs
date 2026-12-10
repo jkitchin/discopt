@@ -22,7 +22,8 @@
 //! order. The fixed point of monotone interval contractors is contained in any
 //! finite number of sweeps' result, so in exact arithmetic it can only be at least
 //! as tight; the visit cap and the tolerance make that a hypothesis to measure,
-//! not a guarantee. Hence the flag and its §5 panel.
+//! not a guarantee. Hence the flag and its §5 panel, which it passed (default ON;
+//! `DISCOPT_PROBE_WORKLIST=0` opts out).
 //!
 //! Per-row work matches [`super::fbbt::fbbt_from_until`]: forward, feasibility
 //! check (against [`FEAS_TOL`]), backward, then, when the sign-domain flag is on,
@@ -45,13 +46,15 @@ use crate::expr::{ConstraintSense, ExprId, ModelRepr, VarType};
 const DEADLINE_POLL_STRIDE: usize = 64;
 
 /// Whether root probing uses worklist propagation (`DISCOPT_PROBE_WORKLIST`).
-/// Default OFF until its §5 panel; `1`/`true`/`on`/`yes` turns it on.
+/// Default ON since its §5 panel (#2507, recorded in
+/// `docs/dev/flag-retirement-audit.md`); `0`/`false`/`off`/`no` restores the
+/// historical five-sweep probe, which stays intact as the opt-out.
 pub fn probe_worklist_enabled() -> bool {
     match std::env::var("DISCOPT_PROBE_WORKLIST") {
-        Err(_) => false,
-        Ok(v) => matches!(
+        Err(_) => true,
+        Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
+            "0" | "false" | "off" | "no"
         ),
     }
 }

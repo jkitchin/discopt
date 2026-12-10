@@ -47,13 +47,15 @@ def _probing_deltas(stats):
     return deltas
 
 
-@pytest.mark.parametrize("worklist", [False, True])
-def test_probe_stats_count_every_binary(monkeypatch, worklist):
-    """Both probe modes probe every binary and fix only y (#2507)."""
-    if worklist:
-        monkeypatch.setenv("DISCOPT_PROBE_WORKLIST", "1")
-    else:
+@pytest.mark.parametrize("env", ["0", "1", None])
+def test_probe_stats_count_every_binary(monkeypatch, env):
+    """Both probe modes probe every binary and fix only y; unset means the
+    worklist probe, the default since its §5 panel (#2507)."""
+    if env is None:
         monkeypatch.delenv("DISCOPT_PROBE_WORKLIST", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_PROBE_WORKLIST", env)
+    worklist = env != "0"
     n_pad = 6
     stats = run_root_presolve(model_to_repr(_padded_model(n_pad)))[1]
     first = dict(_probing_deltas(stats)[0]["probe_stats"])
@@ -64,7 +66,7 @@ def test_probe_stats_count_every_binary(monkeypatch, worklist):
         "useful": 1,
         "last_useful": n_pad + 1,
     }
-    # The worklist probe ran (and only under its flag): the base propagation
+    # The worklist probe ran (and not under the `=0` opt-out): the base propagation
     # visits all three rows, and y's probe visits rows y appears in.
     if worklist:
         assert visits >= 3
