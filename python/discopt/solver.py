@@ -46706,7 +46706,8 @@ def _solve_milp_lazy_native(
         # No publishable point. Name the clock only when the clock is what stopped
         # it; a tree that ran out of nodes to re-queue (a separator that vetoes
         # every point, #1365) ends with nothing, which is ``unknown``.
-        _on_clock = wall_time >= float(time_limit) * (1.0 - 1e-3)
+        # The engine's own elapsed time against the budget it was handed.
+        _on_clock = float(res.wall_time) >= remaining - 0.01
         return SolveResult(
             status="time_limit" if _on_clock else "unknown",
             termination="time_limit" if _on_clock else None,
