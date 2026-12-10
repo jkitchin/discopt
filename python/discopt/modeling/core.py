@@ -6855,11 +6855,13 @@ def _adopt_verified_incumbent(
     ``result`` when it improves on the route's incumbent (#1440, reused by #2471).
 
     Refuses, loudly, a point that contradicts the result: a status of
-    ``"infeasible"``, a certified optimum it improves on, or a proved bound it
-    crosses. One of the two is then unsound and nothing here can tell which, so the
-    route's result stands (§3). The status is never upgraded and ``gap_certified``
-    never set; ``gap`` moves with the (bound, objective) pair (#1386). Returns
-    whether the point was installed.
+    ``"infeasible"``, a proved bound it crosses, or a certified optimum it improves
+    on when there is no proved bound to check it against. One of the two is then
+    unsound and nothing here can tell which, so the route's result stands (§3). A
+    point that improves on a certified optimum without crossing its bound is
+    within the certified gap and is installed (#2490). The status is never
+    upgraded and ``gap_certified`` never set; ``gap`` moves with the (bound,
+    objective) pair (#1386). Returns whether the point was installed.
     """
     import logging as _logging
 
@@ -6885,9 +6887,11 @@ def _adopt_verified_incumbent(
             issue,
         )
         return False
-    if result.gap_certified:
-        # A certified result asserts its incumbent IS the optimum; a verified feasible
-        # point strictly better than it contradicts the certificate.
+    _ci_bound_ok = result.bound is not None and result.bound_valid
+    if result.gap_certified and not _ci_bound_ok:
+        # A certificate with no proved bound to check the point against: the point
+        # improves on what was certified optimal and nothing here can say which of
+        # the two is wrong.
         _ci_log.error(
             "%s %.12g — it improves on the CERTIFIED optimum %.12g this solve reported, "
             "so one of the two is unsound. Keeping the default path's result unchanged. "
@@ -6898,10 +6902,14 @@ def _adopt_verified_incumbent(
             issue,
         )
         return False
-    if (
-        result.bound is not None
-        and result.bound_valid
-        and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(_s * float(result.bound), _ci_cand)
+    # A certified optimum is optimal to within its gap tolerance, not exactly: a
+    # verified point may improve on it by up to that gap without contradicting it
+    # (measured: a convex MIQCP certified at -0.999999997963 with the bound below
+    # it, the heuristics-first point at -0.999999998362, 4e-10 better, was discarded
+    # with an ERROR). What a sound certificate rules out is a point past the proved
+    # bound, checked here for certified and uncertified results alike.
+    if _ci_bound_ok and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(
+        _s * float(result.bound), _ci_cand
     ):
         _ci_log.error(
             "%s %.12g — it crosses the dual bound %.12g this solve proved, so one of the "
