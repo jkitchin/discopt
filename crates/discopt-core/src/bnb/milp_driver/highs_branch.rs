@@ -1225,6 +1225,8 @@ pub(super) mod e2e {
             false,
             None,
             hsep.as_mut(),
+            None,
+            Vec::new(),
         ) {
             Some(o) => {
                 res.best = o.best;

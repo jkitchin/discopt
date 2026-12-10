@@ -126,6 +126,17 @@ pub(super) struct HighsEval {
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
     pub ray: Option<Vec<f64>>,
+    /// #2494: a lazy separator guards incumbents (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`). An
+    /// integral node LP then does not close its node: the point is offered (index in
+    /// [`Self::last_integral`]) and the node stays `Open` until the search environment
+    /// has the separator's verdict. Closing it here would fathom a subtree on a point
+    /// the separator may reject. A strong-branching child evaluated inside `branch`
+    /// that comes out integral stays open too and is branched by the fallback rule
+    /// (every split of an unfixed integer column is a partition, so nothing is lost).
+    pub lazy_defer: bool,
+    /// #2494: the index in [`Self::found`] of the integral point the last call of
+    /// [`Self::evaluate`] ended on, when [`Self::lazy_defer`] kept its node open.
+    pub last_integral: Option<usize>,
 }
 
 /// See [`HighsEval::sb_budget`].
@@ -188,6 +199,8 @@ impl HighsEval {
             stats: EvalStats::default(),
             keep_ray: false,
             ray: None,
+            lazy_defer: false,
+            last_integral: None,
         })
     }
 
@@ -361,6 +374,16 @@ impl HighsEval {
                     // safety layer verified on the original rows and bounds (#2163),
                     // valued exactly (`c . x`, #2136).
                     let (x, v) = integral_incumbent(ctx, &nl.sol.x);
+                    if self.lazy_defer {
+                        // #2494: the node is done only once the lazy separator accepts
+                        // the point; until then it stays open on its (valid) LP bound.
+                        self.last_integral = Some(self.found.len());
+                        self.found.push((x, v));
+                        node.lower_bound = node.lower_bound.max(bound + oc);
+                        self.stats.integral += 1;
+                        self.stats.open += 1;
+                        return Some(SearchResult::Open);
+                    }
                     self.offer(Some((x, v)));
                     node.lower_bound = node.lower_bound.max(bound + oc);
                     self.stats.integral += 1;
@@ -459,6 +482,7 @@ impl HighsEval {
         }
         let mut first = true;
         self.ray = None;
+        self.last_integral = None;
         loop {
             if !first && !inheuristic && node.lower_bound > optimality_limit {
                 return SearchResult::Open;

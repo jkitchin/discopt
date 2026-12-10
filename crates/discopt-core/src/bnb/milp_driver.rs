@@ -1010,6 +1010,53 @@ fn highs_mip_search() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests force `DISCOPT_MILP_LAZY_HIGHS_SEARCH` without touching the process
+    /// environment (tests run in parallel).
+    static FORCE_LAZY_HIGHS_SEARCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_MILP_LAZY_HIGHS_SEARCH` (#2494): run the HiGHS-design search
+/// ([`highs_mip_search`]) under a lazy separator and/or a node hook, instead of
+/// switching to the batched search whenever one is installed.
+///
+/// The LP/NLP-BB master always carries a lazy separator, so it always ran the batched
+/// search; on big-M masters that search reached no integer point (`fo9`'s captured
+/// master, 20 s: plain `solve_milp` first point 48.25, the hooked solve none, 12,372
+/// master nodes with `mipsol_calls = 0`; performance-plan §138.1). Under the flag the
+/// search applies the batched search's hook protocol: every incumbent candidate (a node
+/// LP's integral point, a strong-branching probe's, a heuristic's, the driver's
+/// initial point) goes through the separator before it is adopted; an integral node
+/// stays open until the separator accepts its point; a veto's rows enter the search's
+/// LP pinned (never aged out) and the node is re-evaluated against them; a veto that
+/// adds no row leaves the node open to be branched (a partition, never a lost point);
+/// the node hook separates fractional nodes within `node_hook_rounds` and
+/// `node_hook_cut_cap`. A failed hook stops the search uncertified.
+///
+/// **Default OFF**, pending its graduation panel (CLAUDE.md §5; row in
+/// `docs/dev/flag-retirement-audit.md`). `=1` opts in. Read per solve; garbage is
+/// refused.
+fn lazy_highs_search_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_LAZY_HIGHS_SEARCH.with(|f| f.get()) {
+        return v;
+    }
+    let raw = std::env::var("DISCOPT_MILP_LAZY_HIGHS_SEARCH").unwrap_or_default();
+    parse_lazy_highs_search(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The parse table behind [`lazy_highs_search_enabled`].
+fn parse_lazy_highs_search(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_MILP_LAZY_HIGHS_SEARCH={other:?} is not recognized (expected 1 or 0)"
+        )),
+    }
+}
+
 /// Under the sequential search: node boxes from the persistent incremental `HighsDomain`
 /// instead of per-node FBBT (gap plan §12.31). Default OFF, a documented opt-in: the
 /// HiGHS-faithful domain (30 % acceptance rule for continuous columns, change-triggered
@@ -10317,10 +10364,12 @@ fn solve_milp_node_search(
     // domain (HiGHS's design), so a caller who turned propagation off gets the search
     // that honours it rather than a silently ignored option. And the off-root repair
     // dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
+    // #2494: under `DISCOPT_MILP_LAZY_HIGHS_SEARCH` the route also takes the lazy
+    // separator and the node hook (see [`lazy_highs_search_enabled`]).
+    let hooks_on_route = (lazy.is_some() || node.is_some()) && lazy_highs_search_enabled();
     let mut highs_route = !opts.batched_search
         && highs_mip_search()
-        && lazy.is_none()
-        && node.is_none()
+        && ((lazy.is_none() && node.is_none()) || hooks_on_route)
         && opts.node_propagation
         && dive_stride() == DIVE_STRIDE_DEFAULT
         && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
@@ -10822,7 +10871,9 @@ fn solve_milp_node_search(
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
                     abs_gap_tol: opts.abs_gap_tol,
-                    heuristics: opts.heuristics,
+                    // As in the batched search: heuristics under a lazy separator only
+                    // with `DISCOPT_MILP_LAZY_HEUR`.
+                    heuristics: opts.heuristics && (lazy.is_none() || lazy_heur),
                     strong_branch: opts.strong_branch,
                     stall_at: opts
                         .stall_time_s
@@ -11014,6 +11065,8 @@ fn solve_milp_node_search(
                     highs_sep
                         .as_mut()
                         .filter(|_| highs_env::search_sepa_enabled()),
+                    hooks_on_route.then_some(highs_env::LazyHooks { lazy, node }),
+                    std::mem::take(&mut lazy_pending),
                 );
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
@@ -11051,8 +11104,8 @@ fn solve_milp_node_search(
         };
 
         if let Some(o) = highs_outcome.take() {
-            return highs_search_result(
-                o,
+            let mut res = highs_search_result(
+                o.clone(),
                 c,
                 ns,
                 obj_const,
@@ -11063,6 +11116,13 @@ fn solve_milp_node_search(
                 root_cut_rows,
                 milp_depth == 0,
             );
+            // #2494: the driver's own separations before the hand-off (pre-root
+            // heuristics, root offers) plus the search's.
+            res.lazy_calls = lazy_calls + o.lazy_calls;
+            res.lazy_requeues = lazy_requeue_events + o.lazy_requeues;
+            res.node_calls = node_calls + o.node_calls;
+            res.node_cuts_added = node_cuts_added + o.node_cuts_added;
+            return res;
         }
         // --- sequential reduce: apply tree mutations in batch order ---
         let mut hit_unbounded = false;
@@ -12197,6 +12257,7 @@ fn highs_search_result(
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
+            Some(highs_env::Stop::HookFailed) => MilpStop::HookFailed,
             Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
                 MilpStop::Work
             }
@@ -26284,5 +26345,414 @@ mod lazy_heur_2481 {
         assert_eq!(*iters, 3);
         assert_eq!(root.col_status, vec![BASIC, AT_LOWER, AT_LOWER, BASIC]);
         assert_eq!(root.basic_vars, vec![0, 3]);
+    }
+}
+
+/// #2494 (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`): the HiGHS-design search under a lazy
+/// separator and a node hook. Every test pins the route with the thread-local overrides
+/// and asserts that the route ran and the hook fired (CLAUDE.md §6) before it asserts a
+/// verdict; correctness is checked against brute force over the hidden constraints.
+#[cfg(test)]
+mod lazy_highs_search_2494 {
+    use super::*;
+    use crate::lp::simplex::sparse::SparseCols;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Pins `DISCOPT_HIGHS_MIP_SEARCH` on and `DISCOPT_MILP_LAZY_HIGHS_SEARCH` to `on`
+    /// for this thread; restored on drop.
+    struct Route;
+    impl Route {
+        fn pin(on: bool) -> Route {
+            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+            FORCE_LAZY_HIGHS_SEARCH.with(|f| f.set(Some(on)));
+            Route
+        }
+    }
+    impl Drop for Route {
+        fn drop(&mut self) {
+            FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+            FORCE_LAZY_HIGHS_SEARCH.with(|f| f.set(None));
+        }
+    }
+
+    /// Route runs under a hook (sub-MIP searches, which carry none, do not count).
+    fn runs() -> usize {
+        highs_env::HOOKED_RUNS.with(|r| r.get())
+    }
+
+    /// `min -w.x` over `n` binaries subject to two knapsack rows `A x + s = cap`
+    /// (`s >= 0`), in the driver's equality form with explicit slacks.
+    struct Knap2 {
+        n: usize,
+        w: Vec<f64>,
+        a: [Vec<f64>; 2],
+        cap: [f64; 2],
+    }
+
+    impl Knap2 {
+        fn random(seed: u64, n: usize) -> Knap2 {
+            let mut st = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next = || {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((st >> 33) % 89) as f64 + 5.0
+            };
+            let w: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a0: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a1: Vec<f64> = (0..n).map(|_| next()).collect();
+            let cap = [
+                (a0.iter().sum::<f64>() * 0.5).floor() + 0.5,
+                (a1.iter().sum::<f64>() * 0.6).floor() + 0.5,
+            ];
+            Knap2 {
+                n,
+                w,
+                a: [a0, a1],
+                cap,
+            }
+        }
+
+        fn solve(
+            &self,
+            lazy: Option<&dyn MilpLazyHook>,
+            node: Option<&dyn MilpNodeHook>,
+            root_cuts: bool,
+        ) -> MilpResult {
+            let (n, m) = (self.n + 2, 2);
+            let mut dense = vec![0.0; m * n];
+            for (i, row) in self.a.iter().enumerate() {
+                for j in 0..self.n {
+                    dense[i * n + j] = row[j];
+                }
+                dense[i * n + self.n + i] = 1.0;
+            }
+            let mut c: Vec<f64> = self.w.iter().map(|v| -v).collect();
+            c.extend([0.0, 0.0]);
+            let l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            u[self.n] = INF;
+            u[self.n + 1] = INF;
+            let mut opts = super::hook_stop_2223::opts(self.n, (0..self.n).collect());
+            if !root_cuts {
+                opts.root_cuts = 0;
+                opts.cut_rounds = 0;
+            }
+            opts.node_hook_rounds = 4;
+            opts.node_hook_cut_cap = 1000;
+            solve_milp_node_hooked(
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &self.cap,
+                0.0,
+                &opts,
+                None,
+                lazy,
+                node,
+            )
+        }
+
+        /// Brute-force optimum under the knapsack rows and the hidden pairs.
+        fn brute(&self, pairs: &[(usize, usize)]) -> f64 {
+            let mut best = 0.0f64;
+            for mask in 0u32..(1u32 << self.n) {
+                let on = |j: usize| (mask >> j) & 1 == 1;
+                if pairs.iter().any(|&(i, k)| on(i) && on(k)) {
+                    continue;
+                }
+                let fits = (0..2).all(|r| {
+                    (0..self.n)
+                        .filter(|&j| on(j))
+                        .map(|j| self.a[r][j])
+                        .sum::<f64>()
+                        <= self.cap[r]
+                });
+                if !fits {
+                    continue;
+                }
+                let v: f64 = (0..self.n).filter(|&j| on(j)).map(|j| -self.w[j]).sum();
+                best = best.min(v);
+            }
+            best
+        }
+    }
+
+    /// A hidden constraint the model does not carry: at most one of each pair. The
+    /// lazy separator returns each violated pair's row `-x_i - x_k >= -1` only the
+    /// first time (the OA separator's contract: it returns the rows it ADDS), so a
+    /// point violating a row it already returned is accepted -- the search must
+    /// screen such points itself. The node hook returns the violated pair rows at a
+    /// fractional point (they are globally valid).
+    struct Pairs {
+        n: usize,
+        pairs: Vec<(usize, usize)>,
+        returned: std::sync::Mutex<HashSet<(usize, usize)>>,
+        calls: AtomicUsize,
+        node_calls: AtomicUsize,
+        once: bool,
+    }
+
+    impl Pairs {
+        fn new(n: usize, pairs: Vec<(usize, usize)>, once: bool) -> Pairs {
+            Pairs {
+                n,
+                pairs,
+                returned: std::sync::Mutex::new(HashSet::new()),
+                calls: AtomicUsize::new(0),
+                node_calls: AtomicUsize::new(0),
+                once,
+            }
+        }
+
+        fn row(&self, i: usize, k: usize) -> GomoryCut {
+            let mut coeffs = vec![0.0; self.n];
+            coeffs[i] = -1.0;
+            coeffs[k] = -1.0;
+            GomoryCut { coeffs, rhs: -1.0 }
+        }
+    }
+
+    impl MilpLazyHook for Pairs {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut seen = self.returned.lock().unwrap();
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.5 && (!self.once || seen.insert((i, k))))
+                .map(|&(i, k)| self.row(i, k))
+                .collect();
+            if cuts.is_empty() {
+                MilpLazyVerdict::Accept
+            } else {
+                MilpLazyVerdict::Reject(cuts)
+            }
+        }
+    }
+
+    impl MilpNodeHook for Pairs {
+        fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
+            self.node_calls.fetch_add(1, Ordering::SeqCst);
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.0 + 1e-6)
+                .map(|&(i, k)| self.row(i, k))
+                .collect();
+            if cuts.is_empty() {
+                MilpNodeVerdict::None
+            } else {
+                MilpNodeVerdict::Cuts(cuts)
+            }
+        }
+    }
+
+    const PAIRS: [(usize, usize); 7] = [(0, 1), (2, 3), (4, 5), (1, 6), (7, 8), (9, 10), (3, 11)];
+
+    fn check(r: &MilpResult, want: f64, pairs: &[(usize, usize)], tag: &str) {
+        assert_eq!(r.status, MilpStatus::Optimal, "{tag}");
+        assert!((r.obj - want).abs() < 1e-6, "{tag}: {} vs {want}", r.obj);
+        assert!(
+            r.bound <= want + 1e-6,
+            "{tag}: bound {} above {want}",
+            r.bound
+        );
+        for &(i, j) in pairs {
+            assert!(r.x[i] + r.x[j] < 1.5, "{tag}: pair ({i},{j}) violated");
+        }
+    }
+
+    /// Soundness under the lazy separator: on and off the route, with and without root
+    /// cuts and heuristics, every certified optimum equals the brute-force optimum
+    /// under the hidden pairs, the returned point satisfies them, and the bound never
+    /// crosses the optimum. The route must have run, with separator calls.
+    #[test]
+    fn lazy_route_certifies_the_true_optimum() {
+        let n = 12;
+        let mut route_runs = 0usize;
+        let mut route_calls = 0usize;
+        let mut route_requeues = 0usize;
+        for seed in 0..16u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&PAIRS);
+            for on in [false, true] {
+                for root_cuts in [false, true] {
+                    for heur in [false, true] {
+                        let _h = super::lazy_heur_override_guard(heur);
+                        let _r = Route::pin(on);
+                        let h = Pairs::new(n, PAIRS.to_vec(), true);
+                        let r0 = runs();
+                        let r = k.solve(Some(&h), None, root_cuts);
+                        let tag = format!("seed {seed} on={on} cuts={root_cuts} heur={heur}");
+                        check(&r, want, &PAIRS, &tag);
+                        let fired = runs() > r0;
+                        if !on {
+                            assert!(!fired, "{tag}: the route ran with the flag off");
+                        } else if fired {
+                            route_runs += 1;
+                            route_calls += r.lazy_calls;
+                            route_requeues += r.lazy_requeues;
+                            assert!(r.lazy_calls > 0, "{tag}: route ran, no separator call");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            route_runs > 0,
+            "the HiGHS-design search never ran under the hook"
+        );
+        assert!(route_calls > 0, "the separator never fired on the route");
+        // A node whose own integral point was vetoed was re-evaluated against the rows.
+        assert!(route_requeues > 0, "no node was re-evaluated after a veto");
+    }
+
+    /// The node hook on the route: fractional points are separated (the hook sees
+    /// fractional points and adds rows), and the certified answer is still the true
+    /// optimum. With the same pairs as lazy rows, so integral points are checked too.
+    #[test]
+    fn node_hook_on_the_route_separates_fractional_points() {
+        let n = 12;
+        let mut node_calls = 0usize;
+        let mut node_rows = 0usize;
+        let mut route_runs = 0usize;
+        for seed in 0..16u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&PAIRS);
+            let _r = Route::pin(true);
+            let h = Pairs::new(n, PAIRS.to_vec(), false);
+            let r0 = runs();
+            let r = k.solve(Some(&h), Some(&h), false);
+            let tag = format!("seed {seed}");
+            check(&r, want, &PAIRS, &tag);
+            if runs() > r0 {
+                route_runs += 1;
+                node_calls += r.node_calls;
+                node_rows += r.node_cuts_added;
+                assert_eq!(
+                    r.node_calls,
+                    h.node_calls.load(Ordering::SeqCst),
+                    "{tag}: node calls miscounted"
+                );
+            }
+        }
+        assert!(route_runs > 0, "the route never ran");
+        assert!(node_calls > 0, "the node hook never fired on the route");
+        assert!(node_rows > 0, "the node hook added no row on the route");
+    }
+
+    /// The route under a node hook alone (no lazy separator): the node rows are valid
+    /// cuts of a model that already carries nothing hidden, so the answer is the plain
+    /// optimum.
+    #[test]
+    fn node_hook_alone_keeps_the_plain_optimum() {
+        let n = 12;
+        let mut route_runs = 0usize;
+        for seed in 0..8u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&[]);
+            let _r = Route::pin(true);
+            // No pairs: the hook is called and never cuts.
+            let h = Pairs::new(n, Vec::new(), false);
+            let r0 = runs();
+            let r = k.solve(None, Some(&h), false);
+            check(&r, want, &[], &format!("seed {seed}"));
+            if runs() > r0 {
+                route_runs += 1;
+            }
+        }
+        assert!(route_runs > 0, "the route never ran");
+    }
+
+    struct Fails(AtomicUsize);
+
+    impl MilpLazyHook for Fails {
+        fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MilpLazyVerdict::Failed
+        }
+    }
+
+    /// A failed separator stops the route uncertified (never `Optimal`, never a point
+    /// the separator did not accept).
+    #[test]
+    fn failed_separator_stops_the_route_uncertified() {
+        let mut fired = 0usize;
+        for seed in 0..8u64 {
+            let k = Knap2::random(seed, 12);
+            let _h = super::lazy_heur_override_guard(false);
+            let _r = Route::pin(true);
+            let h = Fails(AtomicUsize::new(0));
+            let r0 = runs();
+            let r = k.solve(Some(&h), None, false);
+            if runs() == r0 {
+                continue;
+            }
+            fired += h.0.load(Ordering::SeqCst);
+            assert_ne!(r.status, MilpStatus::Optimal, "seed {seed}");
+            assert_ne!(
+                r.status,
+                MilpStatus::Feasible,
+                "seed {seed}: no point was accepted"
+            );
+            assert_eq!(r.stop, MilpStop::HookFailed, "seed {seed}");
+        }
+        assert!(
+            fired > 0,
+            "the failing separator was never called on the route"
+        );
+    }
+
+    struct VetoesWithoutRows(AtomicUsize);
+
+    impl MilpLazyHook for VetoesWithoutRows {
+        fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MilpLazyVerdict::Reject(Vec::new())
+        }
+    }
+
+    /// A separator that vetoes every point without a row cannot make the LP move: the
+    /// route must still terminate (the vetoed node is branched), accept nothing and
+    /// claim nothing.
+    #[test]
+    fn rowless_vetoes_terminate_without_a_claim() {
+        let k = Knap2::random(3, 12);
+        let _h = super::lazy_heur_override_guard(false);
+        let _r = Route::pin(true);
+        let h = VetoesWithoutRows(AtomicUsize::new(0));
+        let r0 = runs();
+        let r = k.solve(Some(&h), None, false);
+        assert!(runs() > r0, "the route did not run");
+        assert!(
+            h.0.load(Ordering::SeqCst) > 0,
+            "the separator was never called"
+        );
+        assert_ne!(r.status, MilpStatus::Optimal);
+        assert_ne!(r.status, MilpStatus::Feasible);
+        assert_ne!(
+            r.status,
+            MilpStatus::Infeasible,
+            "a veto without rows proves nothing"
+        );
+    }
+
+    #[test]
+    fn flag_parse_table() {
+        for off in ["", "0", "false", "no", "off", " OFF "] {
+            assert!(!parse_lazy_highs_search(off).unwrap(), "{off:?}");
+        }
+        for on in ["1", "true", "yes", "on", "TRUE"] {
+            assert!(parse_lazy_highs_search(on).unwrap(), "{on:?}");
+        }
+        for bad in ["2", "maybe"] {
+            assert!(parse_lazy_highs_search(bad).is_err(), "{bad:?}");
+        }
     }
 }
