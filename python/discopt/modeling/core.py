@@ -12043,6 +12043,13 @@ class Model:
                                 kwargs.get("ipopt_options"), kwargs.get("pounce_options")
                             ),
                         )
+                        # #2491: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
+                        # OFF) when the phase found nothing; its point is used exactly
+                        # as the phase's would be.
+                        if _heur_first is None:
+                            from discopt.solver import _lp_dive_point
+
+                            _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 

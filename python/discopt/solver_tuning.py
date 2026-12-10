@@ -95,6 +95,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "alns",
     "linear_rounding",
     "nl_dive",
+    "lp_dive",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -111,7 +112,8 @@ _HEUR_MODES = ("auto", "on", "off")
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
 #: change that. ``nl_dive`` (#2491) graduated on its panel (2026-12-10, with
 #: ``DISCOPT_EXACT_CONSTANT_ABS``).
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
+#: ``lp_dive`` (#2491) is new and off pending its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "lp_dive"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2764,6 +2766,13 @@ class SolverTuning:
     ``presolve/nl_dive.rs``), then solves the continuous problem on each leaf box.
     ``"auto"`` (ON since its section 5 panel, ``docs/dev/flag-retirement-audit.md``),
     ``"on"`` or ``"off"``."""
+
+    heur_lp_dive: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_DIVE"))
+    """LP-guided dive with backtracking after one OBBT round (#2491,
+    :func:`discopt.heuristics.lp_dive`), run by ``Model.solve`` when the
+    heuristics-first phase found no point (:func:`discopt.solver._lp_dive_point`).
+    ``"auto"`` (OFF pending its section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS`
+    and ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

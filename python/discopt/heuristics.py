@@ -527,6 +527,94 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
     return found
 
 
+def lp_dive(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    threads: int = 4,
+    obbt_share: float = 0.35,
+    obbt_rounds: int = 2,
+    nlp_cap: float = 10.0,
+    **options,
+) -> HeuristicResult:
+    """LP-guided dive with backtracking, after FBBT and one OBBT round (#2491).
+
+    See :mod:`discopt._lp_dive`. Each integral node LP point is completed by
+    fixing its integers on the FBBT box, propagating, and solving the continuous
+    NLP. Three attempts, each capped at ``nlp_cap`` seconds: a limited-memory
+    Hessian, ``mu_strategy=adaptive``, then the backend's defaults. On
+    gastrans582_cool12 the defaults reached TIME_LIMIT from all four starts tried
+    on an assignment SCIP completes in 0.6 s; the other two options found a point
+    from three or four of them (``performance-plan.md`` section 139.11). The point
+    must pass the shared :func:`_finish` gate. ``start``, ``incumbent`` and
+    ``seed`` are unused.
+    """
+    run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
+    from discopt import _lp_dive
+    from discopt._optional_highs import highs_available
+    from discopt._relax.primal_heuristics import _is_nlp_feasible
+
+    if not highs_available():
+        return run.declined("highspy is not installed")
+    if run.deadline is None:
+        return run.declined("lp_dive needs a time_limit (its OBBT share is a fraction of it)")
+    sizes = [int(np.size(v.lb)) for v in model._variables]
+    attempts = (
+        {"hessian_approximation": "limited-memory"},
+        {"mu_strategy": "adaptive"},
+        {},
+    )
+
+    def complete(lo: np.ndarray, hi: np.ndarray, x_lp: np.ndarray) -> Optional[np.ndarray]:
+        with model.saved_bounds():
+            off = 0
+            for v, kk in zip(model._variables, sizes):
+                shape = np.shape(v.lb)
+                v.lb = lo[off : off + kk].reshape(shape)
+                v.ub = hi[off : off + kk].reshape(shape)
+                off += kk
+            evaluator = _evaluator(model)
+            x0 = np.clip(_clipped_midpoint(model), lo, hi)
+            for extra in attempts:
+                left = run.remaining()
+                if left is not None and left <= 0.05:
+                    return None
+                opts = {**extra, "max_wall_time": float(min(nlp_cap, left))}
+                out = run.backend(evaluator, x0, options=opts)
+                if out is None or not _is_nlp_feasible(out):
+                    run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
+                    continue
+                res = _finish(model, "lp_dive", np.asarray(out.x), run.t0, {}, None)
+                if res.status == "found":
+                    return np.asarray(out.x, dtype=np.float64)
+        return None
+
+    # Under ``deterministic`` a sub-solve's wall cap becomes the role-1 remainder
+    # (#2120); narrow that remainder to this call's own deadline, as nl_dive does.
+    from discopt.solver_tuning import ROLE1_DEADLINE
+
+    outer = ROLE1_DEADLINE.get()
+    narrowed = run.deadline if outer is None else min(outer, run.deadline)
+    tok = ROLE1_DEADLINE.set(narrowed)
+    try:
+        found = _lp_dive.search(
+            model,
+            float(run.deadline),
+            complete,
+            threads=max(1, int(threads)),
+            obbt_share=float(obbt_share),
+            obbt_rounds=int(obbt_rounds),
+            stats=run.stats,
+        )
+    finally:
+        ROLE1_DEADLINE.reset(tok)
+    return run.finish(found, reason_if_none=str(run.stats.get("reason", "no point")))
+
+
 def _diving(mode: str, model, start, time_limit, deterministic, options) -> HeuristicResult:
     run = _Run(model, f"{mode}_diving", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
@@ -1980,6 +2068,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "consensus_multistart": consensus_multistart,
     "early_primal": early_primal,
     "nl_dive": nl_dive,
+    "lp_dive": lp_dive,
 }
 
 

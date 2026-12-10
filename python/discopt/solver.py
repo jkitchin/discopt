@@ -17340,6 +17340,71 @@ def _heur_first_run(
     return None
 
 
+#: Share of the time left after the heuristics-first phase that :func:`_lp_dive_point`
+#: may use (#2491). On gastrans582_cool12 the heuristic needs about 46 s (two OBBT
+#: rounds, 24 s; 39 node LPs; one completion NLP), so it can only pay off at limits
+#: well above 30 s; the rest of the solve keeps the remainder.
+_LP_DIVE_FRAC = 0.7
+
+
+def _lp_dive_point(
+    model: Model, time_limit: float, t_solve0: float
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """Run :func:`discopt.heuristics.lp_dive` when the heuristics-first phase found
+    no point (#2491); ``(x_flat, model_objective, "lp_dive")`` or ``None``.
+
+    Default OFF (``DISCOPT_HEUR_LP_DIVE``, :data:`solver_tuning.DEFAULT_OFF_HEURISTICS`)
+    pending its section 5 panel. Only for models with integer columns. Its budget is
+    ``_LP_DIVE_FRAC`` of the time left, published as the solve deadline for its
+    duration, as :func:`_heur_first_point` publishes the phase's. A point is
+    returned only if it passed the heuristic's ``verify_point`` gate.
+    """
+    from discopt.solver_tuning import current as _current_tuning
+
+    if not _current_tuning().heuristic_runs("lp_dive"):
+        return None
+    if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
+        return None
+    left = float(time_limit) - (time.perf_counter() - t_solve0)
+    budget = _LP_DIVE_FRAC * left
+    if not np.isfinite(budget) or budget <= 1.0:
+        return None
+    t0 = time.perf_counter()
+    return contextvars.copy_context().run(_lp_dive_scoped, model, budget, t0 + budget)
+
+
+def _lp_dive_scoped(model: Model, budget: float, deadline: float):
+    """:func:`_lp_dive_point`'s body under its published deadline."""
+    from discopt import heuristics as _H
+
+    _had = "_solve_deadline" in model.__dict__
+    _prev = model.__dict__.get("_solve_deadline")
+    model._solve_deadline = deadline
+    _role1 = _ROLE1_DEADLINE.set(deadline)
+    try:
+        r = _H.lp_dive(model, time_limit=budget)
+    except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
+        logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
+        return None
+    finally:
+        _ROLE1_DEADLINE.reset(_role1)
+        if _had:
+            model._solve_deadline = _prev
+        else:
+            model.__dict__.pop("_solve_deadline", None)
+    HEUR_FIRST_STATS[f"lp_dive:{r.status}"] += 1
+    logger.info(
+        "lp_dive (#2491): %s in %.2f s of %.2f s (%s)",
+        r.status,
+        float(r.stats.get("wall", 0.0)),
+        budget,
+        {k: r.stats[k] for k in ("obbt_lps", "obbt_s", "nodes", "completions") if k in r.stats},
+    )
+    if r.status == "found" and r.x_flat is not None and r.objective is not None:
+        return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), "lp_dive"
+    return None
+
+
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
 HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 
