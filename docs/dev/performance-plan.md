@@ -19970,3 +19970,42 @@ The `=0` / `off` opt-outs remain.
   (25-50 s standalone).
 - crudeoil, tls7, beuster, nuclear49, routingdelay_bigm, waters and watersbp get no point from
   the dive at all.
+
+### 139.7 Where the remaining 23 lose their time (2026-12-10)
+
+After graduation, 9 of #2491's 32 have a point at 30 s. These are standalone probes of the
+rest; the scripts are in the session scratchpad.
+
+**Falsified: start the leaf NLPs from the phase's shared start.**
+- Leaf NLP time barely changes: parabol5_2_2 8.3 -> 8.2 s, watercontamination0202
+  5.8 -> 6.0 s.
+- elec200 drops from 24 s to 1.7 s, but only because its start is already the NLP optimum,
+  and computing that start took 17 s.
+
+**Falsified: a width-relative requeue threshold in the Rust dive.** Thresholds of 1e-3, 1e-2
+and 5e-2 of the domain width cut the row visits per node by up to 35% on primary. The dive
+still times out (1518 -> 2301 nodes in the same 15 s), so primary's dive is search-bound,
+not propagation-bound. primary finds its point with a 4 s dive anyway, from the box returned
+at the timeout. The change was not kept.
+
+**The leaf NLP is the cost on parabol, watercontamination, elec200 and deb9.**
+- POUNCE spends about 220 ms per iteration on parabol5_2_2's 40k x 40k leaf (41 iterations,
+  9.2 s). Python callbacks account for under 0.5 s of that.
+- cyipopt does worse on the same leaf: at iteration 0 when its 60 s limit expired.
+- elec200 (600 variables, dense 180k-nonzero Hessian, no integers): 17 s exact, 4.6 s with a
+  limited-memory Hessian.
+- In the 30 s solve of parabol5_2_2, the phase ends at 20 s with no point, the pre-solve
+  structure passes spend the next 12 s and give up, and the solve returns without searching.
+  8.4 s pass before the phase starts, 3.4 s of them in early primal.
+
+**gastrans: OBBT restricted to nonlinear columns, then an LP per leaf.**
+- The McCormick term inventory has 710 columns in nonlinear terms (34 bilinear, 358
+  monomial, 1155 general).
+- One warm-started, filtered HiGHS OBBT round over only those columns: 625 LPs, 20 s,
+  32 ms per LP. Log-volume of the continuous box: -6633 (FBBT) -> -7976.
+- From that box the dive reaches 16 leaves in 0.9 s. A McCormick LP rebuilt on each leaf's
+  box refutes all 16, at 0.5-0.7 s per leaf after the first.
+- So the LP must guide the dive at each node, with backtracking on a refutation, instead of
+  judging finished leaves. That is SCIP's route (OBBT, an LP tree, a sub-solve heuristic).
+- Two costs stand in the way: the relaxation rebuild per node (0.6 s, against SCIP's 2.5 ms
+  per LP) and the OBBT round (20 s, against SCIP's 6.6 s).
