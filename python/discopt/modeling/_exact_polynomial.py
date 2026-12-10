@@ -1638,8 +1638,9 @@ _U = Fraction(1, 2**53)
 
 
 def _exact_constant_abs_enabled() -> bool:
-    """``DISCOPT_EXACT_CONSTANT_ABS`` (#2491), default OFF pending its section 5 panel
-    (``docs/dev/flag-retirement-audit.md``); read at call time.
+    """``DISCOPT_EXACT_CONSTANT_ABS`` (#2491), default ON since its section 5 panel
+    (2026-12-10, ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the rewrite.
+    Read at call time.
 
     ON: a body whose only catastrophically cancelling monomial is the **constant** is
     not rewritten when that constant's binary64 error is negligible in absolute
@@ -1661,11 +1662,11 @@ def _exact_constant_abs_enabled() -> bool:
     """
     import os
 
-    return os.environ.get("DISCOPT_EXACT_CONSTANT_ABS", "0").strip().lower() in (
-        "1",
-        "true",
-        "on",
-        "yes",
+    return os.environ.get("DISCOPT_EXACT_CONSTANT_ABS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
     )
 
 

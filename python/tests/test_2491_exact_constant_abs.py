@@ -24,16 +24,20 @@ def _pball_row(m):
 
 
 @pytest.mark.unit
-def test_constant_only_cancellation_is_rewritten_by_default(monkeypatch):
-    monkeypatch.delenv("DISCOPT_EXACT_CONSTANT_ABS", raising=False)
+def test_constant_only_cancellation_is_rewritten_with_the_opt_out(monkeypatch):
+    monkeypatch.setenv("DISCOPT_EXACT_CONSTANT_ABS", "0")
     m = dm.Model()
     body = _pball_row(m)
     assert canonicalize_expression(body) is not body
 
 
 @pytest.mark.unit
-def test_constant_only_cancellation_is_kept_with_the_flag(monkeypatch):
-    monkeypatch.setenv("DISCOPT_EXACT_CONSTANT_ABS", "1")
+@pytest.mark.parametrize("value", [None, "1"])
+def test_constant_only_cancellation_is_kept_by_default(value, monkeypatch):
+    if value is None:
+        monkeypatch.delenv("DISCOPT_EXACT_CONSTANT_ABS", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_EXACT_CONSTANT_ABS", value)
     m = dm.Model()
     body = _pball_row(m)
     assert canonicalize_expression(body) is body

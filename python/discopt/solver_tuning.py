@@ -109,8 +109,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: stays here as a documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
-#: change that.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "nl_dive"})
+#: change that. ``nl_dive`` (#2491) graduated on its panel (2026-12-10, with
+#: ``DISCOPT_EXACT_CONSTANT_ABS``).
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2761,8 +2762,8 @@ class SolverTuning:
     :func:`discopt.heuristics.nl_dive`): a constraint-programming dive over the
     integers that propagates every fixing through all rows with worklist FBBT (Rust
     ``presolve/nl_dive.rs``), then solves the continuous problem on each leaf box.
-    ``"auto"`` (OFF pending its section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS`
-    and ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+    ``"auto"`` (ON since its section 5 panel, ``docs/dev/flag-retirement-audit.md``),
+    ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

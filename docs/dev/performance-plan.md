@@ -19910,3 +19910,63 @@ the five (one run each):
 Every objective is above its MINLPLib reference (109.80 opt, 0.29, 8.22, 13.93, 9.78 best).
 Several solves overran the 30 s limit (31-41 s wall), which happens without the flags too. The
 two flags go to one bundled section 5 panel.
+
+
+### 139.6 The bundled panel, two defects it found, and graduation (2026-12-10)
+
+`flag_onoff_corpus_panel.py --flag DISCOPT_HEUR_NL_DIVE,DISCOPT_EXACT_CONSTANT_ABS
+--time-limit 30 --jobs 2` over 105 instances (the in-repo corpus plus #2491's 32), arms
+interleaved per instance. The panel was run three times.
+
+**Run 1 was not cert-clean.** On parabol5_2_3 the ON arm returned an incumbent that the panel's
+`check_feasibility` at 1e-5 rejected: equality residuals 4.6e-5, 1.3e-4 and 4.5e-5. The point
+had passed `verify_point`, whose allowance scales with the row's term magnitudes (the rows
+carry `x**2 + 300 x - 400 y`). Running the dive alone with a time limit reproduced it:
+- 21 s limit: Ipopt stopped with TIME_LIMIT, and its iterate failed the 1e-5 check (3.9e-5);
+- 25 s limit: Ipopt reached OPTIMAL, and the point passed.
+
+Fix: a leaf NLP point is offered only when its backend status is OPTIMAL. That makes the check
+stricter, not looser.
+
+**Run 2 was cert-clean.**
+- 148 checks, 0 infeasible; certified 59 -> 59; points 71 -> 77.
+- It lost `heatexch_gen3`, as run 1 had. With the flags off, `linear_rounding` finds its point
+  in 2.7 s. With them on, the dive was given 3.37 s and ran 6.75 s, using the whole phase.
+- Cause: under `deterministic`, which the heuristics-first phase passes, a sub-solve's
+  `max_wall_time` is replaced by the role-1 remainder (#2120), and inside the phase that is the
+  phase's deadline.
+- Fix: the dive narrows `ROLE1_DEADLINE` to its own `time_limit` for its leaf NLPs, and never
+  widens it.
+- Measured after the fix: the dive returns in 3.38 s, and `linear_rounding` finds the point.
+- The same substitution applies to every heuristic in the phase; this fix covers only the dive.
+
+**Run 3, after both fixes:**
+
+| | OFF | ON |
+|---|---|---|
+| certified | 59 | 60 (`tspn10`) |
+| instances with a point | 72 | 78 |
+| points on #2491's 32 | 3 | 9 |
+| both-certified SGM wall | 1.493 s | 1.492 s |
+| total wall | 1580 s | 1581 s |
+
+- 150 feasibility checks, 0 infeasible, 0 bounds past the reference, 0 errors.
+- Points gained: `carton9`, four `p_ball_*_h`, `primary`; none lost.
+- Nodes identical on 55 of 59 both-certified instances.
+- One worse uncertified incumbent, `heatexch_gen2`: 652339 -> 699070, worse ON in 3 of 3 runs.
+  Both arms' phase returns `linear_rounding`'s 824551; ON returns it 4 s later, after a dive
+  that finds nothing, so the tree has 4 s less to improve the point. The OFF arm itself ranges
+  635839-652339 across runs.
+
+Both flags pass both bars and graduate default ON:
+- bar 1: cert-clean;
+- bar 2: helpful, with 6 more points, one more certificate, and wall time unchanged.
+
+The `=0` / `off` opt-outs remain.
+
+#2491 is not finished: 9 of the 32 have a point, against the 17 its done-criterion asks for.
+- The 11 gastrans instances need OBBT plus node LPs (139.4).
+- watercontamination, elec200 and parabol need more of the phase's time than the dive gets
+  (25-50 s standalone).
+- crudeoil, tls7, beuster, nuclear49, routingdelay_bigm, waters and watersbp get no point from
+  the dive at all.

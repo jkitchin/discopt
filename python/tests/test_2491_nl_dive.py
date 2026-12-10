@@ -27,14 +27,14 @@ def _interior_integer_model() -> Model:
     return m
 
 
-def test_registered_and_default_off():
+def test_registered_and_default_on():
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, HEURISTIC_KEYS, SolverTuning
 
     assert "nl_dive" in heuristics.available()
     assert "nl_dive" in HEURISTIC_KEYS
-    assert "nl_dive" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("nl_dive")
-    assert SolverTuning().with_heuristics({"nl_dive": True}).heuristic_runs("nl_dive")
+    assert "nl_dive" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("nl_dive")
+    assert not SolverTuning().with_heuristics({"nl_dive": False}).heuristic_runs("nl_dive")
 
 
 def test_finds_a_verified_point_and_restores_bounds():
@@ -80,9 +80,9 @@ def test_infeasible_model_returns_no_point():
 
 
 @pytest.mark.parametrize("on", [False, True])
-def test_phase_runs_it_only_when_switched_on(on, monkeypatch):
-    """The heuristics-first phase calls ``nl_dive`` only under
-    ``DISCOPT_HEUR_NL_DIVE=on``; default OFF it is never called."""
+def test_phase_runs_it_unless_switched_off(on, monkeypatch):
+    """The heuristics-first phase calls ``nl_dive`` by default (graduated on its
+    section 5 panel); ``DISCOPT_HEUR_NL_DIVE=off`` is the opt-out."""
     import discopt.solver as S
 
     calls = []
@@ -94,9 +94,9 @@ def test_phase_runs_it_only_when_switched_on(on, monkeypatch):
 
     monkeypatch.setattr(heuristics, "nl_dive", spy)
     if on:
-        monkeypatch.setenv("DISCOPT_HEUR_NL_DIVE", "on")
-    else:
         monkeypatch.delenv("DISCOPT_HEUR_NL_DIVE", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_HEUR_NL_DIVE", "off")
     out = S._heur_first_point(_interior_integer_model(), 30.0)
     assert bool(calls) is on
     if on:
