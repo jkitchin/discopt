@@ -20147,3 +20147,39 @@ That totals about 33 s before the rest of the solve gets anything. Fitting 30 s 
 per-node relaxation in milliseconds: a Rust builder for the signpower, ratio and compressor
 atoms, or an incremental engine that covers them (139.9). The Python pipeline as it stands
 finds a gastrans point in about 60 s.
+
+### 139.12 The assignment guard, a false "search exhausted", and what refutes an assignment (2026-12-10)
+
+**Results with the guard.** Standalone `heuristics.lp_dive` at 120 s on the 10 gastrans
+instances `minlplib.solu` lists as feasible: 7 verified points (all pass the panel's 1e-5
+check) in 38.7-63.5 s, the same 7 as before at similar times. OBBT costs 22-28 s
+(1480-1570 LPs over 2 rounds) on every instance. The 7 are cool12, cold13_95, freezing30_95,
+mild11, mild11_95, warm15 and warm31_95. gastrans582_freezing27 (and freezing27_95) are
+`=inf=` in `minlplib.solu`, so #2491's list has 31 instances that can have a point, not 32.
+
+**The guard.** Before the NLP, fix the integers on the node box, propagate, and solve the
+rebuilt LP; skip the NLP when the LP is infeasible. It refuted all 6 saved assignments that
+SCIP proves infeasible (0.25-1.6 s each), passed the feasible one, and refuted 27-78
+assignments per run on the instances it solved.
+
+**"Search exhausted" was false.** With the guard, warm15_95 reported its tree empty after 210
+nodes (211 refutations, 0 completions). The MINLPLib reference point is feasible at 1e-5 and
+lies inside the declared, FBBT and both OBBT boxes. With the columns fixed at it, the McCormick
+LP is feasible on the declared and FBBT boxes, and its assignment passes the guard on the OBBT
+box (`probe/ref_in_box.py`, 11 checks). So neither the relaxation nor the tightening cuts it
+off. The dive did: at an integral node whose assignment failed, it dropped the node and every
+other assignment in its box. It now splits a free integer three ways (`< v`, `> v`, `= v`, the
+move-off children first). A node LP without a status is now counted as dropped, and "search
+exhausted" is reported only when none was dropped. `test_failed_assignment_keeps_the_rest_of_its_box`
+fails on the old code. After the fix, warm15_95 reaches the 120 s limit (249 nodes, 0
+completions, 19 node LPs dropped) instead of claiming an empty tree.
+
+**What the LP guard cannot refute.** On cool14_95 and cold17_95 the dive hands 4 and 3
+assignments to the NLP within 120 s; all fail. SCIP, with the integers fixed, proves all 7
+infeasible in 1.3-1.8 s. Presolve alone does not: it takes a spatial tree of 13-17 nodes
+(about 2 s). discopt's own `Model.solve` on the same fixed models reaches its 15 s limit on all
+4 cool14_95 assignments. So these assignments need a few spatial branches to refute, and our
+per-node cost on gastrans (139.9: 0.3 s of Python relaxation build per node) is what makes that
+too slow. Each failed NLP costs up to 3 x `nlp_cap`. The lever is the same as at 30 s: a
+millisecond per-node relaxation for these atoms. A cheaper NLP cap only shortens a cycle that
+refutes nothing.
