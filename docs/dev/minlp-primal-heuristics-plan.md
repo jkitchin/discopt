@@ -744,9 +744,9 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
   - **The other large wall differences are load.** chance (0.3 s OFF, 1.6 s ON), nvs10 (0.4 s, 1.6 s) and wallfix (36.1 s, 38.5 s) get the same pass in both versions, except that nvs10's declared start point (-102.4) now beats the zero point. Interleaved, one process at a time, three repetitions each: chance 0.3 s in all six runs; nvs10 0.4 to 0.7 s OFF and 0.4 s ON, with the same certified objective. On tanksize, where no candidate verifies, the MILP candidate runs and finds nothing, and the pass takes 1.45 s instead of 1.09 s (median of 3, standalone): the cost of the last resort where it fails, within the pass's budget.
   - **Verdict.** Both bars pass: cert-clean, and helpful (three incumbents gained, nothing lost, wall within spread). It ships default ON inside the graduated `early_primal` key, which already opts out (`heuristics={"early_primal": False}`).
   - An earlier panel on the branch, before the MILP candidate, gave the same verdict with two gains (arki0011, telecomsp_metro), wall +0.07 s mean (sd 0.85).
-- **#2493's own bar** ("a verified point on a clear majority" of its four) is met: 3 of 4 in the panel and in repeat runs. gabriel02 remains, above.
+- **#2493's own bar** ("a verified point on a clear majority" of its four) is met: 3 of 4 in the panel and in repeat runs. gabriel02, above, is fixed by RENS in the heuristics-first phase, below: 4 of 4.
 
-**RENS as a heuristics-first step, aimed at gabriel02: falsified, not built (2026-12-10).** On gabriel02, a cheap RENS variant finds a verified point (21.66) in 0.86 s. That variant takes the shared NLP-relaxation start, fixes the integers that are integral there, restricts the fractional ones to {floor, ceil}, then runs `linear_rounding` inside that box.
+**RENS as a heuristics-first step, aimed at gabriel02: entry experiment (2026-12-10; its "not built" decision is retracted below).** On gabriel02, a cheap RENS variant finds a verified point (21.66) in 0.86 s. That variant takes the shared NLP-relaxation start, fixes the integers that are integral there, restricts the fractional ones to {floor, ceil}, then runs `linear_rounding` inside that box.
 - **Hypothesis, stated before measuring:** this step, added to `_HEUR_FIRST_SCHEDULE`, finds points the phase misses on a class, not just on gabriel02.
 - **Kill criterion, set in advance:** the step must find a verified point where the phase finds none on at least 5 population instances besides gabriel02.
 - **Population:** the 207 instances of #2469's lists, 178 of them with integers. Both arms ran per instance at 30 s:
@@ -761,7 +761,7 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
   - It found 68 points at a median of 5.1 s per instance, more than half the phase's 9 s budget.
   - Only 2 were not found by the phase: crudeoil_lee3_05 and crudeoil_pooling_ct2. This branch's early pass already finds crudeoil_pooling_ct2 (`milp+subnlp`, 10209.05, 1.2 s).
 - **Total:** beyond what this branch already finds, RENS adds deb8 and crudeoil_lee3_05, and gabriel02. That is short of the bar even with the post-hoc arm counted, and the ungated version is costly.
-- **Decision:** the step is not built. SCIP's sub-MINLP RENS in the tree's root heuristics, recorded above, remains the faithful route for gabriel02's class. The entry experiment's scripts and output stay in the scratchpad.
+- **Decision, retracted the same day (see "RENS in the heuristics-first phase" below):** the step is not built. SCIP's sub-MINLP RENS in the tree's root heuristics, recorded above, remains the faithful route for gabriel02's class. The entry experiment's scripts and output stay in the scratchpad.
 
 **The gain is the class's, not the four instances' (2026-12-10).** The §5 panel's three gains were all on #2493's own instances, so it could not tell a class fix from an instance fix. A second measurement ran the early pass alone over the 207-instance #2469 population.
 - **Set-up:** 3 s deadline, the budget at a 30 s limit. Three arms, each a frozen package copy with its marker verified on every row:
@@ -788,6 +788,29 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
 - **Result:** 26 of the 206 instances have such rows. The change found a point on none of them that the branch misses. The only apparent gain, eg_disc_s, was load, as above.
 - Where both arms found a point, the objective changed on 2 of 80 (chp_shorttermplan2a worse, ghg_3veh better). Wall time was unchanged (mean -0.02 s, sd 0.47).
 - **Decision:** reverted. The tie rows were checked exact over a grid of assignments before the measurement, so the negative result is about usefulness, not soundness. On these instances, rows that are linear given the binaries do not seem to be what blocks a first point.
+
+**RENS in the heuristics-first phase: graduated, default ON (2026-12-10).** This retracts the "not built" decision above.
+- **Why the bar changed.** The kill criterion of the entry experiment (at least 5 RENS-only points besides gabriel02) was this work's own, and stricter than §5 of `CLAUDE.md`. §5 bar 2 graduates a cert-clean, neutral component when it is a faithful port of something the reference solver runs by default. SCIP runs `heur_rens` at the root by default. The entry experiment had already answered the question the bar asks: RENS-only points are rare (1 besides gabriel02). It had not asked whether the step does harm. The decision is re-taken on that question, below.
+- **What ships:** `discopt.heuristics.rens`, keyed `rens`, so `heuristics={"rens": False}` and `DISCOPT_HEUR_RENS=0` turn it off together with the convex route's RENS.
+  - It fixes the integer columns that are integral in the relaxation start (within 1e-6) and restricts the fractional ones to `{floor, ceil}`. It declines below SCIP's `minfixingrate` 0.5.
+  - It searches that box with `linear_rounding`.
+  - Where it differs from SCIP: SCIP solves the neighbourhood as a sub-MIP. A sub-MINLP was measured on gabriel02 and found nothing at 3, 6 or 10 s, so linear rounding stands in for the sub-solver's own heuristics.
+  - The phase runs it right after `linear_rounding`, with a 0.2 share. It runs only when the shared start is the NLP relaxation's solution, not the midpoint fallback.
+- **gabriel02 in a real solve:** `Model.solve(time_limit=30)` gets a first point from RENS at 3.0 s (21.66; best known 39.61). It verifies on a freshly read model. Before, the solve had no point; SCIP's first came at 17 s.
+- **Population** (the phase alone, 30 s limit; arms are frozen package copies, marker checked on every row; interleaved, two at a time; all points re-verified on a fresh model):
+  - 178 instances with integers: 99 points without RENS, 101 with.
+  - RENS was the finder on gabriel02 (new) and gabriel01, where its point 31.05 beats the pump's 22.39 (a maximization). It declined on 16 and ran without a point on 10.
+  - **The six flips are noise:**
+    - mpbp_30 (lost) and milinfract (gained) come from heuristics that run before RENS. Unloaded re-runs, three per arm, match: milinfract is found 3 of 3 in both arms; mpbp_30 is found 3 of 3 without RENS and 2 of 3 with it, the miss coming from `linear_rounding`, which runs before RENS.
+    - On mpbp_46 (lost) and crudeoil_lee3_07 (gained), RENS did not run in the re-runs. mpbp_46's pump point lands at the 9 s phase edge once in three runs without RENS and never with it, on identical paths; crudeoil_lee3_07 is missed in all six runs.
+    - p_ball_10b_5p_4d_h (gained) is found 3 of 3 in both arms; RENS declined at once.
+  - Phase wall time, with minus without: mean -0.03 s, sd 0.52.
+- **§5 panel** (in-repo corpus plus #2493's four, 30 s, interleaved, two jobs, load gate 3.5; marker checked on all 78 rows):
+  - **Cert-clean:** 0 problems, 0 errors, 145 incumbent feasibility checks; certified 59 in both arms.
+  - **Incumbents:** gabriel02 gained, nothing lost; the objective is identical wherever both arms have a point.
+  - **Wall** with minus without: mean +0.13 s, sd 0.72; totals 736 s and 746 s. The largest difference, wallfix (34.7 s, 40.7 s), is load: the phase does not run on it, and three unloaded interleaved solves per arm take 40.0 to 43.3 s without RENS and 40.0 to 40.8 s with it. Both overrun the 30 s limit, as they did before this branch.
+  - The node differences on cvxnonsep_nsig30 (3463, 3587) and psig30 (4313, 3811) are of the size this panel showed between runs before RENS existed.
+- **Verdict:** cert-clean, not harmful, and a faithful port of a SCIP default with one documented difference in the sub-search. It graduates under bar 2, and it fixes the last of #2493's four.
 
 ### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
 
