@@ -22580,6 +22580,29 @@ def solve_model(
                     "native ReLU-cut MILP engine deferred; routing the cut_callback to "
                     "spatial Branch-and-Bound (#2157)"
                 )
+            if (
+                lazy_constraints is not None
+                and incumbent_callback is None
+                and cut_callback is None
+                and not _observe_tree
+                and not lagrangian_bound
+                and _lpm_backend != "native"
+                and _milp_lazy_native_enabled()
+            ):
+                # The LP branch-and-cut honours lazy_constraints the way the spatial
+                # route does (separate every integer-feasible point, re-queue a vetoed
+                # node), at LP rather than NLP cost per node. ``None`` = not a fit.
+                _lazy_res = _solve_milp_lazy_native(
+                    model,
+                    lazy_constraints,
+                    time_limit,
+                    gap_tolerance,
+                    max_nodes,
+                    t_start,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                )
+                if _lazy_res is not None:
+                    return _lazy_res
             if _lpm_backend == "native":
                 # #1535: the caller asked for discopt's own search and gets it -- the
                 # spatial tree, the one engine that screens these callbacks (#748).
@@ -46290,6 +46313,269 @@ def _milp_node_callback_hook(
         return False
 
     return hook
+
+
+def _milp_lazy_native_enabled() -> bool:
+    """``DISCOPT_MILP_LAZY_NATIVE`` (default ON; ``=0`` restores the #748 spatial route).
+
+    A pure, exactly linear MILP whose only feasibility callback is ``lazy_constraints``
+    is solved by the LP-based single-tree branch-and-cut
+    (:func:`discopt.solvers.milp_simplex.solve_milp_with_lazy_cuts`, #1060/#1365)
+    instead of the Python spatial tree. That engine calls the separator at every
+    integer-feasible point before it can become the incumbent, re-queues a vetoed
+    node against the cut-extended matrix, and drops certification if a node exhausts
+    its re-queue cap, so it honours the callback contract the spatial route was
+    chosen for (#748). The spatial route solved each node as an NLP (POUNCE/IPM) and
+    ran NLP diving at the root: on a 100-city orienteering problem with
+    subtour-elimination lazy cuts it processed 3 nodes in 60 s, never called the
+    separator and returned no solution. The measurement that graduated it is in the
+    docstring of :func:`_solve_milp_lazy_native`.
+
+    Kept as an opt-out so the two routes can be A/B'd; not a graduation candidate.
+    """
+    return os.environ.get("DISCOPT_MILP_LAZY_NATIVE", "1") != "0"
+
+
+def _solve_milp_lazy_native(
+    model: Model,
+    lazy_constraints: Callable,
+    time_limit: float,
+    gap_tolerance: float,
+    max_nodes: int,
+    t_start: float,
+    abs_gap_tolerance: Optional[float] = None,
+) -> Optional[SolveResult]:
+    """Solve a pure linear MILP with ``lazy_constraints`` on the LP branch-and-cut.
+
+    Returns ``None`` (the caller falls through to the spatial route, which honours
+    the callback too) when the model is not exactly linear.
+
+    The user's callback is called as ``lazy_constraints(ctx, model)`` with
+    ``ctx.x_relaxation`` the candidate integer-feasible point (the spatial route's
+    contract). Its :class:`~discopt.callbacks.CutResult` rows become ``<=`` rows of
+    the tree; a ``>=`` row is negated and an ``==`` row becomes two. An empty return
+    accepts the point. A callback that raises is recorded (#1436) and the point is
+    accepted, as on the spatial route; ``Model.solve`` then refuses the result.
+
+    ``ctx`` fields: ``node_count`` is the nodes the tree reported at its last
+    check-in, ``incumbent_obj`` the best point the callback accepted so far (the
+    tree adopts an accepted point only if it improves, so this is its incumbent),
+    and ``best_bound`` / ``gap`` are ``None``: the tree bound is not certified at a
+    separation call (a later re-queue-cap exhaustion withdraws it), and
+    ``CallbackContext`` promises never to over-report. ``node_bound`` is ``None``.
+
+    Every returned point is re-verified here against the model's own rows, bounds
+    and integrality, and against the callback once more; a point that fails either
+    is not published (the bound still is). ``optimal`` is reported only when the
+    engine closed its gap AND the pair passes :func:`_gap_criterion` with the
+    caller's tolerances.
+
+    Measured (FrontierOR orienteering, Fischetti et al. 1998 class, GSEC lazy
+    cuts, ``time_limit=57``, 2 threads): medium (50 cities) spatial route no
+    solution, bound 1556.6 -> this route prize 1200, bound 1303; large (100 cities)
+    no solution, bound 3559.5 -> prize 61, bound 3294.
+    """
+    from discopt._relax.problem_classifier import extract_lp_data
+    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.milp_simplex import solve_milp_with_lazy_cuts
+
+    if not _milp_is_exactly_linear(model):
+        return None
+    lp_data = extract_lp_data(model)
+    n_orig = sum(v.size for v in model._variables)
+    maximize = model._objective is not None and model._objective.sense == ObjectiveSense.MAXIMIZE
+    sign = -1.0 if maximize else 1.0
+    A_ub = b_ub = A_eq = b_eq = None
+    if lp_data.A_eq.shape[0]:
+        _A = lp_data.A_eq if _sp_issparse(lp_data.A_eq) else _dense_A(lp_data.A_eq)
+        A_ub, b_ub, A_eq, b_eq = _decompose_eq_slack_form(
+            _A,
+            np.asarray(lp_data.b_eq),
+            n_orig,
+            lp_data.A_eq.shape[1] - n_orig,
+            np.asarray(lp_data.x_u, dtype=np.float64),
+            row_sense=_declared_row_senses(lp_data, _A),
+        )
+    # The engine takes ``None`` for an absent block; a model with no rows at all is
+    # bounded by its box and the separator's rows alone.
+    if A_ub is not None and A_ub.shape[0] == 0:
+        A_ub = b_ub = None
+    if A_eq is not None and A_eq.shape[0] == 0:
+        A_eq = b_eq = None
+    c = np.asarray(lp_data.c, dtype=np.float64).ravel()[:n_orig]
+    obj_const = float(lp_data.obj_const)
+    xl = np.asarray(lp_data.x_l, dtype=np.float64).ravel()[:n_orig]
+    xu = np.asarray(lp_data.x_u, dtype=np.float64).ravel()[:n_orig]
+    _dside = DEFAULT_VARIABLE_BOUND * (1.0 - 1e-12)
+    bounds = [
+        (None if lo <= -_dside else float(lo), None if hi >= _dside else float(hi))
+        for lo, hi in zip(xl, xu)
+    ]
+    _, _, _, int_offsets, int_sizes = _extract_variable_info(model)
+    int_idx = [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))]
+    integrality = np.zeros(n_orig)
+    integrality[int_idx] = 1.0
+
+    state: dict[str, Any] = {"nodes": 0, "best": None, "calls": 0, "rows": 0}
+
+    def _call_user(x: np.ndarray) -> Optional[list]:
+        ctx = CallbackContext(
+            node_count=int(state["nodes"]),
+            incumbent_obj=state["best"],
+            best_bound=None,
+            gap=None,
+            elapsed_time=time.perf_counter() - t_start,
+            x_relaxation=np.asarray(x, dtype=np.float64).copy(),
+            node_bound=None,
+        )
+        try:
+            return cast(Optional[list], lazy_constraints(ctx, model))
+        except Exception as e:  # noqa: BLE001 -- recorded; Model.solve refuses (#1436)
+            logger.warning("Lazy constraint callback raised an exception: %s", e)
+            _record_callback_failure("lazy_constraints", e)
+            return None
+
+    def _rows(cuts: Optional[list]) -> list[tuple[np.ndarray, float]]:
+        out: list[tuple[np.ndarray, float]] = []
+        for cut in cuts or ():
+            coeffs, rhs, sense = cut_result_to_dense(cut, model)
+            a = np.asarray(coeffs, dtype=np.float64).ravel()[:n_orig]
+            if sense in ("<=", "=="):
+                out.append((a, float(rhs)))
+            if sense in (">=", "=="):
+                out.append((-a, -float(rhs)))
+            if sense not in ("<=", ">=", "=="):
+                raise ValueError(f"lazy_constraints returned a cut with sense {sense!r}")
+        return out
+
+    def _separate(x: np.ndarray) -> list[tuple[np.ndarray, float]]:
+        state["calls"] += 1
+        rows = _rows(_call_user(x))
+        state["rows"] += len(rows)
+        if not rows:
+            val = sign * (float(c @ np.asarray(x, dtype=np.float64)) + obj_const)
+            if state["best"] is None or (val > state["best"] if maximize else val < state["best"]):
+                state["best"] = val
+        return rows
+
+    def _checkin(snap: dict) -> bool:
+        if snap.get("nodes") is not None:
+            state["nodes"] = int(snap["nodes"])
+        return False
+
+    abs_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    remaining = max(0.0, float(time_limit) - (time.perf_counter() - t_start))
+    _heuristic_ledger.enter_milp_route("rust")
+    res = solve_milp_with_lazy_cuts(
+        c,
+        A_ub,
+        b_ub,
+        A_eq,
+        b_eq,
+        bounds,
+        integrality,
+        time_limit=remaining,
+        gap_tolerance=gap_tolerance,
+        max_nodes=int(max_nodes),
+        lazy_callback=_separate,
+        terminate_callback=_checkin,
+    )
+    _mark_callbacks_enforced()
+    wall_time = time.perf_counter() - t_start
+    stats = dict(res.callback_stats or {})
+    solver_stats = {
+        "milp_lazy/separator_calls": float(state["calls"]),
+        "milp_lazy/rows": float(state["rows"]),
+        "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
+    }
+    route = (
+        "native-milp-lazy: discopt LP branch-and-cut, lazy_constraints separated at every "
+        f"integer-feasible point ({state['calls']} separator calls, {state['rows']} rows)"
+    )
+    if res.status == SolveStatus.INFEASIBLE:
+        return SolveResult(
+            status="infeasible",
+            wall_time=wall_time,
+            node_count=int(res.node_count),
+            solver_stats=solver_stats,
+            algorithm_route=route,
+            termination="exhausted",
+        )
+    if res.status == SolveStatus.UNBOUNDED:
+        return SolveResult(
+            status="unbounded",
+            wall_time=wall_time,
+            node_count=int(res.node_count),
+            solver_stats=solver_stats,
+            algorithm_route=route,
+        )
+    bound_val = (
+        None
+        if res.bound is None or not np.isfinite(res.bound)
+        else sign * (float(res.bound) + obj_const)
+    )
+    x = None if res.x is None else np.asarray(res.x, dtype=np.float64).ravel()[:n_orig]
+    if x is not None:
+        from discopt.validation.feasibility import snap_integer_columns
+
+        tol = 1e-5
+        ok = all(abs(x[j] - round(x[j])) <= 1e-4 for j in int_idx)
+        if ok and int_idx:
+            x = snap_integer_columns(x, int_idx)
+        if ok and A_ub is not None and b_ub is not None and A_ub.shape[0]:
+            ok = bool(np.all(A_ub @ x <= b_ub + tol * (1.0 + np.abs(b_ub))))
+        if ok and A_eq is not None and b_eq is not None and A_eq.shape[0]:
+            ok = bool(np.all(np.abs(A_eq @ x - b_eq) <= tol * (1.0 + np.abs(b_eq))))
+        ok = ok and bool(np.all(x >= xl - tol)) and bool(np.all(x <= xu + tol))
+        # The tree adopted it only after the callback accepted it; ask once more,
+        # on the snapped point that is published.
+        ok = ok and not _rows(_call_user(x))
+        if not ok:
+            logger.warning(
+                "lazy-constraint MILP route: the engine's point failed re-verification; "
+                "publishing the bound only"
+            )
+            x = None
+    if x is None:
+        # No publishable point. Name the clock only when the clock is what stopped
+        # it; a tree that ran out of nodes to re-queue (a separator that vetoes
+        # every point, #1365) ends with nothing, which is ``unknown``.
+        _on_clock = wall_time >= float(time_limit) * (1.0 - 1e-3)
+        return SolveResult(
+            status="time_limit" if _on_clock else "unknown",
+            termination="time_limit" if _on_clock else None,
+            bound=bound_val,
+            wall_time=wall_time,
+            node_count=int(res.node_count),
+            gap_certified=False,
+            solver_stats=solver_stats,
+            algorithm_route=route,
+            bound_valid=bound_val is not None,
+            bound_source="bnb_tree" if bound_val is not None else None,
+        )
+    obj_val = sign * (float(c @ x) + obj_const)
+    closed = (
+        res.status == SolveStatus.OPTIMAL
+        and bound_val is not None
+        and _gap_criterion(sign * obj_val, sign * bound_val, gap_tolerance, abs_tol) is not None
+    )
+    return SolveResult(
+        status="optimal" if closed else "feasible",
+        objective=obj_val,
+        bound=bound_val,
+        gap=None if bound_val is None else _gap_mod.reported_gap(obj_val, bound_val),
+        x=_unpack_solution(model, x),
+        wall_time=wall_time,
+        node_count=int(res.node_count),
+        gap_certified=closed,
+        bound_valid=bound_val is not None,
+        bound_source="bnb_tree" if bound_val is not None else None,
+        solver_stats=solver_stats,
+        algorithm_route=route,
+        termination="gap" if closed else None,
+    )
 
 
 def _solve_miqp_bb(
