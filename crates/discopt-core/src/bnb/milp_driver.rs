@@ -2425,6 +2425,16 @@ pub struct MilpOptions {
     /// Stop after this many leaves (HiGHS `mip_max_leaves`; 0 = no limit). Honoured by
     /// the HiGHS search; set for heuristic sub-MIPs.
     pub max_leaves: usize,
+    /// Stop once the search holds this many improving solutions (HiGHS
+    /// `mip_max_improving_sols`; 0 = no limit). Counted by the HiGHS search, every
+    /// strict improvement it adopts -- the incumbent it starts from included, so a
+    /// point the root heuristics found already counts. Honoured by the HiGHS search
+    /// only, like `max_leaves`; a search that stops on it reports `MilpStop::Work`
+    /// and no certificate. Never inherited by a heuristic sub-MIP
+    /// ([`sub_solve_options`]). #2487: the LP/NLP-BB master-point phase asks for the
+    /// first integral point of a master instead of re-running it under a doubled
+    /// node budget.
+    pub max_improving_sols: usize,
     /// Stop, uncertified, once the search has spent this much deterministic work
     /// ([`sub_mip_work`]: LP iterations, nodes and exact arithmetic). `None` = no
     /// limit. Set for heuristic sub-MIPs ([`submip_work_budget`]), where a wall-clock
@@ -3111,6 +3121,9 @@ fn sub_solve_options(opts: &MilpOptions, max_nodes: usize, seed: Option<Vec<f64>
     sub.initial_incumbent = seed;
     sub.extend_no_incumbent_s = None;
     sub.stall_time_s = None;
+    // A sub-MIP's own leaf/stall limits are set below; a caller's solution limit is a
+    // policy of the parent run, not of its heuristics (#2487).
+    sub.max_improving_sols = 0;
     if submip_limits_enabled() {
         // `HighsPrimalHeuristics::RENS/RINS` -> `solveSubMip(.., 500, 200 + nodes/20, 12)`.
         sub.max_leaves = 500;
@@ -6145,6 +6158,25 @@ pub fn solve_milp_node_hooked(
     res
 }
 
+/// Wall budget of formulation-symmetry detection: at most `SYMMETRY_DETECTION_CAP`,
+/// and never past the caller's remaining `time_limit_s` (#2487). The cap alone let
+/// detection run its full 5 s after the solve's own deadline had passed: measured on
+/// `pedigree_ex485`'s nonconvex-pump MILP projection (31751 x 8408, presolved to
+/// 19574 x 6710), a `time_limit_s` of 5.5 s returned after 8.8 s, and the same solve
+/// with symmetry handling off returned at 4.4 s against 4.2 s. Detection is anytime
+/// (each generator is verified before it is kept), so stopping it early only finds
+/// fewer automorphisms; it never adds an unverified one.
+fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
+    let cap = SYMMETRY_DETECTION_CAP;
+    match time_limit_s {
+        Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
+        _ => cap,
+    }
+}
+
+/// Upper bound on the wall time of one formulation-symmetry detection.
+const SYMMETRY_DETECTION_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`solve_milp_node_search`] with `DISCOPT_MILP_SYM_LEX`: the verified formulation
 /// symmetry's lexicographic-leader rows ([`crate::bnb::milp_symmetry`]) appended to the
 /// model this search solves (the caller's, or the presolved one in
@@ -6209,7 +6241,7 @@ fn solve_milp_node_search_sym(
         b,
         is_int: &is_int,
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
     let orbs = if orb || orbitopal {
         crate::bnb::milp_symmetry::orbitopes(&f, &s)
@@ -10872,6 +10904,7 @@ fn solve_milp_node_search(
                     heur_effort: highs_env::heur_effort_enabled(),
                     max_stall_nodes: opts.max_stall_nodes,
                     max_leaves: opts.max_leaves,
+                    max_improving_sols: opts.max_improving_sols,
                     max_work: opts.max_work,
                     work_size: m + n,
                     nodes_before: tm.stats().total_nodes,
@@ -12221,6 +12254,7 @@ fn highs_search_result(
                     | highs_env::Stop::OpenNodes
                     | highs_env::Stop::StallNodes
                     | highs_env::Stop::Leaves
+                    | highs_env::Stop::ImprovingSols
                     | highs_env::Stop::Work
                     | highs_env::Stop::Restart
             )
@@ -12238,9 +12272,12 @@ fn highs_search_result(
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
-            Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
-                MilpStop::Work
-            }
+            Some(
+                highs_env::Stop::StallNodes
+                | highs_env::Stop::Leaves
+                | highs_env::Stop::ImprovingSols
+                | highs_env::Stop::Work,
+            ) => MilpStop::Work,
         },
         x,
         obj,
@@ -16343,6 +16380,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -17826,6 +17864,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -20445,6 +20484,26 @@ mod tests {
         );
     }
 
+    /// #2487: symmetry detection's 5 s cap never runs past the caller's own budget.
+    #[test]
+    fn symmetry_detection_stops_at_the_callers_deadline() {
+        use std::time::Duration;
+        assert_eq!(symmetry_detection_budget(None), SYMMETRY_DETECTION_CAP);
+        assert_eq!(
+            symmetry_detection_budget(Some(f64::INFINITY)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(60.0)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(1.5)),
+            Duration::from_secs_f64(1.5)
+        );
+        assert_eq!(symmetry_detection_budget(Some(0.0)), Duration::ZERO);
+    }
+
     /// The caller's budgets run from the entry of `solve_milp_node_hooked`: what
     /// presolve (or anything before the search) spent comes off each "seconds from the
     /// start" budget. Without it a 50 s MILP presolve was followed by a full 20 s
@@ -21530,6 +21589,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 5_000,
             max_open_nodes: None,
@@ -21685,6 +21745,7 @@ pub(crate) mod sparse_milp_diff {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -22040,6 +22101,7 @@ pub(crate) mod sparse_milp_diff {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -22372,6 +22434,7 @@ mod lazy_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -22757,6 +22820,7 @@ mod node_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -23058,6 +23122,7 @@ mod lazy_infeasible_node {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -23215,6 +23280,7 @@ mod root_cut_budget_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 200_000,
             max_open_nodes: None,
@@ -24149,6 +24215,7 @@ mod tiny_entry_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,
@@ -25374,6 +25441,7 @@ mod hook_stop_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -25813,6 +25881,7 @@ mod relaxable_rows_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,
