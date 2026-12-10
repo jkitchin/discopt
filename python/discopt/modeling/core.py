@@ -6859,7 +6859,9 @@ def _adopt_verified_incumbent(
     on when there is no proved bound to check it against. One of the two is then
     unsound and nothing here can tell which, so the route's result stands (§3). A
     point that improves on a certified optimum without crossing its bound is
-    within the certified gap and is installed (#2490). The status is never
+    within the certified gap and is installed (#2490). The point is judged by the
+    model's objective evaluated at ``x``, not by ``obj``, whenever that evaluates;
+    a certified result refuses a point it cannot evaluate. The status is never
     upgraded and ``gap_certified`` never set; ``gap`` moves with the (bound,
     objective) pair (#1386). Returns whether the point was installed.
     """
@@ -6871,6 +6873,25 @@ def _adopt_verified_incumbent(
     # Minimization space for either sense: ``objective_sense_sign`` is -1.0 for
     # MAXIMIZE, so ``_s * value`` is always "smaller is better".
     _s = objective_sense_sign(model)
+    # Judge the point by this model's objective AT the point, not by the value its
+    # finder claims: the claim can come from a reformulated or lifted model whose
+    # value does not transfer. Measured (#2490): a point claimed at 2.9995 against a
+    # certified optimum 3.0 with bound 2.999 evaluates to 2.0 here, past the bound;
+    # checked against the claim it was installed under the certificate. The
+    # reconciliation step reports the evaluated value anyway.
+    _ci_eval = _objective_at_point(model, x)
+    if _ci_eval is not None:
+        obj = _ci_eval
+    elif result.gap_certified:
+        _logging.getLogger("discopt.solver").error(
+            "%s %.12g — this model's objective cannot be evaluated at the point, so it "
+            "cannot be checked against the CERTIFIED result. Keeping the default path's "
+            "result unchanged. Please report this against %s with the model.",
+            what,
+            float(obj),
+            issue,
+        )
+        return False
     _ci_cand = _s * float(obj)
     _ci_cur = None if result.objective is None else _s * float(result.objective)
     _ci_log = _logging.getLogger("discopt.solver")
@@ -6938,6 +6959,35 @@ def _adopt_verified_incumbent(
         "none" if _ci_cur is None else f"{_s * _ci_cur:.12g}",
     )
     return True
+
+
+def _objective_at_point(model: "Model", x: dict) -> Optional[float]:
+    """This model's objective, in its declared sense, at the point ``x``
+    (``{variable name: value}``), or ``None`` when it cannot be evaluated there (a
+    variable missing from ``x``, no objective, an evaluator failure, a non-finite
+    value). Used by :func:`_adopt_verified_incumbent` (#2490)."""
+    import logging as _logging
+
+    if model._objective is None:
+        return None
+    flat: list[float] = []
+    for v in model._variables:
+        if v.name not in x:
+            return None
+        flat.extend(np.atleast_1d(np.asarray(x[v.name], float)).ravel().tolist())
+    try:
+        from discopt._affine_evaluator import post_solve_evaluator
+
+        ev = post_solve_evaluator(model)
+        f = float(ev.evaluate_objective(np.asarray(flat, float)))
+    except Exception as exc:  # evaluator robustness: the caller then refuses or trusts
+        _logging.getLogger("discopt.solver").warning(
+            "objective at an outside point not evaluated (%s: %s)", type(exc).__name__, exc
+        )
+        return None
+    if not np.isfinite(f):
+        return None
+    return -f if getattr(ev, "_negate", False) else f
 
 
 def _post_solve_abs_gap_tol(result: "SolveResult", abs_gap_tolerance: Optional[float]) -> float:

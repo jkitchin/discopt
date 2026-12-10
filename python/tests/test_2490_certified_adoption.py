@@ -89,3 +89,23 @@ def test_worse_point_is_ignored_silently(caplog):
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         assert _adopt(m, r, -0.5) is False
     assert caplog.text == ""
+
+
+def test_a_claim_is_judged_at_the_point(caplog):
+    """A point claimed within the gap but evaluating past the bound is refused."""
+    m = _model()
+    r = _certified(-1.0, -1.0000001)
+    with caplog.at_level(logging.ERROR, logger="discopt.solver"):
+        ok = _adopt_verified_incumbent(
+            m,
+            r,
+            -1.00000005,
+            {"x": -1.5},
+            None,
+            what="test: DISCARDING",
+            issue="#2490",
+            adopted_log="adopted",
+        )
+    assert ok is False
+    assert "crosses the dual bound" in caplog.text
+    assert r.objective == -1.0 and r.gap_certified

@@ -17167,8 +17167,16 @@ def _heur_first_convex_skip_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST_CONVEX_SKIP`` gate (#2490), read at call time: the
     heuristics-first phase does not run on a model the syntactic convexity walker
     proves convex (:func:`discopt._relax.convexity.rules.proven_convex_quick`, within
-    ``_HEUR_FIRST_CONVEX_FRAC`` of the phase). Primal only."""
-    return os.environ.get("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "0").strip().lower() not in (
+    ``_HEUR_FIRST_CONVEX_FRAC`` of the phase). Primal only.
+
+    Default ON since its panel (2026-12-10, 280 instances, 30 s, off / on / skip
+    interleaved): cert-clean (0 errors, all 204 incumbents feasible, certified 62 =
+    62, no certificate lost); on the 39 convex-class rows the phase skip recovers
+    portfol_classical200_2 (no point with the phase, -0.09975 without), cuts the
+    certified tls2 4.1 -> 2.0 s and clay0303hfsg 6.8 -> 5.2 s, SGM wall 12.97 ->
+    12.53, and loses none of the phase's points. ``=0`` restores the phase on
+    convex models."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "1").strip().lower() not in (
         "0",
         "false",
         "no",

@@ -161,3 +161,13 @@ def test_skip_keeps_the_certified_optimum(monkeypatch):
     assert out["0"][0] == out["1"][0] == "optimal"
     assert out["0"][1] == pytest.approx(out["1"][1], rel=1e-6, abs=1e-6)
     assert (out["0"][2], out["1"][2]) == (0, 1)
+
+
+def test_skip_is_on_by_default(monkeypatch):
+    """Graduated 2026-12-10 (#2490 panel); ``=0`` is the opt-out."""
+    import discopt.solver as S
+
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_CONVEX_SKIP", raising=False)
+    assert S._heur_first_convex_skip_enabled() is True
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "0")
+    assert S._heur_first_convex_skip_enabled() is False

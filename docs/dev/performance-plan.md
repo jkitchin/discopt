@@ -19637,5 +19637,44 @@ Dropping the zero-yield heuristics per class would save about 1-2 s on a failed
 phase, a cut read off one panel; not shipped on this evidence. Every point the phase
 found came by 6.9 s (9 of the 40 that mattered after 5 s).
 
-**Status.** At 3 reps the scaled-time measurement points to a machine-speed effect of
-the phase's fixed share of a 30 s limit, not a defect the seed can fix.
+**The one deterministic loss: a convex model (shipped, `DISCOPT_HEUR_FIRST_CONVEX_SKIP`).**
+Across the four panels on this machine, portfol_classical200_2 is the only one of the six
+that the phase loses at every 30 s run (convex MIQCP, routed to `lp_nlp_bb`). On the
+convex-routed models the phase never gained a point (6 found, all found with it off). It
+cost portfol its point and slowed the certified tls2 (1.8 -> 4.7 s) and clay0303hfsg
+(5.3 -> 7.7 s). Model class does not separate it: the phase gained 15 MIQCP points. A
+convexity *proof* does. The phase now skips a model proven convex within min(25% of the
+phase, 0.25 s): quadratic classes use a per-row sparse PSD test, which stays sparse
+because the whole-model extractor ran out of memory on cont6-qq. Every other class uses
+the syntactic walker without the linear context, which is not deadline-polled (2.6 s on
+densitymod). QP/MIQP are left untested: their exact test is uninterruptible, 2-3 s on
+pb30*. Over 281 instances it proves 34, all of them convex-routed (median 0.003 s, max
+0.373 s). Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
+- Cert-clean: 0 errors, every incumbent feasible, certified 62 -> 62.
+- Points 200 -> 204.
+- On the 39 convex-class rows: portfol found again (-0.09975), tls2 4.1 -> 2.0 s,
+  clay0303hfsg 6.8 -> 5.2 s, SGM wall 12.97 -> 12.53 s (off 12.44), and no point of the
+  phase's was lost.
+- The remaining objective moves on those rows (e.g. rsyn0805m03m, 3068.9 vs 2658.2)
+  appear in every arm across the earlier panels: run-to-run spread.
+Graduated default ON.
+
+**A certified result refused a better verified point (fixed).**
+`_adopt_verified_incumbent` refused *any* outside point once the result was certified,
+logging a contradiction. That was wrong. A certificate is `gap <= tol`, not zero gap, so a
+verified point strictly between the incumbent and a valid bound contradicts nothing. It is
+now installed, keeping the status and certificate and recomputing the gap. A point past
+the bound (beyond `bound_inversion_tolerance`) is still refused, as is a certified result
+with no bound. The point is judged by the model's objective *evaluated at it*, not by its
+finder's claim. The first version of this fix trusted the claim, and
+`test_1440_convex_kernel_allocation` caught it adopting a point claimed at 2.9995, inside
+the gap of a certified 3.0 with bound 2.999, whose real objective is 2.0, past the bound.
+A certified result refuses a point whose objective cannot be evaluated.
+
+**Status.** Of the six:
+- portfol_classical200_2 is recovered by the convex skip.
+- At 3 reps, scaled to 45 s, the other five show a machine-speed effect of the phase's
+  fixed share of a 30 s limit, not a defect: off 12/18, on 14/18. They flip in every arm
+  between runs. In this panel, for example, 4stufen and crudeoil_lee4_05 have points off
+  and none on; in p3, on found crudeoil_lee4_05 3/3 and off 2/3.
+- No point of the phase's 34 is lost: off -> on+skip, 35 gained, 2 lost (those two).
