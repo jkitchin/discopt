@@ -356,6 +356,16 @@ pub trait MilpLazyHook: Sync {
     fn offers_at_checkin(&self) -> bool {
         false
     }
+
+    /// #2494: may this search run the hooked primal phase
+    /// (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`)? A caller that rebuilds its tree with the
+    /// rows the separator returned (the in-house master's #2223 restarts) answers
+    /// `false` after its first tree: the phase's points and rows are already carried,
+    /// and a phase per tree spent the restart budget on one-node trees (measured on
+    /// `o7`: three restarts by 8.2 s against none by 4.1 s). Default `true`.
+    fn primal_phase_allowed(&self) -> bool {
+        true
+    }
 }
 
 /// What a [`MilpNodeHook`] says about a **fractional** node relaxation solution.
@@ -10393,7 +10403,13 @@ fn solve_milp_node_search(
     let mut highs_outcome: Option<highs_env::Outcome> = None;
     // #2494 (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`): the hooked HiGHS-design primal phase,
     // run once at the root batch of a lazy search; its outcome is folded in below.
-    let mut lazy_primal_due = lazy.is_some() && lazy_highs_primal_enabled();
+    // Once per solve: the top-level search only. A heuristic sub-MIP carries the lazy
+    // hook too (#2481), and a restarted search inherits the incumbent; a phase there
+    // would spend the sub-search's budget again (measured: 3 runs per `o7` solve).
+    let mut lazy_primal_due = lazy.is_some_and(|h| h.primal_phase_allowed())
+        && milp_depth == 0
+        && !in_restarted_search()
+        && lazy_highs_primal_enabled();
     let mut lazy_primal: Option<highs_env::Outcome> = None;
     'search: loop {
         if fire_dbg!(MilpCheckpoint::IterStart) {

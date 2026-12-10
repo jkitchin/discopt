@@ -2094,6 +2094,9 @@ def _solve_lazy_tree(
                 if incumbent_at_checkin and incumbent_callback is not None
                 else {}
             ),
+            # #2494: the hooked primal phase runs in the first tree only; a restarted
+            # tree carries its rows and its incumbent (as ``mip_start``) already.
+            **({} if _restarts_so_far == 0 else {"lazy_primal_phase": False}),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
         )
     wall_time = time.perf_counter() - t0
