@@ -713,9 +713,9 @@ _TRANSFORM_ROUND_TRIPS = {
     "transform:core.relax_integrality": _transform(
         "core.relax_integrality", _binary_multilinear_source
     )[0],
-    "transform:discrete.finite_domain": _transform(
-        "discrete.finite_domain", _finite_domain_source
-    )[0],
+    "transform:discrete.finite_domain": _transform("discrete.finite_domain", _finite_domain_source)[
+        0
+    ],
 }
 
 
