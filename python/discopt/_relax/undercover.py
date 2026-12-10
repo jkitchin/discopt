@@ -26,7 +26,11 @@ variable-bearing sums is covered by fixing either whole factor, a sufficient
 condition that can be larger than SCIP's term-by-term cover); a refuted
 fixing value is replaced by the next of a short list (the other rounding, the
 box bounds) rather than by SCIP's multi-level backtracking; the propagation is
-discopt's node FBBT.
+discopt's node FBBT. A column that a short linear equality defines is substituted
+into the rows before the cover is read (:func:`defined_columns`,
+:func:`substituted_model`), as SCIP's presolve aggregation of a free column would
+leave the rows; a continuous cover column fixed to a box stays free
+inside it in the sub-MIP (``DISCOPT_UNDERCOVER_SUBSTITUTE``, #2492).
 
 Soundness: nothing here is trusted. A point leaves only through the caller's
 ``verify_point``. The sub-MIP's rows are exact only if the cover is a valid cover;
@@ -162,8 +166,8 @@ _MAX_DEFINITION_TERMS = 8
 
 
 def undercover_substitute_enabled() -> bool:
-    """``DISCOPT_UNDERCOVER_SUBSTITUTE`` (#2492), read at call time. Default OFF (panel
-    pending); ``=1`` enables.
+    """``DISCOPT_UNDERCOVER_SUBSTITUTE`` (#2492), read at call time. Default ON
+    (graduated on its section 5 panel, below); ``=0`` opts out.
 
     Two changes, both for a cover column that a linear equality defines:
 
@@ -189,12 +193,21 @@ def undercover_substitute_enabled() -> bool:
     Measured before building (hand-rewritten rows, then both changes): standalone
     undercover with the LP reference found a verified point on all three nd_netgen
     instances of #2492 (5-7 s); without them, on none.
+
+    Panel (``flag_onoff_corpus_panel.py --time-limit 30``, in-repo corpus plus the 33
+    #2492 instances, 107 rows): certified 60 -> 60, no bound where OFF had none,
+    points 83 -> 86 (+ the three nd_netgen instances), both-certified wall geometric
+    ratio ON/OFF 0.988. The panel's absolute 1e-5 check flags two nd_netgen
+    incumbents: their cone rows hold terms of 1e13-1e18 that cancel, so a double
+    point misses an absolute 1e-5 by rounding alone. ``verify_point`` (row-scaled)
+    accepts them, and SCIP's own points on the same two instances fail the absolute
+    check too (1 and 45 rows); see ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_UNDERCOVER_SUBSTITUTE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_UNDERCOVER_SUBSTITUTE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

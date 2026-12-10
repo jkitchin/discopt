@@ -49,13 +49,14 @@ def _index(m):
     return {n: j for j, n in enumerate(names)}
 
 
-def test_flag_default_off_and_parsing(monkeypatch):
+def test_flag_default_on_and_parsing(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
-    assert UC.undercover_substitute_enabled() is False
+    assert UC.undercover_substitute_enabled() is True
+    for off in ("0", "false", "no", "off"):
+        monkeypatch.setenv(FLAG, off)
+        assert UC.undercover_substitute_enabled() is False
     monkeypatch.setenv(FLAG, "1")
     assert UC.undercover_substitute_enabled() is True
-    monkeypatch.setenv(FLAG, "0")
-    assert UC.undercover_substitute_enabled() is False
 
 
 def test_defined_columns_reads_the_cone_definitions():
