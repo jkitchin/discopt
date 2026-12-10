@@ -444,6 +444,7 @@ def nl_dive(
     are unused.
     """
     run = _Run(model, "nl_dive", start, time_limit, deterministic, options, need_start=False)
+    from discopt._relax.primal_heuristics import _is_nlp_feasible
     from discopt._repr_cache import readonly_model_repr
 
     lb, ub = _box(model)
@@ -483,9 +484,15 @@ def nl_dive(
                 if left is not None:
                     opts["max_wall_time"] = float(left if extra else 0.5 * left)
                 out = run.backend(evaluator, x0, options=opts)
-                x = None if out is None or getattr(out, "x", None) is None else out.x
-                if x is None:
+                # Only a converged leaf NLP may be offered (#2491): an Ipopt iterate
+                # cut off by ``max_wall_time`` can clear the scale-aware gate in
+                # ``_finish`` with absolute residuals near 1e-4 (measured on
+                # parabol5_2_3: 3.9e-5 at a 21 s limit, 0 when it converged), and
+                # the flag panel's independent 1e-5 check rejects such a point.
+                if out is None or not _is_nlp_feasible(out):
+                    run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
                     continue
+                x = out.x
                 res = _finish(model, "nl_dive", np.asarray(x), run.t0, {}, None)
                 if res.status == "found":
                     found = np.asarray(x, dtype=np.float64)

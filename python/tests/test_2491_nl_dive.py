@@ -101,3 +101,32 @@ def test_phase_runs_it_only_when_switched_on(on, monkeypatch):
     assert bool(calls) is on
     if on:
         assert out is not None and out[2] == "nl_dive"
+
+
+def test_unconverged_leaf_nlp_is_not_offered(monkeypatch):
+    """A leaf NLP that stopped on its wall limit is not offered, even when its iterate
+    would clear the scale-aware gate: on parabol5_2_3 such an iterate had absolute
+    residuals of 3.9e-5 and failed the flag panel's independent 1e-5 check."""
+    import dataclasses
+
+    from discopt.solvers import SolveStatus
+
+    real = heuristics._backend
+    calls = []
+
+    def relabelled(options):
+        backend = real(options)
+
+        def call(evaluator, x0, options=None):
+            out = backend(evaluator, x0, options=options)
+            calls.append(out.status)
+            return dataclasses.replace(out, status=SolveStatus.TIME_LIMIT)
+
+        return call
+
+    monkeypatch.setattr(heuristics, "_backend", relabelled)
+    r = heuristics.nl_dive(_interior_integer_model(), time_limit=20.0, deterministic=True)
+    assert calls, "the leaf NLP never ran"
+    assert SolveStatus.OPTIMAL in calls  # the unpatched solve would have been accepted
+    assert r.status != "found" and r.x_flat is None
+    assert r.stats["unconverged"] == len(calls)
