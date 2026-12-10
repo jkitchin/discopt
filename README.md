@@ -40,9 +40,10 @@ Jacobian, and Hessian evaluation.
 - **Parameter estimation** -- weighted-least-squares estimation with exact Fisher-information Jacobians; model-based design of experiments (D/A/E-optimality, identifiability, model discrimination) is available via the [discopt-doe](https://github.com/jkitchin/discopt-doe) plugin
 - **Presolve** -- FBBT (interval arithmetic, probing, Big-M simplification, integrality-aware snapping, periodic-variable reduction), reverse-FBBT auxiliary cascade, substitution-graph aggregation with postsolve, OBBT with LP warm-start
 - **Cutting planes** -- reformulation-linearization (RLT, a first-class `rlt=True` option), PSD/SOC cuts for QCQP, GMI cuts, and outer approximation (OA); the structure-gated `rlt="auto"` policy is the default
-- **Primal heuristics** -- multi-start NLP, feasibility pump, diving, RINS, local branching, QUBO/Ising local search, one-hot swap local search for graph-partition MIQPs
+- **Primal heuristics** -- multi-start NLP, feasibility pump, diving, RINS, local branching, QUBO/Ising local search, one-hot swap local search for graph-partition MIQPs; a cheap root pass (trivial and lock points, Feasibility Jump, fix-and-propagate dives) runs before setup, and each heuristic is also callable on its own from `discopt.heuristics`
 - **Infeasibility diagnosis** -- irreducible infeasible subsystem (`compute_iis`; on linear models `include_integrality=True` also isolates integrality, with SAT, parity and exact certificates and a parallel `portfolio=` of deletion orders) and conflict analysis / no-good cuts
 - **Differentiable optimization** -- parameter sensitivity via envelope theorem and KKT implicit differentiation, including differentiable MILP/MIQP (fix-and-differentiate)
+- **scipy-style API** -- `discopt.linprog`, `milp`, `qp` and `minimize` take scipy's arguments and return a scipy-style result
 - **Model import & export** -- read AMPL `.nl` (Rust parser), GAMS `.gms`, and QPLIB native format; write `.nl`, `.lp`, `.mps`, and GAMS
 - **Named composites** -- `dm.register_function(name, lower)` names a composite the relaxer envelopes as ONE atom instead of term by term, so cancellations between terms survive into the bound; the model still carries the primitive lowering, so evaluation, `.nl` export and presolve are untouched
 - **Batch solving** -- `dm.solve_batch(models, workers=N)` runs many small independent global solves, optionally in parallel
@@ -55,7 +56,7 @@ Jacobian, and Hessian evaluation.
 - **Dynamic optimization** -- DAE collocation (Radau/Legendre), finite differences, and method-of-lines for optimal control, parameter estimation, and PDE-constrained optimization, with multi-experiment trajectory fitting
 - **Benchmark interfaces** -- CUTEst (NLP test set), MINLPLib `.nl`, and QPLIB (453 quadratic instances, 390 nonconvex, with reference solution vectors)
 - **LLM integration** (optional) -- conversational model building, diagnostics, and reformulation suggestions
-- **Extensive test suite** -- 777 Rust + 9,100+ Python test functions
+- **Extensive test suite** -- 1,400+ Rust + 15,000+ Python test functions
 
 ## Quick Start
 
@@ -92,7 +93,7 @@ Model.solve()  -->  Python orchestrator  -->  Rust B&B kernel / TreeManager
 
 **Rust backend** (`crates/discopt-core`): Expression IR, Branch and Bound tree (node
 pool, branching, pruning), the native spatial B&B kernel, in-house primal/dual
-simplex with a sparse LU basis (`feral`), .nl file parser, FBBT/presolve (interval
+simplex with a sparse LU basis (a port of HiGHS's `HFactor`; `feral` is the opt-out), .nl file parser, FBBT/presolve (interval
 arithmetic, probing, Big-M simplification).
 
 **Rust-Python bindings** (`crates/discopt-python`): PyO3 bindings with zero-copy numpy
@@ -199,9 +200,10 @@ closes more hard MIPLIB instances within a time limit than the in-house engine, 
 the in-house engine as the fallback when that route errors. Select the engine with
 `DISCOPT_LP_ENGINE=auto|highs|rust` (default `auto`). **JAX is optional** (the `discopt[jax]` extra, #1873):
 a default solve does not import it (see the NLP-evaluation note above). It is needed
-for a model with no tape opcode (`dm.custom`, a matrix 2-norm), `DISCOPT_NLP_EVAL=jax`,
-and the features that use JAX autodiff on purpose -- `discopt.estimate`,
-`discopt.sensitivity`, `dm.argmin`/`dm.implicit`/`dm.external`, the differentiable and
+for a model with no tape opcode (`dm.custom`, a `dm.external` nested inside another
+one's argument), `DISCOPT_NLP_EVAL=jax`, and the features that use JAX autodiff on
+purpose -- `discopt.estimate` for a response the tape cannot represent (#2367),
+`discopt.sensitivity`, `dm.argmin`/`dm.implicit`, the differentiable and
 parametric layers, sIPOPT sensitivity and trainable `discopt.ml` surrogates (`train()`).
 Without it each of
 those raises an `ImportError` naming the extra. cyipopt is an optional fallback that

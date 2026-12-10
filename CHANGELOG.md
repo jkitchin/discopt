@@ -10,6 +10,8 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-09
+
 ### Added
 
 - **Cheap root primal pass before setup (#2471), default ON after its §5 panel
@@ -29,6 +31,7 @@ The release procedure that produces these entries is documented in
   `deterministic=True`, since its sub-NLP polish is wall-budgeted (#912), and declines on
   a model the solve classifies as LP, QP or MILP. Also standalone
   as `discopt.heuristics.early_primal`.
+
 - **`linear_rounding` primal heuristic (#2469).** Rounds a reference point onto the
   model's linear rows with a node-capped MILP (the integer point nearest it), then
   fixes those integers in a sub-NLP. Rounding column by column broke assignment and
@@ -38,6 +41,7 @@ The release procedure that produces these entries is documented in
   heuristic a capped share of its budget and respects `heuristics={...}`. Panel (254
   instances, 30 s): points 149 -> 160 (20 gained, 9 lost), certified 60 -> 60.
   `heuristics={"linear_rounding": False}` or `DISCOPT_HEUR_LINEAR_ROUNDING=0` opts out.
+
 - **Primal heuristics run first (#2469).** Before presolve and the relaxation build,
   `Model.solve` now runs the standalone heuristics (subnlp, the nonconvex pump,
   undercover, round-and-fix) on the model as stated, under at most 30% of the time
@@ -55,6 +59,7 @@ The release procedure that produces these entries is documented in
   The point is adopted through #1440's verified-incumbent path, which refuses a point
   that crosses a proved bound. On the merged tree (same 254 instances): points
   148 -> 176 (34 gained, 6 lost), certified 60 -> 60, 79 -> 107 on the 181.
+
 - **The native spatial kernel takes univariate atoms, their compositions, powers and
   `sqrt` (#2420).** `exp`, `log`, `entropy` (`dm.xlogx`), `tanh`, `sin` and `cos` of an
   affine form, including forms over lifted columns (`sin(x - x*y)`), and integer powers
@@ -70,16 +75,99 @@ The release procedure that produces these entries is documented in
   `DISCOPT_KERNEL_UNI_BRANCH_THROUGH` (default ON, `=0` opts out). **If you set
   `DISCOPT_KERNEL_UNIVARIATE_ATOMS=0` or `DISCOPT_KERNEL_COMPOSED_ATOMS=0`, they are now
   ignored; use `DISCOPT_KERNEL_LINFORM_UNI=0`.**
-- **Solve-free structural sweep in the MILP IIS engine.** Between filter phases and on
-  the final answer, `compute_iis` drops the integrality and bounds of columns no kept row
-  touches, rows that hold over the column boxes, and rows a monotone (pure-literal)
-  column can always satisfy. Every step is an exact argument on the current subsystem,
-  so the answer stays infeasible and its certificates stay valid. On the MIPcc27
-  instances dijle and dingo, with 600 s per instance, the answers shrink from 3961 to
-  2785 and from 3768 to 2197 elements, both passing the competition checker.
+
+- **New public API: scipy-style `linprog`, `milp`, `qp` and `minimize`, plus
+  `discopt.np` (#2392).** `discopt.optimize` mirrors the `scipy.optimize` signatures,
+  builds a `Model` and solves it with `Model.solve()`, so changing an import gets the
+  global, certified answer. Results subclass scipy's `OptimizeResult` and add `bound`,
+  `gap`, `gap_certified`, `discopt_status`, `model` and `solve_result`. `minimize`
+  traces `fun` and constraint functions once into the model (`integrality=` makes it a
+  MINLP); a scipy local method name gives one uncertified local solve from `x0`, and
+  `blackbox=True` takes user `jac`/`hess` and returns no certificate. `x0` is not a warm
+  start for the global search unless `use_x0=True`: on `scipy.optimize.rosen` the start
+  `[0.5, 0.5]` took 12,921 nodes / 47 s against 2,117 nodes / 1.6 s without it.
+  `presolve=False`, unknown options, `tol` and `callback` are refused, not ignored.
+  `discopt.np` is a numpy namespace whose functions build expressions when given one,
+  and `TracingError` names the fix when a traced function uses numpy ufuncs, `math` or
+  value branches. All of these resolve lazily, so `import discopt` does not import
+  `scipy.optimize`. New tutorial `docs/notebooks/tutorial_scipy_api.ipynb`.
+
+- **`discopt.estimate.fisher` and bound-aware estimation statistics (#2368, closes
+  #2367).** `fisher(result, parameters, responses, sigma, hessian=...)` returns the
+  Jacobian, sensitivities, FIM, covariance, standard errors, active bounds, reduced
+  gradient and rank, with `hessian="gauss-newton"` or `"observed"`; it is sparse and
+  needs no JAX (0.36 s at 229,380 rows). `estimate_parameters` uses it and takes
+  `hessian=`; `EstimationResult` gains `active_bounds` and `information`. **Behaviour
+  change:** a parameter on a bound, including a `fixed_parameters` entry, now gets a
+  `nan` standard error.
+
+- **Pinned-bound reporting and retry for POUNCE NLPs (#2369, #2378, closes #2366).**
+  `SolveResult.pinned_bounds` reports variables an NLP solve left pinned at a bound, and
+  an unconverged `solver="pounce"` NLP raises a `UserWarning` naming them. When the
+  solve stalls on such a bound, it retries once with the bound opened by a relative slab
+  of 1e-8 (route label `pounce:nlp [#2366 bound-slab retry: <vars>]`);
+  `DISCOPT_POUNCE_PINNED_RETRY=0` turns the retry off. The `skip_convex_check` local-NLP
+  arm reports too. On the issue's case E the solve goes from `iteration_limit` (48 s) to
+  `local_optimal` 223.58690464 (51.7 s), and case D from `local_limit` to
+  `local_optimal` (77.0 s). The docs recommend `lb=-1e-8` over an exact 0.
+
+- **Solve-free structural sweep in the MILP IIS engine (#2333).** Between filter phases
+  and on the final answer, `compute_iis` drops the integrality and bounds of columns no
+  kept row touches, rows that hold over the column boxes, and rows a monotone
+  (pure-literal) column can always satisfy. Every step is an exact argument on the
+  current subsystem, so the answer stays infeasible and its certificates stay valid. On
+  the MIPcc27 instances dijle and dingo, with 600 s per instance, the answers shrink from
+  3961 to 2785 and from 3768 to 2197 elements, both passing the competition checker.
+
   `MilpIIS.n_swept` counts the dropped elements; `DISCOPT_IIS_SWEEP=0` turns the sweep
   off.
-- **Collocation mesh error estimates and refinement (#2365).**
+- **MILP IIS engine: implied binaries, an exact lattice gate, certificate repair and
+  integrality relaxation (#2331, #2339).** `_lift_implied_binaries` lets the CDCL
+  candidate stage run when continuous columns act as binaries: on neos-1461051 the
+  answer goes from 3979 elements on main to 335 (checker PASS, 164 s; Gurobi's reference
+  is 3238). The new `_iis_lattice.py` replaces the mod-2 test with an exact integer
+  Farkas test (it arms on enlight4, enlight11 and neos-807454). `_polish` gains
+  forced-violation certificate repair and an add-one move, and anytime answers get an
+  integrality-relaxation filter with 90% of `total_time_limit`; opt-outs are
+  `DISCOPT_IIS_CERT_REPAIR=0`, `DISCOPT_IIS_ADD_ONE=0` and `DISCOPT_IIS_RELAX_INT=0`. On
+  the smallset, minimal answers go from 42 to 47 of 49 decided: enlight11 122 to 96,
+  dingo 2197 (114 certified) to 1867 (all certified), neos-807454 65 to 41,
+  hexgrid_03_052 308 to 159.
+- **MILP IIS block-master oracle and closing pass, five flags default ON (#2348).** The
+  new `_iis_blocks.py` adds a block-master oracle and a closing pass under
+  `DISCOPT_IIS_BLOCK_MASTER`, `DISCOPT_IIS_ORBIT_QX`, `DISCOPT_IIS_BLOCK_CONFINED`,
+  `DISCOPT_IIS_IMPLIED_INT` and `DISCOPT_IIS_CLOSE`, **all default ON**, each with an
+  `=0` opt-out; `DISCOPT_IIS_BLOCK_LEX=1` is an opt-in. no-ip-65059 and no-ip-64999 get
+  certified 513-element IISs with minimality proven (176.5 s and 165.9 s), where before
+  no subsystem was confirmed inside the limit. 44 of 50 smallset pairs are
+  byte-identical and no ON answer is larger. The flags missed their kill criterion
+  (they arm on only one held-out model family) and graduated anyway: the rule is
+  structural, keyed to no name or size, and byte-neutral where it does not arm.
+- **MIPcc27 portfolio: polish every answer, timing, and partial answers (#2374, #2380,
+  #2385).** Every distinct complete portfolio answer is polished (with a re-hold move and
+  pass-2 integrality), the fast wait gets a budget floor capped at 300 s, CIB-n joins the
+  default portfolio, and mipcc records `proven_irreducible` and `n_uncertified`. On
+  gate8, 50 of 50 pass the checker, 48 are proven minimal, and 9 answers shrink with
+  none larger (for example jjliu_clique 279 to 255, sumineq 276 to 225, neos-942886 45
+  to 37); against Gurobi, 49 are at or below its size and 1 above (stein45inf 225 vs
+  213). `MilpIIS.timing` and per-member `t_done` report when each stage finished, and the
+  mipcc log line prints them. `collect_partials=True` signals running members to hand
+  over partial answers (30 s wait, 60 s polish); it is off in the library and on in the
+  entry (`mipcc.COLLECT_PARTIALS`, `MIPCC_COLLECT_PARTIALS=0` opts out). dingo at 3600 s
+  goes from 1891 to 1867, the Gurobi reference size.
+- **MIPcc27 container image (#2372).** `docker/mipcc27/` holds the `Dockerfile`,
+  `build.sh`, `README.md` and `constraints.txt`, with an allow-list `.dockerignore` at
+  the root. `DISCOPT_COMMIT` is a required build argument and `--version` prints it.
+  `mipcc.write_atomic` now writes the solution file with mode 0644 (was 0600).
+- **Rust MILP engine: symmetry handling, default OFF (#2341, #2361).**
+  `DISCOPT_MILP_SYM_LEX` adds lex rows over verified symmetries; `DISCOPT_MILP_ORBITOPE`,
+  `DISCOPT_MILP_SYM_DYNAMIC`, `DISCOPT_MILP_SYM_ORBITAL` and `DISCOPT_MILP_ORBITOPAL` add
+  orbitopes, dynamic orbit handling, orbital fixing and orbitopal fixing. All are default
+  OFF. The orbital and orbitopal code is derived from SCIP 10.0.2 (Apache-2.0); the
+  license is in `THIRD_PARTY_NOTICES.md`. #2361 supersedes #2342-#2345. With
+  `DISCOPT_MILP_SYM_LEX` and conflict analysis both on, no-ip-65059 is certified
+  infeasible in 270.8 s and 12,730 nodes; with neither it hits the 300 s limit.
+- **Collocation mesh error estimates and refinement (#2365, #2370).**
   `DAEBuilder.error_estimate(result)` (also on a collocation `MOLBuilder`) evaluates the
   defect `x_p' - f(t, x_p, z_p, u)` of each state's collocation polynomial between the
   nodes, using the solved value of every variable the RHS reads, and reports the
@@ -96,7 +184,93 @@ The release procedure that produces these entries is documented in
   at or above the true error on every element of the 32- and 39-element meshes, by 10 to
   70x on this stiff system, so it can flag elements that are already within tolerance.
 
+- **`discopt.heuristics`: a public module of standalone primal heuristics, with
+  per-heuristic switches and attribution (#2443, contributes to #2441).** Each function
+  takes `(model, *, start=None, incumbent=None, time_limit=None, deterministic=False,
+  seed=0, **options)` and returns a `HeuristicResult` whose `x` is keyed by `Variable`
+  (usable as `Model.solve(initial_solution=)`) and whose point has passed
+  `verify_point`. `Model.solve(heuristics={key: True | False | "auto"})`,
+  `SolverTuning.heur_<key>` and `DISCOPT_HEUR_<KEY>` switch each one; an unknown key or
+  value raises, and `stream=True` refuses the two per-thread MILP switches.
+  `solver_stats["heuristics"]` reports per-heuristic `calls`, `wall`, `found`,
+  `offered`, `rejected`, `improvements`, plus `incumbent_source` and
+  `time_to_first_feasible`. No solve's search changes: on the 74 in-repo instances,
+  63 of the 64 that finish inside the limits are identical in status, nodes, objective
+  and `gap_certified`.
+
+- **Two new primal heuristics in the native kernel's seed stage, both default ON:
+  linear-shift repair and Undercover (#2447, #2449, contribute to #2441).**
+  `linear_shift_repair` snaps integers and then shifts columns that enter rows affinely
+  to close violated rows (SCIP's `proposeFeasibleSolution` idea, written independently);
+  a partial repair becomes the start point of the seed's sub-NLPs. `undercover`
+  (Berthold and Gleixner 2014) fixes a minimum cover that makes every row affine,
+  solves the resulting MILP and polishes with a sub-NLP. Both only offer points to the
+  verified-incumbent gate. Standalone as `discopt.heuristics.linear_shift_repair` and
+  `discopt.heuristics.undercover`. Undercover panel (122 instances, 30 s): certified 60
+  ON vs 59 OFF (tspn10 gained, none lost). Opt out with
+  `heuristics={"linear_shift_repair": False}` / `DISCOPT_HEUR_LINEAR_SHIFT_REPAIR=0` and
+  `heuristics={"undercover": False}` / `DISCOPT_HEUR_UNDERCOVER=0`.
+
+- **The native spatial kernel takes the square of a multi-column affine form (#2419).**
+  `(a·x + c)**2`, such as a squared distance `(x0 - x2)**2`, is now a kernel term with
+  per-box envelope rows, instead of declining the whole model to the Python tree. This
+  admits the kall_* packing family, du-opt, du-opt5, fac3, st_e02 and spectra2.
+  Default ON after its §5 panel (127 instances, 30 s): certified **73 -> 77**, none
+  lost. `DISCOPT_KERNEL_LINFORM_SQUARE=0` restores the decline.
+
+- **The native spatial kernel takes `sqrt` reaching 0, monomials of pinned variables,
+  and model rows on a multi-column square (#2429, closes #2423).** Three more decline
+  classes become kernel terms, each behind a flag graduated default ON on one bundle
+  panel: `DISCOPT_KERNEL_SQRT_ZERO` (the vertical tangent at `t = 0` becomes a vacuous
+  row), `DISCOPT_KERNEL_PINNED_MONOMIAL` and `DISCOPT_KERNEL_SQUARE_ROWS`; `=0` on each
+  restores the decline. Panel (91 instances, 20 s): certified 67 -> 71 (hs62,
+  kriging_peaks-full010/020/030).
+
+- **Nonconvex feasibility pump, default ON; `feasibility_pump` is renamed `round_and_fix`
+  (#2453, closes #2456, #2441 item 3).** The pump of D'Ambrosio, Frangioni, Liberti and
+  Lodi (2010) alternates an NLP projection (POUNCE) and a MILP projection over the
+  McCormick relaxation (Rust MILP engine), and runs in the native kernel's seed after
+  Undercover. Public as `discopt.heuristics.nonconvex_pump` (with `PumpStats.trace`);
+  `heuristics={"nonconvex_pump": False}` / `DISCOPT_HEUR_NONCONVEX_PUMP=0` opts out. On its
+  section 5 panel (122 instances, 30 s): certification 1 gained (tspn10), none lost;
+  incumbents 8 gained, none lost. **Rename: the old heuristic never projected, so
+  `feasibility_pump` is now `round_and_fix` everywhere (function, `discopt.heuristics`,
+  the `heuristics=` key, `DISCOPT_HEUR_ROUND_AND_FIX`). The old names still work but raise
+  a `DeprecationWarning`; update calls and keys now.**
+
+- **NLP diving, MPEC and constraint-consensus multistart heuristics, all default ON
+  (#2468, #2466, #2465, #2441 items 4-6).** Ports of SCIP 10.0.2 `heur_nlpdiving.c`,
+  `heur_mpec.c` and `heur_multistart.c` (Apache-2.0, in `THIRD_PARTY_NOTICES.md`), public
+  as `discopt.heuristics.nlp_diving`, `.mpec` and `.consensus_multistart`. NLP diving runs
+  in the native kernel's seed after the LP pump; MPEC (binary MINLPs) after it; consensus
+  multistart on pure-continuous models ahead of `continuous_multistart`, which still runs.
+  Each is cert-clean and neutral on its panel and graduated because SCIP runs it by
+  default (section 5 bar 2(a)); NLP diving improved the incumbent on 3 of the 44 instances
+  where it ran. Opt out with `heuristics={"nlp_diving" | "mpec" | "consensus_multistart":
+  False}` or `DISCOPT_HEUR_NLP_DIVING=0` / `DISCOPT_HEUR_MPEC=0` /
+  `DISCOPT_HEUR_CONSENSUS_MULTISTART=0`.
+
+- **Large-neighbourhood search: GINS and ALNS default ON, DINS and crossover available
+  (#2475, closes #2441).** Ports of SCIP 10.0.2 `heur_dins.c`, `heur_gins.c`,
+  `heur_crossover.c`, `heur_alns.c` and its bandits (Apache-2.0). Public as
+  `discopt.heuristics.dins`, `.gins`, `.crossover` and `.alns`; in a solve, `gins` and
+  `alns` run once an incumbent exists, in the native kernel (a new Rust LNS hook) and the
+  Python tree, at most 2 s per call. `dins` is an opt-in (`DISCOPT_HEUR_DINS=1`);
+  crossover has no in-solve key. `heuristics={"gins": False}` / `DISCOPT_HEUR_GINS=0` and
+  the same for `alns` opt out. Closing measurement for the #2441 roadmap, on the #2431
+  49-instance set at 30 s: a feasible point on 10/49 with every #2441 key off, 17/49 by
+  default, none lost.
+
 ### Changed
+
+- **Third-party attribution completed, and the license files ship as license files
+  (#2478).** The HiGHS-derived parts of the in-house simplex (`dual.rs`, `primal.rs`,
+  `hfactor_lu.rs`) and the SCIP-derived dual-proof analysis (`bnb/dual_proof.rs`) now carry
+  provenance headers and `THIRD_PARTY_NOTICES.md` entries; `test_third_party_notices.py`
+  keeps that complete. The wheel no longer installs `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+  the Cargo files and the Rust sources loose into `site-packages/`: those entries are
+  sdist-only, and the license files are `[project] license-files` in `.dist-info/licenses/`.
+  No code was ported from a copyleft source.
 
 - **A solve that runs out of time with no point now reports a verified trivial one
   (#2469).** `Model.solve` checks the zero, lower-bound and upper-bound points
@@ -110,6 +284,7 @@ The release procedure that produces these entries is documented in
   corpus plus the 181 no-point MINLPLib instances at 30 s: points 79 -> 94,
   certified 60 -> 60, no incumbent failed feasibility. `DISCOPT_TRIVIAL_PRIMAL_EARLY=0`,
   `DISCOPT_TRIVIAL_PRIMAL=0` and `heuristics={"trivial": False}` switch it off.
+
 - **Less of the time limit goes to setup before search starts (#2469).** The Rust
   root presolve stops when a sweep changes nothing: a fixing of an already-fixed
   variable no longer counts as progress (carton9 ran 16 sweeps, now 2),
@@ -127,6 +302,7 @@ The release procedure that produces these entries is documented in
   gabriel09, waste and waterno2_24. On the 181 instances #2469 lists without a point
   at 30 s (measured before the sign-LP limit), points found 11 -> 15 and searches
   started 68 -> 73.
+
 - **The native kernel's relaxation build is faster (#2469).** The cold build keeps its
   LP rows in a native buffer and builds each product's four McCormick rows in Rust,
   through the same core the kernel regenerates them with per node; the interval
@@ -142,6 +318,7 @@ The release procedure that produces these entries is documented in
   A shared setup budget for the optional pre-search passes (#2469 item 2) was built
   behind a flag and measured: 2 of 181 no-point instances gained a point and 2 lost
   one, against a kill bar of about 20, so it was removed.
+
 - **Kernel route defaults outside the #2420 flags.** These apply to every model the
   native spatial kernel takes, and `DISCOPT_KERNEL_LINFORM_UNI=0` does not undo them:
   - An explicit `nlp_solver="ipopt"` (or `"cyipopt"`) or a non-empty `pounce_options`
@@ -151,31 +328,285 @@ The release procedure that produces these entries is documented in
   - The reported objective is `f(x)` at the incumbent rather than the kernel's
     relaxation reading of it (they differed by about 6e-14). The certificate is
     re-checked on the final objective/bound pair.
-- **`pounce-solver>=0.20` (core dependency and the `pounce` extra; was `>=0.19`).**
-  0.20.0 ships `pounce.examples/flash_results_v3.schema.json`, the
+
+- **Default LU factorization is now a Rust port of HiGHS 1.15.1 `HFactor` (#2406).**
+  `DISCOPT_LU_ENGINE` defaults to `hfactor`; `DISCOPT_LU_ENGINE=feral` restores the
+  previous factorization. The build, FTRAN/BTRAN and Forrest-Tomlin update replay
+  bit-exact against HiGHS (120 builds, 4,608 solves, 5,760 updates, 0 differences), and
+  per-pivot cost on piperout-d27 falls from 1.26 ms to about 0.26 ms. A failed solve is
+  retried on feral and kept only if it passes the same audits. The same PR graduates
+  `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` to default ON (the #2236 dual clean-up now also
+  runs behind the warm and dense primal entries: 117 rescues instead of 51; `=0` opts
+  out), adds a simplest-point candidate on tight node boxes (`solver._simplest_in_box`),
+  and adds `DISCOPT_LP_DUAL_DSE=choose` and `DISCOPT_LP_DUAL_DSE_EXACT_START`
+  (default OFF here; #2413 graduates both, see Changed). Panel on 120 MIPLIB 2017 instances at 20 s: 0 violations, certified 13 to
+  15, total wall 2121 to 2092 s; the MINLP corpus is cert-clean, certified 114 = 114.
+  Provenance is in the file headers and `THIRD_PARTY_NOTICES.md` (MIT).
+
+- **Rust MILP engine: conflict analysis and the clique domain graduate to default ON
+  (#2341, #2347, #2349, #2350).** `DISCOPT_MILP_CONFLICT` (conflict analysis, the HiGHS
+  cut pool and `generateConflict` cuts) and `DISCOPT_MILP_CLIQUE_DOMAIN` (clique table
+  and probing implications in the search domain, presolve probing, node
+  `separateImpliedBounds`) are **now default ON**; `=0` opts out of each. LP dual proofs
+  skip rows whose needed side is infinite, as HiGHS's `storeDualInfProof` does; before,
+  47% of c513's LP-infeasible nodes produced no proof. c513 goes from uncertified at
+  225,093 nodes in 120 s to certified infeasible at 27,824 nodes (HiGHS: 7,249). Joint
+  panel: nodes -22% at a 2,000-node cap (6,341 to 4,944) and -20% at 5,000 (8,719 to
+  6,987), with 0 dual-bound losses. These act in discopt's Rust MILP engine; under the
+  default `DISCOPT_LP_ENGINE=auto`, pure-MILP models go to HiGHS.
+
+- **Rust MILP engine: HiGHS root probing default ON, and HiGHS-config LP members on in
+  the MILP engine (#2360, #2364).** `DISCOPT_HIGHS_SEPA_ROOT_PROBE` **graduates to
+  default ON** (`=0` opts out): 0 bounds above the oracle on its panel, node SGM ratio
+  1.089 (0.991 without MIPLIB 2122). `DISCOPT_HIGHS_SEARCH_SEPA` and
+  `DISCOPT_HIGHS_NODE_ITER_LIMIT` are added default OFF, and a warm-only cost-perturbation
+  clean-up is always on. #2360 supersedes #2351. `DISCOPT_LP_DUAL_PHASE1` and
+  `DISCOPT_LP_DUAL_ITER_LIMIT_EXIT` are now on in the MILP engine (off elsewhere unless
+  `DISCOPT_HIGHS_CONFIG=1`; `=0` opts out): neos17 goes from feasible at 900 s with
+  12.48M phase-1 pivots to optimal in 107 s with 700k. At defaults, 163 of 180 panel rows
+  are identical and the 17 that change have 0 status or certificate changes. Rust MILP
+  engine only.
+
+- **Termwise convexity proofs, default ON (#2390, closes #2388).** The new
+  `_relax/convexity/termwise.py` proves, in exact rational arithmetic, the curvature of
+  rational-log, entropy, log-of-product and CES blocks the composition rules left
+  UNKNOWN. Proofs hold on a box tightened by FBBT over the linear rows relaxed by
+  `1e-4 * max(1, |b|)`; once a termwise proof is used, the convex-NLP certificate and the
+  OA cut generators refuse tangents anchored outside that box (skip reason
+  `anchor_outside_proof_region`). The LP sign premises behind `_refine_sign` now use the
+  same row slack on every model, which can only drop a strict sign. Gate
+  `DISCOPT_TERMWISE_CONVEXITY`, **graduated default ON**; `=0` restores the old
+  classifier. chem, arki0019 and arki0020 go from uncertified at 60 s to optimal in 0.2,
+  1.6 and 7.1 s, and arki0021 in 16-27 s; certified on the 82-row panel 57 to 61, 0
+  bounds past an oracle.
+
+- **Perspective (`*persp`) class: cone rewrites, sparse OA rows, support-cut fix
+  (#2391, contributes to #2387).** Rotated-cone rows `sum w_i a_i^2 + c <= k*y*z` become
+  `sqrt((4/k) q + (y - z)^2) <= y + z` (squfl010-080persp: 800 of 800 cones, was 617).
+  Generic quadratic-cone detection (`_relax/quadratic_cone.py`, `DISCOPT_QUAD_CONE_DETECT`,
+  **default ON**) reduces an unproven quadratic row to signed squares in exact arithmetic
+  and rewrites it only under an exact sign certificate, and only if the whole model then
+  classifies convex; it runs only for `solver=None`, `"bb"` or `"mip-nlp"`. Panel: 0
+  violations over 96 oracle checks, certified 5 to 12, wall 3,106.5 to 2,726.1 s
+  (ndcc16persp lost its incumbent on the ON arm). OA rows come from the CSR Jacobian
+  instead of a dense `(m, n)` matrix (312 MB on squfl030-100persp), bit-identical on
+  34,750 rows. `DISCOPT_OA_SUPPORT_INTEGER_SLICE` (**default ON**) skips support-point
+  rows whose nonlinear part holds an integer column; its first panel was retracted, and
+  the "+2 certified" still awaits a re-run. Also fixes: a vetoed integral node now
+  branches on an unfixed integer column instead of being fathomed, and a native
+  `gdp_method` no longer sends a convex model onto the MIP-NLP route that refuses it.
+
+- **Presolve singleton elimination and the convex OA route are faster (#2408, #2409,
+  contribute to #2387).** `presolve/leaf_occurrence.rs` keeps a per-leaf occurrence index
+  so `eliminate` and `factorable_elim` walk each body once and pick exactly the leaf the
+  old scan picked (318 of 318 calls identical over 106 instances). Over those calls,
+  `eliminate` goes from 41.4 s to 0.03 s, `factorable_elim` from 28.5 s to 0.03 s, and
+  full presolve from 149 s to 9.7 s; squfl030-150persp's presolve from 51.5 s to 1.15 s.
+  The LP/NLP-BB lazy path judges OA cuts on their nonzeros (`_sparse_row_exceeds`, with a
+  dense re-test inside the rounding margin; new `OACutGenerationReport.nonzeros`), with
+  objective, bound and 18 nodes identical on squfl030-150persp. The NLP-BB root-cut
+  stage, node safe bounds, node waves and in-tree presolve now stop at the caller's
+  deadline: a 60 s solve that returned at 71.7 s returns at 60.2 s.
+
+- **GDP: the disjunct-configuration wave runs before the root node (#2405, closes
+  #2399).** `DISCOPT_GDP_CONFIG_PREROOT` (**graduated default ON**; `=0` restores the
+  old schedule) runs the configuration wave without the dive once before the spatial
+  search, seeded from `initial_solution` or the box midpoint. On the issue's Pyomo.DAE
+  lyophilization GDP, a 30 s solve goes from `time_limit` with no incumbent to 24537.24;
+  the 662-column variant goes from no incumbent and no bound at 120 s to 24523.01.
+  Panel: 0 incorrect, certified 59 = 59, GDP wall SGM 28.61 to 28.98 s, and the 3 GDP
+  incumbents that moved all improved.
+
+- **Pure-MILP HiGHS route: presolve rule 14 back on (#2338, closes #2335).** The
+  pure-MILP route now turns off only presolve rule 13 (`MILP_PRESOLVE_RULE_OFF`); the
+  `milp_highs` masters keep rule 14 off as `MASTER_PRESOLVE_RULE_OFF`.
+  `ROW_FORM_MIN_HIGHS` is removed. The #1733 re-derivation is no longer capped at the
+  equality yardstick: the route had published -38.1894295 where the LP gives
+  -38.1894279. Panel: 846 solves, 0 incorrect.
+
+- **MIPcc27 entry: evidence-based portfolio wait (#2381).** Once the first member
+  completes at time t, the wait floor ends at `t + max(10t, 60)` s
+  (`_iis_milp.PORTFOLIO_FLOOR_EXITS`, `grace_floor_exit`). The entry defaults to
+  `mipcc.PORTFOLIO_WAIT="evidence"`; `MIPCC_PORTFOLIO_WAIT=fast` restores the full floor,
+  and the library default is unchanged. Replayed over 208 runs, waits total 16654 s
+  against 27409 s; a live A/B on 20 instances kept every size and cut wall from 6264 s
+  to 4003 s (kedron 300.4 to 63.5 s).
+
+- **`pounce-solver>=0.20` (core dependency and the `pounce` extra; was `>=0.19`;
+  #2412).** 0.20.0 ships `pounce.examples/flash_results_v3.schema.json`, the
+
   `pounce-flash-results/3` contract the #2395 flash artifact is validated against.
   Every install now has it, so validating that artifact no longer needs POUNCE `main`.
   The staged Pyodide wheel for the browser page (`crates/discopt-wasm/web/wheels/`) is
   POUNCE's own 0.20.0 build, copied from the `v0.20.0` tag. The MIPcc27 image pins
   `pounce-solver==0.20.0`.
   0.20.0 renames `NlProblem.jacobian_structure()`/`hessian_structure()` to
-  `jacobianstructure()`/`hessianstructure()` with no aliases; the released 0.14.0 wheel
-  predates the shim that accepts both (#2397), so the page's discopt wheel is rebuilt at
-  0.14.1.dev0 (QP, MIQP, NLP and MINLP examples failed with `AttributeError` on 0.14.0).
-
-- **Two-pass integrality phase in the MILP IIS engine.** With bounds as elements, the
-  integrality filter first relaxes columns jointly (integrality plus both bounds),
-  starting with every general-integer column in one probe, and only then tries
+  `jacobianstructure()`/`hessianstructure()` with no aliases. discopt accepts both since
+  #2397; **discopt 0.14.0 does not**, and with `pounce-solver` 0.20 its POUNCE NLP paths
+  raise `AttributeError` (the browser page's QP, MIQP, NLP and MINLP examples did, on the
+  0.14.0 wheel). Upgrade to 0.15.0, or pin `pounce-solver<0.20` with 0.14.0.
+- **Gate-1 flash artifact is `pounce-flash-results/3` with the cold arm inside (#2411,
+  closes #2395).** Every record carries `start` (`"pounce"` or `null`), and
+  `cold_arm(...)` builds the `comparison.cold` block that `augment_pounce_artifact(...,
+  cold=)` emits. A POUNCE without the v3 schema raises `FileNotFoundError` instead of
+  falling back to v2. `COLD_ARM_SCHEMA`, `cold_arm_artifact` and
+  `validate_cold_arm_artifact` are removed, and the runner's `--cold` is now a flag.
+- **Two-pass integrality phase in the MILP IIS engine (#2336).** With bounds as
+  elements, the integrality filter first relaxes columns jointly (integrality plus both
+  bounds), starting with every general-integer column in one probe, and only then tries
   integrality alone, batched, on the columns that refused. Every probe in the first pass
   can only shrink the counted size, so an answer cut off by the time limit is smaller.
   On MIPcc27's dijle at 600 s the answer goes from 2785 to 2401 elements (the reference
   is 2402); dives goes from 7152 to 7127 and dingo stays at 2197, all passing the
   competition checker. `DISCOPT_IIS_INT_TWO_PASS=0` restores the single pass.
-- **The highspy floor is now `highspy>=1.16` (was `>=1.11,!=1.12.0`; #2332).**
+- **The highspy floor is now `highspy>=1.16` (was `>=1.11,!=1.12.0`; #2332, #2334).**
   1.11.0-1.15.1 return `kInfeasible` with presolve off on feasible MILPs (#2332), and
   1.12-1.15 also cycle in MIP presolve on the #1667 hand-off (#1671); 1.16.0 fixes both.
-  The route's #1667 sparsify-off bit stays as a documented workaround until the
-  re-measure in #2335. CI's HiGHS-version lane now runs 1.16.0 and the latest release.
+  The sparsify re-measure on 1.16 (#2335) is the #2338 entry above. CI's HiGHS-version
+  lane now runs 1.16.0 and the latest release.
+
+- **Dual simplex pricing now defaults to dual steepest edge (#2413).**
+  `DISCOPT_LP_DUAL_DSE` defaults to `choose` (DSE with HiGHS's switch to Devex) and
+  `DISCOPT_LP_DUAL_DSE_EXACT_START` to on; both were added default OFF by #2406 earlier
+  in this release. This changes the pivot path, not any bound, of every in-house
+  simplex solve, including the MINLP per-node LPs, so node counts can differ from
+  0.14. `DISCOPT_LP_DUAL_DSE=0` restores Devex. Graduation panel (74 instances, 60 s):
+  certified 59 = 59, total wall 1146 -> 1133 s. `DISCOPT_LP_DUAL_DSE_CARRY` (weight
+  reuse across solves) is added default OFF: it made solves nondeterministic.
+
+- **The convex route's lazy OA master is priced with Devex (#2416, closes #2415).**
+  Under the new DSE default the in-house LP/NLP-BB master picked different optimal
+  vertices and solved more fixed NLPs. `DISCOPT_OA_MASTER_DUAL_PRICING` (default
+  `devex`; `default` follows `DISCOPT_LP_DUAL_DSE`) sets the master's pricing; an
+  unknown value is refused. On the 22 in-repo instances that route to `lp_nlp_bb`:
+  fixed NLPs per rep 335 -> 303, certified 44 = 44.
+
+- **The convex LP/NLP-BB route finds first incumbents and keeps its bound (#2444,
+  closes #2432).** A tree with no incumbent after 1,000 nodes now solves its master as
+  a plain MILP, separates that point and restarts (`DISCOPT_LP_NLP_BB_MASTER_PRIMAL`,
+  default ON). The route claims its proven bound so the #1059 merge keeps it
+  (`DISCOPT_LP_NLP_BB_CLAIM_BOUND`, default ON; `fo9` reported 6.672 instead of about
+  0), and the #1066 guard judges the route by the #2013 bound-stall test
+  (`DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND`, default ON). Each has an `=0` opt-out. On
+  the 27 MINLPLib instances where the route found no point in 30 s: 0 -> 18 with a
+  verified point, 0 wrong.
+
+- **Native-kernel node LPs: presolve, NS dual repair, Devex warm starts and sign-flip
+  symmetry, all default ON (#2446, contributes to #2430).**
+  `DISCOPT_KERNEL_PRESOLVE` (with compaction; includes a kernel domain-edge fix),
+  `DISCOPT_KERNEL_NS_REPAIR`, `DISCOPT_KERNEL_DEVEX_WARM` and
+  `DISCOPT_KERNEL_SIGN_SYMMETRY` (detects and exactly verifies sign-flip generators,
+  then bounds one column per generator at 0) each have an `=0` opt-out. Sign symmetry
+  fires on 12 of the 61 kernel-routed MINLPLib instances with a symmetric box; its
+  panel (146 instances, 30 s): 116 -> 116 certified, SGM wall 0.996. orth_d3m6_pl
+  bound at 60 s: 0.0211 -> 0.0847.
+
+- **The native kernel's root probe and capped trial share one budget slice (#2435,
+  closes #2431).** On an integer model with no verified seed, the Python tree it hands
+  off to used to get about a quarter of the time limit. The probe and trial now run
+  inside half of what is left, and the seed's `subnlp` FBBT refutation is bounded by
+  its own budget. FBBT's linear-row range LPs (`poles._LinearRows`) run on discopt's
+  Rust simplex instead of `scipy.optimize.linprog`. On #2431's 49 MINLPLib instances
+  at 30 s: 1/49 -> 6/49 find a point; the corpus panel stays 62/62 certified.
+
+- **In-house MILP presolve substitutes doubleton equations before aggregating
+  (#2434, closes #2433).** This is HiGHS's order; the old order could rescale a budget
+  row so that only exact lattice points were reachable, and RENS sub-MIPs proved their
+  boxes empty. Same reductions, new order; `DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST=0`
+  restores the old order. `portfol_roundlot` on the OA route with the in-house master:
+  34.64 s -> 4.09 s (mean of 6), now 1.4x the HiGHS master instead of 11.9x.
+
+- **Pure-LP route on the Rust engine: cold dual, LP presolve and cheaper pivots
+  (#2425, contributes to #1953).** Graduated default ON, each with an `=0` opt-out:
+  `DISCOPT_LP_STD_COLD_DUAL` (dual from the slack basis on the equilibrated LP),
+  `DISCOPT_LP_PRESOLVE` (new LP presolve with dual and basis postsolve, five rules),
+  `DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`, `DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR` and
+  `DISCOPT_LP_COLD_DUAL_REPAIR` (#2427: a deadline-free cold primal is capped at 2,000
+  pivots, then diverted to the cold dual with an NS dual repair; hda root 25.8 s ->
+  2.6 s). These apply where the Rust engine solves the LP (`DISCOPT_LP_ENGINE=rust`, no
+  `highspy`, or the HiGHS-error fallback). Cold dual on 50 LPs at 60 s: decided
+  47 -> 49.
+
+- **Rust MILP engine: HiGHS restart, presolve and search ports (#2448, closes #2231,
+  #2452, #2454).** Ports, each behind its own flag with an audit row: about seventeen
+  presolve rules (probing, forcing columns, `scaleMIP`, ...), root integral-row
+  rounding and the feasibility pump, PRICE switch rules and lazy bound flipping,
+  restarts (`DISCOPT_HIGHS_RESTART`), node basis storage, HiGHS 1.16.1's
+  strong-branching budget (`DISCOPT_HIGHS_SB_BUDGET`) and sub-MIPs that take presolve's
+  infeasible verdict (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`). MIPLIB-38 on the Rust engine
+  certifies **106/114 with the defaults** (main: 87/114). Lurking reduced-cost bounds
+  (`DISCOPT_HIGHS_LURKING_REDCOST=1`) and `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=1`
+  (#2450, measured harmful on this stack) are opt-ins.
+
+- **The Rust MILP engine's RENS/RINS dive backtracks and retries, now default ON
+  (#2450, #2448, closes #2445, #2451).** When a RENS or RINS sub-MIP fails at its root,
+  the dive backtracks to half its depth, halves the fixing rate and retries, as HiGHS
+  does. **`DISCOPT_MILP_DIVE_BACKTRACK` was default OFF in 0.14; set it to `0` to get
+  the 0.14 dive back.** On the `portfol_roundlot` OA masters 2, 3 and 4: 36,583 /
+  23,149 / 161,726 nodes -> 1 / 1 / 1. The opt-in `DISCOPT_HIGHS_SEARCH_LAZY` that
+  #2444 added in this release cycle is retired with its implementation.
+
+- **The native seed's continuous multistart stops once it stalls (#2458, closes #2430).**
+  Once it holds a verified point, no new start begins after `t_imp + max(2 s, t_imp -
+  t_enter)`. Primal only; off under `deterministic=True`; `DISCOPT_KERNEL_SEED_STALL=0`
+  restores the full 12 s window. Panel (105 instances, 30 s): certified 79 -> 80, none
+  lost; wall over the 79 certified in both arms 387.8 -> 252.3 s.
+
+- **NLP-BB root-cut stage: tail-off exit and c-MIR rows in Rust (#2459, closes #2303).**
+  The loop stops once the last 20 rounds moved the root LP bound by less than 2% of its
+  movement since the OA-only baseline (`DISCOPT_NLPBB_ROOT_CUTS_TAILOFF`, default ON, `=0`
+  opts out). c-MIR row evaluation is a bit-exact Rust translation
+  (`discopt._rust.cmir_rows_py`). On #2303's convex GDP the solve goes from 4.1-4.3 s to
+  1.42-1.66 s, faster than 0.12 and than the HiGHS root-cut route.
+
+- **Convex route: norm-ball models run on the HiGHS OA master (#2461, closes #2237).**
+  When the route picks its own master and `highspy` imports, a model for which the #2059
+  SOC outer block is built now runs on the HiGHS lazy master, where the block exists
+  (`DISCOPT_CONVEX_ROUTE_SOC_HIGHS`, default ON, `=0` opts out). The test is structural;
+  no syn/rsyn instance has a norm-ball row. `portfol_classical050_1` goes from fallback,
+  uncertified, to certified on the route in 52.7 / 52.5 s; `portfol_robust050_34` slows
+  from 4.2 / 4.5 s to 8.3 / 8.2 s.
+
+- **Native kernel: no default node cap, and three fixes to a stalled dual bound (#2473,
+  closes #2472).** When the caller names no `max_nodes`, the native spatial kernel now runs
+  uncapped and the clock, the gap and the frontier memory budget govern; an explicit
+  `max_nodes` is passed through exactly (`DISCOPT_KERNEL_FULL_BUDGET=0` restores the 100k
+  cap). Branching gaps of held univariate terms and affine-form products are shared by
+  width, and operand intervals are clipped to the range a row places on the same linear
+  form (`DISCOPT_KERNEL_HELD_WIDTH_SHARE`, `DISCOPT_KERNEL_BLF_WIDTH_SHARE`,
+  `DISCOPT_KERNEL_FORM_ROW_RANGE`, each default ON, `=0` opts out). The 12 MINLPLib
+  instances in #2472 now all certify at 30 s; none did before.
+
+- **Convex route on the in-house master keeps its budget and gains a HiGHS primal phase
+  (#2482, closes #2470).** The route no longer hands its budget to a fallback that
+  improved the dual bound on 0 of 84 runs (`DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`, default
+  ON), and runs the HiGHS lazy master for 20% of the remaining budget as a primal phase
+  whose bound is discarded and whose points are verified
+  (`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`, default ON, off under `deterministic=True`).
+  `=0` opts out of each. On #2470's 90 instances, incumbents 71 -> 80 and median primal
+  gap 12.5% -> 5.6%. Also: the route gets the time left after setup, not the whole limit
+  (`squfl030-100persp` ran 43.6 s on a 30 s limit), reports `time_limit` instead of
+  `iteration_limit` at the wall, and the elastic restoration NLP uses sparse derivatives
+  (it built 9.5 GB of dense Hessians on `squfl030-100persp`).
+
+- **Convex route: primal heuristics and pool cuts under the in-house lazy master (#2488,
+  closes #2481).** The Rust MILP engine's primal heuristics now run under a lazy separator,
+  each point checked by the fixed NLP before adoption (`DISCOPT_MILP_LAZY_HEUR`), and
+  node-GMI pool cuts are folded into the master's LP (`DISCOPT_MILP_CUT_LP_LAZY`). Both
+  default ON, `=0` opts out of each. On #2470's 90 instances: median primal gap 9.9% ->
+  5.3%, certified 3 -> 6, none lost.
+
+- **Rust IIS engine reaches 40 vs HiGHS's 41 complete on the MIPcc27 smallset (#2486,
+  closes #2225).** For `DISCOPT_IIS_ENGINE=rust` or an install without `highspy`; **the IIS
+  default stays HiGHS**. The exact-certified Farkas ray is the one exported, symmetry
+  search goes past the first individualisation, and exact Farkas tests and heuristic
+  completion LPs are cheaper. New default-ON flags, each with an `=0` opt-out:
+  `DISCOPT_FARKAS_EXPORT_CERTIFIED`, `DISCOPT_SYM_DEEP_FIND`,
+  `DISCOPT_MILP_SYM_ROOT_SYMMETRIZE`, `DISCOPT_HEUR_SKIP_DRIVE_OUT`,
+  `DISCOPT_MILP_COMPLETION_WARM`, `DISCOPT_MILP_FIX_COMPLETE_DIRECT`,
+  `DISCOPT_FARKAS_FLOAT_CERT`, `DISCOPT_FARKAS_BASIS_SOLVE`. **Every pure-MILP solve on the
+  Rust engine** now uses absolute presolve slacks at HiGHS's MIP `primal_feastol` 1e-6
+  (`DISCOPT_MILP_PRESOLVE_MIP_FEASTOL`; `=1e-9` restores).
 
 ### Removed
 
@@ -188,22 +619,34 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **False optimum from the Rust MILP presolve on a near-zero singleton row (#2498, #2499).**
+  Dual-fix probing can cancel a row down to a coefficient at rounding level, such as
+  `3.6e-9 * y <= 0`. The singleton-row rule divided by that coefficient and fixed `y`,
+  cutting off the optimum: a GBD master returned -87.51 as optimal where the optimum is
+  -125.27, so GBD certified a wrong answer. The rule now does what HiGHS's
+  `computeSingletonRowBounds` does and drops a row that is met within the feasibility
+  tolerance at every point of the box, instead of deriving a bound from it. Regression
+  test `test_2498_singleton_row_tolerance.py`, with an enumeration oracle.
+
 - **`RecursionError` in the square-difference bound rule on a deep sum (#2471).**
   `SquareDifferenceLowerBoundRule._collect_square_sum` walked a `+` chain one Python frame
   per term; it is now an explicit-stack walk with the same visiting order (results are
   bit-identical, pinned by a test against the recursive form). Reachable only from a caller
   outside the solve's deep-recursion guard; found through the early primal pass's sub-NLP on
   pedigree_ex1058 (one row 289k nodes deep), which now also runs under that guard.
+
 - **Root probing could fix a binary outside its box (#2469).** The Rust presolve's
   probing read a fixing from a probe on a value the box already excluded, and a later
   pass overwrote a tightened bound instead of intersecting it. A model whose fixings
   were contradictory could come back feasible. A fixing outside the box now makes the
   probe infeasible, bounds are intersected, and a contradictory re-fixing reports the
   model infeasible.
+
 - **A heuristic that raised leaked its tuning (#2469).** The heuristics' private
   `deterministic=True` tuning stayed in force for the rest of the solve when a
   heuristic raised (34 test failures on CI). Every registered heuristic now restores
   the tuning on exit.
+
 - **Three heuristic bugs (#2469).** The additive and product term flatteners in
   `milp_relaxation` recursed per term and raised `RecursionError` on sums past ~1000
   terms (mpbp_07, gabriel09, sonet23v4 and three more in the nonconvex pump); they
@@ -214,12 +657,14 @@ The release procedure that produces these entries is documented in
   `heuristics.subnlp` ran unbounded when its start used the whole `time_limit`, and
   neither it nor `round_and_fix` bounded its FBBT refutation by its deadline
   (densitymod: 93 s and 42 s on an 8 s cap; now 18 s, from the start solve, and 10 s).
+
 - **Two pre-search LPs ignored the solve deadline (#2469).** The #1981 sign LP in
   the bilinear-equality rule got no time budget: on hvb11 (9817 vars, 10251 rows)
   one LP ran about 50 s and a 30 s solve returned at 47.6 s; it now returns at
   30.4 s. The native kernel's clamped-box screen LP (`relaxation_floor`) had none
   either; on nuclear49 it ran past 300 s once setup reached it earlier. Both now take
   the time left to the deadline, and an LP the deadline stops makes no claim.
+
 - **`solve(time_limit=T)` no longer overruns on large kernel specs and long `+` chains
   (#2462).** The native kernel's presolve (`DISCOPT_KERNEL_PRESOLVE`) and sign-symmetry
   pass (`DISCOPT_KERNEL_SIGN_SYMMETRY`) took no deadline and scaled quadratically and
@@ -252,6 +697,7 @@ The release procedure that produces these entries is documented in
   polish, adopting a point only when it verifies against the posed model, is no worse,
   and does not cross the bound; the certificate is re-tested on the final pair.
   `DISCOPT_KERNEL_EXIT_CROSSOVER=0` opts out.
+
 - **Bound tightening cut off the optimum on a tiny negative square (false certificate).**
   `SeparableQuadraticUpperBoundRule` treats a square coefficient in `[-1e-12, 0)` as
   convex and dropped it as zero, which is a relaxation only for a coefficient >= 0. On
@@ -262,6 +708,7 @@ The release procedure that produces these entries is documented in
   `a*max(lb^2, ub^2)` into the right-hand side instead of dropping it. On main the bad
   bound was hidden whenever the seed already sat past it; the #2421 probe hook seeded
   below it and exposed it.
+
 - **The kernel seed ran to its 12 s deadline after it had its answer (#2421).** Two
   cases. A seed whose NLPs all fail (`log(x) <= -709` on `[0, 1]`) found nothing in
   12 s, while the kernel's root node finds the optimum; the root probe now runs with the
@@ -271,6 +718,7 @@ The release procedure that produces these entries is documented in
   all its starts after one had attained the root bound; the stop rule now reaches inside
   it (600-column `sin(sum(x)/100)*y + y`: 13.5 -> 3.0 s; `DISCOPT_KERNEL_SEED_ROOT_PROBE=0`
   restores the full seed).
+
 - **Kernel spatial splits on integer columns (#2420).** A spatial split point on an
   integer column (a lifted term over an integer operand, or the widest-column fallback)
   could leave one child empty and the other equal to its parent, so the tree re-solved
@@ -278,39 +726,200 @@ The release procedure that produces these entries is documented in
   The split is now snapped to the integer split at or below it that leaves both
   children non-empty, reasoning over the integers the box contains; a split that was
   already proper is unchanged. This applies to every kernel model.
-- **Solves on CPython 3.12 no longer lose time to frame-stack chunk thrashing (#2401).**
-  CPython 3.12, 3.13 before 3.13.13 and 3.14 before 3.14.4 unmap a 16 KiB frame-stack
-  chunk as soon as it empties (python/cpython#142183), so a per-node call that landed
-  first in a chunk mapped and unmapped one on every call. Whether a solve hit this
+
+- **Convex-NLP certificate on models with unbounded variables (#2393, closes #2389).**
+  The tangent bound returned `-inf` whenever a rounding-size slope (1e-12 to 1e-14) faced
+  an unbounded variable side, so the certificate was withheld (all 13 tangent bounds on
+  arki0011). `_exact_free_repair_bound` now makes those slopes exactly zero in rational
+  arithmetic, through row-multiplier corrections and curvature supports, and re-checks
+  every condition exactly; when the certificate is still withheld, the convex route
+  re-solves once warm-started and keeps the result only if it certifies.
+  `DISCOPT_CERT_FREE_REPAIR` **graduates default ON** as the prerequisite of #2388;
+  `=0` restores the unrepaired bound. Panel: certified 57 = 57, 0 problems, wall ratio
+  1.005. On relaxed arki0011-0014 the bounds are within 1.3e-7 to 1.3e-5 relative.
+
+- **The #1551 objective guard fails closed on an unbounded enclosure (#2404, closes
+  #2402).** An incumbent just past a domain edge (`y = 1.0000000000004823` in
+  `xlogx(1 - y)`) gave an objective enclosure of `[-inf, inf]`, which the guard read as
+  "not applicable", and the solve certified -15.75 although a feasible point scores
+  -16.1875. A domain failure now withdraws the certificate and bounds
+  (`certificate/objective_eval_error_unbounded`); an atom with no interval rule is still
+  a recorded skip. `b**e` with a variable exponent is now enclosed as `exp(e * log b)`
+  for `b > 0` under `DISCOPT_INTERVAL_VARIABLE_EXPONENT` (**graduated default ON**,
+  `=0` opts out): 0 violations in 20,000 samples, and certified 20 to 60 on 60 synthetic
+  models.
+
+- **Rust MILP engine: tiny coefficients no longer derive bounds (#2363, #2371, closes
+  #2362).** Domain propagation skipped no entry, so on a permuted MIPLIB 2122 a solve
+  certified -189678.33 against the optimum -187612.94. Entries with
+  `|a| <= 1e-9 * max(1, max|a_row|)` now derive no bound, here and at every other site
+  the sweep found (implied integrality, variable bounds, objective propagation, implied
+  bounds, substitution, aggregation, elimination, the Python root presolve and cuts,
+  and OBBT's equality-defined bounds); tiny terms stay in activities. A/B: 57 of 57 MILP
+  and 74 of 74 MINLP instances identical.
+
+- **Rust MILP engine: gap tolerance and postsolve repair (#2355, #2359, closes #2354,
+  #2357).** `_solve_milp_simplex` now resolves an unset `abs_gap_tol` to the 1e-6
+  `Model.solve` judges by, so the engine stops on the same criterion: neos17 goes from
+  feasible at 900 s to optimal in 215 s, 6 of 12 synthetic knapsacks from refused to
+  certified, and gsvm2rl3 pays for the tighter stop (137 s to 831 s). `solve_presolved`
+  repairs a postsolved point the original rows reject instead of re-solving cold, a port
+  of HiGHS `transformNewIntegerFeasibleSolution`: 148 of 149 OA masters bit-identical,
+  master 33 from 5.32 s to 2.21 s.
+
+- **Reported objectives match the returned point (#2353, #2358, closes #2352, #2356).**
+  The spatial B&B reports the objective at the snapped point it returns (it was 3.75e-9
+  optimistic). `repair_point` accepts a step on inconsistent fixed-integer equalities
+  when the worst row improves: portfol_roundlot's OA incumbent excess falls from 1.165e-6
+  to 1.17e-7.
+
+- **Solves honour their deadline through the multilinear split and root set-up (#2400,
+  #2410, closes #2394, #2407).** `split_multilinear_products` dropped the solve deadline,
+  so the root-bound fallback ran minutes past `time_limit` on `autocorr_bern55-41`; the
+  split now carries it and `MccormickLPRelaxer` takes `deadline=`. Per-term O(n_vars)
+  work and curvature proofs that can only abstain are removed, and the relaxation build
+  goes from about 402 s to 12 s, bound-neutral (identical relaxation hashes on 75
+  instances). A long left-folded sum no longer raises `RecursionError` in
+  canonicalization. Every root-setup `solve_at_node` call now passes `solve_deadline`, so
+  an LP no longer gets a fresh grant after `time_limit` has passed.
+
+- **GDP flash certifies cold (#2397, closes #2396, contributes to #2395).**
+  `build_pounce_flash` bounds each Peng-Robinson root by interval-certified
+  `root_enclosures(T)`, and `one_hot_config_subnlp` treats `sum(binaries) <= 1` packing
+  rows as selection groups, ranks "none" last, and starts a candidate whose zero start is
+  singular from the box midpoint. The Gate-1 flash now certifies with no POUNCE
+  incumbent at all five temperatures on both exact arms (10 of 10 cells, 11-13 s); main
+  had 4. A duplicated `DISCOPT_SUBNLP_REDUCED` block that reduced twice is removed.
+
+- **MILP IIS engine correctness and robustness (#2340, #2346, #2375, #2376, #2377,
+  #2379).**
+  - `_filter_integrality` adds a pass that relaxes an integrality alone with its box
+    kept, so `_add_one`'s re-filter returns an irreducible answer (stein45inf was
+    `minimal=False`).
+  - `_iis_backend.pin_highs_threads` and a `threads=` budget on the portfolio keep
+    members to `MIPCC_THREADS` (three members had used about 975% CPU at 3).
+  - Audit fixes: `proven_irreducible` is reset after the closing exchange; the exact
+    reduction rationalizes decimal data (a feasible `0.3a + 0.7c = 1` had been reported
+    infeasible); `_pb_rows` no longer wraps at int64; the lattice table is capped at 2e7
+    cells (it had reached 24 GB RSS); set-up is vectorized. A 1e6-row portfolio that hit
+    `TimeoutError` at 264 s returns a proven size-3 IIS in 162 s.
+  - `mipcc.checker_verdict` mirrors the checker's solve and `mipcc._checked_answer`
+    falls back through `MilpIIS.fallbacks`, a repair and the full model; misc06inf goes
+    from checker FAILED to PASSED, qual from 1037 to 229 elements, gran from 5733 to 4.
+  - Out-of-float-range data in the exact-reduction export is now no conclusion instead of
+    an `OverflowError` (dell: 1220 to 157 elements, certified).
+  - A killed portfolio member is recorded as `"died"` with a `RuntimeWarning`, and the
+    survivors' answers stand; `RuntimeError` is raised only if no member answers.
+
+- **Concurrency and interrupt safety (#2386, closes #2382, #2383, #2384).**
+  `_serial_tape_eval_in_wave` is reference-counted and `_solve_owns_model` is
+  interrupt-safe; the cyipopt tests use `importorskip`.
+
+- **Solves on CPython 3.12 no longer lose time to frame-stack chunk thrashing (#2401,
+  #2403).** CPython 3.12, 3.13 before 3.13.13 and 3.14 before 3.14.4 unmap a 16 KiB
+  frame-stack chunk as soon as it empties (python/cpython#142183), so a per-node call that
+  landed first in a chunk mapped and unmapped one on every call. Whether a solve hit this
+
   depended on the caller's stack depth. `solve_model` now runs through a trampoline
   frame too large for an ordinary chunk, which puts the whole solve in its own 128 KiB
   chunk at a fixed offset. On `ex8_1_6` (CPython 3.12.3, caller depth swept over a
   chunk in 384-byte steps, 1.5 s per solve), 9 of 44 depths thrashed before (up to 111k
   minor faults) and none after. Interpreters without the bug are unchanged.
-
 - **`solve(presolve=False)` on the HiGHS MILP route no longer cross-checks a
-  presolve-off result with another presolve-off solve (#2332).** The #1634 cross-check
-  now runs the configuration the primary did not: presolve on when the caller pinned it
-  off. #1655's exemption of integer-data models from the cross-check (an argument about
-  HiGHS presolve) no longer applies to a presolve-off primary. HiGHS 1.11.0-1.15.1
-  return `kInfeasible` with presolve off on feasible MILPs that presolve on solves
-  (fixed in 1.16.0); on one such model the route used to lose the certificate under
-  `presolve=False` and now certifies the optimum. The IIS test helpers decide
+  presolve-off result with another presolve-off solve (#2332, #2334).** The #1634
+  cross-check now runs the configuration the primary did not: presolve on when the caller
+  pinned it off. #1655's exemption of integer-data models from the cross-check (an
+  argument about HiGHS presolve) no longer applies to a presolve-off primary. HiGHS
+  1.11.0-1.15.1 return `kInfeasible` with presolve off on feasible MILPs that presolve on
+  solves (fixed in 1.16.0); on one such model the route used to lose the certificate
+  under `presolve=False` and now certifies the optimum. The IIS test helpers decide
   infeasibility with a shared oracle that needs a verified point or both presolve
   settings agreeing (`python/tests/_highs_oracle.py`).
-
-### Fixed
-
-- **MIPcc entry: models with matrix entries of 1e15 or more.** The competition checker
-  reads models with HiGHS's `large_matrix_value` set to infinity; the entry refused them
-  at the reader (MIPLIB `control30-5-10-4`, 1100 entries up to 6e23). Past the reader,
-  the HiGHS IIS backend ignored the status of `passModel`, so a model HiGHS refused left
-  an empty model behind and the engine reported "could not prove the model infeasible
-  within the time limit" in under a second. The reader takes `large_matrix_value`
-  (default 1e15, as HiGHS), the entry passes infinity, the backend and the
-  checker-settings re-solve lift the cap as the checker does, and a refused model or row
-  now raises. An unsupported MPS section's error names it (`unsupported section
+- **MIPcc entry: models with matrix entries of 1e15 or more (#2337).** The competition
+  checker reads models with HiGHS's `large_matrix_value` set to infinity; the entry
+  refused them at the reader (MIPLIB `control30-5-10-4`, 1100 entries up to 6e23). Past
+  the reader, the HiGHS IIS backend ignored the status of `passModel`, so a model HiGHS
+  refused left an empty model behind and the engine reported "could not prove the model
+  infeasible within the time limit" in under a second. The reader takes
+  `large_matrix_value` (default 1e15, as HiGHS), the entry passes infinity, the backend
+  and the checker-settings re-solve lift the cap as the checker does, and a refused model
+  or row now raises. An unsupported MPS section's error names it (`unsupported section
   INDICATORS`).
+- **Test flakes (#2330, #2373).** The `.gms` smoke solve's time limit is a backstop and
+  the #1062 sub-NLP accounting tests use a deterministic work budget instead of a wall
+  clock. No solver change.
+
+- **AMP could certify an objective below the true minimum (#2440, closes #2438).** The
+  NLP backend's internal bound relaxation returned incumbents about 1e-8 outside the
+  variable box, or past an active inequality row, and AMP published their objective
+  with `gap_certified=True`. AMP's NLP subproblems now request an unrelaxed point
+  (`bound_relax_factor=0`), clip it onto the box, and the pure-continuous recovery path
+  checks constraints before adopting a point. st_e34: `optimal` 0.0156177 (rel err
+  -1.15e-4) before, `optimal` 0.01561956 after (`=opt=` 0.0156195252).
+
+- **A heuristic no-good cut could let the convex LP/NLP-BB route certify a gap (#2444,
+  closes #2432).** With `add_no_good_cuts=True`, a fixed NLP that failed without an
+  infeasibility proof cut off integer assignments, yet the bound stayed labelled proven.
+  The bound is now `heuristic`, it no longer certifies a gap, and a finished master
+  exits `optimal` only on a proven bound. The route's proven bound is also no longer
+  dropped when it hands over to the fallback.
+
+- **Rust MILP presolve FBBT could fix an integer away from the optimum through a tiny
+  coefficient (#2448).** Integer rounding in `fbbt_row` used a fixed 1e-6 slack in
+  column space, so on a row like `1.7e-10 x_24 + s = 304.0000000001871` it fixed binary
+  `x_24 = 0`; p0548's restart model then certified 8763 against the optimum 8691. The
+  slack is now `max(1e-6, FEAS_TOL/|a_ik|)`, which only loosens. The PR notes the same
+  code was on main.
+
+- **Spatial node LPs with a weak warm-start dual bound are re-solved cold (#2414).**
+  Under the `hfactor` LU default (#2406), an ill-conditioned inherited basis could reach
+  an optimal vertex whose Neumaier-Shcherbina bound was far below the LP optimum, and
+  the tree could not close (power_nlp ran to its node limit). A warm node that ends
+  optimal with `obj - bound > 1e-9*(1+|obj|)` is re-solved cold and the higher certified
+  bound kept. `DISCOPT_NODE_LP_DUAL_RETRY=0` opts out. power_nlp on Devex: `node_limit`
+  at 2000 nodes, bound -2.34e-6 -> certified in 57 nodes.
+
+- **The HiGHS-design MILP search dropped a proved root bound when the root LP hit the
+  deadline (#2425).** The search now reports `max(root node bound, tree global lower
+  bound)`. neos-3703351-marne at 20 s: `bound None` -> 317,056.2103854 (optimum
+  317,056.210386). After an optimal equilibrated solve, `RustEngine` also re-solves the
+  original LP warm from that basis, fixing a certification regression on badly scaled
+  LPs.
+
+- **Warm starts on models with many GDP selector binaries were rejected (#2418, closes
+  #2417).** `complete_initial_point` repaired the appended selector columns with one
+  search under a fixed 512-evaluation budget, which ran out above about 16
+  complementarity pairs (and skipped repair above 64 columns). The repair now splits
+  the columns into independent blocks and scores all blocks per evaluation; an
+  incomplete completion now logs a WARNING. 32 pairs: 48 rows violated -> 0; 64 pairs:
+  128 (repair skipped) -> 0.
+
+- **A certified objective could sit just below the proven optimum (#2484, closes
+  #2483).** An incumbent up to 1e-6 outside its declared bounds (inside the box-check
+  tolerance) was priced where it sat, and the tree capped its bound there. The spatial
+  tree now clips a candidate onto the box and re-prices it before it can prune, and
+  `result.x` is moved onto the declared box when `verify_point` accepts the moved point.
+  `tricp` was certified `optimal` at -1.0890909e-06 (optimum 0); it is now `optimal` at
+  0.0, bound 0.0.
+
+- **A budgeted POUNCE NLP no longer starts a first KKT factorization it cannot afford
+  (#2485, closes #2476).** POUNCE cannot interrupt its first factorization, so a sub-NLP
+  could overrun its wall cap many times over. discopt now predicts that factorization's
+  cost by symbolic analysis (`discopt._rust.ipm_kkt_work`) and returns `TIME_LIMIT` at
+  iteration 0 without starting POUNCE when it cannot fit; `DISCOPT_NLP_FACTOR_BUDGET=0`
+  opts out. On `telecomsp_metro`'s polish sub-NLP with `max_wall_time=1.0`: 9.78 s before,
+  0.55 s after.
+
+- **Post-solve work after the time limit no longer re-walks the objective (#2480, closes
+  #2479).** The objective's degree and family answer are memoised per model structure, so
+  the post-solve incumbent repair does not repeat the walks; results are unchanged. On
+  pb302055 at `time_limit=30`, `post_solve_evaluator` went from 5.27 / 5.19 s to 0.002 /
+  0.002 s.
+
+- **The convex route could accept a point violating a lazy row it had already returned
+  (#2488).** A point violating a row staged but not yet folded was accepted:
+  `squfl010-080` was accepted at 408.9 against the optimum 509.7. Every separator call
+  now screens staged rows first.
 
 ## [0.14.0] - 2026-11-24
 
@@ -7633,7 +8242,8 @@ git log v0.2.0..v0.2.1
 
 Going forward, every release will have a section above with curated entries.
 
-[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/jkitchin/discopt/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jkitchin/discopt/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jkitchin/discopt/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jkitchin/discopt/compare/v0.11.1...v0.12.0
