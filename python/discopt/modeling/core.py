@@ -12024,8 +12024,6 @@ class Model:
         # cutoff and so the tree (#2471's pass is skipped there for the same reason).
         # The trivial point above has no wall budget and seeds nothing, so it stays.
         _heur_first = None
-        # #2490: what the phase ran, for the native seed when it found nothing.
-        _heur_first_outcomes: dict = {}
         if _pre_setup_ok and not (deterministic or _deterministic_active()):
             from discopt.solver import _heur_first_enabled, _heur_first_point
 
@@ -12044,7 +12042,6 @@ class Model:
                             _resolve_pounce_options(
                                 kwargs.get("ipopt_options"), kwargs.get("pounce_options")
                             ),
-                            _heur_first_outcomes,
                         )
 
         from discopt._relax.factorable_reform import _max_expr_node_count
@@ -12135,15 +12132,12 @@ class Model:
         _lift_aux_names: set[str] = set()
         _soc_rows_by_model: dict = {}
         _t_primary0 = _time.perf_counter()
-        from discopt.solver import _HEUR_FIRST_OUTCOMES, _HEUR_FIRST_SEED
+        from discopt.solver import _HEUR_FIRST_SEED
 
         # The pre-setup heuristics' refutations may have advanced it; the solve
         # starts from zero.
         _reset_lp_sign_counter(self)
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
-        _hfo_token = _HEUR_FIRST_OUTCOMES.set(
-            (self, _heur_first_outcomes) if _heur_first is None and _heur_first_outcomes else None
-        )
         try:
             with (
                 deadline_scope(_primary_tl),
@@ -12174,7 +12168,6 @@ class Model:
                 )
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
-            _HEUR_FIRST_OUTCOMES.reset(_hfo_token)
             if _debug_guard is not None:
                 _debug_guard.__exit__(None, None, None)
             # Drop the wall-clock deadline ``solve_model`` stashes on the model
