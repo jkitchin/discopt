@@ -2491,6 +2491,11 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     }
 
     fn accept(&mut self, x: Vec<f64>, v: f64) {
+        // `addIncumbent` after `performRestart`: `upper_bound` is the earlier incumbent's.
+        if super::restart_ub_in_search().is_some_and(|ub| !(v < ub)) {
+            crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
+            return;
+        }
         if self.best.as_ref().is_none_or(|b| v < b.1) {
             self.best = Some((x, v));
             // `HighsMipSolverData::addIncumbent`: `numImprovingSols` against
