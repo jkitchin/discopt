@@ -1694,7 +1694,12 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     invariant under row scaling -- but a cleaner point. Newton steps on the rows
     that are violated beyond float noise (plus every equality row, so a repair
     cannot break one) move the continuous columns by the minimum-norm correction,
-    with integer columns snapped and frozen and every column clipped into its box.
+    with integer columns snapped and frozen and every column clipped into its box:
+    the declared box, unless clipping the point into it leaves the rows more
+    violated than the point as the solver returned it. The excess is then the
+    clip's, not the solver's, and the repair runs in the box widened to the
+    solver's own point, so it never ends further outside the declared box than
+    that point; the caller re-verifies the result's bounds.
     The minimum-norm step is itself invariant under both transforms: a row rescale
     scales both sides of ``J dx = -r``, a translation changes neither. The result
     is feasible to float noise in ANY units, so the caller's verdict no longer
@@ -1747,8 +1752,9 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     x_snapped = snap_integers(model, x0)
     if excess0 > 0.0 and not np.array_equal(x, x_snapped):
         # The clip into the declared box moved a column and left a row violated.
-        # When the point as the solver returned it (inside verify_point's bound
-        # tolerance, or the caller would not be repairing it) violates its rows by
+        # When the point as the solver returned it (every caller re-verifies the
+        # result's bounds, so no excursion past them is published from here)
+        # violates its rows by
         # less, the excess is the clip's, not the solver's, and repairing it trades
         # objective for a move no residual asked for. Measured on MINLPLib
         # ``maxmineig2``: 47 columns ~1e-12 under a 1e-8 lower bound, rows at

@@ -8175,6 +8175,23 @@ def _polish_keeps_exit_gate(arb, x_new, x_old) -> bool:
     return not _passes_exit_gate(arb, x_old) or _passes_exit_gate(arb, x_new)
 
 
+def _revert_projection_for_exit_gate(arb, x_proj, obj_proj, x_unproj, obj_unproj, abs_tol) -> bool:
+    """Whether the incumbent funnel judges the point as it came, not its box
+    projection, because of the exit gate (#2483 follow-up).
+
+    True when the projection turns a point the #1659 exit gate passes into one it
+    refuses, AND the unprojected point does not buy objective from its excursion:
+    its value (the search's minimise sense) is no more than ``abs_tol`` below the
+    projected one. Without the second condition a column outside the box that
+    feeds a coupling row would make the projection fail the gate, the funnel
+    would revert, and the tree would cap its bound at an objective priced outside
+    the box -- the #2483 class (``tricp``: -1.089e-6 against an optimum of 0).
+    """
+    return (not _polish_keeps_exit_gate(arb, x_proj, x_unproj)) and (
+        float(obj_unproj) >= float(obj_proj) - float(abs_tol)
+    )
+
+
 def _is_integer_feasible_solution(x, int_offsets, int_sizes, tol=1e-5):
     """Return True if all discrete variables are integral within tolerance."""
     for off, sz in zip(int_offsets, int_sizes):
@@ -23982,11 +23999,16 @@ def solve_model(
                 # one node against it, the exit gate refused it, and the solve
                 # returned ``feasible`` at 6 s of a 30 s budget. The projection is
                 # there to keep an out-of-box point from buying objective (#2483),
-                # never to cost a point the exit gate passes.
-                or not _polish_keeps_exit_gate(
+                # never to cost a point the exit gate passes; so the point as it
+                # came is taken back only when it buys no objective beyond the
+                # absolute gap tolerance.
+                or _revert_projection_for_exit_gate(
                     _ia,
                     x_cand,
+                    obj_cand,
                     _round_incumbent_integers(_x_unprojected[0], int_offsets, int_sizes)[0],
+                    _x_unprojected[1],
+                    abs_gap_tol,
                 )
             )
         ):

@@ -22,6 +22,13 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._affine_evaluator import post_solve_evaluator
+from discopt.solver import (
+    _infer_constraint_bounds,
+    _make_evaluator,
+    _project_into_evaluator_box,
+    _revert_projection_for_exit_gate,
+    _spatial_row_arbiter,
+)
 from discopt.validation.feasibility import repair_point, verify_point
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -34,6 +41,53 @@ def _clip_breaks_row_model() -> dm.Model:
     m.minimize(-y)
     m.subject_to(1000.0 * x + y == 1.0)
     return m
+
+
+def _funnel_case(objective_on_x: bool):
+    """The funnel's inputs for a point 1e-8 under x's bound that the clip breaks.
+
+    With ``objective_on_x`` the objective is ``x`` itself, so the out-of-box
+    point buys 1e-8 of objective per unit coefficient; scaled by 1e3 here it
+    buys 1e-5, past the 1e-6 absolute gap tolerance.
+    """
+    m = _clip_breaks_row_model()
+    if objective_on_x:
+        x, y = m._variables
+        m.minimize(1000.0 * x - 1e-3 * y)
+    ev = _make_evaluator(m)
+    cl, cu = _infer_constraint_bounds(m, ev)
+    arb = _spatial_row_arbiter(ev, cl, cu, None, None)
+    x0 = np.array([1e-12, 1.0 - 1e-9])
+    obj0 = float(ev.evaluate_objective(x0))
+    xp, objp = _project_into_evaluator_box(ev, x0, obj0)
+    assert xp is not x0, "the fixture point must lie outside the box"
+    return arb, xp, objp, x0, obj0
+
+
+def test_funnel_reverts_a_projection_that_costs_the_exit_gate():
+    """maxmineig2's case: the objective does not see the excursion."""
+    arb, xp, objp, x0, obj0 = _funnel_case(objective_on_x=False)
+    assert abs(objp - obj0) <= 1e-9
+    assert _revert_projection_for_exit_gate(arb, xp, objp, x0, obj0, 1e-6)
+
+
+def test_funnel_keeps_the_projection_when_the_excursion_buys_objective():
+    """#2483's class: reverting would let the tree cap its bound at an objective
+    priced outside the box, so the projection stands (and is judged as it is)."""
+    arb, xp, objp, x0, obj0 = _funnel_case(objective_on_x=True)
+    assert obj0 < objp - 1e-6, (obj0, objp)
+    assert not _revert_projection_for_exit_gate(arb, xp, objp, x0, obj0, 1e-6)
+
+
+def test_funnel_keeps_a_projection_the_exit_gate_accepts():
+    m = _clip_breaks_row_model()
+    ev = _make_evaluator(m)
+    cl, cu = _infer_constraint_bounds(m, ev)
+    arb = _spatial_row_arbiter(ev, cl, cu, None, None)
+    x0 = np.array([1e-8 - 1e-12, 1.0 - 1e-5 + 1e-9])  # clip moves x by 1e-12
+    obj0 = float(ev.evaluate_objective(x0))
+    xp, objp = _project_into_evaluator_box(ev, x0, obj0)
+    assert not _revert_projection_for_exit_gate(arb, xp, objp, x0, obj0, 1e-6)
 
 
 def test_repair_does_not_repair_a_row_only_its_clip_broke():
