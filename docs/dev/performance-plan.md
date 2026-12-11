@@ -20136,44 +20136,85 @@ does not, stop.
 
 **Instances.** The 15 layout-family rows of #2470's panel (`fo7`, `fo7_2`,
 `fo7_ar25_1`, `fo8`, `fo8_ar5_1`, `fo9`, `m7`, `m7_ar4_1`, `no7_ar4_1`, `o7`, `o7_2`,
-`o7_ar2_1`, `tls4`, `tls6`, `tls7`), 30 s, arms interleaved. Every incumbent was
-checked against `minlplib.solu` and every bound against the reference optimum.
+`o7_ar2_1`, `tls4`, `tls6`, `tls7`; 14 on the later panels), 30 s, arms interleaved.
+Every incumbent was checked against `minlplib.solu` and every bound against the
+reference optimum; every panel had 0 problems (135, 135, 126, 126, 126, 126 and 84
+checks). #2470's other 75 rows and the in-repo corpus were not run for any design, and
+the issue's entry experiment (the `fo9` master replayed under a no-op separator) was not
+run either.
 
-Four designs were built and measured, each behind a default-OFF flag:
+All counts below are re-derived from the panel logs by one script, against the OFF arm
+of the same panel. Definitions:
+- Incumbent better / worse: relative difference above 1e-6.
+- Bound better / worse: relative difference above 0.1%, on the rows neither arm
+  certified ("open").
+- The median is the relative bound change over those open rows.
 
-1. **The whole search under the hooks** (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`). 135
-   checks, 0 problems. The bound was lower on 25 of 26 runs that did not close. The
-   HiGHS-design search proves less than the batched search under a lazy separator,
-   so it cannot replace it.
-2. **A primal phase at the batched search's root** (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`,
-   20% of the budget, its rows folded into the LP). 135 checks, 0 problems.
-   Incumbents better 10 / worse 2. Bound lower on 10 of 13 open rows: `fo9` -22%,
-   `fo7` -17%, `fo8_ar5_1` -32%.
-   - Mechanism, measured: time is not the cause (5% and 20% shares cost the same
-     bound). The phase re-armed in every #2223 restart (three one-node restarts on
-     `o7`). Its rows, folded into the LP, set the bound plateau: dropping them
-     restored `fo8` to 16.84 against 16.85 OFF; `fo8` OFF reads 16.85 at 26, 28 and
-     30 s.
-3. **Once per call, rows held in a lazily enforced reserve.** 126 checks, 0
-   problems. Incumbents better 3 / worse 2 at 5%, 4 / 5 at 20%. `m7_ar4_1` lost its
-   certificate. Later single phases (at 25% or 40% of the budget, 10% share): better
-   3 / 2 and 4 / 2. Three phases per tree: better 6 / 4 and 6 / 5, with the bound
-   lower on 10-12 of 13 rows (`o7` 72.8 against 78.2).
-4. **Every lazy row aged out of the LP into the reserve** (`DISCOPT_MILP_LAZY_ROW_AGE`,
-   the HiGHS cut-pool ageing applied to lazy rows; asked for by the owner). 84 checks,
-   0 problems. Few lazy rows reach the LP on this family: 0-84 folded, none on 6 of
-   14 rows, 7-50 aged out. Bound better 5 / worse 5, primal 4 / 1, all within the
-   spread. `m7_ar4_1` lost its certificate again (99.22 against certified; 50 rows
-   aged, 32 re-activated).
+**Measured noise.** No panel had an OFF-against-OFF arm. Two measurements bound the
+noise:
+- Design 4, whose bound is neutral by every other measure, reads bound 5 / 5 at a
+  median of +0.0%.
+- `m7_ar4_1` certifies in the OFF arm of only 4 of the 7 panels: it sits at the 30 s
+  edge.
 
-**Verdict.** The kill criterion holds. No design gives more incumbents without paying
-for it in the bound or a certificate. All three flags are retired with their
-implementations, in the PR that added them; the last version is on branch
-`claude/vibrant-babbage-rekehu` at `55737ca`. The #2432 phase
-(`DISCOPT_LP_NLP_BB_MASTER_PRIMAL`) and the #2470 phase
-(`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`) are kept default ON. Each still carries its
-own graduation measurement, and the one candidate measured as a replacement for them
-(this section) failed.
+**Retraction.** An earlier version of this section (and of PR #2521's description)
+retired designs 3 and 4 partly because "`m7_ar4_1` lost its certificate". That flip
+happens in the OFF arm too, so it is not evidence against either design, and it is
+withdrawn here. The same version gave design 2 as "incumbents better 10 / worse 2,
+bound lower on 10 of 13". The log reads 9 / 2 and 10 of 14.
+
+| Design | Arm | Incumbents better / worse | Bound better / worse (open) | Median bound |
+|---|---|---|---|---|
+| 1. Whole search under the hooks (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`) | phases on | 10 / 1 (+1 point) | 0 / 13 of 13 | -23.0% |
+| | phases off | 7 / 6 (+1 point) | 0 / 12 of 13 | -25.4% |
+| 2. Root primal phase, rows folded into the LP (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`), 20% | phases on | 9 / 2 | 3 / 10 of 14 | -6.6% |
+| | phases off | 8 / 4 | 3 / 10 of 14 | -2.7% |
+| 2. Same, share sweep | 5% | 4 / 5 | 4 / 9 of 13 | -1.2% |
+| | 10% | 6 / 4 | 2 / 9 of 13 | -3.8% |
+| 3. Once per call, rows held in a lazily enforced reserve | 5% | 3 / 2 | 2 / 8 of 13 | -1.1% |
+| | 20% | 4 / 5 | 1 / 11 of 13 | -3.3% |
+| 3. Same, one later phase, 10% share | at 25% | 3 / 2 | 3 / 8 of 13 | -0.5% |
+| | at 40% | 4 / 2 | 3 / 9 of 13 | -0.3% |
+| 3. Same, three phases | at 0 / 25 / 50% | 6 / 4 | 3 / 10 of 13 | -1.9% |
+| | at 10 / 30 / 50% | 6 / 5 | 1 / 12 of 13 | -1.7% |
+| 4. Every lazy row aged out of the LP into the reserve (`DISCOPT_MILP_LAZY_ROW_AGE`) | on | 4 / 1 | 5 / 5 of 13 | +0.0% |
+
+Per-instance, design 2 at 20%: `fo9` -22%, `fo7` -17%, `fo8_ar5_1` -32%; three phases:
+`o7` 72.8 against 78.2.
+
+Design 2's mechanism, from single-run probes (not panels):
+- Time is not the cause: 5% and 20% shares cost about the same bound.
+- The phase re-armed in every #2223 restart, giving three one-node restarts on `o7`.
+- Its rows, folded into the LP, set the bound plateau. Dropping them restored `fo8`
+  to 16.84 against 16.85 OFF, and `fo8` OFF reads 16.85 at 26, 28 and 30 s.
+
+That led to design 3. Design 4 (the owner's request) found few lazy rows reaching the
+LP on this family: 0-84 folded per solve, none on 6 of 14 rows, 7-50 aged out.
+
+**Verdict: which bar retired each design.** #2494's kill criterion was "stop if it does
+not give more incumbents".
+- **Designs 1 and 2 passed it.** Design 1 with the phases on: better 10 / worse 1,
+  and one more row with a point. Design 2 at 20%: better 9 / worse 2.
+- **They were retired on section 5 bar 2 (harmful to the bound).** Design 1: bound
+  worse on 25 of 26 open runs across its two arms, median -23% to -25%. Design 2:
+  worse on 10 of 14, median -6.6%, far outside the 5 / 5 noise.
+- **Design 3 passed neither.** Its incumbents are within the noise (3 / 2 to 6 / 5),
+  and its bound is worse on 8-12 of 13 open rows at a median of -0.3% to -3.3%. It
+  was retired on bar 2.
+- **Design 4 is neutral on both** (incumbents 4 / 1, bound 5 / 5 at +0.0%). It is
+  not a reference-solver component (HiGHS ages its cut pool; it has no lazy rows to
+  age), and not a prerequisite of planned work, so neutral does not graduate it. It
+  is retired as having no measured value, with no corpus panel run.
+
+All three flags are retired with their implementations, in the PR that added them. The
+last version is on branch `claude/vibrant-babbage-rekehu` at `55737ca`. #2494 closes on
+bar 2: the issue's done condition (a hooked search that is cert-clean *and* not harmful)
+is not reachable with these designs.
+
+The #2432 phase (`DISCOPT_LP_NLP_BB_MASTER_PRIMAL`) and the #2470 phase
+(`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`) stay default ON. Each still carries its own
+graduation measurement, and the only candidate replacement, the designs above, did not
+beat them without the bound loss.
 
 **A false certificate found on the way, and fixed.** The test written for design 4 used
 a 16-item two-knapsack with hidden 0/1 pair conflicts, a once-only separator (it returns
@@ -20199,11 +20240,36 @@ rows already folded. Two fixes, either sufficient on the test:
 - **As the guard behind it.** `separate_screened!` also screens every point against
   the folded lazy rows (`LazyFoldedRowScreened`), whichever heuristic proposed it.
 
+**Tolerance (PR #2521 review, finding 3).** Both checks hold a folded row at the
+driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|rhs|`,
+1 and the row's largest activity term (`violates_folded_rows`).
+- The node's own LP vertex meets the folded rows only to the LP primal tolerance,
+  1e-7.
+- The first version used the staged screen's 1e-9. An exactly integral vertex in the
+  1e-9 to 1e-7 band would then have been vetoed with no row, re-queued up to
+  `LAZY_REQUEUE_CAP` (1000) times, and fathomed uncertified. That is sound but can
+  lose a certificate.
+- At 1e-6 a vertex is never refused for a folded row, while the measured point (one
+  that breaks a pair row by 1) still is.
+- Staged rows keep 1e-9: they are not in the LP yet, so a vertex can break them
+  legitimately.
+- `folded_screen_tolerance_matches_row_verification` pins both tolerances.
+- New counters `LazyRequeue` and `LazyRequeueCapHit` count the re-queues and the
+  uncertified fathoms.
+
+**Cost (finding 8), not timed.** Each check is O(folded lazy rows x structural
+columns) on dense coefficients, once per separator call or node heuristic point. On the
+layout family that is at most 84 rows per check, and every separator call there also
+solves an NLP.
+
 Verification:
 - Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
-  10 seeds. It fails with both fixes off (-412 against -380) and passes with either one
-  alone. It asserts that the node filter fired and that the screen then saw nothing.
-- `cargo test -p discopt-core`: 1458 passed.
+  10 seeds. It fails with both fixes off (-412 against -380). With the node filter
+  alone it passes. With the separator screen alone, all 10 brute-force checks pass
+  (the screen alone is a sound fix), but the test fails its own `dropped > 0`
+  assertion, by design: it checks that the node filter fired and that the screen then
+  saw nothing.
+- `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
 - Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
   `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired once on
   `m7_ar4_1`, so the profile was live). After the node filter, a re-run gives

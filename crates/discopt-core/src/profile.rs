@@ -497,8 +497,15 @@ counters!(
     // #2481: points not handed to the lazy separator because they violate a row it
     // already returned that waits for the next fold.
     LazyStagedRowScreened,
+    // #2494: points not handed to the lazy separator because they violate a lazy row
+    // already folded into the LP (beyond the row-verification scale), and node
+    // heuristic points dropped at the node for the same reason.
     LazyFoldedRowScreened,
     LazyRowHeurDropped,
+    // #2494: node re-queues after a lazy veto, and nodes fathomed uncertified when a
+    // node's re-queues reach `LAZY_REQUEUE_CAP`.
+    LazyRequeue,
+    LazyRequeueCapHit,
     // #2481: improving heuristic points a lazy driver could not separate because
     // they were not structural-length (dropped; expected 0).
     LazyHeurWrongLength,

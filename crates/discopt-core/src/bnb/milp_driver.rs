@@ -3062,6 +3062,23 @@ struct SubMipBase {
 /// fold), and it never passes a point that violates a staged row by more than its own
 /// tolerance. Refusing is always safe; the staged rows reach the LP at the fold.
 fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
+    violates_rows_by(x, rows, 1e-9)
+}
+
+/// #2494: does `x` violate a lazy row already FOLDED into the working LP? These rows
+/// are in the node LP, which meets them only to its primal tolerance (1e-7), so they
+/// are held at the driver's own row-verification scale ([`ROW_VERIFY_TOL`], the one
+/// `rows_verified` holds an integral vertex to) rather than at the staged screen's
+/// 1e-9: a node's own LP vertex never fails it, so it is never re-queued without a
+/// row, while a heuristic point that genuinely breaks a lazy row (the measured case
+/// broke one by 1) is still refused.
+fn violates_folded_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
+    violates_rows_by(x, rows, ROW_VERIFY_TOL)
+}
+
+/// Does `x` violate a row `coeffs . x >= rhs` by more than `rel_tol` times the row's
+/// scale (the larger of `|rhs|`, 1 and its largest activity term)?
+fn violates_rows_by(x: &[f64], rows: &[GomoryCut], rel_tol: f64) -> bool {
     rows.iter().any(|cut| {
         let mut act = 0.0f64;
         let mut scale = cut.rhs.abs().max(1.0);
@@ -3072,7 +3089,7 @@ fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
                 scale = scale.max(t.abs());
             }
         }
-        act < cut.rhs - 1e-9 * scale
+        act < cut.rhs - rel_tol * scale
     })
 }
 
@@ -8459,7 +8476,7 @@ fn solve_milp_node_search(
             if violates_staged_rows(sx, &lazy_pending) {
                 crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
                 MilpLazyVerdict::Reject(Vec::new())
-            } else if violates_staged_rows(sx, &lazy_folded) {
+            } else if violates_folded_rows(sx, &lazy_folded) {
                 crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
                 MilpLazyVerdict::Reject(Vec::new())
             } else {
@@ -11530,6 +11547,7 @@ fn solve_milp_node_search(
                             *seen += 1;
                             if *seen <= LAZY_REQUEUE_CAP {
                                 lazy_requeue_events += 1;
+                                crate::profile::incr(crate::profile::Ctr::LazyRequeue);
                                 // Re-open the node instead of importing a result.
                                 // The cuts fold in at this batch's boundary, so
                                 // the re-solve runs against a matrix that
@@ -11548,6 +11566,7 @@ fn solve_milp_node_search(
                             // (the node is excluded) — which is a NON-RIGOROUS
                             // fathom, so certification is dropped: this run may
                             // report `Feasible`, never a false `Optimal`.
+                            crate::profile::incr(crate::profile::Ctr::LazyRequeueCapHit);
                             out.result.lower_bound = INFEAS_SENTINEL;
                             out.result.is_feasible = false;
                             out.point_value = f64::NAN;
@@ -15769,7 +15788,7 @@ fn snap_integral(ctx: &NodeCtx<'_>, z: &[f64]) -> Option<Vec<f64>> {
 /// (`LazyRowHeurDropped`) instead of being sent on to the separator, which returns
 /// each row only once and so could accept it.
 fn lazy_rows_hold(ctx: &NodeCtx<'_>, z: &[f64]) -> bool {
-    if violates_staged_rows(z, ctx.lazy_rows) {
+    if violates_folded_rows(z, ctx.lazy_rows) {
         crate::profile::incr(crate::profile::Ctr::LazyRowHeurDropped);
         return false;
     }
@@ -26708,6 +26727,31 @@ mod lazy_folded_rows_2494 {
         for &(i, j) in pairs {
             assert!(r.x[i] + r.x[j] < 1.5, "{tag}: pair ({i},{j}) violated");
         }
+    }
+
+    /// The folded-row screen holds rows at the row-verification scale: a point off a
+    /// folded row by the LP's primal tolerance passes (a node's own vertex is never
+    /// re-queued for it), a point that breaks it is refused, and the staged screen
+    /// keeps its 1e-9.
+    #[test]
+    fn folded_screen_tolerance_matches_row_verification() {
+        let row = vec![GomoryCut {
+            coeffs: vec![-1.0, -1.0],
+            rhs: -1.0,
+        }];
+        let mut checks = 0;
+        for (x, folded, staged) in [
+            (vec![1.0, 0.0], false, false),
+            (vec![1.0, 1e-7], false, true),
+            (vec![1.0, 5e-7], false, true),
+            (vec![1.0, 1e-5], true, true),
+            (vec![1.0, 1.0], true, true),
+        ] {
+            assert_eq!(violates_folded_rows(&x, &row), folded, "folded {x:?}");
+            assert_eq!(violates_staged_rows(&x, &row), staged, "staged {x:?}");
+            checks += 1;
+        }
+        assert_eq!(checks, 5);
     }
 
     /// #2494 found a false certificate in the default batched lazy master: a once-only
