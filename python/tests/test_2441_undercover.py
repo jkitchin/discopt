@@ -203,14 +203,18 @@ class TestPublic:
         m.subject_to(x**2 <= 9)
         m.minimize(-y)
         start = {"x": 1.0, "y": 0.5, "z": 0.5, "w": 0.5}
+        # The legacy alternatives only: the #2492 LP reference would come first.
         r = heuristics.undercover(
-            m, start=start, incumbent={"x": 0.0, "y": 1.0, "z": 0.7, "w": 0.7}
+            m,
+            start=start,
+            incumbent={"x": 0.0, "y": 1.0, "z": 0.7, "w": 0.7},
+            lp_reference="off",
         )
         assert r.status == "found" and r.stats["fixing"] == "incumbent", r.stats
         first = r.stats["sub_mips"][0]
         assert first["fixing"] != "incumbent" and first["values_changed"] == 0
         assert "INFEASIBLE" in first["status"].upper()
-        r0 = heuristics.undercover(m, start=start)
+        r0 = heuristics.undercover(m, start=start, lp_reference="off")
         assert r0.status == "not_found"
 
     def test_propagation_moves_a_refuted_fixing(self):
@@ -313,7 +317,9 @@ class TestAdversarial:
     def test_non_finite_reference_is_skipped(self):
         m = _toy()
         ev = make_evaluator(m)
-        out = uc.run_undercover(m, ev, [("nan", np.full(4, np.nan))], post_nlp=False)
+        out = uc.run_undercover(
+            m, ev, [("nan", np.full(4, np.nan))], post_nlp=False, lp_reference=False
+        )
         assert out.candidates == [] and out.stats["sub_mips"] == []
 
     def test_wrong_length_reference_is_skipped(self):

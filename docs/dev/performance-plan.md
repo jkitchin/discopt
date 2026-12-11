@@ -20075,3 +20075,54 @@ outcome is not stable at 30 s. The one looser bound is syn40m04m (maximisation,
 39 by running every instance whose `.nl` header has more than 62 nonlinear
 constraints or objective variables (590) for 4 s and then 15 s; 69 still
 reported no route at 15 s and are not classified.
+
+## 144. #2492: the LP pump's sub-NLP overhead is not why it misses its point (2026-12-10)
+
+**Hypothesis (falsified).** On nuclear14a/14b/25a, crudeoil_li05 and portfol_robust200_03
+the LP feasibility pump finds a point standalone (4.7-22 s) but not inside the
+heuristics-first phase, because each sub-NLP pays for a node tightening
+(`primal_heuristics._implied_box`) and an unbounded POUNCE second-opinion ladder before
+the pump can try the next assignment.
+
+**Entry experiment.** Every `_implied_box` call and every POUNCE solve inside real 30 s
+`Model.solve` runs, tagged by caller (pump or not), on the 33 #2492 instances. Arms set
+`second_opinion_budget_factor` (or explicit ladder rungs) on the pump's sub-NLPs only.
+Probe: the session's `pump_sub.py`, which wraps `_implied_box` and
+`nlp_pounce._run_solve`; measured at e27a9a5.
+
+- `_implied_box` inside the solve costs 0.1-0.3 s per pump sub-NLP (1.3-2.3 s on
+  waterno2_24 and portfol, where it refutes the fixing). The 14.5 s figure for
+  crudeoil_li05 came from a standalone pump under a profiler; it does not hold in the
+  solve.
+- The ladder is the cost. One pump sub-NLP on nuclear14a ran 7.9 s, 6.6 s of it ladder,
+  on a locally infeasible fixing; crudeoil_li05 7.6 s (6.9 s). Over the 33 base solves:
+  33.8 s of ladder, one promotion (waterno2_18, `mu_strategy=adaptive`, 0.7 s; the
+  point the solve reports comes from it).
+- Points found at 30 s, pump-relevant instances (nuclear x3, crudeoil_li05, portfol and
+  the 7 where the pump finds the point today):
+
+  | Arm (pump sub-NLPs only) | nuclear14a | waterno2_18 | others |
+  |---|---|---|---|
+  | base (unbounded ladder) | no | yes | unchanged |
+  | budget factor 1 | no | yes | unchanged |
+  | budget factor 0.3 | yes | **no** | unchanged |
+  | budget factor 0 | yes | **no** | unchanged |
+  | `second_opinion=off` + mu rung only | no | yes | unchanged |
+
+  On all 33, factor 1 against base: 15 -> 15 points, ladder 33.8 -> 21.4 s. No arm finds
+  nuclear14b, nuclear25a, crudeoil_li05 or portfol_robust200_03.
+
+**Why the pump's 5 s per-sub-NLP cap did not hold.** The phase calls every heuristic
+with `deterministic=True` (#2469). Under that tuning `_role2_budget` replaces each stage
+cap with the time left (#1371), so the pump's sub-NLP got `max_wall_time=8.67` on
+nuclear14a, not 5. A flag that called the phase's heuristics with
+`deterministic=False` (the phase never runs in a deterministic solve) restored the
+caps (pump sub-NLP 6.5 -> 2.8 s on crudeoil_lee3_07). On the 33 at 30 s it found 15 -> 14
+points, 0 gained, chp_shorttermplan2b lost. The pump still completes one sub-NLP: its
+slot in the phase is about 4.5 s, and a failing sub-NLP fills it with or without the
+ladder. The flag was not committed.
+
+**Conclusion.** The binding limit is the pump's share of the phase, not per-sub-NLP
+overhead. Bounding or pruning the ladder trades one instance against another
+(nuclear14a vs waterno2_18) and closes none of the other four, so nothing ships from
+this step. #2492 tracks what remains.

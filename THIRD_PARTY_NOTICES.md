@@ -145,6 +145,12 @@ NLP re-solve rule, the one-level backtracking and SCIP's default parameter value
 from that file into discopt's own components (Rust FBBT for propagation, the McCormick LP for
 the probing LP, discopt's NLP backend). Its module docstring lists the changes.
 
+`python/discopt/_relax/lp_feasibility_pump.py`'s `_cycle_loop` is a derived work of SCIP's
+`src/scip/heur_feaspump.c` (the same release): its pumping loop, the 1-cycle and longer-cycle
+flip rules, the stall and integral-LP-solution exits and SCIP's default parameter values were
+written in Python after reading that file, over discopt's McCormick LP; no code was copied.
+Its docstring lists the changes.
+
 `python/discopt/_relax/lns.py` is a derived work of SCIP's `src/scip/heur_dins.c`,
 `heur_gins.c`, `heur_crossover.c`, `heur_alns.c`, `bandit_exp3ix.c`, `bandit_exp3.c`,
 `bandit_ucb.c` and `bandit_epsgreedy.c` (the same release): the neighbourhood rules, the

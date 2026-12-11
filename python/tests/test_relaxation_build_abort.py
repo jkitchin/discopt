@@ -197,3 +197,32 @@ def test_dcp_expiry_is_the_build_abort(monkeypatch):
     with pytest.raises(U.RelaxationBuildAborted, match="DCP check"):
         U.build_uniform_relaxation(model(), abort_deadline=dl)
     assert seen == [dl]
+
+
+def test_linear_equality_rlt_polls_the_abort_deadline(monkeypatch):
+    """#2492: the RLT passes add rows outside ``rep``, so the one check before them
+    could not stop a long pass (nd_netgen-3000-1-1-b-b-ns_7: 16 s past a 4.5 s abort
+    deadline in the linear-equality pass). The deadline here passes only once that
+    pass has started, so the abort must come from inside it."""
+    m = dm.Model("lineq_rlt")
+    x = [m.continuous(f"x{i}", lb=0.0, ub=2.0) for i in range(6)]
+    m.minimize(x[0] * x[1] - x[2] * x[3] + x[4] * x[5])
+    m.subject_to(x[0] + x[1] + x[2] == 2.0)
+    m.subject_to(x[3] + x[4] - x[5] == 1.0)
+    in_pass = {"on": False}
+    clock = types.SimpleNamespace(perf_counter=lambda: 10.0 if in_pass["on"] else 0.0)
+    orig = U._emit_linear_equality_rlt
+
+    def entered(ctx, model):
+        in_pass["on"] = True
+        return orig(ctx, model)
+
+    monkeypatch.setattr(U, "time", clock)
+    monkeypatch.setattr(U, "_ABORT_POLL_STRIDE", 1)
+    monkeypatch.setattr(U, "_emit_linear_equality_rlt", entered)
+    # Unspent through the base build: the relaxation exists without the RLT pass.
+    with pytest.raises(U.RelaxationBuildAborted, match="linear-equality RLT"):
+        U.build_uniform_relaxation(m, rlt_lineq=True, abort_deadline=5.0)
+    in_pass["on"] = False
+    monkeypatch.setattr(U, "_emit_linear_equality_rlt", orig)
+    U.build_uniform_relaxation(m, rlt_lineq=True, abort_deadline=5.0)  # in budget: builds
