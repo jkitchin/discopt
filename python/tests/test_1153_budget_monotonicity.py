@@ -354,6 +354,12 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_early_primal.py",
+        "bp_deadline = now + 0.5 * max(0.0, deadline - now)",
+        1,
+        "derived",  # #2493: ``deadline`` is the early pass's, already min(5 s, 10% of the limit)
+    ),
+    (
         "_relax/primal_heuristics.py",
         "budget = (float(deadline) - _now()) / (len(starts) - k)",
         1,

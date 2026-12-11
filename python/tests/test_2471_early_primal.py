@@ -322,13 +322,17 @@ def test_seed_replaces_a_worse_route_incumbent(monkeypatch):
     assert r.solver_stats["heuristics"]["incumbent_source"] == "early_primal"
 
 
-def test_seed_leaves_a_certified_route_result_alone(monkeypatch):
+def test_seed_leaves_a_certified_route_result_alone(monkeypatch, caplog):
     m = _seed_model()
     monkeypatch.setattr(S, "solve_model", _worse_incumbent_route(certified=True))
     before = ep.STATS["result_adopted"]
-    r = m.solve(time_limit=20, heuristics=ON)
+    with caplog.at_level(logging.ERROR, logger="discopt.solver"):
+        r = m.solve(time_limit=20, heuristics=ON)
     assert ep.STATS["result_adopted"] == before
     assert r.objective == pytest.approx(28.0)
+    # The gate itself skips a certified result: the helper is never offered the
+    # seed, so its refusal (which would log this) never runs.
+    assert "early primal: DISCARDING the verified seed" not in caplog.text
 
 
 def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):

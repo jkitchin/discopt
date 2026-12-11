@@ -2644,7 +2644,8 @@ class SolverTuning:
     heur_rins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RINS"))
     """RINS sub-NLP: ``"auto"``, ``"on"`` or ``"off"``."""
     heur_rens: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RENS"))
-    """RENS sub-MINLP: ``"auto"``, ``"on"`` or ``"off"``."""
+    """RENS: the convex route's sub-MINLP and the heuristics-first phase's RENS step
+    (#2493, ``discopt.heuristics.rens``): ``"auto"``, ``"on"`` or ``"off"``."""
     heur_local_branching: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCAL_BRANCHING")
     )
