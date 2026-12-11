@@ -121,11 +121,11 @@ def lp_pump_cycle_loop_enabled() -> bool:
     section 5 panel (#2492; with ``DISCOPT_HEUR_FIRST_LP_PUMP``, numbers in
     ``docs/dev/flag-retirement-audit.md``); ``=0`` opts out.
 
-    Revised pump, standalone at 30 s on the same 32 instances with the Rust deadline
-    fix: 24 points; the cycle loop alone (no stall limit, cap or cheap build) 23. The
-    cap gained ``chp_shorttermplan2b``; a stall limit of 10 lost ``crudeoil_lee1_06``
-    and ``crudeoil_lee2_07`` (kept at 100); the cheap build found the same points
-    sooner (``chp_shorttermplan1a`` 4.2 s -> 2.0 s).
+    Revised pump at 8104e4f (before c90539d's restart change), standalone at 30 s on
+    the same 32 instances with the Rust deadline fix: 24 points; the cycle loop alone
+    (no stall limit, cap or cheap build) 23. The cap gained ``chp_shorttermplan2b``; a
+    stall limit of 10 lost ``crudeoil_lee1_06`` and ``crudeoil_lee2_07`` (kept at 100);
+    the cheap build found the same points sooner (``chp_shorttermplan1a`` 4.2 s -> 2.0 s).
 
     Entry measurement (standalone, 30 s, 32 instances: #2492's class A plus the
     ``crudeoil_*`` / ``nuclear*`` / ``waterno2_*`` / ``chp_shorttermplan*`` families the

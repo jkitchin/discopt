@@ -17232,11 +17232,15 @@ def _heur_first_schedule() -> tuple[tuple[str, float], ...]:
     feasibility pump inserted at position ``DISCOPT_HEUR_FIRST_LP_PUMP`` (#2492).
 
     ``DISCOPT_HEUR_FIRST_LP_PUMP`` is ``1`` by default since its section 5 panel
-    (#2492): the pump runs first, before the shared NLP start, with
-    :data:`_HEUR_FIRST_LP_PUMP_SHARE` of the phase. ``k >= 1`` puts it before the
-    ``k``-th entry; ``0`` leaves it out of the phase (it then runs only in the native
-    kernel's seed, late and on at most 6 s). Read at call time. See
-    ``docs/dev/flag-retirement-audit.md``."""
+    (#2492): the pump is first in this schedule, so :func:`_heur_first_run` runs it
+    before the shared NLP start, capped at :data:`_HEUR_FIRST_LP_PUMP_SHARE` of the
+    phase and at what is left of it. Since ``DISCOPT_UNDERCOVER_LP_REF`` graduated,
+    LP-only undercover runs ahead of it (on :data:`_HEUR_FIRST_UC_LP_SHARE`, the
+    whole phase), so the order is undercover-LP, pump, start, then the rest of this
+    schedule; the pump gets what undercover left, which can be nothing. ``k >= 1``
+    puts the pump before the ``k``-th entry; ``0`` leaves it out of the phase (it
+    then runs only in the native kernel's seed, late and on at most 6 s). Read at
+    call time. See ``docs/dev/flag-retirement-audit.md``."""
     raw = os.environ.get("DISCOPT_HEUR_FIRST_LP_PUMP", "1").strip()
     try:
         pos = int(raw)
@@ -17251,7 +17255,10 @@ def _heur_first_schedule() -> tuple[tuple[str, float], ...]:
     return tuple(sched)
 
 
-#: The LP pump's share of the phase after the shared start, when scheduled.
+#: The LP pump's cap as a share of the whole phase. At the default position (first)
+#: it runs before the shared start, after LP-only undercover, and is also capped at
+#: what undercover left; at a later position it is a share of the phase after the
+#: shared start.
 _HEUR_FIRST_LP_PUMP_SHARE = 0.5
 
 #: Undercover at the linear-rows LP optimum (``DISCOPT_UNDERCOVER_LP_REF``, #2492):
@@ -17447,6 +17454,8 @@ def _heur_first_run(
         pre.append(schedule[0])
         schedule = schedule[1:]
     for name, share in pre:
+        if deadline - time.perf_counter() <= 0.05:
+            break
         if not tuning.heuristic_runs(name):
             continue
         # Routed (#1187): the phase is not armed under ``deterministic``, so

@@ -759,9 +759,8 @@ class _SeedBoxPropagator:
 
     def trial_bounds(self, j: int, lo: float, hi: float, deadline: Optional[float]) -> bool:
         """Intersect column ``j``'s box with ``[lo, hi]`` and propagate; commit and
-        return ``True`` unless refuted (the committed box is then unchanged). NLP
-        diving (#2441 item 4) tightens one bound per step through this; a fixing is
-        ``lo == hi``."""
+        return ``True`` unless refuted (the committed box is then unchanged). A
+        fixing is ``lo == hi``."""
         new_lo = max(float(self.lb[j]), float(lo))
         new_hi = min(float(self.ub[j]), float(hi))
         if not self.usable:
