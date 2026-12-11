@@ -37307,11 +37307,33 @@ def _solve_node_nlp_pounce(
                 return seen_result
         return None
 
+    def _within_node_budget(attempt_opts: dict) -> dict:
+        # wallfix (#2493 review): each attempt used to get the node's whole
+        # ``max_wall_time``. The retry deadline above only decides whether a retry
+        # STARTS, so a first attempt and two retries could each run nearly the full
+        # cap: one node took 30.1 s of a 30 s solve (24.3 s cap, three attempts of
+        # 2.7, 14.5 and 13.0 s) and the solve returned at 35.8 s. Give each attempt
+        # only what is left of the node's budget. Under ``deterministic`` with a
+        # solve deadline, ``nlp_pounce.solve_nlp`` replaces every ``max_wall_time``
+        # with the role-1 remainder (#2120), so this cut is overwritten there and
+        # deterministic solves are unchanged. Sound for the same reason the retry
+        # deadline is: a shortened attempt only fails earlier, and a failed node
+        # stays OPEN at its inherited parent bound.
+        if not math.isfinite(_retry_deadline):
+            return attempt_opts
+        cap = attempt_opts.get("max_wall_time")
+        left = max(_retry_deadline - time.perf_counter(), _DEADLINE_NODE_FLOOR_S)
+        if cap is not None and left >= cap:
+            return attempt_opts
+        cut = dict(attempt_opts)
+        cut["max_wall_time"] = left
+        return cut
+
     def _attempt_once(start: np.ndarray):
         known = _known_failure(start)
         if known is not None:
             return known
-        res = _attempt(start, opts)
+        res = _attempt(start, _within_node_budget(opts))
         if failed_starts is not None and res.status not in (
             SolveStatus.OPTIMAL,
             SolveStatus.ITERATION_LIMIT,
@@ -37342,7 +37364,7 @@ def _solve_node_nlp_pounce(
         start = np.asarray(result.x, dtype=np.float64)
         if not np.all(np.isfinite(start)):
             start = midpoint
-        polished = _attempt(np.clip(start, node_lb, node_ub), polish_opts)
+        polished = _attempt(np.clip(start, node_lb, node_ub), _within_node_budget(polish_opts))
         if (
             polished.status == SolveStatus.OPTIMAL
             and polished.objective is not None
