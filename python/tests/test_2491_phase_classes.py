@@ -89,7 +89,7 @@ def test_linear_rounding_returns_the_milp_point_with_no_time_for_a_sub_nlp(monke
     real = ph._linear_rounding_milp
     calls = []
 
-    def milp_then_late(model, ref, int_mask, deadline):
+    def milp_then_late(model, ref, int_mask, deadline, **_kw):
         x = real(model, ref, int_mask, None)
         # The MILP returns at its own deadline; make the call's deadline pass too.
         monkeypatch.setattr(ph, "_now", lambda: float("inf"))
@@ -509,3 +509,71 @@ def test_polish_never_returns_a_worse_point(monkeypatch):
     r = H.feasibility_nlp(m, time_limit=10.0)
     assert r.status == "found" and r.objective < 9.0
     assert r.stats["polish_kept"] is False
+
+
+# ------------------------------------------------- the merge with #2492's pre-phase
+def _mixed_model():
+    """Integer columns and a nonlinear row: the general schedule."""
+    m = _linear_rows_minlp()
+    x = m._variables[0]
+    m.subject_to(x[0] * x[1] <= 50.0)
+    return m
+
+
+@pytest.mark.parametrize("which, pre", [("linear", False), ("continuous", False), ("mixed", True)])
+def test_lp_only_undercover_runs_ahead_only_on_the_general_schedule(monkeypatch, which, pre):
+    """#2492's pre-start heuristics run on the general schedule only: on parabol5_2_2
+    (no integer column) LP-only undercover took the whole phase, and on
+    watercontamination0202 (all rows linear) it ran 19.8 s of a 9 s phase."""
+    import discopt.solver as S
+    from discopt.heuristics import HeuristicResult
+
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "1")
+    calls: list = []
+
+    def fake(name):
+        def run(model, **kw):
+            calls.append((name, kw.get("lp_reference")))
+            return HeuristicResult(name, "not_found", reason="fake")
+
+        return run
+
+    for name in {n for n, _ in S._HEUR_FIRST_SCHEDULE} | {"lp_feasibility_pump", "feasibility_nlp"}:
+        monkeypatch.setattr(H, name, fake(name))
+    m = {"linear": _linear_rows_minlp, "continuous": _sphere_points, "mixed": _mixed_model}[which]()
+    S._heur_first_point(m, 30.0)
+    assert (("undercover", "only") in calls) is pre
+    if not pre:
+        first = S._heur_first_base_schedule(m)[0][0]
+        assert calls[0][0] == first
+
+
+@pytest.mark.parametrize("linear", [True, False])
+def test_linear_rows_milp_gets_the_budget_only_when_every_row_is_linear(monkeypatch, linear):
+    from discopt._relax import primal_heuristics as ph
+    from discopt.solvers import milp_simplex
+
+    seen: list = []
+    real = milp_simplex.solve_milp
+
+    def spy(*a, **k):
+        seen.append(k.get("time_limit"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(milp_simplex, "solve_milp", spy)
+    m = _linear_rows_minlp()
+    if not linear:
+        x = m._variables[0]
+        m.subject_to(x[0] * x[1] <= 50.0)
+    ev = H._evaluator(m)
+    now = ph._now()
+    ph._linear_rounding_milp(
+        m,
+        H._clipped_midpoint(m),
+        ph._get_integer_mask(m),
+        now + 0.5,
+        all_linear_deadline=now + 50.0,
+        n_rows=int(ev.n_constraints),
+    )
+    assert seen
+    assert (seen[0] > 10.0) is linear

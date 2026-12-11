@@ -17267,7 +17267,10 @@ _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
 _HEUR_FIRST_NEEDS_RELAXATION = frozenset({"rens"})
 
 
-def _heur_first_schedule(model: Optional[Model] = None) -> tuple[tuple[str, float], ...]:
+def _heur_first_schedule(
+    model: Optional[Model] = None,
+    base: Optional[tuple[tuple[str, float], ...]] = None,
+) -> tuple[tuple[str, float], ...]:
     """The heuristics-first order: ``model``'s class schedule
     (:func:`_heur_first_base_schedule`; :data:`_HEUR_FIRST_SCHEDULE` without a model),
     with the LP feasibility pump inserted at position ``DISCOPT_HEUR_FIRST_LP_PUMP``
@@ -17290,7 +17293,8 @@ def _heur_first_schedule(model: Optional[Model] = None) -> tuple[tuple[str, floa
         raise ValueError(
             f"DISCOPT_HEUR_FIRST_LP_PUMP must be an integer position, got {raw!r}"
         ) from exc
-    base = _HEUR_FIRST_SCHEDULE if model is None else _heur_first_base_schedule(model)
+    if base is None:
+        base = _HEUR_FIRST_SCHEDULE if model is None else _heur_first_base_schedule(model)
     if pos <= 0:
         return base
     sched = list(base)
@@ -17752,7 +17756,19 @@ def _heur_first_run(
     from discopt.solver_tuning import current as _current_tuning_hf
 
     tuning = _current_tuning_hf()
-    schedule = list(_heur_first_schedule(model))
+    base = _heur_first_base_schedule(model)
+    schedule = list(_heur_first_schedule(model, base))
+    # The pre-start heuristics below are #2492's, measured on its 33 general
+    # nonlinear instances. A class schedule (#2491) runs its class's finder first
+    # instead: on a model with no integer column undercover has nothing to cover
+    # (parabol5_2_2: LP-only undercover took the whole 9 s phase, and
+    # feasibility_nlp found the point only in the second pass), and on a model whose
+    # rows are all linear the linear-rows MILP keeps every row (watercontamination0202:
+    # LP-only undercover ran 19.8 s of a 9 s phase, and linear_rounding, its finder,
+    # got 1.2 s).
+    general = base is _HEUR_FIRST_SCHEDULE
+    if not general and schedule and schedule[0][0] == "lp_feasibility_pump":
+        schedule = schedule[1:] + [schedule[0]]
     # #2492: the LP pump needs no NLP start (it projects onto the McCormick LP), so
     # when it is scheduled first it runs before the shared start, on its share of the
     # whole phase; the start then gets its usual share of what is left. Undercover
@@ -17762,7 +17778,7 @@ def _heur_first_run(
     start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
     uc_lp_tried = False
     pre: list[tuple[str, float]] = []
-    if tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
+    if general and tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])

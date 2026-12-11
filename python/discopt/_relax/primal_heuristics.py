@@ -5878,9 +5878,15 @@ def _linear_rounding_milp(
     sos1: Optional[list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     box: Optional[tuple[np.ndarray, np.ndarray]] = None,
     engine: str = "rust",
+    all_linear_deadline=None,
+    n_rows: Optional[int] = None,
 ):
     """The integer-feasible point of the model's linear rows nearest ``ref`` in the
     integer columns (L1), from a node- and time-capped MILP, or ``None``.
+
+    ``all_linear_deadline``: the MILP's deadline instead of ``deadline`` when every
+    one of the model's ``n_rows`` rows is linear, so that the MILP point is the
+    heuristic's point and not only its integer guess (#2491).
 
     Columns ``[x (n), d (one per integer)]``; ``min sum d`` with ``d_t >= |x_j - ref_j|``.
     Every linear row of the model is kept (``_collect_linear_rows``: vector bodies
@@ -5921,7 +5927,9 @@ def _linear_rounding_milp(
     ec: list[int] = []
     ev_: list[float] = []
     eq_rhs: list[float] = []
+    n_linear = 0
     for row in _collect_linear_rows(model, n):
+        n_linear += 1
         cols = list(row.terms.keys())
         vals = [float(v) for v in row.terms.values()]
         rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
@@ -5998,6 +6006,8 @@ def _linear_rounding_milp(
     width = n + k + n_cut + n_y
     A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), width))
     A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), width)) if eq_rhs else None
+    if all_linear_deadline is not None and n_rows is not None and n_linear == n_rows:
+        deadline = all_linear_deadline
     left = None if deadline is None else max(1e-3, float(deadline) - _now())
     res = solve_milp(
         np.concatenate([np.zeros(n), np.ones(k), np.full(n_cut, _OA_CUT_PENALTY), np.zeros(n_y)]),
@@ -6074,7 +6084,19 @@ def linear_rounding(
     t0 = _now()
     left = None if deadline is None else float(deadline) - t0
     milp_deadline = None if left is None else t0 + 0.4 * max(left, 0.0)
-    xm = _linear_rounding_milp(model, x_ref, int_mask, milp_deadline)
+    # On a model whose rows are all linear the MILP point is a feasible point by
+    # itself and the sub-NLP only polishes it, so the MILP may use 90% of the time:
+    # watercontamination0202's MILP needs 2.3 s, and at 40% of a 4.7 s cap (#2491,
+    # after #2490/#2492 moved 1 s of set-up in front of it) it returned nothing.
+    full = None if left is None else t0 + 0.9 * max(left, 0.0)
+    xm = _linear_rounding_milp(
+        model,
+        x_ref,
+        int_mask,
+        milp_deadline,
+        all_linear_deadline=full,
+        n_rows=int(evaluator.n_constraints),
+    )
     st["milp_wall"] = _now() - t0
     if xm is None:
         st["stop"] = "the linear rows' MILP returned no point"

@@ -181,7 +181,10 @@ def test_heur_first_runs_lp_only_undercover_first(lp_ref_on, monkeypatch):
         monkeypatch.setattr(H, name, fake(name))
     monkeypatch.setattr(H, "nonconvex_pump", fake("nonconvex_pump"))
     monkeypatch.setattr(H, "round_and_fix", fake("round_and_fix"))
-    m = from_nl(str(DATA / "alan.nl"))
+    # The pre-phase runs only on the general schedule (#2491): a class schedule
+    # keeps its own finders first. ex1224 is nonconvex and on the general one.
+    m = from_nl(str(DATA / "ex1224.nl"))
+    assert SV._heur_first_base_schedule(m) is SV._HEUR_FIRST_SCHEDULE
     SV._heur_first_point(m, time_limit=30.0)
     assert calls[0] == ("undercover", {"lp_reference": "only"})
     later = [kw for nm, kw in calls[1:] if nm == "undercover"]

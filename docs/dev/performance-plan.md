@@ -21581,3 +21581,34 @@ reruns per arm it certified once in six runs, once in each arm (225.126 at the 3
 edge), so it is noise. carton9's objective spreads 632-675 in both arms. Against p16 the
 OFF arm, which also runs the new order, lost no point and no certification. Left without
 a point: beuster, nuclear49 and the ten gastrans582 instances.
+
+### 147.17 Merging main: two phases that each assumed they ran first (2026-12-11)
+
+Main had gained its own heuristics-first work while this branch ran (#2490's convexity
+skip, #2492's LP-only `undercover` and LP pump ahead of the shared start, #2493's `rens`).
+The merge (0c750f9) keeps both, so main's pre-phase now runs ahead of this branch's class
+schedules.
+
+**Panel p18 (commit 0c750f9, 30 s, same flags as p17).** Cert-clean (162 feasibility
+checks, certified 59 -> 59), but on the 31 ON found 13 against 19 in p17 (OFF 10 against
+14). Lost: crudeoil_lee4_08, heatexch_gen3, both parabol, primary, routingdelay_bigm,
+wc0202, wc0303. Gained: gastrans582_warm15_95, bchoco07. Phase traces:
+- **The LP-only `undercover` takes the phase on the class schedules.** It runs with share
+  1.0 before anything else: on parabol5_2_2 it reached its time limit, and on wc0202 it
+  ran 19.8 s of a 9 s phase. With it off, parabol5_2_2 is found by `feasibility_nlp`
+  (7.0 s of phase). The class schedules (§147.14) exist because their own finders come
+  first; the pre-phase is the general schedule's opening, measured on #2492's 33, which
+  are general-class models. It now runs only on the general schedule, and the LP pump
+  goes last on a class schedule instead of first.
+- **wc0202's MILP missed by a margin of set-up.** `linear_rounding`'s MILP got 0.4 of what
+  is left, and the merged phase's set-up (repr state-key checks of about 0.25 s each, the
+  expression node count at 0.5 s) shrank the cap by about 1 s: 0.4 of 4.7 s is below
+  the 2.3 s the MILP needs. The 0.4 reserves time for the sub-NLP that completes
+  the nonlinear rows; when every row is linear the MILP's point needs no completion, so
+  the MILP now gets 0.9 of what is left on an all-linear model. Phase-alone, wc0202 is
+  found again (MILP 2.45 s).
+
+Regression tests: `test_lp_only_undercover_runs_ahead_only_on_the_general_schedule` and
+`test_linear_rows_milp_gets_the_budget_only_when_every_row_is_linear` fail with either fix
+reverted. `test_heur_first_runs_lp_only_undercover_first` (#2492) now uses ex1224, a
+nonconvex general-schedule model, in place of alan, which is on a class schedule.
