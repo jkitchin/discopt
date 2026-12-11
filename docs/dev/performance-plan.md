@@ -19567,3 +19567,76 @@ move from the native kernel to the Python tree. Traced on 4stufen:
 - with no seed, the #2431 trial slice is already spent, so the kernel declines.
 
 This is a zero-sum time effect, not a routing defect. #2490 tracks it.
+
+## 139. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
+
+**Question.** #2494 asked whether running the HiGHS-design search (`highs_env::run`)
+under the LP/NLP-BB lazy master's hooks gives more incumbents than the batched search
+plus the #2432 and #2470 phases on the layout family at 30 s. Kill criterion: if it
+does not, stop.
+
+**Instances.** The 15 layout-family rows of #2470's panel (`fo7`, `fo7_2`,
+`fo7_ar25_1`, `fo8`, `fo8_ar5_1`, `fo9`, `m7`, `m7_ar4_1`, `no7_ar4_1`, `o7`, `o7_2`,
+`o7_ar2_1`, `tls4`, `tls6`, `tls7`), 30 s, arms interleaved. Every incumbent was
+checked against `minlplib.solu` and every bound against the reference optimum.
+
+Four designs were built and measured, each behind a default-OFF flag:
+
+1. **The whole search under the hooks** (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`). 135
+   checks, 0 problems. The bound was lower on 25 of 26 runs that did not close. The
+   HiGHS-design search proves less than the batched search under a lazy separator,
+   so it cannot replace it.
+2. **A primal phase at the batched search's root** (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`,
+   20% of the budget, its rows folded into the LP). 135 checks, 0 problems.
+   Incumbents better 10 / worse 2. Bound lower on 10 of 13 open rows: `fo9` -22%,
+   `fo7` -17%, `fo8_ar5_1` -32%.
+   - Mechanism, measured: time is not the cause (5% and 20% shares cost the same
+     bound). The phase re-armed in every #2223 restart (three one-node restarts on
+     `o7`). Its rows, folded into the LP, set the bound plateau: dropping them
+     restored `fo8` to 16.84 against 16.85 OFF; `fo8` OFF reads 16.85 at 26, 28 and
+     30 s.
+3. **Once per call, rows held in a lazily enforced reserve.** 126 checks, 0
+   problems. Incumbents better 3 / worse 2 at 5%, 4 / 5 at 20%. `m7_ar4_1` lost its
+   certificate. Later single phases (at 25% or 40% of the budget, 10% share): better
+   3 / 2 and 4 / 2. Three phases per tree: better 6 / 4 and 6 / 5, with the bound
+   lower on 10-12 of 13 rows (`o7` 72.8 against 78.2).
+4. **Every lazy row aged out of the LP into the reserve** (`DISCOPT_MILP_LAZY_ROW_AGE`,
+   the HiGHS cut-pool ageing applied to lazy rows; asked for by the owner). 84 checks,
+   0 problems. Few lazy rows reach the LP on this family: 0-84 folded, none on 6 of
+   14 rows, 7-50 aged out. Bound better 5 / worse 5, primal 4 / 1, all within the
+   spread. `m7_ar4_1` lost its certificate again (99.22 against certified; 50 rows
+   aged, 32 re-activated).
+
+**Verdict.** The kill criterion holds. No design gives more incumbents without paying
+for it in the bound or a certificate. All three flags are retired with their
+implementations, in the PR that added them; the last version is on branch
+`claude/vibrant-babbage-rekehu` at `55737ca`. The #2432 phase
+(`DISCOPT_LP_NLP_BB_MASTER_PRIMAL`) and the #2470 phase
+(`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`) are kept default ON. Each still carries its
+own graduation measurement, and the one candidate measured as a replacement for them
+(this section) failed.
+
+**A false certificate found on the way, and fixed.** The test written for design 4 used
+a 16-item two-knapsack with hidden 0/1 pair conflicts, a once-only separator (it returns
+each row once, as the OA separator returns only the rows it adds) and a brute-force
+oracle. It failed with the flag **off**: on seed 0 the default batched lazy master
+certified Optimal -412 against the true optimum -380. 41 of 54 option combinations
+were wrong, and `heuristics=false` was always right.
+
+Root cause, traced to the call site (all 66 screened points come from it): the node
+rounding heuristic `try_rounding_csc` checks feasibility against the original rows only
+(`n_orig_rows`).
+- That is right for valid cuts, because the original rows imply them.
+- It is wrong for lazy rows, which are constraints of the true problem.
+- Its point reached the separator, which had no new row to return, and was accepted.
+
+#2481's `LazyStagedRowScreened` closed the same hole for rows still staged, but not for
+rows already folded. `separate_screened!` now also screens against every folded lazy
+row (`LazyFoldedRowScreened`), whichever heuristic proposed the point.
+- Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
+  10 seeds. It fails without the screen (-412 against -380) and passes with it.
+- `cargo test -p discopt-core`: 1458 passed.
+- Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
+  `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired once on
+  `m7_ar4_1`, so the profile was live). The hole is real in the driver, but this family
+  did not reach it.

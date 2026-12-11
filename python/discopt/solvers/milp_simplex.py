@@ -1853,9 +1853,6 @@ def _solve_lazy_tree(
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
     _restarts_so_far: int = 0,
-    _phase_callback: Optional[Callable[[bool], None]] = None,
-    _reserve_rows: Optional[list] = None,
-    _phase_allowed: bool = True,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
     """One tree of :func:`solve_milp_with_lazy_cuts` (the whole call when
@@ -2097,11 +2094,6 @@ def _solve_lazy_tree(
                 if incumbent_at_checkin and incumbent_callback is not None
                 else {}
             ),
-            # #2494: the hooked primal phase runs in the first tree only; a restarted
-            # tree carries its rows and its incumbent (as ``mip_start``) already.
-            **({} if _phase_allowed else {"lazy_primal_phase": False}),
-            **({} if _phase_callback is None else {"lazy_phase_callback": _phase_callback}),
-            **({} if not _reserve_rows else {"lazy_reserve_rows": _reserve_rows}),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
         )
     wall_time = time.perf_counter() - t0
@@ -2492,22 +2484,6 @@ def _solve_lazy_restarting(
     # the call must never report less than it has already accepted.
     c_vec = np.asarray(common["c"], dtype=np.float64).ravel()
     best_acc: list = [None, math.inf]
-    # #2494: rows the separator returns while the driver's hooked primal phase runs
-    # (``DISCOPT_MILP_LAZY_HIGHS_PRIMAL``). The driver holds them out of its LP and
-    # enforces them lazily; they request no restart and are not carried into the
-    # next tree's ``A_ub`` (measured: the phase's rows folded into the LP left the
-    # tree on a lower bound plateau), only into its reserve.
-    phase_on = [False]
-    reserve_rows: list[tuple[np.ndarray, float]] = []
-    reserve_keys: set[bytes] = set()
-
-    phase_ran = [False]
-
-    def _phase_mark(on: bool) -> None:
-        phase_on[0] = bool(on)
-        if on:
-            phase_ran[0] = True
-
     while True:
         new_lazy: list[tuple[np.ndarray, float]] = []
         new_node: list[tuple[np.ndarray, float]] = []
@@ -2525,14 +2501,6 @@ def _solve_lazy_restarting(
                 if obj < best_acc[1]:
                     best_acc[0], best_acc[1] = xa, obj
                 return None
-            if phase_on[0]:
-                for coeffs, rhs in rows:
-                    row = np.asarray(coeffs, dtype=np.float64).ravel()
-                    key = _row_key(row, float(rhs))
-                    if key not in reserve_keys:
-                        reserve_keys.add(key)
-                        reserve_rows.append((row, float(rhs)))
-                return rows
             if rows:
                 _sink.extend(rows)
                 if _may and (restart_allowed is None or restart_allowed()):
@@ -2580,9 +2548,6 @@ def _solve_lazy_restarting(
             incumbent_callback=incumbent_callback,
             _restarts_so_far=restarts,
             _root_cut_time_cap=carve_cap,
-            _phase_callback=_phase_mark,
-            _phase_allowed=not phase_ran[0],
-            _reserve_rows=[(r, b) for r, b in reserve_rows if _row_key(r, b) not in seen],
         )
         stats = dict(res.callback_stats or {})
         for k in _SUMMED_LAZY_STATS:

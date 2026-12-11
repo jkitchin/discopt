@@ -497,23 +497,10 @@ counters!(
     // #2481: points not handed to the lazy separator because they violate a row it
     // already returned that waits for the next fold.
     LazyStagedRowScreened,
-    // #2494: a candidate rejected because it violates a lazy row already in the LP.
     LazyFoldedRowScreened,
     // #2481: improving heuristic points a lazy driver could not separate because
     // they were not structural-length (dropped; expected 0).
     LazyHeurWrongLength,
-    // #2494 DISCOPT_MILP_LAZY_HIGHS_PRIMAL: hooked HiGHS-design primal phases run
-    // inside the batched lazy search, and those whose incumbent the tree adopted.
-    LazyHighsPrimalRuns,
-    LazyHighsPrimalHits,
-    // #2494: reserve rows moved into the LP by a violating integral point.
-    LazyReserveActivated,
-    // #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): lazy rows aged out of the LP into the
-    // reserve, and lazy rows kept because a stored basis still has the slack nonbasic.
-    LazyRowAgedOut,
-    // Lazy rows folded into the tree's LP (with or without the ageing).
-    LazyRowsFolded,
-    LazyRowDeleteBlocked,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,

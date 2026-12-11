@@ -356,32 +356,6 @@ pub trait MilpLazyHook: Sync {
     fn offers_at_checkin(&self) -> bool {
         false
     }
-
-    /// #2494: may this search run the hooked primal phase
-    /// (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`)? A caller that rebuilds its tree with the
-    /// rows the separator returned (the in-house master's #2223 restarts) answers
-    /// `false` after its first tree: the phase's points and rows are already carried,
-    /// and a phase per tree spent the restart budget on one-node trees (measured on
-    /// `o7`: three restarts by 8.2 s against none by 4.1 s). Default `true`.
-    fn primal_phase_allowed(&self) -> bool {
-        true
-    }
-
-    /// #2494: told when the hooked primal phase starts (`true`) and ends (`false`),
-    /// so the caller can tell the rows it returns during the phase from the tree's
-    /// own. Those rows go to the driver's reserve (see [`Self::reserve_rows`]), not to
-    /// the LP, so a caller that restarts on returned rows should not restart on them.
-    /// Default: no-op.
-    fn primal_phase_mark(&self, _on: bool) {}
-
-    /// #2494: rows the caller returned earlier (in a previous tree of the same call)
-    /// that the driver must still enforce but need not put in the LP: the driver
-    /// keeps them in a reserve and moves a row into the LP when an integral point
-    /// violates it, before that point can reach the separator (which returns each row
-    /// once). Default: none.
-    fn reserve_rows(&self) -> Vec<GomoryCut> {
-        Vec::new()
-    }
 }
 
 /// What a [`MilpNodeHook`] says about a **fractional** node relaxation solution.
@@ -1031,99 +1005,6 @@ fn highs_mip_search() -> bool {
             "0" | "false" | "no" | "off" => false,
             other => {
                 panic!("DISCOPT_HIGHS_MIP_SEARCH={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests force `DISCOPT_MILP_LAZY_HIGHS_PRIMAL` without touching the process
-    /// environment (tests run in parallel).
-    static FORCE_LAZY_HIGHS_PRIMAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests force `DISCOPT_MILP_LAZY_ROW_AGE` without touching the environment.
-    static FORCE_LAZY_ROW_AGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `DISCOPT_MILP_LAZY_HIGHS_PRIMAL` (#2494): a primal phase of the HiGHS-design search
-/// under the lazy separator, run inside the batched lazy search at its root.
-///
-/// The LP/NLP-BB master always carries a lazy separator, so it runs the batched search,
-/// which on big-M masters reaches few integer points (`fo9`, `tls7`). Running the whole
-/// master on the HiGHS-design search instead (`DISCOPT_HIGHS_SEARCH_LAZY`, retired in
-/// #2445; `DISCOPT_MILP_LAZY_HIGHS_SEARCH`, retired in #2494) found better points but
-/// a lower bound on 25 of 26 open runs: the plunging search's bound at a time limit is
-/// below best-first's (performance-plan §133.1). Here the batched tree stays the bound
-/// engine. At the root batch the hooked HiGHS-design search runs on the same working LP
-/// for [`LAZY_HIGHS_PRIMAL_SHARE`] of the remaining time (or [`LAZY_HIGHS_PRIMAL_NODES`]
-/// nodes without a deadline), every incumbent it adopts having passed the separator
-/// (`highs_env::HighsEnv::lazy_adopt`); the tree takes its best point and every row the
-/// separator returned, and discards its bound.
-///
-/// **Default OFF** pending its graduation panel (CLAUDE.md §5; audit row). `=1` opts
-/// in. Read per solve; garbage is refused.
-fn lazy_highs_primal_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(v) = FORCE_LAZY_HIGHS_PRIMAL.with(|f| f.get()) {
-        return v;
-    }
-    let raw = std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL").unwrap_or_default();
-    parse_lazy_highs_primal(&raw).unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// The parse table behind [`lazy_highs_primal_enabled`].
-fn parse_lazy_highs_primal(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        "1" | "true" | "yes" | "on" => Ok(true),
-        other => Err(format!(
-            "DISCOPT_MILP_LAZY_HIGHS_PRIMAL={other:?} is not recognized (expected 1 or 0)"
-        )),
-    }
-}
-
-/// [`lazy_highs_primal_enabled`]: the share of the remaining time the root primal
-/// phase may use (the #2470 HiGHS primal phase's share), and its node budget when the
-/// solve has no deadline.
-const LAZY_HIGHS_PRIMAL_SHARE: f64 = 0.2;
-const LAZY_HIGHS_PRIMAL_NODES: usize = 5000;
-
-/// The phase's share of the remaining time: [`LAZY_HIGHS_PRIMAL_SHARE`], or the numeric
-/// tuning knob `DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE` (a value in `(0, 1)`; anything
-/// else is refused loudly).
-/// When the phases run, as fractions of the tree's time limit
-/// (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT`, comma-separated, increasing, each in
-/// `[0, 1)`): `0` is the root batch; otherwise the first batch boundary past that share
-/// of the budget. Default `0` (one phase, at the root).
-fn lazy_highs_primal_at() -> Vec<f64> {
-    let Ok(raw) = std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT") else {
-        return vec![0.0];
-    };
-    let v: Vec<f64> = raw
-        .split(',')
-        .map(|t| match t.trim().parse::<f64>() {
-            Ok(v) if (0.0..1.0).contains(&v) => v,
-            _ => panic!("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT={raw:?}: expected fractions in [0, 1)"),
-        })
-        .collect();
-    assert!(
-        v.windows(2).all(|w| w[0] < w[1]),
-        "DISCOPT_MILP_LAZY_HIGHS_PRIMAL_AT={raw:?}: fractions must increase"
-    );
-    v
-}
-
-fn lazy_highs_primal_share() -> f64 {
-    match std::env::var("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE") {
-        Err(_) => LAZY_HIGHS_PRIMAL_SHARE,
-        Ok(raw) => match raw.trim().parse::<f64>() {
-            Ok(v) if v > 0.0 && v < 1.0 => v,
-            _ => {
-                panic!("DISCOPT_MILP_LAZY_HIGHS_PRIMAL_SHARE={raw:?}: expected a number in (0, 1)")
             }
         },
     }
@@ -2045,35 +1926,6 @@ fn cut_lp_lazy_enabled() -> bool {
     parse_cut_lp_lazy(&raw).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// `DISCOPT_MILP_LAZY_ROW_AGE` (#2494), read per solve; garbage is refused. ON manages
-/// the rows the lazy separator returned like the `DISCOPT_MILP_CUT_LP` pool rows: a row
-/// whose slack has been basic for more than `CUT_LP_AGE_LIMIT` node solves, and is
-/// basic in every stored frontier basis, leaves the LP for the lazy reserve, which
-/// moves it back the moment an integral point violates it (before the separator, which
-/// returns each row once, sees that point). Dropping a valid row only relaxes the
-/// master, so every node bound stays valid. Needs the cut-LP fold (`DISCOPT_MILP_CUT_LP`
-/// and `DISCOPT_MILP_CUT_LP_LAZY`). Default OFF until its section-5 panel.
-fn lazy_row_age_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(v) = FORCE_LAZY_ROW_AGE.with(|f| f.get()) {
-        return v;
-    }
-    let raw = std::env::var("DISCOPT_MILP_LAZY_ROW_AGE").unwrap_or_default();
-    parse_lazy_row_age(&raw).unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// The parse table behind [`lazy_row_age_enabled`]; garbage is refused, not defaulted.
-fn parse_lazy_row_age(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        "1" | "true" | "yes" | "on" => Ok(true),
-        other => Err(format!(
-            "DISCOPT_MILP_LAZY_ROW_AGE={other:?} is not recognized (expected 1/true/yes/on or \
-             0/false/no/off). Refusing rather than silently picking an arm."
-        )),
-    }
-}
-
 /// The parse table behind [`cut_lp_lazy_enabled`]; garbage is refused, not defaulted.
 fn parse_cut_lp_lazy(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2185,11 +2037,6 @@ struct CutLpRow {
     /// nonbasic, so the slack was freed (`(-inf, inf)`, the row no longer binds) and
     /// the row waits for physical deletion.
     relaxed: bool,
-    /// #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): a row the lazy separator returned. It is
-    /// never relaxed (a freed slack would leave it unenforced), only deleted, and a
-    /// deleted one goes to the lazy reserve, not the GMI pool: the separator returns
-    /// each row once, so the reserve's screen is what keeps it enforced.
-    lazy: bool,
 }
 
 /// What [`node_local_gmi_bound`] proved at one node.
@@ -8460,18 +8307,17 @@ fn solve_milp_node_search(
     // exempt from the pool's `node_cut_cap` budget.
     let mut lazy_pending: Vec<GomoryCut> = Vec::new();
     let mut lazy_sigs: HashSet<Vec<(u32, i64)>> = HashSet::new();
-    // #2494: rows the separator returned during the hooked primal phase (or in an
-    // earlier tree's phase), enforced lazily: outside the LP until an integral point
-    // violates one. Measured: folding the phase's rows into the LP left the tree on a
-    // lower bound plateau (`fo8` 16.1 against 16.8, the same incumbent; 16.84 with
-    // the rows held out).
-    let mut lazy_reserve: Vec<GomoryCut> = lazy.map(|h| h.reserve_rows()).unwrap_or_default();
-    // #2494: every lazy row folded into the working LP and still there. A point the
-    // tree's own LP produced satisfies them, but a heuristic's point need not (its
-    // base can lack rows folded before it was built): measured, a sub-MIP point that
-    // violated three folded pair rows reached the separator, which returns each row
-    // once, was accepted, and the tree certified -412 against a true optimum of -380.
-    // `separate_screened!` therefore screens against these too.
+    // #2494: every lazy row folded into the working LP and still there. A node LP's
+    // own point satisfies them, but the node rounding heuristic (`try_rounding_csc`)
+    // checks feasibility against the ORIGINAL rows only (`n_orig_rows`). That is
+    // right for valid cuts, which the original rows imply, and wrong for lazy rows,
+    // which are constraints of the true problem the original rows do not carry.
+    // Its point then reached the separator, which returns each row once, found
+    // nothing new and was accepted: measured on a 16-item two-knapsack with 0/1
+    // pair conflicts, the tree certified -412 against a true optimum of -380 (all
+    // 66 screened points in the regression test come from that call site).
+    // `separate_screened!` therefore screens against these too, which covers every
+    // source of a point, not only the one measured.
     let mut lazy_folded: Vec<GomoryCut> = Vec::new();
     // Per-node lazy re-solve counts, against `LAZY_REQUEUE_CAP`.
     let mut lazy_requeues: HashMap<NodeId, u32> = HashMap::new();
@@ -8537,27 +8383,8 @@ fn solve_milp_node_search(
                 crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
                 MilpLazyVerdict::Reject(Vec::new())
             } else {
-                // #2494: a reserve row this point violates enters the LP now, as the
-                // veto's own row; the separator would not return it again.
-                let mut hit = Vec::new();
-                let mut k = 0;
-                while k < lazy_reserve.len() {
-                    if violates_staged_rows(sx, std::slice::from_ref(&lazy_reserve[k])) {
-                        hit.push(lazy_reserve.swap_remove(k));
-                    } else {
-                        k += 1;
-                    }
-                }
-                if !hit.is_empty() {
-                    crate::profile::incr_by(
-                        crate::profile::Ctr::LazyReserveActivated,
-                        hit.len() as u64,
-                    );
-                    MilpLazyVerdict::Reject(hit)
-                } else {
-                    lazy_calls += 1;
-                    $h.separate(sx)
-                }
+                lazy_calls += 1;
+                $h.separate(sx)
             }
         }};
     }
@@ -8889,7 +8716,6 @@ fn solve_milp_node_search(
     // (`cut_lp_rows`), never a lazy row.
     let cut_lp_on = node_gmi_on && cut_lp_enabled() && (lazy.is_none() || cut_lp_lazy_enabled());
     let cut_lp_readmit_on = cut_lp_on && cut_lp_readmit_enabled();
-    let lazy_row_age_on = cut_lp_on && lazy.is_some() && lazy_row_age_enabled();
     let mut cut_lp_rows: Vec<CutLpRow> = Vec::new();
     let mut cut_lp_fold: Vec<GomoryCut> = Vec::new();
     let mut cut_lp_best_score: f64 = 0.0;
@@ -10515,18 +10341,6 @@ fn solve_milp_node_search(
         && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
         && opts.selection == SelectionStrategy::BestFirst;
     let mut highs_outcome: Option<highs_env::Outcome> = None;
-    // #2494 (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`): the hooked HiGHS-design primal phase,
-    // run once at the root batch of a lazy search; its outcome is folded in below.
-    // Once per solve: the top-level search only. A heuristic sub-MIP carries the lazy
-    // hook too (#2481), and a restarted search inherits the incumbent; a phase there
-    // would spend the sub-search's budget again (measured: 3 runs per `o7` solve).
-    let primal_sched = lazy_highs_primal_at();
-    let mut primal_next = 0usize;
-    let mut lazy_primal_due = lazy.is_some_and(|h| h.primal_phase_allowed())
-        && milp_depth == 0
-        && !in_restarted_search()
-        && lazy_highs_primal_enabled();
-    let mut lazy_primal: Option<highs_env::Outcome> = None;
     'search: loop {
         if fire_dbg!(MilpCheckpoint::IterStart) {
             // #2223: a hook stop is a limit, never an emptiness proof.
@@ -11014,78 +10828,6 @@ fn solve_milp_node_search(
             if highs_route && outs.iter().any(|o| o.unbounded) {
                 highs_route = false;
             }
-            let primal_now = primal_sched.get(primal_next).is_some_and(|&at| {
-                if at <= 0.0 {
-                    batch.node_ids.len() == 1
-                } else {
-                    eff_time_limit.is_some_and(|tl| t_start.elapsed().as_secs_f64() >= at * tl)
-                }
-            });
-            if lazy_primal_due && primal_now && !outs.iter().any(|o| o.unbounded) {
-                primal_next += 1;
-                lazy_primal_due = primal_next < primal_sched.len();
-                let now = std::time::Instant::now();
-                let lim = highs_env::Limits {
-                    max_nodes: if deadline.is_some() {
-                        usize::MAX
-                    } else {
-                        LAZY_HIGHS_PRIMAL_NODES
-                    },
-                    max_open_nodes: None,
-                    deadline: deadline.map(|d| {
-                        now + d
-                            .saturating_duration_since(now)
-                            .mul_f64(lazy_highs_primal_share())
-                    }),
-                    gap_tol: opts.gap_tol,
-                    rel_gap_max_abs: opts.rel_gap_max_abs,
-                    abs_gap_tol: opts.abs_gap_tol,
-                    heuristics: opts.heuristics && lazy_heur,
-                    strong_branch: opts.strong_branch,
-                    stall_at: None,
-                    stall_keeps_searching: true,
-                    heur_effort: highs_env::heur_effort_enabled(),
-                    max_stall_nodes: 0,
-                    max_leaves: 0,
-                    max_work: None,
-                    work_size: m + n,
-                    nodes_before: 0,
-                    submip: false,
-                    iters_before: 0,
-                    root_solves,
-                    node_iter_limit: highs_env::node_iter_limit_enabled(),
-                };
-                // The tree's incumbent has passed the separator already.
-                let initial = tm
-                    .incumbent()
-                    .filter(|(_, v)| *v < INFEAS_SENTINEL - 1.0)
-                    .map(|(x, v)| (x.to_vec(), v));
-                let mut seen_rows = lazy_pending.clone();
-                seen_rows.extend(lazy_reserve.iter().cloned());
-                if let Some(h) = lazy {
-                    h.primal_phase_mark(true);
-                }
-                lazy_primal = highs_env::run(
-                    &ctx,
-                    &lim,
-                    initial,
-                    f64::NEG_INFINITY,
-                    None,
-                    None,
-                    Vec::new(),
-                    false,
-                    None,
-                    None,
-                    lazy.map(|h| highs_env::LazyHooks {
-                        lazy: h,
-                        initial_verified: true,
-                    }),
-                    seen_rows,
-                );
-                if let Some(h) = lazy {
-                    h.primal_phase_mark(false);
-                }
-            }
             if highs_route && batch.node_ids.len() == 1 {
                 highs_route = false;
                 let lim = highs_env::Limits {
@@ -11095,9 +10837,7 @@ fn solve_milp_node_search(
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
                     abs_gap_tol: opts.abs_gap_tol,
-                    // As in the batched search: heuristics under a lazy separator only
-                    // with `DISCOPT_MILP_LAZY_HEUR`.
-                    heuristics: opts.heuristics && (lazy.is_none() || lazy_heur),
+                    heuristics: opts.heuristics,
                     strong_branch: opts.strong_branch,
                     stall_at: opts
                         .stall_time_s
@@ -11289,8 +11029,6 @@ fn solve_milp_node_search(
                     highs_sep
                         .as_mut()
                         .filter(|_| highs_env::search_sepa_enabled()),
-                    None,
-                    Vec::new(),
                 );
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
@@ -11340,33 +11078,6 @@ fn solve_milp_node_search(
                 root_cut_rows,
                 milp_depth == 0,
             );
-        }
-        // #2494: the root primal phase's results. Its point passed the separator and
-        // the safety layer's row check on the working LP plus the separator's rows; its
-        // rows are globally valid and fold in at this batch's boundary; its bound is
-        // discarded (the batched tree is the bound engine).
-        if let Some(o) = lazy_primal.take() {
-            crate::profile::incr(crate::profile::Ctr::LazyHighsPrimalRuns);
-            lazy_calls += o.lazy_calls;
-            lazy_requeue_events += o.lazy_requeues;
-            if o.stop == Some(highs_env::Stop::HookFailed) {
-                lazy_failed = true;
-            }
-            // Into the reserve, not the LP. Not into `lazy_sigs`: an activated row is
-            // staged through `stage_lazy_cuts!`, which skips a signature it has seen.
-            let mut reserve_sigs: HashSet<Vec<(u32, i64)>> =
-                lazy_reserve.iter().map(cut_signature).collect();
-            for cut in o.hook_rows {
-                let sig = cut_signature(&cut);
-                if !lazy_sigs.contains(&sig) && reserve_sigs.insert(sig) {
-                    lazy_reserve.push(cut);
-                }
-            }
-            if let Some((x, v)) = o.best {
-                if tm.incumbent().is_none_or(|(_, w)| v < w) && tm.inject_incumbent(x, v) {
-                    crate::profile::incr(crate::profile::Ctr::LazyHighsPrimalHits);
-                }
-            }
         }
         // --- sequential reduce: apply tree mutations in batch order ---
         let mut hit_unbounded = false;
@@ -12158,24 +11869,7 @@ fn solve_milp_node_search(
                     rr_locks = sub_mip_base.as_ref().map(|b| rounding_locks(b, ns));
                 }
             }
-            crate::profile::incr_by(
-                crate::profile::Ctr::LazyRowsFolded,
-                lazy_pending.len() as u64,
-            );
             lazy_folded.extend(lazy_pending.iter().cloned());
-            if lazy_row_age_on {
-                let base = pending_cuts.len();
-                for (i, cut) in lazy_pending.iter().enumerate() {
-                    cut_lp_rows.push(CutLpRow {
-                        row: m_w + base + i,
-                        col: n_w + base + i,
-                        age: 0,
-                        cut: cut.clone(),
-                        relaxed: false,
-                        lazy: true,
-                    });
-                }
-            }
             pending_cuts.append(&mut lazy_pending);
         }
         // Fractional-separator rows join the same fold. They are already capped
@@ -12195,7 +11889,6 @@ fn solve_milp_node_search(
                     age: 0,
                     cut: cut.clone(),
                     relaxed: false,
-                    lazy: false,
                 });
             }
             crate::profile::incr_by(crate::profile::Ctr::CutLpFolded, cut_lp_fold.len() as u64);
@@ -12254,10 +11947,6 @@ fn solve_milp_node_search(
                     .all(|b| b.col_status.get(r.col).is_none_or(|&st| st == BASIC));
                 if basic_everywhere {
                     del.push(i);
-                } else if r.lazy {
-                    // Never relaxed: a freed slack would stop enforcing a row the
-                    // separator will not return again.
-                    crate::profile::incr(crate::profile::Ctr::LazyRowDeleteBlocked);
                 } else if !r.relaxed {
                     // Lazy deletion: free the slack so the row stops binding; every
                     // stored basis stays a basis of the LP (a free nonbasic column is
@@ -12329,19 +12018,9 @@ fn solve_milp_node_search(
                 }
                 cut_lp_rows = kept;
                 // Deleted rows return to the pool at age 1 (`HighsCutPool.cpp:150-160`).
-                // #2494: a lazy row goes to the reserve instead, and its signature
-                // leaves `lazy_sigs` so that its activation stages it again.
                 for r in gone {
-                    if r.lazy {
-                        crate::profile::incr(crate::profile::Ctr::LazyRowAgedOut);
-                        let sig = cut_signature(&r.cut);
-                        lazy_folded.retain(|c| cut_signature(c) != sig);
-                        lazy_sigs.remove(&sig);
-                        lazy_reserve.push(r.cut);
-                    } else {
-                        gmi_pool.push(r.cut);
-                        gmi_pool_age.push(1);
-                    }
+                    gmi_pool.push(r.cut);
+                    gmi_pool_age.push(1);
                 }
                 gmi_pool_sigs = gmi_pool
                     .iter()
@@ -12534,7 +12213,6 @@ fn highs_search_result(
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
-            Some(highs_env::Stop::HookFailed) => MilpStop::HookFailed,
             Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
                 MilpStop::Work
             }
@@ -18016,7 +17694,6 @@ mod tests {
             age: 99,
             cut: k.clone(),
             relaxed: false,
-            lazy: false,
         };
         // Delete cut rows 1 and 2 (slacks 3, 4); keep 3 and 4, both of which use them.
         let mut gone = vec![row(1, &c2), row(0, &c1)];
@@ -26068,7 +25745,7 @@ mod relaxable_rows_2223 {
     use super::*;
     use crate::lp::simplex::sparse::SparseCols;
 
-    fn opts(ns: usize, int_cols: Vec<usize>) -> MilpOptions {
+    pub(super) fn opts(ns: usize, int_cols: Vec<usize>) -> MilpOptions {
         MilpOptions {
             n_struct: ns,
             integer_cols: int_cols,
@@ -26626,34 +26303,13 @@ mod lazy_heur_2481 {
     }
 }
 
-/// #2494 (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`): the hooked HiGHS-design primal phase at
-/// the batched search's root. Every test pins the phase with the thread-local override
-/// and asserts that the phase ran and the hook fired (CLAUDE.md §6) before it asserts a
-/// verdict; correctness is checked against brute force over the hidden constraints.
+/// #2494: a lazy row folded into the working LP stays enforced on points the LP did
+/// not produce. Correctness is checked against brute force over the hidden constraints.
 #[cfg(test)]
-mod lazy_highs_search_2494 {
+mod lazy_folded_rows_2494 {
     use super::*;
     use crate::lp::simplex::sparse::SparseCols;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Pins `DISCOPT_MILP_LAZY_HIGHS_PRIMAL` to `on` for this thread; restored on drop.
-    struct Route;
-    impl Route {
-        fn pin(on: bool) -> Route {
-            FORCE_LAZY_HIGHS_PRIMAL.with(|f| f.set(Some(on)));
-            Route
-        }
-    }
-    impl Drop for Route {
-        fn drop(&mut self) {
-            FORCE_LAZY_HIGHS_PRIMAL.with(|f| f.set(None));
-        }
-    }
-
-    /// Phase runs under a hook (sub-MIP searches, which carry none, do not count).
-    fn runs() -> usize {
-        highs_env::HOOKED_RUNS.with(|r| r.get())
-    }
 
     /// `min -w.x` over `n` binaries subject to two knapsack rows `A x + s = cap`
     /// (`s >= 0`), in the driver's equality form with explicit slacks.
@@ -26828,8 +26484,6 @@ mod lazy_highs_search_2494 {
         }
     }
 
-    const PAIRS: [(usize, usize); 7] = [(0, 1), (2, 3), (4, 5), (1, 6), (7, 8), (9, 10), (3, 11)];
-
     fn check(r: &MilpResult, want: f64, pairs: &[(usize, usize)], tag: &str) {
         assert_eq!(r.status, MilpStatus::Optimal, "{tag}");
         assert!((r.obj - want).abs() < 1e-6, "{tag}: {} vs {want}", r.obj);
@@ -26843,274 +26497,6 @@ mod lazy_highs_search_2494 {
         }
     }
 
-    /// Soundness under the lazy separator: on and off the phase, with and without root
-    /// cuts and heuristics, every certified optimum equals the brute-force optimum
-    /// under the hidden pairs, the returned point satisfies them, and the bound never
-    /// crosses the optimum. The route must have run, with separator calls.
-    #[test]
-    fn lazy_phase_certifies_the_true_optimum() {
-        let n = 12;
-        let mut phase_runs = 0usize;
-        let mut phase_calls = 0usize;
-        let mut phase_requeues = 0usize;
-        for seed in 0..16u64 {
-            let k = Knap2::random(seed, n);
-            let want = k.brute(&PAIRS);
-            for on in [false, true] {
-                for root_cuts in [false, true] {
-                    for heur in [false, true] {
-                        let _h = super::lazy_heur_override_guard(heur);
-                        let _r = Route::pin(on);
-                        let h = Pairs::new(n, PAIRS.to_vec(), true);
-                        let r0 = runs();
-                        let r = k.solve(Some(&h), None, root_cuts);
-                        let tag = format!("seed {seed} on={on} cuts={root_cuts} heur={heur}");
-                        check(&r, want, &PAIRS, &tag);
-                        let fired = runs() > r0;
-                        if !on {
-                            assert!(!fired, "{tag}: the phase ran with the flag off");
-                        } else if fired {
-                            phase_runs += 1;
-                            phase_calls += r.lazy_calls;
-                            phase_requeues += r.lazy_requeues;
-                            assert!(r.lazy_calls > 0, "{tag}: phase ran, no separator call");
-                        }
-                    }
-                }
-            }
-        }
-        assert!(phase_runs > 0, "the primal phase never ran under the hook");
-        assert!(phase_calls > 0, "the separator never fired in the phase");
-        // A node whose own integral point was vetoed was re-evaluated against the rows.
-        assert!(phase_requeues > 0, "no node was re-evaluated after a veto");
-    }
-
-    /// The phase next to a node hook: the hook stays on the batched tree (the phase
-    /// carries the lazy separator only), and the certified answer is still the true
-    /// optimum, with the node hook having fired.
-    #[test]
-    fn phase_with_a_node_hook_keeps_the_true_optimum() {
-        let n = 12;
-        let mut phase_runs = 0usize;
-        let mut node_calls = 0usize;
-        for seed in 0..16u64 {
-            let k = Knap2::random(seed, n);
-            let want = k.brute(&PAIRS);
-            let _r = Route::pin(true);
-            let h = Pairs::new(n, PAIRS.to_vec(), false);
-            let r0 = runs();
-            let r = k.solve(Some(&h), Some(&h), false);
-            check(&r, want, &PAIRS, &format!("seed {seed}"));
-            if runs() > r0 {
-                phase_runs += 1;
-            }
-            node_calls += h.node_calls.load(Ordering::SeqCst);
-        }
-        assert!(phase_runs > 0, "the phase never ran");
-        assert!(node_calls > 0, "the node hook never fired");
-    }
-
-    /// No lazy separator, no phase: a node hook alone leaves the solve on its old path.
-    #[test]
-    fn node_hook_alone_runs_no_phase() {
-        let n = 12;
-        for seed in 0..4u64 {
-            let k = Knap2::random(seed, n);
-            let want = k.brute(&[]);
-            let _r = Route::pin(true);
-            let h = Pairs::new(n, Vec::new(), false);
-            let r0 = runs();
-            let r = k.solve(None, Some(&h), false);
-            check(&r, want, &[], &format!("seed {seed}"));
-            assert_eq!(runs(), r0, "seed {seed}: a phase ran without a lazy hook");
-        }
-    }
-
-    /// A separator that already returned every pair row in an earlier tree (so it
-    /// never returns one again) and hands the driver those rows as its reserve. It
-    /// records any point it is asked about that violates a pair: such a point
-    /// reaching it means the reserve was not screened.
-    struct Reserved {
-        inner: Pairs,
-        leaked: AtomicUsize,
-        marks: std::sync::Mutex<Vec<bool>>,
-    }
-
-    impl Reserved {
-        fn new(n: usize) -> Reserved {
-            let inner = Pairs::new(n, PAIRS.to_vec(), true);
-            inner.returned.lock().unwrap().extend(PAIRS.iter().copied());
-            Reserved {
-                inner,
-                leaked: AtomicUsize::new(0),
-                marks: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl MilpLazyHook for Reserved {
-        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
-            if PAIRS.iter().any(|&(i, k)| x[i] + x[k] > 1.5) {
-                self.leaked.fetch_add(1, Ordering::SeqCst);
-            }
-            self.inner.separate(x)
-        }
-
-        fn reserve_rows(&self) -> Vec<GomoryCut> {
-            PAIRS.iter().map(|&(i, k)| self.inner.row(i, k)).collect()
-        }
-
-        fn primal_phase_mark(&self, on: bool) {
-            self.marks.lock().unwrap().push(on);
-        }
-    }
-
-    /// #2494: rows held in the reserve are enforced although they are never in the
-    /// LP and the separator never returns them: with the phase on and off, every
-    /// certified optimum equals the brute-force optimum under the pairs, no
-    /// pair-violating point reaches the separator, and the pairs bind on some seeds
-    /// (so the plain optimum would have been wrong there) and were activated.
-    #[test]
-    fn reserve_rows_are_enforced_without_the_separator() {
-        let _g = crate::profile::test_guard();
-        let n = 12;
-        let (mut binding, mut activated) = (0usize, 0u64);
-        for seed in 0..12u64 {
-            let k = Knap2::random(seed, n);
-            let want = k.brute(&PAIRS);
-            if (want - k.brute(&[])).abs() > 1e-9 {
-                binding += 1;
-            }
-            for on in [false, true] {
-                let _r = Route::pin(on);
-                let h = Reserved::new(n);
-                crate::profile::set_enabled(true);
-                crate::profile::reset_totals();
-                let r = k.solve(Some(&h), None, true);
-                activated += crate::profile::counter(crate::profile::Ctr::LazyReserveActivated);
-                crate::profile::set_enabled(false);
-                let tag = format!("seed {seed} phase={on}");
-                check(&r, want, &PAIRS, &tag);
-                assert_eq!(
-                    h.leaked.load(Ordering::SeqCst),
-                    0,
-                    "{tag}: a pair-violating point reached the separator"
-                );
-            }
-        }
-        assert!(binding > 0, "the pairs never bind: the test proves nothing");
-        assert!(activated > 0, "no reserve row was ever activated");
-    }
-
-    /// #2494: the phase is bracketed by `primal_phase_mark(true)` / `(false)`, exactly
-    /// once per solve, and only when it runs.
-    #[test]
-    fn phase_marks_bracket_the_phase() {
-        let n = 12;
-        let mut ran = 0usize;
-        for seed in 0..6u64 {
-            let k = Knap2::random(seed, n);
-            for on in [false, true] {
-                let _r = Route::pin(on);
-                let h = Reserved::new(n);
-                let r0 = runs();
-                let _ = k.solve(Some(&h), None, false);
-                let marks = h.marks.lock().unwrap().clone();
-                if runs() > r0 {
-                    ran += 1;
-                    assert_eq!(marks, vec![true, false], "seed {seed}");
-                } else {
-                    assert!(marks.is_empty(), "seed {seed} phase={on}: marks {marks:?}");
-                }
-                if !on {
-                    assert_eq!(runs(), r0, "seed {seed}: the phase ran with the flag off");
-                }
-            }
-        }
-        assert!(ran > 0, "the phase never ran");
-    }
-
-    /// #2494: a caller that answers `primal_phase_allowed() == false` (a restarted
-    /// tree) gets no phase.
-    #[test]
-    fn a_disallowed_phase_does_not_run() {
-        struct NoPhase(Pairs);
-        impl MilpLazyHook for NoPhase {
-            fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
-                self.0.separate(x)
-            }
-            fn primal_phase_allowed(&self) -> bool {
-                false
-            }
-        }
-        let n = 12;
-        for seed in 0..4u64 {
-            let k = Knap2::random(seed, n);
-            let _r = Route::pin(true);
-            let h = NoPhase(Pairs::new(n, PAIRS.to_vec(), true));
-            let r0 = runs();
-            let r = k.solve(Some(&h), None, false);
-            check(&r, k.brute(&PAIRS), &PAIRS, &format!("seed {seed}"));
-            assert_eq!(runs(), r0, "seed {seed}: a disallowed phase ran");
-        }
-    }
-
-    /// #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): lazy rows aged out of the LP stay
-    /// enforced through the reserve. The separator returns each pair row once, so a
-    /// row that left the LP is enforced only by the reserve's screen: every certified
-    /// optimum must equal the brute-force optimum under the pairs, on and off. The
-    /// ageing must actually have moved rows (CLAUDE.md section 6).
-    #[test]
-    fn aged_lazy_rows_stay_enforced() {
-        let _g = crate::profile::test_guard();
-        let _r = Route::pin(false);
-        let n = 16;
-        let pairs: Vec<(usize, usize)> = (0..n)
-            .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
-            .filter(|&(i, k)| (i * 7 + k * 3) % 5 == 0)
-            .collect();
-        let (mut aged, mut binding) = (0u64, 0usize);
-        for seed in 0..10u64 {
-            let k = Knap2::random(seed, n);
-            let want = k.brute(&pairs);
-            if (want - k.brute(&[])).abs() > 1e-9 {
-                binding += 1;
-            }
-            for on in [false, true] {
-                let _a = Age::pin(on);
-                let h = Pairs::new(n, pairs.clone(), true);
-                crate::profile::set_enabled(true);
-                crate::profile::reset_totals();
-                let r = k.solve(Some(&h), None, true);
-                let a = crate::profile::counter(crate::profile::Ctr::LazyRowAgedOut);
-                crate::profile::set_enabled(false);
-                if !on {
-                    assert_eq!(a, 0, "seed {seed}: rows aged out with the flag off");
-                }
-                aged += a;
-                check(&r, want, &pairs, &format!("seed {seed} age={on}"));
-            }
-        }
-        assert!(binding > 0, "the pairs never bind: the test proves nothing");
-        assert!(
-            aged > 0,
-            "no lazy row ever aged out: the test proves nothing"
-        );
-    }
-
-    /// Pins `DISCOPT_MILP_LAZY_ROW_AGE` for one test thread.
-    struct Age(Option<bool>);
-    impl Age {
-        fn pin(on: bool) -> Age {
-            Age(FORCE_LAZY_ROW_AGE.with(|f| f.replace(Some(on))))
-        }
-    }
-    impl Drop for Age {
-        fn drop(&mut self) {
-            FORCE_LAZY_ROW_AGE.with(|f| f.set(self.0));
-        }
-    }
-
     /// #2494 found a false certificate in the default batched lazy master: a once-only
     /// separator returns each row once, the driver folds it into the LP, and a later
     /// heuristic point that violated an already-folded row reached the separator,
@@ -27119,8 +26505,6 @@ mod lazy_highs_search_2494 {
     #[test]
     fn folded_lazy_rows_screen_heuristic_points() {
         let _g = crate::profile::test_guard();
-        let _r = Route::pin(false);
-        let _a = Age::pin(false);
         let n = 16;
         let pairs: Vec<(usize, usize)> = (0..n)
             .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
@@ -27145,101 +26529,5 @@ mod lazy_highs_search_2494 {
             screened > 0,
             "no point was screened by a folded row: the test proves nothing"
         );
-    }
-
-    #[test]
-    fn lazy_row_age_parse_table() {
-        for off in ["", "0", "false", "no", "off", " OFF "] {
-            assert!(!parse_lazy_row_age(off).unwrap(), "{off:?}");
-        }
-        for on in ["1", "true", "yes", "on"] {
-            assert!(parse_lazy_row_age(on).unwrap(), "{on:?}");
-        }
-        for bad in ["2", "maybe"] {
-            assert!(parse_lazy_row_age(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    struct Fails(AtomicUsize);
-
-    impl MilpLazyHook for Fails {
-        fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            MilpLazyVerdict::Failed
-        }
-    }
-
-    /// A failed separator stops the phase uncertified (never `Optimal`, never a point
-    /// the separator did not accept).
-    #[test]
-    fn failed_separator_stops_the_phase_uncertified() {
-        let mut fired = 0usize;
-        for seed in 0..8u64 {
-            let k = Knap2::random(seed, 12);
-            let _h = super::lazy_heur_override_guard(false);
-            let _r = Route::pin(true);
-            let h = Fails(AtomicUsize::new(0));
-            let r0 = runs();
-            let r = k.solve(Some(&h), None, false);
-            if runs() == r0 {
-                continue;
-            }
-            fired += h.0.load(Ordering::SeqCst);
-            assert_ne!(r.status, MilpStatus::Optimal, "seed {seed}");
-            assert_ne!(
-                r.status,
-                MilpStatus::Feasible,
-                "seed {seed}: no point was accepted"
-            );
-            assert_eq!(r.stop, MilpStop::HookFailed, "seed {seed}");
-        }
-        assert!(fired > 0, "the failing separator was never called");
-    }
-
-    struct VetoesWithoutRows(AtomicUsize);
-
-    impl MilpLazyHook for VetoesWithoutRows {
-        fn separate(&self, _x: &[f64]) -> MilpLazyVerdict {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            MilpLazyVerdict::Reject(Vec::new())
-        }
-    }
-
-    /// A separator that vetoes every point without a row cannot make the LP move: the
-    /// route must still terminate (the vetoed node is branched), accept nothing and
-    /// claim nothing.
-    #[test]
-    fn rowless_vetoes_terminate_without_a_claim() {
-        let k = Knap2::random(3, 12);
-        let _h = super::lazy_heur_override_guard(false);
-        let _r = Route::pin(true);
-        let h = VetoesWithoutRows(AtomicUsize::new(0));
-        let r0 = runs();
-        let r = k.solve(Some(&h), None, false);
-        assert!(runs() > r0, "the phase did not run");
-        assert!(
-            h.0.load(Ordering::SeqCst) > 0,
-            "the separator was never called"
-        );
-        assert_ne!(r.status, MilpStatus::Optimal);
-        assert_ne!(r.status, MilpStatus::Feasible);
-        assert_ne!(
-            r.status,
-            MilpStatus::Infeasible,
-            "a veto without rows proves nothing"
-        );
-    }
-
-    #[test]
-    fn flag_parse_table() {
-        for off in ["", "0", "false", "no", "off", " OFF "] {
-            assert!(!parse_lazy_highs_primal(off).unwrap(), "{off:?}");
-        }
-        for on in ["1", "true", "yes", "on", "TRUE"] {
-            assert!(parse_lazy_highs_primal(on).unwrap(), "{on:?}");
-        }
-        for bad in ["2", "maybe"] {
-            assert!(parse_lazy_highs_primal(bad).is_err(), "{bad:?}");
-        }
     }
 }

@@ -28,10 +28,9 @@
 //!
 //! So does the external node bound (`MilpBoundHook`, [`HighsEnv::apply_bound_hook`]).
 //!
-//! Lazy constraints and node hooks: the driver keeps the batched search for them; this
-//! search runs under the lazy separator only as the batched search's root primal phase
-//! (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`, #2494; [`LazyHooks`]). Not re-hosted: an unbounded LP
-//! relaxation. Also routed there, as
+//! Not yet re-hosted (the driver keeps the batched search for these): lazy
+//! constraints, node hooks, node cuts (the working LP is fixed during this
+//! search), and an unbounded LP relaxation. Also routed there, as
 //! options this search does not implement: a branching rule other than reliability,
 //! a selection other than best-first, `node_propagation = false`, and the off-root
 //! repair dive (`DISCOPT_MILP_DIVE_STRIDE`).
@@ -64,8 +63,6 @@ mod refcheck;
 thread_local! {
     /// Searches run on this thread (tests prove the route fired).
     pub(super) static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Of those, searches that ran under a lazy separator or node hook (#2494).
-    pub(super) static HOOKED_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The simplex `max_iter` each node evaluation of the search solved under
     /// ([`node_iter_limit_enabled`]'s regression test).
     pub(super) static NODE_MAX_ITER: std::cell::RefCell<Vec<usize>> =
@@ -169,9 +166,6 @@ pub(super) enum Stop {
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
-    /// #2494: the lazy separator or the node hook failed; the search stops
-    /// uncertified (CLAUDE.md §7: a failed separator is never "no cut").
-    HookFailed,
 }
 
 /// `DISCOPT_HIGHS_RESTART`: HiGHS's restarts (`HighsMipSolverData::performRestart`).
@@ -556,41 +550,7 @@ pub(super) struct Outcome {
     /// `DISCOPT_MILP_CONFLICT`: (conflict cuts `generateConflict` added to the cut
     /// pool, pool cuts the search's domains propagate).
     pub conflict_cuts: (u64, u64),
-    /// #2494 ([`LazyHooks`]): lazy separator calls, and node re-evaluations after a
-    /// veto.
-    pub lazy_calls: usize,
-    pub lazy_requeues: usize,
-    /// #2494: every row the hooks returned (structural coefficients, globally valid).
-    pub hook_rows: Vec<GomoryCut>,
 }
-
-/// #2494: the caller's lazy separator and node hook, run by this search in the batched
-/// lazy search's root primal phase (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`). See [`HighsEnv::lazy_adopt`] and the
-/// re-evaluation loop in `SearchEnv::evaluate`.
-#[derive(Clone, Copy)]
-pub(super) struct LazyHooks<'h> {
-    pub lazy: &'h dyn MilpLazyHook,
-    /// The driver's initial point has passed the separator already (it is the tree's
-    /// incumbent): adopted without a second separation.
-    pub initial_verified: bool,
-}
-
-/// The separator's verdict on the integral point a node's own LP ended on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NodeVerdict {
-    /// Accepted, or not better than the incumbent (the node's LP bound then already
-    /// reaches the incumbent, so the node is done either way).
-    Done,
-    /// Vetoed (its rows, if new, are staged for the LP).
-    Rejected,
-    Failed,
-}
-
-/// How many times one node is re-evaluated after its integral point is vetoed with
-/// fresh rows (the batched search's `LAZY_REQUEUE_CAP`). Past it, and on a veto that
-/// adds no row, the node stays open and is branched (the fallback rule partitions an
-/// unfixed integer column), which never loses a point.
-const LAZY_REEVAL_CAP: u32 = 1000;
 
 /// The relative and absolute gap test the driver uses (`gap_closed`).
 fn gap_closed(lim: &Limits, inc: f64, lb: f64) -> bool {
@@ -1818,21 +1778,6 @@ pub(super) struct HighsEnv<'a, 'b> {
     /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL` (top-level search
     /// only).
     shadow: Option<SymShadow>,
-    /// #2494: the caller's hooks (`None`: no lazy separator and no node hook).
-    hooks: Option<LazyHooks<'a>>,
-    /// Every row the hooks returned (structural coefficients), to screen points that
-    /// were not produced by the search LP; and those not yet in the LP.
-    hook_rows: Vec<GomoryCut>,
-    hook_staged: Vec<GomoryCut>,
-    hook_sigs: std::collections::HashSet<Vec<(u32, i64)>>,
-    /// Signatures (base form) of the hook rows in the LP: never aged out.
-    pinned: std::collections::HashSet<Vec<(u32, i64)>>,
-    /// The index in `eval.found` of the node's own integral point being decided, and
-    /// the verdict [`Self::sync`] reached on it.
-    node_point: Option<usize>,
-    node_verdict: Option<NodeVerdict>,
-    pub lazy_calls: usize,
-    pub lazy_requeues: usize,
 }
 
 /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL`: the model's verified
@@ -2071,8 +2016,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let base = self.ctx;
         let n0 = base.n_w;
         let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let room = search_cut_cap(base.m_w)
-            .saturating_sub(lp.rows.len().saturating_sub(self.pinned.len()));
+        let room = search_cut_cap(base.m_w).saturating_sub(lp.rows.len());
         let mut add: Vec<GomoryCut> = Vec::new();
         let mut released: Vec<i32> = Vec::new();
         let mut refused: Vec<i32> = Vec::new();
@@ -2111,16 +2055,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 hs.lp_cut_removed(id);
             }
         }
-        self.push_lp_rows(add);
-    }
-
-    /// Append `add` (over the base columns, not yet in the LP) to the search's LP.
-    fn push_lp_rows(&mut self, add: Vec<GomoryCut>) {
         if add.is_empty() {
             return;
         }
-        let base = self.ctx;
-        let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
         let (m0, n0w) = (lp.m, lp.n);
         let (csc, m, n) = augment_csc_with_cuts(
             &lp.csc,
@@ -2143,7 +2080,6 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 age: 0,
                 cut,
                 relaxed: false,
-                lazy: false,
             });
         }
         lp.rebuild(base.ns);
@@ -2388,9 +2324,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         };
         let (mut gone, mut kept): (Vec<CutLpRow>, Vec<CutLpRow>) =
             lp.rows.drain(..).partition(|r| {
-                r.age > limit
-                    && basis.col_status.get(r.col).is_some_and(|&s| s == BASIC)
-                    && (self.pinned.is_empty() || !self.pinned.contains(&cut_signature(&r.cut)))
+                r.age > limit && basis.col_status.get(r.col).is_some_and(|&s| s == BASIC)
             });
         if gone.is_empty() {
             lp.rows = kept;
@@ -2545,162 +2479,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     fn sync(&mut self) {
         while self.nseen < self.eval.found.len() {
             let (x, v) = self.eval.found[self.nseen].clone();
-            let idx = self.nseen;
             self.nseen += 1;
-            if self.hooks.is_some() {
-                // Every point in `found` comes from the search's LP (a node, a
-                // strong-branching probe, the safety layer's realisation on its rows).
-                let verdict = self.lazy_adopt(x, v, true);
-                if self.node_point == Some(idx) {
-                    self.node_verdict = Some(verdict);
-                }
-            } else {
-                self.accept(x, v);
-            }
-        }
-        self.flush_hook_rows();
-    }
-
-    /// A point from outside `found` (the driver's initial incumbent, a heuristic):
-    /// through the lazy separator when there is one.
-    fn adopt(&mut self, x: Vec<f64>, v: f64) {
-        if self.hooks.is_some() {
-            let _ = self.lazy_adopt(x, v, false);
-        } else {
             self.accept(x, v);
         }
-    }
-
-    /// #2494: the lazy separator's gate in front of [`Self::accept`], on the batched
-    /// search's terms (`separate_screened!`, `offer_lazy_candidate!`). A point not
-    /// better than the incumbent is not separated (a separation can cost an NLP); a
-    /// point that violates a row the hooks already returned is vetoed without a call
-    /// (the separator may re-derive that row, find nothing new and accept, #2481).
-    /// `from_lp`: the point satisfies the rows already in the search LP, so only the
-    /// staged ones are screened. A veto stages its rows (globally valid) and asks the
-    /// separator for its own verified point (#2302).
-    fn lazy_adopt(&mut self, x: Vec<f64>, v: f64, from_lp: bool) -> NodeVerdict {
-        let Some(h) = self.hooks.map(|h| h.lazy) else {
-            self.accept(x, v);
-            return NodeVerdict::Done;
-        };
-        if self.stop == Some(Stop::HookFailed) {
-            return NodeVerdict::Failed;
-        }
-        if self.best.as_ref().is_some_and(|b| v >= b.1) || x.len() != self.ctx.ns {
-            if x.len() != self.ctx.ns {
-                crate::profile::incr(crate::profile::Ctr::LazyHeurWrongLength);
-            }
-            return NodeVerdict::Done;
-        }
-        let screen: &[GomoryCut] = if from_lp {
-            &self.hook_staged
-        } else {
-            &self.hook_rows
-        };
-        if violates_staged_rows(&x, screen) {
-            crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
-            return NodeVerdict::Rejected;
-        }
-        self.lazy_calls += 1;
-        match h.separate(&x) {
-            MilpLazyVerdict::Accept => {
-                self.accept(x, v);
-                NodeVerdict::Done
-            }
-            MilpLazyVerdict::Reject(cuts) => {
-                let _ = self.stage_hook_rows(cuts, usize::MAX);
-                self.offer_lazy_candidate(h);
-                NodeVerdict::Rejected
-            }
-            MilpLazyVerdict::Failed => {
-                self.stop = Some(Stop::HookFailed);
-                NodeVerdict::Failed
-            }
-        }
-    }
-
-    /// #2302 after a veto, and #2470 at a node when the separator asks for it: the
-    /// separator's own verified point, held to the seed's terms (integral, in the box,
-    /// every row of the driver's working LP) and then to the separator itself.
-    fn offer_lazy_candidate(&mut self, h: &dyn MilpLazyHook) {
-        if self.stop == Some(Stop::HookFailed) {
-            return;
-        }
-        let Some(cand) = h.incumbent_candidate() else {
-            return;
-        };
-        let c = self.ctx;
-        let Some((sx, sobj)) = validate_seed_incumbent(
-            &cand,
-            c.ns,
-            c.heur_is_int,
-            c.csc_rc,
-            c.b_w,
-            c.c_w,
-            c.l_w,
-            c.u_w,
-            c.m_w,
-            c.n_w,
-        ) else {
-            return;
-        };
-        let v = sobj + c.obj_const;
-        if self.best.as_ref().is_some_and(|b| v >= b.1) {
-            return;
-        }
-        if violates_staged_rows(&sx, &self.hook_rows) {
-            crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
-            return;
-        }
-        self.lazy_calls += 1;
-        match h.separate(&sx) {
-            MilpLazyVerdict::Accept => self.accept(sx, v),
-            MilpLazyVerdict::Reject(cuts) => {
-                let _ = self.stage_hook_rows(cuts, usize::MAX);
-            }
-            MilpLazyVerdict::Failed => self.stop = Some(Stop::HookFailed),
-        }
-    }
-
-    /// Dedup `cuts` against every hook row so far and stage at most `cap` of them for
-    /// the LP; how many were new.
-    fn stage_hook_rows(&mut self, cuts: Vec<GomoryCut>, cap: usize) -> usize {
-        let mut fresh = 0;
-        for cut in cuts {
-            if fresh >= cap {
-                break;
-            }
-            if self.hook_sigs.insert(cut_signature(&cut)) {
-                self.hook_rows.push(cut.clone());
-                self.hook_staged.push(cut);
-                fresh += 1;
-            }
-        }
-        fresh
-    }
-
-    /// Put the staged hook rows into the search's LP, pinned (never aged out: a lazy
-    /// row dropped from the LP would let the vetoed point back in). A row whose base
-    /// form is already in the LP as a cut is pinned where it is.
-    fn flush_hook_rows(&mut self) {
-        if self.hook_staged.is_empty() {
-            return;
-        }
-        let staged = std::mem::take(&mut self.hook_staged);
-        let base = self.ctx;
-        let n0 = base.n_w;
-        let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let mut add = Vec::new();
-        for cut in &staged {
-            let c = lp.to_base(cut, n0);
-            let sig = cut_signature(&c);
-            self.pinned.insert(sig.clone());
-            if self.in_lp.insert(sig) {
-                add.push(c);
-            }
-        }
-        self.push_lp_rows(add);
     }
 
     fn accept(&mut self, x: Vec<f64>, v: f64) {
@@ -3143,54 +2924,216 @@ impl SearchEnv for HighsEnv<'_, '_> {
         &mut self,
         node: &mut NodeData,
         parent: Option<&NodeData>,
-        depth: i32,
+        _depth: i32,
     ) -> SearchResult {
-        let Some(hooks) = self.hooks else {
-            return self.evaluate_once(node, parent, depth);
+        self.nodes += 1;
+        let limit = self.optlim();
+        let found0 = self.eval.found.len();
+        // Only this evaluation's own LP point describes this node (none when it is
+        // infeasible).
+        if let Some(d) = self.dbg.as_mut() {
+            d.best = None;
+        }
+        // Before the reference-point check: a symmetric copy of the point may be
+        // what this node keeps.
+        self.sym_dynamic(node);
+        #[cfg(test)]
+        let stalled = NODE_LP_STOPS.with(|f| f.get()).then(|| {
+            let mut o = self.ctx.simplex.clone();
+            o.max_iter = 0;
+            o
+        });
+        #[cfg(test)]
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(
+                    self.ctx,
+                    &self.lp,
+                    if stalled.is_some() {
+                        &stalled
+                    } else {
+                        &self.node_simplex
+                    },
+                )
+            };
+        }
+        #[cfg(not(test))]
+        macro_rules! node_ctx {
+            () => {
+                make_ctx(self.ctx, &self.lp, &self.node_simplex)
+            };
+        }
+        let ns = self.ctx.ns;
+        let ref_in = self.refp.as_ref().map(|rc| {
+            rc.contains(
+                &self.eval.dom.col_lower[..ns],
+                &self.eval.dom.col_upper[..ns],
+            )
+        });
+        let lb_in = node.lower_bound;
+        let dual_epoch0 = self.eval.dual_epoch;
+        let iters0 = self.eval.lp_iters;
+        // HiGHS installs a node reached by a backtrack or from the queue with its
+        // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
+        // instead of the basis the LP last ended on, which belongs to another subtree.
+        if node_basis_enabled() && node.ident.parent != self.last_eval {
+            let n_w = node_ctx!().n_w;
+            let deleted = self.cut_rows_deleted;
+            if let Some((b, d, _)) = node
+                .ident
+                .parent
+                .and_then(|p| self.node_bases.get(&p))
+                .filter(|e| e.2 == deleted)
+            {
+                if b.col_status.len() <= n_w {
+                    self.eval.basis = Some(super::extend_basis(b.clone(), n_w));
+                    self.eval.basis_d = d.as_ref().map(|d| {
+                        let mut d = d.clone();
+                        d.resize(n_w, 0.0);
+                        d
+                    });
+                    crate::profile::incr(crate::profile::Ctr::HighsNodeBasisRecovered);
+                }
+            }
+        }
+        let r = {
+            let ctx = node_ctx!();
+            #[cfg(test)]
+            NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
+            self.eval
+                .evaluate(&ctx, node, parent, &mut self.pc, false, limit)
         };
-        // #2494: the batched search's lazy protocol on this node. Rows staged since the
-        // last flush (a heuristic's veto) enter the LP first.
-        self.flush_hook_rows();
-        if hooks.lazy.offers_at_checkin() {
-            self.offer_lazy_candidate(hooks.lazy);
-            self.flush_hook_rows();
-        }
-        let mut reevals = 0u32;
-        loop {
-            let rows0 = self.hook_rows.len();
-            let r = self.evaluate_once(node, parent, depth);
-            if self.stop == Some(Stop::HookFailed) {
-                // The node keeps its valid bound in the floor; the run is uncertified.
-                self.eval.unresolved_floor = self.eval.unresolved_floor.min(node.lower_bound);
-                return SearchResult::BoundExceeding;
+        if !in_sub_mip() {
+            // Node-LP iterations split by whether the LP started from this node's
+            // parent's basis (the previous evaluation was the parent: a plunge) or
+            // from an unrelated node's (a backtrack or a queue pick).
+            use crate::profile::{incr, incr_by, Ctr};
+            let it = (self.eval.lp_iters - iters0).max(0) as u64;
+            let plunge = node.ident.parent.is_some() && node.ident.parent == self.last_eval;
+            if plunge {
+                incr(Ctr::HighsTopEvalPlunge);
+                incr_by(Ctr::HighsTopEvalPlungeIters, it);
+            } else {
+                incr(Ctr::HighsTopEvalJump);
+                incr_by(Ctr::HighsTopEvalJumpIters, it);
             }
-            match self.node_verdict.take() {
-                Some(NodeVerdict::Done) => {
-                    // Accepted (or no better than the incumbent): the node's LP optimum
-                    // is a feasible point, so the node is done, as without a hook.
-                    self.eval.stats.open -= 1;
-                    self.eval.stats.bound_exceeding += 1;
-                    return SearchResult::BoundExceeding;
+        }
+        self.last_eval = Some(node.ident.id);
+        let ctx = node_ctx!();
+        self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
+        if node_basis_enabled() && self.dual_fresh {
+            // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
+            // optimal node LP.
+            if let Some(b) = self.eval.basis.as_ref() {
+                self.node_bases.insert(
+                    node.ident.id,
+                    (b.clone(), self.eval.basis_d.clone(), self.cut_rows_deleted),
+                );
+                while self.node_bases.len() > NODE_BASIS_CAP {
+                    self.node_bases.pop_first();
                 }
-                Some(NodeVerdict::Rejected) => {
-                    // The vetoed point is this node's LP optimum. Re-solve against the
-                    // new rows (they cut it off); the node keeps the bound it proved.
-                    // A veto that added no row cannot move the LP: the node stays open
-                    // and is branched.
-                    if self.hook_rows.len() > rows0 && reevals < LAZY_REEVAL_CAP {
-                        reevals += 1;
-                        self.lazy_requeues += 1;
-                        self.nodes -= 1;
-                        continue;
+            }
+        }
+        self.last_lp_obj = node.lp_objective;
+        match r {
+            SearchResult::DomainInfeasible => self.analyse_conflict(),
+            SearchResult::LpInfeasible => {
+                use crate::profile::{incr, Ctr};
+                let ray = self.eval.ray.take();
+                if self.conf.is_some() {
+                    incr(Ctr::HighsMipSearchProofCalls);
+                    if ray.is_none() {
+                        incr(Ctr::HighsMipSearchProofNoRay);
                     }
-                    crate::profile::incr(crate::profile::Ctr::LazyNearIntegralBranch);
-                    return r;
                 }
-                Some(NodeVerdict::Failed) => unreachable!("handled above"),
-                None => {}
+                let proofs: Vec<_> = match (self.conf.is_some(), ray) {
+                    (true, Some(ray)) => [1.0, -1.0]
+                        .iter()
+                        .filter_map(|&sgn| farkas_proof_row(&ctx, &ray, sgn))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if self.conf.is_some() && proofs.is_empty() {
+                    incr(Ctr::HighsMipSearchProofNoRow);
+                }
+                self.analyse_infeasible_lp(proofs)
             }
-            return r;
+            SearchResult::BoundExceeding if self.dual_fresh && bound_conflict_enabled() => {
+                let lim = self.eval.cutoff - self.ctx.obj_const;
+                let proof = match (self.conf.is_some() && lim.is_finite(), &self.eval.last_dual) {
+                    (true, Some(y)) => {
+                        crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofCalls);
+                        let p = bound_proof_row(&ctx, y, lim);
+                        if p.is_none() {
+                            crate::profile::incr(
+                                crate::profile::Ctr::HighsMipSearchBoundProofNoRow,
+                            );
+                        }
+                        p
+                    }
+                    _ => None,
+                };
+                self.analyse_bound_exceeding(proof)
+            }
+            _ => {}
         }
+        if !matches!(
+            r,
+            SearchResult::DomainInfeasible | SearchResult::LpInfeasible
+        ) {
+            self.ref_box_kept("eval-box", ref_in);
+        }
+        if let (Some(rc), Some(inside)) = (self.refp.as_mut(), ref_in) {
+            rc.nodes_checked += 1;
+            if inside {
+                rc.nodes_containing += 1;
+                let cutoff = self.eval.cutoff;
+                eprintln!(
+                    "HIGHS_SEARCH_TRACE eval n={} id={} lb_in={lb_in:.12} r={r:?} lb={:.12} \
+                     cutoff={cutoff:.12} rows={}",
+                    self.nodes,
+                    node.ident.id,
+                    node.lower_bound,
+                    self.lp.as_ref().map_or(0, |l| l.rows.len())
+                );
+                if rc.active(cutoff) {
+                    let what = format!(
+                        "result={r:?} lb_in={lb_in:.12} rows={}",
+                        self.lp.as_ref().map_or(0, |l| l.rows.len())
+                    );
+                    let b = match r {
+                        SearchResult::DomainInfeasible | SearchResult::LpInfeasible => {
+                            f64::INFINITY
+                        }
+                        _ => node.lower_bound,
+                    };
+                    rc.bound("node", self.nodes, b, cutoff, &what);
+                }
+            }
+        }
+        // HiGHS ages after every node LP (`HighsSearch.cpp:955-958`); the first solve
+        // after a separation round is that round's resolve, which ages with deletion
+        // (`HighsSeparation.cpp:122-124`). A solve without valid duals ends the round
+        // without an epoch, as `performAging` returns early there.
+        let epoch = self
+            .lp
+            .as_mut()
+            .is_some_and(|lp| std::mem::take(&mut lp.epoch_due));
+        self.age_cut_rows(epoch);
+        if let Some(d) = self.dbg.as_mut() {
+            let id = node.ident.id;
+            if self.eval.found.len() > found0 {
+                d.fathomed.insert(id);
+            }
+            if let Some(x) = self.eval.point.as_ref() {
+                if node.lower_bound.is_finite() && x.len() >= self.ctx.ns {
+                    d.best = Some((id, node.lower_bound, x[..self.ctx.ns].to_vec()));
+                }
+            }
+        }
+        let r = self.apply_bound_hook(node, r);
+        self.sync();
+        r
     }
     fn dive_started(&mut self) {
         // #2445: HiGHS clears `reliableatnode` here (`HighsSearch::dive`). Without the
@@ -3682,7 +3625,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             ctx.obj_const,
         ) {
             self.heuristic_hits += 1;
-            self.adopt(cand, v);
+            self.accept(cand, v);
         }
         // RENS / RINS (HiGHS's `runHeuristics`: RENS without an incumbent, RINS
         // with one), on the driver's schedule.
@@ -3699,7 +3642,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.nodes += super::take_sub_node_charge_here();
             if let Some((cand, v)) = found {
                 self.sub_mip_hits += 1;
-                self.adopt(cand, v);
+                self.accept(cand, v);
             }
         }
     }
@@ -3722,7 +3665,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
                     self.stall_redive_done = true;
                     if let Some(sm) = self.sub_mip.as_mut() {
                         if let Some((cand, v)) = sm(HeurCall::StallRedive { inc: (&bx, bv) }) {
-                            self.adopt(cand, v);
+                            self.accept(cand, v);
                         }
                     }
                 }
@@ -3768,15 +3711,6 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             },
         );
         Some(HighsEnv {
-            hooks: None,
-            hook_rows: Vec::new(),
-            hook_staged: Vec::new(),
-            hook_sigs: std::collections::HashSet::new(),
-            pinned: std::collections::HashSet::new(),
-            node_point: None,
-            node_verdict: None,
-            lazy_calls: 0,
-            lazy_requeues: 0,
             ctx,
             lim,
             sub_mip,
@@ -3862,227 +3796,6 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 })
             },
         })
-    }
-
-    /// One evaluation of `node` (the search's `evaluateNode`); see
-    /// `SearchEnv::evaluate` for the hooks' loop around it.
-    fn evaluate_once(
-        &mut self,
-        node: &mut NodeData,
-        parent: Option<&NodeData>,
-        _depth: i32,
-    ) -> SearchResult {
-        self.nodes += 1;
-        let limit = self.optlim();
-        let found0 = self.eval.found.len();
-        // Only this evaluation's own LP point describes this node (none when it is
-        // infeasible).
-        if let Some(d) = self.dbg.as_mut() {
-            d.best = None;
-        }
-        // Before the reference-point check: a symmetric copy of the point may be
-        // what this node keeps.
-        self.sym_dynamic(node);
-        #[cfg(test)]
-        let stalled = NODE_LP_STOPS.with(|f| f.get()).then(|| {
-            let mut o = self.ctx.simplex.clone();
-            o.max_iter = 0;
-            o
-        });
-        #[cfg(test)]
-        macro_rules! node_ctx {
-            () => {
-                make_ctx(
-                    self.ctx,
-                    &self.lp,
-                    if stalled.is_some() {
-                        &stalled
-                    } else {
-                        &self.node_simplex
-                    },
-                )
-            };
-        }
-        #[cfg(not(test))]
-        macro_rules! node_ctx {
-            () => {
-                make_ctx(self.ctx, &self.lp, &self.node_simplex)
-            };
-        }
-        let ns = self.ctx.ns;
-        let ref_in = self.refp.as_ref().map(|rc| {
-            rc.contains(
-                &self.eval.dom.col_lower[..ns],
-                &self.eval.dom.col_upper[..ns],
-            )
-        });
-        let lb_in = node.lower_bound;
-        let dual_epoch0 = self.eval.dual_epoch;
-        let iters0 = self.eval.lp_iters;
-        // HiGHS installs a node reached by a backtrack or from the queue with its
-        // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
-        // instead of the basis the LP last ended on, which belongs to another subtree.
-        if node_basis_enabled() && node.ident.parent != self.last_eval {
-            let n_w = node_ctx!().n_w;
-            let deleted = self.cut_rows_deleted;
-            if let Some((b, d, _)) = node
-                .ident
-                .parent
-                .and_then(|p| self.node_bases.get(&p))
-                .filter(|e| e.2 == deleted)
-            {
-                if b.col_status.len() <= n_w {
-                    self.eval.basis = Some(super::extend_basis(b.clone(), n_w));
-                    self.eval.basis_d = d.as_ref().map(|d| {
-                        let mut d = d.clone();
-                        d.resize(n_w, 0.0);
-                        d
-                    });
-                    crate::profile::incr(crate::profile::Ctr::HighsNodeBasisRecovered);
-                }
-            }
-        }
-        let r = {
-            let ctx = node_ctx!();
-            #[cfg(test)]
-            NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
-            self.eval
-                .evaluate(&ctx, node, parent, &mut self.pc, false, limit)
-        };
-        self.node_point = self.eval.last_integral;
-        self.node_verdict = None;
-        if !in_sub_mip() {
-            // Node-LP iterations split by whether the LP started from this node's
-            // parent's basis (the previous evaluation was the parent: a plunge) or
-            // from an unrelated node's (a backtrack or a queue pick).
-            use crate::profile::{incr, incr_by, Ctr};
-            let it = (self.eval.lp_iters - iters0).max(0) as u64;
-            let plunge = node.ident.parent.is_some() && node.ident.parent == self.last_eval;
-            if plunge {
-                incr(Ctr::HighsTopEvalPlunge);
-                incr_by(Ctr::HighsTopEvalPlungeIters, it);
-            } else {
-                incr(Ctr::HighsTopEvalJump);
-                incr_by(Ctr::HighsTopEvalJumpIters, it);
-            }
-        }
-        self.last_eval = Some(node.ident.id);
-        let ctx = node_ctx!();
-        self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
-        if node_basis_enabled() && self.dual_fresh {
-            // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
-            // optimal node LP.
-            if let Some(b) = self.eval.basis.as_ref() {
-                self.node_bases.insert(
-                    node.ident.id,
-                    (b.clone(), self.eval.basis_d.clone(), self.cut_rows_deleted),
-                );
-                while self.node_bases.len() > NODE_BASIS_CAP {
-                    self.node_bases.pop_first();
-                }
-            }
-        }
-        self.last_lp_obj = node.lp_objective;
-        match r {
-            SearchResult::DomainInfeasible => self.analyse_conflict(),
-            SearchResult::LpInfeasible => {
-                use crate::profile::{incr, Ctr};
-                let ray = self.eval.ray.take();
-                if self.conf.is_some() {
-                    incr(Ctr::HighsMipSearchProofCalls);
-                    if ray.is_none() {
-                        incr(Ctr::HighsMipSearchProofNoRay);
-                    }
-                }
-                let proofs: Vec<_> = match (self.conf.is_some(), ray) {
-                    (true, Some(ray)) => [1.0, -1.0]
-                        .iter()
-                        .filter_map(|&sgn| farkas_proof_row(&ctx, &ray, sgn))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if self.conf.is_some() && proofs.is_empty() {
-                    incr(Ctr::HighsMipSearchProofNoRow);
-                }
-                self.analyse_infeasible_lp(proofs)
-            }
-            SearchResult::BoundExceeding if self.dual_fresh && bound_conflict_enabled() => {
-                let lim = self.eval.cutoff - self.ctx.obj_const;
-                let proof = match (self.conf.is_some() && lim.is_finite(), &self.eval.last_dual) {
-                    (true, Some(y)) => {
-                        crate::profile::incr(crate::profile::Ctr::HighsMipSearchBoundProofCalls);
-                        let p = bound_proof_row(&ctx, y, lim);
-                        if p.is_none() {
-                            crate::profile::incr(
-                                crate::profile::Ctr::HighsMipSearchBoundProofNoRow,
-                            );
-                        }
-                        p
-                    }
-                    _ => None,
-                };
-                self.analyse_bound_exceeding(proof)
-            }
-            _ => {}
-        }
-        if !matches!(
-            r,
-            SearchResult::DomainInfeasible | SearchResult::LpInfeasible
-        ) {
-            self.ref_box_kept("eval-box", ref_in);
-        }
-        if let (Some(rc), Some(inside)) = (self.refp.as_mut(), ref_in) {
-            rc.nodes_checked += 1;
-            if inside {
-                rc.nodes_containing += 1;
-                let cutoff = self.eval.cutoff;
-                eprintln!(
-                    "HIGHS_SEARCH_TRACE eval n={} id={} lb_in={lb_in:.12} r={r:?} lb={:.12} \
-                     cutoff={cutoff:.12} rows={}",
-                    self.nodes,
-                    node.ident.id,
-                    node.lower_bound,
-                    self.lp.as_ref().map_or(0, |l| l.rows.len())
-                );
-                if rc.active(cutoff) {
-                    let what = format!(
-                        "result={r:?} lb_in={lb_in:.12} rows={}",
-                        self.lp.as_ref().map_or(0, |l| l.rows.len())
-                    );
-                    let b = match r {
-                        SearchResult::DomainInfeasible | SearchResult::LpInfeasible => {
-                            f64::INFINITY
-                        }
-                        _ => node.lower_bound,
-                    };
-                    rc.bound("node", self.nodes, b, cutoff, &what);
-                }
-            }
-        }
-        // HiGHS ages after every node LP (`HighsSearch.cpp:955-958`); the first solve
-        // after a separation round is that round's resolve, which ages with deletion
-        // (`HighsSeparation.cpp:122-124`). A solve without valid duals ends the round
-        // without an epoch, as `performAging` returns early there.
-        let epoch = self
-            .lp
-            .as_mut()
-            .is_some_and(|lp| std::mem::take(&mut lp.epoch_due));
-        self.age_cut_rows(epoch);
-        if let Some(d) = self.dbg.as_mut() {
-            let id = node.ident.id;
-            if self.eval.found.len() > found0 {
-                d.fathomed.insert(id);
-            }
-            if let Some(x) = self.eval.point.as_ref() {
-                if node.lower_bound.is_finite() && x.len() >= self.ctx.ns {
-                    d.best = Some((id, node.lower_bound, x[..self.ctx.ns].to_vec()));
-                }
-            }
-        }
-        let r = self.apply_bound_hook(node, r);
-        self.sync();
-        self.node_point = None;
-        r
     }
 
     /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL` / `DISCOPT_MILP_ORBITOPAL`:
@@ -4772,8 +4485,6 @@ pub(super) fn run<'a>(
         Option<crate::lp::highs_cutgen::probing::RootProbed>,
     )>,
     mut hsep: Option<&'a mut crate::lp::highs_cutgen::bridge::RootSeparation>,
-    hooks: Option<LazyHooks<'a>>,
-    hook_rows: Vec<GomoryCut>,
 ) -> Option<Outcome> {
     #[cfg(test)]
     RUNS.with(|r| r.set(r.get() + 1));
@@ -4797,17 +4508,6 @@ pub(super) fn run<'a>(
     }
     env.hsep = hsep;
     env.root_obj = root_bound;
-    if let Some(h) = hooks {
-        #[cfg(test)]
-        HOOKED_RUNS.with(|r| r.set(r.get() + 1));
-        // #2494: the separator decides every incumbent and every integral node; the
-        // rows the driver staged before the hand-off (pre-root heuristics' vetoes)
-        // enter the search's LP now.
-        env.hooks = Some(h);
-        env.eval.lazy_defer = true;
-        let _ = env.stage_hook_rows(hook_rows, usize::MAX);
-        env.flush_hook_rows();
-    }
     // The root's `setIterationLimit(max(10000, 10 * avgrootlpiters))`, in force until
     // the first `processNodes` sets the node limit.
     let root_limit = 10_000usize.max((10.0 * env.avg_root_iters) as usize);
@@ -4908,12 +4608,7 @@ pub(super) fn run<'a>(
     }
     if let Some((x, v)) = initial {
         // `IncumbentFound` when it improves on the last one the driver reported.
-        if env.hooks.is_some_and(|h| h.initial_verified) {
-            env.accept(x, v);
-        } else {
-            env.adopt(x, v);
-        }
-        env.flush_hook_rows();
+        env.accept(x, v);
     }
     // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
     // incumbent of that value, which this search does not hold.
@@ -4949,8 +4644,7 @@ pub(super) fn run<'a>(
         );
     }
     // `DISCOPT_HIGHS_RESTART`: armed by the driver for the top-level search only.
-    // Never under hooks (#2494): a restart re-presolves the base model without them.
-    let arm = (top_level && !in_sub_mip() && restart_enabled() && env.hooks.is_none())
+    let arm = (top_level && !in_sub_mip() && restart_enabled())
         .then(|| RESTART_ARM.with(|r| r.borrow_mut().take()))
         .flatten()
         .filter(|a| a.ns == ctx.ns && a.base_l.len() == ctx.ns);
@@ -5121,9 +4815,6 @@ pub(super) fn run<'a>(
             .conf
             .as_ref()
             .map_or((0, 0), |c| (c.conflict_cuts, c.pool_cuts)),
-        lazy_calls: env.lazy_calls,
-        lazy_requeues: env.lazy_requeues,
-        hook_rows: std::mem::take(&mut env.hook_rows),
     })
 }
 
@@ -5261,7 +4952,6 @@ mod ageing_tests {
                 rhs: 0.0,
             },
             relaxed: false,
-            lazy: false,
         }
     }
 
