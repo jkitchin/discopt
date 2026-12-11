@@ -177,6 +177,9 @@ class _KernelNodeLP(_NodeLP):
         self.highspy = highspy
         keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
         self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
+        from discopt._repr_cache import readonly_model_repr
+
+        self.rep = readonly_model_repr(model)
         self.spec = spec
         self.n_orig = int(spec["n_orig"])
         self.c = np.asarray(spec["c"], dtype=np.float64)
@@ -215,6 +218,20 @@ class _KernelNodeLP(_NodeLP):
         return c[(c >= 0) & (c < self.n_orig)]
 
     def propagate(self, lb: np.ndarray, ub: np.ndarray):
+        """The model's DAG FBBT on the original columns, then the kernel's lifted FBBT.
+
+        The DAG pass sees the original expressions (the square and ``abs`` rules of
+        section 139.2), which the lifted rows lose. Measured with kernel steering on the
+        10 feasible gastrans at 120 s (section 139.13): 7 found in 31.8-45.8 s with it,
+        5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
+        """
+        n0 = self.n_orig
+        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy())
+        if rr is None:
+            return None
+        lb, ub = lb.copy(), ub.copy()
+        lb[:n0] = np.maximum(lb[:n0], np.asarray(rr[0], float))
+        ub[:n0] = np.minimum(ub[:n0], np.asarray(rr[1], float))
         live, lo, hi = self.k.propagate(lb, ub)
         if not live:
             return None
@@ -228,7 +245,6 @@ def refute_box(
     deadline: float,
     max_nodes: int,
     tol: float = 1e-6,
-    orig_propagate: Optional[Callable] = None,
 ) -> tuple[str, Optional[np.ndarray], int]:
     """Spatial branch and bound over the lifted box ``(lo, hi)``, for one integer
     assignment (its integers fixed in the box): ``(verdict, x, nodes)``.
@@ -241,9 +257,8 @@ def refute_box(
     ``"open"``: the node or time cap came first.
 
     Depth first, on the column the kernel's tree would branch (``SpatialNodeLp.branch``)
-    but split at the box midpoint, warm-started from the parent's basis.
-    ``orig_propagate(lo, hi)`` (the model's DAG FBBT over the original columns, or
-    ``None``) runs before the kernel's lifted propagation at every node.
+    but split at the box midpoint, warm-started from the parent's basis, with the
+    engine's propagation (DAG FBBT, then the kernel's lifted FBBT) at every node.
 
     Measured on 4 gastrans582_cool14_95 assignments SCIP proves infeasible in 13-17
     nodes (section 139.13), from the bound-propagated box, 300-node cap: at the LP
@@ -259,14 +274,6 @@ def refute_box(
         if nodes >= max_nodes or time.perf_counter() >= deadline:
             return "open", None, nodes
         lo_, hi_, basis = stack.pop()
-        if orig_propagate is not None:
-            n0 = node_lp.n_orig
-            rr = orig_propagate(lo_[:n0].copy(), hi_[:n0].copy())
-            if rr is None:
-                continue
-            lo_, hi_ = lo_.copy(), hi_.copy()
-            lo_[:n0] = np.maximum(lo_[:n0], rr[0])
-            hi_[:n0] = np.minimum(hi_[:n0], rr[1])
         pr = node_lp.propagate(lo_, hi_)
         if pr is None:
             continue
@@ -306,14 +313,18 @@ def _kernel_engine_enabled() -> bool:
 
 
 def _steer_with_kernel() -> bool:
-    """``DISCOPT_LP_DIVE_STEER=kernel``: steer the dive with the kernel's LP as well
-    as refuting with it. Default ``python``: the full build steers (it keeps the
-    convex-lift rows the kernel omits) and the kernel refutes. Measured on the 10
-    feasible gastrans instances at 120 s (section 139.13): kernel steering 5 of 10,
-    Python steering 7 of 10 before the kernel refutation existed."""
+    """Whether the kernel's LP steers the dive (default) or only refutes
+    (``DISCOPT_LP_DIVE_STEER=python``: the full Python build steers, 0.3-0.6 s a node).
+
+    Both relaxations are equally tight on gastrans (60 of 60 random objectives agree,
+    section 139.13); what made Python steering look better was its propagation. With
+    the DAG FBBT in the kernel engine, at 120 s on the 10 feasible gastrans: kernel
+    steering 7 found in 31.8-45.8 s, Python steering 8 in 43-67 s. The Python route is
+    kept as the documented alternative: it found freezing30_95, which the kernel route
+    did not, at about 1.4 times the wall."""
     import os
 
-    return os.environ.get("DISCOPT_LP_DIVE_STEER", "python").strip().lower() == "kernel"
+    return os.environ.get("DISCOPT_LP_DIVE_STEER", "kernel").strip().lower() != "python"
 
 
 def make_node_lp(model, highspy, flb: np.ndarray, fub: np.ndarray, stats: dict) -> _NodeLP:
@@ -558,10 +569,6 @@ def search(
 
     nodes = refuted = completions = dropped = 0
 
-    def node_lp_orig_propagate(a, b):
-        r = rep.propagate_box(a, b)
-        return None if r is None else (np.asarray(r[0], float), np.asarray(r[1], float))
-
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
         lo, hi, basis = stack.pop()
@@ -622,7 +629,6 @@ def search(
                     rb,
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
-                    orig_propagate=node_lp_orig_propagate,
                 )
                 stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
                 if verdict == "refuted":

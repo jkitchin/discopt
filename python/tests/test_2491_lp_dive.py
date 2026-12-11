@@ -202,3 +202,21 @@ def test_dive_uses_the_kernel_engine_when_the_producer_takes_the_model(monkeypat
     monkeypatch.setenv("DISCOPT_LP_DIVE_KERNEL", "0")
     r = heuristics.lp_dive(_model(), time_limit=20.0)
     assert r.stats.get("engine") == "python", r.stats
+
+
+def test_kernel_propagation_includes_the_dag_fbbt():
+    """The kernel engine runs the model's DAG FBBT on the original columns before its
+    lifted pass, so its bounds there are never looser than the DAG FBBT's alone."""
+    from discopt._repr_cache import readonly_model_repr
+
+    m = _model()
+    eng = _kernel_engine(m)
+    lo, hi = eng.lo0.copy(), eng.hi0.copy()
+    hi[0] = 2.0  # x <= 2 forces y = x*x <= 4, so y in [3, 4]
+    out = eng.propagate(lo, hi)
+    assert out is not None
+    dag = readonly_model_repr(m).propagate_box(lo[:3].copy(), hi[:3].copy())
+    n0 = eng.n_orig
+    assert np.all(out[0][:n0] >= np.asarray(dag[0]) - 1e-9)
+    assert np.all(out[1][:n0] <= np.asarray(dag[1]) + 1e-9)
+    assert out[1][1] <= 4.0 + 1e-9

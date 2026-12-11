@@ -20288,3 +20288,20 @@ kernel's lifted FBBT, and the Python-steered one used the DAG FBBT on the origin
 Second, vertex choice: gastrans has a zero objective, so every feasible LP point is optimal,
 and the dive follows whichever vertex HiGHS returns for each formulation. Kernel steering
 found warm15_95, which no Python-steered run has.
+
+**The steering gap is propagation (2026-12-11).** Kernel steering, 60-node refutation cap,
+120 s, the 10 feasible gastrans, one run per arm, with only the dive's per-node propagation
+changed:
+
+| per-node propagation | found | wall of the finds | nodes, warm31_95 |
+|---|---|---|---|
+| kernel lifted FBBT only (control) | 5 | 34.6-108.3 s | 1,250, no point |
+| DAG FBBT on the original columns, then the kernel's | 7 | 31.8-45.8 s | 43 |
+
+The DAG pass carries the original expressions' square and `abs` rules (139.2), which the
+lifted rows lose. It is now part of the kernel engine's `propagate`, and kernel steering is
+the default (`DISCOPT_LP_DIVE_STEER=python` restores the full-build steering). Confirmation
+run through the shipped code: the same 7 (cold13_95, cool12, mild11, mild11_95, warm15,
+warm15_95, warm31_95) in 34.2-61.3 s with the same node counts. OBBT is 18-23 s of each.
+Python steering (8 of 10, 43-67 s) still finds freezing30_95, which this route does not.
+cold17_95 and cool14_95 are found by neither.
