@@ -1407,6 +1407,79 @@ def _non_numeric_constant_message(value) -> str:
     )
 
 
+def _deep_model_call(fn):
+    """Give a ``Model`` method that walks expressions the solve's recursion headroom.
+
+    The export writers and the formatters walk each expression recursively. A
+    solve runs under ``solver._scoped_deep_recursion``, which sizes the deepest
+    expression and, past the same gate, runs on a large-stack worker thread with
+    a raised limit; these methods ran at the default limit and raised
+    ``RecursionError`` on the in-repo corpus's deep models (``to_gams`` on 15 of
+    the 17 whose expressions exceed it, ``to_lp``/``to_mps`` on milinfract).
+    Same gate and headroom as the solve, so a shallow model runs inline,
+    unchanged. The node count is memoised by body identity.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt._relax.convexity.rules import _run_with_deep_recursion
+        from discopt._relax.factorable_reform import _max_expr_node_count
+        from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+        depth = _max_expr_node_count(self)
+        if depth <= _DEEP_SOLVE_DEPTH_GATE:
+            return fn(self, *args, **kwargs)
+        return _run_with_deep_recursion(
+            lambda: fn(self, *args, **kwargs), depth_need=min(4000 + 8 * depth, 1_000_000)
+        )
+
+    return wrapper
+
+
+def _expr_str(root) -> str:
+    """``repr`` of an expression tree, built with an explicit stack.
+
+    The composite nodes' ``__repr__`` used to format their children recursively,
+    one Python frame (several, through ``format``) per level, so ``repr`` of a
+    model, ``Model.summary`` and ``str`` of a constraint raised ``RecursionError``
+    at the default limit on 14 of the 207 in-repo corpus models (e.g. arki0005,
+    torsion25, milinfract, whose sums are chains 1000+ deep). Same strings: each
+    composite class's former template, emitted piece by piece; any other node is
+    formatted by its own ``__repr__``.
+    """
+    out: list[str] = []
+    stack: list = [root]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            out.append(node)
+            continue
+        cls = type(node)
+        if cls is BinaryOp:
+            stack += [")", node.right, f" {node.op} ", node.left, "("]
+        elif cls is UnaryOp:
+            stack += [")", node.operand, f"{node.op}("]
+        elif cls is FunctionCall or cls is CustomCall:
+            head = f"{node.func_name}(" if cls is FunctionCall else f"custom:{node.name}("
+            pieces: list = [head]
+            for i, a in enumerate(node.args):
+                if i:
+                    pieces.append(", ")
+                pieces.append(a)
+            pieces.append(")")
+            stack += pieces[::-1]
+        elif cls is MatMulExpression:
+            stack += [")", node.right, " @ ", node.left, "("]
+        elif cls is SumExpression:
+            tail = ")" if node.axis is None else f", axis={node.axis})"
+            stack += [tail, node.operand, "sum("]
+        elif cls is IndexExpression:
+            stack += [f"[{node.index}]", node.base]
+        else:
+            out.append(str(node))
+    return "".join(out)
+
+
 class Constant(Expression):
     """A numeric constant in the expression DAG."""
 
@@ -2343,7 +2416,7 @@ class IndexExpression(Expression):
             self._shape = None
 
     def __repr__(self):
-        return f"{self.base}[{self.index}]"
+        return _expr_str(self)
 
 
 def _all_integer_index_parts(idx) -> Optional[tuple]:
@@ -2494,7 +2567,7 @@ class BinaryOp(Expression):
             self._shape = _broadcast_shapes(op, sl, sr)
 
     def __repr__(self):
-        return f"({self.left} {self.op} {self.right})"
+        return _expr_str(self)
 
 
 class UnaryOp(Expression):
@@ -2508,7 +2581,7 @@ class UnaryOp(Expression):
         self._shape = _known_shape(operand)
 
     def __repr__(self):
-        return f"{self.op}({self.operand})"
+        return _expr_str(self)
 
 
 # Named functions that are element-wise: their output shape is the numpy
@@ -2683,8 +2756,7 @@ class FunctionCall(Expression):
             self._shape = None
 
     def __repr__(self):
-        arg_str = ", ".join(str(a) for a in self.args)
-        return f"{self.func_name}({arg_str})"
+        return _expr_str(self)
 
 
 class CustomCall(Expression):
@@ -2745,8 +2817,7 @@ class CustomCall(Expression):
         self.name = name or getattr(fn, "__name__", "custom")
 
     def __repr__(self):
-        arg_str = ", ".join(str(a) for a in self.args)
-        return f"custom:{self.name}({arg_str})"
+        return _expr_str(self)
 
 
 class MatMulExpression(Expression):
@@ -2757,7 +2828,7 @@ class MatMulExpression(Expression):
         self.right = right
 
     def __repr__(self):
-        return f"({self.left} @ {self.right})"
+        return _expr_str(self)
 
 
 class SumExpression(Expression):
@@ -2768,9 +2839,7 @@ class SumExpression(Expression):
         self.axis = axis
 
     def __repr__(self):
-        if self.axis is not None:
-            return f"sum({self.operand}, axis={self.axis})"
-        return f"sum({self.operand})"
+        return _expr_str(self)
 
 
 class SumOverExpression(Expression):
@@ -7799,6 +7868,7 @@ class Model:
 
     # ── Rich representation (LaTeX / HTML in standard PSE form) ──
 
+    @_deep_model_call
     def to_latex(
         self,
         max_rows: Optional[int] = None,
@@ -7831,6 +7901,7 @@ class Model:
             self, max_rows=max_rows, standalone=standalone, precision=precision
         )
 
+    @_deep_model_call
     def to_html(self, max_rows: Optional[int] = None, precision: Optional[int] = None) -> str:
         """Render the model as standalone HTML (the PSE LaTeX typeset via MathJax,
         with a header naming the model and its size). See :meth:`to_latex`."""
@@ -14420,6 +14491,7 @@ class Model:
         """
         return len(self._constraints) + self._num_builder_constraint_rows()
 
+    @_deep_model_call
     def summary(self) -> str:
         """
         Return a human-readable model summary.
@@ -14457,6 +14529,7 @@ class Model:
 
     # ── Export ──
 
+    @_deep_model_call
     def to_mps(self, path: Union[str, None] = None) -> Union[str, None]:
         """Export the model to MPS format.
 
@@ -14477,6 +14550,7 @@ class Model:
 
         return to_mps(self, path)
 
+    @_deep_model_call
     def to_lp(self, path: Union[str, None] = None) -> Union[str, None]:
         """Export the model to CPLEX LP format.
 
@@ -14497,6 +14571,7 @@ class Model:
 
         return to_lp(self, path)
 
+    @_deep_model_call
     def to_gams(
         self,
         path: Union[str, None] = None,
@@ -14572,6 +14647,7 @@ class Model:
                     by_var.setdefault(var, {})[elem] = value
         return by_var
 
+    @_deep_model_call
     def to_nl(
         self,
         path: Union[str, None] = None,
@@ -14629,6 +14705,7 @@ class Model:
                 "identities. Choose a name outside that namespace."
             )
 
+    @_deep_model_call
     def save(
         self,
         path,
