@@ -46415,9 +46415,9 @@ def _solve_milp_lazy_native(
     caller's tolerances.
 
     Measured (FrontierOR orienteering, Fischetti et al. 1998 class, GSEC lazy
-    cuts, ``time_limit=57``, 2 threads): medium (50 cities) spatial route no
-    solution, bound 1556.6 -> this route prize 1200, bound 1303; large (100 cities)
-    no solution, bound 3559.5 -> prize 61, bound 3294.
+    cuts, ``time_limit=57``, 2 threads, through ``Model.solve``): medium (50 cities)
+    spatial route no solution, bound 1556.6 -> this route prize 646, bound 1310;
+    large (100 cities) no solution, bound 3559.5 -> prize 61, bound 3300.
     """
     import scipy.sparse as sp
 
