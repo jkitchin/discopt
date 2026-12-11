@@ -117,7 +117,15 @@ def test_phase_runs_locks_only_when_switched_on(monkeypatch):
     S.HEUR_FIRST_STATS.clear()
     _flip_model().solve(time_limit=20)
     assert not any(k.startswith("locks:") for k in S.HEUR_FIRST_STATS)
+    # Locks runs after LP-only undercover and the LP pump (it must not take the
+    # phase from them, #2492 panel): with undercover on, undercover finds the point
+    # here and locks never starts.
     S.HEUR_FIRST_STATS.clear()
-    r = _flip_model().solve(time_limit=20, heuristics={"locks": True})
+    _flip_model().solve(time_limit=20, heuristics={"locks": True})
+    assert S.HEUR_FIRST_STATS.get("undercover:found", 0) == 1, dict(S.HEUR_FIRST_STATS)
+    assert not any(k.startswith("locks:") for k in S.HEUR_FIRST_STATS)
+    S.HEUR_FIRST_STATS.clear()
+    off = {"locks": True, "undercover": False, "lp_feasibility_pump": False}
+    r = _flip_model().solve(time_limit=20, heuristics=off)
     assert S.HEUR_FIRST_STATS.get("locks:found", 0) == 1, dict(S.HEUR_FIRST_STATS)
     assert r.objective == pytest.approx(0.0, abs=1e-6)

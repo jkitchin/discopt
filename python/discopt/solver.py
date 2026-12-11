@@ -17463,15 +17463,19 @@ def _heur_first_run(
     start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
     uc_lp_tried = False
     pre: list[tuple[str, float]] = []
-    # #2492: locks rounding needs no start either; it runs first, on at most
-    # ``_HEUR_FIRST_LOCKS_SHARE`` of the phase (declined at once without integers).
-    if tuning.heuristic_runs("locks"):
-        pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
     if tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
         schedule = schedule[1:]
+    # #2492: locks rounding needs no start either; it runs after LP-only undercover
+    # and the LP pump, on at most ``_HEUR_FIRST_LOCKS_SHARE`` of the phase (declined
+    # at once without integers). Not first: under ``deterministic`` its sub-NLP's
+    # wall cap becomes the phase's remainder (``subsolve_wall_options``), and run
+    # first it took the whole phase from the undercover / pump points on
+    # nd_netgen x3, sjup2 and crudeoil_lee3_05 (section 5 panel, #2492).
+    if tuning.heuristic_runs("locks"):
+        pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
     for name, share in pre:
         if deadline - time.perf_counter() <= 0.05:
             break
