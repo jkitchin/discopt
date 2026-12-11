@@ -38,16 +38,34 @@ def test_rens_declines_without_integers():
     assert r.status == "declined" and "integer" in r.reason
 
 
+def _even_box_model():
+    """Like :func:`_model`, but every integer box is ``[0, 4]``: its midpoint, 2, is
+    integral, so without the guard RENS would fix every integer there (fixing rate
+    1.0) and search, rather than decline on its fixing rate as at the 2.5 midpoint of
+    ``[0, 5]``."""
+    m = dm.Model("rens_2493_even")
+    y = m.integer("y", shape=(6,), lb=0, ub=4)
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    m.subject_to(y[0] + y[1] + y[2] >= 4)
+    m.subject_to(x * y[3] <= 6.0)
+    m.subject_to(x + y[4] + y[5] >= 3.0)
+    m.minimize((x - 2.0) ** 2 + sum((i + 1) * y[i] for i in range(6)))
+    return m
+
+
 def test_rens_declines_on_the_midpoint_fallback(monkeypatch):
     # Without a ``start`` and with a failed relaxation, ``_Run`` falls back to the
-    # clipped midpoint; RENS must not round that.
+    # clipped midpoint; RENS must not round that. On this model the midpoint's
+    # integers are all integral, so only the guard can make RENS decline.
     from discopt import heuristics as H
 
-    monkeypatch.setattr(
-        H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "midpoint")
-    )
-    r = heuristics.rens(_model(), time_limit=5, deterministic=True)
+    m = _even_box_model()
+    mid = H._clipped_midpoint(m)
+    assert np.all(mid[:6] == 2.0)
+    monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (mid, "midpoint"))
+    r = heuristics.rens(m, time_limit=5, deterministic=True)
     assert r.status == "declined" and "relaxation" in r.reason
+    assert "fixing_rate" not in r.stats  # declined before the fixing rate was taken
 
 
 def test_rens_declines_below_scip_minfixingrate():
