@@ -167,7 +167,9 @@ def lp_feasibility_pump(
     ``max_rounds`` projections whatever the clock says. ``stats`` (optional) counts
     ``built`` relaxations, ``rounds`` (projection LPs), ``subnlps`` and ``yielded``
     points. The generator ends when the deadline passes, the relaxation cannot be
-    built, or a projection LP returns no point.
+    built, or a projection LP returns no point. It yields nothing on a model with an
+    SOS, logical, indicator or disjunctive constraint (the relaxation would drop
+    those rows), recording why in ``stats["stop"]``.
     """
     from discopt._relax.discretization import DiscretizationState
     from discopt._relax.milp_relaxation import MilpRelaxationModel, build_milp_relaxation

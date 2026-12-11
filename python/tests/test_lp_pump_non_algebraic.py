@@ -37,6 +37,7 @@ def _either_or_model():
     return m
 
 
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     "build, kind",
     [(_if_then_model, "_IndicatorConstraint"), (_either_or_model, "_DisjunctiveConstraint")],
@@ -48,6 +49,7 @@ def test_public_pump_declines_with_reason(build, kind):
     assert r.x is None
 
 
+@pytest.mark.smoke
 def test_generator_yields_nothing_and_records_why():
     m = _if_then_model()
     n = 4
