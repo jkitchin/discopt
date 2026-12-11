@@ -101,7 +101,13 @@ def test_lazy_tsp_is_solved_on_the_lp_branch_and_cut(sense):
     xv = np.asarray(r.x["x"]).ravel()
     assert len(_components(xv)) == 1, "the published tour has a subtour"
     assert log["integral"], "the separator was handed a fractional point"
-    assert r.solver_stats["milp_lazy/separator_calls"] == log["calls"] - 1  # +1: re-check
+    # Every user call is accounted for: the tree's separator, the repair sub-MIPs'
+    # separator (DISCOPT_MILP_LAZY_REPAIR), and the final re-check of the point.
+    st = r.solver_stats
+    assert (
+        st["milp_lazy/separator_calls"] + st.get("milp_lazy/repair_separator_calls", 0) + 1
+        == log["calls"]
+    )
 
 
 def test_ctx_incumbent_obj_tracks_accepted_points():
