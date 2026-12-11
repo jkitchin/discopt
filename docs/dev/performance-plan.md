@@ -20442,5 +20442,12 @@ Verification:
     6, and so on), and `LazyRequeueCapHit` is 0.
   - Total wall 200.5 against 200.2 s; `cvxnonsep_psig30` 21.12 +- 0.11 against
     21.06 +- 0.10 s.
-  - So the overrule is bound-neutral on everything measured, and the hole, though
-    real in the driver, was not reached there.
+  - So the overrule as first placed was bound-neutral on everything measured, and
+    the hole, though real in the driver, was not reached there.
+  - Re-run after node rows were held (same 18 instances, 3 reps interleaved, 30 s,
+    against the tree with both checks disabled; 108 checks, 0 problems): status and
+    objective identical on all 18 in every rep, `LazyRequeueCapHit` 0. The overrule
+    now fires on 3: `cvxnonsep_nsig30` 103-119 per run, `clay0303hfsg` 15, `flay03m`
+    3. `clay0303hfsg` certifies in 5.07 +- 0.28 s against 11.58 +- 0.46 s (8
+    re-queues against 1); every other instance is within its spread. Total wall
+    183.4 against 203.4 s.
