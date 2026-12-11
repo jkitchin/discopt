@@ -12554,10 +12554,17 @@ class Model:
         # search ran (#2469). Same adoption rules as the #1440 point above: never over
         # an ``infeasible`` proof, a certificate, or a proved bound it crosses; the
         # status is not upgraded; the #772 screen and the #1561 withhold below then
-        # run on it like on any incumbent. Only with NO incumbent: when the route has
-        # one, it already saw the seed (kernel seed / end-of-root fallback) or found
-        # better.
-        if _early_seed is not None and not result.x:
+        # run on it like on any incumbent. Also when the route's incumbent is WORSE
+        # than the seed: the route saw the seed, but a route may decline it. Measured
+        # on MINLPLib kan_peaks_h1_n2_g24 with a seed at -5.1022 that verified on the
+        # declared model: the native kernel re-verifies on its own model, where one
+        # row allows 1.1e-6 and the point is 2.0e-6 off, so it declined the seed and
+        # published 2.2991. The old gate (no incumbent only) assumed "when the route
+        # has one, it already saw the seed or found better" and dropped the better
+        # verified point. ``_adopt_verified_incumbent`` installs only a strict
+        # improvement and refuses one that contradicts a proof; a certified result is
+        # left alone, since its incumbent is already within the gap tolerance.
+        if _early_seed is not None and (not result.x or not result.gap_certified):
             from discopt import _early_primal as _ep_mod
 
             _ep_x = _ep_mod.seed_as_result_x(_early_seed, self)

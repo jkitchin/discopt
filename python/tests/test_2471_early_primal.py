@@ -285,6 +285,52 @@ def test_seed_is_adopted_when_the_route_returns_no_incumbent(monkeypatch):
     assert h["time_to_first_feasible"] is not None and h["time_to_first_feasible"] < 10.0
 
 
+def _worse_incumbent_route(certified=False):
+    """A ``solve_model`` that returns a feasible but poor incumbent: ``y[3] = 1``,
+    ``x = 3`` (objective 28), as a route does that declined the seed. The native
+    kernel does this when the seed misses its own model's row tolerance while
+    verifying on the declared model (kan_peaks_h1_n2_g24: seed -5.1022, published
+    2.2991)."""
+
+    def fake(model, **kwargs):
+        return SolveResult(
+            status="optimal" if certified else "time_limit",
+            objective=28.0,
+            bound=28.0 if certified else None,
+            x={"y": np.array([0.0, 0.0, 0.0, 1.0]), "x": np.array(3.0)},
+            wall_time=0.0,
+            node_count=1,
+            python_time=0.0,
+            bound_valid=certified,
+            gap_certified=certified,
+        )
+
+    return fake
+
+
+def test_seed_replaces_a_worse_route_incumbent(monkeypatch):
+    m = _seed_model()
+    monkeypatch.setattr(S, "solve_model", _worse_incumbent_route())
+    before = ep.STATS["result_adopted"]
+    r = m.solve(time_limit=20, heuristics=ON)
+    assert ep.STATS["result_adopted"] == before + 1
+    assert r.status == "time_limit" and not r.gap_certified  # never upgraded
+    assert r.objective is not None and r.objective < 28.0 - 1e-6
+    flat = np.concatenate([np.atleast_1d(r.x["y"]), np.atleast_1d(r.x["x"])])
+    vr = verify_point(_seed_model(), flat, with_objective=True)
+    assert vr.ok and vr.objective == pytest.approx(r.objective)
+    assert r.solver_stats["heuristics"]["incumbent_source"] == "early_primal"
+
+
+def test_seed_leaves_a_certified_route_result_alone(monkeypatch):
+    m = _seed_model()
+    monkeypatch.setattr(S, "solve_model", _worse_incumbent_route(certified=True))
+    before = ep.STATS["result_adopted"]
+    r = m.solve(time_limit=20, heuristics=ON)
+    assert ep.STATS["result_adopted"] == before
+    assert r.objective == pytest.approx(28.0)
+
+
 def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):
     m = _seed_model()
 
