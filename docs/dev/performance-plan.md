@@ -20269,3 +20269,22 @@ refutation cheap, but it steers worse, so the per-node cost that remains is the 
 The next lever is to steer with the kernel's LP plus the rows it lacks: the convex-lift
 outer approximations of the quadratic-over-linear and signpower terms, as cuts valid on the
 OBBT box.
+
+**Retraction (2026-12-11).** Two statements above are withdrawn. "The full build's
+convex-lift rows, which the kernel omits, matter for steering on this class" and "the next
+lever is to steer with the kernel's LP plus the convex-lift outer approximations, as cuts" were
+inferences, never measured. Measured on gastrans582_cool12 at the bound-propagated box:
+- `build_uniform_relaxation` with and without `skip_convex_lift` emits the same 16,659 rows
+  over 5,243 columns, and `lift_certified_cols` is empty. The full build lifts no node on
+  this instance. Its extra 3.2 s per build (0.3 s skipped) is spent on certificates that
+  all fail.
+- Over 60 random objectives on 5 original columns each, the kernel LP (16,923 rows) and the
+  full build reach the same optimum on all 60 (largest relative difference 1.1e-13).
+
+So there are no convex-lift cuts to add, and the two relaxations are equally tight. The
+steering difference (5 against 7 of 10) is not a relaxation-strength difference. Two
+candidates remain, neither tested. First, propagation: the kernel-steered dive used the
+kernel's lifted FBBT, and the Python-steered one used the DAG FBBT on the original columns.
+Second, vertex choice: gastrans has a zero objective, so every feasible LP point is optimal,
+and the dive follows whichever vertex HiGHS returns for each formulation. Kernel steering
+found warm15_95, which no Python-steered run has.
