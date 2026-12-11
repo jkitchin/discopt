@@ -1295,6 +1295,10 @@ struct IncProp {
     queue: Vec<usize>,
     queued: Vec<bool>,
     work: usize,
+    /// With `trailing` on, every bound write first records `(col, lower, upper)` here,
+    /// so [`IncProp::undo`] can return to a [`IncProp::mark`] without a copy of the box.
+    trail: Vec<(usize, f64, f64)>,
+    trailing: bool,
 }
 
 impl IncProp {
@@ -1330,6 +1334,27 @@ impl IncProp {
             queue: Vec::new(),
             queued: vec![false; m],
             work: 0,
+            trail: Vec::new(),
+            trailing: false,
+        }
+    }
+
+    /// The trail position to [`IncProp::undo`] to (needs `trailing`).
+    fn mark(&self) -> usize {
+        debug_assert!(self.trailing);
+        self.trail.len()
+    }
+
+    /// Restore every bound written since `mark` and drop the pending queue (an
+    /// infeasible `set` returns with rows still queued).
+    fn undo(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let (j, lo, hi) = self.trail.pop().expect("trail longer than mark");
+            self.l[j] = lo;
+            self.u[j] = hi;
+        }
+        for r in self.queue.drain(..) {
+            self.queued[r] = false;
         }
     }
 
@@ -1345,6 +1370,9 @@ impl IncProp {
     /// Set `j`'s bounds to `[lo, hi]` and propagate; `false` when the box is empty.
     fn set(&mut self, j: usize, lo: f64, hi: f64) -> bool {
         if lo > self.l[j] || hi < self.u[j] {
+            if self.trailing {
+                self.trail.push((j, self.l[j], self.u[j]));
+            }
             self.l[j] = self.l[j].max(lo);
             self.u[j] = self.u[j].min(hi);
             if self.l[j] > self.u[j] + 1e-9 {
@@ -1454,12 +1482,17 @@ impl IncProp {
                     let w = (hi - lo).min(1e9).max(1e-9);
                     incprop_cont_gain() * w
                 };
-                if nlo.is_finite() && nlo > lo + eps + cont_gain {
+                let tighten_lo = nlo.is_finite() && nlo > lo + eps + cont_gain;
+                let eps = 1e-7 * (1.0 + hi.abs().min(1e9));
+                let tighten_hi = nhi.is_finite() && nhi < hi - eps - cont_gain;
+                if self.trailing && (tighten_lo || tighten_hi) {
+                    self.trail.push((k, lo, hi));
+                }
+                if tighten_lo {
                     self.l[k] = nlo;
                     hit = true;
                 }
-                let eps = 1e-7 * (1.0 + hi.abs().min(1e9));
-                if nhi.is_finite() && nhi < hi - eps - cont_gain {
+                if tighten_hi {
                     self.u[k] = nhi;
                     hit = true;
                 }
@@ -5458,10 +5491,14 @@ fn try_rens_highs(
 /// A primal heuristic: it changes no bound of the search. A point it finds is
 /// re-verified on the original rows (`orig`) before it is returned, as RENS's are.
 ///
-/// Deviations from HiGHS: an infeasible propagation undoes the bound that caused it
-/// and stops (HiGHS, with no branching to undo, stops with the box infeasible, so its
-/// sub-MIP can only fail), and does not raise the dual bound (HiGHS runs conflict
-/// analysis and lifts the lower bound to the cutoff); the sub-MIP is solved over the
+/// As in HiGHS, a bound whose propagation is infeasible is undone and the dive goes on
+/// with the next one, stopping only when it was the first bound applied.
+///
+/// Deviations from HiGHS: an infeasible propagation does not raise the dual bound
+/// (HiGHS runs conflict analysis and lifts the lower bound to the bound's cutoff, which
+/// is valid but would make this heuristic bound-changing; it stays a primal heuristic
+/// here); propagation is the driver's row propagator [`IncProp`], not `HighsDomain`
+/// (no cut-pool, clique or conflict propagation); and the sub-MIP is solved over the
 /// post-root LP with its cuts, as RENS's is here, where HiGHS uses the model.
 #[allow(clippy::too_many_arguments)]
 fn try_root_reduced_cost(
@@ -5478,8 +5515,7 @@ fn try_root_reduced_cost(
 ) -> Option<(Vec<f64>, f64)> {
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     crate::profile::incr(crate::profile::Ctr::RootRcRuns);
-    let (mut l, mut u) = (cut.l.clone(), cut.u.clone());
-    let mut bounds = lk.bounds(&l[..ns], &u[..ns]);
+    let mut bounds = lk.bounds(&cut.l[..ns], &cut.u[..ns]);
     let n_int = (0..ns).filter(|&j| is_int[j]).count();
     if 10 * bounds.len() < n_int || n_int == 0 {
         crate::profile::incr(crate::profile::Ctr::RootRcTooFew);
@@ -5487,13 +5523,20 @@ fn try_root_reduced_cost(
     }
     // Decreasing cutoff; ties in the store's order (stable sort).
     bounds.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let free_ints: Vec<usize> = (0..ns).filter(|&j| is_int[j] && l[j] < u[j]).collect();
-    if free_ints.is_empty() {
+    let free_int: Vec<bool> = (0..ns).map(|j| is_int[j] && cut.l[j] < cut.u[j]).collect();
+    let n_free = free_int.iter().filter(|&&f| f).count();
+    if n_free == 0 {
         return None;
     }
-    let rate = |l: &[f64], u: &[f64]| {
-        free_ints.iter().filter(|&&j| l[j] >= u[j]).count() as f64 / free_ints.len() as f64
-    };
+    // Incremental propagation (HiGHS's `localdom.propagate()`): a bound queues only its
+    // column's rows, and an infeasible one is undone from the trail, so the dive costs
+    // what it changes, not a pass over every row per bound.
+    let mut prop = IncProp::new(&cut.csc, cut.m, cut.n, &cut.b, &cut.is_int_full, &cut.l, &cut.u);
+    prop.trailing = true;
+    let mut n_fixed = 0usize;
+    let mut applied = 0usize;
+    // `seen[j] == applied`: `j` already counted for the current bound.
+    let mut seen = vec![0usize; ns];
     let feastol = 1e-6;
     for &(key, col, is_upper, v) in &bounds {
         if key <= lower_bound + feastol {
@@ -5503,35 +5546,42 @@ fn try_root_reduced_cost(
             return None;
         }
         // `isActive`: the box already holds the bound.
-        if (is_upper && v >= u[col]) || (!is_upper && v <= l[col]) {
+        if (is_upper && v >= prop.u[col]) || (!is_upper && v <= prop.l[col]) {
             continue;
         }
-        let snap = (l.clone(), u.clone());
-        if is_upper {
-            u[col] = v;
+        let mark = prop.mark();
+        let ok = if is_upper {
+            prop.set(col, f64::NEG_INFINITY, v)
         } else {
-            l[col] = v;
+            prop.set(col, v, f64::INFINITY)
+        };
+        if !ok {
+            // HiGHS backtracks the bound and goes on to the next one, unless it was
+            // the first (branch depth 0 after the backtrack).
+            prop.undo(mark);
+            if applied == 0 {
+                break;
+            }
+            continue;
         }
-        let pr = fbbt_rows_exact(
-            &cut.csc,
-            cut.m,
-            cut.n,
-            &l,
-            &u,
-            &cut.b,
-            &cut.is_int_full,
-            opts.simplex.tol,
-        );
-        if pr.infeasible || (0..cut.n).any(|j| pr.l[j] > pr.u[j]) {
-            (l, u) = snap;
-            break;
+        applied += 1;
+        for t in mark..prop.trail.len() {
+            let (j, lo, hi) = prop.trail[t];
+            if j >= ns || seen[j] == applied {
+                continue;
+            }
+            seen[j] = applied;
+            // The first write of `j` since `mark` holds its bounds before this bound.
+            if free_int[j] && lo < hi && prop.l[j] >= prop.u[j] {
+                n_fixed += 1;
+            }
         }
-        (l, u) = (pr.l, pr.u);
-        if rate(&l, &u) >= 0.5 {
+        if n_fixed as f64 >= 0.5 * n_free as f64 {
             break;
         }
     }
-    let fixing = rate(&l, &u);
+    let (l, u) = (prop.l, prop.u);
+    let fixing = n_fixed as f64 / n_free as f64;
     if fixing < 0.3 {
         crate::profile::incr(crate::profile::Ctr::RootRcLowRate);
         return None;
