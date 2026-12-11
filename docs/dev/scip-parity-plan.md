@@ -705,7 +705,7 @@ min set: 30.
 
 ### SP-5. Native spatial kernel: MIP cut separation on linear integer rows
 
-Status: open. Prerequisite: SP-4 entry experiment done (it ranks the families
+Status: falsified 2026-12-10 by its kill criterion (§6 SP-5); nothing built.
 and its harness is reused).
 
 Hypothesis: mixed-integer nonconvex models on the native kernel lose because
@@ -1086,7 +1086,8 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-4.** done (graduated); `DISCOPT_OA_NODE_CUT_CAP_SCALE`; +2 new
   (squfl020-040, squfl025-025), 0 lost; separator families not built. SP-0
   not yet run.
-- **SP-5.** open; `DISCOPT_KERNEL_MIP_CUTS`.
+- **SP-5.** falsified; `DISCOPT_KERNEL_MIP_CUTS` not built; root MIP cuts close a
+  median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
 - **SP-6.** open; `DISCOPT_KERNEL_BESTBOUND_NLP`.
 - **SP-7.** open; `DISCOPT_KERNEL_ADMIT_*`.
 - **SP-8.** open; flag tbd.
@@ -1185,6 +1186,33 @@ what changes in the plan. Newest last.
   lost. Graduated default ON. Measurement in `performance-plan.md` §143. The
   remaining SP-4 bucket (rsyn*m, clay, no7, sssd, the layout instances) is not
   moved by this; the separator-family part stays open in SP-4. Next: SP-5.
+
+- **2026-12-10, SP-5. "The kernel loses mixed-integer nonconvex models for lack
+  of MIP cuts."** Falsified by its kill criterion; nothing built. Premise checked:
+  `spatial_kernel.rs` and `spatial_tree.rs` call no MIP separator. Selection
+  (SCIP-only, `native-spatial`, integer columns, linear rows): 33 rows. Offline
+  proxy, per instance: the uniform McCormick relaxation on the Rust FBBT root box
+  (`build_milp_relaxation` with `bound_override` from `tightening.fbbt_box`),
+  its LP bound, then the in-house MILP driver at `max_nodes=1` with the strong
+  root budget (500 cuts, 50 rounds, selection, c-MIR; Gomory, knapsack cover and
+  c-MIR families). 27 rows measurable (6 had no finite LP bound or a zero gap),
+  27 checks that the cut bound stays at or below the reference optimum, 0
+  violations. Root gap closed: median **0.04**; above 0.25 on 8 (eniplac 0.96,
+  unitcommit2 0.89, chp_shorttermplan1a 0.64, blend531 0.59, ghg_1veh 0.59,
+  ex1233 0.58, blend721 0.34, edgecross14-039 0.25); 0 on the crudeoil_lee*,
+  sfacloc2_* and watertreatnd rows. The median clause fires.
+  The plan's fallback, SCIP's `norltminor` arm (rlt, minor, interminor, intobj,
+  closecuts, eccuts off) on the same 33 at 30 s, one thread: default solves 33
+  (`optimal` or `gaplimit` at 1e-4), `norltminor` solves 29, losing
+  crudeoil_pooling_ct2, crudeoil_pooling_ct4, ex1233 and forest; carton7 and
+  watertreatnd_conc take about 4x the nodes; on 18 the node count is identical,
+  so the family never fired there. RLT strength explains at most about 6 of 33.
+  Instrument note: `scip_abl2.py` prints no objective, so the generic classifier
+  scored every ablation row "other"; re-scored from SCIP's status. Neither
+  reading is this bucket's lever; the plan's counter-evidence (tree size and
+  node throughput, performance-plan §126-132.3) stands. The 8 instances with high
+  proxy closure are a candidate set for a later, narrower item. Falsified count:
+  1 (SP-4 shipped). Next: SP-6.
 
 ## 7. Standing gates (every PR from this plan)
 
