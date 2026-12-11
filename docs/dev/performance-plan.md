@@ -21612,3 +21612,42 @@ Regression tests: `test_lp_only_undercover_runs_ahead_only_on_the_general_schedu
 `test_linear_rows_milp_gets_the_budget_only_when_every_row_is_linear` fail with either fix
 reverted. `test_heur_first_runs_lp_only_undercover_first` (#2492) now uses ex1224, a
 nonconvex general-schedule model, in place of alan, which is on a class schedule.
+
+**Panel p19 (commit 21ceea1, 30 s, the corpus, the 31 and #2492's 33).** Cert-clean on
+certificates (59 -> 59, no problem row but the feasibility check's), but the 31 found 14
+in both arms. The pre-phase still ran on the general schedule, where primary,
+routingdelay_bigm and both crudeoil instances live: LP-only `undercover` (up to 3.6 s)
+and the LP pump (to its cap, 4.5 s, where it found nothing) took about 8 s of the 9 s
+phase. The rows the panel's absolute check (1e-5) flagged on the nd_netgen instances, in
+both arms, are rounding: terms of 8.4e16 (`x2021**2 - x4021**2`, a tight row) leave
+residuals of 6.8, a relative 8e-17, and `verify_point` accepts them.
+- **A dive cut short reported "not found".** After the pre-phase, primary's `nl_dive`
+  had a 2 s cap, so a 0.49 s dive share, which ended with 0 leaves and
+  `dive_timed_out`; it returned `not_found`, and the second pass reruns only heuristics
+  that ended at their time limit, so the 1.1 s dive that finds the point (alone, at a
+  4.5 s cap) never ran. It now reports `time_limit` when the dive's share ran out
+  before any leaf.
+- **The LP pump's share, 0.5 -> 0.3.** Its points on the 33 came at 1.7-2.7 s of the
+  phase (mpbp_46, waterno2_09, waterno2_12); where it found nothing it ran to 4.5 s,
+  ahead of everything else. Phase-alone on 16 contested instances (one run each, the
+  pump at 0.5 / 0.3 / after `nl_dive`): 12 / 13 / 12 points; 0.3 kept every point 0.5
+  found (waterno2_12 then by `oa_rounding`) and added heatexch_gen3; after `nl_dive`
+  gained crudeoil_lee2_08 and lost waterno2_24.
+
+**Panel p20 (commit 73f3407).** The 31: 14 -> 16 points (primary and watersbp back),
+certified 60 -> 60. Two new rows failed the panel's absolute check under ON:
+chp_shorttermplan2b (residuals 1.2-1.5e-3 on terms of about 6e4, a relative 2e-8: within
+`verify_point`'s tolerance and the NLP's) and deb8, which was a defect in the gate.
+
+**`verify_point`'s cancellation floor on a bounded term of a huge argument.** deb8's
+`oa_rounding` point had angles at 1.4e15 in `c * y * sin(x296 - x290)`, `c * y` = 0.054.
+The gate's rounding allowance, `CANCELLATION_RTOL * max_j |J_ij x_j|`, was 76680 on that
+row (`|J x|` = 0.054 * 1.4e15), and residuals of 3.3e-3 and 4.2e-3 passed. `|J_ij x_j|`
+is the size of a term polynomial in `x_j`, and unbounded above the size of a term that
+stays bounded as `x_j` grows (sin, cos, tanh). For the rows the scale alone lets through,
+the gate now measures it: `max_j min(|J_ij x_j|, |g_i(x) - g_i(x with x_j = 0)|)`, one
+row evaluation per column, at most 64 per verdict. Zeroing any factor of a product
+removes the term, so polynomial cancellation keeps its scale (nd_netgen still verifies);
+deb8's allowance falls to 2.5e-6 and the point is rejected. It can only lower a scale,
+so it can only reject a point the scale alone accepted. Test:
+`test_2491_term_probe.py` (fails with the probe removed).
