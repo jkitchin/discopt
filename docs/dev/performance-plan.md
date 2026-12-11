@@ -20294,3 +20294,41 @@ not reach an integral vertex on any of the six (65-68 LPs each). gabriel09: 15 L
 change the vertex it ends at, so nothing is built. SCIP loses these points with presolve
 off (section 145), consistent with its node LPs being on a stronger model than the root
 McCormick relaxation.
+
+## 148. #2492: pooling_spp -- every NLP is refused; undercover's fixing was whole-model FBBT per column (2026-12-11)
+
+**Evidence.** pooling_sppb5stp and pooling_sppc1stp have more equality rows than
+columns (15928 vs 9753; 9600 vs 6613): each product column `w` is defined twice, as
+`w = a b` and `w = x0 c`. POUNCE refuses every NLP on them before iteration 0
+(`Not_Enough_Degrees_Of_Freedom`, raw -10, 0.02 s), from the midpoint, from zero and
+from SCIP's verified point alike, so the sub-NLP, the NLP relaxation start and the
+nonconvex pump can never contribute there. SCIP's point comes from undercover (4.8 s).
+
+**Falsified: widen each equality to a `+-1e-7` band.** POUNCE then accepts the model,
+but no solve converged in 20 s from any start, SCIP's point included (both
+instances, `TIME_LIMIT`, no verified iterate). Not built.
+
+**Measured: undercover reaches the point when fixing is affordable.** Our cover (562 /
+622 columns) fixed sequentially at its lower bounds, then the sub-MIP, gives a
+verified point on pooling_sppb5stp, but the fixing took 115 s: each fixing ran a
+whole-model `fbbt_from` (165 ms, up to 20 sweeps over 16715 rows). The batched fixing
+of the linear-LP reference (#2492 step 1) is accepted in two propagations but leaves a
+sub-MIP over 9191 free columns that ran out of the 9 s budget. A seeded watch-list
+FBBT (`fbbt_fp.rs`, only the rows of the fixed column and what their tightenings
+reach) costs 1.2 ms per fixing once its constraint index is built once (36 ms per call
+when rebuilt). With it the sequential fixing of the linear-LP reference takes 2.4 /
+4.0 s (299 / 402 propagations), the sub-MIP 0.1 s over 763 / 784 free columns, and
+undercover finds a verified point in 6.3 / 7.2 s standalone; the 30 s solve gets it
+7.0 / 7.6 s into the heuristics phase (none with OFF). The seeded pass refutes less
+than the full one: on the in-repo alan and chance the NLP-relaxation fixing the full
+pass refuted now reaches a verified point.
+
+Built as `DISCOPT_UNDERCOVER_SEEDED_FBBT` (`PyModelRepr.fbbt_watch()`). Section 5
+panel (in-repo corpus + #2492's 50, 124 rows, 30 s, 2 jobs, max load 3.49, at
+b2a1c29): 0 errors, points 95 -> 98 (gained both pooling_spp, heatexch_gen3,
+nd_netgen-3000-1-1-b-b; lost bchoco07), certified 60 -> 59 (tspn10), both-certified
+wall ratio 1.009 (sd 0.087), nodes equal 56 of 59. Both losses are spread: three
+interleaved re-runs per arm give tspn10 time_limit with the same incumbent and
+bchoco07 no point in all six. Graduated default ON. On #2492's 33 the 30 s solve now
+leaves 11 without a point: nuclear14b, nuclear25a, gabriel09, gams02, the six
+gastrans582 and transswitch0039r.

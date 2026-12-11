@@ -1,6 +1,6 @@
 """#2492: undercover's fix-and-propagate with seeded watch-list FBBT.
 
-``DISCOPT_UNDERCOVER_SEEDED_FBBT`` (default OFF) makes each fixing of
+``DISCOPT_UNDERCOVER_SEEDED_FBBT`` (default ON since its section 5 panel) makes each fixing of
 ``_SeedBoxPropagator`` propagate from the committed box with only the rows of the
 fixed columns queued (``PyModelRepr.fbbt_watch().propagate``), instead of
 re-propagating the whole model, and lets the linear-LP reference use the sequential
@@ -31,14 +31,14 @@ def _declared_box(rep) -> tuple[np.ndarray, np.ndarray]:
     return lb, ub
 
 
-def test_flag_default_off_and_parsing(monkeypatch):
+def test_flag_default_on_with_opt_out(monkeypatch):
     monkeypatch.delenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", raising=False)
-    assert not UC.undercover_seeded_fbbt_enabled()
-    for v in ("1", "true", "on", "YES"):
+    assert UC.undercover_seeded_fbbt_enabled()
+    for v in ("0", "false", "off", "NO"):
         monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", v)
-        assert UC.undercover_seeded_fbbt_enabled()
-    monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", "0")
-    assert not UC.undercover_seeded_fbbt_enabled()
+        assert not UC.undercover_seeded_fbbt_enabled()
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", "1")
+    assert UC.undercover_seeded_fbbt_enabled()
 
 
 def test_seeded_propagation_lies_between_the_full_one_and_its_input():
@@ -131,3 +131,21 @@ def test_linear_reference_is_fixed_sequentially_with_the_flag(name, monkeypatch)
         assert verify_point(m, H._to_flat(m, r.x, "x")).ok
         props[flag] = r.stats["sub_mips"][0]["propagations"]
     assert props["1"] > props["0"]
+
+
+@pytest.mark.parametrize("name", ["alan", "chance"])
+def test_seeded_fixing_keeps_the_nlp_reference_that_the_full_pass_refutes(name, monkeypatch):
+    """Without the LP reference, the whole-model propagation refutes undercover's
+    NLP-relaxation fixing on alan and chance; the seeded one, which visits only the
+    rows each fixing reaches, does not, and the sub-MIP's point verifies."""
+    m = from_nl(str(DATA / f"{name}.nl"))
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", "0")
+    off = H.undercover(m, time_limit=20, deterministic=True)
+    assert off.status != "found"
+    assert off.stats["sub_mips"][0]["status"] == "refuted by propagation"
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", "1")
+    on = H.undercover(m, time_limit=20, deterministic=True)
+    assert on.status == "found"
+    assert on.stats["fixing"] == "nlp_relaxation"
+    assert verify_point(m, H._to_flat(m, on.x, "x")).ok

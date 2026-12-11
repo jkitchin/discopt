@@ -43,7 +43,12 @@ def test_flag_default_on(monkeypatch):
 @pytest.mark.parametrize("name", ["alan", "chance", "m3"])
 def test_lp_reference_finds_what_the_nlp_reference_does_not(name, monkeypatch):
     """On these in-repo instances the NLP-relaxation fixing is refuted (alan, chance)
-    or leaves an infeasible sub-MIP (m3); the LP reference gives a verified point."""
+    or leaves an infeasible sub-MIP (m3); the LP reference gives a verified point.
+
+    Measured with the whole-model propagation (``DISCOPT_UNDERCOVER_SEEDED_FBBT=0``):
+    the seeded one refutes less, and on alan and chance the NLP-relaxation fixing then
+    reaches a verified point too (``test_2492_undercover_seeded_fbbt``)."""
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_SEEDED_FBBT", "0")
     m = from_nl(str(DATA / f"{name}.nl"))
     monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
     off = H.undercover(m, time_limit=20, deterministic=True)

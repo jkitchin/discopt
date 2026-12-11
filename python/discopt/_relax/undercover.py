@@ -643,7 +643,10 @@ class _BoxPropagator:
 
 
 def undercover_seeded_fbbt_enabled() -> bool:
-    """``DISCOPT_UNDERCOVER_SEEDED_FBBT`` (#2492), read at call time. Default OFF.
+    """``DISCOPT_UNDERCOVER_SEEDED_FBBT`` (#2492), read at call time. Default ON since
+    its section 5 panel (in-repo corpus plus #2492's 50, 30 s: 0 errors, points
+    95 -> 98, certified 60 -> 59 with the one loss, tspn10, run-to-run spread: 0 of
+    3 interleaved re-runs certify in either arm); ``=0`` opts out.
 
     ON: a fixing made by :class:`_SeedBoxPropagator` (:func:`fix_and_propagate`'s
     one column, :func:`fix_and_propagate_batched`'s block) propagates from the
@@ -666,11 +669,11 @@ def undercover_seeded_fbbt_enabled() -> bool:
     verified by the caller. Bound-changing only through the incumbent; see
     ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_UNDERCOVER_SEEDED_FBBT", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_UNDERCOVER_SEEDED_FBBT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
