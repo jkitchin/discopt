@@ -683,6 +683,7 @@ counters!(
     RootRcLowRate,
     RootRcSubMip,
     RootRcImproved,
+    RootPassByRc,
     RcFixCalls,
     RcFixNodesHit,
     RcFixCols,

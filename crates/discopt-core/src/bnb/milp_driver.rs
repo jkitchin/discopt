@@ -9306,6 +9306,13 @@ fn solve_milp_node_search(
                 });
                 let live = |v: f64| v.is_finite() && v < INFEAS_SENTINEL - 1.0;
                 // HiGHS `evaluateRootNode`: the root reduced-cost heuristic, then RENS.
+                // The next pass of rounds is earned by an incumbent either of them
+                // improves: HiGHS separates again after each when the global domain
+                // changed, which a new incumbent's fixings do. Crediting RENS alone
+                // skipped those rounds whenever the reduced-cost heuristic found the
+                // point first (mik-250-20-75-2: certified in 10 s at 1,884 nodes, lost
+                // at 20 s with 7,568 nodes; discarding the heuristic's point restored it).
+                let before = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 if root_reduced_cost_enabled() {
                     if let Some(lk) = lurk.as_ref() {
                         let inc = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
@@ -9325,8 +9332,8 @@ fn solve_milp_node_search(
                         }
                     }
                 }
-                let before = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 root_rens_ran = true;
+                let before_rens = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 crate::profile::incr(crate::profile::Ctr::RootRensRuns);
                 if let Some((sx, sobj)) = try_rens_highs(
                     &cut,
@@ -9353,6 +9360,9 @@ fn solve_milp_node_search(
                 };
                 if !improved {
                     break;
+                }
+                if after == before_rens {
+                    crate::profile::incr(crate::profile::Ctr::RootPassByRc);
                 }
                 crate::profile::incr(crate::profile::Ctr::RootRensImproved);
                 root_stalled = 0;
@@ -23790,7 +23800,9 @@ mod root_cut_budget_tests {
 
     /// `DISCOPT_HIGHS_ROOT_REDCOST`: the root reduced-cost heuristic builds the lurking
     /// store without applying it, dives on its bounds in cutoff order and solves the
-    /// fixed box as a sub-MIP; the search keeps the optimum. OFF, it never runs.
+    /// fixed box as a sub-MIP; the search keeps the optimum, and its point earns the next
+    /// pass of root rounds. OFF, it never runs.
+    #[test]
     #[test]
     fn root_reduced_cost_heuristic_runs_its_sub_mip_and_keeps_the_optimum() {
         let _guard = crate::profile::test_guard();
@@ -23811,13 +23823,18 @@ mod root_cut_budget_tests {
                     .map(|(_, v)| *v)
                     .unwrap_or_else(|| panic!("counter {k}"))
             };
-            (r, get("RootRcRuns"), get("RootRcSubMip"), get("HighsLurkingAppliedRoot"))
+            (
+                r,
+                get("RootRcRuns"),
+                get("RootRcSubMip"),
+                get("HighsLurkingAppliedRoot"),
+                get("RootPassByRc"),
+            )
         };
-        let (r_off, runs_off, _, lurk_off) = run(false);
-        let (r_on, runs_on, sub_on, lurk_on) = run(true);
+        let (r_off, runs_off, _, lurk_off, _) = run(false);
+        let (r_on, runs_on, sub_on, lurk_on, pass_by_rc) = run(true);
         super::ROOT_REDCOST_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
-        eprintln!("[rrc test] off {runs_off} on {runs_on} sub {sub_on} lurk {lurk_off}/{lurk_on}");
         assert_eq!(r_off.status, MilpStatus::Optimal);
         assert_eq!(r_on.status, MilpStatus::Optimal);
         assert!((r_on.obj - r_off.obj).abs() <= 1e-6 * (1.0 + r_off.obj.abs()));
@@ -23825,6 +23842,11 @@ mod root_cut_budget_tests {
         assert!(runs_on > 0 && sub_on > 0, "ON: {runs_on} runs, {sub_on} sub-MIPs");
         // The store is built for the heuristic only: no stored bound reaches the domain.
         assert_eq!(lurk_on, lurk_off);
+        // Its point earns the next pass of root rounds as a RENS point does (HiGHS
+        // separates again after either). Here RENS finds nothing better, so a pass is
+        // earned by the heuristic alone; crediting RENS alone skipped it
+        // (mik-250-20-75-2 lost its certificate in every rep of the flag's panel).
+        assert!(pass_by_rc > 0, "no root pass was credited to the heuristic's point");
     }
 
     /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
