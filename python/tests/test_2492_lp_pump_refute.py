@@ -7,8 +7,8 @@
 * :func:`~discopt._relax.nonlinear_bound_tightening.sign_lps_suppressed` switches the
   #1981 sign LPs off inside its block only;
 * with the flag on, the pump runs no sub-NLP on a refuted assignment and runs every
-  sub-NLP with the sign LPs off; with it off (the default) the same pump hands the
-  sub-NLP a refutable assignment.
+  sub-NLP with the sign LPs off; with it off (``=0``; the default is ON since its
+  section 5 panel) the same pump hands the sub-NLP a refutable assignment.
 """
 
 from __future__ import annotations
@@ -133,11 +133,11 @@ def test_sign_lps_suppressed_is_scoped(monkeypatch):
     assert nbt._lp_sign_enabled()
 
 
-def test_flag_defaults_off(monkeypatch):
+def test_flag_defaults_on_with_opt_out(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_PUMP_REFUTE", raising=False)
-    assert not lpfp.lp_pump_refute_enabled()
-    monkeypatch.setenv("DISCOPT_LP_PUMP_REFUTE", "1")
     assert lpfp.lp_pump_refute_enabled()
+    monkeypatch.setenv("DISCOPT_LP_PUMP_REFUTE", "0")
+    assert not lpfp.lp_pump_refute_enabled()
 
 
 def _run_pump(monkeypatch, flag: str):

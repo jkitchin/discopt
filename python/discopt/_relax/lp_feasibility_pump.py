@@ -148,7 +148,8 @@ def lp_pump_cycle_loop_enabled() -> bool:
 
 
 def lp_pump_refute_enabled() -> bool:
-    """``DISCOPT_LP_PUMP_REFUTE`` (#2492), read at call time. Default OFF.
+    """``DISCOPT_LP_PUMP_REFUTE`` (#2492), read at call time. Default ON since its
+    section 5 panel (below); ``=0`` opts out.
 
     With it on, the revised pump (:func:`lp_pump_cycle_loop_enabled`) refutes an
     integer assignment before paying for its sub-NLP, the way SCIP's subnlp
@@ -169,12 +170,18 @@ def lp_pump_refute_enabled() -> bool:
     ``crudeoil_li05`` 21.3 -> 6.7 s, ``crudeoil_pooling_ct4`` 8.0 -> 4.0 s. On
     ``crudeoil_li05``'s first assignment the sub-NLP's bound refutation spent 5.2 of
     6.2 s in 272 sign LPs and refuted nothing; FBBT + LP refuted it in 0.18 s.
+
+    Section 5 panel (``flag_onoff_corpus_panel.py``, in-repo corpus + the 50, 124
+    instances, 30 s, 2 jobs, at f2e811c): 0 errors, certified 60 -> 60, points
+    96 -> 101 (gained ``4stufen``, ``crudeoil_li05``, ``heatexch_gen3``,
+    ``nuclear14a``, ``portfol_robust200_03``; none lost), both-certified wall
+    geo-mean ratio 0.990 (sd of log 0.092), nodes equal on 57 of 60.
     """
-    return os.environ.get("DISCOPT_LP_PUMP_REFUTE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_LP_PUMP_REFUTE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

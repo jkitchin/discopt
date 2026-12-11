@@ -20190,3 +20190,14 @@ phase), nuclear14a (3.6 s), portfol_robust200_03 (8.2 s); section 144 found no a
 reached these three. Lost: nuclear14b, a timing-edge point. OFF's came from linear
 rounding at 7.07 s of a 9 s phase, and 3 more interleaved runs per arm found no point in
 either arm. Equal objectives on the other 17 with a point.
+
+**Section 5 panel** (in-repo corpus + the 50, 124 instances, 30 s, 2 jobs, at f2e811c):
+0 errors, certified 60 -> 60, points 96 -> 101 with none lost, both-certified wall
+geo-mean ratio 0.990 (sd of log 0.092), nodes equal on 57 of 60. Graduated default ON.
+The panel's only problem rows, `nd_netgen-2000-2-5-a-a-ns_7` and
+`nd_netgen-2000-3-4-b-a-ns_7`, are identical in both arms and are the panel's absolute
+1e-5 row test meeting roundoff: the worst residual is 291.5 on a row whose terms are near
+1e18 (columns at 1.9e9), which `verify_point`'s scale-aware allowance (7.1e9) accepts.
+#2492 stays open: 13 of its 33 still get no point at 30 s with the flag on (nuclear14b,
+nuclear25a, gabriel09, gams02, the six gastrans582, pooling_sppb5stp, pooling_sppc1stp,
+transswitch0039r).
