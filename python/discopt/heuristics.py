@@ -1121,6 +1121,8 @@ def lp_feasibility_pump(
     finally:
         run.stats.update(st)
         run.stats["candidates_rejected"] = rejected
+    if st.get("stop"):
+        return run.declined(st["stop"])
     if not st.get("built"):
         return run.declined("the relaxation could not be built in the time limit")
     return run.finish(x)
