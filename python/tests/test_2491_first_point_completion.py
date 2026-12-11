@@ -174,6 +174,8 @@ def test_second_pass_reruns_only_heuristics_that_get_more_time(monkeypatch, exte
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_EXTEND", extend)
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")  # main's pre-phase (#2492)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     calls: list = []
     clock = _fake_clock(monkeypatch)
     # (status, uses its whole cap)
@@ -215,6 +217,8 @@ def test_second_pass_ends_by_the_solve_clock(monkeypatch, elapsed, second):
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_EXTEND", raising=False)
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")  # main's pre-phase (#2492)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     calls: list = []
     clock = _fake_clock(monkeypatch)
     sched = S._HEUR_FIRST_SCHEDULE
@@ -245,6 +249,10 @@ def test_each_heuristic_runs_under_its_own_deadline(monkeypatch):
     from discopt.solver_tuning import ROLE1_DEADLINE
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_EXTEND", "0")
+    # Main's pre-phase (LP-only undercover, the LP pump; #2492) runs before the
+    # schedule under test; it is not the subject here.
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
     seen: list = []
 
@@ -260,7 +268,9 @@ def test_each_heuristic_runs_under_its_own_deadline(monkeypatch):
         monkeypatch.setattr(H, name, spy_for(name))
     m = _mixed()
     assert S._heur_first_point(m, 30.0) is None
-    assert [s[0] for s in seen] == [n for n, _ in S._HEUR_FIRST_SCHEDULE]
+    # ``rens`` needs a relaxation start (#2516); this one is the midpoint.
+    want = [n for n, _ in S._HEUR_FIRST_SCHEDULE if n not in S._HEUR_FIRST_NEEDS_RELAXATION]
+    assert [s[0] for s in seen] == want
     for name, role1_left, solve_left, cap in seen:
         assert role1_left <= cap + 1e-3 and solve_left <= cap + 1e-3, name
     assert "_solve_deadline" not in m.__dict__

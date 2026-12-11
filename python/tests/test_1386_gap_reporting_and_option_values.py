@@ -131,11 +131,20 @@ def test_an_open_exit_reports_the_one_documented_gap():
     reversed that -- ``SolveResult.gap`` documents one formula, and a caller
     comparing a node-limit exit against an optimal one was comparing two
     different quantities (0.0052140 floored vs 0.0051870 documented, on the
-    #1585 knapsack)."""
-    r = camel().solve(time_limit=0.05)
-    if r.objective is None or r.bound is None:
-        pytest.skip("the budget was too short to produce a pair to check")
+    #1585 knapsack).
 
+    The open exit comes from a deterministic work budget, not a wall clock
+    (#2527): ``time_limit=0.05`` skipped in a cold process (no pair yet) and
+    failed in a warm one (the camel converges in ~0.04 s), so it never checked
+    anything. One node cannot close the camel's root gap (measured: status
+    ``node_limit``, objective -1.0316, bound -157.41, gap 0.9934), and the
+    test asserts the open exit happened rather than skipping when it did not.
+    The ``time_limit`` is only a backstop."""
+    r = camel().solve(max_nodes=1, deterministic=True, time_limit=60)
+
+    assert r.status == "node_limit", r.status
+    assert r.objective is not None and r.bound is not None
+    assert r.bound < r.objective, "an open exit must leave a gap to report"
     assert (r.solver_stats or {}).get("gap_criterion") is None
     o, b = r.objective, r.bound
     assert r.gap == pytest.approx(abs(o - b) / max(abs(o), abs(b), 1e-10), rel=1e-9)

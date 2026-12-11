@@ -15,15 +15,16 @@ Common signature::
               deterministic=False, seed=0, **options) -> HeuristicResult
 
 ``start`` is the point the heuristic works from (for most of them, a relaxation
-point). When it is omitted, the NLP relaxation (integrality dropped) is solved
-from the box midpoint and its solution is used; if that solve fails, the clipped
-midpoint is. ``incumbent`` is a feasible point for the improvement heuristics
-(RINS, local branching); they decline without one. Both accept a flat array, a
-dict keyed by :class:`~discopt.modeling.core.Variable` or by variable name, a
-:class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so results compose:
-RINS from a diving point, a sub-NLP from a pump point. ``options`` pass through to
-the underlying implementation (``discopt._relax.primal_heuristics`` for the NLP
-heuristics, ``discopt._rust`` for the MILP ones).
+point). When it is omitted, the NLP relaxation (integrality dropped) is solved from
+the box midpoint and its solution is used; if that solve fails, the clipped midpoint
+is; a solve stopped on its time or iteration limit gives its last iterate instead
+(#2492, ``DISCOPT_HEUR_START_ITERATE=0`` opts out). ``incumbent`` is a feasible point for
+the improvement heuristics (RINS, local branching); they decline without one. Both
+accept a flat array, a dict keyed by :class:`~discopt.modeling.core.Variable` or by
+variable name, a :class:`HeuristicResult`, or a :class:`~discopt.SolveResult`, so
+results compose: RINS from a diving point, a sub-NLP from a pump point. ``options``
+pass through to the underlying implementation (``discopt._relax.primal_heuristics``
+for the NLP heuristics, ``discopt._rust`` for the MILP ones).
 
 Soundness: the underlying functions verify their own points, but nothing they
 return is trusted here. A point is reported ``found`` only when
@@ -48,6 +49,7 @@ from typing import Any, Callable, Optional, cast
 import numpy as np
 
 from discopt.solver_tuning import HEURISTIC_KEYS
+from discopt.solvers import SolveStatus
 from discopt.solvers._nlp_feasible_stop import completion_options
 
 __all__ = [
@@ -71,6 +73,7 @@ __all__ = [
     "nlp_diving",
     "nonconvex_pump",
     "objective_diving",
+    "rens",
     "rins",
     "round_and_fix",
     "subnlp",
@@ -246,7 +249,46 @@ def _relaxation_start(model, evaluator, backend, deadline) -> tuple[np.ndarray, 
     res = backend(evaluator, x0, options=opts)
     if res is not None and _is_nlp_feasible(res) and np.all(np.isfinite(res.x)):
         return np.asarray(res.x, dtype=np.float64).copy(), "nlp_relaxation"
+    if (
+        _start_iterate_enabled()
+        and res is not None
+        and res.status in _ITERATE_STATUSES
+        and res.x is not None
+        and np.asarray(res.x).shape == x0.shape
+        and np.all(np.isfinite(res.x))
+    ):
+        lb, ub = _box(model)
+        return np.clip(np.asarray(res.x, dtype=np.float64), lb, ub), "nlp_relaxation_iterate"
     return x0, "midpoint"
+
+
+def _start_iterate_enabled() -> bool:
+    """``DISCOPT_HEUR_START_ITERATE`` (#2492), read at call time. Default ON; ``=0``
+    opts out.
+
+    When the NLP relaxation that :func:`_relaxation_start` solves stops on its time
+    or iteration limit, start the heuristic from the interior-point iterate it
+    stopped at (clipped into the box) instead of the clipped box midpoint. It is
+    only a start: every heuristic verifies its point on the declared model.
+    Entry experiment (the 22 #2492 instances whose relaxation did not finish within
+    the heuristics-first phase's 2.25 s share at ``time_limit=30``, each heuristic
+    at 3 s from the iterate vs from the midpoint): subnlp found 3 vs 0
+    (chp_shorttermplan2b, deb8, gams02), linear_rounding 2 vs 0, undercover 1 vs 0,
+    and nothing found from the midpoint was lost. Graduated on its section 5 panel
+    (``docs/dev/flag-retirement-audit.md``)."""
+    return os.environ.get("DISCOPT_HEUR_START_ITERATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+#: Statuses whose iterate :func:`_relaxation_start` keeps under
+#: ``DISCOPT_HEUR_START_ITERATE``: a solve stopped by its own limit, still moving.
+#: Not ``ERROR`` (local infeasibility, a failed step: on transswitch0039r its
+#: iterate was no better than the midpoint) and not ``INFEASIBLE``.
+_ITERATE_STATUSES = (SolveStatus.TIME_LIMIT, SolveStatus.ITERATION_LIMIT)
 
 
 def _finish(
@@ -761,7 +803,7 @@ def lp_dive(
     Hessian, ``mu_strategy=adaptive``, then the backend's defaults. On
     gastrans582_cool12 the defaults reached TIME_LIMIT from all four starts tried
     on an assignment SCIP completes in 0.6 s; the other two options found a point
-    from three or four of them (``performance-plan.md`` section 139.11). The point
+    from three or four of them (``performance-plan.md`` section 147.11). The point
     must pass the shared :func:`_finish` gate. ``start``, ``incumbent`` and
     ``seed`` are unused.
     """
@@ -1348,17 +1390,27 @@ def undercover(
     term), ``n_columns``, ``fixing`` (which alternative worked), ``sub_mips`` (per
     alternative: status, free columns, rows), and the sub-MIP / post-NLP
     objectives. Options: ``post_nlp``, ``max_nodes`` (the sub-MIP's node cap),
-    ``backend`` (the NLP backend).
+    ``backend`` (the NLP backend), ``lp_reference`` (#2492): ``"first"`` tries the
+    optimum of the LP over the linear rows before ``start``, ``"only"`` tries it
+    alone (no start is computed, so no NLP relaxation is solved), ``"off"`` never;
+    the default follows ``DISCOPT_UNDERCOVER_LP_REF`` (``"first"`` when it is on).
     """
-    run = _Run(model, "undercover", start, time_limit, deterministic, options)
-    from discopt._relax.undercover import run_undercover
+    from discopt._relax.undercover import run_undercover, undercover_lp_ref_enabled
 
+    lp_mode = options.pop("lp_reference", None)
+    if lp_mode is None:
+        lp_mode = "first" if undercover_lp_ref_enabled() else "off"
+    if lp_mode not in ("first", "only", "off"):
+        raise ValueError(f"undercover: lp_reference must be first, only or off, got {lp_mode!r}")
+    run = _Run(
+        model, "undercover", start, time_limit, deterministic, options, need_start=lp_mode != "only"
+    )
     post_nlp = bool(run.options.pop("post_nlp", True))
     max_nodes = int(run.options.pop("max_nodes", 1_000_000))
     if run.options:
         run.close()
         raise TypeError(f"undercover: unknown options {sorted(run.options)}")
-    refs = [(str(run.stats.get("start", "start")), run.x0())]
+    refs = [] if lp_mode == "only" else [(str(run.stats.get("start", "start")), run.x0())]
     if incumbent is not None:
         refs.append(("incumbent", _to_flat(model, incumbent, "incumbent")))
     out = run_undercover(
@@ -1369,6 +1421,7 @@ def undercover(
         time_budget=run.remaining(),
         post_nlp=post_nlp,
         max_nodes=max_nodes,
+        lp_reference=lp_mode != "off",
     )
     run.stats.update(out.stats)
     if "declined" in out.stats:
@@ -1455,6 +1508,77 @@ def nonconvex_pump(
     if not st.built and x is None:
         return run.declined(st.stop or "the relaxation could not be built")
     return run.finish(x, f"no point ({st.stop})")
+
+
+def lp_feasibility_pump(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The LP feasibility pump on the McCormick relaxation (#2436, #2492).
+
+    Projects onto the uniform McCormick LP relaxation in the L1 distance to a
+    rounding of its integer columns, re-rounds, and completes a rounding with a
+    fixed-integer sub-NLP (:func:`discopt._relax.lp_feasibility_pump.lp_feasibility_pump`;
+    its rounding loop is chosen by ``DISCOPT_LP_PUMP_CYCLE_LOOP``). The first candidate
+    that verifies on the model is returned. Needs no NLP start: ``start`` and
+    ``incumbent`` are unused. Declines on a model with no integer column, and on one
+    with an SOS, logical, indicator or disjunctive constraint. ``seed``
+    drives the cycle perturbations; ``max_rounds`` (default
+    :data:`~discopt._relax.lp_feasibility_pump.MAX_ROUNDS`) bounds the projections,
+    so a call with no ``time_limit`` ends.
+
+    ``stats``: the pump's counters (``built``, ``rounds``, ``subnlps``, ``yielded``,
+    ``restarts``, ...) and ``candidates_rejected``.
+    """
+    run = _Run(
+        model, "lp_feasibility_pump", start, time_limit, deterministic, options, need_start=False
+    )
+    from discopt._relax.lp_feasibility_pump import MAX_ROUNDS
+    from discopt._relax.lp_feasibility_pump import lp_feasibility_pump as _pump
+    from discopt.validation.feasibility import verify_point
+
+    max_rounds = int(run.options.pop("max_rounds", MAX_ROUNDS))
+    if run.options:
+        run.close()
+        raise TypeError(f"lp_feasibility_pump: unknown options {sorted(run.options)}")
+    im = _int_mask(model)
+    if not im.any():
+        return run.declined("the model has no integer column to round")
+    lb, ub = _box(model)
+    st: dict = {}
+    rejected = 0
+    x = None
+    try:
+        for cand in _pump(
+            model,
+            lb,
+            ub,
+            im,
+            run.deadline if run.deadline is not None else float("inf"),
+            evaluator=run.evaluator,
+            backend=run.backend,
+            seed=seed,
+            max_rounds=max_rounds,
+            stats=st,
+        ):
+            if verify_point(model, cand).ok:
+                x = cand
+                break
+            rejected += 1
+    finally:
+        run.stats.update(st)
+        run.stats["candidates_rejected"] = rejected
+    if st.get("stop"):
+        return run.declined(st["stop"])
+    if not st.get("built"):
+        return run.declined("the relaxation could not be built in the time limit")
+    return run.finish(x)
 
 
 def linear_rounding(
@@ -1547,6 +1671,99 @@ def oa_rounding(
     run.stats.update(st)
     if out is None and "declined" in st:
         return run.declined(st["declined"])
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
+
+
+#: SCIP's ``heuristics/rens/minfixingrate`` (``heur_rens.c``, default 0.5): RENS runs
+#: only when at least this share of the integer columns is integral in the
+#: relaxation, so the neighbourhood is a real restriction.
+RENS_MINFIXINGRATE = 0.5
+#: An integer column of the relaxation point within this of an integer counts as
+#: integral (SCIP's ``SCIPisFeasIntegral``, feasibility tolerance 1e-6).
+_RENS_INTEGRAL_TOL = 1e-6
+
+
+def rens(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """RENS, the relaxation's rounding neighbourhood, searched by linear rounding (#2493).
+
+    RENS (Berthold 2014, "RENS -- the optimal rounding"; SCIP's ``heur_rens.c``)
+    fixes every integer column that is integral in the relaxation point ``start``
+    (default: the NLP relaxation's solution) and restricts each fractional one to
+    ``{floor, ceil}``. It declines when fewer than :data:`RENS_MINFIXINGRATE` of the
+    integer columns would be fixed (SCIP's ``minfixingrate``).
+
+    Where this differs from SCIP: SCIP solves the neighbourhood as a sub-MIP. Here the
+    neighbourhood is searched by :func:`linear_rounding` (the integer point of the
+    linear rows nearest ``start``, then a sub-NLP with those integers fixed) inside the
+    restricted box. A full sub-MINLP was measured and is too slow for a first point:
+    on gabriel02 discopt's own solve of the neighbourhood found none at 3, 6 or 10 s
+    (it reached 30.87 by 30 s), while linear rounding inside it finds a verified point
+    in under 1 s. On the full box the same linear rounding finds nothing there: the
+    fixings rule out the nearest roundings that violate the bilinear rows.
+
+    ``start`` must be a relaxation solution for the neighbourhood to mean anything;
+    the heuristics-first phase passes its shared start only when it is one. The
+    model's box is restored before the point goes through the shared verification
+    gate on the declared model. ``incumbent`` and ``seed`` are unused.
+    ``stats``: ``fixing_rate``, ``fixed``, ``restricted``, and the linear-rounding
+    stats.
+    """
+    run = _Run(model, "rens", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if run.options:
+        run.close()
+        raise TypeError(f"rens: unknown options {sorted(run.options)}")
+    int_mask = _int_mask(model)
+    if not int_mask.any():
+        return run.declined("the model has no integer column")
+    if run.stats.get("start") == "midpoint":
+        # The relaxation failed and ``_Run`` fell back to the clipped midpoint:
+        # "integral in the relaxation" would mean whatever happens to be integral
+        # there. The heuristics-first phase applies the same guard
+        # (``solver._HEUR_FIRST_NEEDS_RELAXATION``).
+        return run.declined("no relaxation solution to round (the NLP relaxation failed)")
+    x = np.asarray(run.x0(), dtype=np.float64)
+    idx = np.flatnonzero(int_mask)
+    frac = np.abs(x[idx] - np.round(x[idx])) > _RENS_INTEGRAL_TOL
+    rate = 1.0 - float(frac.mean())
+    run.stats.update(fixing_rate=rate, fixed=int((~frac).sum()), restricted=int(frac.sum()))
+    if rate < RENS_MINFIXINGRATE:
+        return run.declined(
+            f"fixing rate {rate:.2f} below SCIP's minfixingrate {RENS_MINFIXINGRATE}"
+        )
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None)
+    lb, ub = (np.asarray(v, dtype=np.float64).copy() for v in ph._get_variable_bounds(model))
+    xi = x[idx]
+    new_lo = np.where(frac, np.floor(xi), np.round(xi))
+    new_hi = np.where(frac, np.ceil(xi), np.round(xi))
+    lb[idx] = np.clip(new_lo, lb[idx], ub[idx])
+    ub[idx] = np.clip(new_hi, lb[idx], ub[idx])
+    st: dict = {}
+    from discopt._relax.nlp_diving import _write_box
+
+    with model.saved_bounds():
+        _write_box(model, lb, ub)
+        out = ph.linear_rounding(
+            model,
+            x,
+            backend=run.backend,
+            evaluator=run.evaluator,
+            deadline=run.deadline,
+            stats=st,
+        )
+    run.stats.update(st)
     return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
 
 
@@ -2349,6 +2566,8 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "nonconvex_pump": nonconvex_pump,
     "linear_rounding": linear_rounding,
     "oa_rounding": oa_rounding,
+    "lp_feasibility_pump": lp_feasibility_pump,
+    "rens": rens,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,

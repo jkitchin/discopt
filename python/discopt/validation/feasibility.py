@@ -1759,7 +1759,12 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     invariant under row scaling -- but a cleaner point. Newton steps on the rows
     that are violated beyond float noise (plus every equality row, so a repair
     cannot break one) move the continuous columns by the minimum-norm correction,
-    with integer columns snapped and frozen and every column clipped into its box.
+    with integer columns snapped and frozen and every column clipped into its box:
+    the declared box, unless clipping the point into it leaves the rows more
+    violated than the point as the solver returned it. The excess is then the
+    clip's, not the solver's, and the repair runs in the box widened to the
+    solver's own point, so it never ends further outside the declared box than
+    that point; the caller re-verifies the result's bounds.
     The minimum-norm step is itself invariant under both transforms: a row rescale
     scales both sides of ``J dx = -r``, a translation changes neither. The result
     is feasible to float noise in ANY units, so the caller's verdict no longer
@@ -1773,14 +1778,16 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     ``variables`` is a :func:`declared_variables` snapshot, as in
     :func:`verify_point`; the evaluator must be built on the same declared model.
 
-    ``deadline`` is a ``time.perf_counter()`` reading (the caller's solve deadline).
-    Past it the repair declines with reason ``"deadline"`` -- checked before the
-    repair starts, before each Newton step and each candidate, and inside the
-    sparse LSQR itself (#2522: on gastrans582_warm31_95 the LSQR ran to its
-    iteration cap on all 16 of its solves, 5-10 s, started after a 30 s solve's
-    limit had passed). Declining is the same outcome as a system too large to
-    repair: the solver's point, which the caller has already verified, is
-    published unrepaired. ``None`` (the default) is unbounded, as before.
+    ``deadline`` is a :func:`time.perf_counter` reading (#2492, #2522): no Newton
+    iteration starts at or after it, the bound-snap candidate is not tried, and
+    the sparse least-squares solve inside an iteration stops at it too. The best
+    iterate found by then is returned; with none, the repair declines with reason
+    ``"deadline"`` and the caller publishes the point unrepaired, as it does for
+    every other decline. The repair runs after the solve, so without the deadline
+    it ran past ``time_limit``: on MINLPLib ``waterno2_12`` its 8 sparse
+    least-squares iterations took 8.6 s, ending a 30 s solve at 39.2 s, and on
+    gastrans582_warm31_95 one LSQR solve ran to its iteration cap, 5-10 s, after
+    the limit. A deadline overrun is now at most ``_LSQR_CLOCK_EVERY`` products.
     """
     if _past(deadline):
         return RepairResult(None, math.inf, math.inf, 0, "deadline")
@@ -1811,6 +1818,31 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     noise0 = _noise_floor(J, x, r, rhs)
     viol0 = viol.copy()
     excess0 = float(np.max(np.maximum(viol0 - noise0, 0.0), initial=0.0))
+    x_snapped = snap_integers(model, x0)
+    if excess0 > 0.0 and not np.array_equal(x, x_snapped):
+        # The clip into the declared box moved a column and left a row violated.
+        # When the point as the solver returned it (every caller re-verifies the
+        # result's bounds, so no excursion past them is published from here)
+        # violates its rows by
+        # less, the excess is the clip's, not the solver's, and repairing it trades
+        # objective for a move no residual asked for. Measured on MINLPLib
+        # ``maxmineig2``: 47 columns ~1e-12 under a 1e-8 lower bound, rows at
+        # 3.5e-10, the point at the optimum 0.3955067; clipped, row 38 sat 1.857e-5
+        # out, and the repair moved 61 columns by up to 0.036 to publish 0.39617,
+        # withdrawing the solve's certificate. The repair then works in the box the
+        # point already occupies: it never ends further outside the declared box
+        # than the solver's own point, and the report's box projection (#2483) moves
+        # it inside afterwards only if the moved point still verifies.
+        r_s, viol_s = _signed_rows(evaluator, x_snapped, senses, rhs)
+        if np.all(np.isfinite(r_s)):
+            J_s = _dense_jacobian(evaluator, x_snapped)
+            noise_s = _noise_floor(J_s, x_snapped, r_s, rhs)
+            excess_s = float(np.max(np.maximum(viol_s - noise_s, 0.0), initial=0.0))
+            if excess_s < excess0:
+                lb = np.minimum(lb, x_snapped)
+                ub = np.maximum(ub, x_snapped)
+                x, r, viol, J, noise0 = x_snapped, r_s, viol_s, J_s, noise_s
+                viol0, excess0 = viol.copy(), excess_s
     if excess0 <= 0.0:
         return RepairResult(None, 0.0, 0.0, 0, "already feasible to float noise")
 
@@ -1938,23 +1970,25 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
 
     Returns ``(best_x, best_excess, iterations, reason)``; ``best_x`` is ``None``
     (with ``reason``) when no iterate kept every row within its start and strictly
-    lowered the largest violation-beyond-noise below ``excess0``. Past ``deadline``
-    it returns ``(None, excess0, it, "deadline")``, discarding any iterate so far:
-    a partial repair is not a cheaper result but an unfinished one.
+    lowered the largest violation-beyond-noise below ``excess0``. No iteration
+    starts once ``deadline`` (a :func:`time.perf_counter` reading) has passed, and
+    an LSQR solve stopped by it ends the loop; the best iterate so far is kept.
     """
     evaluator, senses, rhs, lb, ub, viol0, noise0 = rows_ctx
     noise = _noise_floor(J, x, r, rhs)
     active = (senses == "==") | (viol > noise)
     best_x, best_excess, it = None, excess0, 0
+    timed_out = False
     for it in range(1, REPAIR_MAX_ITER + 1):
+        if _past(deadline):
+            timed_out, it = True, it - 1
+            break
         rows = np.nonzero(active)[0]
         cols = np.nonzero(~frozen)[0]
         if rows.size == 0 or cols.size == 0:
             break
         if rows.size * cols.size > REPAIR_MAX_DENSE:
             return None, excess0, it, f"system {rows.size}x{cols.size} too large"
-        if _past(deadline):
-            return None, excess0, it, "deadline"
         sub = J[rows][:, cols]
         if rows.size * cols.size <= REPAIR_DENSE_SVD_CELLS:
             A = sub.toarray()
@@ -1968,7 +2002,8 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
             try:
                 step = _min_norm_lstsq_sparse(A, -r[rows], deadline)
             except _RepairDeadline:
-                return None, excess0, it, "deadline"
+                timed_out, it = True, it - 1
+                break
         xn = x.copy()
         xn[cols] += step
         hit = (xn < lb) | (xn > ub)
@@ -2002,7 +2037,7 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
         if excess <= 0.0:
             break
     if best_x is None:
-        return None, excess0, it, "no step reduced the violation"
+        return None, excess0, it, "deadline" if timed_out else "no step reduced the violation"
     return best_x, best_excess, it, ""
 
 

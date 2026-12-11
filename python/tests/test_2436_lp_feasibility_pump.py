@@ -101,12 +101,26 @@ def test_seed_runs_the_pump_first_on_many_free_integers(monkeypatch):
     """12 free binaries exceed the seed's enumeration cap (10), so before #2436 the
     seed's candidate came from the NLP relaxation's rounding sub-NLP. The LP pump
     now runs there and supplies one (after the nonconvex pump of #2441 item 3, whose
-    points do not close its gate)."""
+    points do not close its gate).
+
+    Undercover's LP reference is off here: since #2492 graduated it, undercover finds
+    this model's point in the seed and closes the gate (as #2456 measured undercover
+    should); ``test_seed_undercover_lp_reference_closes_the_pump_gate`` pins that."""
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
     m, cands = _seed_candidates(monkeypatch, "1")
     assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
     assert cands and any(verify_point(m, c).ok for c in cands)
 
     _m, _cands = _seed_candidates(monkeypatch, "0")
+    assert S.LP_PUMP_STATS["fired"] == 0
+
+
+def test_seed_undercover_lp_reference_closes_the_pump_gate(monkeypatch):
+    """#2492: with undercover's LP reference (default ON) the seed's undercover yields a
+    verified point on this model, so the LP pump's "nothing found yet" gate stays shut."""
+    monkeypatch.delenv("DISCOPT_UNDERCOVER_LP_REF", raising=False)
+    m, cands = _seed_candidates(monkeypatch, "1")
+    assert cands and verify_point(m, cands[0]).ok
     assert S.LP_PUMP_STATS["fired"] == 0
 
 

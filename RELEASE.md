@@ -10,10 +10,12 @@ For each release, fill in:
 - `vX.Y.Z` -- the target version
 - `vA.B.C` -- the previous released version
 
-The next planned release is **`v0.14.0`** (minor bump on top of `v0.13.0`: new
-public API -- `strategy="relu_icnn"` and `ml.bounds.lp_tighten_bounds` (#2323) -- changed
-defaults, `DISCOPT_DEFINED_VARS` (#2308) and LP-tightened `relu_bigm` constants (#2323),
-and a raised core-dependency floor, `pounce-solver>=0.19` (#2326)).
+The next planned release is **`v0.15.0`** (minor bump on top of `v0.14.0`: new
+public API -- the scipy-style `linprog`/`milp`/`qp`/`minimize` and `discopt.np` (#2392),
+`discopt.estimate.fisher` (#2368), `DAEBuilder.error_estimate`/`refine_mesh` (#2370) --
+changed defaults, the HFactor LU (#2406) and graduated flags (#2348, #2350, #2360, #2390,
+#2391, #2393, #2404, #2405), and raised dependency floors, `pounce-solver>=0.20` (#2412)
+and `highspy>=1.16` (#2334)).
 
 ---
 

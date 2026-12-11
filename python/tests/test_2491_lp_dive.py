@@ -93,7 +93,7 @@ def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch)
 def test_failed_assignment_keeps_the_rest_of_its_box():
     """A failed integral leaf must not discard the other assignments in its box: the
     dive used to drop the node and report "search exhausted" on gastrans582_warm15_95,
-    whose reference point was inside the box (section 139.12)."""
+    whose reference point was inside the box (section 147.12)."""
     import time
 
     from discopt import _lp_dive

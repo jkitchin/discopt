@@ -2060,6 +2060,44 @@ def classify_model(
     return obj_convex and all(mask), mask
 
 
+def proven_convex_quick(model: Model, *, deadline: float) -> bool:
+    """Whether the syntactic walker proves the whole model convex, stopping early.
+
+    The verdict of :func:`classify_model` without the certificate (``True`` only
+    when the objective and every constraint are proven), but the walk stops at the
+    first part it cannot prove, and a walk that crosses ``deadline`` returns
+    ``False`` rather than raising. ``False`` therefore means "not proven", never
+    "nonconvex". The constraints are walked before the objective. For a caller
+    that only wants to *skip* work on a convex model
+    (#2490: the heuristics-first phase), where a missed proof costs nothing but the
+    skip; it is not a dispatch verdict and does not replace :func:`classify_model`.
+    """
+    import time as _time
+
+    def walk() -> bool:
+        from .termwise import clear_proof_use
+
+        # No linear context (``build_linear_context``): it is built over the whole
+        # model before the first deadline poll (2.6 s on densitymod), and the walk
+        # without it proves every model the #2490 panel routes convex.
+        cache: dict = {_DEADLINE_KEY: deadline, _VISIT_COUNT_KEY: [0]}
+        clear_proof_use(model)
+        # Rows first: a nonconvex model usually has a small nonconvex row (a
+        # bilinear balance, a pooling product) found long before a large objective
+        # is walked.
+        for c in model._constraints:
+            if _time.perf_counter() > deadline or not isinstance(c, Constraint):
+                return False
+            if not classify_constraint(c, model, cache, use_certificate=False):
+                return False
+        return _objective_is_convex(model, cache, use_certificate=False, exact_qp=False)
+
+    try:
+        return _run_with_deep_recursion(walk, depth_need=_recursion_headroom_need(model))
+    except ConvexityBudgetExceeded:
+        return False
+
+
 def classify_model_parts(
     model: Model, *, use_certificate: bool = False, deadline: float | None = None
 ) -> tuple[bool, list[bool]]:

@@ -6487,11 +6487,22 @@ def _oa_master_nlp_incumbent_enabled() -> bool:
 #: #2432: share of the route's ``time_limit`` the master-point primal phase may spend,
 #: counted from when the trigger fires (and never past the route's own deadline).
 _MASTER_PRIMAL_SHARE = 0.4
-#: #2432: first per-round node budget of the plain master MILP; doubled after a round
-#: that returned no integral point. A node budget rather than a wall cap, so which
-#: points the phase proposes does not depend on machine speed. Measured on the
-#: ``fo7``/``o7_ar5_1`` initial masters: no point at 200 nodes, a point at 1,000.
+#: #2432: per-round node budget of the plain master MILP while rounds keep finding
+#: points. A node budget rather than a wall cap, so which points the phase proposes
+#: does not depend on machine speed. Measured on the ``fo7``/``o7_ar5_1`` initial
+#: masters: no point at 200 nodes, a point at 1,000.
+#:
+#: #2487: a round that spends it with no point leaves the private master unchanged,
+#: so re-running it under a doubled budget (the #2432 schedule) repeated the whole
+#: search prefix. Every later round instead asks the HiGHS-design search for its
+#: first improving point (``max_improving_sols=1``) within the phase's deadline.
+#: Measured on the ``fo9`` initial master: the first point needs 4,661 nodes (5.2 s),
+#: and the doubling rounds (1k, 2k, 4k, then 8k cut by the deadline after ~11.9 s)
+#: never reached it.
 _MASTER_PRIMAL_ROUND_NODES = 1000
+#: #2487: node cap of a first-point round: the plain driver's own default, so only
+#: the phase deadline and the first point end it.
+_MASTER_PRIMAL_FIRST_POINT_NODES = 1_000_000
 #: #2432: rounds before the phase gives up, whatever time is left.
 _MASTER_PRIMAL_MAX_ROUNDS = 12
 #: #2432: master nodes the single tree runs with no incumbent before the phase
@@ -6562,8 +6573,10 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
 
     **What.** The route's check-in stops the tree once it has processed the trigger's
     node count with no incumbent. :func:`_run_master_point_primal` then solves a
-    private copy of the master as a plain MILP under a node budget, hands its point
-    to the route's own lazy separator (fixed NLP, verified ``accept_incumbent``, and
+    private copy of the master as a plain MILP under a node budget (after a round that
+    spends it with no point, asking for the first improving point instead, #2487),
+    hands its point to the route's own lazy separator (fixed NLP, verified
+    ``accept_incumbent``, and
     only the rows the single tree would add for that point), adds the returned rows
     plus a no-good over the binary columns to the private copy, and repeats. A fresh
     tree then searches the rest of the budget, seeded with the incumbent as
@@ -6795,12 +6808,17 @@ def _run_master_point_primal(
         "found": False,
         "wall_s": 0.0,
     }
-    nodes = _MASTER_PRIMAL_ROUND_NODES
+    # #2487: once a node-budgeted round comes back empty, every later round is a
+    # first-point round (see ``_MASTER_PRIMAL_ROUND_NODES``).
+    first_point = False
+    stats["first_point_rounds"] = 0
     for _ in range(_MASTER_PRIMAL_MAX_ROUNDS):
         left = deadline - time.perf_counter()
         if left <= 0.0 or has_incumbent():
             break
         stats["rounds"] = int(cast(int, stats["rounds"])) + 1
+        if first_point:
+            stats["first_point_rounds"] = int(cast(int, stats["first_point_rounds"])) + 1
         a_ub = sp.vstack(a_rows).tocsr() if a_rows else None
         b_ub = np.concatenate(b_parts) if b_parts else None
         res = _plain_milp(
@@ -6812,7 +6830,10 @@ def _run_master_point_primal(
             bounds=master.bounds,
             integrality=master.integrality,
             time_limit=left,
-            max_nodes=nodes,
+            max_nodes=(
+                _MASTER_PRIMAL_FIRST_POINT_NODES if first_point else _MASTER_PRIMAL_ROUND_NODES
+            ),
+            max_improving_sols=1 if first_point else 0,
         )
         if res.x is None:
             if res.status == SolveStatus.INFEASIBLE:
@@ -6830,7 +6851,11 @@ def _run_master_point_primal(
                 )
                 break
             stats["milp_without_point"] = int(cast(int, stats["milp_without_point"])) + 1
-            nodes *= 2
+            if first_point:
+                # A first-point round stops only at a point or at the deadline: it
+                # came back empty because the phase's time is spent.
+                break
+            first_point = True
             continue
         x = np.asarray(res.x, dtype=np.float64).ravel()
         stats["separator_calls"] = int(cast(int, stats["separator_calls"])) + 1
@@ -6960,14 +6985,89 @@ def _oa_node_cut_rounds() -> int:
     return max(1, int(os.environ.get("DISCOPT_OA_NODE_CUT_ROUNDS", "2")))
 
 
-def _oa_node_cut_cap() -> int:
+_OA_NODE_CUT_CAP_DEFAULT = 500
+#: Fractional-node rows per separately cut object under ``DISCOPT_OA_NODE_CUT_CAP_SCALE``.
+_OA_NODE_CUT_ROWS_PER_OBJECT = 8
+
+
+def _oa_node_cut_cap_scale_enabled() -> bool:
+    """``DISCOPT_OA_NODE_CUT_CAP_SCALE``: size the fractional-node row budget by the
+    number of objects the master cuts separately (SCIP-parity SP-4).
+
+    The flat cap (:func:`_oa_node_cut_cap`, 500 rows per solve) is a budget for
+    *the whole model*, but the ECP hook adds rows *per object*: one tangent per
+    nonlinear row (``decomp.oa_cut_mask``) and one per disaggregated epigraph
+    column (#1066 separable perspective terms, #2021 split-row coordinates). A
+    model with more objects than the cap cannot receive even one fractional tangent
+    per object before the budget is gone, and every later node is left on the
+    tangents of the first few hundred nodes. With this on, the cap is
+    ``max(500, 8 * n_objects)``: unchanged for a model with at most 62 objects,
+    so the instances where the flat cap was the right trade (one epigraph column,
+    a few dozen rows) are untouched by construction.
+
+    Measured before building (SCIP-parity plan §6, SP-4), on the 64 MINLPLib
+    instances SCIP solves at 30 s and discopt does not on the ``lp_nlp_bb`` route:
+    raising the cap to 5000 for every model (rounds 20) certified two separable
+    facility-location models with 625-1000 perspective terms and weakened the
+    bound on models with 1-60 objects (``batchs`` 1900 -> 116 nodes). The
+    object-scaled rule can fire on 15 of the 64; in that entry run, at 8 rows per
+    object, three of them (squfl020-040, squfl020-050, squfl025-025) certified in
+    both ON reps and neither OFF rep. In the graduation panel below squfl020-050
+    certified in only 1 of 2 ON reps, so it is not counted as converted.
+
+    Bound-changing (CLAUDE.md §5 regime 2): more valid tangents can only tighten
+    the master, but they can slow its nodes. **Default ON (graduated with SP-4).**
+    Flag panel, every MINLPLib instance the rule fires on (39, by a census of the
+    590 large enough to cross 62 objects), OFF vs ON, 2 reps, 30 s, shuffled,
+    every incumbent verified on a fresh parse: 156 checks, 0 problems; solved runs
+    27 -> 33, none lost, wall 1876 -> 1817 s; squfl020-040 and squfl025-025
+    certify in both ON reps and neither OFF rep. One looser bound: syn40m04m
+    (uncertified either way). Protect panel (81 instances: the 62 SCIP does not
+    solve plus every v0.15 solve above 20 s): solved runs 157 -> 158, none lost,
+    320 checks, 0 problems. ``DISCOPT_OA_NODE_CUT_CAP_SCALE=0`` restores the flat
+    cap; an explicit ``DISCOPT_OA_NODE_CUT_CAP`` overrides both. Row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_OA_NODE_CUT_CAP_SCALE", "1").strip() not in ("", "0")
+
+
+def _oa_node_cut_cap(n_objects: int = 0) -> int:
     """Cap on fractional-node rows per solve (``DISCOPT_OA_NODE_CUT_CAP``).
 
     A fractional cut only tightens, so it is optional and budgeted: an unbounded
     stream of gradient cuts densifies every node LP and trades the node win back
-    for wall time.
+    for wall time. ``n_objects`` is the number of objects the master cuts
+    separately; it only matters under ``DISCOPT_OA_NODE_CUT_CAP_SCALE`` (default ON)
+    (:func:`_oa_node_cut_cap_scale_enabled`). An explicit
+    ``DISCOPT_OA_NODE_CUT_CAP`` always wins.
     """
-    return max(1, int(os.environ.get("DISCOPT_OA_NODE_CUT_CAP", "500")))
+    explicit = os.environ.get("DISCOPT_OA_NODE_CUT_CAP")
+    if explicit is not None and explicit.strip():
+        return max(1, int(explicit))
+    if _oa_node_cut_cap_scale_enabled():
+        return max(_OA_NODE_CUT_CAP_DEFAULT, _OA_NODE_CUT_ROWS_PER_OBJECT * int(n_objects))
+    return _OA_NODE_CUT_CAP_DEFAULT
+
+
+def _oa_cut_object_count(
+    oa_cut_mask: Optional[list[bool]],
+    n_nonlinear_rows: int,
+    perspective_epigraph: Optional["_PerspectiveEpigraph"],
+    perspective_row_epigraph: Optional["_PerspectiveRowEpigraph"],
+) -> int:
+    """Objects the fractional ECP hook cuts separately: nonlinear rows it may
+    linearise plus disaggregated epigraph columns (see
+    :func:`_oa_node_cut_cap_scale_enabled`)."""
+    if oa_cut_mask is None:
+        rows = int(n_nonlinear_rows)
+    else:
+        rows = sum(1 for eligible in oa_cut_mask if eligible)
+    cols = 0
+    if perspective_epigraph is not None:
+        cols += len(perspective_epigraph.terms)
+    if perspective_row_epigraph is not None:
+        cols += int(perspective_row_epigraph.n_cols)
+    return rows + cols
 
 
 def _highs_master_lp_cuts_enabled() -> bool:
@@ -8073,6 +8173,16 @@ def solve_lp_nlp_bb(
             perspective_row_epigraph = candidate_epigraph
             evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
+    # SP-4: the fractional-node row budget, sized by the objects the ECP hook cuts
+    # separately (``DISCOPT_OA_NODE_CUT_CAP_SCALE``, default ON; flat 500 with =0).
+    node_cut_objects = _oa_cut_object_count(
+        decomp.oa_cut_mask,
+        len(decomp.nonlinear_indices),
+        perspective_epigraph,
+        perspective_row_epigraph,
+    )
+    node_cut_cap = _oa_node_cut_cap(node_cut_objects)
+
     # #2059: the Ben-Tal--Nemirovski outer approximation of every convex norm-ball
     # row, added to the HiGHS master once, at build. Purely additive (the rows' OA
     # tangents stay). Only on the HiGHS master, where it was measured; not under a
@@ -8930,7 +9040,7 @@ def solve_lp_nlp_bb(
         # the master's LP relaxation before each tree instead.
         lazy_kwargs["node_callback"] = node_callback
         lazy_kwargs["node_lp_rounds"] = _highs_master_lp_cut_rounds()
-        lazy_kwargs["node_hook_cut_cap"] = _oa_node_cut_cap()
+        lazy_kwargs["node_hook_cut_cap"] = node_cut_cap
     highs_no_submip = lazy_backend == "highs" and _highs_master_no_submip()
     if highs_no_submip:
         lazy_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
@@ -8989,7 +9099,7 @@ def solve_lp_nlp_bb(
         if shot_profile or _oa_node_cuts_enabled():
             lazy_kwargs["node_callback"] = node_callback
             lazy_kwargs["node_hook_rounds"] = _oa_node_cut_rounds()
-            lazy_kwargs["node_hook_cut_cap"] = _oa_node_cut_cap()
+            lazy_kwargs["node_hook_cut_cap"] = node_cut_cap
         # #2415: the master's dual pricing is a per-seam choice (Devex by default).
         master_pricing = _oa_master_dual_pricing()
         if master_pricing is not None:
@@ -9061,7 +9171,7 @@ def solve_lp_nlp_bb(
                 phase_highs_kwargs.update(
                     node_callback=node_callback,
                     node_lp_rounds=_highs_master_lp_cut_rounds(),
-                    node_hook_cut_cap=_oa_node_cut_cap(),
+                    node_hook_cut_cap=node_cut_cap,
                 )
             if _highs_master_no_submip():
                 phase_highs_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
@@ -9135,6 +9245,14 @@ def solve_lp_nlp_bb(
         )
         master_primal_stats["first_tree_nodes"] = int(first_master.node_count or 0)
         lazy_kwargs["terminate_callback"] = route_terminate
+        # #2487: as after #2470's HiGHS phase, a veto folds its rows into this tree
+        # instead of restarting it. A #2223 restart exists because the first tree is
+        # built before any OA row is; this one starts after the phase's separator
+        # calls, and each restart re-roots it. Measured at 60 s with the HiGHS phase
+        # off: ``o8_ar4_1`` restarted twice after the phase and ended at bound 113.4
+        # (128.4 with restarts off; 130-131 when the phase found a worse point and the
+        # tree restarted once). Section 138 of ``performance-plan.md``.
+        lazy_kwargs["restart_allowed"] = lambda: False
         lazy_kwargs["time_limit"] = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
         if incumbent is not None:
             lazy_kwargs["mip_start"] = _extend_master_mip_start(
@@ -9453,6 +9571,11 @@ def solve_lp_nlp_bb(
         route_stats["oa/independent_confirm_engine"] = {"simplex": 1.0, "scip": 2.0}.get(
             str(indep.get("confirmed_by")), 0.0
         )
+
+    # SP-4: what the fractional-node budget was sized from (the anti-vacuity record
+    # for ``DISCOPT_OA_NODE_CUT_CAP_SCALE``: a panel row shows whether it fired).
+    route_stats["oa/node_cut_objects"] = float(node_cut_objects)
+    route_stats["oa/node_cut_cap"] = float(node_cut_cap)
 
     if soc_outer is not None:
         # #2059: norm-ball rows given the outer approximation, and its size.

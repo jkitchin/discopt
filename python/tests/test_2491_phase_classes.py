@@ -115,16 +115,16 @@ def test_schedule_by_class(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
-    assert S._heur_first_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE
+    assert S._heur_first_base_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE
     assert S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE[0] == ("linear_rounding", 1.0)
-    assert S._heur_first_schedule(_sphere_points()) == S._HEUR_FIRST_CONTINUOUS_SCHEDULE
+    assert S._heur_first_base_schedule(_sphere_points()) == S._HEUR_FIRST_CONTINUOUS_SCHEDULE
     assert S._HEUR_FIRST_CONTINUOUS_SCHEDULE[0][0] == "feasibility_nlp"
     nonlinear_row = _linear_rows_minlp()
     x = nonlinear_row._variables[0]
     nonlinear_row.subject_to(x[0] * x[1] <= 50.0)
-    assert S._heur_first_schedule(nonlinear_row) == S._HEUR_FIRST_SCHEDULE
+    assert S._heur_first_base_schedule(nonlinear_row) == S._HEUR_FIRST_SCHEDULE
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", "0")
-    assert S._heur_first_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_SCHEDULE
+    assert S._heur_first_base_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_SCHEDULE
     # Every schedule names the same heuristics, once each.
     names = sorted(h for h, _ in S._HEUR_FIRST_SCHEDULE)
     assert sorted(h for h, _ in S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE) == names
@@ -137,6 +137,10 @@ def test_phase_runs_linear_rounding_first_on_linear_rows(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
+    # Main's pre-phase (LP-only undercover, the LP pump; #2492) runs before the
+    # schedule under test; it is not the subject here.
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     order: list[str] = []
     for name, _ in S._HEUR_FIRST_SCHEDULE:
         real = getattr(H, name)

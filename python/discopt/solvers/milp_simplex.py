@@ -1582,6 +1582,7 @@ def solve_milp(
     max_nodes: int = 1_000_000,
     mip_start: Optional[np.ndarray] = None,
     batched_search: bool = False,
+    max_improving_sols: int = 0,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1602,7 +1603,16 @@ def solve_milp(
     search). Both are complete and sound; it changes which tree is explored, so
     use it where only the bound matters and throughput on a multicore machine
     does (:func:`discopt.solvers.milp_highs._run_simplex_engine`).
+
+    ``max_improving_sols`` (#2487; ``0``, the default, is no limit) is HiGHS's
+    ``mip_max_improving_sols``: the search stops once it has adopted that many strictly
+    improving solutions, the one it starts from included, and the result is a
+    budget stop (``ITERATION_LIMIT``) carrying the last of them, with no certificate.
+    It is honoured by the HiGHS-design search only (not by ``batched_search``), and a
+    cut-budget escalation (#1066) is not started once the probe holds a point.
     """
+    if max_improving_sols < 0:
+        raise ValueError(f"max_improving_sols must be >= 0, got {max_improving_sols}")
     t_enter = time.perf_counter()
     try:
         from discopt._rust import solve_milp_csc_py
@@ -1664,6 +1674,7 @@ def solve_milp(
                 initial_incumbent=seed,
                 debug_hook=_timing.as_interpreted(_debug.rust_hook()),
                 batched_search=bool(batched_search),
+                max_improving_sols=int(max_improving_sols),
                 **cut_kwargs,
             )
 
@@ -1749,6 +1760,10 @@ def solve_milp(
     if probe.status in _PROBE_FINAL_STATUSES:
         # The cheap budget proved it. This is the tls2 class, and it is the
         # common case — escalating here would be pure overhead.
+        return probe
+    if max_improving_sols > 0 and probe.x is not None:
+        # #2487: the caller asked for a point, not a proof, and the probe has one. A
+        # second attempt seeded with it would stop on its first solution anyway.
         return probe
 
     remaining = _left()
@@ -1852,6 +1867,7 @@ def _solve_lazy_tree(
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
+    overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
     _restarts_so_far: int = 0,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
@@ -1904,6 +1920,8 @@ def _solve_lazy_tree(
         "relaxable_rows": 0 if relaxable_std is None else int(sum(relaxable_std)),
         "incumbent_offer_calls": 0,
         "incumbent_offers": 0,
+        # #2494: accepting returns of ``lazy_callback`` the driver overruled.
+        "lazy_overruled": 0,
         # #2415: the pricing actually requested of the engine ("default": the
         # process-wide DISCOPT_LP_DUAL_DSE), so a caller can check its pin reached it.
         "dual_pricing": "default" if dual_pricing is None else dual_pricing,
@@ -1958,6 +1976,15 @@ def _solve_lazy_tree(
         return out
 
     _node_hook = None if node_callback is None else _separate_node
+
+    def _overruled(x_full: np.ndarray) -> None:
+        # #2494: the driver overruled an empty (accepting) return of
+        # ``lazy_callback`` for this point: it breaks a row the driver holds (one
+        # the callback returned earlier, or a ``node_callback`` row, folded or
+        # staged), so the point is never adopted.
+        stats["lazy_overruled"] = int(cast(int, stats["lazy_overruled"])) + 1
+        if overruled_callback is not None:
+            overruled_callback(np.asarray(x_full, dtype=np.float64).ravel()[:n])
 
     def _offer_incumbent() -> Optional[np.ndarray]:
         # #2302: a structural point the caller verified, asked for after a veto. The
@@ -2095,6 +2122,7 @@ def _solve_lazy_tree(
                 else {}
             ),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
+            lazy_overruled_callback=_timing.as_interpreted(_overruled),
         )
     wall_time = time.perf_counter() - t0
     # The binding counts calls the driver actually made; this side counts calls it
@@ -2248,6 +2276,7 @@ def solve_milp_with_lazy_cuts(
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
     restart_allowed: Optional[Callable[[], bool]] = None,
+    overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
 ) -> MILPResult:
     """Single-tree MILP solve with a lazy-constraint separator, on the Rust simplex.
 
@@ -2330,6 +2359,16 @@ def solve_milp_with_lazy_cuts(
     ``incumbent_offers`` (the calls that returned a point). ``None`` is the
     unhooked search, bit for bit.
 
+    ``overruled_callback(x)`` (#2494) is told when the driver overrules an
+    accepting return of ``lazy_callback`` for ``x``: ``x`` breaks a globally valid
+    row the driver holds, either one ``lazy_callback`` returned earlier (folded into
+    the relaxation) or a ``node_callback`` row (folded or still staged), which
+    ``lazy_callback`` may never have returned. Either way it is rejected and never
+    adopted. A separator returns each row once, so it can accept such a point; one
+    that records the points it accepts (as its own incumbent) must forget ``x`` here.
+    ``callback_stats["lazy_overruled"]`` counts the overrules whether or not the
+    callback is given.
+
     ``callback_stats`` reports ``mipsol_calls`` (separator invocations),
     ``lazy_cuts`` (rows the separator returned), ``driver_lazy_calls`` (the same
     count as the driver saw it) and ``lazy_requeues`` (vetoed nodes put back in
@@ -2369,6 +2408,7 @@ def solve_milp_with_lazy_cuts(
         node_hook_rounds=node_hook_rounds,
         dual_pricing=dual_pricing,
         incumbent_at_checkin=incumbent_at_checkin,
+        overruled_callback=overruled_callback,
     )
     if max_restarts == 0:
         # One true single tree: exactly the pre-#2223 call.
@@ -2406,6 +2446,7 @@ def solve_milp_with_lazy_cuts(
 _SUMMED_LAZY_STATS = (
     "incumbent_offer_calls",
     "incumbent_offers",
+    "lazy_overruled",
     "mipsol_calls",
     "mipnode_calls",
     "lazy_cuts",

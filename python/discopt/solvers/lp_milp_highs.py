@@ -2921,6 +2921,13 @@ def _coefficient_tightening_rescue(
     below its bound refutes it. Anything less returns the primary, improved at most by
     a better verified incumbent.
     """
+    # With no budget left the re-solve below cannot run, and the function returns
+    # ``out`` unchanged; building the tightened form first only spends time past the
+    # caller's deadline (measured 3.7 s on a 125k-column stochastic facility-location
+    # MILP that had used its whole limit). Same result, decided before the build.
+    if kw["time_limit"] is not None and float(kw["time_limit"]) - (time.monotonic() - t0) <= 0.0:
+        out.stats["milp/coef_tighten_skipped"] = 1.0
+        return out
     # #2304: fixed columns first, so a big-M on a binary pinned by a singleton row is
     # neither left in the matrix HiGHS sees nor read by the #1295 guard on the re-solve.
     sf_f, n_fold = fold_fixed_columns(sf)

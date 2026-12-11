@@ -20,7 +20,7 @@ The OBBT and node boxes only steer the search. The completion NLP is posed on th
 FBBT box with the integers fixed, and the caller's gate verifies every returned
 point on the declared model. No bound is published.
 
-Measured on gastrans582_cool12 (``performance-plan.md`` sections 139.8-139.11):
+Measured on gastrans582_cool12 (``performance-plan.md`` sections 147.8-147.11):
 - a verified point after 41-51 node LPs, plus a 625-LP OBBT round;
 - the OBBT round is required: from a 5 s or 10 s partial OBBT box, or the FBBT box,
   the dive finds nothing;
@@ -44,7 +44,7 @@ _INF = 1e20
 #: point out of the steering box. It is not a soundness device.
 _OBBT_MARGIN = 1e-6
 _INT_TOL = 1e-6
-#: Seconds one node LP may take before it is dropped as stalled (section 139.13).
+#: Seconds one node LP may take before it is dropped as stalled (section 147.13).
 _NODE_LP_CAP = 2.0
 
 
@@ -104,7 +104,7 @@ class _NodeLP:
 
     The Python engine: boxes are over the model's columns, propagation is the model's
     FBBT, and every box is relaxed by ``build_uniform_relaxation`` (0.3-0.6 s per node
-    on gastrans, section 139.9). :class:`_KernelNodeLP` is the fast engine.
+    on gastrans, section 147.9). :class:`_KernelNodeLP` is the fast engine.
     """
 
     engine = "python"
@@ -176,7 +176,7 @@ class _KernelNodeLP(_NodeLP):
     ``propagate`` is the kernel's lifted FBBT fixpoint and ``assemble`` regenerates
     the box-dependent envelope rows and aux bounds in closed form. On gastrans582
     that is 5-7 ms for 16,923 rows, against 0.3-0.6 s for the Python build, and the
-    warm HiGHS re-solve of a child is 0.03 s (section 139.13).
+    warm HiGHS re-solve of a child is 0.03 s (section 147.13).
 
     The kernel's LP omits the convex-lift and separable-floor rows the default
     build adds (the producer's ``_build``), so it can be looser. It only steers the
@@ -237,8 +237,8 @@ class _KernelNodeLP(_NodeLP):
         """The model's DAG FBBT on the original columns, then the kernel's lifted FBBT.
 
         The DAG pass sees the original expressions (the square and ``abs`` rules of
-        section 139.2), which the lifted rows lose. Measured with kernel steering on the
-        10 feasible gastrans at 120 s (section 139.13): 7 found in 31.8-45.8 s with it,
+        section 147.2), which the lifted rows lose. Measured with kernel steering on the
+        10 feasible gastrans at 120 s (section 147.13): 7 found in 31.8-45.8 s with it,
         5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
         """
         n0 = self.n_orig
@@ -277,7 +277,7 @@ def refute_box(
     engine's propagation (DAG FBBT, then the kernel's lifted FBBT) at every node.
 
     Measured on 4 gastrans582_cool14_95 assignments SCIP proves infeasible in 13-17
-    nodes (section 139.13), from the bound-propagated box, 300-node cap: at the LP
+    nodes (section 147.13), from the bound-propagated box, 300-node cap: at the LP
     point 0 of 4 refuted; at the midpoint 4 in 220-282 nodes; at the midpoint with
     the DAG FBBT 3 in 103-143 nodes (6-8 s). On gastrans582_cool12 the dive's 3
     assignments are refuted in 12 nodes, under 1 s each.
@@ -333,7 +333,7 @@ def _steer_with_kernel() -> bool:
     (``DISCOPT_LP_DIVE_STEER=python``: the full Python build steers, 0.3-0.6 s a node).
 
     Both relaxations are equally tight on gastrans (60 of 60 random objectives agree,
-    section 139.13); what made Python steering look better was its propagation. With
+    section 147.13); what made Python steering look better was its propagation. With
     the DAG FBBT in the kernel engine, at 120 s on the 10 feasible gastrans: kernel
     steering 7 found in 31.8-45.8 s, Python steering 8 in 43-67 s. The Python route is
     kept as the documented alternative: it found freezing30_95, which the kernel route
@@ -483,7 +483,7 @@ def _branch_integral(stack, lo, hi, basis, ints, free, v) -> None:
     Dropping the node would discard every other assignment in its box: on
     gastrans582_warm15_95 that emptied the tree ("search exhausted") although the
     reference point lies in the OBBT box and its assignment passes the LP guard
-    (section 139.12). Split the first free integer ``j`` at ``v_j`` into ``< v_j``,
+    (section 147.12). Split the first free integer ``j`` at ``v_j`` into ``< v_j``,
     ``> v_j`` and ``= v_j``; the three children cover the box, and the one that moves
     ``j`` off ``v_j`` is explored first, so the next leaf is a different assignment.
     """
@@ -635,7 +635,7 @@ def search(
             # node box with the integers fixed, propagated, and its LP rebuilt. On
             # gastrans this refuted all 6 assignments SCIP proves infeasible, at
             # 0.25-1.6 s each, and passed the feasible one; the NLP spent up to
-            # 3 x nlp_cap failing on each (section 139.12).
+            # 3 x nlp_cap failing on each (section 147.12).
             sl, su = lo.copy(), hi.copy()
             sl[ints] = v
             su[ints] = v

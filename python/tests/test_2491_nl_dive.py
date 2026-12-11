@@ -93,6 +93,10 @@ def test_phase_runs_it_unless_switched_off(on, monkeypatch):
         return real(*a, **k)
 
     monkeypatch.setattr(heuristics, "nl_dive", spy)
+    # Main's pre-phase (LP-only undercover, the LP pump; #2492) runs before the
+    # schedule under test; it is not the subject here.
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
     if on:
         monkeypatch.delenv("DISCOPT_HEUR_NL_DIVE", raising=False)
     else:

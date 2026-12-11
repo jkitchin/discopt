@@ -502,6 +502,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # The #1654 coefficient-tightening rescue returns the primary unchanged when the
+    # caller's ``time_limit`` is spent; this reads it before building the tightened
+    # form rather than after, so the build does not run past the deadline. The
+    # caller's own limit, answering "when do we stop?" -- ``contract``.
+    (
+        "solvers/lp_milp_highs.py",
+        'if kw["time_limit"] is not None and float(kw["time_limit"]) - '
+        "(time.monotonic() - t0) <= 0.0:",
+        "contract",
+    ),
     # #2441 step 0: the public ``discopt.heuristics`` functions turn the caller's
     # own ``time_limit=`` into a deadline (``_deadline``); every heuristic run
     # stops when it is spent -- the ``contract`` role, like #1616. Their
@@ -522,6 +532,21 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_ep_deadline = _time.perf_counter() + _ep_budget",
         "residual",
     ),
+    # #2493: the early pass's last-resort MILP stops HiGHS at the pass's own
+    # deadline (HiGHS times ``time_limit`` from object creation, hence the run time
+    # added back). Same pass, same category: it does not run under
+    # ``deterministic``.
+    (
+        "_early_primal.py",
+        'h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() '
+        "+ h.getRunTime()))",
+        "residual",
+    ),
+    # #2490: the heuristics-first phase's convexity proof (``DISCOPT_HEUR_FIRST_CONVEX_SKIP``)
+    # stops at ``_HEUR_FIRST_CONVEX_PROOF_S``. The clock decides only whether the
+    # proof finishes, and an unfinished proof runs the phase as before; the phase
+    # itself does not run under ``deterministic``.
+    ("solver.py", "time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,", "residual"),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is
@@ -1181,8 +1206,16 @@ def test_residual_count_is_visible():
     # 28 -> 30: the #2470 HiGHS primal phase's trigger and stop
     # (``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``, default ON since its section-5 panel).
     # No work metric spans HiGHS's tree and the fixed NLPs; off under ``deterministic``.
-    assert len(residual) == 30, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 30). "
+    # 30 -> 31: the #2493 last-resort MILP in the early primal pass. Not a new budget:
+    # the pass's 27 -> 28 grant split in two (the MILP stops at 75% of what is left,
+    # the polish after it takes the rest). HiGHS has no work limit that spans its
+    # tree, and the pass is skipped under ``deterministic``; see its KNOWN entry.
+    # 31 -> 32: the #2490 convexity proof that lets the heuristics-first phase skip a
+    # proven-convex model. The proof's syntactic walk and per-row PSD tests have no
+    # shared work metric; the cap only decides whether a skip happens, and the phase
+    # it gates is skipped under ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 32, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 32). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

@@ -1657,7 +1657,7 @@ def _exact_constant_abs_enabled() -> bool:
     a*y - a`` with ``a`` chosen to cancel the constant (exact remainder -5.2e-18).
     Every row was rewritten, and FBBT on the expanded form proves far less. The 30 s
     solve found a point on 0 of the 5 as written, 3 of 5 with this rule, and 5 of 5
-    with it and ``DISCOPT_HEUR_NL_DIVE`` (``performance-plan.md`` section 139.5).
+    with it and ``DISCOPT_HEUR_NL_DIVE`` (``performance-plan.md`` section 147.5).
     The in-repo corpus has no rewritten body either way.
     """
     import os
