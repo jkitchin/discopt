@@ -38,6 +38,18 @@ def test_rens_declines_without_integers():
     assert r.status == "declined" and "integer" in r.reason
 
 
+def test_rens_declines_on_the_midpoint_fallback(monkeypatch):
+    # Without a ``start`` and with a failed relaxation, ``_Run`` falls back to the
+    # clipped midpoint; RENS must not round that.
+    from discopt import heuristics as H
+
+    monkeypatch.setattr(
+        H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "midpoint")
+    )
+    r = heuristics.rens(_model(), time_limit=5, deterministic=True)
+    assert r.status == "declined" and "relaxation" in r.reason
+
+
 def test_rens_declines_below_scip_minfixingrate():
     m = _model()
     # Two of six integers fractional (fixing rate 0.67) runs; four fractional (0.33)

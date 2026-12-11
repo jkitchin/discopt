@@ -800,7 +800,7 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
 - **Population** (the phase alone, 30 s limit; arms are frozen package copies, marker checked on every row; interleaved, two at a time; all points re-verified on a fresh model):
   - 178 instances with integers: 99 points without RENS, 101 with.
   - RENS was the finder on gabriel02 (new) and gabriel01, where its point 31.05 beats the pump's 22.39 (a maximization). It declined on 16 and ran without a point on 10.
-  - **The six flips are noise:**
+  - 99 → 101 is four gains (gabriel02, milinfract, crudeoil_lee3_07, p_ball_10b_5p_4d_h) and two losses (mpbp_30, mpbp_46). gabriel02 is RENS's own. **The other five flips are noise:**
     - mpbp_30 (lost) and milinfract (gained) come from heuristics that run before RENS. Unloaded re-runs, three per arm, match: milinfract is found 3 of 3 in both arms; mpbp_30 is found 3 of 3 without RENS and 2 of 3 with it, the miss coming from `linear_rounding`, which runs before RENS.
     - On mpbp_46 (lost) and crudeoil_lee3_07 (gained), RENS did not run in the re-runs. mpbp_46's pump point lands at the 9 s phase edge once in three runs without RENS and never with it, on identical paths; crudeoil_lee3_07 is missed in all six runs.
     - p_ball_10b_5p_4d_h (gained) is found 3 of 3 in both arms; RENS declined at once.
@@ -808,9 +808,24 @@ Measurements (30 s per instance; output in the scratchpad, not the repo):
 - **§5 panel** (in-repo corpus plus #2493's four, 30 s, interleaved, two jobs, load gate 3.5; marker checked on all 78 rows):
   - **Cert-clean:** 0 problems, 0 errors, 145 incumbent feasibility checks; certified 59 in both arms.
   - **Incumbents:** gabriel02 gained, nothing lost; the objective is identical wherever both arms have a point.
-  - **Wall** with minus without: mean +0.13 s, sd 0.72; totals 736 s and 746 s. The largest difference, wallfix (34.7 s, 40.7 s), is load: the phase does not run on it, and three unloaded interleaved solves per arm take 40.0 to 43.3 s without RENS and 40.0 to 40.8 s with it. Both overrun the 30 s limit, as they did before this branch.
+  - **Wall** with minus without: mean +0.13 s, sd 0.72; totals 736 s and 746 s. The largest difference, wallfix (34.7 s, 40.7 s), is load: the phase does not run on it, and three unloaded interleaved solves per arm take 40.0 to 43.3 s without RENS and 40.0 to 40.8 s with it. Both overrun the 30 s limit; the overrun is fixed on this branch by the node-NLP retry budget below.
   - The node differences on cvxnonsep_nsig30 (3463, 3587) and psig30 (4313, 3811) are of the size this panel showed between runs before RENS existed.
-- **Verdict:** cert-clean, not harmful, and a faithful port of a SCIP default with one documented difference in the sub-search. It graduates under bar 2, and it fixes the last of #2493's four.
+- **Verdict:** cert-clean, not harmful, and a faithful port of a SCIP default with one documented difference in the sub-search. Net of noise, RENS adds gabriel02's point and a better first point on gabriel01. It graduates under bar 2, and it fixes the last of #2493's four.
+
+**wallfix's time-limit overrun: a node NLP's retries now share the node's budget (2026-12-11, 4fc40bf).** Found while measuring the RENS panel above. The cause is not a primal heuristic but `solver._solve_node_nlp_pounce`.
+- **Cause:** a failed node NLP is retried from the box midpoint and an off-center point (and a convex node is polished). Each attempt was handed the node's whole `max_wall_time`, and the retry deadline only decided whether a retry *started*.
+  - Traced on wallfix: one node started at 5.7 s with a 24.3 s cap, the time left. Its three attempts took 2.7, 14.5 and 13.0 s, 30.1 s in all, and the solve returned at 35.8 s.
+  - The size of the overrun depends on how long the failing attempts happen to run. Before the fix, 30 s solves of wallfix took 35.8 s (the traced run), 33.6 s (the panel below), 37.0, 40.4 and 40.6 s (unloaded, merged tree), and 40.0 to 43.3 s (unloaded, before `main` was merged in).
+- **Fix:** each attempt gets what is left of the node's budget.
+  - Under `deterministic` with a solve deadline, `nlp_pounce.solve_nlp` replaces every cap with the role-1 remainder (#2120), so deterministic solves are unchanged; `test_node_nlp_retry_budget` checks that at the `subsolve_wall_options` boundary.
+  - Sound for the same reason the retry deadline is: a shortened attempt only fails earlier, and a failed node stays open at its inherited parent bound.
+- **Measured:** wallfix returns at 30.0 s in three of three interleaved unloaded solves, against 37.0 to 40.6 s without the fix. An instrumented solve counts 18 shortened attempt caps.
+- **§5 panel** (in-repo corpus plus #2493's four, 30 s, interleaved; arms frozen from the merged tree, marker checked on all 78 rows):
+  - 0 errors, 146 incumbent feasibility checks; incumbents gained 0, lost 0.
+  - Wall, with minus without: mean +0.01 s, sd 0.98; wallfix 33.6 s → 30.1 s.
+  - **tspn10** certified without the fix and not with it. An instrumented solve shows the fix never fires there (1 node NLP, 1 attempt, 0 shortened caps), so both arms run the same code. It certifies near the limit (about 24 s) and flipped between arms in every panel above. Re-runs: certified 1 of 3 without the fix, 0 of 3 with it.
+  - **gabriel02's final objective** differed (22.11 without, 21.66 with). It is noise: all six re-runs end at 22.11.
+- **Verdict:** cert-clean and not harmful; ships unflagged as a bug fix (a `time_limit` overrun, not a change of search).
 
 ### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
 

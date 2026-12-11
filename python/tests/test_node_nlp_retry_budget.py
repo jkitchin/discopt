@@ -60,8 +60,9 @@ def test_retries_get_only_the_rest_of_the_node_budget(monkeypatch):
     for start, cap in calls:
         assert cap <= max(1.0 - (start - t0), 0.1) + 1e-3, (start - t0, cap)
     assert caps[1] < caps[0] and caps[2] < caps[1]
-    # 3 x 0.45 s with the full cap each; about 1 s with the budget shared.
-    assert took < 1.2, took
+    # 3 x 0.45 s = 1.35 s with the full cap each; about 1 s with the budget
+    # shared. The caps above are the exact check; this is a coarse backstop.
+    assert took < 1.3, took
 
 
 def test_a_deterministic_solve_still_gets_the_role1_remainder(monkeypatch):

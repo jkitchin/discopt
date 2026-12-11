@@ -1104,6 +1104,12 @@ def rens(
     int_mask = _int_mask(model)
     if not int_mask.any():
         return run.declined("the model has no integer column")
+    if run.stats.get("start") == "midpoint":
+        # The relaxation failed and ``_Run`` fell back to the clipped midpoint:
+        # "integral in the relaxation" would mean whatever happens to be integral
+        # there. The heuristics-first phase applies the same guard
+        # (``solver._HEUR_FIRST_NEEDS_RELAXATION``).
+        return run.declined("no relaxation solution to round (the NLP relaxation failed)")
     x = np.asarray(run.x0(), dtype=np.float64)
     idx = np.flatnonzero(int_mask)
     frac = np.abs(x[idx] - np.round(x[idx])) > _RENS_INTEGRAL_TOL
