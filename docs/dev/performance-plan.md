@@ -20639,3 +20639,34 @@ option is gone; the node LPs are serial simplex solves either way.
 cap, so a start POUNCE ran to its cap before -13 cost two caps (routing: two NLPs of
 4.76 s). The undefined start now gets `min(1 s, 25%)` of the cap and the repaired start
 the rest.
+
+**beuster and nuclear49 under OA rounding (falsified: "300 iterations are too few").**
+Standalone at 30 s, `oa_rounding` finds nuclear49 (-1.13882, round 1) in 26.7 s: its
+relaxation start alone uses its 10 s (121 iterations at 5735 columns, time limit) and each
+MILP 6.7-7.7 s, so it cannot fit the phase's budget in a 30 s solve. On beuster round 0's
+completion is locally infeasible (POUNCE 2) and rounds 1-2 stop at `subnlp`'s 300-iteration
+limit in 0.5-0.7 s with 13-25 s of cap left. The hypothesis that the cap stops a converging
+solve is false: at 1000 and 3000 iterations both completions still end at the limit
+(1.6/2.4 s and 5.2/7.0 s). The MILP's assignments are the barrier, as in the phase.
+
+**Panel p16 (commit 7aa7bd3, 30 s, the 73-instance corpus and the 31).** Flags
+`DISCOPT_HEUR_FIRST_COMPLETION`, `DISCOPT_HEUR_FIRST_EXTEND`, `DISCOPT_NLP_START_REPAIR`
+and `DISCOPT_HEUR_OA_ROUNDING` toggled together. Cert-clean: no problem rows, no errors,
+no infeasible incumbent, 172 feasibility checks executed, certified 59 -> 59. The 31:
+points 14 -> 19 (gained both crudeoil instances, routingdelay_bigm, waters, watersbp; hda
+gained in the corpus). Reruns, 3 per arm interleaved: casctanks' objective change is noise;
+two losses were consistent, 3 of 3.
+- heatexch_gen3 lost its point. With only OA rounding off it is found. OA rounding, which
+  takes what the phase has left, ran before `undercover`, the instance's finder, and
+  undercover then never ran in either pass. Five schedules compared phase-alone on the
+  seven instances it touches: `undercover` (cap 0.25) ahead of OA rounding kept every
+  find the previous order made and found heatexch_gen3 at 6.5 s of phase. OA rounding
+  with share 0.5 or 0.75 lost routingdelay_bigm (and crudeoil_lee4_08 at 0.5); OA
+  rounding after `undercover` with share 1.0 lost hda and routingdelay_bigm. This is the
+  starvation the schedule's comment records for the pump.
+- elec200 ended at 20017.5 instead of 18439.0. Without a valid bound (its objective has a
+  pole in the box) the phase's point is the answer. With the start repaired, the
+  zero-objective `feasibility_nlp` finds a point at 3.4 s and the phase stops there;
+  without it, that NLP fails and nl_dive finds 18439.0. `DISCOPT_FEASIBILITY_NLP_POLISH`
+  re-solves the point with the objective (limited-memory Hessian, 4.0 s): 18439.08 in the
+  30 s solve.

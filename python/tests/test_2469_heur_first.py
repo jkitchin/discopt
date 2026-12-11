@@ -263,12 +263,11 @@ def test_phase_respects_heuristic_switches(monkeypatch):
     _small_minlp().solve(time_limit=30, heuristics={"subnlp": False, "linear_rounding": False})
     assert not any(k.startswith(("subnlp:", "linear_rounding:")) for k in S.HEUR_FIRST_STATS)
     S.HEUR_FIRST_STATS.clear()
-    # nl_dive and oa_rounding (#2491, default ON) run first and find this model's
+    # nl_dive, undercover and oa_rounding (#2491) run first and find this model's
     # point; they are switched off so the phase reaches linear_rounding, whose
     # default is checked.
-    _small_minlp().solve(
-        time_limit=30, heuristics={"subnlp": False, "nl_dive": False, "oa_rounding": False}
-    )
+    off = {"subnlp": False, "nl_dive": False, "undercover": False, "oa_rounding": False}
+    _small_minlp().solve(time_limit=30, heuristics=off)
     assert any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS), (
         "linear_rounding runs by default"
     )

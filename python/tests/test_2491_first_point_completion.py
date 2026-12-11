@@ -180,9 +180,9 @@ def test_second_pass_reruns_only_heuristics_that_get_more_time(monkeypatch, exte
     plan = {
         "nl_dive": ("time_limit", True),  # 4.5 s of 9
         "subnlp": ("time_limit", False),  # 1.35 s cap, stops at once
+        "undercover": ("time_limit", True),  # 2.25 s
         "oa_rounding": ("declined", False),
         "linear_rounding": ("declined", False),
-        "undercover": ("time_limit", True),  # 2.25 s
         "nonconvex_pump": ("time_limit", True),  # what is left: 2.25 s
         "round_and_fix": ("time_limit", False),  # never started
     }

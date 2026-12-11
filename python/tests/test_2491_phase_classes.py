@@ -457,3 +457,51 @@ def test_subnlp_retry_shares_one_cap(monkeypatch):
     assert len(caps) == 2
     assert caps[0] == pytest.approx(1.0)
     assert sum(caps) == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize("polish", ["1", "0"])
+def test_feasibility_nlp_polishes_its_point_with_the_objective(monkeypatch, polish):
+    """The feasibility NLP drops the objective, so its point is only feasible; the
+    polish re-solves from it with the objective and keeps the better verified point
+    (elec200: 20017.5 -> 18439.0)."""
+    pytest.importorskip("pounce")
+    monkeypatch.setenv("DISCOPT_FEASIBILITY_NLP_POLISH", polish)
+    m = dm.Model("polish")
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    y = m.continuous("y", lb=0.0, ub=10.0)
+    m.subject_to(x * y >= 4.0)
+    m.minimize(x + y)
+    r = H.feasibility_nlp(m, time_limit=10.0)
+    assert r.status == "found"
+    if polish == "1":
+        assert r.objective == pytest.approx(4.0, abs=1e-4)
+        assert r.stats["polish_kept"] is True
+    else:
+        assert r.objective > 4.5  # feasible only: 13.55 measured
+        assert "polish" not in r.stats
+
+
+def test_polish_never_returns_a_worse_point(monkeypatch):
+    from discopt.solvers import NLPResult, SolveStatus
+
+    monkeypatch.setenv("DISCOPT_FEASIBILITY_NLP_POLISH", "1")
+    m = dm.Model("polish_worse")
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    m.subject_to(x * x >= 4.0)
+    m.minimize(x)
+    real = H._backend
+
+    def backend_factory(*a, **k):
+        be = real(*a, **k)
+
+        def be2(evaluator, x0, options=None, **kw):
+            if (options or {}).get("hessian_approximation") == "limited-memory":
+                return NLPResult(status=SolveStatus.OPTIMAL, x=np.array([9.0]), iterations=3)
+            return be(evaluator, x0, options=options, **kw)
+
+        return be2
+
+    monkeypatch.setattr(H, "_backend", backend_factory)
+    r = H.feasibility_nlp(m, time_limit=10.0)
+    assert r.status == "found" and r.objective < 9.0
+    assert r.stats["polish_kept"] is False

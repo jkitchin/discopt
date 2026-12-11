@@ -669,7 +669,74 @@ def feasibility_nlp(
             if out is not None and _nlp_point_usable(out):
                 found = np.asarray(out.x, dtype=np.float64)
                 break
+        polished = None
+        if found is not None and _feasibility_polish_enabled():
+            polished = _polish(run, _evaluator(model), found)
+    if polished is not None and found is not None:
+        better = _better_of(model, run, found, polished)
+        if better is not None:
+            return better
     return run.finish(found, reason_if_none="the feasibility NLP did not converge")
+
+
+def _feasibility_polish_enabled() -> bool:
+    """``DISCOPT_FEASIBILITY_NLP_POLISH`` (#2491, default ON; ``0`` opts out).
+
+    Whether :func:`feasibility_nlp` re-solves its point with the model's objective,
+    in what is left of its time. Its NLP drops the objective, so its point is only
+    feasible, and on a model whose tree adds nothing the phase's first point is the
+    answer. Measured on elec200 (no valid bound: its objective has a pole in the
+    box): the feasibility point's objective is 20017.5 (20660 from the midpoint);
+    from it the objective NLP with a limited-memory Hessian converges in 4.0 s to a
+    verified 18439.0, the point nl_dive finds when the feasibility NLP fails. With
+    the exact Hessian (every pair of points couples) it reached its 20 s limit
+    without a usable point.
+    """
+    return os.environ.get("DISCOPT_FEASIBILITY_NLP_POLISH", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+    )
+
+
+def _polish(run: "_Run", evaluator, x: np.ndarray) -> Optional[np.ndarray]:
+    """The objective NLP from the feasible point ``x`` with a limited-memory Hessian,
+    under what is left of ``run``'s time; its point if it converged, else ``None``.
+    No completion stop: ``x`` already meets the rows, so the stop would end it at once."""
+    left = run.remaining()
+    if left is not None and left <= 0.05:
+        return None
+    opts: dict[str, Any] = {"hessian_approximation": "limited-memory"}
+    if left is not None:
+        opts["max_wall_time"] = float(left)
+    out = run.backend(evaluator, x, options=opts)
+    run.stats["polish"] = str(getattr(out, "status", None))
+    if out is None or not _nlp_point_usable(out):
+        return None
+    return np.asarray(out.x, dtype=np.float64)
+
+
+def _better_of(
+    model, run: "_Run", found: np.ndarray, polished: np.ndarray
+) -> Optional[HeuristicResult]:
+    """The polished point's result when it passes the shared gate and its objective
+    is no worse than ``found``'s; ``None`` otherwise (``found`` is then finished)."""
+    from discopt.modeling.core import objective_sense_sign
+    from discopt.validation.feasibility import verify_point
+
+    res = _finish(model, run.name, polished, run.t0, run.stats, run.deadline)
+    if res.status != "found" or res.objective is None:
+        return None
+    base = verify_point(model, np.asarray(found, dtype=np.float64), with_objective=True)
+    if base.ok and base.objective is not None and np.isfinite(base.objective):
+        sign = float(objective_sense_sign(model))
+        if sign * (res.objective - base.objective) > 0.0:
+            run.stats["polish_kept"] = False
+            return None
+    run.stats["polish_kept"] = True
+    res.stats["polish_kept"] = True
+    run.close()
+    return res
 
 
 def lp_dive(

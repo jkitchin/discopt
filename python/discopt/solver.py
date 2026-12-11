@@ -17142,10 +17142,12 @@ _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
     # #2491: default ON since its section 5 panel (``DISCOPT_HEUR_NL_DIVE=off`` opts out).
     ("nl_dive", 0.5),
     ("subnlp", 0.15),
-    # #2491: ``DISCOPT_HEUR_OA_ROUNDING=off`` opts out.
+    # Before oa_rounding, which takes what is left: after it, undercover never ran on
+    # heatexch_gen3 (its finder, at 6.5 s of phase) in either pass (#2491).
+    ("undercover", 0.25),
+    # #2491: ``DISCOPT_HEUR_OA_ROUNDING=0`` opts out.
     ("oa_rounding", 1.0),
     ("linear_rounding", 0.4),
-    ("undercover", 0.25),
     ("nonconvex_pump", 1.0),
     ("round_and_fix", 1.0),
 )
@@ -17171,8 +17173,9 @@ _HEUR_FIRST_LINEAR_ROWS_SCHEDULE: tuple[tuple[str, float], ...] = (
 #: shared start already is the optimising NLP from the midpoint, and nl_dive's one
 #: leaf is the same NLP on the propagated box: on parabol5_2_2 and elec200 in a 30 s
 #: solve, nl_dive spent 3.4 s of the 9 s phase and found nothing, and on elec200 no
-#: heuristic of the phase found a point. ``feasibility_nlp`` is default OFF pending
-#: its section 5 panel, and the phase skips a heuristic that does not run.
+#: heuristic of the phase found a point. ``feasibility_nlp`` graduated on its
+#: section 5 panel (``DISCOPT_HEUR_FEASIBILITY_NLP=0`` opts out), and the phase skips
+#: a heuristic that does not run.
 _HEUR_FIRST_CONTINUOUS_SCHEDULE: tuple[tuple[str, float], ...] = (
     ("feasibility_nlp", 0.6),
     *_HEUR_FIRST_SCHEDULE,
