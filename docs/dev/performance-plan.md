@@ -20275,6 +20275,17 @@ Verification:
   10 seeds. It fails with the overrule disabled (-412 against -380) and passes with
   it. It asserts that an Accept was overruled.
 - `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
-- Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
-  `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired on `m7_ar4_1`,
-  so the profile was live).
+- Production reach, with `DISCOPT_PROFILE=1` at 30 s:
+  - On the 15 layout rows, `LazyFoldedRowScreened` is 0 everywhere
+    (`LazyStagedRowScreened` fired on `m7_ar4_1`, so the profile was live).
+  - On the in-repo corpus, the final placement was A/B'd against the same tree with
+    the overrule disabled, interleaved: the 18 instances with any lazy-master
+    activity, 3 reps, 108 checks against `minlplib.solu`, 0 problems.
+  - Status, objective and bound are identical on all 18 in every rep.
+    `LazyFoldedRowScreened` is 0 throughout.
+  - `LazyRequeue` counts are identical in both arms (`flay03m` 21, `cvxnonsep_nsig30`
+    6, and so on), and `LazyRequeueCapHit` is 0.
+  - Total wall 200.5 against 200.2 s; `cvxnonsep_psig30` 21.12 +- 0.11 against
+    21.06 +- 0.10 s.
+  - So the overrule is bound-neutral on everything measured, and the hole, though
+    real in the driver, was not reached there.
