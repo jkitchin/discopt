@@ -686,7 +686,6 @@ counters!(
     RootPassByRc,
     RootRcEffortRefused,
     RootRcAboveCutoff,
-    HeurAboveCutoff,
     RcFixCalls,
     RcFixNodesHit,
     RcFixCols,

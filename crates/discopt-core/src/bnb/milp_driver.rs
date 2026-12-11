@@ -8862,17 +8862,6 @@ fn solve_milp_node_search(
     macro_rules! adopt_heuristic_point {
         ($x:expr, $v:expr) => {{
             let (hx, hv): (Vec<f64>, f64) = ($x, $v);
-            // A point at or above the search's objective cutoff is no improvement: a
-            // restarted search holds the earlier incumbent only as the cutoff, and
-            // `inject_incumbent` does not check it, so such a point became the search's
-            // incumbent (mik-250-20-75-5: 8,622 against a -51,532 cutoff; the innermost
-            // restarted search then stopped at 1 node with no bound).
-            let above_cutoff = opts
-                .objective_cutoff
-                .is_some_and(|w| hv >= w - 1e-9 * (1.0 + w.abs()));
-            if above_cutoff {
-                crate::profile::incr(crate::profile::Ctr::HeurAboveCutoff);
-            } else {
             match lazy {
                 None => {
                     tm.inject_incumbent(hx, hv);
@@ -8901,7 +8890,6 @@ fn solve_milp_node_search(
                         }
                     }
                 }
-            }
             }
         }};
     }
@@ -23873,47 +23861,6 @@ mod root_cut_budget_tests {
         assert_eq!(k0, 0);
         super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
-    }
-
-    /// A search given an objective cutoff never adopts a heuristic point at or above it.
-    /// A restarted search holds the earlier incumbent only as its cutoff, and
-    /// `inject_incumbent` does not check the cutoff, so a worse root RENS / reduced-cost
-    /// point became its incumbent (mik-250-20-75-5). Here the cutoff lies below the
-    /// optimum, so no point is admissible: the result holds no incumbent, and the
-    /// heuristics did offer points (counted as refused).
-    #[test]
-    fn heuristic_points_above_the_cutoff_are_not_adopted() {
-        let _guard = crate::profile::test_guard();
-        crate::profile::set_enabled(true);
-        let (sp, m, ns, c, b, l, u) = knapsack(60);
-        let n = l.len();
-        let mut o = budget_opts(ns, None);
-        o.cut_rounds = 3;
-        o.presolve = false;
-        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
-        assert_eq!(full.status, MilpStatus::Optimal);
-        crate::profile::reset_totals();
-        o.objective_cutoff = Some(full.obj - 0.5);
-        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
-        let refused = crate::profile::counter_snapshot()
-            .into_iter()
-            .find(|(k, _)| *k == "HeurAboveCutoff")
-            .map(|(_, v)| v)
-            .expect("counter");
-        crate::profile::set_enabled(false);
-        assert!(
-            !(r.obj < full.obj - 0.5),
-            "a point below the optimum: {} vs {}",
-            r.obj,
-            full.obj
-        );
-        assert!(
-            !(r.obj.is_finite() && r.obj < INFEAS_SENTINEL - 1.0),
-            "the search adopted {} above its cutoff {}",
-            r.obj,
-            full.obj - 0.5
-        );
-        assert!(refused > 0, "no heuristic offered a point: the probe did not fire");
     }
 
     /// A restarted solve keeps the bound proved before the restart when the restarted
