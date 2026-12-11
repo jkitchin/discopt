@@ -8,6 +8,8 @@ future rules can be added without changing solver-side plumbing.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import inspect
 import logging
 import math
@@ -16,7 +18,7 @@ import os
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, NoReturn, Optional, Sequence, TypeVar
+from typing import Callable, Iterator, NoReturn, Optional, Sequence, TypeVar
 
 import numpy as np
 
@@ -3316,8 +3318,33 @@ def _affine_box_interval(
 _LP_SIGN_MARGIN = 1e-7
 
 
+#: #2492: set inside :func:`sign_lps_suppressed`; :func:`_lp_sign_enabled` then
+#: reads ``False`` whatever ``DISCOPT_FBBT_SIGN_DOMAIN`` says.
+_SIGN_LPS_SUPPRESSED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "discopt_sign_lps_suppressed", default=False
+)
+
+
+@contextlib.contextmanager
+def sign_lps_suppressed() -> Iterator[None]:
+    """Run the enclosed tightening without the #1981 sign LPs, as if
+    ``DISCOPT_FBBT_SIGN_DOMAIN=0`` (#2492, the LP pump's sub-NLP refutation).
+
+    Sound: it only forgoes a tightening. Scoped to the ``with`` block (a context
+    variable), so a solve's other FBBT calls keep the rule.
+    """
+    token = _SIGN_LPS_SUPPRESSED.set(True)
+    try:
+        yield
+    finally:
+        _SIGN_LPS_SUPPRESSED.reset(token)
+
+
 def _lp_sign_enabled() -> bool:
-    """#1981: the LP-implied sign of an affine factor (``DISCOPT_FBBT_SIGN_DOMAIN``, on)."""
+    """#1981: the LP-implied sign of an affine factor (``DISCOPT_FBBT_SIGN_DOMAIN``, on).
+    ``False`` inside :func:`sign_lps_suppressed`."""
+    if _SIGN_LPS_SUPPRESSED.get():
+        return False
     return os.environ.get("DISCOPT_FBBT_SIGN_DOMAIN", "1").strip().lower() not in (
         "0",
         "false",

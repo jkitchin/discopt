@@ -38,6 +38,7 @@ the changes. See ``THIRD_PARTY_NOTICES.md``.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -146,6 +147,99 @@ def lp_pump_cycle_loop_enabled() -> bool:
     )
 
 
+def lp_pump_refute_enabled() -> bool:
+    """``DISCOPT_LP_PUMP_REFUTE`` (#2492), read at call time. Default OFF.
+
+    With it on, the revised pump (:func:`lp_pump_cycle_loop_enabled`) refutes an
+    integer assignment before paying for its sub-NLP, the way SCIP's subnlp
+    heuristic runs on a fixed assignment that propagation and the LP have not
+    already ruled out (:func:`_assignment_refuted`): Rust FBBT on the box with the
+    integers fixed, then the McCormick LP over the propagated box. Either proving
+    the box empty skips the sub-NLP. The sub-NLP itself then runs without the
+    #1981 sign LPs (:func:`~discopt._relax.nonlinear_bound_tightening.sign_lps_suppressed`).
+
+    Soundness: the refutation only decides whether a primal heuristic runs; it
+    never reaches a bound, a cut or a pruning decision, and every point the pump
+    yields is verified as before.
+
+    Entry measurement (#2492, standalone pump at 30 s, 50 instances, interleaved):
+    a verified point on 26 instances with and without it; within the 4.5 s the pump
+    has in a solve, 12 -> 16. 129 of 176 sub-NLPs refuted, no assignment whose
+    sub-NLP found a point ever refuted. Time to point: ``nuclear14a`` 12.1 -> 3.7 s,
+    ``crudeoil_li05`` 21.3 -> 6.7 s, ``crudeoil_pooling_ct4`` 8.0 -> 4.0 s. On
+    ``crudeoil_li05``'s first assignment the sub-NLP's bound refutation spent 5.2 of
+    6.2 s in 272 sign LPs and refuted nothing; FBBT + LP refuted it in 0.18 s.
+    """
+    return os.environ.get("DISCOPT_LP_PUMP_REFUTE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _assignment_refuted(
+    model: Model,
+    terms,
+    prop,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    idx: np.ndarray,
+    target: np.ndarray,
+    deadline: float,
+    engine: str,
+) -> Optional[str]:
+    """``"fbbt"`` or ``"lp"`` when the box ``[lb, ub]`` with ``idx`` fixed at
+    ``target`` is proven empty, ``None`` otherwise (also when the deadline cuts
+    either step short: no proof is no refutation).
+
+    ``prop`` is the pump's :class:`~discopt._relax.undercover._SeedBoxPropagator`
+    (``None`` when the model has no usable Rust repr: the LP then runs on the fixed
+    box unpropagated). The LP is the McCormick relaxation of the propagated box
+    with a zero objective; ``infeasible`` from it is a proof, any other status is
+    not. SCIP refutes such an assignment the same way: on ``crudeoil_li05``'s fixed
+    integers propagation alone and the LP alone do not settle it at the root, the
+    two together do at node 1 (#2492).
+    """
+    from discopt._relax.discretization import DiscretizationState
+    from discopt._relax.milp_relaxation import MilpRelaxationModel, build_milp_relaxation
+    from discopt._relax.uniform_relax import RelaxationBuildAborted
+
+    flo, fhi = lb.copy(), ub.copy()
+    flo[idx] = target
+    fhi[idx] = target
+    if prop is not None:
+        prop.reset(flo, fhi)
+        if not prop.start(deadline):
+            return "fbbt"
+        flo, fhi = prop.lb.copy(), prop.ub.copy()
+    if time.perf_counter() >= deadline:
+        return None
+    try:
+        relax, _ = build_milp_relaxation(
+            model,
+            terms,
+            DiscretizationState(),
+            bound_override=(flo, fhi),
+            build_deadline=deadline,
+            abort_deadline=deadline,
+            skip_convex_lift=True,
+        )
+    except RelaxationBuildAborted:
+        return None
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    res = MilpRelaxationModel(
+        np.zeros(len(relax._bounds), dtype=np.float64),
+        relax._A_ub,
+        relax._b_ub,
+        relax._bounds,
+        integrality=None,
+    ).solve(time_limit=left if math.isfinite(left) else None, backend=engine)
+    return "lp" if res.status == "infeasible" else None
+
+
 def lp_feasibility_pump(
     model: Model,
     lb: np.ndarray,
@@ -171,6 +265,7 @@ def lp_feasibility_pump(
     """
     from discopt._relax.discretization import DiscretizationState
     from discopt._relax.milp_relaxation import MilpRelaxationModel, build_milp_relaxation
+    from discopt._relax.nonlinear_bound_tightening import sign_lps_suppressed
     from discopt._relax.primal_heuristics import subnlp
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
@@ -186,12 +281,14 @@ def lp_feasibility_pump(
     # #2492: the revised pump (``DISCOPT_LP_PUMP_CYCLE_LOOP``) is the cycle loop plus
     # the cheaper build and the engine cap below, measured together.
     revised = lp_pump_cycle_loop_enabled()
+    refute = revised and lp_pump_refute_enabled()
+    terms = classify_nonlinear_terms(model)
     # A relaxation that cannot be built in the budget gives no projection:
     # RelaxationBuildAborted is that documented decline (see lp_spatial_bb).
     try:
         relax, _varmap = build_milp_relaxation(
             model,
-            classify_nonlinear_terms(model),
+            terms,
             DiscretizationState(),
             bound_override=(lb, ub),
             build_deadline=deadline,
@@ -248,6 +345,13 @@ def lp_feasibility_pump(
     if x_lp is None:
         return
 
+    prop = None
+    if refute:
+        from discopt._relax.undercover import _SeedBoxPropagator
+
+        p = _SeedBoxPropagator(model, lb, ub, np.asarray(int_mask, dtype=bool)[:n])
+        prop = p if p.usable else None
+
     def _complete(x_proj: np.ndarray, target: np.ndarray) -> Optional[np.ndarray]:
         """The fixed-integer sub-NLP from the projection, ``target`` on the integers
         (the #2436 loop's completion below, as a callable for :func:`_cycle_loop`)."""
@@ -257,18 +361,32 @@ def lp_feasibility_pump(
         left = deadline - time.perf_counter()
         if left <= 0.0:
             return None
-        cand = subnlp(
-            model,
-            x0,
-            evaluator=evaluator,
-            backend=backend,
-            nlp_options=nlp_options,
-            time_budget=_role2_budget(min(_SUBNLP_MAX_S, left)),
-            # The cap must hold the refutation pass too, as in the kernel seed
-            # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
-            # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
-            bound_refutation=True,
-        )
+        sub_deadline = time.perf_counter() + min(_SUBNLP_MAX_S, left)
+        if refute:
+            # #2492 (``DISCOPT_LP_PUMP_REFUTE``): skip a sub-NLP whose fixed box
+            # FBBT + the McCormick LP prove empty. Heuristic gating only.
+            why = _assignment_refuted(
+                model, terms, prop, lb, ub, idx, x0[idx], sub_deadline, engines[-1]
+            )
+            if why is not None:
+                st["refuted_" + why] = st.get("refuted_" + why, 0) + 1
+                return None
+            left = sub_deadline - time.perf_counter()
+            if left <= 0.0:
+                return None
+        with sign_lps_suppressed() if refute else contextlib.nullcontext():
+            cand = subnlp(
+                model,
+                x0,
+                evaluator=evaluator,
+                backend=backend,
+                nlp_options=nlp_options,
+                time_budget=_role2_budget(min(_SUBNLP_MAX_S, left)),
+                # The cap must hold the refutation pass too, as in the kernel seed
+                # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
+                # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
+                bound_refutation=True,
+            )
         if cand is not None and cand[0] is not None:
             st["yielded"] = st.get("yielded", 0) + 1
             return np.asarray(cand[0], dtype=np.float64)
