@@ -1126,7 +1126,8 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   the #2013 stall guard converts 0 of 7 (§6).
 - **SP-10.** falsified; nothing built; the largest pre-node phase is 4.4% of
   wall on the selected set, all of them together 13% (§6).
-- **SP-11.** open; flag tbd.
+- **SP-11.** falsified; nothing built; 3 of 10 corrected rows certify at 120
+  s, below the kill bar of 4; node cut rounds 4: 0 new, 1 lost (§6).
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1507,6 +1508,43 @@ convertible one; ex7_3_6 is reference-infeasible.
     lever for this class is the per-node cost of the OA search, not set-up.
     With the freed time, squfl030-100persp now finds 363.0939 (reference
     363.0938) in both reps at 30 s, where it ended at 1515.0.
+- **2026-12-11, SP-11. "The sssd gap is last-mile."** Falsified by its kill
+  criterion; nothing built. Main `3988b739d`. Every figure below is from runs
+  made one at a time (a solve uses about 3.4 cores; two at a time inflated
+  walls about 2x, which first put three rows that certify at 30 s into the
+  open set; corrected on review of #2529).
+  - Selection as written (§4 SP-11) on the v0.15 panel: 19 rows, of which 3
+    are open on `lp_nlp_bb` on main at 30 s (squfl020-150persp,
+    squfl025-040persp, squfl030-100persp), below `min set` 8. The clause
+    "incumbent within tolerance of the reference" removes the family the
+    item is about: 14 sssd rows were `feasible` on v0.15 at gap 3e-4 to 7e-3,
+    all with an incumbent 1e-4 to 6e-3 above the reference.
+  - Corrected set: those 14 at 30 s on main, 2 reps. Four certify in both
+    (sssd15-06 17.6 s, sssd15-06persp 24.4 s, sssd16-07persp 24.0 s,
+    sssd15-08persp 24.0 s; open on v0.15, not attributed to one change); 10
+    are open in both.
+  - Kill criterion, the 10 at 120 s: 3 certify (sssd15-08 59.7 s, sssd16-07
+    57.1 s, sssd18-08persp 84.5 s), fewer than 4, so it fires. The bound still
+    moves on the other 7 (its gap to the reference at 30 s / 119 s: 2.1e-4 /
+    7.1e-5 down to 6.1e-4 / 4.5e-4), and 4 of them also hold incumbents 2e-4
+    to 7.4e-4 above the reference: a primal gap as well as a bound tail.
+  - Levers, for the record. 120 s, single runs two at a time (walls inflated
+    as above): `DISCOPT_OA_NODE_CUT_ROUNDS=4` and `DISCOPT_OA_NODE_CUT_CAP=2000`
+    certify 6 and 5 of 13. Interleaved check of the first, 30 s, 2 reps, one
+    run at a time, 14 rows, incumbents verified: 0 new and 1 lost
+    (sssd15-08persp certifies at 24 s by default and in neither rep with 4).
+    Neither is adopted.
+  - What would move the 7: both halves at once, a better incumbent (4 rows)
+    and a faster bound tail. The item's sketch (reduced-cost fixing with the
+    NLP incumbent, OA rows at the incumbent) addresses the bound only.
+- **2026-12-11, resume after SP-10.** SP-9 and SP-10 were two falsified items
+  in a row; the loop stopped and reported. The owner said "speed up the
+  perspective family, then sp-11": the persp pre-search work (#2528, not a
+  plan item) ran first, and the loop resumed at SP-11 with the counter
+  starting fresh.
+- **2026-12-11, after SP-11.** Falsified count since the resume: 1, so §0
+  does not stop the loop. The next item in the execution order is SP-0, the
+  one item still open.
 
 ## 7. Standing gates (every PR from this plan)
 
