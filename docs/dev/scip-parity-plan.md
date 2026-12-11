@@ -989,7 +989,9 @@ min set: 5.
 
 ### SP-10. Time to first node and constant factors
 
-Status: open. Prerequisite: SP-3, SP-8 (their profiler). Run after the
+Status: falsified (2026-12-11, §6): no phase before the first node holds more
+than 4.4% of the selected set's wall. Prerequisite: SP-3, SP-8 (their
+profiler). Run after the
 bound-side items so it measures what remains.
 
 Hypothesis: a fixed share of the 30 s goes to work before the first tree node
@@ -1122,15 +1124,15 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   that neither engine finds at 120-240 s (§6).
 - **SP-9.** falsified; nothing built; SCIP's root bound is 0 too, and lifting
   the #2013 stall guard converts 0 of 7 (§6).
-- **SP-10.** open; no flag.
+- **SP-10.** falsified; nothing built; the largest pre-node phase is 4.4% of
+  wall on the selected set, all of them together 13% (§6).
 - **SP-11.** open; flag tbd.
 
 Defects fixed along the way (no flag; not plan items):
 
-- **Box clip vs exit gate** (#2523, open). +1 new on its branch (maxmineig2),
-  0 lost; not on main until #2523 merges. The funnel
-  projection and the #1537 E repair no longer trade a point the exit gate passes
-  for one it refuses (§6).
+- **Box clip vs exit gate** (#2523, merged). +1 new (maxmineig2), 0 lost. The
+  funnel projection and the #1537 E repair no longer trade a point the exit
+  gate passes for one it refuses (§6).
 
 ## 6. Falsification log and measurement record
 
@@ -1419,8 +1421,7 @@ what changes in the plan. Newest last.
   propagation) together with node separation; a master-node propagator for
   convex rows is an engine project. Falsified count since the resume: 1.
 
-**Defect fixed along the way: box clip vs exit gate (2026-12-11, #2523,
-open).** The
+**Defect fixed along the way: box clip vs exit gate (2026-12-11, #2523).** The
 SP-8 phase probe flagged maxmineig2 exiting `feasible` at 6 s of 30. The
 NLP-relaxation pump's point verifies at the optimum (0.3955067), but 47 columns
 sit ~1e-12 under a 1e-8 lower bound. Clipping them puts row 38 1.857e-5 out,
@@ -1439,6 +1440,36 @@ Panels, main vs branch on one built extension, arms interleaved:
 
 Of the two SCIP-only rows that showed the exit-gate message, this was the
 convertible one; ex7_3_6 is reference-infeasible.
+
+- **2026-12-11, SP-10. "A fixed share of the budget before the first node
+  separates the 45 s solves from the 30 s ones."** Falsified; nothing built.
+  Selected set: the 23 SCIP-only rows that solved at 45 s and not at 30 s on
+  v0.15, plus 40 jointly solved instances sampled evenly by wall. Phase
+  profile (`perf_counter` wrappers around the setup phases, no profiler), 30 s,
+  main `d96790a31`, 2 reps, 126 runs; none crashed and every run's hooks fired.
+  - Selected set, 1260 s of wall: relaxation build 4.4%, convexity
+    classification 3.2%, early primal 2.3%, SOC rewrite gate 2.1%, nonlinear
+    tightening 0.9%, heuristics-first 0.4%; together 13%. The native kernel's
+    tree (18%) is the search, not setup. The kill criterion (no pre-node phase
+    above 15%) fires.
+  - Jointly solved 40 (336 s): classification 6.5%, SOC gate 5.4%, early
+    primal 4.2%.
+  - Two selected rows are setup-bound, each alone: t1000 (relaxation build 22
+    of 32 s) and st_e32 (root bound at 21 s). Five of the 23 already certify at
+    30 s on main in both reps, and squfl025-040persp in one of two.
+  - A class below the bar: the `persp` squfl rows and emfl100_5_5 spend about
+    12 of 31 s before the OA search (squfl030-100persp, squfl040-080persp,
+    emfl100_5_5; 3.5 s on squfl025-040persp). On squfl030-100persp:
+    classification of the original model inside the SOC rewrite's pre-gate,
+    4.3 s; the rewrite itself, which turns all 3000 rows to norm form, 6.8 s
+    including that pre-gate; then a second classification of the rewritten
+    model, 2.1 s. The cost is per-row classification (9,100 rows; the
+    fractional-epigraph pattern alone 2.7 s self time over 3000 calls).
+    Reusing the first classification for rows the rewrite leaves alone, and a
+    cheaper pattern check, is bound-neutral and the lever for this class; it
+    is not an SP-10 implementation under the criterion.
+- **2026-12-11, escalation after SP-10.** SP-9 and SP-10 are two falsified
+  items in a row since the resume; the loop stops and reports.
 
 ## 7. Standing gates (every PR from this plan)
 
@@ -1465,11 +1496,11 @@ convertible one; ex7_3_6 is reference-infeasible.
    node throughput and dive rounding together). SP-4 is the only item that has
    converted instances (+2); SP-5 to SP-9 converted none. Counting only
    conversions attributed to loop items, the deficit is about 106. Since the
-   SCIP-only list was drawn, four more certify on main at 30 s:
+   SCIP-only list was drawn, five more certify on main at 30 s:
    p_ball_10b_5p_3d_m (SP-4's cap scaling, found in SP-9's re-measure, not in
-   SP-4's panel), and chimera_mis-01, -02 and carton9 (other work). Counting
-   those, it is about 102; maxmineig2 is fixed in #2523 (open) and would make it
-   about 101. The levers left in §2 are engine projects, not loop items.
+   SP-4's panel), maxmineig2 (#2523, a defect fix), and chimera_mis-01, -02 and
+   carton9 (other work). Counting those, it is about 101. The levers left in
+   §2 are engine projects, not loop items.
 2. **Layout instances (fo7, m7, no7, o7; 11).** SCIP solves them by raw node
    throughput, 6.5k-45k nodes at about 1800 nodes/s. The lazy master runs about
    300 nodes/s. Every search-side lever on this family is already falsified
