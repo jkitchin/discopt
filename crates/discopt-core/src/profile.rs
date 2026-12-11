@@ -498,6 +498,7 @@ counters!(
     // already returned that waits for the next fold.
     LazyStagedRowScreened,
     LazyFoldedRowScreened,
+    LazyRowHeurDropped,
     // #2481: improving heuristic points a lazy driver could not separate because
     // they were not structural-length (dropped; expected 0).
     LazyHeurWrongLength,

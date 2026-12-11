@@ -19631,10 +19631,19 @@ rounding heuristic `try_rounding_csc` checks feasibility against the original ro
 - Its point reached the separator, which had no new row to return, and was accepted.
 
 #2481's `LazyStagedRowScreened` closed the same hole for rows still staged, but not for
-rows already folded. `separate_screened!` now also screens against every folded lazy
-row (`LazyFoldedRowScreened`), whichever heuristic proposed the point.
+rows already folded. Two fixes, either sufficient on the test:
+- **At the source.** The node evaluator now carries the folded lazy rows
+  (`NodeCtx::lazy_rows`). A rounding or dive point that breaks one is dropped at the
+  node (`LazyRowHeurDropped`), so the dive still gets its turn when rounding's point is
+  dropped. `point_verified` is unchanged, because it also judges the node's own LP
+  point.
+- **As the guard behind it.** `separate_screened!` also screens every point against
+  the folded lazy rows (`LazyFoldedRowScreened`), whichever heuristic proposed it.
+
+Verification:
 - Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
-  10 seeds. It fails without the screen (-412 against -380) and passes with it.
+  10 seeds. It fails with both fixes off (-412 against -380) and passes with either one
+  alone. It asserts that the node filter fired and that the screen then saw nothing.
 - `cargo test -p discopt-core`: 1458 passed.
 - Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
   `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired once on
