@@ -47,7 +47,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from discopt.modeling.core import Model
+from discopt.modeling.core import Constraint, Model
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,9 @@ def lp_feasibility_pump(
     ``max_rounds`` projections whatever the clock says. ``stats`` (optional) counts
     ``built`` relaxations, ``rounds`` (projection LPs), ``subnlps`` and ``yielded``
     points. The generator ends when the deadline passes, the relaxation cannot be
-    built, or a projection LP returns no point.
+    built, or a projection LP returns no point. It yields nothing on a model with an
+    SOS, logical, indicator or disjunctive constraint (the relaxation would drop
+    those rows), recording why in ``stats["stop"]``.
     """
     from discopt._relax.discretization import DiscretizationState
     from discopt._relax.milp_relaxation import MilpRelaxationModel, build_milp_relaxation
@@ -182,6 +184,15 @@ def lp_feasibility_pump(
     n = lb.shape[0]
     idx = np.flatnonzero(np.asarray(int_mask, dtype=bool)[:n])
     if idx.size == 0 or time.perf_counter() >= deadline:
+        return
+    # The McCormick relaxation reads every constraint's algebraic body, and an SOS,
+    # logical, indicator or disjunctive constraint has none: the build raised
+    # ``AttributeError`` on an ``if_then`` model. Decline with the reason, before the
+    # build, rather than project onto a relaxation that drops those constraints (the
+    # same guard as ``nonconvex_pump``, #2469).
+    _other = sorted({type(c).__name__ for c in model._constraints if not isinstance(c, Constraint)})
+    if _other:
+        st["stop"] = f"non-algebraic constraints ({', '.join(_other)}) are not supported"
         return
     # #2492: the revised pump (``DISCOPT_LP_PUMP_CYCLE_LOOP``) is the cycle loop plus
     # the cheaper build and the engine cap below, measured together.

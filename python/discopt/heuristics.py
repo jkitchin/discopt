@@ -1075,7 +1075,8 @@ def lp_feasibility_pump(
     fixed-integer sub-NLP (:func:`discopt._relax.lp_feasibility_pump.lp_feasibility_pump`;
     its rounding loop is chosen by ``DISCOPT_LP_PUMP_CYCLE_LOOP``). The first candidate
     that verifies on the model is returned. Needs no NLP start: ``start`` and
-    ``incumbent`` are unused. Declines on a model with no integer column. ``seed``
+    ``incumbent`` are unused. Declines on a model with no integer column, and on one
+    with an SOS, logical, indicator or disjunctive constraint. ``seed``
     drives the cycle perturbations; ``max_rounds`` (default
     :data:`~discopt._relax.lp_feasibility_pump.MAX_ROUNDS`) bounds the projections,
     so a call with no ``time_limit`` ends.
@@ -1121,6 +1122,8 @@ def lp_feasibility_pump(
     finally:
         run.stats.update(st)
         run.stats["candidates_rejected"] = rejected
+    if st.get("stop"):
+        return run.declined(st["stop"])
     if not st.get("built"):
         return run.declined("the relaxation could not be built in the time limit")
     return run.finish(x)
