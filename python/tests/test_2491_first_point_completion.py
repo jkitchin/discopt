@@ -141,9 +141,13 @@ def _mixed():
     return m
 
 
-def _fake(status, calls, name, found_on=None):
+def _fake(status, calls, name, found_on=None, clock=None):
+    """A heuristic that returns ``status``; with ``clock``, it uses its whole cap."""
+
     def f(model, *, start=None, time_limit=None, deterministic=False, **k):
         calls.append((name, round(float(time_limit), 3)))
+        if clock is not None:
+            clock[0] += float(time_limit)
         if found_on is not None and len([c for c in calls if c[0] == name]) == found_on:
             x = np.array([1.0, 1.0])
             return HeuristicResult(name, "found", x_flat=x, objective=1.49, reason="")
@@ -152,63 +156,86 @@ def _fake(status, calls, name, found_on=None):
     return f
 
 
+def _fake_clock(monkeypatch):
+    """``time.perf_counter`` plus an offset the fakes advance: a fake that "uses its
+    cap" moves the clock by it, in no real time."""
+    real = time.perf_counter
+    clock = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: real() + clock[0])
+    return clock
+
+
 @pytest.mark.parametrize("extend", ["1", "0"])
-def test_second_pass_reruns_only_the_heuristics_stopped_on_time(monkeypatch, extend):
+def test_second_pass_reruns_only_heuristics_that_get_more_time(monkeypatch, extend):
+    """The second pass reruns a heuristic stopped on time (or never started) only when
+    its cap grows: under ``deterministic`` the same cap repeats the same run."""
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_EXTEND", extend)
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
     calls: list = []
-    statuses = {
-        "nl_dive": "not_found",
-        "subnlp": "time_limit",
-        "linear_rounding": "declined",
-        "undercover": "time_limit",
-        "nonconvex_pump": "not_found",
-        "round_and_fix": "time_limit",
+    clock = _fake_clock(monkeypatch)
+    # (status, uses its whole cap)
+    plan = {
+        "nl_dive": ("time_limit", True),  # 4.5 s of 9
+        "subnlp": ("time_limit", False),  # 1.35 s cap, stops at once
+        "oa_rounding": ("declined", False),
+        "linear_rounding": ("declined", False),
+        "undercover": ("time_limit", True),  # 2.25 s
+        "nonconvex_pump": ("time_limit", True),  # what is left: 2.25 s
+        "round_and_fix": ("time_limit", False),  # never started
     }
-    for name, st in statuses.items():
+    for name, (st, uses) in plan.items():
+        found_on = 2 if name == "nonconvex_pump" else None
         monkeypatch.setattr(
-            H, name, _fake(st, calls, name, found_on=2 if name == "round_and_fix" else None)
+            H, name, _fake(st, calls, name, found_on=found_on, clock=clock if uses else None)
         )
-    t = time.perf_counter()
     out = S._heur_first_point(_mixed(), 30.0)
     names = [c[0] for c in calls]
-    assert names[:6] == list(statuses)
+    assert names[:6] == list(plan)[:6]
+    assert calls[5][1] == pytest.approx(2.25, abs=0.05)
     if extend == "0":
         assert out is None and len(names) == 6
         return
-    # The second pass: subnlp, undercover, round_and_fix, in order, each under its
-    # own share of the 9 s extension; round_and_fix finds the point.
-    assert names[6:] == ["subnlp", "undercover", "round_and_fix"]
-    assert calls[6][1] == pytest.approx(0.15 * 9.0, abs=0.05)
-    assert calls[7][1] == pytest.approx(0.25 * 9.0, abs=0.05)
-    assert out is not None and out[2] == "round_and_fix"
-    assert time.perf_counter() - t < 5.0
+    # nl_dive (4.5 -> 4.5), subnlp (1.35 -> 1.35) and undercover (2.25 -> 2.25) are
+    # skipped; the pump gets the whole 9 s extension (2.25 before) and finds the point.
+    assert names[6:] == ["nonconvex_pump"]
+    assert calls[6][1] == pytest.approx(9.0, abs=0.05)
+    assert out is not None and out[2] == "nonconvex_pump"
+    assert S.HEUR_FIRST_STATS["subnlp:rerun_skipped"] >= 1
 
 
-@pytest.mark.parametrize("elapsed, second", [(15.0, True), (21.0, False)])
+@pytest.mark.parametrize("elapsed, second", [(5.0, True), (12.0, False)])
 def test_second_pass_ends_by_the_solve_clock(monkeypatch, elapsed, second):
-    """The second pass ends by 70% of ``time_limit`` from the solve's start: a solve
-    whose setup took 15 s of 30 gets about 6 s, one at 21 s gets none."""
+    """The second pass ends by 70% of ``time_limit`` from the solve's start. nl_dive
+    uses the whole 9 s phase, so the others never start; a solve whose setup took 5 s
+    of 30 then has 21 - 5 - 9 = 7 s for them, one at 12 s has none."""
     import discopt.solver as S
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_EXTEND", raising=False)
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
     calls: list = []
-    for name, _ in S._HEUR_FIRST_SCHEDULE:
+    clock = _fake_clock(monkeypatch)
+    sched = S._HEUR_FIRST_SCHEDULE
+    for name, _ in sched:
         monkeypatch.setattr(H, name, _fake("time_limit", calls, name))
+
+    def phase_eater(model, *, start=None, time_limit=None, deterministic=False, **k):
+        calls.append(("nl_dive", round(float(time_limit), 3)))
+        clock[0] += 9.0
+        return HeuristicResult("nl_dive", "time_limit", reason="time_limit")
+
+    monkeypatch.setattr(H, "nl_dive", phase_eater)
     out = S._heur_first_point(_mixed(), 30.0, solve_t0=time.perf_counter() - elapsed)
     assert out is None
-    n = len(S._HEUR_FIRST_SCHEDULE)
+    assert calls[0][0] == "nl_dive"
     if not second:
-        assert len(calls) == n
+        assert len(calls) == 1
         return
-    assert len(calls) > n
-    # nl_dive's share of what is left: 0.5 * (0.7 * 30 - 15) = 3 s, not 0.5 * 9 s.
-    assert calls[n][0] == "nl_dive"
-    assert calls[n][1] == pytest.approx(0.5 * (0.7 * 30.0 - elapsed), abs=0.1)
+    # nl_dive's cap would shrink (4.5 -> 3.5 s): skipped. subnlp never ran: 0.15 * 7 s.
+    assert calls[1][0] == "subnlp"
+    assert calls[1][1] == pytest.approx(0.15 * (21.0 - elapsed - 9.0), abs=0.1)
 
 
 def test_each_heuristic_runs_under_its_own_deadline(monkeypatch):

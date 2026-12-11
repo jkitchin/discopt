@@ -328,3 +328,45 @@ def test_kernel_spec_build_gets_the_dive_deadline(monkeypatch):
     heuristics.lp_dive(m, time_limit=5.0)
     assert len(seen) == 1 and seen[0] is not None
     assert t < seen[0] <= t + 5.0 + 0.5
+
+
+def test_node_lps_survive_an_earlier_highs_solve():
+    """HiGHS's thread scheduler is process-wide: a ``Highs`` set to ``threads=1``
+    after a default solve has started it returns kError on every ``run``, and each
+    node LP was dropped as ``unknown`` (#2491). A fresh process, so that the earlier
+    solve is the first one, whatever ran before this test."""
+    pytest.importorskip("highspy")
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import highspy, numpy as np, sys
+        sys.path.insert(0, sys.argv[1])
+        lp = highspy.HighsLp()
+        lp.num_col_, lp.num_row_ = 1, 0
+        lp.col_cost_ = np.array([1.0])
+        lp.col_lower_, lp.col_upper_ = np.array([0.0]), np.array([1.0])
+        lp.integrality_ = [highspy.HighsVarType.kInteger]
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.passModel(lp)
+        assert h.run() == highspy.HighsStatus.kOk
+        import test_2491_lp_dive as T
+        from discopt import heuristics
+        r = heuristics.lp_dive(T._model(), time_limit=20.0)
+        assert r.status == "found", (r.reason, r.stats)
+        assert not r.stats.get("lp_other_status"), r.stats
+        print("OK")
+        """
+    )
+    import os
+
+    out = subprocess.run(
+        [sys.executable, "-c", code, os.path.dirname(__file__)],
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert out.returncode == 0 and "OK" in out.stdout, out.stderr[-2000:]

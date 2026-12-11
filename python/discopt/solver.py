@@ -17142,6 +17142,8 @@ _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
     # #2491: default ON since its section 5 panel (``DISCOPT_HEUR_NL_DIVE=off`` opts out).
     ("nl_dive", 0.5),
     ("subnlp", 0.15),
+    # #2491: ``DISCOPT_HEUR_OA_ROUNDING=off`` opts out.
+    ("oa_rounding", 1.0),
     ("linear_rounding", 0.4),
     ("undercover", 0.25),
     ("nonconvex_pump", 1.0),
@@ -17426,7 +17428,7 @@ def _heur_first_run(
     from discopt.solvers._nlp_feasible_stop import first_point_phase
 
     schedule = list(_heur_first_schedule(model))
-    starved: list[str] = []
+    starved: dict[str, float] = {}
     with first_point_phase():
         out = _heur_first_schedule_run(
             model, budget, t0, deadline, backend, start, after_start, schedule, starved
@@ -17436,7 +17438,8 @@ def _heur_first_run(
         # The second pass (``_heur_first_extend_enabled``): only the heuristics the
         # first pass stopped on time or never started, each under its own share of
         # the extension (a share is a cap, 1.0 is whatever is left), under a
-        # deadline published for the extension.
+        # deadline published for the extension. A heuristic whose cap would not grow
+        # is skipped (``floor``): under ``deterministic`` it would repeat itself.
         shares = dict(schedule)
         second = [(n, shares[n]) for n in starved]
         t1 = time.perf_counter()
@@ -17453,11 +17456,16 @@ def _heur_first_run(
                 "heuristics-first (#2491): second pass, %.2f s for %s", ext, ", ".join(starved)
             )
             return _heur_first_schedule_run(
-                model, budget + ext, t0, deadline2, backend, start, ext, second, None
+                model, budget + ext, t0, deadline2, backend, start, ext, second, None, starved
             )
         finally:
             _ROLE1_DEADLINE.reset(token)
             model._solve_deadline = deadline
+
+
+#: A second-pass heuristic runs only if its cap is above this multiple of the cap
+#: the first pass stopped it at (``_heur_first_schedule_run``'s ``floor``).
+_HEUR_FIRST_RERUN_GROWTH = 1.25
 
 
 def _heur_first_schedule_run(
@@ -17469,11 +17477,20 @@ def _heur_first_schedule_run(
     start: np.ndarray,
     after_start: float,
     schedule: list[tuple[str, float]],
-    starved: Optional[list[str]],
+    starved: Optional[dict[str, float]],
+    floor: Optional[dict[str, float]] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """One pass of ``schedule`` after the shared start: the first verified point, or
     ``None``. ``starved``, when given, collects the heuristics that ended at their time
-    cap (status ``time_limit``) and those the pass had no time left to start."""
+    cap (status ``time_limit``), with that cap, and those the pass had no time left to
+    start, with cap 0. ``floor``, when given, skips a heuristic whose cap here is not
+    above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry.
+
+    The skip is measured: on beuster at ``time_limit=30`` the second pass reran
+    ``nl_dive`` under the same 4.5 s cap and ``deterministic`` repeated it exactly (the
+    same leaf objective, 1085287.07), as it did the pump's sub-NLPs, about 9 s in all.
+    A run that can differ is one with more time than it had (crudeoil_lee4_08's pump,
+    whose first-pass cap was what the pass had left)."""
     from discopt import heuristics as _H
     from discopt.solver_tuning import current as _current_tuning_hf
 
@@ -17482,13 +17499,16 @@ def _heur_first_schedule_run(
         left = deadline - time.perf_counter()
         if left <= 0.05:
             if starved is not None and tuning.heuristic_runs(name):
-                starved.append(name)
+                starved[name] = 0.0
             continue
         # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
             continue
         cap = min(left, share * after_start)
+        if floor is not None and cap <= _HEUR_FIRST_RERUN_GROWTH * floor.get(name, 0.0):
+            HEUR_FIRST_STATS[f"{name}:rerun_skipped"] += 1
+            continue
         h_start = start
         if name == "nonconvex_pump" and _heur_first_pump_midpoint_enabled():
             h_start = _H._clipped_midpoint(model)
@@ -17513,7 +17533,7 @@ def _heur_first_schedule_run(
             model._solve_deadline = _phase_dl
         HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
         if starved is not None and r.status == "time_limit":
-            starved.append(name)
+            starved[name] = cap
         if r.status == "found" and r.x_flat is not None and r.objective is not None:
             logger.info(
                 "heuristics-first (#2469): %s found obj=%.6g in %.2f s",

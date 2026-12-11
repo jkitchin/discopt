@@ -97,6 +97,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "nl_dive",
     "lp_dive",
     "feasibility_nlp",
+    "oa_rounding",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -2784,6 +2785,13 @@ class SolverTuning:
     first in the heuristics-first phase on a model with no integer column
     (:func:`discopt.solver._heur_first_schedule`). ``"auto"`` (ON since its section 5
     panel, 2026-12-11, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+
+    heur_oa_rounding: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_OA_ROUNDING"))
+    """``linear_rounding`` with elastic linearizations of the nonlinear rows and the
+    SOS1 sets in its MILP, up to three rounds (#2491,
+    :func:`discopt.heuristics.oa_rounding`), in the heuristics-first phase.
+    ``"auto"`` (ON, panel owed, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or
+    ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

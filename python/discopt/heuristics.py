@@ -225,10 +225,18 @@ def _backend(options: dict) -> Callable:
 
 
 def _relaxation_start(model, evaluator, backend, deadline) -> tuple[np.ndarray, str]:
-    """The NLP relaxation's solution from the box midpoint, else the midpoint."""
-    from discopt._relax.primal_heuristics import _is_nlp_feasible
+    """The NLP relaxation's solution from the box midpoint, else the midpoint.
 
-    x0 = _clipped_midpoint(model)
+    A midpoint where a row or the objective is undefined is first moved to a point
+    where they are (``_finite_start``), and that point is the fallback too (#2491).
+    Measured, phase alone at ``time_limit=30``, 3 runs per arm interleaved: elec200
+    found by ``feasibility_nlp`` from this start in 3.7-3.8 s in 3 of 3, not found in
+    18.4 s in 3 of 3 from the midpoint, where its relaxation NLP iterates without
+    converging. Only retrying after a failure at the start did not recover it.
+    """
+    from discopt._relax.primal_heuristics import _finite_start, _is_nlp_feasible
+
+    x0 = _finite_start(evaluator, _clipped_midpoint(model))
     opts: dict = {"print_level": 0}
     if deadline is not None:
         left = deadline - time.perf_counter()
@@ -1429,6 +1437,52 @@ def linear_rounding(
     return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
 
 
+def oa_rounding(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """:func:`linear_rounding` with the nonlinear rows linearized into its MILP (#2491).
+
+    Up to three rounds: a MILP over the linear rows, the declared SOS1 sets and
+    elastic first-order cuts of the nonlinear rows (at ``start``, then at each
+    round's MILP point), its integers completed by :func:`subnlp`. Wraps
+    :func:`discopt._relax.primal_heuristics.oa_rounding`. Declines on a model with
+    neither an integer column nor a bounded SOS1 set, and on one with neither a
+    nonlinear row nor an SOS1 set. ``incumbent`` and ``seed`` are unused.
+
+    ``stats``: ``nonlinear_rows``, ``sos1_sets``, ``milp_<k>_wall`` and
+    ``subnlp_<k>`` per round, ``round`` (which produced the point) and ``stop``.
+    """
+    run = _Run(model, "oa_rounding", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if run.options:
+        run.close()
+        raise TypeError(f"oa_rounding: unknown options {sorted(run.options)}")
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None)
+    st: dict = {}
+    out = ph.oa_rounding(
+        model,
+        run.x0(),
+        backend=run.backend,
+        evaluator=run.evaluator,
+        deadline=run.deadline,
+        stats=st,
+    )
+    run.stats.update(st)
+    if out is None and "declined" in st:
+        return run.declined(st["declined"])
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
+
+
 def nlp_diving(
     model,
     *,
@@ -2227,6 +2281,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "linear_rounding": linear_rounding,
+    "oa_rounding": oa_rounding,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,

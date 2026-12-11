@@ -346,3 +346,114 @@ def test_subnlp_completion_respects_sos1():
     assert verify_point(m, out[0]).ok
     # Each slot kept its largest member (column 3 and column 7).
     assert out[0][3] == pytest.approx(1.0) and out[0][7] == pytest.approx(1.0)
+
+
+# ------------------------------------------------------------ start repair
+def _lmtd_model():
+    """A log-mean-temperature-style row, 0/0 at the box midpoint (beuster's class)."""
+    m = dm.Model("lmtd2491")
+    t = m.continuous("t", shape=(3,), lb=0.0, ub=10.0)
+    k = m.integer("k", lb=0, ub=3)
+    m.subject_to(dm.log((t[0] - t[2]) / (t[1] - t[2])) >= 0.2)
+    m.subject_to(t[1] - t[2] >= 1.0)
+    m.subject_to(t[0] + k >= 6.0)
+    m.minimize(t[0] + 2.0 * k)
+    return m
+
+
+def test_finite_start_moves_off_an_undefined_midpoint():
+    from discopt._relax.primal_heuristics import _finite_start
+
+    m = _lmtd_model()
+    ev = H._evaluator(m)
+    mid = H._clipped_midpoint(m)
+    with np.errstate(all="ignore"):
+        assert not np.all(np.isfinite(ev.evaluate_constraints(mid)))
+    x = _finite_start(ev, mid, frozen=np.array([False, False, False, True]))
+    assert np.all(np.isfinite(ev.evaluate_constraints(x)))
+    assert x[3] == mid[3]  # a frozen column is not moved
+    # deterministic
+    assert np.array_equal(x, _finite_start(ev, mid, frozen=np.array([False] * 3 + [True])))
+    # already finite: unchanged object values
+    assert np.array_equal(_finite_start(ev, x), x)
+
+
+def _strict_backend(calls):
+    """POUNCE as it behaves on beuster: ``ERROR`` before a step when a row is
+    undefined at the start, the real solve otherwise."""
+    from discopt.solvers import NLPResult, SolveStatus
+    from discopt.solvers.nlp_pounce import solve_nlp
+
+    def backend(evaluator, x0, **kw):
+        with np.errstate(all="ignore"):
+            g = evaluator.evaluate_constraints(np.asarray(x0, dtype=float))
+        calls.append(bool(np.all(np.isfinite(g))))
+        if not calls[-1]:
+            return NLPResult(status=SolveStatus.ERROR, x=np.asarray(x0), iterations=0)
+        return solve_nlp(evaluator, x0, **kw)
+
+    return backend
+
+
+@pytest.mark.parametrize("repair, found", [("1", True), ("0", False)])
+def test_subnlp_retries_from_a_finite_start(monkeypatch, repair, found):
+    pytest.importorskip("pounce")
+    from discopt._relax import primal_heuristics as ph
+    from discopt.validation.feasibility import verify_point
+
+    monkeypatch.setenv("DISCOPT_NLP_START_REPAIR", repair)
+    m = _lmtd_model()
+    calls: list = []
+    out = ph.subnlp(m, H._clipped_midpoint(m), backend=_strict_backend(calls))
+    assert calls[0] is False
+    assert (out is not None) is found
+    if found:
+        assert calls == [False, True]
+        assert verify_point(m, out[0]).ok
+    else:
+        assert calls == [False]
+
+
+@pytest.mark.parametrize("repair", ["1", "0"])
+def test_shared_start_is_moved_off_an_undefined_midpoint(monkeypatch, repair):
+    monkeypatch.setenv("DISCOPT_NLP_START_REPAIR", repair)
+    m = _lmtd_model()
+    ev = H._evaluator(m)
+    seen: list = []
+
+    def backend(evaluator, x0, **kw):
+        seen.append(np.asarray(x0, dtype=float).copy())
+        from discopt.solvers import NLPResult, SolveStatus
+
+        return NLPResult(status=SolveStatus.ERROR, x=np.asarray(x0), iterations=5)
+
+    x, how = H._relaxation_start(m, ev, backend, None)
+    assert how == "midpoint"
+    with np.errstate(all="ignore"):
+        finite = bool(np.all(np.isfinite(ev.evaluate_constraints(seen[0]))))
+    assert finite is (repair == "1")
+    assert np.array_equal(x, seen[0])
+
+
+def test_subnlp_retry_shares_one_cap(monkeypatch):
+    """The undefined start gets a short slice and the repaired start what is left:
+    two attempts never take two full caps (routing: two 4.76 s NLPs on a 5 s cap)."""
+    from discopt._relax import primal_heuristics as ph
+    from discopt.solvers import NLPResult, SolveStatus
+
+    monkeypatch.setenv("DISCOPT_NLP_START_REPAIR", "1")
+    clock = [0.0]
+    monkeypatch.setattr(ph, "_now", lambda: clock[0])
+    caps: list = []
+
+    def backend(evaluator, x0, options=None, **kw):
+        cap = options["max_wall_time"]
+        caps.append(cap)
+        clock[0] += cap  # burn the whole cap, as POUNCE does before -13
+        return NLPResult(status=SolveStatus.ERROR, x=np.asarray(x0), iterations=0)
+
+    m = _lmtd_model()
+    ph.subnlp(m, H._clipped_midpoint(m), backend=backend, nlp_options={"max_wall_time": 8.0})
+    assert len(caps) == 2
+    assert caps[0] == pytest.approx(1.0)
+    assert sum(caps) == pytest.approx(8.0)

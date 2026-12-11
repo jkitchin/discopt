@@ -92,7 +92,10 @@ def _highs_lp(A, b_ub, c, lo, hi, highspy):
 def _new_highs(highspy):
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
-    h.setOptionValue("threads", 1)
+    # No ``threads``: HiGHS's scheduler is process-wide, so ``threads=1`` after any
+    # earlier HiGHS solve (the phase's oa_rounding MILP, a pure-MILP solve) makes
+    # every ``run`` return kError with status kNotset, and each node LP was dropped
+    # as "unknown" (#2491). The node LPs are simplex solves, serial either way.
     return h
 
 

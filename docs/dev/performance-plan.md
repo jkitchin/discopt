@@ -20557,3 +20557,85 @@ pscostdiving); nuclear49's at 30.01 s (clique), effectively outside 30 s.
 
 **Corpus check.** Running the base phase alone at T=30 on the 74-instance corpus, it finds
 67. It fails on 4stufen, bchoco06/07/08, beuster and hda, and declines ex8_5_3.
+
+**Retraction: "every NLP overruns its cap" (2026-12-11).** A probe compared each
+heuristic NLP's run time with the `max_wall_time` its caller set and found 1.1-4.7 s of
+excess per 30 s solve on 7 of the no-point instances (beuster's `nl_dive` leaf: cap
+2.23 s, 4.47 s). I read POUNCE's `info["wall_time"]` (0.56 s for that solve) as its cap's
+clock and concluded that POUNCE leaves callback time out of `max_wall_time`. Both are
+wrong. The phase runs its heuristics under `deterministic`, and #2120 replaces every
+sub-NLP's `max_wall_time` with the role-1 remainder there, so the caps the probe compared
+against were never in force. With the exact Hessian the same leaf ended `TIME_LIMIT` at
+4.47 s, exactly that remainder, so POUNCE's clock is right and `wall_time` measures
+something narrower. A Python-side wall cap built on the claim changed nothing on the
+default path and was not kept.
+
+**Second-pass reruns.** The same consequence of `deterministic` showed in the second
+pass: on beuster it reran `nl_dive` under the same 4.5 s cap and got the same leaf
+(objective 1085287.07), as did the pump's sub-NLPs, about 9 s in all. A heuristic is now
+rerun only if its cap is above 1.25 times the one it was stopped at, which keeps
+crudeoil_lee4_08's pump (stopped at what the pass had left), and both crudeoil instances
+still find their points in a 30 s solve.
+
+**Undefined starts.** On beuster every heuristic NLP started at the box midpoint, where
+the rows `c * x34 / log((x38 - x22) / (x14 - x22))` are 0/0, and POUNCE stopped there with
+-13 at iteration 0, the shared relaxation start included. With the oracle's integers
+fixed, `subnlp` from the midpoint failed the same way, and from a start whose undefined
+rows' columns were redrawn in their box (4 draws) found the oracle's objective in 0.8 s.
+Of the 104 panel instances, 6 have an undefined midpoint. `DISCOPT_NLP_START_REPAIR`
+moves the shared start, and retries a `subnlp` that failed at its start. Phase alone at
+T=30, 3 runs per arm interleaved: elec200 found by `feasibility_nlp` in 3.7-3.9 s in 3 of 3,
+against 0 of 3 without. Repairing every `subnlp` start up front instead of retrying lost a
+synthetic LMTD model's point, which POUNCE solves from the undefined start, so `subnlp`
+retries only after a failure at the start. beuster still finds no point: its
+assignment is the barrier (SCIP finds it with ALNS at tree node 103, after 1.8 s), and its
+NLPs run about 35 ms per iteration at 157 columns.
+
+**Selective recentring on heatexch_gen2.** p15's one consistent incumbent loss
+(heatexch_gen2, 652339 -> 824551 in 4 of 4 runs) is selective recentring's: with
+recentring off the solve also ends at 824551. Folding every row into canonical
+`sum a_i z_i + k` form, which selective recentring does only for rows with a moved
+variable, changed the boxes interval arithmetic gives `integer_local_search`'s repair
+NLPs (with folding they converged in 0.1-0.3 s; without, they hit the 300-iteration limit).
+The twin's NLP is otherwise posed identically (Jacobian 484 and Hessian 124 nonzeros, the
+same values at the midpoint in both arms).
+
+**OA rounding: the linear rows' MILP with the nonlinear rows linearized.** On waters,
+watersbp, hda and routingdelay_bigm `linear_rounding`'s MILP picks an assignment the
+nonlinear rows rule out, and every completion from it fails. `oa_rounding` (default ON,
+`DISCOPT_HEUR_OA_ROUNDING=0` opts out) adds first-order linearizations of the nonlinear
+rows at the reference point, and the model's SOS1 sets (one binary per member; watersbp's
+members are declared `[0, inf)` and implied `[0, 1]`, so the big-M comes from the implied
+box), then completes the MILP point with `subnlp`. It runs up to 3 rounds, re-linearizing
+at the previous MILP point.
+- Hard cuts made beuster's and nuclear49's MILPs infeasible (a linearization of a
+  nonconvex row cuts feasible points off). Cuts with a slack each at weight 10 did not move
+  waters' assignment. Each row is now scaled to max |coefficient| 1 and its slack priced
+  1e4: never infeasible, and the cuts steer.
+- The Rust MILP under a node cap returned no point on watersbp at round 2; on HiGHS (where
+  `highspy` imports, `DISCOPT_LP_ENGINE=rust` keeps the Rust MILP) the rounds take
+  0.3-7 s.
+- Replacing every declared bound with the implied box slowed hda's round-0 MILP from
+  4.4 s to 18 s; only infinite declared bounds are replaced.
+- Standalone at 30 s: waters 0.34 s (round 0), hda 2.4 s, routingdelay_bigm 7.4 s
+  (round 1), watersbp 18.6 s (round 2). With share 0.5 after `linear_rounding` in a 30 s
+  solve, routingdelay_bigm was not found. Placed before `linear_rounding` with whatever
+  the phase has left (phase alone, T=30), all six were found by it: routingdelay_bigm
+  (147.78, at 15.98 s of phase), crudeoil_lee4_08 (131.07, 9.06 s), crudeoil_lee2_08
+  (89.9999, 8.59 s), waters (2770.6, 5.0 s), watersbp (2743.3, 8.65 s), hda (-4513.1,
+  8.85 s).
+
+**The HiGHS thread scheduler and the dive's node LPs.** `lp_dive` built its HiGHS objects
+with `threads=1`. HiGHS's scheduler is process-wide: after any earlier HiGHS solve has
+started it with the default count, a `Highs` set to `threads=1` returns kError and status
+kNotset on every `run`, so each node LP was dropped as `unknown` and the dive ended
+"tree done, 1 unsolved node LPs dropped". `oa_rounding`'s HiGHS MILP, run earlier in the
+same phase, exposed it (it showed as test-order dependence: `lp_dive`'s tests failed only
+after a phase test). A pure-MILP solve in the same process had the same effect. The
+option is gone; the node LPs are serial simplex solves either way.
+`lp_milp_highs.RESERVED_USER_OPTIONS` already refused `threads` for this reason.
+
+**A retry that took two caps.** `subnlp`'s retry from a repaired start reused the full NLP
+cap, so a start POUNCE ran to its cap before -13 cost two caps (routing: two NLPs of
+4.76 s). The undefined start now gets `min(1 s, 25%)` of the cap and the repaired start
+the rest.
