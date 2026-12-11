@@ -14,6 +14,7 @@ import logging
 
 import discopt.modeling as dm
 import numpy as np
+from discopt._affine_evaluator import post_solve_evaluator
 from discopt.modeling.core import SolveResult
 
 
@@ -64,7 +65,7 @@ def test_projection_flattens_nd_bounds_in_variable_order():
     m.minimize(dm.sum(W))
     point = lb - 1e-8  # every entry just below its own bound
     r = _result({"W": point}, objective=float(np.sum(point)))
-    out = m._project_result_onto_declared_box(r, point.ravel())
+    out = m._project_result_onto_declared_box(r, point.ravel(), post_solve_evaluator(m))
     np.testing.assert_array_equal(out, lb.ravel())
     np.testing.assert_array_equal(np.asarray(r.x["W"]), lb)
 
