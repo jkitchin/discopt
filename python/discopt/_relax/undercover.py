@@ -642,6 +642,38 @@ class _BoxPropagator:
             raise RuntimeError("undercover: model_to_repr declined on a rebuild")
 
 
+def undercover_seeded_fbbt_enabled() -> bool:
+    """``DISCOPT_UNDERCOVER_SEEDED_FBBT`` (#2492), read at call time. Default OFF.
+
+    ON: a fixing made by :class:`_SeedBoxPropagator` (:func:`fix_and_propagate`'s
+    one column, :func:`fix_and_propagate_batched`'s block) propagates from the
+    committed box with only the rows that mention the fixed columns queued
+    (``FbbtWatch.propagate``, the watch-list FBBT of ``fbbt_fp.rs`` with its index
+    built once per propagator). OFF: every fixing re-propagates the whole model from
+    the seed (``fbbt_from``, up to 20 sweeps over every row).
+
+    Why. Measured on MINLPLib pooling_sppb5stp (9753 columns, 16715 rows, 562 cover
+    columns): one ``fbbt_from`` costs 165 ms and the seeded propagation after one
+    fixing 1.2 ms, so the sequential fixing at the cover's lower bounds took 115 s
+    and takes 2.8 s, and the batched fixing of the linear-LP reference hits the
+    time limit. On both pooling_spp instances of #2492 the sequential fixing then
+    reaches a sub-MIP whose point verifies (NLP solves there are all refused: the
+    models have more equality rows than columns, which Ipopt-style solvers decline).
+
+    Sound for the same reason as any FBBT: each tightening follows from one row and
+    the current box. The seeded propagation can stop short of the full pass's
+    fixed point (it visits fewer rows), so it refutes fewer fixings; every point is
+    verified by the caller. Bound-changing only through the incumbent; see
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_UNDERCOVER_SEEDED_FBBT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 class _SeedBoxPropagator:
     """:class:`_BoxPropagator`'s interface without a private repr (#2492), for undercover.
 
@@ -697,6 +729,11 @@ class _SeedBoxPropagator:
         # declared bounds and ignores a move of at most 1e-12, so the seed is kept
         # by the same rule; with it every propagation is bit-identical to the
         # private-repr propagator this replaced (#2492, in-repo corpus).
+        # #2492 (``DISCOPT_UNDERCOVER_SEEDED_FBBT``): the watch-list index, built
+        # on the first seeded propagation.
+        self._seeded = undercover_seeded_fbbt_enabled()
+        self._watch: Any = None
+        self.seeded_calls = 0
         n = len(self.lb)
         self._decl_lo = np.array([float(np.min(self.rep.var_lb(j))) for j in range(n)])
         self._decl_hi = np.array([float(np.max(self.rep.var_ub(j))) for j in range(n)])
@@ -729,6 +766,43 @@ class _SeedBoxPropagator:
         if np.any(tl > tu + 1e-9) or np.any(np.isnan(tl)) or np.any(np.isnan(tu)):
             return None
         return np.minimum(tl, tu), tu
+
+    def _run_seeded(
+        self, cols: list[int], deadline: Optional[float]
+    ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """:meth:`_run` for a box that differs from a committed (propagated) box only
+        in ``cols``: FBBT over the rows that mention them, then the rows its
+        tightenings reach (#2492). ``None`` when it proves the box empty."""
+        from discopt.solvers._root_presolve import fbbt_budget_ms
+
+        if self._watch is None:
+            self._watch = self.rep.fbbt_watch()
+        self.calls += 1
+        self.seeded_calls += 1
+        fl, fu, infeasible, _stopped = self._watch.propagate(
+            self.lb, self.ub, [int(j) for j in cols], 1e-9, 0, fbbt_budget_ms(deadline)
+        )
+        if infeasible:
+            return None
+        tl = np.maximum(np.asarray(fl, dtype=np.float64).ravel(), self.lb)
+        tu = np.minimum(np.asarray(fu, dtype=np.float64).ravel(), self.ub)
+        if tl.shape != self.lb.shape:
+            raise RuntimeError("undercover: FBBT returned a box of the wrong length")
+        tl[self.is_int] = np.ceil(tl[self.is_int] - 1e-9)
+        tu[self.is_int] = np.floor(tu[self.is_int] + 1e-9)
+        if np.any(tl > tu + 1e-9) or np.any(np.isnan(tl)) or np.any(np.isnan(tu)):
+            return None
+        return np.minimum(tl, tu), tu
+
+    def propagate_fixed(
+        self, cols: list[int], deadline: Optional[float]
+    ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Propagate after :meth:`fix` narrowed ``cols`` of the committed box:
+        seeded with ``cols`` under ``DISCOPT_UNDERCOVER_SEEDED_FBBT``, else the
+        whole-model :meth:`_run`."""
+        if self._seeded:
+            return self._run_seeded(cols, deadline)
+        return self._run(deadline)
 
     def start(self, deadline: Optional[float]) -> bool:
         """Propagate the initial box; ``False`` when FBBT refutes it."""
@@ -770,7 +844,7 @@ class _SeedBoxPropagator:
             return True
         lo_box, hi_box = self.lb.copy(), self.ub.copy()
         self.fix(j, new_lo, new_hi)
-        out = self._run(deadline) if new_lo <= new_hi + 1e-9 else None
+        out = self.propagate_fixed([j], deadline) if new_lo <= new_hi + 1e-9 else None
         if out is None:
             self.reset(lo_box, hi_box)
             return False
@@ -992,7 +1066,7 @@ def fix_and_propagate_batched(
         lo0, hi0 = prop.lb.copy(), prop.ub.copy()
         for j in cols:
             prop.fix(j, *fixing_box(j, float(ref[j])))
-        out = prop._run(deadline)
+        out = prop.propagate_fixed(cols, deadline)
         if out is not None:
             prop._commit(*out)
             return None
@@ -1255,6 +1329,7 @@ def run_undercover(
             alternatives.insert(0, ("linear_lp", np.clip(lp_ref, lb, ub), True))
         else:
             tried.append({"fixing": "linear_lp", "status": "no LP optimum over the linear rows"})
+    seeded = undercover_seeded_fbbt_enabled()
     for tag, ref, batched in alternatives:
         rem = left()
         if rem is not None and rem <= 0.0:
@@ -1262,6 +1337,13 @@ def run_undercover(
         ref = np.asarray(ref, dtype=np.float64)
         if ref.shape[0] != n or not np.all(np.isfinite(ref)):
             continue
+        # #2492 (``DISCOPT_UNDERCOVER_SEEDED_FBBT``): the batched fixing exists
+        # because a whole-model FBBT per column was unaffordable; with the seeded
+        # propagation the sequential fixing is, and it narrows the box the sub-MIP
+        # sees (pooling_sppb5stp: batched, the sub-MIP over 9191 free columns ran out
+        # of budget; sequential, 0.1 s).
+        if batched and seeded:
+            batched = False
         fixer = fix_and_propagate_batched if batched else fix_and_propagate
         t_fix = time.perf_counter()
         fx = fixer(work, ref, cov.columns, lb=lb, ub=ub, is_int=is_int, deadline=deadline)

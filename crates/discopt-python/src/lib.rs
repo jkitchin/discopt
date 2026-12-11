@@ -43,6 +43,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<milp_handle::PyMilpHandle>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
     m.add_class::<expr_bindings::PySubstitutionChain>()?;
+    m.add_class::<expr_bindings::PyFbbtWatch>()?;
     m.add_class::<expr_bindings::PyModelBuilder>()?;
     m.add_function(wrap_pyfunction!(expr_bindings::model_to_repr, m)?)?;
     m.add_function(wrap_pyfunction!(tape_plan_bindings::tape_chunk_plan, m)?)?;

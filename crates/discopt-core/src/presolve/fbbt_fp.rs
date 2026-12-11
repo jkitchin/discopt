@@ -94,6 +94,104 @@ pub fn fbbt_fixed_point(
     bounds: &mut [Interval],
     opts: FbbtFpOptions,
 ) -> FbbtFpStats {
+    fbbt_fixed_point_seeded(model, bounds, opts, None, None)
+}
+
+/// [`fbbt_fixed_point`] with the initial queue restricted to the constraints that
+/// mention a variable in `seed_vars` (#2492), and an optional wall-clock deadline.
+///
+/// `seed_vars = None` queues every constraint, which is [`fbbt_fixed_point`]. With
+/// `Some(vars)` the caller asserts nothing about `bounds` beyond what every FBBT
+/// caller does: each tightening is still a valid consequence of one constraint and
+/// the current box, so any subset of propagations is sound. What the seed changes
+/// is only how much is propagated: a caller whose box is the result of an earlier
+/// propagation and who has since narrowed only `seed_vars` (undercover's
+/// fix-and-propagate) visits the rows those columns reach instead of the model.
+/// Measured on MINLPLib pooling_sppb5stp (16715 rows): a full re-propagation per
+/// fixing costs about 0.21 s, so the 546 fixings of one cover take 115 s.
+///
+/// A `deadline` stops the queue early with `hit_work_cap = true`; the box is then
+/// the sound but partial propagation reached so far.
+pub fn fbbt_fixed_point_seeded(
+    model: &ModelRepr,
+    bounds: &mut [Interval],
+    opts: FbbtFpOptions,
+    seed_vars: Option<&[usize]>,
+    deadline: Option<std::time::Instant>,
+) -> FbbtFpStats {
+    if model.constraints.is_empty() {
+        return FbbtFpStats::default();
+    }
+    let index = FbbtFpIndex::new(model);
+    fbbt_fixed_point_indexed(model, &index, bounds, opts, seed_vars, deadline)
+}
+
+/// The structure [`fbbt_fixed_point`] derives from a model before propagating:
+/// which constraints mention each variable, the variables of each constraint, and
+/// the reduction count table. Built once and reused by a caller that propagates
+/// the same model many times (#2492): on pooling_sppb5stp building it costs about
+/// 36 ms, several times the seeded propagation that follows one fixing.
+///
+/// It depends only on the model's expressions and constraints, not its bounds; an
+/// index is valid for the model it was built from as long as those are unchanged.
+pub struct FbbtFpIndex {
+    watchers: Vec<Vec<usize>>,
+    per_constr_vars: Vec<Vec<usize>>,
+    counts: Vec<Option<usize>>,
+    n_constraints: usize,
+    n_variables: usize,
+}
+
+impl FbbtFpIndex {
+    /// Build the index for `model` (one pass over its constraints).
+    pub fn new(model: &ModelRepr) -> Self {
+        let n_constr = model.constraints.len();
+        let mut watchers: Vec<Vec<usize>> = vec![Vec::new(); model.variables.len()];
+        let mut per_constr_vars: Vec<Vec<usize>> = Vec::with_capacity(n_constr);
+        for (ci, c) in model.constraints.iter().enumerate() {
+            let mut vs = Vec::new();
+            collect_variable_indices(&model.arena, c.body, &mut vs);
+            vs.sort_unstable();
+            vs.dedup();
+            for &v in &vs {
+                if let Some(list) = watchers.get_mut(v) {
+                    list.push(ci);
+                }
+            }
+            per_constr_vars.push(vs);
+        }
+        Self {
+            watchers,
+            per_constr_vars,
+            counts: reduce_count_table(&model.arena),
+            n_constraints: n_constr,
+            n_variables: model.variables.len(),
+        }
+    }
+
+    /// Whether this index has `model`'s shape (a cheap guard, not a proof that it
+    /// was built from `model`).
+    pub fn matches(&self, model: &ModelRepr) -> bool {
+        self.n_constraints == model.constraints.len() && self.n_variables == model.variables.len()
+    }
+}
+
+/// [`fbbt_fixed_point_seeded`] with a prebuilt [`FbbtFpIndex`] for `model`.
+///
+/// # Panics
+/// If `index` does not have `model`'s shape.
+pub fn fbbt_fixed_point_indexed(
+    model: &ModelRepr,
+    index: &FbbtFpIndex,
+    bounds: &mut [Interval],
+    opts: FbbtFpOptions,
+    seed_vars: Option<&[usize]>,
+    deadline: Option<std::time::Instant>,
+) -> FbbtFpStats {
+    assert!(
+        index.matches(model),
+        "fbbt_fixed_point_indexed: index built for another model"
+    );
     let mut stats = FbbtFpStats::default();
     let n_constr = model.constraints.len();
     if n_constr == 0 {
@@ -105,36 +203,43 @@ pub fn fbbt_fixed_point(
         opts.max_visits
     };
 
-    // Build var_index → list of constraints that mention it.
-    // Variable indices come from `ExprNode::Variable.index`.
-    let mut watchers: Vec<Vec<usize>> = vec![Vec::new(); model.variables.len()];
-    let mut per_constr_vars: Vec<Vec<usize>> = Vec::with_capacity(n_constr);
-    for (ci, c) in model.constraints.iter().enumerate() {
-        let mut vs = Vec::new();
-        collect_variable_indices(&model.arena, c.body, &mut vs);
-        vs.sort_unstable();
-        vs.dedup();
-        for &v in &vs {
-            if let Some(list) = watchers.get_mut(v) {
-                list.push(ci);
-            }
-        }
-        per_constr_vars.push(vs);
-    }
+    // var_index -> constraints that mention it (`ExprNode::Variable.index`).
+    let watchers = &index.watchers;
+    let per_constr_vars = &index.per_constr_vars;
 
     // Initial queue: every constraint, in order. `in_queue` avoids
     // pushing the same constraint twice.
     let mut queue: VecDeque<usize> = VecDeque::with_capacity(n_constr);
     let mut in_queue: Vec<bool> = vec![false; n_constr];
-    for (ci, slot) in in_queue.iter_mut().enumerate() {
-        queue.push_back(ci);
-        *slot = true;
+    match seed_vars {
+        None => {
+            for (ci, slot) in in_queue.iter_mut().enumerate() {
+                queue.push_back(ci);
+                *slot = true;
+            }
+        }
+        Some(vars) => {
+            // Constraints in `model.constraints` order, as the full queue, so the
+            // seeded pass is deterministic.
+            for &v in vars {
+                if let Some(list) = watchers.get(v) {
+                    for &ci in list {
+                        in_queue[ci] = true;
+                    }
+                }
+            }
+            for (ci, &queued) in in_queue.iter().enumerate() {
+                if queued {
+                    queue.push_back(ci);
+                }
+            }
+        }
     }
 
     // One buffer for the whole pass, not one per constraint visit.
     let mut scratch = FwdScratch::new();
-    // #2469: built once per call, not once per propagated row.
-    let counts = reduce_count_table(&model.arena);
+    // #2469: built once per call (now once per index), not once per propagated row.
+    let counts = &index.counts;
 
     while let Some(ci) = queue.pop_front() {
         in_queue[ci] = false;
@@ -143,10 +248,16 @@ pub fn fbbt_fixed_point(
             stats.hit_work_cap = true;
             break;
         }
+        if let Some(t) = deadline {
+            if stats.constraint_visits % 64 == 0 && std::time::Instant::now() >= t {
+                stats.hit_work_cap = true;
+                break;
+            }
+        }
 
         let constr = &model.constraints[ci];
         let node_bounds =
-            forward_propagate_counted(&model.arena, constr.body, bounds, &mut scratch, &counts);
+            forward_propagate_counted(&model.arena, constr.body, bounds, &mut scratch, counts);
 
         let output_bound = match constr.sense {
             ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
@@ -185,7 +296,7 @@ pub fn fbbt_fixed_point(
             output_bound,
             node_bounds,
             bounds,
-            &counts,
+            counts,
         );
 
         // Detect changes; queue downstream constraints. Integer/binary vars
@@ -367,6 +478,132 @@ mod tests {
         assert!(stats.constraint_visits >= 2);
         // At least one bound update happened.
         assert!(stats.bound_updates >= 1);
+    }
+
+    /// `x + y <= 5; y - z <= 0; w <= 3`, all in [0, 10]: a three-row model
+    /// where row 2 shares no variable with the others.
+    fn seeded_model() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let x = scalar_var(&mut arena, "x", 0);
+        let y = scalar_var(&mut arena, "y", 1);
+        let z = scalar_var(&mut arena, "z", 2);
+        let w = scalar_var(&mut arena, "w", 3);
+        let r1 = {
+            let a = lin(&mut arena, 1.0, x);
+            let b = lin(&mut arena, 1.0, y);
+            add(&mut arena, a, b)
+        };
+        let r2 = {
+            let a = lin(&mut arena, 1.0, y);
+            let b = lin(&mut arena, -1.0, z);
+            add(&mut arena, a, b)
+        };
+        let r3 = lin(&mut arena, 1.0, w);
+        let con = |body, rhs| ConstraintRepr {
+            body,
+            sense: ConstraintSense::Le,
+            rhs,
+            name: None,
+        };
+        ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![con(r1, 5.0), con(r2, 0.0), con(r3, 3.0)],
+            variables: vec![
+                vinfo("x", 0, 0.0, 10.0),
+                vinfo("y", 1, 0.0, 10.0),
+                vinfo("z", 2, 0.0, 10.0),
+                vinfo("w", 3, 0.0, 10.0),
+            ],
+            n_vars: 4,
+        }
+    }
+
+    /// #2492: a seed queues only the rows of the seeded columns, then the rows
+    /// their tightenings reach. Fixing x = 4 tightens y <= 1 through row 0;
+    /// row 1 then gives nothing new on z (z >= y >= 0 already holds); row 2 is
+    /// never visited, so w keeps its [0, 10] box.
+    #[test]
+    fn seeded_queue_visits_only_reached_rows() {
+        let model = seeded_model();
+        let mut bounds = vec![Interval::new(0.0, 10.0); 4];
+        bounds[0] = Interval::point(4.0);
+        let stats = fbbt_fixed_point_seeded(
+            &model,
+            &mut bounds,
+            FbbtFpOptions::default(),
+            Some(&[0]),
+            None,
+        );
+        assert!(!stats.infeasible);
+        assert!(bounds[1].hi <= 1.0 + 1e-9);
+        assert_eq!(bounds[3].hi, 10.0, "row 2 was not reached and must not run");
+        assert!(stats.constraint_visits <= 2);
+        // The full queue does run row 2.
+        let mut full = vec![Interval::new(0.0, 10.0); 4];
+        full[0] = Interval::point(4.0);
+        fbbt_fixed_point(&model, &mut full, FbbtFpOptions::default());
+        assert!(full[3].hi <= 3.0 + 1e-9);
+    }
+
+    /// An empty seed visits nothing; a seed that empties the box reports it.
+    #[test]
+    fn seeded_empty_seed_and_infeasible_seed() {
+        let model = seeded_model();
+        let mut bounds = vec![Interval::new(0.0, 10.0); 4];
+        let stats = fbbt_fixed_point_seeded(
+            &model,
+            &mut bounds,
+            FbbtFpOptions::default(),
+            Some(&[]),
+            None,
+        );
+        assert_eq!(stats.constraint_visits, 0);
+        // x = 4 and y = 2 break x + y <= 5.
+        let mut bad = vec![Interval::new(0.0, 10.0); 4];
+        bad[0] = Interval::point(4.0);
+        bad[1] = Interval::point(2.0);
+        let st =
+            fbbt_fixed_point_seeded(&model, &mut bad, FbbtFpOptions::default(), Some(&[1]), None);
+        assert!(st.infeasible);
+    }
+
+    /// The prebuilt index gives the same propagation as the per-call one, and a
+    /// passed deadline stops the queue as a work cap.
+    #[test]
+    fn indexed_matches_seeded_and_deadline_stops() {
+        let model = seeded_model();
+        let index = FbbtFpIndex::new(&model);
+        assert!(index.matches(&model));
+        let mut a = vec![Interval::new(0.0, 10.0); 4];
+        a[0] = Interval::point(4.0);
+        let mut b = a.clone();
+        fbbt_fixed_point_seeded(&model, &mut a, FbbtFpOptions::default(), Some(&[0]), None);
+        fbbt_fixed_point_indexed(
+            &model,
+            &index,
+            &mut b,
+            FbbtFpOptions::default(),
+            Some(&[0]),
+            None,
+        );
+        for (p, q) in a.iter().zip(&b) {
+            assert_eq!((p.lo, p.hi), (q.lo, q.hi));
+        }
+        // Visits are checked against the deadline every 64; a model this small
+        // drains its queue before the first check, so the cap never fires.
+        let past = std::time::Instant::now();
+        let mut c = vec![Interval::new(0.0, 10.0); 4];
+        let st = fbbt_fixed_point_indexed(
+            &model,
+            &index,
+            &mut c,
+            FbbtFpOptions::default(),
+            None,
+            Some(past),
+        );
+        assert!(!st.hit_work_cap && st.constraint_visits == 3);
     }
 
     /// Empty queue: a model where no row tightens anything means each

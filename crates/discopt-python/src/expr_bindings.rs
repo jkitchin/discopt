@@ -909,6 +909,15 @@ impl PyModelRepr {
         ))
     }
 
+    /// A :class:`FbbtWatch` over a copy of this model (#2492): seeded watch-list
+    /// FBBT with the constraint index built once, for a caller that propagates the
+    /// same model many times (undercover's fix-and-propagate).
+    fn fbbt_watch(&self) -> PyFbbtWatch {
+        let model = self.inner.clone();
+        let index = discopt_core::presolve::FbbtFpIndex::new(&model);
+        PyFbbtWatch { model, index }
+    }
+
     /// Curtis-Reid equilibration diagnostics for the linear part of the
     /// model, without running the presolve orchestrator.
     ///
@@ -1571,6 +1580,84 @@ impl PyModelRepr {
 
 /// Postsolve payload for [`PyModelRepr::substitute`].
 ///
+/// Seeded watch-list FBBT over one model, with its constraint index built once
+/// (#2492). Made by :meth:`PyModelRepr.fbbt_watch`.
+#[pyclass(name = "FbbtWatch")]
+pub struct PyFbbtWatch {
+    model: ModelRepr,
+    index: discopt_core::presolve::FbbtFpIndex,
+}
+
+#[pymethods]
+impl PyFbbtWatch {
+    /// Watch-list FBBT from the box ``[lb, ub]`` (one entry per variable block),
+    /// queueing only the constraints that mention a column in ``seed``. For a
+    /// caller whose box is already propagated and who has since narrowed only
+    /// ``seed``, this visits the rows those columns reach rather than every row.
+    /// Every tightening is a consequence of one constraint and the box, as in
+    /// :meth:`PyModelRepr.fbbt_from`. Returns ``(lb, ub, infeasible, stopped)``:
+    /// ``infeasible`` means the box is empty; ``stopped`` means the visit cap or
+    /// the time limit ended the queue, leaving a sound but partial propagation.
+    #[pyo3(signature = (lb, ub, seed, tol=1e-9, max_visits=0, time_limit_ms=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn propagate(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        seed: Vec<usize>,
+        tol: f64,
+        max_visits: usize,
+        time_limit_ms: Option<u64>,
+    ) -> PyResult<(PyObject, PyObject, bool, bool)> {
+        use discopt_core::presolve::fbbt::Interval;
+        use discopt_core::presolve::{fbbt_fixed_point_indexed, FbbtFpOptions};
+        let lb = lb.as_slice()?;
+        let ub = ub.as_slice()?;
+        let n = self.model.variables.len();
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "FbbtWatch.propagate: box has {} / {} entries, the model has {} variable blocks",
+                lb.len(),
+                ub.len(),
+                n
+            )));
+        }
+        if let Some(&bad) = seed.iter().find(|&&v| v >= n) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "FbbtWatch.propagate: seed column {bad} is out of range for {n} variable blocks"
+            )));
+        }
+        let deadline = match time_limit_ms {
+            Some(ms) if ms > 0 => {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+            }
+            _ => None,
+        };
+        let mut bounds: Vec<Interval> = lb
+            .iter()
+            .zip(ub)
+            .map(|(&a, &b)| Interval::new(a, b))
+            .collect();
+        let stats = fbbt_fixed_point_indexed(
+            &self.model,
+            &self.index,
+            &mut bounds,
+            FbbtFpOptions { tol, max_visits },
+            Some(&seed),
+            deadline,
+        );
+        let lbs: Vec<f64> = bounds.iter().map(|b| b.lo).collect();
+        let ubs: Vec<f64> = bounds.iter().map(|b| b.hi).collect();
+        Ok((
+            numpy::PyArray1::from_vec(py, lbs).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, ubs).into_any().unbind(),
+            stats.infeasible,
+            stats.hit_work_cap,
+        ))
+    }
+}
+
 /// Owns every intermediate model produced by the substitution sweeps so that a
 /// reduced-space point can be lifted back to the original variable space
 /// without the caller having to keep them alive or re-derive the mapping.
