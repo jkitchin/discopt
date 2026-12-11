@@ -20305,3 +20305,27 @@ run through the shipped code: the same 7 (cold13_95, cool12, mild11, mild11_95, 
 warm15_95, warm31_95) in 34.2-61.3 s with the same node counts. OBBT is 18-23 s of each.
 Python steering (8 of 10, 43-67 s) still finds freezing30_95, which this route does not.
 cold17_95 and cool14_95 are found by neither.
+
+**OBBT rounds with the new propagation, and the first finds inside 30 s (2026-12-11).** OBBT
+already ran on the kernel engine (`obbt_round` solves the kernel LP, and each round ends
+with the engine's propagation, now including the DAG FBBT). Standalone `lp_dive`, the 10
+feasible gastrans, one run each:
+
+| setup | found | wall of the finds | OBBT |
+|---|---|---|---|
+| 2 rounds, 120 s | 7 | 34.2-61.3 s | 18-23 s |
+| 1 round, 120 s | 5 (cold13_95, mild11_95, warm15, warm15_95, warm31_95) | 22.4-43.3 s | 8-10 s |
+| default, 30 s (OBBT stops at its 0.35 share) | 3 (mild11, warm15, warm15_95) | 24.5-30.7 s | 9 s |
+
+One round loses cool12 and mild11 but finds mild11_95 in 22.4 s. The default keeps two
+rounds: at 120 s they find more, and at 30 s the share cap stops OBBT after about 9 s anyway.
+The 30.7 s find (mild11) overran the standalone budget by 0.7 s.
+
+**Inside `Model.solve(time_limit=30)`** with `DISCOPT_HEUR_LP_DIVE=on`, `lp_dive` runs after
+the 9 s heuristics-first phase and gets 70% of what is left (12.7 s on cold13_95). It found
+verified points on 2 of 10 (cold13_95, warm31_95). Before, discopt found none of the 10 at
+30 s. Both solves returned at 36 s. `lp_dive` itself finished inside its budget (cold13_95:
+11.9 s to 24.0 s, deadline 24.6 s). The overrun is `_repair_published_incumbent` →
+`repair_point`, which has no deadline: it starts at 30.1 s and spends 5.2 s removing a
+residual of 3.1e-7 (issue #2522). The 8 solves that published no incumbent returned at
+30.1 s.
