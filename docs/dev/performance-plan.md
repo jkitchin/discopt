@@ -20127,7 +20127,122 @@ overhead. Bounding or pruning the ladder trades one instance against another
 (nuclear14a vs waterno2_18) and closes none of the other four, so nothing ships from
 this step. #2492 tracks what remains.
 
-## 145. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
+## 145. #2490: a failed heuristics-first phase and the native seed's duplicate work (2026-12-10)
+
+**Question.** #2490: on the merged-tree #2469 panel the heuristics-first phase lost 6
+points (4stufen, crudeoil_lee4_05, kan_r5_h1_n8, watertreatnd_flow, arki0006,
+portfol_classical200_2) because a phase that finds nothing takes time from the native
+seed's LP feasibility pump. Done means the 6 come back with none of the 34 lost.
+
+**The losses mostly do not reproduce here.** On the machine used (4 cores, load 4-6
+during panels, slower than the #2469 panel machine), 3 reps per arm at 30 s:
+4stufen 0/3 OFF vs 0/3 ON, kan_r5_h1_n8 0/3 vs 0/3, arki0006 0/2 vs 0/2,
+crudeoil_lee4_05 0/3 vs 1/3, watertreatnd_flow 2/2 vs 2/2. Only portfol_classical200_2
+reproduces (2/2 vs 0/2), and it is a convex MIQCP on the LP/NLP-BB route, which has no
+native seed: no seed-side change can reach it. At 45 s OFF finds arki0006,
+crudeoil_lee4_05, kan_r5 and watertreatnd; 4stufen not even then.
+
+**Mechanism (4stufen, 30 s, traced).** OFF: seed at 3.95 s, its `nonconvex_pump` 3.0 s,
+LP pump 3.7 s (4 sub-NLPs), no point. ON: phase 9.0 s (its `nonconvex_pump` 7.16 s,
+`time_limit`), seed at 13 s, the seed's `nonconvex_pump` 3.0 s again, LP pump 1.4 s.
+The seed re-ran, on the same model, a heuristic the phase had just run for more than
+twice the seed's cap without a point.
+
+**Tried: `DISCOPT_HEUR_FIRST_SEED_SKIP` (retired in the same PR).** The phase
+recorded each heuristic's status and wall (`HEUR_FIRST_WALLS`, and an outcomes dict
+handed to the kernel through `_HEUR_FIRST_OUTCOMES` only when the phase found nothing).
+Under the flag the seed skips `undercover` and `nonconvex_pump` when the phase ran them
+to `not_found`, or to `time_limit` after at least the seed's own cap. On 4stufen the LP
+pump's time goes 1.4 -> 2.9 s (3 sub-NLPs); still no point.
+
+**Panel** (three arms off / on / on+skip, the `flag_onoff_corpus_panel.py` child over
+the in-repo corpus plus the #2469 instances, 280 rows, 30 s, 3 jobs, interleaved):
+0 errors; every incumbent feasible; points off 165, on 202, on+skip 202; certified 62,
+62, 61. The skip fired on 20 of the 280; on the other 260 the on and on+skip solves run
+identical code, and they still differ by 5 points gained / 5 lost, one certificate
+(tspn10) and 4/4 bounds: that is this machine's run-to-run spread at 30 s. Re-run of the
+20 where it fired, 3 reps each: points 12/60 -> 13/60 (mpbp_46 0/3 -> 1/3), certified
+3 -> 3. Cert-clean and neutral.
+
+**The six at 45 s** (a stand-in for the 30 s panel machine: here heuristics-first OFF
+finds most of them only at 45 s), three arms, 3 reps each, points per instance
+off / on / on+skip: 4stufen 1/1/2, crudeoil_lee4_05 2/3/2, arki0006 0/2/0,
+kan_r5_h1_n8 3/2/3, watertreatnd_flow 3/3/2, portfol_classical200_2 3/3/3; totals
+12 / 14 / 12 of 18. With the time scaled the phase does not lose these six to the
+phase-off arm, and the skip gives back what the phase gained (arki0006). The skip was
+retired (audit row); the per-heuristic wall record (`HEUR_FIRST_WALLS`) is kept.
+
+*Panel-checker note, not a solver defect:* at 45 s watertreatnd_flow returned, in the
+off and on arms alike, a certified incumbent at 348337.040858 that the panel's 1e-5
+*absolute* check flags: `x60 = 1500 x55^0.7 + 8000 x55` off by 8.2e-4 with `x60`
+about 3.2e5 (2.6e-9 relative). The certified bound, 348337.04086, is below the
+reference optimum 348337.0417.
+
+**Falsified / not pursued.**
+- *Lead 2 (decide the #2431 trial slice after the phase)*: already so;
+  `_kernel_phase_deadline` is computed at kernel entry, after the phase.
+- *Putting the LP feasibility pump into the phase* (an experiment arm, not shipped):
+  the pump alone on 4stufen for 15 s ran 33 rounds and 32 sub-NLPs with no point, so
+  more pump time is not what 4stufen lacks on this machine.
+
+**Lead 3 (order the phase by model class), read from the 30 s panel's walls.** The
+phase ran on 148 instances, found a point on 66 and nothing on 82 (median 6.7 s spent,
+90th percentile 8.8 s). By free integer columns: at <= 10, `linear_rounding` found
+nothing in 17 runs (24 s) and `round_and_fix` nothing in 6; at 11-100, `undercover`
+nothing in 18; over all, `round_and_fix` nothing in 12. Reordering only moves *when*
+a successful phase finds its point; a phase that finds nothing runs every heuristic
+whatever the order, which is the #2490 case, so lead 3 cannot recover these losses.
+Dropping the zero-yield heuristics per class would save about 1-2 s on a failed
+phase, a cut read off one panel; not shipped on this evidence. Every point the phase
+found came by 6.9 s (9 of the 40 that mattered after 5 s).
+
+**The one deterministic loss: a convex model (shipped, `DISCOPT_HEUR_FIRST_CONVEX_SKIP`).**
+Across the four panels on this machine, portfol_classical200_2 is the only one of the six
+that the phase loses at every 30 s run (convex MIQCP, routed to `lp_nlp_bb`). On the
+convex-routed models the phase never gained a point (6 found, all found with it off). It
+cost portfol its point and slowed the certified tls2 (1.8 -> 4.7 s) and clay0303hfsg
+(5.3 -> 7.7 s). Model class does not separate it: the phase gained 15 MIQCP points. A
+convexity *proof* does. The phase now skips a model proven convex within min(25% of the
+phase, 0.25 s): quadratic classes use a per-row sparse PSD test, which stays sparse
+because the whole-model extractor ran out of memory on cont6-qq. Every other class uses
+the syntactic walker without the linear context, which is not deadline-polled (2.6 s on
+densitymod). QP/MIQP are left untested: their exact test is uninterruptible, 2-3 s on
+pb30*. Over the panel's 280 distinct models (its list has 281 entries: beuster twice,
+byte-identical, unproven) it proves 34, all of them convex-routed. Under this cap the
+34 proven took at most 0.234 s (median 0.04 s). Over all 280 the median is 0.003 s and
+the 90th percentile 0.074 s, and 12 overran the cap by up to 0.12 s (0.373 s on
+torsion25: the clock is read between rows, so one row's extraction can run past it).
+Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
+- Cert-clean: 0 errors, every incumbent feasible, certified 62 -> 62.
+- Points 200 -> 204.
+- On the 39 convex-class rows: portfol found again (-0.09975), tls2 4.1 -> 2.0 s,
+  clay0303hfsg 6.8 -> 5.2 s, SGM wall 12.97 -> 12.53 s (off 12.44), and no point of the
+  phase's was lost.
+- The remaining objective moves on those rows (e.g. rsyn0805m03m, 3068.9 vs 2658.2)
+  appear in every arm across the earlier panels: run-to-run spread.
+Graduated default ON: not harmful (bar 2).
+
+**A certified result refused a better verified point (fixed).**
+`_adopt_verified_incumbent` refused *any* outside point once the result was certified,
+logging a contradiction. That was wrong. A certificate is `gap <= tol`, not zero gap, so a
+verified point strictly between the incumbent and a valid bound contradicts nothing. It is
+now installed, keeping the status and certificate and recomputing the gap. A point past
+the bound (beyond `bound_inversion_tolerance`) is still refused, as is a certified result
+with no bound. The point is judged by the model's objective *evaluated at it*, not by its
+finder's claim. The first version of this fix trusted the claim, and
+`test_1440_convex_kernel_allocation` caught it adopting a point claimed at 2.9995, inside
+the gap of a certified 3.0 with bound 2.999, whose real objective is 2.0, past the bound.
+A certified result refuses a point whose objective cannot be evaluated.
+
+**Status.** Of the six:
+- portfol_classical200_2 is recovered by the convex skip.
+- At 3 reps, scaled to 45 s, the other five show a machine-speed effect of the phase's
+  fixed share of a 30 s limit, not a defect: off 12/18, on 14/18. They flip in every arm
+  between runs. In this panel, for example, 4stufen and crudeoil_lee4_05 have points off
+  and none on; in p3, on found crudeoil_lee4_05 3/3 and off 2/3.
+- No point of the phase's 34 is lost: off -> on+skip, 35 gained, 2 lost (those two).
+
+## 146. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
 
 **Question.** #2494 asked whether running the HiGHS-design search (`highs_env::run`)
 under the LP/NLP-BB lazy master's hooks gives more incumbents than the batched search
@@ -20163,21 +20278,26 @@ happens in the OFF arm too, so it is not evidence against either design, and it 
 withdrawn here. The same version gave design 2 as "incumbents better 10 / worse 2,
 bound lower on 10 of 13". The log reads 9 / 2 and 10 of 14.
 
-| Design | Arm | Incumbents better / worse | Bound better / worse (open) | Median bound |
-|---|---|---|---|---|
-| 1. Whole search under the hooks (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`) | phases on | 10 / 1 (+1 point) | 0 / 13 of 13 | -23.0% |
-| | phases off | 7 / 6 (+1 point) | 0 / 12 of 13 | -25.4% |
-| 2. Root primal phase, rows folded into the LP (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`), 20% | phases on | 9 / 2 | 3 / 10 of 14 | -6.6% |
-| | phases off | 8 / 4 | 3 / 10 of 14 | -2.7% |
-| 2. Same, share sweep | 5% | 4 / 5 | 4 / 9 of 13 | -1.2% |
-| | 10% | 6 / 4 | 2 / 9 of 13 | -3.8% |
-| 3. Once per call, rows held in a lazily enforced reserve | 5% | 3 / 2 | 2 / 8 of 13 | -1.1% |
-| | 20% | 4 / 5 | 1 / 11 of 13 | -3.3% |
-| 3. Same, one later phase, 10% share | at 25% | 3 / 2 | 3 / 8 of 13 | -0.5% |
-| | at 40% | 4 / 2 | 3 / 9 of 13 | -0.3% |
-| 3. Same, three phases | at 0 / 25 / 50% | 6 / 4 | 3 / 10 of 13 | -1.9% |
-| | at 10 / 30 / 50% | 6 / 5 | 1 / 12 of 13 | -1.7% |
-| 4. Every lazy row aged out of the LP into the reserve (`DISCOPT_MILP_LAZY_ROW_AGE`) | on | 4 / 1 | 5 / 5 of 13 | +0.0% |
+Each arm reads: incumbents better / worse than OFF; bound better / worse among the
+open instances; median bound change.
+- Design 1, the whole search under the hooks (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`):
+  - phases on: 10 / 1 (+1 point); 0 / 13 of 13; -23.0%.
+  - phases off: 7 / 6 (+1 point); 0 / 12 of 13; -25.4%.
+- Design 2, a root primal phase with the rows folded into the LP
+  (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`):
+  - 20%, phases on: 9 / 2; 3 / 10 of 14; -6.6%.
+  - 20%, phases off: 8 / 4; 3 / 10 of 14; -2.7%.
+  - 5% share: 4 / 5; 4 / 9 of 13; -1.2%.
+  - 10% share: 6 / 4; 2 / 9 of 13; -3.8%.
+- Design 3, once per call, rows held in a lazily enforced reserve:
+  - 5%: 3 / 2; 2 / 8 of 13; -1.1%.
+  - 20%: 4 / 5; 1 / 11 of 13; -3.3%.
+  - one later phase, 10% share, at 25%: 3 / 2; 3 / 8 of 13; -0.5%.
+  - one later phase, 10% share, at 40%: 4 / 2; 3 / 9 of 13; -0.3%.
+  - three phases at 0 / 25 / 50%: 6 / 4; 3 / 10 of 13; -1.9%.
+  - three phases at 10 / 30 / 50%: 6 / 5; 1 / 12 of 13; -1.7%.
+- Design 4, every lazy row aged out of the LP into the reserve
+  (`DISCOPT_MILP_LAZY_ROW_AGE`): 4 / 1; 5 / 5 of 13; +0.0%.
 
 Per-instance, design 2 at 20%: `fo9` -22%, `fo7` -17%, `fo8_ar5_1` -32%; three phases:
 `o7` 72.8 against 78.2.
@@ -20248,7 +20368,7 @@ the point. The check runs **after** the separator, not before.
 - The node filter was removed. The node evaluator is byte-identical to `main`, and a
   point is now refused only where the separator would have accepted it.
 
-**Tolerance (PR #2521 review, finding 3).** Both checks hold a folded row at the
+**Tolerance (PR #2521 review, finding 3).** The overrule holds a folded row at the
 driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|rhs|`,
 1 and the row's largest activity term (`violates_folded_rows`).
 - The node's own LP vertex meets the folded rows only to the LP primal tolerance,
@@ -20266,7 +20386,8 @@ driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|r
   uncertified fathoms.
 
 **Cost (finding 8), not timed.** Each check is O(folded lazy rows x structural
-columns) on dense coefficients, once per separator call or node heuristic point. On the
+columns) on dense coefficients, once per
+separator Accept. On the
 layout family that is at most 84 rows per check, and every separator call there also
 solves an NLP.
 

@@ -322,17 +322,47 @@ def test_seed_replaces_a_worse_route_incumbent(monkeypatch):
     assert r.solver_stats["heuristics"]["incumbent_source"] == "early_primal"
 
 
-def test_seed_leaves_a_certified_route_result_alone(monkeypatch, caplog):
+def test_seed_past_a_certified_bound_is_refused_loudly(monkeypatch, caplog):
+    """A certified 28 with bound 28 and a verified seed below it cannot both be
+    right: the route's result stands and the contradiction is logged (#2490: a
+    certified result is offered the seed, and the helper judges it)."""
     m = _seed_model()
     monkeypatch.setattr(S, "solve_model", _worse_incumbent_route(certified=True))
     before = ep.STATS["result_adopted"]
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         r = m.solve(time_limit=20, heuristics=ON)
     assert ep.STATS["result_adopted"] == before
-    assert r.objective == pytest.approx(28.0)
-    # The gate itself skips a certified result: the helper is never offered the
-    # seed, so its refusal (which would log this) never runs.
-    assert "early primal: DISCARDING the verified seed" not in caplog.text
+    assert r.objective == pytest.approx(28.0) and r.gap_certified
+    assert "early primal: DISCARDING the verified seed" in caplog.text
+    assert "crosses the dual bound" in caplog.text
+
+
+def test_seed_within_a_certified_gap_is_adopted(monkeypatch, caplog):
+    """A certificate is ``gap <= tol``, not zero gap: a verified seed between the
+    certified incumbent and its proved bound is installed, and the certificate kept
+    (#2490). The bound (1.0) is below the seed's objective (about 1.618)."""
+    m = _seed_model()
+
+    def fake(model, **kwargs):
+        return SolveResult(
+            status="optimal",
+            objective=1.7,
+            bound=1.0,
+            x={"y": np.array([0.0, 0.0, 1.0, 0.0]), "x": np.array(1.0)},
+            wall_time=0.0,
+            node_count=1,
+            python_time=0.0,
+            bound_valid=True,
+            gap_certified=True,
+        )
+
+    monkeypatch.setattr(S, "solve_model", fake)
+    before = ep.STATS["result_adopted"]
+    with caplog.at_level(logging.ERROR, logger="discopt.solver"):
+        r = m.solve(time_limit=20, heuristics=ON, gap_tolerance=1.0)
+    assert ep.STATS["result_adopted"] == before + 1
+    assert "DISCARDING" not in caplog.text
+    assert r.objective < 1.7 - 1e-6 and r.status == "optimal" and r.gap_certified
 
 
 def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):

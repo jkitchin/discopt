@@ -363,12 +363,13 @@ class TestTheAdoptionGuards:
 
     def test_a_point_that_beats_a_certified_optimum_is_refused_loudly(self, monkeypatch, caplog):
         """Two claims that cannot both be right: report neither, say so (§3)."""
-        # The candidate must beat the certified OBJECTIVE while staying above the
-        # certified BOUND: a certificate holds with ``bound`` up to a tolerance below
-        # the incumbent, and a candidate in that sliver is the only way to reach this
-        # branch. A candidate below the bound as well trips the bound guard first,
-        # and the test would then pass while never exercising the branch it is named
-        # for -- so the numbers here are the point of the test.
+        # The published CLAIM (2.9995) sits between the certified objective and its
+        # bound, which since #2490 is a within-gap improvement and would be adopted.
+        # But the point's objective in this model is 2.0, past the certified bound
+        # 2.999: the adoption judges the point by that evaluated value, so this is a
+        # bound crossing and must be refused loudly. Before #2490 it was refused by
+        # the blanket "improves on a certified optimum" rule; trusting the claim in
+        # the #2490 change installed it under the certificate (caught by this test).
         self._stub(
             monkeypatch,
             (2.9995, POINT),

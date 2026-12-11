@@ -8175,6 +8175,23 @@ def _polish_keeps_exit_gate(arb, x_new, x_old) -> bool:
     return not _passes_exit_gate(arb, x_old) or _passes_exit_gate(arb, x_new)
 
 
+def _revert_projection_for_exit_gate(arb, x_proj, obj_proj, x_unproj, obj_unproj, abs_tol) -> bool:
+    """Whether the incumbent funnel judges the point as it came, not its box
+    projection, because of the exit gate (#2483 follow-up).
+
+    True when the projection turns a point the #1659 exit gate passes into one it
+    refuses, AND the unprojected point does not buy objective from its excursion:
+    its value (the search's minimise sense) is no more than ``abs_tol`` below the
+    projected one. Without the second condition a column outside the box that
+    feeds a coupling row would make the projection fail the gate, the funnel
+    would revert, and the tree would cap its bound at an objective priced outside
+    the box -- the #2483 class (``tricp``: -1.089e-6 against an optimum of 0).
+    """
+    return (not _polish_keeps_exit_gate(arb, x_proj, x_unproj)) and (
+        float(obj_unproj) >= float(obj_proj) - float(abs_tol)
+    )
+
+
 def _is_integer_feasible_solution(x, int_offsets, int_sizes, tol=1e-5):
     """Return True if all discrete variables are integral within tolerance."""
     for off, sz in zip(int_offsets, int_sizes):
@@ -12691,13 +12708,14 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     from discopt._relax.scalarize import static_shape
 
     # Expressions are DAGs; without this a shared subexpression is walked once
-    # per path, which is exponential in the sharing depth.
+    # per path, which is exponential in the sharing depth. The walk is iterative,
+    # so it needs no raised recursion limit: the recursive one raised
+    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
+    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
+    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
     seen: set[int] = set()
 
-    def _walk(expr) -> bool:
-        if id(expr) in seen:
-            return False
-        seen.add(id(expr))
+    def _nonsmooth_here(expr) -> bool:
         if isinstance(expr, UnaryOp) and expr.op == "abs":
             return True
         if isinstance(expr, FunctionCall) and expr.func_name in _nonsmooth_funcs:
@@ -12725,24 +12743,23 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             and len(shape) == 2
         ):
             return True
-        left = getattr(expr, "left", None)
-        if left is not None and _walk(left):
-            return True
-        right = getattr(expr, "right", None)
-        if right is not None and _walk(right):
-            return True
-        operand = getattr(expr, "operand", None)
-        if operand is not None and _walk(operand):
-            return True
-        base = getattr(expr, "base", None)
-        if base is not None and _walk(base):
-            return True
-        for a in getattr(expr, "args", ()) or ():
-            if _walk(a):
+        return False
+
+    def _walk(root) -> bool:
+        stack = [root]
+        while stack:
+            expr = stack.pop()
+            if id(expr) in seen:
+                continue
+            seen.add(id(expr))
+            if _nonsmooth_here(expr):
                 return True
-        for t in getattr(expr, "terms", ()) or ():
-            if _walk(t):
-                return True
+            for attr in ("left", "right", "operand", "base"):
+                child = getattr(expr, attr, None)
+                if child is not None:
+                    stack.append(child)
+            stack.extend(getattr(expr, "args", ()) or ())
+            stack.extend(getattr(expr, "terms", ()) or ())
         return False
 
     obj = getattr(model, "_objective", None)
@@ -17298,6 +17315,144 @@ def _heur_first_enabled() -> bool:
     )
 
 
+#: Share of the heuristics-first phase the convexity proof may spend (#2490).
+_HEUR_FIRST_CONVEX_FRAC = 0.25
+#: Cap on the whole convexity proof (#2490). Measured with this cap over the panel's
+#: 280 distinct models: the 34 proven took at most 0.234 s (median 0.04 s); over all
+#: 280 the median is 0.003 s, the 90th percentile 0.074 s, and 12 overran the cap by up
+#: to 0.12 s (0.373 s on torsion25: the clock is read between rows, so one row's
+#: extraction can run past it). A #912 residual gate (its KNOWN entry).
+_HEUR_FIRST_CONVEX_PROOF_S = 0.25
+#: A quadratic row past this many expression nodes is not extracted (#2490): the
+#: convex-routed quadratic models' rows have at most ~800; faclay75's first has
+#: 940k and took 1.5 s to extract and test.
+_HEUR_FIRST_CONVEX_MAX_ROW_NODES = 50_000
+
+
+def _heur_first_convex_skip_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_CONVEX_SKIP`` gate (#2490), read at call time: the
+    heuristics-first phase does not run on a model the syntactic convexity walker
+    proves convex (:func:`discopt._relax.convexity.rules.proven_convex_quick`, within
+    ``_HEUR_FIRST_CONVEX_FRAC`` of the phase). Primal only.
+
+    Default ON since its panel (2026-12-10, 280 instances, 30 s, off / on / skip
+    interleaved): cert-clean (0 errors, all 204 incumbents feasible, certified 62 =
+    62, no certificate lost); on the 39 convex-class rows the phase skip recovers
+    portfol_classical200_2 (no point with the phase, -0.09975 without), cuts the
+    certified tls2 4.1 -> 2.0 s and clay0303hfsg 6.8 -> 5.2 s, SGM wall 12.97 ->
+    12.53, and loses none of the phase's points: not harmful (bar 2). ``=0`` restores
+    the phase on convex models."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _heur_first_quadratic_convex(model: Model, deadline: float) -> bool:
+    """The exact quadratic arm of :func:`_heur_first_proven_convex` (#2490).
+
+    One row at a time, each Hessian kept sparse (``_FORCE_SPARSE_Q``): the
+    whole-model extractor builds a dense vector, and a dense ``(n, n)`` matrix, per
+    row, which ran out of memory on cont6-qq (80k columns, 40k rows). Stops at the
+    first row that is not proven, and at ``deadline``.
+    """
+    from discopt._relax.convexity.eigenvalue import psd_certified
+    from discopt._relax.problem_classifier import (
+        _EXTRACTION_DECLINES,
+        _FORCE_SPARSE_Q,
+        _extract_quadratic_terms,
+        _materialise_Q,
+    )
+    from discopt.modeling.core import ObjectiveSense
+
+    if model._objective is None:
+        return False
+    from discopt._relax.factorable_reform import _expr_node_count_children
+
+    def too_large(expr) -> bool:
+        # A tree count that stops at the cap, so a 940k-node row costs 50k visits.
+        seen, stack = 0, [expr]
+        while stack:
+            seen += 1
+            if seen > _HEUR_FIRST_CONVEX_MAX_ROW_NODES:
+                return True
+            stack.extend(_expr_node_count_children(stack.pop()))
+        return False
+
+    rows = [c for c in model._constraints if isinstance(c, Constraint)]
+    if len(rows) != len(model._constraints) or too_large(model._objective.expression):
+        return False
+    for c in rows:
+        if time.perf_counter() > deadline or too_large(c.body):
+            return False
+    n = sum(int(v.size) for v in model._variables)
+    token = _FORCE_SPARSE_Q.set(True)
+    try:
+        for c in rows:
+            if time.perf_counter() > deadline:
+                return False
+            terms, _c, _k = _extract_quadratic_terms(c.body, model, n)
+            if not any(v != 0.0 for v in terms.values()):
+                continue
+            Q = _materialise_Q(terms, n)
+            if c.sense == "<=":
+                ok = psd_certified(Q)
+            elif c.sense == ">=":
+                ok = psd_certified(-Q)
+            else:
+                ok = False
+            if not ok:
+                return False
+        terms, _c, _k = _extract_quadratic_terms(model._objective.expression, model, n)
+        if not any(v != 0.0 for v in terms.values()):
+            return True
+        Q = _materialise_Q(terms, n)
+        if model._objective.sense == ObjectiveSense.MAXIMIZE:
+            Q = -Q
+        return bool(psd_certified(Q))
+    except _EXTRACTION_DECLINES as exc:
+        # The extractor's own decline: it reads products of variables, not a power
+        # of an affine expression such as ``(x - 1) ** 2``. The syntactic walker
+        # proves those; any other exception is a defect and raises.
+        logger.debug("heuristics-first (#2490): not read as quadratic (%s)", exc)
+    finally:
+        _FORCE_SPARSE_Q.reset(token)
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    return proven_convex_quick(model, deadline=deadline)
+
+
+def _heur_first_proven_convex(model: Model, deadline: float) -> bool:
+    """Whether the heuristics-first phase may skip ``model`` as convex (#2490).
+
+    ``True`` only on a proof; ``False`` means "not proven". QP and MIQP are never
+    proven here (see the body). Any other quadratic class is
+    decided exactly, by :func:`~discopt._relax.convexity.eigenvalue.psd_certified` on
+    the extracted Hessians (minimize-form objective PSD; a ``<=`` row PSD, a ``>=``
+    row NSD, an ``==`` row linear), because the syntactic walker is slow on a large
+    quadratic expression: 5 s on pb302035's objective, where the extraction takes
+    1.6 s; a row past ``_HEUR_FIRST_CONVEX_MAX_ROW_NODES`` is not proven. Any other
+    class goes through the walker, stopped at the first row it cannot prove. The
+    caller bounds both by ``_HEUR_FIRST_CONVEX_PROOF_S``.
+    """
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    cls = classify_problem(model)
+    if cls in (ProblemClass.QP, ProblemClass.MIQP):
+        # Not proven here: the exact objective test cannot be stopped (2-3 s on the
+        # pb30/pb35 objectives, where the phase finds points), and a proven-convex
+        # MIQP still went to spatial branch and bound on color_lab2_4x0.
+        return False
+    if cls in (ProblemClass.QCP, ProblemClass.QCQP, ProblemClass.MIQCP, ProblemClass.MIQCQP):
+        return _heur_first_quadratic_convex(model, deadline)
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    return proven_convex_quick(model, deadline=deadline)
+
+
 def _heur_first_point(
     model: Model, time_limit: float, nlp_options: Optional[dict] = None
 ) -> Optional[tuple[np.ndarray, float, str]]:
@@ -17418,6 +17573,27 @@ def _heur_first_run(
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
+
+    # #2490: not on a model the syntactic walker proves convex. Its solve takes the
+    # convex NLP path or the convex-MINLP route, whose own primal machinery finds the
+    # points, and the phase's heuristics (built for nonconvex models) only spend its
+    # budget first. The proof is charged to the phase: at most
+    # ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
+    if _heur_first_convex_skip_enabled():
+        if _heur_first_proven_convex(
+            model,
+            min(
+                t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
+                time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,
+            ),
+        ):
+            HEUR_FIRST_STATS["skipped:convex"] += 1
+            logger.info(
+                "heuristics-first (#2490): skipped, model proven convex in %.2f s",
+                time.perf_counter() - t0,
+            )
+            return None
+
     from discopt.solver_tuning import current as _current_tuning_hf
 
     tuning = _current_tuning_hf()
@@ -17426,6 +17602,7 @@ def _heur_first_run(
     def _try(
         name: str, start: Optional[np.ndarray], cap: float, **opts: Any
     ) -> Optional[tuple[np.ndarray, float, str]]:
+        _t_h = time.perf_counter()
         try:
             r = getattr(_H, name)(
                 model, start=start, time_limit=cap, deterministic=True, **extra, **opts
@@ -17434,7 +17611,12 @@ def _heur_first_run(
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
             )
+            # Recorded like any outcome, so the ledger shows the raise and every
+            # name in ``HEUR_FIRST_WALLS`` has a ``HEUR_FIRST_STATS`` entry.
+            HEUR_FIRST_STATS[f"{name}:raised"] += 1
             return None
+        finally:
+            HEUR_FIRST_WALLS[name] += time.perf_counter() - _t_h
         HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
         if r.status == "found" and r.x_flat is not None and r.objective is not None:
             logger.info(
@@ -17529,6 +17711,9 @@ def _heur_first_run(
 
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
 HEUR_FIRST_STATS: collections.Counter = collections.Counter()
+#: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490): the
+#: per-class cost record lead 3 of #2490 (order the phase by model class) needs.
+HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
@@ -23970,7 +24155,30 @@ def solve_model(
         if (
             _moved_into_box
             and _arb_has_rows(_ia)
-            and not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+            and (
+                not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+                # The search's arbiter runs at 1e-4, the exit gate at 1e-6: a move
+                # that keeps the rows inside the first but pushes one out of the
+                # second hands the tree an incumbent the exit gate will refuse, after
+                # it has pruned against it. Measured on MINLPLib ``maxmineig2``: the
+                # NLP-relaxation pump's point (``verify_point`` ok, objective
+                # 0.3955067, the optimum) had 47 columns ~1e-12 under their 1e-8
+                # lower bound; clipped, row 38 sat 1.857e-5 out, the tree closed at
+                # one node against it, the exit gate refused it, and the solve
+                # returned ``feasible`` at 6 s of a 30 s budget. The projection is
+                # there to keep an out-of-box point from buying objective (#2483),
+                # never to cost a point the exit gate passes; so the point as it
+                # came is taken back only when it buys no objective beyond the
+                # absolute gap tolerance.
+                or _revert_projection_for_exit_gate(
+                    _ia,
+                    x_cand,
+                    obj_cand,
+                    _round_incumbent_integers(_x_unprojected[0], int_offsets, int_sizes)[0],
+                    _x_unprojected[1],
+                    abs_gap_tol,
+                )
+            )
         ):
             # #2483: the move into the box broke a row; judge the point as it came.
             x_cand, obj_cand = _x_unprojected
