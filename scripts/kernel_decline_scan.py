@@ -13,6 +13,7 @@ solve took. A solve that never calls the
 producer (convex route, MILP, presolve) has ``ncalls == 0``.
 
 Usage:  python -u scripts/kernel_decline_scan.py names.txt out.jsonl [--time-limit T]
+        [--corpus DIR]
 
 The producer declines inside its nested ``_attempt``, so the outer function's
 return line (``line``) is the same for every decline. ``attempt_lines`` holds the
@@ -38,7 +39,7 @@ CORPUS = os.path.expanduser("~/Dropbox/projects/discopt-minlp-benchmark/minlplib
 PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "python", "discopt")
 
 CHILD = r"""
-import json, sys
+import dis, json, sys
 import numpy as np
 import discopt
 assert discopt.__file__.startswith(sys.argv[2]), (discopt.__file__, sys.argv[2])
@@ -76,12 +77,16 @@ def attempt_local(frame, ev, arg):
     key = id(frame)
     if ev == "exception":
         pending_exc[key] = arg[0].__name__
-    elif ev == "line":
-        pending_exc.pop(key, None)
     elif ev == "return":
+        # A ``line`` event cannot clear the exception: on Python 3.12 an exception
+        # that escapes a ``try: ... except SomeError:`` fires a ``line`` event at
+        # the ``except`` line during the type check. The opcode the frame returns
+        # at is decisive: RETURN_VALUE / RETURN_CONST for a real return, RERAISE
+        # (or another raise) for an escaping exception.
         exc = pending_exc.pop(key, None)
-        if exc is not None:
-            attempt_exceptions.append(dict(line=frame.f_lineno, exc=exc))
+        op = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+        if not op.startswith("RETURN_"):
+            attempt_exceptions.append(dict(line=frame.f_lineno, exc=exc, op=op))
         elif arg is None:
             rec = dict(line=frame.f_lineno)
             rel = frame.f_locals.get("rel")
@@ -91,6 +96,7 @@ def attempt_local(frame, ev, arg):
                 rec["free_cols"] = len(frame.f_locals["free_cols"])
             attempts.append(rec)
     return attempt_local
+
 
 def glob(frame, ev, arg):
     if frame.f_code is code:
@@ -133,10 +139,10 @@ print(json.dumps(out))
 """
 
 
-def one(name: str, time_limit: float) -> dict:
+def one(name: str, time_limit: float, corpus: str = CORPUS) -> dict:
     try:
         cp = subprocess.run(
-            [sys.executable, "-c", CHILD, f"{CORPUS}/{name}.nl", PKG, str(time_limit)],
+            [sys.executable, "-c", CHILD, f"{corpus}/{name}.nl", PKG, str(time_limit)],
             capture_output=True,
             text=True,
             timeout=120 + 2 * time_limit,
@@ -158,12 +164,13 @@ def main() -> None:
     ap.add_argument("names")
     ap.add_argument("out")
     ap.add_argument("--time-limit", type=float, default=3.0)
+    ap.add_argument("--corpus", default=CORPUS, help="directory holding <name>.nl")
     args = ap.parse_args()
     names = [s.strip() for s in open(args.names) if s.strip()]
     n = 0
     traced = 0  # records with a solve that ran to the end (CLAUDE.md section 6)
     with ThreadPoolExecutor(5) as ex, open(args.out, "w") as fo:
-        for d in ex.map(lambda nm: one(nm, args.time_limit), names):
+        for d in ex.map(lambda nm: one(nm, args.time_limit, args.corpus), names):
             fo.write(json.dumps(d) + "\n")
             fo.flush()
             n += 1

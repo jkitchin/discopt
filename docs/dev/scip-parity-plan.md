@@ -309,8 +309,8 @@ Each entry gives the bucket it draws from, the expected gain and the cost.
    SP-5 falsified; SP-7 moves no instance to the kernel).
 4. **Python-tree instances: kernel admission and root cost (SP-7, SP-8).** 41
    on `spatial-bb`. 5-12 (0-17 more if gastrans yields), medium to high.
-   **Measured at about 0** (§6: SP-7 falsified; SP-8 falsified for the
-   gastrans582 family, which has no single cause).
+   **Measured at about 0** (§6: SP-7 falsified; SP-8 falsified, no setup
+   phase holding half the wall on 15 of 16 rows probed).
 5. **p_ball family bound (SP-9).** 8. 4-8, cost unknown until diagnosed.
    **Measured at about 0 for this item's mechanism** (§6: SP-9 falsified; SP-4
    already moved 1 of the 8).
@@ -393,9 +393,10 @@ instances are there.
 
 **Rank 5, p_ball.**
 SCIP solves p_ball_15b_5p_2d_m in about 4 s with or without separators, so its
-bound does not come from MIP cuts. Candidates: presolve big-M tightening
-`Achterberg2020`, `Savelsbergh1994`, perspective strengthening of the indicator
-structure, or a tighter nonlinear relaxation. Unknown which; diagnose first.
+bound does not come from MIP cuts. Diagnosed in SP-9 (§6): SCIP's root dual
+bound is 0, as discopt's is, in every ablation arm on all 7 unsolved rows, and
+its presolve leaves the big-M coefficients unchanged. The difference is in the
+tree (node propagation and separation together), not the root.
 
 **Rank 6, time to first node.**
 SCIP reaches its first node in well under a second on most of these. discopt's
@@ -906,8 +907,9 @@ root phase holds most of the wall, and SCIP's corresponding phase takes a small
 fraction of that. Capping or replacing that phase lets the search start.
 
 Evidence: 31 of the 41 `spatial-bb` SCIP-only instances finish with <= 20
-nodes. 18 are gastrans582 variants: root time 18-20 s, then 3 nodes, no feasible
-point; 19 of the 27 mixed-integer ones have no point. SCIP solves the gastrans
+nodes. 18 are gastrans582 variants (17 with optimum 0; freezing27 is
+reference-infeasible): root time 18-20 s, then 3 nodes, no feasible point; 19 of
+the 27 mixed-integer ones have no point. SCIP solves the gastrans
 variants in seconds. Related open work: #2491, #2492, #2493, PR #2496 (revised
 LP pump; its per-instance diagnosis puts 18 instances in "integer assignment"),
 #2487.
@@ -1326,8 +1328,11 @@ what changes in the plan. Newest last.
   (prob07, wager), (b) the slab relaxation has no valid objective floor
   (ex8_1_5, ex8_1_6, mhw4d, prolog), (c) the slab floors equal the root floor
   and lie below the optimum (ex7_3_4 0 vs 6.27, ex7_3_5, wallfix 0 vs 1,
-  hybriddynamic_varcc). Running FBBT on the slab box before the floor changes no
-  floor on (c). Interleaved A/B at 30 s on (a)+(b), 1 rep (rep 2 stopped once
+  hybriddynamic_varcc, and sepasequ_convent: root floor 18.29 against a best
+  known 482.5, 12 of its 41 slabs floor at the root value and 13 slab LPs do
+  not finish at a 5 s cap). Running FBBT on the slab box before the floor
+  changes no floor on (c). Interleaved A/B at 30 s on (a)+(b), 1 rep (rep 2
+  stopped once
   rep 1 converted nothing): the separable objective floor in `relaxation_floor`
   (it skips it, unexplained) admits ex8_1_6, whose clamped kernel run then fails
   to certify in its half budget; a 1e5 clamp leaves prob07 and wager unprovable.
@@ -1379,14 +1384,25 @@ what changes in the plan. Newest last.
   verified. Structure: ball centres in [0,10]^d, binary point-to-ball
   assignments in big-M convex quadratic rows, an L1 objective over centre
   pairs; at a fractional assignment every big-M row relaxes away, so the root
-  bound is 0. SCIP ablation on p_ball_15b_5p_2d_m and p_ball_20b_5p_2d_m (30 s,
-  one thread): the root dual bound is 0.0 in every arm (default, separators
-  off, propagation off, nonlinear propagation off, both off, presolve off), and
-  every arm solves both. Nodes for 20b_5p_2d: 2212 default, 3154 without
-  separators, 9647 without propagation, 10653 without nonlinear propagation,
-  40260 without both. So no switch explains a root difference (there is none);
-  by the kill criterion the cause is in the tree: node propagation and
-  separation together. discopt runs about 3500 nodes in 30 s, between SCIP's
+  bound is 0. Selected set: the 7 SCIP-only rows on `lp_nlp_bb` that main
+  leaves uncertified at 30 s (the rule in the item; all 7 end with the final
+  bound at the root bound except 10b_5p_4d and 15b_5p_2d, which SP-4 lifted).
+  SCIP ablation on all 7 (60 s, one thread, six arms: default, presolve off,
+  separators off, propagation off, nonlinear propagation off, both off; 42
+  runs): every arm certifies every row except 3 runs in the weakest arms
+  (20b_5p_3d both off; 30b_5p_3d propagation off and both off), and the root
+  dual bound is 0.0 in every run that reports one (two report SCIP's 1e20 "no
+  root bound" value). Nodes, default / presolve off / separators off /
+  propagation off / nonlinear propagation off / both off: 20b_5p_2d 2212 /
+  2368 / 3154 / 9647 / 10653 / 40260; 15b_5p_2d 1708 / 1457 / 2328 / 5025 /
+  5223 / 17795; the other five scale the same way. The kill criterion's second
+  half, on the smallest row (p_ball_15b_5p_2d_m, `writeProblem` before and
+  after presolve): presolve fixes 5 assignment binaries to 0 and drops their 5
+  rows; the other 70 big-M rows keep the same M and right-hand side to 1e-9.
+  So no switch explains a root difference (there is none) and presolve does not
+  tighten the big-M rows; by the kill criterion the cause is in the tree: node
+  propagation and separation together. On 20b_5p_2d discopt runs 3045 nodes in
+  30 s on main and 3319-3543 in the four A/B runs below, between SCIP's
   default and its weakest arm. Two tree-side checks: more node cuts
   (`DISCOPT_OA_NODE_CUT_ROUNDS=6`, `DISCOPT_OA_NODE_CUT_CAP=8000`) leave 20b at
   bound 0 and halve the node rate; and the route stops at about 14 s of 28 s on
@@ -1445,8 +1461,13 @@ convertible one; ex7_3_6 is reference-infeasible.
    are now answered (§6, 2026-12-11): the kernel bucket is not mainly root cuts
    (SP-5), and gastrans has no single cause (SP-8; it needs presolve reduction,
    node throughput and dive rounding together). SP-4 is the only item that has
-   converted instances (+2); SP-5 to SP-9 converted none. The deficit is about
-   106, and the levers left in §2 are engine projects, not loop items.
+   converted instances (+2); SP-5 to SP-9 converted none. Counting only
+   conversions attributed to loop items, the deficit is about 106. Since the
+   SCIP-only list was drawn, six more certify on main at 30 s:
+   p_ball_10b_5p_3d_m (SP-4's cap scaling, found in SP-9's re-measure, not in
+   SP-4's panel), maxmineig2 (#2523, a defect fix), and chimera_mis-01, -02 and
+   carton9 (other work). Counting those, it is about 100. The levers left in §2
+   are engine projects, not loop items.
 2. **Layout instances (fo7, m7, no7, o7; 11).** SCIP solves them by raw node
    throughput, 6.5k-45k nodes at about 1800 nodes/s. The lazy master runs about
    300 nodes/s. Every search-side lever on this family is already falsified
