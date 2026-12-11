@@ -11521,7 +11521,12 @@ class Model:
 
                 _view = _DeclaredModelView(self, declared)
                 _rows_ev = logic.realised_evaluator(_view, snap_integers(_view, _flat), evaluator)
-            rep = repair_point(self, _flat, evaluator=_rows_ev, variables=declared)
+            # #2522: the repair is post-solve work inside ``time_limit``; past the
+            # solve's deadline it declines and the verified point is published as is.
+            _deadline = None if time_limit is None else _t_solve0 + float(time_limit)
+            rep = repair_point(
+                self, _flat, evaluator=_rows_ev, variables=declared, deadline=_deadline
+            )
             if rep.x is None:
                 if rep.excess_before > 0.0:
                     stats["certificate/repair_declined"] = rep.reason

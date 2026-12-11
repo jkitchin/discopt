@@ -20329,3 +20329,17 @@ verified points on 2 of 10 (cold13_95, warm31_95). Before, discopt found none of
 `repair_point`, which has no deadline: it starts at 30.1 s and spends 5.2 s removing a
 residual of 3.1e-7 (issue #2522). The 8 solves that published no incumbent returned at
 30.1 s.
+
+**Repair deadline (#2522, fixed on this branch).** A profile of the repair on warm31_95 put
+all of its time (10.5 s under cProfile) in scipy's LSQR: 16 sparse Newton solves, each run to
+its iteration cap (about 6,100 iterations, 196,624 products). `repair_point` now takes the
+solve's deadline (`_t_solve0 + time_limit`). It checks the deadline at entry, before each
+Newton step and the snap candidate, and inside LSQR's products: on the first product and every
+32nd after that. Past the deadline it declines with reason `deadline`, and the point
+`verify_point` already accepted is published unrepaired. A repair that finishes in time is
+unchanged bit for bit (`test_2522_repair_deadline.py`).
+
+Rerun on warm31_95 at 30 s (3 runs; lp_dive found a point in 1 of them): the repair started at
+30.2 s and declined in 0.0 s, and the solve returned at 30.7 s. Before the fix it returned at
+36.2 s. The other 2 runs found no point and returned at 30.0 and 30.2 s. A find at 30 s is
+timing-marginal: the same probe also missed on cold13_95 in 2 of 2 runs after the restart.
