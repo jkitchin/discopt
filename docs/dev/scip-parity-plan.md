@@ -1113,7 +1113,7 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
   optimum converts 3 of 11 that do not already solve (§6).
 - **SP-7.** falsified; `DISCOPT_KERNEL_ADMIT_*` not built; the largest decline
-  family is the #2422 slab-cover guard (10 of 12), and the two cheap levers under
+  family is the #2422 slab-cover guard (11 of 12), and the two cheap levers under
   it convert 0 of 6 (§6).
 - **SP-8.** falsified; nothing built; a phase holds half the wall on 1 of 16
   rows probed (hvb11); gastrans582 (17 with optimum 0) needs one feasible point
@@ -1122,6 +1122,12 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   the #2013 stall guard converts 0 of 7 (§6).
 - **SP-10.** open; no flag.
 - **SP-11.** open; flag tbd.
+
+Defects fixed along the way (no flag; not plan items):
+
+- **Box clip vs exit gate** (#2523). +1 new (maxmineig2), 0 lost. The funnel
+  projection and the #1537 E repair no longer trade a point the exit gate passes
+  for one it refuses (§6).
 
 ## 6. Falsification log and measurement record
 
@@ -1395,6 +1401,26 @@ what changes in the plan. Newest last.
   convex row into a box on the ball centre at master nodes (SCIP's nonlinear
   propagation) together with node separation; a master-node propagator for
   convex rows is an engine project. Falsified count since the resume: 1.
+
+**Defect fixed along the way: box clip vs exit gate (2026-12-11, #2523).** The
+SP-8 phase probe flagged maxmineig2 exiting `feasible` at 6 s of 30. The
+NLP-relaxation pump's point verifies at the optimum (0.3955067), but 47 columns
+sit ~1e-12 under a 1e-8 lower bound. Clipping them puts row 38 1.857e-5 out,
+which is inside the search's 1e-4 test and outside the 1e-6 exit gate. Two
+places took the clip anyway. First, the #2483 incumbent funnel: the tree closed
+against the clipped point and the exit gate refused it. Second, the #1537 E
+repair, which then moved 61 columns by up to 0.036 and published 0.39617.
+Either fix alone leaves the instance uncertified; both are in #2523.
+
+Panels, main vs branch on one built extension, arms interleaved:
+- Near-miss set (SCIP-only rows `feasible` with gap at most 1e-2 at 30 s; 13
+  rows, 30 s, 2 reps): maxmineig2 certified in both ON reps and neither OFF rep,
+  incumbents verified. The other 12 are unchanged.
+- Protect panel (74 in-repo instances, 20 s): 59 certified in both arms, no
+  status, certificate or objective changes.
+
+Of the two SCIP-only rows that showed the exit-gate message, this was the
+convertible one; ex7_3_6 is reference-infeasible.
 
 ## 7. Standing gates (every PR from this plan)
 
