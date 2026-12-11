@@ -20444,10 +20444,24 @@ Verification:
     21.06 +- 0.10 s.
   - So the overrule as first placed was bound-neutral on everything measured, and
     the hole, though real in the driver, was not reached there.
-  - Re-run after node rows were held (same 18 instances, 3 reps interleaved, 30 s,
-    against the tree with both checks disabled; 108 checks, 0 problems): status and
-    objective identical on all 18 in every rep, `LazyRequeueCapHit` 0. The overrule
-    now fires on 3: `cvxnonsep_nsig30` 103-119 per run, `clay0303hfsg` 15, `flay03m`
-    3. `clay0303hfsg` certifies in 5.07 +- 0.28 s against 11.58 +- 0.46 s (8
-    re-queues against 1); every other instance is within its spread. Total wall
-    183.4 against 203.4 s.
+  - **Retracted (PR #2521 re-review):** an earlier version of this bullet said that
+    after node rows were held, `clay0303hfsg` certified in 5.07 s against 11.58 s and
+    the panel total fell from 203.4 to 183.4 s. That baseline package was built
+    before `main` was merged into this branch, so it differed by all of `main`'s
+    merged commits, not by this fix. The speed-up is not this change's.
+  - Re-measured on ONE binary (the `8f03efb` tree with an env switch,
+    `PROBE_NO_NODE_FOLD=1`, that reverts only the node-row hold; the switch is not
+    committed): `DISCOPT_PROFILE=1`, `from_nl(path).solve(time_limit=30)` per
+    instance in a fresh process, 3 reps interleaved, on the 18 in-repo rows with
+    lazy-master activity: `clay0303hfsg cvxnonsep_nsig30 cvxnonsep_psig30
+    cvxnonsep_psig40r fac2 flay02m flay03m gbd m3 nvs03 nvs15 st_miqp1-5 st_test1
+    st_testgr3`. 108 checks against `minlplib.solu`, 0 problems.
+  - Status, objective and bound are identical on all 18 in every rep, and
+    `LazyRequeueCapHit` is 0.
+  - The overrule fires on 3: `cvxnonsep_nsig30` 102-103 per run, `clay0303hfsg` 15,
+    `flay03m` 3.
+  - `clay0303hfsg` costs more with the hold: 126 nodes against 120 (deterministic),
+    8 re-queues against 1, 5.63 +- 0.64 s against 4.91 +- 0.08 s.
+  - Everything else is within its spread (`cvxnonsep_nsig30` 25.77 +- 0.23 against
+    25.95 +- 0.36 s). Total wall 188.4 against 186.4 s.
+  - So the hold is not harmful, and it is a soundness fix, not a speed-up.

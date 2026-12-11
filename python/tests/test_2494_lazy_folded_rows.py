@@ -220,3 +220,47 @@ def test_lazy_constraints_route_forgets_overruled_accepts(monkeypatch):
     # The third call comes after the overrule: the overruled value 2 is forgotten.
     assert seen_incumbents[:3] == [None, None, None], seen_incumbents
     assert res.objective == pytest.approx(1.0)
+
+
+#: Seeds on which the real ``lazy_constraints`` route overrules an Accept (measured at
+#: the PR head: 21 -> 4 overrules, 35 -> 5; 0 on the other 38 of seeds 0..39). With the
+#: route's restore disabled, seed 35 shows ``incumbent_obj`` -324 against the true -297
+#: and fails; seed 21's overruled points never beat the incumbent, so it guards only
+#: the certificate.
+_ROUTE_SEEDS = (21, 35)
+
+
+@pytest.mark.parametrize("seed", _ROUTE_SEEDS)
+def test_lazy_constraints_route_end_to_end(seed):
+    """A real ``Model.solve(lazy_constraints=...)`` with a callback that returns each
+    row once: every overruled Accept is forgotten, so the incumbent the callback is
+    shown never beats the true optimum, and the solve certifies the true optimum."""
+    import discopt.modeling as dm
+    from discopt.callbacks import CutResult
+
+    w, A, cap = _knap(seed)
+    want = _brute(w, A, cap)
+    m = dm.Model()
+    x = m.binary("x", shape=(N,))
+    m.minimize(-sum(float(w[j]) * x[j] for j in range(N)))
+    for r in range(2):
+        m.subject_to(sum(float(A[r, j]) * x[j] for j in range(N)) <= float(cap[r]))
+    returned: set[tuple[int, int]] = set()
+    shown: list[float] = []
+
+    def cb(ctx, model):
+        if ctx.incumbent_obj is not None:
+            shown.append(float(ctx.incumbent_obj))
+        xv = ctx.x_relaxation
+        out = []
+        for i, k in PAIRS:
+            if xv[i] + xv[k] > 1.5 and (i, k) not in returned:
+                returned.add((i, k))
+                out.append(CutResult(terms=[(x[i], 1.0), (x[k], 1.0)], sense="<=", rhs=1.0))
+        return out
+
+    res = m.solve(lazy_constraints=cb, time_limit=60)
+    assert res.solver_stats["milp_lazy/overruled"] > 0, "no overrule: the test proves nothing"
+    assert res.objective == pytest.approx(want, abs=1e-6)
+    assert shown, "the callback never saw an incumbent"
+    assert min(shown) >= want - 1e-6, (min(shown), want)
