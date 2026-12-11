@@ -46374,7 +46374,7 @@ def _milp_lazy_repair_enabled() -> bool:
     neighbourhood alone left medium at 646 (the one-hop closure is what joins the
     parts). On 8 exact-oracle (Held-Karp) 12-city
     instances every solve is optimal at the oracle value with the repair on and
-    off; it fires on 6 and its point is adopted on 5. A documented opt-out, so the
+    off; it fires on 5 and its point is adopted on 4. A documented opt-out, so the
     arm can be A/B'd.
     """
     return os.environ.get("DISCOPT_MILP_LAZY_REPAIR", "1") != "0"
@@ -46477,6 +46477,9 @@ def _solve_milp_lazy_native(
         "hop_attempts": 0,
         "attempts": 0,
         "found": 0,
+        "offered": None,  # the point the last repair handed the tree, until it is seen
+        "offers": 0,
+        "adopted": 0,
         "seconds": 0.0,
         "sub_calls": 0,
     }
@@ -46528,6 +46531,15 @@ def _solve_milp_lazy_native(
         state["rows"] += len(rows)
         xa = np.asarray(x, dtype=np.float64)
         v_min = float(c @ xa)
+        offered = rep["offered"]
+        if offered is not None and offered.shape == xa.shape and np.array_equal(offered, xa):
+            # The tree re-separates an offered point only after its box,
+            # integrality and row checks pass, and adopts it only if the separator
+            # accepts it and it improves the incumbent (#2302). Every incumbent
+            # passes through this separator, so ``best_min`` is the incumbent.
+            rep["offered"] = None
+            if not rows and v_min < rep["best_min"] - 1e-9:
+                rep["adopted"] += 1
         if not rows:
             val = sign * (v_min + obj_const)
             if state["best"] is None or (val > state["best"] if maximize else val < state["best"]):
@@ -46548,11 +46560,8 @@ def _solve_milp_lazy_native(
     def _repair() -> Optional[np.ndarray]:
         """``incumbent_callback`` (#2302): asked after each veto for a verified point."""
         x, rep["pending"] = rep["pending"], None
+        rep["offered"] = None  # an offer the tree never re-separated was not adopted
         if x is None or float(c @ x) >= rep["best_min"] - 1e-9:
-            return None
-        elapsed = time.perf_counter() - _t_route
-        remaining = float(time_limit) - (time.perf_counter() - t_start)
-        if remaining <= 0.0 or rep["seconds"] > _MILP_LAZY_REPAIR_SHARE * elapsed + 0.5:
             return None
         fix_mask = _int_mask & (np.abs(x - _lo_arr) <= 1e-9)
         # Two neighbourhoods, cheapest first. (1) The support: every integer column
@@ -46564,6 +46573,10 @@ def _solve_milp_lazy_native(
         # median row length, e.g. a budget row over every column) is not followed:
         # through it every column is adjacent and the closure is the whole problem.
         for hop in (False, True):
+            # The budget is checked before each sub-MIP, not once per repair.
+            elapsed = time.perf_counter() - _t_route
+            if rep["seconds"] > _MILP_LAZY_REPAIR_SHARE * elapsed + 0.5:
+                return None
             if hop:
                 if _A_sparse is None:
                     break
@@ -46613,8 +46626,11 @@ def _solve_milp_lazy_native(
             ):
                 rep["found"] += 1
                 # The driver checks it against the box, integrality and every row,
-                # and re-separates it, before adopting it.
-                return np.asarray(sub.x, dtype=np.float64)
+                # and re-separates it, before adopting it (counted in ``_separate``).
+                out = np.ascontiguousarray(np.asarray(sub.x, dtype=np.float64).ravel())
+                rep["offered"] = out.copy()
+                rep["offers"] += 1
+                return out
         return None
 
     def _checkin(snap: dict) -> bool:
@@ -46649,7 +46665,8 @@ def _solve_milp_lazy_native(
         "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
         "milp_lazy/repair_attempts": float(rep["attempts"]),
         "milp_lazy/repair_found": float(rep["found"]),
-        "milp_lazy/repair_adopted": float(cast(int, stats.get("incumbent_offers", 0) or 0)),
+        "milp_lazy/repair_offered": float(cast(int, stats.get("incumbent_offers", 0) or 0)),
+        "milp_lazy/repair_adopted": float(rep["adopted"]),
         "milp_lazy/repair_seconds": float(rep["seconds"]),
         "milp_lazy/repair_hop_attempts": float(rep["hop_attempts"]),
         "milp_lazy/repair_separator_calls": float(rep["sub_calls"]),

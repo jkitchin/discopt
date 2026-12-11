@@ -103,7 +103,8 @@ def model(D, prize, budget):
 
 
 # Seeds the repair fires on and whose repaired point the tree adopts (measured:
-# seeds 0, 4, 5, 6 of 0-7; on 1, 2, 3 no vetoed point beat the incumbent).
+# adopted on seeds 0, 4, 5, 6 of 0-7; on 7 it ran and found nothing better; on
+# 1, 2, 3 no vetoed point beat the incumbent).
 @pytest.mark.parametrize("seed", [0, 5, 6])
 def test_repair_fires_is_adopted_and_keeps_the_optimum(seed):
     D, prize, budget = op(seed=seed)
@@ -113,7 +114,8 @@ def test_repair_fires_is_adopted_and_keeps_the_optimum(seed):
     st = r.solver_stats
     assert st["milp_lazy/repair_attempts"] >= 1, st
     assert st["milp_lazy/repair_adopted"] >= 1, st
-    assert st["milp_lazy/repair_found"] >= st["milp_lazy/repair_adopted"]
+    # The engine's own count of offers (``incumbent_offers``) agrees with this side's.
+    assert st["milp_lazy/repair_offered"] == st["milp_lazy/repair_found"]
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(opt)
 
@@ -124,5 +126,36 @@ def test_opt_out_runs_no_repair_and_reaches_the_same_optimum(monkeypatch):
     m, lazy = model(D, prize, budget)
     r = m.solve(lazy_constraints=lazy, time_limit=60)
     assert r.solver_stats["milp_lazy/repair_attempts"] == 0
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(hk(D, prize, budget))
+
+
+def test_an_offer_the_tree_rejects_is_not_counted_as_adopted(monkeypatch):
+    """The adoption counter must be able to read 0 for an offer.
+
+    The repair sub-MIP is replaced by one that returns a point violating the
+    model's rows with an unbeatable objective. The tree's row check rejects it
+    before re-separating it, so it is offered and never adopted, and the solve's
+    answer is untouched.
+    """
+    import discopt.solvers.milp_simplex as ms
+    from discopt.solvers import MILPResult, SolveStatus
+
+    real = ms.solve_milp_with_lazy_cuts
+
+    def fake(c, *a, **kw):
+        cb = kw.get("lazy_callback")
+        if getattr(cb, "__name__", "") != "_separate_sub":
+            return real(c, *a, **kw)
+        bad = np.ones(len(c))  # every edge and city: breaks every degree row
+        return MILPResult(status=SolveStatus.OPTIMAL, x=bad, objective=-1e9, bound=-1e9)
+
+    monkeypatch.setattr(ms, "solve_milp_with_lazy_cuts", fake)
+    D, prize, budget = op(seed=0)
+    m, lazy = model(D, prize, budget)
+    r = m.solve(lazy_constraints=lazy, time_limit=60)
+    st = r.solver_stats
+    assert st["milp_lazy/repair_offered"] >= 1, st
+    assert st["milp_lazy/repair_adopted"] == 0, st
     assert r.status == "optimal"
     assert r.objective == pytest.approx(hk(D, prize, budget))
