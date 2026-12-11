@@ -20231,14 +20231,22 @@ rounding heuristic `try_rounding_csc` checks feasibility against the original ro
 - Its point reached the separator, which had no new row to return, and was accepted.
 
 #2481's `LazyStagedRowScreened` closed the same hole for rows still staged, but not for
-rows already folded. Two fixes, either sufficient on the test:
-- **At the source.** The node evaluator now carries the folded lazy rows
-  (`NodeCtx::lazy_rows`). A rounding or dive point that breaks one is dropped at the
-  node (`LazyRowHeurDropped`), so the dive still gets its turn when rounding's point is
-  dropped. `point_verified` is unchanged, because it also judges the node's own LP
-  point.
-- **As the guard behind it.** `separate_screened!` also screens every point against
-  the folded lazy rows (`LazyFoldedRowScreened`), whichever heuristic proposed it.
+rows already folded.
+
+**The fix.** A folded lazy row now overrules the separator's Accept
+(`separate_screened!`, counter `LazyFoldedRowScreened`), whichever heuristic proposed
+the point. The check runs **after** the separator, not before.
+- A first version also dropped such points at the node, before the separator
+  (`NodeCtx::lazy_rows`, `LazyRowHeurDropped`). On the in-repo corpus that fired 6,580
+  times on 5 instances.
+- An interleaved A/B against the tree with both checks disabled (18 lazy-active
+  instances, 2 reps, 30 s, 72 checks, 0 problems) gave identical status, objective
+  and bound everywhere.
+- But `cvxnonsep_psig30` took 23.7 s against 21.0 s in both reps. The dropped points
+  were still separation points: the separator returned rows at them, and dropping
+  them lost those rows.
+- The node filter was removed. The node evaluator is byte-identical to `main`, and a
+  point is now refused only where the separator would have accepted it.
 
 **Tolerance (PR #2521 review, finding 3).** Both checks hold a folded row at the
 driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|rhs|`,
@@ -20264,15 +20272,9 @@ solves an NLP.
 
 Verification:
 - Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
-  10 seeds. It fails with both fixes off (-412 against -380). With the node filter
-  alone it passes. With the separator screen alone, all 10 brute-force checks pass
-  (the screen alone is a sound fix), but the test fails its own `dropped > 0`
-  assertion, by design: it checks that the node filter fired and that the screen then
-  saw nothing.
+  10 seeds. It fails with the overrule disabled (-412 against -380) and passes with
+  it. It asserts that an Accept was overruled.
 - `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
 - Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
-  `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired once on
-  `m7_ar4_1`, so the profile was live). After the node filter, a re-run gives
-  `LazyRowHeurDropped` = 0 and `LazyFoldedRowScreened` = 0 on all 15. The hole is real
-  in the driver, but this family did not reach it, so both fixes leave its solves
-  unchanged.
+  `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired on `m7_ar4_1`,
+  so the profile was live).

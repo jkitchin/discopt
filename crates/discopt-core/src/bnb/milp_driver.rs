@@ -8413,8 +8413,9 @@ fn solve_milp_node_search(
     // nothing new and was accepted: measured on a 16-item two-knapsack with 0/1
     // pair conflicts, the tree certified -412 against a true optimum of -380 (all
     // 66 screened points in the regression test come from that call site).
-    // The node heuristics now drop such a point (`NodeCtx::lazy_rows`), and
-    // `separate_screened!` screens against these too, for a point from any source.
+    // `separate_screened!` therefore overrules the separator's Accept for a point
+    // that breaks one of these, whatever proposed the point. The node heuristics
+    // keep proposing such points: they are still useful separation points.
     let mut lazy_folded: Vec<GomoryCut> = Vec::new();
     // Per-node lazy re-solve counts, against `LAZY_REQUEUE_CAP`.
     let mut lazy_requeues: HashMap<NodeId, u32> = HashMap::new();
@@ -8476,12 +8477,23 @@ fn solve_milp_node_search(
             if violates_staged_rows(sx, &lazy_pending) {
                 crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
                 MilpLazyVerdict::Reject(Vec::new())
-            } else if violates_folded_rows(sx, &lazy_folded) {
-                crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
-                MilpLazyVerdict::Reject(Vec::new())
             } else {
                 lazy_calls += 1;
-                $h.separate(sx)
+                match $h.separate(sx) {
+                    // #2494: the separator returns each row once, so it accepts a
+                    // point that breaks only rows it returned before. A folded row
+                    // overrules that Accept. The check runs AFTER the separator, not
+                    // before: a point that breaks a folded row is still a useful
+                    // separation point, and the rows the separator returns at it
+                    // (it usually returns some) keep the search as it was. Dropping
+                    // such points before the separator cost `cvxnonsep_psig30`
+                    // 21.0 -> 23.7 s with an identical result.
+                    MilpLazyVerdict::Accept if violates_folded_rows(sx, &lazy_folded) => {
+                        crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
+                        MilpLazyVerdict::Reject(Vec::new())
+                    }
+                    verdict => verdict,
+                }
             }
         }};
     }
@@ -10833,7 +10845,6 @@ fn solve_milp_node_search(
                 m_w,
                 n_w,
                 n_orig_rows,
-                lazy_rows: &lazy_folded,
                 obj_const,
                 opts,
                 simplex: &node_simplex,
@@ -12434,12 +12445,6 @@ struct NodeCtx<'a> {
     m_w: usize,
     n_w: usize,
     n_orig_rows: usize,
-    /// #2494: the lazy rows folded into the working matrix so far (empty without a
-    /// lazy separator). The node heuristics judge a point on the original rows
-    /// only, which is right for cuts (the original rows imply them) and wrong for
-    /// lazy rows (constraints of the true problem the original rows do not carry),
-    /// so a heuristic point is also held to these before it leaves the node.
-    lazy_rows: &'a [GomoryCut],
     obj_const: f64,
     opts: &'a MilpOptions,
     /// Deadline-aware simplex options (a clone of `opts.simplex` carrying the
@@ -13018,8 +13023,7 @@ fn solve_node(
                     ctx.n_orig_rows,
                     ctx.n_w,
                     ctx.obj_const,
-                )
-                .filter(|(z, _)| lazy_rows_hold(ctx, z));
+                );
                 // Continuous-repair fractional dive: plain rounding never
                 // re-solves the continuous variables for the rounded integer
                 // assignment, so on weak-relaxation (big-M) models it finds no
@@ -13047,8 +13051,7 @@ fn solve_node(
                     let improve = ctx.improve_dive && !is_root;
                     let mut piv = 0usize;
                     out.incumbent =
-                        try_dive_repair(ctx, lb_k, ub_k, &sol.x, &sol.basis, improve, &mut piv)
-                            .filter(|(z, _)| lazy_rows_hold(ctx, z));
+                        try_dive_repair(ctx, lb_k, ub_k, &sol.x, &sol.basis, improve, &mut piv);
                     if improve {
                         out.dive_iters = piv;
                     }
@@ -15781,18 +15784,6 @@ fn snap_integral(ctx: &NodeCtx<'_>, z: &[f64]) -> Option<Vec<f64>> {
         }
     }
     Some(zs)
-}
-
-/// #2494: every lazy row folded so far holds at a node heuristic's point `z`
-/// (see [`NodeCtx::lazy_rows`]). A point that breaks one is dropped at the node
-/// (`LazyRowHeurDropped`) instead of being sent on to the separator, which returns
-/// each row only once and so could accept it.
-fn lazy_rows_hold(ctx: &NodeCtx<'_>, z: &[f64]) -> bool {
-    if violates_folded_rows(z, ctx.lazy_rows) {
-        crate::profile::incr(crate::profile::Ctr::LazyRowHeurDropped);
-        return false;
-    }
-    true
 }
 
 /// The original rows and the original columns' bounds hold at `z`.
@@ -26758,9 +26749,8 @@ mod lazy_folded_rows_2494 {
     /// separator returns each row once, the driver folds it into the LP, and a later
     /// heuristic point that violated an already-folded row reached the separator,
     /// found nothing new, and was accepted. Seed 0 certified -412 against a true
-    /// optimum of -380. The node heuristics now drop such a point
-    /// (`LazyRowHeurDropped`), and the separator's screen (`LazyFoldedRowScreened`)
-    /// stays behind them for a point from any other source.
+    /// optimum of -380. A folded lazy row now overrules the separator's Accept
+    /// (`LazyFoldedRowScreened`).
     #[test]
     fn folded_lazy_rows_screen_heuristic_points() {
         let _g = crate::profile::test_guard();
@@ -26769,7 +26759,7 @@ mod lazy_folded_rows_2494 {
             .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
             .filter(|&(i, k)| (i * 7 + k * 3) % 5 == 0)
             .collect();
-        let (mut dropped, mut screened) = (0u64, 0u64);
+        let mut screened = 0u64;
         let mut checks = 0usize;
         for seed in 0..10u64 {
             let k = Knap2::random(seed, n);
@@ -26778,7 +26768,6 @@ mod lazy_folded_rows_2494 {
             crate::profile::set_enabled(true);
             crate::profile::reset_totals();
             let r = k.solve(Some(&h), None, true);
-            dropped += crate::profile::counter(crate::profile::Ctr::LazyRowHeurDropped);
             screened += crate::profile::counter(crate::profile::Ctr::LazyFoldedRowScreened);
             crate::profile::set_enabled(false);
             check(&r, want, &pairs, &format!("seed {seed}"));
@@ -26786,13 +26775,8 @@ mod lazy_folded_rows_2494 {
         }
         assert_eq!(checks, 10);
         assert!(
-            dropped > 0,
-            "no node heuristic point broke a folded lazy row: the test proves nothing"
-        );
-        // The node filter catches every such point before the separator's screen.
-        assert_eq!(
-            screened, 0,
-            "a lazy-infeasible node heuristic point got past the node"
+            screened > 0,
+            "no Accept was overruled by a folded row: the test proves nothing"
         );
     }
 }
