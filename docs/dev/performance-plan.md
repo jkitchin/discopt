@@ -20201,3 +20201,69 @@ The panel's only problem rows, `nd_netgen-2000-2-5-a-a-ns_7` and
 #2492 stays open: 13 of its 33 still get no point at 30 s with the flag on (nuclear14b,
 nuclear25a, gabriel09, gams02, the six gastrans582, pooling_sppb5stp, pooling_sppc1stp,
 transswitch0039r).
+
+## 146. #2492: the 13 with no point -- the heuristics exist; carry-over between blocks does not reach them (2026-12-11)
+
+**Question.** Are the 13 #2492 instances still without a point at 30 s (section 145) a
+missing heuristic or a scheduling problem?
+
+**Standalone sweep.** The 17 point-finding heuristics of `discopt.heuristics` (the six
+incumbent-improvement ones and `mpec` excluded), each alone for 30 s, on all 13 (221
+runs, 3 jobs, load up to 6.6, so a near-limit miss may be contention; every point
+re-verified on a fresh model). A point on 5: nuclear14b (nonconvex_pump 8.0 s, LP pump
+13.5 s), nuclear25a (LP pump 23.4 s), gams02 (linear_rounding, subnlp, nonconvex_pump,
+integer_local_search, 20.9-31.8 s), transswitch0039r (9 heuristics, 19.9-30.2 s),
+pooling_sppc1stp (undercover 30.9 s). None on gabriel09, the six gastrans582 and
+pooling_sppb5stp.
+
+**Where a 30 s solve spends the time** (transswitch0039r): `early_primal` 0-2.3 s, the
+heuristics-first phase 2.3-11.4 s, the native kernel's phases (seed, probe, trial)
+11.4-22.3 s, Python tree set-up to 25.7 s, 3 nodes. The phase and the kernel seed each
+solve the NLP relaxation from the box midpoint under their own caps.
+
+**Start dependence** (serial, idle; the relaxation start computed once, its cost
+reported apart). nuclear14b: start 0.5 s; nonconvex_pump finds the point in 6-7 s from
+either start. nuclear25a: LP pump 23 s from either. gams02: start 13.5 s; from it subnlp
+4.9 s and linear_rounding 5.3 s, from the midpoint both fail; nonconvex_pump 9.3 s from
+either. transswitch0039r: start 22.7 s; from it 8 of 9 heuristics find the point in
+0.2-0.4 s (nonconvex_pump 4.6 s), from the midpoint all 9 fail. pooling_sppc1stp: the
+relaxation fails in 1.9 s; undercover 27.4 s from the midpoint.
+
+**Hypothesis A (falsified): POUNCE reports a wall-time stop as `Infeasible_Problem_Detected`
+and the phase discards a usable iterate.** On transswitch0039r a capped relaxation
+returns raw status 2 at exactly its cap for every cap >= 3 s (-5 below 2 s). The log
+shows why: POUNCE's own fallback chain makes four attempts from the midpoint (1.2 s and
+1.3 s, each converging to local infeasibility at violation 6.53; 18.6 s; then a
+perturbed restart that is optimal in 0.46 s). A cap ends the chain early and the first
+attempt's genuine code 2 is returned. Nothing to fix in discopt; the convex callers that
+read code 2 as proof (`oa.py`, `solver.py`) read a genuine verdict. The cheap start
+transswitch0039r needs depends on POUNCE trying the perturbed restart earlier. Option
+variants are instance-dependent: `mu_strategy=adaptive` takes gams02 12.7 -> 6.2 s and
+transswitch0039r 21.7 -> 35.9 s.
+
+**Hypothesis B (falsified for the targets): a longer phase lets the phase's late entries
+reach nuclear14b and gams02.** 30 s `Model.solve`, the 33, interleaved, 2 jobs, load
+<= 2.6, phase `min(0.3 T, 10)` (9 s) vs `min(0.5 T, 15)` (15 s): points 16 -> 19
+(gained crudeoil_li05, pooling_sppc3tp, portfol_robust200_03 through the LP pump and
+undercover; none lost), but neither target: on both, the extra time went to the LP
+pump's 50% share and the share-based entries, and nonconvex_pump was not reached in
+either arm. The base arm found 16 here and 20 in section 145's run of the same code,
+so phase-edge instances flip with timing and a +3 at this size is within that spread.
+
+**Hypothesis C (falsified): resume the phase's unrun entries in the kernel seed's
+window.** Prototype (monkeypatch, not committed): when the phase finds nothing, its
+start and the entries it did not run are resumed on the declared model in 60% of the
+seed window, the point handed over through `_HEUR_FIRST_SEED`. The seed window on
+nuclear14b is 3.5 s, not the 9-12 s assumed: the seed gets half of the setup slice,
+and the kernel's probe and trial the rest. nonconvex_pump needs 6-7 s there. The one
+point the prototype produced came from nonconvex_pump overrunning a 2.1 s cap to 5.7 s,
+because the prototype called it with `deterministic=True` without publishing a scoped
+deadline (the phase does, `_heur_first_scoped`); standalone it keeps its cap (+0.1 to
++0.35 s at 1-4 s caps).
+
+**Conclusion.** The heuristic library reaches 5 of the 13 alone, but at 30 s no
+rearrangement of the existing blocks gives the finder the contiguous time it needs:
+nonconvex_pump 6-9 s (nuclear14b, gams02) against a 3.5 s seed window and a phase whose
+time goes to the LP pump first; nuclear25a and pooling_sppc1stp need 23-27 s; and
+transswitch0039r needs a 22.7 s start, POUNCE's fallback order. Nothing ships from this
+step.
