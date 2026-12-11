@@ -20267,3 +20267,30 @@ nonconvex_pump 6-9 s (nuclear14b, gams02) against a 3.5 s seed window and a phas
 time goes to the LP pump first; nuclear25a and pooling_sppc1stp need 23-27 s; and
 transswitch0039r needs a 22.7 s start, POUNCE's fallback order. Nothing ships from this
 step.
+
+## 147. #2492: gastrans582 -- an LP dive over the root McCormick relaxation reaches an integral vertex the sub-NLP cannot complete (2026-12-11)
+
+**Evidence.** SCIP's first point on the six gastrans582 instances comes from its tree at
+7-23 nodes. discopt's sub-NLP at SCIP's integer assignment (250 integer columns) finds a
+verified point in 0.9 s from SCIP's continuous values and 1.3 s from zeros, so the gap
+is the assignment. A 30 s solve reaches its Python tree at 28 s; at 120 s the tree
+starts at 76 s and makes 3 nodes in 44 s. cProfile of the 120 s solve: the kernel seed
+46.3 s (undercover candidates 40.5 s), 9 uniform-relaxation builds 32.3 s, the kernel
+trial 21.5 s, the root NLP multistart 16.3 s. `DISCOPT_SPARSE_LARGE_LP=1` removes the
+oversize decline and changes none of that (3 nodes at 120 s, tree from 87 s).
+
+**Hypothesis (falsified): an LP dive on the root McCormick relaxation, Rust FBBT between
+fixings (SCIP's LP diving), produces the assignment.** The root LP (0.9 s build, 0.5 s
+HiGHS solve) has 83 of 250 integers fractional on gastrans582_mild10 (82 on _cold13);
+rounding it is refuted at once (0.04 s). Prototype dive (scratch, not committed): fix
+the least-fractional integer to its rounding, propagate (`_SeedBoxPropagator`), tighten
+the LP column bounds, re-solve; flip the last fixing once on LP infeasibility. Fixing the
+integral columns jointly is refuted by FBBT at the first step (all three instances
+tried, gabriel09 included); 5 or 20 fixings per LP go LP-infeasible within 4-8 LPs. One
+fixing per LP: 68 LPs, 14 flips, the fractional count 83 -> 53 -> 38 -> 27 -> 0 at 40 s,
+198 of 250 fixed, and the sub-NLP at that integral vertex fails. In 30 s the dive does
+not reach an integral vertex on any of the six (65-68 LPs each). gabriel09: 15 LPs in
+30 s (about 2 s each), never integral. Warm-started LPs would shorten the dive, not
+change the vertex it ends at, so nothing is built. SCIP loses these points with presolve
+off (section 145), consistent with its node LPs being on a stronger model than the root
+McCormick relaxation.
