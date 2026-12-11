@@ -542,6 +542,11 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "+ h.getRunTime()))",
         "residual",
     ),
+    # #2490: the heuristics-first phase's convexity proof (``DISCOPT_HEUR_FIRST_CONVEX_SKIP``)
+    # stops at ``_HEUR_FIRST_CONVEX_PROOF_S``. The clock decides only whether the
+    # proof finishes, and an unfinished proof runs the phase as before; the phase
+    # itself does not run under ``deterministic``.
+    ("solver.py", "time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,", "residual"),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is
@@ -1205,8 +1210,12 @@ def test_residual_count_is_visible():
     # the pass's 27 -> 28 grant split in two (the MILP stops at 75% of what is left,
     # the polish after it takes the rest). HiGHS has no work limit that spans its
     # tree, and the pass is skipped under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 31, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 31). "
+    # 31 -> 32: the #2490 convexity proof that lets the heuristics-first phase skip a
+    # proven-convex model. The proof's syntactic walk and per-row PSD tests have no
+    # shared work metric; the cap only decides whether a skip happens, and the phase
+    # it gates is skipped under ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 32, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 32). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

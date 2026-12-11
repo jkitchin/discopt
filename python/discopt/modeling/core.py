@@ -1407,6 +1407,113 @@ def _non_numeric_constant_message(value) -> str:
     )
 
 
+def _deep_model_call(fn):
+    """Give a ``Model`` method that walks expressions the solve's recursion headroom.
+
+    The export writers and the formatters walk each expression recursively. A
+    solve runs under ``solver._scoped_deep_recursion``, which sizes the deepest
+    expression and, past the same gate, runs on a large-stack worker thread with
+    a raised limit; these methods ran at the default limit and raised
+    ``RecursionError`` on the in-repo corpus's deep models (``to_gams`` on 15 of
+    the 17 whose expressions exceed it, ``to_lp``/``to_mps`` on milinfract).
+    Same gate and headroom as the solve, so a shallow model runs inline,
+    unchanged. The node count is memoised by body identity.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt._relax.convexity.rules import _run_with_deep_recursion
+        from discopt._relax.factorable_reform import _max_expr_node_count
+        from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+        depth = _max_expr_node_count(self)
+        if depth <= _DEEP_SOLVE_DEPTH_GATE:
+            return fn(self, *args, **kwargs)
+        return _run_with_deep_recursion(
+            lambda: fn(self, *args, **kwargs), depth_need=min(4000 + 8 * depth, 1_000_000)
+        )
+
+    return wrapper
+
+
+def _expr_template(node):
+    """The composite class whose ``__repr__`` template ``node`` uses, else None.
+
+    Keyed on the ``__repr__`` the node's class actually has, not on its exact type:
+    a subclass that inherits the template is rendered with it, and one that
+    overrides ``__repr__`` is rendered by its own method. Dispatching on the exact
+    type sent an inheriting subclass to ``str(node)``, which calls the template's
+    ``__repr__`` and so this function again, without end (#2517 review).
+    """
+    rep = type(node).__repr__
+    for cls in (
+        BinaryOp,
+        UnaryOp,
+        FunctionCall,
+        CustomCall,
+        MatMulExpression,
+        SumExpression,
+        IndexExpression,
+    ):
+        if rep is cls.__repr__:
+            return cls
+    return None
+
+
+def _expr_str(root, as_cls=None) -> str:
+    """``repr`` of an expression tree, built with an explicit stack.
+
+    The composite nodes' ``__repr__`` used to format their children recursively,
+    one Python frame (several, through ``format``) per level, so ``repr`` of a
+    model, ``Model.summary`` and ``str`` of a constraint raised ``RecursionError``
+    at the default limit on 14 of the 207 in-repo corpus models (e.g. arki0005,
+    torsion25, milinfract, whose sums are chains 1000+ deep). Same strings: each
+    composite class's former template, emitted piece by piece; any other node is
+    formatted by its own ``__repr__``.
+
+    ``as_cls``: the template for ``root`` itself, passed by each composite
+    ``__repr__``, so a subclass's override that calls ``super().__repr__()`` gets
+    the template instead of re-entering its own override.
+    """
+    out: list[str] = []
+    stack: list = [root]
+    first = True
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            out.append(node)
+            continue
+        if first and as_cls is not None:
+            cls = as_cls
+        else:
+            cls = _expr_template(node)
+        first = False
+        if cls is BinaryOp:
+            stack += [")", node.right, f" {node.op} ", node.left, "("]
+        elif cls is UnaryOp:
+            stack += [")", node.operand, f"{node.op}("]
+        elif cls is FunctionCall or cls is CustomCall:
+            head = f"{node.func_name}(" if cls is FunctionCall else f"custom:{node.name}("
+            pieces: list = [head]
+            for i, a in enumerate(node.args):
+                if i:
+                    pieces.append(", ")
+                pieces.append(a)
+            pieces.append(")")
+            stack += pieces[::-1]
+        elif cls is MatMulExpression:
+            stack += [")", node.right, " @ ", node.left, "("]
+        elif cls is SumExpression:
+            tail = ")" if node.axis is None else f", axis={node.axis})"
+            stack += [tail, node.operand, "sum("]
+        elif cls is IndexExpression:
+            stack += [f"[{node.index}]", node.base]
+        else:
+            # ``str``, as the templates' f-strings formatted a child before.
+            out.append(str(node))
+    return "".join(out)
+
+
 class Constant(Expression):
     """A numeric constant in the expression DAG."""
 
@@ -2343,7 +2450,7 @@ class IndexExpression(Expression):
             self._shape = None
 
     def __repr__(self):
-        return f"{self.base}[{self.index}]"
+        return _expr_str(self, IndexExpression)
 
 
 def _all_integer_index_parts(idx) -> Optional[tuple]:
@@ -2494,7 +2601,7 @@ class BinaryOp(Expression):
             self._shape = _broadcast_shapes(op, sl, sr)
 
     def __repr__(self):
-        return f"({self.left} {self.op} {self.right})"
+        return _expr_str(self, BinaryOp)
 
 
 class UnaryOp(Expression):
@@ -2508,7 +2615,7 @@ class UnaryOp(Expression):
         self._shape = _known_shape(operand)
 
     def __repr__(self):
-        return f"{self.op}({self.operand})"
+        return _expr_str(self, UnaryOp)
 
 
 # Named functions that are element-wise: their output shape is the numpy
@@ -2683,8 +2790,7 @@ class FunctionCall(Expression):
             self._shape = None
 
     def __repr__(self):
-        arg_str = ", ".join(str(a) for a in self.args)
-        return f"{self.func_name}({arg_str})"
+        return _expr_str(self, FunctionCall)
 
 
 class CustomCall(Expression):
@@ -2745,8 +2851,7 @@ class CustomCall(Expression):
         self.name = name or getattr(fn, "__name__", "custom")
 
     def __repr__(self):
-        arg_str = ", ".join(str(a) for a in self.args)
-        return f"custom:{self.name}({arg_str})"
+        return _expr_str(self, CustomCall)
 
 
 class MatMulExpression(Expression):
@@ -2757,7 +2862,7 @@ class MatMulExpression(Expression):
         self.right = right
 
     def __repr__(self):
-        return f"({self.left} @ {self.right})"
+        return _expr_str(self, MatMulExpression)
 
 
 class SumExpression(Expression):
@@ -2768,9 +2873,7 @@ class SumExpression(Expression):
         self.axis = axis
 
     def __repr__(self):
-        if self.axis is not None:
-            return f"sum({self.operand}, axis={self.axis})"
-        return f"sum({self.operand})"
+        return _expr_str(self, SumExpression)
 
 
 class SumOverExpression(Expression):
@@ -6855,11 +6958,15 @@ def _adopt_verified_incumbent(
     ``result`` when it improves on the route's incumbent (#1440, reused by #2471).
 
     Refuses, loudly, a point that contradicts the result: a status of
-    ``"infeasible"``, a certified optimum it improves on, or a proved bound it
-    crosses. One of the two is then unsound and nothing here can tell which, so the
-    route's result stands (§3). The status is never upgraded and ``gap_certified``
-    never set; ``gap`` moves with the (bound, objective) pair (#1386). Returns
-    whether the point was installed.
+    ``"infeasible"``, a proved bound it crosses, or a certified optimum it improves
+    on when there is no proved bound to check it against. One of the two is then
+    unsound and nothing here can tell which, so the route's result stands (§3). A
+    point that improves on a certified optimum without crossing its bound is
+    within the certified gap and is installed (#2490). The point is judged by the
+    model's objective evaluated at ``x``, not by ``obj``, whenever that evaluates;
+    a certified result refuses a point it cannot evaluate. The status is never
+    upgraded and ``gap_certified`` never set; ``gap`` moves with the (bound,
+    objective) pair (#1386). Returns whether the point was installed.
     """
     import logging as _logging
 
@@ -6869,6 +6976,28 @@ def _adopt_verified_incumbent(
     # Minimization space for either sense: ``objective_sense_sign`` is -1.0 for
     # MAXIMIZE, so ``_s * value`` is always "smaller is better".
     _s = objective_sense_sign(model)
+    # Judge the point by this model's objective AT the point, not by the value its
+    # finder claims: the claim can come from a reformulated or lifted model whose
+    # value does not transfer. Measured (#2490): a point claimed at 2.9995 against a
+    # certified optimum 3.0 with bound 2.999 evaluates to 2.0 here, past the bound;
+    # checked against the claim it was installed under the certificate. The
+    # reconciliation step reports the evaluated value anyway.
+    _ci_eval = _objective_at_point(model, x)
+    if _ci_eval is not None:
+        obj = _ci_eval
+    elif result.gap_certified:
+        _logging.getLogger("discopt.solver").error(
+            "%s %.12g — this model's objective cannot be evaluated at the point, so it "
+            "cannot be checked against the CERTIFIED result. Keeping the default path's "
+            "result unchanged. Please report this against %s with the model.",
+            what,
+            float(obj),
+            issue,
+        )
+        return False
+    # Uncertified and not evaluable here (``_objective_at_point`` logged why at
+    # WARNING): the point is judged by its finder's claim, as before #2490. Nothing
+    # certified rests on that claim, and the bound check below still applies to it.
     _ci_cand = _s * float(obj)
     _ci_cur = None if result.objective is None else _s * float(result.objective)
     _ci_log = _logging.getLogger("discopt.solver")
@@ -6885,9 +7014,11 @@ def _adopt_verified_incumbent(
             issue,
         )
         return False
-    if result.gap_certified:
-        # A certified result asserts its incumbent IS the optimum; a verified feasible
-        # point strictly better than it contradicts the certificate.
+    _ci_bound_ok = result.bound is not None and result.bound_valid
+    if result.gap_certified and not _ci_bound_ok:
+        # A certificate with no proved bound to check the point against: the point
+        # improves on what was certified optimal and nothing here can say which of
+        # the two is wrong.
         _ci_log.error(
             "%s %.12g — it improves on the CERTIFIED optimum %.12g this solve reported, "
             "so one of the two is unsound. Keeping the default path's result unchanged. "
@@ -6898,10 +7029,14 @@ def _adopt_verified_incumbent(
             issue,
         )
         return False
-    if (
-        result.bound is not None
-        and result.bound_valid
-        and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(_s * float(result.bound), _ci_cand)
+    # A certified optimum is optimal to within its gap tolerance, not exactly: a
+    # verified point may improve on it by up to that gap without contradicting it
+    # (measured: a convex MIQCP certified at -0.999999997963 with the bound below
+    # it, the heuristics-first point at -0.999999998362, 4e-10 better, was discarded
+    # with an ERROR). What a sound certificate rules out is a point past the proved
+    # bound, checked here for certified and uncertified results alike.
+    if _ci_bound_ok and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(
+        _s * float(result.bound), _ci_cand
     ):
         _ci_log.error(
             "%s %.12g — it crosses the dual bound %.12g this solve proved, so one of the "
@@ -6930,6 +7065,35 @@ def _adopt_verified_incumbent(
         "none" if _ci_cur is None else f"{_s * _ci_cur:.12g}",
     )
     return True
+
+
+def _objective_at_point(model: "Model", x: dict) -> Optional[float]:
+    """This model's objective, in its declared sense, at the point ``x``
+    (``{variable name: value}``), or ``None`` when it cannot be evaluated there (a
+    variable missing from ``x``, no objective, an evaluator failure, a non-finite
+    value). Used by :func:`_adopt_verified_incumbent` (#2490)."""
+    import logging as _logging
+
+    if model._objective is None:
+        return None
+    flat: list[float] = []
+    for v in model._variables:
+        if v.name not in x:
+            return None
+        flat.extend(np.atleast_1d(np.asarray(x[v.name], float)).ravel().tolist())
+    try:
+        from discopt._affine_evaluator import post_solve_evaluator
+
+        ev = post_solve_evaluator(model)
+        f = float(ev.evaluate_objective(np.asarray(flat, float)))
+    except Exception as exc:  # evaluator robustness: the caller then refuses or trusts
+        _logging.getLogger("discopt.solver").warning(
+            "objective at an outside point not evaluated (%s: %s)", type(exc).__name__, exc
+        )
+        return None
+    if not np.isfinite(f):
+        return None
+    return -f if getattr(ev, "_negate", False) else f
 
 
 def _post_solve_abs_gap_tol(result: "SolveResult", abs_gap_tolerance: Optional[float]) -> float:
@@ -7744,6 +7908,7 @@ class Model:
 
     # ── Rich representation (LaTeX / HTML in standard PSE form) ──
 
+    @_deep_model_call
     def to_latex(
         self,
         max_rows: Optional[int] = None,
@@ -7776,6 +7941,7 @@ class Model:
             self, max_rows=max_rows, standalone=standalone, precision=precision
         )
 
+    @_deep_model_call
     def to_html(self, max_rows: Optional[int] = None, precision: Optional[int] = None) -> str:
         """Render the model as standalone HTML (the PSE LaTeX typeset via MathJax,
         with a header naming the model and its size). See :meth:`to_latex`."""
@@ -12552,11 +12718,12 @@ class Model:
 
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
-        # ``verify_point`` accepted on the declared model, but the route never
-        # reported an incumbent: typically it spent the limit in setup before any
-        # search ran (#2469). Same adoption rules as the #1440 point above: never over
-        # an ``infeasible`` proof, a certificate, or a proved bound it crosses; the
-        # status is not upgraded; the #772 screen and the #1561 withhold below then
+        # ``verify_point`` accepted on the declared model, and the route reported no
+        # incumbent, a worse one, or a certified one the seed improves within its
+        # gap: typically it spent the limit in setup before any search ran (#2469).
+        # Same adoption rules as the #1440 point above: never over an ``infeasible``
+        # proof or a proved bound it crosses (a certified result only within its
+        # gap, #2490); the status is not upgraded; the #772 screen and the #1561 withhold below then
         # run on it like on any incumbent. Also when the route's incumbent is WORSE
         # than the seed: the route saw the seed, but a route may decline it. Measured
         # on MINLPLib kan_peaks_h1_n2_g24 with a seed at -5.1022 that verified on the
@@ -12565,9 +12732,11 @@ class Model:
         # published 2.2991. The old gate (no incumbent only) assumed "when the route
         # has one, it already saw the seed or found better" and dropped the better
         # verified point. ``_adopt_verified_incumbent`` installs only a strict
-        # improvement and refuses one that contradicts a proof; a certified result is
-        # left alone, since its incumbent is already within the gap tolerance.
-        if _early_seed is not None and (not result.x or not result.gap_certified):
+        # improvement and refuses one that contradicts a proof. A certified result is
+        # offered the seed too (#2490): the helper installs a point inside the
+        # certified gap and refuses, at ERROR, one past the proved bound, which is a
+        # contradiction to report rather than skip.
+        if _early_seed is not None:
             from discopt import _early_primal as _ep_mod
 
             _ep_x = _ep_mod.seed_as_result_x(_early_seed, self)
@@ -14387,6 +14556,7 @@ class Model:
         """
         return len(self._constraints) + self._num_builder_constraint_rows()
 
+    @_deep_model_call
     def summary(self) -> str:
         """
         Return a human-readable model summary.
@@ -14424,6 +14594,7 @@ class Model:
 
     # ── Export ──
 
+    @_deep_model_call
     def to_mps(self, path: Union[str, None] = None) -> Union[str, None]:
         """Export the model to MPS format.
 
@@ -14444,6 +14615,7 @@ class Model:
 
         return to_mps(self, path)
 
+    @_deep_model_call
     def to_lp(self, path: Union[str, None] = None) -> Union[str, None]:
         """Export the model to CPLEX LP format.
 
@@ -14464,6 +14636,7 @@ class Model:
 
         return to_lp(self, path)
 
+    @_deep_model_call
     def to_gams(
         self,
         path: Union[str, None] = None,
@@ -14546,6 +14719,7 @@ class Model:
                     by_var.setdefault(var, {})[elem] = value
         return by_var
 
+    @_deep_model_call
     def to_nl(
         self,
         path: Union[str, None] = None,
@@ -14603,6 +14777,7 @@ class Model:
                 "identities. Choose a name outside that namespace."
             )
 
+    @_deep_model_call
     def save(
         self,
         path,
