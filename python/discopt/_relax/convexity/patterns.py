@@ -1556,7 +1556,16 @@ def classify_fractional_epigraph_constraint(
     if constraint.sense != "<=":
         return None
 
-    scalar_targets = [v for v in model._variables if v.size == 1]
+    # The recognizer needs exactly two scalar variable objects. Stop at the third:
+    # building the full list cost O(#variables) per row, which made classifying a
+    # model with thousands of scalar variables quadratic (9100 rows x 9100+
+    # variables on the squfl persp class: ~2.7 s of a ~4.3 s classification).
+    scalar_targets: list[Variable] = []
+    for v in model._variables:
+        if v.size == 1:
+            scalar_targets.append(v)
+            if len(scalar_targets) > 2:
+                return None
     if len(scalar_targets) != 2:
         return None
 

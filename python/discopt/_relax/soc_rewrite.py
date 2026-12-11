@@ -495,6 +495,44 @@ def _generic_can_make_model_convex(
         return None
 
 
+def _generic_has_a_row(model: Model, qc: Any) -> bool:
+    """Can the generic detector rewrite any row the structural pass leaves alone?
+
+    The generic detector runs only on a row :func:`_squared_soc_row` does not
+    match, and :func:`.quadratic_cone.detect_quadratic_cone` returns ``None`` for
+    a row that is no :func:`.quadratic_cone.cone_candidate`. When no unmatched row
+    is a candidate the detector can rewrite nothing, so the pre-gate's model
+    classification (:func:`_generic_can_make_model_convex`) only costs time: 3.8
+    s of a 5.5 s pass on squfl040-080persp, whose 3,200 cone rows are all
+    structural. The answer is exact, so the rewrite is unchanged either way.
+
+    The structural scan here spends its own copy of the pass's work budget; when
+    it runs out the answer is ``True`` (run the pre-gate, as before). The
+    candidate test polls the solve's deadline before each row, as the pre-gate's
+    does (a test can cost about 1 s, #2462); past it the answer is ``False``,
+    which is the pre-gate's own outcome there (no generic detection), and the
+    pass then abandons at its first per-row deadline check.
+    """
+    from .objective_epigraph import WorkCounter
+
+    deadline = getattr(model, "_solve_deadline", None)
+    work = WorkCounter(_SOC_SCAN_WORK_BUDGET)
+    for c in model._constraints:
+        if not isinstance(c, Constraint):
+            continue
+        try:
+            if _squared_soc_row(c, model, work) is not None:
+                continue
+        except _ScanExhausted:
+            return True
+        if deadline is not None and time.perf_counter() >= deadline:
+            _LOG.debug("generic cone pre-check stopped: deadline")
+            return False
+        if qc.cone_candidate(c, model) is not None:
+            return True
+    return False
+
+
 class _PreGateExpired(Exception):
     """The pass deadline fired inside :func:`_generic_can_make_model_convex`."""
 
@@ -608,7 +646,7 @@ def _rewrite_squared_soc_rows_inner(
 
     proven = (
         _generic_can_make_model_convex(model, _qc, getattr(model, "_solve_deadline", None))
-        if allow_generic and _qc.enabled()
+        if allow_generic and _qc.enabled() and _generic_has_a_row(model, _qc)
         else None
     )
     generic = proven is not None
