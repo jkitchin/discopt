@@ -346,11 +346,14 @@ fn log_volume(model: &ModelRepr, b: &[Interval]) -> f64 {
         .sum()
 }
 
+/// A branch's two propagated children (`None` = refuted).
+type Children = (Option<Vec<Interval>>, Option<Vec<Interval>>);
+
 /// One search node: its box, and once expanded the branching column with both
-/// propagated children (`None` = refuted).
+/// propagated children.
 struct Frame {
     bounds: Vec<Interval>,
-    branch: Option<(Option<Vec<Interval>>, Option<Vec<Interval>>)>,
+    branch: Option<Children>,
     tried: usize,
 }
 

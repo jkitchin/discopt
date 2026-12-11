@@ -21639,18 +21639,21 @@ certified 60 -> 60. Two new rows failed the panel's absolute check under ON:
 chp_shorttermplan2b (residuals 1.2-1.5e-3 on terms of about 6e4, a relative 2e-8: within
 `verify_point`'s tolerance and the NLP's) and deb8, which was a defect in the gate.
 
-**`verify_point`'s cancellation floor on a bounded term of a huge argument.** deb8's
-`oa_rounding` point had angles at 1.4e15 in `c * y * sin(x296 - x290)`, `c * y` = 0.054.
-The gate's rounding allowance, `CANCELLATION_RTOL * max_j |J_ij x_j|`, was 76680 on that
-row (`|J x|` = 0.054 * 1.4e15), and residuals of 3.3e-3 and 4.2e-3 passed. `|J_ij x_j|`
-is the size of a term polynomial in `x_j`, and unbounded above the size of a term that
-stays bounded as `x_j` grows (sin, cos, tanh). For the rows the scale alone lets through,
-the gate now measures it: `max_j min(|J_ij x_j|, |g_i(x) - g_i(x with x_j = 0)|)`, one
-row evaluation per column, at most 64 per verdict. Zeroing any factor of a product
-removes the term, so polynomial cancellation keeps its scale (nd_netgen still verifies);
-deb8's allowance falls to 2.5e-6 and the point is rejected. It can only lower a scale,
-so it can only reject a point the scale alone accepted. Test:
-`test_2491_term_probe.py` (fails with the probe removed).
+**deb8's point with angles at 1.4e15, and a gate change retracted.** deb8's
+`oa_rounding` point had angles at 1.4e15 in `c * y * sin(x296 - x290)`, `c * y` = 0.054,
+and residuals of 3.3e-3 and 4.2e-3 that `verify_point` accepted under its cancellation
+floor (`CANCELLATION_RTOL * max_j |J_ij x_j|`, 76680 on that row). Commit a583982 read
+this as a soundness hole and replaced the term scale on such rows by a measured
+`min(|J_ij x_j|, |g_i(x) - g_i(x with x_j = 0)|)`. **Retracted (reverted in the same
+PR):** the residual is rounding. The argument `x296 - x290` carries an error of about
+`eps * 1.4e15` = 0.3 rad, which the sine passes on as `0.3 * 0.054` = 0.017, more than
+the residual; the measured scale counts the term's size and misses its argument's
+cancellation. CI showed it on `test_1537_directed_tightening`'s
+`exp(a * x + b)` rows (`a * x` near 4.7e9): an optimum with residual 1.6e-10, its
+argument's rounding about 7e-10 on the row, was rejected against an allowance of
+1.6e-12 and the solve reported `error`. The point is poor (objective 35865 against
+deb8's best known 116.6) but within what the arithmetic can resolve, so the gate is
+right to accept it.
 
 **Panel p21 (commit a583982; the five flags together; 30 s; the 73-instance corpus, the 31
 and #2492's 33).** Cert-clean: 196 feasibility checks, no error, no false certificate,
@@ -21663,5 +21666,14 @@ added #2492's pre-phase to the general schedule, and found phase-alone without i
 rows the panel's absolute 1e-5 check flags (the three nd_netgen instances in both arms,
 chp_shorttermplan2b ON) are within `verify_point`'s scale (relative 8e-17 to 2e-8). Against
 p20, deb8 and chp_shorttermplan2b have no OFF point: on deb8, six reruns (three per arm)
-with the term probe logging every verdict it changed found 8033-8035 or nothing and
-changed none, so both are run-to-run variation (p19's OFF arm also had none on chp).
+found 8033-8035 or nothing, the probe changing no verdict, so both are run-to-run
+variation (p19's OFF arm also had none on chp). p21 ran with the term probe since
+reverted; it changed no verdict in the reruns that logged it, and p20 (without it) gave
+the 31 at 16 ON, so the probe is not what the count rests on.
+
+**What the PR ships is p20's code.** With the term probe reverted, the solver is
+73f3407's (the later commits add a Rust type alias for clippy, test inventories and
+docs), so p20 is the panel of record: the 31 at 14 -> 16 points (OFF -> ON), #2492's 33
+at 10 -> 11, all 137 at 92 -> 97, certified 60 -> 60, no problem row but the absolute
+check's rounding rows. p21 (the probe on) is a second run of the same heuristics: 17 on
+the 31, the difference crudeoil_lee2_08, found in p21 and not in p20.
