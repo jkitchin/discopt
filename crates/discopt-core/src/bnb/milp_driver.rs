@@ -358,10 +358,11 @@ pub trait MilpLazyHook: Sync {
     }
 
     /// #2494: the driver overruled the `Accept` that [`Self::separate`] just returned
-    /// for `x`, because `x` breaks a separator row already in the relaxation (one
-    /// this separator returned earlier and does not return again, or the same row
-    /// from the node separator). The point is treated as
-    /// a rejection with no new row and is NOT adopted. A separator that records the
+    /// for `x`, because `x` breaks a globally valid row the driver holds: a row this
+    /// separator returned earlier (and does not return again), folded into the LP,
+    /// or a [`MilpNodeHook`] row, folded or still staged, which this separator may
+    /// never have returned. The point is treated as a rejection with no new row and
+    /// is NOT adopted. A separator that records the
     /// points it accepts (as its own incumbent) must forget `x` here. Default: no-op.
     fn overruled(&self, _x: &[f64]) {}
 }
@@ -400,11 +401,15 @@ pub enum MilpNodeVerdict {
 /// matrix. A row valid only under the node's local bounds would cut feasible
 /// points out of sibling subtrees and produce a false certificate.
 ///
-/// **Not a veto.** Unlike a lazy veto, a node separation never rejects a point
-/// that could become the incumbent — a fractional LP solution is not a
+/// **Not a veto at its own point.** Unlike a lazy veto, a node separation never
+/// rejects the point it is called at — a fractional LP solution is not a
 /// candidate solution in the first place. So exhausting the per-node round
 /// budget is benign: the node's own (valid) LP bound is imported and the search
-/// continues, with certification untouched.
+/// continues, with certification untouched. Its rows do act on candidates,
+/// though: with a [`MilpLazyHook`] attached, a candidate incumbent that breaks a
+/// node row (folded or staged) is rejected even when the lazy separator accepts
+/// it (#2494, [`MilpLazyHook::overruled`]), which is sound because the row is
+/// globally valid.
 ///
 /// Must be `Sync`: the solve runs under `Python::allow_threads` and the Python
 /// adapter re-acquires the GIL.

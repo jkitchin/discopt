@@ -1979,8 +1979,9 @@ def _solve_lazy_tree(
 
     def _overruled(x_full: np.ndarray) -> None:
         # #2494: the driver overruled an empty (accepting) return of
-        # ``lazy_callback`` for this point: it breaks a row the callback returned
-        # earlier, already folded into the LP, so the point is never adopted.
+        # ``lazy_callback`` for this point: it breaks a row the driver holds (one
+        # the callback returned earlier, or a ``node_callback`` row, folded or
+        # staged), so the point is never adopted.
         stats["lazy_overruled"] = int(cast(int, stats["lazy_overruled"])) + 1
         if overruled_callback is not None:
             overruled_callback(np.asarray(x_full, dtype=np.float64).ravel()[:n])
@@ -2359,10 +2360,11 @@ def solve_milp_with_lazy_cuts(
     unhooked search, bit for bit.
 
     ``overruled_callback(x)`` (#2494) is told when the driver overrules an
-    accepting return of ``lazy_callback`` for ``x``: ``x`` breaks a row the
-    separator returned earlier, already folded into the relaxation, so it is
-    rejected and never adopted. A separator returns each row once, so it can accept
-    such a point; one that records the points it accepts (as its own incumbent)
+    accepting return of ``lazy_callback`` for ``x``: ``x`` breaks a globally valid
+    row the driver holds, either one ``lazy_callback`` returned earlier (folded into
+    the relaxation) or a ``node_callback`` row (folded or still staged), which
+    ``lazy_callback`` may never have returned. Either way it is rejected and never
+    adopted. A separator returns each row once, so it can accept such a point; one that records the points it accepts (as its own incumbent)
     must forget ``x`` here. ``callback_stats["lazy_overruled"]`` counts the
     overrules whether or not the callback is given.
 

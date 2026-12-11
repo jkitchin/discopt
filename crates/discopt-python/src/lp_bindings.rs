@@ -1113,9 +1113,10 @@ struct PyMilpLazyHook {
     /// (`MilpLazyHook::offers_at_checkin`).
     checkin_offers: bool,
     /// #2494: optional `f(x) -> None`, called when the driver overrules an Accept
-    /// `callback` returned for `x` (`MilpLazyHook::overruled`): `x` breaks a lazy
-    /// row already folded into the LP, so it is not adopted, and a caller that
-    /// recorded it as its incumbent must forget it.
+    /// `callback` returned for `x` (`MilpLazyHook::overruled`): `x` breaks a row the
+    /// driver holds (one `callback` returned earlier, or a node-callback row, folded
+    /// or staged), so it is not adopted, and a caller that recorded it as its
+    /// incumbent must forget it.
     overruled: Option<Py<PyAny>>,
     /// Structural width; a returned row may not be longer (a longer row would
     /// spill into the driver's slack columns and mean something else entirely).
@@ -2146,8 +2147,9 @@ pub fn solve_milp_relu_csc_py<'py>(
 ///
 /// `lazy_overruled_callback(x)`, when given, is called when the driver overrules
 /// an empty (accepting) return of `lazy_callback` for `x` (#2494): `x` breaks a
-/// row the callback returned earlier, already folded into the LP, so the point is
-/// rejected and never adopted. A caller that recorded `x` as its incumbent on the
+/// globally valid row the driver holds -- one `lazy_callback` returned earlier, or
+/// a `node_callback` row (folded or still staged) that `lazy_callback` may never
+/// have returned -- so the point is rejected and never adopted. A caller that recorded `x` as its incumbent on the
 /// accepting return must forget it here. A raise is re-raised after the search.
 ///
 /// Returns [`solve_milp_csc_py`]'s tuple plus
