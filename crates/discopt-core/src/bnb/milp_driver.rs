@@ -356,6 +356,14 @@ pub trait MilpLazyHook: Sync {
     fn offers_at_checkin(&self) -> bool {
         false
     }
+
+    /// #2494: the driver overruled the `Accept` that [`Self::separate`] just returned
+    /// for `x`, because `x` breaks a separator row already in the relaxation (one
+    /// this separator returned earlier and does not return again, or the same row
+    /// from the node separator). The point is treated as
+    /// a rejection with no new row and is NOT adopted. A separator that records the
+    /// points it accepts (as its own incumbent) must forget `x` here. Default: no-op.
+    fn overruled(&self, _x: &[f64]) {}
 }
 
 /// What a [`MilpNodeHook`] says about a **fractional** node relaxation solution.
@@ -8416,6 +8424,8 @@ fn solve_milp_node_search(
     // `separate_screened!` therefore overrules the separator's Accept for a point
     // that breaks one of these, whatever proposed the point. The node heuristics
     // keep proposing such points: they are still useful separation points.
+    // Node-separator rows are held here too (see the fold): they share `lazy_sigs`,
+    // so a lazy row the node separator produced first is folded only as a node row.
     let mut lazy_folded: Vec<GomoryCut> = Vec::new();
     // Per-node lazy re-solve counts, against `LAZY_REQUEUE_CAP`.
     let mut lazy_requeues: HashMap<NodeId, u32> = HashMap::new();
@@ -8488,8 +8498,13 @@ fn solve_milp_node_search(
                     // (it usually returns some) keep the search as it was. Dropping
                     // such points before the separator cost `cvxnonsep_psig30`
                     // 21.0 -> 23.7 s with an identical result.
-                    MilpLazyVerdict::Accept if violates_folded_rows(sx, &lazy_folded) => {
+                    // A staged node-separator row is held the same way (see the fold).
+                    MilpLazyVerdict::Accept
+                        if violates_folded_rows(sx, &lazy_folded)
+                            || violates_staged_rows(sx, &node_pending) =>
+                    {
                         crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
+                        $h.overruled(sx);
                         MilpLazyVerdict::Reject(Vec::new())
                     }
                     verdict => verdict,
@@ -12006,6 +12021,14 @@ fn solve_milp_node_search(
         // by `node_hook_cut_cap` at staging time, so they do not go through the
         // node-cut pool budget a second time.
         if !node_pending.is_empty() {
+            // #2494: a node-separator row is a globally valid row of the true problem
+            // too, and shares `lazy_sigs`: when it comes first, the lazy separator's
+            // copy of the same row is dropped as a duplicate and only this one
+            // reaches the LP. Held with the lazy rows, or a point that breaks it is
+            // accepted by a separator that has already returned it.
+            if lazy.is_some() {
+                lazy_folded.extend(node_pending.iter().cloned());
+            }
             pending_cuts.append(&mut node_pending);
         }
         // D2 W1: append the newly selected pool cuts (tracked so they can be aged and
@@ -26649,6 +26672,7 @@ mod lazy_folded_rows_2494 {
         returned: std::sync::Mutex<HashSet<(usize, usize)>>,
         calls: AtomicUsize,
         node_calls: AtomicUsize,
+        overruled: AtomicUsize,
         once: bool,
     }
 
@@ -26660,6 +26684,7 @@ mod lazy_folded_rows_2494 {
                 returned: std::sync::Mutex::new(HashSet::new()),
                 calls: AtomicUsize::new(0),
                 node_calls: AtomicUsize::new(0),
+                overruled: AtomicUsize::new(0),
                 once,
             }
         }
@@ -26687,6 +26712,19 @@ mod lazy_folded_rows_2494 {
             } else {
                 MilpLazyVerdict::Reject(cuts)
             }
+        }
+
+        fn overruled(&self, x: &[f64]) {
+            // The driver may overrule only a point that breaks a folded row, i.e. a
+            // pair this separator returned before.
+            let seen = self.returned.lock().unwrap();
+            assert!(
+                self.pairs
+                    .iter()
+                    .any(|&(i, k)| x[i] + x[k] > 1.5 && seen.contains(&(i, k))),
+                "overruled a point that breaks no returned row"
+            );
+            self.overruled.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -26768,8 +26806,16 @@ mod lazy_folded_rows_2494 {
             crate::profile::set_enabled(true);
             crate::profile::reset_totals();
             let r = k.solve(Some(&h), None, true);
-            screened += crate::profile::counter(crate::profile::Ctr::LazyFoldedRowScreened);
+            let n_screened = crate::profile::counter(crate::profile::Ctr::LazyFoldedRowScreened);
             crate::profile::set_enabled(false);
+            // Every overrule is reported to the hook, so a separator that records
+            // its accepted points can forget the overruled ones.
+            assert_eq!(
+                h.overruled.load(Ordering::SeqCst) as u64,
+                n_screened,
+                "seed {seed}: overrules not reported to the hook"
+            );
+            screened += n_screened;
             check(&r, want, &pairs, &format!("seed {seed}"));
             checks += 1;
         }

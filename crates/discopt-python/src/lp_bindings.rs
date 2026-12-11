@@ -1112,6 +1112,11 @@ struct PyMilpLazyHook {
     /// #2470: also ask `candidate` at every batch boundary
     /// (`MilpLazyHook::offers_at_checkin`).
     checkin_offers: bool,
+    /// #2494: optional `f(x) -> None`, called when the driver overrules an Accept
+    /// `callback` returned for `x` (`MilpLazyHook::overruled`): `x` breaks a lazy
+    /// row already folded into the LP, so it is not adopted, and a caller that
+    /// recorded it as its incumbent must forget it.
+    overruled: Option<Py<PyAny>>,
     /// Structural width; a returned row may not be longer (a longer row would
     /// spill into the driver's slack columns and mean something else entirely).
     n_struct: usize,
@@ -1179,6 +1184,20 @@ impl MilpLazyHook for PyMilpLazyHook {
 
     fn offers_at_checkin(&self) -> bool {
         self.checkin_offers && self.candidate.is_some()
+    }
+
+    fn overruled(&self, x: &[f64]) {
+        let Some(cb) = self.overruled.as_ref() else {
+            return;
+        };
+        Python::with_gil(|py| {
+            let arr = PyArray1::from_slice(py, x);
+            if let Err(e) = cb.bind(py).call1((arr,)) {
+                // Re-raised after the search like a separator failure: a caller
+                // that could not forget an overruled point may report it.
+                let _ = self.fail(e);
+            }
+        });
     }
 
     fn incumbent_candidate(&self) -> Option<Vec<f64>> {
@@ -1695,6 +1714,7 @@ pub fn solve_milp_csc_py<'py>(
             batched_search,
             lazy_candidate: None,
             lazy_checkin_offers: false,
+            lazy_overruled: None,
             dual_dse: None,
             max_improving_sols,
         },
@@ -2072,6 +2092,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             batched_search: false,
             lazy_candidate: None,
             lazy_checkin_offers: false,
+            lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
         },
@@ -2123,6 +2144,12 @@ pub fn solve_milp_relu_csc_py<'py>(
 /// separation is never a veto — a fractional point cannot become an incumbent —
 /// so exhausting either budget is benign and leaves certification untouched.
 ///
+/// `lazy_overruled_callback(x)`, when given, is called when the driver overrules
+/// an empty (accepting) return of `lazy_callback` for `x` (#2494): `x` breaks a
+/// row the callback returned earlier, already folded into the LP, so the point is
+/// rejected and never adopted. A caller that recorded `x` as its incumbent on the
+/// accepting return must forget it here. A raise is re-raised after the search.
+///
 /// Returns [`solve_milp_csc_py`]'s tuple plus
 /// `(lazy_calls, lazy_requeues, node_calls, node_cuts_added)` — the anti-vacuity
 /// counters (CLAUDE.md §6). `lazy_calls == 0` means the separator never saw a
@@ -2143,7 +2170,7 @@ pub fn solve_milp_relu_csc_py<'py>(
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
                     lazy_incumbent_callback=None, dual_pricing=None,
-                    lazy_checkin_offers=false))]
+                    lazy_checkin_offers=false, lazy_overruled_callback=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2192,6 +2219,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     lazy_incumbent_callback: Option<Py<PyAny>>,
     dual_pricing: Option<&str>,
     lazy_checkin_offers: bool,
+    lazy_overruled_callback: Option<Py<PyAny>>,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2212,6 +2240,13 @@ pub fn solve_milp_lazy_csc_py<'py>(
         if !cb.bind(py).is_callable() {
             return Err(PyValueError::new_err(
                 "lazy_incumbent_callback must be callable",
+            ));
+        }
+    }
+    if let Some(cb) = lazy_overruled_callback.as_ref() {
+        if !cb.bind(py).is_callable() {
+            return Err(PyValueError::new_err(
+                "lazy_overruled_callback must be callable",
             ));
         }
     }
@@ -2304,6 +2339,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             relaxable_rows,
             lazy_candidate: lazy_incumbent_callback,
             lazy_checkin_offers,
+            lazy_overruled: lazy_overruled_callback,
             dual_dse,
             ..MilpExtra::default()
         },
@@ -2330,6 +2366,8 @@ struct MilpExtra {
     lazy_candidate: Option<Py<PyAny>>,
     /// #2470: offer `lazy_candidate` at every batch boundary too (lazy entry only).
     lazy_checkin_offers: bool,
+    /// #2494: told when the driver overrules the separator's Accept (lazy entry only).
+    lazy_overruled: Option<Py<PyAny>>,
     /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
     /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
     dual_dse: Option<bool>,
@@ -2354,6 +2392,7 @@ impl Default for MilpExtra {
             batched_search: false,
             lazy_candidate: None,
             lazy_checkin_offers: false,
+            lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
         }
@@ -2699,10 +2738,12 @@ fn run_milp_hooked<'py>(
     // its untouched, bound-neutral path.
     let lazy_candidate = extra.lazy_candidate;
     let checkin_offers = extra.lazy_checkin_offers;
+    let lazy_overruled = extra.lazy_overruled;
     let lazy = lazy_callback.map(|cb| PyMilpLazyHook {
         callback: cb,
         candidate: lazy_candidate,
         checkin_offers,
+        overruled: lazy_overruled,
         n_struct,
         pending: std::sync::Mutex::new(None),
     });

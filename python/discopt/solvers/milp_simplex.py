@@ -1867,6 +1867,7 @@ def _solve_lazy_tree(
     incumbent_callback: Optional[Callable[[], Optional[np.ndarray]]] = None,
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
+    overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
     _restarts_so_far: int = 0,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
@@ -1919,6 +1920,8 @@ def _solve_lazy_tree(
         "relaxable_rows": 0 if relaxable_std is None else int(sum(relaxable_std)),
         "incumbent_offer_calls": 0,
         "incumbent_offers": 0,
+        # #2494: accepting returns of ``lazy_callback`` the driver overruled.
+        "lazy_overruled": 0,
         # #2415: the pricing actually requested of the engine ("default": the
         # process-wide DISCOPT_LP_DUAL_DSE), so a caller can check its pin reached it.
         "dual_pricing": "default" if dual_pricing is None else dual_pricing,
@@ -1973,6 +1976,14 @@ def _solve_lazy_tree(
         return out
 
     _node_hook = None if node_callback is None else _separate_node
+
+    def _overruled(x_full: np.ndarray) -> None:
+        # #2494: the driver overruled an empty (accepting) return of
+        # ``lazy_callback`` for this point: it breaks a row the callback returned
+        # earlier, already folded into the LP, so the point is never adopted.
+        stats["lazy_overruled"] = int(cast(int, stats["lazy_overruled"])) + 1
+        if overruled_callback is not None:
+            overruled_callback(np.asarray(x_full, dtype=np.float64).ravel()[:n])
 
     def _offer_incumbent() -> Optional[np.ndarray]:
         # #2302: a structural point the caller verified, asked for after a veto. The
@@ -2110,6 +2121,7 @@ def _solve_lazy_tree(
                 else {}
             ),
             **({} if dual_pricing is None else {"dual_pricing": dual_pricing}),
+            lazy_overruled_callback=_timing.as_interpreted(_overruled),
         )
     wall_time = time.perf_counter() - t0
     # The binding counts calls the driver actually made; this side counts calls it
@@ -2263,6 +2275,7 @@ def solve_milp_with_lazy_cuts(
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
     restart_allowed: Optional[Callable[[], bool]] = None,
+    overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
 ) -> MILPResult:
     """Single-tree MILP solve with a lazy-constraint separator, on the Rust simplex.
 
@@ -2345,6 +2358,14 @@ def solve_milp_with_lazy_cuts(
     ``incumbent_offers`` (the calls that returned a point). ``None`` is the
     unhooked search, bit for bit.
 
+    ``overruled_callback(x)`` (#2494) is told when the driver overrules an
+    accepting return of ``lazy_callback`` for ``x``: ``x`` breaks a row the
+    separator returned earlier, already folded into the relaxation, so it is
+    rejected and never adopted. A separator returns each row once, so it can accept
+    such a point; one that records the points it accepts (as its own incumbent)
+    must forget ``x`` here. ``callback_stats["lazy_overruled"]`` counts the
+    overrules whether or not the callback is given.
+
     ``callback_stats`` reports ``mipsol_calls`` (separator invocations),
     ``lazy_cuts`` (rows the separator returned), ``driver_lazy_calls`` (the same
     count as the driver saw it) and ``lazy_requeues`` (vetoed nodes put back in
@@ -2384,6 +2405,7 @@ def solve_milp_with_lazy_cuts(
         node_hook_rounds=node_hook_rounds,
         dual_pricing=dual_pricing,
         incumbent_at_checkin=incumbent_at_checkin,
+        overruled_callback=overruled_callback,
     )
     if max_restarts == 0:
         # One true single tree: exactly the pre-#2223 call.
@@ -2421,6 +2443,7 @@ def solve_milp_with_lazy_cuts(
 _SUMMED_LAZY_STATS = (
     "incumbent_offer_calls",
     "incumbent_offers",
+    "lazy_overruled",
     "mipsol_calls",
     "mipnode_calls",
     "lazy_cuts",

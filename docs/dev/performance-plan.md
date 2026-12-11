@@ -20386,15 +20386,49 @@ driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|r
   uncertified fathoms.
 
 **Cost (finding 8), not timed.** Each check is O(folded lazy rows x structural
-columns) on dense coefficients, once per
-separator Accept. On the
-layout family that is at most 84 rows per check, and every separator call there also
+columns) on dense coefficients, once per separator Accept. On the layout family that
+is at most 84 rows per check, and every separator call there also
 solves an NLP.
+
+**A second hole: node-separator rows.** Writing the binding-level test for the review
+item below found one more way past the overrule.
+- The fractional (node) separator's rows share the lazy separator's dedup set
+  (`lazy_sigs`). When the node separator returns a pair row first, the lazy separator's
+  later copy of the same row is dropped as a duplicate. The row reaches the LP as a
+  node row and was not held in `lazy_folded`, so a point breaking it was accepted by a
+  separator that had already returned it.
+- Measured through `solve_milp_lazy_csc_py` (the same instance, the Rust test's options,
+  with the node separator returning the violated pair rows at fractional points), 40
+  seeds: 3 false certificates with node rows not held (seed 1 certified -378 against
+  -331; seeds 20 and 31), 0 with them held (67 overrules).
+- The Rust test does not reach it: its simplex options differ from the binding's, and
+  40 seeds pass with or without the fix.
+- Fix: the fold holds node-separator rows with the lazy ones, and an Accept is also
+  overruled for a point that breaks a node row still staged (1e-9, as staged lazy rows).
+  Both checks stay after the separator.
+
+**The overrule is reported to the separator (PR #2521 re-review).** The user
+`lazy_constraints` route (`_solve_milp_lazy_native`) recorded every accepting return of
+the user's callback as its incumbent: `incumbent_obj` in the next `CallbackContext`, and
+`best_min`, which gates the veto repair. An overruled point is never adopted, so both
+went stale.
+- `MilpLazyHook::overruled(x)` is called in the overrule arm. The binding forwards it
+  to `lazy_overruled_callback`, `solve_milp_with_lazy_cuts` to `overruled_callback`
+  (and counts `callback_stats["lazy_overruled"]` either way).
+- The route restores what the accepting return recorded, and reports
+  `milp_lazy/overruled`.
 
 Verification:
 - Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
   10 seeds. It fails with the overrule disabled (-412 against -380) and passes with
   it. It asserts that an Accept was overruled.
+- `python/tests/test_2494_lazy_folded_rows.py`:
+  - the binding test (40 seeds, brute-force oracle) fails with node rows not held (3
+    seeds wrong) and passes with them;
+  - `solve_milp_with_lazy_cuts` reports every overrule to `overruled_callback`
+    (`lazy_overruled` equals the callback count, and is above 0);
+  - the `lazy_constraints` route forgets an overruled Accept. With the restore
+    disabled, the next callback sees `incumbent_obj` 2.0, the overruled value.
 - `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
 - Production reach, with `DISCOPT_PROFILE=1` at 30 s:
   - On the 15 layout rows, `LazyFoldedRowScreened` is 0 everywhere
