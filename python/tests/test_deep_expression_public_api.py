@@ -13,6 +13,22 @@ import sys
 import discopt.modeling as dm
 import pytest
 
+#: CPython's default recursion limit. Each test runs at it (``_default_limit``) and
+#: the chains are sized from it, not from ``sys.getrecursionlimit()``: that is
+#: process state another test may leave raised, and then the chains grow with it.
+#: In CI's fast shard 3/4 the LP-writer test took 78.4 s that way (2.1 s alone).
+_LIMIT = 1000
+
+
+@pytest.fixture(autouse=True)
+def _default_limit():
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(_LIMIT)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(old)
+
 
 def _deep_linear(n: int) -> dm.Model:
     m = dm.Model("deep_api")
@@ -27,13 +43,13 @@ def _deep_linear(n: int) -> dm.Model:
 
 @pytest.fixture(scope="module")
 def deep():
-    return _deep_linear(3 * sys.getrecursionlimit())
+    return _deep_linear(3 * _LIMIT)
 
 
 def test_repr_and_str_of_a_deep_expression(deep):
     body = deep._constraints[0].body
     s = repr(body)
-    n = 3 * sys.getrecursionlimit()
+    n = 3 * _LIMIT
     assert s.startswith("(" * 10) and s.count("(2 * x[") == n - 1
     assert str(deep._constraints[0]) == f"{s} <= {deep._constraints[0].rhs}"
     assert deep.summary()
@@ -52,7 +68,7 @@ def deep_linear_writer_model():
     # length (0.12 / 0.37 / 1.56 s at 300 / 600 / 1200 terms), so it gets a chain
     # just past the recursion limit rather than the 3x one: deep enough to need the
     # deep scope (past the solve's 700-node gate), cheap enough for the fast lane.
-    return _deep_linear(int(1.2 * sys.getrecursionlimit()))
+    return _deep_linear(int(1.2 * _LIMIT))
 
 
 @pytest.mark.parametrize("writer", ["to_lp", "to_mps"])
