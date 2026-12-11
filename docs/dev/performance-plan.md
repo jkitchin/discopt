@@ -20241,3 +20241,229 @@ A certified result refuses a point whose objective cannot be evaluated.
   between runs. In this panel, for example, 4stufen and crudeoil_lee4_05 have points off
   and none on; in p3, on found crudeoil_lee4_05 3/3 and off 2/3.
 - No point of the phase's 34 is lost: off -> on+skip, 35 gained, 2 lost (those two).
+
+## 146. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
+
+**Question.** #2494 asked whether running the HiGHS-design search (`highs_env::run`)
+under the LP/NLP-BB lazy master's hooks gives more incumbents than the batched search
+plus the #2432 and #2470 phases on the layout family at 30 s. Kill criterion: if it
+does not, stop.
+
+**Instances.** The 15 layout-family rows of #2470's panel (`fo7`, `fo7_2`,
+`fo7_ar25_1`, `fo8`, `fo8_ar5_1`, `fo9`, `m7`, `m7_ar4_1`, `no7_ar4_1`, `o7`, `o7_2`,
+`o7_ar2_1`, `tls4`, `tls6`, `tls7`; 14 on the later panels), 30 s, arms interleaved.
+Every incumbent was checked against `minlplib.solu` and every bound against the
+reference optimum; every panel had 0 problems (135, 135, 126, 126, 126, 126 and 84
+checks). #2470's other 75 rows and the in-repo corpus were not run for any design, and
+the issue's entry experiment (the `fo9` master replayed under a no-op separator) was not
+run either.
+
+All counts below are re-derived from the panel logs by one script, against the OFF arm
+of the same panel. Definitions:
+- Incumbent better / worse: relative difference above 1e-6.
+- Bound better / worse: relative difference above 0.1%, on the rows neither arm
+  certified ("open").
+- The median is the relative bound change over those open rows.
+
+**Measured noise.** No panel had an OFF-against-OFF arm. Two measurements bound the
+noise:
+- Design 4, whose bound is neutral by every other measure, reads bound 5 / 5 at a
+  median of +0.0%.
+- `m7_ar4_1` certifies in the OFF arm of only 4 of the 7 panels: it sits at the 30 s
+  edge.
+
+**Retraction.** An earlier version of this section (and of PR #2521's description)
+retired designs 3 and 4 partly because "`m7_ar4_1` lost its certificate". That flip
+happens in the OFF arm too, so it is not evidence against either design, and it is
+withdrawn here. The same version gave design 2 as "incumbents better 10 / worse 2,
+bound lower on 10 of 13". The log reads 9 / 2 and 10 of 14.
+
+Each arm reads: incumbents better / worse than OFF; bound better / worse among the
+open instances; median bound change.
+- Design 1, the whole search under the hooks (`DISCOPT_MILP_LAZY_HIGHS_SEARCH`):
+  - phases on: 10 / 1 (+1 point); 0 / 13 of 13; -23.0%.
+  - phases off: 7 / 6 (+1 point); 0 / 12 of 13; -25.4%.
+- Design 2, a root primal phase with the rows folded into the LP
+  (`DISCOPT_MILP_LAZY_HIGHS_PRIMAL`):
+  - 20%, phases on: 9 / 2; 3 / 10 of 14; -6.6%.
+  - 20%, phases off: 8 / 4; 3 / 10 of 14; -2.7%.
+  - 5% share: 4 / 5; 4 / 9 of 13; -1.2%.
+  - 10% share: 6 / 4; 2 / 9 of 13; -3.8%.
+- Design 3, once per call, rows held in a lazily enforced reserve:
+  - 5%: 3 / 2; 2 / 8 of 13; -1.1%.
+  - 20%: 4 / 5; 1 / 11 of 13; -3.3%.
+  - one later phase, 10% share, at 25%: 3 / 2; 3 / 8 of 13; -0.5%.
+  - one later phase, 10% share, at 40%: 4 / 2; 3 / 9 of 13; -0.3%.
+  - three phases at 0 / 25 / 50%: 6 / 4; 3 / 10 of 13; -1.9%.
+  - three phases at 10 / 30 / 50%: 6 / 5; 1 / 12 of 13; -1.7%.
+- Design 4, every lazy row aged out of the LP into the reserve
+  (`DISCOPT_MILP_LAZY_ROW_AGE`): 4 / 1; 5 / 5 of 13; +0.0%.
+
+Per-instance, design 2 at 20%: `fo9` -22%, `fo7` -17%, `fo8_ar5_1` -32%; three phases:
+`o7` 72.8 against 78.2.
+
+Design 2's mechanism, from single-run probes (not panels):
+- Time is not the cause: 5% and 20% shares cost about the same bound.
+- The phase re-armed in every #2223 restart, giving three one-node restarts on `o7`.
+- Its rows, folded into the LP, set the bound plateau. Dropping them restored `fo8`
+  to 16.84 against 16.85 OFF, and `fo8` OFF reads 16.85 at 26, 28 and 30 s.
+
+That led to design 3. Design 4 (the owner's request) found few lazy rows reaching the
+LP on this family: 0-84 folded per solve, none on 6 of 14 rows, 7-50 aged out.
+
+**Verdict: which bar retired each design.** #2494's kill criterion was "stop if it does
+not give more incumbents".
+- **Designs 1 and 2 passed it.** Design 1 with the phases on: better 10 / worse 1,
+  and one more row with a point. Design 2 at 20%: better 9 / worse 2.
+- **They were retired on section 5 bar 2 (harmful to the bound).** Design 1: bound
+  worse on 25 of 26 open runs across its two arms, median -23% to -25%. Design 2:
+  worse on 10 of 14, median -6.6%, far outside the 5 / 5 noise.
+- **Design 3 passed neither.** Its incumbents are within the noise (3 / 2 to 6 / 5),
+  and its bound is worse on 8-12 of 13 open rows at a median of -0.3% to -3.3%. It
+  was retired on bar 2.
+- **Design 4 is neutral on both** (incumbents 4 / 1, bound 5 / 5 at +0.0%). It is
+  not a reference-solver component (HiGHS ages its cut pool; it has no lazy rows to
+  age), and not a prerequisite of planned work, so neutral does not graduate it. It
+  is retired as having no measured value, with no corpus panel run.
+
+All three flags are retired with their implementations, in the PR that added them. The
+last version is on branch `claude/vibrant-babbage-rekehu` at `55737ca`. #2494 closes on
+bar 2: the issue's done condition (a hooked search that is cert-clean *and* not harmful)
+is not reachable with these designs.
+
+The #2432 phase (`DISCOPT_LP_NLP_BB_MASTER_PRIMAL`) and the #2470 phase
+(`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE`) stay default ON. Each still carries its own
+graduation measurement, and the only candidate replacement, the designs above, did not
+beat them without the bound loss.
+
+**A false certificate found on the way, and fixed.** The test written for design 4 used
+a 16-item two-knapsack with hidden 0/1 pair conflicts, a once-only separator (it returns
+each row once, as the OA separator returns only the rows it adds) and a brute-force
+oracle. It failed with the flag **off**: on seed 0 the default batched lazy master
+certified Optimal -412 against the true optimum -380. 41 of 54 option combinations
+were wrong, and `heuristics=false` was always right.
+
+Root cause, traced to the call site (all 66 screened points come from it): the node
+rounding heuristic `try_rounding_csc` checks feasibility against the original rows only
+(`n_orig_rows`).
+- That is right for valid cuts, because the original rows imply them.
+- It is wrong for lazy rows, which are constraints of the true problem.
+- Its point reached the separator, which had no new row to return, and was accepted.
+
+#2481's `LazyStagedRowScreened` closed the same hole for rows still staged, but not for
+rows already folded.
+
+**The fix.** A folded lazy row now overrules the separator's Accept
+(`separate_screened!`, counter `LazyFoldedRowScreened`), whichever heuristic proposed
+the point. The check runs **after** the separator, not before.
+- A first version also dropped such points at the node, before the separator
+  (`NodeCtx::lazy_rows`, `LazyRowHeurDropped`). On the in-repo corpus that fired 6,580
+  times on 5 instances.
+- An interleaved A/B against the tree with both checks disabled (18 lazy-active
+  instances, 2 reps, 30 s, 72 checks, 0 problems) gave identical status, objective
+  and bound everywhere.
+- But `cvxnonsep_psig30` took 23.7 s against 21.0 s in both reps. The dropped points
+  were still separation points: the separator returned rows at them, and dropping
+  them lost those rows.
+- The node filter was removed. The node evaluator is byte-identical to `main`, and a
+  point is now refused only where the separator would have accepted it.
+
+**Tolerance (PR #2521 review, finding 3).** The overrule holds a folded row at the
+driver's row-verification scale: `ROW_VERIFY_TOL` = 1e-6 times the larger of `|rhs|`,
+1 and the row's largest activity term (`violates_folded_rows`).
+- The node's own LP vertex meets the folded rows only to the LP primal tolerance,
+  1e-7.
+- The first version used the staged screen's 1e-9. An exactly integral vertex in the
+  1e-9 to 1e-7 band would then have been vetoed with no row, re-queued up to
+  `LAZY_REQUEUE_CAP` (1000) times, and fathomed uncertified. That is sound but can
+  lose a certificate.
+- At 1e-6 a vertex is never refused for a folded row, while the measured point (one
+  that breaks a pair row by 1) still is.
+- Staged rows keep 1e-9: they are not in the LP yet, so a vertex can break them
+  legitimately.
+- `folded_screen_tolerance_matches_row_verification` pins both tolerances.
+- New counters `LazyRequeue` and `LazyRequeueCapHit` count the re-queues and the
+  uncertified fathoms.
+
+**Cost (finding 8), not timed.** Each check is O(folded lazy rows x structural
+columns) on dense coefficients, once per separator Accept. On the layout family that
+is at most 84 rows per check, and every separator call there also
+solves an NLP.
+
+**A second hole: node-separator rows.** Writing the binding-level test for the review
+item below found one more way past the overrule.
+- The fractional (node) separator's rows share the lazy separator's dedup set
+  (`lazy_sigs`). When the node separator returns a pair row first, the lazy separator's
+  later copy of the same row is dropped as a duplicate. The row reaches the LP as a
+  node row and was not held in `lazy_folded`, so a point breaking it was accepted by a
+  separator that had already returned it.
+- Measured through `solve_milp_lazy_csc_py` (the same instance, the Rust test's options,
+  with the node separator returning the violated pair rows at fractional points), 40
+  seeds: 3 false certificates with node rows not held (seed 1 certified -378 against
+  -331; seeds 20 and 31), 0 with them held (67 overrules).
+- The Rust test does not reach it: its simplex options differ from the binding's, and
+  40 seeds pass with or without the fix.
+- Fix: the fold holds node-separator rows with the lazy ones, and an Accept is also
+  overruled for a point that breaks a node row still staged (1e-9, as staged lazy rows).
+  Both checks stay after the separator.
+
+**The overrule is reported to the separator (PR #2521 re-review).** The user
+`lazy_constraints` route (`_solve_milp_lazy_native`) recorded every accepting return of
+the user's callback as its incumbent: `incumbent_obj` in the next `CallbackContext`, and
+`best_min`, which gates the veto repair. An overruled point is never adopted, so both
+went stale.
+- `MilpLazyHook::overruled(x)` is called in the overrule arm. The binding forwards it
+  to `lazy_overruled_callback`, `solve_milp_with_lazy_cuts` to `overruled_callback`
+  (and counts `callback_stats["lazy_overruled"]` either way).
+- The route restores what the accepting return recorded, and reports
+  `milp_lazy/overruled`.
+
+Verification:
+- Regression test: `lazy_folded_rows_2494::folded_lazy_rows_screen_heuristic_points`,
+  10 seeds. It fails with the overrule disabled (-412 against -380) and passes with
+  it. It asserts that an Accept was overruled.
+- `python/tests/test_2494_lazy_folded_rows.py`:
+  - the binding test (40 seeds, brute-force oracle) fails with node rows not held (3
+    seeds wrong) and passes with them;
+  - `solve_milp_with_lazy_cuts` reports every overrule to `overruled_callback`
+    (`lazy_overruled` equals the callback count, and is above 0);
+  - the `lazy_constraints` route forgets an overruled Accept. With the restore
+    disabled, the next callback sees `incumbent_obj` 2.0, the overruled value.
+- `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
+- Production reach, with `DISCOPT_PROFILE=1` at 30 s:
+  - On the 15 layout rows, `LazyFoldedRowScreened` is 0 everywhere
+    (`LazyStagedRowScreened` fired on `m7_ar4_1`, so the profile was live). Measured
+    before node rows were held, and again after (head `44d42c7`, one run per row at
+    30 s): still 0 on all 15, `LazyRequeueCapHit` 0, `m7_ar4_1` staged-screened 1.
+  - On the in-repo corpus, the final placement was A/B'd against the same tree with
+    the overrule disabled, interleaved: the 18 instances with any lazy-master
+    activity, 3 reps, 108 checks against `minlplib.solu`, 0 problems.
+  - Status, objective and bound are identical on all 18 in every rep.
+    `LazyFoldedRowScreened` is 0 throughout.
+  - `LazyRequeue` counts are identical in both arms (`flay03m` 21, `cvxnonsep_nsig30`
+    6, and so on), and `LazyRequeueCapHit` is 0.
+  - Total wall 200.5 against 200.2 s; `cvxnonsep_psig30` 21.12 +- 0.11 against
+    21.06 +- 0.10 s.
+  - So the overrule as first placed was bound-neutral on everything measured, and
+    the hole, though real in the driver, was not reached there.
+  - **Retracted (PR #2521 re-review):** an earlier version of this bullet said that
+    after node rows were held, `clay0303hfsg` certified in 5.07 s against 11.58 s and
+    the panel total fell from 203.4 to 183.4 s. That baseline package was built
+    before `main` was merged into this branch, so it differed by all of `main`'s
+    merged commits, not by this fix. The speed-up is not this change's.
+  - Re-measured on ONE binary (the `8f03efb` tree with an env switch,
+    `PROBE_NO_NODE_FOLD=1`, that reverts only the node-row hold; the switch is not
+    committed): `DISCOPT_PROFILE=1`, `from_nl(path).solve(time_limit=30)` per
+    instance in a fresh process, 3 reps interleaved, on the 18 in-repo rows with
+    lazy-master activity: `clay0303hfsg cvxnonsep_nsig30 cvxnonsep_psig30
+    cvxnonsep_psig40r fac2 flay02m flay03m gbd m3 nvs03 nvs15 st_miqp1-5 st_test1
+    st_testgr3`. 108 checks against `minlplib.solu`, 0 problems.
+  - Status, objective and bound are identical on all 18 in every rep, and
+    `LazyRequeueCapHit` is 0.
+  - The overrule fires on 3: `cvxnonsep_nsig30` 102-103 per run, `clay0303hfsg` 15,
+    `flay03m` 3.
+  - `clay0303hfsg` costs more with the hold: 126 nodes against 120 (deterministic),
+    8 re-queues against 1, 5.63 +- 0.64 s against 4.91 +- 0.08 s.
+  - Everything else is within its spread (`cvxnonsep_nsig30` 25.77 +- 0.23 against
+    25.95 +- 0.36 s). Total wall 188.4 against 186.4 s.
+  - So the hold is not harmful, and it is a soundness fix, not a speed-up.

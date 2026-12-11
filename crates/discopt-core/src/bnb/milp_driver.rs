@@ -356,6 +356,15 @@ pub trait MilpLazyHook: Sync {
     fn offers_at_checkin(&self) -> bool {
         false
     }
+
+    /// #2494: the driver overruled the `Accept` that [`Self::separate`] just returned
+    /// for `x`, because `x` breaks a globally valid row the driver holds: a row this
+    /// separator returned earlier (and does not return again), folded into the LP,
+    /// or a [`MilpNodeHook`] row, folded or still staged, which this separator may
+    /// never have returned. The point is treated as a rejection with no new row and
+    /// is NOT adopted. A separator that records the
+    /// points it accepts (as its own incumbent) must forget `x` here. Default: no-op.
+    fn overruled(&self, _x: &[f64]) {}
 }
 
 /// What a [`MilpNodeHook`] says about a **fractional** node relaxation solution.
@@ -392,11 +401,15 @@ pub enum MilpNodeVerdict {
 /// matrix. A row valid only under the node's local bounds would cut feasible
 /// points out of sibling subtrees and produce a false certificate.
 ///
-/// **Not a veto.** Unlike a lazy veto, a node separation never rejects a point
-/// that could become the incumbent — a fractional LP solution is not a
+/// **Not a veto at its own point.** Unlike a lazy veto, a node separation never
+/// rejects the point it is called at — a fractional LP solution is not a
 /// candidate solution in the first place. So exhausting the per-node round
 /// budget is benign: the node's own (valid) LP bound is imported and the search
-/// continues, with certification untouched.
+/// continues, with certification untouched. Its rows do act on candidates,
+/// though: with a [`MilpLazyHook`] attached, a candidate incumbent that breaks a
+/// node row (folded or staged) is rejected even when the lazy separator accepts
+/// it (#2494, [`MilpLazyHook::overruled`]), which is sound because the row is
+/// globally valid.
 ///
 /// Must be `Sync`: the solve runs under `Python::allow_threads` and the Python
 /// adapter re-acquires the GIL.
@@ -3062,6 +3075,23 @@ struct SubMipBase {
 /// fold), and it never passes a point that violates a staged row by more than its own
 /// tolerance. Refusing is always safe; the staged rows reach the LP at the fold.
 fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
+    violates_rows_by(x, rows, 1e-9)
+}
+
+/// #2494: does `x` violate a lazy row already FOLDED into the working LP? These rows
+/// are in the node LP, which meets them only to its primal tolerance (1e-7), so they
+/// are held at the driver's own row-verification scale ([`ROW_VERIFY_TOL`], the one
+/// `rows_verified` holds an integral vertex to) rather than at the staged screen's
+/// 1e-9: a node's own LP vertex never fails it, so it is never re-queued without a
+/// row, while a heuristic point that genuinely breaks a lazy row (the measured case
+/// broke one by 1) is still refused.
+fn violates_folded_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
+    violates_rows_by(x, rows, ROW_VERIFY_TOL)
+}
+
+/// Does `x` violate a row `coeffs . x >= rhs` by more than `rel_tol` times the row's
+/// scale (the larger of `|rhs|`, 1 and its largest activity term)?
+fn violates_rows_by(x: &[f64], rows: &[GomoryCut], rel_tol: f64) -> bool {
     rows.iter().any(|cut| {
         let mut act = 0.0f64;
         let mut scale = cut.rhs.abs().max(1.0);
@@ -3072,7 +3102,7 @@ fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
                 scale = scale.max(t.abs());
             }
         }
-        act < cut.rhs - 1e-9 * scale
+        act < cut.rhs - rel_tol * scale
     })
 }
 
@@ -8387,6 +8417,21 @@ fn solve_milp_node_search(
     // exempt from the pool's `node_cut_cap` budget.
     let mut lazy_pending: Vec<GomoryCut> = Vec::new();
     let mut lazy_sigs: HashSet<Vec<(u32, i64)>> = HashSet::new();
+    // #2494: every lazy row folded into the working LP and still there. A node LP's
+    // own point satisfies them, but the node rounding heuristic (`try_rounding_csc`)
+    // checks feasibility against the ORIGINAL rows only (`n_orig_rows`). That is
+    // right for valid cuts, which the original rows imply, and wrong for lazy rows,
+    // which are constraints of the true problem the original rows do not carry.
+    // Its point then reached the separator, which returns each row once, found
+    // nothing new and was accepted: measured on a 16-item two-knapsack with 0/1
+    // pair conflicts, the tree certified -412 against a true optimum of -380 (all
+    // 66 screened points in the regression test come from that call site).
+    // `separate_screened!` therefore overrules the separator's Accept for a point
+    // that breaks one of these, whatever proposed the point. The node heuristics
+    // keep proposing such points: they are still useful separation points.
+    // Node-separator rows are held here too (see the fold): they share `lazy_sigs`,
+    // so a lazy row the node separator produced first is folded only as a node row.
+    let mut lazy_folded: Vec<GomoryCut> = Vec::new();
     // Per-node lazy re-solve counts, against `LAZY_REQUEUE_CAP`.
     let mut lazy_requeues: HashMap<NodeId, u32> = HashMap::new();
     // Set when the separator itself failed; the search stops uncertified.
@@ -8449,7 +8494,26 @@ fn solve_milp_node_search(
                 MilpLazyVerdict::Reject(Vec::new())
             } else {
                 lazy_calls += 1;
-                $h.separate(sx)
+                match $h.separate(sx) {
+                    // #2494: the separator returns each row once, so it accepts a
+                    // point that breaks only rows it returned before. A folded row
+                    // overrules that Accept. The check runs AFTER the separator, not
+                    // before: a point that breaks a folded row is still a useful
+                    // separation point, and the rows the separator returns at it
+                    // (it usually returns some) keep the search as it was. Dropping
+                    // such points before the separator cost `cvxnonsep_psig30`
+                    // 21.0 -> 23.7 s with an identical result.
+                    // A staged node-separator row is held the same way (see the fold).
+                    MilpLazyVerdict::Accept
+                        if violates_folded_rows(sx, &lazy_folded)
+                            || violates_staged_rows(sx, &node_pending) =>
+                    {
+                        crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
+                        $h.overruled(sx);
+                        MilpLazyVerdict::Reject(Vec::new())
+                    }
+                    verdict => verdict,
+                }
             }
         }};
     }
@@ -11514,6 +11578,7 @@ fn solve_milp_node_search(
                             *seen += 1;
                             if *seen <= LAZY_REQUEUE_CAP {
                                 lazy_requeue_events += 1;
+                                crate::profile::incr(crate::profile::Ctr::LazyRequeue);
                                 // Re-open the node instead of importing a result.
                                 // The cuts fold in at this batch's boundary, so
                                 // the re-solve runs against a matrix that
@@ -11532,6 +11597,7 @@ fn solve_milp_node_search(
                             // (the node is excluded) — which is a NON-RIGOROUS
                             // fathom, so certification is dropped: this run may
                             // report `Feasible`, never a false `Optimal`.
+                            crate::profile::incr(crate::profile::Ctr::LazyRequeueCapHit);
                             out.result.lower_bound = INFEAS_SENTINEL;
                             out.result.is_feasible = false;
                             out.point_value = f64::NAN;
@@ -11953,12 +12019,21 @@ fn solve_milp_node_search(
                     rr_locks = sub_mip_base.as_ref().map(|b| rounding_locks(b, ns));
                 }
             }
+            lazy_folded.extend(lazy_pending.iter().cloned());
             pending_cuts.append(&mut lazy_pending);
         }
         // Fractional-separator rows join the same fold. They are already capped
         // by `node_hook_cut_cap` at staging time, so they do not go through the
         // node-cut pool budget a second time.
         if !node_pending.is_empty() {
+            // #2494: a node-separator row is a globally valid row of the true problem
+            // too, and shares `lazy_sigs`: when it comes first, the lazy separator's
+            // copy of the same row is dropped as a duplicate and only this one
+            // reaches the LP. Held with the lazy rows, or a point that breaks it is
+            // accepted by a separator that has already returned it.
+            if lazy.is_some() {
+                lazy_folded.extend(node_pending.iter().cloned());
+            }
             pending_cuts.append(&mut node_pending);
         }
         // D2 W1: append the newly selected pool cuts (tracked so they can be aged and
@@ -25920,7 +25995,7 @@ mod relaxable_rows_2223 {
     use super::*;
     use crate::lp::simplex::sparse::SparseCols;
 
-    fn opts(ns: usize, int_cols: Vec<usize>) -> MilpOptions {
+    pub(super) fn opts(ns: usize, int_cols: Vec<usize>) -> MilpOptions {
         MilpOptions {
             n_struct: ns,
             integer_cols: int_cols,
@@ -26476,5 +26551,283 @@ mod lazy_heur_2481 {
         assert_eq!(*iters, 3);
         assert_eq!(root.col_status, vec![BASIC, AT_LOWER, AT_LOWER, BASIC]);
         assert_eq!(root.basic_vars, vec![0, 3]);
+    }
+}
+
+/// #2494: a lazy row folded into the working LP stays enforced on points the LP did
+/// not produce. Correctness is checked against brute force over the hidden constraints.
+#[cfg(test)]
+mod lazy_folded_rows_2494 {
+    use super::*;
+    use crate::lp::simplex::sparse::SparseCols;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `min -w.x` over `n` binaries subject to two knapsack rows `A x + s = cap`
+    /// (`s >= 0`), in the driver's equality form with explicit slacks.
+    struct Knap2 {
+        n: usize,
+        w: Vec<f64>,
+        a: [Vec<f64>; 2],
+        cap: [f64; 2],
+    }
+
+    impl Knap2 {
+        fn random(seed: u64, n: usize) -> Knap2 {
+            let mut st = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next = || {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((st >> 33) % 89) as f64 + 5.0
+            };
+            let w: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a0: Vec<f64> = (0..n).map(|_| next()).collect();
+            let a1: Vec<f64> = (0..n).map(|_| next()).collect();
+            let cap = [
+                (a0.iter().sum::<f64>() * 0.5).floor() + 0.5,
+                (a1.iter().sum::<f64>() * 0.6).floor() + 0.5,
+            ];
+            Knap2 {
+                n,
+                w,
+                a: [a0, a1],
+                cap,
+            }
+        }
+
+        fn solve(
+            &self,
+            lazy: Option<&dyn MilpLazyHook>,
+            node: Option<&dyn MilpNodeHook>,
+            root_cuts: bool,
+        ) -> MilpResult {
+            let (n, m) = (self.n + 2, 2);
+            let mut dense = vec![0.0; m * n];
+            for (i, row) in self.a.iter().enumerate() {
+                for j in 0..self.n {
+                    dense[i * n + j] = row[j];
+                }
+                dense[i * n + self.n + i] = 1.0;
+            }
+            let mut c: Vec<f64> = self.w.iter().map(|v| -v).collect();
+            c.extend([0.0, 0.0]);
+            let l = vec![0.0; n];
+            let mut u = vec![1.0; n];
+            u[self.n] = INF;
+            u[self.n + 1] = INF;
+            let mut opts = super::hook_stop_2223::opts(self.n, (0..self.n).collect());
+            if !root_cuts {
+                opts.root_cuts = 0;
+                opts.cut_rounds = 0;
+            }
+            opts.node_hook_rounds = 4;
+            opts.node_hook_cut_cap = 1000;
+            solve_milp_node_hooked(
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &self.cap,
+                0.0,
+                &opts,
+                None,
+                lazy,
+                node,
+            )
+        }
+
+        /// Brute-force optimum under the knapsack rows and the hidden pairs.
+        fn brute(&self, pairs: &[(usize, usize)]) -> f64 {
+            let mut best = 0.0f64;
+            for mask in 0u32..(1u32 << self.n) {
+                let on = |j: usize| (mask >> j) & 1 == 1;
+                if pairs.iter().any(|&(i, k)| on(i) && on(k)) {
+                    continue;
+                }
+                let fits = (0..2).all(|r| {
+                    (0..self.n)
+                        .filter(|&j| on(j))
+                        .map(|j| self.a[r][j])
+                        .sum::<f64>()
+                        <= self.cap[r]
+                });
+                if !fits {
+                    continue;
+                }
+                let v: f64 = (0..self.n).filter(|&j| on(j)).map(|j| -self.w[j]).sum();
+                best = best.min(v);
+            }
+            best
+        }
+    }
+
+    /// A hidden constraint the model does not carry: at most one of each pair. The
+    /// lazy separator returns each violated pair's row `-x_i - x_k >= -1` only the
+    /// first time (the OA separator's contract: it returns the rows it ADDS), so a
+    /// point violating a row it already returned is accepted -- the search must
+    /// screen such points itself. The node hook returns the violated pair rows at a
+    /// fractional point (they are globally valid).
+    struct Pairs {
+        n: usize,
+        pairs: Vec<(usize, usize)>,
+        returned: std::sync::Mutex<HashSet<(usize, usize)>>,
+        calls: AtomicUsize,
+        node_calls: AtomicUsize,
+        overruled: AtomicUsize,
+        once: bool,
+    }
+
+    impl Pairs {
+        fn new(n: usize, pairs: Vec<(usize, usize)>, once: bool) -> Pairs {
+            Pairs {
+                n,
+                pairs,
+                returned: std::sync::Mutex::new(HashSet::new()),
+                calls: AtomicUsize::new(0),
+                node_calls: AtomicUsize::new(0),
+                overruled: AtomicUsize::new(0),
+                once,
+            }
+        }
+
+        fn row(&self, i: usize, k: usize) -> GomoryCut {
+            let mut coeffs = vec![0.0; self.n];
+            coeffs[i] = -1.0;
+            coeffs[k] = -1.0;
+            GomoryCut { coeffs, rhs: -1.0 }
+        }
+    }
+
+    impl MilpLazyHook for Pairs {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut seen = self.returned.lock().unwrap();
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.5 && (!self.once || seen.insert((i, k))))
+                .map(|&(i, k)| self.row(i, k))
+                .collect();
+            if cuts.is_empty() {
+                MilpLazyVerdict::Accept
+            } else {
+                MilpLazyVerdict::Reject(cuts)
+            }
+        }
+
+        fn overruled(&self, x: &[f64]) {
+            // The driver may overrule only a point that breaks a folded row, i.e. a
+            // pair this separator returned before.
+            let seen = self.returned.lock().unwrap();
+            assert!(
+                self.pairs
+                    .iter()
+                    .any(|&(i, k)| x[i] + x[k] > 1.5 && seen.contains(&(i, k))),
+                "overruled a point that breaks no returned row"
+            );
+            self.overruled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl MilpNodeHook for Pairs {
+        fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
+            self.node_calls.fetch_add(1, Ordering::SeqCst);
+            let cuts: Vec<GomoryCut> = self
+                .pairs
+                .iter()
+                .filter(|&&(i, k)| x[i] + x[k] > 1.0 + 1e-6)
+                .map(|&(i, k)| self.row(i, k))
+                .collect();
+            if cuts.is_empty() {
+                MilpNodeVerdict::None
+            } else {
+                MilpNodeVerdict::Cuts(cuts)
+            }
+        }
+    }
+
+    fn check(r: &MilpResult, want: f64, pairs: &[(usize, usize)], tag: &str) {
+        assert_eq!(r.status, MilpStatus::Optimal, "{tag}");
+        assert!((r.obj - want).abs() < 1e-6, "{tag}: {} vs {want}", r.obj);
+        assert!(
+            r.bound <= want + 1e-6,
+            "{tag}: bound {} above {want}",
+            r.bound
+        );
+        for &(i, j) in pairs {
+            assert!(r.x[i] + r.x[j] < 1.5, "{tag}: pair ({i},{j}) violated");
+        }
+    }
+
+    /// The folded-row screen holds rows at the row-verification scale: a point off a
+    /// folded row by the LP's primal tolerance passes (a node's own vertex is never
+    /// re-queued for it), a point that breaks it is refused, and the staged screen
+    /// keeps its 1e-9.
+    #[test]
+    fn folded_screen_tolerance_matches_row_verification() {
+        let row = vec![GomoryCut {
+            coeffs: vec![-1.0, -1.0],
+            rhs: -1.0,
+        }];
+        let mut checks = 0;
+        for (x, folded, staged) in [
+            (vec![1.0, 0.0], false, false),
+            (vec![1.0, 1e-7], false, true),
+            (vec![1.0, 5e-7], false, true),
+            (vec![1.0, 1e-5], true, true),
+            (vec![1.0, 1.0], true, true),
+        ] {
+            assert_eq!(violates_folded_rows(&x, &row), folded, "folded {x:?}");
+            assert_eq!(violates_staged_rows(&x, &row), staged, "staged {x:?}");
+            checks += 1;
+        }
+        assert_eq!(checks, 5);
+    }
+
+    /// #2494 found a false certificate in the default batched lazy master: a once-only
+    /// separator returns each row once, the driver folds it into the LP, and a later
+    /// heuristic point that violated an already-folded row reached the separator,
+    /// found nothing new, and was accepted. Seed 0 certified -412 against a true
+    /// optimum of -380. A folded lazy row now overrules the separator's Accept
+    /// (`LazyFoldedRowScreened`).
+    #[test]
+    fn folded_lazy_rows_screen_heuristic_points() {
+        let _g = crate::profile::test_guard();
+        let n = 16;
+        let pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
+            .filter(|&(i, k)| (i * 7 + k * 3) % 5 == 0)
+            .collect();
+        let mut screened = 0u64;
+        let mut checks = 0usize;
+        for seed in 0..10u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&pairs);
+            let h = Pairs::new(n, pairs.clone(), true);
+            crate::profile::set_enabled(true);
+            crate::profile::reset_totals();
+            let r = k.solve(Some(&h), None, true);
+            let n_screened = crate::profile::counter(crate::profile::Ctr::LazyFoldedRowScreened);
+            crate::profile::set_enabled(false);
+            // Every overrule is reported to the hook, so a separator that records
+            // its accepted points can forget the overruled ones.
+            assert_eq!(
+                h.overruled.load(Ordering::SeqCst) as u64,
+                n_screened,
+                "seed {seed}: overrules not reported to the hook"
+            );
+            screened += n_screened;
+            check(&r, want, &pairs, &format!("seed {seed}"));
+            checks += 1;
+        }
+        assert_eq!(checks, 10);
+        assert!(
+            screened > 0,
+            "no Accept was overruled by a folded row: the test proves nothing"
+        );
     }
 }

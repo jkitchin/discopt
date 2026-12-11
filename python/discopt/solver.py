@@ -46965,6 +46965,9 @@ def _solve_milp_lazy_native(
         "adopted": 0,
         "seconds": 0.0,
         "sub_calls": 0,
+        # #2494: what the latest accepting return changed, for ``_overruled``.
+        "undo": None,
+        "overruled": 0,
     }
     _t_route = time.perf_counter()
     # The rows the one-hop neighbourhood walks (both blocks, column-indexed), and
@@ -47014,6 +47017,9 @@ def _solve_milp_lazy_native(
         state["rows"] += len(rows)
         xa = np.asarray(x, dtype=np.float64)
         v_min = float(c @ xa)
+        rep["undo"] = None
+        if not rows:
+            rep["undo"] = (xa.copy(), state["best"], rep["best_min"], rep["adopted"])
         offered = rep["offered"]
         if offered is not None and offered.shape == xa.shape and np.array_equal(offered, xa):
             # The tree re-separates an offered point only after its box,
@@ -47033,6 +47039,20 @@ def _solve_milp_lazy_native(
             # point better than the incumbent is worth repairing; the latest one.
             rep["pending"] = xa.copy()
         return rows
+
+    def _overruled(x: np.ndarray) -> None:
+        # #2494: the driver overruled the accepting return ``_separate`` just made
+        # for ``x``: ``x`` breaks a row the driver holds (this route passes no node
+        # callback, so one the user's callback returned earlier and does not return
+        # again), so the tree never adopts it. Forget what that return recorded, so
+        # ``best_min`` stays the incumbent (the repair's gate) and ``incumbent_obj``
+        # stays truthful.
+        undo, rep["undo"] = rep["undo"], None
+        xa = np.asarray(x, dtype=np.float64)
+        if undo is None or undo[0].shape != xa.shape or not np.array_equal(undo[0], xa):
+            raise RuntimeError("lazy master overruled a point the separator did not just accept")
+        _, state["best"], rep["best_min"], rep["adopted"] = undo
+        rep["overruled"] += 1
 
     def _separate_sub(y: np.ndarray) -> list[tuple[np.ndarray, float]]:
         # The repair sub-MIP's own separator: the user's callback, but its accepted
@@ -47138,12 +47158,14 @@ def _solve_milp_lazy_native(
         lazy_callback=_separate,
         terminate_callback=_checkin,
         incumbent_callback=_repair if _repair_on else None,
+        overruled_callback=_overruled,
     )
     _mark_callbacks_enforced()
     wall_time = time.perf_counter() - t_start
     stats = dict(res.callback_stats or {})
     solver_stats = {
         "milp_lazy/separator_calls": float(state["calls"]),
+        "milp_lazy/overruled": float(rep["overruled"]),
         "milp_lazy/rows": float(state["rows"]),
         "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
         "milp_lazy/repair_attempts": float(rep["attempts"]),
