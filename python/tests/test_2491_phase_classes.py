@@ -1,0 +1,265 @@
+"""#2491: the heuristics-first phase on two classes where it found no point.
+
+* Every constraint linear, some column integer (watercontamination0202/0303): the
+  MILP of :func:`linear_rounding` keeps every row, so its point is feasible by
+  itself. ``linear_rounding`` now returns it when no sub-NLP point is found, and
+  the phase runs ``linear_rounding`` first on that class
+  (``DISCOPT_HEUR_FIRST_LINEAR_ROWS``).
+* No integer column (parabol5_2_2/2_3, elec200): :func:`feasibility_nlp` solves the
+  rows with the objective dropped, run first on that class when switched on
+  (``DISCOPT_HEUR_FEASIBILITY_NLP``, default OFF pending its panel).
+
+Plus the vectorized :func:`check_variable_bounds`, which must return the verdict
+and reason of the per-variable test it replaced.
+"""
+
+from __future__ import annotations
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import heuristics as H
+
+
+@pytest.fixture(autouse=True)
+def _no_early_primal(monkeypatch):
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
+
+
+def _linear_rows_minlp():
+    """Integer and continuous columns, every row linear, a nonlinear objective."""
+    m = dm.Model("linrows")
+    x = m.continuous("x", shape=(4,), lb=0.0, ub=10.0)
+    y = m.integer("y", shape=(3,), lb=0, ub=5)
+    m.subject_to(x[0] + x[1] + y[0] >= 3.0)
+    m.subject_to(x[2] - 2.0 * y[1] <= 1.0)
+    m.subject_to(y[0] + y[1] + y[2] == 4)
+    m.subject_to(x[3] + y[2] >= 2.5)
+    m.minimize(dm.exp(0.1 * x[0]) + (x[1] - 2.0) ** 2 + x[2] * x[3] + y[0] * y[1])
+    return m
+
+
+def _sphere_points():
+    """Points on the unit sphere minimising the inverse-distance energy: at the box
+    midpoint every point is the origin, where the objective is singular."""
+    m = dm.Model("sphere")
+    n = 4
+    p = m.continuous("p", shape=(n, 3), lb=-1.0, ub=1.0)
+    for i in range(n):
+        m.subject_to(p[i, 0] ** 2 + p[i, 1] ** 2 + p[i, 2] ** 2 == 1.0)
+    m.minimize(
+        dm.sum(
+            1.0
+            / dm.sqrt(
+                (p[i, 0] - p[j, 0]) ** 2 + (p[i, 1] - p[j, 1]) ** 2 + (p[i, 2] - p[j, 2]) ** 2
+            )
+            for i in range(n)
+            for j in range(i + 1, n)
+        )
+    )
+    return m
+
+
+# ------------------------------------------------------------- linear_rounding
+def test_linear_rounding_returns_the_milp_point_when_no_sub_nlp_does(monkeypatch):
+    from discopt._relax import primal_heuristics as ph
+    from discopt.validation.feasibility import verify_point
+
+    m = _linear_rows_minlp()
+    calls = []
+
+    def no_point(*a, **k):
+        calls.append(1)
+        return None
+
+    monkeypatch.setattr(ph, "subnlp", no_point)
+    r = H.linear_rounding(m, start=H._clipped_midpoint(m), time_limit=30)
+    assert r.status == "found", r.reason
+    assert r.stats["milp_point_feasible"] is True
+    assert r.stats["start"] == "milp_point"
+    # Only the polish from the MILP's point runs once that point is feasible.
+    assert len(calls) == 1
+    assert verify_point(m, r.x_flat).ok
+
+
+def test_linear_rounding_returns_the_milp_point_with_no_time_for_a_sub_nlp(monkeypatch):
+    from discopt._relax import primal_heuristics as ph
+
+    m = _linear_rows_minlp()
+    real = ph._linear_rounding_milp
+    calls = []
+
+    def milp_then_late(model, ref, int_mask, deadline):
+        x = real(model, ref, int_mask, None)
+        # The MILP returns at its own deadline; make the call's deadline pass too.
+        monkeypatch.setattr(ph, "_now", lambda: float("inf"))
+        return x
+
+    monkeypatch.setattr(ph, "_linear_rounding_milp", milp_then_late)
+    monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1))
+    st: dict = {}
+    out = ph.linear_rounding(
+        m,
+        H._clipped_midpoint(m),
+        evaluator=H._evaluator(m),
+        backend=H._backend({}),
+        deadline=1e18,
+        stats=st,
+    )
+    assert out is not None, st
+    assert st["stop"] == "time limit" and not calls
+
+
+# ---------------------------------------------------------- the phase schedule
+def test_schedule_by_class(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
+    assert S._heur_first_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE
+    assert S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE[0] == ("linear_rounding", 1.0)
+    assert S._heur_first_schedule(_sphere_points()) == S._HEUR_FIRST_CONTINUOUS_SCHEDULE
+    assert S._HEUR_FIRST_CONTINUOUS_SCHEDULE[0][0] == "feasibility_nlp"
+    nonlinear_row = _linear_rows_minlp()
+    x = nonlinear_row._variables[0]
+    nonlinear_row.subject_to(x[0] * x[1] <= 50.0)
+    assert S._heur_first_schedule(nonlinear_row) == S._HEUR_FIRST_SCHEDULE
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", "0")
+    assert S._heur_first_schedule(_linear_rows_minlp()) == S._HEUR_FIRST_SCHEDULE
+    # Every schedule names the same heuristics, once each.
+    names = sorted(h for h, _ in S._HEUR_FIRST_SCHEDULE)
+    assert sorted(h for h, _ in S._HEUR_FIRST_LINEAR_ROWS_SCHEDULE) == names
+    assert sorted(h for h, _ in S._HEUR_FIRST_CONTINUOUS_SCHEDULE) == sorted(
+        names + ["feasibility_nlp"]
+    )
+
+
+def test_phase_runs_linear_rounding_first_on_linear_rows(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
+    order: list[str] = []
+    for name, _ in S._HEUR_FIRST_SCHEDULE:
+        real = getattr(H, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            order.append(_name)
+            return _real(*a, **k)
+
+        monkeypatch.setattr(H, name, spy)
+    out = S._heur_first_point(_linear_rows_minlp(), 30.0)
+    assert out is not None and out[2] == "linear_rounding"
+    assert order == ["linear_rounding"]
+
+
+# ------------------------------------------------------------- feasibility_nlp
+def test_feasibility_nlp_is_default_off():
+    from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, HEURISTIC_KEYS, SolverTuning
+
+    assert "feasibility_nlp" in HEURISTIC_KEYS
+    assert "feasibility_nlp" in DEFAULT_OFF_HEURISTICS
+    assert not SolverTuning().heuristic_runs("feasibility_nlp")
+
+
+def test_feasibility_nlp_finds_a_point_where_the_objective_is_singular():
+    from discopt.validation.feasibility import verify_point
+
+    m = _sphere_points()
+    r = H.feasibility_nlp(m, time_limit=30)
+    assert r.status == "found", (r.reason, r.stats)
+    vr = verify_point(m, r.x_flat, with_objective=True)
+    assert vr.ok and np.isfinite(vr.objective)
+    assert vr.objective == pytest.approx(r.objective)
+    assert r.stats["start"] == "midpoint"
+
+
+def test_feasibility_nlp_fixes_the_integers_and_restores_the_box():
+    from discopt.validation.feasibility import verify_point
+
+    m = _linear_rows_minlp()
+    before = [(np.array(v.lb), np.array(v.ub)) for v in m._variables]
+    start = H._clipped_midpoint(m)
+    start[4:7] = [1.2, 2.0, 2.4]  # rounds to (1, 2, 2): y0 + y1 + y2 == 4 fails
+    r = H.feasibility_nlp(m, start=start, time_limit=30)
+    assert r.status != "found"
+    start[4:7] = [0.8, 1.7, 1.4]  # rounds to (1, 2, 1): every row can hold
+    r = H.feasibility_nlp(m, start=start, time_limit=30)
+    assert r.status == "found", (r.reason, r.stats)
+    assert np.allclose(r.x_flat[4:7], [1, 2, 1])
+    assert verify_point(m, r.x_flat).ok
+    for v, (lb, ub) in zip(m._variables, before):
+        assert np.array_equal(v.lb, lb) and np.array_equal(v.ub, ub)
+
+
+def test_zero_objective_proxy():
+    m = _sphere_points()
+    ev = H._evaluator(m)
+    z = H._ZeroObjective(ev)
+    x = np.linspace(-0.9, 0.9, ev.n_variables)
+    lam = np.linspace(1.0, 2.0, ev.n_constraints)
+    assert z.evaluate_objective(x) == 0.0
+    assert not np.any(z.evaluate_gradient(x))
+    assert np.array_equal(z.evaluate_constraints(x), ev.evaluate_constraints(x))
+    assert z.variable_bounds[0].shape == ev.variable_bounds[0].shape
+    assert np.allclose(
+        z.evaluate_hessian_values(x, 1.0, lam), ev.evaluate_hessian_values(x, 0.0, lam)
+    )
+    assert z.timing_bucket == ev.timing_bucket
+
+
+def test_phase_runs_feasibility_nlp_first_when_switched_on(monkeypatch):
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_FEASIBILITY_NLP", "on")
+    out = S._heur_first_point(_sphere_points(), 30.0)
+    assert out is not None and out[2] == "feasibility_nlp"
+
+
+# ------------------------------------------------------- check_variable_bounds
+def _bounds_model():
+    m = dm.Model("bounds")
+    m.continuous("a", shape=(3,), lb=[0.0, -1.0, 2.0], ub=[1.0, 1.0, 1e4])
+    m.integer("b", shape=(2, 2), lb=-3, ub=3)
+    m.binary("c", shape=(2,))
+    m.continuous("d", lb=-np.inf, ub=5.0)
+    m.integer("e", lb=99990, ub=100000)
+    return m
+
+
+def _per_variable(model, x):
+    from discopt.validation.feasibility import VerifyResult, _check_one_variable
+
+    off = 0
+    for v in model._variables:
+        k = int(v.size)
+        vals = x[off : off + k]
+        if vals.shape[0] != k:
+            return VerifyResult(False, None, f"length mismatch at variable {v.name!r}")
+        res = _check_one_variable(v, vals)
+        if not res.ok:
+            return res
+        off += k
+    return VerifyResult(True)
+
+
+def test_check_variable_bounds_matches_the_per_variable_test():
+    from discopt.validation.feasibility import check_variable_bounds
+
+    m = _bounds_model()
+    n = H._n_vars(m)
+    base = np.array([0.5, 0.0, 3.0, 1, -2, 0, 3, 0, 1, 4.0, 99995.0])
+    assert base.size == n
+    rng = np.random.default_rng(7)
+    executed = 0
+    cases = [base, base[:-2], base[:3], np.append(base, 7.0)]
+    for _ in range(400):
+        x = base.copy()
+        for j in rng.choice(n, size=rng.integers(1, 3), replace=False):
+            x[j] += rng.choice([-1e-7, 1e-7, 0.3, -0.5, 2.0, -7.0, 1e-4, 0.5])
+        cases.append(x)
+    for x in cases:
+        got = check_variable_bounds(m, x)
+        want = _per_variable(m, x)
+        assert (got.ok, got.reason) == (want.ok, want.reason), x
+        executed += 1
+    oks = sum(check_variable_bounds(m, x).ok for x in cases)
+    assert executed == len(cases) and 0 < oks < executed

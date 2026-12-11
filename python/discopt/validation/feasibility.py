@@ -549,31 +549,96 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
     ``[ceil(lb - INT_TOL), floor(ub + INT_TOL)]`` — the integer hull of the
     declared box, with the same rounding tolerance used for integrality so a
     bound stored as ``2.0000000001`` still admits ``2``.
+
+    The test is vectorized over the flat point (#2491): the per-variable loop it
+    replaced spent 0.9 s per call on watercontamination0202's 106,718 scalar
+    variables, and :func:`verify_point` calls it twice, so a heuristic's final
+    verification ran 2.6 s past its deadline. The verdict is the loop's: the first
+    variable (in declaration order) holding a failing element is judged again by
+    :func:`_check_one_variable`, whose reason is returned.
     """
     from discopt.modeling.core import VarType
 
-    off = 0
-    for v in model._variables:
-        size = int(getattr(v, "size", 1))
-        vals = x_flat[off : off + size]
-        if vals.shape[0] != size:
-            return VerifyResult(False, None, f"length mismatch at variable {v.name!r}")
-        lb_flat = np.asarray(v.lb, dtype=np.float64).flatten()
-        ub_flat = np.asarray(v.ub, dtype=np.float64).flatten()
-        if v.var_type in (VarType.INTEGER, VarType.BINARY):
-            rounded = np.round(vals)
-            if np.any(np.abs(vals - rounded) > INT_TOL):
-                return VerifyResult(False, None, f"variable {v.name!r} not integral")
-            int_lb = np.ceil(lb_flat - INT_TOL)
-            int_ub = np.floor(ub_flat + INT_TOL)
-            if np.any(rounded < int_lb) or np.any(rounded > int_ub):
-                return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
-        else:
-            lb_tol = ABS_TOL + BOUND_REL_TOL * np.abs(lb_flat)
-            ub_tol = ABS_TOL + BOUND_REL_TOL * np.abs(ub_flat)
-            if np.any(vals < lb_flat - lb_tol) or np.any(vals > ub_flat + ub_tol):
-                return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
-        off += size
+    variables = model._variables
+    if not variables:
+        return VerifyResult(True)
+    x_flat = np.asarray(x_flat, dtype=np.float64)
+    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.int64, len(variables))
+    ends = np.cumsum(sizes)
+    total = int(ends[-1])
+
+    def per_variable() -> VerifyResult:
+        off = 0
+        for v, size in zip(variables, sizes.tolist()):
+            vals = x_flat[off : off + size]
+            if vals.shape[0] != size:
+                return VerifyResult(False, None, f"length mismatch at variable {v.name!r}")
+            res = _check_one_variable(v, vals)
+            if not res.ok:
+                return res
+            off += size
+        return VerifyResult(True)
+
+    if total > x_flat.shape[0]:
+        # A short point: judged variable by variable, so an earlier variable's
+        # violation is reported ahead of the mismatch, as it always was.
+        return per_variable()
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).reshape(-1) for v in variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).reshape(-1) for v in variables])
+    if lb.shape[0] != total or ub.shape[0] != total:
+        # A bound stored at another shape than its variable (a scalar over a block)
+        # broadcasts in the per-variable test; judge it there.
+        return per_variable()
+    is_int_var = np.fromiter(
+        (v.var_type in (VarType.INTEGER, VarType.BINARY) for v in variables), bool, len(variables)
+    )
+    is_int = np.repeat(is_int_var, sizes)
+    vals = x_flat[:total]
+    with np.errstate(invalid="ignore"):
+        rounded = np.round(vals)
+        bad_int = is_int & (
+            (np.abs(vals - rounded) > INT_TOL)
+            | (rounded < np.ceil(lb - INT_TOL))
+            | (rounded > np.floor(ub + INT_TOL))
+        )
+        bad_cont = ~is_int & (
+            (vals < lb - (ABS_TOL + BOUND_REL_TOL * np.abs(lb)))
+            | (vals > ub + (ABS_TOL + BOUND_REL_TOL * np.abs(ub)))
+        )
+    bad = np.flatnonzero(bad_int | bad_cont)
+    if bad.size == 0:
+        return VerifyResult(True)
+    k = int(np.searchsorted(ends, bad[0], side="right"))
+    off = int(ends[k] - sizes[k])
+    res = _check_one_variable(variables[k], x_flat[off : off + int(sizes[k])])
+    if res.ok:
+        raise AssertionError(
+            f"check_variable_bounds: variable {variables[k].name!r} failed the vector "
+            "test and passed the per-variable one"
+        )
+    return res
+
+
+def _check_one_variable(v, vals: np.ndarray) -> VerifyResult:
+    """One variable's bounds and integrality: the per-variable test of
+    :func:`check_variable_bounds`, with its reason strings."""
+    from discopt.modeling.core import VarType
+
+    lb_flat = np.asarray(v.lb, dtype=np.float64).flatten()
+    ub_flat = np.asarray(v.ub, dtype=np.float64).flatten()
+    if v.var_type in (VarType.INTEGER, VarType.BINARY):
+        rounded = np.round(vals)
+        if np.any(np.abs(vals - rounded) > INT_TOL):
+            return VerifyResult(False, None, f"variable {v.name!r} not integral")
+        int_lb = np.ceil(lb_flat - INT_TOL)
+        int_ub = np.floor(ub_flat + INT_TOL)
+        if np.any(rounded < int_lb) or np.any(rounded > int_ub):
+            return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
+    else:
+        lb_tol = ABS_TOL + BOUND_REL_TOL * np.abs(lb_flat)
+        ub_tol = ABS_TOL + BOUND_REL_TOL * np.abs(ub_flat)
+        if np.any(vals < lb_flat - lb_tol) or np.any(vals > ub_flat + ub_tol):
+            return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
     return VerifyResult(True)
 
 

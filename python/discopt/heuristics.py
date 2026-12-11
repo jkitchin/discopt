@@ -58,6 +58,7 @@ __all__ = [
     "consensus_multistart",
     "continuous_multistart",
     "feasibility_jump",
+    "feasibility_nlp",
     "feasibility_pump",
     "fractional_diving",
     "gins",
@@ -502,7 +503,7 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
                 left = run.remaining()
                 if left is not None and left <= 0.05:
                     break
-                opts = {**extra}
+                opts: dict[str, Any] = {**extra}
                 if left is not None:
                     opts["max_wall_time"] = float(left if extra else 0.5 * left)
                 out = run.backend(evaluator, x0, options=opts)
@@ -525,6 +526,111 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
         if run.remaining() is not None and run.remaining() <= 0.05:
             break
     return found
+
+
+class _ZeroObjective:
+    """``evaluator`` with its objective replaced by ``0``: the rows, their Jacobian
+    and their Hessian unchanged, the objective's value, gradient and Hessian
+    contribution zero. :func:`feasibility_nlp`'s NLP; every other member is the
+    wrapped evaluator's (its bounds, structures and ``timing_bucket``)."""
+
+    def __init__(self, evaluator) -> None:
+        self._ev = evaluator
+
+    def __getattr__(self, name):
+        return getattr(self._ev, name)
+
+    def evaluate_objective(self, x) -> float:
+        return 0.0
+
+    def evaluate_gradient(self, x) -> np.ndarray:
+        return np.zeros(self._ev.n_variables, dtype=np.float64)
+
+    def evaluate_hessian(self, x) -> np.ndarray:
+        n = self._ev.n_variables
+        return np.zeros((n, n), dtype=np.float64)
+
+    def evaluate_hessian_values(self, x, obj_factor, lagrange):
+        return self._ev.evaluate_hessian_values(x, 0.0, lagrange)
+
+    def evaluate_lagrangian_hessian(self, x, obj_factor, lagrange):
+        return self._ev.evaluate_lagrangian_hessian(x, 0.0, lagrange)
+
+
+def feasibility_nlp(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """The model's rows solved as an NLP with the objective dropped (#2491).
+
+    The integers of ``start`` (default: the box's clipped midpoint) are rounded and
+    fixed, as :func:`subnlp` fixes them, and the NLP ``min 0`` over the model's
+    rows is solved from ``start``: the backend's defaults with half the time, then
+    a limited-memory Hessian with the rest. Only a converged NLP point is offered,
+    and it must pass the shared :func:`_finish` gate on the declared model, which
+    also evaluates its objective. ``incumbent`` and ``seed`` are unused.
+
+    A first point needs feasibility, not optimality, and the objective can be what
+    stops an NLP from reaching one. Measured on #2491's no-point instances from the
+    clipped midpoint: parabol5_2_2/2_3 (40,401 columns, linear objective) converge
+    in 13 iterations and 3.6-3.8 s, where the optimising NLP takes 41 iterations
+    and about 10 s; on elec200 (points on a sphere, Coulomb energy) the objective is
+    singular at the midpoint, where it puts every point at the origin, and the
+    feasibility NLP converges in 0.09 s.
+    """
+    run = _Run(
+        model, "feasibility_nlp", start, time_limit, deterministic, options, need_start=False
+    )
+    from discopt._relax.primal_heuristics import _is_nlp_feasible
+
+    if run.options:
+        run.close()
+        raise TypeError(f"feasibility_nlp: unknown options {sorted(run.options)}")
+    x0 = _clipped_midpoint(model) if start is None else _to_flat(model, start, "start")
+    run.stats["start"] = "midpoint" if start is None else "given"
+    lb, ub = _box(model)
+    x0 = np.clip(np.asarray(x0, dtype=np.float64), lb, ub)
+    ints = _int_mask(model)
+    if ints.any():
+        x0[ints] = np.clip(np.round(x0[ints]), np.ceil(lb[ints]), np.floor(ub[ints]))
+        if np.any(x0[ints] < lb[ints]) or np.any(x0[ints] > ub[ints]):
+            return run.declined("an integer column's box holds no integer")
+    found = None
+    with model.saved_bounds():
+        if ints.any():
+            off = 0
+            for v in model._variables:
+                k = int(np.size(v.lb))
+                sl = slice(off, off + k)
+                if ints[sl].any():
+                    shape = np.shape(v.lb)
+                    fixed = x0[sl].reshape(shape)
+                    v.lb = fixed
+                    v.ub = fixed
+                off += k
+        evaluator = _ZeroObjective(_evaluator(model))
+        for k, extra in enumerate(({}, {"hessian_approximation": "limited-memory"})):
+            left = run.remaining()
+            if left is not None and left <= 0.05:
+                break
+            opts: dict[str, Any] = dict(extra)
+            if left is not None:
+                opts["max_wall_time"] = float(left if k else 0.5 * left)
+            out = run.backend(evaluator, x0, options=opts)
+            run.stats[f"nlp_{k}"] = str(getattr(out, "status", None))
+            # Only a converged NLP point is offered (nl_dive's rule): an iterate cut
+            # off by ``max_wall_time`` can pass the scale-aware gate with residuals
+            # an independent 1e-5 check rejects.
+            if out is not None and _is_nlp_feasible(out):
+                found = np.asarray(out.x, dtype=np.float64)
+                break
+    return run.finish(found, reason_if_none="the feasibility NLP did not converge")
 
 
 def lp_dive(
@@ -2100,6 +2206,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "early_primal": early_primal,
     "nl_dive": nl_dive,
     "lp_dive": lp_dive,
+    "feasibility_nlp": feasibility_nlp,
 }
 
 

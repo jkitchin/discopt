@@ -6206,7 +6206,17 @@ fn solve_milp_node_search_sym(
         b,
         is_int: &is_int,
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // At most 5 s, and never past the solve's own limit (#2491): `opts` here is
+    // `clock_from`'s, so `time_limit_s` is what is left. Measured on #2491's
+    // watercontamination0202 linear-rows MILP under a 0.3 s limit: presolve's reduced
+    // solve timed out, the original search then ran ~2.4 s of detection on 107k
+    // columns, and the call returned at 3.73 s. Detection finds verified
+    // automorphisms only, so stopping it early loses reductions, never soundness.
+    let now = std::time::Instant::now();
+    let mut deadline = now + std::time::Duration::from_secs(5);
+    if let Some(t) = opts.time_limit_s.filter(|t| t.is_finite()) {
+        deadline = deadline.min(now + std::time::Duration::from_secs_f64(t.max(0.0)));
+    }
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
     let orbs = if orb || orbitopal {
         crate::bnb::milp_symmetry::orbitopes(&f, &s)

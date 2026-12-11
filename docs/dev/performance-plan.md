@@ -20385,3 +20385,83 @@ In-solve result, warm31_95 with `DISCOPT_HEUR_LP_DIVE=on` at 30 s after all thre
 a point in 3 of 4 runs, returned at 30.3-30.4 s (36.2 s before #2522, 30.7 s after it). The
 run with no point returned at 30.1 s. What remains after the limit is the false-primal and
 reconciliation checks on the found point, 0.1-0.3 s.
+
+### 139.14 The no-point set by class, and two classes fixed in the phase (2026-12-11)
+
+**Retraction.** An earlier statement in this branch's discussion put the 31 feasible #2491
+instances at "about 11 of 31" with `lp_dive` on at 30 s. That was never measured. Measured
+(31 x 30 s, `lp_dive` on, 2 jobs): 7 of 31 (carton9, the five `p_ball_*_h`, tls7).
+
+**The capability question first.** MINLPLib's best-known point (`.p1.sol`) passes
+`verify_point` on all nine instances with no route (deb9, primary, crudeoil_lee2_08/4_08,
+beuster, nuclear49, routingdelay_bigm, waters, watersbp), so verification is not the
+barrier. With the oracle's integers fixed, `subnlp` from the box midpoint finds a point on
+deb9 (3.5 s), primary (0.3 s), routingdelay_bigm (1.1 s) and nuclear49 (1.0 s). On those four
+the barrier is the integer assignment, not the continuous completion.
+- beuster needs the oracle's continuous values too.
+- waters/watersbp fail even from the oracle, and `linear_rounding`'s point is rejected for
+  its declared SOS1 sets, which the NLP heuristics do not enforce.
+- crudeoil's completion takes about 20 s.
+
+SCIP's statistics at 30 s name the finders:
+
+| instance | SCIP's finder |
+|---|---|
+| primary | shiftandpropagate (0.18 s) |
+| deb9 | mpec (7.0 s) |
+| beuster | alns |
+| waters | adaptivediving |
+| watersbp | crossover, nlpdiving, trysol |
+
+Standalone, every discopt heuristic at 20 s: `nl_dive` finds primary (0.9 s alone) and deb9
+(5.4 s), and `undercover` finds deb9 (9.1 s). None finds beuster. On deb9, `nl_dive`'s leaf-0
+NLP converges in 5.04 s (827 iterations) with the exact Hessian and in 1.47 s (333) with a
+limited-memory one. The exact-Hessian attempt runs first with half the time, so a 3.4 s share
+misses. Integers from the McCormick relaxation's LP over the declared box, then `subnlp`, find
+nothing on primary, deb9, beuster or routingdelay_bigm (falsified as a route for class A).
+
+**Class: every row linear, some column integer (watercontamination0202/0303).** The
+`linear_rounding` MILP keeps every row, so its point is feasible by itself on this class. It
+was lost three ways:
+- The phase gave the MILP 0.37 s; it needs about 1.2 s.
+- The MILP returned nothing in 3.7 s on a 0.3 s limit: symmetry detection ran on a fixed 5 s
+  deadline after the reduced solve had spent the limit. `detect` now takes a deadline,
+  checked each refinement round, and the driver caps it by the solve's limit. Replay: 0.3 s
+  limit, 3.73 -> 1.96 s, with no symmetry time left in the profile; the remaining overrun is
+  presolve FBBT and Python marshalling.
+- When the sub-NLPs failed, `linear_rounding` returned nothing even when the MILP point
+  verified.
+
+Fixes:
+- `linear_rounding` returns the verified MILP point when no sub-NLP point is found, and runs
+  only the polish sub-NLP from it.
+- The phase runs `linear_rounding` first on this class (`DISCOPT_HEUR_FIRST_LINEAR_ROWS`).
+
+Phase probe at 30 s: both now find a point (0202 in 10.5 s of phase, 0303 in 10.4 s). Before,
+neither did.
+
+**`verify_point`'s bound check was a per-variable Python loop.** It took 0.9 s per call on
+watercontamination's 106,718 scalar variables, twice per `verify_point`, so a heuristic's
+final verification ran 2.6 s past its deadline. Vectorized with the same verdict and reason
+(`test_2491_phase_classes.py` compares it with the per-variable test on 404 points). Measured:
+`verify_point` 3.0 -> 0.64 s.
+
+**Class: no integer column (parabol5_2_2/2_3, elec200).** Phase probe at 30 s, as shipped:
+- the shared start (the optimising NLP) fails within its 25% share;
+- `nl_dive`, whose one leaf is the same NLP on the propagated box, spends 3.4 s of the 9 s
+  phase;
+- elec200 gets no point at all. Its Coulomb-energy objective is singular at the box midpoint,
+  where every point is the origin.
+
+Entry experiment: the rows as an NLP with the objective dropped, from the midpoint, verified
+on the declared model: parabol 3.6-3.8 s (13 iterations against 41 for the optimising NLP),
+elec200 0.09 s. Shipped as `feasibility_nlp` (default OFF, `DISCOPT_HEUR_FEASIBILITY_NLP`):
+a `_ZeroObjective` evaluator proxy, so there is no clone and no evaluator rebuild. It runs
+first in the phase on a model with no integer column. Phase probe with it on: all three find
+a verified point (phase 7.0-7.3 s).
+
+**Still open in this class: setup cost on 100k-row models.** On watercontamination0303 the
+solve reaches the phase at about 16 s of a 30 s limit (profile: `validate` 7.2 s, the convex
+kernel's spec 6.8 s, early primal's degree walk 4.9 s, trivial-point verification 4.7 s and
+the repr-cache key 4.0 s, all under cProfile). The point therefore lands near the limit, and
+one 30 s panel run missed it that another found.

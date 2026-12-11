@@ -5762,6 +5762,16 @@ def linear_rounding(
     time left), then runs :func:`subnlp` with those integers fixed, first from the
     continuous values of ``x_ref`` and then from the MILP's. Returns ``(x, obj)`` from
     :func:`subnlp` (its own verification), or ``None``.
+
+    The MILP's point satisfies every linear row, so on a model whose nonlinear rows it
+    also meets -- every model whose rows are all linear -- it is a feasible point by
+    itself. It is checked by the gate :func:`subnlp` applies
+    (:func:`_finalize_candidate`) and returned when neither sub-NLP finds a point; a
+    sub-NLP point still wins, so the result changes only where none was found before.
+    Measured on #2491's watercontamination0202/0303 (all 107k rows linear, nonlinear
+    objective): the MILP point verified in 2.2-2.4 s, and the sub-NLP over 107k
+    columns found nothing in 30 s. When it is feasible only the sub-NLP from the
+    MILP's point runs, to polish the objective.
     """
     st = stats if stats is not None else {}
     int_mask = np.asarray(_get_integer_mask(model), dtype=bool)
@@ -5782,15 +5792,24 @@ def linear_rounding(
     if xm is None:
         st["stop"] = "the linear rows' MILP returned no point"
         return None
+    milp_point = _finalize_candidate(evaluator, xm, int_mask[: xm.size], 1e-5, 1e-6)
+    st["milp_point_feasible"] = milp_point is not None
     ref = np.asarray(x_ref, dtype=np.float64)[: xm.size]
-    starts = (("ref_continuous", np.where(int_mask[: xm.size], xm, ref)), ("milp", xm))
+    starts: tuple[tuple[str, np.ndarray], ...] = (
+        ("ref_continuous", np.where(int_mask[: xm.size], xm, ref)),
+        ("milp", xm),
+    )
+    if milp_point is not None:
+        # The MILP point is feasible: the continuous start from ``x_ref`` exists to
+        # repair nonlinear rows it breaks, so only the polish from it is left.
+        starts = starts[1:]
     for k, (label, s0) in enumerate(starts):
         budget = None
         if deadline is not None:
             budget = (float(deadline) - _now()) / (len(starts) - k)
             if budget <= 0.0:
                 st["stop"] = "time limit"
-                return None
+                return milp_point
         out: dict = {}
         cand = subnlp(
             model,
@@ -5805,5 +5824,8 @@ def linear_rounding(
         if cand is not None:
             st["start"] = label
             return cand
+    if milp_point is not None:
+        st["start"] = "milp_point"
+        return milp_point
     st["stop"] = "no sub-NLP point"
     return None

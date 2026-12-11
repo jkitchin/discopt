@@ -17140,6 +17140,69 @@ _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
 )
 
 
+#: The schedule for a model with integer columns whose every constraint is linear
+#: (#2491): :func:`discopt.heuristics.linear_rounding` first, with whatever is left.
+#: Its MILP keeps every row, so its point is a feasible point of such a model by
+#: itself (the nonlinear part is only in the objective) and needs no sub-NLP to
+#: verify. Measured on watercontamination0202 (107k linear rows, 7 integers,
+#: nonlinear objective) in a 30 s solve: under :data:`_HEUR_FIRST_SCHEDULE`, nl_dive
+#: and subnlp spent 5.3 s and found nothing, and linear_rounding then gave its MILP
+#: 0.37 s, which returned no point; the MILP alone finds one in 1.2 s.
+_HEUR_FIRST_LINEAR_ROWS_SCHEDULE: tuple[tuple[str, float], ...] = (
+    ("linear_rounding", 1.0),
+    *((h, s) for h, s in _HEUR_FIRST_SCHEDULE if h != "linear_rounding"),
+)
+
+
+#: The schedule for a model with no integer column (#2491):
+#: :func:`discopt.heuristics.feasibility_nlp` first, under at most 0.6 of the time
+#: after the shared start, then :data:`_HEUR_FIRST_SCHEDULE`. On such a model the
+#: shared start already is the optimising NLP from the midpoint, and nl_dive's one
+#: leaf is the same NLP on the propagated box: on parabol5_2_2 and elec200 in a 30 s
+#: solve, nl_dive spent 3.4 s of the 9 s phase and found nothing, and on elec200 no
+#: heuristic of the phase found a point. ``feasibility_nlp`` is default OFF pending
+#: its section 5 panel, and the phase skips a heuristic that does not run.
+_HEUR_FIRST_CONTINUOUS_SCHEDULE: tuple[tuple[str, float], ...] = (
+    ("feasibility_nlp", 0.6),
+    *_HEUR_FIRST_SCHEDULE,
+)
+
+
+def _heur_first_linear_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_LINEAR_ROWS`` (#2491), read at call time: the
+    heuristics-first phase runs :data:`_HEUR_FIRST_LINEAR_ROWS_SCHEDULE` on a model
+    with integer columns and only linear constraints. ``=0`` keeps the general
+    schedule for every model."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_LINEAR_ROWS", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+    )
+
+
+def _heur_first_schedule(model: Model) -> tuple[tuple[str, float], ...]:
+    """The heuristics-first schedule for ``model``:
+    :data:`_HEUR_FIRST_CONTINUOUS_SCHEDULE` when no column is integer;
+    :data:`_HEUR_FIRST_LINEAR_ROWS_SCHEDULE` when every constraint is linear and some
+    column is integer (the Rust repr's degree check, :meth:`is_constraint_linear`);
+    else :data:`_HEUR_FIRST_SCHEDULE`. A model without a Rust repr keeps the general
+    schedule."""
+    if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
+        return _HEUR_FIRST_CONTINUOUS_SCHEDULE
+    if not _heur_first_linear_first_enabled():
+        return _HEUR_FIRST_SCHEDULE
+    from discopt._repr_cache import readonly_model_repr
+
+    try:
+        rep = readonly_model_repr(model)  # only queried
+    except Exception as exc:  # noqa: BLE001 - "not proven linear": the general schedule
+        logger.debug("heuristics-first: no Rust repr for the row check (%s)", exc)
+        return _HEUR_FIRST_SCHEDULE
+    if rep.n_constraints and all(rep.is_constraint_linear(i) for i in range(rep.n_constraints)):
+        return _HEUR_FIRST_LINEAR_ROWS_SCHEDULE
+    return _HEUR_FIRST_SCHEDULE
+
+
 def _heur_first_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
     primal heuristics on the model as stated, before presolve and the relaxation
@@ -17303,7 +17366,7 @@ def _heur_first_run(
 
     tuning = _current_tuning_hf()
     after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _HEUR_FIRST_SCHEDULE:
+    for name, share in _heur_first_schedule(model):
         left = deadline - time.perf_counter()
         if left <= 0.05:
             break
@@ -17370,7 +17433,10 @@ def _lp_dive_point(
     if not np.isfinite(budget) or budget <= 1.0:
         return None
     t0 = time.perf_counter()
-    return contextvars.copy_context().run(_lp_dive_scoped, model, budget, t0 + budget)
+    out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
+        _lp_dive_scoped, model, budget, t0 + budget
+    )
+    return out
 
 
 def _lp_dive_scoped(model: Model, budget: float, deadline: float):
