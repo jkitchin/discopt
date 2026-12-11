@@ -94,6 +94,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "gins",
     "alns",
     "linear_rounding",
+    "locks",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -109,7 +110,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
 #: change that.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
+#: ``locks`` (#2492, locks rounding with every-row propagation) is new and owes its
+#: panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "locks"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2755,6 +2758,11 @@ class SolverTuning:
     linear rows nearest the reference point, its integers fixed in a sub-NLP.
     ``"auto"`` (ON since its §5 panel, ``docs/dev/flag-retirement-audit.md``), ``"on"``
     or ``"off"``."""
+    heur_locks: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCKS"))
+    """Locks rounding (#2492, SCIP's ``heur_locks.c``): integers fixed most-locked
+    first at their less-locked bound, Rust FBBT over every row after each fixing, then
+    a sub-NLP (:func:`discopt.heuristics.locks`). ``"auto"`` (OFF until its §5 panel;
+    see :data:`DEFAULT_OFF_HEURISTICS`), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

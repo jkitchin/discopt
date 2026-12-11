@@ -17278,6 +17278,13 @@ _HEUR_FIRST_LP_PUMP_SHARE = 0.5
 _HEUR_FIRST_UC_LP_SHARE = 1.0
 
 
+#: Locks rounding (``heuristics={"locks": "on"}`` / ``DISCOPT_HEUR_LOCKS=on``, #2492):
+#: its share of the phase, run first. Measured on gabriel09 (755 free integers): the
+#: fixing takes 0.8 s and the sub-NLP 1.0 s once the NLP setup is warm; where the
+#: fixing is refuted it returns in well under that.
+_HEUR_FIRST_LOCKS_SHARE = 0.25
+
+
 def _uc_lp_ref_enabled() -> bool:
     from discopt._relax.undercover import undercover_lp_ref_enabled
 
@@ -17456,6 +17463,10 @@ def _heur_first_run(
     start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
     uc_lp_tried = False
     pre: list[tuple[str, float]] = []
+    # #2492: locks rounding needs no start either; it runs first, on at most
+    # ``_HEUR_FIRST_LOCKS_SHARE`` of the phase (declined at once without integers).
+    if tuning.heuristic_runs("locks"):
+        pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
     if tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":

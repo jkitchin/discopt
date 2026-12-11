@@ -67,6 +67,7 @@ __all__ = [
     "integer_local_search",
     "linear_rounding",
     "local_branching",
+    "locks",
     "mpec",
     "nlp_diving",
     "nonconvex_pump",
@@ -1124,6 +1125,72 @@ def lp_feasibility_pump(
     if not st.get("built"):
         return run.declined("the relaxation could not be built in the time limit")
     return run.finish(x)
+
+
+def locks(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Fix the integers by their locks, propagating every row, then sub-NLP (#2492).
+
+    SCIP's ``locks`` heuristic (``heur_locks.c``): every free integer column, most
+    locked first, is fixed at the bound its rows lock less, and discopt's Rust FBBT
+    over every row (nonlinear ones included) propagates the fixing before the next;
+    a fixing propagation refutes is flipped to the other bound
+    (:func:`discopt._relax.locks_rounding.locks_fixing`). The continuous columns are
+    then solved for in :func:`subnlp` from the point nearest zero in the propagated
+    box. Declines on a model with no integer column. ``start``, ``incumbent`` and
+    ``seed`` are unused (no start is computed).
+
+    ``stats``: ``fixing`` (``"fixed"``, ``"refuted"``, ``"time limit"``, ``"no
+    propagation"``), ``fixed``, ``flipped``, ``propagations``, ``fix_s`` and the
+    sub-NLP outcome.
+    """
+    run = _Run(model, "locks", start, time_limit, deterministic, options, need_start=False)
+    from discopt._relax import primal_heuristics as ph
+    from discopt._relax.locks_rounding import locks_fixing
+
+    if run.options:
+        run.close()
+        raise TypeError(f"locks: unknown options {sorted(run.options)}")
+    is_int = _int_mask(model)
+    if not is_int.any():
+        return run.declined("the model has no integer column to fix")
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in run.evaluator.variable_bounds)
+    fx = locks_fixing(model, run.evaluator, lb, ub, is_int, run.deadline)
+    run.stats.update(
+        fixing=fx.status,
+        fixed=fx.fixed,
+        flipped=fx.flipped,
+        propagations=fx.propagations,
+        fix_s=fx.wall,
+    )
+    if fx.status != "fixed" or fx.lb is None or fx.ub is None:
+        return run.finish(None, f"no point (fixing {fx.status})")
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None, "no point (no time left for the sub-NLP)")
+    x0 = np.clip(np.zeros_like(fx.lb), fx.lb, fx.ub)
+    outcome: dict = {}
+    # The sub-NLP fixes the integers at ``x0`` (saving and restoring the bounds); the
+    # continuous columns start in the propagated box and keep their declared bounds.
+    out = ph.subnlp(
+        model,
+        x0,
+        backend=run.backend,
+        evaluator=run.evaluator,
+        time_budget=left,
+        bound_refutation=left is not None,
+        outcome=outcome,
+    )
+    run.stats["subnlp"] = {k: str(v) for k, v in outcome.items()}
+    return run.finish(_point(out), "no point (the sub-NLP found none)")
 
 
 def linear_rounding(
