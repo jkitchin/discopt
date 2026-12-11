@@ -3,10 +3,13 @@
 For each MINLPLib name in the input file, a subprocess solves the instance
 (``time_limit=3`` unless ``--time-limit`` says otherwise) with
 ``build_spatial_kernel_spec`` wrapped. The first producer
-call runs under ``sys.settrace``, which records the line where the producer
-returns and the relaxation's lifted maps and univariate atom names. The record
-also holds the bounds the solver passed (how many are infinite), whether the
-kernel accepted, and the route the solve took. A solve that never calls the
+call runs under ``sys.settrace``. For each nested ``_attempt`` that declines
+(``attempts``) it records the return line, the relaxation's lifted maps and
+univariate atom names (``rel``) and the free-column count (``free_cols``), when
+the attempt got that far; an exception leaving ``_attempt`` is recorded in
+``attempt_exceptions`` instead. The record also holds the bounds the solver
+passed (how many are infinite), whether the kernel accepted, and the route the
+solve took. A solve that never calls the
 producer (convex route, MILP, presolve) has ``ncalls == 0``.
 
 Usage:  python -u scripts/kernel_decline_scan.py names.txt out.jsonl [--time-limit T]
@@ -49,24 +52,44 @@ def local(frame, ev, arg):
     if ev == "return":
         out["line"] = frame.f_lineno
         out["none"] = arg is None
-        rel = frame.f_locals.get("rel")
-        if rel is not None:
-            d = {}
-            for k in ("trilinear_map", "multilinear_map", "ratio_map", "composite_multivar_specs"):
-                v = getattr(rel, k, None)
-                if v:
-                    d[k] = len(v)
-            d["atoms"] = sorted({a[0] for a in getattr(rel, "univariate_atom_specs", [])})
-            out["rel"] = d
-        if "free_cols" in frame.f_locals:
-            out["free_cols"] = len(frame.f_locals["free_cols"])
     return local
 
-attempt_lines = []
+def rel_summary(rel):
+    d = {}
+    for k in ("trilinear_map", "multilinear_map", "ratio_map", "composite_multivar_specs"):
+        v = getattr(rel, k, None)
+        if v:
+            d[k] = len(v)
+    d["atoms"] = sorted({a[0] for a in getattr(rel, "univariate_atom_specs", [])})
+    return d
+
+# One entry per ``_attempt`` call that returned ``None``: its return line and the
+# relaxation / free-column state it had (both are ``_attempt`` locals since #2421).
+# An exception that leaves ``_attempt`` also fires a ``return`` event with
+# ``arg=None``; it is recorded in ``attempt_exceptions``, not as a decline. An
+# ``exception`` event followed by a ``line`` event was caught inside the frame.
+attempts = []
+attempt_exceptions = []
+pending_exc = {}
 
 def attempt_local(frame, ev, arg):
-    if ev == "return" and arg is None:
-        attempt_lines.append(frame.f_lineno)
+    key = id(frame)
+    if ev == "exception":
+        pending_exc[key] = arg[0].__name__
+    elif ev == "line":
+        pending_exc.pop(key, None)
+    elif ev == "return":
+        exc = pending_exc.pop(key, None)
+        if exc is not None:
+            attempt_exceptions.append(dict(line=frame.f_lineno, exc=exc))
+        elif arg is None:
+            rec = dict(line=frame.f_lineno)
+            rel = frame.f_locals.get("rel")
+            if rel is not None:
+                rec["rel"] = rel_summary(rel)
+            if "free_cols" in frame.f_locals:
+                rec["free_cols"] = len(frame.f_locals["free_cols"])
+            attempts.append(rec)
     return attempt_local
 
 def glob(frame, ev, arg):
@@ -100,7 +123,9 @@ def wrap(model, bounds=None, deadline=None, **kw):
 spm.build_spatial_kernel_spec = wrap
 r = from_nl(sys.argv[1]).solve(time_limit=float(sys.argv[3]))
 out["calls"] = calls[:3]
-out["attempt_lines"] = attempt_lines
+out["attempt_lines"] = [a["line"] for a in attempts]
+out["attempts"] = attempts
+out["attempt_exceptions"] = attempt_exceptions
 out["ncalls"] = len(calls)
 out["accepted"] = bool(calls) and calls[0]["ok"]
 out["route"] = (r.algorithm_route or "")[:30]
