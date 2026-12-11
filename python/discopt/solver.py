@@ -23970,7 +23970,25 @@ def solve_model(
         if (
             _moved_into_box
             and _arb_has_rows(_ia)
-            and not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+            and (
+                not _check_constraint_feasibility(_ia.evaluator, _ia.view(x_cand), _ia.cl, _ia.cu)
+                # The search's arbiter runs at 1e-4, the exit gate at 1e-6: a move
+                # that keeps the rows inside the first but pushes one out of the
+                # second hands the tree an incumbent the exit gate will refuse, after
+                # it has pruned against it. Measured on MINLPLib ``maxmineig2``: the
+                # NLP-relaxation pump's point (``verify_point`` ok, objective
+                # 0.3955067, the optimum) had 47 columns ~1e-12 under their 1e-8
+                # lower bound; clipped, row 38 sat 1.857e-5 out, the tree closed at
+                # one node against it, the exit gate refused it, and the solve
+                # returned ``feasible`` at 6 s of a 30 s budget. The projection is
+                # there to keep an out-of-box point from buying objective (#2483),
+                # never to cost a point the exit gate passes.
+                or not _polish_keeps_exit_gate(
+                    _ia,
+                    x_cand,
+                    _round_incumbent_integers(_x_unprojected[0], int_offsets, int_sizes)[0],
+                )
+            )
         ):
             # #2483: the move into the box broke a row; judge the point as it came.
             x_cand, obj_cand = _x_unprojected

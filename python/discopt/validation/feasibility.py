@@ -1744,6 +1744,30 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     noise0 = _noise_floor(J, x, r, rhs)
     viol0 = viol.copy()
     excess0 = float(np.max(np.maximum(viol0 - noise0, 0.0), initial=0.0))
+    x_snapped = snap_integers(model, x0)
+    if excess0 > 0.0 and not np.array_equal(x, x_snapped):
+        # The clip into the declared box moved a column and left a row violated.
+        # When the point as the solver returned it (inside verify_point's bound
+        # tolerance, or the caller would not be repairing it) violates its rows by
+        # less, the excess is the clip's, not the solver's, and repairing it trades
+        # objective for a move no residual asked for. Measured on MINLPLib
+        # ``maxmineig2``: 47 columns ~1e-12 under a 1e-8 lower bound, rows at
+        # 3.5e-10, the point at the optimum 0.3955067; clipped, row 38 sat 1.857e-5
+        # out, and the repair moved 61 columns by up to 0.036 to publish 0.39617,
+        # withdrawing the solve's certificate. The repair then works in the box the
+        # point already occupies: it never ends further outside the declared box
+        # than the solver's own point, and the report's box projection (#2483) moves
+        # it inside afterwards only if the moved point still verifies.
+        r_s, viol_s = _signed_rows(evaluator, x_snapped, senses, rhs)
+        if np.all(np.isfinite(r_s)):
+            J_s = _dense_jacobian(evaluator, x_snapped)
+            noise_s = _noise_floor(J_s, x_snapped, r_s, rhs)
+            excess_s = float(np.max(np.maximum(viol_s - noise_s, 0.0), initial=0.0))
+            if excess_s < excess0:
+                lb = np.minimum(lb, x_snapped)
+                ub = np.maximum(ub, x_snapped)
+                x, r, viol, J, noise0 = x_snapped, r_s, viol_s, J_s, noise_s
+                viol0, excess0 = viol.copy(), excess_s
     if excess0 <= 0.0:
         return RepairResult(None, 0.0, 0.0, 0, "already feasible to float noise")
 
