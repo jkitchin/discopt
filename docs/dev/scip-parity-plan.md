@@ -1537,9 +1537,14 @@ convertible one; ex7_3_6 is reference-infeasible.
   - What would move the 7: both halves at once, a better incumbent (4 rows)
     and a faster bound tail. The item's sketch (reduced-cost fixing with the
     NLP incumbent, OA rows at the incumbent) addresses the bound only.
-- **2026-12-11, escalation after SP-11.** SP-10 and SP-11 are two falsified
-  items in a row (the persp pre-search work between them was owner-directed,
-  not a plan item); the loop stops and reports.
+- **2026-12-11, resume after SP-10.** SP-9 and SP-10 were two falsified items
+  in a row; the loop stopped and reported. The owner said "speed up the
+  perspective family, then sp-11": the persp pre-search work (#2528, not a
+  plan item) ran first, and the loop resumed at SP-11 with the counter
+  starting fresh.
+- **2026-12-11, after SP-11.** Falsified count since the resume: 1, so §0
+  does not stop the loop. The next item in the execution order is SP-0, the
+  one item still open.
 
 ## 7. Standing gates (every PR from this plan)
 
