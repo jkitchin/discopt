@@ -860,6 +860,55 @@ impl PyModelRepr {
         Ok((lb_arr.into_any().unbind(), ub_arr.into_any().unbind()))
     }
 
+    /// FBBT from the caller's box ``[lb, ub]`` (one entry per variable block),
+    /// leaving the repr's own bounds untouched (#2492). The same propagation as
+    /// :meth:`fbbt` on a repr whose bounds were tightened to that box
+    /// (`fbbt_until` seeds `fbbt_from_until` with the declared bounds), so a caller
+    /// that fixes and unfixes columns can share one repr instead of rebuilding it.
+    /// Returns ``(lb, ub)`` numpy arrays.
+    #[pyo3(signature = (lb, ub, max_iter=20, tol=1e-9, time_limit_ms=None))]
+    fn fbbt_from(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        max_iter: usize,
+        tol: f64,
+        time_limit_ms: Option<u64>,
+    ) -> PyResult<(PyObject, PyObject)> {
+        use discopt_core::presolve::fbbt::fbbt_from_until;
+        use discopt_core::presolve::fbbt::Interval;
+        let lb = lb.as_slice()?;
+        let ub = ub.as_slice()?;
+        let n = self.inner.variables.len();
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "fbbt_from: box has {} / {} entries, the repr has {} variable blocks",
+                lb.len(),
+                ub.len(),
+                n
+            )));
+        }
+        let deadline = match time_limit_ms {
+            Some(ms) if ms > 0 => {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+            }
+            _ => None,
+        };
+        let seed: Vec<Interval> = lb
+            .iter()
+            .zip(ub)
+            .map(|(&a, &b)| Interval::new(a, b))
+            .collect();
+        let bounds = fbbt_from_until(&self.inner, seed, max_iter, tol, deadline);
+        let lbs: Vec<f64> = bounds.iter().map(|b| b.lo).collect();
+        let ubs: Vec<f64> = bounds.iter().map(|b| b.hi).collect();
+        Ok((
+            numpy::PyArray1::from_vec(py, lbs).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, ubs).into_any().unbind(),
+        ))
+    }
+
     /// Curtis-Reid equilibration diagnostics for the linear part of the
     /// model, without running the presolve orchestrator.
     ///
@@ -1223,11 +1272,7 @@ impl PyModelRepr {
         reduced_cost_info: Option<Bound<'_, PyDict>>,
     ) -> PyResult<(PyModelRepr, PyObject)> {
         use discopt_core::presolve::{
-            run_orchestrator, AggregatePass, CliquePass, CoefficientStrengtheningPass,
-            EliminatePass, FactorableElimPass, FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass,
-            OrchestratorOptions, PolynomialReformPass, PresolvePass, ProbingPass,
-            ReducedCostFixingPass, ReducedCostInfo, ReductionConstraintsPass, RedundancyPass,
-            ScalingPass, SimplifyPass,
+            run_orchestrator, OrchestratorOptions, PresolvePass, ReducedCostInfo,
         };
 
         // Parse the optional reduced-cost-fixing info dict once, up
@@ -1306,50 +1351,34 @@ impl PyModelRepr {
             ]
         });
 
-        let mut pass_objs: Vec<Box<dyn PresolvePass>> = Vec::with_capacity(pass_names.len());
-        for name in &pass_names {
-            let p: Box<dyn PresolvePass> = match name.as_str() {
-                "eliminate" => Box::new(EliminatePass::default()),
-                "aggregate" => Box::new(AggregatePass),
-                "redundancy" => Box::new(RedundancyPass),
-                "implied_bounds" => Box::new(ImpliedBoundsPass),
-                "polynomial_reform" => Box::new(PolynomialReformPass::default()),
-                "simplify" => Box::new(SimplifyPass::default()),
-                "fbbt" => Box::new(FbbtPass {
-                    max_iter: fbbt_max_iter,
-                    tol: fbbt_tol,
-                    incumbent_bound: None,
-                }),
-                "fbbt_fixed_point" => Box::new(FbbtFixedPointPass {
-                    tol: fbbt_tol,
-                    max_visits: 0,
-                }),
-                "scaling" => Box::new(ScalingPass),
-                "cliques" => Box::new(CliquePass),
-                "reduced_cost_fixing" => Box::new(ReducedCostFixingPass {
-                    info: rc_info.clone(),
-                }),
-                "reduction_constraints" => Box::new(ReductionConstraintsPass),
-                "coefficient_strengthening" => Box::new(CoefficientStrengtheningPass),
-                "factorable_elim" => Box::new(FactorableElimPass),
-                "probing" => Box::new(ProbingPass::default()),
-                other => {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "unknown presolve pass: {}",
-                        other
-                    )));
-                }
-            };
-            pass_objs.push(p);
+        let build =
+            |name: &str| build_presolve_pass(name, fbbt_max_iter, fbbt_tol, rc_info.clone());
+        // Unknown names are refused here, with the GIL held; the passes are then
+        // built again and run below with it released (#2507).
+        if let Some(other) = pass_names.iter().find(|n| build(n.as_str()).is_none()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown presolve pass: {}",
+                other
+            )));
         }
-
-        let opts = OrchestratorOptions {
-            max_iterations,
-            time_limit_ms,
-            work_unit_budget,
-            pass_order: pass_objs,
-        };
-        let result = run_orchestrator(self.inner.clone(), opts);
+        let inner = self.inner.clone();
+        // #2507: presolve is pure Rust over an owned copy of the model, and probing
+        // can run for the whole presolve budget on a large model. Holding the GIL
+        // for that long stops every other Python thread (the heuristic threads
+        // started before it), so it is released for the run.
+        let result = py.allow_threads(move || {
+            let pass_objs: Vec<Box<dyn PresolvePass>> = pass_names
+                .iter()
+                .map(|n| build(n.as_str()).expect("presolve pass name checked above"))
+                .collect();
+            let opts = OrchestratorOptions {
+                max_iterations,
+                time_limit_ms,
+                work_unit_budget,
+                pass_order: pass_objs,
+            };
+            run_orchestrator(inner, opts)
+        });
 
         // Build stats dict.
         let stats = PyDict::new(py);
@@ -1417,6 +1446,16 @@ impl PyModelRepr {
             }
             dd.set_item("work_units", d.work_units)?;
             dd.set_item("wall_time_ms", d.wall_time_ms)?;
+            if let Some(ps) = &d.probe_stats {
+                // #2507: what the probing pass did: candidates, probes, useful probes.
+                let pd = PyDict::new(py);
+                pd.set_item("candidates", ps.candidates)?;
+                pd.set_item("probed", ps.probed)?;
+                pd.set_item("useful", ps.useful)?;
+                pd.set_item("last_useful", ps.last_useful)?;
+                pd.set_item("worklist_row_visits", ps.worklist_row_visits)?;
+                dd.set_item("probe_stats", pd)?;
+            }
             deltas_list.append(dd)?;
         }
         stats.set_item("deltas", deltas_list)?;
@@ -2711,4 +2750,44 @@ fn flat_slot(shape: &[usize], index: &IndexSpec) -> Option<usize> {
         flat = flat * *d + *i;
     }
     Some(flat)
+}
+
+/// One root-presolve pass by its `PyModelRepr.presolve(passes=...)` name, or `None`
+/// for a name no pass has.
+fn build_presolve_pass(
+    name: &str,
+    fbbt_max_iter: usize,
+    fbbt_tol: f64,
+    rc_info: Option<discopt_core::presolve::ReducedCostInfo>,
+) -> Option<Box<dyn discopt_core::presolve::PresolvePass>> {
+    use discopt_core::presolve::{
+        AggregatePass, CliquePass, CoefficientStrengtheningPass, EliminatePass, FactorableElimPass,
+        FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass, PolynomialReformPass, ProbingPass,
+        ReducedCostFixingPass, ReductionConstraintsPass, RedundancyPass, ScalingPass, SimplifyPass,
+    };
+    Some(match name {
+        "eliminate" => Box::new(EliminatePass::default()),
+        "aggregate" => Box::new(AggregatePass),
+        "redundancy" => Box::new(RedundancyPass),
+        "implied_bounds" => Box::new(ImpliedBoundsPass),
+        "polynomial_reform" => Box::new(PolynomialReformPass::default()),
+        "simplify" => Box::new(SimplifyPass::default()),
+        "fbbt" => Box::new(FbbtPass {
+            max_iter: fbbt_max_iter,
+            tol: fbbt_tol,
+            incumbent_bound: None,
+        }),
+        "fbbt_fixed_point" => Box::new(FbbtFixedPointPass {
+            tol: fbbt_tol,
+            max_visits: 0,
+        }),
+        "scaling" => Box::new(ScalingPass),
+        "cliques" => Box::new(CliquePass),
+        "reduced_cost_fixing" => Box::new(ReducedCostFixingPass { info: rc_info }),
+        "reduction_constraints" => Box::new(ReductionConstraintsPass),
+        "coefficient_strengthening" => Box::new(CoefficientStrengtheningPass),
+        "factorable_elim" => Box::new(FactorableElimPass),
+        "probing" => Box::new(ProbingPass::default()),
+        _ => return None,
+    })
 }

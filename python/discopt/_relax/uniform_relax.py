@@ -169,6 +169,28 @@ def perspective_oa_enabled() -> bool:
     )
 
 
+def dcp_exact_quadratic_enabled() -> bool:
+    """``DISCOPT_DCP_EXACT_QUADRATIC`` (#2487): prove a quadratic node's curvature by
+    its constant Hessian before the DCP rule walk in ``_Builder._dcp``.
+
+    Default ON. A definite constant Hessian proves global convexity (concavity),
+    which is exactly the DCP verdict, with ``eigvalsh`` and a round-off margin
+    (``convex_tangent_rows._positive_definite_with_margin``). Measured on
+    ``pedigree_ex485``: the walk of its 485-column row took 5.4 s of a 30 s solve's
+    relaxation build, uninterruptibly, overrunning the heuristics-first phase's
+    budget; the proof takes ~0.03 s. It can also prove a quadratic the rule walk
+    leaves UNKNOWN, which adds a sound composite lift. ``=0`` restores the walk
+    alone (an opt-out for the shipped default, for A/B). Read at call time.
+    """
+    return os.environ.get("DISCOPT_DCP_EXACT_QUADRATIC", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
 #: #1662: set while a bound-tightening pass (root/node OBBT, DBBT) builds its
 #: relaxation. The perspective OA rows then stay out of that relaxation, so the
 #: flag changes only the node LP and the tightening passes see exactly the OFF
@@ -1448,7 +1470,22 @@ class _Builder:
         v = cache.get(key, _UNSET)
         if v is not _UNSET:
             return v
+        from discopt._relax.convexity import Curvature as _Curv
         from discopt._relax.convexity import classify_expr
+
+        if dcp_exact_quadratic_enabled():
+            from discopt._relax.convex_tangent_rows import exact_quadratic_curvature
+
+            # #2487: a quadratic with a constant definite Hessian is globally convex
+            # (concave) -- the DCP verdict itself -- so no rule walk is needed. The
+            # walk of a dense quadratic is one long, uninterruptible pass (5.4 s on
+            # ``pedigree_ex485``'s coancestry row inside a 30 s solve); this is ~0.03 s.
+            # ``None`` proves nothing and falls through to the walk.
+            fast = exact_quadratic_curvature(self._expr(node), self.model)
+            if fast is not None:
+                v = _Curv.CONVEX if fast == "convex" else _Curv.CONCAVE
+                cache[key] = v
+                return v
         from discopt._relax.convexity.rules import (
             _DEADLINE_KEY,
             _VISIT_COUNT_KEY,
@@ -2073,20 +2110,29 @@ class _Builder:
         return lb, ub
 
     # -- the recursive representation walk (bottom-up) ---------------------- #
+    def poll_abort(self, what: str) -> None:
+        """Raise :class:`RelaxationBuildAborted` once ``abort_deadline`` has passed,
+        reading the clock every ``_ABORT_POLL_STRIDE`` calls. Polled by ``rep`` and by
+        the RLT passes, which add rows outside it (#2492: on
+        nd_netgen-3000-1-1-b-b-ns_7 the linear-equality RLT pass ran 16 s past a
+        4.5 s abort deadline, which the one check before the passes could not see)."""
+        if self._abort_deadline is None:
+            return
+        self._abort_polls += 1
+        if (
+            self._abort_polls % _ABORT_POLL_STRIDE == 0
+            and time.perf_counter() >= self._abort_deadline
+        ):
+            raise RelaxationBuildAborted(
+                f"relaxation build passed its abort deadline after "
+                f"{self._abort_polls} polls ({what})"
+            )
+
     def rep(self, node: CNode) -> LinForm:
         cached = self._rep.get(id(node))
         if cached is not None:
             return cached
-        if self._abort_deadline is not None:
-            self._abort_polls += 1
-            if (
-                self._abort_polls % _ABORT_POLL_STRIDE == 0
-                and time.perf_counter() >= self._abort_deadline
-            ):
-                raise RelaxationBuildAborted(
-                    f"relaxation build passed its abort deadline after "
-                    f"{self._abort_polls} node relaxations"
-                )
+        self.poll_abort("node relaxations")
         out = None if self.skip_convex_lift else self._try_convex_lift(node)
         # #2421: under ``skip_convex_lift`` the producer still asks which nodes the
         # cold build WOULD lift (an exact OA lift the native kernel does not have).
@@ -5030,6 +5076,7 @@ def _emit_quadratic_rlt(
         if not (support & nonconvex):
             continue
         for mm in sorted(support):
+            ctx.poll_abort("quadratic RLT")
             if not _finite_box(mm):
                 continue
             required: set[tuple[int, ...]] = set()
@@ -5058,6 +5105,7 @@ def _emit_quadratic_rlt(
         return i if 0 <= i < n_orig else None
 
     for quad, lin, const, mm, lm, um, sense, prod_map in specs:
+        ctx.poll_abort("quadratic RLT")
 
         def _prod_col(key: tuple[int, ...], _pm: dict = prod_map) -> Optional[int]:
             return _pm.get(tuple(sorted(key)))
@@ -5189,6 +5237,7 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
 
     for terms, const in rows:
         for j in sorted(multipliers):
+            ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True
             for i, coef in terms.items():
@@ -5304,6 +5353,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
         if not candidates:
             continue
         for j in sorted(candidates):
+            ctx.poll_abort("linear-inequality RLT")
             lo, hi = float(ctx.col_lb[j]), float(ctx.col_ub[j])
             # s(x) * x_j as {col: coef}: g x_j + sum_i a_i X_ij.
             sx: dict[int, float] = {j: g}

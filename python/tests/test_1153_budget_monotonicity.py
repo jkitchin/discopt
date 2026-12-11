@@ -354,10 +354,24 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_early_primal.py",
+        "bp_deadline = now + 0.5 * max(0.0, deadline - now)",
+        1,
+        "derived",  # #2493: ``deadline`` is the early pass's, already min(5 s, 10% of the limit)
+    ),
+    (
         "_relax/primal_heuristics.py",
         "budget = (float(deadline) - _now()) / (len(starts) - k)",
         1,
         "split",  # #2469 linear_rounding: its own deadline shared by its two sub-NLP starts
+    ),
+    (
+        "solver.py",
+        "start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))",
+        1,
+        # #2492: the heuristics-first shared start after a first-scheduled LP pump;
+        # ``deadline`` is ``t0 + budget`` with ``budget`` capped at ``_HEUR_FIRST_CAP_S``
+        "derived",
     ),
     (
         "_relax/root_reduce.py",

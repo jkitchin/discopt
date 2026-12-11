@@ -19568,7 +19568,566 @@ move from the native kernel to the Python tree. Traced on 4stufen:
 
 This is a zero-sum time effect, not a routing defect. #2490 tracks it.
 
-## 139. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
+## 139. #2487: the remaining primal rows -- fo9's master never reaches a point the in-house way, and tls7 / pedigree_ex485 are point evaluations (2026-12-09)
+
+**Question.** #2487 leaves three row groups from section 137 with no incumbent, or a
+poor one, on the convex route: `fo9` (incumbents only from the HiGHS primal phase; with
+it off the in-house sub-MIP returns RENS-infeasible), `tls7` and `pedigree_ex485` (no
+incumbent in any arm). Done means a verified incumbent at 30 s on the default route or
+a measured explanation of why the master cannot propose one. Baseline on this machine
+(`6b2b03a`, 30 s, defaults): `fo9` 48.15 (optimum 23.46), `tls7` none, `pedigree_ex485`
+none. SCIP 10 (pyscipopt, same `.nl`, 30 s) for scale: `fo9` 37.5 (first point at
+19.7 s), `tls7` 28.6 (first at 20.5 s, adaptive diving), `pedigree_ex485` -21905 (first
+at 7.0 s, Farkas diving). All three are hard primal rows for a mature solver too.
+
+### 139.1 `fo9`: what keeps the in-house master from a point
+
+Not RENS. With the HiGHS phase off, the trace at 30 s shows `mipsol_calls = 0`: in
+12,372 master nodes the tree never reached an integral node, and the master's own
+heuristics found no integral point of the *linear* master either (`LazyHeurSeparated
+0`: feasibility pump 15 rounds, 6 dives all `DiveAbandonedInfeasible`, 6 RENS). The
+fixed NLP was never asked.
+
+Replay on the captured initial master (361 rows x 182 columns, the MILP the tree
+starts from, 20 s): `solve_milp` finds 48.25; the same data through
+`solve_milp_with_lazy_cuts` with a separator that returns no rows finds nothing (0 lazy
+calls). The difference is the search: any lazy hook drops the driver from the
+HiGHS-design search to the batched search (`highs_route` requires `lazy.is_none()`,
+`milp_driver.rs`). With `DISCOPT_HIGHS_MIP_SEARCH=0` the plain solve finds nothing too
+(bound 16.2); depth-first or best-estimate selection on the batched search does not
+help (no point, 20 s each); presolve is not it (`DISCOPT_MILP_PRESOLVE=0` plain: 49.8;
+lazy: none). This is #2432's mechanism, on a master where #2432's phase also fails.
+
+The RENS question as asked: the in-house verdicts are real. With
+`DISCOPT_SUBMIP_TRUST_INFEASIBLE=0` (re-decided on the original) the lazy replay still
+improves 0 times (13 RENS runs). The neighbourhood depends on which vertex of a
+degenerate root LP the sub-MIP fixes from (root objective 0.0): from HiGHS's vertex,
+35 of 72 integers are integral (49 %, all at 0) and HiGHS solves that neighbourhood to
+41.26; the in-house root fixes 61 % (section 137) and it is empty. A RENS
+neighbourhood property, not a defect.
+
+Why #2432's phase failed here: the first integral point of the initial master needs
+**4,661** plain-MILP nodes (5.2 s; 4,000 nodes: none, 5,000: 50.61). The phase ran
+rounds of 1,000, 2,000 and 4,000 nodes, each an identical MILP from scratch (a round
+with no point adds no row), then an 8,000-node round the 0.4 share cut off: 15,000
+nodes spent, none past 4,000 in one search.
+
+**Fix.** HiGHS's `mip_max_improving_sols`, ported to the HiGHS-design search
+(`MilpOptions::max_improving_sols`, counted in `accept`, stop `ImprovingSols` mapped
+to `MilpStop::Work`; never inherited by a sub-MIP; 0 = no limit, the default, leaves
+every solve as it was) and exposed as `solve_milp(max_improving_sols=)`. The phase's
+first round keeps its 1,000-node budget; once a round comes back empty, every later
+round asks for the first improving point within the phase deadline instead of
+doubling. On `fo9`'s initial master `max_improving_sols=1` stops at 4,661 nodes.
+
+**Panels** (HiGHS phase off, the regime where this phase runs: no `highspy`, or
+`deterministic`; with the phase on, #2470's HiGHS phase replaces it and nothing here
+runs). Arms interleaved, three workers, one thread each, the loaded module asserted
+to carry (new) / lack (base) the change, every incumbent verified on a fresh parse of
+its `.nl`, judged against `minlplib.solu`:
+
+| panel | checks | problems | incumbents base -> new | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|
+| layout family + #2487 rows (41), 30 s | 237 | 0 | 32 -> 32 | 1 / 1 | 4 / 6 |
+| the 9 rows where a first-point round runs, 60 s, run 1 | 49 | 0 | 3 -> 8 | 7 / 1 | 2 / 5 |
+| same, run 2 | 51 | 0 | 4 -> 8 | 6 / 1 | 2 / 5 |
+| in-repo corpus (74), 30 s | 444 | 0 | 69 -> 69 | 0 / 0 | 2 / 1 |
+
+At 60 s `fo9` gains 46.50, `fo9_ar25_1` 90.38, `fo9_ar4_1` 49.02, `fo9_ar5_1` 50.94
+(none in base, both runs), `fo7_ar2_1` 45.23 -> 27.88, `o8_ar4_1` 305.97 -> 259.80;
+`fo8` is worse (35.30 -> 41.34). The phase spends less time on all 9 rows (`o8_ar4_1`
+7.6 -> 2.7 s, the `fo9` family ~24 s -> 13-20 s). The bound losses reproduce exactly in
+both runs (`o8_ar4_1` 131.3 -> 114.0/115.0, `fo9_ar5_1` 16.70 -> 15.08), so they are not
+noise: the restarted tree starts from a different incumbent and runs a different,
+deterministic trajectory. None of the 9 certifies in either arm. On the corpus the phase
+triggered on no instance in either arm (certified 60 = 60), so its two bound differences
+are run-to-run. At 30 s the change is
+neutral on the family: the `fo9` rows reach the separator 0-4 times in the phase and
+every point's fixed NLP is infeasible before the budget ends.
+
+### 139.2 `tls7` and `pedigree_ex485`: the fixed NLP is a point evaluation
+
+In both, fixing the integers fixes every continuous variable: `pedigree_ex485`'s 59
+continuous columns are fixed in the `.nl` (section 137), and `tls7`'s
+`x = 1 + 3b + 8b + 15b + ...` equalities pin each `x` to `(n+1)^2` of its binaries. The
+route's "fixed NLP" can only say yes or no, so the master must itself propose an
+integer point that satisfies the nonlinear rows (`pedigree_ex485`: one convex
+coancestry row, 426 binaries, `sum b = 50`; `tls7`: `sqrt(m_j x_ij)` demand rows).
+Measured on this machine at 30 s (defaults): `pedigree_ex485` 39 integral master points
+reached the separator, 0 feasible, bound = the root NLP relaxation (-22501.57)
+throughout; ~4.1 s of the 30 s pass before the route starts (classification).
+
+Levers tried, none of which produced a feasible point (kill: no incumbent):
+
+* SCIP's NLP diving (`_relax/nlp_diving.py`), 6 arms (`double`/`fractional` selection x
+  3 seeds, `max_feas_nlps` 100): every dive ends in a cutoff (`pedigree_ex485` after
+  202-237 steps, `tls7` after 40-61).
+* The MPEC heuristic: 0 candidates on both.
+* The convex-MINLP feasibility pump as the route's start (`init_strategy="fp"`): no
+  incumbent on either (and none on `fo9`, where `rNLP` reaches 36.4 in the direct call).
+* The fractional-node cut cap (`DISCOPT_OA_NODE_CUT_CAP` 500 -> 20,000): no change on
+  all three rows.
+* A diagonal (QCR) shift of `pedigree_ex485`'s quadratic using `b^2 = b`: its smallest
+  Hessian eigenvalue over the 426 free binaries is 0.046 (diagonal 1.0, largest 16.8),
+  so a uniform shift strengthens the row by at most 0.046 per unit of fractionality.
+  Not built.
+
+What finds points on these rows is diving on a relaxation that carries the nonlinear
+rows' cuts at the LP points it visits (SCIP's first points come from Farkas diving and
+adaptive diving on its LP relaxation). The in-house master's heuristics dive on the
+rows folded so far and never separate at a dive's LP points. That is the hypothesis
+for a next step, untested here.
+
+**Status after this.** `fo9`: explained (batched search under the lazy hook; RENS's
+emptiness is a neighbourhood property; the #2432 phase's doubling repeated its prefix),
+and the in-house path now finds the family's points at 60 s; the default route keeps
+its HiGHS-phase incumbent at 30 s. `tls7`, `pedigree_ex485`: explained as point
+evaluations whose master proposes infeasible integer points, with every existing
+NLP-side heuristic measured failing; no incumbent at 30 s.
+
+### 139.3 The bound losses: the tree after the phase stops restarting
+
+The 60 s bound losses in section 139.1 have two sources. #2223's restart loop already keeps
+the best bound across trees (`running_bound`), so a restart never lowers the reported
+bound; but each restart re-roots the tree and throws its search away. In the new arm
+`o8_ar4_1` restarted twice *after* the phase, against once in base, and ended at 114.0
+(131.3 in base); with `DISCOPT_MILP_LAZY_RESTARTS=0` the same arm reached 128.4. A #2223
+restart exists because the first tree is built before any OA row is. The tree after
+the phase starts after the phase's separator calls have folded rows in, which is the
+situation #2470 already handles for its HiGHS phase by folding a veto into the running
+tree. The route now does the same after the master-point phase (`restart_allowed`
+returns false for that tree; the first tree keeps its restarts).
+
+The remaining losses are not restarts: `fo9_ar4_1` restarts 0 times in both arms and its
+tree simply works differently once it holds an incumbent (fewer nodes in the same time).
+
+Panels (HiGHS phase off, set-up as in section 139.1):
+
+| panel | checks | problems | incumbents base -> new | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|
+| the 9 rows, 60 s, run 3 | 47 | 0 | 3 -> 7 | 6 / 1 | 3 / 4 |
+| same, run 4 | 47 | 0 | 3 -> 7 | 6 / 1 | 3 / 4 |
+| layout family + #2487 rows (41), 30 s | 237 | 0 | 32 -> 32 | 4 / 2 | 12 / 7 |
+| in-repo corpus (74), 30 s | 442 | 1 | 68 -> 68 | 0 / 1 | 2 / 2 |
+
+At 60 s, bounds against base (runs 3 / 4): `o8_ar4_1` 127.6 / 128.2 vs 130.6 / 131.3
+(was 114.0 / 115.0), `fo7_ar2_1` 20.15 vs 18.37, `fo8` 15.50 / 15.55 vs 14.25 / 14.28,
+`fo9_ar2_1` 22.98 vs 21.92; still lower: `fo9_ar5_1` 15.17 / 15.76 vs 16.51,
+`fo9_ar4_1` 16.25 vs 16.50 / 16.58, `fo9` 14.23 vs 14.27.
+
+**Retraction.** Section 139.1's "at 60 s `fo9` gains 46.50" did not reproduce in runs 3
+and 4: `fo9`'s phase reached the separator 3-4 times before its deadline (5 in runs 1
+and 2) and none of those points' fixed NLPs was feasible. The restart change sits after
+the phase and cannot reach it; this container was restarted between the two pairs of
+runs. `fo9`'s 60 s incumbent is at the phase-deadline edge and depends on host speed.
+`fo9_ar2_1` (71.02) gained one instead.
+
+The corpus problem is `tspn10` (`cert lost`: base certified in 24.6 s, new hit 30 s).
+The master-point phase triggers on no corpus instance in either arm, and the change
+only affects the tree after it, so it cannot reach `tspn10`. Re-run alone: base
+`time_limit` at 30 s, new certified in 21.1 s -- a timing edge near the limit (it
+certified in 18.4 s in both arms in section 139.1's run).
+
+## 140. #2487: `pedigree_*` and `tls*` have an exact pure-MILP form; the convex route steps aside for it (2026-12-09)
+
+**Question.** Section 139 explained `tls7` and `pedigree_ex485` as point evaluations: every
+continuous column is fixed or defined by the integers, so the convex route's fixed NLP
+can only accept or refuse the master's integer point, and no incumbent was found at
+30 s. #2487 asks for an incumbent, not an explanation. Both models are exactly a MILP.
+`pedigree_*`'s rows are quadratics in binaries. `tls*`'s `sqrt(i*x)`, with
+`i = (m+1)^2` and `x = (n+1)^2` written as unary sums of binaries, takes finitely many
+values. The pure-MILP route (HiGHS under `auto`) runs MIP heuristics on the
+linearization; the convex route never asked for one.
+
+**Entry experiment.** `pedigree_ex485` written as a per-pair one-sided Fortet MILP
+and passed straight to HiGHS: optimal -21931.57 in 25 s. Glover's compact form:
+-21359 with a weak bound. On the default route, measured before the change: no
+incumbent, bound -22501.57.
+
+**What kept the class off the exact MILP (#187, `binary_multilinear_reform.py`).**
+
+* The convex auto-route (`_convex_minlp_auto_route`) claimed the model before the
+  linearization block ran. Now it steps aside when `_exact_binary_multilinear_milp`
+  returns a pure-MILP model. That helper is cached on the model, and the
+  linearization block reuses it. Opt-out: `DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST=0`.
+* A fixed column inside a product (`b*x` or `x**2` with `x.fx = 0`; `.nl` files keep
+  the 59 fixed columns of `pedigree_ex485`) was refused as a repeated non-binary
+  factor. It now folds into the coefficient.
+* Expanding a sum of `N` products cost `O(N^2)`: `_poly_add` copied the running
+  sum once per addend. It now accumulates in place, at linear cost. The #1456 budget
+  (`_MAX_EXPAND_OPS`, now 2,000,000) charges each expression node. Over the 188
+  instances where the pass fires, the largest charge is 1,279,832
+  (`telecomsp_metro`).
+* The 6,000-row cap. It existed for a dense-marshaling premise that no longer holds.
+  It is now 100,000 rows: `pedigree_ex1058` reforms to 50k rows and peaks at 813 MB
+  RSS on HiGHS (648 MB on the Rust engine). A row estimate is kept as the expansion
+  runs, so a model over the cap is refused early.
+* Fortet rows are now one-sided by sign. A product that only pushes up needs
+  `z >= sum b - (n-1)`. One that only pushes down needs `z <= b_i`. Equality rows, the
+  objvar row and square links keep both. The LP value is unchanged, and the
+  linearization has about half the rows. Opt-out:
+  `DISCOPT_BML_ONE_SIDED_FORTET=0`.
+* `discrete.finite_domain` (`finite_domain_substitution.py`, new, registered in
+  `transformations.py`). A column defined by an equality over binaries in one
+  at-most-one group takes `1 + |group|` values, so a nonlinear term over such columns,
+  binaries and fixed columns is tabulated as a polynomial in the indicators. The
+  tabulation is exact on the feasible set (module docstring). The substituted model is
+  kept only if the multilinear pass then makes it a pure MILP. A scan of 413 MINLPLib
+  instances with a FunctionCall or a division gives an exact MILP only for `tls2`,
+  `tls4`, `tls5`, `tls6`, `tls7` and `tls12`.
+* `extract_quadratic_support(max_support=...)` refuses before its dense allocation.
+  The SOC detector's dense `n x n` matrix on the 34k-column reformed `pedigree_ex1058`
+  asked for 18.8 GiB.
+
+**A time-limit overrun the larger cap exposed.** `heuristic_incumbent` is clock-free
+by design (deterministic). Its 1-flip search was capped only in probes, and a probe
+costs one visit per monomial containing the bit. Once larger models fired, it ran
+53 s on `ising2_5-300_5555` and 76 s on `autocorr_bern45-45` (30 s limit). It is now
+also capped in monomial visits (`_HEURISTIC_MAX_WORK = 20,000,000`, checked per
+sweep). Measured over the 188 firing instances (searches run uncapped): every
+instance that fired before the cap was raised uses at most 19.2M
+(`chimera_mgw-c8-507-onc8-01`), so its search is unchanged. 24 instances used more,
+up to 465M.
+
+**Panels.** 30 s, base `6b2b03a`, new = frozen snapshot of the final tree, 3 jobs on
+4 cores, each arm's code verified by `__file__` and a marker. Incumbents are checked
+with `verify_point`. "Problems" means wrong optimal, bound past the reference, or
+lost certification.
+
+| panel | checks | problems | incumbents base -> new | certified | primal better / worse | bound better / worse |
+|---|---|---|---|---|---|---|
+| `tls*` + `fo9` rows (9) | 36 | 0 | 5 -> 6 | 1 -> 2 | 4 / 0 | 5 / 1 |
+| `pedigree_*` + `color_lab` (12) | 60 | 0 | 9 -> 11 | 0 -> 1 | 9 / 0 | 2 / 4 |
+| in-repo corpus (74) | 442 | 0 | 68 -> 68 | 59 -> 60 | 1 / 0 | 1 / 2 |
+| newly-firing or re-formed binary polynomials (177) | 923 | 0 | 171 -> 174 | 44 -> 46 | 72 / 23 | 55 / 16 |
+| all | 1454 | 0 | 252 -> 258 | 103 -> 108 | 86 / 23 | 63 / 23 |
+
+The 24 instances the work cap reaches are counted after the cap. Before it, the same
+24 were primal better 13 / worse 4, and the worse ones had incumbents of 0 because the
+search overran the limit. After it: primal
+better 23 / worse 1 (`ising2_5-300_5555` 7617562 vs 8204037, maximize).
+
+The #2487 rows at 30 s: `pedigree_ex485` -21520.69 / bound -22268.95 (base: none /
+-22501.57). `tls7` 21.4 / 2.0 (base: none / 0.9). `tls4` and `pedigree_ex485_2` are
+now certified. `tls5` and `tls6` halve their incumbents (21.2 -> 10.3, 32.8 -> 16.0).
+`fo9` is not touched by this change. Under the panel's 3-job load neither arm finds a
+point. Alone on the machine the default route gives 48.15 at 30 s (two runs).
+
+**What it costs.**
+
+* `autocorr_bern*`, 6k-18k rows (8 instances): the MILP root bound is about twice the
+  spatial kernel's (`autocorr_bern25-13`: -124744 vs -60314, optimum -8148). Both are
+  far from certifying, and HiGHS spends the 30 s at its root. The same instances'
+  incumbents improve (`autocorr_bern25-13` reaches the optimum -8148, base -7956).
+* `pedigree_sp_top4_250`, `sp_top4_300`, `sp_top4_350tr`, `sp_top5_250`: the bound is
+  ~1% weaker. The convex route's root NLP bound is stronger than the MILP's LP. The
+  primal-dual gap still shrinks on all four. Fixed in section 141 (tangent rows of
+  the convex row), which makes all four better than the convex route.
+* Wall: the new arm's worst case is 37.7 s (`mbtd`; base's worst is
+  `maxcsp-langford-3-11` at 59.9 s). Alone, `ising2_5-300_5555` takes 34.7 s. The rest
+  is the HiGHS route's own verification of a 52k-row model (`post_solve_evaluator`,
+  4.8 s), which runs after HiGHS returns at its limit. Verification is part of the
+  certificate.
+* A firing model's set-up is slower: `pedigree_sim2000` 3.07 s vs 1.63 s,
+  `hadamard_9` 5.68 s vs 5.54 s.
+
+The tspn12 bound difference in the corpus run is not this change. With
+`max_nodes=300, deterministic=True` the base arm alone returns 243.31 and 242.31 on
+two runs.
+
+**Status.** `pedigree_ex485` and `tls7` have verified incumbents at 30 s on the default
+route. `fo9` has one when unloaded (section 139). `tls12` and `pedigree_sim2000` still
+have none.
+
+## 141. #2487: tangent rows of the convex row restore the `pedigree_sp_*` bounds (2026-12-09)
+
+**Question.** Section 140 left four `pedigree_sp_*` bounds ~1% weaker on the exact MILP
+than on the convex route. The MILP's LP gives each `b_i b_j` its own Fortet column and
+loses the row's convexity, while the convex route's bound is the continuous relaxation.
+
+**Entry experiment** (`pedigree_sp_top4_250`, 30 s, HiGHS). One tangent row of the
+coancestry quadratic, taken at the relaxation optimum and added to the MILP:
+- MILP with the row: bound -23388.60, incumbent -23143.23.
+- MILP without it: bound -23498.66, incumbent -22922.12.
+- The convex route's bound: -23443.40, which is exactly the relaxation value.
+
+**Mechanism** (`_relax/convex_tangent_rows.py`, `DISCOPT_BML_CONVEX_TANGENT_ROWS`, default
+ON, `=0` opt-out). It applies to a nonlinear `<=`/`>=` row of the original model that the
+dispatch convexity certificate covers. The row gets its tangent at the relaxation optimum,
+written over the shared original columns. Soundness:
+- the anchor is clipped into the box, and the proof-region check applies;
+- each side is widened by the convex node bound's round-off charge;
+- validity never depends on the NLP solve.
+
+At the anchor the LP "MILP rows + tangents" satisfies the relaxation's KKT conditions, so
+its root equals the relaxation value. Measured: every `pedigree_*` root LP with the rows
+equals the relaxation to 1e-7 (`ex485` -24605.49 -> -22501.57; `sp_top4_250` -24517.99 ->
+-23443.40).
+
+**Where it applies.** A scan of every model the exact MILP fires on (194 of 385:
+MINLPLib binary polynomials, `tls*`, the in-repo corpus) finds rows only on the 9
+`pedigree_*` and the 6 `tls*`.
+
+**Gates.**
+- *Not after the finite-domain tabulation.* There, the MILP's LP already beats the
+  relaxation: `tls2`-`tls12` give 1.18-10.03 against 0.59-2.31, and the rows moved
+  only `tls12`, by 1%.
+- *Only when a nonlinear inequality row survives a curvature screen.* A row's side
+  (`g` for `<=`, `-g` for `>=`) is refuted when its Hessian at one interior box point
+  has a clearly negative diagonal entry or 2x2 principal minor. That proves the row
+  nonconvex, and skipping a row only forgoes a tangent. The first 177-instance
+  firerest panel (below) paid the dispatch classification on every firing model
+  with such a row and lost bound on 22 of them, against 8 gains, while adding a row
+  to none. The screen refutes 21 of those 22 (all `autocorr_bern*`, `edgecross*`,
+  `faclay*`, `sonet*`, `sporttournament*`) in under 0.35 s each, and keeps every
+  `pedigree_*` and `tls*` row.
+- *An exactly quadratic candidate is proved by its constant Hessian.* `eigvalsh`'s
+  smallest eigenvalue must clear `64 m eps ||H||_F`, which bounds its backward error.
+  That is a global proof, so there is no box and no proof region. The `pedigree_*` rows
+  are positive definite (lambda_min 0.02-0.06) and prove in 0.06-0.25 s. The
+  dispatch classification takes 1.5-6 s on them, and at 30 s it hits its 6 s budget on
+  `ex1058`, `sim400` and `sp_top5_*`; under 3-job load it also hit it on `sp_top4_250`
+  (firerest run 2, where that instance lost its row). Any other candidate still goes
+  through the solve's memoized, budgeted dispatch classification.
+  `classify_oa_cut_convexity` checks its deadline only between rows: it spent 24.6 s
+  on `pedigree_ex1058`'s single 50k-term row.
+
+**Panel** (flag ON vs OFF, same frozen tree, 30 s, 3 jobs). Rows are judged as in
+section 140.
+
+| panel | checks | problems | bound better / worse | primal better / worse |
+|---|---|---|---|---|
+| the 15 instances, runs 3 / 4 / 5 / 6 | 77 / 80 / 76 / 77 | 0 | 6/3, 7/3, 7/3, 7/3 | 6/0, 6/1, 6/0, 4/1 |
+| in-repo corpus (74) | 444 | 0 | 2 / 2 (1e-9 level, or rows shown to vary between runs) | 0 / 0 |
+| firerest (177 firing models), no screen | 944 | 0 | 13 / 31 (22 / 8 on models with a nonlinear row; 5 / 7 without, the spread) | 2 / 8 |
+| firerest + the 15, with the screen (`483456c`) | 1017 | 0 | 24 / 22 | 9 / 9 |
+| the 15, screen + exact proof (`27e9cff`), runs 7 / 8 | 77 / 77 | 0 | 8/3, 8/2 | 8/1, 9/1 |
+| in-repo corpus (74), `27e9cff` | 444 | 0 | 2 / 3 (1e-9 level) | 2 / 0 |
+
+Wall was equal in every panel: the firerest runs total 3955 vs 3967 s without the
+screen and 4373 vs 4368 s with it. Certifications were 48 -> 49, 53 = 53 and 60 = 60.
+The rows added are zero on every firerest instance. With the screen the remaining
+24 / 22 is the same run-to-run spread the row-free models show.
+
+`pedigree_*` bounds, flag ON. Runs 3-6 were made before the exact proof. Runs 7-8
+(`27e9cff`) add `sp_top5_200` and `sim400`, whose classification had timed out. Every
+flag-ON bound is better than the flag-OFF MILP:
+
+| instance | convex route | flag OFF | flag ON, runs 3-6 | flag ON, runs 7-8 |
+|---|---|---|---|---|
+| `sp_top4_250` | -23443.40 | -23646 to -23736 | -23388 to -23405 | -23387 / -23396 |
+| `sp_top4_300` | -23443.40 | -23494 to -23539 | -23383 to -23393 | -23383 / -23393 |
+| `sp_top4_350tr` | -23301.34 | -23333 to -23479 | -23229.37 | -23225.04 |
+| `sp_top5_250` | -23464.99 | -23680 to -23701 | -23419 to -23429 | -23428.14 |
+| `sp_top5_200` | | -23803 to -23895 | no row | -23436 / -23439 |
+| `sim400` | | -2658.92 | no row at 30 s | -2620.53 |
+
+Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -> -23133.68,
+`sp_top5_250` -17556 / -20133 -> -23142.83, and `sim400` -2180.01 -> -2534.61 / -2547.88.
+
+**Costs.**
+- `pedigree_ex485`: at the default settings the 30 s bound reads 0.3-0.6% weaker
+  (-22268.95 -> -22308 to -22400). That reading is HiGHS's seed, not the row. Over
+  8 seeds in discopt's own configuration at 30 s (HiGHS `random_seed` set per solve),
+  the bound is -22355.4 +/- 79.0 without the row and -22370.1 +/- 21.9 with it
+  (Welch t ~ 0.5), and the incumbent is better with the row (mean -21684 vs -21468).
+  The default seed's -22268.95 without the row beats 7 of those 8 draws.
+  At 60 s the cost is real: on every one of 6 seeds the bound is better without the
+  row (mean about -22046 vs -22195, optimum -21931.57).
+  **Retraction:** the earlier statement here, "HiGHS's own cuts get past the
+  relaxation value on this instance, and the dense tangent row slows that down",
+  was a hypothesis. Measured, the row neither breaks a symmetry (HiGHS reports none
+  on either model) nor costs much per node: standalone HiGHS, single thread, 60 s,
+  nearly closes the gap with or without it (bound -21933, at 493-658 nodes), on
+  13-25% fewer nodes with the row. Two things were measured:
+  * *The route gives HiGHS half the limit on this class.* At 30 s each of the two
+    concurrent HiGHS solves (presolved and presolve-free, reported as their
+    `min`, the #1634 rule) ran ~15 s. The #2469 heuristics-first phase took 11.3 s
+    of its 9 s cap and found no point, almost all of it in `nonconvex_pump` (9.4 s on a
+    7 s cap). The pump's McCormick build spends 5.3 s of that in one
+    uninterruptible syntactic convexity walk of the coancestry row
+    (`uniform_relax._dcp`): the same walk the dispatch classification pays 1.5-6 s
+    for, which the exact quadratic proof above sidesteps only for the tangent rows.
+  * *Skipping the phase for an exact-MILP model fails bar 2.* Flag panel, skip ON vs
+    OFF, same tree, 30 s, the 192 firing models: 1016 checks, 0 problems, certified
+    49 = 49, incumbents 186 -> 187, bound better/worse 29/21. But primal is 5 better
+    and 10 worse, and the worst are `sonet*`, where the phase's `nonconvex_pump` finds
+    the point in 1.6-4.7 s and HiGHS alone does not (`sonet24v5` -28080 -> -17600,
+    `sonet22v5` -21760 -> -16656). The skip was reverted. ex485 with it was bound
+    -22261.28, incumbent -21790.91.
+  * **Retraction (2026-12-10):** the first bullet's diagnosis of the overrun was
+    wrong. The walk is real (4.7 s of the pump's McCormick build) but it is not what
+    took the pump past its cap: the build has an abort deadline. The overrun was the
+    pump's MILP projection on the Rust engine. Given `time_limit_s` 5.5 s it returned
+    after 8.8 s, because formulation-symmetry detection
+    (`solve_milp_node_search_sym`) had a fixed 5 s deadline that ignored the caller's
+    budget: presolve stopped at the deadline (5.5 s), and detection then ran past it.
+    With symmetry handling off the same call returned at 4.4 s on a 4.2 s limit.
+  Both are fixed:
+  * *Symmetry detection stops at the caller's deadline* (`symmetry_detection_budget`,
+    96f72a5): the earlier of the 5 s cap and the remaining `time_limit_s`. Detection
+    is anytime, so this only finds fewer automorphisms when the budget is already
+    spent; with more than 5 s left nothing changes. After it, the projection overran
+    by ~0.25 s and the pump ended within 0.3 s of its cap. Seed A/B on ex485, flag
+    ON, old vs new extension, 30 s, interleaved, 6 HiGHS seeds: bound -22403.3 ->
+    -22383.2 (better on 4, equal on 1, worse on 1), incumbent -19775.3 -> -21157.9
+    (better on 3, equal on 2, worse on 1; optimum -21931.57). Measured with the box
+    loaded (4 jobs on 4 cores), which is when the overrun costs HiGHS most.
+  * *Exact-quadratic DCP verdict* (`DISCOPT_DCP_EXACT_QUADRATIC`, default ON,
+    51d4f33): `uniform_relax._Builder._dcp` proves a quadratic node by its constant
+    Hessian before the rule walk (`convex_tangent_rows.exact_quadratic_curvature`, the
+    same `eigvalsh` margin test as above). On ex485 the walk took 4.7 s inside the
+    solve and the proof 0.12-0.26 s on an idle box. On a fully loaded box,
+    multithreaded OpenBLAS `eigvalsh` of the 485 x 485 Hessian took 1.5-3.8 s (with
+    `OPENBLAS_NUM_THREADS=1`, 0.2-0.26 s): three BLAS threads spinning against other
+    processes, not against discopt's own threads (the process had 4 threads, all
+    BLAS). Agreement scan, 419 instances (in-repo corpus and the #2487 sets), 10 s
+    each: the fast path answered 3586 times on 38 models and agreed with the walk
+    every time (no UNKNOWN the walk would have kept, no conflict), so on this
+    population it changes no verdict and no relaxation. Bound-neutral panel on those
+    38 models, flag ON vs OFF, `deterministic=True`, `max_nodes=200`
+    (`transswitch0030r`/`0039r` re-run at `max_nodes=20`, as both hit the 600 s limit
+    at 200 nodes): 33/38 pairs identical in status, objective, bound and node count.
+    The other 5 are noise, each moving as much between two OFF runs: `chp_shorttermplan1a`
+    (OFF bound 196.354 / 196.630, ON 196.295), `tspn10` (OFF 214.65 / 215.01 / 216.06,
+    ON 215.01), `tspn12` (OFF 238.48 / 238.21 / 238.37, ON 237.70 / 238.31),
+    `waterno2_04` (objective at 1e-5; OFF repeats equal ON), and `pedigree_ex485`,
+    where the fast path fired 0 times in both arms (HiGHS's own spread).
+    On its own, this did not move ex485's 30 s bound (6 seeds: 4 equal, 1 better,
+    1 worse): the heuristics-first phase still took 11.8 s of its 9 s cap until the
+    symmetry fix.
+- `pedigree_sim400` (before the exact proof): -2658.9 -> -2664.4 at 30 s, which was the
+  classification's set-up time. With the exact proof it gets its row at 30 s (above).
+- `pedigree_ex1058` has no incumbent and no bound in either arm at 30 s.
+- The gated `tls*` rows run identical code in both arms and still vary: `tls5`'s bound
+  ranges 2.7-4.1, and `tls7` once had no incumbent at 30 s in the OFF arm. So
+  `tls7`'s 30 s incumbent is at the time edge under 3-job load.
+
+## 142. SCIP parity SP-1: the MILP route's 20 s exit is the #844 reserve, and the budget converts nothing (2026-12-10)
+
+**Question.** `docs/dev/scip-parity-plan.md` SP-1: does the pure-MILP HiGHS route stop
+at ~20 s of a 30 s limit, and do those instances certify when it gets the whole budget?
+
+**Cause.** A HiGHS call trace (`highspy.Highs.run` wrapped, `time_limit` option read)
+on graphpart_3pm-0344-0344 shows the primary MILP solve handed `time_limit=19.19`.
+The cut is not the #1634 cross-solve. `Model.solve` deducts the 35% #844 `lp_spatial`
+fallback reserve because the original binary QP is in scope, and the reformulated MILP
+then runs on HiGHS, which has no #917 incumbent-gated reclaim point. The native MILP
+engine (#1874) and the spatial kernel have one.
+
+**Measurement.** 6 instances (uncertified `highs-milp` exits at ~20 s), 30 s, 2 reps
+per arm, `DISCOPT_LP_SPATIAL_FALLBACK=0` (full budget) vs default:
+
+- full budget: certified in both reps on 0 of 6 (graphpart_3pm-0344-0344 1 of 2)
+- default: 0 of 6, every exit at 19.7-21.0 s
+
+**Verdict.** Falsified as a solve-count lever at 30 s. The reclaim point is a real
+defect, but HiGHS's search on the linearized binary QP is what bounds these
+instances. Do not build the reclaim for solve count without new evidence (for
+example, a population where HiGHS certifies between 0.65T and T).
+
+## 143. SCIP parity SP-4: the fractional-cut budget must scale with what is cut separately (2026-12-10)
+
+**Claim tested.** SP-4 of `scip-parity-plan.md` named the `lp_nlp_bb` master's
+cut loop as the reason 64 SCIP-solved convex MINLPs stay open at 30 s.
+
+**Root gap (entry step 1-3).** 19 instances with both a discopt and a SCIP
+root bound: median root gap closed 0.513 (discopt) against 0.648 (SCIP default),
+a 0.135 difference, so the kill criterion (within 0.10) does not fire. The largest
+differences are squfl020-040 (0.536 vs 0.999), squfl025-030 (0.355 vs 0.966),
+rsyn*m (0.16-0.71 vs 0.60-0.81), no7, clay and sssd. The plan's statement that
+the lazy master's root loop is "c-MIR only" is wrong: `_lazy_root_cut_kwargs`
+runs Gomory, knapsack cover and c-MIR rounds in `milp_driver.rs`.
+
+**Existing knobs (entry step 4).** `DISCOPT_OA_NODE_CUT_ROUNDS=20
+DISCOPT_OA_NODE_CUT_CAP=5000` on all 64, 2 reps: squfl020-040 and squfl025-025
+certify in both ON reps and neither OFF rep, none lost, none wrong. 20 rounds at
+the default cap change nothing. The flat raise costs bound and node throughput
+where few objects are cut (batchs 1900 -> 116 nodes, weaker bound; clay weaker).
+
+**Mechanism.** The fractional-node hook adds rows per object it cuts
+separately, one tangent per OA-eligible nonlinear row and per disaggregated
+epigraph column, against a whole-model cap of 500 rows. The squfl models carry
+625-1000 perspective terms in a separable objective, so the cap runs out before
+each term has one fractional tangent. The batchs models have 1 object and clay
+40-60, so their trade is not the same. Rule: `cap = max(500, K * n_objects)`,
+identical to today at 62 objects or fewer at K = 8.
+
+**Choice of K.** On the 15 instances of the 64 where the rule can fire, 2
+reps: K = 5 converted squfl020-050 only; K = 8 converted squfl020-040,
+squfl020-050 and squfl025-025. 20 rounds on top of K = 8 lost squfl020-050, so
+rounds stay at 2.
+
+**Panels** (`DISCOPT_OA_NODE_CUT_CAP_SCALE`, branch
+`claude/oa-node-cut-cap-scale-1796941487`, OFF vs ON, 2 reps, 30 s, shuffled,
+3 workers, every incumbent verified with `verify_point` on a fresh parse):
+
+| panel | instances | checks | problems | solved runs OFF -> ON | lost | wall OFF -> ON |
+|---|---|---|---|---|---|---|
+| rule fires (census) | 39 | 156 | 0 | 27 -> 33 | 0 | 1876 -> 1817 s |
+| protect | 81 | 320 | 0 | 157 -> 158 | 0 | 2339 -> 2317 s |
+
+Newly solved (both ON reps, neither OFF rep): squfl020-040, squfl025-025.
+squfl015-060 goes from 1 of 2 to 2 of 2. squfl020-050 is 1 of 2 ON and 0 of 2
+OFF: its ON reps split 20 nodes certified against 421 nodes at bound 159, so its
+outcome is not stable at 30 s. The one looser bound is syn40m04m (maximisation,
+903.1 -> 910.7 against 901.75, uncertified in both arms). The census found the
+39 by running every instance whose `.nl` header has more than 62 nonlinear
+constraints or objective variables (590) for 4 s and then 15 s; 69 still
+reported no route at 15 s and are not classified.
+
+## 144. #2492: the LP pump's sub-NLP overhead is not why it misses its point (2026-12-10)
+
+**Hypothesis (falsified).** On nuclear14a/14b/25a, crudeoil_li05 and portfol_robust200_03
+the LP feasibility pump finds a point standalone (4.7-22 s) but not inside the
+heuristics-first phase, because each sub-NLP pays for a node tightening
+(`primal_heuristics._implied_box`) and an unbounded POUNCE second-opinion ladder before
+the pump can try the next assignment.
+
+**Entry experiment.** Every `_implied_box` call and every POUNCE solve inside real 30 s
+`Model.solve` runs, tagged by caller (pump or not), on the 33 #2492 instances. Arms set
+`second_opinion_budget_factor` (or explicit ladder rungs) on the pump's sub-NLPs only.
+Probe: the session's `pump_sub.py`, which wraps `_implied_box` and
+`nlp_pounce._run_solve`; measured at e27a9a5.
+
+- `_implied_box` inside the solve costs 0.1-0.3 s per pump sub-NLP (1.3-2.3 s on
+  waterno2_24 and portfol, where it refutes the fixing). The 14.5 s figure for
+  crudeoil_li05 came from a standalone pump under a profiler; it does not hold in the
+  solve.
+- The ladder is the cost. One pump sub-NLP on nuclear14a ran 7.9 s, 6.6 s of it ladder,
+  on a locally infeasible fixing; crudeoil_li05 7.6 s (6.9 s). Over the 33 base solves:
+  33.8 s of ladder, one promotion (waterno2_18, `mu_strategy=adaptive`, 0.7 s; the
+  point the solve reports comes from it).
+- Points found at 30 s, pump-relevant instances (nuclear x3, crudeoil_li05, portfol and
+  the 7 where the pump finds the point today):
+
+  | Arm (pump sub-NLPs only) | nuclear14a | waterno2_18 | others |
+  |---|---|---|---|
+  | base (unbounded ladder) | no | yes | unchanged |
+  | budget factor 1 | no | yes | unchanged |
+  | budget factor 0.3 | yes | **no** | unchanged |
+  | budget factor 0 | yes | **no** | unchanged |
+  | `second_opinion=off` + mu rung only | no | yes | unchanged |
+
+  On all 33, factor 1 against base: 15 -> 15 points, ladder 33.8 -> 21.4 s. No arm finds
+  nuclear14b, nuclear25a, crudeoil_li05 or portfol_robust200_03.
+
+**Why the pump's 5 s per-sub-NLP cap did not hold.** The phase calls every heuristic
+with `deterministic=True` (#2469). Under that tuning `_role2_budget` replaces each stage
+cap with the time left (#1371), so the pump's sub-NLP got `max_wall_time=8.67` on
+nuclear14a, not 5. A flag that called the phase's heuristics with
+`deterministic=False` (the phase never runs in a deterministic solve) restored the
+caps (pump sub-NLP 6.5 -> 2.8 s on crudeoil_lee3_07). On the 33 at 30 s it found 15 -> 14
+points, 0 gained, chp_shorttermplan2b lost. The pump still completes one sub-NLP: its
+slot in the phase is about 4.5 s, and a failing sub-NLP fills it with or without the
+ladder. The flag was not committed.
+
+**Conclusion.** The binding limit is the pump's share of the phase, not per-sub-NLP
+overhead. Bounding or pruning the ladder trades one instance against another
+(nuclear14a vs waterno2_18) and closes none of the other four, so nothing ships from
+this step. #2492 tracks what remains.
+
+## 145. #2494: the HiGHS-design search under the lazy master's hooks is retired, and a folded-row hole in the lazy master is closed (2026-12-11)
 
 **Question.** #2494 asked whether running the HiGHS-design search (`highs_env::run`)
 under the LP/NLP-BB lazy master's hooks gives more incumbents than the batched search

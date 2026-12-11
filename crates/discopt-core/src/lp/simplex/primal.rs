@@ -84,9 +84,17 @@ pub fn solve_lp(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpSolve {
 /// [-1e7, 1e7] box; the certificate that would prove it, a verified full-basis dual
 /// after a free-column crash, is recorded as follow-up on the `DISCOPT_LU_ENGINE` row of
 /// `docs/dev/flag-retirement-audit.md`).
-fn engine_retry(sol: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
+///
+/// Not once `opts.deadline` has passed: the re-run would start under the same expired
+/// deadline and stop at its first poll (see [`past_deadline`]).
+fn engine_retry(
+    sol: LpSolve,
+    opts: &SimplexOptions,
+    re_solve: impl FnOnce() -> LpSolve,
+) -> LpSolve {
     if !(super::linsolve::hfactor_active()
         && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit))
+        || past_deadline(opts)
     {
         return sol;
     }
@@ -114,6 +122,23 @@ fn engine_retry(sol: LpSolve, re_solve: impl FnOnce() -> LpSolve) -> LpSolve {
 fn dense_retry_wanted(sol: &LpSolve) -> bool {
     matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit)
         && super::linsolve::density_route_retry_available()
+}
+
+/// Whether `opts.deadline` has passed. The feral `engine_retry` and the #2236 clean-up
+/// are skipped then: each starts a whole solve under the same expired deadline, which
+/// stops it at its first poll with nothing decided, and each keeps the first solve's
+/// result unless its own solve is decided, so skipping them returns exactly what
+/// running them would. Measured on a 130k-row MILP node LP cut by the solve's
+/// deadline: the `engine_retry` re-run (a whole `solve_lp_cols`, with its own dense
+/// retry) cost ~0.08 s past the deadline to return the same `IterLimit`.
+///
+/// The #85 dense retry is NOT gated: it returns its own result even when that is a
+/// failure too, so skipping it would change which `IterLimit` result (and dual)
+/// reaches a caller, and root-cut and dive deadlines expire mid-search where such a
+/// dual can be read (#928). That would be a bound-changing change (CLAUDE.md §5).
+fn past_deadline(opts: &SimplexOptions) -> bool {
+    opts.deadline
+        .is_some_and(|d| std::time::Instant::now() >= d)
 }
 
 /// Re-solve a failed LP once, cold, with the density-aware LU route suppressed
@@ -177,7 +202,7 @@ pub fn solve_lp_scaled(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpS
     } else {
         sol
     };
-    engine_retry(sol, || solve_lp_scaled(lp, b, opts))
+    engine_retry(sol, opts, || solve_lp_scaled(lp, b, opts))
 }
 
 /// Cold primal solve from an owned CSC matrix (already scaled by the caller, if at
@@ -222,12 +247,12 @@ pub fn solve_lp_cols(
         }
     }
     if let Some(cc) = saved_cols.as_ref().filter(|_| cleanup_wanted) {
-        if refused_on_bounds && sol.status == LpStatus::Numerical {
+        if refused_on_bounds && sol.status == LpStatus::Numerical && !past_deadline(opts) {
             sol = super::dual::bounds_refusal_dual_cleanup(sol, cc, m, n, c, l, u, b, opts);
         }
     }
     if let Some(cc) = saved_cols {
-        sol = engine_retry(sol, || solve_lp_cols(cc, m, n, c, l, u, b, opts));
+        sol = engine_retry(sol, opts, || solve_lp_cols(cc, m, n, c, l, u, b, opts));
     }
     // #956 T2' had an EXPAND-free re-solve here (`DISCOPT_PRIMAL_EXPAND_RESET`),
     // retired by #2211 on its §5 panel: 230 rescues on 14 corpus instances, 0
@@ -427,7 +452,7 @@ fn cleanup_if_refused(
     b: &[f64],
     opts: &SimplexOptions,
 ) -> LpSolve {
-    if !(refused && sol.status == LpStatus::Numerical) {
+    if !(refused && sol.status == LpStatus::Numerical) || past_deadline(opts) {
         return sol;
     }
     match cols() {
@@ -627,7 +652,7 @@ pub fn solve_lp_cols_warm(
         None => sol,
     };
     match saved_cols {
-        Some(cc) => engine_retry(sol, || {
+        Some(cc) => engine_retry(sol, opts, || {
             solve_lp_cols_warm(cc, m, n, c, l, u, b, start, opts)
         }),
         None => sol,
@@ -3570,11 +3595,13 @@ impl<'a> Simplex<'a> {
             // prune, gap left uncertified). Checks at _iter == 0 too, so a cold
             // fallback entered already past the deadline returns immediately.
             // Likewise a heuristic sub-MIP's work budget (`crate::work::Limit`).
-            if (_iter & 255) == 0
-                && (self
+            // Wall deadline on the finer `DEADLINE_POLL_PIVOTS` cadence, the work
+            // budget on the deterministic 256 one (see the dual loop's poll).
+            if ((_iter & (super::DEADLINE_POLL_PIVOTS - 1)) == 0
+                && self
                     .deadline
-                    .is_some_and(|d| std::time::Instant::now() >= d)
-                    || crate::work::over_limit())
+                    .is_some_and(|d| std::time::Instant::now() >= d))
+                || ((_iter & 255) == 0 && crate::work::over_limit())
             {
                 return Err(LpStatus::IterLimit);
             }
@@ -4517,6 +4544,93 @@ impl<'a> Simplex<'a> {
 
 #[cfg(test)]
 mod tests {
+    fn failed_sol(status: super::LpStatus) -> super::LpSolve {
+        super::LpSolve {
+            status,
+            x: Vec::new(),
+            obj: 0.0,
+            basis: super::Basis {
+                col_status: Vec::new(),
+                basic_vars: Vec::new(),
+            },
+            iters: 0,
+            dual: Vec::new(),
+            ray: Vec::new(),
+        }
+    }
+
+    /// A failure-triggered re-solve is not started once the LP's deadline has passed:
+    /// it would run a whole solve that stops at its first poll (0.08 s past the
+    /// deadline on a 130k-row MILP node LP) and is then discarded. Control: with no
+    /// deadline the same failure is retried, so the gate is what stops it.
+    #[test]
+    fn no_retry_or_cleanup_starts_past_the_deadline() {
+        use super::{cleanup_if_refused, engine_retry, LpStatus, SimplexOptions};
+        if !super::super::linsolve::hfactor_active() {
+            return; // `DISCOPT_LU_ENGINE=feral`: `engine_retry` never retries
+        }
+        let mut checked = 0usize;
+        let past = SimplexOptions {
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            ..SimplexOptions::default()
+        };
+        let open = SimplexOptions::default();
+        for status in [LpStatus::IterLimit, LpStatus::Numerical] {
+            let mut ran = false;
+            let out = engine_retry(failed_sol(status), &past, || {
+                ran = true;
+                failed_sol(LpStatus::Optimal)
+            });
+            assert!(!ran, "{status:?}: engine_retry re-solved past the deadline");
+            assert_eq!(out.status, status);
+            let mut ran = false;
+            let out = engine_retry(failed_sol(status), &open, || {
+                ran = true;
+                failed_sol(LpStatus::Optimal)
+            });
+            assert!(ran, "{status:?}: control did not retry");
+            assert_eq!(out.status, LpStatus::Optimal);
+            checked += 2;
+        }
+        let mut asked = false;
+        let out = cleanup_if_refused(
+            failed_sol(LpStatus::Numerical),
+            true,
+            || {
+                asked = true;
+                None
+            },
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &past,
+        );
+        assert!(!asked, "the #2236 clean-up started past the deadline");
+        assert_eq!(out.status, LpStatus::Numerical);
+        let mut asked = false;
+        let _ = cleanup_if_refused(
+            failed_sol(LpStatus::Numerical),
+            true,
+            || {
+                asked = true;
+                None
+            },
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &open,
+        );
+        assert!(asked, "control: the clean-up was not asked for its matrix");
+        checked += 2;
+        assert_eq!(checked, 6);
+    }
+
     /// `DISCOPT_LP_PRIMAL_SKIP_FIXED`: default ON, `=0` opts out, anything else refused.
     #[test]
     fn primal_skip_fixed_parse_table() {
