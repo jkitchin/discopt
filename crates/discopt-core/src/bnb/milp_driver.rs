@@ -904,11 +904,21 @@ fn highs_root_rens() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`root_reduced_cost_enabled`] (per thread).
+    static ROOT_REDCOST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_HIGHS_ROOT_REDCOST`: HiGHS's root reduced-cost heuristic
 /// ([`try_root_reduced_cost`], `mip_heuristic_run_root_reduced_cost`, on by default in
 /// HiGHS 1.16). Default OFF until its panel; `=1` opts in. Read per solve, refusing
 /// garbage.
 fn root_reduced_cost_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ROOT_REDCOST_TEST.with(|c| c.get()) {
+        return v;
+    }
     match std::env::var("DISCOPT_HIGHS_ROOT_REDCOST") {
         Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -23776,6 +23786,45 @@ mod root_cut_budget_tests {
         assert_eq!(k0, 0);
         super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
+    }
+
+    /// `DISCOPT_HIGHS_ROOT_REDCOST`: the root reduced-cost heuristic builds the lurking
+    /// store without applying it, dives on its bounds in cutoff order and solves the
+    /// fixed box as a sub-MIP; the search keeps the optimum. OFF, it never runs.
+    #[test]
+    fn root_reduced_cost_heuristic_runs_its_sub_mip_and_keeps_the_optimum() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        let (sp, m, ns, c, b, l, u) = knapsack(120);
+        let n = l.len();
+        let mut o = budget_opts(ns, None);
+        o.cut_rounds = 3;
+        o.presolve = false;
+        let run = |on: bool| {
+            crate::profile::reset_totals();
+            super::ROOT_REDCOST_TEST.with(|c| c.set(Some(on)));
+            let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+            let snap = crate::profile::counter_snapshot();
+            let get = |k: &str| {
+                snap.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("counter {k}"))
+            };
+            (r, get("RootRcRuns"), get("RootRcSubMip"), get("HighsLurkingAppliedRoot"))
+        };
+        let (r_off, runs_off, _, lurk_off) = run(false);
+        let (r_on, runs_on, sub_on, lurk_on) = run(true);
+        super::ROOT_REDCOST_TEST.with(|c| c.set(None));
+        crate::profile::set_enabled(false);
+        eprintln!("[rrc test] off {runs_off} on {runs_on} sub {sub_on} lurk {lurk_off}/{lurk_on}");
+        assert_eq!(r_off.status, MilpStatus::Optimal);
+        assert_eq!(r_on.status, MilpStatus::Optimal);
+        assert!((r_on.obj - r_off.obj).abs() <= 1e-6 * (1.0 + r_off.obj.abs()));
+        assert_eq!(runs_off, 0, "the heuristic ran with its flag off");
+        assert!(runs_on > 0 && sub_on > 0, "ON: {runs_on} runs, {sub_on} sub-MIPs");
+        // The store is built for the heuristic only: no stored bound reaches the domain.
+        assert_eq!(lurk_on, lurk_off);
     }
 
     /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
