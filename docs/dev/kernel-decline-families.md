@@ -131,13 +131,53 @@ The relaxation build hit the deadline (`RelaxationBuildAborted`). That is an
 artifact of the 3 s budget. Re-scan these at a realistic limit before
 classifying them.
 
+## Python-tree SCIP-only rows (SP-7 of the SCIP-parity plan, 2026-12-11)
+
+Population: the 24 rows SCIP solves at 30 s and discopt v0.15 ran on the Python
+tree (14 continuous, 10 mixed-integer with root under 10 s). Measured on main
+at `d258a152a` with the fixed scan, 3 s, and at 30 s for the 10 rows that made
+no producer call at 3 s. Lines are `spatial_producer.py` at that commit. Full
+measurement and the experiment on the largest family: `scip-parity-plan.md` §6,
+SP-7.
+
+- Open box, then the #2422 clamp-and-slab cover rejects the clamped run (13).
+  This is family 3 above, reached through the cover:
+  - a free column is a lifted term's factor (1561): ex7_3_4, ex7_3_5, ex8_1_5,
+    ex8_1_6, hybriddynamic_varcc, prolog, wager, product2;
+  - an affine power on an open column (1031): prob07, wallfix;
+  - an unclaimed tangent placeholder row (1531): mhw4d;
+  - an objective column unbounded in its cost direction (1543): maxmineig2,
+    whose 199 open sides exceed the cover's 64;
+  - the build deadline at 3 s (933): sepasequ_convent (41 open columns; at 30 s
+    it reaches the cover).
+
+  11 of the 12 probed end `slab_unprovable` (product2 was not probed).
+- Accepted by the producer, lost after (6): ex6_2_14 (#1656 decline inside the
+  kernel), ex7_3_6 (reference-infeasible), chp_shorttermplan2a,
+  crudeoil_lee4_05, watertreatnd_flow (Python tree after the #2421 seed gate),
+  carton9 (on the kernel on main).
+- Other declines (2): ann_peaks_exp (probe placeholder 930, then the `exp`
+  root check 1682 on the sub-box retry), t1000 (trilinear and multilinear maps,
+  978; family 6).
+- No producer call (3): chimera_mis-01, chimera_mis-02 (HiGHS MILP route),
+  hvb11 (setup outlasts 30 s).
+
 ## Re-running
 
 ```bash
-python -u scripts/kernel_decline_scan.py names.txt out.jsonl
+python -u scripts/kernel_decline_scan.py names.txt out.jsonl [--time-limit T]
 ```
 
-The output records the producer's return line, which moves when
-`spatial_producer.py` is edited. Map lines to decline sites before comparing
-runs across commits, and keep the output in the scratchpad (no run data in the
-repo).
+The producer declines inside its nested `_attempt` (since #2421), so the decline
+site is in `attempt_lines` (one entry per declining attempt: the probe box, then
+the sub-box retry), with each attempt's lifted maps and atoms in `attempts`. The
+outer `line` is the same for every decline and says nothing. An exception that
+leaves `_attempt` is in `attempt_exceptions`, not counted as a decline. A record
+with `ncalls == 0` never reached the producer: either the route does not ask the
+kernel, or setup outlasted the limit, so raise `--time-limit` before classifying
+it (gastrans582: 0 calls at 3 s, accepted at 30 s). The script exits non-zero
+when no child traced to the end.
+
+The lines move when `spatial_producer.py` is edited. Map them to decline sites
+before comparing runs across commits, and keep the output in the scratchpad (no
+run data in the repo).

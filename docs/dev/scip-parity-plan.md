@@ -305,10 +305,15 @@ Each entry gives the bucket it draws from, the expected gain and the cost.
 2. **Convex-route master bound: cut loop strength (SP-4).** 64 on
    `lp_nlp_bb`. 10-20, medium.
 3. **MIP cut separation in the native spatial kernel (SP-5).** 34
-   mixed-integer on `native-spatial`, plus those SP-7 moves there. 8-15, high.
+   mixed-integer on `native-spatial`. 8-15, high. **Measured at about 0** (§6:
+   SP-5 falsified; SP-7 moves no instance to the kernel).
 4. **Python-tree instances: kernel admission and root cost (SP-7, SP-8).** 41
    on `spatial-bb`. 5-12 (0-17 more if gastrans yields), medium to high.
+   **Measured at about 0** (§6: SP-7 falsified; SP-8 falsified, no setup
+   phase holding half the wall on 15 of 16 rows probed).
 5. **p_ball family bound (SP-9).** 8. 4-8, cost unknown until diagnosed.
+   **Measured at about 0 for this item's mechanism** (§6: SP-9 falsified; SP-4
+   already moved 1 of the 8).
 6. **Time to first node and constant factors (SP-10).** 23 that convert at
    45 s; overlaps the others. 6-12, medium.
 7. **sssd last-mile gap, beyond SCIP (SP-11).** 2 SCIP-only + 13 neither.
@@ -388,9 +393,10 @@ instances are there.
 
 **Rank 5, p_ball.**
 SCIP solves p_ball_15b_5p_2d_m in about 4 s with or without separators, so its
-bound does not come from MIP cuts. Candidates: presolve big-M tightening
-`Achterberg2020`, `Savelsbergh1994`, perspective strengthening of the indicator
-structure, or a tighter nonlinear relaxation. Unknown which; diagnose first.
+bound does not come from MIP cuts. Diagnosed in SP-9 (§6): SCIP's root dual
+bound is 0, as discopt's is, in every ablation arm on all 7 unsolved rows, and
+its presolve leaves the big-M coefficients unchanged. The difference is in the
+tree (node propagation and separation together), not the root.
 
 **Rank 6, time to first node.**
 SCIP reaches its first node in well under a second on most of these. discopt's
@@ -827,7 +833,22 @@ min set: 5.
 
 ### SP-7. Small continuous NLPs on the Python tree: kernel admission
 
-Status: open. Prerequisite: SP-0.
+Status: falsified (2026-12-11, §6). Prerequisite: SP-0.
+
+Rewritten 2026-12-11 (§6). The entry experiment found that the largest decline
+family is the #2422 clamp-and-slab cover: the producer declines the open box,
+accepts the clamped box, and the cover then rejects the run because a slab
+outside the clamp has no rigorous floor at or above the kernel's bound. The
+cover is a soundness guard, so by the kill criterion below the item became
+"fix the slab-floor defect". That defect has three causes: the clamped box is
+infeasible, the slab relaxation has no valid objective floor, or the slab floor
+equals the root floor and lies below the optimum. Its experiment was an
+interleaved A/B at 30 s of the two cheap fixes, the separable objective floor in
+`relaxation_floor` and a 1e5 clamp, on the six instances of the first two
+causes. The criterion was the owner's: newly solved instances. 0 of 6 converted
+(ex8_1_6 passes the cover and then fails to certify in its half budget), and
+FBBT on the slab box changes no floor of the third cause, so the rewritten item
+is falsified too. The text below is the item as first written.
 
 Hypothesis: continuous nonconvex models that SCIP solves in seconds stay
 unsolved because the native kernel declines them and the Python tree runs at
@@ -877,16 +898,18 @@ min set: 8.
 
 ### SP-8. Python-tree instances that spend the budget at the root
 
-Status: open. Prerequisite: SP-3 (shares the phase profiler), SP-7 (takes the
-ones that can move to the kernel).
+Status: falsified (2026-12-11, §6): no setup phase holds half the wall on 15
+of the 16 rows probed. Prerequisite: SP-3 (shares the phase profiler), SP-7
+(takes the ones that can move to the kernel).
 
 Hypothesis: for the instances that end with <= 20 nodes on the Python tree, one
 root phase holds most of the wall, and SCIP's corresponding phase takes a small
 fraction of that. Capping or replacing that phase lets the search start.
 
 Evidence: 31 of the 41 `spatial-bb` SCIP-only instances finish with <= 20
-nodes. 18 are gastrans582 variants: root time 18-20 s, then 3 nodes, no feasible
-point; 19 of the 27 mixed-integer ones have no point. SCIP solves the gastrans
+nodes. 18 are gastrans582 variants (17 with optimum 0; freezing27 is
+reference-infeasible): root time 18-20 s, then 3 nodes, no feasible point; 19 of
+the 27 mixed-integer ones have no point. SCIP solves the gastrans
 variants in seconds. Related open work: #2491, #2492, #2493, PR #2496 (revised
 LP pump; its per-instance diagnosis puts 18 instances in "integer assignment"),
 #2487.
@@ -923,7 +946,8 @@ min set: 15.
 
 ### SP-9. p_ball family: bound stuck at zero on the convex route
 
-Status: open. Prerequisite: SP-4 entry experiment (uses its root-bound harness).
+Status: falsified (2026-12-11, §6). Prerequisite: SP-4 entry experiment (uses
+its root-bound harness).
 
 Hypothesis: on convex MIQCPs with big-M ball-assignment structure the master's
 bound stays at the trivial value because the OA rows of the big-M quadratic
@@ -1090,11 +1114,23 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
 - **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
   optimum converts 3 of 11 that do not already solve (§6).
-- **SP-7.** open; `DISCOPT_KERNEL_ADMIT_*`.
-- **SP-8.** open; flag tbd.
-- **SP-9.** open; flag tbd.
+- **SP-7.** falsified; `DISCOPT_KERNEL_ADMIT_*` not built; the largest decline
+  family is the #2422 slab-cover guard (11 of 12), and the two cheap levers under
+  it convert 0 of 6 (§6).
+- **SP-8.** falsified; nothing built; a phase holds half the wall on 1 of 16
+  rows probed (hvb11); gastrans582 (17 with optimum 0) needs one feasible point
+  that neither engine finds at 120-240 s (§6).
+- **SP-9.** falsified; nothing built; SCIP's root bound is 0 too, and lifting
+  the #2013 stall guard converts 0 of 7 (§6).
 - **SP-10.** open; no flag.
 - **SP-11.** open; flag tbd.
+
+Defects fixed along the way (no flag; not plan items):
+
+- **Box clip vs exit gate** (#2523, open). +1 new on its branch (maxmineig2),
+  0 lost; not on main until #2523 merges. The funnel
+  projection and the #1537 E repair no longer trade a point the exit gate passes
+  for one it refuses (§6).
 
 ## 6. Falsification log and measurement record
 
@@ -1244,6 +1280,166 @@ what changes in the plan. Newest last.
   false whenever the kernel declines a seed. Falsified count: 2 in a row (SP-5,
   SP-6), a §0 escalation: the loop stops and reports.
 
+- **2026-12-11, escalation after SP-6.** SP-5 and SP-6 were two falsified items
+  in a row, a §0 escalation; the loop stopped and reported. The owner then said
+  to fix defects found along the way and to take the next step most likely to
+  increase solves. The seed-adoption defect found in SP-6 shipped as #2518 (with
+  #2520), and the loop resumed at SP-7, the next item in execution order, with
+  the falsified-in-a-row counter starting fresh there.
+
+- **2026-12-11, SP-7. "Removing the commonest kernel decline moves small
+  continuous models to the kernel, which solves them."** Falsified; nothing built.
+  Selection (SCIP-only, route `spatial-bb`, `nint == 0`): 14, plus 10
+  mixed-integer rows with root under 10 s. Instrument defect found and fixed in
+  this PR: `scripts/kernel_decline_scan.py` traced only
+  `build_spatial_kernel_spec`, which since the #2421 refactor returns through
+  the nested `_attempt`, so every decline read as the outer `return spec` line;
+  the scan now records `_attempt`'s return lines, and takes a time limit
+  (`--time-limit`, default 3 s) because a 3 s solve never reaches the producer
+  on a model with a longer setup (gastrans582: 0 calls at 3 s, accepted at 30 s).
+  Its executed count also counted crashed children, so a run where every child
+  failed printed `EXECUTED 3` and exited 0; it now counts traced records only.
+  Result, all 24 rows (decline sites at `spatial_producer.py` as of
+  `d258a152a`; the 10 rows with no producer call at 3 s re-scanned at 30 s):
+  - Open box, the #2422 clamp-and-slab cover (13). The first producer call sees
+    infinite bounds and declines: a free column is a lifted term's factor
+    (line 1561: ex7_3_4, ex7_3_5, ex8_1_5, ex8_1_6, hybriddynamic_varcc, prolog,
+    wager, product2), an affine power on an open column (1031: prob07,
+    wallfix), an unclaimed tangent placeholder (1531: mhw4d), an objective
+    column unbounded in its cost direction (1543: maxmineig2), or, at 3 s, the
+    build deadline (933: sepasequ_convent, 41 open columns). The clamp retry is
+    then accepted by the producer and rejected by the cover. Probed at 30 s on
+    12 of the 13 (all but product2): 11 end `slab_unprovable`; maxmineig2 has
+    199 open sides, above the cover's 64, so the cover never prices it.
+  - Accepted by the producer, lost after it (6): ex6_2_14 (the kernel declines
+    after its tree starts, #1656), ex7_3_6 (reference-infeasible; ends
+    `unknown` at about 10 s), chp_shorttermplan2a, crudeoil_lee4_05 and
+    watertreatnd_flow (the Python tree runs after the #2421 seed gate, as on
+    gastrans582 in SP-8), carton9 (on the kernel at 30 s on main).
+  - Other producer declines (2): ann_peaks_exp (probe placeholder row, line
+    930, then the sub-box retry fails the `exp` root check, 1682), t1000
+    (trilinear and multilinear maps, 978).
+  - Never ask the producer (3): chimera_mis-01 and -02 (HiGHS MILP route; both
+    certify on main at 30 s, so they are no longer SCIP-only), hvb11 (nonlinear
+    tightening holds 18.7 of 31 s; no call at 30 s).
+  The largest family is the cover, a soundness guard, so by the kill criterion
+  the item is rewritten to the defect it detects: no rigorous floor on a slab
+  outside the clamp. Per slab (`fbbt` and relaxation-floor probes, tree at
+  `d258a152a`) it has three causes: (a) the clamped box itself is infeasible
+  (prob07, wager), (b) the slab relaxation has no valid objective floor
+  (ex8_1_5, ex8_1_6, mhw4d, prolog), (c) the slab floors equal the root floor
+  and lie below the optimum (ex7_3_4 0 vs 6.27, ex7_3_5, wallfix 0 vs 1,
+  hybriddynamic_varcc, and sepasequ_convent: root floor 18.29 against a best
+  known 482.5, 12 of its 41 slabs floor at the root value and 13 slab LPs do
+  not finish at a 5 s cap). Running FBBT on the slab box before the floor
+  changes no floor on (c). Interleaved A/B at 30 s on (a)+(b), 1 rep (rep 2
+  stopped once
+  rep 1 converted nothing): the separable objective floor in `relaxation_floor`
+  (it skips it, unexplained) admits ex8_1_6, whose clamped kernel run then fails
+  to certify in its half budget; a 1e5 clamp leaves prob07 and wager unprovable.
+  0 of 6 convert. What would: native open-column support in the kernel, or a
+  slab branch and bound; neither is a class fix of this item's size.
+- **2026-12-11, SP-8. "One root phase holds most of the wall on the Python-tree
+  instances."** Falsified; nothing built. Selection (v0.15 rows, SCIP-only,
+  route `spatial-bb`, not optimal, `nodes <= 20`): 31, of which 17 are
+  gastrans582 variants and 14 are others. (SCIP-only holds 18 gastrans582
+  variants; the eighteenth has more than 20 nodes. 17 have reference optimum 0;
+  freezing27 is reference-infeasible.) Phase probe without a profiler
+  (`perf_counter` wrappers on the setup phases, each split by whether it ran
+  inside `solve_model`; main at `dbfa490e0`, 30 s, one at a time) on all 14
+  others and two gastrans variants: only hvb11 has a phase above 50% of the
+  wall (nonlinear tightening, 18.7 of 31.0 s inside `solve_model`, 0 nodes). The
+  kill criterion needs 10. The two gastrans variants split identically
+  (cold13 and mild10: heuristics-first 9.0 s, relaxation builds 7.2 s, kernel
+  probe 3.0 and 2.4 s, 3 nodes), which is the evidence that one stands for the
+  family. gastrans582_cold13 in full: wall 30.8 s; outside `solve_model` 11.7 s
+  (heuristics-first 9.0, early primal 1.9, nonlinear tightening 0.7); inside it
+  19.1 s (relaxation builds 7.2, kernel probe 3.0, convexity classification
+  2.3, cone pre-gate 1.0, nonlinear tightening 0.7, tree and the rest 4.9).
+  Shares are of the solve's wall. An earlier cProfile of the same instance
+  showed 0 nodes where this shows 3; the profiler's overhead is the difference.
+  The family is a pure feasibility problem with its bound already optimal: one
+  point certifies each of the 17. More time does not help: no point at 120 s (7
+  nodes) or 240 s (31 nodes). The kernel accepts the model (0 infinite bounds
+  at 30 s), but its root probe hits its cap at node 1 and the #2421 seed gate
+  skips the trial (`trial_skipped`); given 90 s the trial runs 16.8 s, 15
+  nodes, no point. SCIP (60 s limit, one thread): presolve to 598 vars (78
+  binary) and 1007 rows, root 11.5 s, first point from `shifting` at node 23,
+  depth 20, optimal in 11.8 s. The gap is presolve size reduction, node
+  throughput and LP rounding in a dive together; none is a cheap class fix.
+  Findings on the others, not built: hvb11's nonlinear tightening (18.7 s, no
+  tree); maxmineig2 returns `feasible` at 6.0 s of 30 with gap 1.7e-3 and the
+  rest of the budget unspent; chimera_mis-01 and -02 now certify on main.
+  Falsified count: 2 in a row (SP-7, SP-8), counted from the resume recorded
+  under "escalation after SP-6": a §0 escalation, so the loop stops and
+  reports.
+- **2026-12-11, escalation after SP-8.** SP-7 and SP-8 were two falsified items
+  in a row; the loop stopped and reported. The owner said "resume it", and the
+  loop resumed at SP-9 with the counter starting fresh.
+- **2026-12-11, SP-9. "The p_ball bound is a root gap that one SCIP switch
+  explains."** Falsified; nothing built. Re-measured on main (`dbfa490e0`, 30 s):
+  the v0.15 rows are stale. SP-4's cap scaling already certifies
+  p_ball_10b_5p_3d_m and lifts p_ball_10b_5p_4d_m (bound 65.0 of 71.4) and
+  p_ball_15b_5p_2d_m (4.37 of 6.60); five end at bound -1e-12 after 1900-3200
+  nodes (10b_7p_3d, 20b_5p_2d, 20b_5p_3d, 30b_5p_2d, 30b_5p_3d), all incumbents
+  verified. Structure: ball centres in [0,10]^d, binary point-to-ball
+  assignments in big-M convex quadratic rows, an L1 objective over centre
+  pairs; at a fractional assignment every big-M row relaxes away, so the root
+  bound is 0. Selected set: the 7 SCIP-only rows on `lp_nlp_bb` that main
+  leaves uncertified at 30 s (the rule in the item; all 7 end with the final
+  bound at the root bound except 10b_5p_4d and 15b_5p_2d, which SP-4 lifted).
+  SCIP ablation on all 7 (60 s, one thread, six arms: default, presolve off,
+  separators off, propagation off, nonlinear propagation off, both off; 42
+  runs): every arm certifies every row except 3 runs in the weakest arms
+  (20b_5p_3d both off; 30b_5p_3d propagation off and both off), and the root
+  dual bound is 0.0 in every run that reports one (two report SCIP's 1e20 "no
+  root bound" value). Nodes, default / presolve off / separators off /
+  propagation off / nonlinear propagation off / both off: 20b_5p_2d 2212 /
+  2368 / 3154 / 9647 / 10653 / 40260; 15b_5p_2d 1708 / 1457 / 2328 / 5025 /
+  5223 / 17795; the other five scale the same way. The kill criterion's second
+  half, on the smallest row (p_ball_15b_5p_2d_m, `writeProblem` before and
+  after presolve): presolve fixes 5 assignment binaries to 0 and drops their 5
+  rows; the other 70 big-M rows keep the same M and right-hand side to 1e-9.
+  So no switch explains a root difference (there is none) and presolve does not
+  tighten the big-M rows; by the kill criterion the cause is in the tree: node
+  propagation and separation together. On 20b_5p_2d discopt runs 3045 nodes in
+  30 s on main and 3319-3543 in the four A/B runs below, between SCIP's
+  default and its weakest arm. Two tree-side checks: more node cuts
+  (`DISCOPT_OA_NODE_CUT_ROUNDS=6`, `DISCOPT_OA_NODE_CUT_CAP=8000`) leave 20b at
+  bound 0 and halve the node rate; and the route stops at about 14 s of 28 s on
+  the #2013 bound-stall guard (dual bound flat over 6.9 s) and falls back. An
+  interleaved A/B of `DISCOPT_CONVEX_ROUTE_BOUND_STALL` 1 vs 0 on the 7
+  unsolved, 2 reps at 30 s (28 runs, all incumbents verified): 0 of 7 certify in
+  either arm; the five stay at bound -1e-12 with the full budget on the route,
+  and on the two partly lifted ones the guard-on arm's bound is higher in 3 of
+  4 runs (10b_5p_4d: 66.5 vs 15.6 and 65.0 vs 9.3; 15b_5p_2d: 4.84 vs 1.36,
+  then -1e-12 vs 0.89). The guard is
+  not the cause. What would move this class: propagating a fixed assignment's
+  convex row into a box on the ball centre at master nodes (SCIP's nonlinear
+  propagation) together with node separation; a master-node propagator for
+  convex rows is an engine project. Falsified count since the resume: 1.
+
+**Defect fixed along the way: box clip vs exit gate (2026-12-11, #2523,
+open).** The
+SP-8 phase probe flagged maxmineig2 exiting `feasible` at 6 s of 30. The
+NLP-relaxation pump's point verifies at the optimum (0.3955067), but 47 columns
+sit ~1e-12 under a 1e-8 lower bound. Clipping them puts row 38 1.857e-5 out,
+which is inside the search's 1e-4 test and outside the 1e-6 exit gate. Two
+places took the clip anyway. First, the #2483 incumbent funnel: the tree closed
+against the clipped point and the exit gate refused it. Second, the #1537 E
+repair, which then moved 61 columns by up to 0.036 and published 0.39617.
+Either fix alone leaves the instance uncertified; both are in #2523.
+
+Panels, main vs branch on one built extension, arms interleaved:
+- Near-miss set (SCIP-only rows `feasible` with gap at most 1e-2 at 30 s; 13
+  rows, 30 s, 2 reps): maxmineig2 certified in both ON reps and neither OFF rep,
+  incumbents verified. The other 12 are unchanged.
+- Protect panel (74 in-repo instances, 20 s): 59 certified in both arms, no
+  status, certificate or objective changes.
+
+Of the two SCIP-only rows that showed the exit-gate message, this was the
+convertible one; ex7_3_6 is reference-infeasible.
+
 ## 7. Standing gates (every PR from this plan)
 
 - `incorrect_count = 0` on every panel, both arms.
@@ -1261,11 +1457,19 @@ what changes in the plan. Newest last.
 1. **The arithmetic.** The deficit is 108. The items' midpoints sum to about
    55-80 after overlap as first estimated, about 50-70 with rank 1 at its
    measured 0 (§2). Parity needs most items at the top of their range, or
-   SP-5 and SP-8 to pay off at their high ends (gastrans alone is 17). The cheap
-   items (SP-1 to SP-3) converted nothing (§6), so the deficit is still 108; after
-   SP-4 and SP-5, 65-85. Whether the rest closes depends on two unknowns this
-   plan could not resolve without building: how much of the kernel bucket is
-   cuts, and whether gastrans has one cause.
+   SP-5 and SP-8 to pay off at their high ends (gastrans582: 18 SCIP-only
+   variants, 17 with optimum 0 and freezing27 reference-infeasible). The cheap
+   items (SP-1 to SP-3) converted nothing (§6). Both unknowns this risk named
+   are now answered (§6, 2026-12-11): the kernel bucket is not mainly root cuts
+   (SP-5), and gastrans has no single cause (SP-8; it needs presolve reduction,
+   node throughput and dive rounding together). SP-4 is the only item that has
+   converted instances (+2); SP-5 to SP-9 converted none. Counting only
+   conversions attributed to loop items, the deficit is about 106. Since the
+   SCIP-only list was drawn, four more certify on main at 30 s:
+   p_ball_10b_5p_3d_m (SP-4's cap scaling, found in SP-9's re-measure, not in
+   SP-4's panel), and chimera_mis-01, -02 and carton9 (other work). Counting
+   those, it is about 102; maxmineig2 is fixed in #2523 (open) and would make it
+   about 101. The levers left in §2 are engine projects, not loop items.
 2. **Layout instances (fo7, m7, no7, o7; 11).** SCIP solves them by raw node
    throughput, 6.5k-45k nodes at about 1800 nodes/s. The lazy master runs about
    300 nodes/s. Every search-side lever on this family is already falsified
@@ -1310,7 +1514,9 @@ what changes in the plan. Newest last.
 - The cause of the 20 s exit on `highs-milp` (SP-1) was first a hypothesis
   from the code's budget constants. It is now measured (§6 SP-1): the #844
   reserve, not the cross-solve.
-- Decline reasons for the Python-tree NLPs (SP-7) were obtained for 2 of 14.
+- Decline reasons for the Python-tree NLPs (SP-7) were first obtained for 2 of
+  14; the SP-7 entry experiment (§6, 2026-12-11) obtained them for all 24
+  selected rows.
 - The claim that the native kernel has no MIP separators rests on a grep of
   three files for separator names.
 - Every expected gain is an estimate.
