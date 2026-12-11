@@ -1126,7 +1126,8 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   the #2013 stall guard converts 0 of 7 (§6).
 - **SP-10.** falsified; nothing built; the largest pre-node phase is 4.4% of
   wall on the selected set, all of them together 13% (§6).
-- **SP-11.** open; flag tbd.
+- **SP-11.** entry run; kill criterion not fired on the corrected set; both
+  existing levers give 0 new (node cut rounds 4: 1 lost); build open (§6).
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1507,6 +1508,36 @@ convertible one; ex7_3_6 is reference-infeasible.
     lever for this class is the per-node cost of the OA search, not set-up.
     With the freed time, squfl030-100persp now finds 363.0939 (reference
     363.0938) in both reps at 30 s, where it ended at 1515.0.
+- **2026-12-11, SP-11 entry experiment. "The sssd gap is last-mile."**
+  Not falsified; no lever converts. Main `3988b739d`.
+  - Selection as written (§4 SP-11) on the v0.15 panel: 19 rows; on main at
+    30 s, 3 are open on `lp_nlp_bb` (squfl020-150persp, squfl025-040persp,
+    squfl030-100persp), below `min set` 8. The clause "incumbent within
+    tolerance of the reference" removes the family the item is about: 14 sssd
+    rows were `feasible` on v0.15 at gap 3e-4 to 7e-3, all with an incumbent
+    1e-4 to 6e-3 above the reference. Corrected set: the 13 of them still
+    open on main (sssd15-08persp certifies there).
+  - Kill criterion: 5 of 13 certify within 120 s (sssd15-06, sssd15-06persp,
+    sssd15-08, sssd16-07, sssd16-07persp), so it does not fire. Bound
+    trajectory from the master tree's `after_select` check-ins: a steady tail,
+    not a plateau (sssd16-07, gap of the bound to the reference: 8.5e-4 at 10
+    s, 4.4e-4 at 30 s, 1.4e-4 at 60 s, 2.8e-6 at 90 s). Of the 8 left open,
+    sssd18-08, sssd20-08(persp), sssd25-08(persp) also hold incumbents 1e-4 to
+    7e-4 above the reference: a primal gap too, not only the bound.
+  - Levers, one at a time, 120 s: `DISCOPT_OA_NODE_CUT_ROUNDS=4` certifies 6
+    of 13 against 5; `DISCOPT_OA_NODE_CUT_CAP=2000` 5, slower on 4 of them.
+    These ran two at a time; a solve uses about 3.4 cores, so their walls are
+    inflated about 2x (sssd15-06persp 46.6 s there, 24 s alone).
+  - Interleaved check of the better lever, 30 s, 2 reps, one run at a time,
+    14 rows, every incumbent verified: rounds 4 against the default 2, 0 new
+    and 1 lost (sssd15-08persp certifies at 24 s by default and in neither
+    rep with 4). Neither lever is adopted.
+  - Already certifying on main at 30 s in both reps and not on v0.15:
+    sssd15-06 (17.6 s), sssd15-06persp (24.4 s), sssd16-07persp (24.0 s),
+    sssd15-08persp (24.0 s). Not attributed to one change.
+  - Next, per the item's sketch: reduced-cost fixing on the master with the
+    NLP incumbent, and OA rows at the incumbent for the active nonlinear rows.
+    The primal half of the gap on 5 rows is not addressed by either.
 
 ## 7. Standing gates (every PR from this plan)
 
