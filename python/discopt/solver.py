@@ -17305,8 +17305,12 @@ def _heur_first_schedule(
 #: The LP pump's cap as a share of the whole phase. At the default position (first)
 #: it runs before the shared start, after LP-only undercover, and is also capped at
 #: what undercover left; at a later position it is a share of the phase after the
-#: shared start.
-_HEUR_FIRST_LP_PUMP_SHARE = 0.5
+#: shared start. 0.3 (#2491): on the 33 #2492 instances the pump's points came at
+#: 1.7-2.7 s of a 9 s phase (mpbp_46, waterno2_09, waterno2_12), and where it found
+#: nothing it ran to its 0.5 cap, 4.5 s, ahead of every other heuristic. Phase-alone
+#: on 16 contested instances (one run each), 0.3 kept every point 0.5 found
+#: (waterno2_12 then by ``oa_rounding``) and added heatexch_gen3.
+_HEUR_FIRST_LP_PUMP_SHARE = 0.3
 
 #: Undercover at the linear-rows LP optimum (``DISCOPT_UNDERCOVER_LP_REF``, #2492):
 #: its share of the phase, run first. The whole phase: measured on the 33 #2492

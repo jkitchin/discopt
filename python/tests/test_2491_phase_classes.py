@@ -577,3 +577,29 @@ def test_linear_rows_milp_gets_the_budget_only_when_every_row_is_linear(monkeypa
     )
     assert seen
     assert (seen[0] > 10.0) is linear
+
+
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_nl_dive_reports_a_dive_cut_short_as_a_time_limit(timed_out, monkeypatch):
+    """A dive whose time share ran out before any leaf ended at a time limit, so the
+    phase's second pass can rerun it with a larger cap; a dive that exhausted its
+    search without a leaf found nothing (#2491, primary after the pre-phase)."""
+    import discopt._repr_cache as RC
+
+    real = RC.readonly_model_repr
+
+    class _Repr:
+        def __init__(self, rep):
+            self._rep = rep
+
+        def __getattr__(self, name):
+            return getattr(self._rep, name)
+
+        def nl_dive(self, *a):
+            return [], {"timed_out": timed_out, "nodes": 3}
+
+    monkeypatch.setattr(RC, "readonly_model_repr", lambda m: _Repr(real(m)))
+    m = _mixed_model()
+    r = H.nl_dive(m, time_limit=5.0)
+    assert r.status == ("time_limit" if timed_out else "not_found")
+    assert r.x_flat is None

@@ -529,6 +529,20 @@ def nl_dive(
         found = _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible)
     finally:
         ROLE1_DEADLINE.reset(role1_tok)
+    if found is None and not leaves and bool(dict(dstats).get("timed_out", False)):
+        # The dive's share of the time ran out before it reached a leaf: the
+        # search was cut short, not exhausted, so this is a time limit. The
+        # heuristics-first phase's second pass reruns a heuristic that ended at
+        # its time limit with a larger cap (#2491): on primary, after the
+        # pre-phase, a 0.49 s dive ended with 0 leaves and was reported
+        # ``not_found``, so the 1.1 s dive that finds its point never ran.
+        run.close()
+        return HeuristicResult(
+            "nl_dive",
+            "time_limit",
+            reason="the dive's time share ran out before any leaf",
+            stats={**run.stats, "wall": time.perf_counter() - run.t0},
+        )
     return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
 
 
