@@ -1043,6 +1043,12 @@ thread_local! {
     static FORCE_LAZY_HIGHS_PRIMAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests force `DISCOPT_MILP_LAZY_ROW_AGE` without touching the environment.
+    static FORCE_LAZY_ROW_AGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_MILP_LAZY_HIGHS_PRIMAL` (#2494): a primal phase of the HiGHS-design search
 /// under the lazy separator, run inside the batched lazy search at its root.
 ///
@@ -2039,6 +2045,35 @@ fn cut_lp_lazy_enabled() -> bool {
     parse_cut_lp_lazy(&raw).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// `DISCOPT_MILP_LAZY_ROW_AGE` (#2494), read per solve; garbage is refused. ON manages
+/// the rows the lazy separator returned like the `DISCOPT_MILP_CUT_LP` pool rows: a row
+/// whose slack has been basic for more than `CUT_LP_AGE_LIMIT` node solves, and is
+/// basic in every stored frontier basis, leaves the LP for the lazy reserve, which
+/// moves it back the moment an integral point violates it (before the separator, which
+/// returns each row once, sees that point). Dropping a valid row only relaxes the
+/// master, so every node bound stays valid. Needs the cut-LP fold (`DISCOPT_MILP_CUT_LP`
+/// and `DISCOPT_MILP_CUT_LP_LAZY`). Default OFF until its section-5 panel.
+fn lazy_row_age_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_LAZY_ROW_AGE.with(|f| f.get()) {
+        return v;
+    }
+    let raw = std::env::var("DISCOPT_MILP_LAZY_ROW_AGE").unwrap_or_default();
+    parse_lazy_row_age(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The parse table behind [`lazy_row_age_enabled`]; garbage is refused, not defaulted.
+fn parse_lazy_row_age(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_MILP_LAZY_ROW_AGE={other:?} is not recognized (expected 1/true/yes/on or \
+             0/false/no/off). Refusing rather than silently picking an arm."
+        )),
+    }
+}
+
 /// The parse table behind [`cut_lp_lazy_enabled`]; garbage is refused, not defaulted.
 fn parse_cut_lp_lazy(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2150,6 +2185,11 @@ struct CutLpRow {
     /// nonbasic, so the slack was freed (`(-inf, inf)`, the row no longer binds) and
     /// the row waits for physical deletion.
     relaxed: bool,
+    /// #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): a row the lazy separator returned. It is
+    /// never relaxed (a freed slack would leave it unenforced), only deleted, and a
+    /// deleted one goes to the lazy reserve, not the GMI pool: the separator returns
+    /// each row once, so the reserve's screen is what keeps it enforced.
+    lazy: bool,
 }
 
 /// What [`node_local_gmi_bound`] proved at one node.
@@ -8839,6 +8879,7 @@ fn solve_milp_node_search(
     // (`cut_lp_rows`), never a lazy row.
     let cut_lp_on = node_gmi_on && cut_lp_enabled() && (lazy.is_none() || cut_lp_lazy_enabled());
     let cut_lp_readmit_on = cut_lp_on && cut_lp_readmit_enabled();
+    let lazy_row_age_on = cut_lp_on && lazy.is_some() && lazy_row_age_enabled();
     let mut cut_lp_rows: Vec<CutLpRow> = Vec::new();
     let mut cut_lp_fold: Vec<GomoryCut> = Vec::new();
     let mut cut_lp_best_score: f64 = 0.0;
@@ -12107,6 +12148,23 @@ fn solve_milp_node_search(
                     rr_locks = sub_mip_base.as_ref().map(|b| rounding_locks(b, ns));
                 }
             }
+            crate::profile::incr_by(
+                crate::profile::Ctr::LazyRowsFolded,
+                lazy_pending.len() as u64,
+            );
+            if lazy_row_age_on {
+                let base = pending_cuts.len();
+                for (i, cut) in lazy_pending.iter().enumerate() {
+                    cut_lp_rows.push(CutLpRow {
+                        row: m_w + base + i,
+                        col: n_w + base + i,
+                        age: 0,
+                        cut: cut.clone(),
+                        relaxed: false,
+                        lazy: true,
+                    });
+                }
+            }
             pending_cuts.append(&mut lazy_pending);
         }
         // Fractional-separator rows join the same fold. They are already capped
@@ -12126,6 +12184,7 @@ fn solve_milp_node_search(
                     age: 0,
                     cut: cut.clone(),
                     relaxed: false,
+                    lazy: false,
                 });
             }
             crate::profile::incr_by(crate::profile::Ctr::CutLpFolded, cut_lp_fold.len() as u64);
@@ -12184,6 +12243,10 @@ fn solve_milp_node_search(
                     .all(|b| b.col_status.get(r.col).is_none_or(|&st| st == BASIC));
                 if basic_everywhere {
                     del.push(i);
+                } else if r.lazy {
+                    // Never relaxed: a freed slack would stop enforcing a row the
+                    // separator will not return again.
+                    crate::profile::incr(crate::profile::Ctr::LazyRowDeleteBlocked);
                 } else if !r.relaxed {
                     // Lazy deletion: free the slack so the row stops binding; every
                     // stored basis stays a basis of the LP (a free nonbasic column is
@@ -12255,9 +12318,17 @@ fn solve_milp_node_search(
                 }
                 cut_lp_rows = kept;
                 // Deleted rows return to the pool at age 1 (`HighsCutPool.cpp:150-160`).
+                // #2494: a lazy row goes to the reserve instead, and its signature
+                // leaves `lazy_sigs` so that its activation stages it again.
                 for r in gone {
-                    gmi_pool.push(r.cut);
-                    gmi_pool_age.push(1);
+                    if r.lazy {
+                        crate::profile::incr(crate::profile::Ctr::LazyRowAgedOut);
+                        lazy_sigs.remove(&cut_signature(&r.cut));
+                        lazy_reserve.push(r.cut);
+                    } else {
+                        gmi_pool.push(r.cut);
+                        gmi_pool_age.push(1);
+                    }
                 }
                 gmi_pool_sigs = gmi_pool
                     .iter()
@@ -17932,6 +18003,7 @@ mod tests {
             age: 99,
             cut: k.clone(),
             relaxed: false,
+            lazy: false,
         };
         // Delete cut rows 1 and 2 (slacks 3, 4); keep 3 and 4, both of which use them.
         let mut gone = vec![row(1, &c2), row(0, &c1)];
@@ -26967,6 +27039,73 @@ mod lazy_highs_search_2494 {
             let r = k.solve(Some(&h), None, false);
             check(&r, k.brute(&PAIRS), &PAIRS, &format!("seed {seed}"));
             assert_eq!(runs(), r0, "seed {seed}: a disallowed phase ran");
+        }
+    }
+
+    /// #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): lazy rows aged out of the LP stay
+    /// enforced through the reserve. The separator returns each pair row once, so a
+    /// row that left the LP is enforced only by the reserve's screen: every certified
+    /// optimum must equal the brute-force optimum under the pairs, on and off. The
+    /// ageing must actually have moved rows (CLAUDE.md section 6).
+    #[test]
+    fn aged_lazy_rows_stay_enforced() {
+        struct Age(Option<bool>);
+        impl Age {
+            fn pin(on: bool) -> Age {
+                Age(FORCE_LAZY_ROW_AGE.with(|f| f.replace(Some(on))))
+            }
+        }
+        impl Drop for Age {
+            fn drop(&mut self) {
+                FORCE_LAZY_ROW_AGE.with(|f| f.set(self.0));
+            }
+        }
+        let _g = crate::profile::test_guard();
+        let _r = Route::pin(false);
+        let n = 16;
+        let pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
+            .filter(|&(i, k)| (i * 7 + k * 3) % 5 == 0)
+            .collect();
+        let (mut aged, mut binding) = (0u64, 0usize);
+        for seed in 0..10u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&pairs);
+            if (want - k.brute(&[])).abs() > 1e-9 {
+                binding += 1;
+            }
+            for on in [false, true] {
+                let _a = Age::pin(on);
+                let h = Pairs::new(n, pairs.clone(), true);
+                crate::profile::set_enabled(true);
+                crate::profile::reset_totals();
+                let r = k.solve(Some(&h), None, true);
+                let a = crate::profile::counter(crate::profile::Ctr::LazyRowAgedOut);
+                crate::profile::set_enabled(false);
+                if !on {
+                    assert_eq!(a, 0, "seed {seed}: rows aged out with the flag off");
+                }
+                aged += a;
+                check(&r, want, &pairs, &format!("seed {seed} age={on}"));
+            }
+        }
+        assert!(binding > 0, "the pairs never bind: the test proves nothing");
+        assert!(
+            aged > 0,
+            "no lazy row ever aged out: the test proves nothing"
+        );
+    }
+
+    #[test]
+    fn lazy_row_age_parse_table() {
+        for off in ["", "0", "false", "no", "off", " OFF "] {
+            assert!(!parse_lazy_row_age(off).unwrap(), "{off:?}");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            assert!(parse_lazy_row_age(on).unwrap(), "{on:?}");
+        }
+        for bad in ["2", "maybe"] {
+            assert!(parse_lazy_row_age(bad).is_err(), "{bad:?}");
         }
     }
 

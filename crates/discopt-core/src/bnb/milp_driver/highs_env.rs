@@ -2143,6 +2143,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 age: 0,
                 cut,
                 relaxed: false,
+                lazy: false,
             });
         }
         lp.rebuild(base.ns);
@@ -5260,6 +5261,7 @@ mod ageing_tests {
                 rhs: 0.0,
             },
             relaxed: false,
+            lazy: false,
         }
     }
 

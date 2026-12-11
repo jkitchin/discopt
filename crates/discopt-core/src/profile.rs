@@ -506,6 +506,12 @@ counters!(
     LazyHighsPrimalHits,
     // #2494: reserve rows moved into the LP by a violating integral point.
     LazyReserveActivated,
+    // #2494 (`DISCOPT_MILP_LAZY_ROW_AGE`): lazy rows aged out of the LP into the
+    // reserve, and lazy rows kept because a stored basis still has the slack nonbasic.
+    LazyRowAgedOut,
+    // Lazy rows folded into the tree's LP (with or without the ageing).
+    LazyRowsFolded,
+    LazyRowDeleteBlocked,
     // Primal incremental pricing: exact re-price before an optimality claim.
     PrimalIncrExactRecheck,
     PrimalIncrDriftReprice,
