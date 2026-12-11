@@ -8660,6 +8660,9 @@ fn solve_milp_node_search(
         let deadline = opts
             .time_limit_s
             .map(|tl| std::time::Instant::now() + std::time::Duration::from_secs_f64(tl));
+        if past(deadline) {
+            return None;
+        }
         pre_root_heuristic_seed(
             &csc_w,
             m_w,
@@ -10086,6 +10089,7 @@ fn solve_milp_node_search(
     if feasibility_pump_enabled()
         && milp_depth == 0
         && opts.heuristics
+        && !past(deadline)
         && tm
             .incumbent()
             .is_none_or(|(_, v)| v >= INFEAS_SENTINEL - 1.0)
@@ -18029,6 +18033,48 @@ mod tests {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
+    }
+
+    /// A solve whose budget is already spent when the search starts skips the pre-root
+    /// heuristics and the feasibility pump (`past`): measured on a VRPDDP MILP whose
+    /// presolve used the whole budget, the two still ran (1.0 s each) and the solve
+    /// returned 3.4 s late. On a knapsack where `x = 0` is feasible, the same solve with
+    /// time left finds an incumbent; with none left it stops on the clock without one.
+    #[test]
+    fn spent_budget_skips_the_point_searches() {
+        let w = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let (ns, m) = (w.len(), 1usize);
+        let n = ns + m;
+        let mut a = w.to_vec();
+        a.push(1.0);
+        let mut c: Vec<f64> = w.iter().map(|v| -(v + 0.5)).collect();
+        c.push(0.0);
+        let l = vec![0.0; n];
+        let mut u = vec![1.0; ns];
+        u.push(INF);
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let b = [20.0];
+        let mut o = opts(ns, (0..ns).collect());
+        o.time_limit_s = Some(60.0);
+        let r = solve_milp(&lp, &b, 0.0, &o);
+        assert_eq!(r.status, MilpStatus::Optimal);
+        assert!(r.obj.is_finite(), "control: an incumbent with time left");
+        o.time_limit_s = Some(0.0);
+        let r = solve_milp(&lp, &b, 0.0, &o);
+        assert_eq!(r.stop, MilpStop::Time);
+        // No incumbent: `obj` stays infinite (`x` is then a placeholder).
+        assert!(
+            !r.obj.is_finite(),
+            "a point search ran past the deadline: {}",
+            r.obj
+        );
     }
 
     /// #2235: `MilpOptions::batched_search` keeps a solve the HiGHS-design search would
@@ -26830,4 +26876,13 @@ mod lazy_folded_rows_2494 {
             "no Accept was overruled by a folded row: the test proves nothing"
         );
     }
+}
+
+/// Whether `deadline` has passed. A heuristic or set-up step that starts with its
+/// deadline already gone does its first round of work before its own (coarse) stop
+/// test fires: measured on a 30 s VRPDDP solve whose presolve used the whole budget,
+/// the pre-root heuristics (1.0 s) and the feasibility pump (1.0 s) still ran, and
+/// the solve returned 3.4 s late. Steps that only search for a point are skipped.
+fn past(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|d| std::time::Instant::now() >= d)
 }
