@@ -705,7 +705,7 @@ min set: 30.
 
 ### SP-5. Native spatial kernel: MIP cut separation on linear integer rows
 
-Status: open. Prerequisite: SP-4 entry experiment done (it ranks the families
+Status: falsified 2026-12-10 by its kill criterion (§6 SP-5); nothing built.
 and its harness is reused).
 
 Hypothesis: mixed-integer nonconvex models on the native kernel lose because
@@ -769,7 +769,7 @@ min set: 15.
 
 ### SP-6. Primal completion in the tree when the bound is already at the optimum
 
-Status: open. Prerequisite: SP-0. Independent of SP-4/SP-5.
+Status: falsified 2026-12-11 by its step-1 kill criterion (§6 SP-6); nothing built.
 
 Hypothesis: a set of instances have a bound at or near the optimum and fail
 only because the incumbent is not optimal. A local NLP solve started from node
@@ -1086,8 +1086,10 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-4.** done (graduated); `DISCOPT_OA_NODE_CUT_CAP_SCALE`; +2 new
   (squfl020-040, squfl025-025), 0 lost; separator families not built. SP-0
   not yet run.
-- **SP-5.** open; `DISCOPT_KERNEL_MIP_CUTS`.
-- **SP-6.** open; `DISCOPT_KERNEL_BESTBOUND_NLP`.
+- **SP-5.** falsified; `DISCOPT_KERNEL_MIP_CUTS` not built; root MIP cuts close a
+  median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
+- **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
+  optimum converts 3 of 11 that do not already solve (§6).
 - **SP-7.** open; `DISCOPT_KERNEL_ADMIT_*`.
 - **SP-8.** open; flag tbd.
 - **SP-9.** open; flag tbd.
@@ -1170,6 +1172,12 @@ what changes in the plan. Newest last.
   wrong, now measured at about 0. The cut-closure buckets behind SP-4 and SP-5
   are not contradicted by this.
 
+- **2026-12-10, escalation after SP-3.** SP-1 and SP-3 were two falsified items in
+  a row, a §0 escalation; the loop stopped and reported. The owner then restarted
+  it at SP-4 ("restart the loop at SP-4"), with the falsified-in-a-row counter
+  starting fresh there. The SP-4 build that followed was that deliberate restart,
+  not a skipped escalation.
+
 - **2026-12-10, SP-4. "The master's cut loop closes less root gap than SCIP's."**
   Confirmed, and one cause converts instances. Root gap closed on 19 pairs:
   median 0.513 (discopt) vs 0.648 (SCIP default); kill criterion not met. The
@@ -1185,6 +1193,56 @@ what changes in the plan. Newest last.
   lost. Graduated default ON. Measurement in `performance-plan.md` §143. The
   remaining SP-4 bucket (rsyn*m, clay, no7, sssd, the layout instances) is not
   moved by this; the separator-family part stays open in SP-4. Next: SP-5.
+
+- **2026-12-10, SP-5. "The kernel loses mixed-integer nonconvex models for lack
+  of MIP cuts."** Falsified by its kill criterion; nothing built. Premise checked:
+  `spatial_kernel.rs` and `spatial_tree.rs` call no MIP separator. Selection
+  (SCIP-only, `native-spatial`, integer columns, linear rows): 33 rows. Offline
+  proxy, per instance: the uniform McCormick relaxation on the Rust FBBT root box
+  (`build_milp_relaxation` with `bound_override` from `tightening.fbbt_box`),
+  its LP bound, then the in-house MILP driver at `max_nodes=1` with the strong
+  root budget (500 cuts, 50 rounds, selection, c-MIR; Gomory, knapsack cover and
+  c-MIR families). 27 rows measurable (6 had no finite LP bound or a zero gap),
+  27 checks that the cut bound stays at or below the reference optimum, 0
+  violations. Root gap closed: median **0.04**; above 0.25 on 8 (eniplac 0.96,
+  unitcommit2 0.89, chp_shorttermplan1a 0.64, blend531 0.59, ghg_1veh 0.59,
+  ex1233 0.58, blend721 0.34, edgecross14-039 0.25); 0 on the crudeoil_lee*,
+  sfacloc2_* and watertreatnd rows. The median clause fires.
+  The plan's fallback, SCIP's `norltminor` arm (rlt, minor, interminor, intobj,
+  closecuts, eccuts off) on the same 33 at 30 s, one thread: default solves 33
+  (`optimal` or `gaplimit` at 1e-4), `norltminor` solves 29, losing
+  crudeoil_pooling_ct2, crudeoil_pooling_ct4, ex1233 and forest; carton7 and
+  watertreatnd_conc take about 4x the nodes; on 18 the node count is identical,
+  so the family never fired there. RLT strength explains at most about 6 of 33.
+  Instrument note: `scip_abl2.py` prints no objective, so the generic classifier
+  scored every ablation row "other"; re-scored from SCIP's status. Neither
+  reading is this bucket's lever; the plan's counter-evidence (tree size and
+  node throughput, performance-plan §126-132.3) stands. The 8 instances with high
+  proxy closure are a candidate set for a later, narrower item. Falsified count:
+  1 (SP-4 shipped). Next: SP-6.
+
+- **2026-12-11, SP-6. "Start points at best-bound nodes find the optimum where
+  the bound is already there."** Falsified at step 1; nothing built. Selection
+  (SCIP-only, bound within rel 1e-3 of the reference, incumbent not within
+  tolerance): 11 rows. Oracle probe (`plan/oracle_one.py`, SCIP's solution as the
+  #2471 early seed, 2 reps at 30 s, tree at `1d7bbbb6c`; the 4 missing SCIP
+  solutions generated with `scip_sol.py`, 120 s): the seed verifies on 10 of 11
+  (maxcsp's is rejected), and 6 certify in both reps: kan_peaks_h1_n2_g3, maxcsp,
+  pooling_foulds3stp, pooling_foulds4stp, pooling_foulds5stp and sssd15-06.
+  Unseeded control on the same tree, 2 reps: maxcsp and sssd15-06 certify in
+  both, kan_peaks_h1_n2_g3 in 1 of 2. So the seed converts 3 instances cleanly
+  (the pooling_foulds*stp family) and 1 partly, below the criterion's 5. This
+  reads "certifies" as "certifies because of the seed"; counting the 2 that
+  certify without it would give 6 and pass, which measures nothing about the item.
+  Finding on the way, not shipped (it converts nothing): on kan_peaks_h1_n2_g24
+  a verified seed (-5.1022) is declined by the kernel (its model's row 169
+  allows 1.1e-6 and the point is off by 2.0e-6, while the declared model accepts
+  it), and `Model.solve` adopts the early seed only when the route returned no
+  incumbent (`modeling/core.py`, #2471 block). The route returned 2.2991, so the
+  better verified point was dropped and the worse one published. The block's
+  premise "when the route has one, it already saw the seed or found better" is
+  false whenever the kernel declines a seed. Falsified count: 2 in a row (SP-5,
+  SP-6), a §0 escalation: the loop stops and reports.
 
 ## 7. Standing gates (every PR from this plan)
 
