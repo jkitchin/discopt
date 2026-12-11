@@ -145,13 +145,19 @@ the run-to-run edge; treat the 170 as current.
 
 ### 1.2 The 170 by failure mode
 
-| bucket | count | detail |
-|---|---|---|
-| A. no feasible point | 26 | 20 have a bound (17 gastrans582 variants, carton9, crudeoil_lee4_05, wager); 4 have neither (arki0003 error, ibs2, watercontamination0202, watercontamination0303); 2 are reference-infeasible and not proven (ex7_3_6, gastrans582_freezing27) |
-| B. incumbent optimal, bound open | 49 | 46 with a finite bound short of the optimum, 3 with no bound |
-| C. incumbent suboptimal, bound open | 86 | 80 with a finite bound, 6 with none |
-| D. incumbent suboptimal, bound already at the optimum | 9 | crudeoil_lee1_06, kan_peaks_h1_n2_g24, kan_peaks_h1_n2_g3, maxcsp-geo50-20-d4-75-36, maxmineig2, pooling_foulds3stp, pooling_foulds4stp, pooling_foulds5stp, sssd15-06 |
-| E. killed or crashed | 1 | arki0003 (counted in A) |
+- **A. No feasible point (26).**
+  - 20 have a bound: 17 gastrans582 variants, carton9, crudeoil_lee4_05, wager.
+  - 4 have neither: arki0003 (error), ibs2, watercontamination0202,
+    watercontamination0303.
+  - 2 are reference-infeasible and not proven: ex7_3_6, gastrans582_freezing27.
+- **B. Incumbent optimal, bound open (49).** 46 with a finite bound short of the
+  optimum, 3 with no bound.
+- **C. Incumbent suboptimal, bound open (86).** 80 with a finite bound, 6 with
+  none.
+- **D. Incumbent suboptimal, bound already at the optimum (9).** crudeoil_lee1_06,
+  kan_peaks_h1_n2_g24, kan_peaks_h1_n2_g3, maxcsp-geo50-20-d4-75-36, maxmineig2,
+  pooling_foulds3stp, pooling_foulds4stp, pooling_foulds5stp, sssd15-06.
+- **E. Killed or crashed (1).** arki0003, counted in A.
 
 Problem type: MBNLP 49, MBQCP 35, MINLP 31, NLP 17, MBQP 13, QCP 11, BQP 6.
 Convex 65, nonconvex 105.
@@ -169,16 +175,22 @@ the 170: median 10.9 s, 14 within 1 s, 39 within 5 s, 115 within 15 s. On the
 
 ### 1.3 The 170 by route on HEAD (route x integrality x bucket)
 
-| route | count | integer vars | what the run shows |
-|---|---|---|---|
-| `mip-nlp/lp_nlp_bb` (convex route, in-house lazy master) | 64 | 64 | 15 in B, 49 in C. 10+ "did not certify, fell back to the default path" |
-| `native-spatial` (Rust kernel) | 49 | 34 int, 15 cont | 2 solve; 1 no point; 19 in B; 29 in C or D |
-| `spatial-bb` (Python tree) | 41 | 27 int, 14 cont | 21 with no point (18 gastrans: root takes 18-20 s, then 3 nodes); 31 of 41 finish with <= 20 nodes |
-| `highs-milp` | 7 | 7 | all return at about 20 s with "HiGHS kTimeLimit", 10 s unused |
-| `native-milp` | 3 | 3 | edgecross20-040, lop97icx, tln6 |
-| no route recorded | 4 | 4 | ibs2, johnall, watercontamination0202/0303; walls 36-41 s |
-| `local-nlp` | 1 | 0 | arki0003 |
-| `convex-nlp` | 1 | 0 | emfl050_3_3, iteration limit at 29 s |
+- **`mip-nlp/lp_nlp_bb`** (convex route, in-house lazy master): 64, all with
+  integer variables. 15 in B, 49 in C. 10+ "did not certify, fell back to the
+  default path".
+- **`native-spatial`** (Rust kernel): 49, 34 integer and 15 continuous. 2 solve,
+  1 has no point, 19 are in B, 29 in C or D. (These sum to 51, not 49; one of
+  the counts is off and was not re-measured.)
+- **`spatial-bb`** (Python tree): 41, 27 integer and 14 continuous. 21 with no
+  point (18 gastrans: root takes 18-20 s, then 3 nodes); 31 of 41 finish with
+  <= 20 nodes.
+- **`highs-milp`**: 7, all integer. All return at about 20 s with "HiGHS
+  kTimeLimit", 10 s unused (cause measured in §6 SP-1: the #844 reserve).
+- **`native-milp`**: 3, all integer. edgecross20-040, lop97icx, tln6.
+- **No route recorded**: 4, all integer. ibs2, johnall, watercontamination0202
+  and 0303; walls 36-41 s.
+- **`local-nlp`**: 1, continuous. arki0003.
+- **`convex-nlp`**: 1, continuous. emfl050_3_3, iteration limit at 29 s.
 
 Other measured facts used below:
 
@@ -201,27 +213,28 @@ Other measured facts used below:
 26 of the 170, chosen by rule (SCIP wall <= 20 s, discopt had a point, every 4th
 convex and every 5th nonconvex by name), 30 s, one SCIP component family off:
 
-| SCIP arm | solved of 26 |
-|---|---|
-| default | 26 |
-| all separators off (`setSeparating(OFF)`) | 10 (convex 4 of 12, nonconvex 6 of 14) |
-| all heuristics off | 20 |
-| OBBT off | 25 |
-| symmetry off | 26 (2 instances 2-4x slower) |
-| conflict analysis and restarts off | 25 |
+- Default: 26 of 26.
+- All separators off (`setSeparating(OFF)`): 10 (convex 4 of 12, nonconvex 6
+  of 14).
+- All heuristics off: 20.
+- OBBT off: 25.
+- Symmetry off: 26 (2 instances 2-4x slower).
+- Conflict analysis and restarts off: 25.
 
 Without separators SCIP's node counts grow 10-100x (rsyn0805m04m 601 to more
 than 28956, stockcycle 90 to more than 36979, tln6 10 to more than 148402).
 
 Then on the 16 cut-dependent ones, one separator family off at a time:
 
-| family off | solved of 16 | lost or badly slowed |
-|---|---|---|
-| aggregation, c-MIR, flow cover, knapsack cover | 14 | chp_shorttermplan1a, rsyn0830m02m lost; squfl020-050 5 s to 29 s; blend721 11 s to 23 s |
-| Gomory, GMI, strong-CG | 16 | slay08h 11 s to 21 s |
-| implied bounds, clique, zero-half, MCF | 16 | none |
-| RLT, minor, intobj, closecuts, eccuts | 13 | crudeoil_pooling_ct4, powerflow0009r, tln6 lost |
-| constraint-handler separation (linear, knapsack, setppc, varbound, ...) | 16 | none |
+- **Aggregation, c-MIR, flow cover, knapsack cover off: 14 of 16.**
+  chp_shorttermplan1a and rsyn0830m02m lost; squfl020-050 5 s to 29 s;
+  blend721 11 s to 23 s.
+- **Gomory, GMI, strong-CG off: 16.** slay08h 11 s to 21 s.
+- **Implied bounds, clique, zero-half, MCF off: 16.** None lost or slowed.
+- **RLT, minor, intobj, closecuts, eccuts off: 13.** crudeoil_pooling_ct4,
+  powerflow0009r and tln6 lost.
+- **Constraint-handler separation off** (linear, knapsack, setppc, varbound,
+  ...): **16.** None lost or slowed.
 
 Reading: cuts as a whole are the largest SCIP component here (16 of 26 depend on
 them), but no single family carries it. The families are redundant with each
@@ -284,19 +297,28 @@ the goal is a count.
 Expected gains are estimates, not measurements. Each is a range with the
 reasoning stated; the entry experiment is what turns it into a number.
 
-| rank | lever | bucket it draws from | expected gain | cost |
-|---|---|---|---|---|
-| 1 | Budget and exit defects (SP-1, SP-2, SP-3) | 7 on `highs-milp`, 3 early exits, 6 with no search | 5-10 | low, days |
-| 2 | Convex-route master bound: cut loop strength (SP-4) | 64 on `lp_nlp_bb` | 10-20 | medium |
-| 3 | MIP cut separation in the native spatial kernel (SP-5) | 34 mixed-integer on `native-spatial`, plus those SP-7 moves there | 8-15 | high |
-| 4 | Python-tree instances: kernel admission and root cost (SP-7, SP-8) | 41 on `spatial-bb` | 5-12 (0-17 more if gastrans yields) | medium to high |
-| 5 | p_ball family bound (SP-9) | 8 | 4-8 | unknown until diagnosed |
-| 6 | Time to first node and constant factors (SP-10) | 23 that convert at 45 s; overlaps the others | 6-12 | medium |
-| 7 | sssd last-mile gap, beyond SCIP (SP-11) | 2 SCIP-only + 13 neither | 5-10 | medium |
-| 8 | Primal completion where the bound is already there (SP-6) | 9 in bucket D; oracle ceiling 5 of 41 | 3-6 | medium |
+Each entry gives the bucket it draws from, the expected gain and the cost.
+
+1. **Budget and exit defects (SP-1, SP-2, SP-3).** 7 on `highs-milp`, 3 early
+   exits, 6 with no search. Estimated 5-10, low cost (days). **Measured at
+   about 0** (§6: SP-1 and SP-3 falsified, SP-2 stale).
+2. **Convex-route master bound: cut loop strength (SP-4).** 64 on
+   `lp_nlp_bb`. 10-20, medium.
+3. **MIP cut separation in the native spatial kernel (SP-5).** 34
+   mixed-integer on `native-spatial`, plus those SP-7 moves there. 8-15, high.
+4. **Python-tree instances: kernel admission and root cost (SP-7, SP-8).** 41
+   on `spatial-bb`. 5-12 (0-17 more if gastrans yields), medium to high.
+5. **p_ball family bound (SP-9).** 8. 4-8, cost unknown until diagnosed.
+6. **Time to first node and constant factors (SP-10).** 23 that convert at
+   45 s; overlaps the others. 6-12, medium.
+7. **sssd last-mile gap, beyond SCIP (SP-11).** 2 SCIP-only + 13 neither.
+   5-10, medium.
+8. **Primal completion where the bound is already there (SP-6).** 9 in bucket
+   D; oracle ceiling 5 of 41. 3-6, medium.
 
 Sum of midpoints, after discounting overlap between rank 6 and the rest: about
-55-80. The deficit is 108. This plan as measured does not reach parity unless
+55-80 as first estimated, about 50-70 with rank 1 at its measured 0. The
+deficit is 108. This plan as measured does not reach parity unless
 most levers land in the upper half of their range. §8 says where the rest would
 have to come from.
 
@@ -307,7 +329,9 @@ SCIP: one time budget, one search, stops at the limit.
 discopt: the pure-MILP route runs a HiGHS primary and a presolve-free
 cross-solve (`solvers/lp_milp_highs.py`, `PRESOLVE_CROSS_BUDGET_FACTOR`,
 `PRESOLVE_CROSS_MIN_BUDGET`, `_cross_check_presolve`, #1634/#1655/#1920); all 7
-SCIP-only instances on that route return at about 20 s of 30. The certificate
+SCIP-only instances on that route return at about 20 s of 30. That 20 s exit is
+not the cross-solve: `Model.solve` withholds the 35% #844 `lp_spatial` fallback
+reserve, and HiGHS has no #917 reclaim point (measured, §6 SP-1). The certificate
 guard (`solver.py`, `_recertify_gap_closed`, #1383) and the exit gate
 (`_passes_exit_gate`, #1659) withdraw a result and return with time left. Both
 guards are correct and stay; what is missing is using the remaining time.
@@ -321,7 +345,8 @@ branching `Achterberg2005`; described in `Bestuzheva2023`, `Vigerske2018`.
 LP/NLP-BB itself is `Quesada1992`; OA is `Duran1986`.
 discopt: `solve_lp_nlp_bb` on the in-house lazy master
 (`solvers/milp_simplex.py`), root cuts from `_lazy_root_cut_kwargs`
-(`DISCOPT_MILP_LAZY_ROOT_CUTS`: 500 cuts, 50 rounds, c-MIR), with
+(`DISCOPT_MILP_LAZY_ROOT_CUTS`: 500 cuts, 50 rounds; Gomory, knapsack cover and
+c-MIR, per §6 SP-4), with
 `DISCOPT_MILP_CUT_LP_LAZY`, `DISCOPT_MILP_LAZY_HEUR`,
 `DISCOPT_LP_NLP_BB_MASTER_PRIMAL`, `DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`. The Rust
 side has `lp/cmir.rs`, `lp/cover.rs`, `lp/gomory.rs`, `lp/mir.rs`,
@@ -625,9 +650,10 @@ Evidence: 64 of the 170 are on this route. rsyn*m: discopt ends at dual gap
 separators off solves 4 of 12 convex instances in the ablation and its node
 counts grow 10-100x. Removing SCIP's aggregation/MIR/flow-cover/knapsack family
 alone loses rsyn0830m02m and slows squfl020-050 from 5 s to 29 s. The master's
-root loop uses c-MIR only (`_lazy_root_cut_kwargs`).
+root loop runs Gomory, knapsack cover and c-MIR (`_lazy_root_cut_kwargs`;
+the first draft said c-MIR only, corrected in §6 SP-4).
 Counter-evidence to respect: HiGHS as OA master failed bar 2 on syn/rsyn
-(#2237), and the protect list holds 12 syn/rsyn "hfsg" instances and 5 sssd
+(#2237), and the protect list holds 11 syn/rsyn "hfsg" instances and 5 sssd
 "persp" instances solved on this route today.
 
 Selection rule: `SCIP_ONLY` rows with route containing `lp_nlp_bb`. For the
@@ -662,7 +688,7 @@ convex constraints); a cut derived with an OA row is valid because the OA row
 is.
 
 Flag: `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` (a selector listing families),
-default the current c-MIR-only set.
+default the current set (Gomory, knapsack cover, c-MIR).
 Verification regime: bound-changing. Differential bound test at the root on the
 selected set (new root bound >= old, <= optimum). Feasible-point test: the
 reference optimum from SCIP's solution must satisfy every added cut (assert
@@ -1030,41 +1056,43 @@ min set: 8.
 
 ## 5. Scoreboard
 
-The loop appends a row after every SP-0 run. Counts are instances.
+The loop appends an entry after every SP-0 run. Counts are instances.
 
-| date | commit | discopt solved | SCIP solved | both | SCIP only | discopt only | neither | discopt wrong | note |
-|---|---|---|---|---|---|---|---|---|---|
-| 2026-12 | v0.15.0 | 682 | 790 | 620 | 170 | 62 | 757 | 0 | baseline |
-| 2026-12 | main (v0.15.0 + 5) | 679 | 790 | 618 | 172 | 61 | 758 | 0 | run-to-run edge about 5 |
+Solved counts (four-way split is both / SCIP only / discopt only / neither):
 
-SCIP-only by bucket (update with each row):
+- **2026-12, v0.15.0 (baseline).** discopt 682, SCIP 790; split 620 / 170 /
+  62 / 757; discopt wrong 0.
+- **2026-12, main (v0.15.0 + 5).** discopt 679, SCIP 790; split 618 / 172 /
+  61 / 758; discopt wrong 0. Run-to-run edge about 5.
 
-| date | commit | A no point | B opt incumbent, bound open | C subopt, bound open | D subopt, bound at optimum |
-|---|---|---|---|---|---|
-| 2026-12 | v0.15.0 | 26 | 49 | 86 | 9 |
+SCIP-only by bucket (A no point / B optimal incumbent, bound open / C
+suboptimal, bound open / D suboptimal, bound at optimum):
 
-SCIP-only by route (update with each row):
+- **2026-12, v0.15.0.** 26 / 49 / 86 / 9.
 
-| date | commit | lp_nlp_bb | native-spatial | spatial-bb | highs-milp | native-milp | none | other |
-|---|---|---|---|---|---|---|---|---|
-| 2026-12 | d899cbc76 | 64 | 49 | 41 | 7 | 3 | 4 | 2 |
+SCIP-only by route (lp_nlp_bb / native-spatial / spatial-bb / highs-milp /
+native-milp / none / other):
 
-Item status board:
+- **2026-12, d899cbc76.** 64 / 49 / 41 / 7 / 3 / 4 / 2.
 
-| item | status | flag | outcome | solved delta (SP-0) |
-|---|---|---|---|---|
-| SP-0 | open | - | | |
-| SP-1 | open | DISCOPT_MILP_PRIMARY_FULL_BUDGET | | |
-| SP-2 | open | DISCOPT_EXIT_RESUME | | |
-| SP-3 | open | - | | |
-| SP-4 | done (graduated) | DISCOPT_OA_NODE_CUT_CAP_SCALE | +2 new (squfl020-040, squfl025-025), 0 lost; separator families not built | not yet run |
-| SP-5 | open | DISCOPT_KERNEL_MIP_CUTS | | |
-| SP-6 | open | DISCOPT_KERNEL_BESTBOUND_NLP | | |
-| SP-7 | open | DISCOPT_KERNEL_ADMIT_* | | |
-| SP-8 | open | tbd | | |
-| SP-9 | open | tbd | | |
-| SP-10 | open | - | | |
-| SP-11 | open | tbd | | |
+Item status board (status; flag; outcome; solved delta from SP-0):
+
+- **SP-0.** open.
+- **SP-1.** falsified; `DISCOPT_MILP_PRIMARY_FULL_BUDGET` not built; 0 of 6
+  certify with the full budget (§6).
+- **SP-2.** stale; `DISCOPT_EXIT_RESUME` not built; 2 rows selected, below
+  `min set` 3 (§6).
+- **SP-3.** falsified; nothing built; 0 of 8 convert (§6).
+- **SP-4.** done (graduated); `DISCOPT_OA_NODE_CUT_CAP_SCALE`; +2 new
+  (squfl020-040, squfl025-025), 0 lost; separator families not built. SP-0
+  not yet run.
+- **SP-5.** open; `DISCOPT_KERNEL_MIP_CUTS`.
+- **SP-6.** open; `DISCOPT_KERNEL_BESTBOUND_NLP`.
+- **SP-7.** open; `DISCOPT_KERNEL_ADMIT_*`.
+- **SP-8.** open; flag tbd.
+- **SP-9.** open; flag tbd.
+- **SP-10.** open; no flag.
+- **SP-11.** open; flag tbd.
 
 ## 6. Falsification log and measurement record
 
@@ -1173,9 +1201,10 @@ what changes in the plan. Newest last.
 ## 8. Risks: where matching SCIP at 30 s on one thread may not be feasible
 
 1. **The arithmetic.** The deficit is 108. The items' midpoints sum to about
-   60-85 after overlap. Parity needs most items at the top of their range, or
-   SP-5 and SP-8 to pay off at their high ends (gastrans alone is 17). An honest
-   forecast after the cheap items (SP-1 to SP-3) is a deficit near 100; after
+   55-80 after overlap as first estimated, about 50-70 with rank 1 at its
+   measured 0 (§2). Parity needs most items at the top of their range, or
+   SP-5 and SP-8 to pay off at their high ends (gastrans alone is 17). The cheap
+   items (SP-1 to SP-3) converted nothing (§6), so the deficit is still 108; after
    SP-4 and SP-5, 65-85. Whether the rest closes depends on two unknowns this
    plan could not resolve without building: how much of the kernel bucket is
    cuts, and whether gastrans has one cause.
@@ -1190,7 +1219,7 @@ what changes in the plan. Newest last.
    `DISCOPT_LP_DUAL_SPARSE_SOLVES`). SP-4 and SP-5 may need two or three
    families before the panel moves; the "neutral graduates if it is a faithful
    reference component or a prerequisite" clause applies and should be used.
-4. **The protect list shares routes with the gains.** 17 of the 62 discopt-only
+4. **The protect list shares routes with the gains.** 16 of the 62 discopt-only
    instances are syn/rsyn "hfsg" and sssd "persp" on the convex route, and 14
    are within 10 s of the limit. Root work added by SP-4 or SP-11 can cost as
    many as it gains. HiGHS as master already failed there (#2237).
@@ -1199,8 +1228,8 @@ what changes in the plan. Newest last.
 6. **Certificate cost.** discopt verifies certificates SCIP does not (the
    presolve-free cross-solve, the exit gate, the withdrawal guard). SCIP has 7
    wrong answers on this corpus; discopt has 0. Some of the 2.45x wall ratio is
-   that verification, and it is not negotiable. SP-1 and SP-2 recover only the
-   part that is idle time.
+   that verification, and it is not negotiable. SP-1 and SP-2 targeted only the
+   part that is idle time, and converted nothing (§6).
 7. **Single thread.** The benchmark pins `RAYON_NUM_THREADS=1`. The batched
    search uses about 3.4 of 4 cores by default, so the product's default
    behaviour is better than this comparison shows; the comparison stays
@@ -1220,8 +1249,9 @@ what changes in the plan. Newest last.
 - Statements about what SCIP does internally beyond the two ablations rest on
   `Bestuzheva2023` and `Vigerske2018` and general knowledge, not on reading SCIP
   logs per instance.
-- The cause of the 20 s exit on `highs-milp` (SP-1) is a hypothesis from the
-  code's budget constants; the split was not logged.
+- The cause of the 20 s exit on `highs-milp` (SP-1) was first a hypothesis
+  from the code's budget constants. It is now measured (§6 SP-1): the #844
+  reserve, not the cross-solve.
 - Decline reasons for the Python-tree NLPs (SP-7) were obtained for 2 of 14.
 - The claim that the native kernel has no MIP separators rests on a grep of
   three files for separator names.
