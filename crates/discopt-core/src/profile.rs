@@ -497,6 +497,8 @@ counters!(
     // #2481: points not handed to the lazy separator because they violate a row it
     // already returned that waits for the next fold.
     LazyStagedRowScreened,
+    // #2494: a candidate rejected because it violates a lazy row already in the LP.
+    LazyFoldedRowScreened,
     // #2481: improving heuristic points a lazy driver could not separate because
     // they were not structural-length (dropped; expected 0).
     LazyHeurWrongLength,

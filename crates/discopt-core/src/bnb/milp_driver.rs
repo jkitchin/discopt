@@ -8466,6 +8466,13 @@ fn solve_milp_node_search(
     // lower bound plateau (`fo8` 16.1 against 16.8, the same incumbent; 16.84 with
     // the rows held out).
     let mut lazy_reserve: Vec<GomoryCut> = lazy.map(|h| h.reserve_rows()).unwrap_or_default();
+    // #2494: every lazy row folded into the working LP and still there. A point the
+    // tree's own LP produced satisfies them, but a heuristic's point need not (its
+    // base can lack rows folded before it was built): measured, a sub-MIP point that
+    // violated three folded pair rows reached the separator, which returns each row
+    // once, was accepted, and the tree certified -412 against a true optimum of -380.
+    // `separate_screened!` therefore screens against these too.
+    let mut lazy_folded: Vec<GomoryCut> = Vec::new();
     // Per-node lazy re-solve counts, against `LAZY_REQUEUE_CAP`.
     let mut lazy_requeues: HashMap<NodeId, u32> = HashMap::new();
     // Set when the separator itself failed; the search stops uncertified.
@@ -8525,6 +8532,9 @@ fn solve_milp_node_search(
             let sx: &[f64] = $x;
             if violates_staged_rows(sx, &lazy_pending) {
                 crate::profile::incr(crate::profile::Ctr::LazyStagedRowScreened);
+                MilpLazyVerdict::Reject(Vec::new())
+            } else if violates_staged_rows(sx, &lazy_folded) {
+                crate::profile::incr(crate::profile::Ctr::LazyFoldedRowScreened);
                 MilpLazyVerdict::Reject(Vec::new())
             } else {
                 // #2494: a reserve row this point violates enters the LP now, as the
@@ -12152,6 +12162,7 @@ fn solve_milp_node_search(
                 crate::profile::Ctr::LazyRowsFolded,
                 lazy_pending.len() as u64,
             );
+            lazy_folded.extend(lazy_pending.iter().cloned());
             if lazy_row_age_on {
                 let base = pending_cuts.len();
                 for (i, cut) in lazy_pending.iter().enumerate() {
@@ -12323,7 +12334,9 @@ fn solve_milp_node_search(
                 for r in gone {
                     if r.lazy {
                         crate::profile::incr(crate::profile::Ctr::LazyRowAgedOut);
-                        lazy_sigs.remove(&cut_signature(&r.cut));
+                        let sig = cut_signature(&r.cut);
+                        lazy_folded.retain(|c| cut_signature(c) != sig);
+                        lazy_sigs.remove(&sig);
                         lazy_reserve.push(r.cut);
                     } else {
                         gmi_pool.push(r.cut);
@@ -27049,17 +27062,6 @@ mod lazy_highs_search_2494 {
     /// ageing must actually have moved rows (CLAUDE.md section 6).
     #[test]
     fn aged_lazy_rows_stay_enforced() {
-        struct Age(Option<bool>);
-        impl Age {
-            fn pin(on: bool) -> Age {
-                Age(FORCE_LAZY_ROW_AGE.with(|f| f.replace(Some(on))))
-            }
-        }
-        impl Drop for Age {
-            fn drop(&mut self) {
-                FORCE_LAZY_ROW_AGE.with(|f| f.set(self.0));
-            }
-        }
         let _g = crate::profile::test_guard();
         let _r = Route::pin(false);
         let n = 16;
@@ -27093,6 +27095,55 @@ mod lazy_highs_search_2494 {
         assert!(
             aged > 0,
             "no lazy row ever aged out: the test proves nothing"
+        );
+    }
+
+    /// Pins `DISCOPT_MILP_LAZY_ROW_AGE` for one test thread.
+    struct Age(Option<bool>);
+    impl Age {
+        fn pin(on: bool) -> Age {
+            Age(FORCE_LAZY_ROW_AGE.with(|f| f.replace(Some(on))))
+        }
+    }
+    impl Drop for Age {
+        fn drop(&mut self) {
+            FORCE_LAZY_ROW_AGE.with(|f| f.set(self.0));
+        }
+    }
+
+    /// #2494 found a false certificate in the default batched lazy master: a once-only
+    /// separator returns each row once, the driver folds it into the LP, and a later
+    /// heuristic point that violated an already-folded row reached the separator,
+    /// found nothing new, and was accepted. Seed 0 certified -412 against a true
+    /// optimum of -380. Folded rows are now screened before the separator is asked.
+    #[test]
+    fn folded_lazy_rows_screen_heuristic_points() {
+        let _g = crate::profile::test_guard();
+        let _r = Route::pin(false);
+        let _a = Age::pin(false);
+        let n = 16;
+        let pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| ((i + 1)..n).map(move |k| (i, k)))
+            .filter(|&(i, k)| (i * 7 + k * 3) % 5 == 0)
+            .collect();
+        let mut screened = 0u64;
+        let mut checks = 0usize;
+        for seed in 0..10u64 {
+            let k = Knap2::random(seed, n);
+            let want = k.brute(&pairs);
+            let h = Pairs::new(n, pairs.clone(), true);
+            crate::profile::set_enabled(true);
+            crate::profile::reset_totals();
+            let r = k.solve(Some(&h), None, true);
+            screened += crate::profile::counter(crate::profile::Ctr::LazyFoldedRowScreened);
+            crate::profile::set_enabled(false);
+            check(&r, want, &pairs, &format!("seed {seed}"));
+            checks += 1;
+        }
+        assert_eq!(checks, 10);
+        assert!(
+            screened > 0,
+            "no point was screened by a folded row: the test proves nothing"
         );
     }
 
