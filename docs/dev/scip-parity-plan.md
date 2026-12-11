@@ -1470,6 +1470,43 @@ convertible one; ex7_3_6 is reference-infeasible.
     is not an SP-10 implementation under the criterion.
 - **2026-12-11, escalation after SP-10.** SP-9 and SP-10 are two falsified
   items in a row since the resume; the loop stops and reports.
+- **2026-12-11, SP-10 addenda (owner review of #2525).** Three corrections to
+  the SP-10 entry. The SP-1 subtraction was not applied: graphpart_3g-0444-0444
+  is in both selected sets. Without it (22 rows) the largest pre-node phase is
+  relaxation build at 4.56% in both reps, and all pre-node phases 13.84% /
+  13.68%. The reps were not interleaved: rep 1 over all 63 names, then rep 2
+  (2 workers, one arm). Spread with the 23 rows as run: relaxation build 4.42%
+  / 4.42%, all pre-node 13.41% / 13.26%. The kill verdict stands.
+- **2026-12-11, persp pre-search cost (owner-directed after the escalation).**
+  Claimed in the SP-10 entry: cheaper classification is "the lever for this
+  class". Retracted: it is real, but it converts nothing at 30 s. Two exact
+  shortcuts were built:
+  - `classify_fractional_epigraph_constraint` needs exactly two scalar
+    variable objects but listed all of them for every row, which made a model
+    classification quadratic. One classification of squfl030-100persp went
+    from 2.55 s to 1.43 s (3 interleaved reps, sd 0.37 / 0.20), same verdict.
+    The SP-10 figure of 2.7 s for this pattern was cProfile time.
+  - The squared-SOC pass classified the whole caller's model for the generic
+    detector's pre-gate even when every cone row is structural. The generic
+    detector then has no row it can act on. A pre-check now decides that
+    exactly first. Corpus check, all 1609 MINLPLib instances, rewritten model
+    with and without the pre-check: the shortcut fires on 18 (squfl*persp,
+    emfl*), all 18 identical (rows, forms, untouched rows by identity, new
+    bodies). The rewrite fell from 0.4-9.1 s to 0.09-2.2 s (squfl040-080persp
+    6.0 s to 1.3 s, emfl100_5_5 8.1 s to 1.0 s).
+  - End to end, 8 affected instances, 30 s, 2 reps, old/new interleaved, all
+    incumbents verified: wall to the first OA cut 2.2 s less on average (sd
+    1.7, n 12), 3 to 6 s on the large ones. Certifying rows unchanged in node
+    count and objective (squfl010-025persp 1, squfl010-080persp 8,
+    squfl025-025persp 14, emfl100_5_5). Newly solved: 0.
+  - Why 0: with the whole budget, squfl025-040persp certifies at 52 s;
+    squfl030-100persp (gap 2e-4) and squfl040-080persp (gap 9e-4) are open at
+    60 s after 4 nodes. After about 20 s of set-up, a node costs about 9 s:
+    fixed NLP 35%, master LP tree 20%, the HiGHS primal phase 20%, ECP and OA
+    cut generation the rest (in-process stack samples, 154 over 40 s). The
+    lever for this class is the per-node cost of the OA search, not set-up.
+    With the freed time, squfl030-100persp now finds 363.0939 (reference
+    363.0938) in both reps at 30 s, where it ended at 1515.0.
 
 ## 7. Standing gates (every PR from this plan)
 
