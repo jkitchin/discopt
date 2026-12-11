@@ -39,10 +39,26 @@ def test_repr_and_str_of_a_deep_expression(deep):
     assert deep.summary()
 
 
-@pytest.mark.parametrize("writer", ["to_lp", "to_mps", "to_gams", "to_nl"])
+@pytest.mark.parametrize("writer", ["to_gams", "to_nl"])
 def test_exporters_on_a_deep_model(deep, tmp_path, writer):
     path = tmp_path / f"m.{writer[3:]}"
     getattr(deep, writer)(str(path))
+    assert path.stat().st_size > 0
+
+
+@pytest.fixture(scope="module")
+def deep_linear_writer_model():
+    # The LP/MPS writer's linear extraction is roughly quadratic in a chain's
+    # length (0.12 / 0.37 / 1.56 s at 300 / 600 / 1200 terms), so it gets a chain
+    # just past the recursion limit rather than the 3x one: deep enough to need the
+    # deep scope (past the solve's 700-node gate), cheap enough for the fast lane.
+    return _deep_linear(int(1.2 * sys.getrecursionlimit()))
+
+
+@pytest.mark.parametrize("writer", ["to_lp", "to_mps"])
+def test_linear_writers_past_the_recursion_limit(deep_linear_writer_model, tmp_path, writer):
+    path = tmp_path / f"m.{writer[3:]}"
+    getattr(deep_linear_writer_model, writer)(str(path))
     assert path.stat().st_size > 0
 
 

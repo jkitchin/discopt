@@ -20003,7 +20003,131 @@ Incumbents improve with the rows as well. In runs 7-8: `sp_top4_250` -20183.66 -
   ranges 2.7-4.1, and `tls7` once had no incumbent at 30 s in the OFF arm. So
   `tls7`'s 30 s incumbent is at the time edge under 3-job load.
 
-## 142. #2490: a failed heuristics-first phase and the native seed's duplicate work (2026-12-10)
+## 142. SCIP parity SP-1: the MILP route's 20 s exit is the #844 reserve, and the budget converts nothing (2026-12-10)
+
+**Question.** `docs/dev/scip-parity-plan.md` SP-1: does the pure-MILP HiGHS route stop
+at ~20 s of a 30 s limit, and do those instances certify when it gets the whole budget?
+
+**Cause.** A HiGHS call trace (`highspy.Highs.run` wrapped, `time_limit` option read)
+on graphpart_3pm-0344-0344 shows the primary MILP solve handed `time_limit=19.19`.
+The cut is not the #1634 cross-solve. `Model.solve` deducts the 35% #844 `lp_spatial`
+fallback reserve because the original binary QP is in scope, and the reformulated MILP
+then runs on HiGHS, which has no #917 incumbent-gated reclaim point. The native MILP
+engine (#1874) and the spatial kernel have one.
+
+**Measurement.** 6 instances (uncertified `highs-milp` exits at ~20 s), 30 s, 2 reps
+per arm, `DISCOPT_LP_SPATIAL_FALLBACK=0` (full budget) vs default:
+
+- full budget: certified in both reps on 0 of 6 (graphpart_3pm-0344-0344 1 of 2)
+- default: 0 of 6, every exit at 19.7-21.0 s
+
+**Verdict.** Falsified as a solve-count lever at 30 s. The reclaim point is a real
+defect, but HiGHS's search on the linearized binary QP is what bounds these
+instances. Do not build the reclaim for solve count without new evidence (for
+example, a population where HiGHS certifies between 0.65T and T).
+
+## 143. SCIP parity SP-4: the fractional-cut budget must scale with what is cut separately (2026-12-10)
+
+**Claim tested.** SP-4 of `scip-parity-plan.md` named the `lp_nlp_bb` master's
+cut loop as the reason 64 SCIP-solved convex MINLPs stay open at 30 s.
+
+**Root gap (entry step 1-3).** 19 instances with both a discopt and a SCIP
+root bound: median root gap closed 0.513 (discopt) against 0.648 (SCIP default),
+a 0.135 difference, so the kill criterion (within 0.10) does not fire. The largest
+differences are squfl020-040 (0.536 vs 0.999), squfl025-030 (0.355 vs 0.966),
+rsyn*m (0.16-0.71 vs 0.60-0.81), no7, clay and sssd. The plan's statement that
+the lazy master's root loop is "c-MIR only" is wrong: `_lazy_root_cut_kwargs`
+runs Gomory, knapsack cover and c-MIR rounds in `milp_driver.rs`.
+
+**Existing knobs (entry step 4).** `DISCOPT_OA_NODE_CUT_ROUNDS=20
+DISCOPT_OA_NODE_CUT_CAP=5000` on all 64, 2 reps: squfl020-040 and squfl025-025
+certify in both ON reps and neither OFF rep, none lost, none wrong. 20 rounds at
+the default cap change nothing. The flat raise costs bound and node throughput
+where few objects are cut (batchs 1900 -> 116 nodes, weaker bound; clay weaker).
+
+**Mechanism.** The fractional-node hook adds rows per object it cuts
+separately, one tangent per OA-eligible nonlinear row and per disaggregated
+epigraph column, against a whole-model cap of 500 rows. The squfl models carry
+625-1000 perspective terms in a separable objective, so the cap runs out before
+each term has one fractional tangent. The batchs models have 1 object and clay
+40-60, so their trade is not the same. Rule: `cap = max(500, K * n_objects)`,
+identical to today at 62 objects or fewer at K = 8.
+
+**Choice of K.** On the 15 instances of the 64 where the rule can fire, 2
+reps: K = 5 converted squfl020-050 only; K = 8 converted squfl020-040,
+squfl020-050 and squfl025-025. 20 rounds on top of K = 8 lost squfl020-050, so
+rounds stay at 2.
+
+**Panels** (`DISCOPT_OA_NODE_CUT_CAP_SCALE`, branch
+`claude/oa-node-cut-cap-scale-1796941487`, OFF vs ON, 2 reps, 30 s, shuffled,
+3 workers, every incumbent verified with `verify_point` on a fresh parse):
+
+| panel | instances | checks | problems | solved runs OFF -> ON | lost | wall OFF -> ON |
+|---|---|---|---|---|---|---|
+| rule fires (census) | 39 | 156 | 0 | 27 -> 33 | 0 | 1876 -> 1817 s |
+| protect | 81 | 320 | 0 | 157 -> 158 | 0 | 2339 -> 2317 s |
+
+Newly solved (both ON reps, neither OFF rep): squfl020-040, squfl025-025.
+squfl015-060 goes from 1 of 2 to 2 of 2. squfl020-050 is 1 of 2 ON and 0 of 2
+OFF: its ON reps split 20 nodes certified against 421 nodes at bound 159, so its
+outcome is not stable at 30 s. The one looser bound is syn40m04m (maximisation,
+903.1 -> 910.7 against 901.75, uncertified in both arms). The census found the
+39 by running every instance whose `.nl` header has more than 62 nonlinear
+constraints or objective variables (590) for 4 s and then 15 s; 69 still
+reported no route at 15 s and are not classified.
+
+## 144. #2492: the LP pump's sub-NLP overhead is not why it misses its point (2026-12-10)
+
+**Hypothesis (falsified).** On nuclear14a/14b/25a, crudeoil_li05 and portfol_robust200_03
+the LP feasibility pump finds a point standalone (4.7-22 s) but not inside the
+heuristics-first phase, because each sub-NLP pays for a node tightening
+(`primal_heuristics._implied_box`) and an unbounded POUNCE second-opinion ladder before
+the pump can try the next assignment.
+
+**Entry experiment.** Every `_implied_box` call and every POUNCE solve inside real 30 s
+`Model.solve` runs, tagged by caller (pump or not), on the 33 #2492 instances. Arms set
+`second_opinion_budget_factor` (or explicit ladder rungs) on the pump's sub-NLPs only.
+Probe: the session's `pump_sub.py`, which wraps `_implied_box` and
+`nlp_pounce._run_solve`; measured at e27a9a5.
+
+- `_implied_box` inside the solve costs 0.1-0.3 s per pump sub-NLP (1.3-2.3 s on
+  waterno2_24 and portfol, where it refutes the fixing). The 14.5 s figure for
+  crudeoil_li05 came from a standalone pump under a profiler; it does not hold in the
+  solve.
+- The ladder is the cost. One pump sub-NLP on nuclear14a ran 7.9 s, 6.6 s of it ladder,
+  on a locally infeasible fixing; crudeoil_li05 7.6 s (6.9 s). Over the 33 base solves:
+  33.8 s of ladder, one promotion (waterno2_18, `mu_strategy=adaptive`, 0.7 s; the
+  point the solve reports comes from it).
+- Points found at 30 s, pump-relevant instances (nuclear x3, crudeoil_li05, portfol and
+  the 7 where the pump finds the point today):
+
+  | Arm (pump sub-NLPs only) | nuclear14a | waterno2_18 | others |
+  |---|---|---|---|
+  | base (unbounded ladder) | no | yes | unchanged |
+  | budget factor 1 | no | yes | unchanged |
+  | budget factor 0.3 | yes | **no** | unchanged |
+  | budget factor 0 | yes | **no** | unchanged |
+  | `second_opinion=off` + mu rung only | no | yes | unchanged |
+
+  On all 33, factor 1 against base: 15 -> 15 points, ladder 33.8 -> 21.4 s. No arm finds
+  nuclear14b, nuclear25a, crudeoil_li05 or portfol_robust200_03.
+
+**Why the pump's 5 s per-sub-NLP cap did not hold.** The phase calls every heuristic
+with `deterministic=True` (#2469). Under that tuning `_role2_budget` replaces each stage
+cap with the time left (#1371), so the pump's sub-NLP got `max_wall_time=8.67` on
+nuclear14a, not 5. A flag that called the phase's heuristics with
+`deterministic=False` (the phase never runs in a deterministic solve) restored the
+caps (pump sub-NLP 6.5 -> 2.8 s on crudeoil_lee3_07). On the 33 at 30 s it found 15 -> 14
+points, 0 gained, chp_shorttermplan2b lost. The pump still completes one sub-NLP: its
+slot in the phase is about 4.5 s, and a failing sub-NLP fills it with or without the
+ladder. The flag was not committed.
+
+**Conclusion.** The binding limit is the pump's share of the phase, not per-sub-NLP
+overhead. Bounding or pruning the ladder trades one instance against another
+(nuclear14a vs waterno2_18) and closes none of the other four, so nothing ships from
+this step. #2492 tracks what remains.
+
+## 145. #2490: a failed heuristics-first phase and the native seed's duplicate work (2026-12-10)
 
 **Question.** #2490: on the merged-tree #2469 panel the heuristics-first phase lost 6
 points (4stufen, crudeoil_lee4_05, kan_r5_h1_n8, watertreatnd_flow, arki0006,
@@ -20083,8 +20207,7 @@ phase, 0.25 s): quadratic classes use a per-row sparse PSD test, which stays spa
 because the whole-model extractor ran out of memory on cont6-qq. Every other class uses
 the syntactic walker without the linear context, which is not deadline-polled (2.6 s on
 densitymod). QP/MIQP are left untested: their exact test is uninterruptible, 2-3 s on
-pb30*. Over 281 instances it proves 34, all of them convex-routed (median 0.003 s, max
-0.373 s). Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
+pb30*. Over 281 instances it proves 34, all of them convex-routed; over the 281 panel instances under this cap, the 34 proven took at most 0.234 s (median 0.04 s); over all 281 the median is 0.003 s and the 90th percentile 0.072 s, and 12 overran the cap by up to 0.12 s (0.373 s on torsion25: the clock is read between rows, so one row's extraction can run past it). Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
 - Cert-clean: 0 errors, every incumbent feasible, certified 62 -> 62.
 - Points 200 -> 204.
 - On the 39 convex-class rows: portfol found again (-0.09975), tls2 4.1 -> 2.0 s,
@@ -20092,7 +20215,7 @@ pb30*. Over 281 instances it proves 34, all of them convex-routed (median 0.003 
   phase's was lost.
 - The remaining objective moves on those rows (e.g. rsyn0805m03m, 3068.9 vs 2658.2)
   appear in every arm across the earlier panels: run-to-run spread.
-Graduated default ON.
+Graduated default ON: not harmful (bar 2).
 
 **A certified result refused a better verified point (fixed).**
 `_adopt_verified_incumbent` refused *any* outside point once the result was certified,
