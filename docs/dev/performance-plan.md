@@ -20432,7 +20432,9 @@ Verification:
 - `cargo test -p discopt-core`: 1469 passed (after the merge with `main`).
 - Production reach, with `DISCOPT_PROFILE=1` at 30 s:
   - On the 15 layout rows, `LazyFoldedRowScreened` is 0 everywhere
-    (`LazyStagedRowScreened` fired on `m7_ar4_1`, so the profile was live).
+    (`LazyStagedRowScreened` fired on `m7_ar4_1`, so the profile was live). Measured
+    before node rows were held, and again after (head `44d42c7`, one run per row at
+    30 s): still 0 on all 15, `LazyRequeueCapHit` 0, `m7_ar4_1` staged-screened 1.
   - On the in-repo corpus, the final placement was A/B'd against the same tree with
     the overrule disabled, interleaved: the 18 instances with any lazy-master
     activity, 3 reps, 108 checks against `minlplib.solu`, 0 problems.
