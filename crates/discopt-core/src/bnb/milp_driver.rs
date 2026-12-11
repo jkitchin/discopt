@@ -904,6 +904,23 @@ fn highs_root_rens() -> bool {
     }
 }
 
+/// `DISCOPT_HIGHS_ROOT_REDCOST`: HiGHS's root reduced-cost heuristic
+/// ([`try_root_reduced_cost`], `mip_heuristic_run_root_reduced_cost`, on by default in
+/// HiGHS 1.16). Default OFF until its panel; `=1` opts in. Read per solve, refusing
+/// garbage.
+fn root_reduced_cost_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_ROOT_REDCOST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_ROOT_REDCOST={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// Under `DISCOPT_MILP_ROOT_CMIR=highs`: whether the tree plunges (gap plan §12.28):
 /// each batch first continues the plunges of the previous one (each branched node's
 /// preferred child, HiGHS `kRootSol`), up to [`PLUNGE_LIMIT`] nodes per plunge, then
@@ -5429,6 +5446,164 @@ fn try_rens_highs(
     }
 }
 
+/// HiGHS's root reduced-cost heuristic (`HighsPrimalHeuristics::rootReducedCost`,
+/// HiGHS 1.16.1, MIT; see `THIRD_PARTY_NOTICES.md`): the lurking root reduced-cost
+/// bounds ([`lurking::Lurking`]) say which bounds would hold for every solution better
+/// than a cutoff. Taken in order of decreasing cutoff, they are applied to the root box
+/// with propagation until half of the integer columns are fixed or the cutoff reaches
+/// the root bound; when at least 30% are fixed, the box goes to a sub-MIP (500 leaves,
+/// 200 nodes, 12 stall nodes: `solveSubMip`'s limits from this call). Runs only when
+/// the store holds a bound per ten integer columns.
+///
+/// A primal heuristic: it changes no bound of the search. A point it finds is
+/// re-verified on the original rows (`orig`) before it is returned, as RENS's are.
+///
+/// Deviations from HiGHS: an infeasible propagation undoes the bound that caused it
+/// and stops (HiGHS, with no branching to undo, stops with the box infeasible, so its
+/// sub-MIP can only fail), and does not raise the dual bound (HiGHS runs conflict
+/// analysis and lifts the lower bound to the cutoff); the sub-MIP is solved over the
+/// post-root LP with its cuts, as RENS's is here, where HiGHS uses the model.
+#[allow(clippy::too_many_arguments)]
+fn try_root_reduced_cost(
+    lk: &lurking::Lurking,
+    lower_bound: f64,
+    cut: &SubMipBase,
+    orig: &SubMipBase,
+    obj_const: f64,
+    ns: usize,
+    is_int: &[bool],
+    inc: Option<f64>,
+    opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
+) -> Option<(Vec<f64>, f64)> {
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
+    crate::profile::incr(crate::profile::Ctr::RootRcRuns);
+    let (mut l, mut u) = (cut.l.clone(), cut.u.clone());
+    let mut bounds = lk.bounds(&l[..ns], &u[..ns]);
+    let n_int = (0..ns).filter(|&j| is_int[j]).count();
+    if 10 * bounds.len() < n_int || n_int == 0 {
+        crate::profile::incr(crate::profile::Ctr::RootRcTooFew);
+        return None;
+    }
+    // Decreasing cutoff; ties in the store's order (stable sort).
+    bounds.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let free_ints: Vec<usize> = (0..ns).filter(|&j| is_int[j] && l[j] < u[j]).collect();
+    if free_ints.is_empty() {
+        return None;
+    }
+    let rate = |l: &[f64], u: &[f64]| {
+        free_ints.iter().filter(|&&j| l[j] >= u[j]).count() as f64 / free_ints.len() as f64
+    };
+    let feastol = 1e-6;
+    for &(key, col, is_upper, v) in &bounds {
+        if key <= lower_bound + feastol {
+            break;
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        // `isActive`: the box already holds the bound.
+        if (is_upper && v >= u[col]) || (!is_upper && v <= l[col]) {
+            continue;
+        }
+        let snap = (l.clone(), u.clone());
+        if is_upper {
+            u[col] = v;
+        } else {
+            l[col] = v;
+        }
+        let pr = fbbt_rows_exact(
+            &cut.csc,
+            cut.m,
+            cut.n,
+            &l,
+            &u,
+            &cut.b,
+            &cut.is_int_full,
+            opts.simplex.tol,
+        );
+        if pr.infeasible || (0..cut.n).any(|j| pr.l[j] > pr.u[j]) {
+            (l, u) = snap;
+            break;
+        }
+        (l, u) = (pr.l, pr.u);
+        if rate(&l, &u) >= 0.5 {
+            break;
+        }
+    }
+    let fixing = rate(&l, &u);
+    if fixing < 0.3 {
+        crate::profile::incr(crate::profile::Ctr::RootRcLowRate);
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::RootRcSubMip);
+    let left = deadline.map_or(10.0, |d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+    });
+    let budget = sub_mip_budget(left, 0.25, false);
+    if budget <= 0.05 && submip_work_budget() == 0 {
+        return None;
+    }
+    let mut base_sub = sub_solve_options(opts, 200, None);
+    base_sub.objective_cutoff = cutoff_min(opts.objective_cutoff, inc);
+    base_sub.cut_rounds = base_sub.cut_rounds.min(5);
+    base_sub.strong_branch = false;
+    let mut work = base_sub.clone();
+    if deadline.is_some() {
+        work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
+    }
+    let share_sub = (budget > 0.05).then(|| {
+        let mut sub = base_sub.clone();
+        sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
+        sub.root_cut_time_s = Some(budget * 0.3);
+        sub
+    });
+    let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
+    let res = {
+        let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
+        let _nest = SubMipNest::enter();
+        run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
+            solve_milp_node_hooked(
+                cut.csc.clone(),
+                cut.m,
+                cut.n,
+                &cut.c,
+                &l,
+                &u,
+                &cut.b,
+                obj_const,
+                o,
+                None,
+                None,
+                None,
+            )
+        })
+    }?;
+    charge_sub_mip(res.lp_iters, res.nodes, fixing, n_int_heur, ns - n_int_heur);
+    if !sub_mip_found_point(&res) || res.x.len() < ns {
+        return None;
+    }
+    let (sx, sobj) = validate_seed_incumbent(
+        &res.x[..ns],
+        ns,
+        is_int,
+        &orig.csc,
+        &orig.b,
+        &orig.c,
+        &orig.l,
+        &orig.u,
+        orig.m,
+        orig.n,
+    )?;
+    let v = sobj + obj_const;
+    if inc.is_some_and(|w| v >= w - 1e-9 * (1.0 + w.abs())) {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::RootRcImproved);
+    Some((sx, v))
+}
+
 /// Whether a RENS/RINS sub-MIP failed the way `solveSubMip` reports as failure, which
 /// is what sends HiGHS's heuristic into its retry: infeasible after at most one node
 /// (`HighsPrimalHeuristics.cpp:225-226`).
@@ -8987,8 +9162,14 @@ fn solve_milp_node_search(
     if top_root {
         highs_env::set_lurking(None);
     }
-    let mut lurk: Option<lurking::Lurking> =
-        (top_root && highs_env::lurking_redcost_enabled()).then(|| lurking::Lurking::new(ns, 1e-6));
+    // Built for either user: applied to the domain only under the lurking flag; read
+    // (never applied) by the root reduced-cost heuristic.
+    let lurk_apply = top_root && highs_env::lurking_redcost_enabled();
+    let mut lurk: Option<lurking::Lurking> = (lurk_apply
+        || (top_root && opts.heuristics && root_reduced_cost_enabled()))
+    .then(|| lurking::Lurking::new(ns, 1e-6));
+    // The root bound the lurking store's keys are measured against (its latest `z`).
+    let mut lurk_lb = f64::NEG_INFINITY;
     // Central rounding's inputs: the first root LP point, and whether it is still owed.
     let mut first_root_x: Option<Vec<f64>> = None;
     let mut central_pending = central_rounding_enabled() && milp_depth == 0 && opts.heuristics;
@@ -9064,6 +9245,26 @@ fn solve_milp_node_search(
                     }
                 });
                 let live = |v: f64| v.is_finite() && v < INFEAS_SENTINEL - 1.0;
+                // HiGHS `evaluateRootNode`: the root reduced-cost heuristic, then RENS.
+                if root_reduced_cost_enabled() {
+                    if let Some(lk) = lurk.as_ref() {
+                        let inc = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
+                        if let Some((sx, sobj)) = try_root_reduced_cost(
+                            lk,
+                            lurk_lb,
+                            &cut,
+                            base,
+                            obj_const,
+                            ns,
+                            &heur_is_int,
+                            inc,
+                            opts,
+                            deadline,
+                        ) {
+                            adopt_heuristic_point!(sx, sobj);
+                        }
+                    }
+                }
                 let before = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 root_rens_ran = true;
                 crate::profile::incr(crate::profile::Ctr::RootRensRuns);
@@ -9507,6 +9708,7 @@ fn solve_milp_node_search(
                     if let Some(lk) = lurk.as_mut() {
                         let margin = 1e-6 * (1.0 + root.obj.abs());
                         let z = root.obj + obj_const - margin;
+                        lurk_lb = lurk_lb.max(z);
                         if let Some(rcs) = root_lurking_redcosts(
                             &csc_w,
                             m_w,
@@ -9521,7 +9723,7 @@ fn solve_milp_node_search(
                         ) {
                             lk.add_root(&rcs, z, z);
                         }
-                        if let Some(lv) = lim {
+                        if let (true, Some(lv)) = (lurk_apply, lim) {
                             let (cl, cu) = (l_w[..ns].to_vec(), u_w[..ns].to_vec());
                             let mut k = 0usize;
                             lk.propagate(z, lv, &cl, &cu, |j, up, v| {
@@ -11160,7 +11362,7 @@ fn solve_milp_node_search(
                 } else {
                     None
                 };
-                if let Some(lk) = lurk.take() {
+                if let Some(lk) = lurk.take().filter(|_| lurk_apply) {
                     highs_env::lurk_count(0, lk.len());
                     highs_env::set_lurking(Some(lk));
                 }

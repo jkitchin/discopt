@@ -676,6 +676,13 @@ counters!(
     PlungeStarts,
     RootRensRuns,
     RootRensImproved,
+    // HiGHS `rootReducedCost` (`DISCOPT_HIGHS_ROOT_REDCOST`): calls, calls the store
+    // was too small for, dives that reached the sub-MIP's fixing rate, improvements.
+    RootRcRuns,
+    RootRcTooFew,
+    RootRcLowRate,
+    RootRcSubMip,
+    RootRcImproved,
     RcFixCalls,
     RcFixNodesHit,
     RcFixCols,
