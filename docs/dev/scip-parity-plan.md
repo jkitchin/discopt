@@ -1171,6 +1171,12 @@ what changes in the plan. Newest last.
   wrong, now measured at about 0. The cut-closure buckets behind SP-4 and SP-5
   are not contradicted by this.
 
+- **2026-12-10, escalation after SP-3.** SP-1 and SP-3 were two falsified items in
+  a row, a §0 escalation; the loop stopped and reported. The owner then restarted
+  it at SP-4 ("restart the loop at SP-4"), with the falsified-in-a-row counter
+  starting fresh there. The SP-4 build that followed was that deliberate restart,
+  not a skipped escalation.
+
 - **2026-12-10, SP-4. "The master's cut loop closes less root gap than SCIP's."**
   Confirmed, and one cause converts instances. Root gap closed on 19 pairs:
   median 0.513 (discopt) vs 0.648 (SCIP default); kill criterion not met. The
