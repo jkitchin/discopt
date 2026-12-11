@@ -12539,7 +12539,7 @@ class Model:
                 adopted_log="convex kernel: adopted the declined attempt's verified incumbent",
             )
 
-        # --- Adopt the early primal seed when the route returned none (#2471) -- #
+        # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
         # ``verify_point`` accepted on the declared model, but the route never
         # reported an incumbent: typically it spent the limit in setup before any
