@@ -19,10 +19,24 @@ phases, from :meth:`Model.solve`, on the declared model:
    (:func:`~discopt._relax.primal_heuristics.subnlp`: integers fixed, continuous
    part re-solved) of the candidates in turn, until one verifies.
 
-The rows are the model's LINEAR rows only; nonlinear rows enter through the
-verification and the polish. Every point is a candidate: it becomes the
-:class:`EarlySeed` only when the caller's verifier (``verify_point`` on the declared
-model) accepts it.
+The rows are the model's linear rows plus, since #2493, every row whose quadratic
+terms all multiply two binary columns, linearized exactly (:func:`linear_rows`);
+other nonlinear rows enter through the verification and the polish. Also since
+#2493, the model's declared starting point (``Model._initial_point``, a ``.nl``
+file's ``x`` segment) is the first candidate (:func:`start_point`). Every point is a
+candidate: it becomes the :class:`EarlySeed` only when the caller's verifier
+(``verify_point`` on the declared model) accepts it.
+
+When nothing above verifies, a last resort (#2493): HiGHS's first incumbent of the
+MILP over the same rows (:func:`milp_point`), verified and polished like the others.
+
+#2493, measured at 30 s on the four instances it names: telecomsp_metro (all 3528
+nonlinear rows are binary products; the pass saw only its 1550 linear rows) gets a
+Feasibility Jump point over the linearized rows, arki0011's own starting point is
+feasible at the best known objective, and crudeoil_lee2_09 gets the MILP point in
+1.7 s. gabriel02, the fourth, is not reached here: its first point comes from RENS
+in the heuristics-first phase that follows (``discopt.heuristics.rens``). The §5
+panels are in ``docs/dev/minlp-primal-heuristics-plan.md`` ("#2493").
 
 The seed is published on a context variable for the rest of the solve. Three
 consumers read it, each the way the #2436 trivial point is read, so a seed never
@@ -47,6 +61,7 @@ run under ``deterministic`` (its candidates and polish are wall-budgeted, #912).
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import time
@@ -75,10 +90,15 @@ _BUDGET_MAX_S = 5.0
 _FJ_CAP_S = 1.0
 _DIVE_CAP_S = 1.0
 _SUBNLP_CAP_S = 2.0
+#: Share of the time left that the last-resort MILP (:func:`milp_point`) may use;
+#: the rest is kept for polishing its point.
+_MILP_SHARE = 0.75
 
 #: Polish order when no raw candidate verifies: the dives first (their integer part
 #: satisfies every linear row), then Feasibility Jump, then the trivial points.
-_POLISH_ORDER = ("clique", "shift", "fj", "lock", "zero", "lower", "upper")
+#: The model's declared starting point (#2493) goes last: it is polished only when
+#: every point the heuristics built has failed.
+_POLISH_ORDER = ("clique", "shift", "fj", "lock", "zero", "lower", "upper", "start")
 
 
 def budget_seconds(time_limit: float) -> float:
@@ -160,10 +180,25 @@ class LinearRows:
     truncated: bool = False
     #: Whether the objective is linear (``c`` is then all of it).
     obj_linear: bool = False
+    #: Auxiliary columns after the model's ``n`` (#2493): one per distinct product
+    #: ``x_i * x_j`` of two binary columns in a linearized row. ``A``, ``lb``, ``ub``,
+    #: ``int_mask`` and ``c`` cover ``n + n_aux`` columns; a point of the model is the
+    #: first ``n`` entries.
+    n_aux: int = 0
+    #: Rows of the model that are linear as written (``None``: every row of ``A``).
+    #: ``A`` also holds the linearized binary-product rows and their product rows.
+    m_lin: Optional[int] = None
+    #: Model rows linearized exactly as binary products (#2493).
+    m_binprod: int = 0
 
     @property
     def nint(self) -> int:
         return int(self.int_mask.sum())
+
+    @property
+    def n_linear(self) -> int:
+        """Rows of the model that are linear as written."""
+        return int(self.A.shape[0]) if self.m_lin is None else int(self.m_lin)
 
 
 def _as_inf(a: np.ndarray) -> np.ndarray:
@@ -176,7 +211,19 @@ def _as_inf(a: np.ndarray) -> np.ndarray:
 
 def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]:
     """The linear rows of ``model`` read off its Rust repr, or ``None`` when the repr's
-    columns do not match the declared flat columns."""
+    columns do not match the declared flat columns.
+
+    A row whose quadratic terms all multiply two binary columns is linearized exactly
+    and joins the rows (#2493): each distinct product ``x_i * x_j`` (``i != j``)
+    becomes an auxiliary column ``y`` in ``[0, 1]`` with the product rows
+    ``y <= x_i``, ``y <= x_j`` and ``y >= x_i + x_j - 1``, and ``x_i * x_i`` is
+    ``x_i``. At a binary point the product rows force ``y = x_i x_j``, so a point
+    whose first ``n`` entries are integral satisfies the linearized row exactly when
+    it satisfies the model's row. SCIP's nonlinear constraint handler does the same
+    reformulation in presolve by default (``constraints/nonlinear/reformbinprods``,
+    ``cons_nonlinear.c``); here it only widens the rows the heuristics below read,
+    and every candidate is still judged on the declared model.
+    """
     import scipy.sparse as sp
 
     from discopt._repr_cache import readonly_model_repr
@@ -212,12 +259,20 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
             for v, sz in zip(model._variables, sizes)
         ]
     )
+    # Binary columns: integer with a box inside [0, 1].
+    binary = int_mask & (lb >= 0.0) & (ub <= 1.0)
     m_all = int(rep.n_constraints)
     indptr = [0]
     cols: list = []
     vals: list = []
     lo: list = []
     up: list = []
+    # Binary-product rows: per row, its linear part and its quadratic terms.
+    bp_lin_cols: list = []
+    bp_lin_vals: list = []
+    bp_q: list = []  # (qi, qj, qv) arrays per row
+    bp_lo: list = []
+    bp_up: list = []
     truncated = False
     for i in range(m_all):
         if deadline is not None and (i & 255) == 0 and time.perf_counter() >= deadline:
@@ -237,10 +292,49 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
         sense = rep.constraint_sense(i)
         lo.append(rhs if sense in (">=", "==") else -np.inf)
         up.append(rhs if sense in ("<=", "==") else np.inf)
+    if binary.any() and not truncated:
+        # Second pass, after the linear rows so it can never cut them short: the
+        # binary-product rows. Their forms are read for every quadratic row (there is
+        # no cheaper way to learn a row's columns), so the pass stops at half of the
+        # time left and keeps the rows it has read; a subset of rows is still sound,
+        # since every candidate is verified on the declared model.
+        bp_deadline = None
+        if deadline is not None:
+            now = time.perf_counter()
+            bp_deadline = now + 0.5 * max(0.0, deadline - now)
+        for i in range(m_all):
+            if bp_deadline is not None and (i & 63) == 0 and time.perf_counter() >= bp_deadline:
+                break
+            if rep.is_constraint_linear(i) or not rep.is_constraint_quadratic(i):
+                continue
+            form = rep.constraint_quadratic_form(i)
+            if form is None or len(form[0]) == 0:
+                continue
+            qi = np.asarray(form[0], dtype=np.int64)
+            qj = np.asarray(form[1], dtype=np.int64)
+            if not (binary[qi].all() and binary[qj].all()):
+                continue
+            rhs = float(rep.constraint_rhs(i)) - float(form[5])
+            if not math.isfinite(rhs):
+                continue
+            sense = rep.constraint_sense(i)
+            bp_lin_cols.append(np.asarray(form[3], dtype=np.int64))
+            bp_lin_vals.append(np.asarray(form[4], dtype=np.float64))
+            bp_q.append((qi, qj, np.asarray(form[2], dtype=np.float64)))
+            bp_lo.append(rhs if sense in (">=", "==") else -np.inf)
+            bp_up.append(rhs if sense in ("<=", "==") else np.inf)
+    m_lin = len(lo)
     A = sp.csr_matrix(
         (np.asarray(vals, dtype=np.float64), np.asarray(cols, dtype=np.int64), indptr),
-        shape=(len(lo), n),
+        shape=(m_lin, n),
     )
+    n_aux = 0
+    if bp_q:
+        A, n_aux = _append_binary_products(A, n, bp_lin_cols, bp_lin_vals, bp_q)
+        lo.extend(bp_lo)
+        up.extend(bp_up)
+        lo.extend([-np.inf, -np.inf, -1.0] * n_aux)
+        up.extend([0.0, 0.0, np.inf] * n_aux)
     A.sum_duplicates()
     A.eliminate_zeros()
     c = np.zeros(n)
@@ -250,29 +344,82 @@ def linear_rows(model, deadline: Optional[float] = None) -> Optional[LinearRows]
     obj_linear = q is not None and len(q[0]) == 0
     if rep.objective_sense != "minimize":
         c = -c
+    lb_f = _as_inf(lb)
+    ub_f = _as_inf(ub)
+    if n_aux:
+        lb_f = np.concatenate([lb_f, np.zeros(n_aux)])
+        ub_f = np.concatenate([ub_f, np.ones(n_aux)])
+        int_mask = np.concatenate([int_mask, np.zeros(n_aux, dtype=bool)])
+        c = np.concatenate([c, np.zeros(n_aux)])
     return LinearRows(
         A,
         np.asarray(lo, dtype=np.float64),
         np.asarray(up, dtype=np.float64),
-        _as_inf(lb),
-        _as_inf(ub),
+        lb_f,
+        ub_f,
         int_mask,
         c,
         n,
         m_all,
         truncated,
         obj_linear,
+        n_aux=n_aux,
+        m_lin=m_lin,
+        m_binprod=len(bp_q),
     )
+
+
+def _append_binary_products(A, n: int, lin_cols: list, lin_vals: list, quads: list):
+    """``A`` (the linear rows over ``n`` columns) with the binary-product rows and the
+    product rows of their auxiliary columns appended, and the number of auxiliary
+    columns. See :func:`linear_rows`."""
+    import scipy.sparse as sp
+
+    m_bp = len(quads)
+    row_q = np.concatenate([np.full(len(q[0]), t, dtype=np.int64) for t, q in enumerate(quads)])
+    qi = np.concatenate([q[0] for q in quads])
+    qj = np.concatenate([q[1] for q in quads])
+    qv = np.concatenate([q[2] for q in quads])
+    # Keys are ``i <= j`` (``QuadForm::to_coo``); normalise anyway.
+    a = np.minimum(qi, qj)
+    b = np.maximum(qi, qj)
+    diag = a == b
+    off = ~diag
+    pairs, aux_of = np.unique(a[off] * n + b[off], return_inverse=True)
+    n_aux = int(pairs.shape[0])
+    pa = pairs // n
+    pb = pairs % n
+    row_l = np.concatenate([np.full(len(c), t, dtype=np.int64) for t, c in enumerate(lin_cols)])
+    rows = np.concatenate([row_l, row_q[diag], row_q[off]])
+    cols = np.concatenate([np.concatenate(lin_cols), a[diag], n + aux_of])
+    vals = np.concatenate([np.concatenate(lin_vals), qv[diag], qv[off]])
+    B = sp.csr_matrix((vals, (rows, cols)), shape=(m_bp, n + n_aux))
+    # y - x_i <= 0, y - x_j <= 0, y - x_i - x_j >= -1, three rows per product.
+    k = np.arange(n_aux, dtype=np.int64)
+    y = n + k
+    r0, r1, r2 = 3 * k, 3 * k + 1, 3 * k + 2
+    mc_rows = np.concatenate([r0, r0, r1, r1, r2, r2, r2])
+    mc_cols = np.concatenate([y, pa, y, pb, y, pa, pb])
+    one = np.ones(n_aux)
+    mc_vals = np.concatenate([one, -one, one, -one, one, -one, -one])
+    M = sp.csr_matrix((mc_vals, (mc_rows, mc_cols)), shape=(3 * n_aux, n + n_aux))
+    A = sp.csr_matrix(sp.hstack([A, sp.csr_matrix((A.shape[0], n_aux))]))
+    return sp.csr_matrix(sp.vstack([A, B, M])), n_aux
 
 
 # ---------------------------------------------------------------- candidates
 def clip_round(x: np.ndarray, r: LinearRows) -> np.ndarray:
-    """``x`` clipped to the box, integers rounded into it, non-finite entries 0."""
-    x = np.minimum(np.maximum(np.asarray(x, dtype=np.float64), r.lb), r.ub)
-    im = r.int_mask
+    """``x`` clipped to the box, integers rounded into it, non-finite entries 0.
+
+    ``x`` covers the model's ``n`` columns or all ``n + n_aux`` of ``r``."""
+    x = np.asarray(x, dtype=np.float64)
+    k = x.shape[0]
+    lb, ub = r.lb[:k], r.ub[:k]
+    x = np.minimum(np.maximum(x, lb), ub)
+    im = r.int_mask[:k]
     if im.any():
         xi = np.round(x[im])
-        x[im] = np.minimum(np.maximum(xi, np.ceil(r.lb[im] - 1e-9)), np.floor(r.ub[im] + 1e-9))
+        x[im] = np.minimum(np.maximum(xi, np.ceil(lb[im] - 1e-9)), np.floor(ub[im] + 1e-9))
     x[~np.isfinite(x)] = 0.0
     return x
 
@@ -297,6 +444,30 @@ def lock_point(r: LinearRows) -> np.ndarray:
     return clip_round(np.where(np.isfinite(x), x, 0.0), r)
 
 
+def start_point(model, r: LinearRows) -> Optional[np.ndarray]:
+    """The model's declared starting point (``Model._initial_point``: a ``.nl`` file's
+    ``x`` segment, or :meth:`Model.set_initial_point`) over its ``n`` columns, clipped
+    and rounded into the box, or ``None`` when it declares none (#2493).
+
+    Elements it gives no value for take 0 before the clip. SCIP is handed the same
+    point as a solution to try (its first point on arki0011, at 0.0 s, came from
+    "other solutions"); here it is one more candidate, judged on the declared model.
+    """
+    given = getattr(model, "_initial_point", None)
+    if not given:
+        return None
+    x = np.zeros(r.n)
+    k = 0
+    for v in model._variables:
+        sz = int(np.prod(v.shape)) if v.shape else 1
+        for e in range(sz):
+            val = given.get((v.name, e))
+            if val is not None:
+                x[k + e] = float(val)
+        k += sz
+    return clip_round(x, r)
+
+
 def _csr_args(r: LinearRows) -> tuple:
     A = r.A
     return (
@@ -313,14 +484,18 @@ def _csr_args(r: LinearRows) -> tuple:
 
 
 def candidates(r: LinearRows, deadline: float) -> Iterator[tuple[str, np.ndarray]]:
-    """``(name, point)`` candidates, cheapest first, until ``deadline``."""
+    """``(name, point)`` candidates, cheapest first, until ``deadline``. Every point
+    covers the model's ``n`` columns (auxiliary columns of ``r`` are dropped)."""
     from discopt import _rust
     from discopt._relax.primal_heuristics import trivial_points
 
-    for name, x in zip(("zero", "lower", "upper"), trivial_points(r.lb, r.ub, r.int_mask)):
+    n = r.n
+    for name, x in zip(
+        ("zero", "lower", "upper"), trivial_points(r.lb[:n], r.ub[:n], r.int_mask[:n])
+    ):
         yield name, x
     lock = lock_point(r)
-    yield "lock", lock
+    yield "lock", lock[:n]
     if r.A.shape[0] == 0:
         return
     args = _csr_args(r)
@@ -328,7 +503,7 @@ def candidates(r: LinearRows, deadline: float) -> Iterator[tuple[str, np.ndarray
     if left > 0.0:
         out = _rust.feasibility_jump_rows(*args, start=None, time_limit=min(_FJ_CAP_S, left))
         if out is not None:
-            yield "fj", clip_round(np.asarray(out[0]), r)
+            yield "fj", clip_round(np.asarray(out[0])[:n], r)
     if not r.nint:
         return
     for mode in ("clique", "shift"):
@@ -339,7 +514,64 @@ def candidates(r: LinearRows, deadline: float) -> Iterator[tuple[str, np.ndarray
             *args, mode, start=lock, time_limit=min(_DIVE_CAP_S, left)
         )
         if x is not None:
-            yield mode, clip_round(np.asarray(x), r)
+            yield mode, clip_round(np.asarray(x)[:n], r)
+
+
+def _highs_available() -> bool:
+    from discopt._optional_highs import highs_available
+
+    return highs_available()
+
+
+def milp_point(r: LinearRows, deadline: float) -> Optional[np.ndarray]:
+    """The first feasible point HiGHS finds for ``r``'s rows with their integrality,
+    minimising the objective's linear part, over the model's ``n`` columns; ``None``
+    when it finds none by ``deadline`` (#2493).
+
+    ``mip_max_improving_sols = 1`` stops HiGHS at its first incumbent, which its own
+    presolve and heuristics usually reach long before the MILP is solved. On
+    crudeoil_lee2_09 that point (1.4 s standalone) verifies as is on the declared
+    model, while Feasibility Jump and both dives find nothing over the same rows. The
+    objective matters: with a zero objective the first point violated a nonlinear row.
+    """
+    from discopt._optional_highs import require_highspy
+
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    highspy = require_highspy("the early primal pass's MILP candidate")
+    inf = highspy.kHighsInf
+    A = r.A.tocsc()
+    n_cols = int(A.shape[1])
+    lp = highspy.HighsLp()
+    lp.num_col_ = n_cols
+    lp.num_row_ = int(A.shape[0])
+    lp.col_cost_ = np.ascontiguousarray(r.c, dtype=np.float64)
+    lp.col_lower_ = np.where(np.isfinite(r.lb), r.lb, -inf)
+    lp.col_upper_ = np.where(np.isfinite(r.ub), r.ub, inf)
+    lp.row_lower_ = np.where(np.isfinite(r.lo), r.lo, -inf)
+    lp.row_upper_ = np.where(np.isfinite(r.up), r.up, inf)
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = A.indptr
+    lp.a_matrix_.index_ = A.indices
+    lp.a_matrix_.value_ = A.data
+    lp.integrality_ = [
+        highspy.HighsVarType.kInteger if b else highspy.HighsVarType.kContinuous for b in r.int_mask
+    ]
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.passModel(lp)
+    h.setOptionValue("mip_max_improving_sols", 1)
+    # HiGHS's ``time_limit`` counts from the object's creation, so the set-up above is
+    # charged to it.
+    h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() + h.getRunTime()))
+    h.run()
+    if h.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
+        return None
+    x = np.asarray(h.getSolution().col_value, dtype=np.float64)
+    if x.shape[0] != n_cols:
+        return None
+    return clip_round(x[: r.n], r)
 
 
 # --------------------------------------------------------------------- pass
@@ -388,7 +620,7 @@ def run(
     r = linear_rows(model, deadline=deadline)
     if r is None:
         return None
-    all_rows_linear = not r.truncated and r.A.shape[0] == r.m_all
+    all_rows_linear = not r.truncated and r.n_linear == r.m_all
     if all_rows_linear and (r.obj_linear or not r.nint):
         logger.debug("early primal: declined on a linear / continuous-quadratic model")
         return None
@@ -411,7 +643,12 @@ def run(
     sign = -1.0 if maximize else 1.0
     best: Optional[tuple[float, np.ndarray, str]] = None
     pool: dict[str, np.ndarray] = {}
-    for name, x in candidates(r, deadline):
+    x_start = start_point(model, r)
+    pairs = candidates(r, deadline)
+    if x_start is not None:
+        # First: one verification, and the point the model's author supplied.
+        pairs = itertools.chain((("start", x_start),), pairs)
+    for name, x in pairs:
         pool[name] = x
         ok, obj = verify(x)
         if ok and obj is not None and math.isfinite(float(obj)):
@@ -419,10 +656,10 @@ def run(
                 best = (float(obj), x, name)
         if time.perf_counter() >= deadline:
             break
-    if best is None and evaluator is not None:
-        from discopt._relax.primal_heuristics import subnlp
-        from discopt.solvers.nlp_backend import available_backends
+    from discopt._relax.primal_heuristics import subnlp
+    from discopt.solvers.nlp_backend import available_backends
 
+    if best is None and evaluator is not None:
         # A minimal install may have no NLP backend (CI's AMP-coverage lane had
         # neither POUNCE nor cyipopt); ``subnlp`` would raise ``ImportError`` and take
         # the solve down with it. The candidates above need none, so only the polish
@@ -457,6 +694,34 @@ def run(
             if ok and obj is not None and math.isfinite(float(obj)):
                 best = (float(obj), xp, name + "+subnlp")
                 break
+    if best is None and r.nint and r.A.shape[0] and _highs_available():
+        # Last resort, so the candidates and polishes above run exactly as before
+        # wherever they find a point: a MILP over the same rows, stopped at its first
+        # incumbent (#2493), then polished like the others when it does not verify.
+        now = time.perf_counter()
+        left = deadline - now
+        if left > 0.05:
+            xm = milp_point(r, now + _MILP_SHARE * left)
+            if xm is not None:
+                ok, obj = verify(xm)
+                if ok and obj is not None and math.isfinite(float(obj)):
+                    best = (float(obj), xm, "milp")
+                elif evaluator is not None and available_backends():
+                    left = deadline - time.perf_counter()
+                    if left > 0.05:
+                        out = subnlp(
+                            model,
+                            xm,
+                            evaluator=evaluator,
+                            time_budget=0.5 * min(_SUBNLP_CAP_S, left),
+                            bound_refutation=True,
+                        )
+                        if out is not None:
+                            xp = np.asarray(out[0], dtype=np.float64).ravel()
+                            if xp.shape[0] == r.n:
+                                ok, obj = verify(xp)
+                                if ok and obj is not None and math.isfinite(float(obj)):
+                                    best = (float(obj), xp, "milp+subnlp")
     wall = time.perf_counter() - t0
     if best is None:
         logger.info("early primal: no verified point in %.2f s", wall)

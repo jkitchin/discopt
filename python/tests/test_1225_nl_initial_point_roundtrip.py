@@ -221,7 +221,13 @@ class TestTransformsDropThePoint:
 
 
 class TestSolveIsUnaffected:
-    """The point is an export hint: the solve path must not read it."""
+    """The point is an export hint, not a warm start: it must not move the solve.
+
+    Since #2493 the early primal pass (``discopt._early_primal``) tries it as one
+    more candidate, adopted only if ``verify_point`` accepts it. This model's rows
+    are linear and it has no integers, so that pass declines it, and the solve
+    must be exactly the unhinted one.
+    """
 
     def test_attached_point_does_not_change_the_solve(self):
         def build():

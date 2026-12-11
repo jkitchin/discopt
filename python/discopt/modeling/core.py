@@ -7317,7 +7317,10 @@ class Model:
         # "guess 0.0". Populated by ``from_nl`` from a ``.nl`` file's ``x``
         # segment and by ``set_initial_point``; read back by ``to_nl`` when no
         # explicit ``initial_point=`` is passed. It is a hint for an exporter,
-        # not solver input — nothing on the solve path reads it.
+        # not a warm start: NLP starts and presolve do not read it. The one
+        # solve-path reader is the #2471 early primal pass, which tries it as one
+        # more candidate; it can only enter as an incumbent ``verify_point``
+        # accepted on the declared model (#2493), which then prunes the tree.
         self._initial_point: dict[tuple[str, int], float] = {}
         self._aux_counter = 0  # monotonic suffix for if_else auxiliary names
         # How each if_else auxiliary's box was derived (#2061 review).
@@ -12539,17 +12542,24 @@ class Model:
                 adopted_log="convex kernel: adopted the declined attempt's verified incumbent",
             )
 
-        # --- Adopt the early primal seed when the route returned none (#2471) -- #
+        # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
         # ``verify_point`` accepted on the declared model, but the route never
         # reported an incumbent: typically it spent the limit in setup before any
         # search ran (#2469). Same adoption rules as the #1440 point above: never over
         # an ``infeasible`` proof, a certificate, or a proved bound it crosses; the
         # status is not upgraded; the #772 screen and the #1561 withhold below then
-        # run on it like on any incumbent. Only with NO incumbent: when the route has
-        # one, it already saw the seed (kernel seed / end-of-root fallback) or found
-        # better.
-        if _early_seed is not None and not result.x:
+        # run on it like on any incumbent. Also when the route's incumbent is WORSE
+        # than the seed: the route saw the seed, but a route may decline it. Measured
+        # on MINLPLib kan_peaks_h1_n2_g24 with a seed at -5.1022 that verified on the
+        # declared model: the native kernel re-verifies on its own model, where one
+        # row allows 1.1e-6 and the point is 2.0e-6 off, so it declined the seed and
+        # published 2.2991. The old gate (no incumbent only) assumed "when the route
+        # has one, it already saw the seed or found better" and dropped the better
+        # verified point. ``_adopt_verified_incumbent`` installs only a strict
+        # improvement and refuses one that contradicts a proof; a certified result is
+        # left alone, since its incumbent is already within the gap tolerance.
+        if _early_seed is not None and (not result.x or not result.gap_certified):
             from discopt import _early_primal as _ep_mod
 
             _ep_x = _ep_mod.seed_as_result_x(_early_seed, self)
@@ -14481,10 +14491,17 @@ class Model:
         Notes
         -----
         The point is a hint carried to the exporters -- :meth:`to_nl` writes it
-        as the ``.nl`` ``x`` segment. Nothing on the solve path reads it; warm
-        starting is still ``solve(initial_solution=...)``, deliberately, so that
-        reading a model from a file does not silently change how it is solved
-        (#1225).
+        as the ``.nl`` ``x`` segment. It is not a warm start: warm starting is
+        still ``solve(initial_solution=...)``, deliberately, so that reading a
+        model from a file does not move the NLP starts or the presolve (#1225).
+        The one solve-path reader is the early primal pass
+        (``discopt._early_primal``, #2493), which tries the point as one more
+        candidate before the setup phases. It can only enter the solve as a
+        verified incumbent: it is adopted only if ``verify_point`` accepts it on
+        the declared model, as SCIP tries a solution it is handed. A verified
+        point does change pruning, and so the tree (on arki0011, elec100 and
+        elec200 it is the solve's first point). ``heuristics={"early_primal":
+        False}`` turns that off.
 
         A point attached by :func:`from_nl` instead carries the source file's
         values **verbatim**, unclamped, so a round-trip reproduces the file; only
