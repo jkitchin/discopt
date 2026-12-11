@@ -85,3 +85,29 @@ def test_repr_matches_the_template_on_a_shallow_expression():
     # The strings the recursive templates produced before (checked on the old tree).
     assert repr(e) == "(exp(neg(x[2][0])) + (x[2][1] * 2))"
     assert repr(dm.sum(x)) == "sum(x[2])"
+
+
+def test_repr_of_composite_subclasses():
+    # #2517 review: ``_expr_str`` dispatched on the exact type, so a subclass that
+    # inherited a composite ``__repr__`` fell to ``str(node)``, which called that
+    # ``__repr__`` again: infinite recursion. An override that calls
+    # ``super().__repr__()`` must get the template, not re-enter itself.
+    from discopt.modeling.core import BinaryOp
+
+    m = dm.Model("sub")
+    x = m.continuous("x", shape=(2,))
+
+    class Inherits(BinaryOp):
+        pass
+
+    class Wraps(BinaryOp):
+        def __repr__(self):
+            return "<" + super().__repr__() + ">"
+
+    x0, x1 = x[0], x[1]
+    a = Inherits("+", x0, x1)
+    assert repr(a) == f"({x0} + {x1})"
+    w = Wraps("*", x0, x1)
+    assert repr(w) == f"<({x0} * {x1})>"
+    # Nested: a child override is rendered by its own method.
+    assert repr(Inherits("-", w, a)) == f"(<({x0} * {x1})> - ({x0} + {x1}))"

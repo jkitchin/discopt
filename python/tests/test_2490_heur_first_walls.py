@@ -38,8 +38,7 @@ def test_phase_records_a_wall_per_heuristic_run(monkeypatch):
 
         return run
 
-    names = [n for n, _ in S._HEUR_FIRST_SCHEDULE]
-    for n in names:
+    for n in _phase_names(S):
         monkeypatch.setattr(H, n, miss(n))
     S.HEUR_FIRST_WALLS.clear()
     S.HEUR_FIRST_STATS.clear()
@@ -48,6 +47,34 @@ def test_phase_records_a_wall_per_heuristic_run(monkeypatch):
     assert ran, dict(S.HEUR_FIRST_STATS)
     assert set(S.HEUR_FIRST_WALLS) == ran
     assert all(w >= 0.0 for w in S.HEUR_FIRST_WALLS.values())
+
+
+def _phase_names(S):
+    # Every name the phase can call: the schedule (with the LP pump inserted by
+    # ``_heur_first_schedule``), the static table, and undercover's LP-reference
+    # pre-slot. Stubbing only the static table let the real LP pump run.
+    return (
+        {n for n, _ in S._heur_first_schedule()}
+        | {n for n, _ in S._HEUR_FIRST_SCHEDULE}
+        | {"undercover"}
+    )
+
+
+def test_a_heuristic_that_raises_is_recorded(monkeypatch):
+    import discopt.solver as S
+    from discopt import heuristics as H
+
+    def boom(model, **kw):
+        raise RuntimeError("stub (#2490 test)")
+
+    for n in _phase_names(S):
+        monkeypatch.setattr(H, n, boom)
+    S.HEUR_FIRST_WALLS.clear()
+    S.HEUR_FIRST_STATS.clear()
+    assert S._heur_first_point(_small_minlp(), 30.0) is None
+    raised = {k.rsplit(":", 1)[0] for k in S.HEUR_FIRST_STATS if k.endswith(":raised")}
+    assert raised, dict(S.HEUR_FIRST_STATS)
+    assert set(S.HEUR_FIRST_WALLS) == raised
 
 
 def test_phase_with_a_point_records_its_finder():

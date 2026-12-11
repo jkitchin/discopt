@@ -17300,9 +17300,9 @@ def _heur_first_enabled() -> bool:
 
 #: Share of the heuristics-first phase the convexity proof may spend (#2490).
 _HEUR_FIRST_CONVEX_FRAC = 0.25
-#: Cap on the whole convexity proof (#2490). Measured with this cap over the 281
-#: panel instances: the 34 proven took at most 0.234 s (median 0.04 s); over all 281
-#: the median is 0.003 s, the 90th percentile 0.072 s, and 12 overran the cap by up
+#: Cap on the whole convexity proof (#2490). Measured with this cap over the panel's
+#: 280 distinct models: the 34 proven took at most 0.234 s (median 0.04 s); over all
+#: 280 the median is 0.003 s, the 90th percentile 0.074 s, and 12 overran the cap by up
 #: to 0.12 s (0.373 s on torsion25: the clock is read between rows, so one row's
 #: extraction can run past it). A #912 residual gate (its KNOWN entry).
 _HEUR_FIRST_CONVEX_PROOF_S = 0.25
@@ -17594,6 +17594,9 @@ def _heur_first_run(
             logger.warning(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
             )
+            # Recorded like any outcome, so the ledger shows the raise and every
+            # name in ``HEUR_FIRST_WALLS`` has a ``HEUR_FIRST_STATS`` entry.
+            HEUR_FIRST_STATS[f"{name}:raised"] += 1
             return None
         finally:
             HEUR_FIRST_WALLS[name] += time.perf_counter() - _t_h

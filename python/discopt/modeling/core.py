@@ -1436,7 +1436,31 @@ def _deep_model_call(fn):
     return wrapper
 
 
-def _expr_str(root) -> str:
+def _expr_template(node):
+    """The composite class whose ``__repr__`` template ``node`` uses, else None.
+
+    Keyed on the ``__repr__`` the node's class actually has, not on its exact type:
+    a subclass that inherits the template is rendered with it, and one that
+    overrides ``__repr__`` is rendered by its own method. Dispatching on the exact
+    type sent an inheriting subclass to ``str(node)``, which calls the template's
+    ``__repr__`` and so this function again, without end (#2517 review).
+    """
+    rep = type(node).__repr__
+    for cls in (
+        BinaryOp,
+        UnaryOp,
+        FunctionCall,
+        CustomCall,
+        MatMulExpression,
+        SumExpression,
+        IndexExpression,
+    ):
+        if rep is cls.__repr__:
+            return cls
+    return None
+
+
+def _expr_str(root, as_cls=None) -> str:
     """``repr`` of an expression tree, built with an explicit stack.
 
     The composite nodes' ``__repr__`` used to format their children recursively,
@@ -1446,15 +1470,24 @@ def _expr_str(root) -> str:
     torsion25, milinfract, whose sums are chains 1000+ deep). Same strings: each
     composite class's former template, emitted piece by piece; any other node is
     formatted by its own ``__repr__``.
+
+    ``as_cls``: the template for ``root`` itself, passed by each composite
+    ``__repr__``, so a subclass's override that calls ``super().__repr__()`` gets
+    the template instead of re-entering its own override.
     """
     out: list[str] = []
     stack: list = [root]
+    first = True
     while stack:
         node = stack.pop()
         if type(node) is str:
             out.append(node)
             continue
-        cls = type(node)
+        if first and as_cls is not None:
+            cls = as_cls
+        else:
+            cls = _expr_template(node)
+        first = False
         if cls is BinaryOp:
             stack += [")", node.right, f" {node.op} ", node.left, "("]
         elif cls is UnaryOp:
@@ -1476,6 +1509,7 @@ def _expr_str(root) -> str:
         elif cls is IndexExpression:
             stack += [f"[{node.index}]", node.base]
         else:
+            # ``str``, as the templates' f-strings formatted a child before.
             out.append(str(node))
     return "".join(out)
 
@@ -2416,7 +2450,7 @@ class IndexExpression(Expression):
             self._shape = None
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, IndexExpression)
 
 
 def _all_integer_index_parts(idx) -> Optional[tuple]:
@@ -2567,7 +2601,7 @@ class BinaryOp(Expression):
             self._shape = _broadcast_shapes(op, sl, sr)
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, BinaryOp)
 
 
 class UnaryOp(Expression):
@@ -2581,7 +2615,7 @@ class UnaryOp(Expression):
         self._shape = _known_shape(operand)
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, UnaryOp)
 
 
 # Named functions that are element-wise: their output shape is the numpy
@@ -2756,7 +2790,7 @@ class FunctionCall(Expression):
             self._shape = None
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, FunctionCall)
 
 
 class CustomCall(Expression):
@@ -2817,7 +2851,7 @@ class CustomCall(Expression):
         self.name = name or getattr(fn, "__name__", "custom")
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, CustomCall)
 
 
 class MatMulExpression(Expression):
@@ -2828,7 +2862,7 @@ class MatMulExpression(Expression):
         self.right = right
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, MatMulExpression)
 
 
 class SumExpression(Expression):
@@ -2839,7 +2873,7 @@ class SumExpression(Expression):
         self.axis = axis
 
     def __repr__(self):
-        return _expr_str(self)
+        return _expr_str(self, SumExpression)
 
 
 class SumOverExpression(Expression):
@@ -6961,6 +6995,9 @@ def _adopt_verified_incumbent(
             issue,
         )
         return False
+    # Uncertified and not evaluable here (``_objective_at_point`` logged why at
+    # WARNING): the point is judged by its finder's claim, as before #2490. Nothing
+    # certified rests on that claim, and the bound check below still applies to it.
     _ci_cand = _s * float(obj)
     _ci_cur = None if result.objective is None else _s * float(result.objective)
     _ci_log = _logging.getLogger("discopt.solver")
@@ -12681,11 +12718,12 @@ class Model:
 
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
-        # ``verify_point`` accepted on the declared model, but the route never
-        # reported an incumbent: typically it spent the limit in setup before any
-        # search ran (#2469). Same adoption rules as the #1440 point above: never over
-        # an ``infeasible`` proof, a certificate, or a proved bound it crosses; the
-        # status is not upgraded; the #772 screen and the #1561 withhold below then
+        # ``verify_point`` accepted on the declared model, and the route reported no
+        # incumbent, a worse one, or a certified one the seed improves within its
+        # gap: typically it spent the limit in setup before any search ran (#2469).
+        # Same adoption rules as the #1440 point above: never over an ``infeasible``
+        # proof or a proved bound it crosses (a certified result only within its
+        # gap, #2490); the status is not upgraded; the #772 screen and the #1561 withhold below then
         # run on it like on any incumbent. Also when the route's incumbent is WORSE
         # than the seed: the route saw the seed, but a route may decline it. Measured
         # on MINLPLib kan_peaks_h1_n2_g24 with a seed at -5.1022 that verified on the

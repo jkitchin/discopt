@@ -20207,7 +20207,12 @@ phase, 0.25 s): quadratic classes use a per-row sparse PSD test, which stays spa
 because the whole-model extractor ran out of memory on cont6-qq. Every other class uses
 the syntactic walker without the linear context, which is not deadline-polled (2.6 s on
 densitymod). QP/MIQP are left untested: their exact test is uninterruptible, 2-3 s on
-pb30*. Over 281 instances it proves 34, all of them convex-routed; over the 281 panel instances under this cap, the 34 proven took at most 0.234 s (median 0.04 s); over all 281 the median is 0.003 s and the 90th percentile 0.072 s, and 12 overran the cap by up to 0.12 s (0.373 s on torsion25: the clock is read between rows, so one row's extraction can run past it). Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
+pb30*. Over the panel's 280 distinct models (its list has 281 entries: beuster twice,
+byte-identical, unproven) it proves 34, all of them convex-routed. Under this cap the
+34 proven took at most 0.234 s (median 0.04 s). Over all 280 the median is 0.003 s and
+the 90th percentile 0.074 s, and 12 overran the cap by up to 0.12 s (0.373 s on
+torsion25: the clock is read between rows, so one row's extraction can run past it).
+Three-arm panel (off / on / on+skip, 280 rows, 30 s, 3 jobs, interleaved):
 - Cert-clean: 0 errors, every incumbent feasible, certified 62 -> 62.
 - Points 200 -> 204.
 - On the 39 convex-class rows: portfol found again (-0.09975), tls2 4.1 -> 2.0 s,
