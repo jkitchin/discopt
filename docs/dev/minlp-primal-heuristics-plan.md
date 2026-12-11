@@ -713,6 +713,120 @@ Measurements (30 s per instance; scripts and output in the scratchpad, not the r
   - Without the clique dive: 2 lost (product, qapw). It is the source on 31.
   - Without shift-and-propagate: 0 lost. It is the source on 3, and another candidate covers each. It stays under CLAUDE.md §5 bar 2(a): SCIP runs `shiftandpropagate` by default (SCIP is the reference this plan tracks), and this is that component, written from the paper. Its cost is one Rust dive over rows the clique dive has already propagated, plus its polish (second in `_POLISH_ORDER`), which runs only when no candidate verified as is. Its marginal value on this population is zero, recorded so the next reader does not take it for measured. What would change that: a population where the dive is measurably harmful (it delays a polish that would have found the point), which would retire it; or one where it is the only source, which would make it helpful.
   - Sources of the full pass: zero point 37, clique + polish 21, Feasibility Jump 18, lock + polish 10, clique 10, Feasibility Jump + polish 6, lower 5, shift 3, lower + polish 3, lock 1, upper + polish 1.
+### #2493: binary-product rows, the model's starting point and a last-resort MILP in the early pass
+
+What landed (`python/discopt/_early_primal.py`, on top of #2471):
+- **Binary-product rows.** A row whose quadratic terms all multiply two binary columns is linearized exactly and joins the rows Feasibility Jump, the dives and the MILP read: one auxiliary column `y` in `[0, 1]` per distinct product `x_i x_j`, with `y <= x_i`, `y <= x_j`, `y >= x_i + x_j - 1`, and `x_i x_i = x_i`. At a binary point the product rows force `y = x_i x_j`, so the linearized row holds exactly when the model's row does (pinned over every assignment in `test_2493_early_primal_rows.py`). SCIP's nonlinear handler does the same reformulation in presolve by default (`constraints/nonlinear/reformbinprods`). Here it only widens the rows the heuristics see. The scan runs after the linear rows, so it can never cut them short, and it stops at half of the time left.
+- **The model's declared starting point** (`Model._initial_point`, a `.nl` file's `x` segment or `set_initial_point`) is the first candidate and the last polish. It is not a warm start (#1225's reason for keeping one out of the solve still holds); it becomes an incumbent only if `verify_point` accepts it, as SCIP tries a solution it is handed.
+- **Last-resort MILP point.** When no candidate and no polish verifies, HiGHS solves a MILP over the same rows with their integrality, minimising the objective's linear part, and stops at its first incumbent (`mip_max_improving_sols = 1`). Its point is verified, and polished when it does not verify. It runs last, so the pass is unchanged wherever it already found a point, and it is skipped without `highspy`.
+
+Diagnosis of the four instances (each candidate verified on the declared model):
+- **arki0011** (continuous, 19314 columns): the file's start point verifies as is at -224086.46, the best known value. SCIP's first point, "other solutions" at 0.0 s, is that point. discopt's route (a single local NLP) timed out with no point.
+- **telecomsp_metro**: all 3528 nonlinear rows are quadratic in binaries. The pass read only the 1550 linear rows, and its integer points violated the rest (the polishes ran 15 to 20 s and failed). Over the linearized rows (88200 products), Feasibility Jump finds a verified point in 0.7 s and shift-and-propagate one in 0.6 s.
+- **crudeoil_lee2_09**: over its linear rows the dives propagate to infeasibility in 0.01 s, also when started from the LP optimum or the file's start point, and Feasibility Jump finds nothing in 5 s. A prototype linear-row feasibility pump found nothing in 20 s. HiGHS's first incumbent of the linear-rows MILP (1.4 s standalone) verifies as is at 90.0, so the nonlinear rows were never the obstacle. With a zero objective the first incumbent violated a nonlinear row, so the objective's linear part is kept. Before the MILP candidate, the merged head found this point in about half the runs, in both arms: `nonconvex_pump`, in the heuristics-first phase, found it at 9.08 s of a 9.00 s phase or not at all. Standalone that pump spends 19.6 s of 20 s in one POUNCE solve of the relaxed NLP (its starting point), the cost #2436 recorded on the `crudeoil_lee*` family. In the solve, the pass now finds it in 1.7 s, in 3 of 3 runs, and the route is `native-spatial` in each (the kernel is seeded).
+- **gabriel02** (pooling MIQCP; the binaries enter linearly, the balance rows are bilinear in continuous columns): not fixed. The integer assignment is the obstacle, not the polish. With the integers of MINLPLib's best known point fixed and the continuous part zeroed, the sub-NLP reaches a verified 30.59, but no integer point the pass can build is polishable. Tried and recorded as negative results:
+  - the first incumbent of the linear-rows MILP;
+  - the first one to three incumbents of the McCormick-relaxation MILP (0.5 to 1.5 s each);
+  - the McCormick-LP pump of #2436 (32 polishes in 10 s);
+  - 60 rounds of linear-rows MILP plus a no-good cut on the binaries (61 s, no polishable assignment).
+
+  A linear-row feasibility pump (HiGHS, objective-only re-solves) found one at 14.6 s, far past the pass's budget. SCIP's first point there comes from ALNS sub-MIPs at 17 s: a tree-search heuristic, not a root one.
+  - **The assignments are infeasible, not merely hard to polish.** With the first linear-rows MILP assignment's 71 integers fixed, discopt's global solve returns `infeasible` (60 s limit). The polishes end in POUNCE `ERROR` or `ITERATION_LIMIT`, never in a refutation; starting them from zero, from the midpoint or from the MILP's continuous values changes nothing (24 polishes over 8 assignments).
+  - **No registered standalone heuristic finds a point in 20 s:** `nlp_diving`, `fractional_diving`, `objective_diving`, `undercover`, `round_and_fix`, `integer_local_search`, `linear_rounding` or `nonconvex_pump` (`alns` and `rins` need an incumbent).
+  - **RENS does find one, but only through tree search.** The NLP relaxation solves in 0.34 s with 21 of 71 integers fractional. Fixing the other 50, discopt's own solve of the sub-MINLP ends `optimal` at 30.87 (verified on the original model, best known 39.61) with a 30 s limit, and has no point at limits of 3, 6 or 10 s. 40 rounds of the MILP candidate with no-good cuts inside the same RENS box found no polishable assignment. A RENS-at-root heuristic with a sub-MINLP (SCIP's `heur_rens`, root only, on by default) is the faithful next step for this class, but its sub-solve cost does not fit a pre-setup pass; it belongs in the tree's root heuristics.
+
+Measurements (30 s per instance; output in the scratchpad, not the repo):
+- **§5 panel** with `flag_onoff_corpus_panel.py`, its arms switched by package rather than flag. OFF imported a copy of the tree with main's `_early_primal.py`, ON the branch with all three changes. Every child recorded `discopt.__file__` and a marker unique to the change; on all 78 rows the marker was absent OFF and present ON. The in-repo corpus (74) plus the four instances; arms interleaved, two solves at a time, load gate 3.5.
+  - **Cert-clean**: 0 instances with a problem, 0 errors, 141 incumbent feasibility checks executed. Certified 59 OFF, 60 ON: tspn10 gained, none lost.
+  - **tspn10 is spread.** Both versions of the pass give it the same seed (`clique+subnlp`, 386.36), and OFF re-run alone certified it twice (22.2 s, 20.3 s); the panel's OFF run stopped at the limit under load. The same holds for the node-count differences among instances certified in both arms (cvxnonsep_nsig30 3211/3463, cvxnonsep_psig30 3939/4313, tspn05 17/19, tspn08 97/107): every one gets the same seed from both versions of the pass. cvxnonsep_psig30's start point verifies (30030) but is worse than the lower-bound point (300), so the seed is unchanged.
+  - **Incumbents**: gained 3, lost 0. The three are arki0011 (-224086.46, the best known value), crudeoil_lee2_09 (90.0; the optimum is 101.17) and telecomsp_metro (186808000; the best known value is 8176400). Where both arms have one (69), the objective is the same on 68; tspn10 differs only because ON certified.
+  - **Wall** ON - OFF: mean -0.01 s per instance, median +0.01 s, sd 0.95; total 730 s OFF, 729 s ON. arki0011 ran 34.1 s ON vs 31.5 s OFF; this matches the post-route incumbent repair, which runs whenever a solve has a point (recorded under #2471). The breakdown was not measured here.
+  - **The other large wall differences are load.** chance (0.3 s OFF, 1.6 s ON), nvs10 (0.4 s, 1.6 s) and wallfix (36.1 s, 38.5 s) get the same pass in both versions, except that nvs10's declared start point (-102.4) now beats the zero point. Interleaved, one process at a time, three repetitions each: chance 0.3 s in all six runs; nvs10 0.4 to 0.7 s OFF and 0.4 s ON, with the same certified objective. On tanksize, where no candidate verifies, the MILP candidate runs and finds nothing, and the pass takes 1.45 s instead of 1.09 s (median of 3, standalone): the cost of the last resort where it fails, within the pass's budget.
+  - **Verdict.** Both bars pass: cert-clean, and helpful (three incumbents gained, nothing lost, wall within spread). It ships default ON inside the graduated `early_primal` key, which already opts out (`heuristics={"early_primal": False}`).
+  - An earlier panel on the branch, before the MILP candidate, gave the same verdict with two gains (arki0011, telecomsp_metro), wall +0.07 s mean (sd 0.85).
+- **#2493's own bar** ("a verified point on a clear majority" of its four) is met: 3 of 4 in the panel and in repeat runs. gabriel02, above, is fixed by RENS in the heuristics-first phase, below: 4 of 4.
+
+**RENS as a heuristics-first step, aimed at gabriel02: entry experiment (2026-12-10; its "not built" decision is retracted below).** On gabriel02, a cheap RENS variant finds a verified point (21.66) in 0.86 s. That variant takes the shared NLP-relaxation start, fixes the integers that are integral there, restricts the fractional ones to {floor, ceil}, then runs `linear_rounding` inside that box.
+- **Hypothesis, stated before measuring:** this step, added to `_HEUR_FIRST_SCHEDULE`, finds points the phase misses on a class, not just on gabriel02.
+- **Kill criterion, set in advance:** the step must find a verified point where the phase finds none on at least 5 population instances besides gabriel02.
+- **Population:** the 207 instances of #2469's lists, 178 of them with integers. Both arms ran per instance at 30 s:
+  - the phase arm ran `_heur_first_point`;
+  - the RENS arm ran the step inside the phase's budget, with SCIP's `minfixingrate` 0.5 gate;
+  - every RENS point was re-verified on a freshly read model.
+- **Result: the criterion fails.**
+  - The phase found 102 points and RENS found 18, 16 of them on the same instances. The 2 RENS-only instances are gabriel02 and deb8: 1 besides gabriel02.
+  - The fixing-rate gate turned away 143 of the 178.
+  - RENS wall time was 1.36 s median where it ran.
+- **Exploratory, post hoc:** the same step without the gate, on those 143 instances.
+  - It found 68 points at a median of 5.1 s per instance, more than half the phase's 9 s budget.
+  - Only 2 were not found by the phase: crudeoil_lee3_05 and crudeoil_pooling_ct2. This branch's early pass already finds crudeoil_pooling_ct2 (`milp+subnlp`, 10209.05, 1.2 s).
+- **Total:** beyond what this branch already finds, RENS adds deb8 and crudeoil_lee3_05, and gabriel02. That is short of the bar even with the post-hoc arm counted, and the ungated version is costly.
+- **Decision, retracted the same day (see "RENS in the heuristics-first phase" below):** the step is not built. SCIP's sub-MINLP RENS in the tree's root heuristics, recorded above, remains the faithful route for gabriel02's class. The entry experiment's scripts and output stay in the scratchpad.
+
+**The gain is the class's, not the four instances' (2026-12-10).** The §5 panel's three gains were all on #2493's own instances, so it could not tell a class fix from an instance fix. A second measurement ran the early pass alone over the 207-instance #2469 population.
+- **Set-up:** 3 s deadline, the budget at a 30 s limit. Three arms, each a frozen package copy with its marker verified on every row:
+  - main;
+  - this branch;
+  - this branch plus the binary × bounded change below.
+  - The arms ran back to back per instance, in an order rotated by name, two instances at a time.
+- **206 instances completed.** pedigree_ex1058 raised `RecursionError` in the sub-NLP polish in all three arms, main included. This comes from the probe: it calls `run` without the extra recursion headroom `Model.solve` gives a deep model. The 20 s solve of it ends `time_limit` without raising on main and on the branch.
+- **Result:**
+  - main finds a point on 65 instances, the branch on 81.
+  - **Gained, confirmed on re-runs (16), and their sources:**
+    - the declared start: arki0011, elec100, elec200;
+    - the last-resort MILP: crudeoil_lee1_06 to _10, crudeoil_lee2_05, crudeoil_lee2_07, crudeoil_pooling_ct2, mpbp_06;
+    - Feasibility Jump over the linearized binary-product rows: sonet23v4, sonet24v5, sonet25v6;
+    - shift-and-propagate plus a polish: ghg_3veh, which main misses in 3 of 3 re-runs.
+  - **Lost: 0.** The one apparent loss, eg_disc_s, was load: it was found in 3 of 3 unloaded re-runs of each arm.
+  - **Excluded:** unitcommit2 was also counted as a gain, but main finds it in 3 of 3 unloaded re-runs, so it is not counted.
+  - 15 of the 16 gains are outside #2493's four.
+- **Wall time** of the pass, branch minus main: mean +0.18 s, sd 0.60, median +0.06 s. That is the cost of the new candidates where nothing verifies, within the 3 s budget.
+
+**Binary × bounded products: falsified, reverted (2026-12-10).**
+- **Hypothesis:** extending the linearization to rows whose products multiply a binary by a bounded integer or continuous column finds points the pass misses. Each such product gets an exact four-row tie: `L z <= y <= U z`, `x - U(1-z) <= y <= x - L(1-z)`. SCIP's `reformbinprods` covers the same case.
+- **Kill criterion, set in advance:** new points on at least 3 population instances, none lost.
+- **Result:** 26 of the 206 instances have such rows. The change found a point on none of them that the branch misses. The only apparent gain, eg_disc_s, was load, as above.
+- Where both arms found a point, the objective changed on 2 of 80 (chp_shorttermplan2a worse, ghg_3veh better). Wall time was unchanged (mean -0.02 s, sd 0.47).
+- **Decision:** reverted. The tie rows were checked exact over a grid of assignments before the measurement, so the negative result is about usefulness, not soundness. On these instances, rows that are linear given the binaries do not seem to be what blocks a first point.
+
+**RENS in the heuristics-first phase: graduated, default ON (2026-12-10).** This retracts the "not built" decision above.
+- **Why the bar changed.** The kill criterion of the entry experiment (at least 5 RENS-only points besides gabriel02) was this work's own, and stricter than §5 of `CLAUDE.md`. §5 bar 2 graduates a cert-clean, neutral component when it is a faithful port of something the reference solver runs by default. SCIP runs `heur_rens` at the root by default. The entry experiment had already answered the question the bar asks: RENS-only points are rare (1 besides gabriel02). It had not asked whether the step does harm. The decision is re-taken on that question, below.
+- **What ships:** `discopt.heuristics.rens`, keyed `rens`, so `heuristics={"rens": False}` and `DISCOPT_HEUR_RENS=0` turn it off together with the convex route's RENS.
+  - It fixes the integer columns that are integral in the relaxation start (within 1e-6) and restricts the fractional ones to `{floor, ceil}`. It declines below SCIP's `minfixingrate` 0.5.
+  - It searches that box with `linear_rounding`.
+  - Where it differs from SCIP: SCIP solves the neighbourhood as a sub-MIP. A sub-MINLP was measured on gabriel02 and found nothing at 3, 6 or 10 s, so linear rounding stands in for the sub-solver's own heuristics.
+  - The phase runs it right after `linear_rounding`, with a 0.2 share. It runs only when the shared start is the NLP relaxation's solution, not the midpoint fallback.
+- **gabriel02 in a real solve:** `Model.solve(time_limit=30)` gets a first point from RENS at 3.0 s (21.66; best known 39.61). It verifies on a freshly read model. Before, the solve had no point; SCIP's first came at 17 s.
+- **Population** (the phase alone, 30 s limit; arms are frozen package copies, marker checked on every row; interleaved, two at a time; all points re-verified on a fresh model):
+  - 178 instances with integers: 99 points without RENS, 101 with.
+  - RENS was the finder on gabriel02 (new) and gabriel01, where its point 31.05 beats the pump's 22.39 (a maximization). It declined on 16 and ran without a point on 10.
+  - 99 → 101 is four gains (gabriel02, milinfract, crudeoil_lee3_07, p_ball_10b_5p_4d_h) and two losses (mpbp_30, mpbp_46). gabriel02 is RENS's own. **The other five flips are noise:**
+    - mpbp_30 (lost) and milinfract (gained) come from heuristics that run before RENS. Unloaded re-runs, three per arm, match: milinfract is found 3 of 3 in both arms; mpbp_30 is found 3 of 3 without RENS and 2 of 3 with it, the miss coming from `linear_rounding`, which runs before RENS.
+    - On mpbp_46 (lost) and crudeoil_lee3_07 (gained), RENS did not run in the re-runs. mpbp_46's pump point lands at the 9 s phase edge once in three runs without RENS and never with it, on identical paths; crudeoil_lee3_07 is missed in all six runs.
+    - p_ball_10b_5p_4d_h (gained) is found 3 of 3 in both arms; RENS declined at once.
+  - Phase wall time, with minus without: mean -0.03 s, sd 0.52.
+- **§5 panel** (in-repo corpus plus #2493's four, 30 s, interleaved, two jobs, load gate 3.5; marker checked on all 78 rows):
+  - **Cert-clean:** 0 problems, 0 errors, 145 incumbent feasibility checks; certified 59 in both arms.
+  - **Incumbents:** gabriel02 gained, nothing lost; the objective is identical wherever both arms have a point.
+  - **Wall** with minus without: mean +0.13 s, sd 0.72; totals 736 s and 746 s. The largest difference, wallfix (34.7 s, 40.7 s), is load: the phase does not run on it, and three unloaded interleaved solves per arm take 40.0 to 43.3 s without RENS and 40.0 to 40.8 s with it. Both overrun the 30 s limit; the overrun is fixed on this branch by the node-NLP retry budget below.
+  - The node differences on cvxnonsep_nsig30 (3463, 3587) and psig30 (4313, 3811) are of the size this panel showed between runs before RENS existed.
+- **Verdict:** cert-clean, not harmful, and a faithful port of a SCIP default with one documented difference in the sub-search. Net of noise, RENS adds gabriel02's point and a better first point on gabriel01. It graduates under bar 2, and it fixes the last of #2493's four.
+
+**wallfix's time-limit overrun: a node NLP's retries now share the node's budget (2026-12-11, 4fc40bf).** Found while measuring the RENS panel above. The cause is not a primal heuristic but `solver._solve_node_nlp_pounce`.
+- **Cause:** a failed node NLP is retried from the box midpoint and an off-center point (and a convex node is polished). Each attempt was handed the node's whole `max_wall_time`, and the retry deadline only decided whether a retry *started*.
+  - Traced on wallfix: one node started at 5.7 s with a 24.3 s cap, the time left. Its three attempts took 2.7, 14.5 and 13.0 s, 30.1 s in all, and the solve returned at 35.8 s.
+  - The size of the overrun depends on how long the failing attempts happen to run. Before the fix, 30 s solves of wallfix took 35.8 s (the traced run), 33.6 s (the panel below), 37.0, 40.4 and 40.6 s (unloaded, merged tree), and 40.0 to 43.3 s (unloaded, before `main` was merged in).
+- **Fix:** each attempt gets what is left of the node's budget.
+  - Under `deterministic` with a solve deadline, `nlp_pounce.solve_nlp` replaces every cap with the role-1 remainder (#2120), so deterministic solves are unchanged; `test_node_nlp_retry_budget` checks that at the `subsolve_wall_options` boundary.
+  - Sound for the same reason the retry deadline is: a shortened attempt only fails earlier, and a failed node stays open at its inherited parent bound.
+- **Measured:** wallfix returns at 30.0 s in three of three interleaved unloaded solves, against 37.0 to 40.6 s without the fix. An instrumented solve counts 18 shortened attempt caps.
+- **§5 panel** (in-repo corpus plus #2493's four, 30 s, interleaved; arms frozen from the merged tree, marker checked on all 78 rows):
+  - 0 errors, 146 incumbent feasibility checks; incumbents gained 0, lost 0.
+  - Wall, with minus without: mean +0.01 s, sd 0.98; wallfix 33.6 s → 30.1 s.
+  - **tspn10** certified without the fix and not with it. An instrumented solve shows the fix never fires there (1 node NLP, 1 attempt, 0 shortened caps), so both arms run the same code. It certifies near the limit (about 24 s) and flipped between arms in every panel above. Re-runs: certified 1 of 3 without the fix, 0 of 3 with it.
+  - **gabriel02's final objective** differed (22.11 without, 21.66 with). It is noise: all six re-runs end at 22.11.
+- **Verdict:** cert-clean and not harmful; ships unflagged as a bug fix (a `time_limit` overrun, not a change of search).
+
 ### Item 7: DINS, GINS, crossover and ALNS (GINS and ALNS graduated 2026-12-08; DINS opt-in)
 
 What landed:

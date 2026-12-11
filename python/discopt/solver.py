@@ -17218,13 +17218,21 @@ _HEUR_FIRST_START_FRAC = 0.25
 #: found; on 6 of them (carton7, color_lab2_4x0, color_lab6b_4x20, deb9, kan_r3_h1_n9,
 #: pooling_sppa9tp) the finder was undercover, which ran after the pump had taken
 #: what was left.
+#: ``rens`` (#2493) searches the relaxation's rounding neighbourhood with the same
+#: linear rounding, so it follows ``linear_rounding``: on gabriel02 that heuristic
+#: finds nothing on the full box and a verified point inside the neighbourhood.
 _HEUR_FIRST_SCHEDULE: tuple[tuple[str, float], ...] = (
     ("subnlp", 0.15),
     ("linear_rounding", 0.4),
+    ("rens", 0.2),
     ("undercover", 0.25),
     ("nonconvex_pump", 1.0),
     ("round_and_fix", 1.0),
 )
+
+#: Schedule entries that run only when the shared start is the NLP relaxation's
+#: solution (not the midpoint fallback).
+_HEUR_FIRST_NEEDS_RELAXATION = frozenset({"rens"})
 
 
 def _heur_first_enabled() -> bool:
@@ -17349,6 +17357,7 @@ def _heur_first_run(
     # after 8 s. Without a start each heuristic would redo the relaxation solve, so
     # the midpoint is passed explicitly instead.
     start = None
+    _src = "midpoint"
     try:
         start, _src = _H._relaxation_start(
             model,
@@ -17373,6 +17382,10 @@ def _heur_first_run(
         # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
+            continue
+        # RENS fixes what is integral in the relaxation; at the midpoint fallback
+        # that would fix arbitrary columns, so it runs only on a relaxation start.
+        if name in _HEUR_FIRST_NEEDS_RELAXATION and _src != "nlp_relaxation":
             continue
         cap = min(left, share * after_start)
         try:
@@ -37317,11 +37330,33 @@ def _solve_node_nlp_pounce(
                 return seen_result
         return None
 
+    def _within_node_budget(attempt_opts: dict) -> dict:
+        # wallfix (#2493 review): each attempt used to get the node's whole
+        # ``max_wall_time``. The retry deadline above only decides whether a retry
+        # STARTS, so a first attempt and two retries could each run nearly the full
+        # cap: one node took 30.1 s of a 30 s solve (24.3 s cap, three attempts of
+        # 2.7, 14.5 and 13.0 s) and the solve returned at 35.8 s. Give each attempt
+        # only what is left of the node's budget. Under ``deterministic`` with a
+        # solve deadline, ``nlp_pounce.solve_nlp`` replaces every ``max_wall_time``
+        # with the role-1 remainder (#2120), so this cut is overwritten there and
+        # deterministic solves are unchanged. Sound for the same reason the retry
+        # deadline is: a shortened attempt only fails earlier, and a failed node
+        # stays OPEN at its inherited parent bound.
+        if not math.isfinite(_retry_deadline):
+            return attempt_opts
+        cap = attempt_opts.get("max_wall_time")
+        left = max(_retry_deadline - time.perf_counter(), _DEADLINE_NODE_FLOOR_S)
+        if cap is not None and left >= cap:
+            return attempt_opts
+        cut = dict(attempt_opts)
+        cut["max_wall_time"] = left
+        return cut
+
     def _attempt_once(start: np.ndarray):
         known = _known_failure(start)
         if known is not None:
             return known
-        res = _attempt(start, opts)
+        res = _attempt(start, _within_node_budget(opts))
         if failed_starts is not None and res.status not in (
             SolveStatus.OPTIMAL,
             SolveStatus.ITERATION_LIMIT,
@@ -37352,7 +37387,7 @@ def _solve_node_nlp_pounce(
         start = np.asarray(result.x, dtype=np.float64)
         if not np.all(np.isfinite(start)):
             start = midpoint
-        polished = _attempt(np.clip(start, node_lb, node_ub), polish_opts)
+        polished = _attempt(np.clip(start, node_lb, node_ub), _within_node_budget(polish_opts))
         if (
             polished.status == SolveStatus.OPTIMAL
             and polished.objective is not None

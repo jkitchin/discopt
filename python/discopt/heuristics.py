@@ -68,6 +68,7 @@ __all__ = [
     "nlp_diving",
     "nonconvex_pump",
     "objective_diving",
+    "rens",
     "rins",
     "round_and_fix",
     "subnlp",
@@ -1051,6 +1052,99 @@ def linear_rounding(
     return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
 
 
+#: SCIP's ``heuristics/rens/minfixingrate`` (``heur_rens.c``, default 0.5): RENS runs
+#: only when at least this share of the integer columns is integral in the
+#: relaxation, so the neighbourhood is a real restriction.
+RENS_MINFIXINGRATE = 0.5
+#: An integer column of the relaxation point within this of an integer counts as
+#: integral (SCIP's ``SCIPisFeasIntegral``, feasibility tolerance 1e-6).
+_RENS_INTEGRAL_TOL = 1e-6
+
+
+def rens(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """RENS, the relaxation's rounding neighbourhood, searched by linear rounding (#2493).
+
+    RENS (Berthold 2014, "RENS -- the optimal rounding"; SCIP's ``heur_rens.c``)
+    fixes every integer column that is integral in the relaxation point ``start``
+    (default: the NLP relaxation's solution) and restricts each fractional one to
+    ``{floor, ceil}``. It declines when fewer than :data:`RENS_MINFIXINGRATE` of the
+    integer columns would be fixed (SCIP's ``minfixingrate``).
+
+    Where this differs from SCIP: SCIP solves the neighbourhood as a sub-MIP. Here the
+    neighbourhood is searched by :func:`linear_rounding` (the integer point of the
+    linear rows nearest ``start``, then a sub-NLP with those integers fixed) inside the
+    restricted box. A full sub-MINLP was measured and is too slow for a first point:
+    on gabriel02 discopt's own solve of the neighbourhood found none at 3, 6 or 10 s
+    (it reached 30.87 by 30 s), while linear rounding inside it finds a verified point
+    in under 1 s. On the full box the same linear rounding finds nothing there: the
+    fixings rule out the nearest roundings that violate the bilinear rows.
+
+    ``start`` must be a relaxation solution for the neighbourhood to mean anything;
+    the heuristics-first phase passes its shared start only when it is one. The
+    model's box is restored before the point goes through the shared verification
+    gate on the declared model. ``incumbent`` and ``seed`` are unused.
+    ``stats``: ``fixing_rate``, ``fixed``, ``restricted``, and the linear-rounding
+    stats.
+    """
+    run = _Run(model, "rens", start, time_limit, deterministic, options)
+    from discopt._relax import primal_heuristics as ph
+
+    if run.options:
+        run.close()
+        raise TypeError(f"rens: unknown options {sorted(run.options)}")
+    int_mask = _int_mask(model)
+    if not int_mask.any():
+        return run.declined("the model has no integer column")
+    if run.stats.get("start") == "midpoint":
+        # The relaxation failed and ``_Run`` fell back to the clipped midpoint:
+        # "integral in the relaxation" would mean whatever happens to be integral
+        # there. The heuristics-first phase applies the same guard
+        # (``solver._HEUR_FIRST_NEEDS_RELAXATION``).
+        return run.declined("no relaxation solution to round (the NLP relaxation failed)")
+    x = np.asarray(run.x0(), dtype=np.float64)
+    idx = np.flatnonzero(int_mask)
+    frac = np.abs(x[idx] - np.round(x[idx])) > _RENS_INTEGRAL_TOL
+    rate = 1.0 - float(frac.mean())
+    run.stats.update(fixing_rate=rate, fixed=int((~frac).sum()), restricted=int(frac.sum()))
+    if rate < RENS_MINFIXINGRATE:
+        return run.declined(
+            f"fixing rate {rate:.2f} below SCIP's minfixingrate {RENS_MINFIXINGRATE}"
+        )
+    left = run.remaining()
+    if left is not None and left <= 0.0:
+        return run.finish(None)
+    lb, ub = (np.asarray(v, dtype=np.float64).copy() for v in ph._get_variable_bounds(model))
+    xi = x[idx]
+    new_lo = np.where(frac, np.floor(xi), np.round(xi))
+    new_hi = np.where(frac, np.ceil(xi), np.round(xi))
+    lb[idx] = np.clip(new_lo, lb[idx], ub[idx])
+    ub[idx] = np.clip(new_hi, lb[idx], ub[idx])
+    st: dict = {}
+    from discopt._relax.nlp_diving import _write_box
+
+    with model.saved_bounds():
+        _write_box(model, lb, ub)
+        out = ph.linear_rounding(
+            model,
+            x,
+            backend=run.backend,
+            evaluator=run.evaluator,
+            deadline=run.deadline,
+            stats=st,
+        )
+    run.stats.update(st)
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
+
+
 def nlp_diving(
     model,
     *,
@@ -1849,6 +1943,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "undercover": undercover,
     "nonconvex_pump": nonconvex_pump,
     "linear_rounding": linear_rounding,
+    "rens": rens,
     "nlp_diving": nlp_diving,
     "dins": dins,
     "gins": gins,
