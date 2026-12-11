@@ -40,6 +40,7 @@ reported in ``result.solver_stats["heuristics"]``.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, cast
@@ -438,8 +439,9 @@ def nl_dive(
     alternative propagation refutes, branches fail-first on the least constraining
     value, and backtracks chronologically. It returns up to ``max_leaves`` boxes in
     which every scalar integer is fixed, within ``dive_share`` of the time limit. Each
-    leaf's continuous problem is solved from the leaf box's clipped midpoint (the
-    default NLP options, then a limited-memory Hessian), and the first point the
+    leaf's continuous problem is solved from the leaf box's clipped midpoint (a
+    limited-memory Hessian, then the default NLP options: :func:`_nl_dive_attempts`),
+    and the first point the
     shared :func:`_finish` gate verifies on the declared model is returned. A leaf is
     a candidate only; nothing here is a bound. ``start``, ``incumbent`` and ``seed``
     are unused.
@@ -479,6 +481,22 @@ def nl_dive(
     return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
 
 
+def _nl_dive_attempts() -> tuple[dict[str, Any], dict[str, Any]]:
+    """The leaf NLP's two attempts, in order (#2491): a limited-memory Hessian first,
+    then the backend's defaults (``DISCOPT_NL_DIVE_LBFGS_FIRST``, default ON; ``=0``
+    restores defaults-first). The first attempt gets half the time left.
+
+    A leaf is a fixed-integer completion: what is wanted is a feasible point, and the
+    exact Hessian's iterations on such boxes are the slow ones. Measured: deb9's leaf
+    0 converges in 1.47 s (333 iterations) limited-memory and 5.04 s (827) exact;
+    elec200 4.6 s against 17 s; the gastrans relaxed NLP 11 of 11 against 3 of 11;
+    crudeoil_lee4_08's pump assignment 6.0 s against 42 s (iteration limit)."""
+    lbfgs: dict[str, Any] = {"hessian_approximation": "limited-memory"}
+    if os.environ.get("DISCOPT_NL_DIVE_LBFGS_FIRST", "1").strip().lower() in ("0", "off", "false"):
+        return {}, lbfgs
+    return lbfgs, {}
+
+
 def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np.ndarray]:
     """Solve the NLP on each dive leaf in turn; the first verified point, else None."""
     found = None
@@ -499,13 +517,15 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
                 off += kk
             evaluator = _evaluator(model)
             x0 = _clipped_midpoint(model)
-            for extra in ({}, {"hessian_approximation": "limited-memory"}):
+            attempts = _nl_dive_attempts()
+            for ai, extra in enumerate(attempts):
                 left = run.remaining()
                 if left is not None and left <= 0.05:
                     break
                 opts: dict[str, Any] = {**extra}
                 if left is not None:
-                    opts["max_wall_time"] = float(left if extra else 0.5 * left)
+                    last = ai == len(attempts) - 1
+                    opts["max_wall_time"] = float(left if last else 0.5 * left)
                 out = run.backend(evaluator, x0, options=opts)
                 # Only a converged leaf NLP may be offered (#2491): an Ipopt iterate
                 # cut off by ``max_wall_time`` can clear the scale-aware gate in

@@ -20465,3 +20465,55 @@ solve reaches the phase at about 16 s of a 30 s limit (profile: `validate` 7.2 s
 kernel's spec 6.8 s, early primal's degree walk 4.9 s, trivial-point verification 4.7 s and
 the repr-cache key 4.0 s, all under cProfile). The point therefore lands near the limit, and
 one 30 s panel run missed it that another found.
+
+### 139.15 The bundled panel, selective recentring, and the dive's leaf order (2026-12-11)
+
+**Panel for 139.14's two switches** (`flag_onoff_corpus_panel.py --flag
+DISCOPT_HEUR_FIRST_LINEAR_ROWS,DISCOPT_HEUR_FEASIBILITY_NLP --time-limit 30 --jobs 2`, the
+73-instance corpus plus #2491's 31, commit 41427cf). Cert-clean: 156 incumbent feasibility
+checks, none infeasible, no errors. Certified 60 -> 59; the loss is tspn10, which runs the
+general schedule in both arms. Re-run 3 times interleaved: OFF certified it once, ON three
+times. Corpus walls 592 s / 593 s (median difference 0.0 s, sd 0.69 s). #2491's 31: 7 -> 11
+points (elec200, both parabol, watercontamination0303). watercontamination0202 found no point
+in either arm of this run; its find lands near the limit (139.14). `feasibility_nlp` graduates.
+
+**SCIP's finders on three more** (SCIP via PySCIPOpt, 30 s): crudeoil_lee4_08 by its
+feasibility pump at 0.85 s; routingdelay_bigm at 9.9 s (gins, pscostdiving); nuclear49 at
+30.01 s by clique. Under a 30 s limit SCIP itself has no point on nuclear49.
+
+**Selective recentring.** primary has one moved variable. The twin folded every scalar affine
+subtree, so each linear row became a sum of `-1 * x` products, and the Rust FBBT's cost per
+row visit doubled (2.62-2.74 us -> 4.92-6.02 us; the same 162-node dive, 0.61 s -> 1.34 s).
+The phase's `nl_dive` then ran out of its share, and the 30 s solve found no point. Folding
+exists to remove the `(z + c) - c` a moved variable leaves behind (#1542), so a subtree
+without a moved variable is now kept as written (`DISCOPT_RECENTRE_SELECTIVE`, default ON).
+With it, the 30 s solve of primary finds obj -1.16974. The recentring suites and the slow
+invariance corpus panel (`test_1537_invariance.py -m slow`) pass.
+
+**The leaf NLP order in `nl_dive`.** The pattern recurs across classes: POUNCE's
+exact-Hessian default is slow or stalls on fixed-integer completions, and the limited-memory
+Hessian converges.
+- deb9: 1.47 s against 5.04 s.
+- elec200: 4.6 s against 17 s.
+- gastrans relaxations: 11 of 11 against 3 of 11.
+- crudeoil_lee4_08's first pump assignment: 6.0 s OPTIMAL against 42 s at the iteration
+  limit. The pump finds that instance in 22 s standalone, so it does not fit a 9 s phase.
+
+Entry experiment: the phase alone at T=30 (session scratchpad, `probe/phase_lbfgs.py`), three
+arms.
+
+| arm | #2491's 31 | corpus (74) |
+|---|---|---|
+| as shipped | none on deb9, elec200, parabol | 67 |
+| every phase NLP limited-memory | + deb9, elec200; - crudeoil_lee2_08 (the pump's point) | 67 (hda and heatexch_gen3 swap) |
+| `nl_dive` leaves limited-memory first | + deb9 (3.78 s), elec200, parabol5_2_3; nothing lost | 67, same finder on every instance, no wall difference over 2 s |
+
+The third arm ships (`DISCOPT_NL_DIVE_LBFGS_FIRST`, default ON, `=0` restores defaults
+first). The first arm is not taken. Its corpus panel runs on this branch.
+
+**The phase on the corpus.** The phase finds a point on 67 of the 74 corpus instances.
+- It spends its whole 9 s budget without a point on 6: 4stufen, bchoco06/07/08, beuster and hda.
+- It declines ex8_5_3 in 0.03 s.
+
+A longer phase when nothing is found therefore costs the corpus little. Phase-budget probe
+at 18 s: deb9 and crudeoil_lee2_08 gain.

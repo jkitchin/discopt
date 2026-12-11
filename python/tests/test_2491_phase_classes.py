@@ -152,11 +152,15 @@ def test_phase_runs_linear_rounding_first_on_linear_rows(monkeypatch):
 
 
 # ------------------------------------------------------------- feasibility_nlp
-def test_feasibility_nlp_is_default_off():
+def test_feasibility_nlp_is_default_on(monkeypatch):
+    """Graduated on its section 5 panel (2026-12-11); ``off`` opts out."""
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, HEURISTIC_KEYS, SolverTuning
 
+    monkeypatch.delenv("DISCOPT_HEUR_FEASIBILITY_NLP", raising=False)
     assert "feasibility_nlp" in HEURISTIC_KEYS
-    assert "feasibility_nlp" in DEFAULT_OFF_HEURISTICS
+    assert "feasibility_nlp" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("feasibility_nlp")
+    monkeypatch.setenv("DISCOPT_HEUR_FEASIBILITY_NLP", "off")
     assert not SolverTuning().heuristic_runs("feasibility_nlp")
 
 
@@ -263,3 +267,40 @@ def test_check_variable_bounds_matches_the_per_variable_test():
         executed += 1
     oks = sum(check_variable_bounds(m, x).ok for x in cases)
     assert executed == len(cases) and 0 < oks < executed
+
+
+def _leaf_model():
+    m = dm.Model("leaf2491")
+    x = m.continuous("x", lb=-2, ub=2)
+    y = m.integer("y", lb=0, ub=3)
+    m.subject_to(x * x + y >= 1.5)
+    m.minimize((x - 0.3) ** 2 + y)
+    return m
+
+
+@pytest.mark.parametrize(
+    "flag, first",
+    [(None, "limited-memory"), ("1", "limited-memory"), ("0", None)],
+)
+def test_nl_dive_leaf_tries_limited_memory_first(monkeypatch, flag, first):
+    """The leaf NLP's first attempt is the limited-memory Hessian (#2491); ``=0``
+    restores the defaults first."""
+    if flag is None:
+        monkeypatch.delenv("DISCOPT_NL_DIVE_LBFGS_FIRST", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_NL_DIVE_LBFGS_FIRST", flag)
+    from discopt.solvers.nlp_backend import get_nlp_solver
+
+    inner = get_nlp_solver("auto")
+    seen = []
+
+    def backend(evaluator, x0, *a, options=None, **k):
+        seen.append(dict(options or {}))
+        return inner(evaluator, x0, *a, options=options, **k)
+
+    r = H.nl_dive(_leaf_model(), time_limit=20.0, backend=backend)
+    assert r.status == "found", r.reason
+    assert seen, "no leaf NLP ran"
+    assert seen[0].get("hessian_approximation") == first
+    # The first attempt gets half the time left, the last all of it.
+    assert seen[0]["max_wall_time"] <= 10.0 + 1e-9

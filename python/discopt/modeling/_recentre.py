@@ -246,12 +246,37 @@ def _canonical(aff: _Aff) -> Expression:
 _AFFINE_ONLY: Any = object()
 
 
+def selective_enabled() -> bool:
+    """``DISCOPT_RECENTRE_SELECTIVE`` (#2491), read at call time. ON (the default):
+    an affine subtree that holds no moved variable keeps its structure, rebuilt
+    over the twin's variables; only a subtree with a moved variable is folded into
+    ``sum_i a_i z_i + k``. ``=0`` folds every scalar affine subtree, as before.
+
+    Folding exists for the ``(z + c) - c`` a moved variable leaves behind (#1542). A
+    subtree without one is the user's own expression, so folding it changed nothing
+    but its form, and the form cost time: on primary (one variable moved) every
+    linear row became a sum of ``-1 * x`` products, which doubled the Rust FBBT's
+    cost per row visit (2.62 -> 4.92 us; identical dive, 162 nodes). The phase's
+    ``nl_dive`` then ran out of its share and the 30 s solve found no point, where
+    the unrecentred solve finds one in 1.5 s."""
+    return os.environ.get("DISCOPT_RECENTRE_SELECTIVE", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+    )
+
+
 class _Rewriter:
-    """``x -> z + c`` substitution with every scalar affine subtree folded."""
+    """``x -> z + c`` substitution with every scalar affine subtree that holds a
+    moved variable folded (every one with :func:`selective_enabled` off)."""
 
     def __init__(self, var_map: dict[int, Variable], shifts: dict[int, np.ndarray]):
         self.var_map = var_map  # id(old var) -> new var
         self.shifts = shifts  # id(old var) -> c (only moved vars)
+        # The twin's variables that were moved: an affine subtree whose leaves avoid
+        # them keeps its structure (``selective_enabled``).
+        self.selective = selective_enabled()
+        self.moved_new = {id(var_map[k]) for k in shifts}
         self.memo: dict[int, tuple[Expression, Optional[_Aff]]] = {}
         # One folded node per source node. ``_canonical`` builds a fresh node, so
         # without this a shared subexpression is DE-shared: ``y * y`` (one
@@ -277,6 +302,18 @@ class _Rewriter:
 
     def _leaf_aff(self, node: Expression, leaf_key: tuple, shift: float) -> _Aff:
         return ({leaf_key: 1.0}, float(shift), {leaf_key: node})
+
+    def _kept(self, aff: Optional[_Aff]) -> bool:
+        """Whether affine ``aff`` keeps its structure: selective mode, and none of
+        its leaves is (an element of) a moved variable. A cancelled term still
+        lists its leaf, so a subtree a moved variable ever touched is folded."""
+        if not self.selective or aff is None:
+            return False
+        for leaf in aff[2].values():
+            base = leaf.base if isinstance(leaf, IndexExpression) else leaf
+            if id(base) in self.moved_new:
+                return False
+        return True
 
     def _rw_impl(self, expr: Expression) -> tuple[Expression, Optional[_Aff]]:
         if isinstance(expr, Constant):
@@ -317,13 +354,24 @@ class _Rewriter:
             child, caff = self._rw(expr.operand)
             if expr.op == "neg" and caff is not None:
                 coefs, const, leaves = caff
-                return _AFFINE_ONLY, ({k: -a for k, a in coefs.items()}, -const, leaves)
+                naff: _Aff = ({k: -a for k, a in coefs.items()}, -const, leaves)
+                if self._kept(naff):
+                    if child is _AFFINE_ONLY:
+                        raise AssertionError("recentre: a kept subtree has a folded child")
+                    return UnaryOp("neg", child), naff
+                return _AFFINE_ONLY, naff
             return UnaryOp(expr.op, self._emit(child, caff)), None
         if isinstance(expr, BinaryOp):
             left, laff = self._rw(expr.left)
             right, raff = self._rw(expr.right)
             aff = _combine(expr.op, laff, raff)
             if aff is not None:
+                if self._kept(aff):
+                    # Both children are affine without a moved variable, so both were
+                    # kept as written: neither is the fold-only marker.
+                    if left is _AFFINE_ONLY or right is _AFFINE_ONLY:
+                        raise AssertionError("recentre: a kept subtree has a folded child")
+                    return BinaryOp(expr.op, left, right), aff
                 return _AFFINE_ONLY, aff
             return BinaryOp(expr.op, self._emit(left, laff), self._emit(right, raff)), None
         if type(expr) is FunctionCall:
@@ -338,6 +386,10 @@ class _Rewriter:
                 acc: _Aff = ({}, 0.0, {})
                 for _, a in parts:
                     acc = _combine("+", acc, a)  # type: ignore[assignment]
+                if self._kept(acc):
+                    if any(n is _AFFINE_ONLY for n, _ in parts):
+                        raise AssertionError("recentre: a kept subtree has a folded child")
+                    return SumOverExpression([n for n, _ in parts]), acc
                 return _AFFINE_ONLY, acc
             return SumOverExpression([self._emit(n, a) for n, a in parts]), None
         raise RecentreUnsupported(f"no rewrite rule for {type(expr).__name__}")
@@ -349,6 +401,8 @@ class _Rewriter:
         the rewrite preserves the DAG's sharing."""
         if aff is None or (node is not _AFFINE_ONLY and _is_leaf(node)):
             return node
+        if node is not _AFFINE_ONLY and self._kept(aff):
+            return node  # no moved variable: the subtree as written (selective)
         out = self.emitted.get(id(aff))
         if out is None:
             out = _canonical(aff)

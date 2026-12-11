@@ -112,9 +112,10 @@ _HEUR_MODES = ("auto", "on", "off")
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
 #: change that. ``nl_dive`` (#2491) graduated on its panel (2026-12-10, with
-#: ``DISCOPT_EXACT_CONSTANT_ABS``).
-#: ``lp_dive`` and ``feasibility_nlp`` (#2491) are new and off pending their panels.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "lp_dive", "feasibility_nlp"})
+#: ``DISCOPT_EXACT_CONSTANT_ABS``), and ``feasibility_nlp`` (#2491) on its panel
+#: (2026-12-11, with ``DISCOPT_HEUR_FIRST_LINEAR_ROWS``).
+#: ``lp_dive`` (#2491) is new and off pending its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "lp_dive"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2781,9 +2782,8 @@ class SolverTuning:
     """The model's rows as an NLP with the objective dropped, integers fixed at the
     start's rounded values (#2491, :func:`discopt.heuristics.feasibility_nlp`), run
     first in the heuristics-first phase on a model with no integer column
-    (:func:`discopt.solver._heur_first_schedule`). ``"auto"`` (OFF pending its
-    section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS` and
-    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+    (:func:`discopt.solver._heur_first_schedule`). ``"auto"`` (ON since its section 5
+    panel, 2026-12-11, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:
