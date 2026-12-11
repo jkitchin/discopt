@@ -86,6 +86,11 @@ OUT_OF_SCOPE = {
 #: stops the blind spot from reopening somewhere new.
 NOT_A_GATE = {
     "DISCOPT_DECOMP_STORE": "a filesystem path for the decomposition record store",
+    "DISCOPT_OA_NODE_CUT_CAP": (
+        "a row count for the lp_nlp_bb fractional-node ECP budget (SP-4); unset defers to "
+        "500, or to DISCOPT_OA_NODE_CUT_CAP_SCALE's object-scaled cap, so there is no "
+        "literal default to scan; a number, not a gate"
+    ),
     "DISCOPT_FARKAS_FLOAT_CERT": (
         "a three-way selector for the exact Farkas check's final test (#2225): `1` (the "
         "default) certifies in floating point first, `0` runs the exact test only, `check` "

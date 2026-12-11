@@ -20026,3 +20026,52 @@ defect, but HiGHS's search on the linearized binary QP is what bounds these
 instances. Do not build the reclaim for solve count without new evidence (for
 example, a population where HiGHS certifies between 0.65T and T).
 
+## 143. SCIP parity SP-4: the fractional-cut budget must scale with what is cut separately (2026-12-10)
+
+**Claim tested.** SP-4 of `scip-parity-plan.md` named the `lp_nlp_bb` master's
+cut loop as the reason 64 SCIP-solved convex MINLPs stay open at 30 s.
+
+**Root gap (entry step 1-3).** 19 instances with both a discopt and a SCIP
+root bound: median root gap closed 0.513 (discopt) against 0.648 (SCIP default),
+a 0.135 difference, so the kill criterion (within 0.10) does not fire. The largest
+differences are squfl020-040 (0.536 vs 0.999), squfl025-030 (0.355 vs 0.966),
+rsyn*m (0.16-0.71 vs 0.60-0.81), no7, clay and sssd. The plan's statement that
+the lazy master's root loop is "c-MIR only" is wrong: `_lazy_root_cut_kwargs`
+runs Gomory, knapsack cover and c-MIR rounds in `milp_driver.rs`.
+
+**Existing knobs (entry step 4).** `DISCOPT_OA_NODE_CUT_ROUNDS=20
+DISCOPT_OA_NODE_CUT_CAP=5000` on all 64, 2 reps: squfl020-040 and squfl025-025
+certify in both ON reps and neither OFF rep, none lost, none wrong. 20 rounds at
+the default cap change nothing. The flat raise costs bound and node throughput
+where few objects are cut (batchs 1900 -> 116 nodes, weaker bound; clay weaker).
+
+**Mechanism.** The fractional-node hook adds rows per object it cuts
+separately, one tangent per OA-eligible nonlinear row and per disaggregated
+epigraph column, against a whole-model cap of 500 rows. The squfl models carry
+625-1000 perspective terms in a separable objective, so the cap runs out before
+each term has one fractional tangent. The batchs models have 1 object and clay
+40-60, so their trade is not the same. Rule: `cap = max(500, K * n_objects)`,
+identical to today at 62 objects or fewer at K = 8.
+
+**Choice of K.** On the 15 instances of the 64 where the rule can fire, 2
+reps: K = 5 converted squfl020-050 only; K = 8 converted squfl020-040,
+squfl020-050 and squfl025-025. 20 rounds on top of K = 8 lost squfl020-050, so
+rounds stay at 2.
+
+**Panels** (`DISCOPT_OA_NODE_CUT_CAP_SCALE`, branch
+`claude/oa-node-cut-cap-scale-1796941487`, OFF vs ON, 2 reps, 30 s, shuffled,
+3 workers, every incumbent verified with `verify_point` on a fresh parse):
+
+| panel | instances | checks | problems | solved runs OFF -> ON | lost | wall OFF -> ON |
+|---|---|---|---|---|---|---|
+| rule fires (census) | 39 | 156 | 0 | 27 -> 33 | 0 | 1876 -> 1817 s |
+| protect | 81 | 320 | 0 | 157 -> 158 | 0 | 2339 -> 2317 s |
+
+Newly solved (both ON reps, neither OFF rep): squfl020-040, squfl025-025.
+squfl015-060 goes from 1 of 2 to 2 of 2. squfl020-050 is 1 of 2 ON and 0 of 2
+OFF: its ON reps split 20 nodes certified against 421 nodes at bound 159, so its
+outcome is not stable at 30 s. The one looser bound is syn40m04m (maximisation,
+903.1 -> 910.7 against 901.75, uncertified in both arms). The census found the
+39 by running every instance whose `.nl` header has more than 62 nonlinear
+constraints or objective variables (590) for 4 s and then 15 s; 69 still
+reported no route at 15 s and are not classified.
