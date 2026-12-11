@@ -47044,8 +47044,9 @@ def _solve_milp_lazy_native(
         # #2494: the driver overruled the accepting return ``_separate`` just made
         # for ``x``: ``x`` breaks a row the driver holds (this route passes no node
         # callback, so one the user's callback returned earlier and does not return
-        # again), so the tree never adopts it. Forget what that return recorded, so ``best_min`` stays the
-        # incumbent (the repair's gate) and ``incumbent_obj`` stays truthful.
+        # again), so the tree never adopts it. Forget what that return recorded, so
+        # ``best_min`` stays the incumbent (the repair's gate) and ``incumbent_obj``
+        # stays truthful.
         undo, rep["undo"] = rep["undo"], None
         xa = np.asarray(x, dtype=np.float64)
         if undo is None or undo[0].shape != xa.shape or not np.array_equal(undo[0], xa):

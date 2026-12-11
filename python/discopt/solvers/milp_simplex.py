@@ -2364,9 +2364,10 @@ def solve_milp_with_lazy_cuts(
     row the driver holds, either one ``lazy_callback`` returned earlier (folded into
     the relaxation) or a ``node_callback`` row (folded or still staged), which
     ``lazy_callback`` may never have returned. Either way it is rejected and never
-    adopted. A separator returns each row once, so it can accept such a point; one that records the points it accepts (as its own incumbent)
-    must forget ``x`` here. ``callback_stats["lazy_overruled"]`` counts the
-    overrules whether or not the callback is given.
+    adopted. A separator returns each row once, so it can accept such a point; one
+    that records the points it accepts (as its own incumbent) must forget ``x`` here.
+    ``callback_stats["lazy_overruled"]`` counts the overrules whether or not the
+    callback is given.
 
     ``callback_stats`` reports ``mipsol_calls`` (separator invocations),
     ``lazy_cuts`` (rows the separator returned), ``driver_lazy_calls`` (the same
