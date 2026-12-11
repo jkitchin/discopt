@@ -5657,6 +5657,16 @@ fn try_root_reduced_cost(
         orig.n,
     )?;
     let v = sobj + obj_const;
+    // A restarted search holds the earlier incumbent only as `objective_cutoff`, and
+    // `inject_incumbent` does not check it: a point at or above the cutoff became the
+    // search's incumbent (mik-250-20-75-5: 8,622 against a -51,532 cutoff, after which
+    // the innermost restarted search stopped at 1 node with no bound).
+    if let Some(w) = opts.objective_cutoff {
+        if v >= w - 1e-9 * (1.0 + w.abs()) {
+            crate::profile::incr(crate::profile::Ctr::RootRcAboveCutoff);
+            return None;
+        }
+    }
     if inc.is_some_and(|w| v >= w - 1e-9 * (1.0 + w.abs())) {
         return None;
     }
@@ -5851,6 +5861,30 @@ fn charge_sub_mip(
         }
         v[d] += c;
     });
+}
+
+thread_local! {
+    /// `(heuristic, total)` LP iterations of the searches a top-level solve finished
+    /// before its current restarted search. HiGHS keeps `heuristic_lp_iterations` and
+    /// `total_lp_iterations` across `performRestart`; the driver's per-search counter
+    /// ([`HEUR_LP_ITERS`]) restarts at zero, so the root effort gate adds these.
+    static RESTART_EFFORT_CARRY: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// HiGHS's `moreHeuristicsAllowed` at a root: the early-search branch (no nodes or
+/// leaves yet) over the iterations of this top-level solve, restarts included, with the
+/// root's own LP iterations `root_lp_iters`.
+fn root_heuristics_allowed(root_lp_iters: usize) -> bool {
+    use crate::bnb::highs_search::heur_effort as he;
+    let (carry_h, carry_t) = RESTART_EFFORT_CARRY.with(|c| c.get());
+    let h = heur_lp_iters_here();
+    let st = he::EffortState {
+        submip: in_sub_mip(),
+        heuristic_lp_iterations: carry_h + h,
+        total_lp_iterations: carry_t + root_lp_iters as i64 + h,
+        ..Default::default()
+    };
+    he::more_heuristics_allowed(&st, he::heuristic_effort(in_sub_mip()))
 }
 
 /// The heuristic LP iterations charged at this driver depth.
@@ -7514,6 +7548,12 @@ fn search_with_restarts(
     let Some(req) = highs_env::take_restart_request() else {
         return pre;
     };
+    // The finished search's iterations stay in the root effort gate's totals.
+    let pre_heur = heur_lp_iters_here();
+    RESTART_EFFORT_CARRY.with(|c| {
+        let (h, t) = c.get();
+        c.set((h + pre_heur, t + pre.lp_iters as i64 + pre_heur));
+    });
     let (gl, gu) = (&req.gl, &req.gu);
     // `appendCutsToModel`: each carried cut `lo <= g x <= hi` becomes the row
     // `g x - t = 0` with a fresh slack `t` in `[lo, hi]`, after the model's rows and
@@ -7660,7 +7700,7 @@ fn search_with_restarts(
     } else {
         f64::INFINITY
     };
-    out.bound = r.bound.min(inc);
+    out.bound = restart_bound(pre.bound, r.bound, inc);
     out.status = match r.status {
         MilpStatus::Optimal => MilpStatus::Optimal,
         // No point better than the incumbent: it is optimal.
@@ -7680,6 +7720,25 @@ fn search_with_restarts(
         );
     }
     out
+}
+
+/// The bound a restarted solve reports: the larger of the bound the search proved
+/// before the restart (`pre`) and the restarted search's own (`post`), capped by the
+/// incumbent. Both searches minimise the same objective (same `c`, same `obj_const`),
+/// and the restarted model only adds the carried cuts and tightens the box to the
+/// global domain, so each is a valid lower bound and so is their maximum. HiGHS keeps
+/// `lower_bound` across `performRestart` the same way. Reporting `post` alone lost a
+/// proved bound whenever the restarted root stopped at the deadline before its LP
+/// produced one: mik-250-20-75-5 at 20 s returned `bound None` at 1 node after three
+/// root restarts, with root bounds near -51,640 proved before them. A non-finite or
+/// infeasibility-sentinel `pre` bound carries nothing.
+fn restart_bound(pre: f64, post: f64, inc: f64) -> f64 {
+    let pre = if pre.is_finite() && pre < INFEAS_SENTINEL - 1.0 {
+        pre
+    } else {
+        f64::NEG_INFINITY
+    };
+    post.max(pre).min(inc)
 }
 
 /// `DISCOPT_MILP_PRESOLVE_ABS_CHECK` (default ON, `=0` opts out): also check a
@@ -8498,6 +8557,7 @@ fn solve_milp_node_search(
     // counter of the since-retired `DISCOPT_MILP_PREINC_SCORE`).
     let (_milp_depth_guard, milp_depth) = MilpDepthGuard::enter();
     if milp_depth == 0 && !in_restarted_search() {
+        RESTART_EFFORT_CARRY.with(|c| c.set((0, 0)));
         crate::profile::begin_solve();
         // The search reads `DISCOPT_MILP_CLIQUE_DOMAIN` only when it starts, and a solve
         // that closes at the root (`DISCOPT_MILP_ROOT_GAP_EXIT`) or in presolve never
@@ -8802,6 +8862,17 @@ fn solve_milp_node_search(
     macro_rules! adopt_heuristic_point {
         ($x:expr, $v:expr) => {{
             let (hx, hv): (Vec<f64>, f64) = ($x, $v);
+            // A point at or above the search's objective cutoff is no improvement: a
+            // restarted search holds the earlier incumbent only as the cutoff, and
+            // `inject_incumbent` does not check it, so such a point became the search's
+            // incumbent (mik-250-20-75-5: 8,622 against a -51,532 cutoff; the innermost
+            // restarted search then stopped at 1 node with no bound).
+            let above_cutoff = opts
+                .objective_cutoff
+                .is_some_and(|w| hv >= w - 1e-9 * (1.0 + w.abs()));
+            if above_cutoff {
+                crate::profile::incr(crate::profile::Ctr::HeurAboveCutoff);
+            } else {
             match lazy {
                 None => {
                     tm.inject_incumbent(hx, hv);
@@ -8830,6 +8901,7 @@ fn solve_milp_node_search(
                         }
                     }
                 }
+            }
             }
         }};
     }
@@ -9313,7 +9385,12 @@ fn solve_milp_node_search(
                 // point first (mik-250-20-75-2: certified in 10 s at 1,884 nodes, lost
                 // at 20 s with 7,568 nodes; discarding the heuristic's point restored it).
                 let before = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
-                if root_reduced_cost_enabled() {
+                // `if (upper_limit != kHighsInf && !moreHeuristicsAllowed()) break;`
+                let rc_effort_ok = before.is_none() || root_heuristics_allowed(lp_iters);
+                if root_reduced_cost_enabled() && !rc_effort_ok {
+                    crate::profile::incr(crate::profile::Ctr::RootRcEffortRefused);
+                }
+                if root_reduced_cost_enabled() && rc_effort_ok {
                     if let Some(lk) = lurk.as_ref() {
                         let inc = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                         if let Some((sx, sobj)) = try_root_reduced_cost(
@@ -23796,6 +23873,64 @@ mod root_cut_budget_tests {
         assert_eq!(k0, 0);
         super::ROOT_RC_CUTOFF_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
+    }
+
+    /// A search given an objective cutoff never adopts a heuristic point at or above it.
+    /// A restarted search holds the earlier incumbent only as its cutoff, and
+    /// `inject_incumbent` does not check the cutoff, so a worse root RENS / reduced-cost
+    /// point became its incumbent (mik-250-20-75-5). Here the cutoff lies below the
+    /// optimum, so no point is admissible: the result holds no incumbent, and the
+    /// heuristics did offer points (counted as refused).
+    #[test]
+    fn heuristic_points_above_the_cutoff_are_not_adopted() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        let (sp, m, ns, c, b, l, u) = knapsack(60);
+        let n = l.len();
+        let mut o = budget_opts(ns, None);
+        o.cut_rounds = 3;
+        o.presolve = false;
+        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        assert_eq!(full.status, MilpStatus::Optimal);
+        crate::profile::reset_totals();
+        o.objective_cutoff = Some(full.obj - 0.5);
+        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        let refused = crate::profile::counter_snapshot()
+            .into_iter()
+            .find(|(k, _)| *k == "HeurAboveCutoff")
+            .map(|(_, v)| v)
+            .expect("counter");
+        crate::profile::set_enabled(false);
+        assert!(
+            !(r.obj < full.obj - 0.5),
+            "a point below the optimum: {} vs {}",
+            r.obj,
+            full.obj
+        );
+        assert!(
+            !(r.obj.is_finite() && r.obj < INFEAS_SENTINEL - 1.0),
+            "the search adopted {} above its cutoff {}",
+            r.obj,
+            full.obj - 0.5
+        );
+        assert!(refused > 0, "no heuristic offered a point: the probe did not fire");
+    }
+
+    /// A restarted solve keeps the bound proved before the restart when the restarted
+    /// search has none (stopped in its root) or a weaker one, and never reports a bound
+    /// above the incumbent or from a non-finite / sentinel earlier bound.
+    #[test]
+    fn restart_keeps_the_bound_proved_before_it() {
+        let inf = f64::INFINITY;
+        assert_eq!(super::restart_bound(-51640.0, f64::NEG_INFINITY, -51532.0), -51640.0);
+        assert_eq!(super::restart_bound(-51640.0, -51700.0, -51532.0), -51640.0);
+        assert_eq!(super::restart_bound(-51640.0, -51600.0, -51532.0), -51600.0);
+        assert_eq!(super::restart_bound(-51640.0, -51500.0, -51532.0), -51532.0);
+        assert_eq!(super::restart_bound(f64::NEG_INFINITY, -10.0, inf), -10.0);
+        assert_eq!(super::restart_bound(f64::NAN, -10.0, inf), -10.0);
+        assert_eq!(super::restart_bound(INFEAS_SENTINEL, -10.0, inf), -10.0);
+        // An infeasible restarted search with no incumbent keeps its verdict.
+        assert_eq!(super::restart_bound(-5.0, INFEAS_SENTINEL, inf), INFEAS_SENTINEL);
     }
 
     /// `DISCOPT_HIGHS_ROOT_REDCOST`: the root reduced-cost heuristic builds the lurking
