@@ -220,3 +220,89 @@ def test_kernel_propagation_includes_the_dag_fbbt():
     assert np.all(out[0][:n0] >= np.asarray(dag[0]) - 1e-9)
     assert np.all(out[1][:n0] <= np.asarray(dag[1]) + 1e-9)
     assert out[1][1] <= 4.0 + 1e-9
+
+
+def _verify_calls_on(monkeypatch, delay: float = 0.0):
+    """Patch ``verify_point`` to log (and optionally delay) every call."""
+    import time
+
+    import discopt.validation.feasibility as F
+
+    real = F.verify_point
+    calls: list = []
+
+    def spy(model, x, *a, **k):
+        if delay:
+            time.sleep(delay)
+        calls.append(np.array(x, dtype=np.float64, copy=True))
+        return real(model, x, *a, **k)
+
+    monkeypatch.setattr(F, "verify_point", spy)
+    return calls
+
+
+def test_the_found_point_is_verified_once(monkeypatch):
+    """The completion verifies its point on the declared model and the result is
+    reused: verifying it again at the end cost a second ``verify_point`` (0.06 s on
+    gastrans582_mild11, run after the deadline when the find was late)."""
+    calls = _verify_calls_on(monkeypatch)
+    r = heuristics.lp_dive(_model(), time_limit=20.0)
+    assert r.status == "found", (r.reason, r.stats)
+    same = [c for c in calls if c.shape == r.x_flat.shape and np.allclose(c, r.x_flat)]
+    assert len(same) == 1, len(same)
+
+
+def test_a_late_completion_leaves_time_to_verify(monkeypatch):
+    """A completion NLP that runs to its cap must still leave the verification its
+    measured time before the deadline. Measured on gastrans582_mild11 at 30 s: the
+    NLP returned at 30.25 s and two verifications took the heuristic to 30.46 s."""
+    import time
+
+    from discopt import heuristics as H
+
+    delay = 0.4
+    _verify_calls_on(monkeypatch, delay=delay)
+    real_backend = H._backend
+    caps: list = []
+
+    def slow_backend(options):
+        be = real_backend(options)
+
+        def call(ev, x0, options=None, **k):
+            out = be(ev, x0, options=options, **k)
+            cap = float((options or {}).get("max_wall_time", 0.0))
+            caps.append(cap)
+            time.sleep(cap)  # an NLP that uses its whole cap
+            return out
+
+        return call
+
+    monkeypatch.setattr(H, "_backend", slow_backend)
+    limit = 6.0
+    t0 = time.perf_counter()
+    r = H.lp_dive(_model(), time_limit=limit)
+    wall = time.perf_counter() - t0
+    assert caps, "no completion NLP ran"
+    assert r.status == "found", (r.reason, r.stats)
+    assert wall <= limit + 0.3, (wall, caps)
+
+
+def test_propagate_box_time_limit_returns_a_box_inside_the_input():
+    """``propagate_box(..., time_limit_ms)`` (#2491): a limited call still returns a
+    valid box (never a refusal on account of the limit); unlimited is unchanged."""
+    from discopt import _lp_dive
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.heuristics import _box
+
+    m = _model()
+    rep = readonly_model_repr(m)
+    lb, ub = (np.asarray(a, dtype=np.float64) for a in _box(m))
+    full = rep.propagate_box(lb.copy(), ub.copy())
+    same = rep.propagate_box(lb.copy(), ub.copy(), None)
+    assert full is not None and same is not None
+    assert np.array_equal(full[0], same[0]) and np.array_equal(full[1], same[1])
+    lim = rep.propagate_box(lb.copy(), ub.copy(), 1)
+    assert lim is not None
+    assert np.all(np.asarray(lim[0]) >= lb) and np.all(np.asarray(lim[1]) <= ub)
+    assert _lp_dive._ms_left(None) is None
+    assert _lp_dive._ms_left(0.0) == 1  # a deadline long past still gets 1 ms

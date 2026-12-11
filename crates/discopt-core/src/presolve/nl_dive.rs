@@ -91,6 +91,8 @@ pub struct NlDiveStats {
     pub shaved: usize,
     /// Boxes (leaves or nodes) that shaving proved empty.
     pub shave_refuted: usize,
+    /// Propagation calls stopped by their deadline before a fixpoint.
+    pub deadline_stops: usize,
 }
 
 /// Width of a box below which a column counts as fixed for the volume score.
@@ -99,6 +101,8 @@ const MIN_WIDTH: f64 = 1e-9;
 const MAX_WIDTH: f64 = 1e6;
 /// Relative bound change that re-queues a column's rows.
 const REQUEUE_TOL: f64 = 1e-7;
+/// Row visits between clock reads in [`Propagator::propagate_until`].
+const DEADLINE_CHECK_VISITS: usize = 256;
 
 /// Worklist FBBT over one model.
 pub struct Propagator<'a> {
@@ -176,6 +180,27 @@ impl<'a> Propagator<'a> {
         stats: &mut NlDiveStats,
         max_row_visits: usize,
     ) -> bool {
+        self.propagate_until(bounds, changed, stats, max_row_visits, None)
+    }
+
+    /// [`Self::propagate`], stopping at `deadline` as well as at the visit cap.
+    ///
+    /// The worklist re-queues a row whenever a bound moves by more than
+    /// `REQUEUE_TOL` relative, so rows that tighten each other in small steps can
+    /// run for seconds before reaching a fixpoint or an empty box. Measured on a
+    /// gastrans582_mild11 box from the lp_dive refuter (#2491): one call took
+    /// 7.85-9.55 s, then proved the box empty. Stopping early is sound: every
+    /// intermediate box is a valid tightening of the input, and a stopped call
+    /// returns `true` (nothing proved empty), so it only refutes less. The clock is
+    /// read every `DEADLINE_CHECK_VISITS` row visits.
+    pub fn propagate_until(
+        &mut self,
+        bounds: &mut [Interval],
+        changed: Option<&[usize]>,
+        stats: &mut NlDiveStats,
+        max_row_visits: usize,
+        deadline: Option<Instant>,
+    ) -> bool {
         stats.propagations += 1;
         let mut queue: VecDeque<usize> = VecDeque::new();
         self.queued.iter_mut().for_each(|q| *q = false);
@@ -203,6 +228,11 @@ impl<'a> Propagator<'a> {
             self.queued[ci] = false;
             visits += 1;
             if visits > max_row_visits {
+                break;
+            }
+            if visits % DEADLINE_CHECK_VISITS == 0 && deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                stats.deadline_stops += 1;
                 break;
             }
             let c = &self.model.constraints[ci];
@@ -278,10 +308,12 @@ impl Propagator<'_> {
                 stats.shave_tests += 1;
                 let mut low = b.clone();
                 low[j] = Interval::new(lo, mid);
-                let low_ok = self.propagate(&mut low, Some(&[j]), stats, max_row_visits);
+                let low_ok =
+                    self.propagate_until(&mut low, Some(&[j]), stats, max_row_visits, deadline);
                 let mut high = b.clone();
                 high[j] = Interval::new(mid, hi);
-                let high_ok = self.propagate(&mut high, Some(&[j]), stats, max_row_visits);
+                let high_ok =
+                    self.propagate_until(&mut high, Some(&[j]), stats, max_row_visits, deadline);
                 match (low_ok, high_ok) {
                     (false, false) => return false,
                     (true, false) => {
@@ -346,7 +378,13 @@ pub fn nl_dive(
     };
     let mut prop = Propagator::new(model);
     let mut root = seed;
-    if !prop.propagate(&mut root, None, &mut stats, opts.max_row_visits) {
+    if !prop.propagate_until(
+        &mut root,
+        None,
+        &mut stats,
+        opts.max_row_visits,
+        opts.deadline,
+    ) {
         stats.root_infeasible = true;
         return (Vec::new(), stats);
     }
@@ -414,7 +452,13 @@ pub fn nl_dive(
                 for (s, half) in halves.into_iter().enumerate() {
                     let mut c = b.clone();
                     c[j] = half;
-                    if prop.propagate(&mut c, Some(&[j]), stats, opts.max_row_visits) {
+                    if prop.propagate_until(
+                        &mut c,
+                        Some(&[j]),
+                        stats,
+                        opts.max_row_visits,
+                        opts.deadline,
+                    ) {
                         let vol = log_volume(model, &c);
                         kids[s] = Some((c, vol));
                     }
@@ -692,5 +736,69 @@ mod tests {
                 "{b:?} vs {full:?}"
             );
         }
+    }
+
+    /// `x - y >= 1` and `y - x >= 1` on `[0, 1e6]^2`: each row raises the other's lower
+    /// bound, so the worklist needs ~5e5 visits to prove the box empty -- the
+    /// slow-convergence shape of the 7.85-9.55 s gastrans582_mild11 call (#2491).
+    fn slow_infeasible() -> ModelRepr {
+        let mut a = ExprArena::new();
+        let mut rows = Vec::new();
+        for (i, j) in [(0, 1), (1, 0)] {
+            let xi = var(&mut a, i);
+            let xj = var(&mut a, j);
+            let body = a.add(ExprNode::BinaryOp {
+                op: BinOp::Sub,
+                left: xi,
+                right: xj,
+            });
+            rows.push(ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: 1.0,
+                name: None,
+            });
+        }
+        let obj = var(&mut a, 0);
+        ModelRepr {
+            arena: a,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: rows,
+            variables: vec![
+                info("x", VarType::Continuous, 0.0, 1e6),
+                info("y", VarType::Continuous, 0.0, 1e6),
+            ],
+            n_vars: 2,
+        }
+    }
+
+    #[test]
+    fn test_2491_propagate_until_stops_at_its_deadline() {
+        let m = slow_infeasible();
+        // Without a deadline the worklist runs on until it proves the box empty.
+        let mut st = NlDiveStats::default();
+        let mut b = seed(&m);
+        assert!(!Propagator::new(&m).propagate(&mut b, None, &mut st, 10_000_000));
+        assert!(st.row_visits > 100_000, "{st:?}");
+        assert_eq!(st.deadline_stops, 0);
+        // A deadline already passed stops it at the first clock read, with a valid
+        // (partially tightened, not empty) box and nothing proved.
+        let mut st = NlDiveStats::default();
+        let mut b = seed(&m);
+        let past = Some(Instant::now());
+        assert!(Propagator::new(&m).propagate_until(&mut b, None, &mut st, 10_000_000, past));
+        assert_eq!(st.deadline_stops, 1);
+        assert!(st.row_visits <= DEADLINE_CHECK_VISITS, "{st:?}");
+        assert!(
+            b.iter().all(|x| x.lo <= x.hi && x.lo >= 0.0 && x.hi <= 1e6),
+            "{b:?}"
+        );
+        // A deadline far away changes nothing.
+        let mut st = NlDiveStats::default();
+        let mut b = seed(&m);
+        let far = Some(Instant::now() + std::time::Duration::from_secs(3600));
+        assert!(!Propagator::new(&m).propagate_until(&mut b, None, &mut st, 10_000_000, far));
+        assert_eq!(st.deadline_stops, 0);
     }
 }

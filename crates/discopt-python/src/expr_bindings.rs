@@ -863,11 +863,19 @@ impl PyModelRepr {
     /// Worklist FBBT from the box `(lb, ub)` (one entry per variable block) to a
     /// fixpoint (#2491). Returns the propagated `(lb, ub)`, or `None` when propagation
     /// proves the box empty. Integer blocks are snapped to integral bounds.
+    ///
+    /// `time_limit_ms` stops the worklist after that many milliseconds (checked every
+    /// 256 row visits) and returns the box reached so far: a valid tightening, never
+    /// `None` on account of the limit. One call on a gastrans582_mild11 box ran
+    /// 7.85-9.55 s before proving it empty. `None` (the default) runs to a fixpoint
+    /// or the visit cap, as before.
+    #[pyo3(signature = (lb, ub, time_limit_ms=None))]
     fn propagate_box(
         &self,
         py: Python<'_>,
         lb: numpy::PyReadonlyArray1<f64>,
         ub: numpy::PyReadonlyArray1<f64>,
+        time_limit_ms: Option<u64>,
     ) -> PyResult<Option<(PyObject, PyObject)>> {
         use discopt_core::presolve::fbbt::Interval;
         use discopt_core::presolve::nl_dive::{NlDiveStats, Propagator};
@@ -880,7 +888,13 @@ impl PyModelRepr {
         }
         let mut b: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
         let mut st = NlDiveStats::default();
-        if !Propagator::new(&self.inner).propagate(&mut b, None, &mut st, 10_000_000) {
+        let deadline = time_limit_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let live = py.allow_threads(|| {
+            Propagator::new(&self.inner)
+                .propagate_until(&mut b, None, &mut st, 10_000_000, deadline)
+        });
+        if !live {
             return Ok(None);
         }
         let l: Vec<f64> = b.iter().map(|x| x.lo).collect();
@@ -975,6 +989,7 @@ impl PyModelRepr {
         d.set_item("shave_tests", st.shave_tests)?;
         d.set_item("shaved", st.shaved)?;
         d.set_item("shave_refuted", st.shave_refuted)?;
+        d.set_item("deadline_stops", st.deadline_stops)?;
         Ok((out.into_any().unbind(), d.into()))
     }
 

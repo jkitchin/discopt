@@ -563,34 +563,58 @@ def lp_dive(
     if run.deadline is None:
         return run.declined("lp_dive needs a time_limit (its OBBT share is a fraction of it)")
     sizes = [int(np.size(v.lb)) for v in model._variables]
-    attempts = (
+    attempts: tuple[dict[str, Any], ...] = (
         {"hessian_approximation": "limited-memory"},
         {"mu_strategy": "adaptive"},
         {},
     )
 
+    # The verdict on the point ``search`` returns, reused as the result: verifying
+    # it a second time at the end ran after the deadline on a late find.
+    verified: list[HeuristicResult] = []
+    # Seconds one ``verify_point`` takes on the declared model, measured, and kept
+    # back from each completion NLP's cap so a point found at the cap is verified
+    # before the deadline. On gastrans582_mild11 at 30 s an NLP that ran to its cap
+    # returned at 30.25 s and its verification ended at 30.46 s (#2491).
+    reserve: list[float] = []
+
+    def _verify(x: np.ndarray) -> HeuristicResult:
+        t = time.perf_counter()
+        res = _finish(model, "lp_dive", x, run.t0, {}, None)
+        took = time.perf_counter() - t
+        reserve[:] = [max(reserve[0], took) if reserve else took]
+        return res
+
     def complete(lo: np.ndarray, hi: np.ndarray, x_lp: np.ndarray) -> Optional[np.ndarray]:
-        with model.saved_bounds():
-            off = 0
-            for v, kk in zip(model._variables, sizes):
-                shape = np.shape(v.lb)
-                v.lb = lo[off : off + kk].reshape(shape)
-                v.ub = hi[off : off + kk].reshape(shape)
-                off += kk
-            evaluator = _evaluator(model)
-            x0 = np.clip(_clipped_midpoint(model), lo, hi)
-            for extra in attempts:
-                left = run.remaining()
-                if left is not None and left <= 0.05:
+        if not reserve:
+            _verify(_clipped_midpoint(model))  # measures the reserve; the verdict is unused
+        for extra in attempts:
+            if float(run.remaining() or 0.0) - reserve[0] <= 0.05:
+                return None
+            with model.saved_bounds():
+                off = 0
+                for v, kk in zip(model._variables, sizes):
+                    shape = np.shape(v.lb)
+                    v.lb = lo[off : off + kk].reshape(shape)
+                    v.ub = hi[off : off + kk].reshape(shape)
+                    off += kk
+                evaluator = _evaluator(model)
+                x0 = np.clip(_clipped_midpoint(model), lo, hi)
+                # Read after the evaluator is built (0.05 s on gastrans582_cool12,
+                # which a cap read before it overran by).
+                left = float(run.remaining() or 0.0) - reserve[0]
+                if left <= 0.05:
                     return None
                 opts = {**extra, "max_wall_time": float(min(nlp_cap, left))}
                 out = run.backend(evaluator, x0, options=opts)
-                if out is None or not _is_nlp_feasible(out):
-                    run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
-                    continue
-                res = _finish(model, "lp_dive", np.asarray(out.x), run.t0, {}, None)
-                if res.status == "found":
-                    return np.asarray(out.x, dtype=np.float64)
+            if out is None or not _is_nlp_feasible(out):
+                run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
+                continue
+            # On the declared model (the bounds are restored above): the shared gate.
+            res = _verify(np.asarray(out.x))
+            if res.status == "found":
+                verified[:] = [res]
+                return np.asarray(out.x, dtype=np.float64)
         return None
 
     # Under ``deterministic`` a sub-solve's wall cap becomes the role-1 remainder
@@ -612,6 +636,13 @@ def lp_dive(
         )
     finally:
         ROLE1_DEADLINE.reset(tok)
+    if reserve:
+        run.stats["verify_reserve_s"] = round(reserve[0], 3)
+    if found is not None and verified:
+        run.close()
+        res = verified[0]
+        res.stats = {**run.stats, "wall": time.perf_counter() - run.t0}
+        return res
     return run.finish(found, reason_if_none=str(run.stats.get("reason", "no point")))
 
 

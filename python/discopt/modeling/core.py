@@ -11067,6 +11067,16 @@ class Model:
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
                 return _unrecentred
             if _rc is not None:
+                # The mapped point is verified on THIS model after the inner solve,
+                # and that ``verify_point`` was the first evaluator build here: on
+                # gastrans582_warm31_95 (``DISCOPT_HEUR_LP_DIVE=on``, 30 s) 0.32 s at
+                # 30.34 s, after the inner solve had spent the whole limit (#2491).
+                # Built now, it is charged to the limit like the twin, and the
+                # verification is a cache hit (the inner solve works on ``_rc.model``,
+                # so nothing it does touches this model's cache).
+                from discopt._tape_nlp_evaluator import make_evaluator as _mk_ev
+
+                _mk_ev(self)
                 _solve_args["time_limit"] = _left_of_limit()
                 result = _recentre.solve_recentred(self, _rc, _solve_args)
                 # The same tail the unrecentred path runs, on THIS model: the

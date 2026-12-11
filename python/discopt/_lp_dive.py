@@ -48,6 +48,19 @@ _INT_TOL = 1e-6
 _NODE_LP_CAP = 2.0
 
 
+def _ms_left(deadline: Optional[float]) -> Optional[int]:
+    """``propagate_box``'s ``time_limit_ms`` for a ``perf_counter`` ``deadline``.
+
+    The DAG FBBT has no time limit of its own, and one call on a gastrans582_mild11
+    refuter box ran 7.85-9.55 s before proving the box empty (#2491), which put the
+    refuter about 8 s past its share. At least 1 ms, so a call at the deadline still
+    returns a box (the input, propagated a little), never a refusal.
+    """
+    if deadline is None:
+        return None
+    return max(1, int((deadline - time.perf_counter()) * 1000.0))
+
+
 def _milp_arrays(milp, n: int, highspy):
     """``(A csr, b_ub, c, col_lo, col_hi)`` of a relaxation, HiGHS infinities."""
     import scipy.sparse as sp
@@ -113,8 +126,8 @@ class _NodeLP:
         A, b, c, lo, hi = _milp_arrays(milp, lb.size, self.highspy)
         return _highs_lp(A, b, c, lo, hi, self.highspy), A.shape[1]
 
-    def propagate(self, lb: np.ndarray, ub: np.ndarray):
-        r = self.rep.propagate_box(lb, ub)
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
+        r = self.rep.propagate_box(lb, ub, _ms_left(deadline))
         if r is None:
             return None
         return np.asarray(r[0], float), np.asarray(r[1], float)
@@ -217,7 +230,7 @@ class _KernelNodeLP(_NodeLP):
         c = np.unique(np.concatenate(parts)) if parts else np.zeros(0, np.int64)
         return c[(c >= 0) & (c < self.n_orig)]
 
-    def propagate(self, lb: np.ndarray, ub: np.ndarray):
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
         """The model's DAG FBBT on the original columns, then the kernel's lifted FBBT.
 
         The DAG pass sees the original expressions (the square and ``abs`` rules of
@@ -226,7 +239,7 @@ class _KernelNodeLP(_NodeLP):
         5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
         """
         n0 = self.n_orig
-        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy())
+        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy(), _ms_left(deadline))
         if rr is None:
             return None
         lb, ub = lb.copy(), ub.copy()
@@ -274,7 +287,7 @@ def refute_box(
         if nodes >= max_nodes or time.perf_counter() >= deadline:
             return "open", None, nodes
         lo_, hi_, basis = stack.pop()
-        pr = node_lp.propagate(lo_, hi_)
+        pr = node_lp.propagate(lo_, hi_, deadline)
         if pr is None:
             continue
         lo_, hi_ = pr
@@ -502,7 +515,7 @@ def search(
     lb0, ub0 = _box(model)
     lb0 = np.asarray(lb0, dtype=np.float64)
     ub0 = np.asarray(ub0, dtype=np.float64)
-    r = rep.propagate_box(lb0, ub0)
+    r = rep.propagate_box(lb0, ub0, _ms_left(deadline))
     if r is None:
         stats["reason"] = "FBBT proves the box empty"
         return None
@@ -524,7 +537,7 @@ def search(
     if isinstance(node_lp, _KernelNodeLP):
         # Boxes are over the lifted columns; the original ones are the first n0.
         cols = node_lp.operand_columns()
-        pr = node_lp.propagate(node_lp.lo0.copy(), node_lp.hi0.copy())
+        pr = node_lp.propagate(node_lp.lo0.copy(), node_lp.hi0.copy(), deadline)
         if pr is None:
             stats["reason"] = "the kernel's FBBT proves the box empty"
             return None
@@ -556,7 +569,7 @@ def search(
         if ob is None:
             stats["reason"] = "the root LP is infeasible"
             return None
-        rr = node_lp.propagate(ob[0], ob[1])
+        rr = node_lp.propagate(ob[0], ob[1], deadline)
         if rr is None:
             stats["obbt_box_refuted_by_fbbt"] = True
             break
@@ -572,7 +585,7 @@ def search(
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
         lo, hi, basis = stack.pop()
-        rr = node_lp.propagate(lo, hi)
+        rr = node_lp.propagate(lo, hi, deadline)
         if rr is None:
             refuted += 1
             continue
@@ -595,7 +608,7 @@ def search(
             fl, fu = flb.copy(), fub.copy()
             fl[ints] = v
             fu[ints] = v
-            rc = rep.propagate_box(fl, fu)
+            rc = rep.propagate_box(fl, fu, _ms_left(deadline))
             if rc is None:
                 refuted += 1
                 _branch_integral(stack, lo, hi, basis2, ints, free, v)
@@ -608,7 +621,7 @@ def search(
             sl, su = lo.copy(), hi.copy()
             sl[ints] = v
             su[ints] = v
-            rs = node_lp.propagate(sl, su)
+            rs = node_lp.propagate(sl, su, deadline)
             if rs is None:
                 refuted += 1
                 _branch_integral(stack, lo, hi, basis2, ints, free, v)

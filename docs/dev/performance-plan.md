@@ -20343,3 +20343,45 @@ Rerun on warm31_95 at 30 s (3 runs; lp_dive found a point in 1 of them): the rep
 30.2 s and declined in 0.0 s, and the solve returned at 30.7 s. Before the fix it returned at
 36.2 s. The other 2 runs found no point and returned at 30.0 and 30.2 s. A find at 30 s is
 timing-marginal: the same probe also missed on cold13_95 in 2 of 2 runs after the restart.
+
+**The other two overruns, fixed on this branch.**
+
+*DAG FBBT with no deadline.* A per-phase probe of standalone `lp_dive` on mild11 at 30 s
+caught `refute_box` running 10.06 s and 12.04 s, against a share of 3.2-3.5 s. The refuter
+checks its deadline only at the top of each node. Timing the steps inside it put 9.55 s of
+the 12.04 s in a single `rep.propagate_box` call. Captured and replayed alone, that box took
+7.85-7.90 s, and the call ended by proving the box empty. The worklist re-queues a row on any
+bound move above 1e-7 relative, so rows that tighten each other in small steps run until the
+box is empty or the 10M-visit cap is hit. `Propagator::propagate_until` now takes a deadline,
+read every 256 row visits, and `propagate_box(..., time_limit_ms=None)` exposes it.
+`Propagator::propagate` delegates with no deadline, so its other callers are unchanged.
+`nl_dive` and its shaving pass their own deadline. Stopping early is sound: each
+intermediate box is a valid tightening, and a stopped call returns the box, never "empty".
+On the captured box, limits of 500, 50 and 1 ms returned in 0.500, 0.050 and 0.003 s, each
+box inside its input. `lp_dive` passes its deadline (the refuter's own, inside the refuter)
+to every propagation. After the change, three mild11 runs at 30 s found a point in 21.4-24.1
+s, with `refute_box` at 3.5-3.6 s.
+
+*Verification after the completion NLP.* `complete` verified a point on the narrowed box,
+and `run.finish` verified it again on the declared model. Both checks ran after an NLP that
+could use the whole time left. Measured on mild11: the NLP returned at 30.25 s and the
+verifications ended at 30.40 and 30.46 s. The point is now verified once, on the declared
+model, and that result is returned. The time of one `verify_point` is measured on the first
+completion and kept back from every NLP cap. The cap is read after the narrowed-box
+evaluator is built, which had cost cool12 0.05 s. Sweep after the change (instance and
+limit): mild11 20 s -0.00 / 30 s -7.2, cool12 25 s +0.02 / +0.03, warm15 22 s -1.84,
+cold13_95 18 s -2.00, warm31_95 15 s -0.12. The remaining +0.02-0.03 s is the NLP backend
+overshooting its own `max_wall_time` by one iteration.
+
+*The outer model's first evaluator build, after the solve.* With recentring on (the
+default), the solve runs on a recentred twin, and `solve_recentred` then verifies the
+mapped point on the user's model. A cache-miss probe on warm31_95 showed that this
+`verify_point` built the user's model's tape evaluator for the first time (empty cache):
+0.32 s at 30.34 s. The evaluator is now built before the inner solve's budget is computed,
+so it is charged to `time_limit` like the twin's construction, and the later verification is
+a cache hit (`test_1537_recentre.py::test_outer_evaluator_is_built_before_the_inner_solve`).
+
+In-solve result, warm31_95 with `DISCOPT_HEUR_LP_DIVE=on` at 30 s after all three fixes:
+a point in 3 of 4 runs, returned at 30.3-30.4 s (36.2 s before #2522, 30.7 s after it). The
+run with no point returned at 30.1 s. What remains after the limit is the false-primal and
+reconciliation checks on the found point, 0.1-0.3 s.
