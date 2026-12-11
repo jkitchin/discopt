@@ -122,6 +122,7 @@ def test_discopt_child_end_to_end(tmp_path):
     assert r["status"] == "optimal" and r["verified"] is True
     assert abs(r["objective"] - OPT) < 1e-4
     assert r["route"] and r["discopt_file"].endswith("__init__.py")
+    assert {"git_commit", "solver_commit", "solver_dirty"} <= r.keys()
     # rerun resumes: nothing left to execute
     assert panel.main(argv) == 0
     assert len((out / "results.jsonl").read_text().splitlines()) == 1

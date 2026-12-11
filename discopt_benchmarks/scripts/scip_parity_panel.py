@@ -84,17 +84,36 @@ def _finite(v: Any) -> float | None:
     return v if math.isfinite(v) and abs(v) < 1e19 else None
 
 
-def _git_commit(path: str) -> str | None:
+def _git(cwd: Path, *args: str) -> str | None:
+    """``git <args>`` in ``cwd``; ``None`` when git or the checkout is absent."""
     try:
         out = subprocess.run(
-            ["git", "-C", str(Path(path).resolve().parent), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=10
         )
-    except OSError:
+    except OSError:  # no git executable: the row records None, never a guess
         return None
-    return out.stdout.strip() or None if out.returncode == 0 else None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _provenance(discopt_file: str) -> dict:
+    """Which code a discopt row measured.
+
+    ``git_commit`` is the checkout's HEAD; ``solver_commit`` is the newest commit
+    touching the solver (``python/discopt``, ``crates``), which stays the same when
+    only scripts, tests or docs move on; ``solver_dirty`` flags uncommitted solver
+    changes, which make both commits an understatement.
+    """
+    pkg = Path(discopt_file).resolve().parent
+    top = _git(pkg, "rev-parse", "--show-toplevel")
+    if not top:
+        return {"git_commit": None, "solver_commit": None, "solver_dirty": None}
+    paths = ["python/discopt", "crates"]
+    dirty = _git(Path(top), "status", "--porcelain", "--", *paths)
+    return {
+        "git_commit": _git(Path(top), "rev-parse", "HEAD"),
+        "solver_commit": _git(Path(top), "log", "-1", "--format=%H", "--", *paths),
+        "solver_dirty": None if dirty is None else bool(dirty),
+    }
 
 
 def child_discopt(nl: str, tl: float) -> dict:
@@ -104,7 +123,7 @@ def child_discopt(nl: str, tl: float) -> dict:
     out: dict[str, Any] = {
         "discopt_file": discopt.__file__,
         "discopt_version": getattr(discopt, "__version__", None),
-        "git_commit": _git_commit(discopt.__file__),
+        **_provenance(discopt.__file__),
     }
     t = time.perf_counter()
     m = from_nl(nl)
@@ -414,8 +433,10 @@ def cmd_analyze(a: argparse.Namespace) -> int:
     pv = {by[n]["scip"].get("pyscipopt_version") for n in names}
     if len(pv) != 1:
         raise SystemExit(f"SCIP rows mix pyscipopt versions {pv}; rerun the SCIP arm")
-    commits = collections.Counter(by[n][arm].get("git_commit") for n in names)
-    print(f"{arm} commits: {dict(commits)}; pyscipopt {pv.pop()}")
+    commits = collections.Counter(
+        (by[n][arm].get("solver_commit") or by[n][arm].get("git_commit")) for n in names
+    )
+    print(f"{arm} solver commits: {dict(commits)}; pyscipopt {pv.pop()}")
     cls = {
         n: {k: classify(by[n][k], ref.get(n, {}), sense.get(n) == "max") for k in (arm, "scip")}
         for n in names
