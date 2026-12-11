@@ -19647,5 +19647,7 @@ Verification:
 - `cargo test -p discopt-core`: 1458 passed.
 - Production reach: on the 15 layout rows at 30 s with `DISCOPT_PROFILE=1`,
   `LazyFoldedRowScreened` is 0 everywhere (`LazyStagedRowScreened` fired once on
-  `m7_ar4_1`, so the profile was live). The hole is real in the driver, but this family
-  did not reach it.
+  `m7_ar4_1`, so the profile was live). After the node filter, a re-run gives
+  `LazyRowHeurDropped` = 0 and `LazyFoldedRowScreened` = 0 on all 15. The hole is real
+  in the driver, but this family did not reach it, so both fixes leave its solves
+  unchanged.
