@@ -24025,6 +24025,38 @@ mod root_cut_budget_tests {
     /// store without applying it, dives on its bounds in cutoff order and solves the
     /// fixed box as a sub-MIP; the search keeps the optimum, and its point earns the next
     /// pass of root rounds. OFF, it never runs.
+    /// The restart seed puts each slack at its row's residual, so the point satisfies
+    /// `A x = b` in the restart's column space, and refuses a layout it cannot fill.
+    #[test]
+    fn restart_seed_sets_each_slack_to_its_rows_residual() {
+        // Rows: 2 x0 + 3 x1 - s0 = 1 (model row), x0 - x1 - t = 0 (carried cut).
+        // Columns: x0, x1, s0 (row 0), t (row 1).
+        let csc = SparseCols::from_csc(
+            vec![0, 2, 4, 5, 6],
+            vec![0, 1, 0, 1, 0, 1],
+            vec![2.0, 1.0, 3.0, -1.0, -1.0, -1.0],
+        );
+        let b = [1.0, 0.0];
+        let x = super::restart_seed(&csc, 2, 4, &b, 2, &[1.0, 2.0]).expect("seed");
+        assert_eq!(x, vec![1.0, 2.0, 7.0, -1.0]);
+        for (i, bi) in b.iter().enumerate() {
+            let mut act = 0.0;
+            for (j, xj) in x.iter().enumerate() {
+                let (ri, rv) = csc.col(j);
+                for (&r, &v) in ri.iter().zip(rv) {
+                    if r == i {
+                        act += v * xj;
+                    }
+                }
+            }
+            assert_eq!(act, *bi);
+        }
+        // Wrong length, or a later column that is not a singleton.
+        assert!(super::restart_seed(&csc, 2, 4, &b, 2, &[1.0]).is_none());
+        let two = SparseCols::from_csc(vec![0, 1, 3], vec![0, 0, 1], vec![1.0, 1.0, 1.0]);
+        assert!(super::restart_seed(&two, 2, 2, &b, 1, &[1.0]).is_none());
+    }
+
     /// `DISCOPT_HIGHS_RESTART_INCUMBENT`: inside a restarted search the earlier
     /// incumbent's value is an upper bound, and a point no better than it is refused
     /// (HiGHS `addIncumbent` after `performRestart`), where the cutoff alone used to let
