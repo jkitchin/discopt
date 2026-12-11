@@ -20126,3 +20126,67 @@ ladder. The flag was not committed.
 overhead. Bounding or pruning the ladder trades one instance against another
 (nuclear14a vs waterno2_18) and closes none of the other four, so nothing ships from
 this step. #2492 tracks what remains.
+
+## 145. #2492: the pump's failed sub-NLPs are refutable; root cuts are not why SCIP finds the point (2026-12-11)
+
+**Question.** On the 15 #2492 instances still without a point, discopt's sub-NLP at
+SCIP's own integer assignment finds a verified point on 10 of 10 tried (0.4-5.5 s), so the
+gap is the integer assignment and how many the pump can try, not the NLP. Where SCIP's
+first point comes from: on 14 of the 15 its subnlp heuristic, at an assignment another
+heuristic produced (the feasibility pump on nuclear14a/14b/25a and crudeoil_li05;
+`locks` and `clique` on gabriel09; the tree at 7-23 nodes on the six gastrans582);
+undercover at 27 s on pedigree_ex1058.
+
+**Hypothesis 1 (falsified): SCIP's pump succeeds because of root cuts.** SCIP with
+`separating/maxroundsroot=0`, and with all separation off, finds the same points at the
+same times on nuclear14a/14b/25a and crudeoil_li05. Presolve off loses all four, but a
+one-at-a-time presolve ablation (59 settings x 4 instances) shows no single mechanism:
+linear presolve is needed on nuclear14a, nuclear25a and crudeoil_li05, crudeoil_li05 needs
+six components, nuclear14b none individually. Not pursued.
+
+**Hypothesis 2: the pump spends its slot on sub-NLPs at infeasible assignments that a
+cheap check would refute.** Standalone at 30 s the pump finds points on all four, at
+12.0 / 7.8 / 21.3 / 21.3 s. Failed sub-NLPs cost 2.8-10 s each and successful ones
+0.7-1.3 s. SCIP, given each failed assignment fixed, proves infeasibility in 0.01-0.31 s
+on nuclear14a (x2) and crudeoil_li05 (x2); nuclear14b (x2) and nuclear25a (x4) stay
+undecided at 60 s. On crudeoil_li05's assignment, SCIP's propagation alone (LP off) does
+not settle it in the time limit, the LP alone (propagation off) takes 153 nodes, and both
+together settle it at node 1. The discopt analogues on the recorded assignments:
+
+| Check | refutes |
+|---|---|
+| McCormick LP on the fixed box | nuclear14a x2 |
+| Python FBBT (`_implied_box`) | none (5 s on crudeoil_li05) |
+| Rust FBBT alone (0.02 s) | none |
+| Rust FBBT, then McCormick LP over the propagated box | nuclear14a x2 (0.9 s), crudeoil_li05 #0 (0.18 s) |
+
+No assignment whose sub-NLP found a point was refuted. On crudeoil_li05 #0 the sub-NLP's
+own bound refutation spent 5.2 of 6.2 s in 272 #1981 sign LPs and refuted nothing.
+
+**Entry experiment.** Standalone pump, 30 s, the 50-instance pump set, serial and
+interleaved, load <= 1.5. Arms: base; R (Rust FBBT + LP refutation before each sub-NLP);
+RS (R, and sign LPs off).
+
+| Arm | points | within 4.5 s | refuted / sub-NLPs |
+|---|---|---|---|
+| base | 26 | 12 | 0 / 64 |
+| R | 26 | 13 | 127 / 174 |
+| RS | 26 | 16 | 129 / 176 |
+
+RS time to point: nuclear14a 12.1 -> 3.7 s, crudeoil_li05 21.3 -> 6.7 s, crudeoil_li01
+7.4 -> 4.1 s, crudeoil_pooling_ct4 8.0 -> 4.0 s, waterno2_24 6.0 -> 3.7 s,
+crudeoil_lee3_05 11.8 -> 7.1 s. Cost: 0.3-1 s per sub-NLP the check cannot refute
+(nuclear25a +1.6 s). The probe's LP build had no deadline, which took
+nd_netgen-3000-1-1-b-b-ns_7 from 25.9 to 41.6 s; the implementation builds and solves the
+LP under the sub-NLP's deadline.
+
+**Change.** `DISCOPT_LP_PUMP_REFUTE` (revised pump only): `_assignment_refuted` before
+each sub-NLP, and the sub-NLP inside `sign_lps_suppressed()`. The check only decides
+whether a primal heuristic runs.
+
+**30 s `Model.solve`, the 33 #2492 instances, OFF/ON interleaved, 2 jobs, load <= 2.4,
+at f2e811c:** verified points 18 -> 20. Gained: crudeoil_li05 (the pump, 7.4 s into the
+phase), nuclear14a (3.6 s), portfol_robust200_03 (8.2 s); section 144 found no arm that
+reached these three. Lost: nuclear14b, a timing-edge point. OFF's came from linear
+rounding at 7.07 s of a 9 s phase, and 3 more interleaved runs per arm found no point in
+either arm. Equal objectives on the other 17 with a point.
