@@ -13,13 +13,16 @@ Measured on MINLPLib's ``hadamard_9`` with the work budget lifted out of the way
 deliver — the whole 154 s was spent arriving at "unchanged".  It is a pre-solve
 pass, so a ``time_limit`` cannot reach it (issue #1456).
 
-Charging adds to the same running total as products (``_MAX_EXPAND_OPS``) reaches
-that same answer in 4.6 s.  The budget value is unchanged at 10,000,000 — only
-what counts against it changed — and that is deliberate: surveyed over all 1610
-MINLPLib instances, the pass fires on 52 and the most cumulative work any
-instance that actually *gets* a reformulation asks for is 959,794
-(``autocorr_bern35-09``), a 10.4x margin.  So no corpus instance loses a
-reformulation; see ``test_a_reformulated_model_is_nowhere_near_the_budget``.
+Charging adds to the same running total as products (``_MAX_EXPAND_OPS``) reached
+that same answer in 4.6 s.
+
+#2487 removed the quadratic copy itself: a sum is accumulated in place
+(``_poly_accumulate``), charging the size of each addend, and every node the
+expansion visits is charged too. The copy had also been what refused large models
+early, so the budget was re-measured: over the 308 MINLPLib instances whose
+nonlinear terms involve binaries only, the 188 the pass fires on charge at most
+1,279,832 (``telecomsp_metro``), and the budget is 2,000,000. These tests read the
+charged total (``ctx.ops``) rather than re-deriving it.
 """
 
 from __future__ import annotations
@@ -68,78 +71,77 @@ def _accumulate_model(n_addends: int, n_factors: int = 3, width: int = 8):
     return m
 
 
-class _Counter:
-    """Instrument ``_poly_add``/``_poly_mul`` in place.
+class _Ops:
+    """Record the work each ``_ExpandCtx`` was charged (``ctx.ops``).
 
-    Counts are asserted non-zero by every test that uses them (CLAUDE.md §6): an
+    Every test that uses it asserts a context was seen (CLAUDE.md §6): an
     instrument that silently measures nothing reads as a pass.
     """
 
-    def __init__(self) -> None:
-        self.add_work = 0
-        self.mul_work = 0
-        self.calls = 0
-        self.max_call = 0
-        self.max_result = 0
+    def __enter__(self) -> "_Ops":
+        self.ctxs: list = []
+        self._init = bml._ExpandCtx.__init__
+        ctxs, init = self.ctxs, self._init
 
-    def __enter__(self) -> "_Counter":
-        self._add, self._mul = bml._poly_add, bml._poly_mul
+        def wrapped(ctx, *args, **kwargs):
+            init(ctx, *args, **kwargs)
+            ctxs.append(ctx)
 
-        def add(p, q, ctx, sign=1.0):
-            cost = len(p) + len(q)
-            self.add_work += cost
-            self.calls += 1
-            self.max_call = max(self.max_call, cost)
-            out = self._add(p, q, ctx, sign)
-            self.max_result = max(self.max_result, len(out))
-            return out
-
-        def mul(p, q, ctx):
-            self.mul_work += len(p) * len(q)
-            out = self._mul(p, q, ctx)
-            self.max_result = max(self.max_result, len(out))
-            return out
-
-        bml._poly_add, bml._poly_mul = add, mul
+        bml._ExpandCtx.__init__ = wrapped
         return self
 
     def __exit__(self, *exc) -> None:
-        bml._poly_add, bml._poly_mul = self._add, self._mul
+        bml._ExpandCtx.__init__ = self._init
 
     @property
     def work(self) -> int:
-        return self.add_work + self.mul_work
+        assert self.ctxs, "the instrument never fired"
+        return max(c.ops for c in self.ctxs)
 
 
-def test_the_size_budgets_do_not_bound_the_work():
-    """THE PREMISE. If this ever goes vacuous every test below is meaningless.
+def _repeated_block_model(n_addends: int):
+    """A long sum whose addends all expand to the SAME 512 monomials.
 
-    A model whose every intermediate stays well inside ``_MAX_MONOMIALS`` still
-    does work that is orders of magnitude larger than anything it ever holds —
-    so bounding what is *produced* bounds nothing about what is *spent*.
+    The accumulator never holds more than 512 entries, so no size budget can
+    trip, while the work grows with every addend: only a running total bounds it.
     """
-    m = _accumulate_model(100)
-    with _Counter() as c:
-        bml.reformulate_binary_multilinear(m)
-    assert c.calls > 0, "the instrument never fired"
-    assert c.max_result < bml._MAX_MONOMIALS, (
-        f"fixture drifted: max result {c.max_result:,} already trips the "
-        f"{bml._MAX_MONOMIALS:,} monomial budget, so it proves nothing about work"
-    )
-    assert c.work > 50 * c.max_result, (
-        f"work {c.work:,} is not dominated by the accumulate: the fixture no "
-        f"longer exhibits the quadratic copy (max result {c.max_result:,})"
-    )
+    m = dm.Model("repeated")
+    b = m.binary("b", shape=(24,))
+    body = None
+    for _ in range(n_addends):
+        s1 = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + b[7]
+        s2 = b[8] + b[9] + b[10] + b[11] + b[12] + b[13] + b[14] + b[15]
+        s3 = b[16] + b[17] + b[18] + b[19] + b[20] + b[21] + b[22] + b[23]
+        prod = s1 * s2 * s3
+        body = prod if body is None else body + prod
+    m.subject_to(body <= float(n_addends))
+    m.minimize(SumOverExpression([b[i] for i in range(24)]))
+    return m
 
 
-def test_oversized_expansion_aborts_on_the_work_budget():
-    """THE REGRESSION. ``hadamard_9`` spent 154 s to reach "unchanged"."""
-    m = _accumulate_model(200)
+def test_the_accumulate_is_linear_in_the_addends():
+    """THE #2487 FIX. Twice the addends cost twice the work, not four times.
+
+    The copy-per-add made this ratio ~4 (a sum of ``N`` addends cost ``O(N**2)``),
+    and ``pedigree_ex485``'s one row of ~7,000 products ran out of budget on it.
+    """
+    with _Ops() as small:
+        bml.reformulate_binary_multilinear(_accumulate_model(50))
+    with _Ops() as large:
+        bml.reformulate_binary_multilinear(_accumulate_model(100))
+    assert small.work > 0
+    ratio = large.work / small.work
+    assert 1.8 < ratio < 2.5, f"work ratio {ratio:.2f} for twice the addends"
+
+
+def test_an_oversized_expansion_is_refused_quickly():
+    """THE #1456 REGRESSION. ``hadamard_9`` spent 154 s to reach "unchanged"."""
+    m = _accumulate_model(400)
     t0 = time.perf_counter()
-    with pytest.raises(bml._Unsupported, match="expansion work budget"):
-        bml._reformulate(m)
+    out = bml.reformulate_binary_multilinear(m)
     dt = time.perf_counter() - t0
-    assert dt < 10.0, f"abort took {dt:.1f}s"
+    assert out is m, "an oversized model was reformulated"
+    assert dt < 10.0, f"refusal took {dt:.1f}s"
 
 
 def test_aborting_returns_the_model_unchanged():
@@ -148,35 +150,35 @@ def test_aborting_returns_the_model_unchanged():
     ``_reformulate`` raises; the public entry point is what the solver calls and
     it must hand back the *same object*, so every existing path still applies.
     """
-    m = _accumulate_model(200)
+    m = _repeated_block_model(5000)
     assert bml.has_binary_multilinear_work(m), "premise gone: the pass would not fire"
+    with pytest.raises(bml._Unsupported, match="expansion work budget"):
+        bml._reformulate(m)
     assert bml.reformulate_binary_multilinear(m) is m
 
 
 def test_the_budget_is_a_running_total_not_a_per_call_limit():
-    """Bounding each call bounds nothing: 4,472 calls of at most 4,472 entries
-    each still cost 1e7.  (The same hole the #1455 term budget had in review.)"""
-    m = _accumulate_model(200)
-    with _Counter() as c:
-        bml.reformulate_binary_multilinear(m)
-    assert c.calls > 100, f"only {c.calls} calls: fixture is not an accumulate loop"
-    assert c.max_call * 100 < bml._MAX_EXPAND_OPS, (
-        f"largest single call is {c.max_call:,}, not small relative to the "
-        f"{bml._MAX_EXPAND_OPS:,} budget — this fixture cannot distinguish a "
-        f"per-call bound from a running total"
+    """Bounding each call bounds nothing: every addend here is small and the
+    accumulator never exceeds 512 monomials, yet the total is over budget."""
+    with _Ops() as one:
+        bml.reformulate_binary_multilinear(_repeated_block_model(1))
+    per_addend = one.work
+    assert per_addend * 100 < bml._MAX_EXPAND_OPS, (
+        f"one addend costs {per_addend:,}, not small relative to the "
+        f"{bml._MAX_EXPAND_OPS:,} budget: this fixture cannot tell a per-call "
+        "bound from a running total"
     )
-    assert c.work > bml._MAX_EXPAND_OPS, (
-        f"total work {c.work:,} did not exceed the budget, so nothing was bounded"
-    )
+    n = 2 * bml._MAX_EXPAND_OPS // per_addend
+    with pytest.raises(bml._Unsupported, match="expansion work budget"):
+        bml._reformulate(_repeated_block_model(n))
 
 
 def test_a_reformulated_model_is_nowhere_near_the_budget():
-    """BOUND-NEUTRAL (CLAUDE.md §5). The corpus must be untouched.
+    """BOUND-NEUTRAL (CLAUDE.md §5). A model the pass reformulates must stay so.
 
-    A model the pass genuinely reformulates must still be reformulated.  The
-    corpus-wide version of this is the 1610-instance A/B in the PR; this pins the
-    margin locally so a future budget cut cannot quietly start truncating
-    instances that were being served.
+    The corpus-wide version is the 308-instance survey in the module docstring;
+    this pins the margin locally so a future budget cut cannot quietly start
+    truncating instances that were being served.
     """
     n, n_lags, degree = 20, 6, 3
     m = dm.Model("reformulable")
@@ -197,11 +199,10 @@ def test_a_reformulated_model_is_nowhere_near_the_budget():
         obj = obj + t
     m.minimize(obj)
 
-    with _Counter() as c:
+    with _Ops() as c:
         out = bml.reformulate_binary_multilinear(m)
     assert out is not m, "premise gone: the pass no longer reformulates this model"
-    assert c.calls > 0, "the instrument never fired"
-    assert c.work * 1000 < bml._MAX_EXPAND_OPS, (
+    assert c.work * 100 < bml._MAX_EXPAND_OPS, (
         f"a reformulated model costs {c.work:,}, uncomfortably close to the "
         f"{bml._MAX_EXPAND_OPS:,} budget"
     )
@@ -211,7 +212,7 @@ def test_a_reformulated_model_is_nowhere_near_the_budget():
 def test_an_accumulate_blowup_model_honours_its_time_limit():
     """END TO END: the defect as the user met it — a pre-solve pass a
     ``time_limit`` cannot reach."""
-    m = _accumulate_model(200)
+    m = _accumulate_model(400)
     t0 = time.perf_counter()
     m.solve(time_limit=5.0)
     dt = time.perf_counter() - t0

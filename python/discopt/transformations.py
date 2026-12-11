@@ -752,6 +752,13 @@ register(
     summary="Fortet/Glover-linearize binary multilinear monomials",
 )
 register(
+    "discrete.finite_domain",
+    "discopt._relax.finite_domain_substitution:substitute_finite_domain",
+    style="functional",
+    summary="Tabulate nonlinear terms of unary-defined discrete columns as polynomials "
+    "in their binaries (#2487)",
+)
+register(
     "nonsmooth.epigraph",
     "discopt._relax.nonsmooth_lift:lift_nonsmooth_atoms",
     style="functional",

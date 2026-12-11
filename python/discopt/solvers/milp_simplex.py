@@ -1582,6 +1582,7 @@ def solve_milp(
     max_nodes: int = 1_000_000,
     mip_start: Optional[np.ndarray] = None,
     batched_search: bool = False,
+    max_improving_sols: int = 0,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1602,7 +1603,16 @@ def solve_milp(
     search). Both are complete and sound; it changes which tree is explored, so
     use it where only the bound matters and throughput on a multicore machine
     does (:func:`discopt.solvers.milp_highs._run_simplex_engine`).
+
+    ``max_improving_sols`` (#2487; ``0``, the default, is no limit) is HiGHS's
+    ``mip_max_improving_sols``: the search stops once it has adopted that many strictly
+    improving solutions, the one it starts from included, and the result is a
+    budget stop (``ITERATION_LIMIT``) carrying the last of them, with no certificate.
+    It is honoured by the HiGHS-design search only (not by ``batched_search``), and a
+    cut-budget escalation (#1066) is not started once the probe holds a point.
     """
+    if max_improving_sols < 0:
+        raise ValueError(f"max_improving_sols must be >= 0, got {max_improving_sols}")
     t_enter = time.perf_counter()
     try:
         from discopt._rust import solve_milp_csc_py
@@ -1664,6 +1674,7 @@ def solve_milp(
                 initial_incumbent=seed,
                 debug_hook=_timing.as_interpreted(_debug.rust_hook()),
                 batched_search=bool(batched_search),
+                max_improving_sols=int(max_improving_sols),
                 **cut_kwargs,
             )
 
@@ -1749,6 +1760,10 @@ def solve_milp(
     if probe.status in _PROBE_FINAL_STATUSES:
         # The cheap budget proved it. This is the tls2 class, and it is the
         # common case — escalating here would be pure overhead.
+        return probe
+    if max_improving_sols > 0 and probe.x is not None:
+        # #2487: the caller asked for a point, not a proof, and the probe has one. A
+        # second attempt seeded with it would stop on its first solution anyway.
         return probe
 
     remaining = _left()

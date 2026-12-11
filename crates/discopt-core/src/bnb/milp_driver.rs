@@ -2425,6 +2425,16 @@ pub struct MilpOptions {
     /// Stop after this many leaves (HiGHS `mip_max_leaves`; 0 = no limit). Honoured by
     /// the HiGHS search; set for heuristic sub-MIPs.
     pub max_leaves: usize,
+    /// Stop once the search holds this many improving solutions (HiGHS
+    /// `mip_max_improving_sols`; 0 = no limit). Counted by the HiGHS search, every
+    /// strict improvement it adopts -- the incumbent it starts from included, so a
+    /// point the root heuristics found already counts. Honoured by the HiGHS search
+    /// only, like `max_leaves`; a search that stops on it reports `MilpStop::Work`
+    /// and no certificate. Never inherited by a heuristic sub-MIP
+    /// ([`sub_solve_options`]). #2487: the LP/NLP-BB master-point phase asks for the
+    /// first integral point of a master instead of re-running it under a doubled
+    /// node budget.
+    pub max_improving_sols: usize,
     /// Stop, uncertified, once the search has spent this much deterministic work
     /// ([`sub_mip_work`]: LP iterations, nodes and exact arithmetic). `None` = no
     /// limit. Set for heuristic sub-MIPs ([`submip_work_budget`]), where a wall-clock
@@ -3111,6 +3121,9 @@ fn sub_solve_options(opts: &MilpOptions, max_nodes: usize, seed: Option<Vec<f64>
     sub.initial_incumbent = seed;
     sub.extend_no_incumbent_s = None;
     sub.stall_time_s = None;
+    // A sub-MIP's own leaf/stall limits are set below; a caller's solution limit is a
+    // policy of the parent run, not of its heuristics (#2487).
+    sub.max_improving_sols = 0;
     if submip_limits_enabled() {
         // `HighsPrimalHeuristics::RENS/RINS` -> `solveSubMip(.., 500, 200 + nodes/20, 12)`.
         sub.max_leaves = 500;
@@ -6145,6 +6158,25 @@ pub fn solve_milp_node_hooked(
     res
 }
 
+/// Wall budget of formulation-symmetry detection: at most `SYMMETRY_DETECTION_CAP`,
+/// and never past the caller's remaining `time_limit_s` (#2487). The cap alone let
+/// detection run its full 5 s after the solve's own deadline had passed: measured on
+/// `pedigree_ex485`'s nonconvex-pump MILP projection (31751 x 8408, presolved to
+/// 19574 x 6710), a `time_limit_s` of 5.5 s returned after 8.8 s, and the same solve
+/// with symmetry handling off returned at 4.4 s against 4.2 s. Detection is anytime
+/// (each generator is verified before it is kept), so stopping it early only finds
+/// fewer automorphisms; it never adds an unverified one.
+fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
+    let cap = SYMMETRY_DETECTION_CAP;
+    match time_limit_s {
+        Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
+        _ => cap,
+    }
+}
+
+/// Upper bound on the wall time of one formulation-symmetry detection.
+const SYMMETRY_DETECTION_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`solve_milp_node_search`] with `DISCOPT_MILP_SYM_LEX`: the verified formulation
 /// symmetry's lexicographic-leader rows ([`crate::bnb::milp_symmetry`]) appended to the
 /// model this search solves (the caller's, or the presolved one in
@@ -6170,6 +6202,9 @@ fn solve_milp_node_search_sym(
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
 ) -> MilpResult {
+    // Symmetry detection (up to 5 s) and the augmentation are this solve's work: the
+    // search below gets the caller's budget less them (`clock_from`).
+    let t_sym = std::time::Instant::now();
     let lex = crate::bnb::milp_symmetry::sym_lex_enabled();
     let orb = crate::bnb::milp_symmetry::orbitope_enabled();
     let dynamic = crate::bnb::milp_symmetry::sym_dynamic_enabled();
@@ -6206,7 +6241,7 @@ fn solve_milp_node_search_sym(
         b,
         is_int: &is_int,
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
     let orbs = if orb || orbitopal {
         crate::bnb::milp_symmetry::orbitopes(&f, &s)
@@ -6276,6 +6311,8 @@ fn solve_milp_node_search_sym(
         s.rows.clear();
     }
     let aug = (!s.rows.is_empty()).then(|| crate::bnb::milp_symmetry::augment(&f, &s.rows));
+    let opts_clocked = clock_from(opts, t_sym);
+    let opts = &opts_clocked;
     let res = match aug {
         Some((csc_a, m_a, n_a, c_a, l_a, u_a, b_a)) => solve_milp_node_search(
             csc_a, m_a, n_a, &c_a, &l_a, &u_a, &b_a, obj_const, opts, hook, lazy, node,
@@ -6530,6 +6567,20 @@ fn submip_trust_infeasible_enabled() -> bool {
             ),
         },
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in for slow pre-search work (pre-root heuristics, set-up) in
+    /// `solve_milp_node_search`, between its entry and `t_start`.
+    static PRE_SEARCH_DELAY: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// The wall budget the first `solve_milp_node_search` call of a test runs on,
+    /// read where its deadline is taken. A whole-solve status cannot show it: a
+    /// caller re-clocks any later search call (`clock_from`), so a delay in the first
+    /// call is charged there anyway.
+    static SEARCH_TIME_LIMIT_SEEN: std::cell::Cell<Option<Option<f64>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -8114,6 +8165,10 @@ fn solve_milp_node_search(
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
 ) -> MilpResult {
+    // The caller's stop budgets run from here, not from `t_start` below: the work
+    // before it (pre-root heuristics, scaling, set-up) is this solve's too. See
+    // `clock_from`, applied where `t_start` is taken.
+    let t_entry = std::time::Instant::now();
     // The HiGHS configuration's LP-level members (graduated default-ON for the MILP
     // engine, `highs_config`): set here, on the engine's own LP options, so LPs solved
     // outside the engine keep `SimplexOptions::default()`'s values.
@@ -8714,6 +8769,24 @@ fn solve_milp_node_search(
     // pathological dense LP cannot run past the budget; `node_simplex` is the
     // deadline-aware variant used for all LP solves here. See
     // `SimplexOptions::deadline`.
+    // Charge the pre-search work to the caller's stop budgets (`time_limit_s`,
+    // `stall_time_s`, `extend_no_incumbent_s`), as `clock_from` already does for
+    // presolve one level up. Measured on a 125k-column stochastic facility-location
+    // MILP: the pre-root heuristics and set-up took ~1.2 s here, uncharged, so the
+    // search's deadline fell that much after the caller's. Budgets that decide how
+    // much work a stage does (`root_cut_time_s`) still run from `t_start`.
+    #[cfg(test)]
+    if let Some(d) = PRE_SEARCH_DELAY.with(|f| f.take()) {
+        std::thread::sleep(d);
+    }
+    let opts_clocked = clock_from(opts, t_entry);
+    let opts = &opts_clocked;
+    #[cfg(test)]
+    SEARCH_TIME_LIMIT_SEEN.with(|f| {
+        if f.get().is_none() {
+            f.set(Some(opts.time_limit_s))
+        }
+    });
     let t_start = std::time::Instant::now();
     let mut deadline = opts
         .time_limit_s
@@ -10831,6 +10904,7 @@ fn solve_milp_node_search(
                     heur_effort: highs_env::heur_effort_enabled(),
                     max_stall_nodes: opts.max_stall_nodes,
                     max_leaves: opts.max_leaves,
+                    max_improving_sols: opts.max_improving_sols,
                     max_work: opts.max_work,
                     work_size: m + n,
                     nodes_before: tm.stats().total_nodes,
@@ -12180,6 +12254,7 @@ fn highs_search_result(
                     | highs_env::Stop::OpenNodes
                     | highs_env::Stop::StallNodes
                     | highs_env::Stop::Leaves
+                    | highs_env::Stop::ImprovingSols
                     | highs_env::Stop::Work
                     | highs_env::Stop::Restart
             )
@@ -12197,9 +12272,12 @@ fn highs_search_result(
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
-            Some(highs_env::Stop::StallNodes | highs_env::Stop::Leaves | highs_env::Stop::Work) => {
-                MilpStop::Work
-            }
+            Some(
+                highs_env::Stop::StallNodes
+                | highs_env::Stop::Leaves
+                | highs_env::Stop::ImprovingSols
+                | highs_env::Stop::Work,
+            ) => MilpStop::Work,
         },
         x,
         obj,
@@ -16302,6 +16380,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -17785,6 +17864,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -20404,6 +20484,26 @@ mod tests {
         );
     }
 
+    /// #2487: symmetry detection's 5 s cap never runs past the caller's own budget.
+    #[test]
+    fn symmetry_detection_stops_at_the_callers_deadline() {
+        use std::time::Duration;
+        assert_eq!(symmetry_detection_budget(None), SYMMETRY_DETECTION_CAP);
+        assert_eq!(
+            symmetry_detection_budget(Some(f64::INFINITY)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(60.0)),
+            SYMMETRY_DETECTION_CAP
+        );
+        assert_eq!(
+            symmetry_detection_budget(Some(1.5)),
+            Duration::from_secs_f64(1.5)
+        );
+        assert_eq!(symmetry_detection_budget(Some(0.0)), Duration::ZERO);
+    }
+
     /// The caller's budgets run from the entry of `solve_milp_node_hooked`: what
     /// presolve (or anything before the search) spent comes off each "seconds from the
     /// start" budget. Without it a 50 s MILP presolve was followed by a full 20 s
@@ -21489,6 +21589,7 @@ mod tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 5_000,
             max_open_nodes: None,
@@ -21644,6 +21745,7 @@ pub(crate) mod sparse_milp_diff {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -21999,6 +22101,7 @@ pub(crate) mod sparse_milp_diff {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -22331,6 +22434,7 @@ mod lazy_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -22716,6 +22820,7 @@ mod node_separation {
                 implied_int_cols: Vec::new(),
                 max_stall_nodes: 0,
                 max_leaves: 0,
+                max_improving_sols: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -23017,6 +23122,7 @@ mod lazy_infeasible_node {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -23174,6 +23280,7 @@ mod root_cut_budget_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 200_000,
             max_open_nodes: None,
@@ -24108,6 +24215,7 @@ mod tiny_entry_tests {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,
@@ -25333,6 +25441,7 @@ mod hook_stop_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -25656,6 +25765,42 @@ mod stop_reason_2239 {
         opts(A.len(), (0..A.len()).collect())
     }
 
+    /// The pre-search work inside `solve_milp_node_search` (pre-root heuristics,
+    /// set-up before `t_start`) is charged to the caller's wall budget. Before, the
+    /// search's deadline ran from `t_start`, so that work was added on top of the
+    /// limit: ~1.2 s past a 56 s limit on a 125k-column facility-location MILP.
+    /// A 0.3 s stand-in delay before `t_start` must come off the budget the search
+    /// runs on; with the old clock it saw the caller's full 10 s.
+    #[test]
+    fn pre_search_work_is_charged_to_the_wall_budget() {
+        let mut checked = 0usize;
+        for highs_route in [true, false] {
+            let tag = if highs_route { "highs" } else { "batched" };
+            let mut o = base();
+            o.time_limit_s = Some(10.0);
+            for delay_ms in [0u64, 300] {
+                SEARCH_TIME_LIMIT_SEEN.with(|f| f.set(None));
+                PRE_SEARCH_DELAY.with(|f| f.set(Some(std::time::Duration::from_millis(delay_ms))));
+                let r = solve(&o, highs_route);
+                PRE_SEARCH_DELAY.with(|f| f.set(None));
+                let seen = SEARCH_TIME_LIMIT_SEEN
+                    .with(|f| f.take())
+                    .expect("the search ran")
+                    .expect("a wall budget reached the search");
+                assert_eq!(r.status, MilpStatus::Infeasible, "{tag}/{delay_ms}: status");
+                // What the search may still spend is the limit less everything before
+                // its deadline was taken, the stand-in delay included.
+                let max_left = 10.0 - delay_ms as f64 / 1000.0;
+                assert!(
+                    seen <= max_left && seen > max_left - 1.0,
+                    "{tag}/{delay_ms}ms: search budget {seen:.3}s, expected <= {max_left}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
+    }
+
     #[test]
     fn each_budget_is_named() {
         let mut checked = 0usize;
@@ -25736,6 +25881,7 @@ mod relaxable_rows_2223 {
             implied_int_cols: Vec::new(),
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,

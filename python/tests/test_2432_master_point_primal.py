@@ -149,11 +149,13 @@ class _NoPointMILP:
     def __init__(self, status):
         self.status = status
         self.node_caps: list[int] = []
+        self.sol_caps: list[int] = []
 
     def __call__(self, **kwargs):
         from types import SimpleNamespace
 
         self.node_caps.append(int(kwargs["max_nodes"]))
+        self.sol_caps.append(int(kwargs.get("max_improving_sols", 0)))
         return SimpleNamespace(x=None, status=self.status)
 
 
@@ -175,7 +177,13 @@ def test_failed_milp_round_stops_the_phase_and_is_counted_apart(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_budget_stopped_round_doubles_the_node_budget(monkeypatch):
+def test_budget_stopped_round_is_followed_by_a_first_point_round(monkeypatch):
+    # #2487: a round that spends its node budget with no point leaves the private
+    # master unchanged, so the #2432 schedule (rerun under a doubled budget) repeated
+    # the whole search prefix: on ``fo9`` 1k, 2k and 4k nodes came back empty and the
+    # 8k round hit the deadline, while the first point needed 4,661 nodes. The next
+    # round asks for the first improving point instead, and an empty first-point
+    # round ends the phase: it stops only at a point or at the deadline.
     import discopt.solvers.oa as oa
     from discopt.solvers import milp_simplex
 
@@ -188,9 +196,47 @@ def test_budget_stopped_round_doubles_the_node_budget(monkeypatch):
         has_incumbent=lambda: False,
         deadline=1e18,
     )
-    base = oa._MASTER_PRIMAL_ROUND_NODES
-    assert fake.node_caps == [base, 2 * base, 4 * base]
-    assert stats["milp_without_point"] == 3 and stats["milp_failed"] == 0
+    assert fake.node_caps == [oa._MASTER_PRIMAL_ROUND_NODES, oa._MASTER_PRIMAL_FIRST_POINT_NODES]
+    assert fake.sol_caps == [0, 1]
+    assert stats["rounds"] == 2 and stats["first_point_rounds"] == 1
+    assert stats["milp_without_point"] == 2 and stats["milp_failed"] == 0
+
+
+class _PointAfterEmptyRound:
+    """``solve_milp`` whose first round comes back empty and whose later rounds solve
+    the master for real (so the private no-goods move them)."""
+
+    def __init__(self, real):
+        self.real = real
+        self.calls: list[tuple[int, int]] = []
+
+    def __call__(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.calls.append((int(kwargs["max_nodes"]), int(kwargs.get("max_improving_sols", 0))))
+        if len(self.calls) == 1:
+            return SimpleNamespace(x=None, status=SolveStatus.ITERATION_LIMIT)
+        return self.real(**kwargs)
+
+
+@pytest.mark.smoke
+def test_first_point_rounds_continue_after_a_rejected_point(monkeypatch):
+    # Once a node budget has come back empty, every later round of the phase is a
+    # first-point round: here the first point (1, 1) is rejected, its no-good moves
+    # the next first-point round, and that one is accepted.
+    import discopt.solvers.oa as oa
+    from discopt.solvers import milp_simplex
+
+    fake = _PointAfterEmptyRound(milp_simplex.solve_milp)
+    monkeypatch.setattr(milp_simplex, "solve_milp", fake)
+    sep = _Separator(rejected=[(1, 1)])
+    stats = _run_master_point_primal(
+        _master([-1.0, -1.0]), sep, has_incumbent=lambda: sep.incumbent is not None, deadline=1e18
+    )
+    first = (oa._MASTER_PRIMAL_FIRST_POINT_NODES, 1)
+    assert fake.calls == [(oa._MASTER_PRIMAL_ROUND_NODES, 0), first, first]
+    assert stats["first_point_rounds"] == 2 and stats["separator_calls"] == 2
+    assert stats["found"] is True and sep.incumbent in {(0, 1), (1, 0)}
 
 
 def _convex_layout_like(n: int = 6) -> Model:
@@ -253,6 +299,33 @@ def test_trigger_interrupts_runs_the_phase_and_restarts(monkeypatch):
     # The restarted tree certifies the same optimum.
     assert on.status == off.status == "optimal"
     assert on.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)
+
+
+@pytest.mark.smoke
+def test_tree_after_the_phase_folds_vetoes_instead_of_restarting(monkeypatch):
+    # #2487: as after #2470's HiGHS phase, the tree started after this phase keeps
+    # its frontier on a veto (``restart_allowed`` -> False) rather than re-rooting.
+    # Measured at 60 s: ``o8_ar4_1`` restarted twice after the phase and ended at
+    # bound 113.4; folding instead, 127.6-128.2 (base, one restart: 130.6-131.3).
+    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
+    import discopt.solvers.milp_simplex as ms
+    import discopt.solvers.oa as oa
+
+    real = ms.solve_milp_with_lazy_cuts
+    allowed: list[object] = []
+
+    def spy(**kwargs):
+        hook = kwargs.get("restart_allowed")
+        allowed.append(None if hook is None else bool(hook()))
+        return real(**kwargs)
+
+    monkeypatch.setattr(ms, "solve_milp_with_lazy_cuts", spy)
+    monkeypatch.setattr(oa, "_MASTER_PRIMAL_TRIGGER_NODES", 0)
+    on = _route(_convex_layout_like(), monkeypatch, "1")
+    assert _primal_stats(on)["triggered"] is True
+    # First tree: restarts as before (no hook); the tree after the phase: none.
+    assert allowed == [None, False]
+    assert on.status == "optimal"
 
 
 @pytest.mark.smoke

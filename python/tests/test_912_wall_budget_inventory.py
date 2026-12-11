@@ -502,6 +502,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # The #1654 coefficient-tightening rescue returns the primary unchanged when the
+    # caller's ``time_limit`` is spent; this reads it before building the tightened
+    # form rather than after, so the build does not run past the deadline. The
+    # caller's own limit, answering "when do we stop?" -- ``contract``.
+    (
+        "solvers/lp_milp_highs.py",
+        'if kw["time_limit"] is not None and float(kw["time_limit"]) - '
+        "(time.monotonic() - t0) <= 0.0:",
+        "contract",
+    ),
     # #2441 step 0: the public ``discopt.heuristics`` functions turn the caller's
     # own ``time_limit=`` into a deadline (``_deadline``); every heuristic run
     # stops when it is spent -- the ``contract`` role, like #1616. Their

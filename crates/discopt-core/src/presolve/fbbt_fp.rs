@@ -237,7 +237,7 @@ pub fn fbbt_fixed_point(
 /// Indexed accesses (`ExprNode::Index { base, .. }`) contribute
 /// the base variable's block index; the watcher map is per-block,
 /// not per-element.
-fn collect_variable_indices(arena: &ExprArena, root: ExprId, out: &mut Vec<usize>) {
+pub(crate) fn collect_variable_indices(arena: &ExprArena, root: ExprId, out: &mut Vec<usize>) {
     walk(arena, root, out);
 }
 
