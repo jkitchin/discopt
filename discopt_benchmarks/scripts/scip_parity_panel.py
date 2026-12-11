@@ -487,7 +487,30 @@ def cmd_analyze(a: argparse.Namespace) -> int:
         )
     for n in unverified:
         print(f"UNVERIFIED {n} obj={by[n][arm].get('objective')}")
-    return 1 if wrong or unverified else 0
+    returned = [n for n in names if by[n][arm].get("objective") is not None]
+    print(
+        f"{arm} incumbents returned: {len(returned)}, verified: {len(returned) - len(unverified)}"
+    )
+    # A row with no result line has an unknown incumbent: it is scored `other`,
+    # never solved, and listed here so it is never silently folded away.
+    for k in (arm, "scip"):
+        cut = [n for n in names if by[n][k].get("killed") or by[n][k].get("error")]
+        kinds = collections.Counter(
+            by[n][k].get("killed") or by[n][k].get("error", "")[:40] for n in cut
+        )
+        print(f"{k} killed or no result: {len(cut)} {dict(kinds)}")
+    # A crash is a non-zero exit the harness did not cause (no kill).
+    crashed = [n for n in names if by[n][arm].get("rc") and not by[n][arm].get("killed")]
+    for n in crashed:
+        tail = (by[n][arm].get("stderr_tail") or "").strip().splitlines()[-1:]
+        print(f"CRASHED {n} rc={by[n][arm]['rc']} {tail}")
+    # An instance with no oracle row cannot be scored wrong; count what was
+    # scored on it so a missing oracle is visible.
+    no_ref = [n for n in names if not ref.get(n)]
+    if no_ref:
+        solved = {k: sum(cls[n][k] == "solved" for n in no_ref) for k in (arm, "scip")}
+        print(f"no oracle in solu: {len(no_ref)} instances; scored solved there: {solved}")
+    return 1 if wrong or unverified or crashed else 0
 
 
 def main(argv: list[str] | None = None) -> int:

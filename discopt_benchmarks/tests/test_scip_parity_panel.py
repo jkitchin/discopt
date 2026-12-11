@@ -107,8 +107,11 @@ def test_analyze_refuses_mixed_scip_versions(tmp_path):
         panel.main(_write(tmp_path, rows))
 
 
+TINY = {"ex1221": 7.66718007, "nvs01": 12.46966882, "st_e13": 2.0}
+
+
 def test_discopt_child_end_to_end(tmp_path):
-    (tmp_path / "names").write_text("ex1221\n")
+    (tmp_path / "names").write_text("\n".join(TINY) + "\n")
     out = tmp_path / "run"
     argv = ["run", "--out", str(out), "--corpus", str(NL_DIR)]
     argv += ["--names-file", str(tmp_path / "names"), "--arms", "discopt"]
@@ -116,16 +119,35 @@ def test_discopt_child_end_to_end(tmp_path):
     argv += ["--python", f"discopt={sys.executable}"]
     assert panel.main(argv) == 0
     rows = [json.loads(ln) for ln in (out / "results.jsonl").read_text().splitlines()]
-    assert len(rows) == 1
-    r = rows[0]
-    assert r["rc"] == 0 and r["killed"] is None, r.get("stderr_tail")
-    assert r["status"] == "optimal" and r["verified"] is True
-    assert abs(r["objective"] - OPT) < 1e-4
-    assert r["route"] and r["discopt_file"].endswith("__init__.py")
-    assert {"git_commit", "solver_commit", "solver_dirty"} <= r.keys()
+    assert sorted(r["name"] for r in rows) == sorted(TINY)
+    for r in rows:
+        assert r["rc"] == 0 and r["killed"] is None, r.get("stderr_tail")
+        assert r["status"] == "optimal" and r["verified"] is True, r
+        assert abs(r["objective"] - TINY[r["name"]]) <= 1e-4 * max(1.0, abs(TINY[r["name"]]))
+        assert r["route"] and r["discopt_file"].endswith("__init__.py")
+        assert {"git_commit", "solver_commit", "solver_dirty"} <= r.keys()
     # rerun resumes: nothing left to execute
     assert panel.main(argv) == 0
-    assert len((out / "results.jsonl").read_text().splitlines()) == 1
+    assert len((out / "results.jsonl").read_text().splitlines()) == len(TINY)
+
+
+def test_analyze_reports_kills_crashes_and_missing_oracle(tmp_path, capsys):
+    killed = {"name": "ex1221", "arm": "discopt", "killed": "timeout", "rc": -9}
+    killed.update(error="no result line", wall=90.0, time_limit=30.0)
+    assert panel.main(_write(tmp_path / "a", [killed, _scip_row()])) == 0
+    out = capsys.readouterr().out
+    assert "discopt killed or no result: 1 {'timeout': 1}" in out
+    assert "discopt  solved 0" in out
+    # a non-zero exit the harness did not cause fails the run
+    crash = {"name": "ex1221", "arm": "discopt", "rc": 1, "error": "no result line"}
+    crash.update(stderr_tail="Traceback\nValueError: boom", wall=2.0, time_limit=30.0)
+    assert panel.main(_write(tmp_path / "b", [crash, _scip_row()])) == 1
+    assert "CRASHED ex1221 rc=1 ['ValueError: boom']" in capsys.readouterr().out
+    # an instance without an oracle row is counted, not silently scored
+    argv = _write(tmp_path / "c", [_discopt_row(), _scip_row()])
+    Path(argv[argv.index("--solu") + 1]).write_text("=opt=  other  1.0\n")
+    assert panel.main(argv) == 0
+    assert "no oracle in solu: 1 instances" in capsys.readouterr().out
 
 
 def test_missing_instance_fails_loudly(tmp_path):
