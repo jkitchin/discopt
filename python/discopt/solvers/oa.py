@@ -7010,9 +7010,10 @@ def _oa_node_cut_cap_scale_enabled() -> bool:
     raising the cap to 5000 for every model (rounds 20) certified two separable
     facility-location models with 625-1000 perspective terms and weakened the
     bound on models with 1-60 objects (``batchs`` 1900 -> 116 nodes). The
-    object-scaled rule fires on 8 of the 64; at 8 rows per object it certifies
-    three of them in both reps that certify in neither OFF rep, and changes
-    nothing else in the population.
+    object-scaled rule can fire on 15 of the 64; in that entry run, at 8 rows per
+    object, three of them (squfl020-040, squfl020-050, squfl025-025) certified in
+    both ON reps and neither OFF rep. In the graduation panel below squfl020-050
+    certified in only 1 of 2 ON reps, so it is not counted as converted.
 
     Bound-changing (CLAUDE.md §5 regime 2): more valid tangents can only tighten
     the master, but they can slow its nodes. **Default ON (graduated with SP-4).**
