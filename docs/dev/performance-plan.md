@@ -21651,3 +21651,17 @@ removes the term, so polynomial cancellation keeps its scale (nd_netgen still ve
 deb8's allowance falls to 2.5e-6 and the point is rejected. It can only lower a scale,
 so it can only reject a point the scale alone accepted. Test:
 `test_2491_term_probe.py` (fails with the probe removed).
+
+**Panel p21 (commit a583982; the five flags together; 30 s; the 73-instance corpus, the 31
+and #2492's 33).** Cert-clean: 196 feasibility checks, no error, no false certificate,
+no bound past a reference. The only problem row is tspn10 losing certification under ON
+(225.47 at the 30 s edge), the noise §147.16 measured (it certified once in six runs,
+once in each arm). The 31: 14 -> 17 points (OFF -> ON), none lost; the 33: 7 -> 11; all
+137: 90 -> 99. Without a point at 30 s: beuster, nuclear49, the ten gastrans582 instances,
+crudeoil_lee4_08 and routingdelay_bigm (the last two found in p17, before the merge
+added #2492's pre-phase to the general schedule, and found phase-alone without it). The
+rows the panel's absolute 1e-5 check flags (the three nd_netgen instances in both arms,
+chp_shorttermplan2b ON) are within `verify_point`'s scale (relative 8e-17 to 2e-8). Against
+p20, deb8 and chp_shorttermplan2b have no OFF point: on deb8, six reruns (three per arm)
+with the term probe logging every verdict it changed found 8033-8035 or nothing and
+changed none, so both are run-to-run variation (p19's OFF arm also had none on chp).
