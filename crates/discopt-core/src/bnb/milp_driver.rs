@@ -912,8 +912,14 @@ thread_local! {
 
 /// `DISCOPT_HIGHS_ROOT_REDCOST`: HiGHS's root reduced-cost heuristic
 /// ([`try_root_reduced_cost`], `mip_heuristic_run_root_reduced_cost`, on by default in
-/// HiGHS 1.16). Default OFF until its panel; `=1` opts in. Read per solve, refusing
-/// garbage.
+/// HiGHS 1.16). A documented opt-in (default OFF, `=1` opts in), not a stalled
+/// graduation: sound on four MIPLIB-38 + M panels, but measured harmful (neos17 lost in
+/// every rep; without the heuristic's cutoff refusal, mik-250-20-75-5 stalls instead).
+/// Both trace to restarts: a restarted search carries the earlier incumbent only as its
+/// objective cutoff, where HiGHS keeps the incumbent, so a restarted root cannot tell an
+/// improvement from a point worse than the cutoff. Carrying the incumbent across
+/// restarts (#2531), then a panel with no certificate lost, would change that (audit row in
+/// `docs/dev/flag-retirement-audit.md`). Read per solve, refusing garbage.
 fn root_reduced_cost_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = ROOT_REDCOST_TEST.with(|c| c.get()) {
@@ -5541,7 +5547,15 @@ fn try_root_reduced_cost(
     // Incremental propagation (HiGHS's `localdom.propagate()`): a bound queues only its
     // column's rows, and an infeasible one is undone from the trail, so the dive costs
     // what it changes, not a pass over every row per bound.
-    let mut prop = IncProp::new(&cut.csc, cut.m, cut.n, &cut.b, &cut.is_int_full, &cut.l, &cut.u);
+    let mut prop = IncProp::new(
+        &cut.csc,
+        cut.m,
+        cut.n,
+        &cut.b,
+        &cut.is_int_full,
+        &cut.l,
+        &cut.u,
+    );
     prop.trailing = true;
     let mut n_fixed = 0usize;
     let mut applied = 0usize;
@@ -5660,7 +5674,8 @@ fn try_root_reduced_cost(
     // A restarted search holds the earlier incumbent only as `objective_cutoff`, and
     // `inject_incumbent` does not check it: a point at or above the cutoff became the
     // search's incumbent (mik-250-20-75-5: 8,622 against a -51,532 cutoff, after which
-    // the innermost restarted search stopped at 1 node with no bound).
+    // the innermost restarted search stopped at 1 node with no bound). A workaround:
+    // the real fix carries the incumbent across restarts (#2531).
     if let Some(w) = opts.objective_cutoff {
         if v >= w - 1e-9 * (1.0 + w.abs()) {
             crate::profile::incr(crate::profile::Ctr::RootRcAboveCutoff);
@@ -23869,7 +23884,10 @@ mod root_cut_budget_tests {
     #[test]
     fn restart_keeps_the_bound_proved_before_it() {
         let inf = f64::INFINITY;
-        assert_eq!(super::restart_bound(-51640.0, f64::NEG_INFINITY, -51532.0), -51640.0);
+        assert_eq!(
+            super::restart_bound(-51640.0, f64::NEG_INFINITY, -51532.0),
+            -51640.0
+        );
         assert_eq!(super::restart_bound(-51640.0, -51700.0, -51532.0), -51640.0);
         assert_eq!(super::restart_bound(-51640.0, -51600.0, -51532.0), -51600.0);
         assert_eq!(super::restart_bound(-51640.0, -51500.0, -51532.0), -51532.0);
@@ -23877,7 +23895,10 @@ mod root_cut_budget_tests {
         assert_eq!(super::restart_bound(f64::NAN, -10.0, inf), -10.0);
         assert_eq!(super::restart_bound(INFEAS_SENTINEL, -10.0, inf), -10.0);
         // An infeasible restarted search with no incumbent keeps its verdict.
-        assert_eq!(super::restart_bound(-5.0, INFEAS_SENTINEL, inf), INFEAS_SENTINEL);
+        assert_eq!(
+            super::restart_bound(-5.0, INFEAS_SENTINEL, inf),
+            INFEAS_SENTINEL
+        );
     }
 
     /// `DISCOPT_HIGHS_ROOT_REDCOST`: the root reduced-cost heuristic builds the lurking
@@ -23921,14 +23942,20 @@ mod root_cut_budget_tests {
         assert_eq!(r_on.status, MilpStatus::Optimal);
         assert!((r_on.obj - r_off.obj).abs() <= 1e-6 * (1.0 + r_off.obj.abs()));
         assert_eq!(runs_off, 0, "the heuristic ran with its flag off");
-        assert!(runs_on > 0 && sub_on > 0, "ON: {runs_on} runs, {sub_on} sub-MIPs");
+        assert!(
+            runs_on > 0 && sub_on > 0,
+            "ON: {runs_on} runs, {sub_on} sub-MIPs"
+        );
         // The store is built for the heuristic only: no stored bound reaches the domain.
         assert_eq!(lurk_on, lurk_off);
         // Its point earns the next pass of root rounds as a RENS point does (HiGHS
         // separates again after either). Here RENS finds nothing better, so a pass is
         // earned by the heuristic alone; crediting RENS alone skipped it
         // (mik-250-20-75-2 lost its certificate in every rep of the flag's panel).
-        assert!(pass_by_rc > 0, "no root pass was credited to the heuristic's point");
+        assert!(
+            pass_by_rc > 0,
+            "no root pass was credited to the heuristic's point"
+        );
     }
 
     /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
