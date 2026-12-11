@@ -20517,3 +20517,43 @@ first). The first arm is not taken. Its corpus panel runs on this branch.
 
 A longer phase when nothing is found therefore costs the corpus little. Phase-budget probe
 at 18 s: deb9 and crudeoil_lee2_08 gain.
+
+### 139.16 Completing the phase's NLPs, a second pass, and the overruns (2026-12-11)
+
+**Where the phase's time went on crudeoil.** The pump's first integer assignment on
+crudeoil_lee2_08 is right; its exact-Hessian completion NLP runs 46.4 s to convergence,
+past the whole phase. Logging each iterate's row violation: the iterate first meets the
+rows and box to 1e-7 at iteration 51 (2.97 s); lee4_08 at iteration 40 (3.41 s). A
+limited-memory Hessian reaches the same point in 2.07 s and 0.71 s. The phase needs a
+point, not that NLP's optimum, so `DISCOPT_HEUR_FIRST_COMPLETION` stops a completion NLP
+at its first feasible iterate (after 1 s, so an easy solve still converges), only inside
+the phase, and gives `subnlp` a limited-memory Hessian there. Every such point still goes
+through `verify_point`.
+
+**A second pass.** The phase's caps are sized for the common case, and on the hard ones
+(crudeoil_lee4_08, routingdelay_bigm) the pump and undercover end at their cap or never
+start. `DISCOPT_HEUR_FIRST_EXTEND` runs those heuristics once more, with their original
+caps, ending no later than 0.7 T after the solve began. That end was added after wc0202's
+phase ran to 24.8 s of a 30 s solve. Phase alone at T=30 with both switches: lee2_08 found
+at 9.05 s of phase, lee4_08 at 16.3-17.3 s (the pump, second pass); neither found before.
+
+**Two overruns, fixed.** (1) The phase capped each heuristic's budget but published only
+the phase deadline as the role-1 deadline, which `deterministic` sub-NLPs read (#2120):
+routingdelay_bigm's `subnlp` with a 1.24 s cap ran 4.1 s. Each heuristic now runs under
+its own deadline (1.27 s). (2) `lp_dive` built its kernel spec with no deadline:
+routingdelay_bigm at `time_limit=20` returned at 51.3 s; the spec build now gets the
+dive's deadline (20.6 s).
+
+**SOS.** waters and watersbp declare SOS1 sets, and no heuristic respected them: every
+completion broke a set and failed `verify_point`. `subnlp` now pins every member but the
+start's largest at 0, as it fixes integers. From the oracle's start that completes in
+0.1-0.2 s. From the relaxation's start the chosen members are refuted. Each set is a one-hot
+choice of 8, plus 14 binaries, so this class needs a search over the SOS choice, not one
+rounding.
+
+**What SCIP uses** (PySCIPOpt 6.3 statistics, calls/found): crudeoil_lee4_08's first
+point is the feasibility pump at 0.85 s; routingdelay_bigm's is at 9.9 s (gins,
+pscostdiving); nuclear49's at 30.01 s (clique), effectively outside 30 s.
+
+**Corpus check.** Running the base phase alone at T=30 on the 74-instance corpus, it finds
+67. It fails on 4stufen, bchoco06/07/08, beuster and hda, and declines ex8_5_3.

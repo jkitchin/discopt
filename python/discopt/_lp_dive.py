@@ -340,19 +340,34 @@ def _steer_with_kernel() -> bool:
     return os.environ.get("DISCOPT_LP_DIVE_STEER", "kernel").strip().lower() != "python"
 
 
-def make_node_lp(model, highspy, flb: np.ndarray, fub: np.ndarray, stats: dict) -> _NodeLP:
+def make_node_lp(
+    model,
+    highspy,
+    flb: np.ndarray,
+    fub: np.ndarray,
+    stats: dict,
+    deadline: Optional[float] = None,
+) -> _NodeLP:
     """The kernel engine when its producer takes ``model`` at the FBBT box, else the
-    Python engine. ``stats["engine"]`` records which, and why not the kernel."""
+    Python engine. ``stats["engine"]`` records which, and why not the kernel.
+
+    ``deadline`` bounds the producer's relaxation builds (#2491): on
+    routingdelay_bigm the spec took 51.2 s inside a 20 s ``lp_dive``. Past it the
+    producer declines and the dive, which checks the same deadline, stops."""
     if _kernel_engine_enabled():
         from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
         t = time.perf_counter()
-        spec = build_spatial_kernel_spec(model, bounds=(flb, fub))
+        spec = build_spatial_kernel_spec(model, bounds=(flb, fub), deadline=deadline)
         stats["spec_s"] = round(time.perf_counter() - t, 3)
         if spec is not None:
             stats["engine"] = "kernel"
             return _KernelNodeLP(model, highspy, spec)
-        stats["engine_note"] = "the kernel producer declined the model"
+        stats["engine_note"] = (
+            "the kernel spec build reached the deadline"
+            if deadline is not None and time.perf_counter() >= deadline
+            else "the kernel producer declined the model"
+        )
     stats["engine"] = "python"
     return _NodeLP(model, highspy)
 
@@ -526,7 +541,7 @@ def search(
         stats["reason"] = "no integer columns"
         return None
 
-    eng = make_node_lp(model, highspy, flb, fub, stats)
+    eng = make_node_lp(model, highspy, flb, fub, stats, deadline=deadline)
     refuter: Optional[_KernelNodeLP] = eng if isinstance(eng, _KernelNodeLP) else None
     if refuter is not None and not _steer_with_kernel():
         node_lp: _NodeLP = _NodeLP(model, highspy)

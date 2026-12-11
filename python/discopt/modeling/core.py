@@ -12028,9 +12028,12 @@ class Model:
         # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default ON, ``=0`` opts
         # out). The standalone primal heuristics on the model as stated, before
         # presolve and the relaxation build, under at most 30% of the limit (10 s
-        # cap). A verified point seeds the native kernel's incumbent
-        # (``_HEUR_FIRST_SEED``, re-verified there; not ``initial_point``, which moves
-        # a solve off the kernel) and is reported below if the solve ends with no
+        # cap), and when that finds nothing a second pass of at most as much again
+        # for the heuristics it stopped on time, ending by 70% of the limit
+        # (#2491, ``DISCOPT_HEUR_FIRST_EXTEND``). A verified point seeds the native
+        # kernel's incumbent (``_HEUR_FIRST_SEED``, re-verified there; not
+        # ``initial_point``, which moves a solve off the kernel) and is reported
+        # below if the solve ends with no
         # point or an uncertified worse one. Charged to the prework. Skipped for LP
         # and MILP, which have their own engines' heuristics, and under
         # ``skip_convex_check=True``, the caller's request for one local solve.
@@ -12057,6 +12060,7 @@ class Model:
                             _resolve_pounce_options(
                                 kwargs.get("ipopt_options"), kwargs.get("pounce_options")
                             ),
+                            solve_t0=_t_solve0,
                         )
                         # #2491: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
                         # OFF) when the phase found nothing; its point is used exactly

@@ -48,6 +48,7 @@ from typing import Any, Callable, Optional, cast
 import numpy as np
 
 from discopt.solver_tuning import HEURISTIC_KEYS
+from discopt.solvers._nlp_feasible_stop import completion_options
 
 __all__ = [
     "HeuristicResult",
@@ -481,6 +482,15 @@ def nl_dive(
     return run.finish(found, reason_if_none=f"no verified point on {len(leaves)} dive leaves")
 
 
+def _nlp_point_usable(out) -> bool:
+    """A converged NLP, or one stopped at its first row-feasible iterate inside the
+    heuristics-first phase (#2491, ``solvers._nlp_feasible_stop``, held to 1e-7
+    absolute there). Either point is then verified by ``_finish``."""
+    from discopt._relax.primal_heuristics import _is_nlp_feasible
+
+    return _is_nlp_feasible(out) or bool(getattr(out, "stopped_feasible", False))
+
+
 def _nl_dive_attempts() -> tuple[dict[str, Any], dict[str, Any]]:
     """The leaf NLP's two attempts, in order (#2491): a limited-memory Hessian first,
     then the backend's defaults (``DISCOPT_NL_DIVE_LBFGS_FIRST``, default ON; ``=0``
@@ -522,7 +532,7 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
                 left = run.remaining()
                 if left is not None and left <= 0.05:
                     break
-                opts: dict[str, Any] = {**extra}
+                opts: dict[str, Any] = completion_options({**extra})
                 if left is not None:
                     last = ai == len(attempts) - 1
                     opts["max_wall_time"] = float(left if last else 0.5 * left)
@@ -532,7 +542,9 @@ def _nl_dive_leaves(model, run, leaves, lb, ub, _is_nlp_feasible) -> Optional[np
                 # ``_finish`` with absolute residuals near 1e-4 (measured on
                 # parabol5_2_3: 3.9e-5 at a 21 s limit, 0 when it converged), and
                 # the flag panel's independent 1e-5 check rejects such a point.
-                if out is None or not _is_nlp_feasible(out):
+                # A solve stopped at its first row-feasible iterate (#2491) is held
+                # to 1e-7 absolute there, and ``_finish`` verifies it below.
+                if out is None or not _nlp_point_usable(out):
                     run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
                     continue
                 x = out.x
@@ -607,7 +619,6 @@ def feasibility_nlp(
     run = _Run(
         model, "feasibility_nlp", start, time_limit, deterministic, options, need_start=False
     )
-    from discopt._relax.primal_heuristics import _is_nlp_feasible
 
     if run.options:
         run.close()
@@ -639,7 +650,7 @@ def feasibility_nlp(
             left = run.remaining()
             if left is not None and left <= 0.05:
                 break
-            opts: dict[str, Any] = dict(extra)
+            opts: dict[str, Any] = completion_options(dict(extra))
             if left is not None:
                 opts["max_wall_time"] = float(left if k else 0.5 * left)
             out = run.backend(evaluator, x0, options=opts)
@@ -647,7 +658,7 @@ def feasibility_nlp(
             # Only a converged NLP point is offered (nl_dive's rule): an iterate cut
             # off by ``max_wall_time`` can pass the scale-aware gate with residuals
             # an independent 1e-5 check rejects.
-            if out is not None and _is_nlp_feasible(out):
+            if out is not None and _nlp_point_usable(out):
                 found = np.asarray(out.x, dtype=np.float64)
                 break
     return run.finish(found, reason_if_none="the feasibility NLP did not converge")

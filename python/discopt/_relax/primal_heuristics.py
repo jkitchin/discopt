@@ -41,6 +41,11 @@ from discopt.modeling.core import Model, VarType
 # ``qubo_local_search``; ``solve_model`` imports the JAX-free module directly.
 from discopt.qubo_primal import is_qubo, qubo_local_search  # noqa: F401
 from discopt.solvers import NLPResult, SolveStatus, pounce_incumbent_options
+from discopt.solvers._nlp_feasible_stop import (
+    completion_options,
+    first_point_budget,
+    subnlp_lbfgs,
+)
 from discopt.solvers._nlp_hard_stop import stop_at_solve_deadline
 from discopt.validation.feasibility import (
     SMALL_ROW_ABS_FLOOR,
@@ -817,6 +822,66 @@ def _pump_repair_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def _sos_zero_columns(model: Model, x: np.ndarray) -> np.ndarray:
+    """Flat columns a completion pins at 0 to satisfy ``model``'s SOS sets (#2491).
+
+    SOS1: every member but the one with the largest ``|x|``; SOS2: every member
+    outside the adjacent pair with the largest ``|x_i| + |x_{i+1}|``. A member whose
+    box excludes 0 is never pinned (and is preferred as the kept one); a set with
+    more such members than it allows is left as it is, for ``verify_point`` to
+    reject. Ties go to the earlier member. Empty for a model without SOS sets.
+    """
+    from discopt.modeling.core import _SOSConstraint
+    from discopt.validation.feasibility import _column_indices
+
+    out: list[np.ndarray] = []
+    lb, ub = _get_variable_bounds(model)
+    for c in model._constraints:
+        if not isinstance(c, _SOSConstraint):
+            continue
+        cols = np.concatenate([_column_indices(v, model) for v in c.variables])
+        if cols.size == 0:
+            continue
+        must = (lb[cols] > 0.0) | (ub[cols] < 0.0)
+        score = np.abs(x[cols]) + np.where(must, np.inf, 0.0)
+        if int(c.sos_type) == 1:
+            if int(must.sum()) > 1:
+                continue
+            keep = np.zeros(cols.size, dtype=bool)
+            keep[int(np.argmax(score))] = True
+        else:
+            if cols.size == 1:
+                continue
+            pair = score[:-1] + score[1:]
+            k = int(np.argmax(pair))
+            keep = np.zeros(cols.size, dtype=bool)
+            keep[k : k + 2] = True
+            if np.any(must & ~keep):
+                continue
+        out.append(cols[~keep])
+    return np.concatenate(out) if out else np.empty(0, dtype=np.int64)
+
+
+def _pin_columns_at_zero(model: Model, cols: np.ndarray) -> None:
+    """Set the bounds of flat columns ``cols`` to ``[0, 0]`` on ``model``'s variables
+    (the caller holds ``model.saved_bounds()``)."""
+    if cols.size == 0:
+        return
+    offset = 0
+    for v in model._variables:
+        sz = int(v.size)
+        sel = cols[(cols >= offset) & (cols < offset + sz)] - offset
+        if sel.size:
+            lo = np.array(v.lb, dtype=np.float64, copy=True).reshape(-1)
+            hi = np.array(v.ub, dtype=np.float64, copy=True).reshape(-1)
+            lo[sel] = 0.0
+            hi[sel] = 0.0
+            shape = np.shape(v.lb)
+            v.lb = lo.reshape(shape)
+            v.ub = hi.reshape(shape)
+        offset += sz
 
 
 def _implied_box(
@@ -2266,9 +2331,14 @@ def subnlp(
     lb_orig, ub_orig = _get_variable_bounds(model)
 
     x0 = _subnlp_start(x_relax, int_mask, lb_orig, ub_orig)
+    _t_entry = _now()
+    # #2491: inside the heuristics-first phase the call keeps to ``time_budget`` in
+    # all: the refutation pass gets at most a quarter of it and the NLP what is left
+    # (``first_point_budget``). Elsewhere #2431's split stands.
+    _phase_split = time_budget is not None and time_budget > 0.0 and first_point_budget()
     _budget_deadline = (
-        _now() + float(time_budget)
-        if bound_refutation and time_budget is not None and time_budget > 0.0
+        _t_entry + float(time_budget) * (0.25 if _phase_split else 1.0)
+        if (bound_refutation or _phase_split) and time_budget is not None and time_budget > 0.0
         else None
     )
     if outcome is None:
@@ -2297,6 +2367,11 @@ def subnlp(
                     v.lb = fixed.copy()
                     v.ub = fixed.copy()
                 offset += sz
+
+        # #2491: the declared SOS sets, fixed the way the integers are: every member
+        # but the start's choice pinned at 0 (``_sos_zero_columns``). Without it no
+        # completion could pass ``verify_point`` on an SOS model (waters, watersbp).
+        _pin_columns_at_zero(model, _sos_zero_columns(model, x0))
 
         # #1917: with the integers fixed, node FBBT can prove the box empty
         # through rows that also hold continuous columns, which the integer-only
@@ -2332,12 +2407,19 @@ def subnlp(
                 outcome["refuted"] = "reduced"
                 return None
 
-        opts = _heuristic_nlp_options(nlp_options)
+        # #2491: inside the heuristics-first phase the solve stops at its first
+        # row-feasible iterate, on a limited-memory Hessian; the check below
+        # verifies it like any other.
+        opts = subnlp_lbfgs(completion_options(_heuristic_nlp_options(nlp_options)))
         if time_budget is not None and time_budget > 0.0:
             # #2431: the whole budget even after a bounded refutation above, not
             # what it left (measured on oil at ``time_limit=30``: the native seed's
             # sub-NLPs then all failed, and the seed lost the point it finds).
-            opts.setdefault("max_wall_time", float(time_budget))
+            # Inside the phase, what the refutation left (#2491).
+            nlp_cap = float(time_budget)
+            if _phase_split:
+                nlp_cap = max(1e-3, float(time_budget) - (_now() - _t_entry))
+            opts.setdefault("max_wall_time", nlp_cap)
 
         try:
             if reduced is None or isinstance(reduced, str):

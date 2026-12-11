@@ -304,3 +304,45 @@ def test_nl_dive_leaf_tries_limited_memory_first(monkeypatch, flag, first):
     assert seen[0].get("hessian_approximation") == first
     # The first attempt gets half the time left, the last all of it.
     assert seen[0]["max_wall_time"] <= 10.0 + 1e-9
+
+
+# ---------------------------------------------------------------- SOS pinning
+def _sos_model():
+    """Pick one size per slot (SOS1 over each slot's members, a one-hot row), cover a
+    demand with a nonlinear row; the relaxation spreads every slot across sizes."""
+    m = dm.Model("sos2491")
+    s = m.continuous("s", shape=(2, 4), lb=0.0, ub=1.0)
+    q = m.continuous("q", shape=(2,), lb=0.0, ub=10.0)
+    caps = np.array([1.0, 2.0, 3.0, 4.0])
+    for i in range(2):
+        m.subject_to(dm.sum(s[i, j] for j in range(4)) == 1.0)
+        m.subject_to(q[i] <= dm.sum(caps[j] * s[i, j] for j in range(4)))
+        m.sos1([s[i, j] for j in range(4)], name=f"slot{i}")
+    m.subject_to(q[0] * q[1] >= 5.0)
+    m.minimize(dm.sum(caps[j] * (s[0, j] + s[1, j]) for j in range(4)) + 0.01 * (q[0] + q[1]))
+    return m
+
+
+def test_sos_zero_columns_keeps_the_largest_member():
+    from discopt._relax.primal_heuristics import _sos_zero_columns
+
+    m = _sos_model()
+    x = np.zeros(10)
+    x[:8] = [0.1, 0.5, 0.3, 0.1, 0.0, 0.0, 0.6, 0.4]
+    cols = set(_sos_zero_columns(m, x).tolist())
+    assert cols == {0, 2, 3, 4, 5, 7}
+
+
+def test_subnlp_completion_respects_sos1():
+    from discopt._relax import primal_heuristics as ph
+    from discopt.validation.feasibility import verify_point
+
+    m = _sos_model()
+    x = np.zeros(10)
+    x[:8] = [0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4]
+    x[8:] = [2.0, 2.5]
+    out = ph.subnlp(m, x)
+    assert out is not None
+    assert verify_point(m, out[0]).ok
+    # Each slot kept its largest member (column 3 and column 7).
+    assert out[0][3] == pytest.approx(1.0) and out[0][7] == pytest.approx(1.0)

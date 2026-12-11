@@ -17122,6 +17122,15 @@ def _trivial_early_point(model: Model) -> Optional[tuple[np.ndarray, float]]:
 #: found points on 26 of the 100 instances none of those reached.
 _HEUR_FIRST_FRAC = 0.3
 _HEUR_FIRST_CAP_S = 10.0
+#: The second pass (#2491, :func:`_heur_first_extend_enabled`): when the first pass
+#: finds nothing, the heuristics it stopped on time share up to
+#: ``min(_HEUR_FIRST_EXT_FRAC * time_limit, _HEUR_FIRST_EXT_CAP_S)`` more.
+_HEUR_FIRST_EXT_FRAC = 0.3
+_HEUR_FIRST_EXT_CAP_S = 10.0
+#: The second pass ends by this fraction of ``time_limit`` from the solve's start:
+#: on watercontamination0202 the phase starts about 16 s into a 30 s solve (its
+#: setup), where a full 9 s extension would end past the limit.
+_HEUR_FIRST_EXT_END = 0.7
 _HEUR_FIRST_START_FRAC = 0.25
 #: ``(heuristic, share)``: each runs under at most ``share`` of the time left after
 #: the shared start (1.0: whatever is left), so a slow one cannot starve the rest. With
@@ -17242,7 +17251,10 @@ def _heur_first_pump_midpoint_enabled() -> bool:
 
 
 def _heur_first_point(
-    model: Model, time_limit: float, nlp_options: Optional[dict] = None
+    model: Model,
+    time_limit: float,
+    nlp_options: Optional[dict] = None,
+    solve_t0: Optional[float] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The first verified point of the heuristics-first phase (#2469), as
     ``(x_flat, model_objective, heuristic)``, or ``None``.
@@ -17257,7 +17269,12 @@ def _heur_first_point(
     model (the gate every :mod:`discopt.heuristics` function applies); the
     heuristics restore any bound they tighten. A heuristic that raises is logged at
     WARNING with its exception and the next one runs: a primal heuristic's failure
-    must not fail the solve, and must not be silent either.
+    must not fail the solve, and must not be silent either. When the pass finds
+    nothing, a second pass gives the heuristics it stopped on time up to
+    ``min(_HEUR_FIRST_EXT_FRAC * time_limit, _HEUR_FIRST_EXT_CAP_S)`` more
+    (:func:`_heur_first_extend_enabled`), ending by ``_HEUR_FIRST_EXT_END`` of the
+    solve's ``time_limit`` counted from ``solve_t0`` (the solve's start; the phase's
+    own start when ``None``).
     """
     budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
     if not np.isfinite(budget) or budget <= 0.0:
@@ -17274,8 +17291,36 @@ def _heur_first_point(
     # restored.
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
+    ext = 0.0
+    ext_until = None
+    if _heur_first_extend_enabled():
+        ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
+        ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
+            time_limit
+        )
     return contextvars.copy_context().run(
-        _heur_first_scoped, model, budget, t0, deadline, nlp_options
+        _heur_first_scoped, model, budget, t0, deadline, nlp_options, ext, ext_until
+    )
+
+
+def _heur_first_extend_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_EXTEND`` (#2491), read at call time. ON (the default):
+    when the phase's first pass finds no point, the heuristics it stopped at their
+    time cap (status ``time_limit``), or had no time to start, run again in schedule
+    order over an extension of ``min(0.3 * time_limit, 10 s)``, each under its own
+    share of it. A heuristic that finished without a point, or declined, does not: it
+    would repeat the same search. ``=0`` ends the phase after the first pass, as before.
+
+    Measured (the phase alone, T=30; ``performance-plan.md`` section 139.16): the
+    first pass finds a point on 67 of the 74 corpus instances and spends its whole
+    budget without one on 6, so the extension is paid on few corpus solves. On
+    crudeoil_lee4_08 the nonconvex pump, the heuristic SCIP finds it with, starts 6 s
+    into the 9 s pass and its first MILP projection (2.2 s after a 1.6 s relaxation
+    build) does not fit."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_EXTEND", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
     )
 
 
@@ -17316,14 +17361,25 @@ def _heur_first_scoped(
     t0: float,
     deadline: float,
     nlp_options: Optional[dict] = None,
+    ext: float = 0.0,
+    ext_until: Optional[float] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
-    """:func:`_heur_first_run` under the phase's published deadline."""
+    """:func:`_heur_first_run` under the phase's published deadline; the second pass
+    (``ext`` > 0, ending by ``ext_until``) under its own."""
     _had = "_solve_deadline" in model.__dict__
     _prev = model.__dict__.get("_solve_deadline")
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        return _heur_first_run(model, budget, t0, deadline, _heur_first_backend(nlp_options))
+        return _heur_first_run(
+            model,
+            budget,
+            t0,
+            deadline,
+            _heur_first_backend(nlp_options),
+            ext=ext,
+            ext_until=ext_until,
+        )
     finally:
         _ROLE1_DEADLINE.reset(_role1)
         if _had:
@@ -17338,6 +17394,8 @@ def _heur_first_run(
     t0: float,
     deadline: float,
     backend: Optional[Callable] = None,
+    ext: float = 0.0,
+    ext_until: Optional[float] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
@@ -17362,14 +17420,70 @@ def _heur_first_run(
         )
     if start is None:
         start = _H._clipped_midpoint(model)
+    after_start = max(0.0, deadline - time.perf_counter())
+    # #2491: the heuristics' completion NLPs stop at their first row-feasible
+    # iterate here (``solvers._nlp_feasible_stop``); the shared start above did not.
+    from discopt.solvers._nlp_feasible_stop import first_point_phase
+
+    schedule = list(_heur_first_schedule(model))
+    starved: list[str] = []
+    with first_point_phase():
+        out = _heur_first_schedule_run(
+            model, budget, t0, deadline, backend, start, after_start, schedule, starved
+        )
+        if out is not None or ext <= 0.0 or not starved:
+            return out
+        # The second pass (``_heur_first_extend_enabled``): only the heuristics the
+        # first pass stopped on time or never started, each under its own share of
+        # the extension (a share is a cap, 1.0 is whatever is left), under a
+        # deadline published for the extension.
+        shares = dict(schedule)
+        second = [(n, shares[n]) for n in starved]
+        t1 = time.perf_counter()
+        deadline2 = t1 + ext
+        if ext_until is not None:
+            deadline2 = min(deadline2, ext_until)
+        if deadline2 - t1 <= 0.5:
+            return None
+        ext = deadline2 - t1
+        model._solve_deadline = deadline2
+        token = _ROLE1_DEADLINE.set(deadline2)
+        try:
+            logger.info(
+                "heuristics-first (#2491): second pass, %.2f s for %s", ext, ", ".join(starved)
+            )
+            return _heur_first_schedule_run(
+                model, budget + ext, t0, deadline2, backend, start, ext, second, None
+            )
+        finally:
+            _ROLE1_DEADLINE.reset(token)
+            model._solve_deadline = deadline
+
+
+def _heur_first_schedule_run(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    backend: Optional[Callable],
+    start: np.ndarray,
+    after_start: float,
+    schedule: list[tuple[str, float]],
+    starved: Optional[list[str]],
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """One pass of ``schedule`` after the shared start: the first verified point, or
+    ``None``. ``starved``, when given, collects the heuristics that ended at their time
+    cap (status ``time_limit``) and those the pass had no time left to start."""
+    from discopt import heuristics as _H
     from discopt.solver_tuning import current as _current_tuning_hf
 
     tuning = _current_tuning_hf()
-    after_start = max(0.0, deadline - time.perf_counter())
-    for name, share in _heur_first_schedule(model):
+    for name, share in schedule:
         left = deadline - time.perf_counter()
         if left <= 0.05:
-            break
+            if starved is not None and tuning.heuristic_runs(name):
+                starved.append(name)
+            continue
         # The solve's switches (``heuristics={...}``, ``DISCOPT_HEUR_<NAME>``) hold here
         # as they do in the tree.
         if not tuning.heuristic_runs(name):
@@ -17378,6 +17492,14 @@ def _heur_first_run(
         h_start = start
         if name == "nonconvex_pump" and _heur_first_pump_midpoint_enabled():
             h_start = _H._clipped_midpoint(model)
+        # #2491: each heuristic under its own deadline. ``deterministic`` swaps every
+        # sub-NLP's ``max_wall_time`` for the role-1 remainder (#2120), which was the
+        # PHASE's: on routingdelay_bigm a 1.24 s ``subnlp`` ran 4.1 s, to the end of
+        # the pass, and linear_rounding, undercover and the pump never ran.
+        h_deadline = min(deadline, time.perf_counter() + cap)
+        _phase_dl = model.__dict__.get("_solve_deadline")
+        model._solve_deadline = h_deadline
+        h_token = _ROLE1_DEADLINE.set(h_deadline)
         try:
             extra = {} if backend is None else {"backend": backend}
             r = getattr(_H, name)(model, start=h_start, time_limit=cap, deterministic=True, **extra)
@@ -17386,7 +17508,12 @@ def _heur_first_run(
                 "heuristics-first (#2469): %s raised %s: %s", name, type(exc).__name__, exc
             )
             continue
+        finally:
+            _ROLE1_DEADLINE.reset(h_token)
+            model._solve_deadline = _phase_dl
         HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
+        if starved is not None and r.status == "time_limit":
+            starved.append(name)
         if r.status == "found" and r.x_flat is not None and r.objective is not None:
             logger.info(
                 "heuristics-first (#2469): %s found obj=%.6g in %.2f s",

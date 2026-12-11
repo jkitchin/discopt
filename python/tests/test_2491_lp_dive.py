@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from discopt import Model, heuristics
@@ -306,3 +308,23 @@ def test_propagate_box_time_limit_returns_a_box_inside_the_input():
     assert np.all(np.asarray(lim[0]) >= lb) and np.all(np.asarray(lim[1]) <= ub)
     assert _lp_dive._ms_left(None) is None
     assert _lp_dive._ms_left(0.0) == 1  # a deadline long past still gets 1 ms
+
+
+def test_kernel_spec_build_gets_the_dive_deadline(monkeypatch):
+    """The producer's relaxation builds are bounded by the dive's deadline (#2491):
+    without it the spec took 51.2 s inside a 20 s ``lp_dive`` on routingdelay_bigm."""
+    pytest.importorskip("highspy")
+    import discopt._relax.spatial_producer as SP
+
+    seen = []
+
+    def spy(model, bounds=None, deadline=None):
+        seen.append(deadline)
+        return None  # declined, as a build stopped at its deadline is
+
+    monkeypatch.setattr(SP, "build_spatial_kernel_spec", spy)
+    m = _model()
+    t = time.perf_counter()
+    heuristics.lp_dive(m, time_limit=5.0)
+    assert len(seen) == 1 and seen[0] is not None
+    assert t < seen[0] <= t + 5.0 + 0.5

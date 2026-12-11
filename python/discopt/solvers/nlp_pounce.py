@@ -21,6 +21,8 @@ from discopt import _timing
 from discopt.modeling.core import Model
 from discopt.solver_tuning import subsolve_wall_options
 from discopt.solvers import NLPResult, PounceOptionError, SolveStatus, _factor_budget
+from discopt.solvers._nlp_feasible_stop import OPTION as _FEASIBLE_STOP_OPTION
+from discopt.solvers._nlp_feasible_stop import FeasibleStopCallbacks
 from discopt.solvers._nlp_hard_stop import (
     USER_REQUESTED_STOP,
     HardStopCallbacks,
@@ -510,6 +512,8 @@ def solve_nlp(
 
     opts = dict(options) if options else {}
     opts.setdefault("print_level", 0)
+    # #2491: a discopt key, not a POUNCE option (``_nlp_feasible_stop``).
+    feasible_stop = opts.pop(_FEASIBLE_STOP_OPTION, None)
     # #2120: under ``deterministic`` a per-solve ``max_wall_time`` is a role-2 cap
     # (POUNCE times it in Rust, beyond any Python-side guard); swap it for the
     # role-1 remainder. A no-op otherwise.
@@ -575,6 +579,12 @@ def solve_nlp(
         if time.perf_counter() >= hard_stop:
             return expired_result(x0)
         callbacks = HardStopCallbacks(callbacks, hard_stop)
+    # #2491: the heuristics-first phase's completion NLPs stop at their first
+    # row-feasible iterate (``_nlp_feasible_stop``); the caller verifies it.
+    stop_cb: Optional[FeasibleStopCallbacks] = None
+    if feasible_stop is not None:
+        tol, after_s = feasible_stop
+        callbacks = stop_cb = FeasibleStopCallbacks(callbacks, cl, cu, lb, ub, tol, after_s)
 
     # #2476: POUNCE cannot stop inside a factorization, and checks its wall cap only
     # between them, so a solve whose FIRST factorization alone outlasts the budget
@@ -773,6 +783,17 @@ def solve_nlp(
     status = _IPOPT_STATUS_MAP.get(status_code, SolveStatus.ERROR)
     if status_code == USER_REQUESTED_STOP and getattr(callbacks, "fired", False):
         status = SolveStatus.TIME_LIMIT
+    stopped_feasible = False
+    if (
+        status_code == USER_REQUESTED_STOP
+        and stop_cb is not None
+        and stop_cb.x_feasible is not None
+        and stop_cb is callbacks
+    ):
+        # The point the stop checked, not POUNCE's last iterate (the same point
+        # unless a later trial was evaluated). Status stays the user stop's.
+        x = stop_cb.x_feasible
+        stopped_feasible = True
 
     # (The interim cyipopt-retry-on-UNBOUNDED guard was removed once pounce#258 fixed
     # the actual root cause. jit1's B&B nodes converged to the node optimum and then
@@ -806,6 +827,7 @@ def solve_nlp(
         iterations=int(info.get("iter_count", 0)),
         wall_time=wall_time,
         raw_status=int(status_code),
+        stopped_feasible=stopped_feasible,
     )
 
 
