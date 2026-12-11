@@ -12691,13 +12691,14 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     from discopt._relax.scalarize import static_shape
 
     # Expressions are DAGs; without this a shared subexpression is walked once
-    # per path, which is exponential in the sharing depth.
+    # per path, which is exponential in the sharing depth. The walk is iterative,
+    # so it needs no raised recursion limit: the recursive one raised
+    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
+    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
+    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
     seen: set[int] = set()
 
-    def _walk(expr) -> bool:
-        if id(expr) in seen:
-            return False
-        seen.add(id(expr))
+    def _nonsmooth_here(expr) -> bool:
         if isinstance(expr, UnaryOp) and expr.op == "abs":
             return True
         if isinstance(expr, FunctionCall) and expr.func_name in _nonsmooth_funcs:
@@ -12725,24 +12726,23 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             and len(shape) == 2
         ):
             return True
-        left = getattr(expr, "left", None)
-        if left is not None and _walk(left):
-            return True
-        right = getattr(expr, "right", None)
-        if right is not None and _walk(right):
-            return True
-        operand = getattr(expr, "operand", None)
-        if operand is not None and _walk(operand):
-            return True
-        base = getattr(expr, "base", None)
-        if base is not None and _walk(base):
-            return True
-        for a in getattr(expr, "args", ()) or ():
-            if _walk(a):
+        return False
+
+    def _walk(root) -> bool:
+        stack = [root]
+        while stack:
+            expr = stack.pop()
+            if id(expr) in seen:
+                continue
+            seen.add(id(expr))
+            if _nonsmooth_here(expr):
                 return True
-        for t in getattr(expr, "terms", ()) or ():
-            if _walk(t):
-                return True
+            for attr in ("left", "right", "operand", "base"):
+                child = getattr(expr, attr, None)
+                if child is not None:
+                    stack.append(child)
+            stack.extend(getattr(expr, "args", ()) or ())
+            stack.extend(getattr(expr, "terms", ()) or ())
         return False
 
     obj = getattr(model, "_objective", None)
