@@ -20670,3 +20670,14 @@ two losses were consistent, 3 of 3.
   without it, that NLP fails and nl_dive finds 18439.0. `DISCOPT_FEASIBILITY_NLP_POLISH`
   re-solves the point with the objective (limited-memory Hessian, 4.0 s): 18439.08 in the
   30 s solve.
+
+**Panel p17 (commit 356df17, 30 s, the corpus and the 31; passed).** The four flags plus
+`DISCOPT_FEASIBILITY_NLP_POLISH`, toggled together. Cert-clean: 173 feasibility checks, no
+infeasible incumbent, no errors. The 31: 14 -> 19 points (carton9, both crudeoil
+instances, deb9, elec200, the five p_ball, both parabol, primary, routingdelay_bigm, tls7,
+wc0202, wc0303, waters, watersbp), no point lost anywhere, heatexch_gen3 back, elec200
+18439.08 against 20660.1. One problem row, tspn10's certification: in 3 interleaved
+reruns per arm it certified once in six runs, once in each arm (225.126 at the 30 s
+edge), so it is noise. carton9's objective spreads 632-675 in both arms. Against p16 the
+OFF arm, which also runs the new order, lost no point and no certification. Left without
+a point: beuster, nuclear49 and the ten gastrans582 instances.
