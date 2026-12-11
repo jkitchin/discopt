@@ -209,8 +209,10 @@ def _resolve_registry_target(nm: str, call: ast.Call) -> tuple[str, str]:
 
 # Solver-local helpers that run pre-solve passes for ``solve_model``. Their bodies
 # are scanned as part of the region. ``_convexity_rewrites`` (#1616 A-01) holds the
-# entropy and objective-epigraph rewrites so ``Model.convexity()`` shares them.
-_FOLLOWED_HELPERS = ("_convexity_rewrites",)
+# entropy and objective-epigraph rewrites so ``Model.convexity()`` shares them;
+# ``_exact_binary_multilinear_milp`` (#2487) holds the exact-MILP reforms, cached so
+# the convex route's dispatch and the solve share one.
+_FOLLOWED_HELPERS = ("_convexity_rewrites", "_exact_binary_multilinear_milp")
 
 
 def _scan() -> tuple[int, int, set[tuple[str, str]]]:
@@ -312,6 +314,12 @@ _BUDGET_HOME = {
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
     # #2205: the Mach-O dependency walk behind the OpenMP-runtime preflight.
     "_MACHO_WALK_MAX_FILES": "discopt._openmp_guard",
+    # #2487: the finite-domain tabulation and the tangent-row screen / proof.
+    "_MAX_COMBOS": "discopt._relax.finite_domain_substitution",
+    "_MAX_ROWS": "discopt._relax.finite_domain_substitution",
+    "_SCREEN_MAX_HESSIAN_EVALS": "discopt._relax.convex_tangent_rows",
+    "_EXACT_QUADRATIC_MAX_SUPPORT": "discopt._relax.convex_tangent_rows",
+    "_EXACT_QUADRATIC_WORK": "discopt._relax.convex_tangent_rows",
 }
 
 _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
@@ -437,12 +445,56 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
         "bounded",
         "_MACHO_WALK_MAX_FILES",
     ),
+    (
+        "discopt._relax.finite_domain_substitution",
+        "substitute_finite_domain",
+        "bounded",
+        "_MAX_COMBOS,_MAX_ROWS",
+    ),
+    (
+        "discopt._relax.convex_tangent_rows",
+        "curvature_screen",
+        "bounded",
+        "_SCREEN_MAX_HESSIAN_EVALS",
+    ),
+    (
+        "discopt._relax.convex_tangent_rows",
+        "exact_quadratic_convex_rows",
+        "bounded",
+        "_EXACT_QUADRATIC_MAX_SUPPORT,_EXACT_QUADRATIC_WORK",
+    ),
     # --- wall: role 2, recorded in the #912 inventory -------------------------
+    # #2487: one NLP relaxation solve under ``max_wall_time`` (a fifth of what is
+    # left), then one Jacobian evaluation and at most the screened rows' tangents.
+    (
+        "discopt._relax.convex_tangent_rows",
+        "add_convex_tangent_rows",
+        "wall",
+        "relaxation NLP, max_wall_time",
+    ),
     ("discopt._relax.nonlinear_bound_tightening", "tighten_nonlinear_bounds", "wall", "NBT"),
     ("discopt._relax.presolve_pipeline", "run_reverse_ad_tightening", "wall", "reverse-AD"),
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
     # --- trivial: linear in model size by construction ------------------------
+    (
+        "discopt._relax.convex_tangent_rows",
+        "convex_tangent_rows_enabled",
+        "trivial",
+        "env read (#2487)",
+    ),
+    (
+        "discopt._relax.convex_tangent_rows",
+        "nonlinear_inequality_rows",
+        "trivial",
+        "one linear-coefficient walk per inequality row (#2487)",
+    ),
+    (
+        "discopt._relax.finite_domain_substitution",
+        "has_finite_domain_work",
+        "trivial",
+        "one syntactic walk per body (#2487)",
+    ),
     (
         "discopt._relax.binary_multilinear_reform",
         "extend_initial_point",

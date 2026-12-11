@@ -1196,6 +1196,7 @@ pub(super) mod e2e {
             node_iter_limit: cfg_iter_limit,
             max_stall_nodes: 0,
             max_leaves: 0,
+            max_improving_sols: 0,
             max_work: None,
             work_size: 0,
             nodes_before: 0,

@@ -23,6 +23,10 @@ import pytest
 _TLS2 = Path(__file__).parent / "data" / "minlplib_nl" / "tls2.nl"
 _TLS2_OPT = 5.3  # minlplib.solu
 
+# The route under test is the convex single tree. Since #2487 ``tls2`` is solved as
+# its exact pure MILP by default (it has one); the documented opt-out keeps it here.
+_ROUTE_ENV = {"DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST": "0"}
+
 _PROBE = r"""
 import json, sys
 import numpy as np
@@ -49,6 +53,7 @@ def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None) -> dict:
         DISCOPT_PROFILE="1",
         # The HiGHS primal phase is off so the in-house engine's own points are measured.
         DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE="0",
+        **_ROUTE_ENV,
     )
     env.pop("DISCOPT_MILP_LAZY_HEUR", None)
     if flag is not None:
@@ -100,7 +105,7 @@ def test_the_flag_is_on_by_default(tls2_runs):
 
 
 def test_garbage_flag_is_refused():
-    env = dict(os.environ, DISCOPT_MILP_LAZY_HEUR="maybe")
+    env = dict(os.environ, DISCOPT_MILP_LAZY_HEUR="maybe", **_ROUTE_ENV)
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,
@@ -142,7 +147,7 @@ def test_cut_lp_under_lazy_is_on_by_default(tls2_cut_lp_runs):
 
 
 def test_garbage_cut_lp_lazy_flag_is_refused():
-    env = dict(os.environ, DISCOPT_MILP_CUT_LP_LAZY="maybe")
+    env = dict(os.environ, DISCOPT_MILP_CUT_LP_LAZY="maybe", **_ROUTE_ENV)
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,

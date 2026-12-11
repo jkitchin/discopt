@@ -117,6 +117,8 @@ pub(super) struct Limits {
     pub max_stall_nodes: usize,
     /// `MilpOptions::max_leaves` (0 = none).
     pub max_leaves: usize,
+    /// `MilpOptions::max_improving_sols` (0 = none).
+    pub max_improving_sols: usize,
     /// `MilpOptions::max_work` (`super::sub_mip_work`), counted with
     /// `iters_before` and `nodes_before`.
     pub max_work: Option<u64>,
@@ -161,6 +163,8 @@ pub(super) enum Stop {
     StallNodes,
     /// `mip_max_leaves` leaves.
     Leaves,
+    /// `mip_max_improving_sols` improving solutions.
+    ImprovingSols,
     /// `MilpOptions::max_work` work units.
     Work,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
@@ -1734,6 +1738,8 @@ pub(super) struct HighsEnv<'a, 'b> {
     progress: (f64, i64, i64),
     /// Consecutive stall installs (`numStallNodes`).
     stall_nodes: usize,
+    /// Strict improvements adopted (`numImprovingSols`).
+    improving_sols: usize,
     /// `DISCOPT_MILP_CONFLICT`.
     conf: Option<Conflicts>,
     /// `DISCOPT_HIGHS_LURKING_REDCOST`: the top-level root's lurking store.
@@ -2487,6 +2493,15 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     fn accept(&mut self, x: Vec<f64>, v: f64) {
         if self.best.as_ref().is_none_or(|b| v < b.1) {
             self.best = Some((x, v));
+            // `HighsMipSolverData::addIncumbent`: `numImprovingSols` against
+            // `mip_max_improving_sols`; the search stops at its next limit check.
+            self.improving_sols += 1;
+            if self.lim.max_improving_sols > 0
+                && self.improving_sols >= self.lim.max_improving_sols
+                && self.stop.is_none()
+            {
+                self.stop = Some(Stop::ImprovingSols);
+            }
             // The driver's objective lattice (HiGHS: `isIntegral` and the floored
             // upper limit): with lattice spacing g a better point is at least g
             // below the incumbent.
@@ -3750,6 +3765,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             queue_pruned: 0.0,
             progress: (0.0, 0, 0),
             stall_nodes: 0,
+            improving_sols: 0,
             conf: None,
             lurking: None,
             last_eval: None,
