@@ -13443,7 +13443,7 @@ class Model:
                 return None
         return frozenset(found)
 
-    def _project_result_onto_declared_box(self, result: "SolveResult", flat):
+    def _project_result_onto_declared_box(self, result: "SolveResult", flat, evaluator):
         """Move ``result.x`` onto this model's declared variable box, if that is safe.
 
         An interior-point NLP relaxes every bound by ``bound_relax_factor``
@@ -13461,6 +13461,13 @@ class Model:
         The projected point is adopted only when :func:`verify_point` accepts it,
         so a projection that would violate a row is refused and the point is
         reported as it was. Returns the flat point that is now in ``result.x``.
+
+        ``evaluator`` judges the rows: the caller's :func:`post_solve_evaluator`,
+        affine on an all-affine model. Without it ``verify_point`` compiled a tape
+        evaluator here, after the search had used its time limit and outside
+        ``wall_time``. Measured on a 25k-row stochastic facility-location MILP
+        (``time_limit=57.7``, HiGHS route) whose returned point sat just outside
+        its box: ``solve`` returned 3.0 s late while ``wall_time`` read 57.9 s.
         """
         import logging as _logging
 
@@ -13487,7 +13494,7 @@ class Model:
         _log = _logging.getLogger(__name__)
         n_moved = int(_np.count_nonzero(projected != flat))
         moved = float(_np.max(_np.abs(projected - flat)))
-        if not verify_point(self, projected).ok:
+        if not verify_point(self, projected, evaluator=evaluator).ok:
             _log.warning(
                 "%s: the returned point lies outside the declared variable box "
                 "(%d column(s), up to %.3e) and moving it inside violates a "
@@ -13564,9 +13571,9 @@ class Model:
             # #2483: the objective is judged at the point the user gets, and that
             # point is first placed in the declared box where it can be.
             flat_in = _np.asarray(flat, float)
-            flat_x = self._project_result_onto_declared_box(result, flat_in)
-            _projected = flat_x is not flat_in
             ev = post_solve_evaluator(self)  # #1743
+            flat_x = self._project_result_onto_declared_box(result, flat_in, ev)
+            _projected = flat_x is not flat_in
             f_internal = float(ev.evaluate_objective(flat_x))
         except Exception as exc:  # pragma: no cover - evaluator robustness
             _log.warning(

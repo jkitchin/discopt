@@ -20,6 +20,7 @@ import os
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._affine_evaluator import post_solve_evaluator
 from discopt.modeling.core import SolveResult
 from discopt.solver import _project_into_evaluator_box
 
@@ -96,7 +97,7 @@ def test_report_refuses_a_move_that_violates_a_row(caplog):
     m.subject_to(1000.0 * a <= -9e-4)
     r = _result({"a": np.asarray(-9e-7)}, objective=-9e-7, bound=-9e-7)
     with caplog.at_level("WARNING"):
-        out = m._project_result_onto_declared_box(r, np.array([-9e-7]))
+        out = m._project_result_onto_declared_box(r, np.array([-9e-7]), post_solve_evaluator(m))
     assert float(out[0]) == -9e-7, "a refused move must return the point as it came"
     assert float(r.x["a"]) == -9e-7, "a refused move changed result.x"
     assert any("outside the declared variable box" in rec.message for rec in caplog.records)
@@ -116,3 +117,36 @@ def test_tricp_is_certified_at_its_optimum():
     assert r.status == "optimal" and r.gap_certified, (
         f"status={r.status!r}, certified={r.gap_certified!r}: the fix must not cost the certificate"
     )
+
+
+def test_report_projection_on_a_linear_model_builds_no_tape_evaluator(monkeypatch):
+    """The report's projection judges the moved point with the post-solve evaluator.
+
+    It used to call ``verify_point`` with no evaluator, which compiled a tape
+    evaluator after the search had used its time limit and outside ``wall_time``:
+    on a 25k-row facility-location MILP whose HiGHS point sat 2 columns outside
+    its box, ``solve`` returned 3.0 s late while ``wall_time`` read 57.9 s. On an
+    all-affine model the affine evaluator is enough, and nothing is compiled.
+    """
+    import discopt._tape_nlp_evaluator as te
+
+    built = []
+    real = te.make_evaluator
+
+    def counting(*a, **k):
+        built.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(te, "make_evaluator", counting)
+    m = dm.Model("noTape2483")
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    y = m.continuous("y", lb=0.0, ub=10.0)
+    m.minimize(x + 2.0 * y)
+    m.subject_to(x + y <= 5.0)
+    r = _result(
+        {"x": np.asarray(-1e-7), "y": np.asarray(1.0)}, objective=2.0 - 1e-7, bound=2.0 - 1e-7
+    )
+    m._reconcile_objective_with_model(r)
+    assert float(r.x["x"]) == 0.0, "the projection did not run, so nothing was measured"
+    assert r.objective == 2.0
+    assert built == [], "the projection compiled a tape evaluator for an affine model"
