@@ -827,7 +827,7 @@ min set: 5.
 
 ### SP-7. Small continuous NLPs on the Python tree: kernel admission
 
-Status: open. Prerequisite: SP-0.
+Status: falsified (2026-12-11, §6). Prerequisite: SP-0.
 
 Hypothesis: continuous nonconvex models that SCIP solves in seconds stay
 unsolved because the native kernel declines them and the Python tree runs at
@@ -877,7 +877,7 @@ min set: 8.
 
 ### SP-8. Python-tree instances that spend the budget at the root
 
-Status: open. Prerequisite: SP-3 (shares the phase profiler), SP-7 (takes the
+Status: falsified (2026-12-11, §6). Prerequisite: SP-3 (shares the phase profiler), SP-7 (takes the
 ones that can move to the kernel).
 
 Hypothesis: for the instances that end with <= 20 nodes on the Python tree, one
@@ -1090,8 +1090,12 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
 - **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
   optimum converts 3 of 11 that do not already solve (§6).
-- **SP-7.** open; `DISCOPT_KERNEL_ADMIT_*`.
-- **SP-8.** open; flag tbd.
+- **SP-7.** falsified; `DISCOPT_KERNEL_ADMIT_*` not built; the largest decline
+  family is the #2422 slab-cover guard (10 of 12), and the two cheap levers under
+  it convert 0 of 6 (§6).
+- **SP-8.** falsified; nothing built; gastrans582 (18) is a pure feasibility
+  problem whose bound is already optimal, no phase holds 50% of the wall, and
+  neither engine finds a point at 120-240 s (§6).
 - **SP-9.** open; flag tbd.
 - **SP-10.** open; no flag.
 - **SP-11.** open; flag tbd.
@@ -1243,6 +1247,54 @@ what changes in the plan. Newest last.
   premise "when the route has one, it already saw the seed or found better" is
   false whenever the kernel declines a seed. Falsified count: 2 in a row (SP-5,
   SP-6), a §0 escalation: the loop stops and reports.
+
+- **2026-12-11, SP-7. "Removing the commonest kernel decline moves small
+  continuous models to the kernel, which solves them."** Falsified; nothing built.
+  Selection (SCIP-only, route `spatial-bb`, `nint == 0`): 14, plus 10
+  mixed-integer rows with root under 10 s. Instrument defect found and fixed in
+  this PR: `scripts/kernel_decline_scan.py` traced only
+  `build_spatial_kernel_spec`, which since the #2421 refactor returns through
+  the nested `_attempt`, so every decline read as the outer `return spec` line;
+  the scan now records `_attempt`'s return lines, and takes a time limit
+  (`--time-limit`, default 3 s) because a 3 s solve never reaches the producer
+  on a model with a longer setup (gastrans582: 0 calls at 3 s, accepted at 30 s).
+  Its executed count also counted crashed children, so a run where every child
+  failed printed `EXECUTED 3` and exited 0; it now counts traced records only.
+  Result: on 10 of the 14 the first producer call declines on infinite bounds,
+  and the #2422 clamp retry is accepted by the producer but rejected by the slab
+  cover (`slab_unprovable`, 10 of 12 probed at 30 s; maxmineig2 and ex6_2_14
+  differ). The cover is a soundness guard, so by the kill criterion the item is
+  rewritten to the defect it detects: no rigorous floor on a slab outside the
+  clamp. Per slab (`fbbt` and relaxation-floor probes, tree at `d258a152a`) it
+  has three causes: (a) the clamped box itself is infeasible (prob07, wager),
+  (b) the slab relaxation has no valid objective floor (ex8_1_5, ex8_1_6,
+  mhw4d, prolog), (c) the slab floors equal the root floor and lie below the
+  optimum (ex7_3_4 0 vs 6.27, ex7_3_5, wallfix 0 vs 1, hybriddynamic_varcc).
+  FBBT on the slab box first changes no floor on (c). Interleaved A/B at 30 s on
+  (a)+(b), 1 rep (rep 2 stopped once rep 1 converted nothing): the separable
+  objective floor in `relaxation_floor` (it skips it, unexplained) admits
+  ex8_1_6, whose clamped kernel run then fails to certify in its half budget;
+  a 1e5 clamp leaves prob07 and wager unprovable. 0 of 6 convert. What would:
+  native open-column support in the kernel, or a slab branch and bound; neither
+  is a class fix of this item's size.
+- **2026-12-11, SP-8. "One root phase holds most of the wall on the Python-tree
+  instances."** Falsified; nothing built. The family with most rows,
+  gastrans582 (18 variants, 2186 vars, 250 integer, 3732 rows), has objective 0:
+  a pure feasibility problem whose bound is already the optimum, so one feasible
+  point certifies it. cProfile at 30 s (gastrans582_cold13): `solve_model` 16.7
+  of 31 s, heuristics-first 8.8 s (28%, the largest phase), convexity
+  classification 6.1 s (two calls), nonlinear tightening 4.2 s, the #2462 cone
+  pre-gate 3.0 s, early primal 2.8 s; 0 nodes, no point. No phase holds 50%.
+  More time does not help: no point at 120 s (7 nodes) or 240 s (31 nodes). The
+  kernel accepts the model (producer, 0 infinite bounds at 30 s) but its root
+  probe hits its cap at node 1 and the #2421 seed gate skips the trial
+  (`trial_skipped`); given 90 s the trial runs 16.8 s, 15 nodes, no point. SCIP
+  (60 s limit, one thread): presolve to 598 vars (78 binary) and 1007 rows, root
+  11.5 s, first point from `shifting` at node 23, depth 20, optimal in 11.8 s.
+  The gap is presolve size reduction plus node throughput plus LP rounding in a
+  dive, together; none is a cheap class fix. Falsified count: 2 in a row (SP-7,
+  SP-8, counted from the owner's 2026-12-11 instruction to continue after SP-6),
+  a §0 escalation: the loop stops and reports.
 
 ## 7. Standing gates (every PR from this plan)
 
