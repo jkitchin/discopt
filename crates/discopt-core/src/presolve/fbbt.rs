@@ -2871,27 +2871,7 @@ pub fn fbbt_with_cutoff_until(
     incumbent_bound: Option<f64>,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
-    let n_vars = model.variables.len();
-    let mut var_bounds: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
-
-    // Determine the objective cutoff constraint (if any).
-    // One buffer for the whole call, not one per constraint per sweep.
-    let mut scratch = FwdScratch::new();
-    // #2469: built once per call, not once per propagated root.
-    let counts = reduce_count_table(&model.arena);
-    // #1979: the bodies (and objective) holding a function with a domain.
-    let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
-        model
-            .constraints
-            .iter()
-            .map(|c| c.body)
-            .chain(std::iter::once(model.objective))
-            .filter(|&r| has_function_domain(&model.arena, r))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let seed: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
     let obj_cutoff: Option<(ExprId, Interval)> = incumbent_bound.map(|bound| {
         let output_bound = match model.objective_sense {
             ObjectiveSense::Minimize => Interval::new(f64::NEG_INFINITY, bound),
@@ -2899,109 +2879,7 @@ pub fn fbbt_with_cutoff_until(
         };
         (model.objective, output_bound)
     });
-
-    for _ in 0..max_iter {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return var_bounds;
-            }
-        }
-        let old_bounds = var_bounds.clone();
-
-        for (ci, constr) in model.constraints.iter().enumerate() {
-            // A single sweep over a 100k-row model is itself far longer than a tight
-            // budget, so poll within the sweep as well (#863).
-            if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    return var_bounds;
-                }
-            }
-            let node_bounds = forward_propagate_counted(
-                &model.arena,
-                constr.body,
-                &var_bounds,
-                &mut scratch,
-                &counts,
-            );
-
-            let output_bound = match constr.sense {
-                ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-                ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-                ConstraintSense::Eq => Interval::point(constr.rhs),
-            };
-
-            let body_bound = node_bounds[constr.body.0];
-            if body_bound
-                .intersect(&output_bound)
-                .is_empty_beyond(FEAS_TOL)
-            {
-                for b in &mut var_bounds {
-                    *b = Interval::empty();
-                }
-                return var_bounds;
-            }
-
-            backward_propagate_counted(
-                &model.arena,
-                constr.body,
-                output_bound,
-                node_bounds,
-                &mut var_bounds,
-                &counts,
-            );
-        }
-
-        // Propagate the objective cutoff constraint.
-        if let Some((obj_expr, ref cutoff_bound)) = obj_cutoff {
-            let node_bounds = forward_propagate_counted(
-                &model.arena,
-                obj_expr,
-                &var_bounds,
-                &mut scratch,
-                &counts,
-            );
-            let obj_bound = node_bounds[obj_expr.0];
-            if obj_bound.intersect(cutoff_bound).is_empty_beyond(FEAS_TOL) {
-                for b in &mut var_bounds {
-                    *b = Interval::empty();
-                }
-                return var_bounds;
-            }
-            backward_propagate_counted(
-                &model.arena,
-                obj_expr,
-                *cutoff_bound,
-                node_bounds,
-                &mut var_bounds,
-                &counts,
-            );
-        }
-
-        // #1979: function domains of every body and the objective (flag-gated;
-        // `domain_roots` is empty when the flag is off).
-        for &root in &domain_roots {
-            let nb =
-                forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, &counts);
-            impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
-        }
-
-        // Snap derived bounds to integrality (indicator-aware propagation).
-        // Done before the convergence check so a freshly-fixed binary is fed
-        // back into the next forward sweep within this same call.
-        snap_integral_bounds(model, &mut var_bounds);
-
-        let mut max_change = 0.0_f64;
-        for i in 0..n_vars {
-            let dlo = (var_bounds[i].lo - old_bounds[i].lo).abs();
-            let dhi = (var_bounds[i].hi - old_bounds[i].hi).abs();
-            max_change = max_change.max(dlo).max(dhi);
-        }
-        if max_change < tol {
-            break;
-        }
-    }
-
-    var_bounds
+    fbbt_sweeps_confirmed(model, seed, max_iter, tol, obj_cutoff, deadline)
 }
 
 /// Run FBBT to fixed-point on a model.
@@ -3041,13 +2919,191 @@ pub fn fbbt_from_until(
     tol: f64,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
+    debug_assert_eq!(seed.len(), model.variables.len());
+    fbbt_sweeps_confirmed(model, seed, max_iter, tol, None, deadline)
+}
+
+/// The output interval a constraint row requires of its body, widened by
+/// `relax` on each finite side.
+///
+/// `relax = 0.0` is the exact row (`[rhs, inf)`, `(-inf, rhs]`, `[rhs, rhs]`).
+/// `relax > 0` is the row as the solver's feasibility tolerance reads it
+/// (#2538): a body within `relax` of its bound is feasible. The widened side is
+/// rounded outward, so the interval contains every tolerance-feasible value.
+pub(crate) fn row_output_bound(sense: ConstraintSense, rhs: f64, relax: f64) -> Interval {
+    if relax == 0.0 {
+        return match sense {
+            ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, rhs),
+            ConstraintSense::Ge => Interval::new(rhs, f64::INFINITY),
+            ConstraintSense::Eq => Interval::point(rhs),
+        };
+    }
+    match sense {
+        ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, add_up(rhs, relax)),
+        ConstraintSense::Ge => Interval::new(sub_down(rhs, relax), f64::INFINITY),
+        ConstraintSense::Eq => Interval::new(sub_down(rhs, relax), add_up(rhs, relax)),
+    }
+}
+
+/// Run the sweep FBBT and, if it proves the box empty, confirm the verdict
+/// against the tolerance-relaxed rows before returning it (#2538).
+///
+/// # Why a verdict needs confirming
+///
+/// The emptiness test on a row allows [`FEAS_TOL`], but backward propagation
+/// tightens against the *exact* rhs. The two do not compose. On a row that is
+/// tight at a box corner and only feasible within tolerance (a model that is
+/// infeasible in exact arithmetic by, say, 1e-9), each sweep propagates the
+/// exact rhs, and with the variable in two terms pulling in opposite directions
+/// (`a*y*y - b*y >= rhs`) the cut grows by a factor of about `2*a*u/b` per sweep
+/// until the row misses by more than `FEAS_TOL` and the box is declared empty.
+/// That is a sound verdict in exact arithmetic, but it certifies `infeasible`
+/// on a model whose point the solver's own 1e-6 contract (and `verify_point`)
+/// accepts, and an unused integer variable flipped the same model between
+/// certified `optimal` and certified `infeasible`.
+///
+/// The verdict therefore stands only when propagation against the rows widened
+/// by [`FEAS_TOL`] (see [`row_output_bound`]) also empties the box, from the
+/// same seed. The relaxed propagation is a sound enclosure of every point whose
+/// violation is at most `FEAS_TOL`, so it can only prove emptiness when no such
+/// point exists in the seed. When it does not confirm, its box is returned: it
+/// contains every tolerance-feasible point (and, a fortiori, every exactly
+/// feasible one), so it is a valid -- merely looser -- FBBT result.
+///
+/// Two more strict outcomes are re-derived the same way, because each is a
+/// refutation deferred to the next consumer: a box with any formally inverted
+/// interval ([`any_formally_inverted`], including a sub-`FEAS_TOL` crossing),
+/// and, for a run that hit `max_iter` (its last sweep's cuts were never tested),
+/// a box that some row refutes beyond `FEAS_TOL` ([`rows_refute`]). Any other
+/// strict result -- and any run stopped by the deadline -- is returned
+/// unchanged, so this is bound-neutral on every model whose strict FBBT box is
+/// neither refuted nor crossed. The objective cutoff row is not relaxed: it is an incumbent bound,
+/// not a constraint, and a box whose every point is no better than the
+/// incumbent may be fathomed whatever the feasibility tolerance.
+fn fbbt_sweeps_confirmed(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    max_iter: usize,
+    tol: f64,
+    obj_cutoff: Option<(ExprId, Interval)>,
+    deadline: Option<Instant>,
+) -> Vec<Interval> {
+    // #2469: one table per call, shared by both runs and the row check.
+    let counts = reduce_count_table(&model.arena);
+    let (strict, end) = fbbt_sweeps(
+        model,
+        seed.clone(),
+        max_iter,
+        tol,
+        obj_cutoff,
+        deadline,
+        0.0,
+        &counts,
+    );
+    let suspect = match end {
+        SweepEnd::Refuted => true,
+        // Past the deadline there is no budget for a second run; the box is a
+        // valid FBBT result of the exact rows, as it always was.
+        SweepEnd::Deadline => false,
+        SweepEnd::Converged => any_formally_inverted(&strict),
+        // Stopped mid-tightening: the last sweep's cuts were never checked.
+        SweepEnd::MaxIter => any_formally_inverted(&strict) || rows_refute(model, &strict, &counts),
+    };
+    if !suspect {
+        return strict;
+    }
+    fbbt_sweeps(
+        model, seed, max_iter, tol, obj_cutoff, deadline, FEAS_TOL, &counts,
+    )
+    .0
+}
+
+/// Whether any interval of a box is formally inverted (`lo > hi`), however
+/// slightly (#2538).
+///
+/// Not an emptiness verdict (see [`Interval::is_formally_inverted`]); it is the
+/// trigger for re-deriving a *strict* FBBT box against the tolerance-relaxed
+/// rows. Exact-rhs propagation that crosses a variable's bounds has, up to
+/// rounding, emptied it, and the crossing can sit below [`FEAS_TOL`] while the
+/// tolerance-feasible points lie outside both endpoints: measured on
+/// `a*y**3 - b*y**2 >= rhs + 1e-12` (a=0.6527, b=0.9285, y <= U=2.912465),
+/// root FBBT returned `y` in `[2.91246518, 2.91246483]`, 5.9e-7 below `U`, where
+/// every point misses the row by 6.6e-6, and the root presolve certified the
+/// model infeasible. A relaxed box encloses every tolerance-feasible point, so a
+/// crossing in *it* does mean there is none.
+pub(crate) fn any_formally_inverted(bounds: &[Interval]) -> bool {
+    bounds.iter().any(Interval::is_formally_inverted)
+}
+
+/// How [`fbbt_sweeps`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepEnd {
+    /// A sweep moved no bound by `tol` or more.
+    Converged,
+    /// A row (or the cutoff) was violated beyond [`FEAS_TOL`]; every bound is
+    /// [`Interval::empty`].
+    Refuted,
+    /// `max_iter` sweeps ran without converging.
+    MaxIter,
+    /// The deadline passed.
+    Deadline,
+}
+
+/// Whether some constraint row, forward-evaluated over `bounds`, misses its
+/// exact output interval by more than [`FEAS_TOL`], or some bound is itself
+/// empty beyond it (#2538).
+///
+/// A propagation that stops before its fixed point (an iteration or visit cap)
+/// returns cuts that no row was checked against. Against the exact rhs those
+/// cuts can leave a box that is not empty yet holds no point within tolerance
+/// of feasibility, which the next consumer then refutes. Engines run this on
+/// such a box and, when it is true, re-derive it against the relaxed rows.
+///
+/// This is a cheap necessary test, not a consistency proof: interval
+/// dependency (`y` twice in `a*y*y - b*y`) can hide a miss that one more
+/// backward sweep would expose. `counts` is [`reduce_count_table`] of the
+/// model's arena.
+pub(crate) fn rows_refute(
+    model: &ModelRepr,
+    bounds: &[Interval],
+    counts: &[Option<usize>],
+) -> bool {
+    if any_empty_beyond(bounds, FEAS_TOL) {
+        return true;
+    }
+    let mut scratch = FwdScratch::new();
+    model.constraints.iter().any(|c| {
+        let nb = forward_propagate_counted(&model.arena, c.body, bounds, &mut scratch, counts);
+        nb[c.body.0]
+            .intersect(&row_output_bound(c.sense, c.rhs, 0.0))
+            .is_empty_beyond(FEAS_TOL)
+    })
+}
+
+/// The sweep FBBT kernel shared by [`fbbt_with_cutoff_until`] and
+/// [`fbbt_from_until`]: up to `max_iter` forward/backward sweeps over every
+/// constraint (and the optional objective cutoff row), from `seed`.
+///
+/// `relax` widens each constraint's output interval for backward propagation
+/// (see [`row_output_bound`]); `0.0` is the exact row. The emptiness test is
+/// the same either way: the forward body against the *exact* row, allowing
+/// [`FEAS_TOL`]. Returns the box, or every bound set to [`Interval::empty`] once
+/// a row is violated beyond `FEAS_TOL`.
+#[allow(clippy::too_many_arguments)]
+fn fbbt_sweeps(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    max_iter: usize,
+    tol: f64,
+    obj_cutoff: Option<(ExprId, Interval)>,
+    deadline: Option<Instant>,
+    relax: f64,
+    counts: &[Option<usize>],
+) -> (Vec<Interval>, SweepEnd) {
     let n_vars = model.variables.len();
-    debug_assert_eq!(seed.len(), n_vars);
     let mut var_bounds = seed;
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
-    // #2469: built once per call, not once per propagated root.
-    let counts = reduce_count_table(&model.arena);
     // #1979: the bodies (and objective) holding a function with a domain.
     let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
         model
@@ -3064,55 +3120,79 @@ pub fn fbbt_from_until(
     for _ in 0..max_iter {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
-                return var_bounds;
+                return (var_bounds, SweepEnd::Deadline);
             }
         }
         let old_bounds = var_bounds.clone();
 
         for (ci, constr) in model.constraints.iter().enumerate() {
+            // A single sweep over a 100k-row model is itself far longer than a tight
+            // budget, so poll within the sweep as well (#863).
             if let Some(dl) = deadline {
                 if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    return var_bounds;
+                    return (var_bounds, SweepEnd::Deadline);
                 }
             }
-            // Forward propagation.
             let node_bounds = forward_propagate_counted(
                 &model.arena,
                 constr.body,
                 &var_bounds,
                 &mut scratch,
-                &counts,
+                counts,
             );
 
-            // Determine the output bound from the constraint sense and rhs.
-            let output_bound = match constr.sense {
-                ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-                ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-                ConstraintSense::Eq => Interval::point(constr.rhs),
-            };
-
-            // Check feasibility: if the forward bound is incompatible
-            // with the constraint, the problem is infeasible.
+            // Check feasibility: if the forward bound is incompatible with the
+            // constraint beyond the feasibility tolerance, the box is empty.
+            let output_bound = row_output_bound(constr.sense, constr.rhs, 0.0);
             let body_bound = node_bounds[constr.body.0];
             if body_bound
                 .intersect(&output_bound)
                 .is_empty_beyond(FEAS_TOL)
             {
-                // Infeasible — mark all bounds as empty.
                 for b in &mut var_bounds {
                     *b = Interval::empty();
                 }
-                return var_bounds;
+                return (var_bounds, SweepEnd::Refuted);
             }
 
-            // Backward propagation.
+            let target = if relax == 0.0 {
+                output_bound
+            } else {
+                row_output_bound(constr.sense, constr.rhs, relax)
+            };
             backward_propagate_counted(
                 &model.arena,
                 constr.body,
-                output_bound,
+                target,
                 node_bounds,
                 &mut var_bounds,
-                &counts,
+                counts,
+            );
+        }
+
+        // Propagate the objective cutoff constraint.
+        if let Some((obj_expr, ref cutoff_bound)) = obj_cutoff {
+            let node_bounds = forward_propagate_counted(
+                &model.arena,
+                obj_expr,
+                &var_bounds,
+                &mut scratch,
+                counts,
+            );
+            let obj_bound = node_bounds[obj_expr.0];
+            if obj_bound.intersect(cutoff_bound).is_empty_beyond(FEAS_TOL) {
+                for b in &mut var_bounds {
+                    *b = Interval::empty();
+                }
+                return (var_bounds, SweepEnd::Refuted);
+            }
+            backward_propagate_counted(
+                &model.arena,
+                obj_expr,
+                *cutoff_bound,
+                node_bounds,
+                &mut var_bounds,
+                counts,
             );
         }
 
@@ -3120,14 +3200,15 @@ pub fn fbbt_from_until(
         // `domain_roots` is empty when the flag is off).
         for &root in &domain_roots {
             let nb =
-                forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, &counts);
-            impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
+                forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, counts);
+            impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, counts);
         }
 
         // Snap derived bounds to integrality (indicator-aware propagation).
+        // Done before the convergence check so a freshly-fixed binary is fed
+        // back into the next forward sweep within this same call.
         snap_integral_bounds(model, &mut var_bounds);
 
-        // Check convergence.
         let mut max_change = 0.0_f64;
         for i in 0..n_vars {
             let dlo = (var_bounds[i].lo - old_bounds[i].lo).abs();
@@ -3135,11 +3216,103 @@ pub fn fbbt_from_until(
             max_change = max_change.max(dlo).max(dhi);
         }
         if max_change < tol {
-            break;
+            return (var_bounds, SweepEnd::Converged);
         }
     }
 
-    var_bounds
+    (var_bounds, SweepEnd::MaxIter)
+}
+
+/// The #2538 model, shared by the FBBT, fixed-point and probing tests.
+#[cfg(test)]
+pub(crate) mod issue_2538 {
+    use crate::expr::*;
+
+    /// `a*y*y - b*y` at `y = U`, the row's tight corner.
+    pub const A: f64 = 5.0;
+    pub const B: f64 = 0.53;
+    pub const U: f64 = 3.83;
+
+    /// `A*y*y - B*y + k*w >= (A*U*U - B*U) + d`, `y` in `[0.76, U]`, and a
+    /// second variable `w` of type `w_type` in `[0, w_ub]` (unused when
+    /// `k == 0`). With `k == 0` the only candidate is `y = U`, where the row
+    /// misses by `d` (in doubles); for `0 < d <= 1e-6` that point is feasible
+    /// within the 1e-6 tolerance and infeasible in exact arithmetic.
+    pub fn model(d: f64, w_type: VarType, w_ub: f64, k: f64) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let y = arena.add(ExprNode::Variable {
+            name: "y".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let w = arena.add(ExprNode::Variable {
+            name: "w".into(),
+            index: 1,
+            size: 1,
+            shape: vec![],
+        });
+        let ca = arena.add(ExprNode::Constant(A));
+        let cb = arena.add(ExprNode::Constant(B));
+        let yy = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: y,
+            right: y,
+        });
+        let t1 = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: ca,
+            right: yy,
+        });
+        let t2 = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: cb,
+            right: y,
+        });
+        let mut body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: t1,
+            right: t2,
+        });
+        if k != 0.0 {
+            let ck = arena.add(ExprNode::Constant(k));
+            let kw = arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: ck,
+                right: w,
+            });
+            body = arena.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: body,
+                right: kw,
+            });
+        }
+        let var = |name: &str, index: usize, var_type: VarType, lo: f64, hi: f64| VarInfo {
+            name: name.into(),
+            var_type,
+            offset: index,
+            size: 1,
+            shape: vec![],
+            lb: vec![lo],
+            ub: vec![hi],
+        };
+        ModelRepr {
+            arena,
+            objective: y,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: (A * U * U - B * U) + d,
+                name: Some("c2538".into()),
+            }],
+            variables: vec![
+                var("y", 0, VarType::Continuous, 0.76, U),
+                var("w", 1, w_type, 0.0, w_ub),
+            ],
+            n_vars: 2,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -4392,6 +4565,79 @@ mod tests {
             }
         }
         assert!(checked >= 10, "comparisons executed: {checked}");
+    }
+
+    /// #2538: a row tight at a box corner and feasible only within the 1e-6
+    /// tolerance (`d` in (0, 1e-6]) was declared empty. The emptiness test allows
+    /// `FEAS_TOL` but backward propagation used the exact rhs, and with `y` in two
+    /// opposing terms the cut grew ~72x per sweep until the row missed by more
+    /// than `FEAS_TOL`. The verdict must now survive the tolerance-relaxed rows,
+    /// and a miss well beyond the tolerance must still be refuted.
+    #[test]
+    fn fbbt_2538_tolerance_feasible_corner_is_not_refuted() {
+        use super::issue_2538::{model, U};
+        let mut checked = 0usize;
+        for &d in &[0.0, 1e-12, 1e-11, 1e-9, 1e-7, 5e-7] {
+            let m = model(d, VarType::Integer, 2.0, 0.0);
+            for (label, bounds) in [
+                ("fbbt", fbbt(&m, 20, 1e-9)),
+                ("fbbt_with_cutoff", fbbt_with_cutoff(&m, 20, 1e-9, None)),
+            ] {
+                assert!(
+                    !any_empty_beyond(&bounds, FEAS_TOL),
+                    "{label} d={d:e}: refuted a tolerance-feasible model: {bounds:?}"
+                );
+                assert!(
+                    bounds[0].contains(U),
+                    "{label} d={d:e}: y box {:?} excludes the tolerance-feasible y = U",
+                    bounds[0]
+                );
+                checked += 1;
+            }
+        }
+        // A miss beyond the tolerance is still a proof.
+        for &d in &[2e-6, 1e-4, 1.0] {
+            let m = model(d, VarType::Integer, 2.0, 0.0);
+            assert!(any_empty_beyond(&fbbt(&m, 20, 1e-9), FEAS_TOL), "d={d:e}");
+            assert!(
+                any_empty_beyond(&fbbt_with_cutoff(&m, 20, 1e-9, None), FEAS_TOL),
+                "d={d:e}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 15, "comparisons executed: {checked}");
+    }
+
+    /// #2538, bound-neutrality: a model FBBT does not refute gets exactly the
+    /// strict result, with no relaxed run.
+    #[test]
+    fn fbbt_2538_unrefuted_box_is_the_strict_box() {
+        use super::issue_2538::model;
+        let m = model(-0.5, VarType::Integer, 2.0, 0.0);
+        let seed: Vec<Interval> = m.variables.iter().map(seed_block_interval).collect();
+        let counts = reduce_count_table(&m.arena);
+        let (strict, _) = fbbt_sweeps(&m, seed, 20, 1e-9, None, None, 0.0, &counts);
+        let got = fbbt(&m, 20, 1e-9);
+        assert!(strict[0].lo > 0.76, "the row tightened nothing: {strict:?}");
+        for (a, b) in strict.iter().zip(&got) {
+            assert_eq!(
+                (a.lo.to_bits(), a.hi.to_bits()),
+                (b.lo.to_bits(), b.hi.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn row_output_bound_widens_outward_and_is_exact_at_zero() {
+        let r = 1.0 / 3.0;
+        let e = row_output_bound(ConstraintSense::Eq, r, 0.0);
+        assert_eq!((e.lo, e.hi), (r, r));
+        let g = row_output_bound(ConstraintSense::Ge, r, FEAS_TOL);
+        assert!(g.lo <= r - FEAS_TOL && g.hi == f64::INFINITY);
+        let l = row_output_bound(ConstraintSense::Le, r, FEAS_TOL);
+        assert!(l.hi >= r + FEAS_TOL && l.lo == f64::NEG_INFINITY);
+        let q = row_output_bound(ConstraintSense::Eq, r, FEAS_TOL);
+        assert!(q.lo <= r - FEAS_TOL && q.hi >= r + FEAS_TOL);
     }
 
     #[test]
