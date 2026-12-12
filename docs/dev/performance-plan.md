@@ -20459,3 +20459,34 @@ measurements:
   bounds stay wide, median width 362).
 
 Where SCIP's 24096 comes from inside its nonlinear propagation is not yet identified.
+
+**Section 151, second addendum (2026-12-12): where SCIP's transswitch0039r LP comes from.**
+- Only SCIP's `default` nonlinear handler matters: disabling it alone gives the 2.0 LP
+  (78 rows); disabling bilinear, convex, concave, quadratic, perspective, soc, quotient
+  or signomial leaves 24095.9. It is the ordinary term-wise relaxation.
+- SCIP multiplies the line binary into every monomial: its flow rows are linear in
+  auxiliary columns for `z e_i f_j`, `z e_i^2` and so on, with `|z e_i f_j| <= 1.1236 z`.
+  Identical monomials are one column, so in `p_ij + p_ji` the `b (e_i f_j - e_j f_i)`
+  terms (b = 22.96 on line 0) cancel exactly. Our relaxation folds `z * Q` with one
+  auxiliary column for the bracket `Q` per row, so the two directions of a line share
+  nothing and the b-terms do not cancel.
+- Minimizing `p_ij + p_ji` on one line (the rest of the LP intact): ours reaches -10,
+  -18, -17, -9, -12 on lines 0, 1, 5, 10, 20 (the thermal limits, line binaries at
+  0.04-0.11); SCIP's first LP -0.368, -1.286, -0.656, -0.0, -0.985.
+- Entry experiment: the same model with every polynomial row expanded into monomials
+  before the relaxation (scratch `ts_dist.py`, on the original model's FBBT box). The
+  per-line minima are then exactly SCIP's (-0.368, -1.286, -0.656, -0.0, -0.985), and the
+  root LP rises from 0 to 22558 (generation 48.2). Its line binaries stay small
+  (sum 4.9, 2 above 0.5), as SCIP's are apart from the tie.
+- The point itself comes from the locks tie. The line binaries have as many up as down
+  locks; our `locks_fixing` breaks a tie down (`prefer_up = up < down`), SCIP rounds a
+  tie up with probability `heuristics/locks/roundupprobability` = 0.67. `H.locks` with
+  ties broken up: 44 binaries fixed, sub-NLP OPTIMAL in 6.3 s (tied down: sub-NLP ERROR).
+  A 30 s `Model.solve` with that tie-break (monkeypatched, load 0.2): a verified point
+  from locks at 41869.05, SCIP's value; unpatched: none. SCIP's locks + subnlp alone
+  find it with `roundupprobability` 0, 0.67 or 1, so SCIP's locks does not depend on the
+  tie the way ours does.
+
+Two levers follow, neither built: (A) SCIP's tie rule in `locks_fixing` (points only);
+(B) distribute a binary over a polynomial factor in the relaxation so monomials are
+shared across rows (bound-changing; the root LP of the heuristics goes 0 -> 22558 here).
