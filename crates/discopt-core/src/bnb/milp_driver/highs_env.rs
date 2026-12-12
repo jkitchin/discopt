@@ -2503,7 +2503,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         // `addIncumbent` after `performRestart`: `upper_bound` is the earlier
         // incumbent's. A point this search finds must be strictly better while it
         // holds none; once it holds one (the seed), `best` demands that already.
-        if self.best.is_none() && super::restart_ub_in_search().is_some_and(|ub| !(v < ub)) {
+        if self.best.is_none()
+            && super::restart_ub_in_search()
+                .is_some_and(|ub| v.partial_cmp(&ub) != Some(std::cmp::Ordering::Less))
+        {
             crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
             return;
         }

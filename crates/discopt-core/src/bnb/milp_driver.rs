@@ -8993,7 +8993,8 @@ fn solve_milp_node_search(
             let (hx, hv): (Vec<f64>, f64) = ($x, $v);
             // `addIncumbent` in a restarted search: strictly better than the carried
             // upper bound, or not at all.
-            if restart_ub_in_search().is_some_and(|ub| !(hv < ub)) {
+            if restart_ub_in_search()
+                .is_some_and(|ub| hv.partial_cmp(&ub) != Some(std::cmp::Ordering::Less)) {
                 crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
             } else {
             match lazy {
