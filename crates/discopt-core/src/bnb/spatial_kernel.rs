@@ -415,6 +415,7 @@ fn square_root_range((t_lo, t_hi): (f64, f64), w_lo: f64, w_hi: f64) -> (f64, f6
 /// #2472: `t_lo <= cst + coeffs . x[cols] <= t_hi` as `<=` rows, each side only
 /// where it is tighter than the form's box enclosure and finite. Widened outward by
 /// `1e-12 (1 + |v|)` for the rounding of the enclosure.
+#[allow(clippy::too_many_arguments)]
 fn push_form_enclosure_rows(
     cols: &[usize],
     coeffs: &[f64],
