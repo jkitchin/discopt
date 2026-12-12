@@ -688,7 +688,12 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         if v.var_type is VarType.CONTINUOUS:
             z = new.continuous(v.name, shape=shape, lb=lb, ub=ub)
         elif v.var_type is VarType.BINARY and c is None:
-            z = new.binary(v.name, shape=shape)
+            # The binary's own box, not ``Model.binary``'s [0, 1]: a fixed binary
+            # (a presolved model's x in [1, 1]) rebuilt as [0, 1] made the inner
+            # model a relaxation whose incumbents the false-primal guard then had to
+            # withhold.
+            new._check_name(v.name)
+            z = new._register_variable(Variable(v.name, VarType.BINARY, shape, lb, ub, new))
         else:
             z = new.integer(v.name, shape=shape, lb=lb, ub=ub)
         var_map[id(v)] = z

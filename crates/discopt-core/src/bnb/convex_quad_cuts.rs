@@ -451,6 +451,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![blf(0, 1, 4)],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 

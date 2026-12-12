@@ -21677,3 +21677,123 @@ docs), so p20 is the panel of record: the 31 at 14 -> 16 points (OFF -> ON), #24
 at 10 -> 11, all 137 at 92 -> 97, certified 60 -> 60, no problem row but the absolute
 check's rounding rows. p21 (the probe on) is a second run of the same heuristics: 17 on
 the 31, the difference crudeoil_lee2_08, found in p21 and not in p20.
+
+## 148. The five SCIP-only instances of the seed and build lists (2026-12-12)
+
+Of the 93 instances SP-0 lists as declining at the kernel's seed hand-back (33)
+or its build deadline (60), SCIP solves 5 at 30 s and discopt none: carton9,
+st_e32 (seed list); crudeoil_lee4_05, gastrans582_mild10_95,
+gastrans582_warm15_95 (deadline list). An earlier claim in the session that
+most of the remaining potential lay in these two lists was wrong: at most these
+5 are SCIP-matching solves.
+
+### 148.1 Presolve is not the missing piece (falsified)
+
+Hypothesis: weak presolve is the root cause. SCIP's presolve takes gastrans
+from 2186 variables to 599, crudeoil to 497, carton9 to 105; with presolve off,
+SCIP's first crudeoil point moves from 0.2 s to 39.5 s.
+
+Experiment: write SCIP's presolved problem (`writeProblem(trans=True)`, `.nl`)
+and solve it with discopt at 30 s. Kill criterion: none of the 5 solves.
+Result, criterion fired:
+
+| instance | discopt on SCIP's presolved model, 30 s | optimum |
+|---|---|---|
+| crudeoil_lee4_05 | 132.484, bound 132.585, not certified | 132.548 |
+| gastrans582_mild10_95 | no point | 0 |
+| gastrans582_warm15_95 | no point | 0 |
+| st_e32 | -1.4304, bound -12.5 | -1.4304 |
+| carton9 | `error`: the recentring defect in 148.2 | 205.137 |
+
+Dual fixing, the first planned piece, counted in-solve on the spec the kernel
+receives (before and after the kernel presolve): 0 fixable columns on
+crudeoil_lee4_05 (3475 -> 967 columns), carton9 (576 -> 435) and gastrans
+(handed back before the presolve). What SCIP does that discopt does not, on
+these: gastrans's first point comes from pscostdiving at node 11 and RENS at
+9.7 s, inside the tree; crudeoil's kernel runs 19 nodes in 30 s, a node-speed
+gap. The port of SCIP's presolve rules is not started on this evidence.
+
+### 148.2 Defects found on the way (fixed)
+
+`recentre` rebuilt every unshifted binary as `[0, 1]`, so a binary fixed at
+`[1, 1]` was freed in the inner model; on SCIP's carton9 the inner optimum
+205.137 set one to 0, the false-primal guard withheld the point and the solve
+returned `error`. `undercover._value_choices` applied `math.ceil` to an infinite
+bound of an integer cover column (`OverflowError` on wager). Both have a
+regression test that fails before the fix.
+
+### 148.3 The seed hand-back (retired experiment)
+
+`DISCOPT_KERNEL_KEEP_UNSEEDED` kept an unseeded integer model on the kernel
+for the whole budget. 36 instances, 30 s, 2 reps: cert-clean, certified 2 -> 2,
+bounds mixed (gabriel05 51.91 -> 739.74, mpbp_04 1896 -> 100279 looser).
+Retired; row in the flag audit. The kernel route has the Python tree's root
+heuristics already; what neither route has is an in-tree diving heuristic.
+
+### 148.4 The build deadline, measured in the solve
+
+The SP-0 list was taken on an older main. On 151df84ba, timing every
+`build_spatial_kernel_spec` call inside a 30 s solve of the 60 instances, and
+re-running a declined call with no deadline:
+
+* 31 are now accepted (19 of them still report the Python tree's route);
+* 19 decline only for the deadline: entered with 4-20 s left, the uncapped
+  build takes 1.7-169 s (eg_*_s 13-21 s, nd_netgen 14-34 s, transswitch0300
+  23-35 s, routingdelay_proj 169 s);
+* 10 never reach the producer (p_ball_*: an earlier `unknown` exit; gams02,
+  nuclear10a, nuclear49, radar-3000).
+
+The build is two whole relaxation builds (probe box, then real box). Halving
+it would not fit most of the 19 into what the setup leaves; the measurement
+does not support a build-deadline change yet.
+
+### 148.5 The separable objective floor in the kernel, and open factors
+
+The kernel declined a free original column that is a factor of a lifted term
+(#2011); the Python tree takes such a model and bounds its open-box nodes with
+the #1869 separable polynomial floor. Ported: `bnb/obj_floor.rs` (the floor,
+outward-rounded interval B&B per univariate term), handed to the kernel as
+`obj_floor` and applied per node as `max(LP bound, floor)`, also on an
+`Unbounded` (undecided) node; an open column is split at the #1869 point.
+Without the floor, ex4_1_5 and ex8_1_4 ran 1.4M kernel nodes with no bound;
+with it, 0.61 s / 769 nodes and 0.28 s.
+
+The floor is not only behind the new flag: it applies on the default
+free-linear route, under `DISCOPT_SEPARABLE_POLY_BOUND` (default ON),
+whenever an original column of the kernel box is open. Flag OFF, 284
+open-box polynomial-objective instances at 30 s: the floor was passed on 52
+and tightened a node on 24 (autocorr_bern*, util, sporttournament14, st_e42,
+ex14_1_2/5/6 and pointpack04 among them). Base (`main`) vs OFF on the 52,
+2 reps interleaved: 0 wrong, 0 unverified, certified 23 = 23 in both reps,
+no bound past a known primal in 193 checks per rep pair; bounds tighter
+4/7 and looser 12/7, inside the base-vs-base spread (tighter 5, looser 10).
+
+Two defects surfaced on the way, both fixed here. The kernel presolve and
+the sign-symmetry pass (which reuses its key list) declined every spec
+carrying `obj_floor`, so floored specs ran unpresolved and unbroken (knp5-40
+root bound -20 vs -14.47). And `ObjFloor::bound` read an overflowing term as
+`-inf`: once the symmetry pass ran, bound propagation left far-out nodes of
+ex8_1_4 with `y >= 1.3e172`, where `3 y^2` overflows, and those nodes kept
+the root bound forever (1.2M nodes). An overflowed lower end is now
+`f64::MAX`, a valid bound; ex8_1_4 certifies in 43 nodes.
+
+`DISCOPT_KERNEL_OPEN_FACTORS` admits the factor only after the #2422 clamp
+route declines (first measured on the first build, where it took chenery from
+the clamp route: certified 5.3 s -> bound -1210.47 at 30 s). Rerun on the 135
+instances the first panel moved, 30 s: 0 wrong, certified 14 -> 15 (+ex7_3_4,
++ex8_1_5, -tricp), bounds tighter on 35 and looser on 27 (wager 13677 -> 3535,
+waste 221.3 -> 0). After the two fixes, same 135: 0 wrong, certified 14 -> 15
+(same set), bounds tighter on 38 and looser on 24 (wager equal, waste
+221.3 -> 296.8, lnts400 0.45 -> 0). Kept OFF as a documented opt-in; audit
+row.
+
+### 148.6 Root starts in the kernel seed (falsified)
+
+tricp under open factors is a primal gap: kernel bound 0 = optimum, incumbent
+144.5, while the Python tree's deterministic root starts (quarter points of the
+box) reach about -1.8e-6 in 1 s. A seed step solving from those starts
+(`DISCOPT_KERNEL_SEED_ROOT_STARTS`, never merged) was panelled on the 44
+continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
+(SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
+rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
+(no instance gained, incumbents not better) fired; not shipped.

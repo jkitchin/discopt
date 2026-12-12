@@ -339,6 +339,14 @@ class _Problem:
             }
             self.uni_ref.update(int(j) for j in np.asarray(spec["uni_cols"]).tolist())
             self.uni_ref.update(int(w) for w in np.asarray(spec["uni_meta"])[0::4].tolist())
+        # #1869 (c): the separable objective floor reads its original columns' node
+        # box. They are frozen like an atom's: never eliminated, kept by compaction,
+        # and only renumbered (``_floor_col_slots``).
+        floor = spec.get("obj_floor")
+        self.obj_floor: Optional[np.ndarray] = None
+        if floor is not None:
+            self.obj_floor = np.array(floor, dtype=np.float64)
+            self.uni_ref.update(int(self.obj_floor[q]) for q in _floor_col_slots(self.obj_floor))
         self.obbt = [int(j) for j in np.asarray(spec["obbt_candidates"]).tolist()]
         self._obbt_set = set(self.obbt)
         self._pending: list[tuple[int, float, float]] = []  # queued fixings (``fix``)
@@ -991,6 +999,8 @@ class _Problem:
             for j in self.uni_ref:
                 assert j not in self.dead, j
             spec.update({k: v.copy() for k, v in self.uni.items()})
+        if self.obj_floor is not None:
+            spec["obj_floor"] = self.obj_floor.copy()
         for t in terms:
             assert t["i"] not in self.dead and t["out"] not in self.dead
             assert t["kind"] != 0 or t["j"] not in self.dead
@@ -1025,7 +1035,21 @@ _KNOWN_KEYS = frozenset(_SPEC_ARRAY_KEYS) | {
     "uni_meta",
     "uni_branch_through",
     "norm_spec",
+    "obj_floor",
 }
+
+
+def _floor_col_slots(flat: np.ndarray) -> list[int]:
+    """Positions of the column indices in an ``obj_floor`` array (layout
+    ``[d, off, n, (col, len, coeffs...)*]``, ``ObjFloor::decode``)."""
+    slots: list[int] = []
+    q = 3
+    for _ in range(int(flat[2])):
+        slots.append(q)
+        q += 2 + int(flat[q + 1])
+    if q != len(flat):
+        raise ValueError(f"obj_floor layout: parsed {q} of {len(flat)} entries")
+    return slots
 
 
 def _decline_reason(spec: dict) -> Optional[str]:
@@ -1083,6 +1107,13 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
         assert not np.any(out["uni_cols"] < 0) and not np.any(new[w] < 0), "uni"
         meta[0::4] = new[w].astype(np.float64)
         out["uni_meta"] = meta
+    if spec.get("obj_floor") is not None:
+        flat = np.array(spec["obj_floor"], dtype=np.float64)
+        for q in _floor_col_slots(flat):
+            col = int(new[int(flat[q])])
+            assert col >= 0, "obj_floor"  # frozen in ``uni_ref``, so never removed
+            flat[q] = float(col)
+        out["obj_floor"] = flat
     tj = np.asarray(spec["term_j"])
     out["term_j"] = np.where(tj >= 0, new[np.maximum(tj, 0).astype(np.int64)], tj).astype(tj.dtype)
     ob = np.asarray(spec["obbt_candidates"]).astype(np.int64)
