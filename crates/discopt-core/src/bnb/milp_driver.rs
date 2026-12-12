@@ -5996,12 +5996,16 @@ thread_local! {
 /// The in-tree methods keep a representative of every orbit, and a seed is an
 /// incumbent, not a node: pruning its own image loses nothing, as it already does for
 /// the objective cutoff an unseeded restarted search carries. HiGHS re-detects
-/// symmetry after `performRestart` with its incumbent kept. Measured (#2531,
-/// neos-911970, Rust engine, 20 s, with `DISCOPT_HIGHS_RESTART_INCUMBENT`): orbital
-/// fixing 0 -> ~3,000 nodes in the seeded restarted search, bound 53.06 -> 54.49,
-/// incumbent 55.77 -> 55.60. Default OFF until its panel
-/// (`docs/dev/flag-retirement-audit.md`): seeds reach the default path through the
-/// MILP-relaxation and convex-kernel solves, not only restarts.
+/// symmetry after `performRestart` with its incumbent kept, so
+/// `DISCOPT_HIGHS_RESTART_INCUMBENT` keeps it for its restart seeds without this flag;
+/// this one is for every other seed. Measured (#2531, neos-911970, Rust engine,
+/// 20 s, seeded restarts): orbital fixing 0 -> ~3,000 nodes in the restarted search,
+/// bound 53.06 -> 54.49, incumbent 55.77 -> 55.60. A documented opt-in
+/// (`docs/dev/flag-retirement-audit.md`), not the default: outside restarts it fired
+/// on 0 of 62 MIPLIB-38 + M instances and 0 of 74 in-repo MINLP instances (the OA
+/// masters that pass seeds also install hooks, which keep symmetry off), so no panel
+/// can measure it yet. What would change it: a population where seeded searches
+/// without hooks occur, and a panel there.
 pub(super) fn sym_seeded_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SYM_SEEDED_TEST.with(|c| c.get()) {
@@ -6628,8 +6632,9 @@ const SYMMETRY_DETECTION_CAP: std::time::Duration = std::time::Duration::from_se
 /// [`solve_presolved`]), whose automorphisms they are verified on. Only where nothing
 /// outside the rows constrains the solve: no lazy, node or bound hook (rows the
 /// detection cannot see), no debugger, no seeded incumbent (not necessarily an
-/// orbit's lex-max; with `DISCOPT_MILP_SYM_SEEDED`, see [`sym_seeded_enabled`], a
-/// seed is kept when only the in-tree methods are on) and not a heuristic sub-MIP. Presolve-implied integer columns are
+/// orbit's lex-max; a seed is kept when only the in-tree methods are on, with
+/// `DISCOPT_MILP_SYM_SEEDED` ([`sym_seeded_enabled`]) for any seed and with
+/// `DISCOPT_HIGHS_RESTART_INCUMBENT` for a restart's) and not a heuristic sub-MIP. Presolve-implied integer columns are
 /// treated as continuous (they stay out of every lex prefix). The appended rows only
 /// add columns past `n` (their surplus slacks), so the result's structural part needs
 /// no mapping back.
@@ -6663,7 +6668,10 @@ fn solve_milp_node_search_sym(
         && lazy.is_none()
         && node.is_none()
         && opts.bound_hook.is_none()
-        && (opts.initial_incumbent.is_none() || (sym_seeded_enabled() && !lex && !orb));
+        && (opts.initial_incumbent.is_none()
+            || ((sym_seeded_enabled() || (in_restarted_search() && restart_incumbent_enabled()))
+                && !lex
+                && !orb));
     if !on {
         return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node);
     }
@@ -24318,13 +24326,24 @@ mod root_cut_budget_tests {
         seed[ns] = b[0] - act;
         let seed_obj: f64 = (0..n).map(|j| c[j] * seed[j]).sum();
         assert!(seed_obj > full.obj + 1.0, "the seed must be strictly worse");
-        for on in [false, true] {
-            super::SYM_SEEDED_TEST.with(|c| c.set(Some(on)));
+        // (flag, inside a restart with DISCOPT_HIGHS_RESTART_INCUMBENT): the restart
+        // seed keeps symmetry without the flag, as HiGHS's does.
+        for (flag, restart) in [(false, false), (true, false), (false, true)] {
+            let on = flag || restart;
+            super::SYM_SEEDED_TEST.with(|c| c.set(Some(flag)));
+            super::RESTART_UB_TEST.with(|c| c.set(Some(restart)));
+            if restart {
+                super::RESTART_NEST.with(|d| d.set(d.get() + 1));
+            }
             crate::profile::reset_totals();
             let mut o = base();
             o.initial_incumbent = Some(seed.clone());
             let r = solve_milp_csc(&sp, 1, n, &c, &l, &u, &b, 0.0, &o);
             let g = gens();
+            if restart {
+                super::RESTART_NEST.with(|d| d.set(d.get() - 1));
+            }
+            super::RESTART_UB_TEST.with(|c| c.set(None));
             super::SYM_SEEDED_TEST.with(|c| c.set(None));
             assert_eq!(r.status, MilpStatus::Optimal, "on={on}");
             assert!(
