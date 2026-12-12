@@ -546,6 +546,12 @@ pub struct SpatialTreeConfig {
     /// covers its parent, and bounds, prunes and the reported frontier minimum read
     /// the node's own `pb`. Off (the default) is the best-bound tree, bit for bit.
     pub depth_first_ties: bool,
+    /// #2535: hand every node whose LP point is integral on every integer column,
+    /// with an integer assignment not yet tried, to the primal hook, instead of at
+    /// most one such node per power of two of `node_count`
+    /// (`hook_integral_points_enabled`). Primal only: the hook's points are
+    /// verified by the caller, and no bound reads this.
+    pub hook_every_integral: bool,
     /// #2472 (`DISCOPT_KERNEL_BLF_WIDTH_SHARE`): share an affine-form product or
     /// square's (`BlfTerm`) branching gap among its forms' columns in proportion to
     /// how much each widens the product ([`blf_operand_reach`]), not equally. The
@@ -615,6 +621,7 @@ impl Default for SpatialTreeConfig {
             node_lp_slack_retry: false,
             held_width_share: false,
             depth_first_ties: false,
+            hook_every_integral: false,
             blf_width_share: false,
             form_row_range: false,
             dual_proof_propagation: false,
@@ -2059,7 +2066,7 @@ pub fn solve_spatial_tree_lns(
             // #1990: on a model with integer columns, a scheduled call waits for an
             // LP point integral on every integer column whose assignment has not
             // been tried (see `hook_integral_points_enabled`).
-            if node_count.is_power_of_two() {
+            if node_count.is_power_of_two() || config.hook_every_integral {
                 hook_armed = true;
             }
             let scheduled = if hook_has_int && hook_integral_points_enabled() {
@@ -5526,6 +5533,57 @@ mod gap_criterion_tests {
         keys.dedup();
         assert!(seen.len() - keys.len() <= base.node_count, "{seen:?}");
         assert!(checks >= 1);
+    }
+
+    /// #2535: `hook_every_integral` hands the hook every integral, untried
+    /// assignment (at least as many calls as the power-of-two schedule, none at a
+    /// fractional point, no assignment twice outside an accepted incumbent), and a
+    /// hook that finds nothing leaves the search node-for-node unchanged.
+    #[test]
+    fn hook_every_integral_calls_each_new_assignment() {
+        let mut spec = convex_iqp_spec();
+        // A wider box than the #1990 test's, so the tree visits more integral
+        // assignments than the power-of-two schedule reaches.
+        spec.global_hi = vec![60.0, 60.0, 4000.0, 4000.0, 4000.0];
+        spec.fixed_rows[0].rhs = 37.5;
+        spec.c = vec![-41.0, -53.0, 1.0, 1.0, 1.0];
+        let opts = SimplexOptions::default();
+        let run = |every: bool| {
+            let cfg = SpatialTreeConfig {
+                hook_every_integral: every,
+                ..SpatialTreeConfig::default()
+            };
+            let mut seen: Vec<(Vec<i64>, bool)> = Vec::new();
+            let mut rec = |x: &[f64], _inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
+                let integral = (0..2).all(|j| (x[j] - x[j].round()).abs() <= 1e-5);
+                seen.push(((0..2).map(|j| x[j].round() as i64).collect(), integral));
+                None
+            };
+            let res = solve_spatial_tree_with_hook(&spec, &cfg, &opts, Some(&mut rec));
+            (res, seen)
+        };
+        let (off, seen_off) = run(false);
+        let (on, seen_on) = run(true);
+        let mut checks = 0usize;
+        assert_eq!(on.status, TreeStatus::Optimal);
+        assert_eq!(on.node_count, off.node_count);
+        assert_eq!(on.incumbent, off.incumbent);
+        assert_eq!(on.bound, off.bound);
+        assert_eq!(on.n_primal_hook_calls, seen_on.len());
+        assert!(
+            seen_on.len() > seen_off.len(),
+            "{seen_on:?} vs {seen_off:?}"
+        );
+        checks += 6;
+        for (_, integral) in &seen_on {
+            assert!(*integral, "hook called at a fractional point: {seen_on:?}");
+            checks += 1;
+        }
+        let mut keys: Vec<&Vec<i64>> = seen_on.iter().map(|(k, _)| k).collect();
+        keys.sort();
+        keys.dedup();
+        assert!(seen_on.len() - keys.len() <= on.node_count, "{seen_on:?}");
+        assert!(checks > 6, "the hook was never consulted");
     }
 
     /// #1962: the separation loop tightens the root, keeps every bound valid, and

@@ -3339,6 +3339,22 @@ def _kernel_probe_hook_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=True)
 
 
+def _kernel_hook_every_integral_enabled() -> bool:
+    """``DISCOPT_KERNEL_HOOK_EVERY_INTEGRAL`` (#2535, default OFF): the native kernel
+    hands the primal hook every node whose LP point is integral on every integer
+    column with an assignment not yet tried, not at most one per power of two of the
+    node count (``SpatialTreeConfig::hook_every_integral``). Primal only: the hook's
+    points are verified before adoption and no bound reads the flag.
+    Motivation (``performance-plan.md`` section 148.3): with depth-first ties the
+    gastrans582 tree dives to depth 68 and still finds no point, while the section
+    148.1 prototype, which completed every surviving integral assignment, found 4 of
+    10. Entry experiment only; not a graduation candidate until a corpus panel runs.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_HOOK_EVERY_INTEGRAL", default=False)
+
+
 def _kernel_depth_first_ties_enabled() -> bool:
     """``DISCOPT_KERNEL_DEPTH_FIRST_TIES`` (#2535, default OFF): among frontier nodes
     whose inherited bounds tie, the native kernel pops the most recently pushed one
@@ -5341,6 +5357,8 @@ def _try_native_spatial_kernel(
     # #2535: depth-first among tied frontier bounds (default OFF; see the helper).
     if _kernel_depth_first_ties_enabled():
         solve_kwargs["depth_first_ties"] = True
+    if _kernel_hook_every_integral_enabled():
+        solve_kwargs["hook_every_integral"] = True
     if _kernel_blf_width_share_enabled():
         solve_kwargs["blf_width_share"] = True
     if _kernel_form_row_range_enabled():
