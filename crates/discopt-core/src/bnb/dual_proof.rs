@@ -416,6 +416,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
@@ -668,6 +669,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let lo = vec![0.0, 0.0, 0.0];
         let hi = vec![0.1, 1.0, 1.0];

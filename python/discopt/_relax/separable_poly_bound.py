@@ -166,7 +166,13 @@ def _structure(model, sign: float) -> _Structure:
     per (model, sign)."""
     per_model = _CACHE.setdefault(model, {})
     if sign not in per_model:
-        per_model[sign] = _build_structure(model, sign)
+        # The distribution walk recurses once per expression level, so a long
+        # ``.nl`` sum chain (arki0004 in a corpus scan)
+        # overflowed the default limit outside a solve; size the headroom by the
+        # deepest body, as the other ``distribute_products`` callers do (#2387).
+        from discopt._relax.convex_tangent_rows import _with_depth_headroom
+
+        per_model[sign] = _with_depth_headroom(model, lambda: _build_structure(model, sign))
     return per_model[sign]
 
 

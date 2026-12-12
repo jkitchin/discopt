@@ -4906,7 +4906,7 @@ def _try_native_spatial_kernel(
                     nlp_options=nlp_options,
                 )
 
-            return _try_native_kernel_clamped(
+            _clamped = _try_native_kernel_clamped(
                 model,
                 lb,
                 ub,
@@ -4917,7 +4917,29 @@ def _try_native_spatial_kernel(
                 _rerun,
                 discard=clamp_discard,
             )
-        return None  # model outside the covered subset -> Python path
+            if _clamped is not None:
+                return _clamped
+        from discopt._relax.spatial_producer import _open_factors_enabled
+
+        if not _open_factors_enabled():
+            return None  # model outside the covered subset -> Python path
+        # DISCOPT_KERNEL_OPEN_FACTORS: the open-box spec, only once the clamp route
+        # has declined (it certifies what it takes on finite envelopes).
+        if outer_deadline is not None and time.perf_counter() >= outer_deadline:
+            return None
+        _t_phase = time.perf_counter()
+        spec = build_spatial_kernel_spec(
+            model,
+            bounds=(
+                np.asarray(lb, dtype=np.float64)[:n_vars],
+                np.asarray(ub, dtype=np.float64)[:n_vars],
+            ),
+            deadline=outer_deadline,
+            open_factors=True,
+        )
+        _native_jax_s += time.perf_counter() - _t_phase
+        if spec is None:
+            return None
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     sign = float(meta["meta_obj_sense_sign"])
     off = float(meta["meta_obj_offset"])
