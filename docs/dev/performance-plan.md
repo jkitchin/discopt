@@ -21987,3 +21987,55 @@ measured:
 The next entry experiment is to call the primal hook on every node whose LP point is
 integral with a new assignment (the hook already dedupes assignments), measured on the
 same 10 instances at 120 s.
+
+### 148.4 The primal hook at every integral assignment: the tree almost never reaches one (2026-12-12)
+
+**Hypothesis (from §148.3).** The kernel reaches integral LP points but hands at most one
+per power of two of the node count to the primal hook. If it hands every new integral
+assignment to the hook, the depth-first tree finds points.
+
+**Change.** `DISCOPT_KERNEL_HOOK_EVERY_INTEGRAL` (default OFF; row in
+`flag-retirement-audit.md`) sets `SpatialTreeConfig::hook_every_integral`. The hook is
+then armed at every node, not only at powers of two. The existing guards still apply:
+the LP point must be integral and its assignment untried. Primal only. Rust test:
+`hook_every_integral_calls_each_new_assignment`. On a widened box it makes strictly more
+calls than the default schedule, all at integral points, and the search is node-for-node
+unchanged.
+
+**Experiment.** The same 10 gastrans instances, 120 s. Both arms ran with
+`DISCOPT_KERNEL_KEEP_UNSEEDED=1 DISCOPT_KERNEL_DEPTH_FIRST_TIES=1`; one arm added the new
+flag. The two arms ran concurrently, one pair at a time. Every kernel call logged
+`n_primal_hook_calls`, and the probe confirmed the kwarg reached the binding.
+
+| instance | kernel nodes (off / on) | hook calls (off / on) | points |
+|---|---|---|---|
+| cool12 | 120 / 120 | 2 / 3 | 0 / 0 |
+| cold13_95 | 125 / 125 | 2 / 2 | 0 / 0 |
+| cold17_95 | 230 / 230 | 1 / 1 | 0 / 0 |
+| cool14_95 | 247 / 247 | 0 / 0 | 0 / 0 |
+| freezing30_95 | 393 / 420 | 0 / 0 | 0 / 0 |
+| mild11 | 235 / 235 | 1 / 1 | 0 / 0 |
+| mild11_95 | 326 / 326 | 0 / 0 | 0 / 0 |
+| warm15 | 139 / 103 | 3 / 8 | 0 / 0 |
+| warm15_95 | 128 / 128 | 1 / 1 | 0 / 0 |
+| warm31_95 | 102 / 102 | 0 / 0 | 0 / 0 |
+
+None of the 22 hook calls improved anything.
+
+The hypothesis is falsified, and its premise with it. The flag fired: it made more calls
+on cool12 and warm15. But the tree reaches an LP point integral on every integer column
+0-3 times in 100-400 nodes, so the hook schedule was never the bottleneck. With the dive
+at depth 68 (§148.3), integer branches lead to infeasible nodes (22 of 104 on cool12)
+before they reach an integral point.
+
+**Where the §148.1 prototype differs on the way to an integral point.** These are
+candidates, not measured:
+1. Before every node LP the prototype runs DAG FBBT on the original expressions, as well
+   as the kernel's lifted FBBT. The kernel propagates only its lifted form. Propagation
+   that fixes integers moves a dive toward integrality.
+2. The prototype starts from a root box tightened by two OBBT rounds.
+3. The prototype branches on the most-fractional integer. The kernel may use pseudocosts.
+
+The next entry experiment is to separate these inside the prototype, which is fast
+(about 55 ms per node). Remove each piece in turn and see which one the 4/10 depends on,
+before porting anything into the kernel.
