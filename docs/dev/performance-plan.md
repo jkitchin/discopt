@@ -22222,3 +22222,52 @@ prototype's, the production dives already see them and the gain lies elsewhere i
 prototype. If they are fewer (its propagator lacks the DAG FBBT's square/abs rules
 (§147.2), or a budget stops it), the port is to have root probing reach the DAG FBBT's
 fixings before the dive. Measure that first.
+
+### 148.9 Production root probing vs the prototype; the LP dive (#2491) finds 8/10 at 120 s (2026-12-12)
+
+**Root probing.** Free integers (of 247) on the 10 gastrans root boxes:
+
+| box | free |
+|---|---|
+| production root presolve (FBBT + Rust binary probing, about 1.1 s), default | 247 on all 10 |
+| the same with `DISCOPT_PRESOLVE_BOUND_PROPAGATION=1` | 197-200 |
+| DAG-FBBT probing (§148.7) on the production box | 197-200, identical |
+| DAG-FBBT probing on top of the flag-ON box | 197-200 (adds nothing) |
+| prototype OBBT box + DAG-FBBT probing (the CP root) | 187-199 |
+
+Every box contains SCIP's point. Production probing is as strong as the prototype's (its
+first two sweeps fix 32 variables in about 80 ms each). By default the fixings are
+computed and dropped, because the box is adopted only under the default-OFF
+`DISCOPT_PRESOLVE_BOUND_PROPAGATION`. And `Model.solve` runs the heuristics-first phase
+*before* root presolve (`core.py`, "on the model as stated, before presolve"), so the
+phase never sees them either way.
+
+**Delivering the box does not help.** Production solves with `DISCOPT_HEUR_LP_DIVE=1`,
+arm *pre* applying the root presolve box to the model before the solve, so the phase and
+the dive see it. Two arms run concurrently, every point independently verified:
+
+| | 30 s | 120 s |
+|---|---|---|
+| plain | 1/10 (warm31_95) | **8/10** (all but cold17_95, cool14_95) |
+| pre (box applied first) | 1/10 (warm31_95) | 5/10 (loses cool12, freezing30_95, warm15) |
+
+Probing's box is sound and smaller, and it still makes the dive worse at 120 s. The
+§148.8 gain (CP over C) therefore did not come from the fixings as such; the dive's
+order on the tighter box changed. The hypothesis "deliver the probing fixings" is
+falsified for production.
+
+**The finding: the LP dive (#2491) already gets these points; the budget does not reach
+it.** With it on, the plain arm at 120 s finds 8/10. Every default solve earlier in
+§148, at 30 s and 120 s, found 0-1/10. (Attribution to the dive is inferred from that
+contrast; the per-run log was read on one instance only.) At 30 s it found 1/10. A
+logged cold13_95 run shows why: the heuristics-first phase used 16.5 s and found
+nothing, and the dive then got 8.7 s (`_LP_DIVE_FRAC` 0.7 of what was left), reaching 19
+nodes and 1 NLP completion. The §148.1 prototype needed 10-15 s of dive on top of a
+cached 20 s root setup.
+
+**Where that leaves #2535.** The issue is about `time_limit=30`. Two pieces of work are
+needed. (1) `DISCOPT_HEUR_LP_DIVE` needs its §5 panel; it is default OFF with "panel
+owed". (2) At 30 s it needs budget the heuristics phase currently spends without result
+(about 16.5 s on gastrans). Candidates: run the dive before the second pass, or give it
+the second pass's share on integer models. Each needs its own measurement; neither is
+done here.
