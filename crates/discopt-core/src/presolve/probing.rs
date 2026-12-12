@@ -104,8 +104,9 @@ pub fn probe_binary_vars_mode(
         if use_worklist && worklist.is_none() {
             let mut ctx = WorklistCtx::new(model, 0, PROBE_FBBT_TOL);
             ctx.max_visits = BASE_VISITS_PER_ROW * ctx.n_rows() + 1024;
-            let mut base = probe_seed(model, var_bounds);
-            if ctx.propagate_all(&mut base, deadline) == PropEnd::Infeasible {
+            let seed = probe_seed(model, var_bounds);
+            let mut base = seed.clone();
+            if ctx.propagate_all_confirmed(&seed, &mut base, deadline) == PropEnd::Infeasible {
                 // FBBT of the probing box alone refutes it: every probe would too.
                 for b in acc.best_bounds.iter_mut() {
                     *b = Interval::empty();
@@ -230,9 +231,11 @@ fn probe_worklist_side(
     value: f64,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
-    let mut b = base.to_vec();
-    b[i] = Interval::point(value);
-    ctx.propagate_from_var(&mut b, i, deadline);
+    let mut start = base.to_vec();
+    start[i] = Interval::point(value);
+    let mut b = start.clone();
+    // #2538: a refutation stands only if the tolerance-relaxed rows refute too.
+    ctx.propagate_from_var_confirmed(&start, &mut b, i, deadline);
     b
 }
 
@@ -620,6 +623,42 @@ mod tests {
     use super::super::fbbt::Interval;
     use super::*;
     use crate::expr::*;
+
+    /// #2538: with a binary `w` that relaxes the row (`+ 100*w`), the `w = 0`
+    /// side is feasible only within the 1e-6 tolerance, at `y = U`. Probing
+    /// refuted it and fixed `w = 1`, cutting that point. Both probe modes must
+    /// keep `w` free, and still fix it when the `w = 0` side misses beyond the
+    /// tolerance.
+    #[test]
+    fn probing_2538_tolerance_feasible_side_is_not_refuted() {
+        use crate::presolve::fbbt::issue_2538::model;
+        let mut checked = 0usize;
+        for use_worklist in [true, false] {
+            for &(d, refuted) in &[(1e-12, false), (1e-9, false), (5e-7, false), (1e-4, true)] {
+                let m = model(d, VarType::Binary, 1.0, 100.0);
+                let vb: Vec<Interval> = m
+                    .variables
+                    .iter()
+                    .map(|v| Interval::new(v.lb[0], v.ub[0]))
+                    .collect();
+                let r = probe_binary_vars_mode(&m, &vb, None, use_worklist);
+                assert!(
+                    !r.tightened_bounds
+                        .iter()
+                        .any(|b| b.is_empty_beyond(FEAS_TOL)),
+                    "worklist={use_worklist} d={d:e}: model refuted"
+                );
+                let fixed = r.fixed_vars.contains(&(1, 1.0));
+                assert_eq!(
+                    fixed, refuted,
+                    "worklist={use_worklist} d={d:e}: fixings {:?}",
+                    r.fixed_vars
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 8);
+    }
 
     #[test]
     fn test_probing_fixes_binary_var() {

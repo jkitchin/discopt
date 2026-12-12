@@ -45,10 +45,11 @@
 use std::collections::VecDeque;
 
 use super::fbbt::{
-    backward_propagate_counted, forward_propagate_counted, reduce_count_table,
-    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
+    any_formally_inverted, backward_propagate_counted, forward_propagate_counted,
+    reduce_count_table, row_output_bound, rows_refute, snap_integral_interval, FwdScratch,
+    Interval, FEAS_TOL,
 };
-use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
+use crate::expr::{ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Per-pass statistics from watch-list FBBT.
 #[derive(Debug, Clone, Default)]
@@ -89,10 +90,51 @@ impl Default for FbbtFpOptions {
 
 /// Run watch-list FBBT to a fixed point. `bounds` is updated in place
 /// with strictly-monotone tightenings.
+///
+/// An infeasibility verdict is confirmed against the tolerance-relaxed rows
+/// before it is returned (#2538): the emptiness test allows [`FEAS_TOL`] but
+/// backward propagation against the exact rhs does not, and that cut compounds
+/// across visits until a model whose only feasible points are within tolerance
+/// is declared empty (see `fbbt::fbbt_sweeps_confirmed`). On a refutation the
+/// pass is re-run from the input box with every row widened by `FEAS_TOL`; the
+/// verdict stands only if that run is infeasible too, and otherwise `bounds`
+/// holds its (valid, looser) result. The same happens when the strict run ends
+/// on a box with a crossed interval, or (when capped) one that a row refutes
+/// beyond `FEAS_TOL` ([`rows_refute`]). Any other run is unchanged.
 pub fn fbbt_fixed_point(
     model: &ModelRepr,
     bounds: &mut [Interval],
     opts: FbbtFpOptions,
+) -> FbbtFpStats {
+    let start = bounds.to_vec();
+    // #2469: one table per call, shared by both runs and the row check.
+    let counts = reduce_count_table(&model.arena);
+    let strict = fbbt_fixed_point_with(model, bounds, opts, 0.0, &counts);
+    // A crossed interval, however slight, is a deferred refutation (see
+    // `any_formally_inverted`). A drained queue re-checked every row on every
+    // moved variable; a capped one did not, so check the rows once (see
+    // `rows_refute`).
+    let suspect = strict.infeasible
+        || any_formally_inverted(bounds)
+        || (strict.hit_work_cap && rows_refute(model, bounds, &counts));
+    if !suspect {
+        return strict;
+    }
+    bounds.copy_from_slice(&start);
+    let mut relaxed = fbbt_fixed_point_with(model, bounds, opts, FEAS_TOL, &counts);
+    relaxed.constraint_visits += strict.constraint_visits;
+    relaxed.bound_updates += strict.bound_updates;
+    relaxed
+}
+
+/// [`fbbt_fixed_point`]'s kernel; `relax` widens each row for backward
+/// propagation ([`row_output_bound`]), `0.0` being the exact row.
+fn fbbt_fixed_point_with(
+    model: &ModelRepr,
+    bounds: &mut [Interval],
+    opts: FbbtFpOptions,
+    relax: f64,
+    counts: &[Option<usize>],
 ) -> FbbtFpStats {
     let mut stats = FbbtFpStats::default();
     let n_constr = model.constraints.len();
@@ -133,8 +175,6 @@ pub fn fbbt_fixed_point(
 
     // One buffer for the whole pass, not one per constraint visit.
     let mut scratch = FwdScratch::new();
-    // #2469: built once per call, not once per propagated row.
-    let counts = reduce_count_table(&model.arena);
 
     while let Some(ci) = queue.pop_front() {
         in_queue[ci] = false;
@@ -146,13 +186,9 @@ pub fn fbbt_fixed_point(
 
         let constr = &model.constraints[ci];
         let node_bounds =
-            forward_propagate_counted(&model.arena, constr.body, bounds, &mut scratch, &counts);
+            forward_propagate_counted(&model.arena, constr.body, bounds, &mut scratch, counts);
 
-        let output_bound = match constr.sense {
-            ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-            ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-            ConstraintSense::Eq => Interval::point(constr.rhs),
-        };
+        let output_bound = row_output_bound(constr.sense, constr.rhs, 0.0);
         let body_bound = node_bounds[constr.body.0];
         // cert:C-20. Declare infeasibility only when the violation exceeds the
         // feasibility tolerance, matching the main engine (fbbt.rs:1138-1140 /
@@ -179,13 +215,19 @@ pub fn fbbt_fixed_point(
             .filter_map(|&v| bounds.get(v).map(|b| (v, *b)))
             .collect();
 
+        // #2538: backward against the row widened by `relax` (exact at 0).
+        let target = if relax == 0.0 {
+            output_bound
+        } else {
+            row_output_bound(constr.sense, constr.rhs, relax)
+        };
         backward_propagate_counted(
             &model.arena,
             constr.body,
-            output_bound,
+            target,
             node_bounds,
             bounds,
-            &counts,
+            counts,
         );
 
         // Detect changes; queue downstream constraints. Integer/binary vars
@@ -213,10 +255,15 @@ pub fn fbbt_fixed_point(
             if dlo > opts.tol || dhi > opts.tol {
                 stats.bound_updates += 1;
                 if let Some(list) = watchers.get(v) {
+                    // Every row on `v` is re-queued, this one included (#2538):
+                    // one backward walk is not idempotent, and skipping the row
+                    // itself left its last cut unchecked. On the #2538 model
+                    // (d = 5e-7) a single cut ended the pass at
+                    // `y <= U - 9.4e-7`, a box with no point within tolerance
+                    // of feasibility that the forward test cannot see (interval
+                    // dependency) and the next consumer refuted.
+                    // `probe_worklist` re-queues the row for the same reason.
                     for &cj in list {
-                        if cj == ci {
-                            continue;
-                        }
                         if !in_queue[cj] {
                             queue.push_back(cj);
                             in_queue[cj] = true;
@@ -313,6 +360,38 @@ mod tests {
             left: a,
             right: b,
         })
+    }
+
+    /// #2538: the fixed-point engine must not refute a model whose only
+    /// feasible point is within the 1e-6 tolerance, and must still refute one
+    /// that misses beyond it.
+    #[test]
+    fn fbbt_fp_2538_tolerance_feasible_corner_is_not_refuted() {
+        use crate::presolve::fbbt::issue_2538::{model, A, B, U};
+        let mut checked = 0usize;
+        for &(d, refuted) in &[(1e-12, false), (1e-9, false), (5e-7, false), (1e-4, true)] {
+            let m = model(d, VarType::Integer, 2.0, 0.0);
+            let mut bounds: Vec<Interval> = m
+                .variables
+                .iter()
+                .map(|v| Interval::new(v.lb[0], v.ub[0]))
+                .collect();
+            let stats = fbbt_fixed_point(&m, &mut bounds, FbbtFpOptions::default());
+            assert_eq!(stats.infeasible, refuted, "d={d:e}: {bounds:?}");
+            if !refuted {
+                // An unrefuted strict run may stop a hair short of `U` (1.9e-12 at
+                // d = 1e-12); the box must still hold a tolerance-feasible point.
+                let y = bounds[0].hi;
+                let miss = (A * U * U - B * U) + d - (A * y * y - B * y);
+                assert!(
+                    miss <= FEAS_TOL,
+                    "d={d:e}: {:?} misses by {miss:e}",
+                    bounds[0]
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
     }
 
     /// Two linear constraints chained: tightening from row 0 should

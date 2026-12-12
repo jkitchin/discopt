@@ -40,10 +40,15 @@ def test_flag_default_on(monkeypatch):
     assert not UC.undercover_lp_ref_enabled()
 
 
-@pytest.mark.parametrize("name", ["alan", "chance", "m3"])
+@pytest.mark.parametrize("name", ["alan", "m3"])
 def test_lp_reference_finds_what_the_nlp_reference_does_not(name, monkeypatch):
-    """On these in-repo instances the NLP-relaxation fixing is refuted (alan, chance)
-    or leaves an infeasible sub-MIP (m3); the LP reference gives a verified point."""
+    """On these in-repo instances the NLP-relaxation fixing is refuted (alan) or leaves
+    an infeasible sub-MIP (m3); the LP reference gives a verified point.
+
+    ``chance`` was a third witness until #2538: its NLP-relaxation fixing was
+    "refuted" only by FBBT's exact-rhs amplification, and the point that fixing
+    leads to is feasible (objective 29.894, ``verify_point`` ok). See
+    ``test_chance_nlp_fixing_is_no_longer_falsely_refuted``."""
     m = from_nl(str(DATA / f"{name}.nl"))
     monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
     off = H.undercover(m, time_limit=20, deterministic=True)
@@ -53,6 +58,22 @@ def test_lp_reference_finds_what_the_nlp_reference_does_not(name, monkeypatch):
     assert on.status == "found"
     assert on.stats["fixing"] == "linear_lp"
     assert verify_point(m, H._to_flat(m, on.x, "x")).ok
+
+
+def test_chance_nlp_fixing_is_no_longer_falsely_refuted(monkeypatch):
+    """#2538: on ``chance`` the NLP-relaxation fixing leads to a feasible point that
+    FBBT used to refute (exact-rhs backward propagation against a tolerance-aware
+    emptiness test). Both references must now give a verified point."""
+    m = from_nl(str(DATA / "chance.nl"))
+    checked = 0
+    for flag, fixing in (("0", "nlp_relaxation"), ("1", "linear_lp")):
+        monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", flag)
+        r = H.undercover(m, time_limit=20, deterministic=True)
+        assert r.status == "found", (flag, r.status)
+        assert r.stats["fixing"] == fixing
+        assert verify_point(m, H._to_flat(m, r.x, "x")).ok
+        checked += 1
+    assert checked == 2
 
 
 def test_lp_reference_only_skips_the_nlp_start(lp_ref_off):

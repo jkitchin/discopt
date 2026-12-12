@@ -35,12 +35,13 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::fbbt::{
-    backward_propagate_counted, fbbt_sign_domain_enabled, forward_propagate_counted,
-    has_function_domain, impose_function_domains_counted, reduce_count_table,
-    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
+    any_formally_inverted, backward_propagate_counted, fbbt_sign_domain_enabled,
+    forward_propagate_counted, has_function_domain, impose_function_domains_counted,
+    reduce_count_table, row_output_bound, rows_refute, snap_integral_interval, FwdScratch,
+    Interval, FEAS_TOL,
 };
 use super::fbbt_fp::collect_variable_indices;
-use crate::expr::{ConstraintSense, ExprId, ModelRepr, VarType};
+use crate::expr::{ExprId, ModelRepr, VarType};
 
 /// How often (in row visits) the propagation polls its deadline.
 const DEADLINE_POLL_STRIDE: usize = 64;
@@ -88,6 +89,10 @@ pub struct WorklistCtx<'m> {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
     snapshot: Vec<(usize, Interval)>,
+    /// How far each row is widened for backward propagation (#2538); `0.0` is
+    /// the exact row. See [`super::fbbt::row_output_bound`] and
+    /// [`Self::propagate_from_var_confirmed`].
+    relax: f64,
     /// Row visits per propagation before it stops (`Capped`).
     pub max_visits: usize,
     /// A bound change larger than this re-queues the variable's rows.
@@ -132,6 +137,7 @@ impl<'m> WorklistCtx<'m> {
             queue: VecDeque::with_capacity(n_rows),
             in_queue: vec![false; n_rows],
             snapshot: Vec::new(),
+            relax: 0.0,
             max_visits,
             tol,
             visits: 0,
@@ -168,6 +174,77 @@ impl<'m> WorklistCtx<'m> {
             }
         }
         self.run(bounds, deadline)
+    }
+
+    /// [`Self::propagate_all`], with an `Infeasible` verdict (or a capped box
+    /// the rows refute, see `suspect`) confirmed against the tolerance-relaxed
+    /// rows (#2538).
+    ///
+    /// `bounds` must hold the box the propagation starts from. When the exact
+    /// rows empty it, it is propagated again from `start` with every row widened
+    /// by [`FEAS_TOL`]; the verdict stands only if that also ends `Infeasible`.
+    /// Otherwise `bounds` holds the relaxed result, a valid enclosure of every
+    /// tolerance-feasible point of `start`. Why: the emptiness test allows
+    /// `FEAS_TOL` but backward propagation against the exact rhs does not, and
+    /// across rows that cut compounds until a model whose only feasible points
+    /// are within tolerance is declared empty (see
+    /// `fbbt::fbbt_sweeps_confirmed`).
+    pub fn propagate_all_confirmed(
+        &mut self,
+        start: &[Interval],
+        bounds: &mut [Interval],
+        deadline: Option<Instant>,
+    ) -> PropEnd {
+        bounds.copy_from_slice(start);
+        let end = self.propagate_all(bounds, deadline);
+        if !self.suspect(end, bounds) {
+            return end;
+        }
+        bounds.copy_from_slice(start);
+        self.relax = FEAS_TOL;
+        let end = self.propagate_all(bounds, deadline);
+        self.relax = 0.0;
+        end
+    }
+
+    /// [`Self::propagate_from_var`], with an `Infeasible` verdict confirmed as in
+    /// [`Self::propagate_all_confirmed`]: on a refutation, `bounds` is reset to
+    /// `start` and propagated again from `var`'s rows against the
+    /// tolerance-relaxed rows.
+    pub fn propagate_from_var_confirmed(
+        &mut self,
+        start: &[Interval],
+        bounds: &mut [Interval],
+        var: usize,
+        deadline: Option<Instant>,
+    ) -> PropEnd {
+        bounds.copy_from_slice(start);
+        let end = self.propagate_from_var(bounds, var, deadline);
+        if !self.suspect(end, bounds) {
+            return end;
+        }
+        bounds.copy_from_slice(start);
+        self.relax = FEAS_TOL;
+        let end = self.propagate_from_var(bounds, var, deadline);
+        self.relax = 0.0;
+        end
+    }
+
+    /// Whether a strict propagation's result needs the relaxed re-run (#2538):
+    /// a refutation, a box with a formally inverted interval (see
+    /// [`any_formally_inverted`]), or a capped run whose box the rows refute
+    /// beyond [`FEAS_TOL`] (its last cuts were never checked, see
+    /// [`rows_refute`]). A drained queue is otherwise consistent: every row on
+    /// a moved variable, this one included, was re-checked after the move.
+    fn suspect(&self, end: PropEnd, bounds: &[Interval]) -> bool {
+        match end {
+            PropEnd::Infeasible => true,
+            PropEnd::Capped => {
+                any_formally_inverted(bounds) || rows_refute(self.model, bounds, &self.counts)
+            }
+            PropEnd::FixedPoint => any_formally_inverted(bounds),
+            PropEnd::Deadline => false,
+        }
     }
 
     fn clear_queue(&mut self) {
@@ -216,15 +293,17 @@ impl<'m> WorklistCtx<'m> {
                     &mut self.scratch,
                     &self.counts,
                 );
-                let out = match c.sense {
-                    ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, c.rhs),
-                    ConstraintSense::Ge => Interval::new(c.rhs, f64::INFINITY),
-                    ConstraintSense::Eq => Interval::point(c.rhs),
-                };
+                let out = row_output_bound(c.sense, c.rhs, 0.0);
                 if nb[c.body.0].intersect(&out).is_empty_beyond(FEAS_TOL) {
                     return self.fail(bounds);
                 }
-                backward_propagate_counted(&model.arena, c.body, out, nb, bounds, &self.counts);
+                // #2538: backward against the row widened by `relax` (exact at 0).
+                let target = if self.relax == 0.0 {
+                    out
+                } else {
+                    row_output_bound(c.sense, c.rhs, self.relax)
+                };
+                backward_propagate_counted(&model.arena, c.body, target, nb, bounds, &self.counts);
                 if self.row_domain[r] {
                     let nb = forward_propagate_counted(
                         &model.arena,
@@ -296,7 +375,8 @@ fn moved(prev: f64, cur: f64, tol: f64) -> bool {
 mod tests {
     use super::*;
     use crate::expr::{
-        BinOp, ConstraintRepr, ExprArena, ExprNode, ModelRepr, ObjectiveSense, VarInfo,
+        BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprNode, ModelRepr, ObjectiveSense,
+        VarInfo,
     };
 
     #[test]
