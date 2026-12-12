@@ -3179,9 +3179,21 @@ impl Domain {
         }
     }
 
+    /// Marks a row side redundant for dual-fix probing.
+    ///
+    /// Divergence from HiGHS 1.16 (#2539): HiGHS tests `activitymax - up <=
+    /// feastol`. A row flagged that way stops locking its columns, so the columns
+    /// can be dual-fixed while the row itself stays in the problem. When the row
+    /// is met only within `feastol`, the fixing can turn an exactly feasible point
+    /// into one that violates the kept row by up to `feastol`, and later
+    /// exact-arithmetic cuts (node separators, Farkas pruning) then remove it.
+    /// Measured on #2539's equilibrated AMP master: the reduced problem's optimum
+    /// violated kept rows by up to 3.8e-6, node cuts removed it, and the search
+    /// certified -1159.77 against a true -1731.21. The activities are compensated
+    /// sums, so the exact test `<= 0` is meaningful here.
     fn dfp_update_rhs_redundant(&mut self, row: usize) {
         let up = self.model.row_upper[row];
-        let redundant = self.activitymaxinf[row] == 0 && self.activitymax[row] - up <= self.feastol;
+        let redundant = self.activitymaxinf[row] == 0 && self.activitymax[row] - up <= 0.0;
         let Some(d) = self.dfp.as_mut() else { return };
         let idx = 2 * row + 1;
         if self.activitymaxinf[row] != 0 || d.redundant_flags[idx] || up == INF {
@@ -3196,9 +3208,10 @@ impl Domain {
         }
     }
 
+    /// Lower-side twin of [`Self::dfp_update_rhs_redundant`]; same exact test.
     fn dfp_update_lhs_redundant(&mut self, row: usize) {
         let lo = self.model.row_lower[row];
-        let redundant = self.activitymininf[row] == 0 && lo - self.activitymin[row] <= self.feastol;
+        let redundant = self.activitymininf[row] == 0 && lo - self.activitymin[row] <= 0.0;
         let Some(d) = self.dfp.as_mut() else { return };
         let idx = 2 * row;
         if self.activitymininf[row] != 0 || d.redundant_flags[idx] || lo == -INF {
@@ -4785,6 +4798,45 @@ mod tests {
         fn int(&mut self, lo: i64, hi: i64) -> i64 {
             lo + (self.next() % ((hi - lo + 1) as u64)) as i64
         }
+    }
+
+    /// #2539: dual-fix probing must not call a row redundant when it is met only
+    /// within `feastol`. Row `x + 5e-7 b <= 1` with `x, b` in [0, 1] has
+    /// `activitymax = 1 + 5e-7`, which HiGHS's tolerant test (`<= feastol = 1e-6`)
+    /// flags redundant; the row then stops locking its columns and they can be
+    /// fixed to 1 while the row is kept, violating it by 5e-7.
+    #[test]
+    fn dual_fix_probing_redundancy_is_exact() {
+        let rows = vec![(vec![0usize, 1], vec![1.0, 5e-7])];
+        let model = Arc::new(DomainModel::from_rows(
+            2,
+            &rows,
+            vec![-INF],
+            vec![1.0],
+            vec![false, true],
+        ));
+        let mut d = Domain::new(Arc::clone(&model), &[0.0, 0.0], &[1.0, 1.0], 1e-6, 1e-9);
+        d.dfp_recompute_locks(&[-1.0, -1.0]);
+        let dfp = d.dfp.as_ref().expect("dfp state");
+        assert!(
+            !dfp.redundant_flags[1],
+            "tolerance-met row flagged redundant"
+        );
+        assert_eq!(dfp.num_global_redundant, 0);
+
+        // Control: a row that is redundant exactly is still flagged.
+        let rows = vec![(vec![0usize, 1], vec![1.0, 1.0])];
+        let model = Arc::new(DomainModel::from_rows(
+            2,
+            &rows,
+            vec![-INF],
+            vec![2.0],
+            vec![false, true],
+        ));
+        let mut d = Domain::new(Arc::clone(&model), &[0.0, 0.0], &[1.0, 1.0], 1e-6, 1e-9);
+        d.dfp_recompute_locks(&[-1.0, -1.0]);
+        let dfp = d.dfp.as_ref().expect("dfp state");
+        assert!(dfp.redundant_flags[1], "exactly redundant row not flagged");
     }
 
     /// A random small integer program, its feasible points by enumeration.

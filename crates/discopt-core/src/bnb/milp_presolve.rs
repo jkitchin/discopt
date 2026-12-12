@@ -8691,9 +8691,17 @@ mod tests {
                 }
             }
             if dfp {
-                // The reduction that set the trap must still fire, or this test no
-                // longer reaches the singleton rule through it.
-                assert_eq!(p.stats.probing_substituted, 1, "dfp arm: {:?}", p.stats);
+                // Dual-fix probing must still act on this master. Before #2539 it
+                // substituted `eta` (the trap above); since its redundancy test is
+                // exact it dual-fixes a column instead, and the substitution no
+                // longer fires here. The singleton rule #2498 fixed keeps direct
+                // coverage in `singleton_row_respects_the_row_tolerance`.
+                assert_eq!(
+                    p.stats.probing_substituted + p.stats.probing_dual_fixed,
+                    1,
+                    "dfp arm: {:?}",
+                    p.stats
+                );
             }
             checked += 1;
         }
