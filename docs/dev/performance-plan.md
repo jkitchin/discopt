@@ -20332,3 +20332,48 @@ interleaved re-runs per arm give tspn10 time_limit with the same incumbent and
 bchoco07 no point in all six. Graduated default ON. On #2492's 33 the 30 s solve now
 leaves 11 without a point: nuclear14b, nuclear25a, gabriel09, gams02, the six
 gastrans582 and transswitch0039r.
+
+## 149. #2492: gabriel09 -- locks rounding with every-row propagation (2026-12-12)
+
+**Evidence.** SCIP's first point on gabriel09 (756 integers) is its sub-NLP at a
+`locks` / `clique` assignment. `early_primal`'s lock point and its clique and shift
+dives see only the linear rows; on gabriel09 each leaves a sub-NLP that fails (ERROR).
+
+**Hypothesis (held): fixing every integer most-locked first, at its less-locked bound,
+with Rust FBBT over every row (nonlinear included) after each fixing and a flip on
+refutation, gives an assignment the sub-NLP completes.** Standalone: 755 integers fixed
+with one flip in 0.4-0.8 s, sub-NLP OPTIMAL and verified. The sub-NLP's time does not
+depend on its start; the first POUNCE solve in a process costs ~9 s of setup and a
+second one 1.0 s. 30 s `Model.solve`, interleaved, 2 runs per arm: OFF no point, ON a
+verified point in both (locks, 4.0 s into the phase). Standalone on nuclear14b/25a,
+gams02, transswitch0039r and three gastrans582: no point.
+
+Built as `heuristics.locks` (key `locks`, `_relax/locks_rounding.py`), default OFF.
+
+**First panel (locks first in the phase, 8d440bb): harmful.** 124 rows, 30 s: 0 errors,
+certified 59 -> 59, but points 98 -> 96: gabriel09 gained, crudeoil_lee3_05, sjup2 and
+three nd_netgen lost. On all five locks ended `time_limit` after the whole 9 s phase,
+and undercover and the LP pump, which find those points, never ran. Cause: the phase
+calls heuristics with `deterministic=True`, under which POUNCE's per-solve wall cap is
+swapped for the role-1 remainder (`subsolve_wall_options`, #2120), so the locks
+sub-NLP given `max_wall_time` 1.78 s ran 7.1 s. Fix: locks runs after LP-only
+undercover and the LP pump (f86c792). Re-run on the five and gabriel09 (one 30 s solve
+each, load < 1): all six get a verified point.
+
+**Second panel (f86c792): cert-clean and not harmful.** 124 rows, 30 s, 2 jobs, max load
+3.27: 0 errors, 206 incumbent feasibility checks, points 101 -> 101 (gained gabriel09,
+lost portfol_robust200_03), certified 60 -> 60, both-certified wall ratio 1.023 (sd
+0.280), nodes equal 57 of 60. Three interleaved re-runs per arm of the losses and wall
+outliers (portfol_robust200_03, nvs10, clay0303hfsg, deb8, crudeoil_pooling_ct1) show
+each in both arms; portfol_robust200_03 misses its point once per arm. Graduated
+default ON (`DISCOPT_HEUR_LOCKS=0` opts out).
+
+**The panels' nd_netgen "incumbent infeasible" lines are float rounding, not
+infeasibility.** All three #2492 panels (§148's included, which reported only its error
+count) flag nd_netgen-2000-2-5-a-a and -2000-3-4-b-a in both arms. The violated rows are
+`a x^2 + y^2 - z^2 <= 0` with `y, z` up to 2.4e9: row 22 has terms of 8.4e16 and a
+residual of 11.5 (relative 1.4e-16), row 12 of the other instance terms of 3.3e13 and
+0.0029 (9e-17). The panel checks an absolute 1e-5, below float64 resolution there.
+
+On #2492's 33 the 30 s solve now leaves 10 without a point: nuclear14b, nuclear25a,
+gams02, the six gastrans582 and transswitch0039r.

@@ -1,4 +1,5 @@
-"""#2492: locks rounding (``heuristics.locks``, key ``locks``, default OFF).
+"""#2492: locks rounding (``heuristics.locks``, key ``locks``, default ON since its
+§5 panel).
 
 Every free integer column, most locked first, is fixed at the bound its rows lock
 less; Rust FBBT over every row, nonlinear ones included, propagates each fixing, and
@@ -46,11 +47,13 @@ def _bounds(m):
     return ev, lb, ub
 
 
-def test_key_registered_and_default_off():
-    assert "locks" in HEURISTIC_KEYS and "locks" in DEFAULT_OFF_HEURISTICS
+def test_key_registered_default_on_with_opt_out(monkeypatch):
+    assert "locks" in HEURISTIC_KEYS and "locks" not in DEFAULT_OFF_HEURISTICS
     t = SolverTuning()
-    assert t.heuristic_mode("locks") == "auto" and not t.heuristic_runs("locks")
-    assert t.with_heuristics({"locks": True}).heuristic_runs("locks")
+    assert t.heuristic_mode("locks") == "auto" and t.heuristic_runs("locks")
+    assert not t.with_heuristics({"locks": False}).heuristic_runs("locks")
+    monkeypatch.setenv("DISCOPT_HEUR_LOCKS", "0")
+    assert not SolverTuning().heuristic_runs("locks")
 
 
 def test_lock_counts_linear_and_nonlinear():
@@ -109,23 +112,25 @@ def test_locks_rejects_unknown_options():
         H.locks(_flip_model(), time_limit=5, bogus=1)
 
 
-def test_phase_runs_locks_only_when_switched_on(monkeypatch):
+def test_phase_runs_locks_unless_switched_off(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
+    off = {"locks": False, "undercover": False, "lp_feasibility_pump": False}
     S.HEUR_FIRST_STATS.clear()
-    _flip_model().solve(time_limit=20)
+    _flip_model().solve(time_limit=20, heuristics=off)
     assert not any(k.startswith("locks:") for k in S.HEUR_FIRST_STATS)
     # Locks runs after LP-only undercover and the LP pump (it must not take the
     # phase from them, #2492 panel): with undercover on, undercover finds the point
     # here and locks never starts.
     S.HEUR_FIRST_STATS.clear()
-    _flip_model().solve(time_limit=20, heuristics={"locks": True})
+    _flip_model().solve(time_limit=20)
     assert S.HEUR_FIRST_STATS.get("undercover:found", 0) == 1, dict(S.HEUR_FIRST_STATS)
     assert not any(k.startswith("locks:") for k in S.HEUR_FIRST_STATS)
     S.HEUR_FIRST_STATS.clear()
-    off = {"locks": True, "undercover": False, "lp_feasibility_pump": False}
-    r = _flip_model().solve(time_limit=20, heuristics=off)
+    r = _flip_model().solve(
+        time_limit=20, heuristics={"undercover": False, "lp_feasibility_pump": False}
+    )
     assert S.HEUR_FIRST_STATS.get("locks:found", 0) == 1, dict(S.HEUR_FIRST_STATS)
     assert r.objective == pytest.approx(0.0, abs=1e-6)
