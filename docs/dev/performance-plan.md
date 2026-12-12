@@ -22108,3 +22108,34 @@ point in place of discopt's. If it then finds points, the cause is the choice of
 point, and the fix class is the LP point that heuristics use on a degenerate (here,
 zero) objective. If it does not, the remaining difference is SCIP's sub-solver around
 RENS.
+
+### 148.6 Correction to §148.5: RENS from SCIP's root point (2026-12-12)
+
+**Retraction.** §148.5 item 3 read "SCIP's RENS fixing is propagation-feasible on 10/10,
+discopt's on 0/10" as evidence that SCIP's root vertex is a good guide and discopt's a
+bad one. Passing propagation does not mean containing a solution. SCIP, run on the
+original model with the same fixings of its own root LP point, finds that the box
+contains a feasible point on only **2/10** (freezing30_95 in 3.0 s, mild11 in 7.2 s).
+The other 8 are infeasible: 7 in 0.2 s with 0 nodes, in presolve, and warm15_95 in
+2.3 s at 1 node. So SCIP's root vertex is not a reliable guide either, and SCIP's points
+come from the tree (§148).
+
+**Measured gap 1: refuting a partial assignment.** On all 8 boxes SCIP refutes, discopt's
+propagation passes the box and its node LP returns optimal (cool12 is the one where the
+LP refutes it). This agrees with §148.5 item 2: discopt refutes one wrong value only after
+10-80 other fixings. A search that cannot recognise a dead box spends its budget in it,
+whatever the heuristic.
+
+**discopt's search finds the point when the box has one.** On the 2 boxes that contain a
+solution, the §148.1 LP sub-dive (kernel LP on HiGHS, propagation, NLP completion) finds
+an independently verified point: freezing30_95 in 27 nodes and 6.6 s, mild11 in 18 nodes
+and 8.8 s. Production `heuristics.rens` declines both: the fixing rate is 0.47, below
+`RENS_MINFIXINGRATE` 0.5. Its default start (the NLP relaxation) fixes only 3% of the
+integers and declines too, after 6-60 s spent solving that relaxation.
+
+**Measured gap 2: problem size.** §148.5 item 4 stands: SCIP's presolve leaves 80
+integers, discopt's leaves 161, and the heuristics phase sees 236.
+
+**Next.** Find which SCIP presolve step refutes those 7 boxes at 0 nodes (its
+presolver statistics on a fixed box name it). Port that reduction into discopt's
+propagation and measure it on that pass/fail test: discopt must refute the same 7 boxes.
