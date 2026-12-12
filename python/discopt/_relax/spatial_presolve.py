@@ -1110,9 +1110,9 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
     if spec.get("obj_floor") is not None:
         flat = np.array(spec["obj_floor"], dtype=np.float64)
         for q in _floor_col_slots(flat):
-            k = int(new[int(flat[q])])
-            assert k >= 0, "obj_floor"  # frozen in ``uni_ref``, so never removed
-            flat[q] = float(k)
+            col = int(new[int(flat[q])])
+            assert col >= 0, "obj_floor"  # frozen in ``uni_ref``, so never removed
+            flat[q] = float(col)
         out["obj_floor"] = flat
     tj = np.asarray(spec["term_j"])
     out["term_j"] = np.where(tj >= 0, new[np.maximum(tj, 0).astype(np.int64)], tj).astype(tj.dtype)
