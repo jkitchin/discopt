@@ -308,11 +308,28 @@ impl<'a> Graph<'a> {
     }
 
     /// Colour refinement to a fixpoint: `(column colours, row colours, rounds)`.
-    fn refine(&self, mut cc: Vec<u64>, mut rc: Vec<u64>) -> (Vec<u64>, Vec<u64>, usize) {
+    fn refine(&self, cc: Vec<u64>, rc: Vec<u64>) -> (Vec<u64>, Vec<u64>, usize) {
+        self.refine_until(cc, rc, None)
+            .expect("colour refinement without a deadline always finishes")
+    }
+
+    /// [`Self::refine`] that gives up, returning `None`, once `deadline` passes: tested
+    /// before every round, as each round reads the whole matrix. Measured on a VRPDDP
+    /// MILP whose presolve used the whole budget: the base refinement alone ran ~1 s
+    /// after the deadline, before `detect`'s first deadline test.
+    fn refine_until(
+        &self,
+        mut cc: Vec<u64>,
+        mut rc: Vec<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<(Vec<u64>, Vec<u64>, usize)> {
         let f = self.f;
         let mut ncls = usize::MAX;
         let mut buf: Vec<(u64, u64)> = Vec::new();
         for it in 0..1000 {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return None;
+            }
             let nr: Vec<u64> = (0..f.m)
                 .map(|i| {
                     buf.clear();
@@ -339,7 +356,7 @@ impl<'a> Graph<'a> {
             cc = nc;
             rc = nr;
             if k == ncls {
-                return (cc, rc, it);
+                return Some((cc, rc, it));
             }
             ncls = k;
         }
@@ -543,10 +560,23 @@ fn distinct(v: &[u64]) -> usize {
 /// `deadline`) and derive the lex-leader rows.
 pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instant>) -> Symmetry {
     assert_eq!(f.is_int.len(), f.n);
+    // Detection is anytime: stopped by the deadline it finds no generator, which is
+    // always sound. Tested before the graph and the base refinement are built, which
+    // read the whole matrix (a search entered with its budget spent paid ~1 s here).
+    let none = || Symmetry {
+        order: (0..f.ns).collect(),
+        ..Default::default()
+    };
+    let past = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    if past() {
+        return none();
+    }
     let g = Graph::new(f);
     let cc0: Vec<u64> = g.colkey.iter().map(h).collect();
     let rc0: Vec<u64> = (0..f.m).map(|i| h(("row", bits(f.b[i])))).collect();
-    let base = g.refine(cc0, rc0);
+    let Some(base) = g.refine_until(cc0, rc0, deadline) else {
+        return none();
+    };
     let mut cells: HashMap<u64, Vec<usize>> = HashMap::new();
     for j in 0..f.ns {
         if f.is_int[j] {
@@ -867,6 +897,31 @@ mod tests {
             assert!(g.verify(p));
         }
         assert!(!s.rows.is_empty());
+    }
+
+    /// A deadline already past when detection starts, or passing during the base
+    /// colour refinement, yields no symmetry (sound: nothing is cut), with the common
+    /// order still the identity, and without the base refinement's whole-matrix rounds.
+    /// The same model with no deadline has generators, so the stop is what removed them.
+    #[test]
+    fn detect_stops_before_refinement_once_the_deadline_is_past() {
+        let t = blocks(4, 2, 3.0, 3.0);
+        let f = form(&t, 8);
+        assert!(!detect(&f, 1000, None).generators.is_empty());
+        let s = detect(&f, 1000, Some(std::time::Instant::now()));
+        assert!(s.generators.is_empty() && s.rows.is_empty());
+        assert_eq!(s.tried, 0);
+        assert_eq!(s.order, (0..f.ns).collect::<Vec<_>>());
+        let g = Graph::new(&f);
+        let cc0: Vec<u64> = g.colkey.iter().map(h).collect();
+        let rc0: Vec<u64> = (0..f.m).map(|i| h(("row", bits(f.b[i])))).collect();
+        assert!(g
+            .refine_until(cc0.clone(), rc0.clone(), Some(std::time::Instant::now()))
+            .is_none());
+        assert_eq!(
+            g.refine_until(cc0.clone(), rc0.clone(), None),
+            Some(g.refine(cc0, rc0))
+        );
     }
 
     #[test]
