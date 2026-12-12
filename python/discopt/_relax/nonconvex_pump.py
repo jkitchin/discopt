@@ -9,8 +9,10 @@ until they meet (their Algorithm 1):
   (P1fix): ``x_I`` fixed at ``x^_I``, the original objective. That is
   :func:`~discopt._relax.primal_heuristics.subnlp`, run here on every MILP point.
 * **(P2), the MILP projection.** ``x^ = argmin ||x_I - xbar_I||_1`` over a linear
-  outer approximation with the integer columns integral, on the Rust MILP engine
-  (:func:`discopt.solvers.milp_simplex.solve_milp`).
+  outer approximation with the integer columns integral, on the engine
+  ``DISCOPT_LP_ENGINE`` names for a pure MILP (HiGHS under ``auto``, the Rust engine
+  :func:`discopt.solvers.milp_simplex.solve_milp` otherwise; #2491,
+  :func:`projection_engine_follows_switch`).
 
 The pump stops at the first point (P1fix) verifies feasible, as the paper's does.
 An integral NLP point is not trusted on its own (a local NLP projection can end
@@ -64,6 +66,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -94,6 +97,76 @@ MILP_PROJECTION_GAP = 0.05
 _INT_TOL = 1e-5
 
 
+def projection_engine_follows_switch() -> bool:
+    """``DISCOPT_NCPUMP_PROJECTION_ENGINE`` (#2491), read at call time. Default ON:
+    the MILP projection runs on the engine ``DISCOPT_LP_ENGINE`` names for a pure
+    MILP (:func:`discopt.solver._lp_milp_backend`: ``DISCOPT_LP_MILP_BACKEND`` when
+    set, else HiGHS under ``auto`` when ``highspy`` imports, else the in-house Rust
+    engine), as every other pure MILP does. ``=0`` keeps the projection on the Rust
+    engine, the route before #2491.
+
+    Why: the projection is a feasibility MILP over the McCormick relaxation, and on
+    the in-house engine it often returns no point inside its node cap, which ends the
+    pump. Measured alone, 10 s from the box midpoint, on #2491's instances: the pump
+    found a verified point on tls7, all five ``p_ball_*_h`` and deb9 with HiGHS
+    projections, against carton9, tls7 and the two ``crudeoil_lee*_08`` with Rust
+    ones; seven of the Rust failures stopped at "MILP projection: no point".
+    """
+    return os.environ.get("DISCOPT_NCPUMP_PROJECTION_ENGINE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def lean_relaxation_enabled() -> bool:
+    """``DISCOPT_NCPUMP_LEAN_RELAXATION`` (#2491), read at call time. Default ON:
+    the pump builds its McCormick relaxation with ``skip_convex_lift=True``, so no
+    multivariate curvature certificate (interval Hessians over a sub-box partition)
+    is proved for it; ``=0`` builds the full relaxation the tree bounds with.
+
+    The relaxation only steers the pump: every point it yields is a sub-NLP solution
+    of the original model, verified by the caller. Skipping the lift leaves a valid,
+    possibly weaker outer approximation, so it still contains every feasible point.
+    Measured alone, 7 s from the box midpoint, HiGHS projections: the build took
+    3.99 -> 0.36 s on p_ball_30b_5p_2d_h and 2.51 -> 0.25 s on p_ball_10b_7p_3d_h,
+    with the same points found in the same number of iterations there and on tls7;
+    inside the 30 s solve's heuristics-first phase the full build of
+    p_ball_30b_5p_2d_h took 7.0 s, the pump's whole share, and the pump declined.
+    """
+    return os.environ.get("DISCOPT_NCPUMP_LEAN_RELAXATION", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _projection_milp_solvers() -> tuple[tuple[str, Callable[..., Any]], ...]:
+    """The ``solve_milp`` engines a projection tries, in order (#2491).
+
+    With :func:`projection_engine_follows_switch` and the seam naming HiGHS, HiGHS
+    first and, under ``DISCOPT_LP_ENGINE=auto`` with no ``DISCOPT_LP_MILP_BACKEND``
+    set, the Rust engine when HiGHS answers ``error`` (the switch's own fallback
+    rule, :func:`discopt.solver._lp_engine_falls_back`). Otherwise Rust only.
+    """
+    from discopt.solvers.milp_simplex import solve_milp as rust_milp
+
+    if projection_engine_follows_switch():
+        from discopt.solver import _lp_engine_falls_back, _lp_milp_backend
+
+        if _lp_milp_backend() == "highs":
+            # The point-only entry: the projection never uses a bound, so the #1634
+            # presolve-free cross-solve is not run (it also crashed highspy, #2491).
+            from discopt.solvers.milp_highs import solve_milp_point as highs_milp
+
+            if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
+                return (("highs", highs_milp), ("rust", rust_milp))
+            return (("highs", highs_milp),)
+    return (("rust", rust_milp),)
+
+
 @dataclass
 class PumpStats:
     """What one pump run did; ``trace`` holds one row per iteration."""
@@ -118,6 +191,10 @@ class PumpStats:
     #: Branch-and-bound nodes and status of each MILP projection, in order.
     milp_nodes: list[int] = field(default_factory=list)
     milp_status: list[str] = field(default_factory=list)
+    #: The engine that answered each MILP projection (``"highs"`` or ``"rust"``), and
+    #: how many projections moved to the next engine after an ``error`` (#2491).
+    milp_engines: list[str] = field(default_factory=list)
+    engine_fallbacks: int = 0
     #: Per iteration: ``(L1 distance of the MILP point to the previous NLP point on
     #: the integer columns, L2 distance of the new NLP point to the MILP point, event)``
     #: where ``event`` is ``""``, ``"cycle"``, ``"stall"`` or ``"no projection"``; a
@@ -260,7 +337,7 @@ def nonconvex_pump(
     from discopt._relax.discretization import DiscretizationState
     from discopt._relax.milp_relaxation import build_milp_relaxation
     from discopt._relax.term_classifier import classify_nonlinear_terms
-    from discopt.solvers.milp_simplex import solve_milp
+    from discopt.solvers import SolveStatus
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
     from discopt.validation.feasibility import model_integer_mask
 
@@ -318,12 +395,14 @@ def nonconvex_pump(
             classify_nonlinear_terms(model),
             DiscretizationState(),
             bound_override=(lb, ub),
+            skip_convex_lift=lean_relaxation_enabled(),
             build_deadline=deadline,
             abort_deadline=deadline,
         )
     except RelaxationBuildAborted:
         st.stop = "relaxation build aborted"
         return
+    milp_solvers = _projection_milp_solvers()
     A0 = relax._A_ub
     A0 = sp.csr_matrix(A0) if A0 is not None else sp.csr_matrix((0, len(relax._bounds)))
     b0 = np.asarray(relax._b_ub, dtype=np.float64) if relax._b_ub is not None else np.zeros(0)
@@ -463,16 +542,24 @@ def nonconvex_pump(
         bounds = bounds0 + [(0.0, float("inf"))] * n_aux
         integrality = np.concatenate([integrality0, np.zeros(n_aux, dtype=np.int64)])
         st.milp_solves += 1
-        res = solve_milp(
-            c,
-            A_ub=A,
-            b_ub=b,
-            bounds=bounds,
-            integrality=integrality,
-            time_limit=cap(),
-            gap_tolerance=MILP_PROJECTION_GAP,
-            max_nodes=MILP_PROJECTION_MAX_NODES,
-        )
+        for k, (engine, solve_milp) in enumerate(milp_solvers):
+            if k > 0:
+                st.engine_fallbacks += 1
+            res = solve_milp(
+                c,
+                A_ub=A,
+                b_ub=b,
+                bounds=bounds,
+                integrality=integrality,
+                time_limit=cap(),
+                gap_tolerance=MILP_PROJECTION_GAP,
+                max_nodes=MILP_PROJECTION_MAX_NODES,
+            )
+            # Only an ``error`` moves to the next engine: a node or time limit has
+            # spent the projection's budget, and a verdict is the engine's answer.
+            if getattr(res, "status", None) != SolveStatus.ERROR or left() <= 0.0:
+                break
+        st.milp_engines.append(engine)
         st.milp_nodes.append(int(getattr(res, "node_count", 0) or 0))
         st.milp_status.append(str(getattr(res, "status", "")))
         xm = getattr(res, "x", None)

@@ -85,6 +85,11 @@ OUT_OF_SCOPE = {
 #: ``unknown`` fails ``test_no_read_is_left_unclassified``, which is the guard that
 #: stops the blind spot from reopening somewhere new.
 NOT_A_GATE = {
+    "DISCOPT_HEUR_FIRST_LP_PUMP": (
+        "an integer position for the LP feasibility pump in the heuristics-first "
+        "schedule (#2492): `k >= 1` runs it before the k-th entry, `0` leaves it out; "
+        "a selector, not a gate"
+    ),
     "DISCOPT_DECOMP_STORE": "a filesystem path for the decomposition record store",
     "DISCOPT_OA_NODE_CUT_CAP": (
         "a row count for the lp_nlp_bb fractional-node ECP budget (SP-4); unset defers to "

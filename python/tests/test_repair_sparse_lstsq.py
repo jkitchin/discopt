@@ -41,9 +41,9 @@ def test_repair_reaches_the_same_point_through_the_sparse_path(monkeypatch):
     calls = {"n": 0}
     orig = F._min_norm_lstsq_sparse
 
-    def counted(a, b):
+    def counted(a, b, deadline=None):
         calls["n"] += 1
-        return orig(a, b)
+        return orig(a, b, deadline)
 
     monkeypatch.setattr(F, "REPAIR_DENSE_SVD_CELLS", 0)
     monkeypatch.setattr(F, "_min_norm_lstsq_sparse", counted)

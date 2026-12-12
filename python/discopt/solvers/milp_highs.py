@@ -531,6 +531,49 @@ def solve_milp(
     return res
 
 
+def solve_milp_point(
+    c: np.ndarray,
+    A_ub: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_ub: Optional[np.ndarray] = None,
+    A_eq: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_eq: Optional[np.ndarray] = None,
+    bounds: Optional[BoundList] = None,
+    integrality: Optional[np.ndarray] = None,
+    time_limit: Optional[float] = None,
+    gap_tolerance: float = 1e-4,
+    max_nodes: int = 1_000_000,
+) -> MILPResult:
+    """One presolved HiGHS solve, for a caller that uses only the returned point (#2491).
+
+    :func:`solve_milp` holds every bound against a second, presolve-free HiGHS solve
+    (#1634, :func:`_cross_check_presolve`) and re-solves an errored primary the same way
+    (#1759), because its callers publish the bound. A primal heuristic's MILP (the
+    nonconvex pump's projection) reads only the point, which the caller verifies
+    downstream, so the second solve is wasted work and is not run. It was also where
+    highspy crashed the process: measured on the pump's projection of the
+    ``test_1858_disjunct_rhs`` seed-41 hull model (137 rows, coefficients 1e-8 to 8e16
+    after row fitting), the presolve-free solve segfaulted inside HiGHS while the
+    presolved one returned.
+
+    The result's ``bound`` and status are HiGHS's word only: never a certificate. An
+    ``error`` is returned as is (no presolve-free retry).
+    """
+    return _solve_milp_once(
+        c,
+        A_ub,
+        b_ub,
+        A_eq,
+        b_eq,
+        bounds,
+        integrality,
+        time_limit,
+        gap_tolerance,
+        None,
+        presolve=True,
+        max_nodes=max_nodes,
+    )
+
+
 def _recover_from_error(
     primary: MILPResult, kw: dict, time_limit: Optional[float], t0: float
 ) -> MILPResult:

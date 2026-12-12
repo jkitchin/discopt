@@ -11236,6 +11236,16 @@ class Model:
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
                 return _unrecentred
             if _rc is not None:
+                # The mapped point is verified on THIS model after the inner solve,
+                # and that ``verify_point`` was the first evaluator build here: on
+                # gastrans582_warm31_95 (``DISCOPT_HEUR_LP_DIVE=on``, 30 s) 0.32 s at
+                # 30.34 s, after the inner solve had spent the whole limit (#2491).
+                # Built now, it is charged to the limit like the twin, and the
+                # verification is a cache hit (the inner solve works on ``_rc.model``,
+                # so nothing it does touches this model's cache).
+                from discopt._tape_nlp_evaluator import make_evaluator as _mk_ev
+
+                _mk_ev(self)
                 _solve_args["time_limit"] = _left_of_limit()
                 result = _recentre.solve_recentred(self, _rc, _solve_args)
                 # The same tail the unrecentred path runs, on THIS model: the
@@ -11690,14 +11700,12 @@ class Model:
 
                 _view = _DeclaredModelView(self, declared)
                 _rows_ev = logic.realised_evaluator(_view, snap_integers(_view, _flat), evaluator)
-            # #2492: the repair is part of the solve's wall budget. Without the
-            # deadline it ran after ``time_limit`` (waterno2_12: 8.6 s past 30 s).
+            # #2492, #2522: the repair is part of the solve's wall budget; past the
+            # deadline it declines and the verified point is published as is. Without
+            # it the repair ran after ``time_limit`` (waterno2_12: 8.6 s past 30 s).
+            _deadline = None if time_limit is None else _t_solve0 + float(time_limit)
             rep = repair_point(
-                self,
-                _flat,
-                evaluator=_rows_ev,
-                variables=declared,
-                deadline=_t_solve0 + float(time_limit),
+                self, _flat, evaluator=_rows_ev, variables=declared, deadline=_deadline
             )
             if rep.x is None:
                 if rep.excess_before > 0.0:
@@ -12190,9 +12198,12 @@ class Model:
         # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default ON, ``=0`` opts
         # out). The standalone primal heuristics on the model as stated, before
         # presolve and the relaxation build, under at most 30% of the limit (10 s
-        # cap). A verified point seeds the native kernel's incumbent
-        # (``_HEUR_FIRST_SEED``, re-verified there; not ``initial_point``, which moves
-        # a solve off the kernel) and is reported below if the solve ends with no
+        # cap), and when that finds nothing a second pass of at most as much again
+        # for the heuristics it stopped on time, ending by 70% of the limit
+        # (#2491, ``DISCOPT_HEUR_FIRST_EXTEND``). A verified point seeds the native
+        # kernel's incumbent (``_HEUR_FIRST_SEED``, re-verified there; not
+        # ``initial_point``, which moves a solve off the kernel) and is reported
+        # below if the solve ends with no
         # point or an uncertified worse one. Charged to the prework. Skipped for LP
         # and MILP, which have their own engines' heuristics, and under
         # ``skip_convex_check=True``, the caller's request for one local solve.
@@ -12219,7 +12230,15 @@ class Model:
                             _resolve_pounce_options(
                                 kwargs.get("ipopt_options"), kwargs.get("pounce_options")
                             ),
+                            solve_t0=_t_solve0,
                         )
+                        # #2491: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
+                        # OFF) when the phase found nothing; its point is used exactly
+                        # as the phase's would be.
+                        if _heur_first is None:
+                            from discopt.solver import _lp_dive_point
+
+                            _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 

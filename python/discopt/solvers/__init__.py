@@ -205,6 +205,10 @@ class NLPResult:
     #: that hold a convexity certificate and may soundly read it. See
     #: :data:`discopt.solvers.nlp_ipopt.IPOPT_LOCALLY_INFEASIBLE`.
     raw_status: Optional[int] = None
+    #: The backend ended the solve at its first row- and box-feasible iterate
+    #: because the caller asked it to (#2491, ``solvers._nlp_feasible_stop``); ``x``
+    #: is that point. Not a convergence claim: the caller verifies the point.
+    stopped_feasible: bool = False
     #: What the backend reports about the linear solver it factorized with, or
     #: ``None`` when it reports nothing (#1370). POUNCE fills this with its
     #: block-structured factorization report — ``blocks``, ``n_blocks``,

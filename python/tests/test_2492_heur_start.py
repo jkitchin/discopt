@@ -57,8 +57,10 @@ def test_heur_first_phase_gets_deep_recursion_headroom(caplog, monkeypatch):
     m = _deep_equality_model()
     assert _max_expr_node_count(m) > S._DEEP_SOLVE_DEPTH_GATE
     S.HEUR_FIRST_STATS.clear()
-    # subnlp off, so linear_rounding (the heuristic that reached the deep walk) runs.
-    tok = st.set_current(st.current().with_heuristics({"subnlp": False}))
+    # The heuristics ahead of it off, so linear_rounding (the heuristic that reached
+    # the deep walk) runs.
+    ahead = {"subnlp": False, "nl_dive": False, "undercover": False, "oa_rounding": False}
+    tok = st.set_current(st.current().with_heuristics(ahead))
     try:
         with caplog.at_level(logging.WARNING, logger="discopt.solver"):
             out = S._heur_first_point(m, 30.0)

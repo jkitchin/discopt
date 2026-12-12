@@ -461,3 +461,27 @@ def test_recentred_affine_products_keep_their_certificate(monkeypatch, kind, c):
     assert abs(r1.objective - r0.objective) <= tol
     assert r1.bound <= r0.objective + 1e-9 * abs(r0.objective)
     assert r0.bound <= r1.objective + 1e-9 * abs(r1.objective)
+
+
+def test_outer_evaluator_is_built_before_the_inner_solve(monkeypatch):
+    """#2491: the mapped point is verified on the user's model after the inner solve,
+    and that ``verify_point`` was the user's model's first evaluator build: 0.32 s on
+    gastrans582_warm31_95, after an inner solve that had spent the whole limit. It is
+    now built before the inner solve's budget is computed, so the verification is a
+    cache hit and the build is charged to ``time_limit``."""
+    import discopt.modeling._recentre as rmod
+    from discopt._evaluator_cache import evaluator_fingerprint
+
+    monkeypatch.delenv("DISCOPT_RECENTRE", raising=False)
+    real = rmod.solve_recentred
+    seen: list = []
+
+    def spy(outer, rc, args):
+        cache = getattr(outer, "_tape_evaluator_cache", None) or {}
+        seen.append(evaluator_fingerprint(outer) in cache)
+        return real(outer, rc, args)
+
+    monkeypatch.setattr(rmod, "solve_recentred", spy)
+    r = _shifted_qp().solve(time_limit=20, deterministic=True)
+    assert _moved(r) == 2.0
+    assert seen == [True]

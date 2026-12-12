@@ -94,6 +94,10 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "gins",
     "alns",
     "linear_rounding",
+    "nl_dive",
+    "lp_dive",
+    "feasibility_nlp",
+    "oa_rounding",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -108,8 +112,11 @@ _HEUR_MODES = ("auto", "on", "off")
 #: stays here as a documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
 #: instance that ALNS matches. A panel where the ``dins`` key improves on ALNS would
-#: change that.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
+#: change that. ``nl_dive`` (#2491) graduated on its panel (2026-12-10, with
+#: ``DISCOPT_EXACT_CONSTANT_ABS``), and ``feasibility_nlp`` (#2491) on its panel
+#: (2026-12-11, with ``DISCOPT_HEUR_FIRST_LINEAR_ROWS``).
+#: ``lp_dive`` (#2491) is new and off pending its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "lp_dive"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2755,6 +2762,37 @@ class SolverTuning:
     linear rows nearest the reference point, its integers fixed in a sub-NLP.
     ``"auto"`` (ON since its §5 panel, ``docs/dev/flag-retirement-audit.md``), ``"on"``
     or ``"off"``."""
+
+    heur_nl_dive: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NL_DIVE"))
+    """Nonlinear fix-and-propagate dive then sub-NLP (#2491,
+    :func:`discopt.heuristics.nl_dive`): a constraint-programming dive over the
+    integers that propagates every fixing through all rows with worklist FBBT (Rust
+    ``presolve/nl_dive.rs``), then solves the continuous problem on each leaf box.
+    ``"auto"`` (ON since its section 5 panel, ``docs/dev/flag-retirement-audit.md``),
+    ``"on"`` or ``"off"``."""
+
+    heur_lp_dive: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_DIVE"))
+    """LP-guided dive with backtracking after one OBBT round (#2491,
+    :func:`discopt.heuristics.lp_dive`), run by ``Model.solve`` when the
+    heuristics-first phase found no point (:func:`discopt.solver._lp_dive_point`).
+    ``"auto"`` (OFF pending its section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS`
+    and ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+
+    heur_feasibility_nlp: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_FEASIBILITY_NLP")
+    )
+    """The model's rows as an NLP with the objective dropped, integers fixed at the
+    start's rounded values (#2491, :func:`discopt.heuristics.feasibility_nlp`), run
+    first in the heuristics-first phase on a model with no integer column
+    (:func:`discopt.solver._heur_first_schedule`). ``"auto"`` (ON since its section 5
+    panel, 2026-12-11, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+
+    heur_oa_rounding: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_OA_ROUNDING"))
+    """``linear_rounding`` with elastic linearizations of the nonlinear rows and the
+    SOS1 sets in its MILP, up to three rounds (#2491,
+    :func:`discopt.heuristics.oa_rounding`), in the heuristics-first phase.
+    ``"auto"`` (ON, panel owed, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or
+    ``"off"``."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

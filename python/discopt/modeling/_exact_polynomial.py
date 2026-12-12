@@ -1629,8 +1629,88 @@ def _by_variable_monomial(poly: _Poly, param_values: dict) -> list:
     return list(groups.values())
 
 
+#: ``DISCOPT_EXACT_CONSTANT_ABS`` (#2491) bounds: a cancelling constant monomial is left
+#: as written when its any-order summation error is at most ``_CONST_ABS_LIMIT`` and at
+#: most ``_CONST_REL_LIMIT`` times the row's largest non-constant coefficient.
+_CONST_ABS_LIMIT = Fraction(1, 10**12)
+_CONST_REL_LIMIT = Fraction(1, 2**40)
+_U = Fraction(1, 2**53)
+
+
+def _exact_constant_abs_enabled() -> bool:
+    """``DISCOPT_EXACT_CONSTANT_ABS`` (#2491), default ON since its section 5 panel
+    (2026-12-10, ``docs/dev/flag-retirement-audit.md``); ``=0`` restores the rewrite.
+    Read at call time.
+
+    ON: a body whose only catastrophically cancelling monomial is the **constant** is
+    not rewritten when that constant's binary64 error is negligible in absolute
+    terms. The any-order summation error of ``n`` contributions is at most
+    ``(n - 1) * u * sum|q|`` (``u = 2**-53``). For the constant monomial that error is
+    an absolute shift of the row, not a coefficient on a variable. So it cannot
+    change the row's structure, which is what #2098 forbids for a variable monomial.
+    The shift is accepted only when it is at most ``1e-12`` and at most ``2**-40``
+    times the row's largest non-constant collected coefficient, the second so that
+    row equilibration cannot magnify it to a visible size.
+
+    Why: a rewritten body is fully expanded (module docstring). On the five
+    ``p_ball_*_h`` instances, every row is ``(sum_k (c_k - x_k / s)**2 - 1) * s +
+    a*y - a`` with ``a`` chosen to cancel the constant (exact remainder -5.2e-18).
+    Every row was rewritten, and FBBT on the expanded form proves far less. The 30 s
+    solve found a point on 0 of the 5 as written, 3 of 5 with this rule, and 5 of 5
+    with it and ``DISCOPT_HEUR_NL_DIVE`` (``performance-plan.md`` section 147.5).
+    The in-repo corpus has no rewritten body either way.
+    """
+    import os
+
+    return os.environ.get("DISCOPT_EXACT_CONSTANT_ABS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _by_variable_monomial_keyed(poly: _Poly, param_values: dict) -> dict:
+    """:func:`_by_variable_monomial`, keyed by the variable monomial."""
+    groups: dict = {}
+    for key, contribs in poly.items():
+        pv = _ONE
+        vkey = []
+        for f in key:
+            if f[0] == "p":
+                pv *= param_values[f]
+            else:
+                vkey.append(f)
+        lst = groups.setdefault(tuple(vkey), [])
+        lst.extend(contribs if pv == 1 else [q * pv for q in contribs])
+    return groups
+
+
+def _constant_shift_negligible(groups: dict) -> bool:
+    """True when the constant group's float error is negligible (see
+    :func:`_exact_constant_abs_enabled`)."""
+    const = groups.get(())
+    if not const:
+        return False
+    n = sum(1 for q in const if q != 0)
+    bound = (n - 1) * _U * sum((abs(q) for q in const), Fraction(0))
+    scale = max(
+        (abs(sum(g, Fraction(0))) for k, g in groups.items() if k != ()),
+        default=Fraction(0),
+    )
+    return bound <= _CONST_ABS_LIMIT and bound <= _CONST_REL_LIMIT * scale
+
+
 def _needs_rewrite(poly: _Poly, param_values: dict) -> bool:
-    return bool(_groups_benign(_by_variable_monomial(poly, param_values)))
+    if not _exact_constant_abs_enabled():
+        return bool(_groups_benign(_by_variable_monomial(poly, param_values)))
+    groups = _by_variable_monomial_keyed(poly, param_values)
+    bad = [k for k, g in groups.items() if not _sum_is_benign(g)]
+    if not bad:
+        return False
+    if bad == [()] and _constant_shift_negligible(groups):
+        return False
+    return True
 
 
 def _check_rewrite_is_exact(poly: _Poly, param_values: dict) -> None:

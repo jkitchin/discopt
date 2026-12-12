@@ -401,7 +401,7 @@ def test_deprecated_env_var_still_read(monkeypatch):
         assert SolverTuning().heur_round_and_fix == "on"
 
 
-def test_a_nested_solves_heuristic_record_survives_the_outer_milp_totals():
+def test_a_nested_solves_heuristic_record_survives_the_outer_milp_totals(monkeypatch):
     """#2441 item 3: on a model the solver re-solves through a nested ``Model.solve``
     (the #1537 recentring), the native seed's heuristics are recorded by the nested
     solve's ledger. The outer ledger added the Rust MILP engine's totals before
@@ -413,6 +413,10 @@ def test_a_nested_solves_heuristic_record_survives_the_outer_milp_totals():
     from discopt import _heuristic_ledger as led_mod
     from discopt import _rust
 
+    # The defect needs the pump's projections on the Rust MILP engine, whose totals
+    # the outer ledger adds; since #2491 they follow ``DISCOPT_LP_ENGINE`` (HiGHS
+    # under ``auto``), so the Rust projection is selected here.
+    monkeypatch.setenv("DISCOPT_NCPUMP_PROJECTION_ENGINE", "0")
     # nvs13 runs the pump in the native seed stage with 3 MILP projections (0.4 s).
     inner = _corpus("nvs13")
 

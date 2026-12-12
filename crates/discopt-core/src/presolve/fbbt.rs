@@ -1174,6 +1174,9 @@ fn eval_node_interval(
             match op {
                 BinOp::Add => interval_add(&l, &r),
                 BinOp::Sub => interval_sub(&l, &r),
+                BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
+                    interval_pow(&l, &Interval::point(2.0))
+                }
                 BinOp::Mul => interval_mul(&l, &r),
                 BinOp::Div => interval_div(&l, &r),
                 BinOp::Pow => interval_pow(&l, &r),
@@ -1511,6 +1514,95 @@ pub fn fbbt_sign_domain_enabled() -> bool {
     }
 }
 
+/// Is `a * a` treated as the square `a^2` (#2491)? `DISCOPT_FBBT_SQUARE_MUL`, **default ON**
+/// since its CLAUDE.md §5 panel (`docs/dev/performance-plan.md` §147.3); `=0` restores the
+/// two-independent-factors rule. The `.nl` reader writes `x^2` as `x * x`, and as a product
+/// of two independent factors neither FBBT pass sees the square: forward, `[-2, 3] * [-2, 3]`
+/// is `[-6, 9]` instead of `[0, 9]`; backward, `x * x = 5489` with `x in [8, 86]` stalls at
+/// `x >= 5489 / 86 = 63.8` instead of `x >= 74.09` (gastrans Weymouth rows).
+/// ON only ever tightens (both images are exact squares, outward-rounded).
+pub fn square_mul_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SQUARE_MUL_FORCE.with(|c| c.get()) {
+        return on;
+    }
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_FBBT_SQUARE_MUL")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | ""
+                )
+            })
+            .unwrap_or(true)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SQUARE_MUL_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Both operands of a product are the same scalar: one node, or two scalar
+/// `Variable` nodes for the same column (#2491).
+fn same_scalar_operand(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (arena.get(a), arena.get(b)) {
+        (
+            ExprNode::Variable {
+                index: i, size: 1, ..
+            },
+            ExprNode::Variable {
+                index: j, size: 1, ..
+            },
+        ) => i == j,
+        _ => false,
+    }
+}
+
+/// Backward rule for `MathFunc::Abs` (#2491): `DISCOPT_FBBT_FUNC_ABS_BACKWARD`,
+/// **default ON** since its CLAUDE.md §5 panel (`performance-plan.md` §147.3); `=0` opts
+/// out. `UnOp::Abs` already had a backward rule; the function-call form (what `.nl` and `dm.abs` produce) had none.
+/// ON only ever adds tightenings.
+pub fn fbbt_func_abs_backward_enabled() -> bool {
+    match std::env::var("DISCOPT_FBBT_FUNC_ABS_BACKWARD") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | ""
+        ),
+    }
+}
+
+/// Hull of `{a in cur : |a| in t}`, with `t.lo` clamped at 0 (#2491).
+///
+/// The preimage is `[-t.hi, -t.lo] U [t.lo, t.hi]`; when `cur` misses one branch
+/// the hull is that branch alone, otherwise `[-t.hi, t.hi]` (the `UnOp::Abs`
+/// rule). Every bound is a negation or a copy of `t`'s, so no rounding enters.
+pub fn abs_preimage_hull(t: &Interval, cur: &Interval) -> Interval {
+    let lo = t.lo.max(0.0);
+    let hi = t.hi;
+    let full = Interval::new(-hi, hi);
+    if lo <= 0.0 {
+        return full;
+    }
+    let neg_hit = cur.lo <= -lo; // cur reaches the negative branch
+    let pos_hit = cur.hi >= lo; // cur reaches the positive branch
+    match (neg_hit, pos_hit) {
+        (true, true) => full,
+        (false, true) => Interval::new(lo, hi),
+        (true, false) => Interval::new(-hi, -lo),
+        // Neither branch meets `cur`: infeasible. Declining to tighten is the
+        // conservative direction (as in `backward_propagate_with`'s guard).
+        (false, false) => full,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`sum_reduce_counts`] ran on this thread (#2469 test probe).
@@ -1525,6 +1617,18 @@ thread_local! {
     /// threads of one process, so they must not toggle a process-wide variable.
     #[cfg(test)]
     static SIGN_DOMAIN_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`fbbt_func_abs_backward_enabled`] for the walk in progress (#2491).
+    static FUNC_ABS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static FUNC_ABS_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn func_abs_for_walk() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FUNC_ABS_FORCE.with(|c| c.get()) {
+        return on;
+    }
+    fbbt_func_abs_backward_enabled()
 }
 
 fn sign_domain_for_walk() -> bool {
@@ -1549,6 +1653,7 @@ pub fn backward_propagate(
     var_bounds: &mut [Interval],
 ) {
     let prev = SIGN_DOMAIN.with(|c| c.replace(sign_domain_for_walk()));
+    let prev_abs = FUNC_ABS.with(|c| c.replace(func_abs_for_walk()));
     // The `Sum` inversion needs each reduction's fold count (#1364). Compute the
     // table ONCE per walk here rather than inside the recursion, and only when the
     // arena actually contains a reduction -- most constraint bodies do not.
@@ -1559,6 +1664,7 @@ pub fn backward_propagate(
     };
     backward_propagate_with(arena, id, output_bound, node_bounds, var_bounds, &counts);
     SIGN_DOMAIN.with(|c| c.set(prev));
+    FUNC_ABS.with(|c| c.set(prev_abs));
 }
 
 /// [`backward_propagate`] with the reduction-count table supplied by the caller
@@ -1573,6 +1679,7 @@ pub fn backward_propagate_counted(
     reduce_counts: &[Option<usize>],
 ) {
     let prev = SIGN_DOMAIN.with(|c| c.replace(sign_domain_for_walk()));
+    let prev_abs = FUNC_ABS.with(|c| c.replace(func_abs_for_walk()));
     backward_propagate_with(
         arena,
         id,
@@ -1582,10 +1689,11 @@ pub fn backward_propagate_counted(
         reduce_counts,
     );
     SIGN_DOMAIN.with(|c| c.set(prev));
+    FUNC_ABS.with(|c| c.set(prev_abs));
 }
 
 /// Children of an expression node (the operands its value is computed from).
-fn expr_children(node: &ExprNode) -> Vec<ExprId> {
+pub(crate) fn expr_children(node: &ExprNode) -> Vec<ExprId> {
     match node {
         ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
             vec![*left, *right]
@@ -1769,6 +1877,26 @@ fn backward_propagate_with(
                         var_bounds,
                         reduce_counts,
                     );
+                }
+                BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
+                    // #2491: `a * a` in [lo, hi] is `a^2`: |a| in [sqrt(max(lo, 0)), sqrt(hi)],
+                    // verified outward like the `Pow` even-root branch. As two independent
+                    // factors, `a in t / a` stalls at `lo = t.lo / a.hi`.
+                    if tightened.hi >= 0.0 {
+                        let root = Interval::new(
+                            root_down(tightened.lo.max(0.0), 2),
+                            root_up(tightened.hi, 2),
+                        );
+                        let new = abs_preimage_hull(&root, &l);
+                        backward_propagate_with(
+                            arena,
+                            *left,
+                            new,
+                            node_bounds,
+                            var_bounds,
+                            reduce_counts,
+                        );
+                    }
                 }
                 BinOp::Mul => {
                     // a * b in [lo, hi]
@@ -2402,6 +2530,21 @@ fn backward_propagate_with(
                             reduce_counts,
                         );
                     }
+                }
+                MathFunc::Abs if FUNC_ABS.with(|c| c.get()) => {
+                    // #2491: `abs` from `.nl` / `dm.abs` arrives as this call, not as
+                    // `UnOp::Abs`, and had no backward rule at all, so `16.77*|q| <= 50`
+                    // left `q` at its declared box (gastrans velocity rows).
+                    let cur = node_bounds[args[0].0];
+                    let new = abs_preimage_hull(&tightened, &cur);
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        new,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
                 }
                 _ => {
                     // No backward propagation for the remaining functions
@@ -6950,5 +7093,244 @@ mod reduce_table_tests {
                 (b.lo.to_bits(), b.hi.to_bits())
             );
         }
+    }
+
+    /// `c * abs(x) <sense> rhs` with `x` in `[lb, ub]`, abs as the function call
+    /// `.nl` and `dm.abs` produce (#2491).
+    fn func_abs_row(
+        c: f64,
+        sense: ConstraintSense,
+        rhs: f64,
+        lb: f64,
+        ub: f64,
+        on: bool,
+    ) -> Interval {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let a = arena.add(ExprNode::FunctionCall {
+            func: MathFunc::Abs,
+            args: vec![x],
+        });
+        let k = arena.add(ExprNode::Constant(c));
+        let body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: k,
+            right: a,
+        });
+        let model = ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            }],
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 1,
+                shape: vec![],
+                lb: vec![lb],
+                ub: vec![ub],
+            }],
+            n_vars: 1,
+        };
+        FUNC_ABS_FORCE.with(|f| f.set(Some(on)));
+        let out = fbbt(&model, 20, 1e-9);
+        FUNC_ABS_FORCE.with(|f| f.set(None));
+        out[0]
+    }
+
+    #[test]
+    fn test_2491_func_abs_backward_upper() {
+        // 16.77 |x| <= 50 => |x| <= 2.9815...: the gastrans velocity-row shape.
+        let off = func_abs_row(16.77, ConstraintSense::Le, 50.0, -1e4, 1e4, false);
+        assert!(
+            off.lo == -1e4 && off.hi == 1e4,
+            "OFF must be byte-identical: {off:?}"
+        );
+        let on = func_abs_row(16.77, ConstraintSense::Le, 50.0, -1e4, 1e4, true);
+        let r = 50.0 / 16.77;
+        assert!(on.hi >= r && on.hi < r + 1e-9, "{on:?}");
+        assert!(on.lo <= -r && on.lo > -r - 1e-9, "{on:?}");
+    }
+
+    #[test]
+    fn test_2491_func_abs_backward_lower_branch() {
+        // |x| >= 2 with x in [-1, 10]: the negative branch [-inf, -2] misses the
+        // box, so x >= 2. With x in [-10, 10] both branches meet it: no change.
+        let one = func_abs_row(1.0, ConstraintSense::Ge, 2.0, -1.0, 10.0, true);
+        assert!(
+            one.lo >= 2.0 - 1e-12 && one.lo <= 2.0 && one.hi == 10.0,
+            "{one:?}"
+        );
+        let neg = func_abs_row(1.0, ConstraintSense::Ge, 2.0, -10.0, 1.0, true);
+        assert!(
+            neg.hi <= -2.0 + 1e-12 && neg.hi >= -2.0 && neg.lo == -10.0,
+            "{neg:?}"
+        );
+        let both = func_abs_row(1.0, ConstraintSense::Ge, 2.0, -10.0, 10.0, true);
+        assert!(both.lo == -10.0 && both.hi == 10.0, "{both:?}");
+    }
+
+    #[test]
+    fn test_2491_abs_preimage_hull_never_cuts_a_preimage_point() {
+        // Every a in cur with |a| in t lies in the hull (sampled, deterministic LCG).
+        let mut seed: u64 = 0x2491;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 20.0 - 10.0
+        };
+        let mut checked = 0usize;
+        for _ in 0..2000 {
+            let (p, q) = (rnd(), rnd());
+            let t = Interval::new(p.min(q).max(-1.0), p.max(q).max(0.0));
+            let (u, v) = (rnd(), rnd());
+            let cur = Interval::new(u.min(v), u.max(v));
+            let h = abs_preimage_hull(&t, &cur);
+            for j in 0..=50 {
+                let a = cur.lo + (cur.hi - cur.lo) * (j as f64) / 50.0;
+                if a.abs() >= t.lo && a.abs() <= t.hi {
+                    assert!(
+                        h.lo <= a && a <= h.hi,
+                        "t={t:?} cur={cur:?} a={a} hull={h:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000, "probe barely fired: {checked}");
+    }
+
+    /// `x * x + c <sense> rhs` with `x` in `[lb, ub]`, the product written as `.nl` writes it.
+    fn mul_square_row(sense: ConstraintSense, rhs: f64, lb: f64, ub: f64, on: bool) -> Interval {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let x2 = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: x,
+            right: x2,
+        });
+        let model = ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            }],
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 1,
+                shape: vec![],
+                lb: vec![lb],
+                ub: vec![ub],
+            }],
+            n_vars: 1,
+        };
+        SQUARE_MUL_FORCE.with(|f| f.set(Some(on)));
+        let out = fbbt(&model, 50, 1e-12);
+        SQUARE_MUL_FORCE.with(|f| f.set(None));
+        out[0]
+    }
+
+    #[test]
+    fn test_2491_mul_square_backward_does_not_stall() {
+        // x*x == 5489 on [8, 86]: the product rule stalls at 5489/86; the square gives sqrt.
+        let off = mul_square_row(ConstraintSense::Eq, 5489.0, 8.0, 86.0, false);
+        assert!(
+            off.lo < 64.0,
+            "OFF control: the stall this fixes, got {off:?}"
+        );
+        let on = mul_square_row(ConstraintSense::Eq, 5489.0, 8.0, 86.0, true);
+        let r = 5489f64.sqrt();
+        assert!(
+            on.lo <= r && on.lo > r - 1e-9 && on.hi >= r && on.hi < r + 1e-9,
+            "{on:?}"
+        );
+    }
+
+    #[test]
+    fn test_2491_mul_square_straddling_box() {
+        // x*x <= 4 on [-10, 10] => [-2, 2]; x*x >= 4 on [-1, 10] => [2, 10] (one branch);
+        // x*x >= 4 on [-10, 10] keeps the box (both branches meet it).
+        let le = mul_square_row(ConstraintSense::Le, 4.0, -10.0, 10.0, true);
+        assert!(
+            le.lo <= -2.0 && le.lo > -2.0 - 1e-12 && le.hi >= 2.0 && le.hi < 2.0 + 1e-12,
+            "{le:?}"
+        );
+        let one = mul_square_row(ConstraintSense::Ge, 4.0, -1.0, 10.0, true);
+        assert!(
+            one.lo <= 2.0 && one.lo > 2.0 - 1e-12 && one.hi == 10.0,
+            "{one:?}"
+        );
+        let both = mul_square_row(ConstraintSense::Ge, 4.0, -10.0, 10.0, true);
+        assert!(both.lo == -10.0 && both.hi == 10.0, "{both:?}");
+        // x*x <= -1 has no point; ON must not tighten to a wrong non-empty box either.
+        let neg = mul_square_row(ConstraintSense::Le, -1.0, -3.0, 3.0, true);
+        assert!(neg.lo >= -3.0 && neg.hi <= 3.0, "{neg:?}");
+    }
+
+    #[test]
+    fn test_2491_mul_square_never_cuts_a_feasible_point() {
+        // Sampled: every x in the box with x*x in [lo, hi] survives the ON pass.
+        let mut seed: u64 = 0x5a5a;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 20.0 - 10.0
+        };
+        let mut checked = 0usize;
+        for _ in 0..400 {
+            let (u, v, w) = (rnd(), rnd(), rnd().abs() * 5.0);
+            let (lb, ub) = (u.min(v), u.max(v));
+            let sense = if checked % 2 == 0 {
+                ConstraintSense::Le
+            } else {
+                ConstraintSense::Ge
+            };
+            let b = mul_square_row(sense, w, lb, ub, true);
+            for j in 0..=40 {
+                let x = (lb + (ub - lb) * (j as f64) / 40.0).clamp(lb, ub);
+                let ok = match sense {
+                    ConstraintSense::Le => x * x <= w,
+                    _ => x * x >= w,
+                };
+                if ok {
+                    assert!(
+                        b.lo <= x && x <= b.hi,
+                        "x={x} lb={lb} ub={ub} w={w} {sense:?} -> {b:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 2000, "probe barely fired: {checked}");
     }
 }
