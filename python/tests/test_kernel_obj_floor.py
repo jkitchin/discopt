@@ -77,3 +77,47 @@ def test_open_factor_route_certifies_ex4_1_5(monkeypatch):
     assert "native-spatial" in (r.algorithm_route or "")
     assert abs(r.objective) <= 1e-6
     assert r.bound <= 1e-9
+
+
+def _ex4_1_5_with_fixable_column() -> dm.Model:
+    """The open-box model plus a column the kernel presolve fixes and compacts away
+    (``z == 2`` through a linear equality), so the floor's columns are renumbered."""
+    m = _ex4_1_5_like()
+    z = m.continuous("z", lb=0.0, ub=10.0)
+    m.subject_to(z == 2.0)
+    return m
+
+
+def test_presolve_carries_the_floor(monkeypatch):
+    """The kernel presolve declined any spec key it did not know, so a spec carrying
+    ``obj_floor`` ran unpresolved: on knp5-40 (free-linear route, flag OFF) the root
+    bound fell from -14.47 to -20 and the 30 s bound from 13.34 to 17.21 (max). The
+    floor's columns are now frozen and renumbered by compaction."""
+    from discopt._relax.spatial_presolve import _floor_col_slots, presolve_spec
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+
+    monkeypatch.setenv("DISCOPT_KERNEL_OPEN_FACTORS", "1")
+    spec = build_spatial_kernel_spec(_ex4_1_5_with_fixable_column(), open_factors=True)
+    assert spec is not None and "obj_floor" in spec
+    spec = {k: v for k, v in spec.items() if not k.startswith("meta_")}
+    out = presolve_spec(spec)
+    assert out is not None, "the presolve declined a spec with an objective floor"
+    reduced, _expand, info = out
+    flat = np.asarray(reduced["obj_floor"])
+    cols = [int(flat[q]) for q in _floor_col_slots(flat)]
+    assert cols and all(0 <= c < int(reduced["n_orig"]) for c in cols)
+    assert info["n_cols_after"] <= info["n_cols_before"]
+    # The same columns as before, in the reduced index space.
+    before = np.asarray(spec["obj_floor"])
+    np.testing.assert_array_equal(
+        np.delete(flat, _floor_col_slots(flat)), np.delete(before, _floor_col_slots(before))
+    )
+
+
+def test_floor_col_slots_rejects_a_bad_layout():
+    import pytest
+    from discopt._relax.spatial_presolve import _floor_col_slots
+
+    assert _floor_col_slots(np.array([0.0, 0.0, 2.0, 0, 1, 3.0, 1, 2, 1.0, 1.0])) == [3, 6]
+    with pytest.raises(ValueError):
+        _floor_col_slots(np.array([0.0, 0.0, 1.0, 0, 3, 1.0]))
