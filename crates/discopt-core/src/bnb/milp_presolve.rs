@@ -47,6 +47,15 @@
 //!
 //! Every step is exact up to `feastol` on the row activity, and the caller re-verifies
 //! the postsolved point on the original rows before it may count toward a certificate.
+//! That re-verification protects the incumbent, not the dual bound, so one rule is
+//! stricter (#2539): a step that fixes or tightens a column while the row or bound
+//! limiting it STAYS must hold exactly (compensated sums where it sums). Within the
+//! tolerance it leaves an optimum that violates the kept row, the search's exact cuts
+//! and Farkas proofs remove it, and the bound is false. A step that drops the row
+//! relaxes the problem and may use the tolerance. Measured by a presolve differential
+//! fuzz (12000 small MILPs, presolve on vs off, dual bound against an exactly feasible
+//! point): 18 false bounds from forcing rows, column stuffing and the implied-bound
+//! domination fixing before, 0 after; cases in `python/tests/test_presolve_exact_fixings.py`.
 
 use std::collections::HashMap;
 
@@ -1076,6 +1085,20 @@ impl Work {
             self.stats.deadline_stopped = true;
         }
         self.stats.deadline_stopped
+    }
+
+    /// Row `r`'s activity at its max (`max`) or min end over the column bounds,
+    /// summed in compensated arithmetic, for tests that must hold exactly. Callers
+    /// check finiteness with [`Self::activity`] first.
+    fn exact_end_activity(&self, r: usize, max: bool) -> crate::lp::highs_cutgen::cdouble::CDouble {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        let (ri, rv) = &self.rows[r];
+        let mut act = CDouble::new(0.0);
+        for (&j, &a) in ri.iter().zip(rv) {
+            let at_upper = (a > 0.0) == max;
+            act += CDouble::new(a) * if at_upper { self.u[j] } else { self.l[j] };
+        }
+        act
     }
 
     fn activity(&self, r: usize) -> (f64, usize, f64, usize) {
@@ -4344,11 +4367,17 @@ impl Work {
                                 && t.num_cliques_of(lit(k, sk > 0.0)) > 0
                         });
                     let implied_pre = self.domcol_fix_on && {
+                        // Exact, where HiGHS allows `mip_feastol` (#2539 class): the
+                        // fixing of `x_k` below assumes `x_j` may move past `J` freely,
+                        // but `J` stays. Within the tolerance the move needs `x_j` up to
+                        // 1e-6 past `J`, the optimum is lost, and the measured cost was
+                        // 0.0 against an exactly feasible -0.005
+                        // (`test_presolve_exact_fixings.py`, `domcol_implied_fix_fuzz_1663`).
                         let (il, iu) = self.col_range_cached(j);
                         if sj > 0.0 {
-                            self.u[j].is_finite() && iu <= self.u[j] + self.mip_feastol
+                            self.u[j].is_finite() && iu <= self.u[j]
                         } else {
-                            self.l[j].is_finite() && il >= self.l[j] - self.mip_feastol
+                            self.l[j].is_finite() && il >= self.l[j]
                         }
                     };
                     if mixed && !cliques_usable && !implied_pre {
@@ -4423,9 +4452,9 @@ impl Work {
                         let implied = implied_pre && {
                             let (il, iu) = self.col_range(j, None, false);
                             if sj > 0.0 {
-                                iu <= self.u[j] + self.mip_feastol
+                                iu <= self.u[j]
                             } else {
-                                il >= self.l[j] - self.mip_feastol
+                                il >= self.l[j]
                             }
                         };
                         let clique = !implied
@@ -5296,9 +5325,10 @@ impl Work {
     /// row's remaining slack, or at its other bound when the row cannot be met without
     /// it. Integer candidates take part only when all candidates are integer with one
     /// weight; otherwise they are left out. An optimality argument: an optimum
-    /// survives, and the postsolved point is optimal. Departure: HiGHS first removes the
+    /// survives, and the postsolved point is optimal. Departures: HiGHS first removes the
     /// column from its presolve clique table (#3628), which discopt's presolve does not
-    /// keep. Returns whether a column was fixed.
+    /// keep; and both fits are tested exactly, where HiGHS allows `feastol` (the row is
+    /// kept; see the module docs, #2539). Returns whether a column was fixed.
     fn col_stuffing(&mut self) -> bool {
         use crate::lp::highs_cutgen::cdouble::CDouble;
         #[derive(Clone, Copy)]
@@ -5307,7 +5337,6 @@ impl Work {
             val: f64,
             mult: f64,
         }
-        let feastol = self.mip_feastol;
         let mut changed = false;
         let alive_count = |w: &Work, j: usize| -> (usize, usize) {
             let mut cnt = 0;
@@ -5437,9 +5466,16 @@ impl Work {
                     }
                     let delta = (CDouble::new(self.u[t.col]) - CDouble::new(self.l[t.col]))
                         * (t.mult * t.val);
-                    let fix = if suf && delta - (CDouble::new(dir * rhs) - su) <= feastol {
+                    // Exact, where HiGHS allows `feastol` (#2539 class): the row is
+                    // kept, so a fixing justified only within the tolerance leaves an
+                    // optimum that violates it, and the search's exact cuts then
+                    // remove that optimum. Measured by the presolve differential fuzz:
+                    // 13 of the 18 false dual bounds in 12000 instances, e.g. -20000
+                    // against an exactly feasible -30000
+                    // (`test_presolve_exact_fixings.py`, `col_stuffing_fuzz_*`).
+                    let fix = if suf && delta - (CDouble::new(dir * rhs) - su) <= 0.0 {
                         Some(t.mult)
-                    } else if slf && delta - (sl - dir * rhs) <= feastol {
+                    } else if slf && delta - (sl - dir * rhs) <= 0.0 {
                         Some(-t.mult)
                     } else {
                         None
@@ -5914,8 +5950,19 @@ impl Work {
                 continue;
             }
             // Forcing: the row can only be met at one end of its activity range.
-            let force_max = nmx == 0 && lo.is_finite() && mx <= lo + self.tol(lo) * 1e-3;
-            let force_min = nmn == 0 && up.is_finite() && mn >= up - self.tol(up) * 1e-3;
+            // The tolerance screens; the fixing needs the row to be met at the end
+            // EXACTLY. Inside the tolerance a column `j` can still move by
+            // `slack / |a_j|` (1e-3 for a 2e-9 coefficient), and fixing it at the end
+            // cut off exactly feasible points: measured, a forced `y` cost 10.0 on a
+            // problem whose optimum is 0.0 (`test_presolve_exact_fixings.py`, `forcing_row_*`).
+            let force_max = nmx == 0
+                && lo.is_finite()
+                && mx <= lo + self.tol(lo) * 1e-3
+                && self.exact_end_activity(r, true) <= lo;
+            let force_min = nmn == 0
+                && up.is_finite()
+                && mn >= up - self.tol(up) * 1e-3
+                && self.exact_end_activity(r, false) >= up;
             if force_max || force_min {
                 let (ri, rv) = self.rows[r].clone();
                 for (&j, &a) in ri.iter().zip(&rv) {

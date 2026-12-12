@@ -1597,6 +1597,16 @@ fn fbbt_rows_with_row(
 /// `farkas_finite_bound_terms_are_exact`). Found while investigating #2539; it was not
 /// that issue's cause (every ray that fired there checked valid in exact rational
 /// arithmetic), but it is the same failure: a tolerance making a verdict unsound.
+/// The rounding-noise floor of a computed reduced cost `rc_j = -(A^T y)_j`: the
+/// floating-point error bound of a `k`-term dot product, `gamma_k * sum_i |a_ij y_i|`
+/// (Higham, *Accuracy and Stability*, eq. 3.5), with headroom. A computed `|rc_j|` at
+/// or below it is indistinguishable from an exact zero for this `y`; above it, the
+/// exact reduced cost of this `y` is nonzero.
+#[inline]
+fn farkas_rc_noise(abs_sum: f64, k: usize) -> f64 {
+    (k as f64 + 2.0) * f64::EPSILON * abs_sum
+}
+
 #[inline]
 fn farkas_column_term(rc: f64, l: f64, u: f64, rc_tol: f64) -> Option<f64> {
     if rc > 0.0 {
@@ -1623,7 +1633,8 @@ fn farkas_column_term(rc: f64, l: f64, u: f64, rc_tol: f64) -> Option<f64> {
 /// Robust Farkas test in ORIGINAL units (`y` the ray mapped to the original rows):
 /// some orientation of `y` proves the box empty even with every row relaxed by `eps`,
 /// i.e. `g(±y) - sum_i |y_i| eps_i` exceeds the same margin as
-/// [`farkas_safe_bound_csc`].
+/// [`farkas_safe_bound_csc`]. When the ray as computed does not certify, it is
+/// re-verified once with its noise entries zeroed ([`farkas_ray_cleaned`]).
 #[allow(clippy::too_many_arguments)]
 fn farkas_robust_csc(
     y: &[f64],
@@ -1638,10 +1649,24 @@ fn farkas_robust_csc(
     if y.len() != m || m == 0 {
         return false;
     }
+    farkas_robust_ray(y, csc, b, eps, l, u, m, n)
+        || farkas_ray_cleaned(y).is_some_and(|c| farkas_robust_ray(&c, csc, b, eps, l, u, m, n))
+}
+
+/// [`farkas_robust_csc`] for one candidate ray, both orientations.
+#[allow(clippy::too_many_arguments)]
+fn farkas_robust_ray(
+    y: &[f64],
+    csc: &SparseCols,
+    b: &[f64],
+    eps: &[f64],
+    l: &[f64],
+    u: &[f64],
+    m: usize,
+    n: usize,
+) -> bool {
     let slack: f64 = y.iter().zip(eps).map(|(yi, e)| yi.abs() * e).sum();
     let one = |sgn: f64| -> bool {
-        let ynorm = y.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
-        let rc_tol = 1e-7 * ynorm.max(1.0);
         let mut g = 0.0f64;
         let mut scale = 0.0f64;
         for i in 0..m {
@@ -1650,7 +1675,9 @@ fn farkas_robust_csc(
             scale = scale.max(t.abs());
         }
         for j in 0..n {
-            let rc = -sgn * csc.dot(j, y);
+            let (aty, abs_sum, k) = csc.dot_with_magnitude(j, y);
+            let rc = -sgn * aty;
+            let rc_tol = farkas_rc_noise(abs_sum, k);
             let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
                 return false;
             };
@@ -1660,6 +1687,30 @@ fn farkas_robust_csc(
         g - slack > 1e-9 * scale.max(1.0)
     };
     one(1.0) || one(-1.0)
+}
+
+/// Relative size below which a Farkas-ray entry is rounding noise: `|y_i| <=
+/// FARKAS_RAY_NOISE * ||y||_inf` (the #1355 construction, `lp/simplex/primal.rs`).
+/// Measured on the MIPLIB-38 panel (Rust engine, 30 s each): every one of the 1730
+/// certificates that needed the old flat `1e-7 ||y||` reduced-cost tolerance owed it
+/// to a single-entry open column (an inactive row's slack) whose `y_i` was at most
+/// `5.6e-12 ||y||` (99.3% at most `1e-12`). The threshold leaves two orders of headroom.
+const FARKAS_RAY_NOISE: f64 = 1e-9;
+
+/// `y` with its noise entries ([`FARKAS_RAY_NOISE`]) set to exactly zero, or `None`
+/// when it has none. Sound for any threshold: the result is only another candidate
+/// ray, verified exactly like the original.
+fn farkas_ray_cleaned(y: &[f64]) -> Option<Vec<f64>> {
+    let ynorm = y.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    let tau = FARKAS_RAY_NOISE * ynorm;
+    if !y.iter().any(|&v| v != 0.0 && v.abs() <= tau) {
+        return None;
+    }
+    Some(
+        y.iter()
+            .map(|&v| if v.abs() <= tau { 0.0 } else { v })
+            .collect(),
+    )
 }
 
 /// HiGHS `mip_lp_age_limit` (`HighsOptions.h:1176-1180`): a folded row whose slack has
@@ -14378,10 +14429,6 @@ fn farkas_safe_bound(
     m: usize,
     n: usize,
 ) -> bool {
-    // Reduced-cost zero-tolerance, scaled by the ray magnitude so it tracks the
-    // noise floor of `Aᵀy` rather than being an absolute constant.
-    let ynorm = y.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
-    let rc_tol = 1e-7 * ynorm.max(1.0);
     let mut g = 0.0f64;
     let mut scale = 0.0f64; // running magnitude of the terms, for the margin
     for i in 0..m {
@@ -14389,12 +14436,16 @@ fn farkas_safe_bound(
         scale = scale.max((b[i] * y[i]).abs());
     }
     for j in 0..n {
-        let mut aty = 0.0f64;
+        let (mut aty, mut abs_sum, mut k) = (0.0f64, 0.0f64, 0usize);
         for i in 0..m {
-            aty += a[i * n + j] * y[i];
+            let t = a[i * n + j] * y[i];
+            aty += t;
+            abs_sum += t.abs();
+            k += usize::from(a[i * n + j] != 0.0);
         }
         let rc = -aty; // objective is zero: reduced cost is −(Aᵀy)ⱼ
-                       // A genuine −∞ contribution (`None`) ⇒ this y can't certify.
+        let rc_tol = farkas_rc_noise(abs_sum, k);
+        // A genuine −∞ contribution (`None`) ⇒ this y can't certify.
         let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
             return false;
         };
@@ -14421,8 +14472,6 @@ fn farkas_safe_bound_csc(
     m: usize,
     n: usize,
 ) -> bool {
-    let ynorm = y.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
-    let rc_tol = 1e-7 * ynorm.max(1.0);
     let mut g = 0.0f64;
     let mut scale = 0.0f64;
     for i in 0..m {
@@ -14430,8 +14479,9 @@ fn farkas_safe_bound_csc(
         scale = scale.max((b[i] * y[i]).abs());
     }
     for j in 0..n {
-        let aty = csc.dot(j, y);
+        let (aty, abs_sum, k) = csc.dot_with_magnitude(j, y);
         let rc = -aty;
+        let rc_tol = farkas_rc_noise(abs_sum, k);
         let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
             return false;
         };
@@ -14456,10 +14506,13 @@ fn verify_farkas_infeasible_csc(
     if y.len() != m || m == 0 {
         return false;
     }
-    farkas_safe_bound_csc(y, csc, b, l, u, m, n) || {
-        let neg: Vec<f64> = y.iter().map(|v| -v).collect();
-        farkas_safe_bound_csc(&neg, csc, b, l, u, m, n)
-    }
+    let both = |y: &[f64]| {
+        farkas_safe_bound_csc(y, csc, b, l, u, m, n) || {
+            let neg: Vec<f64> = y.iter().map(|v| -v).collect();
+            farkas_safe_bound_csc(&neg, csc, b, l, u, m, n)
+        }
+    };
+    both(y) || farkas_ray_cleaned(y).is_some_and(|c| both(&c))
 }
 
 /// Limited strong branching. For the *unreliable* fractional candidates (those
@@ -18498,6 +18551,61 @@ mod tests {
     /// `x1 = 100`. With `y = 1`, `rc1 = -1e-8` is under the ray-scaled `1e-7`
     /// tolerance; zeroing it (the pre-fix rule) dropped `-1e-5` and left `g0 = 1e-6`,
     /// a false proof that the box is empty.
+    /// Toward an INFINITE bound a reduced cost is zero only up to the dot product's
+    /// rounding: a genuine small coefficient is not noise. Row `x0 + 1e-8 x1 = 1`,
+    /// `x0` in [0, 0.5], `x1` in [0, inf): feasible at `x1 = 5e7`. With `y = 1`,
+    /// `rc1 = -1e-8` was under the old flat `1e-7 ||y||` tolerance and read as zero,
+    /// "proving" the box empty.
+    #[test]
+    fn farkas_infinite_bound_needs_a_noise_level_reduced_cost() {
+        let sp = SparseCols::from_dense(&[1.0, 1e-8], 1, 2);
+        let (l, u) = (vec![0.0, 0.0], vec![0.5, INF]);
+        let b = [1.0];
+        let mut checked = 0;
+        for y in [[1.0], [-1.0]] {
+            assert!(!farkas_safe_bound_csc(&y, &sp, &b, &l, &u, 1, 2), "y={y:?}");
+            assert!(
+                !farkas_robust_csc(&y, &sp, &b, &[0.0], &l, &u, 1, 2),
+                "y={y:?}"
+            );
+            assert!(
+                !farkas_safe_bound(&y, &[1.0, 1e-8], &b, &l, &u, 1, 2),
+                "y={y:?}"
+            );
+            checked += 1;
+        }
+        assert!(!verify_farkas_infeasible_csc(&[1.0], &sp, &b, &l, &u, 1, 2));
+        assert_eq!(checked, 2);
+    }
+
+    /// A ray whose only defect is a rounding-noise entry on an inactive row with an
+    /// open single-entry column (the pattern behind every certificate the old flat
+    /// tolerance carried on MIPLIB-38) still certifies: the noise entry is zeroed and
+    /// the cleaned ray verified exactly. Rows `x0 + x1 = 1` (`x` in [0, 0.4]^2, so
+    /// empty) and `s = 0` (`s` in [0, inf)); `y = (1, 1e-15)` leaves `rc_s = -1e-15`
+    /// toward `s`'s open side, above the rounding floor of a one-term dot product.
+    #[test]
+    fn farkas_ray_noise_entry_is_cleaned_not_tolerated() {
+        let sp = SparseCols::from_dense(&[1.0, 1.0, 0.0, 0.0, 0.0, 1.0], 2, 3);
+        let (l, u) = (vec![0.0, 0.0, 0.0], vec![0.4, 0.4, INF]);
+        let b = [1.0, 0.0];
+        let y = [1.0, 1e-15];
+        // The raw ray does not certify: its open column's reduced cost is not noise
+        // for this `y`.
+        assert!(!farkas_safe_bound_csc(&y, &sp, &b, &l, &u, 2, 3));
+        assert!(!farkas_robust_ray(&y, &sp, &b, &[0.0, 0.0], &l, &u, 2, 3));
+        // The cleaned ray does.
+        assert_eq!(farkas_ray_cleaned(&y), Some(vec![1.0, 0.0]));
+        assert!(farkas_robust_csc(&y, &sp, &b, &[0.0, 0.0], &l, &u, 2, 3));
+        assert!(verify_farkas_infeasible_csc(&y, &sp, &b, &l, &u, 2, 3));
+        // A feasible box stays uncertified however the ray is cleaned.
+        let u2 = vec![0.6, 0.6, INF];
+        assert!(!farkas_robust_csc(&y, &sp, &b, &[0.0, 0.0], &l, &u2, 2, 3));
+        assert!(!verify_farkas_infeasible_csc(&y, &sp, &b, &l, &u2, 2, 3));
+        // Nothing to clean: `None`, so no second verification.
+        assert_eq!(farkas_ray_cleaned(&[1.0, 0.0]), None);
+    }
+
     #[test]
     fn farkas_finite_bound_terms_are_exact() {
         let sp = SparseCols::from_dense(&[1.0, 1e-8], 1, 2);
