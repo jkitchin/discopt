@@ -6667,6 +6667,9 @@ fn solve_milp_node_search_sym(
     if !on {
         return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node);
     }
+    if opts.initial_incumbent.is_some() {
+        crate::profile::incr(crate::profile::Ctr::MilpSymSeededKept);
+    }
     let mut is_int = vec![false; n];
     for &j in &opts.integer_cols {
         is_int[j] = true;
