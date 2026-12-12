@@ -20443,7 +20443,7 @@ measurements:
   same. Fixing every line binary to 1 gives 24165.
 - SCIP's first LP is just as weak without its propagation. Presolve off and
   `propagating/maxroundsroot=0`: objective 2.0, every line binary 0. Presolve off,
-  propagation on: 24096, every line binary 1. In a one-at-a-time ablation (13 settings)
+  propagation on: 24096, every line binary 1. In a one-at-a-time ablation (16 settings)
   only `constraints/nonlinear/propfreq=-1` brings it back to 2.0, and
   `constraints/linear/propfreq=-1` gives 1442. None of the propagators
   (obbt, nlobbt, dualfix, redcost, pseudoobj, probing, vbounds, genvbounds, rootredcost)
