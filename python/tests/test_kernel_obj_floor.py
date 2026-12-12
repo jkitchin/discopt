@@ -48,7 +48,7 @@ def test_kernel_floor_closes_the_open_box(monkeypatch):
     """Fails without the floor: the same node budget ends with no bound."""
     monkeypatch.setenv("DISCOPT_KERNEL_OPEN_FACTORS", "1")
     m = _ex4_1_5_like()
-    res = solve_with_native_kernel(m, max_nodes=20_000)
+    res = solve_with_native_kernel(m, open_factors=True, max_nodes=20_000)
     assert res is not None, "open-factor admission declined the model"
     assert res["status"] == "optimal", res["status"]
     # No incumbent is seeded here, so the floor works by raising node bounds (328
@@ -60,7 +60,7 @@ def test_kernel_floor_closes_the_open_box(monkeypatch):
     assert abs(res["incumbent"] + off) <= 1e-5
 
     monkeypatch.setenv("DISCOPT_SEPARABLE_POLY_BOUND", "0")
-    res = solve_with_native_kernel(_ex4_1_5_like(), max_nodes=20_000)
+    res = solve_with_native_kernel(_ex4_1_5_like(), open_factors=True, max_nodes=20_000)
     assert res is not None
     assert res["status"] != "optimal"
     assert res["bound"] == -np.inf

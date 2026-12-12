@@ -508,10 +508,16 @@ def _value_choices(v: float, lo: float, hi: float, integer: bool) -> list[float]
     value clipped into the current box (rounded, for an integer), then the other
     rounding, then the box's bounds. Duplicates and values outside the box drop."""
     if integer:
-        lo, hi = math.ceil(lo - 1e-9), math.floor(hi + 1e-9)
+        # An open side stays infinite (math.ceil(-inf) raises OverflowError; an
+        # unbounded integer cover column reached it on wager).
+        lo = float(math.ceil(lo - 1e-9)) if math.isfinite(lo) else lo
+        hi = float(math.floor(hi + 1e-9)) if math.isfinite(hi) else hi
         c = min(max(v, lo), hi)
         first = float(np.round(c))
-        other = float(math.floor(c) if first > c else math.ceil(c))
+        if not math.isfinite(c):
+            other = first  # dropped below with ``first``
+        else:
+            other = float(math.floor(c) if first > c else math.ceil(c))
         raw = [first, other, float(lo), float(hi)]
     else:
         raw = [float(min(max(v, lo), hi)), float(lo), float(hi)]

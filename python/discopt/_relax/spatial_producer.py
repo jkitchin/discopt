@@ -122,6 +122,12 @@ def _open_factors_enabled() -> bool:
     ``open_split_point``, the rule of the Python tree's ``select_unbounded_branch``),
     so the open factor reaches finite boxes where its envelope forms.
 
+    Only a fallback: ``build_spatial_kernel_spec(..., open_factors=True)`` is asked
+    for after the #2422 clamp route (``_try_native_kernel_clamped``) has declined or
+    discarded its run. Admitting the open factor on the first build preempted that
+    route, and on chenery (certified by it in 5.3 s, bound -1059.03) the open box
+    then ended at the 30 s limit with bound -1210.47.
+
     Measured on the instances that decline for exactly this reason before it
     graduates; see the flag-retirement audit row.
     """
@@ -829,7 +835,10 @@ _LP_INF = 1e20
 
 
 def build_spatial_kernel_spec(
-    model, bounds: Optional[tuple] = None, deadline: Optional[float] = None
+    model,
+    bounds: Optional[tuple] = None,
+    deadline: Optional[float] = None,
+    open_factors: bool = False,
 ) -> Optional[dict]:
     """Return the flat-array ``SpatialKernelSpec`` kwargs for
     ``discopt._rust.solve_spatial_tree_py``, or ``None`` if the model uses a lifted
@@ -1614,7 +1623,9 @@ def build_spatial_kernel_spec(
             # declines, as before.
             factors = set(int(i) for i in ti) | set(int(j) for j in tj if int(j) >= 0)
             factors |= set(blf_a_cols) | set(blf_b_cols) | set(uni_cols)
-            _open_factors = _open_factors_enabled()
+            # Asked for by the caller only after the #2422 clamp route declined (see
+            # ``_open_factors_enabled``), so it never preempts that route.
+            _open_factors = open_factors and _open_factors_enabled()
             if any(k in claimed_aux for k in free_cols):
                 return None
             if not _open_factors and any(k in factors for k in free_cols):
@@ -1826,11 +1837,13 @@ def build_spatial_kernel_spec(
     return spec
 
 
-def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):
+def solve_with_native_kernel(
+    model, bounds: Optional[tuple] = None, open_factors: bool = False, **config
+):
     """Convenience: produce the spec and run the native kernel. Returns the result
     dict from ``solve_spatial_tree_py`` (with ``meta_*`` echoed back), or ``None`` if
     the model is unsupported."""
-    spec = build_spatial_kernel_spec(model, bounds=bounds)
+    spec = build_spatial_kernel_spec(model, bounds=bounds, open_factors=open_factors)
     if spec is None:
         return None
     from discopt import _rust
