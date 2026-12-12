@@ -20620,3 +20620,12 @@ tightened `y` 719 times. Three remedies were measured; two did nothing and are n
 
 The full scan only timed `fbbt_box`, the sweep engine; the cost was in the worklist engine
 behind undercover's watch, which only the whole-solve panel exercised.
+
+**`DISCOPT_SPARSE_LARGE_LP` on gams02 (entry experiment, falsified as a 30 s lever).** The
+documented opt-out lifts the dense-cell cap so a large node LP gets solved. With it and
+UNIPOLY on, 120 s: a dual bound now exists (-289.6, where it was none) but still 3 nodes and
+no point. A stack sample (`il/sample.py`, 3 s granularity) puts the heuristics at 0-15 s,
+root set-up at 18-45 s (12 s of it convexity interval-AD), the relaxation build to ~56 s, and
+then each node's McCormick LP (13841 x 31327) at ~15 s on the in-house simplex. gams02's
+point is out of reach at 30 s until the root set-up and the node LP engine are an order of
+magnitude faster -- §150's per-node throughput problem, not a presolve or heuristic lever.
