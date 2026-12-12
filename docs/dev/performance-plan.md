@@ -21942,3 +21942,48 @@ a prune, so it falls in the bound-changing regime for `node_count` but not for s
 `time_limit` with the phase's verified incumbent 0 and the kernel's bound -1e-12, a pair
 whose gap is closed. A certificate may have been left unclaimed. That needs checking
 against `_refuse_unclosed_published_pair` before anything is concluded.
+
+### 148.3 Depth-first ties in the kernel frontier: the tree dives, still no point (2026-12-12)
+
+**Hypothesis (from §148.2).** With a zero objective, best-bound order has no direction. If
+the kernel breaks `pb` ties depth-first, it reaches the depth (30-47) where the §148.1
+prototype found integral leaves, and finds points.
+
+**Change.** `DISCOPT_KERNEL_DEPTH_FIRST_TIES` (default OFF; row in
+`flag-retirement-audit.md`) sets `SpatialTreeConfig::depth_first_ties`. The heap key
+becomes `pb` rounded to 9 significant digits (|pb| < 1e-9 counts as 0), then a push
+sequence number, newest first. A branched integer's nearer child is pushed last, so it
+is popped first. Only the order nodes are explored changes. Bounds, prunes and the
+certificate do not. With the flag OFF the key is `pb` and the sequence is 0, so the order
+is the old one. Rust tests: `depth_first_ties_orders_ties_only`, `tie_key_is_monotone`.
+
+**Experiment.** 10 gastrans instances, `time_limit` 120 s. Both arms ran with
+`DISCOPT_KERNEL_KEEP_UNSEEDED=1`, with and without the tie-break, concurrently on an
+otherwise idle machine.
+
+| | keep only | keep + depth-first ties |
+|---|---|---|
+| points | 0/10 | 0/10 |
+| kernel nodes | 108-254 | 85-362 (cool12 132 vs 114, warm31_95 254 vs 85, freezing30_95 183 vs 362) |
+
+**The mechanism fired.** A `node_observer` probe on cool12 recorded each node's id and
+parent and rebuilt its depth. Without the flag the tree went level by level, with max
+depth 15 and mean 8.6 over 63 nodes. With it, max depth was 68 and mean 41.5 over 104
+nodes, and 22 of those nodes were infeasible, so the tree dived and backtracked. The
+tree reaches the prototype's depth and still produces no point.
+
+The hypothesis is falsified: node order is not the missing piece.
+
+**What the prototype does that the kernel does not.** These are hypotheses, not
+measured:
+1. The §148.1 prototype completes every surviving integral assignment with an NLP. The
+   kernel primal hook fires at most once per power of two of `node_count`, which is about
+   8 completions per 130 nodes. An integral LP point at depth 50 is very likely never
+   handed to the NLP.
+2. Once integers are integral, the kernel keeps branching spatially on continuous columns
+   under that assignment. The prototype stops and calls the NLP. The tree therefore
+   spends its nodes refining one assignment's relaxation instead of testing it.
+
+The next entry experiment is to call the primal hook on every node whose LP point is
+integral with a new assignment (the hook already dedupes assignments), measured on the
+same 10 instances at 120 s.
