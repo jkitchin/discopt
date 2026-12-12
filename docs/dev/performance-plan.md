@@ -21677,3 +21677,72 @@ docs), so p20 is the panel of record: the 31 at 14 -> 16 points (OFF -> ON), #24
 at 10 -> 11, all 137 at 92 -> 97, certified 60 -> 60, no problem row but the absolute
 check's rounding rows. p21 (the probe on) is a second run of the same heuristics: 17 on
 the 31, the difference crudeoil_lee2_08, found in p21 and not in p20.
+
+## 148. The five SCIP-only instances of the seed and build lists (2026-12-12)
+
+Of the 93 instances SP-0 lists as declining at the kernel's seed hand-back (33)
+or its build deadline (60), SCIP solves 5 at 30 s and discopt none: carton9,
+st_e32 (seed list); crudeoil_lee4_05, gastrans582_mild10_95,
+gastrans582_warm15_95 (deadline list). An earlier claim in the session that
+most of the remaining potential lay in these two lists was wrong: at most these
+5 are SCIP-matching solves.
+
+### 148.1 Presolve is not the missing piece (falsified)
+
+Hypothesis: weak presolve is the root cause. SCIP's presolve takes gastrans
+from 2186 variables to 599, crudeoil to 497, carton9 to 105; with presolve off,
+SCIP's first crudeoil point moves from 0.2 s to 39.5 s.
+
+Experiment: write SCIP's presolved problem (`writeProblem(trans=True)`, `.nl`)
+and solve it with discopt at 30 s. Kill criterion: none of the 5 solves.
+Result, criterion fired:
+
+| instance | discopt on SCIP's presolved model, 30 s | optimum |
+|---|---|---|
+| crudeoil_lee4_05 | 132.484, bound 132.585, not certified | 132.548 |
+| gastrans582_mild10_95 | no point | 0 |
+| gastrans582_warm15_95 | no point | 0 |
+| st_e32 | -1.4304, bound -12.5 | -1.4304 |
+| carton9 | `error`: the recentring defect in 148.2 | 205.137 |
+
+Dual fixing, the first planned piece, counted in-solve on the spec the kernel
+receives (before and after the kernel presolve): 0 fixable columns on
+crudeoil_lee4_05 (3475 -> 967 columns), carton9 (576 -> 435) and gastrans
+(handed back before the presolve). What SCIP does that discopt does not, on
+these: gastrans's first point comes from pscostdiving at node 11 and RENS at
+9.7 s, inside the tree; crudeoil's kernel runs 19 nodes in 30 s, a node-speed
+gap. The port of SCIP's presolve rules is not started on this evidence.
+
+### 148.2 Defects found on the way (fixed)
+
+`recentre` rebuilt every unshifted binary as `[0, 1]`, so a binary fixed at
+`[1, 1]` was freed in the inner model; on SCIP's carton9 the inner optimum
+205.137 set one to 0, the false-primal guard withheld the point and the solve
+returned `error`. `undercover._value_choices` applied `math.ceil` to an infinite
+bound of an integer cover column (`OverflowError` on wager). Both have a
+regression test that fails before the fix.
+
+### 148.3 The seed hand-back (retired experiment)
+
+`DISCOPT_KERNEL_KEEP_UNSEEDED` kept an unseeded integer model on the kernel
+for the whole budget. 36 instances, 30 s, 2 reps: cert-clean, certified 2 -> 2,
+bounds mixed (gabriel05 51.91 -> 739.74, mpbp_04 1896 -> 100279 looser).
+Retired; row in the flag audit. The kernel route has the Python tree's root
+heuristics already; what neither route has is an in-tree diving heuristic.
+
+### 148.4 The build deadline, measured in the solve
+
+The SP-0 list was taken on an older main. On 151df84ba, timing every
+`build_spatial_kernel_spec` call inside a 30 s solve of the 60 instances, and
+re-running a declined call with no deadline:
+
+* 31 are now accepted (19 of them still report the Python tree's route);
+* 19 decline only for the deadline: entered with 4-20 s left, the uncapped
+  build takes 1.7-169 s (eg_*_s 13-21 s, nd_netgen 14-34 s, transswitch0300
+  23-35 s, routingdelay_proj 169 s);
+* 10 never reach the producer (p_ball_*: an earlier `unknown` exit; gams02,
+  nuclear10a, nuclear49, radar-3000).
+
+The build is two whole relaxation builds (probe box, then real box). Halving
+it would not fit most of the 19 into what the setup leaves; the measurement
+does not support a build-deadline change yet.
