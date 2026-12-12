@@ -2728,6 +2728,20 @@ pub fn fbbt_with_cutoff_until(
     incumbent_bound: Option<f64>,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
+    let unipoly = super::univariate_poly::UniPolyRows::detect_if_enabled(model);
+    fbbt_with_cutoff_until_with(model, max_iter, tol, incumbent_bound, deadline, &unipoly)
+}
+
+/// [`fbbt_with_cutoff_until`] with the univariate-polynomial rows (#2492) given
+/// by a caller that propagates the same model structure many times (probing).
+pub fn fbbt_with_cutoff_until_with(
+    model: &ModelRepr,
+    max_iter: usize,
+    tol: f64,
+    incumbent_bound: Option<f64>,
+    deadline: Option<Instant>,
+    unipoly: &super::univariate_poly::UniPolyRows,
+) -> Vec<Interval> {
     let n_vars = model.variables.len();
     let mut var_bounds: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
 
@@ -2757,6 +2771,7 @@ pub fn fbbt_with_cutoff_until(
         (model.objective, output_bound)
     });
 
+    let mut unipoly_memo = super::univariate_poly::UniPolyMemo::default();
     for _ in 0..max_iter {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -2842,6 +2857,16 @@ pub fn fbbt_with_cutoff_until(
             impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
         }
 
+        // #2492: exact propagation through univariate-polynomial rows.
+        if !unipoly.rows.is_empty()
+            && !unipoly.propagate_memo(model, &mut var_bounds, &mut unipoly_memo)
+        {
+            for b in &mut var_bounds {
+                *b = Interval::empty();
+            }
+            return var_bounds;
+        }
+
         // Snap derived bounds to integrality (indicator-aware propagation).
         // Done before the convergence check so a freshly-fixed binary is fed
         // back into the next forward sweep within this same call.
@@ -2898,6 +2923,20 @@ pub fn fbbt_from_until(
     tol: f64,
     deadline: Option<Instant>,
 ) -> Vec<Interval> {
+    let unipoly = super::univariate_poly::UniPolyRows::detect_if_enabled(model);
+    fbbt_from_until_with(model, seed, max_iter, tol, deadline, &unipoly)
+}
+
+/// [`fbbt_from_until`] with the univariate-polynomial rows (#2492) given by the
+/// caller (probing builds them once per pass, not once per probe).
+pub fn fbbt_from_until_with(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    max_iter: usize,
+    tol: f64,
+    deadline: Option<Instant>,
+    unipoly: &super::univariate_poly::UniPolyRows,
+) -> Vec<Interval> {
     let n_vars = model.variables.len();
     debug_assert_eq!(seed.len(), n_vars);
     let mut var_bounds = seed;
@@ -2918,6 +2957,7 @@ pub fn fbbt_from_until(
         Vec::new()
     };
 
+    let mut unipoly_memo = super::univariate_poly::UniPolyMemo::default();
     for _ in 0..max_iter {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -2979,6 +3019,16 @@ pub fn fbbt_from_until(
             let nb =
                 forward_propagate_counted(&model.arena, root, &var_bounds, &mut scratch, &counts);
             impose_function_domains_counted(&model.arena, root, nb, &mut var_bounds, &counts);
+        }
+
+        // #2492: exact propagation through univariate-polynomial rows.
+        if !unipoly.rows.is_empty()
+            && !unipoly.propagate_memo(model, &mut var_bounds, &mut unipoly_memo)
+        {
+            for b in &mut var_bounds {
+                *b = Interval::empty();
+            }
+            return var_bounds;
         }
 
         // Snap derived bounds to integrality (indicator-aware propagation).

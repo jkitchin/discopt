@@ -1,0 +1,857 @@
+//! Exact propagation through a row that is a polynomial in one variable (#2492).
+//!
+//! FBBT walks the expression DAG term by term, so a variable that occurs in
+//! several monomials of one row is propagated once per occurrence: the
+//! dependency problem. On a row such as
+//!
+//! ```text
+//! y = 0.093 x - 7.2e-6 x^2 + 1.9e-10 x^3 - 364.2,    y in [0, 87.7],  x in [6324, 15810]
+//! ```
+//!
+//! (the head-loss curves of MINLPLib `gams02`) FBBT encloses the cubic by the sum
+//! of the three monomials' ranges, which is so wide that neither `x` nor `y`
+//! moves. The exact image of the cubic over the box is `[-15.5, 62.1]` and the
+//! exact preimage of `[0, 87.7]` is `x >= 7012.9`. That one bound, carried
+//! through the linear rows of the same network, fixes 61 of its 96 binaries and
+//! lifts the root LP bound from 574 to 1.5e7 (the best known dual bound is
+//! 8.7e7).
+//!
+//! The rule: a row whose body expands (via [`try_polynomial_budgeted`]) to
+//! `P(x) + R(y)`, where `x` occurs in at least two monomials, every monomial
+//! containing `x` contains only `x`, and `x` occurs nowhere in `R`. Then
+//! `P(x) in T := out - R(box)`, and
+//!
+//! * `x` is shaved to the hull of `{x in [a, b] : P(x) in T}` by a left-first
+//!   (resp. right-first) bisection that discards a piece only when an
+//!   outward-rounded enclosure of `P` over it misses `T`;
+//! * each `R` monomial `c * y` in a single variable that `R` holds once gets
+//!   `c y in out - P([a, b]) - (R - c y)(box)`, with `P([a, b])` enclosed on a
+//!   subdivision.
+//!
+//! **Soundness.** Every discarded piece is proven by an enclosure computed with
+//! the directed rounding of [`super::directed`] (the Horner form and the
+//! mean-value form are both enclosures, so their intersection is), so the new
+//! bound never removes a point that satisfies the row. The bisection is capped
+//! by an operation count, not a clock (#912); a capped search returns the left
+//! end of the first undecided piece, which is merely looser. `T` is widened by
+//! [`FEAS_TOL`] relative to its magnitude, so a point within the feasibility
+//! tolerance of the row is not cut either.
+//!
+//! Gated by `DISCOPT_FBBT_UNIPOLY` (default OFF until its CLAUDE.md section 5
+//! panel); the row list is built once per FBBT call.
+
+use super::directed::{add_up, div_down, div_up, mul_down, mul_up, sub_down, sub_up};
+use super::fbbt::{interval_add, interval_mul, interval_sub, Interval, FEAS_TOL};
+use super::polynomial::{try_polynomial_budgeted, PolyBudget};
+use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr};
+
+/// `DISCOPT_FBBT_UNIPOLY`: run [`UniPolyRows`] inside FBBT. Default OFF.
+pub fn fbbt_unipoly_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIPOLY_FORCE.with(|c| c.get()) {
+        return on;
+    }
+    match std::env::var("DISCOPT_FBBT_UNIPOLY") {
+        Err(_) => false,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | ""
+        ),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override: unit tests share one process, so they must not set
+    /// the environment variable.
+    pub(crate) static UNIPOLY_FORCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Largest degree in `x` the rule handles.
+const MAX_DEGREE: usize = 8;
+/// Expansion budget per row (operation counts, #1686).
+const POLY_BUDGET: PolyBudget = PolyBudget {
+    linear: 20_000,
+    expansion: 2_000,
+};
+/// Enclosure evaluations per shaved side.
+const SHAVE_EVALS: usize = 400;
+/// Pieces used to enclose the image `P([a, b])`.
+const IMAGE_PIECES: usize = 64;
+/// Bounds at or beyond this magnitude are treated as infinite (the LP layer's
+/// `1e20` sentinel included).
+const BIG: f64 = 1e19;
+
+/// One monomial of the remainder `R`: `coeff * prod var^exp`.
+#[derive(Debug, Clone)]
+struct RestTerm {
+    coeff: f64,
+    factors: Vec<(usize, u32)>,
+}
+
+/// A row `P(x) + R + constant (sense) rhs` with `P` univariate in `x`.
+#[derive(Debug, Clone)]
+pub struct UniPolyRow {
+    /// Constraint index.
+    pub ci: usize,
+    /// The variable block (scalar) of `x`.
+    pub x: usize,
+    /// `coeffs[k]` multiplies `x^k`; `coeffs[0] == 0` (the constant is separate).
+    coeffs: Vec<f64>,
+    constant: f64,
+    rest: Vec<RestTerm>,
+}
+
+/// The rows of a model the rule applies to.
+#[derive(Debug, Clone, Default)]
+pub struct UniPolyRows {
+    /// One entry per (row, x) pair.
+    pub rows: Vec<UniPolyRow>,
+}
+
+fn scalar_var(arena: &ExprArena, leaf: ExprId) -> Option<usize> {
+    match arena.get(leaf) {
+        ExprNode::Variable { index, size, .. } if *size == 1 => Some(*index),
+        _ => None,
+    }
+}
+
+/// Whether `root` could expand to a variable in two or more monomials: it holds
+/// an integer power of degree >= 2, or some non-constant node is referenced from
+/// two places (each repeat of a variable passes through one). A linear-time
+/// filter before expansion: without it, every product row was expanded (1.3 s of
+/// added FBBT time on MINLPLib saa_2, none of whose rows qualifies).
+fn may_be_nonlinear_polynomial(arena: &ExprArena, root: ExprId) -> bool {
+    use crate::expr::BinOp;
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut refs = std::collections::HashSet::new();
+    let mut child = |id: ExprId, stack: &mut Vec<ExprId>| -> bool {
+        if matches!(
+            arena.get(id),
+            ExprNode::Constant(_) | ExprNode::ConstantArray(..)
+        ) {
+            return false;
+        }
+        stack.push(id);
+        !refs.insert(id.0)
+    };
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let repeated = match arena.get(id) {
+            ExprNode::BinaryOp { op, left, right } => {
+                if *op == BinOp::Pow {
+                    if let ExprNode::Constant(e) = arena.get(*right) {
+                        if *e >= 2.0 && e.fract() == 0.0 {
+                            return true;
+                        }
+                    }
+                }
+                child(*left, &mut stack) || child(*right, &mut stack)
+            }
+            ExprNode::UnaryOp { operand, .. } => child(*operand, &mut stack),
+            _ => false,
+        };
+        if repeated {
+            return true;
+        }
+    }
+    false
+}
+
+impl UniPolyRows {
+    /// Find the rows of `model` the rule applies to.
+    pub fn detect(model: &ModelRepr) -> UniPolyRows {
+        let arena = &model.arena;
+        let mut rows = Vec::new();
+        for (ci, c) in model.constraints.iter().enumerate() {
+            if !may_be_nonlinear_polynomial(arena, c.body) {
+                continue;
+            }
+            let poly = match try_polynomial_budgeted(arena, c.body, POLY_BUDGET).0 {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            // Monomials as (coeff, [(var, exp)]); give up on any non-scalar leaf.
+            let mut monos: Vec<(f64, Vec<(usize, u32)>)> = Vec::with_capacity(poly.monomials.len());
+            let mut ok = true;
+            for m in &poly.monomials {
+                let mut f = Vec::with_capacity(m.factors.len());
+                for &(leaf, e) in &m.factors {
+                    match scalar_var(arena, leaf) {
+                        Some(v) => f.push((v, e)),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if m.coeff != 0.0 {
+                    monos.push((m.coeff, f));
+                }
+            }
+            if !ok || !poly.constant.is_finite() || monos.iter().any(|(c, _)| !c.is_finite()) {
+                continue;
+            }
+            // Candidate x: occurs in >= 2 monomials, all of them pure in x.
+            let mut count: std::collections::HashMap<usize, (usize, bool)> =
+                std::collections::HashMap::new();
+            for (_, f) in &monos {
+                let pure = f.len() == 1;
+                for &(v, _) in f {
+                    let e = count.entry(v).or_insert((0, true));
+                    e.0 += 1;
+                    e.1 &= pure;
+                }
+            }
+            let mut cands: Vec<usize> = count
+                .iter()
+                .filter(|(_, &(n, pure))| n >= 2 && pure)
+                .map(|(&v, _)| v)
+                .collect();
+            cands.sort_unstable();
+            for x in cands {
+                let mut coeffs = vec![0.0; MAX_DEGREE + 1];
+                let mut rest = Vec::new();
+                let mut fits = true;
+                for (cf, f) in &monos {
+                    if f.len() == 1 && f[0].0 == x {
+                        let k = f[0].1 as usize;
+                        if k > MAX_DEGREE {
+                            fits = false;
+                            break;
+                        }
+                        coeffs[k] += cf;
+                    } else {
+                        rest.push(RestTerm {
+                            coeff: *cf,
+                            factors: f.clone(),
+                        });
+                    }
+                }
+                if !fits {
+                    continue;
+                }
+                while coeffs.len() > 1 && *coeffs.last().unwrap() == 0.0 {
+                    coeffs.pop();
+                }
+                if coeffs.len() < 2 {
+                    continue;
+                }
+                rows.push(UniPolyRow {
+                    ci,
+                    x,
+                    coeffs,
+                    constant: poly.constant,
+                    rest,
+                });
+            }
+        }
+        UniPolyRows { rows }
+    }
+
+    /// [`UniPolyRows::detect`] when `DISCOPT_FBBT_UNIPOLY` is on, else empty.
+    pub fn detect_if_enabled(model: &ModelRepr) -> UniPolyRows {
+        if fbbt_unipoly_enabled() {
+            UniPolyRows::detect(model)
+        } else {
+            UniPolyRows::default()
+        }
+    }
+
+    /// Propagate the rows of constraint `ci` once (the rows are sorted by
+    /// constraint). Same return convention as [`UniPolyRows::propagate`].
+    pub fn propagate_constraint(
+        &self,
+        model: &ModelRepr,
+        ci: usize,
+        var_bounds: &mut [Interval],
+    ) -> bool {
+        let start = self.rows.partition_point(|r| r.ci < ci);
+        let c = &model.constraints[ci];
+        for row in self.rows[start..].iter().take_while(|r| r.ci == ci) {
+            if !propagate_row(row, c.sense, c.rhs, var_bounds) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Propagate every row once. Returns `false` when a row is proven
+    /// infeasible over `var_bounds` (the caller empties the box), `true`
+    /// otherwise. Bounds only ever tighten.
+    pub fn propagate(&self, model: &ModelRepr, var_bounds: &mut [Interval]) -> bool {
+        self.propagate_memo(model, var_bounds, &mut UniPolyMemo::default())
+    }
+
+    /// [`UniPolyRows::propagate`], skipping a row whose variables hold exactly
+    /// the bounds its previous propagation in `memo` left them at. A sweep-based
+    /// FBBT calls this once per sweep; without the memo every row was re-shaved
+    /// every sweep, which doubled probing time on MINLPLib gams02. Skipping is
+    /// sound: it only forgoes a tightening.
+    pub fn propagate_memo(
+        &self,
+        model: &ModelRepr,
+        var_bounds: &mut [Interval],
+        memo: &mut UniPolyMemo,
+    ) -> bool {
+        if memo.last.len() != self.rows.len() {
+            memo.last = vec![None; self.rows.len()];
+        }
+        let snap = |row: &UniPolyRow, vb: &[Interval]| -> Vec<(f64, f64)> {
+            std::iter::once(row.x)
+                .chain(
+                    row.rest
+                        .iter()
+                        .flat_map(|t| t.factors.iter().map(|&(v, _)| v)),
+                )
+                .map(|v| (vb[v].lo, vb[v].hi))
+                .collect()
+        };
+        for (k, row) in self.rows.iter().enumerate() {
+            let now = snap(row, var_bounds);
+            if memo.last[k].as_ref() == Some(&now) {
+                continue;
+            }
+            let c = &model.constraints[row.ci];
+            if !propagate_row(row, c.sense, c.rhs, var_bounds) {
+                return false;
+            }
+            memo.last[k] = Some(snap(row, var_bounds));
+        }
+        true
+    }
+}
+
+/// Per-call state of [`UniPolyRows::propagate_memo`]: the bounds each row's
+/// variables had after its last propagation.
+#[derive(Debug, Clone, Default)]
+pub struct UniPolyMemo {
+    last: Vec<Option<Vec<(f64, f64)>>>,
+}
+
+fn finite(iv: &Interval) -> bool {
+    iv.lo > -BIG && iv.hi < BIG
+}
+
+fn term_interval(t: &RestTerm, vb: &[Interval]) -> Interval {
+    let mut acc = Interval::point(t.coeff);
+    for &(v, e) in &t.factors {
+        for _ in 0..e {
+            acc = interval_mul(&acc, &vb[v]);
+        }
+    }
+    acc
+}
+
+/// Horner enclosure of `sum coeffs[k] X^k` over the interval `x`.
+fn horner(coeffs: &[Interval], x: &Interval) -> Interval {
+    let mut acc = coeffs[coeffs.len() - 1];
+    for k in (0..coeffs.len() - 1).rev() {
+        acc = interval_add(&interval_mul(&acc, x), &coeffs[k]);
+    }
+    acc
+}
+
+/// Enclosure of `P` over `[l, r]`: Horner form intersected with the mean-value
+/// form `P(m) + P'([l, r]) ([l, r] - m)`. Both are enclosures, so is the meet.
+fn enclose(p: &[Interval], dp: &[Interval], l: f64, r: f64) -> Interval {
+    let x = Interval::new(l, r);
+    let nat = horner(p, &x);
+    if dp.is_empty() {
+        return nat;
+    }
+    let m = 0.5 * l + 0.5 * r;
+    let pm = horner(p, &Interval::point(m));
+    let d = horner(dp, &x);
+    let dx = Interval::new(sub_down(l, m), sub_up(r, m));
+    let mv = interval_add(&pm, &interval_mul(&d, &dx));
+    let lo = nat.lo.max(mv.lo);
+    let hi = nat.hi.min(mv.hi);
+    if lo > hi {
+        // Both enclose the same nonempty range; a crossing is rounding noise.
+        return Interval::new(nat.lo.min(mv.lo), nat.hi.max(mv.hi));
+    }
+    Interval::new(lo, hi)
+}
+
+fn misses(f: &Interval, t: &Interval) -> bool {
+    f.hi < t.lo || f.lo > t.hi
+}
+
+/// Left end of the first piece of `[a, b]` (scanning from the left when
+/// `from_left`, else the right end of the last piece scanning from the right)
+/// whose enclosure meets `t`; `None` when every piece misses `t`.
+fn shave(
+    p: &[Interval],
+    dp: &[Interval],
+    t: &Interval,
+    a: f64,
+    b: f64,
+    from_left: bool,
+) -> Option<f64> {
+    // The end itself may satisfy the row: the bound cannot move, and descending
+    // to it costs ~40 enclosures per side per call.
+    let end = if from_left { a } else { b };
+    if !misses(&enclose(p, dp, end, end), t) {
+        return Some(end);
+    }
+    let wtol = 1e-9 * a.abs().max(b.abs()).max(1.0);
+    let mut stack = vec![(a, b)];
+    let mut evals = 0usize;
+    while let Some((l, r)) = stack.pop() {
+        evals += 1;
+        if misses(&enclose(p, dp, l, r), t) {
+            continue;
+        }
+        if r - l <= wtol || evals >= SHAVE_EVALS {
+            return Some(if from_left { l } else { r });
+        }
+        let m = 0.5 * l + 0.5 * r;
+        if !(m > l && m < r) {
+            return Some(if from_left { l } else { r });
+        }
+        if from_left {
+            stack.push((m, r));
+            stack.push((l, m));
+        } else {
+            stack.push((l, m));
+            stack.push((m, r));
+        }
+    }
+    None
+}
+
+fn propagate_row(row: &UniPolyRow, sense: ConstraintSense, rhs: f64, vb: &mut [Interval]) -> bool {
+    let xb = vb[row.x];
+    if !finite(&xb) || xb.lo > xb.hi {
+        return true;
+    }
+    // out = rhs interval minus the constant; R over the box.
+    let out = match sense {
+        ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, rhs),
+        ConstraintSense::Ge => Interval::new(rhs, f64::INFINITY),
+        ConstraintSense::Eq => Interval::point(rhs),
+    };
+    let out = interval_sub(&out, &Interval::point(row.constant));
+    let terms: Vec<Interval> = row.rest.iter().map(|t| term_interval(t, vb)).collect();
+    let mut r_all = Interval::point(0.0);
+    for t in &terms {
+        r_all = interval_add(&r_all, t);
+    }
+    let p: Vec<Interval> = row.coeffs.iter().map(|&c| Interval::point(c)).collect();
+    let dp: Vec<Interval> = (1..row.coeffs.len())
+        .map(|k| {
+            let c = row.coeffs[k];
+            let kf = k as f64;
+            Interval::new(mul_down(kf, c), mul_up(kf, c))
+        })
+        .collect();
+
+    // --- x: P(x) in T = out - R.
+    let t = interval_sub(&out, &r_all);
+    let slack = |v: f64| FEAS_TOL * v.abs().max(1.0);
+    let t = Interval::new(
+        if t.lo.is_finite() {
+            sub_down(t.lo, slack(t.lo))
+        } else {
+            t.lo
+        },
+        if t.hi.is_finite() {
+            add_up(t.hi, slack(t.hi))
+        } else {
+            t.hi
+        },
+    );
+    if t.lo.is_finite() || t.hi.is_finite() {
+        let lo = match shave(&p, &dp, &t, xb.lo, xb.hi, true) {
+            Some(v) => v,
+            None => return false,
+        };
+        let hi = shave(&p, &dp, &t, lo, xb.hi, false).unwrap_or(xb.hi);
+        vb[row.x] = Interval::new(xb.lo.max(lo), xb.hi.min(hi));
+    }
+
+    // --- each single-variable linear R term c*y held once in R.
+    let xb = vb[row.x];
+    let mut image: Option<Interval> = None;
+    for (i, term) in row.rest.iter().enumerate() {
+        if term.factors.len() != 1 || term.factors[0].1 != 1 || term.coeff == 0.0 {
+            continue;
+        }
+        let y = term.factors[0].0;
+        if row
+            .rest
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o.factors.iter().any(|&(v, _)| v == y))
+        {
+            continue;
+        }
+        let img = *image.get_or_insert_with(|| {
+            let w = (xb.hi - xb.lo) / IMAGE_PIECES as f64;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for k in 0..IMAGE_PIECES {
+                let l = if k == 0 { xb.lo } else { xb.lo + w * k as f64 };
+                let r = if k + 1 == IMAGE_PIECES {
+                    xb.hi
+                } else {
+                    xb.lo + w * (k + 1) as f64
+                };
+                let e = enclose(&p, &dp, l.min(r), r.max(l));
+                lo = lo.min(e.lo);
+                hi = hi.max(e.hi);
+            }
+            Interval::new(lo, hi)
+        });
+        // c*y in out - P - (R - c*y)
+        let mut others = Interval::point(0.0);
+        for (j, tj) in terms.iter().enumerate() {
+            if j != i {
+                others = interval_add(&others, tj);
+            }
+        }
+        let cy = interval_sub(&interval_sub(&out, &img), &others);
+        let c = term.coeff;
+        let (ylo, yhi) = if c > 0.0 {
+            (div_down(cy.lo, c), div_up(cy.hi, c))
+        } else {
+            (div_down(cy.hi, c), div_up(cy.lo, c))
+        };
+        let ylo = if ylo.is_nan() { f64::NEG_INFINITY } else { ylo };
+        let yhi = if yhi.is_nan() { f64::INFINITY } else { yhi };
+        let cur = vb[y];
+        let nl = cur.lo.max(sub_down(ylo, slack(ylo)));
+        let nh = cur.hi.min(add_up(yhi, slack(yhi)));
+        if nl > nh + FEAS_TOL * nl.abs().max(nh.abs()).max(1.0) {
+            return false;
+        }
+        vb[y] = Interval::new(nl, nh.max(nl));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{BinOp, ConstraintRepr, ExprArena, ModelBuilder, VarType};
+
+    /// `y - (a1 x + a2 x^2 + a3 x^3) == c` -- the gams02 head-loss row.
+    fn cubic_model(ylb: f64, yub: f64) -> ModelRepr {
+        let mut b = ModelBuilder::new();
+        let xi = b.add_variable(
+            "x".into(),
+            VarType::Continuous,
+            vec![],
+            vec![6324.0],
+            vec![15810.0],
+        );
+        let yi = b.add_variable(
+            "y".into(),
+            VarType::Continuous,
+            vec![],
+            vec![ylb],
+            vec![yub],
+        );
+        let (x, y) = (b.var_expr_ids[xi], b.var_expr_ids[yi]);
+        let a = &mut b.arena;
+        let t = a.add(ExprNode::Constant(0.001));
+        let tx = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: t,
+            right: x,
+        });
+        let two = a.add(ExprNode::Constant(2.0));
+        let three = a.add(ExprNode::Constant(3.0));
+        let tx2 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Pow,
+            left: tx,
+            right: two,
+        });
+        let tx3 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Pow,
+            left: tx,
+            right: three,
+        });
+        let c1 = a.add(ExprNode::Constant(0.0931081));
+        let c2 = a.add(ExprNode::Constant(-7.21509));
+        let c3 = a.add(ExprNode::Constant(0.1917443));
+        let m1 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: c1,
+            right: x,
+        });
+        let m2 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: c2,
+            right: tx2,
+        });
+        let m3 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: c3,
+            right: tx3,
+        });
+        let s1 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: m1,
+            right: m2,
+        });
+        let s2 = a.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: s1,
+            right: m3,
+        });
+        let body = a.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: y,
+            right: s2,
+        });
+        let zero = a.add(ExprNode::Constant(0.0));
+        b.objective = Some(zero);
+        b.constraints.push(ConstraintRepr {
+            body,
+            sense: ConstraintSense::Eq,
+            rhs: -364.247,
+            name: None,
+        });
+        b.build()
+    }
+
+    fn p(x: f64) -> f64 {
+        let t = 0.001 * x;
+        0.0931081 * x - 7.21509 * t * t + 0.1917443 * t * t * t - 364.247
+    }
+
+    #[test]
+    fn detects_the_cubic_row_once() {
+        let m = cubic_model(0.0, 87.6581);
+        let rows = UniPolyRows::detect(&m);
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0].x, 0);
+        assert_eq!(rows.rows[0].coeffs.len(), 4);
+    }
+
+    #[test]
+    fn shaves_x_to_the_exact_preimage_and_y_to_the_image() {
+        let m = cubic_model(0.0, 87.6581);
+        let rows = UniPolyRows::detect(&m);
+        let mut vb: Vec<Interval> =
+            vec![Interval::new(6324.0, 15810.0), Interval::new(0.0, 87.6581)];
+        assert!(rows.propagate(&m, &mut vb));
+        // Exact preimage lower end: the root of p(x) = 0 in [6324, 15810].
+        let (mut l, mut r) = (6324.0_f64, 15810.0_f64);
+        assert!(p(l) < 0.0 && p(r) > 0.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (l + r);
+            if p(mid) < 0.0 {
+                l = mid
+            } else {
+                r = mid
+            }
+        }
+        assert!(vb[0].lo <= l, "cut a feasible x: {} > {}", vb[0].lo, l);
+        assert!(vb[0].lo > l - 5e-2, "not tight: {} vs {}", vb[0].lo, l);
+        // y's new upper bound encloses p's maximum over the box.
+        let ymax = (0..=100_000)
+            .map(|k| p(6324.0 + (15810.0 - 6324.0) * k as f64 / 1e5))
+            .fold(f64::MIN, f64::max);
+        assert!(
+            vb[1].hi >= ymax && vb[1].hi < ymax + 1.0,
+            "y ub {} vs max {}",
+            vb[1].hi,
+            ymax
+        );
+    }
+
+    #[test]
+    fn never_removes_a_sampled_feasible_point() {
+        let m = cubic_model(0.0, 87.6581);
+        let rows = UniPolyRows::detect(&m);
+        let mut vb: Vec<Interval> =
+            vec![Interval::new(6324.0, 15810.0), Interval::new(0.0, 87.6581)];
+        assert!(rows.propagate(&m, &mut vb));
+        let mut checked = 0;
+        for k in 0..=200_000 {
+            let x = 6324.0 + (15810.0 - 6324.0) * k as f64 / 2e5;
+            let y = p(x);
+            if (0.0..=87.6581).contains(&y) {
+                checked += 1;
+                assert!(vb[0].lo <= x && x <= vb[0].hi, "x {} cut", x);
+                assert!(vb[1].lo <= y && y <= vb[1].hi, "y {} cut", y);
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
+    fn proves_an_infeasible_row() {
+        // y in [100, 200] is above p's maximum (~62) over the box.
+        let m = cubic_model(100.0, 200.0);
+        let rows = UniPolyRows::detect(&m);
+        let mut vb: Vec<Interval> =
+            vec![Interval::new(6324.0, 15810.0), Interval::new(100.0, 200.0)];
+        assert!(!rows.propagate(&m, &mut vb));
+    }
+
+    #[test]
+    fn plain_fbbt_misses_the_bound_and_the_flag_finds_it() {
+        let m = cubic_model(0.0, 87.6581);
+        UNIPOLY_FORCE.with(|c| c.set(Some(false)));
+        let off = super::super::fbbt::fbbt(&m, 50, 1e-9);
+        UNIPOLY_FORCE.with(|c| c.set(Some(true)));
+        let on = super::super::fbbt::fbbt(&m, 50, 1e-9);
+        UNIPOLY_FORCE.with(|c| c.set(None));
+        assert!(
+            off[0].lo < 6400.0,
+            "plain FBBT already tight: {}",
+            off[0].lo
+        );
+        assert!(on[0].lo > 7000.0, "flag did not tighten: {}", on[0].lo);
+    }
+
+    #[test]
+    fn worklist_fbbt_runs_the_rule_under_the_flag() {
+        use super::super::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
+        let m = cubic_model(0.0, 87.6581);
+        let fresh = || vec![Interval::new(6324.0, 15810.0), Interval::new(0.0, 87.6581)];
+        UNIPOLY_FORCE.with(|c| c.set(Some(false)));
+        let mut off = fresh();
+        fbbt_fixed_point(&m, &mut off, FbbtFpOptions::default());
+        UNIPOLY_FORCE.with(|c| c.set(Some(true)));
+        let mut on = fresh();
+        let st = fbbt_fixed_point(&m, &mut on, FbbtFpOptions::default());
+        UNIPOLY_FORCE.with(|c| c.set(None));
+        assert!(!st.infeasible);
+        assert!(
+            off[0].lo < 6400.0,
+            "worklist FBBT already tight: {}",
+            off[0].lo
+        );
+        assert!(on[0].lo > 7000.0, "flag did not tighten: {}", on[0].lo);
+        assert!(
+            on[1].hi < 63.0,
+            "y not tightened to the image: {}",
+            on[1].hi
+        );
+    }
+
+    fn two_var_model(
+        build: impl FnOnce(&mut ExprArena, ExprId, ExprId, ExprId) -> ExprId,
+    ) -> ModelRepr {
+        let mut b = ModelBuilder::new();
+        let xi = b.add_variable(
+            "x".into(),
+            VarType::Continuous,
+            vec![],
+            vec![0.0],
+            vec![4.0],
+        );
+        let yi = b.add_variable(
+            "y".into(),
+            VarType::Continuous,
+            vec![],
+            vec![0.0],
+            vec![4.0],
+        );
+        let zi = b.add_variable(
+            "z".into(),
+            VarType::Continuous,
+            vec![],
+            vec![0.0],
+            vec![4.0],
+        );
+        let (x, y, z) = (b.var_expr_ids[xi], b.var_expr_ids[yi], b.var_expr_ids[zi]);
+        let body = build(&mut b.arena, x, y, z);
+        let zero = b.arena.add(ExprNode::Constant(0.0));
+        b.objective = Some(zero);
+        b.constraints.push(ConstraintRepr {
+            body,
+            sense: ConstraintSense::Eq,
+            rhs: 0.0,
+            name: None,
+        });
+        b.build()
+    }
+
+    #[test]
+    fn a_shared_subtree_without_a_power_is_still_detected() {
+        // t = 0.5 x shared: t*t + 3 t - y == 0 is x^2/4 + 1.5 x - y.
+        let m = two_var_model(|a, x, y, _| {
+            let h = a.add(ExprNode::Constant(0.5));
+            let t = a.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: h,
+                right: x,
+            });
+            let tt = a.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: t,
+                right: t,
+            });
+            let three = a.add(ExprNode::Constant(3.0));
+            let t3 = a.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: three,
+                right: t,
+            });
+            let s = a.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: tt,
+                right: t3,
+            });
+            a.add(ExprNode::BinaryOp {
+                op: BinOp::Sub,
+                left: s,
+                right: y,
+            })
+        });
+        let rows = UniPolyRows::detect(&m);
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0].x, 0);
+    }
+
+    #[test]
+    fn a_product_of_distinct_variables_is_skipped_before_expansion() {
+        let m = two_var_model(|a, x, y, z| {
+            let xy = a.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: x,
+                right: y,
+            });
+            a.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: xy,
+                right: z,
+            })
+        });
+        assert!(!may_be_nonlinear_polynomial(
+            &m.arena,
+            m.constraints[0].body
+        ));
+        assert!(UniPolyRows::detect(&m).rows.is_empty());
+    }
+
+    #[test]
+    fn worklist_probe_context_runs_the_rule_under_the_flag() {
+        use super::super::probe_worklist::WorklistCtx;
+        let m = cubic_model(0.0, 87.6581);
+        let fresh = || vec![Interval::new(6324.0, 15810.0), Interval::new(0.0, 87.6581)];
+        let run = |on: bool| {
+            UNIPOLY_FORCE.with(|c| c.set(Some(on)));
+            let mut ctx = WorklistCtx::new(&m, 1000, 1e-9);
+            let mut b = fresh();
+            ctx.propagate_all(&mut b, None);
+            UNIPOLY_FORCE.with(|c| c.set(None));
+            b
+        };
+        assert!(run(false)[0].lo < 6400.0);
+        assert!(run(true)[0].lo > 7000.0);
+    }
+}

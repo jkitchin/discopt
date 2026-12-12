@@ -7874,6 +7874,15 @@ class Model:
         the full total, exactly as the ``[: var._index]`` slice did.
         """
         n = len(self._variables)
+        offsets = self._flat_var_offsets()
+        idx = var._index
+        return offsets[idx] if idx < n else offsets[n]
+
+    def _flat_var_offsets(self) -> list[int]:
+        """The exclusive prefix-sum table behind :meth:`_flat_var_offset`, rebuilt
+        only when the (append-only) variable list grows; its last entry is the
+        flat variable count."""
+        n = len(self._variables)
         # ``getattr`` fallback guards the rare path that builds a Model without
         # ``__init__`` (e.g. a shallow ``copy.copy`` of a pre-attribute object).
         offsets: Optional[list[int]] = getattr(self, "_flat_var_offsets_cache", None)
@@ -7884,8 +7893,12 @@ class Model:
                 acc += v.size
                 offsets[k + 1] = acc
             self._flat_var_offsets_cache = offsets
-        idx = var._index
-        return offsets[idx] if idx < n else offsets[n]
+        return offsets
+
+    def _flat_var_count(self) -> int:
+        """``sum(v.size for v in self._variables)`` in O(1) between variable additions
+        (the cached table of :meth:`_flat_var_offsets`)."""
+        return self._flat_var_offsets()[-1]
 
     def _fresh_name(self, base: str) -> str:
         """``base``, or ``base_2``, ``base_3``, ... -- the first not yet in ``_names``.

@@ -5209,6 +5209,21 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
 
     cap = int(_tuning().rlt_lineq_max)
     start_cols = len(ctx.col_lb)
+    # ``partners[i]`` = every ``j`` with ``x_i x_j`` lifted (kept in step with
+    # ``prod``). Once the new-column budget is spent no pair can be lifted, so a row
+    # is emitted for multiplier ``j`` iff every one of its columns already pairs
+    # with ``j``: the intersection of their partner sets. Iterating only those
+    # emits the same rows in the same order as trying every multiplier (each other
+    # one fails at its first missing pair). Measured on MINLPLib gams02: 4.3M
+    # failed ``_pair_col`` calls, 14 s of a 17 s build (#2492).
+    partners: dict[int, set[int]] = {}
+    for a, b in prod:
+        partners.setdefault(a, set()).add(b)
+        partners.setdefault(b, set()).add(a)
+    mult_sorted = sorted(multipliers)
+
+    def _cap_spent() -> bool:
+        return len(ctx.col_lb) - start_cols >= cap
 
     def _pair_col(i: int, j: int) -> Optional[int]:
         """Lifted column for ``x_i x_j``, lifting it if the base build had no need
@@ -5229,6 +5244,8 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
         w = ctx.new_aux(tb[0], tb[1])
         _emit_mccormick(ctx, w, LinForm.col(a), ba, LinForm.col(b), bb)
         prod[key] = w
+        partners.setdefault(a, set()).add(b)
+        partners.setdefault(b, set()).add(a)
         if a == b:
             ctx.register_power(a, 2, w)
         else:
@@ -5236,7 +5253,18 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
         return w
 
     for terms, const in rows:
-        for j in sorted(multipliers):
+        if _cap_spent():
+            ctx.poll_abort("linear-equality RLT")
+            viable: Optional[set[int]] = None
+            for i in sorted(terms, key=lambda c: len(partners.get(c, ()))):
+                got = partners.get(i, set())
+                viable = set(got) if viable is None else viable & got
+                if not viable:
+                    break
+            js = sorted(viable & multipliers) if viable else []
+        else:
+            js = mult_sorted
+        for j in js:
             ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True

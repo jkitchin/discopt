@@ -20512,3 +20512,65 @@ appear in both arms. Graduated default ON (`=0` opts out).
 
 On #2492's 33 the 30 s solve now leaves 9 without a point: nuclear14b, nuclear25a, gams02
 and the six gastrans582.
+
+## 153. #2492: gams02 -- the head-loss cubics; FBBT's dependency problem and a node engine over the dense cap (2026-12-12)
+
+**What SCIP fixes and why.** SCIP's presolve leaves gams02 (12688 variables, 96 binaries)
+with 12 free integers; our `fbbt_box` fixes 8 of the 96. Comparing the presolved boxes
+(SCIP tighter on 421 columns), the chain starts at the head-loss rows
+`y = P(x)` with `P` a cubic in one variable (192 such rows), e.g.
+`x769 = 0.0931 x0 - 7.215 (0.001 x0)^2 + 0.1917 (0.001 x0)^3 - 364.247`, `x769 in [0, 87.66]`.
+FBBT encloses `P` as the sum of its monomials' ranges (the dependency problem) and moves
+neither side. The exact preimage of `y >= 0` is `x0 >= 7012.9` (SCIP: 6931.8, from its
+quadratic handler, which treats the cubic term as a constant interval); carried through
+the linear balance `x0 + x96 + x1154 = 19858` it gives the upper bounds that make
+`x0 >= 15810 (1 - y)` force its binary to 1.
+
+**Entry experiment** (sampled inverse, unsound, experiment only; `il/gams_inv.py`): invert
+the 192 rows, re-run FBBT, 4 rounds: integers fixed 8 -> 33 -> 67 -> 69 -> 69, x0 ->
+[7012.9, 9152.0], and no fixing disagrees with SCIP's. The McCormick root LP over that box
+574 -> 1.53e7 (best known dual bound 8.71e7); the 27 free integers all stay fractional
+(SCIP's 15 further fixings are dual reductions, e.g. a binary with no up-lock and zero
+cost after SCIP aggregates `x825 = x921`). **The 30 s solve is unchanged by any of it**:
+with our box, and even with SCIP's 84 fixings applied, no point and no dual bound in 30,
+90 or 240 s (3 nodes). The binding constraint on gams02 is not the box (below).
+
+**Built: `DISCOPT_FBBT_UNIPOLY`** (Rust `presolve/univariate_poly.rs`, default OFF). A row
+whose body expands to `P(x) + R` (`x` in >= 2 monomials, all pure in `x`, degree <= 8)
+shaves `x` to the hull of the preimage of `out - R` by bisection that discards a piece only
+when an outward-rounded enclosure (Horner meet mean-value form) misses the target, and bounds
+each single-variable linear term of `R` by the enclosed image of `P`. Run by all four FBBT
+engines (`fbbt_with_cutoff_until`, `fbbt_from_until`, the worklist `fbbt_fixed_point` and the
+probing worklist). With the flag `fbbt_box` on gams02 reproduces the experiment exactly
+(69 fixed, x0 [7012.903, 9152.116], 0.32 s vs 0.37 s off). Over the 1571 MINLPLib instances
+under 5 MB, 15 get a tighter FBBT box (4stufen, arki0003, beuster, btest14, chp_partload,
+gams02, oil, oil2, pooling_epa1-3, st_e02, super3t, trainf, uselinear). Cost, measured on
+`probe_box` (64 probes), load-checked, two repetitions each: the first version doubled
+probing time (gams02 2.8 -> 5.6 s, chp_partload 1.1 -> 4.4 s) because every sweep re-shaved
+every row and the shave descended ~40 levels even when the end was feasible; a per-call memo
+(skip a row whose variables hold what its last propagation left), an O(1) exit when the end
+itself meets the target, a structural pre-filter (expand a row only if it holds an integer
+power >= 2 or a repeated node; saa_2 spent 1.3 s expanding product rows none of which
+qualifies) and detection once per probing pass brought it to gams02 2.85 -> 2.57 s,
+chp_partload 1.04 -> 1.60 s (546 more bounds tightened there), arki0003 0.07 -> 0.12 s.
+
+**Why the solve does not move: the node engine.** A sampled 90 s run: the heuristic phase
+ends at ~12.5 s, root set-up runs to ~27 s (nonlinear tightening, convexity), and every
+node's McCormick LP (13841 x 31327) is over the dense cap, so the node "declines the
+per-node LP bound and falls back to alphaBB/interval"; in-tree FBBT is off because the repr
+has 12400 scalars and the node box 12688 (#1513). Two bound-neutral costs of the relaxation
+build were found on the way, by cProfile (whose overhead inflates them: 47 s with the convex
+lift and 17 s without under the profiler):
+
+* `exact_quadratic_curvature` re-summed every variable's size per call (8075 calls x 12688
+  variables). Now the cached `Model._flat_var_count()`.
+* `_emit_linear_equality_rlt` tried every multiplier for every linear equality after the
+  new-column budget was spent (the default budget is 0): 4.3M failed `_pair_col` trials.
+  It now intersects the row columns' product-partner sets, which emits the same rows in the
+  same order. Bound-neutral check: the relaxation (`c`, `A_ub`, `b_ub`, bounds) of all 124
+  instances of the in-repo corpus + #2492's 50 built by HEAD and by the change, hashes
+  identical 124/124; `test_rlt_lineq.py` pins the rows to the brute-force definition.
+  Unprofiled, HEAD vs the change interleaved, two repetitions, load 2.4 falling to 1.5
+  (`il/build_ab.py`): gams02's build 2.33/2.25 -> 0.82/0.78 s without the convex lift and
+  12.65/11.96 -> 10.82/9.92 s with it. Neither moves gams02's solve: the per-node LP stays
+  over the dense cap.

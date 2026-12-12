@@ -48,6 +48,7 @@ pub mod scaling;
 pub mod simplify;
 pub mod substitute;
 pub mod symmetry;
+pub mod univariate_poly;
 
 pub use aggregate::{
     aggregate_variables, aggregate_variables_until, AggregationRecord, AggregationStats,
@@ -62,8 +63,8 @@ pub use duality::{reduced_cost_fixing, ReducedCostInfo, ReducedCostStats};
 pub use eliminate::{eliminate_variables, eliminate_variables_until, EliminationStats};
 pub use factorable_elim::{factorable_eliminate, FactorableElimStats};
 pub use fbbt::{
-    backward_propagate, fbbt, fbbt_until, fbbt_with_cutoff, fbbt_with_cutoff_until,
-    forward_propagate, Interval,
+    backward_propagate, fbbt, fbbt_from_until_with, fbbt_until, fbbt_with_cutoff,
+    fbbt_with_cutoff_until, fbbt_with_cutoff_until_with, forward_propagate, Interval,
 };
 pub use fbbt_fp::{
     fbbt_fixed_point, fbbt_fixed_point_indexed, fbbt_fixed_point_seeded, FbbtFpIndex,

@@ -84,6 +84,8 @@ pub struct WorklistCtx<'m> {
     /// Whether a row holds a function with a domain (and the flag is on).
     row_domain: Vec<bool>,
     counts: Vec<Option<usize>>,
+    /// #2492: univariate-polynomial rows (empty unless `DISCOPT_FBBT_UNIPOLY`).
+    unipoly: super::univariate_poly::UniPolyRows,
     scratch: FwdScratch,
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
@@ -128,6 +130,7 @@ impl<'m> WorklistCtx<'m> {
             watchers,
             row_domain,
             counts: reduce_count_table(&model.arena),
+            unipoly: super::univariate_poly::UniPolyRows::detect_if_enabled(model),
             scratch: FwdScratch::new(),
             queue: VecDeque::with_capacity(n_rows),
             in_queue: vec![false; n_rows],
@@ -225,6 +228,13 @@ impl<'m> WorklistCtx<'m> {
                     return self.fail(bounds);
                 }
                 backward_propagate_counted(&model.arena, c.body, out, nb, bounds, &self.counts);
+                // #2492: exact propagation if the row is a polynomial in one
+                // variable; the change detection below re-queues its neighbours.
+                if !self.unipoly.rows.is_empty()
+                    && !self.unipoly.propagate_constraint(model, r, bounds)
+                {
+                    return self.fail(bounds);
+                }
                 if self.row_domain[r] {
                     let nb = forward_propagate_counted(
                         &model.arena,

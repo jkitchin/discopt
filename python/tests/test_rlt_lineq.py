@@ -207,3 +207,46 @@ def test_equality_with_a_nonzero_constant_is_shifted_correctly():
         assert np.max(resid) <= 1e-7, f"feasible point cut by {np.max(resid):.3e}"
         checked += 1
     assert checked >= 40, f"only {checked} feasible samples exercised the rows"
+
+
+def test_rows_over_existing_products_match_a_brute_force_scan():
+    """With no new-column budget (the default ``rlt_lineq_max = 0``) the pass emits,
+    for each linear equality in model order and each multiplier ``x_j`` in index
+    order, the row ``sum_i a_i X_ij + c x_j == 0`` exactly when every ``X_ij`` is
+    already lifted. #2492 replaced the trial of every multiplier by an intersection
+    of the row columns' product partners (4.3M failed trials on MINLPLib gams02);
+    this test pins it to the brute-force definition, rows and order."""
+    m = dm.Model()
+    x = [m.continuous(f"x{i}", lb=0.0, ub=2.0) for i in range(5)]
+    m.minimize(x[0] * x[1] + x[1] * x[2] - x[2] * x[3] + x[0] * x[2] - x[1] ** 2 + x[3] * x[4])
+    m.subject_to(x[0] + x[1] == 1.0)
+    m.subject_to(x[1] + 2.0 * x[2] == 1.0)
+    m.subject_to(x[0] + x[1] + x[2] + x[3] == 2.0)
+    m.subject_to(x[2] - x[4] == 0.0)
+    lb, ub = np.zeros(5), np.full(5, 2.0)
+    base = build_uniform_relaxation(m, box=(lb, ub), rlt_lineq=False)
+    full = build_uniform_relaxation(m, box=(lb, ub), rlt_lineq=True)
+    assert full.bilinear_map == base.bilinear_map and full.monomial_map == base.monomial_map
+    prod = {(min(a, b), max(a, b)): c for (a, b), c in base.bilinear_map.items()}
+    prod.update({(i, i): c for (i, p), c in base.monomial_map.items() if p == 2})
+    mults = sorted({v for k in base.bilinear_map for v in k} | {i for i, _ in base.monomial_map})
+    eqs = [({0: 1.0, 1: 1.0}, -1.0), ({1: 1.0, 2: 2.0}, -1.0), ({0: 1, 1: 1, 2: 1, 3: 1}, -2.0)]
+    eqs.append(({2: 1.0, 4: -1.0}, 0.0))
+    ncol = len(full.model._bounds)
+    expected = []
+    for terms, const in eqs:
+        for j in mults:
+            keys = [(min(i, j), max(i, j)) for i in terms]
+            if not all(k in prod for k in keys):
+                continue
+            row = np.zeros(ncol)
+            for i, a in terms.items():
+                row[prod[(min(i, j), max(i, j))]] += a
+            row[j] += const
+            expected += [row, -row]
+    A_b = sp.csr_matrix(base.model._A_ub)
+    got = sp.csr_matrix(full.model._A_ub)[A_b.shape[0] :].toarray()
+    assert len(expected) >= 4, "the model exercises too few rows"
+    assert got.shape[0] == len(expected)
+    for k, (g, e) in enumerate(zip(got, expected)):
+        assert np.allclose(g, e, rtol=0, atol=1e-15), f"row {k} differs"

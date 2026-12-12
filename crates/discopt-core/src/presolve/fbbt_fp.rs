@@ -138,6 +138,8 @@ pub struct FbbtFpIndex {
     watchers: Vec<Vec<usize>>,
     per_constr_vars: Vec<Vec<usize>>,
     counts: Vec<Option<usize>>,
+    /// #2492: univariate-polynomial rows (empty unless `DISCOPT_FBBT_UNIPOLY`).
+    unipoly: super::univariate_poly::UniPolyRows,
     n_constraints: usize,
     n_variables: usize,
 }
@@ -164,6 +166,7 @@ impl FbbtFpIndex {
             watchers,
             per_constr_vars,
             counts: reduce_count_table(&model.arena),
+            unipoly: super::univariate_poly::UniPolyRows::detect_if_enabled(model),
             n_constraints: n_constr,
             n_variables: model.variables.len(),
         }
@@ -298,6 +301,16 @@ pub fn fbbt_fixed_point_indexed(
             bounds,
             counts,
         );
+        // #2492: exact propagation through this row if it is a polynomial in one
+        // variable; its tightenings are picked up by the change detection below.
+        if !index.unipoly.rows.is_empty() && !index.unipoly.propagate_constraint(model, ci, bounds)
+        {
+            stats.infeasible = true;
+            for b in bounds.iter_mut() {
+                *b = Interval::empty();
+            }
+            return stats;
+        }
 
         // Detect changes; queue downstream constraints. Integer/binary vars
         // are snapped inward to integrality first, so an indicator fixing

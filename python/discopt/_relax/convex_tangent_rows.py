@@ -331,7 +331,10 @@ def exact_quadratic_curvature(expr, model: Model) -> Optional[str]:
     uninterruptibly; the extraction plus ``eigvalsh`` takes ~0.03 s."""
     # No ``_with_depth_headroom``: that sizes the whole model on every call, and the
     # extractor walks on an explicit stack (#1064), so one expression needs none.
-    n = sum(v.size for v in model._variables)
+    # The cached flat count: this runs once per DCP-checked node of a relaxation
+    # build, and re-summing the variable sizes each time cost ~10 s of a 47 s build
+    # on MINLPLib gams02 (8075 calls x 12688 variables, #2492).
+    n = model._flat_var_count()
     H = _exact_quadratic_hessian(expr, model, n)
     if H is None:
         return None

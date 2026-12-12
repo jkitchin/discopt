@@ -5,8 +5,9 @@
 
 use std::time::Instant;
 
-use super::fbbt::{fbbt_from_until, fbbt_with_cutoff_until, Interval, FEAS_TOL};
+use super::fbbt::{fbbt_from_until_with, fbbt_with_cutoff_until_with, Interval, FEAS_TOL};
 use super::probe_worklist::{probe_worklist_enabled, PropEnd, WorklistCtx};
+use super::univariate_poly::UniPolyRows;
 use crate::expr::{ModelRepr, VarType};
 
 /// Result of probing all binary variables.
@@ -92,6 +93,8 @@ pub fn probe_binary_vars_mode(
     // and the incidence structure, shared by every probe of this pass. Built on
     // the first candidate so a model with no binary pays nothing.
     let mut worklist: Option<(WorklistCtx<'_>, Vec<Interval>)> = None;
+    // #2492: built once per pass (on the first sweep probe), not once per probe.
+    let mut unipoly: Option<UniPolyRows> = None;
     for (i, vinfo) in model.variables.iter().enumerate() {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -121,10 +124,13 @@ pub fn probe_binary_vars_mode(
                 probe_worklist_side(ctx, base, i, 0.0, deadline),
                 probe_worklist_side(ctx, base, i, 1.0, deadline),
             ),
-            None => (
-                probe_sweep_side(model, var_bounds, i, 0.0, deadline),
-                probe_sweep_side(model, var_bounds, i, 1.0, deadline),
-            ),
+            None => {
+                let rows = unipoly.get_or_insert_with(|| UniPolyRows::detect_if_enabled(model));
+                (
+                    probe_sweep_side(model, var_bounds, i, 0.0, deadline, rows),
+                    probe_sweep_side(model, var_bounds, i, 1.0, deadline, rows),
+                )
+            }
         };
         let outcome = fold_probe(var_bounds, i, &result_zero, &result_one, &mut acc);
         stats.probed += 1;
@@ -210,6 +216,7 @@ fn probe_sweep_side(
     i: usize,
     value: f64,
     deadline: Option<Instant>,
+    unipoly: &UniPolyRows,
 ) -> Vec<Interval> {
     // `fbbt_until`, not `fbbt`: a per-binary poll is far too coarse on a
     // large model. watercontamination0202 has 107,209 constraints and only SEVEN
@@ -218,7 +225,7 @@ fn probe_sweep_side(
     // deadline has to reach the inner sweeps.
     let mut seed = probe_seed(model, var_bounds);
     seed[i] = Interval::point(value);
-    fbbt_from_until(model, seed, PROBE_SWEEPS, PROBE_FBBT_TOL, deadline)
+    fbbt_from_until_with(model, seed, PROBE_SWEEPS, PROBE_FBBT_TOL, deadline, unipoly)
 }
 
 /// One side of a worklist probe: the pass's fixed-point box `base` with binary
@@ -462,11 +469,14 @@ pub fn probe_node_bounds(
     // Run cutoff-aware FBBT on `bounds` with variable `idx` pinned to
     // `[val, val]`. Returns the per-variable intervals; `is_empty_beyond`
     // on any of them proves the fixing infeasible.
+    // #2492: the rows depend on the model's expressions, not its box, so the
+    // per-probe models (`make_probing_model` changes only bounds) share them.
+    let unipoly = UniPolyRows::detect_if_enabled(model);
     let probe = |bnds: &[Interval], idx: usize, val: f64| -> Vec<Interval> {
         let mut b = bnds.to_vec();
         b[idx] = Interval::new(val, val);
         let m = make_probing_model(model, &b);
-        fbbt_with_cutoff_until(&m, max_fbbt_iter, tol, incumbent, deadline)
+        fbbt_with_cutoff_until_with(&m, max_fbbt_iter, tol, incumbent, deadline, &unipoly)
     };
     let branch_infeasible =
         |res: &[Interval]| -> bool { res.iter().any(|b| b.is_empty_beyond(FEAS_TOL)) };
