@@ -21677,3 +21677,143 @@ docs), so p20 is the panel of record: the 31 at 14 -> 16 points (OFF -> ON), #24
 at 10 -> 11, all 137 at 92 -> 97, certified 60 -> 60, no problem row but the absolute
 check's rounding rows. p21 (the probe on) is a second run of the same heuristics: 17 on
 the 31, the difference crudeoil_lee2_08, found in p21 and not in p20.
+
+## 148. #2535: what keeps the 14 from a point is the tree, not the heuristic (2026-12-12)
+
+**Question.** §147 tried heuristic after heuristic on these 14 (ten gastrans582, beuster,
+nuclear49, crudeoil_lee4_08, routingdelay_bigm). This section asks a different question:
+where does the solve's time go, and how do SCIP's first points arise? It adds no heuristic.
+Measured on `151df84`, 4 cores. The 30 s runs were sequential at load 1.0-1.2. The 300 s
+runs had 1-3 jobs at once (load up to 5), so read their node counts, not their walls.
+Instruments (session scratchpad, not committed):
+- a stack sampler on every thread every 50 ms during `Model.solve`, with stages assigned
+  from the frames (7,580 samples attributed over the 14);
+- a wrapper on `_rust.solve_spatial_tree_py` that logs each kernel tree call's nodes,
+  status and wall;
+- SCIP 10 (PySCIPOpt 6.3, one thread) with its `Primal Heuristics` statistics parsed
+  for the finder.
+
+**1. At 30 s the branch-and-bound tree does not run.** `Model.solve(time_limit=30)`,
+default settings:
+
+| instance | tree nodes | heuristics-first phase | rest of the 30 s |
+|---|---|---|---|
+| 10 x gastrans582 | 0 on all 10 | 16.9-17.8 s | kernel spec 3.8-4.4 s, in-solve heuristics 3.6-4.0 s, convexity/presolve 2.2-2.5 s |
+| beuster | 3 | 18.4 s | kernel 3.7 s, root NLP multistart 3.1 s, OBBT 1.5 s |
+| nuclear49 | 0 | 12.4 s | presolve 4.3 s, convexity 3.2 s, kernel 3.4 s |
+| crudeoil_lee4_08 | 0-1 | about 11 s | kernel spec and seed 6.9 s, root relaxation bound 3.4 s |
+| routingdelay_bigm | 0 | 17.5 s | kernel spec 6.4 s |
+
+The phase runs about 17.5 s, not 9 s, because its second pass (§147.16) may run to 0.7 T.
+One gastrans run (warm31_95) found a point here; that instance is found in some runs and
+missed in others (§147.13).
+
+**2. SCIP's first point comes from inside an LP tree.** SCIP 10, default, 30 s, finder
+taken from its own statistics:
+
+| instance | node of the first point | time | finder | tree alone (heuristics off) |
+|---|---|---|---|---|
+| gastrans582_cool12 | 40 | 9.1 s | alns | no point, 3,022 nodes |
+| gastrans582_cold17_95 | 296 | 9.0 s | alns | point at node 2,596 |
+| gastrans582_cool14_95 | 827 | 17.9 s | mpec | point at node 2,540 |
+| gastrans582_mild11 | 49 | 14.8 s | alns | point at node 1,899 |
+| gastrans582_warm15_95 | 1 (after root OBBT) | 9.4 s | rens | no point, 5,752 nodes |
+| other 5 gastrans | 32-127 | 7.5-11.9 s | (same class) | 2 of 5 found, 1,369-4,298 nodes |
+| beuster | 103 | 1.1 s | alns | no point, 14,494 nodes |
+| routingdelay_bigm | 1,579 | 7.5 s | pscostdiving | point at node 4,282 (8.1 s) |
+| crudeoil_lee4_08 | 1 (root) | 0.66 s | feaspump | no point; 1 node in 30 s |
+| nuclear49 | 1 | 30.0 s | clique | no point, 952 nodes |
+
+ALNS restricted to one neighbourhood at a time (other settings default):
+- gastrans582_cool12: RENS alone reproduces the node-40 point. With any of the other
+  eight, every one of which needs an incumbent, the point comes from MPEC at node 276.
+  SCIP's gastrans point is therefore a RENS sub-solve around a node LP solution, and no
+  incumbent is involved.
+- beuster: no single neighbourhood reproduces node 103. With any one of them, SCIP's
+  `subnlp` finds the point at node 1,760 (3.8-4.4 s).
+
+So on 12 of the 14 the point comes out of a tree of 40 to 4,300 nodes, either from a
+sub-solve launched at one of its nodes or from the tree's own LP solutions. The two
+exceptions: crudeoil_lee4_08 is a root feasibility pump, and nuclear49 has no point
+within 30 s in SCIP either. Its find is at the limit (§147.15), so it does not belong in
+the SCIP-solvable set at 30 s.
+
+Every heuristic §147 tried ran before the tree, standalone. The tree and its node LPs,
+which SCIP's finders work from, never ran. So the heuristic work took time away from the
+tree instead of feeding on it.
+
+**3. Given time, discopt's tree is too slow and keeps nothing.** With
+`DISCOPT_HEUR_FIRST=0` and 300 s, so the tree gets the budget:
+
+| instance | kernel trial: nodes / wall | nodes/s | SCIP nodes/s | after the trial |
+|---|---|---|---|---|
+| gastrans582_cool12 | 207 / 128 s | 1.6 | about 100 | trial discarded; Python tree 15 nodes, no point |
+| routingdelay_bigm | 2,008 / 103 s | 20 | about 520 | discarded; Python tree 7 nodes, no point |
+| beuster | 42,068 / 133 s | 316 | about 480 | discarded; Python tree 57 nodes, no point |
+| nuclear49 | never called | - | 32 | 0 nodes, no bound in 300 s |
+| crudeoil_lee4_08 | - | - | - | point 131.065 (13 nodes); the phase-off solve finds it |
+
+Four mechanisms, each measured:
+
+- **(a) The node LP engine.** The kernel's node LP runs on the in-house simplex. On
+  gastrans582_cool12's root node LP (16,923 x 5,243, from `SpatialNodeLp.assemble`): in-house
+  `lp_simplex.solve_lp` 4.61 s cold, HiGHS 0.124 s cold, 37x. This re-derives §147.4's 25x.
+  SCIP's tree reaches its gastrans points at node 40-2,600. At 1.6 nodes/s that is 25 s to
+  27 min of tree, against SCIP's 0.4-26 s.
+- **(b) In-tree LNS waits for an incumbent.** `_native_kernel_lns_hook` returns at
+  `incumbent is None` and again when its pool is empty (`solver.py` `hook`). RENS
+  (`lns.rens_fixings`) is the neighbourhood that finds gastrans in SCIP and it needs no
+  incumbent, yet it never runs. The kernel's only incumbent-free finder is the primal
+  hook's NLP at nodes 1, 2, 4, ... It found nothing in beuster's 42,068 nodes. SCIP finds
+  beuster at node 103-1,760 with LNS and `subnlp` launched at its nodes.
+- **(c) A trial without an incumbent is thrown away.** The capped kernel trial (#2421)
+  has no incumbent on all three instances. It returns `None`, and the Python tree starts
+  over: a fresh root NLP multistart (121 s on gastrans), OBBT and a relaxer build. On
+  gastrans the Python tree then declines the node LP: "too large to solve densely, 5188
+  x 16335 ~ 3.5e8 cells > 1e8", the dense-cell guard with `DISCOPT_SPARSE_LARGE_LP` off.
+  So the tree that runs last has no LP bound at all, and the kernel's nodes, bound and
+  basis are lost.
+- **(d) Set-up done with per-term LPs.** On routingdelay_bigm the kernel tree starts at
+  78 s:
+  - 21.6 s goes to convexity classification, one POUNCE LP per division
+    (`affine_range` in `_refine_sign`);
+  - 30.9 s goes to the spec build's denominator sign proofs, one LP per term
+    (`poles.safe_range`).
+
+  On nuclear49 set-up never ends within 300 s: root presolve 63 s, spec build 61 s,
+  convexity 33 s, then the clamp-slab `relaxation_floor` LP, still on the in-house
+  simplex at 300 s.
+
+**Per class:**
+- gastrans582 (10): (a)+(b)+(c). Their point needs a tree of 40-800 nodes with node LPs at
+  about 10 ms and an incumbent-free RENS/MPEC sub-solve at those nodes, after root OBBT
+  (§147.4). `lp_dive` (§147.8-147.13) rebuilt a single dive of that tree by hand on HiGHS.
+  It found 7 of 10 at 34-61 s, which matches this reading.
+- routingdelay_bigm: (a)+(d). SCIP's tree alone needs 4,282 nodes. Ours runs 20 nodes/s and
+  starts after 78 s of set-up.
+- beuster: the throughput is adequate (316 nodes/s). (b) is the gap: nothing in the
+  kernel's tree tries a sub-solve from its node LP points.
+- crudeoil_lee4_08: the only one whose barrier is the heuristic schedule, as #2535 states.
+  The phase-off solve finds 131.065, and SCIP finds it with a root pump.
+- nuclear49: (d), and SCIP has no point within 30 s either.
+
+**What this implies for #2535.** Another pre-tree heuristic will not move 12 of the 14,
+because the tree's budget is what the heuristics consume. The levers, in order of
+measured size, are below. Each would get its own entry experiment before it is built.
+1. Node LPs about 30x faster on large lifts. Either the kernel's node LP on HiGHS, as
+   `lp_dive` already does, or the in-house simplex brought to HiGHS's cold and warm cost
+   on this LP.
+2. Incumbent-free in-tree sub-solves at the kernel's nodes, starting with RENS on the node
+   LP point. Entry experiment: the kernel tree on gastrans with RENS allowed before an
+   incumbent exists, then count points found by node 800.
+3. Keep the kernel trial's tree, or let it run on, instead of discarding it for a Python
+   tree that has no LP on these lifts.
+4. Batch or cache the per-term sign/pole LPs in set-up (routingdelay 52 s, nuclear49 over
+   150 s).
+
+**Falsification record.** "The integer assignment / completion is the barrier" (§147.16,
+for beuster) describes what pre-tree heuristics hit. It does not say what the tree would
+find. SCIP finds beuster's point only from tree nodes (103-1,760), and its tree alone
+does not find it. The kill criterion for this section's reading: if the kernel tree, with
+node LPs on HiGHS and an incumbent-free RENS at its nodes, still finds no gastrans point by
+node 800, then the tree is not the gap.
