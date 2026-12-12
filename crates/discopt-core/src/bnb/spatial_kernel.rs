@@ -132,6 +132,109 @@ fn blf_hold_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_KERNEL_FIXED_ROWS` (default OFF, `1` on; #2492): every envelope generator
+/// in [`assemble_lp_rows`] pushes the same number of rows, in the same positions, on
+/// every box, an EMPTY row (`0 <= 0`) standing in for each row the box leaves out (a
+/// degenerate or unbounded factor enclosure, a non-finite payload). A child's LP then
+/// has its parent's shape and the parent's basis warm-starts it; without it a row that
+/// appears below the root changes `m` and the child is solved cold (measured on
+/// gastrans582: rows grow by 12 per depth, every child cold at ~3,700 pivots, the one
+/// same-shape child warm at 24). An empty row constrains nothing, so the feasible set
+/// is unchanged; the vertex and the simplex path are not, hence a flag. Read once.
+pub(crate) fn fixed_rows_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_KERNEL_FIXED_ROWS")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "True" | "on" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// #2492: the parent's basis made factorizable for the child's LP. A child box
+/// changes envelope coefficients (the McCormick rows of a fixed factor become
+/// copies of each other), so a basis that factored at the parent can be singular at
+/// the child, and the warm start is then refused and the child solved cold: with
+/// [`fixed_rows_enabled`] on gastrans582, 7 of 10 warm starts were refused this
+/// way. HiGHS meets a singular basis by replacing each unpivoted basic column with
+/// the logical of a row left without a pivot (`HFactor::buildMarkSingC`); this does
+/// the same with the port of that factor, and parks each column it removes at a
+/// finite bound. `None` when the basis already factors (nothing to repair) or the
+/// repair does not leave a full basis. The dual simplex still checks the result,
+/// and refuses it as before when it is not dual feasible enough to use.
+fn repair_singular_warm_basis(
+    lp: &AssembledLp,
+    warm: &crate::lp::basis::Basis,
+) -> Option<crate::lp::basis::Basis> {
+    use crate::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
+    use crate::lp::hfactor::{
+        ColMatrix, HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE,
+    };
+    let m = lp.m;
+    let n_cols = lp.n_total - m;
+    let mut start = Vec::with_capacity(n_cols + 1);
+    let mut index = Vec::new();
+    let mut value = Vec::new();
+    start.push(0i32);
+    for j in 0..n_cols {
+        let (rows, vals) = lp.sp.col(j);
+        index.extend(rows.iter().map(|&r| r as i32));
+        value.extend_from_slice(vals);
+        start.push(index.len() as i32);
+    }
+    let a = ColMatrix {
+        num_col: n_cols as i32,
+        num_row: m as i32,
+        start,
+        index,
+        value,
+    };
+    // Slack `r` is column `n_cols + r` with a `+1` on row `r`: HiGHS's logical
+    // numbering, so a basis index carries over unchanged.
+    let mut basic: Vec<i32> = warm.basic_vars.iter().map(|&j| j as i32).collect();
+    let mut f = HFactor::setup(
+        &a,
+        m as i32,
+        DEFAULT_PIVOT_THRESHOLD,
+        DEFAULT_PIVOT_TOLERANCE,
+    );
+    if f.build(&a, &mut basic) == 0 {
+        return None;
+    }
+    let mut status = warm.col_status.clone();
+    let mut now_basic = vec![false; lp.n_total];
+    for &j in &basic {
+        now_basic[j as usize] = true;
+    }
+    for (j, st) in status.iter_mut().enumerate() {
+        if *st == BASIC && !now_basic[j] {
+            *st = if lp.l[j].is_finite() {
+                AT_LOWER
+            } else if lp.u[j].is_finite() {
+                AT_UPPER
+            } else {
+                AT_LOWER
+            };
+        } else if now_basic[j] {
+            *st = BASIC;
+        }
+    }
+    let basic_vars: Vec<usize> = basic.iter().map(|&j| j as usize).collect();
+    if basic_vars.len() != m || status.iter().filter(|&&s| s == BASIC).count() != m {
+        return None;
+    }
+    Some(crate::lp::basis::Basis {
+        col_status: status,
+        basic_vars,
+    })
+}
+
+/// `n` empty `0 <= 0` rows (the fixed-shape placeholders of [`fixed_rows_enabled`]).
+fn push_empty_rows(n: usize, out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>) {
+    out.extend(std::iter::repeat_n((Vec::new(), Vec::new(), 0.0), n));
+}
+
 impl EnvTerm {
     /// The auxiliary (output) column this term defines.
     pub fn aux_col(&self) -> usize {
@@ -168,7 +271,15 @@ impl EnvTerm {
 
     /// Generate this term's envelope rows over the node box, pushing each as
     /// `(cols, coeffs, rhs)` (a `<= rhs` row) onto `out`.
-    fn push_rows(&self, lo: &[f64], hi: &[f64], out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>) {
+    /// With `fixed` ([`fixed_rows_enabled`]), a term the box leaves without rows
+    /// pushes empty rows in their place, so every term always pushes the same count.
+    fn push_rows(
+        &self,
+        lo: &[f64],
+        hi: &[f64],
+        fixed: bool,
+        out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+    ) {
         let emit = |rows: &[mc::EnvRow], out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>| {
             for r in rows {
                 out.push((r.cols[..r.nnz].to_vec(), r.coeffs[..r.nnz].to_vec(), r.rhs));
@@ -193,6 +304,8 @@ impl EnvTerm {
                     mc::univariate_rows(x, w, coeff, cst, lo[x], hi[x], mc::Univariate::Sqrt)
                 {
                     emit(&rows, out);
+                } else if fixed {
+                    push_empty_rows(4, out);
                 }
                 // else: degenerate/undefined base box -> aux-floor only, no rows.
             }
@@ -207,6 +320,8 @@ impl EnvTerm {
                     mc::univariate_rows(x, w, coeff, cst, lo[x], hi[x], mc::Univariate::Pow(p))
                 {
                     emit(&rows, out);
+                } else if fixed {
+                    push_empty_rows(4, out);
                 }
             }
             EnvTerm::AffineAbs { x, w, coeff, cst } => emit(
@@ -307,16 +422,21 @@ fn push_form_enclosure_rows(
     (t_lo, t_hi): (f64, f64),
     lo: &[f64],
     hi: &[f64],
+    fixed: bool,
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
     let (b_lo, b_hi) = mc::linform_interval(cols, coeffs, cst, lo, hi);
     if t_hi < b_hi && mc::py_finite(t_hi) {
         let rhs = t_hi - cst + 1e-12 * (1.0 + t_hi.abs());
         out.push((cols.to_vec(), coeffs.to_vec(), rhs));
+    } else if fixed {
+        push_empty_rows(1, out);
     }
     if t_lo > b_lo && mc::py_finite(t_lo) {
         let rhs = cst - t_lo + 1e-12 * (1.0 + t_lo.abs());
         out.push((cols.to_vec(), coeffs.iter().map(|v| -v).collect(), rhs));
+    } else if fixed {
+        push_empty_rows(1, out);
     }
 }
 
@@ -769,7 +889,7 @@ pub fn assemble_node_lp_with_cuts(
     hi: &[f64],
     cuts: &[FixedRow],
 ) -> AssembledLp {
-    assemble_lp_rows(spec, lo, hi, cuts, true)
+    assemble_lp_rows(spec, lo, hi, cuts, true, fixed_rows_enabled())
 }
 
 /// The node LP over the GLOBAL rows only (#2142): the fixed rows then `cuts`, no
@@ -781,7 +901,7 @@ pub fn assemble_global_rows_lp(
     hi: &[f64],
     cuts: &[FixedRow],
 ) -> AssembledLp {
-    assemble_lp_rows(spec, lo, hi, cuts, false)
+    assemble_lp_rows(spec, lo, hi, cuts, false, false)
 }
 
 /// The LP layer's `1e20` sentinel, read as an open bound.
@@ -812,6 +932,7 @@ fn assemble_lp_rows(
     hi: &[f64],
     cuts: &[FixedRow],
     envelopes: bool,
+    fixed: bool,
 ) -> AssembledLp {
     let n_cols = spec.n_cols;
     assert_eq!(lo.len(), n_cols);
@@ -880,7 +1001,7 @@ fn assemble_lp_rows(
         rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
     }
     for t in spec.terms.iter().filter(|_| envelopes) {
-        t.push_rows(lo, hi, &mut rows);
+        t.push_rows(lo, hi, fixed, &mut rows);
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
         let [ia, ib] = t.form_intervals(lo, hi);
@@ -889,16 +1010,42 @@ fn assemble_lp_rows(
             // binds the LP even where the envelope below is skipped (an enclosure
             // narrower than `mc::MIN_WIDTH` emits no secant, and only the box ever
             // pinned the form there). Valid: it contains every feasible value.
-            push_form_enclosure_rows(&t.a_cols, &t.a_coeffs, t.a_const, ia, lo, hi, &mut rows);
+            push_form_enclosure_rows(
+                &t.a_cols,
+                &t.a_coeffs,
+                t.a_const,
+                ia,
+                lo,
+                hi,
+                fixed,
+                &mut rows,
+            );
             if !t.square {
-                push_form_enclosure_rows(&t.b_cols, &t.b_coeffs, t.b_const, ib, lo, hi, &mut rows);
+                push_form_enclosure_rows(
+                    &t.b_cols,
+                    &t.b_coeffs,
+                    t.b_const,
+                    ib,
+                    lo,
+                    hi,
+                    fixed,
+                    &mut rows,
+                );
             }
         }
         if t.square {
-            mc::linform_square_rows_on(&t.a_cols, &t.a_coeffs, t.a_const, t.w, ia, &mut rows);
+            mc::linform_square_rows_slots(
+                &t.a_cols,
+                &t.a_coeffs,
+                t.a_const,
+                t.w,
+                ia,
+                fixed,
+                &mut rows,
+            );
             continue;
         }
-        mc::bilinear_linform_rows_on(
+        let outcomes = mc::bilinear_linform_row_outcomes(
             &t.a_cols,
             &t.a_coeffs,
             t.a_const,
@@ -908,14 +1055,31 @@ fn assemble_lp_rows(
             t.w,
             ia,
             ib,
-            &mut rows,
+            mc::outward_rounding_enabled(),
         );
+        for r in outcomes {
+            match r {
+                mc::LinformRow::Row(c, v, rhs) => rows.push((c, v, rhs)),
+                _ if fixed => push_empty_rows(1, &mut rows),
+                _ => {}
+            }
+        }
     }
     for t in spec.uni_terms.iter().filter(|_| envelopes) {
         let (t_lo, t_hi) = t.t_interval(lo, hi);
-        mc::univariate_form_rows(
+        let pushed = mc::univariate_form_rows(
             &t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, &mut rows,
         );
+        if !pushed && fixed {
+            push_empty_rows(
+                if matches!(t.atom, mc::Univariate::Abs) {
+                    1
+                } else {
+                    4
+                },
+                &mut rows,
+            );
+        }
     }
     for t in spec.norm_terms.iter().filter(|_| envelopes) {
         t.push_rows(lo, hi, &mut rows);
@@ -1331,7 +1495,33 @@ pub fn solve_spatial_node_with_cuts(
     cuts: &[FixedRow],
     slack_retry: bool,
 ) -> SpatialNodeResult {
-    let lp = assemble_node_lp_with_cuts(spec, lo, hi, cuts);
+    solve_spatial_node_shaped(
+        spec,
+        lo,
+        hi,
+        run_obbt,
+        opts,
+        warm,
+        cuts,
+        slack_retry,
+        fixed_rows_enabled(),
+    )
+}
+
+/// [`solve_spatial_node_with_cuts`] with [`fixed_rows_enabled`] given as `fixed`.
+#[allow(clippy::too_many_arguments)]
+fn solve_spatial_node_shaped(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    warm: Option<&crate::lp::basis::Basis>,
+    cuts: &[FixedRow],
+    slack_retry: bool,
+    fixed: bool,
+) -> SpatialNodeResult {
+    let lp = assemble_lp_rows(spec, lo, hi, cuts, true, fixed);
     // Objective padded with zeros over the slack columns.
     let mut c = spec.c.clone();
     c.resize(lp.n_total, 0.0);
@@ -1356,6 +1546,12 @@ pub fn solve_spatial_node_with_cuts(
     };
     let warm_shape_mismatch = warm.is_some_and(|b| !warm_fits(b));
     let warm = warm.filter(|b| warm_fits(b));
+    let repaired = if fixed {
+        warm.and_then(|b| repair_singular_warm_basis(&lp, b))
+    } else {
+        None
+    };
+    let warm = repaired.as_ref().or(warm);
     let warm_started = warm.is_some();
     let cold_start;
     let start = match warm {
@@ -2460,5 +2656,257 @@ mod tests {
             old < 0.5 && (new - 1.0).abs() < 1e-6,
             "root bound {old} -> {new}"
         );
+    }
+
+    /// #2492: a spec whose every envelope generator leaves rows out on some box:
+    /// `sqrt(x0 - 1)` and `log(x0)` are undefined at `x0 = 0`, the product `x6 * x1`
+    /// has an open factor (`x6 <= 1e20`), and the square `(x0 + x1)^2` degenerates
+    /// when both are fixed. Columns: x0, x1 (branchable), w2 = x0*x1, w3 = sqrt,
+    /// w4 = square, w5 = product, x6, w7 = log. Minimizes `w2 - x0`.
+    fn shape_changing_spec() -> SpatialKernelSpec {
+        let aux = (-1e20, 1e20);
+        let bounds = [(0.0, 2.0), (0.0, 2.0), aux, aux, aux, aux, (0.0, 1e20), aux];
+        SpatialKernelSpec {
+            n_cols: 8,
+            n_orig: 2,
+            c: vec![-1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            integrality: vec![false; 8],
+            global_lo: bounds.iter().map(|b| b.0).collect(),
+            global_hi: bounds.iter().map(|b| b.1).collect(),
+            fixed_rows: vec![],
+            terms: vec![
+                EnvTerm::Bilinear { i: 0, j: 1, w: 2 },
+                EnvTerm::Sqrt {
+                    x: 0,
+                    w: 3,
+                    coeff: 1.0,
+                    cst: -1.0,
+                },
+            ],
+            norm_terms: vec![],
+            uni_terms: vec![UniTerm {
+                cols: vec![0],
+                coeffs: vec![1.0],
+                cst: 0.0,
+                w: 7,
+                atom: mc::Univariate::Log,
+                branch_through: false,
+            }],
+            blf_terms: vec![
+                BlfTerm {
+                    a_cols: vec![0, 1],
+                    a_coeffs: vec![1.0, 1.0],
+                    a_const: 0.0,
+                    b_cols: vec![0, 1],
+                    b_coeffs: vec![1.0, 1.0],
+                    b_const: 0.0,
+                    w: 4,
+                    square: true,
+                    form_ranges: [mc::NO_FORM_RANGE; 2],
+                    clip_by_aux: false,
+                },
+                BlfTerm {
+                    a_cols: vec![6],
+                    a_coeffs: vec![1.0],
+                    a_const: 0.0,
+                    b_cols: vec![1],
+                    b_coeffs: vec![1.0],
+                    b_const: 0.0,
+                    w: 5,
+                    square: false,
+                    form_ranges: [mc::NO_FORM_RANGE; 2],
+                    clip_by_aux: false,
+                },
+            ],
+            obbt_candidates: vec![],
+        }
+    }
+
+    /// Boxes of [`shape_changing_spec`] on which different envelope rows exist.
+    fn shape_changing_boxes(spec: &SpatialKernelSpec) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let root = (spec.global_lo.clone(), spec.global_hi.clone());
+        let mut defined = root.clone();
+        defined.0[0] = 1.0; // sqrt(x0 - 1) and log(x0) defined
+        defined.1[6] = 5.0; // the product's factor closed
+        let mut fixed = defined.clone();
+        fixed.1[0] = 1.0; // x0 = 1, x1 = 1: the square degenerates
+        fixed.0[1] = 1.0;
+        fixed.1[1] = 1.0;
+        vec![root, defined, fixed]
+    }
+
+    /// #2492 (`DISCOPT_KERNEL_FIXED_ROWS`): with `fixed`, every box gives the node
+    /// LP the same row count; without it the count changes (the defect: a child's
+    /// LP no longer fits its parent's basis). The placeholders are empty rows, so
+    /// each box's LP certifies the same bound either way.
+    #[test]
+    fn fixed_rows_give_every_box_the_same_lp_shape_and_bound() {
+        let spec = shape_changing_spec();
+        let opts = SimplexOptions::default();
+        let mut checked = 0usize;
+        let mut shapes_on = Vec::new();
+        let mut shapes_off = Vec::new();
+        for (lo, hi) in shape_changing_boxes(&spec) {
+            let on = assemble_lp_rows(&spec, &lo, &hi, &[], true, true);
+            let off = assemble_lp_rows(&spec, &lo, &hi, &[], true, false);
+            shapes_on.push((on.m, on.n_total));
+            shapes_off.push(off.m);
+            // Every row `off` has is in `on`; the rest of `on` is empty rows.
+            let empty_rows = (0..on.m)
+                .filter(|&r| {
+                    (0..spec.n_cols).all(|j| {
+                        let (rows, _) = on.sp.col(j);
+                        !rows.contains(&r)
+                    })
+                })
+                .count();
+            assert_eq!(
+                on.m - off.m,
+                empty_rows - {
+                    (0..off.m)
+                        .filter(|&r| {
+                            (0..spec.n_cols).all(|j| {
+                                let (rows, _) = off.sp.col(j);
+                                !rows.contains(&r)
+                            })
+                        })
+                        .count()
+                }
+            );
+            let a =
+                solve_spatial_node_shaped(&spec, &lo, &hi, false, &opts, None, &[], false, true);
+            let b =
+                solve_spatial_node_shaped(&spec, &lo, &hi, false, &opts, None, &[], false, false);
+            assert_eq!(a.status, b.status);
+            assert!(
+                (a.bound - b.bound).abs() <= 1e-7 * (1.0 + b.bound.abs()),
+                "fixed-shape bound {} vs {}",
+                a.bound,
+                b.bound
+            );
+            checked += 3;
+        }
+        assert!(
+            shapes_on.windows(2).all(|w| w[0] == w[1]),
+            "fixed shapes differ: {shapes_on:?}"
+        );
+        assert!(
+            shapes_off.windows(2).any(|w| w[0] != w[1]),
+            "the spec no longer changes shape without the flag: {shapes_off:?}"
+        );
+        checked += 2;
+        assert_eq!(checked, 11, "fixed-shape probe did not run every assertion");
+    }
+
+    /// #2492: with `fixed`, a child solves warm from its parent's basis where the
+    /// row count would otherwise differ, and certifies the cold child's bound.
+    #[test]
+    fn fixed_rows_let_the_child_warm_start_from_its_parent() {
+        let spec = shape_changing_spec();
+        let opts = SimplexOptions::default();
+        let boxes = shape_changing_boxes(&spec);
+        let (plo, phi) = &boxes[0];
+        let mut checked = 0usize;
+        for (clo, chi) in &boxes[1..] {
+            for fixed in [true, false] {
+                let parent = solve_spatial_node_shaped(
+                    &spec,
+                    plo,
+                    phi,
+                    false,
+                    &opts,
+                    None,
+                    &[],
+                    false,
+                    fixed,
+                );
+                assert_eq!(parent.status, LpStatus::Optimal);
+                let cold = solve_spatial_node_shaped(
+                    &spec,
+                    clo,
+                    chi,
+                    false,
+                    &opts,
+                    None,
+                    &[],
+                    false,
+                    fixed,
+                );
+                let warm = solve_spatial_node_shaped(
+                    &spec,
+                    clo,
+                    chi,
+                    false,
+                    &opts,
+                    Some(&parent.basis),
+                    &[],
+                    false,
+                    fixed,
+                );
+                assert_eq!(warm.warm_started, fixed);
+                assert_eq!(warm.warm_shape_mismatch, !fixed);
+                assert_eq!(warm.status, cold.status);
+                if cold.status == LpStatus::Optimal {
+                    assert!(
+                        (warm.bound - cold.bound).abs() <= 1e-7 * (1.0 + cold.bound.abs()),
+                        "warm bound {} vs cold {}",
+                        warm.bound,
+                        cold.bound
+                    );
+                }
+                checked += 4;
+            }
+        }
+        assert_eq!(checked, 16, "warm-shape probe did not run every assertion");
+    }
+
+    /// #2492: a warm basis that is singular for the child's LP is repaired the way
+    /// HiGHS repairs one (an unpivoted basic column gives way to a row logical),
+    /// leaving a full, factorizable basis; a basis that factors is left alone.
+    #[test]
+    fn a_singular_warm_basis_is_repaired_with_a_logical() {
+        use crate::lp::basis::{Basis, AT_LOWER, BASIC};
+        use crate::lp::hfactor::{
+            ColMatrix, HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE,
+        };
+        // Two rows, x0 and x1 with identical columns (1, 1), then the slacks.
+        let (m, n_total) = (2usize, 4usize);
+        let dense = vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let lp = AssembledLp {
+            sp: SparseCols::from_dense(&dense, m, n_total),
+            m,
+            n_total,
+            b: vec![1.0, 1.0],
+            l: vec![0.0, 0.0, 0.0, 0.0],
+            u: vec![3.0, 3.0, 5.0, 5.0],
+        };
+        let singular = Basis {
+            col_status: vec![BASIC, BASIC, AT_LOWER, AT_LOWER],
+            basic_vars: vec![0, 1],
+        };
+        let fixed = repair_singular_warm_basis(&lp, &singular).expect("no repair");
+        assert_eq!(fixed.basic_vars.len(), m);
+        assert_eq!(fixed.col_status.iter().filter(|&&s| s == BASIC).count(), m);
+        let structural = fixed.basic_vars.iter().filter(|&&j| j < 2).count();
+        let logical = fixed.basic_vars.iter().filter(|&&j| j >= 2).count();
+        assert_eq!((structural, logical), (1, 1));
+        for (j, &st) in fixed.col_status.iter().enumerate() {
+            assert_eq!(st == BASIC, fixed.basic_vars.contains(&j));
+        }
+        let a = ColMatrix {
+            num_col: 2,
+            num_row: 2,
+            start: vec![0, 2, 4],
+            index: vec![0, 1, 0, 1],
+            value: vec![1.0; 4],
+        };
+        let mut basic: Vec<i32> = fixed.basic_vars.iter().map(|&j| j as i32).collect();
+        let mut f = HFactor::setup(&a, 2, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE);
+        assert_eq!(f.build(&a, &mut basic), 0, "the repaired basis is singular");
+        let fine = Basis {
+            col_status: vec![BASIC, AT_LOWER, BASIC, AT_LOWER],
+            basic_vars: vec![0, 2],
+        };
+        assert!(repair_singular_warm_basis(&lp, &fine).is_none());
     }
 }

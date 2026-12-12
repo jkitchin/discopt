@@ -1535,7 +1535,27 @@ pub fn linform_square_rows_on(
     (t_lo, t_hi): (f64, f64),
     out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
 ) {
+    linform_square_rows_slots(cols, coeffs, cst, w, (t_lo, t_hi), false, out);
+}
+
+/// [`linform_square_rows_on`], optionally with a fixed shape (#2492): with
+/// `placeholders`, every slot it would skip -- all 4 on a degenerate or non-finite
+/// enclosure, or one row whose payload is not finite -- is pushed EMPTY (`0 <= 0`),
+/// so it always pushes exactly 4 rows in the same positions. An empty row adds no
+/// constraint, so the LP's feasible set is the same either way.
+pub fn linform_square_rows_slots(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    (t_lo, t_hi): (f64, f64),
+    placeholders: bool,
+    out: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
     if !(py_finite(t_lo) && py_finite(t_hi)) || t_hi - t_lo < MIN_WIDTH {
+        if placeholders {
+            out.extend(std::iter::repeat_n((Vec::new(), Vec::new(), 0.0), 4));
+        }
         return;
     }
     let mid = 0.5 * (t_lo + t_hi);
@@ -1562,6 +1582,9 @@ pub fn linform_square_rows_on(
         let rhs = r - ct * cst;
         let rhs = relaxed_rhs(rhs, envelope_1d_slack(d, t_lo, t_hi, f_lo, f_hi, cst, rhs));
         if !py_finite(rhs) || rv.iter().any(|&v| !py_finite(v)) {
+            if placeholders {
+                out.push((Vec::new(), Vec::new(), 0.0));
+            }
             continue;
         }
         out.push((rc, rv, rhs));
