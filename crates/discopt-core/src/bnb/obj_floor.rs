@@ -60,14 +60,24 @@ fn imul(a: Iv, b: Iv) -> Iv {
         .iter()
         .map(|&(x, y)| mul_up(x, y))
         .fold(f64::NEG_INFINITY, f64::max);
-    (lo, hi)
+    clamp_ends((lo, hi))
 }
 
 fn iadd(a: Iv, b: Iv) -> Iv {
     if (a.0 + b.0).is_nan() || (a.1 + b.1).is_nan() {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    (add_down(a.0, b.0), add_up(a.1, b.1))
+    clamp_ends((add_down(a.0, b.0), add_up(a.1, b.1)))
+}
+
+/// An overflowed end is clamped where it is produced: a lower end of `+inf` means
+/// the exact value is at least `f64::MAX`, so `f64::MAX` is a valid (lower) lower
+/// end, and every later directed operation on it rounds correctly. Left at `+inf`,
+/// a later `add_down(+inf, c)` stays `+inf` even for `c < -2^970`, where the exact
+/// sum is below `f64::MAX`, and `ObjFloor::bound` would then claim a bound the
+/// arithmetic does not back. The upper end is clamped symmetrically.
+fn clamp_ends(v: Iv) -> Iv {
+    (v.0.min(f64::MAX), v.1.max(-f64::MAX))
 }
 
 /// Interval enclosure of `sum_k coeffs[k] x^k` (Horner, outward rounded).
@@ -298,6 +308,25 @@ mod tests {
         assert!((b - 10499266.666).abs() < 1.0, "{b}");
         let c = f.bound(&[-5.0, -INF], &[INF, -50.0]);
         assert!((c - 1249.5048).abs() < 1e-2, "{c}");
+    }
+
+    /// An overflowed intermediate must not survive as `+inf` past a large negative
+    /// coefficient: `-1.7e308 + x^2` at `x >= 1.4e154` is exactly below
+    /// `f64::MAX` for `x` near the lower end (`x^2 = 1.96e308 > MAX` overflows, the
+    /// sum is about `2.6e307`), so the floor must not be `f64::MAX`.
+    #[test]
+    fn overflow_then_large_negative_coefficient_is_not_max() {
+        let f = ObjFloor {
+            constant: 0.0,
+            offset: 0.0,
+            terms: vec![(0, vec![-1.7e308, 0.0, 1.0])],
+        };
+        let b = f.bound(&[1.4e154], &[1e20]);
+        assert!(b < f64::MAX, "{b}");
+        // The exact minimum is 1.4e154^2 - 1.7e308, about 2.6e307.
+        assert!(b <= 2.7e307, "{b}");
+        let (lo, _) = horner(&[-1.7e308, 0.0, 1.0], (1.4e154, 1.4e154));
+        assert!(lo.is_finite() && lo < f64::MAX, "{lo}");
     }
 
     /// A term whose minimum over the box overflows is a huge bound, not no bound:

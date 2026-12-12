@@ -44,13 +44,43 @@ def test_floor_layout_and_gates(monkeypatch):
     assert _obj_floor_kw(m, 1.0, 0.0, lo, hi) == {}
 
 
+def _spec_digest(model) -> str:
+    """sha256 over the kernel spec's arrays, in key order (``meta_*`` excluded)."""
+    import hashlib
+
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+
+    spec = build_spatial_kernel_spec(model, open_factors=True)
+    h = hashlib.sha256()
+    for k in sorted(spec):
+        if k.startswith("meta_"):
+            continue
+        h.update(k.encode())
+        h.update(np.ascontiguousarray(np.asarray(spec[k], dtype=np.float64)).tobytes())
+    return h.hexdigest()[:16]
+
+
+def _diagnose(res) -> str:
+    keys = ("status", "node_count", "n_obj_floor_tighter", "n_obj_floor_prunes")
+    got = {k: res.get(k) for k in keys}
+    got["n_undecided"] = res.get("n_undecided")
+    got["bound"] = res.get("bound")
+    got["spec_digest"] = _spec_digest(_ex4_1_5_like())
+    return repr(got)
+
+
 def test_kernel_floor_closes_the_open_box(monkeypatch):
     """Fails without the floor: the same node budget ends with no bound."""
     monkeypatch.setenv("DISCOPT_KERNEL_OPEN_FACTORS", "1")
     m = _ex4_1_5_like()
     res = solve_with_native_kernel(m, open_factors=True, max_nodes=20_000)
     assert res is not None, "open-factor admission declined the model"
-    assert res["status"] == "optimal", res["status"]
+    # Measured locally 328 nodes on every run (RAYON 1/4, CPU load, 41 hash seeds,
+    # 1e-13 coefficient perturbations: 328-351). One CI run ended `node_limit` and
+    # its re-run passed on the same build, so on failure report what the kernel saw:
+    # the spec digest says whether its INPUT differed from the local one
+    # (d5f2f6f6580826b1 on Linux x86-64, Python 3.12, numpy 2.5).
+    assert res["status"] == "optimal", _diagnose(res)
     # No incumbent is seeded here, so the floor works by raising node bounds (328
     # nodes, 145 raised, measured); in a full solve it also fathoms nodes.
     assert res["n_obj_floor_tighter"] > 0
