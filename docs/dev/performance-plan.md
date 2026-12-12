@@ -22139,3 +22139,52 @@ integers, discopt's leaves 161, and the heuristics phase sees 236.
 **Next.** Find which SCIP presolve step refutes those 7 boxes at 0 nodes (its
 presolver statistics on a fixed box name it). Port that reduction into discopt's
 propagation and measure it on that pass/fail test: discopt must refute the same 7 boxes.
+
+### 148.7 What refutes the RENS boxes: probing, and discopt's propagation suffices (2026-12-12)
+
+Question from §148.6: which SCIP step refutes the 7 RENS boxes (fixings of SCIP's root LP
+point) at 0 nodes in 0.2 s?
+
+**SCIP ablation** (cold13_95, one switch at a time, with the reference 0 nodes):
+- No single presolver is necessary. With the linear handler's presolve off, it is refuted
+  at node 1 in 0.33 s; with probing off, at node 1 in 3.7 s. Every other presolver and
+  propagator can be switched off with no effect.
+- With linear and probing presolve off and the LP off, propagation alone refutes it in 11
+  nodes (0.22 s). With the linear handler's propagation also off, it is not refuted in
+  133k nodes. So the work is done by linear-row bound propagation, combined with
+  branching or probing. The nonlinear handler's propagation is not needed.
+- Presolve off entirely crashes pyscipopt on these fixed models (segfault, both ways of
+  switching it off), so that arm is missing.
+
+**discopt's propagation is as strong.** A propagation-only DFS with discopt's DAG FBBT,
+branching on the first free integer, refutes cold13_95 in 15 nodes (SCIP: 11). The
+combined `_KernelNodeLP.propagate` (DAG then kernel lifted FBBT) took 1039 nodes there.
+That is a branching-order artifact, not weakness: replaying the DAG tree's 15 decisions
+under the combined propagation refutes every node the DAG refutes (cold13_95 and warm15:
+8/8, 0 missed), and from the same box the combined propagation is never looser (0
+columns). The §148.6 reading of "gap 1" as weaker propagation is withdrawn. The
+propagation is fine; it is not applied the way SCIP applies it.
+
+**Probing with discopt's DAG FBBT reproduces SCIP's refutations.** For each free
+integer, try each value and propagate; refute the box if no value survives, fix the
+integer if one does; repeat to a fixpoint. Results:
+
+| box | SCIP | discopt probing |
+|---|---|---|
+| cold13_95, cold17_95, cool14_95, mild11_95, warm15, warm31_95 | infeasible, 0 nodes | refuted, 2-294 probes, 0.0-1.7 s |
+| cool12 | infeasible, 1 node | open (discopt's node LP refutes it) |
+| warm15_95 | infeasible, 1 node, 2.3 s | open |
+| freezing30_95, mild11 (each contains a solution) | feasible | open (soundness: 0/2 wrongly refuted) |
+
+On cool14_95, where the plain propagation tree is still open at 5000 nodes, probing
+refutes the box in 1.7 s.
+
+**Where discopt probes today.** Binary probing exists as a root presolve
+(`presolve/probing.rs`) and per node behind `DISCOPT_NODE_PROBING` (default OFF; the PF1
+spike measured +40% wall on `cvxnonsep_psig40r`). No heuristic probes the sub-box it is
+about to search: not RENS, not `lp_dive`, not the §148.1 sub-dive.
+
+**Next.** Probe a heuristic's sub-box (RENS, dive restarts) before searching it, so dead
+boxes are dropped in about 1 s instead of absorbing the budget. Entry experiment: add it
+to the §148.1 prototype and measure points found on the 10 gastrans against §148.1
+(A 4/10, C 6/10), with probing time reported.
