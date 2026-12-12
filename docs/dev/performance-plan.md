@@ -22188,3 +22188,37 @@ about to search: not RENS, not `lp_dive`, not the §148.1 sub-dive.
 boxes are dropped in about 1 s instead of absorbing the budget. Entry experiment: add it
 to the §148.1 prototype and measure points found on the 10 gastrans against §148.1
 (A 4/10, C 6/10), with probing time reported.
+
+### 148.8 Probing before the §148.1 sub-dives: 6/10 -> 8/10, by fixing, not refuting (2026-12-12)
+
+**Hypothesis (§148.7).** Probe a heuristic's sub-box with the DAG FBBT before searching
+it, and drop it if refuted. Then dead boxes stop absorbing the budget.
+
+**Experiment.** The §148.1 prototype with two new arms. BP is B (a RENS sub-dive every
+20 tree nodes) with the RENS box probed first. CP is C (the same sub-dive on the
+unrestricted node box) with the node box probed first. A probed box is skipped if
+refuted and otherwise tightened by the probing fixings; the cap is 600 probes or 4 s.
+All 10 gastrans instances, 800 nodes / 200 s, with B/BP and C/CP run as concurrent
+pairs. Every find was independently verified (`check_feasibility` 1e-5).
+
+| arm | points | notes |
+|---|---|---|
+| B | 4/10 | cool12, warm15, warm31_95 from the tree; warm15_95 from a sub-dive |
+| BP | 4/10 | node-for-node identical to B: all 25 RENS boxes are refuted by the first propagation pass, 12 probes in total |
+| C | 6/10 | cool12, mild11, mild11_95, warm15, warm15_95, warm31_95 (the same 6 as §148.1) |
+| CP | **8/10** | C's 6 plus cold13_95 and freezing30_95; 7 of 8 at the first sub-dive (tree node 1) in 10.4-15 s |
+
+cold17_95 and cool14_95 are found by no arm. CP spent 34.5 s on probing over the 10
+runs (7072 probes, 220 fixings).
+
+**The hypothesis is falsified, and the arm still gains.** CP's probing refuted 0 of 13
+boxes. The gain comes from the fixings: the root box, probed, is fixed on about 17
+integers, and the LP dive from it reaches a feasible assignment. In BP, the RENS boxes
+are already dead at the first propagation, so probing has nothing to add there.
+
+**Open question before porting.** Production root presolve already probes binaries
+(`presolve/probing.rs`, with a deadline). If its fixings on gastrans equal the
+prototype's, the production dives already see them and the gain lies elsewhere in the
+prototype. If they are fewer (its propagator lacks the DAG FBBT's square/abs rules
+(§147.2), or a budget stops it), the port is to have root probing reach the DAG FBBT's
+fixings before the dive. Measure that first.
