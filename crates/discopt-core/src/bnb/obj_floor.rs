@@ -248,16 +248,24 @@ impl ObjFloor {
                 hi[*col]
             };
             let m = univariate_min(cs, l, h);
-            if !m.is_finite() {
+            if m.is_nan() || m == f64::NEG_INFINITY {
                 return f64::NEG_INFINITY;
             }
-            total = add_down(total, m);
+            // `+inf` is an outward-rounded lower end that overflowed: the term's
+            // minimum over the box exceeds the largest double, so `f64::MAX` is a
+            // valid lower bound for it. Reading it as `-inf` (the old `!is_finite`
+            // test) threw away the bound exactly where it is decisive: bound
+            // propagation leaves far-out nodes with a side like `y >= 1.3e172`, where
+            // `3 y^2` overflows, and those nodes then kept their parent's bound and
+            // were re-split forever (MINLPLib ex8_1_4 under a sign-symmetry break:
+            // 1.2M nodes at the root bound in 20 s, against 83 nodes to `optimal`).
+            total = add_down(total, m.min(f64::MAX)).min(f64::MAX);
         }
         let v = sub_down(total, self.offset);
-        if v.is_finite() {
-            v
-        } else {
+        if v.is_nan() {
             f64::NEG_INFINITY
+        } else {
+            v.min(f64::MAX)
         }
     }
 }
@@ -290,6 +298,25 @@ mod tests {
         assert!((b - 10499266.666).abs() < 1.0, "{b}");
         let c = f.bound(&[-5.0, -INF], &[INF, -50.0]);
         assert!((c - 1249.5048).abs() < 1e-2, "{c}");
+    }
+
+    /// A term whose minimum over the box overflows is a huge bound, not no bound:
+    /// `3 y^2` on `[1.3e172, open)` is above every double, so the floor is
+    /// `f64::MAX`; it was `-inf`, which kept such nodes alive forever.
+    #[test]
+    fn overflowing_term_is_a_huge_bound_not_none() {
+        let f = ex4_1_5();
+        let b = f.bound(&[-1.0, 1.3e172], &[1.0, 1e20]);
+        assert_eq!(b, f64::MAX, "{b}");
+        // A term that is unbounded BELOW still voids the floor.
+        let g = ObjFloor {
+            constant: 0.0,
+            offset: 0.0,
+            terms: vec![(0, vec![0.0, 0.0, -1.0])],
+        };
+        assert_eq!(g.bound(&[1.3e172], &[1e20]), f64::NEG_INFINITY);
+        // A finite box still gives the ordinary bound.
+        assert!(f.bound(&[-1.0, -1.0], &[1.0, 1.0]).is_finite());
     }
 
     #[test]
