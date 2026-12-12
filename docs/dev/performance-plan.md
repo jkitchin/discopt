@@ -20658,3 +20658,49 @@ crudeoil_lee1_06's looser ON bound (3/3) is contention: it has no qualifying row
 reaches 79.76, inside OFF's 79.75-79.85. **Graduated default ON** (cert-clean, not harmful,
 tighter bounds where it applies); `DISCOPT_FBBT_UNIPOLY=0` restores the old FBBT. gams02 itself
 still gets no point at 30 s (above).
+
+## 154. #2492: gastrans582 -- the native kernel's children were solved cold; fixed-shape node LPs (2026-12-12)
+
+**Hypothesis** (§150 measured the Rust tree at 15 nodes in 32 s on gastrans582_mild10): the
+node LP is cold at nearly every child, and a warm child is ~100x cheaper. Evidence from the
+kernel's `node_observer`: the LP's row count grows by 12 per depth (m 11041 -> 11101), every
+child of a different shape solves cold at ~3,600-4,500 pivots (1.3-3.2 s), and the one child
+whose shape matched its parent's took 24 pivots in 0.017 s. Kill criterion: warm starts do not
+engage, or node LP time does not fall.
+
+**Cause.** Per-section row counts in `assemble_lp_rows` (temporary instrumentation, removed):
+fixed rows 3793 and the fixed-width terms 1784 are constant; the affine-form McCormick and
+square rows (`blf`, 820 terms) grow 3240 -> 3272 and the univariate-form rows (`uni`, 561 terms)
+2224 -> 2240 as branching closes factor intervals that are open or non-finite at the root. The
+generators drop a row the box makes undefined, so `m` changes and `solve_spatial_node_with_cuts`
+refuses the parent basis (`warm_shape_mismatch`).
+
+**First fix and what it left.** Every generator pushes a fixed number of rows in fixed positions,
+an empty `0 <= 0` row per row left out (no constraint, so the feasible set is unchanged). On the
+same 32 s slice: 15 -> 67 nodes, 1 -> 50 warm starts, 0 shape mismatches; but warm children still
+took ~3,700 pivots. The simplex counters (`profile_counters_py` around the tree call) showed why:
+`DualPrepRejectSingular` 7 of 10. A child box changes envelope *coefficients* too (the
+McCormick rows of a factor fixed by branching become copies of one another), so the parent
+basis is singular for the child and the dual simplex falls back cold.
+
+**Second fix.** HiGHS meets a singular warm basis by replacing each unpivoted basic column with
+the logical of a row left without a pivot (`HFactor::buildMarkSingC`); `repair_singular_warm_basis`
+does the same with the in-tree port of that factor and parks each removed column at a finite
+bound. The dual simplex still verifies the start (dual feasibility, flips) exactly as before.
+Cost 1.4 ms per node (0.17 s over 121 calls, 10 repaired). Result on the slice: **204 nodes**,
+191 warm starts, `DualPrepRejectSingular` 1, **median 10 pivots per warm child**, node LP 12.9 of
+32 s, max depth 34. Both pieces sit behind `DISCOPT_KERNEL_FIXED_ROWS` (default OFF): the
+vertex and the simplex path change, so §5 applies.
+
+**What it does not do: gastrans582 at 30 s.** Six instances, `Model.solve(time_limit=30)`,
+arms interleaved, load 1.0-2.1: no point in either arm, every run the Python tree at 3 nodes.
+A 30 s timeline shows why: the kernel is entered at 18.8 s, its root LP (~2.5 s) meets the
+remaining budget, and the tree never runs. Even given 120 s (204 nodes) the kernel reached no
+integral LP point, and the primal hook fired once. So node speed is not gastrans582's 30 s
+lever; the ~19 s before the kernel and the absence of a point-finding dive are.
+
+**Tests.** Rust `fixed_rows_give_every_box_the_same_lp_shape_and_bound`,
+`fixed_rows_let_the_child_warm_start_from_its_parent`,
+`a_singular_warm_basis_is_repaired_with_a_logical`; flag-forced `cargo test --lib bnb::` 628
+passed; `test_2492_kernel_fixed_rows.py` (an integer square-of-sum model: OFF 16 mismatches and
+475 node pivots, ON 0 and 126, both certifying -23.34).
