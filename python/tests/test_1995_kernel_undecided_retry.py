@@ -124,6 +124,10 @@ def test_the_opt_out_is_the_tree_before_the_retry(monkeypatch, request):
     # #2441 item 2: undercover's seed is the optimum, so the root certifies
     # with no node LP and neither retry is reached; pinned off for the same reason.
     monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
+    # #2491: the heuristics-first phase's ``feasibility_nlp`` finds the optimum
+    # (4.99999988) and certifies the root whenever the phase finishes inside the 3 s
+    # solve, which depends on machine speed (CI: 1 node); pinned off likewise.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
     if rerun_with_lp_rescue_off(request):
         return
     monkeypatch.setenv(FLAG, "0")
