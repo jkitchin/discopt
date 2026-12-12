@@ -691,6 +691,8 @@ counters!(
     RestartIncumbentShort,
     RestartIncumbentKept,
     RestartIncumbentDropped,
+    // #2531 (`DISCOPT_MILP_SYM_SEEDED`): seeded searches that kept symmetry handling.
+    MilpSymSeededKept,
     RcFixCalls,
     RcFixNodesHit,
     RcFixCols,
