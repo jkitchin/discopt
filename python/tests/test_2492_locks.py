@@ -134,3 +134,37 @@ def test_phase_runs_locks_unless_switched_off(monkeypatch):
     )
     assert S.HEUR_FIRST_STATS.get("locks:found", 0) == 1, dict(S.HEUR_FIRST_STATS)
     assert r.objective == pytest.approx(0.0, abs=1e-6)
+
+
+def _tie_model() -> dm.Model:
+    """``y`` binary appears only in the nonlinear row ``x * y <= 1``, so it is locked
+    once each way (a tie); both ``y = 0`` and ``y = 1`` survive propagation."""
+    m = dm.Model("locks_tie")
+    x = m.continuous("x", lb=0, ub=2)
+    y = m.binary("y")
+    m.subject_to(x * y <= 1)
+    m.minimize(x - y)
+    return m
+
+
+def test_tie_up_flag_default_off(monkeypatch):
+    from discopt._relax.locks_rounding import locks_tie_up_enabled
+
+    monkeypatch.delenv("DISCOPT_LOCKS_TIE_UP", raising=False)
+    assert not locks_tie_up_enabled()
+    monkeypatch.setenv("DISCOPT_LOCKS_TIE_UP", "1")
+    assert locks_tie_up_enabled()
+
+
+@pytest.mark.parametrize("flag, expect", [("0", 0.0), ("1", 1.0)])
+def test_a_tie_goes_down_unless_the_tie_up_flag(monkeypatch, flag, expect):
+    monkeypatch.setenv("DISCOPT_LOCKS_TIE_UP", flag)
+    m = _tie_model()
+    ev, lb, ub = _bounds(m)
+    is_int = np.asarray(H._int_mask(m), bool)
+    down, up = lock_counts(m, ev, lb, ub)
+    j = int(np.flatnonzero(is_int)[0])
+    assert (down[j], up[j]) == (1, 1)
+    fx = locks_fixing(m, ev, lb, ub, is_int)
+    assert fx.status == "fixed" and fx.ties == 1 and fx.flipped == 0
+    assert fx.lb[j] == fx.ub[j] == expect

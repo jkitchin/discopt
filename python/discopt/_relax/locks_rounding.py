@@ -29,6 +29,7 @@ monotonicity, which this does not attempt).
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -36,7 +37,21 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 
-__all__ = ["LocksFixing", "lock_counts", "locks_fixing"]
+__all__ = ["LocksFixing", "lock_counts", "locks_fixing", "locks_tie_up_enabled"]
+
+
+def locks_tie_up_enabled() -> bool:
+    """``DISCOPT_LOCKS_TIE_UP`` (default OFF, #2492): a column with as many up as down
+    locks is fixed at its upper bound first instead of its lower.
+
+    SCIP breaks such a tie up with probability ``heuristics/locks/roundupprobability``
+    = 0.67. That random rule, seeded 0-3, gives no point on MINLPLib transswitch0039r
+    (sub-NLP ERROR on all four); rounding every tie up gives a verified point there
+    (section 151 of ``docs/dev/performance-plan.md``). The line binaries there have
+    40 up and 40 down locks in SCIP and tie in discopt too. Default OFF until its
+    section 5 panel (``docs/dev/flag-retirement-audit.md``).
+    """
+    return os.environ.get("DISCOPT_LOCKS_TIE_UP", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def lock_counts(model, evaluator, lb: np.ndarray, ub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -100,6 +115,8 @@ class LocksFixing:
     #: Fixings whose first value propagation refuted and whose other value it kept.
     flipped: int = 0
     propagations: int = 0
+    #: Columns fixed (or tried) with as many up as down locks.
+    ties: int = 0
     wall: float = 0.0
     order: list = field(default_factory=list)
 
@@ -145,14 +162,19 @@ def locks_fixing(
     # Most locks first (SCIP's order), ties by column index (deterministic).
     order = cols[np.lexsort((cols, -(down[cols] + up[cols])))]
     out = LocksFixing("fixed", order=order.tolist())
+    tie_up = locks_tie_up_enabled()
     for j in order.tolist():
         if deadline is not None and time.perf_counter() > deadline:
             out.status = "time limit"
             break
         if prop.lb[j] == prop.ub[j]:
             continue
-        # Toward the side with fewer locks (rounding up breaks up-locked rows).
-        first, second = _fix_value(float(prop.lb[j]), float(prop.ub[j]), up[j] < down[j])
+        # Toward the side with fewer locks (rounding up breaks up-locked rows); a tie
+        # goes down unless ``DISCOPT_LOCKS_TIE_UP``.
+        tie = bool(up[j] == down[j])
+        out.ties += tie
+        prefer_up = bool(up[j] < down[j]) or (tie and tie_up)
+        first, second = _fix_value(float(prop.lb[j]), float(prop.ub[j]), prefer_up)
         if prop.trial(j, first, deadline):
             out.fixed += 1
             continue

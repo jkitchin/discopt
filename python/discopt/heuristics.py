@@ -1168,6 +1168,7 @@ def locks(
         fixing=fx.status,
         fixed=fx.fixed,
         flipped=fx.flipped,
+        ties=fx.ties,
         propagations=fx.propagations,
         fix_s=fx.wall,
     )
