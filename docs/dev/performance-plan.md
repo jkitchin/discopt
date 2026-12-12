@@ -21746,3 +21746,32 @@ re-running a declined call with no deadline:
 The build is two whole relaxation builds (probe box, then real box). Halving
 it would not fit most of the 19 into what the setup leaves; the measurement
 does not support a build-deadline change yet.
+
+### 148.5 The separable objective floor in the kernel, and open factors
+
+The kernel declined a free original column that is a factor of a lifted term
+(#2011); the Python tree takes such a model and bounds its open-box nodes with
+the #1869 separable polynomial floor. Ported: `bnb/obj_floor.rs` (the floor,
+outward-rounded interval B&B per univariate term), handed to the kernel as
+`obj_floor` and applied per node as `max(LP bound, floor)`, also on an
+`Unbounded` (undecided) node; an open column is split at the #1869 point.
+Without the floor, ex4_1_5 and ex8_1_4 ran 1.4M kernel nodes with no bound;
+with it, 0.61 s / 769 nodes and 0.28 s.
+
+`DISCOPT_KERNEL_OPEN_FACTORS` admits the factor only after the #2422 clamp
+route declines (first measured on the first build, where it took chenery from
+the clamp route: certified 5.3 s -> bound -1210.47 at 30 s). Rerun on the 135
+instances the first panel moved, 30 s: 0 wrong, certified 14 -> 15 (+ex7_3_4,
++ex8_1_5, -tricp), bounds tighter on 35 and looser on 27 (wager 13677 -> 3535,
+waste 221.3 -> 0). Kept OFF as a documented opt-in; audit row.
+
+### 148.6 Root starts in the kernel seed (falsified)
+
+tricp under open factors is a primal gap: kernel bound 0 = optimum, incumbent
+144.5, while the Python tree's deterministic root starts (quarter points of the
+box) reach about -1.8e-6 in 1 s. A seed step solving from those starts
+(`DISCOPT_KERNEL_SEED_ROOT_STARTS`, never merged) was panelled on the 44
+continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
+(SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
+rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
+(no instance gained, incumbents not better) fired; not shipped.
