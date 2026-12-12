@@ -144,6 +144,30 @@ impl Lurking {
         }
     }
 
+    /// `getLurkingBounds`: every stored bound tighter than the box `col_lower` /
+    /// `col_upper`, as `(key, col, is_upper, value)`, columns in order, lower bounds
+    /// before upper ones, each list in key order.
+    pub(super) fn bounds(
+        &self,
+        col_lower: &[f64],
+        col_upper: &[f64],
+    ) -> Vec<(f64, usize, bool, f64)> {
+        let mut out = Vec::new();
+        for col in 0..self.ns {
+            for &(k, b) in &self.lower[col] {
+                if b as f64 > col_lower[col] {
+                    out.push((k, col, false, b as f64));
+                }
+            }
+            for &(k, b) in &self.upper[col] {
+                if (b as f64) < col_upper[col] {
+                    out.push((k, col, true, b as f64));
+                }
+            }
+        }
+        out
+    }
+
     /// `propagateRootRedcost`: drop entries at or below `lower_bound`, then hand every
     /// stored bound whose key is at least the upper limit (plus the soundness slack)
     /// and that is tighter than the domain's to `apply(col, is_upper, value)`, which
@@ -332,6 +356,75 @@ mod tests {
             true
         });
         assert_eq!(got, Some(2.0));
+    }
+
+    /// `bounds` lists exactly the stored bounds tighter than the box, and each key is a
+    /// cutoff at which `propagate` applies that bound (so the root reduced-cost dive that
+    /// orders by key applies only bounds the store itself would apply at that limit).
+    #[test]
+    fn bounds_lists_tighter_entries_with_their_cutoffs() {
+        let mut s = Lurking::new(2, 1e-6);
+        s.add_root(
+            &[
+                RootRc {
+                    col: 0,
+                    dir: 1,
+                    rc: 1.0,
+                    bound: 0.0,
+                    other: 10.0,
+                },
+                RootRc {
+                    col: 1,
+                    dir: -1,
+                    rc: -0.5,
+                    bound: 8.0,
+                    other: 0.0,
+                },
+            ],
+            0.0,
+            f64::NEG_INFINITY,
+        );
+        let all = s.bounds(&[0.0, 0.0], &[10.0, 8.0]);
+        assert_eq!(all.len(), s.len());
+        assert!(all.iter().any(|e| e.2) && all.iter().any(|e| !e.2));
+        let mut checks = 0usize;
+        for &(key, col, up, v) in &all {
+            if up {
+                assert!(v < [10.0, 8.0][col]);
+            } else {
+                assert!(v > 0.0);
+            }
+            let ulim = key - 1e-6 * (1.0 + key.abs()) - 1e-9;
+            let mut hit = false;
+            s.clone().propagate(
+                f64::NEG_INFINITY,
+                ulim,
+                &[0.0, 0.0],
+                &[10.0, 8.0],
+                |c, u2, w| {
+                    if c == col && u2 == up && ((up && w <= v) || (!up && w >= v)) {
+                        hit = true;
+                    }
+                    true
+                },
+            );
+            assert!(
+                hit,
+                "bound ({key}, {col}, {up}, {v}) not applied at its cutoff"
+            );
+            checks += 1;
+        }
+        // Tightening the box removes the entries it already implies.
+        let tight = s.bounds(&[0.0, 5.0], &[3.0, 8.0]);
+        for &(_, col, up, v) in &tight {
+            assert!(if up {
+                v < [3.0, 8.0][col]
+            } else {
+                v > [0.0, 5.0][col]
+            });
+        }
+        assert!(tight.len() < all.len());
+        assert!(checks >= 4, "probe ran {checks} checks");
     }
 
     /// A fractional stored bound is skipped, not truncated.

@@ -256,6 +256,9 @@ pub struct PresolveStats {
     /// Aggregator implied-free tests decided by `Work::implied_free_screen` without
     /// the exact recomputation.
     pub implied_free_screened: usize,
+    /// Row aggregates built for the implied-free screen (`Work::row_agg_at_epoch`): the
+    /// screen's work, as it reads each row it builds in full.
+    pub row_agg_builds: usize,
     /// The caller's deadline stopped presolve before its fixpoint (`presolve_until`).
     /// Every reduction applied up to then is complete, so the result is a valid, less
     /// reduced problem.
@@ -923,6 +926,9 @@ struct Work {
     /// of them, scanning all its rows every time: 54 of 58 s of presolve on
     /// neos-4971100-bodrog (615k tests on columns of > 50 rows, 6 of them accepted).
     implied_free_rejected: Vec<u64>,
+    /// Scratch for `aggregate`, `usize::MAX` between calls: a column's position in the
+    /// row being rewritten, so each lookup is O(1) instead of a scan of the row.
+    agg_pos: Vec<usize>,
     /// Stop between rows / passes once this passes (`presolve_until`).
     deadline: Option<std::time::Instant>,
     /// Answer repeat implied-free tests from `implied_free_rejected` (always, outside
@@ -1027,6 +1033,7 @@ impl Work {
             stats: PresolveStats::default(),
             epoch: 0,
             implied_free_rejected: vec![u64::MAX; f.n],
+            agg_pos: vec![usize::MAX; f.n],
             deadline: None,
             cache_implied_free: true,
             probing_dual_fix: false,
@@ -3155,6 +3162,11 @@ impl Work {
             if self.cache_implied_free && self.implied_free_rejected[s] == self.epoch {
                 // Rejected already, with nothing changed since: the same answer.
                 self.stats.implied_free_cached += 1;
+                #[cfg(test)]
+                assert!(
+                    self.implied_free_rejects_exact(s),
+                    "stale implied-free cache: {s}"
+                );
                 continue;
             }
             // Implied free (HiGHS `isImpliedFree`): the rows containing x_s, with the
@@ -3185,17 +3197,32 @@ impl Work {
                     }
                 }
             }
-            // Fill-in: new entries in the other rows of x_s.
+            // Fill-in: new entries in the other rows of x_s, i.e. the columns of row r
+            // other than x_s missing from row q (HiGHS `countFillin`). Counted against a
+            // mark of row r's columns, so a row costs its length, not the product of the
+            // two lengths, and stopped once over the limit, as in HiGHS: the count only
+            // grows, so the decision is the same.
             let mut fill: i64 = -((ri.len() + self.col_rows[s].len()) as i64 - 1);
+            for &k in &ri {
+                self.agg_pos[k] = 0;
+            }
+            let others = ri.len() as i64 - 1;
             for &q in &self.col_rows[s] {
                 if q == r || !self.row_alive[q] {
                     continue;
                 }
-                for &k in &ri {
-                    if k != s && !self.rows[q].0.contains(&k) {
-                        fill += 1;
-                    }
+                let shared = self.rows[q]
+                    .0
+                    .iter()
+                    .filter(|&&k| k != s && self.agg_pos[k] == 0)
+                    .count() as i64;
+                fill += others - shared;
+                if fill > MAX_FILLIN {
+                    break;
                 }
+            }
+            for &k in &ri {
+                self.agg_pos[k] = usize::MAX;
             }
             if fill > MAX_FILLIN {
                 continue;
@@ -3231,6 +3258,13 @@ impl Work {
                 let coef = self.rows[q].1[pq];
                 self.rows[q].0.swap_remove(pq);
                 self.rows[q].1.swap_remove(pq);
+                // Positions of row q's columns, kept current through every swap-remove
+                // and push below, so the row ends in the same order as with a scan.
+                // Filled from the back so a repeated column maps to its first entry,
+                // as `position` would.
+                for (i, &k) in self.rows[q].0.iter().enumerate().rev() {
+                    self.agg_pos[k] = i;
+                }
                 if self.lo[q].is_finite() {
                     self.lo[q] -= coef * c0;
                 }
@@ -3240,20 +3274,50 @@ impl Work {
                 self.shift[q] += coef * c0;
                 for &(k, v) in &terms {
                     let add = -coef * v / a;
-                    if let Some(pk) = self.rows[q].0.iter().position(|&j| j == k) {
+                    let pk = self.agg_pos[k];
+                    if pk != usize::MAX {
                         self.rows[q].1[pk] += add;
+                        let len = self.rows[q].0.len();
                         self.cancel_entry(q, pk);
+                        if self.rows[q].0.len() < len {
+                            // Swap-removed: the last entry moved into `pk`.
+                            self.agg_pos[k] = usize::MAX;
+                            if pk < len - 1 {
+                                self.agg_pos[self.rows[q].0[pk]] = pk;
+                            }
+                        }
                     } else if add != 0.0 {
+                        self.agg_pos[k] = self.rows[q].0.len();
                         self.rows[q].0.push(k);
                         self.rows[q].1.push(add);
                         self.col_rows[k].push(q);
                     }
                 }
+                for i in 0..self.rows[q].0.len() {
+                    let k = self.rows[q].0[i];
+                    self.agg_pos[k] = usize::MAX;
+                    self.forget_col_caches(k);
+                }
+                self.row_agg[q] = None;
             }
+            for &k in &ri {
+                self.forget_col_caches(k);
+            }
+            self.row_agg[r] = None;
             self.stats.aggregated += 1;
             return true;
         }
         false
+    }
+
+    /// Drops column `k`'s implied-free and implied-integral answers cached at the
+    /// current epoch. `aggregate` calls it on every column of row `r` and of each row it
+    /// rewrote, and drops those rows' [`RowAgg`]s: the only state an aggregation
+    /// changes that the caches read (it writes no column bound or implied bound), so
+    /// the aggregator loop can keep the epoch across a success.
+    fn forget_col_caches(&mut self, k: usize) {
+        self.implied_free_rejected[k] = u64::MAX;
+        self.implied_integral_seen[k] = (u64::MAX, false);
     }
 
     /// HiGHS `detectImpliedIntegers` (`HPresolve.cpp:7261-7265`, with `isImpliedInteger`
@@ -3456,40 +3520,69 @@ impl Work {
             .as_ref()
             .is_some_and(|a| a.epoch == self.epoch);
         if !fresh {
-            let mut agg = RowAgg {
-                epoch: self.epoch,
-                maxabs: 0.0,
-                smin: 0.0,
-                nmin: 0,
-                smax: 0.0,
-                nmax: 0,
-                abs: 0.0,
-                pos: std::collections::HashMap::with_capacity(self.rows[q].0.len()),
-            };
-            for (p, (&k, &v)) in self.rows[q].0.iter().zip(&self.rows[q].1).enumerate() {
-                agg.maxabs = agg.maxabs.max(v.abs());
-                agg.pos.entry(k).or_insert(p);
-                let (lk, uk) = self.eff_bounds(q, k);
-                let (lo_c, hi_c) = if v > 0.0 {
-                    (v * lk, v * uk)
-                } else {
-                    (v * uk, v * lk)
+            self.stats.row_agg_builds += 1;
+            self.row_agg[q] = Some(self.build_row_agg(q));
+        } else {
+            #[cfg(test)]
+            {
+                // A kept aggregate is the one a rebuild would give, bit for bit.
+                let (a, b) = (
+                    self.row_agg[q].as_ref().expect("fresh"),
+                    self.build_row_agg(q),
+                );
+                let bits = |x: &RowAgg| {
+                    (
+                        x.maxabs.to_bits(),
+                        x.smin.to_bits(),
+                        x.nmin,
+                        x.smax.to_bits(),
+                        x.nmax,
+                        x.abs.to_bits(),
+                    )
                 };
-                if lo_c.is_finite() {
-                    agg.smin += lo_c;
-                    agg.abs += lo_c.abs();
-                } else {
-                    agg.nmin += 1;
-                }
-                if hi_c.is_finite() {
-                    agg.smax += hi_c;
-                    agg.abs += hi_c.abs();
-                } else {
-                    agg.nmax += 1;
-                }
+                assert!(
+                    bits(a) == bits(&b) && a.pos == b.pos,
+                    "stale row aggregate: {q}"
+                );
             }
-            self.row_agg[q] = Some(agg);
         }
+    }
+
+    /// Row `q`'s [`RowAgg`] at the current epoch, from scratch.
+    fn build_row_agg(&self, q: usize) -> RowAgg {
+        let mut agg = RowAgg {
+            epoch: self.epoch,
+            maxabs: 0.0,
+            smin: 0.0,
+            nmin: 0,
+            smax: 0.0,
+            nmax: 0,
+            abs: 0.0,
+            pos: std::collections::HashMap::with_capacity(self.rows[q].0.len()),
+        };
+        for (p, (&k, &v)) in self.rows[q].0.iter().zip(&self.rows[q].1).enumerate() {
+            agg.maxabs = agg.maxabs.max(v.abs());
+            agg.pos.entry(k).or_insert(p);
+            let (lk, uk) = self.eff_bounds(q, k);
+            let (lo_c, hi_c) = if v > 0.0 {
+                (v * lk, v * uk)
+            } else {
+                (v * uk, v * lk)
+            };
+            if lo_c.is_finite() {
+                agg.smin += lo_c;
+                agg.abs += lo_c.abs();
+            } else {
+                agg.nmin += 1;
+            }
+            if hi_c.is_finite() {
+                agg.smax += hi_c;
+                agg.abs += hi_c.abs();
+            } else {
+                agg.nmax += 1;
+            }
+        }
+        agg
     }
 
     /// A screen for [`Self::implied_free_rejects_exact`]: `Some(answer)` when that
@@ -3629,6 +3722,12 @@ impl Work {
             let (e, v) = self.implied_integral_seen[s];
             if e == self.epoch {
                 self.stats.implied_integral_cached += 1;
+                #[cfg(test)]
+                assert_eq!(
+                    v,
+                    self.implied_integral(s),
+                    "stale implied-integral cache: {s}"
+                );
                 return v;
             }
         }
@@ -4686,16 +4785,65 @@ impl Work {
                 yup[r].0 = b;
             }
         }
-        // Column entries over alive rows.
+        // Column entries over alive rows: for each row of `col_rows[k]`, the coefficient
+        // of k's first entry in it. Read off a column-major snapshot of the rows
+        // (sorted by row) instead of scanning each row, which cost a row's length per
+        // entry: measured on a VRPDDP MILP (161k rows), 2.9 s of a pass. The snapshot
+        // stays exact through the fixes below: `fix_col` only removes the fixed
+        // column's entries, so every other entry keeps its value, and the first entry
+        // of a column moves only in a row holding that column twice, which is read
+        // live instead.
+        let mut snap: Vec<Vec<(usize, f64)>> = vec![Vec::new(); self.n];
+        let mut dup_row = vec![false; m];
+        let mut seen = vec![usize::MAX; self.n];
+        for (q, (cols, vals)) in self.rows.iter().enumerate() {
+            if !self.row_alive[q] {
+                continue;
+            }
+            for (&k, &a) in cols.iter().zip(vals) {
+                if seen[k] == q {
+                    dup_row[q] = true;
+                } else {
+                    seen[k] = q;
+                    snap[k].push((q, a));
+                }
+            }
+        }
+        drop(seen);
         let col_entries = |w: &Work, k: usize| -> Vec<(usize, f64)> {
             let mut e = Vec::new();
             for &q in &w.col_rows[k] {
                 if !w.row_alive[q] {
                     continue;
                 }
-                if let Some(p) = w.rows[q].0.iter().position(|&t| t == k) {
-                    e.push((q, w.rows[q].1[p]));
+                let a = if dup_row[q] {
+                    w.rows[q]
+                        .0
+                        .iter()
+                        .position(|&t| t == k)
+                        .map(|p| w.rows[q].1[p])
+                } else {
+                    snap[k]
+                        .binary_search_by_key(&q, |&(r, _)| r)
+                        .ok()
+                        .map(|i| snap[k][i].1)
+                };
+                if let Some(a) = a {
+                    e.push((q, a));
                 }
+            }
+            #[cfg(test)]
+            {
+                // The scan the snapshot replaces.
+                let mut scan = Vec::new();
+                for &q in &w.col_rows[k] {
+                    if w.row_alive[q] {
+                        if let Some(p) = w.rows[q].0.iter().position(|&t| t == k) {
+                            scan.push((q, w.rows[q].1[p]));
+                        }
+                    }
+                }
+                assert_eq!(e, scan, "dominated_cols snapshot diverged at column {k}");
             }
             e
         };
@@ -5696,7 +5844,7 @@ impl Work {
         for r in 0..self.rows.len() {
             // Between rows every applied reduction is complete: stopping here leaves a
             // valid, less reduced problem.
-            if r % 256 == 0 && self.out_of_time() {
+            if self.out_of_time() {
                 return changed;
             }
             if !self.row_alive[r] || self.infeasible {
@@ -5796,15 +5944,16 @@ impl Work {
         if self.doubletons_first {
             self.epoch += 1;
             for r in 0..self.rows.len() {
-                if r % 256 == 0 && self.out_of_time() {
+                if self.out_of_time() {
                     return changed;
                 }
                 if !self.row_alive[r] {
                     continue;
                 }
                 if self.rows[r].0.len() >= 3 && self.lo[r] == self.up[r] && self.aggregate(r) {
+                    // No epoch bump: `aggregate` dropped exactly the cache entries its
+                    // rewrite affected ([`Work::forget_col_caches`]).
                     changed = true;
-                    self.epoch += 1;
                 }
                 if self.infeasible {
                     return false;
@@ -7401,20 +7550,36 @@ mod tests {
 
     /// The implied-free rejection cache answers only what the uncached rule would:
     /// cached and uncached presolve agree exactly (form, kept rows/columns, postsolve
-    /// stack) on 300 random IPs and on a dense-column problem where the cache fires.
-    /// Counts the comparisons and the cache hits it relied on (CLAUDE.md section 6).
+    /// stack) on 300 random IPs and on a dense-column problem where the cache fires,
+    /// with the aggregator in either order. In the doubletons-first order the caches
+    /// outlive an aggregation (only what it rewrote is dropped,
+    /// [`Work::forget_col_caches`]), so that arm also counts the aggregations it
+    /// compared across. Counts the comparisons and the cache hits it relied on
+    /// (CLAUDE.md section 6).
     #[test]
     fn implied_free_cache_is_exact() {
         let mut r = Lcg(0x5eed_cafe);
         let (mut compared, mut hits) = (0usize, 0usize);
         let mut int_hits = 0usize;
         static SCREENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static AGGREGATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         // Returns (comparisons, cache hits, implied-integral cache hits).
         let check = |f: &RowForm| {
             let (mut n, mut h, mut hi) = (0usize, 0usize, 0usize);
-            for (ii, sp) in [(false, false), (true, false), (true, true)] {
-                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false, false, false, None);
-                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false, false, false, None);
+            for (ii, sp, df) in [
+                (false, false, true),
+                (true, false, true),
+                (true, true, true),
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+            ] {
+                let df = Some(df);
+                let a = presolve_impl(f, 1e-9, 20, ii, sp, None, true, false, false, false, df);
+                let b = presolve_impl(f, 1e-9, 20, ii, sp, None, false, false, false, false, df);
+                if df == Some(true) {
+                    AGGREGATED.fetch_add(a.stats.aggregated, std::sync::atomic::Ordering::Relaxed);
+                }
                 assert_eq!(b.stats.implied_free_cached, 0);
                 assert_eq!(b.stats.implied_integral_cached, 0);
                 assert_eq!(b.stats.implied_free_screened, 0);
@@ -7466,11 +7631,95 @@ mod tests {
         hits += h;
         int_hits += hi;
         assert!(h > 0, "the dense column never hit the cache");
-        assert_eq!(compared, 903);
+        assert_eq!(compared, 1806);
+        let aggregated = AGGREGATED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(aggregated > 0, "no aggregation in the doubletons-first arm");
         assert!(hits > 0);
         assert!(int_hits > 0, "the implied-integral cache never answered");
         let screened = SCREENED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(screened > 0, "the implied-free screen never decided a test");
+    }
+
+    /// An aggregation keeps the implied-free screen's row aggregates for every row it
+    /// did not rewrite. The model has the shape that made each aggregator call cost
+    /// ~15 ms on a VRPDDP MILP (161k rows): long equality rows whose bounded columns,
+    /// each in two rows, are tested and rejected before a free column of the row is
+    /// aggregated. When every aggregation invalidated every aggregate, each row's
+    /// rejected candidates rebuilt all their other rows: measured here 426 builds
+    /// against 79, for the same 40 aggregations and 1,070 screened tests.
+    #[test]
+    fn aggregation_keeps_untouched_row_aggregates() {
+        let mut r = Lcg(0x2_0251_2111);
+        let (m, len) = (40usize, 24usize);
+        let nb = m * len / 2; // bounded columns, two rows each
+        let n = nb + m; // plus one free column per row
+        let mut rows: Vec<(Vec<usize>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); m];
+        for j in 0..nb {
+            let mut used = Vec::new();
+            while used.len() < 2 {
+                let q = r.below(m as u64) as usize;
+                if !used.contains(&q) {
+                    used.push(q);
+                }
+            }
+            for q in used {
+                rows[q].0.push(j);
+                rows[q].1.push(r.int(1, 9) as f64);
+            }
+        }
+        // The free column of row q is also in row q + 1: two rows, as many as each
+        // bounded column, so the (stable) candidate order tries the bounded ones first.
+        for q in 0..m {
+            rows[q].0.push(nb + q);
+            rows[q].1.push(1.0);
+            rows[(q + 1) % m].0.push(nb + q);
+            rows[(q + 1) % m].1.push(2.0);
+        }
+        let mut l = vec![0.0; n];
+        let mut u = vec![1.0; n];
+        for j in nb..n {
+            l[j] = -INF;
+            u[j] = INF;
+        }
+        let rhs: Vec<f64> = (0..m).map(|_| r.int(5, 20) as f64).collect();
+        let f = RowForm {
+            n,
+            rows,
+            lo: rhs.clone(),
+            up: rhs,
+            c: (0..n).map(|j| (j % 5) as f64 - 2.0).collect(),
+            l,
+            u,
+            is_int: vec![false; n],
+        };
+        let p = presolve_impl(
+            &f,
+            1e-9,
+            1,
+            false,
+            false,
+            None,
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+        );
+        assert!(
+            p.stats.aggregated >= m / 2,
+            "aggregated {}",
+            p.stats.aggregated
+        );
+        assert!(
+            p.stats.implied_free_screened > 0,
+            "the screen never decided a test"
+        );
+        assert!(
+            p.stats.row_agg_builds <= 3 * m,
+            "{} row aggregates built for {} aggregations over {m} rows",
+            p.stats.row_agg_builds,
+            p.stats.aggregated
+        );
     }
 
     /// A deadline already past stops presolve before its first pass: no reduction, a
