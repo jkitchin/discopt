@@ -354,6 +354,30 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_lp_dive.py",
+        "return max(1, int((deadline - time.perf_counter()) * 1000.0))",
+        1,
+        "derived",  # #2491: ms conversion of lp_dive's deadline (_LP_DIVE_FRAC of the rest)
+    ),
+    (
+        "_relax/primal_heuristics.py",
+        "_t_entry + float(time_budget) * (0.25 if _phase_split else 1.0)",
+        1,
+        "split",  # #2491 subnlp: its caller's slice split between refutation and NLP
+    ),
+    (
+        "_relax/primal_heuristics.py",
+        "budget = (float(deadline) - _now()) / rounds_left",
+        1,
+        "split",  # #2491 oa_rounding: its own deadline shared by its remaining rounds
+    ),
+    (
+        "solver.py",
+        "ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(",
+        1,
+        "split",  # #2491 second pass ends by 0.7 of the solve's limit; its length is capped (ext)
+    ),
+    (
         "_early_primal.py",
         "bp_deadline = now + 0.5 * max(0.0, deadline - now)",
         1,

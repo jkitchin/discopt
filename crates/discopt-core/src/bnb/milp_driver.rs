@@ -904,6 +904,39 @@ fn highs_root_rens() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`root_reduced_cost_enabled`] (per thread).
+    static ROOT_REDCOST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_HIGHS_ROOT_REDCOST`: HiGHS's root reduced-cost heuristic
+/// ([`try_root_reduced_cost`], `mip_heuristic_run_root_reduced_cost`, on by default in
+/// HiGHS 1.16). A documented opt-in (default OFF, `=1` opts in), not a stalled
+/// graduation: sound on four MIPLIB-38 + M panels, but measured harmful (neos17 lost in
+/// every rep; without the heuristic's cutoff refusal, mik-250-20-75-5 stalls instead).
+/// Both trace to restarts: a restarted search carries the earlier incumbent only as its
+/// objective cutoff, where HiGHS keeps the incumbent, so a restarted root cannot tell an
+/// improvement from a point worse than the cutoff. Carrying the incumbent across
+/// restarts (#2531), then a panel with no certificate lost, would change that (audit row in
+/// `docs/dev/flag-retirement-audit.md`). Read per solve, refusing garbage.
+fn root_reduced_cost_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ROOT_REDCOST_TEST.with(|c| c.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_ROOT_REDCOST") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_ROOT_REDCOST={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// Under `DISCOPT_MILP_ROOT_CMIR=highs`: whether the tree plunges (gap plan §12.28):
 /// each batch first continues the plunges of the previous one (each branched node's
 /// preferred child, HiGHS `kRootSol`), up to [`PLUNGE_LIMIT`] nodes per plunge, then
@@ -1278,6 +1311,10 @@ struct IncProp {
     queue: Vec<usize>,
     queued: Vec<bool>,
     work: usize,
+    /// With `trailing` on, every bound write first records `(col, lower, upper)` here,
+    /// so [`IncProp::undo`] can return to a [`IncProp::mark`] without a copy of the box.
+    trail: Vec<(usize, f64, f64)>,
+    trailing: bool,
 }
 
 impl IncProp {
@@ -1313,6 +1350,27 @@ impl IncProp {
             queue: Vec::new(),
             queued: vec![false; m],
             work: 0,
+            trail: Vec::new(),
+            trailing: false,
+        }
+    }
+
+    /// The trail position to [`IncProp::undo`] to (needs `trailing`).
+    fn mark(&self) -> usize {
+        debug_assert!(self.trailing);
+        self.trail.len()
+    }
+
+    /// Restore every bound written since `mark` and drop the pending queue (an
+    /// infeasible `set` returns with rows still queued).
+    fn undo(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let (j, lo, hi) = self.trail.pop().expect("trail longer than mark");
+            self.l[j] = lo;
+            self.u[j] = hi;
+        }
+        for r in self.queue.drain(..) {
+            self.queued[r] = false;
         }
     }
 
@@ -1328,6 +1386,9 @@ impl IncProp {
     /// Set `j`'s bounds to `[lo, hi]` and propagate; `false` when the box is empty.
     fn set(&mut self, j: usize, lo: f64, hi: f64) -> bool {
         if lo > self.l[j] || hi < self.u[j] {
+            if self.trailing {
+                self.trail.push((j, self.l[j], self.u[j]));
+            }
             self.l[j] = self.l[j].max(lo);
             self.u[j] = self.u[j].min(hi);
             if self.l[j] > self.u[j] + 1e-9 {
@@ -1437,12 +1498,17 @@ impl IncProp {
                     let w = (hi - lo).min(1e9).max(1e-9);
                     incprop_cont_gain() * w
                 };
-                if nlo.is_finite() && nlo > lo + eps + cont_gain {
+                let tighten_lo = nlo.is_finite() && nlo > lo + eps + cont_gain;
+                let eps = 1e-7 * (1.0 + hi.abs().min(1e9));
+                let tighten_hi = nhi.is_finite() && nhi < hi - eps - cont_gain;
+                if self.trailing && (tighten_lo || tighten_hi) {
+                    self.trail.push((k, lo, hi));
+                }
+                if tighten_lo {
                     self.l[k] = nlo;
                     hit = true;
                 }
-                let eps = 1e-7 * (1.0 + hi.abs().min(1e9));
-                if nhi.is_finite() && nhi < hi - eps - cont_gain {
+                if tighten_hi {
                     self.u[k] = nhi;
                     hit = true;
                 }
@@ -5429,6 +5495,200 @@ fn try_rens_highs(
     }
 }
 
+/// HiGHS's root reduced-cost heuristic (`HighsPrimalHeuristics::rootReducedCost`,
+/// HiGHS 1.16.1, MIT; see `THIRD_PARTY_NOTICES.md`): the lurking root reduced-cost
+/// bounds ([`lurking::Lurking`]) say which bounds would hold for every solution better
+/// than a cutoff. Taken in order of decreasing cutoff, they are applied to the root box
+/// with propagation until half of the integer columns are fixed or the cutoff reaches
+/// the root bound; when at least 30% are fixed, the box goes to a sub-MIP (500 leaves,
+/// 200 nodes, 12 stall nodes: `solveSubMip`'s limits from this call). Runs only when
+/// the store holds a bound per ten integer columns.
+///
+/// A primal heuristic: it changes no bound of the search. A point it finds is
+/// re-verified on the original rows (`orig`) before it is returned, as RENS's are.
+///
+/// As in HiGHS, a bound whose propagation is infeasible is undone and the dive goes on
+/// with the next one, stopping only when it was the first bound applied.
+///
+/// Deviations from HiGHS: an infeasible propagation does not raise the dual bound
+/// (HiGHS runs conflict analysis and lifts the lower bound to the bound's cutoff, which
+/// is valid but would make this heuristic bound-changing; it stays a primal heuristic
+/// here); propagation is the driver's row propagator [`IncProp`], not `HighsDomain`
+/// (no cut-pool, clique or conflict propagation); and the sub-MIP is solved over the
+/// post-root LP with its cuts, as RENS's is here, where HiGHS uses the model.
+#[allow(clippy::too_many_arguments)]
+fn try_root_reduced_cost(
+    lk: &lurking::Lurking,
+    lower_bound: f64,
+    cut: &SubMipBase,
+    orig: &SubMipBase,
+    obj_const: f64,
+    ns: usize,
+    is_int: &[bool],
+    inc: Option<f64>,
+    opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
+) -> Option<(Vec<f64>, f64)> {
+    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
+    crate::profile::incr(crate::profile::Ctr::RootRcRuns);
+    let mut bounds = lk.bounds(&cut.l[..ns], &cut.u[..ns]);
+    let n_int = (0..ns).filter(|&j| is_int[j]).count();
+    if 10 * bounds.len() < n_int || n_int == 0 {
+        crate::profile::incr(crate::profile::Ctr::RootRcTooFew);
+        return None;
+    }
+    // Decreasing cutoff; ties in the store's order (stable sort).
+    bounds.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let free_int: Vec<bool> = (0..ns).map(|j| is_int[j] && cut.l[j] < cut.u[j]).collect();
+    let n_free = free_int.iter().filter(|&&f| f).count();
+    if n_free == 0 {
+        return None;
+    }
+    // Incremental propagation (HiGHS's `localdom.propagate()`): a bound queues only its
+    // column's rows, and an infeasible one is undone from the trail, so the dive costs
+    // what it changes, not a pass over every row per bound.
+    let mut prop = IncProp::new(
+        &cut.csc,
+        cut.m,
+        cut.n,
+        &cut.b,
+        &cut.is_int_full,
+        &cut.l,
+        &cut.u,
+    );
+    prop.trailing = true;
+    let mut n_fixed = 0usize;
+    let mut applied = 0usize;
+    // `seen[j] == applied`: `j` already counted for the current bound.
+    let mut seen = vec![0usize; ns];
+    let feastol = 1e-6;
+    for &(key, col, is_upper, v) in &bounds {
+        if key <= lower_bound + feastol {
+            break;
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        // `isActive`: the box already holds the bound.
+        if (is_upper && v >= prop.u[col]) || (!is_upper && v <= prop.l[col]) {
+            continue;
+        }
+        let mark = prop.mark();
+        let ok = if is_upper {
+            prop.set(col, f64::NEG_INFINITY, v)
+        } else {
+            prop.set(col, v, f64::INFINITY)
+        };
+        if !ok {
+            // HiGHS backtracks the bound and goes on to the next one, unless it was
+            // the first (branch depth 0 after the backtrack).
+            prop.undo(mark);
+            if applied == 0 {
+                break;
+            }
+            continue;
+        }
+        applied += 1;
+        for t in mark..prop.trail.len() {
+            let (j, lo, hi) = prop.trail[t];
+            if j >= ns || seen[j] == applied {
+                continue;
+            }
+            seen[j] = applied;
+            // The first write of `j` since `mark` holds its bounds before this bound.
+            if free_int[j] && lo < hi && prop.l[j] >= prop.u[j] {
+                n_fixed += 1;
+            }
+        }
+        if n_fixed as f64 >= 0.5 * n_free as f64 {
+            break;
+        }
+    }
+    let (l, u) = (prop.l, prop.u);
+    let fixing = n_fixed as f64 / n_free as f64;
+    if fixing < 0.3 {
+        crate::profile::incr(crate::profile::Ctr::RootRcLowRate);
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::RootRcSubMip);
+    let left = deadline.map_or(10.0, |d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+    });
+    let budget = sub_mip_budget(left, 0.25, false);
+    if budget <= 0.05 && submip_work_budget() == 0 {
+        return None;
+    }
+    let mut base_sub = sub_solve_options(opts, 200, None);
+    base_sub.objective_cutoff = cutoff_min(opts.objective_cutoff, inc);
+    base_sub.cut_rounds = base_sub.cut_rounds.min(5);
+    base_sub.strong_branch = false;
+    let mut work = base_sub.clone();
+    if deadline.is_some() {
+        work.time_limit_s = Some(base_sub.time_limit_s.map_or(left, |t| t.min(left)));
+    }
+    let share_sub = (budget > 0.05).then(|| {
+        let mut sub = base_sub.clone();
+        sub.time_limit_s = Some(sub.time_limit_s.map_or(budget, |t| t.min(budget)));
+        sub.root_cut_time_s = Some(budget * 0.3);
+        sub
+    });
+    let n_int_heur = is_int.iter().take(ns).filter(|&&b| b).count();
+    let res = {
+        let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
+        let _nest = SubMipNest::enter();
+        run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
+            solve_milp_node_hooked(
+                cut.csc.clone(),
+                cut.m,
+                cut.n,
+                &cut.c,
+                &l,
+                &u,
+                &cut.b,
+                obj_const,
+                o,
+                None,
+                None,
+                None,
+            )
+        })
+    }?;
+    charge_sub_mip(res.lp_iters, res.nodes, fixing, n_int_heur, ns - n_int_heur);
+    if !sub_mip_found_point(&res) || res.x.len() < ns {
+        return None;
+    }
+    let (sx, sobj) = validate_seed_incumbent(
+        &res.x[..ns],
+        ns,
+        is_int,
+        &orig.csc,
+        &orig.b,
+        &orig.c,
+        &orig.l,
+        &orig.u,
+        orig.m,
+        orig.n,
+    )?;
+    let v = sobj + obj_const;
+    // A restarted search holds the earlier incumbent only as `objective_cutoff`, and
+    // `inject_incumbent` does not check it: a point at or above the cutoff became the
+    // search's incumbent (mik-250-20-75-5: 8,622 against a -51,532 cutoff, after which
+    // the innermost restarted search stopped at 1 node with no bound). A workaround:
+    // the real fix carries the incumbent across restarts (#2531).
+    if let Some(w) = opts.objective_cutoff {
+        if v >= w - 1e-9 * (1.0 + w.abs()) {
+            crate::profile::incr(crate::profile::Ctr::RootRcAboveCutoff);
+            return None;
+        }
+    }
+    if inc.is_some_and(|w| v >= w - 1e-9 * (1.0 + w.abs())) {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::RootRcImproved);
+    Some((sx, v))
+}
+
 /// Whether a RENS/RINS sub-MIP failed the way `solveSubMip` reports as failure, which
 /// is what sends HiGHS's heuristic into its retry: infeasible after at most one node
 /// (`HighsPrimalHeuristics.cpp:225-226`).
@@ -5618,6 +5878,30 @@ fn charge_sub_mip(
     });
 }
 
+thread_local! {
+    /// `(heuristic, total)` LP iterations of the searches a top-level solve finished
+    /// before its current restarted search. HiGHS keeps `heuristic_lp_iterations` and
+    /// `total_lp_iterations` across `performRestart`; the driver's per-search counter
+    /// ([`HEUR_LP_ITERS`]) restarts at zero, so the root effort gate adds these.
+    static RESTART_EFFORT_CARRY: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// HiGHS's `moreHeuristicsAllowed` at a root: the early-search branch (no nodes or
+/// leaves yet) over the iterations of this top-level solve, restarts included, with the
+/// root's own LP iterations `root_lp_iters`.
+fn root_heuristics_allowed(root_lp_iters: usize) -> bool {
+    use crate::bnb::highs_search::heur_effort as he;
+    let (carry_h, carry_t) = RESTART_EFFORT_CARRY.with(|c| c.get());
+    let h = heur_lp_iters_here();
+    let st = he::EffortState {
+        submip: in_sub_mip(),
+        heuristic_lp_iterations: carry_h + h,
+        total_lp_iterations: carry_t + root_lp_iters as i64 + h,
+        ..Default::default()
+    };
+    he::more_heuristics_allowed(&st, he::heuristic_effort(in_sub_mip()))
+}
+
 /// The heuristic LP iterations charged at this driver depth.
 fn heur_lp_iters_here() -> i64 {
     let d = MILP_DEPTH.with(|x| x.get()) as usize;
@@ -5664,6 +5948,100 @@ fn root_rc_cutoff_enabled() -> bool {
             other => panic!("DISCOPT_HIGHS_ROOT_RC_CUTOFF={other:?} is not recognized"),
         },
     }
+}
+
+thread_local! {
+    /// The value of the incumbent a restart left behind, while its restarted search
+    /// runs (`search_with_restarts`); `None` outside one.
+    static RESTART_UPPER_BOUND: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// Set while the HiGHS search takes up the driver's incumbent (`accept_initial`).
+    pub(super) static RESTART_UB_SUSPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`restart_incumbent_enabled`] (per thread).
+    static RESTART_UB_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_HIGHS_RESTART_INCUMBENT`: a restarted search starts from the earlier
+/// incumbent, as HiGHS's does. `performRestart` clears the presolved-space incumbent but
+/// keeps `upper_bound` and `upper_limit`, then `runSetup` -> `checkAddSolution` maps the
+/// original-space solution into the new reduced space
+/// (`incumbent = postSolveStack.getReducedPrimalSolution(solution_)`). Here the restart
+/// seeds the restarted search with the earlier point (each carried row's slack at its
+/// activity; the seed is validated like any other, so one the new presolve excludes is
+/// dropped, never trusted), and keeps the value as an upper bound: a heuristic point is
+/// adopted only when strictly better than it (`addIncumbent`: `solobj < upper_bound`), and
+/// the root counts the value as an incumbent. Without it the restarted search held the
+/// value only as `objective_cutoff` and had no point: any point a heuristic returned,
+/// worse ones included, became its incumbent, and the improvement heuristics had none to
+/// start from (#2531: mik-250-20-75-5 adopted 8,622 against -51,532 and stopped at 1
+/// node). Heuristic sub-MIPs are unchanged: HiGHS gives them only an objective limit, and
+/// they accept worse points. `=1` opts in.
+///
+/// A documented opt-in, not the default: on MIPLIB-38 + M (62 x 3, 20 s) it is cert-clean
+/// (171 = 171 solved, 0 dual losses) but finds worse incumbents on open instances
+/// (median primal gap 0.0069 -> 0.0091; neos-911970 worse in 5/6 permuted reps,
+/// neos-3118745-obra in 4/6). Why is not established. It stays as HiGHS's behaviour and the
+/// baseline for comparing restarts with HiGHS. What would change it: the cause of that
+/// loss, fixed, and a panel that passes the primal-gap bar
+/// (`docs/dev/flag-retirement-audit.md`).
+fn restart_incumbent_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = RESTART_UB_TEST.with(|c| c.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_RESTART_INCUMBENT") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!("DISCOPT_HIGHS_RESTART_INCUMBENT={other:?} is not recognized"),
+        },
+    }
+}
+
+/// The restart's carried upper bound, inside the top-level search of a restarted solve
+/// (not in its heuristic sub-MIPs); see [`restart_incumbent_enabled`].
+pub(super) fn restart_ub_in_search() -> Option<f64> {
+    if in_sub_mip() || MILP_DEPTH.with(|d| d.get()) != 1 || RESTART_UB_SUSPEND.with(|c| c.get()) {
+        return None;
+    }
+    RESTART_UPPER_BOUND.with(|c| c.get())
+}
+
+/// The earlier incumbent in a restart's column space: `xs` over the first `ns` columns,
+/// and every later column, which must be a singleton slack `a` in some row `i`, at
+/// `(b_i - act_i) / a`, the value that makes the row `A x = b` hold. `None` when `xs`
+/// is not `ns` long or a later column is not a singleton.
+fn restart_seed(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    b: &[f64],
+    ns: usize,
+    xs: &[f64],
+) -> Option<Vec<f64>> {
+    if xs.len() != ns || ns > n {
+        return None;
+    }
+    let mut act = vec![0.0f64; m];
+    for (j, &xj) in xs.iter().enumerate() {
+        let (ri, rv) = csc.col(j);
+        for (&i, &v) in ri.iter().zip(rv) {
+            act[i] += v * xj;
+        }
+    }
+    let mut x = xs.to_vec();
+    for j in ns..n {
+        let (ri, rv) = csc.col(j);
+        if ri.len() != 1 || rv[0] == 0.0 {
+            return None;
+        }
+        x.push((b[ri[0]] - act[ri[0]]) / rv[0]);
+    }
+    Some(x)
 }
 
 /// `DISCOPT_HIGHS_SUBMIP_NODE_CHARGE`: a sub-MIP's node count includes its nested
@@ -7159,10 +7537,16 @@ fn solve_presolved(
     let mut res = res2;
     if has_x {
         let x = p.postsolve(&res.x, ns);
-        // #2492: the repair LP inside honors the solve's deadline (`settle_options`).
+        // #2492: the repair LP inside honors the solve's deadline (`settle_options`),
+        // and the repair search its own (#2522).
+        let deadline = opts
+            .time_limit_s
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| t0 + std::time::Duration::from_secs_f64(t));
         let opts_s = settle_options(opts, t0);
-        let x = match settle_postsolved(csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, &opts_s)
-        {
+        let x = match settle_postsolved(
+            csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, &opts_s, deadline,
+        ) {
             Ok(x) => x,
             Err(s) => {
                 *seed = s;
@@ -7255,7 +7639,8 @@ fn search_with_restarts(
     if !(highs_env::restart_enabled()
         && !in_sub_mip()
         && MILP_DEPTH.with(|d| d.get()) == 0
-        && opts.initial_incumbent.is_none())
+        && (opts.initial_incumbent.is_none()
+            || (RESTART_NEST.with(|d| d.get()) > 0 && restart_incumbent_enabled())))
     {
         return solve_milp_node_search_sym(
             csc, m, n, c, l, u, b, obj_const, opts, None, None, None,
@@ -7279,6 +7664,12 @@ fn search_with_restarts(
     let Some(req) = highs_env::take_restart_request() else {
         return pre;
     };
+    // The finished search's iterations stay in the root effort gate's totals.
+    let pre_heur = heur_lp_iters_here();
+    RESTART_EFFORT_CARRY.with(|c| {
+        let (h, t) = c.get();
+        c.set((h + pre_heur, t + pre.lp_iters as i64 + pre_heur));
+    });
     let (gl, gu) = (&req.gl, &req.gu);
     // `appendCutsToModel`: each carried cut `lo <= g x <= hi` becomes the row
     // `g x - t = 0` with a fresh slack `t` in `[lo, hi]`, after the model's rows and
@@ -7345,6 +7736,18 @@ fn search_with_restarts(
     let mut o3 = clock_from(opts, t_s);
     o3.max_nodes = opts.max_nodes.saturating_sub(pre.nodes);
     o3.objective_cutoff = cutoff_min(opts.objective_cutoff, has_inc.then_some(pre.obj));
+    // `checkAddSolution` after `performRestart`: the earlier point (`x` holds the
+    // structural columns), each slack column (the model's rows' and the carried rows')
+    // at its row's residual: every row is `A x = b` with one singleton slack.
+    if has_inc && restart_incumbent_enabled() {
+        match restart_seed(&csc3, m3, n3, &b3, k, &pre.x) {
+            Some(x3) => {
+                o3.initial_incumbent = Some(x3);
+                crate::profile::incr(crate::profile::Ctr::RestartIncumbentSeeded);
+            }
+            None => crate::profile::incr(crate::profile::Ctr::RestartIncumbentShort),
+        }
+    }
     // `evaluateRootNode` before a root restart: `if (stall != -1) maxSepaRounds =
     // std::min(maxSepaRounds, nseparounds)`; the cap stays for later restarts (the
     // options carry it). An in-tree restart (`checkRestart`) leaves it.
@@ -7362,6 +7765,10 @@ fn search_with_restarts(
     let mut seed = None;
     let mut reduced_infeasible = None;
     RESTART_NEST.with(|d| d.set(d.get() + 1));
+    let ub_prev = RESTART_UPPER_BOUND.with(|c| c.get());
+    if has_inc && restart_incumbent_enabled() {
+        RESTART_UPPER_BOUND.with(|c| c.set(Some(ub_prev.map_or(pre.obj, |u| u.min(pre.obj)))));
+    }
     let t_r = std::time::Instant::now();
     let r = solve_presolved(
         &csc3,
@@ -7392,6 +7799,7 @@ fn search_with_restarts(
             r
         }
     };
+    RESTART_UPPER_BOUND.with(|c| c.set(ub_prev));
     highs_env::set_pscost_init(None);
     RESTART_CUT_ROWS_FROM.with(|c| c.set(None));
     RESTART_POOL_SEED.with(|r| *r.borrow_mut() = None);
@@ -7425,7 +7833,7 @@ fn search_with_restarts(
     } else {
         f64::INFINITY
     };
-    out.bound = r.bound.min(inc);
+    out.bound = restart_bound(pre.bound, r.bound, inc);
     out.status = match r.status {
         MilpStatus::Optimal => MilpStatus::Optimal,
         // No point better than the incumbent: it is optimal.
@@ -7445,6 +7853,25 @@ fn search_with_restarts(
         );
     }
     out
+}
+
+/// The bound a restarted solve reports: the larger of the bound the search proved
+/// before the restart (`pre`) and the restarted search's own (`post`), capped by the
+/// incumbent. Both searches minimise the same objective (same `c`, same `obj_const`),
+/// and the restarted model only adds the carried cuts and tightens the box to the
+/// global domain, so each is a valid lower bound and so is their maximum. HiGHS keeps
+/// `lower_bound` across `performRestart` the same way. Reporting `post` alone lost a
+/// proved bound whenever the restarted root stopped at the deadline before its LP
+/// produced one: mik-250-20-75-5 at 20 s returned `bound None` at 1 node after three
+/// root restarts, with root bounds near -51,640 proved before them. A non-finite or
+/// infeasibility-sentinel `pre` bound carries nothing.
+fn restart_bound(pre: f64, post: f64, inc: f64) -> f64 {
+    let pre = if pre.is_finite() && pre < INFEAS_SENTINEL - 1.0 {
+        pre
+    } else {
+        f64::NEG_INFINITY
+    };
+    post.max(pre).min(inc)
 }
 
 /// `DISCOPT_MILP_PRESOLVE_ABS_CHECK` (default ON, `=0` opts out): also check a
@@ -7519,6 +7946,7 @@ fn settle_postsolved(
     x: Vec<f64>,
     res: &mut MilpResult,
     opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<f64>, Option<Vec<f64>>> {
     use crate::bnb::milp_presolve::{row_form_abs_feasible, row_form_feasible};
     let log = std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok();
@@ -7548,7 +7976,9 @@ fn settle_postsolved(
         // vertex at 1.4e-14). The point already passes this solver's verification, so
         // the repair only replaces it when it verifies absolutely and keeps the verdict.
         crate::profile::incr(crate::profile::Ctr::MilpPresolveAbsCheckFailed);
-        if let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) {
+        if let Some((xr, vr)) =
+            repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts, deadline)
+        {
             let (bound_ok, closes) = keeps_verdict(vr, res);
             if bound_ok && closes && row_form_abs_feasible(rf, &xr, PRESOLVE_VERIFY_TOL) {
                 if log {
@@ -7572,7 +8002,9 @@ fn settle_postsolved(
         }
         return Ok(x);
     }
-    let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) else {
+    let Some((xr, vr)) =
+        repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts, deadline)
+    else {
         if log {
             eprintln!(
                 "MILP presolve: postsolved point failed verification and its fixed-integer \
@@ -7649,6 +8081,7 @@ fn repair_postsolved(
     rf: &crate::bnb::milp_presolve::RowForm,
     x: &[f64],
     opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     use crate::bnb::milp_presolve::row_form_feasible;
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRepairAttempts);
@@ -7706,18 +8139,20 @@ fn repair_postsolved(
     c2.resize(n + 2 * m, price);
     fl.resize(n + 2 * m, 0.0);
     fu.resize(n + 2 * m, elastic);
+    // #2491: the repair LP stops at the solve's deadline. It is a cold solve of the
+    // whole original LP, and without one it ran past the caller's `time_limit_s`:
+    // measured on the nonconvex pump's MILP projection of `gastrans582_cool12`
+    // (9963 rows, 5.6 s limit), two repair LPs each ground ~30 s to `IterLimit` /
+    // `Numerical`, and the call returned after 60-86 s. A repair the deadline stops is
+    // refused like any non-`Optimal` one, so it can only lose the repaired point,
+    // never admit an unverified one.
+    let mut sx = opts.simplex.clone();
+    if let Some(d) = deadline {
+        sx.deadline = Some(sx.deadline.map_or(d, |e| e.min(d)));
+    }
     // The engine's own cold entry (equilibration, the #1935 original-space audit and
     // the #2212 logical-basis rescue), so `x` comes back in original coordinates.
-    let sol = crate::lp::simplex::solve_lp_cols_scaled(
-        cols,
-        m,
-        n + 2 * m,
-        &c2,
-        &fl,
-        &fu,
-        b,
-        &opts.simplex,
-    );
+    let sol = crate::lp::simplex::solve_lp_cols_scaled(cols, m, n + 2 * m, &c2, &fl, &fu, b, &sx);
     if sol.status != LpStatus::Optimal || sol.x.len() != n + 2 * m {
         return refuse(format_args!("repair LP {:?}", sol.status));
     }
@@ -8263,6 +8698,7 @@ fn solve_milp_node_search(
     // counter of the since-retired `DISCOPT_MILP_PREINC_SCORE`).
     let (_milp_depth_guard, milp_depth) = MilpDepthGuard::enter();
     if milp_depth == 0 && !in_restarted_search() {
+        RESTART_EFFORT_CARRY.with(|c| c.set((0, 0)));
         crate::profile::begin_solve();
         // The search reads `DISCOPT_MILP_CLIQUE_DOMAIN` only when it starts, and a solve
         // that closes at the root (`DISCOPT_MILP_ROOT_GAP_EXIT`) or in presolve never
@@ -8567,6 +9003,12 @@ fn solve_milp_node_search(
     macro_rules! adopt_heuristic_point {
         ($x:expr, $v:expr) => {{
             let (hx, hv): (Vec<f64>, f64) = ($x, $v);
+            // `addIncumbent` in a restarted search: strictly better than the carried
+            // upper bound, or not at all.
+            if restart_ub_in_search()
+                .is_some_and(|ub| hv.partial_cmp(&ub) != Some(std::cmp::Ordering::Less)) {
+                crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
+            } else {
             match lazy {
                 None => {
                     tm.inject_incumbent(hx, hv);
@@ -8595,6 +9037,7 @@ fn solve_milp_node_search(
                         }
                     }
                 }
+            }
             }
         }};
     }
@@ -8660,6 +9103,9 @@ fn solve_milp_node_search(
         let deadline = opts
             .time_limit_s
             .map(|tl| std::time::Instant::now() + std::time::Duration::from_secs_f64(tl));
+        if past(deadline) {
+            return None;
+        }
         pre_root_heuristic_seed(
             &csc_w,
             m_w,
@@ -8736,6 +9182,15 @@ fn solve_milp_node_search(
                 }
             }
         }
+    }
+    // `DISCOPT_HIGHS_RESTART_INCUMBENT`: did the earlier incumbent survive this
+    // search's presolve and validation?
+    if milp_depth == 0 && in_restarted_search() && opts.initial_incumbent.is_some() {
+        crate::profile::incr(if tm.incumbent().is_some() {
+            crate::profile::Ctr::RestartIncumbentKept
+        } else {
+            crate::profile::Ctr::RestartIncumbentDropped
+        });
     }
 
     let mut lp_iters = 0usize;
@@ -8987,8 +9442,14 @@ fn solve_milp_node_search(
     if top_root {
         highs_env::set_lurking(None);
     }
-    let mut lurk: Option<lurking::Lurking> =
-        (top_root && highs_env::lurking_redcost_enabled()).then(|| lurking::Lurking::new(ns, 1e-6));
+    // Built for either user: applied to the domain only under the lurking flag; read
+    // (never applied) by the root reduced-cost heuristic.
+    let lurk_apply = top_root && highs_env::lurking_redcost_enabled();
+    let mut lurk: Option<lurking::Lurking> = (lurk_apply
+        || (top_root && opts.heuristics && root_reduced_cost_enabled()))
+    .then(|| lurking::Lurking::new(ns, 1e-6));
+    // The root bound the lurking store's keys are measured against (its latest `z`).
+    let mut lurk_lb = f64::NEG_INFINITY;
     // Central rounding's inputs: the first root LP point, and whether it is still owed.
     let mut first_root_x: Option<Vec<f64>> = None;
     let mut central_pending = central_rounding_enabled() && milp_depth == 0 && opts.heuristics;
@@ -9064,8 +9525,45 @@ fn solve_milp_node_search(
                     }
                 });
                 let live = |v: f64| v.is_finite() && v < INFEAS_SENTINEL - 1.0;
-                let before = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
+                // HiGHS `evaluateRootNode`: the root reduced-cost heuristic, then RENS.
+                // The next pass of rounds is earned by an incumbent either of them
+                // improves: HiGHS separates again after each when the global domain
+                // changed, which a new incumbent's fixings do. Crediting RENS alone
+                // skipped those rounds whenever the reduced-cost heuristic found the
+                // point first (mik-250-20-75-2: certified in 10 s at 1,884 nodes, lost
+                // at 20 s with 7,568 nodes; discarding the heuristic's point restored it).
+                // In a restarted search the carried upper bound counts as the incumbent.
+                let before = tm
+                    .incumbent()
+                    .map(|(_, v)| v)
+                    .filter(|&v| live(v))
+                    .or(restart_ub_in_search());
+                // `if (upper_limit != kHighsInf && !moreHeuristicsAllowed()) break;`
+                let rc_effort_ok = before.is_none() || root_heuristics_allowed(lp_iters);
+                if root_reduced_cost_enabled() && !rc_effort_ok {
+                    crate::profile::incr(crate::profile::Ctr::RootRcEffortRefused);
+                }
+                if root_reduced_cost_enabled() && rc_effort_ok {
+                    if let Some(lk) = lurk.as_ref() {
+                        let inc = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
+                        if let Some((sx, sobj)) = try_root_reduced_cost(
+                            lk,
+                            lurk_lb,
+                            &cut,
+                            base,
+                            obj_const,
+                            ns,
+                            &heur_is_int,
+                            inc,
+                            opts,
+                            deadline,
+                        ) {
+                            adopt_heuristic_point!(sx, sobj);
+                        }
+                    }
+                }
                 root_rens_ran = true;
+                let before_rens = tm.incumbent().map(|(_, v)| v).filter(|&v| live(v));
                 crate::profile::incr(crate::profile::Ctr::RootRensRuns);
                 if let Some((sx, sobj)) = try_rens_highs(
                     &cut,
@@ -9092,6 +9590,9 @@ fn solve_milp_node_search(
                 };
                 if !improved {
                     break;
+                }
+                if after == before_rens {
+                    crate::profile::incr(crate::profile::Ctr::RootPassByRc);
                 }
                 crate::profile::incr(crate::profile::Ctr::RootRensImproved);
                 root_stalled = 0;
@@ -9507,6 +10008,7 @@ fn solve_milp_node_search(
                     if let Some(lk) = lurk.as_mut() {
                         let margin = 1e-6 * (1.0 + root.obj.abs());
                         let z = root.obj + obj_const - margin;
+                        lurk_lb = lurk_lb.max(z);
                         if let Some(rcs) = root_lurking_redcosts(
                             &csc_w,
                             m_w,
@@ -9521,7 +10023,7 @@ fn solve_milp_node_search(
                         ) {
                             lk.add_root(&rcs, z, z);
                         }
-                        if let Some(lv) = lim {
+                        if let (true, Some(lv)) = (lurk_apply, lim) {
                             let (cl, cu) = (l_w[..ns].to_vec(), u_w[..ns].to_vec());
                             let mut k = 0usize;
                             lk.propagate(z, lv, &cl, &cu, |j, up, v| {
@@ -10086,6 +10588,7 @@ fn solve_milp_node_search(
     if feasibility_pump_enabled()
         && milp_depth == 0
         && opts.heuristics
+        && !past(deadline)
         && tm
             .incumbent()
             .is_none_or(|(_, v)| v >= INFEAS_SENTINEL - 1.0)
@@ -11160,7 +11663,7 @@ fn solve_milp_node_search(
                 } else {
                     None
                 };
-                if let Some(lk) = lurk.take() {
+                if let Some(lk) = lurk.take().filter(|_| lurk_apply) {
                     highs_env::lurk_count(0, lk.len());
                     highs_env::set_lurking(Some(lk));
                 }
@@ -16644,6 +17147,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect("the fixed-integer repair verifies and closes the gap");
         assert!(row_form_feasible(&rf, &got, 1e-6), "{got:?}");
@@ -16689,6 +17193,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect_err("an open gap is not a certificate");
         let seed = seed.expect("the verified repair seeds the original solve");
@@ -16707,6 +17212,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect("a limit-stopped search returns its repaired incumbent");
         assert!(row_form_feasible(&rf, &got, 1e-6));
@@ -16767,9 +17273,21 @@ mod tests {
                 exact.x
             );
         }
-        let (xr, vr) =
-            repair_postsolved(&csc, 2, 2, &c, &l, &u, &b, 0.0, &rf, &bad, &cover_opts(2))
-                .expect("a completion within the verification tolerance exists");
+        let (xr, vr) = repair_postsolved(
+            &csc,
+            2,
+            2,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &rf,
+            &bad,
+            &cover_opts(2),
+            None,
+        )
+        .expect("a completion within the verification tolerance exists");
         assert!(row_form_feasible(&rf, &xr, PRESOLVE_VERIFY_TOL), "{xr:?}");
         assert_eq!(xr[0], 848.0);
         assert!(
@@ -16777,6 +17295,53 @@ mod tests {
             "lot row kept exact: {xr:?}"
         );
         assert!((vr - xr[1]).abs() <= 1e-15);
+    }
+
+    /// #2491: the repair LP honours the solve's deadline. With the deadline already
+    /// passed it is refused (it may only lose the repaired point), where the same call
+    /// with no deadline repairs. Measured before the fix: the repair LP of a 9963-row
+    /// pump projection ran 60-86 s past a 5.6 s `time_limit_s`.
+    #[test]
+    fn presolve_repair_stops_at_the_deadline() {
+        let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
+        let opts = cover_opts(3);
+        assert!(
+            repair_postsolved(
+                &csc,
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &rf,
+                &REPAIR_BAD_X,
+                &opts,
+                None
+            )
+            .is_some(),
+            "fixture: the undeadlined repair succeeds (§6)"
+        );
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(
+            repair_postsolved(
+                &csc,
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &rf,
+                &REPAIR_BAD_X,
+                &opts,
+                Some(past)
+            )
+            .is_none(),
+            "a repair LP past the deadline must be refused"
+        );
     }
 
     /// #2354: the repair never weakens anything. No continuous room (`y` fixed at 0):
@@ -16801,6 +17366,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Err(None), "no fixed-integer completion exists");
         let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
@@ -16818,6 +17384,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Err(None), "a repair below the bound is not trusted");
         let good = vec![78000.0, 0.0, 0.05];
@@ -16835,6 +17402,7 @@ mod tests {
             good.clone(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Ok(good));
         assert_eq!(res.obj, 78000.25);
@@ -18029,6 +18597,48 @@ mod tests {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
+    }
+
+    /// A solve whose budget is already spent when the search starts skips the pre-root
+    /// heuristics and the feasibility pump (`past`): measured on a VRPDDP MILP whose
+    /// presolve used the whole budget, the two still ran (1.0 s each) and the solve
+    /// returned 3.4 s late. On a knapsack where `x = 0` is feasible, the same solve with
+    /// time left finds an incumbent; with none left it stops on the clock without one.
+    #[test]
+    fn spent_budget_skips_the_point_searches() {
+        let w = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let (ns, m) = (w.len(), 1usize);
+        let n = ns + m;
+        let mut a = w.to_vec();
+        a.push(1.0);
+        let mut c: Vec<f64> = w.iter().map(|v| -(v + 0.5)).collect();
+        c.push(0.0);
+        let l = vec![0.0; n];
+        let mut u = vec![1.0; ns];
+        u.push(INF);
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let b = [20.0];
+        let mut o = opts(ns, (0..ns).collect());
+        o.time_limit_s = Some(60.0);
+        let r = solve_milp(&lp, &b, 0.0, &o);
+        assert_eq!(r.status, MilpStatus::Optimal);
+        assert!(r.obj.is_finite(), "control: an incumbent with time left");
+        o.time_limit_s = Some(0.0);
+        let r = solve_milp(&lp, &b, 0.0, &o);
+        assert_eq!(r.stop, MilpStop::Time);
+        // No incumbent: `obj` stays infinite (`x` is then a placeholder).
+        assert!(
+            !r.obj.is_finite(),
+            "a point search ran past the deadline: {}",
+            r.obj
+        );
     }
 
     /// #2235: `MilpOptions::batched_search` keeps a solve the HiGHS-design search would
@@ -23526,6 +24136,237 @@ mod root_cut_budget_tests {
         crate::profile::set_enabled(false);
     }
 
+    /// A restarted solve keeps the bound proved before the restart when the restarted
+    /// search has none (stopped in its root) or a weaker one, and never reports a bound
+    /// above the incumbent or from a non-finite / sentinel earlier bound.
+    #[test]
+    fn restart_keeps_the_bound_proved_before_it() {
+        let inf = f64::INFINITY;
+        assert_eq!(
+            super::restart_bound(-51640.0, f64::NEG_INFINITY, -51532.0),
+            -51640.0
+        );
+        assert_eq!(super::restart_bound(-51640.0, -51700.0, -51532.0), -51640.0);
+        assert_eq!(super::restart_bound(-51640.0, -51600.0, -51532.0), -51600.0);
+        assert_eq!(super::restart_bound(-51640.0, -51500.0, -51532.0), -51532.0);
+        assert_eq!(super::restart_bound(f64::NEG_INFINITY, -10.0, inf), -10.0);
+        assert_eq!(super::restart_bound(f64::NAN, -10.0, inf), -10.0);
+        assert_eq!(super::restart_bound(INFEAS_SENTINEL, -10.0, inf), -10.0);
+        // An infeasible restarted search with no incumbent keeps its verdict.
+        assert_eq!(
+            super::restart_bound(-5.0, INFEAS_SENTINEL, inf),
+            INFEAS_SENTINEL
+        );
+    }
+
+    /// `DISCOPT_HIGHS_ROOT_REDCOST`: the root reduced-cost heuristic builds the lurking
+    /// store without applying it, dives on its bounds in cutoff order and solves the
+    /// fixed box as a sub-MIP; the search keeps the optimum, and its point earns the next
+    /// pass of root rounds. OFF, it never runs.
+    /// A restarted search's seed is the earlier incumbent, at exactly the carried upper
+    /// bound: the search takes it up (the HiGHS route's initial `accept`), and the
+    /// refusal applies only to points it finds. Refusing the seed left the search with
+    /// no incumbent and nothing to prune against (neos-3611689-kaihu: 16,488 nodes to
+    /// the time limit at bound 120 against 119, where it closes in 127).
+    #[test]
+    fn restarted_search_keeps_its_seed_at_the_carried_upper_bound() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset_totals();
+        let (sp, m, ns, c, b, l, u) = knapsack(120);
+        let n = l.len();
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.cut_rounds = 0;
+            o.heuristics = false;
+            o.node_propagation = true;
+            o.selection = SelectionStrategy::BestFirst;
+            o.branch_rule = crate::bnb::branching::BranchRule::Reliability;
+            o.batched_search = false;
+            o.presolve = false;
+            o
+        };
+        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &base());
+        assert_eq!(full.status, MilpStatus::Optimal);
+        let opt = full.obj;
+        super::RESTART_UB_TEST.with(|c| c.set(Some(true)));
+        super::RESTART_UPPER_BOUND.with(|c| c.set(Some(opt)));
+        let mut o = base();
+        o.objective_cutoff = Some(opt);
+        o.initial_incumbent = Some(full.x.clone());
+        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        super::RESTART_UPPER_BOUND.with(|c| c.set(None));
+        super::RESTART_UB_TEST.with(|c| c.set(None));
+        // The HiGHS route ran (it is where the seed was refused).
+        let runs = crate::profile::counter_snapshot()
+            .iter()
+            .find(|(k, _)| *k == "HighsMipSearchRuns")
+            .map(|(_, v)| *v)
+            .expect("counter HighsMipSearchRuns");
+        assert!(runs > 0, "the search route did not run");
+        crate::profile::set_enabled(false);
+        assert_eq!(r.status, MilpStatus::Optimal, "the seed was not held");
+        assert!(
+            (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
+            "{} vs {opt}",
+            r.obj
+        );
+    }
+
+    /// The restart seed puts each slack at its row's residual, so the point satisfies
+    /// `A x = b` in the restart's column space, and refuses a layout it cannot fill.
+    #[test]
+    fn restart_seed_sets_each_slack_to_its_rows_residual() {
+        // Rows: 2 x0 + 3 x1 - s0 = 1 (model row), x0 - x1 - t = 0 (carried cut).
+        // Columns: x0, x1, s0 (row 0), t (row 1).
+        let csc = SparseCols::from_csc(
+            vec![0, 2, 4, 5, 6],
+            vec![0, 1, 0, 1, 0, 1],
+            vec![2.0, 1.0, 3.0, -1.0, -1.0, -1.0],
+        );
+        let b = [1.0, 0.0];
+        let x = super::restart_seed(&csc, 2, 4, &b, 2, &[1.0, 2.0]).expect("seed");
+        assert_eq!(x, vec![1.0, 2.0, 7.0, -1.0]);
+        for (i, bi) in b.iter().enumerate() {
+            let mut act = 0.0;
+            for (j, xj) in x.iter().enumerate() {
+                let (ri, rv) = csc.col(j);
+                for (&r, &v) in ri.iter().zip(rv) {
+                    if r == i {
+                        act += v * xj;
+                    }
+                }
+            }
+            assert_eq!(act, *bi);
+        }
+        // Wrong length, or a later column that is not a singleton.
+        assert!(super::restart_seed(&csc, 2, 4, &b, 2, &[1.0]).is_none());
+        let two = SparseCols::from_csc(vec![0, 1, 3], vec![0, 0, 1], vec![1.0, 1.0, 1.0]);
+        assert!(super::restart_seed(&two, 2, 2, &b, 1, &[1.0]).is_none());
+    }
+
+    /// `DISCOPT_HIGHS_RESTART_INCUMBENT`: inside a restarted search the earlier
+    /// incumbent's value is an upper bound, and a point no better than it is refused
+    /// (HiGHS `addIncumbent` after `performRestart`), where the cutoff alone used to let
+    /// a worse heuristic point become the incumbent (#2531). A point better than it is
+    /// still adopted, and the optimum is found.
+    #[test]
+    fn restarted_search_refuses_points_no_better_than_the_carried_upper_bound() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        let (sp, m, ns, c, b, l, u) = knapsack(120);
+        let n = l.len();
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.cut_rounds = 3;
+            o.presolve = false;
+            o
+        };
+        let opt = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &base()).obj;
+        let run = |ub: f64, on: bool| {
+            crate::profile::reset_totals();
+            super::RESTART_UB_TEST.with(|c| c.set(Some(on)));
+            // What `search_with_restarts` sets around the restarted search.
+            super::RESTART_UPPER_BOUND.with(|c| c.set(on.then_some(ub)));
+            let mut o = base();
+            o.objective_cutoff = Some(ub);
+            let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+            super::RESTART_UPPER_BOUND.with(|c| c.set(None));
+            super::RESTART_UB_TEST.with(|c| c.set(None));
+            let refused = crate::profile::counter_snapshot()
+                .iter()
+                .find(|(k, _)| *k == "RestartUbRefused")
+                .map(|(_, v)| *v)
+                .expect("counter RestartUbRefused");
+            (r, refused)
+        };
+        // A restart's value is an incumbent's, so it is at or above the optimum; the
+        // profits are integers, so half a unit above keeps the optimum strictly better.
+        let ub = opt + 0.5;
+        let (r_off, k_off) = run(ub, false);
+        let (r_on, k_on) = run(ub, true);
+        assert_eq!(k_off, 0, "the flag is off but a point was refused");
+        assert!(
+            k_on > 0,
+            "no point at or above the carried upper bound was refused"
+        );
+        for r in [&r_off, &r_on] {
+            assert_eq!(r.status, MilpStatus::Optimal);
+            assert!(
+                (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
+                "{} vs {opt}",
+                r.obj
+            );
+        }
+        // Outside a restarted search the value is not consulted.
+        super::RESTART_UB_TEST.with(|c| c.set(Some(true)));
+        crate::profile::reset_totals();
+        let mut o = base();
+        o.objective_cutoff = Some(ub);
+        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        super::RESTART_UB_TEST.with(|c| c.set(None));
+        assert!((r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()));
+        let k_none = crate::profile::counter_snapshot()
+            .iter()
+            .find(|(k, _)| *k == "RestartUbRefused")
+            .map(|(_, v)| *v)
+            .expect("counter RestartUbRefused");
+        assert_eq!(k_none, 0);
+        crate::profile::set_enabled(false);
+    }
+
+    #[test]
+    fn root_reduced_cost_heuristic_runs_its_sub_mip_and_keeps_the_optimum() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        let (sp, m, ns, c, b, l, u) = knapsack(120);
+        let n = l.len();
+        let mut o = budget_opts(ns, None);
+        o.cut_rounds = 3;
+        o.presolve = false;
+        let run = |on: bool| {
+            crate::profile::reset_totals();
+            super::ROOT_REDCOST_TEST.with(|c| c.set(Some(on)));
+            let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+            let snap = crate::profile::counter_snapshot();
+            let get = |k: &str| {
+                snap.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("counter {k}"))
+            };
+            (
+                r,
+                get("RootRcRuns"),
+                get("RootRcSubMip"),
+                get("HighsLurkingAppliedRoot"),
+                get("RootPassByRc"),
+            )
+        };
+        let (r_off, runs_off, _, lurk_off, _) = run(false);
+        let (r_on, runs_on, sub_on, lurk_on, pass_by_rc) = run(true);
+        super::ROOT_REDCOST_TEST.with(|c| c.set(None));
+        crate::profile::set_enabled(false);
+        assert_eq!(r_off.status, MilpStatus::Optimal);
+        assert_eq!(r_on.status, MilpStatus::Optimal);
+        assert!((r_on.obj - r_off.obj).abs() <= 1e-6 * (1.0 + r_off.obj.abs()));
+        assert_eq!(runs_off, 0, "the heuristic ran with its flag off");
+        assert!(
+            runs_on > 0 && sub_on > 0,
+            "ON: {runs_on} runs, {sub_on} sub-MIPs"
+        );
+        // The store is built for the heuristic only: no stored bound reaches the domain.
+        assert_eq!(lurk_on, lurk_off);
+        // Its point earns the next pass of root rounds as a RENS point does (HiGHS
+        // separates again after either). Here RENS finds nothing better, so a pass is
+        // earned by the heuristic alone; crediting RENS alone skipped it
+        // (mik-250-20-75-2 lost its certificate in every rep of the flag's panel).
+        assert!(
+            pass_by_rc > 0,
+            "no root pass was credited to the heuristic's point"
+        );
+    }
+
     /// Plan 8.29: a root bound proved by the root cut rounds reaches the result when the
     /// root node's own evaluation yields none (its LP stopped by the deadline). Before,
     /// the HiGHS-design search took its root bound from that evaluation alone and a
@@ -26830,4 +27671,13 @@ mod lazy_folded_rows_2494 {
             "no Accept was overruled by a folded row: the test proves nothing"
         );
     }
+}
+
+/// Whether `deadline` has passed. A heuristic or set-up step that starts with its
+/// deadline already gone does its first round of work before its own (coarse) stop
+/// test fires: measured on a 30 s VRPDDP solve whose presolve used the whole budget,
+/// the pre-root heuristics (1.0 s) and the feasibility pump (1.0 s) still ran, and
+/// the solve returned 3.4 s late. Steps that only search for a point are skipped.
+fn past(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|d| std::time::Instant::now() >= d)
 }

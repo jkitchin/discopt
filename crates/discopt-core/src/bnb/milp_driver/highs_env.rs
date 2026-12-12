@@ -2490,7 +2490,26 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
     }
 
+    /// The driver's incumbent at the search's start: taken up without the restart's
+    /// upper-bound refusal, which is for points this search finds (a restarted search's
+    /// seed is the earlier incumbent, at exactly that value).
+    fn accept_initial(&mut self, x: Vec<f64>, v: f64) {
+        let held = super::RESTART_UB_SUSPEND.with(|c| c.replace(true));
+        self.accept(x, v);
+        super::RESTART_UB_SUSPEND.with(|c| c.set(held));
+    }
+
     fn accept(&mut self, x: Vec<f64>, v: f64) {
+        // `addIncumbent` after `performRestart`: `upper_bound` is the earlier
+        // incumbent's. A point this search finds must be strictly better while it
+        // holds none; once it holds one (the seed), `best` demands that already.
+        if self.best.is_none()
+            && super::restart_ub_in_search()
+                .is_some_and(|ub| v.partial_cmp(&ub) != Some(std::cmp::Ordering::Less))
+        {
+            crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
+            return;
+        }
         if self.best.as_ref().is_none_or(|b| v < b.1) {
             self.best = Some((x, v));
             // `HighsMipSolverData::addIncumbent`: `numImprovingSols` against
@@ -4624,7 +4643,7 @@ pub(super) fn run<'a>(
     }
     if let Some((x, v)) = initial {
         // `IncumbentFound` when it improves on the last one the driver reported.
-        env.accept(x, v);
+        env.accept_initial(x, v);
     }
     // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
     // incumbent of that value, which this search does not hold.

@@ -860,6 +860,139 @@ impl PyModelRepr {
         Ok((lb_arr.into_any().unbind(), ub_arr.into_any().unbind()))
     }
 
+    /// Worklist FBBT from the box `(lb, ub)` (one entry per variable block) to a
+    /// fixpoint (#2491). Returns the propagated `(lb, ub)`, or `None` when propagation
+    /// proves the box empty. Integer blocks are snapped to integral bounds.
+    ///
+    /// `time_limit_ms` stops the worklist after that many milliseconds (checked every
+    /// 256 row visits) and returns the box reached so far: a valid tightening, never
+    /// `None` on account of the limit. One call on a gastrans582_mild11 box ran
+    /// 7.85-9.55 s before proving it empty. `None` (the default) runs to a fixpoint
+    /// or the visit cap, as before.
+    #[pyo3(signature = (lb, ub, time_limit_ms=None))]
+    fn propagate_box(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        time_limit_ms: Option<u64>,
+    ) -> PyResult<Option<(PyObject, PyObject)>> {
+        use discopt_core::presolve::fbbt::Interval;
+        use discopt_core::presolve::nl_dive::{NlDiveStats, Propagator};
+        let n = self.inner.variables.len();
+        let (lb, ub) = (lb.as_array(), ub.as_array());
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "propagate_box: lb/ub must have {n} entries"
+            )));
+        }
+        let mut b: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
+        let mut st = NlDiveStats::default();
+        let deadline = time_limit_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let live = py.allow_threads(|| {
+            Propagator::new(&self.inner)
+                .propagate_until(&mut b, None, &mut st, 10_000_000, deadline)
+        });
+        if !live {
+            return Ok(None);
+        }
+        let l: Vec<f64> = b.iter().map(|x| x.lo).collect();
+        let u: Vec<f64> = b.iter().map(|x| x.hi).collect();
+        Ok(Some((
+            numpy::PyArray1::from_vec(py, l).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, u).into_any().unbind(),
+        )))
+    }
+
+    /// Nonlinear fix-and-propagate dive over the integer blocks (#2491).
+    ///
+    /// Starts from the box `(lb, ub)` (one entry per variable block), propagates every
+    /// fixing through all rows with worklist FBBT, and returns up to `max_leaves`
+    /// boxes in which every scalar integer block is fixed, plus a stats dict. A leaf
+    /// is a candidate only: the caller must solve the continuous problem on it and
+    /// verify the point. `guide` (one value per block) orders the probe candidates.
+    #[pyo3(signature = (lb, ub, guide=None, k=6, max_backtracks=1000, max_leaves=4, time_limit_ms=None, shave_rounds=0, shave_nodes=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn nl_dive(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        guide: Option<numpy::PyReadonlyArray1<f64>>,
+        k: usize,
+        max_backtracks: usize,
+        max_leaves: usize,
+        time_limit_ms: Option<u64>,
+        shave_rounds: usize,
+        shave_nodes: bool,
+    ) -> PyResult<(PyObject, PyObject)> {
+        use discopt_core::presolve::fbbt::Interval;
+        use discopt_core::presolve::nl_dive::{nl_dive, NlDiveOptions};
+        let n = self.inner.variables.len();
+        let lb = lb.as_array();
+        let ub = ub.as_array();
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "nl_dive: lb/ub must have one entry per variable block ({n}), got {} / {}",
+                lb.len(),
+                ub.len()
+            )));
+        }
+        let guide_vec: Option<Vec<f64>> = match guide {
+            Some(g) => {
+                let g: Vec<f64> = g.as_array().iter().copied().collect();
+                if g.len() != n {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "nl_dive: guide must have {n} entries, got {}",
+                        g.len()
+                    )));
+                }
+                Some(g)
+            }
+            None => None,
+        };
+        let seed: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
+        let opts = NlDiveOptions {
+            k,
+            max_backtracks,
+            max_leaves,
+            shave_rounds,
+            shave_nodes,
+            deadline: match time_limit_ms {
+                Some(ms) if ms > 0 => {
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+                }
+                _ => None,
+            },
+            ..Default::default()
+        };
+        let (leaves, st) = nl_dive(&self.inner, seed, guide_vec.as_deref(), &opts);
+        let out = pyo3::types::PyList::empty(py);
+        for leaf in leaves {
+            let l: Vec<f64> = leaf.iter().map(|b| b.lo).collect();
+            let u: Vec<f64> = leaf.iter().map(|b| b.hi).collect();
+            out.append((
+                numpy::PyArray1::from_vec(py, l),
+                numpy::PyArray1::from_vec(py, u),
+            ))?;
+        }
+        let d = PyDict::new(py);
+        d.set_item("propagations", st.propagations)?;
+        d.set_item("row_visits", st.row_visits)?;
+        d.set_item("nodes", st.nodes)?;
+        d.set_item("forced", st.forced)?;
+        d.set_item("backtracks", st.backtracks)?;
+        d.set_item("min_free", st.min_free)?;
+        d.set_item("root_infeasible", st.root_infeasible)?;
+        d.set_item("timed_out", st.timed_out)?;
+        d.set_item("shave_tests", st.shave_tests)?;
+        d.set_item("shaved", st.shaved)?;
+        d.set_item("shave_refuted", st.shave_refuted)?;
+        d.set_item("deadline_stops", st.deadline_stops)?;
+        Ok((out.into_any().unbind(), d.into()))
+    }
+
     /// FBBT from the caller's box ``[lb, ub]`` (one entry per variable block),
     /// leaving the repr's own bounds untouched (#2492). The same propagation as
     /// :meth:`fbbt` on a repr whose bounds were tightened to that box

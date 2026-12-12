@@ -269,7 +269,14 @@ struct Graph<'a> {
     colkey: Vec<ColKey>,
     /// Row signature (sorted `(col, coef)`, `b`) -> multiplicity.
     sigs: HashMap<(Vec<(usize, u64)>, u64), usize>,
+    /// [`detect`]'s deadline, read by every refinement round (#2491).
+    deadline: Option<std::time::Instant>,
 }
+
+/// The rounds count [`Graph::refine`] returns when the deadline stopped it short of a
+/// fixpoint: its colours are then only a coarser partition, and the callers give up
+/// (no generator from it). Sound either way -- `verify` checks every candidate exactly.
+const REFINE_STOPPED: usize = usize::MAX;
 
 impl<'a> Graph<'a> {
     fn new(f: &'a Form<'a>) -> Self {
@@ -304,6 +311,7 @@ impl<'a> Graph<'a> {
             rows,
             colkey,
             sigs,
+            deadline: None,
         }
     }
 
@@ -313,6 +321,12 @@ impl<'a> Graph<'a> {
         let mut ncls = usize::MAX;
         let mut buf: Vec<(u64, u64)> = Vec::new();
         for it in 0..1000 {
+            if self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return (cc, rc, REFINE_STOPPED);
+            }
             let nr: Vec<u64> = (0..f.m)
                 .map(|i| {
                     buf.clear();
@@ -390,7 +404,7 @@ impl<'a> Graph<'a> {
         b[w] = h(("individualised", b[w]));
         let r1 = self.refine(a, base.1.clone());
         let r2 = self.refine(b, base.1.clone());
-        if r1.2 != r2.2 {
+        if r1.2 != r2.2 || r1.2 == REFINE_STOPPED {
             return None;
         }
         let mut g1: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -453,6 +467,9 @@ impl<'a> Graph<'a> {
         for depth in 0..n {
             let r1 = self.refine(a, ra);
             let r2 = self.refine(b, rb);
+            if r1.2 == REFINE_STOPPED || r2.2 == REFINE_STOPPED {
+                return None;
+            }
             let mut g1: HashMap<u64, Vec<usize>> = HashMap::new();
             let mut g2: HashMap<u64, Vec<usize>> = HashMap::new();
             for j in 0..n {
@@ -543,10 +560,24 @@ fn distinct(v: &[u64]) -> usize {
 /// `deadline`) and derive the lex-leader rows.
 pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instant>) -> Symmetry {
     assert_eq!(f.is_int.len(), f.n);
-    let g = Graph::new(f);
+    let mut sym = Symmetry {
+        order: (0..f.ns).collect(),
+        ..Default::default()
+    };
+    let past = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    if past() {
+        return sym;
+    }
+    let mut g = Graph::new(f);
+    g.deadline = deadline;
     let cc0: Vec<u64> = g.colkey.iter().map(h).collect();
     let rc0: Vec<u64> = (0..f.m).map(|i| h(("row", bits(f.b[i])))).collect();
     let base = g.refine(cc0, rc0);
+    if base.2 == REFINE_STOPPED {
+        // #2491: the base partition did not finish (measured: ~2.4 s of colour
+        // refinement on a 107k-column MILP started after its time limit had passed).
+        return sym;
+    }
     let mut cells: HashMap<u64, Vec<usize>> = HashMap::new();
     for j in 0..f.ns {
         if f.is_int[j] {
@@ -556,13 +587,9 @@ pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instan
     let mut cells: Vec<Vec<usize>> = cells.into_values().filter(|c| c.len() > 1).collect();
     // Deterministic: largest cells first, ties by first column.
     cells.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].cmp(&b[0])));
-    let mut sym = Symmetry {
-        order: (0..f.ns).collect(),
-        ..Default::default()
-    };
     'cells: for cell in &cells {
         for w in cell.windows(2) {
-            if sym.tried >= max_tries || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            if sym.tried >= max_tries || past() {
                 break 'cells;
             }
             let (a, b) = (w[0], w[1]);
@@ -867,6 +894,21 @@ mod tests {
             assert!(g.verify(p));
         }
         assert!(!s.rows.is_empty());
+    }
+
+    /// #2491: detection honours its deadline. A deadline already past returns no
+    /// generators and no rows (symmetry is optional; an empty result is sound),
+    /// where the same form with no deadline finds them.
+    #[test]
+    fn test_2491_detect_returns_nothing_past_its_deadline() {
+        let t = blocks(4, 2, 3.0, 3.0);
+        let f = form(&t, 8);
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let s = detect(&f, 1000, Some(past));
+        assert!(s.generators.is_empty());
+        assert!(s.rows.is_empty());
+        let s = detect(&f, 1000, None);
+        assert!(!s.generators.is_empty());
     }
 
     #[test]

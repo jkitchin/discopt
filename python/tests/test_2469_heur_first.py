@@ -143,7 +143,14 @@ def test_heur_first_point_is_verified():
     x, obj, name = out
     vr = verify_point(m, x, with_objective=True)
     assert vr.ok and vr.objective == pytest.approx(obj)
-    assert name in ("subnlp", "linear_rounding", "nonconvex_pump", "undercover", "round_and_fix")
+    assert name in (
+        "nl_dive",
+        "subnlp",
+        "linear_rounding",
+        "nonconvex_pump",
+        "undercover",
+        "round_and_fix",
+    )
 
 
 def test_default_on_and_opt_out(monkeypatch):
@@ -256,7 +263,11 @@ def test_phase_respects_heuristic_switches(monkeypatch):
     _small_minlp().solve(time_limit=30, heuristics={"subnlp": False, "linear_rounding": False})
     assert not any(k.startswith(("subnlp:", "linear_rounding:")) for k in S.HEUR_FIRST_STATS)
     S.HEUR_FIRST_STATS.clear()
-    _small_minlp().solve(time_limit=30, heuristics={"subnlp": False})
+    # nl_dive, undercover and oa_rounding (#2491) run first and find this model's
+    # point; they are switched off so the phase reaches linear_rounding, whose
+    # default is checked.
+    off = {"subnlp": False, "nl_dive": False, "undercover": False, "oa_rounding": False}
+    _small_minlp().solve(time_limit=30, heuristics=off)
     assert any(k.startswith("linear_rounding:") for k in S.HEUR_FIRST_STATS), (
         "linear_rounding runs by default"
     )
@@ -355,6 +366,8 @@ def test_phase_publishes_its_deadline_to_nested_passes(monkeypatch):
         return real(model, **kw)
 
     monkeypatch.setattr(Hmod, "subnlp", spy)
+    # nl_dive (#2491) runs first and finds this model's point before subnlp runs.
+    monkeypatch.setenv("DISCOPT_HEUR_NL_DIVE", "off")
     m = _small_minlp()
     t0 = time.perf_counter()
     S._heur_first_point(m, 3.0)

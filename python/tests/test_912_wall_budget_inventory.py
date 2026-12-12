@@ -356,6 +356,12 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # #2491: ``propagate_box``'s millisecond limit from a deadline -- a unit
+    # conversion of the caller's own deadline.
+    ("_lp_dive.py", "(deadline - time.perf_counter()) * 1000.0", "measurement"),
+    # #2491: ``oa_rounding`` shares what is left of its deadline between the
+    # completion NLPs of its remaining rounds (like ``linear_rounding``'s starts).
+    ("_relax/primal_heuristics.py", "(float(deadline) - _now()) / rounds_left", "contract"),
     # #2469: ``linear_rounding`` shares what is left of its own ``deadline`` (the
     # caller's slice) between its two sub-NLP starts. Its only in-solve caller, the
     # heuristics-first phase, does not run under ``deterministic``.
@@ -1003,9 +1009,39 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # refutation as well as the NLP it already capped (that pass alone ran 13 s
     # inside a 3 s slice in the seed). The clock answers "when does this stage
     # stop", over the caller's own value.
+    # #2491: in the heuristics-first phase the same deadline is taken from the
+    # call's entry time (``_t_entry``), a quarter of the caller's slice for the
+    # refutation; the scanner sees no clock read in that expression any more.
+    # Gates added by #2491's first-point work. None of them runs under
+    # ``deterministic`` work budgets: the heuristics-first phase is not armed there
+    # (``Model.solve`` skips it), and ``lp_dive`` runs only after it.
+    # ``lp_dive``'s refuter stops at its share of what the dive has left -- the
+    # caller's deadline split between steering and refutation.
+    (
+        "_lp_dive.py",
+        "time.perf_counter() + refute_share * max(left, 0.0),",
+        "contract",
+    ),
+    # ``oa_rounding``: each round's MILP stops at 0.4 of the heuristic's time left,
+    # the rest kept for the round's completion NLP: the caller's own deadline split
+    # between its two stages, as ``linear_rounding`` splits it -- "when to stop".
     (
         "_relax/primal_heuristics.py",
-        "_now() + float(time_budget)",
+        "milp_deadline = None if left is None else _now() + 0.4 * left",
+        "contract",
+    ),
+    # Each phase heuristic's own deadline: its cap, within the phase's deadline.
+    (
+        "solver.py",
+        "h_deadline = min(deadline, time.perf_counter() + cap)",
+        "contract",
+    ),
+    # The completion stop (``DISCOPT_HEUR_FIRST_COMPLETION``): an NLP may stop at a
+    # feasible iterate only after ``after_s``, so a cheap solve still converges.
+    # Decides when to stop, over an iterate already found.
+    (
+        "solvers/_nlp_feasible_stop.py",
+        "self._not_before = time.perf_counter() + float(after_s)",
         "contract",
     ),
     # #2441 item 3: the nonconvex pump's in-solve entry stops at the caller's slice

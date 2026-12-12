@@ -41,6 +41,11 @@ from discopt.modeling.core import Model, VarType
 # ``qubo_local_search``; ``solve_model`` imports the JAX-free module directly.
 from discopt.qubo_primal import is_qubo, qubo_local_search  # noqa: F401
 from discopt.solvers import NLPResult, SolveStatus, pounce_incumbent_options
+from discopt.solvers._nlp_feasible_stop import (
+    completion_options,
+    first_point_budget,
+    subnlp_lbfgs,
+)
 from discopt.solvers._nlp_hard_stop import stop_at_solve_deadline
 from discopt.validation.feasibility import (
     SMALL_ROW_ABS_FLOOR,
@@ -817,6 +822,181 @@ def _pump_repair_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def _sos_zero_columns(model: Model, x: np.ndarray) -> np.ndarray:
+    """Flat columns a completion pins at 0 to satisfy ``model``'s SOS sets (#2491).
+
+    SOS1: every member but the one with the largest ``|x|``; SOS2: every member
+    outside the adjacent pair with the largest ``|x_i| + |x_{i+1}|``. A member whose
+    box excludes 0 is never pinned (and is preferred as the kept one); a set with
+    more such members than it allows is left as it is, for ``verify_point`` to
+    reject. Ties go to the earlier member. Empty for a model without SOS sets.
+    """
+    from discopt.modeling.core import _SOSConstraint
+    from discopt.validation.feasibility import _column_indices
+
+    out: list[np.ndarray] = []
+    lb, ub = _get_variable_bounds(model)
+    for c in model._constraints:
+        if not isinstance(c, _SOSConstraint):
+            continue
+        cols = np.concatenate([_column_indices(v, model) for v in c.variables])
+        if cols.size == 0:
+            continue
+        must = (lb[cols] > 0.0) | (ub[cols] < 0.0)
+        score = np.abs(x[cols]) + np.where(must, np.inf, 0.0)
+        if int(c.sos_type) == 1:
+            if int(must.sum()) > 1:
+                continue
+            keep = np.zeros(cols.size, dtype=bool)
+            keep[int(np.argmax(score))] = True
+        else:
+            if cols.size == 1:
+                continue
+            pair = score[:-1] + score[1:]
+            k = int(np.argmax(pair))
+            keep = np.zeros(cols.size, dtype=bool)
+            keep[k : k + 2] = True
+            if np.any(must & ~keep):
+                continue
+        out.append(cols[~keep])
+    return np.concatenate(out) if out else np.empty(0, dtype=np.int64)
+
+
+def _start_repair_enabled() -> bool:
+    """``DISCOPT_NLP_START_REPAIR`` (default ON): heuristic NLP starts where a row
+    or the objective is undefined are moved to a point where they are defined
+    (:func:`_finite_start`). ``=0`` leaves every start as it was.
+    """
+    return os.environ.get("DISCOPT_NLP_START_REPAIR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _row_columns(evaluator: NLPEvaluator, x: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+    """``rows -> columns`` they touch, from the Jacobian's structure."""
+    structure = getattr(evaluator, "jacobian_structure", None)
+    if callable(structure):
+        r_idx, c_idx = structure()
+        r_idx = np.asarray(r_idx, dtype=np.int64)
+        c_idx = np.asarray(c_idx, dtype=np.int64)
+    else:
+        J = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+        r_idx, c_idx = np.nonzero((J != 0.0) | ~np.isfinite(J))
+
+    def cols_of(rows: np.ndarray) -> np.ndarray:
+        return np.unique(c_idx[np.isin(r_idx, rows)])
+
+    return cols_of
+
+
+def _failed_at_start(result: Any) -> bool:
+    """Whether an NLP ended in ``ERROR`` without taking a step (POUNCE's -13 at an
+    undefined start, #2491)."""
+    return (
+        result is not None
+        and getattr(result, "status", None) == SolveStatus.ERROR
+        and not getattr(result, "iterations", None)
+    )
+
+
+#: Samples :func:`_finite_start` draws before giving up.
+_START_REPAIR_TRIES = 64
+
+
+def _finite_start(
+    evaluator: NLPEvaluator,
+    x0: np.ndarray,
+    frozen: Optional[np.ndarray] = None,
+    seed: int = 0,
+) -> np.ndarray:
+    """``x0``, or ``x0`` moved to a point where the objective and every row are finite.
+
+    An NLP started where a function is not defined stops before its first step
+    (POUNCE status -13, invalid number). Measured on beuster (#2491): its
+    log-mean-temperature rows ``c * x34 / log((x38 - x22) / (x14 - x22))`` are 0/0 at
+    the box midpoint, where every heuristic started, and the shared relaxation start
+    and every completion NLP failed there at iteration 0. With the oracle's integers
+    fixed, ``subnlp`` from the midpoint failed the same way, and from this repair
+    (4 draws) found the oracle's objective in 0.8 s.
+
+    Only the columns of the rows (or, for a non-finite objective, of all columns)
+    that are not finite are redrawn, uniformly in their box (an infinite side is
+    taken 1e3 from the current value), never a ``frozen`` column or a fixed one.
+    The draws are seeded, so the result is deterministic. ``x0`` itself (the same
+    object) comes back when it is already finite, when the switch is off, or when no
+    draw succeeds. ``subnlp`` uses it only after an NLP from ``x0`` failed at its start
+    (:func:`_failed_at_start`): on small models POUNCE often solves from such a start
+    anyway, and a redrawn start can lose that point (a synthetic LMTD row did). The
+    heuristics' shared start (``heuristics._relaxation_start``) uses it up front.
+    """
+    if not _start_repair_enabled():
+        return x0
+    given = x0
+    x0 = np.asarray(x0, dtype=np.float64)
+
+    def nonfinite_rows(x: np.ndarray) -> Optional[np.ndarray]:
+        # ``None``: finite everywhere. An empty array: the objective is not finite.
+        with np.errstate(all="ignore"):
+            f = float(evaluator.evaluate_objective(x))
+            g = (
+                np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
+                if evaluator.n_constraints > 0
+                else np.zeros(0)
+            )
+        bad = np.flatnonzero(~np.isfinite(g))
+        if bad.size == 0 and np.isfinite(f):
+            return None
+        return bad
+
+    bad = nonfinite_rows(x0)
+    if bad is None:
+        return given
+    lb, ub = evaluator.variable_bounds
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    movable = ub > lb
+    if frozen is not None:
+        movable &= ~np.asarray(frozen, dtype=bool)
+    cols_of = _row_columns(evaluator, x0)
+    rng = np.random.default_rng(seed)
+    x = x0.copy()
+    for _ in range(_START_REPAIR_TRIES):
+        cols = cols_of(bad) if bad.size else np.arange(x.size)
+        cols = cols[movable[cols]]
+        if cols.size == 0:
+            return given
+        lo = np.where(np.isfinite(lb[cols]), lb[cols], x[cols] - 1e3)
+        hi = np.where(np.isfinite(ub[cols]), ub[cols], x[cols] + 1e3)
+        x[cols] = lo + (hi - lo) * rng.random(cols.size)
+        bad = nonfinite_rows(x)
+        if bad is None:
+            return x
+    return given
+
+
+def _pin_columns_at_zero(model: Model, cols: np.ndarray) -> None:
+    """Set the bounds of flat columns ``cols`` to ``[0, 0]`` on ``model``'s variables
+    (the caller holds ``model.saved_bounds()``)."""
+    if cols.size == 0:
+        return
+    offset = 0
+    for v in model._variables:
+        sz = int(v.size)
+        sel = cols[(cols >= offset) & (cols < offset + sz)] - offset
+        if sel.size:
+            lo = np.array(v.lb, dtype=np.float64, copy=True).reshape(-1)
+            hi = np.array(v.ub, dtype=np.float64, copy=True).reshape(-1)
+            lo[sel] = 0.0
+            hi[sel] = 0.0
+            shape = np.shape(v.lb)
+            v.lb = lo.reshape(shape)
+            v.ub = hi.reshape(shape)
+        offset += sz
 
 
 def _implied_box(
@@ -2266,9 +2446,14 @@ def subnlp(
     lb_orig, ub_orig = _get_variable_bounds(model)
 
     x0 = _subnlp_start(x_relax, int_mask, lb_orig, ub_orig)
+    _t_entry = _now()
+    # #2491: inside the heuristics-first phase the call keeps to ``time_budget`` in
+    # all: the refutation pass gets at most a quarter of it and the NLP what is left
+    # (``first_point_budget``). Elsewhere #2431's split stands.
+    _phase_split = time_budget is not None and time_budget > 0.0 and first_point_budget()
     _budget_deadline = (
-        _now() + float(time_budget)
-        if bound_refutation and time_budget is not None and time_budget > 0.0
+        _t_entry + float(time_budget) * (0.25 if _phase_split else 1.0)
+        if (bound_refutation or _phase_split) and time_budget is not None and time_budget > 0.0
         else None
     )
     if outcome is None:
@@ -2297,6 +2482,11 @@ def subnlp(
                     v.lb = fixed.copy()
                     v.ub = fixed.copy()
                 offset += sz
+
+        # #2491: the declared SOS sets, fixed the way the integers are: every member
+        # but the start's choice pinned at 0 (``_sos_zero_columns``). Without it no
+        # completion could pass ``verify_point`` on an SOS model (waters, watersbp).
+        _pin_columns_at_zero(model, _sos_zero_columns(model, x0))
 
         # #1917: with the integers fixed, node FBBT can prove the box empty
         # through rows that also hold continuous columns, which the integer-only
@@ -2332,16 +2522,40 @@ def subnlp(
                 outcome["refuted"] = "reduced"
                 return None
 
-        opts = _heuristic_nlp_options(nlp_options)
+        # #2491: inside the heuristics-first phase the solve stops at its first
+        # row-feasible iterate, on a limited-memory Hessian; the check below
+        # verifies it like any other.
+        opts = subnlp_lbfgs(completion_options(_heuristic_nlp_options(nlp_options)))
         if time_budget is not None and time_budget > 0.0:
             # #2431: the whole budget even after a bounded refutation above, not
             # what it left (measured on oil at ``time_limit=30``: the native seed's
             # sub-NLPs then all failed, and the seed lost the point it finds).
-            opts.setdefault("max_wall_time", float(time_budget))
+            # Inside the phase, what the refutation left (#2491).
+            nlp_cap = float(time_budget)
+            if _phase_split:
+                nlp_cap = max(1e-3, float(time_budget) - (_now() - _t_entry))
+            opts.setdefault("max_wall_time", nlp_cap)
 
         try:
             if reduced is None or isinstance(reduced, str):
-                nlp_result = backend(evaluator, x0, options=opts)
+                # #2491: at a start where a row is undefined, the NLP can spend its
+                # whole cap and still stop before its first step (POUNCE -13). It then
+                # gets a short slice, and an attempt that stopped before its first step
+                # is tried once from ``_finite_start``'s point with the time left. The
+                # first try is kept: a solver can step off an undefined start itself.
+                x1 = _finite_start(evaluator, x0, frozen=int_mask)
+                cap = opts.get("max_wall_time")
+                t_nlp = _now()
+                first = opts
+                if x1 is not x0 and cap is not None:
+                    first = {**opts, "max_wall_time": min(1.0, 0.25 * float(cap))}
+                nlp_result = backend(evaluator, x0, options=first)
+                if x1 is not x0 and _failed_at_start(nlp_result):
+                    retry = opts
+                    if cap is not None:
+                        left = float(cap) - (_now() - t_nlp)
+                        retry = {**opts, "max_wall_time": max(1e-3, left)}
+                    nlp_result = backend(evaluator, x1, options=retry)
             else:
                 ev_solve, x0, bounds = reduced
                 nlp_result = backend(ev_solve, x0, constraint_bounds=bounds, options=opts)
@@ -5655,21 +5869,52 @@ def one_hot_swap_search(
     return cand
 
 
-def _linear_rounding_milp(model: Model, ref: np.ndarray, int_mask: np.ndarray, deadline):
+def _linear_rounding_milp(
+    model: Model,
+    ref: np.ndarray,
+    int_mask: np.ndarray,
+    deadline,
+    cuts: Optional[tuple[Any, np.ndarray]] = None,
+    sos1: Optional[list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+    box: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    engine: str = "rust",
+    all_linear_deadline=None,
+    n_rows: Optional[int] = None,
+):
     """The integer-feasible point of the model's linear rows nearest ``ref`` in the
     integer columns (L1), from a node- and time-capped MILP, or ``None``.
+
+    ``all_linear_deadline``: the MILP's deadline instead of ``deadline`` when every
+    one of the model's ``n_rows`` rows is linear, so that the MILP point is the
+    heuristic's point and not only its integer guess (#2491).
 
     Columns ``[x (n), d (one per integer)]``; ``min sum d`` with ``d_t >= |x_j - ref_j|``.
     Every linear row of the model is kept (``_collect_linear_rows``: vector bodies
     fanned out, nonlinear rows dropped), so the point satisfies them all; the
     nonlinear rows are left to the sub-NLP that follows.
+
+    ``cuts`` (``oa_rounding``, #2491): rows ``A x <= b`` added elastically, each with
+    its own slack column priced :data:`_OA_CUT_PENALTY` and each scaled to a largest
+    coefficient of 1, so a cut from a nonconvex row steers the MILP and can never
+    make it infeasible. ``sos1``: ``(columns, lb, ub)`` per SOS1 set, finite bounds,
+    modelled with one binary per member (``lb y <= x <= ub y``, ``sum y <= 1``).
+    ``box``: column bounds to use instead of the declared ones (a valid tightening,
+    such as the implied box). ``engine``: ``"rust"`` (discopt's MILP) or ``"highs"``.
     """
     import scipy.sparse as sp
 
+    from discopt.solvers import milp_simplex
     from discopt.solvers._root_presolve import _collect_linear_rows
-    from discopt.solvers.milp_simplex import solve_milp
+
+    solve_milp: Callable[..., Any] = milp_simplex.solve_milp
+    if engine == "highs":
+        from discopt.solvers import milp_highs
+
+        solve_milp = milp_highs.solve_milp
 
     lb, ub = (np.asarray(v, dtype=np.float64) for v in _get_variable_bounds(model))
+    if box is not None:
+        lb, ub = (np.asarray(v, dtype=np.float64) for v in box)
     n = lb.size
     ints = np.flatnonzero(int_mask[:n])
     k = ints.size
@@ -5682,7 +5927,9 @@ def _linear_rounding_milp(model: Model, ref: np.ndarray, int_mask: np.ndarray, d
     ec: list[int] = []
     ev_: list[float] = []
     eq_rhs: list[float] = []
+    n_linear = 0
     for row in _collect_linear_rows(model, n):
+        n_linear += 1
         cols = list(row.terms.keys())
         vals = [float(v) for v in row.terms.values()]
         rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
@@ -5710,22 +5957,72 @@ def _linear_rounding_milp(model: Model, ref: np.ndarray, int_mask: np.ndarray, d
         uc += [int(j), n + t]
         uv += [-1.0, -1.0]
         ub_rhs.append(-float(r[j]))
+    n_cut = 0
+    if cuts is not None and cuts[0].shape[0] > 0:
+        A_cut = sp.csr_matrix(cuts[0])
+        b_cut = np.asarray(cuts[1], dtype=np.float64)
+        n_cut = A_cut.shape[0]
+        coo = A_cut.tocoo()
+        scale = np.maximum(np.abs(A_cut).max(axis=1).toarray().ravel(), 1e-12)
+        base = len(ub_rhs)
+        ur += (base + coo.row).tolist()
+        uc += coo.col.tolist()
+        uv += (coo.data / scale[coo.row]).tolist()
+        ur += list(range(base, base + n_cut))
+        uc += list(range(n + k, n + k + n_cut))
+        uv += [-1.0] * n_cut
+        ub_rhs += [float(v) for v in b_cut / scale]
+    y0 = n + k + n_cut
+    n_y = 0
+    for members, s_lb, s_ub in sos1 or ():
+        card = len(ub_rhs)
+        ub_rhs.append(1.0)  # sum_q y_q <= 1
+        for q, j in enumerate(members):
+            yq = y0 + n_y + q
+            ur.append(card)
+            uc.append(yq)
+            uv.append(1.0)
+            i_row = len(ub_rhs)  # x_j - ub_q y_q <= 0
+            ur += [i_row, i_row]
+            uc += [int(j), yq]
+            uv += [1.0, -float(s_ub[q])]
+            ub_rhs.append(0.0)
+            if s_lb[q] < 0.0:
+                i_row = len(ub_rhs)  # lb_q y_q - x_j <= 0
+                ur += [i_row, i_row]
+                uc += [int(j), yq]
+                uv += [-1.0, float(s_lb[q])]
+                ub_rhs.append(0.0)
+        n_y += len(members)
     big = 1e19
-    bounds = [
-        (None if lb[j] <= -big else float(lb[j]), None if ub[j] >= big else float(ub[j]))
-        for j in range(n)
-    ] + [(0.0, None)] * k
-    A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), n + k))
-    A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), n + k)) if eq_rhs else None
+    bounds = (
+        [
+            (None if lb[j] <= -big else float(lb[j]), None if ub[j] >= big else float(ub[j]))
+            for j in range(n)
+        ]
+        + [(0.0, None)] * (k + n_cut)
+        + [(0.0, 1.0)] * n_y
+    )
+    width = n + k + n_cut + n_y
+    A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), width))
+    A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), width)) if eq_rhs else None
+    if all_linear_deadline is not None and n_rows is not None and n_linear == n_rows:
+        deadline = all_linear_deadline
     left = None if deadline is None else max(1e-3, float(deadline) - _now())
     res = solve_milp(
-        np.concatenate([np.zeros(n), np.ones(k)]),
+        np.concatenate([np.zeros(n), np.ones(k), np.full(n_cut, _OA_CUT_PENALTY), np.zeros(n_y)]),
         A_ub,
         np.asarray(ub_rhs, dtype=np.float64),
         A_eq,
         np.asarray(eq_rhs, dtype=np.float64) if eq_rhs else None,
         bounds=bounds,
-        integrality=np.concatenate([int_mask[:n].astype(np.int64), np.zeros(k, np.int64)]),
+        integrality=np.concatenate(
+            [
+                int_mask[:n].astype(np.int64),
+                np.zeros(k + n_cut, np.int64),
+                np.ones(n_y, np.int64),
+            ]
+        ),
         time_limit=left,
         max_nodes=LINEAR_ROUNDING_MAX_NODES,
     )
@@ -5762,6 +6059,16 @@ def linear_rounding(
     time left), then runs :func:`subnlp` with those integers fixed, first from the
     continuous values of ``x_ref`` and then from the MILP's. Returns ``(x, obj)`` from
     :func:`subnlp` (its own verification), or ``None``.
+
+    The MILP's point satisfies every linear row, so on a model whose nonlinear rows it
+    also meets -- every model whose rows are all linear -- it is a feasible point by
+    itself. It is checked by the gate :func:`subnlp` applies
+    (:func:`_finalize_candidate`) and returned when neither sub-NLP finds a point; a
+    sub-NLP point still wins, so the result changes only where none was found before.
+    Measured on #2491's watercontamination0202/0303 (all 107k rows linear, nonlinear
+    objective): the MILP point verified in 2.2-2.4 s, and the sub-NLP over 107k
+    columns found nothing in 30 s. When it is feasible only the sub-NLP from the
+    MILP's point runs, to polish the objective.
     """
     st = stats if stats is not None else {}
     int_mask = np.asarray(_get_integer_mask(model), dtype=bool)
@@ -5777,20 +6084,41 @@ def linear_rounding(
     t0 = _now()
     left = None if deadline is None else float(deadline) - t0
     milp_deadline = None if left is None else t0 + 0.4 * max(left, 0.0)
-    xm = _linear_rounding_milp(model, x_ref, int_mask, milp_deadline)
+    # On a model whose rows are all linear the MILP point is a feasible point by
+    # itself and the sub-NLP only polishes it, so the MILP may use 90% of the time:
+    # watercontamination0202's MILP needs 2.3 s, and at 40% of a 4.7 s cap (#2491,
+    # after #2490/#2492 moved 1 s of set-up in front of it) it returned nothing.
+    full = None if left is None else t0 + 0.9 * max(left, 0.0)
+    xm = _linear_rounding_milp(
+        model,
+        x_ref,
+        int_mask,
+        milp_deadline,
+        all_linear_deadline=full,
+        n_rows=int(evaluator.n_constraints),
+    )
     st["milp_wall"] = _now() - t0
     if xm is None:
         st["stop"] = "the linear rows' MILP returned no point"
         return None
+    milp_point = _finalize_candidate(evaluator, xm, int_mask[: xm.size], 1e-5, 1e-6)
+    st["milp_point_feasible"] = milp_point is not None
     ref = np.asarray(x_ref, dtype=np.float64)[: xm.size]
-    starts = (("ref_continuous", np.where(int_mask[: xm.size], xm, ref)), ("milp", xm))
+    starts: tuple[tuple[str, np.ndarray], ...] = (
+        ("ref_continuous", np.where(int_mask[: xm.size], xm, ref)),
+        ("milp", xm),
+    )
+    if milp_point is not None:
+        # The MILP point is feasible: the continuous start from ``x_ref`` exists to
+        # repair nonlinear rows it breaks, so only the polish from it is left.
+        starts = starts[1:]
     for k, (label, s0) in enumerate(starts):
         budget = None
         if deadline is not None:
             budget = (float(deadline) - _now()) / (len(starts) - k)
             if budget <= 0.0:
                 st["stop"] = "time limit"
-                return None
+                return milp_point
         out: dict = {}
         cand = subnlp(
             model,
@@ -5805,5 +6133,262 @@ def linear_rounding(
         if cand is not None:
             st["start"] = label
             return cand
+    if milp_point is not None:
+        st["start"] = "milp_point"
+        return milp_point
     st["stop"] = "no sub-NLP point"
+    return None
+
+
+#: Price of one unit of violation of a (row-normalised) OA cut in
+#: :func:`oa_rounding`'s MILP, against 1 per unit of integer distance. Measured on
+#: routingdelay_bigm: at 10 the cuts barely moved the MILP's assignment (42 of 396
+#: binaries off the reference solution's, as with no cuts) and no round completed;
+#: at 1e4 it behaves like hard cuts (24-26 off, completed in round 2) without
+#: making the MILP infeasible where hard cuts did (beuster round 2, nuclear49).
+_OA_CUT_PENALTY = 1e4
+
+#: Rounds of :func:`oa_rounding`: MILP, completion, cuts at the new MILP point.
+_OA_ROUNDS = 3
+
+
+def _nonlinear_rows(evaluator: NLPEvaluator, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Rows whose Jacobian differs between two points of the box (a heuristic test:
+    a row taken for linear just gets no cut)."""
+    lo = np.where(np.isfinite(lb), lb, np.minimum(ub, 0.0) - 1.0)
+    hi = np.where(np.isfinite(ub), ub, np.maximum(lb, 0.0) + 1.0)
+    lo = np.clip(lo, -1e3, 1e3)
+    hi = np.clip(hi, lo, 1e3)
+    pa = lo + 0.3 * (hi - lo)
+    pb = lo + 0.7 * (hi - lo)
+    with np.errstate(all="ignore"):
+        values = getattr(evaluator, "evaluate_jacobian_values", None)
+        structure = getattr(evaluator, "jacobian_structure", None)
+        if callable(values) and callable(structure):
+            rows = np.asarray(structure()[0], dtype=np.int64)
+            va = np.asarray(values(pa), dtype=np.float64)
+            vb = np.asarray(values(pb), dtype=np.float64)
+            differ = ~(np.abs(va - vb) <= 1e-9 * (1.0 + np.abs(va)))
+            return np.unique(rows[differ])
+        ja = np.asarray(evaluator.evaluate_jacobian(pa), dtype=np.float64)
+        jb = np.asarray(evaluator.evaluate_jacobian(pb), dtype=np.float64)
+    return np.flatnonzero(np.any(~(np.abs(ja - jb) <= 1e-9 * (1.0 + np.abs(ja))), axis=1))
+
+
+def _oa_cuts(
+    evaluator: NLPEvaluator, x: np.ndarray, rows: np.ndarray, cl: np.ndarray, cu: np.ndarray
+) -> tuple[Any, np.ndarray]:
+    """First-order linearizations of ``rows`` at ``x`` as ``A x <= b``: one row per
+    finite side, ``g(x) + J(x)(z - x) <= cu`` and ``>= cl``. Rows with a non-finite
+    value or gradient at ``x`` get none."""
+    import scipy.sparse as sp
+
+    n = x.size
+    with np.errstate(all="ignore"):
+        g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
+        values = getattr(evaluator, "evaluate_jacobian_values", None)
+        structure = getattr(evaluator, "jacobian_structure", None)
+        if callable(values) and callable(structure):
+            jr, jc = (np.asarray(a, dtype=np.int64) for a in structure())
+            J = sp.csr_matrix(
+                (np.asarray(values(x), dtype=np.float64), (jr, jc)), shape=(g.size, n)
+            )
+        else:
+            J = sp.csr_matrix(np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64))
+    J = J[rows]
+    gr = g[rows]
+    ok = np.isfinite(gr) & np.asarray(
+        [np.all(np.isfinite(J.data[J.indptr[i] : J.indptr[i + 1]])) for i in range(len(rows))],
+        dtype=bool,
+    )
+    const = gr - J @ x  # row i: const_i + J_i z
+    blocks = []
+    rhs: list[np.ndarray] = []
+    up = ok & np.isfinite(cu[rows]) & (cu[rows] < 1e19)
+    if up.any():
+        blocks.append(J[up])
+        rhs.append(cu[rows][up] - const[up])
+    dn = ok & np.isfinite(cl[rows]) & (cl[rows] > -1e19)
+    if dn.any():
+        blocks.append(-J[dn])
+        rhs.append(-(cl[rows][dn] - const[dn]))
+    if not blocks:
+        return sp.csr_matrix((0, n)), np.zeros(0)
+    return sp.vstack(blocks).tocsr(), np.concatenate(rhs)
+
+
+def _sos1_sets(
+    model: Model, lb: np.ndarray, ub: np.ndarray
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """``(columns, lb, ub)`` of every SOS1 set whose members all have finite bounds
+    in ``lb``/``ub`` (a set with an unbounded member is left out)."""
+    from discopt.modeling.core import _SOSConstraint
+    from discopt.validation.feasibility import _column_indices
+
+    out = []
+    for c in model._constraints:
+        if not isinstance(c, _SOSConstraint) or int(c.sos_type) != 1:
+            continue
+        cols = np.concatenate([_column_indices(v, model) for v in c.variables])
+        if cols.size == 0:
+            continue
+        lo, hi = lb[cols], ub[cols]
+        if np.all(np.isfinite(lo) & np.isfinite(hi) & (np.abs(lo) < 1e19) & (hi < 1e19)):
+            out.append((cols, lo.copy(), hi.copy()))
+    return out
+
+
+def _oa_milp_engine() -> str:
+    """:func:`oa_rounding`'s MILP engine under ``DISCOPT_LP_ENGINE``: HiGHS for
+    ``auto``/``highs`` when ``highspy`` imports, else discopt's own.
+
+    Measured (``oa_rounding`` alone, 30 s): with discopt's node-capped MILP, 2000
+    nodes left an assignment that did not complete on watersbp and waters and took
+    10-18 s on hda; with HiGHS, waters (0.34 s, round 0), hda (2.4 s, round 0),
+    routingdelay_bigm (7.5 s, round 1) and watersbp (18.9 s, round 2) found points.
+    """
+    import os
+
+    from discopt._optional_highs import highs_available
+
+    choice = os.environ.get("DISCOPT_LP_ENGINE", "auto").strip().lower()
+    if choice != "rust" and highs_available():
+        return "highs"
+    return "rust"
+
+
+@attributed("oa_rounding")
+def oa_rounding(
+    model: Model,
+    x_ref: np.ndarray,
+    *,
+    backend: Optional[Callable] = None,
+    evaluator=None,
+    deadline: Optional[float] = None,
+    stats: Optional[dict] = None,
+) -> Optional[tuple[np.ndarray, float]]:
+    """:func:`linear_rounding` with the nonlinear rows linearized into its MILP (#2491).
+
+    Round 0 adds the first-order linearizations of every nonlinear row at ``x_ref``,
+    each later round those at the previous round's MILP point (the outer-approximation
+    rounding of a feasibility pump), and every round's integer point is completed by
+    :func:`subnlp`. The cuts are elastic (:data:`_OA_CUT_PENALTY`): on a nonconvex row
+    a linearization is not valid, so it only steers the assignment. The declared SOS1
+    sets are part of the MILP (one binary per member, bounds from the implied box), so
+    its point satisfies them. The completion NLP uses the exact Hessian: on
+    routingdelay_bigm the completion of the same assignment found a point with it and
+    hit the iteration limit with a limited-memory one.
+
+    Measured (entry probe, 30 s per instance, outside a solve): routingdelay_bigm
+    found in round 1 (the plain MILP's assignment, 44 binaries off the reference
+    solution's, never completed; round 1's, 24 off, did), watersbp in round 0 (the SOS
+    sets in the MILP), and hda (a corpus instance the heuristics-first phase misses) in
+    round 0. Nothing on beuster, nuclear49, waters, bchoco06 or gastrans582_cool12.
+    """
+    st = stats if stats is not None else {}
+    int_mask = np.asarray(_get_integer_mask(model), dtype=bool)
+    if evaluator is None:
+        evaluator = cached_evaluator(model)
+    if backend is None:
+        from discopt.solvers.nlp_backend import get_nlp_solver
+
+        backend = get_nlp_solver("auto")
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
+
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in _get_variable_bounds(model))
+    n = lb.size
+    rows = _nonlinear_rows(evaluator, lb, ub) if evaluator.n_constraints > 0 else np.zeros(0, int)
+    # The implied box (FBBT, a valid tightening): every column's bounds in the MILP,
+    # and the SOS members' big-M. On watersbp the SOS members are declared [0, inf)
+    # and implied [0, 1].
+    implied = (
+        _implied_box(evaluator) if deadline is None else _implied_box(evaluator, deadline=deadline)
+    )
+    if implied[4]:
+        st["stop"] = "the implied box is empty"
+        return None
+    # Only the infinite declared bounds are replaced: intersecting every bound with the
+    # implied box made the MILP slower (hda: 4.4 s -> 18 s for round 0).
+    t_lb = np.asarray(implied[2], dtype=np.float64)
+    t_ub = np.asarray(implied[3], dtype=np.float64)
+    box_lb = np.where((lb > -1e19) | ~np.isfinite(t_lb) | (t_lb <= -1e19), lb, t_lb)
+    box_ub = np.where((ub < 1e19) | ~np.isfinite(t_ub) | (t_ub >= 1e19), ub, t_ub)
+    if np.any(box_lb > box_ub):
+        box_lb, box_ub = lb, ub
+    sos1 = _sos1_sets(model, box_lb, box_ub)
+    engine = _oa_milp_engine()
+    st["milp_engine"] = engine
+    if not int_mask.any() and not sos1:
+        st["declined"] = "no integer column and no bounded SOS1 set"
+        return None
+    if rows.size == 0 and not sos1:
+        st["declined"] = "no nonlinear row and no SOS1 set: linear_rounding's MILP is exact"
+        return None
+    st["nonlinear_rows"] = int(rows.size)
+    st["sos1_sets"] = len(sos1)
+    cl, cu = _infer_constraint_bounds(evaluator)
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    import scipy.sparse as sp
+
+    A = sp.csr_matrix((0, n))
+    b = np.zeros(0)
+    at = np.clip(np.asarray(x_ref, dtype=np.float64)[:n], lb, ub)
+    ref = at
+    best_feasible = None
+    for k in range(_OA_ROUNDS):
+        if rows.size:
+            A_k, b_k = _oa_cuts(evaluator, at, rows, cl, cu)
+            A = sp.vstack([A, A_k]).tocsr()
+            b = np.concatenate([b, b_k])
+        left = None if deadline is None else float(deadline) - _now()
+        if left is not None and left <= 0.0:
+            st["stop"] = "time limit"
+            break
+        rounds_left = _OA_ROUNDS - k
+        milp_deadline = None if left is None else _now() + 0.4 * left
+        t_m = _now()
+        xm = _linear_rounding_milp(
+            model,
+            ref,
+            int_mask,
+            milp_deadline,
+            cuts=(A, b),
+            sos1=sos1,
+            box=(box_lb, box_ub),
+            engine=engine,
+        )
+        st[f"milp_{k}_wall"] = round(_now() - t_m, 3)
+        if xm is None:
+            st["stop"] = f"round {k}: the MILP returned no point"
+            break
+        point = _finalize_candidate(evaluator, xm, int_mask[: xm.size], 1e-5, 1e-6)
+        if point is not None and best_feasible is None:
+            best_feasible = point
+        budget = None
+        if deadline is not None:
+            budget = (float(deadline) - _now()) / rounds_left
+            if budget <= 0.0:
+                st["stop"] = "time limit"
+                break
+        out: dict = {}
+        cand = subnlp(
+            model,
+            xm,
+            backend=backend,
+            evaluator=evaluator,
+            nlp_options={"hessian_approximation": "exact"},
+            time_budget=budget,
+            bound_refutation=budget is not None,
+            outcome=out,
+        )
+        st[f"subnlp_{k}"] = str(out.get("refuted") or out.get("nlp_status") or "")
+        if cand is not None:
+            st["round"] = k
+            return cand
+        at = xm
+    if best_feasible is not None:
+        st["round"] = "milp_point"
+        return best_feasible
+    st.setdefault("stop", "no sub-NLP point")
     return None
