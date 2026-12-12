@@ -75,6 +75,26 @@ FLAG = ""
 ON_VALUE = "1"
 OFF_VALUE: str | None = None
 _CTR = re.compile(r"$^")
+
+
+def fired_regex(fired: str) -> re.Pattern[str]:
+    """A profile line ``  <counter>  <count>`` whose counter matches ``fired``. Named
+    groups, so a ``fired`` regex with groups of its own (``Foo(Bar|Baz)``) still reads
+    the count."""
+    return re.compile(rf"^\s+(?P<name>{fired})\s+(?P<count>\d+)$")
+
+
+def fired_counters(stderr: str, pat: re.Pattern[str] | None = None) -> dict[str, int]:
+    """Sum the matching profile counters in a worker's stderr."""
+    pat = _CTR if pat is None else pat
+    ctr: dict[str, int] = {}
+    for ln in stderr.splitlines():
+        mm = pat.match(ln)
+        if mm:
+            ctr[mm["name"]] = ctr.get(mm["name"], 0) + int(mm["count"])
+    return ctr
+
+
 _CTR_NAME = re.compile(r"$^")
 
 
@@ -163,11 +183,7 @@ def solve(path: str, on: bool, a) -> dict:
     if p.returncode != 0 or len(lines) != 1:
         raise RuntimeError(f"{path} on={on}: rc={p.returncode} {p.stderr[-1500:]}")
     res = json.loads(lines[0][len("RESULT ") :])
-    ctr: dict[str, int] = {}
-    for ln in p.stderr.splitlines():
-        mm = _CTR.match(ln)
-        if mm:
-            ctr[mm.group(1)] = ctr.get(mm.group(1), 0) + int(mm.group(2))
+    ctr = fired_counters(p.stderr)
     # A Python-side mechanism reports through solver_stats instead of a profile counter.
     for k, v in (res.get("solver_stats") or {}).items():
         if _CTR_NAME.fullmatch(k) and v:
@@ -343,7 +359,7 @@ def main(argv=None) -> int:
         os.environ["DISCOPT_PANEL_DETERMINISTIC"] = "1"
     global FLAG, ON_VALUE, OFF_VALUE, _CTR, _CTR_NAME
     FLAG, ON_VALUE, OFF_VALUE = a.flag, a.on_value, a.off_value
-    _CTR = re.compile(rf"^\s+({a.fired})\s+(\d+)$")
+    _CTR = fired_regex(a.fired)
     _CTR_NAME = re.compile(a.fired)
 
     P._assert_discopt_under_test()

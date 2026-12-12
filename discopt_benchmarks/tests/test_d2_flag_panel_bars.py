@@ -78,3 +78,20 @@ def test_rescoring_the_recorded_panels(path, graduate, lost):
     v = d2.evaluate(rows)
     assert v["graduate"] is graduate, (path, v["bar2"], v["bar1b_cert_lost_every_rep"])
     assert v["bar1b_cert_lost_every_rep"] == lost
+
+
+@pytest.mark.smoke
+def test_fired_regex_with_its_own_groups_reads_the_count():
+    """A ``--fired`` regex with a group of its own (``RestartIncumbent(Seeded|Kept)``)
+    used to shift the count to the wrong group and crash the panel's first row."""
+    mod = _load()
+    pat = mod.fired_regex(r"RestartIncumbent(Seeded|Kept)|RestartUbRefused")
+    err = (
+        "  RestartIncumbentSeeded   2\n  RestartIncumbentKept 3\n"
+        "  RestartUbRefused  7\n  Other  9\n"
+    )
+    assert mod.fired_counters(err, pat) == {
+        "RestartIncumbentSeeded": 2,
+        "RestartIncumbentKept": 3,
+        "RestartUbRefused": 7,
+    }
