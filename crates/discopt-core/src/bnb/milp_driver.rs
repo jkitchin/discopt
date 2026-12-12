@@ -5987,6 +5987,43 @@ thread_local! {
 /// baseline for comparing restarts with HiGHS. What would change it: the cause of that
 /// loss, fixed, and a panel that passes the primal-gap bar
 /// (`docs/dev/flag-retirement-audit.md`).
+/// `DISCOPT_MILP_SYM_SEEDED` (default OFF, `=1` opts in, garbage refused): a search
+/// given an initial incumbent keeps the in-tree symmetry methods (orbital reduction,
+/// dynamic lex and dynamic orbitopal fixing). Without it any seed turns symmetry
+/// handling off, a gate whose reason (a seed is not necessarily its orbit's lex-max)
+/// holds only for the static methods, which change the model the seed must satisfy:
+/// `DISCOPT_MILP_SYM_LEX` rows and `DISCOPT_MILP_ORBITOPE` fixings still refuse one.
+/// The in-tree methods keep a representative of every orbit, and a seed is an
+/// incumbent, not a node: pruning its own image loses nothing, as it already does for
+/// the objective cutoff an unseeded restarted search carries. HiGHS re-detects
+/// symmetry after `performRestart` with its incumbent kept. Measured (#2531,
+/// neos-911970, Rust engine, 20 s, with `DISCOPT_HIGHS_RESTART_INCUMBENT`): orbital
+/// fixing 0 -> ~3,000 nodes in the seeded restarted search, bound 53.06 -> 54.49,
+/// incumbent 55.77 -> 55.60. Default OFF until its panel
+/// (`docs/dev/flag-retirement-audit.md`): seeds reach the default path through the
+/// MILP-relaxation and convex-kernel solves, not only restarts.
+pub(super) fn sym_seeded_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SYM_SEEDED_TEST.with(|c| c.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_MILP_SYM_SEEDED") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_MILP_SYM_SEEDED={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYM_SEEDED_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn restart_incumbent_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RESTART_UB_TEST.with(|c| c.get()) {
@@ -6591,7 +6628,8 @@ const SYMMETRY_DETECTION_CAP: std::time::Duration = std::time::Duration::from_se
 /// [`solve_presolved`]), whose automorphisms they are verified on. Only where nothing
 /// outside the rows constrains the solve: no lazy, node or bound hook (rows the
 /// detection cannot see), no debugger, no seeded incumbent (not necessarily an
-/// orbit's lex-max) and not a heuristic sub-MIP. Presolve-implied integer columns are
+/// orbit's lex-max; with `DISCOPT_MILP_SYM_SEEDED`, see [`sym_seeded_enabled`], a
+/// seed is kept when only the in-tree methods are on) and not a heuristic sub-MIP. Presolve-implied integer columns are
 /// treated as continuous (they stay out of every lex prefix). The appended rows only
 /// add columns past `n` (their surplus slacks), so the result's structural part needs
 /// no mapping back.
@@ -6625,7 +6663,7 @@ fn solve_milp_node_search_sym(
         && lazy.is_none()
         && node.is_none()
         && opts.bound_hook.is_none()
-        && opts.initial_incumbent.is_none();
+        && (opts.initial_incumbent.is_none() || (sym_seeded_enabled() && !lex && !orb));
     if !on {
         return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node);
     }
@@ -24211,6 +24249,94 @@ mod root_cut_budget_tests {
             "{} vs {opt}",
             r.obj
         );
+    }
+
+    /// #2531: a seeded search keeps the in-tree symmetry methods with
+    /// `DISCOPT_MILP_SYM_SEEDED`, and stays exact with a seed they prune: here a
+    /// feasible, suboptimal point that is not its orbit's representative. Fails before the flag: with
+    /// any seed the wrapper skipped symmetry detection (no generators).
+    #[test]
+    fn seeded_search_keeps_symmetry_handling_and_its_optimum() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        // Three item types, six identical copies each: Σ w x + s = cap, max Σ p x.
+        let (w, p) = ([7.0, 11.0, 13.0], [9.0, 14.0, 17.0]);
+        let k = 6;
+        let ns = 3 * k;
+        let mut dense = vec![0.0; ns + 1];
+        let mut c = vec![0.0; ns + 1];
+        for t in 0..3 {
+            for r in 0..k {
+                dense[t * k + r] = w[t];
+                c[t * k + r] = -p[t];
+            }
+        }
+        dense[ns] = 1.0;
+        let sp = SparseCols::from_dense(&dense, 1, ns + 1);
+        let b = [61.5];
+        let l = vec![0.0; ns + 1];
+        let mut u = vec![1.0; ns + 1];
+        u[ns] = INF;
+        let n = ns + 1;
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.heuristics = false;
+            o.cut_rounds = 0;
+            o.presolve = false;
+            o
+        };
+        // Symmetry handling attached to the search: generators tried by detection and
+        // orbitopes built from them (dynamic orbitopal fixing claims this fixture's
+        // whole group, so it, not orbital reduction, is the method that runs).
+        let ctr = |name: &str| {
+            crate::profile::counter_snapshot()
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("counter {name}"))
+        };
+        let gens = || ctr("MilpSymLexTried").min(ctr("MilpOrbitopes"));
+        crate::profile::reset_totals();
+        let full = solve_milp_csc(&sp, 1, n, &c, &l, &u, &b, 0.0, &base());
+        assert_eq!(full.status, MilpStatus::Optimal);
+        assert!(full.nodes > 1, "the fixture must branch");
+        assert!(
+            gens() > 0,
+            "the fixture has no symmetry for the search to use"
+        );
+        // The seed: the LAST copy of each type taken once (an orbit's lex-min, the
+        // image orbital fixing in branching order prunes first), feasible and worse.
+        let mut seed = vec![0.0; n];
+        let mut act = 0.0;
+        for t in 0..3 {
+            seed[t * k + k - 1] = 1.0;
+            act += w[t];
+        }
+        seed[ns] = b[0] - act;
+        let seed_obj: f64 = (0..n).map(|j| c[j] * seed[j]).sum();
+        assert!(seed_obj > full.obj + 1.0, "the seed must be strictly worse");
+        for on in [false, true] {
+            super::SYM_SEEDED_TEST.with(|c| c.set(Some(on)));
+            crate::profile::reset_totals();
+            let mut o = base();
+            o.initial_incumbent = Some(seed.clone());
+            let r = solve_milp_csc(&sp, 1, n, &c, &l, &u, &b, 0.0, &o);
+            let g = gens();
+            super::SYM_SEEDED_TEST.with(|c| c.set(None));
+            assert_eq!(r.status, MilpStatus::Optimal, "on={on}");
+            assert!(
+                (r.obj - full.obj).abs() <= 1e-6,
+                "on={on}: {} vs {}",
+                r.obj,
+                full.obj
+            );
+            if on {
+                assert!(g > 0, "symmetry handling did not run on the seeded search");
+            } else {
+                assert_eq!(g, 0, "the default (flag off) changed");
+            }
+        }
+        crate::profile::set_enabled(false);
     }
 
     /// The restart seed puts each slack at its row's residual, so the point satisfies
