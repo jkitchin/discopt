@@ -7730,6 +7730,8 @@ fn search_with_restarts(
     );
     let has_inc = pre.obj.is_finite();
     let mut o3 = clock_from(opts, t_s);
+    o3.max_nodes = opts.max_nodes.saturating_sub(pre.nodes);
+    o3.objective_cutoff = cutoff_min(opts.objective_cutoff, has_inc.then_some(pre.obj));
     // `checkAddSolution` after `performRestart`: the earlier point (`x` holds the
     // structural columns), each slack column (the model's rows' and the carried rows')
     // at its row's residual: every row is `A x = b` with one singleton slack.
