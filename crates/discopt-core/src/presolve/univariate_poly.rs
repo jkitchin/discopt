@@ -117,47 +117,82 @@ fn scalar_var(arena: &ExprArena, leaf: ExprId) -> Option<usize> {
     }
 }
 
-/// Whether `root` could expand to a variable in two or more monomials: it holds
-/// an integer power of degree >= 2, or some non-constant node is referenced from
-/// two places (each repeat of a variable passes through one). A linear-time
-/// filter before expansion: without it, every product row was expanded (1.3 s of
-/// added FBBT time on MINLPLib saa_2, none of whose rows qualifies).
+/// The variables a subtree mentions, as far as [`may_be_nonlinear_polynomial`]
+/// needs them: none, exactly one scalar variable, or anything else.
+#[derive(Clone, Copy, PartialEq)]
+enum VarSig {
+    None,
+    One(usize),
+    Many,
+}
+
+fn join(a: VarSig, b: VarSig) -> VarSig {
+    match (a, b) {
+        (VarSig::None, s) | (s, VarSig::None) => s,
+        (VarSig::One(u), VarSig::One(v)) if u == v => VarSig::One(u),
+        _ => VarSig::Many,
+    }
+}
+
+/// Whether `root` holds a nonlinear node in a single variable: an integer power
+/// of degree >= 2, or a product of two factors, whose operands mention one and
+/// the same scalar variable and nothing else. A univariate `P` of degree >= 2
+/// needs an `x^k` monomial, which only such a node produces (short of a
+/// cross-term cancelling between two multivariate nodes, which this forgoes: a
+/// missed tightening, never a wrong one). Linear in the tree, it runs before the
+/// expansion. Measured on MINLPLib: the previous filter (any integer power >= 2
+/// or any repeated node) let saa_2's 2000 product rows through to expansion,
+/// all of which failed, at 0.90 s of a 1.12 s `fbbt_box`; johnall 190 rows,
+/// 0.11 s; telecomsp_pacbell 882 rows expanded, none qualifying, 0.13 s.
 fn may_be_nonlinear_polynomial(arena: &ExprArena, root: ExprId) -> bool {
     use crate::expr::BinOp;
-    let mut stack = vec![root];
-    let mut seen = std::collections::HashSet::new();
-    let mut refs = std::collections::HashSet::new();
-    let mut child = |id: ExprId, stack: &mut Vec<ExprId>| -> bool {
-        if matches!(
-            arena.get(id),
-            ExprNode::Constant(_) | ExprNode::ConstantArray(..)
-        ) {
-            return false;
-        }
-        stack.push(id);
-        !refs.insert(id.0)
-    };
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.0) {
+    let mut sig: std::collections::HashMap<usize, VarSig> = std::collections::HashMap::new();
+    // Iterative post-order: a node is finished once its operands are.
+    let mut stack = vec![(root, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if sig.contains_key(&id.0) {
             continue;
         }
-        let repeated = match arena.get(id) {
+        let node = arena.get(id);
+        let operands: Vec<ExprId> = match node {
+            ExprNode::BinaryOp { left, right, .. } => vec![*left, *right],
+            ExprNode::UnaryOp { operand, .. } => vec![*operand],
+            _ => vec![],
+        };
+        if !expanded && operands.iter().any(|o| !sig.contains_key(&o.0)) {
+            stack.push((id, true));
+            for o in operands {
+                if !sig.contains_key(&o.0) {
+                    stack.push((o, false));
+                }
+            }
+            continue;
+        }
+        let s = match node {
+            ExprNode::Constant(_) | ExprNode::ConstantArray(..) | ExprNode::Parameter { .. } => {
+                VarSig::None
+            }
+            ExprNode::Variable { index, size, .. } if *size == 1 => VarSig::One(*index),
             ExprNode::BinaryOp { op, left, right } => {
-                if *op == BinOp::Pow {
-                    if let ExprNode::Constant(e) = arena.get(*right) {
-                        if *e >= 2.0 && e.fract() == 0.0 {
-                            return true;
+                let (l, r) = (sig[&left.0], sig[&right.0]);
+                let single = |v: VarSig| matches!(v, VarSig::One(_));
+                match op {
+                    BinOp::Pow => {
+                        if let ExprNode::Constant(e) = arena.get(*right) {
+                            if *e >= 2.0 && e.fract() == 0.0 && single(l) {
+                                return true;
+                            }
                         }
                     }
+                    BinOp::Mul if single(l) && l == r => return true,
+                    _ => {}
                 }
-                child(*left, &mut stack) || child(*right, &mut stack)
+                join(l, r)
             }
-            ExprNode::UnaryOp { operand, .. } => child(*operand, &mut stack),
-            _ => false,
+            ExprNode::UnaryOp { operand, .. } => sig[&operand.0],
+            _ => VarSig::Many,
         };
-        if repeated {
-            return true;
-        }
+        sig.insert(id.0, s);
     }
     false
 }
@@ -999,6 +1034,35 @@ mod tests {
         let rows = UniPolyRows::detect(&m);
         assert_eq!(rows.rows.len(), 1);
         assert_eq!(rows.rows[0].x, 0);
+    }
+
+    #[test]
+    fn a_power_of_a_multivariate_base_is_skipped_before_expansion() {
+        // (x y)^2 + z: an integer power, but its base mentions two variables, so
+        // no monomial is a power of one variable alone.
+        let m = two_var_model(|a, x, y, z| {
+            let xy = a.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: x,
+                right: y,
+            });
+            let two = a.add(ExprNode::Constant(2.0));
+            let sq = a.add(ExprNode::BinaryOp {
+                op: BinOp::Pow,
+                left: xy,
+                right: two,
+            });
+            a.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: sq,
+                right: z,
+            })
+        });
+        assert!(!may_be_nonlinear_polynomial(
+            &m.arena,
+            m.constraints[0].body
+        ));
+        assert!(UniPolyRows::detect(&m).rows.is_empty());
     }
 
     #[test]

@@ -20551,7 +20551,8 @@ every row and the shave descended ~40 levels even when the end was feasible; a p
 (skip a row whose variables hold what its last propagation left), an O(1) exit when the end
 itself meets the target, a structural pre-filter (expand a row only if it holds an integer
 power >= 2 or a repeated node; saa_2 spent 1.3 s expanding product rows none of which
-qualifies) and detection once per probing pass brought it to gams02 2.85 -> 2.57 s,
+qualifies -- **retracted below: that filter did not fix saa_2**) and detection once per
+probing pass brought it to gams02 2.85 -> 2.57 s,
 chp_partload 1.04 -> 1.60 s (546 more bounds tightened there), arki0003 0.07 -> 0.12 s.
 
 **Why the solve does not move: the node engine.** A sampled 90 s run: the heuristic phase
@@ -20629,3 +20630,17 @@ root set-up at 18-45 s (12 s of it convexity interval-AD), the relaxation build 
 then each node's McCormick LP (13841 x 31327) at ~15 s on the in-house simplex. gams02's
 point is out of reach at 30 s until the root set-up and the node LP engine are an order of
 magnitude faster -- §150's per-node throughput problem, not a presolve or heuristic lever.
+
+**Retraction, and the filter that does fix it.** The pre-filter above was credited with
+saa_2. Re-scanned at 612ef11, saa_2's `fbbt_box` still took 0.22 s off and 1.17-1.19 s on
+(two repetitions), with nothing tightened: 2000 of its 6205 rows passed the filter and every
+expansion failed, 0.90 s of detection (Rust timer, since removed). johnall (190 rows, 0.11 s)
+and telecomsp_pacbell (882 expanded, none qualifying, 0.13 s) are the same. A univariate `P`
+of degree >= 2 needs an `x^k` monomial, which only an integer power or a product whose
+operands mention the *same single* variable produces, so the filter now asks for exactly
+that (linear, memoized post-order; a cross term cancelling between two multivariate nodes is
+forgone, a missed tightening). On the 15 instances that tighten, every tightening count is
+unchanged; saa_2 1.18 -> 0.28 s, johnall 0.13 -> 0.01 s, telecomsp_pacbell 0.44 -> 0.34 s.
+The full re-scan at 612ef11 (before this filter) found the same 15 instances; tightening
+counts equal except chp_partload 546 -> 517 and oil2 4 -> 3 (the adaptive image changes
+where the sweep stops).
