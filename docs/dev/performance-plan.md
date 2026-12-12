@@ -21758,12 +21758,34 @@ outward-rounded interval B&B per univariate term), handed to the kernel as
 Without the floor, ex4_1_5 and ex8_1_4 ran 1.4M kernel nodes with no bound;
 with it, 0.61 s / 769 nodes and 0.28 s.
 
+The floor is not only behind the new flag: it applies on the default
+free-linear route, under `DISCOPT_SEPARABLE_POLY_BOUND` (default ON),
+whenever an original column of the kernel box is open. Flag OFF, 284
+open-box polynomial-objective instances at 30 s: the floor was passed on 52
+and tightened a node on 24 (autocorr_bern*, util, sporttournament14, st_e42,
+ex14_1_2/5/6 and pointpack04 among them). Base (`main`) vs OFF on the 52,
+2 reps interleaved: 0 wrong, 0 unverified, certified 23 = 23 in both reps,
+no bound past a known primal in 193 checks per rep pair; bounds tighter
+4/7 and looser 12/7, inside the base-vs-base spread (tighter 5, looser 10).
+
+Two defects surfaced on the way, both fixed here. The kernel presolve and
+the sign-symmetry pass (which reuses its key list) declined every spec
+carrying `obj_floor`, so floored specs ran unpresolved and unbroken (knp5-40
+root bound -20 vs -14.47). And `ObjFloor::bound` read an overflowing term as
+`-inf`: once the symmetry pass ran, bound propagation left far-out nodes of
+ex8_1_4 with `y >= 1.3e172`, where `3 y^2` overflows, and those nodes kept
+the root bound forever (1.2M nodes). An overflowed lower end is now
+`f64::MAX`, a valid bound; ex8_1_4 certifies in 43 nodes.
+
 `DISCOPT_KERNEL_OPEN_FACTORS` admits the factor only after the #2422 clamp
 route declines (first measured on the first build, where it took chenery from
 the clamp route: certified 5.3 s -> bound -1210.47 at 30 s). Rerun on the 135
 instances the first panel moved, 30 s: 0 wrong, certified 14 -> 15 (+ex7_3_4,
 +ex8_1_5, -tricp), bounds tighter on 35 and looser on 27 (wager 13677 -> 3535,
-waste 221.3 -> 0). Kept OFF as a documented opt-in; audit row.
+waste 221.3 -> 0). After the two fixes, same 135: 0 wrong, certified 14 -> 15
+(same set), bounds tighter on 38 and looser on 24 (wager equal, waste
+221.3 -> 296.8, lnts400 0.45 -> 0). Kept OFF as a documented opt-in; audit
+row.
 
 ### 148.6 Root starts in the kernel seed (falsified)
 
