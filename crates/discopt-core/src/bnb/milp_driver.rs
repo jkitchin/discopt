@@ -5982,12 +5982,10 @@ thread_local! {
 ///
 /// A documented opt-in, not the default: on MIPLIB-38 + M (62 x 3, 20 s) it is cert-clean
 /// (171 = 171 solved, 0 dual losses) but finds worse incumbents on open instances
-/// (median primal gap 0.0020 -> 0.0091, confirmed on permuted reps): without the seed the
-/// restarted search reruns its no-incumbent heuristics (RENS rather than RINS) and fixes
-/// fewer columns against an incumbent, which the default path's primal strength relies
-/// on. It stays as HiGHS's behaviour and the baseline for comparing restarts with HiGHS.
-/// What would change it: a post-restart heuristic schedule that keeps that primal strength
-/// while holding the incumbent, and a panel that passes the primal-gap bar
+/// (median primal gap 0.0069 -> 0.0091; neos-911970 worse in 5/6 permuted reps,
+/// neos-3118745-obra in 4/6). Why is not established. It stays as HiGHS's behaviour and the
+/// baseline for comparing restarts with HiGHS. What would change it: the cause of that
+/// loss, fixed, and a panel that passes the primal-gap bar
 /// (`docs/dev/flag-retirement-audit.md`).
 fn restart_incumbent_enabled() -> bool {
     #[cfg(test)]
