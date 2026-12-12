@@ -7537,10 +7537,16 @@ fn solve_presolved(
     let mut res = res2;
     if has_x {
         let x = p.postsolve(&res.x, ns);
-        // #2492: the repair LP inside honors the solve's deadline (`settle_options`).
+        // #2492: the repair LP inside honors the solve's deadline (`settle_options`),
+        // and the repair search its own (#2522).
+        let deadline = opts
+            .time_limit_s
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| t0 + std::time::Duration::from_secs_f64(t));
         let opts_s = settle_options(opts, t0);
-        let x = match settle_postsolved(csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, &opts_s)
-        {
+        let x = match settle_postsolved(
+            csc, m, n, c, l, u, b, obj_const, &rf, x, &mut res, &opts_s, deadline,
+        ) {
             Ok(x) => x,
             Err(s) => {
                 *seed = s;
@@ -7940,6 +7946,7 @@ fn settle_postsolved(
     x: Vec<f64>,
     res: &mut MilpResult,
     opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<f64>, Option<Vec<f64>>> {
     use crate::bnb::milp_presolve::{row_form_abs_feasible, row_form_feasible};
     let log = std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok();
@@ -7969,7 +7976,9 @@ fn settle_postsolved(
         // vertex at 1.4e-14). The point already passes this solver's verification, so
         // the repair only replaces it when it verifies absolutely and keeps the verdict.
         crate::profile::incr(crate::profile::Ctr::MilpPresolveAbsCheckFailed);
-        if let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) {
+        if let Some((xr, vr)) =
+            repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts, deadline)
+        {
             let (bound_ok, closes) = keeps_verdict(vr, res);
             if bound_ok && closes && row_form_abs_feasible(rf, &xr, PRESOLVE_VERIFY_TOL) {
                 if log {
@@ -7993,7 +8002,9 @@ fn settle_postsolved(
         }
         return Ok(x);
     }
-    let Some((xr, vr)) = repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts) else {
+    let Some((xr, vr)) =
+        repair_postsolved(csc, m, n, c, l, u, b, obj_const, rf, &x, opts, deadline)
+    else {
         if log {
             eprintln!(
                 "MILP presolve: postsolved point failed verification and its fixed-integer \
@@ -8070,6 +8081,7 @@ fn repair_postsolved(
     rf: &crate::bnb::milp_presolve::RowForm,
     x: &[f64],
     opts: &MilpOptions,
+    deadline: Option<std::time::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     use crate::bnb::milp_presolve::row_form_feasible;
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRepairAttempts);
@@ -8127,18 +8139,20 @@ fn repair_postsolved(
     c2.resize(n + 2 * m, price);
     fl.resize(n + 2 * m, 0.0);
     fu.resize(n + 2 * m, elastic);
+    // #2491: the repair LP stops at the solve's deadline. It is a cold solve of the
+    // whole original LP, and without one it ran past the caller's `time_limit_s`:
+    // measured on the nonconvex pump's MILP projection of `gastrans582_cool12`
+    // (9963 rows, 5.6 s limit), two repair LPs each ground ~30 s to `IterLimit` /
+    // `Numerical`, and the call returned after 60-86 s. A repair the deadline stops is
+    // refused like any non-`Optimal` one, so it can only lose the repaired point,
+    // never admit an unverified one.
+    let mut sx = opts.simplex.clone();
+    if let Some(d) = deadline {
+        sx.deadline = Some(sx.deadline.map_or(d, |e| e.min(d)));
+    }
     // The engine's own cold entry (equilibration, the #1935 original-space audit and
     // the #2212 logical-basis rescue), so `x` comes back in original coordinates.
-    let sol = crate::lp::simplex::solve_lp_cols_scaled(
-        cols,
-        m,
-        n + 2 * m,
-        &c2,
-        &fl,
-        &fu,
-        b,
-        &opts.simplex,
-    );
+    let sol = crate::lp::simplex::solve_lp_cols_scaled(cols, m, n + 2 * m, &c2, &fl, &fu, b, &sx);
     if sol.status != LpStatus::Optimal || sol.x.len() != n + 2 * m {
         return refuse(format_args!("repair LP {:?}", sol.status));
     }
@@ -17133,6 +17147,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect("the fixed-integer repair verifies and closes the gap");
         assert!(row_form_feasible(&rf, &got, 1e-6), "{got:?}");
@@ -17178,6 +17193,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect_err("an open gap is not a certificate");
         let seed = seed.expect("the verified repair seeds the original solve");
@@ -17196,6 +17212,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         )
         .expect("a limit-stopped search returns its repaired incumbent");
         assert!(row_form_feasible(&rf, &got, 1e-6));
@@ -17256,9 +17273,21 @@ mod tests {
                 exact.x
             );
         }
-        let (xr, vr) =
-            repair_postsolved(&csc, 2, 2, &c, &l, &u, &b, 0.0, &rf, &bad, &cover_opts(2))
-                .expect("a completion within the verification tolerance exists");
+        let (xr, vr) = repair_postsolved(
+            &csc,
+            2,
+            2,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &rf,
+            &bad,
+            &cover_opts(2),
+            None,
+        )
+        .expect("a completion within the verification tolerance exists");
         assert!(row_form_feasible(&rf, &xr, PRESOLVE_VERIFY_TOL), "{xr:?}");
         assert_eq!(xr[0], 848.0);
         assert!(
@@ -17266,6 +17295,53 @@ mod tests {
             "lot row kept exact: {xr:?}"
         );
         assert!((vr - xr[1]).abs() <= 1e-15);
+    }
+
+    /// #2491: the repair LP honours the solve's deadline. With the deadline already
+    /// passed it is refused (it may only lose the repaired point), where the same call
+    /// with no deadline repairs. Measured before the fix: the repair LP of a 9963-row
+    /// pump projection ran 60-86 s past a 5.6 s `time_limit_s`.
+    #[test]
+    fn presolve_repair_stops_at_the_deadline() {
+        let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
+        let opts = cover_opts(3);
+        assert!(
+            repair_postsolved(
+                &csc,
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &rf,
+                &REPAIR_BAD_X,
+                &opts,
+                None
+            )
+            .is_some(),
+            "fixture: the undeadlined repair succeeds (§6)"
+        );
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(
+            repair_postsolved(
+                &csc,
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &rf,
+                &REPAIR_BAD_X,
+                &opts,
+                Some(past)
+            )
+            .is_none(),
+            "a repair LP past the deadline must be refused"
+        );
     }
 
     /// #2354: the repair never weakens anything. No continuous room (`y` fixed at 0):
@@ -17290,6 +17366,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Err(None), "no fixed-integer completion exists");
         let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
@@ -17307,6 +17384,7 @@ mod tests {
             REPAIR_BAD_X.to_vec(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Err(None), "a repair below the bound is not trusted");
         let good = vec![78000.0, 0.0, 0.05];
@@ -17324,6 +17402,7 @@ mod tests {
             good.clone(),
             &mut res,
             &opts,
+            None,
         );
         assert_eq!(out, Ok(good));
         assert_eq!(res.obj, 78000.25);

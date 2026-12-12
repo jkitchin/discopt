@@ -2277,6 +2277,97 @@ pub fn solve_spatial_tree_lns(
 
 /// Widest ORIGINAL column relative to its root width, or `None` when every one is
 /// already at or below `min_box_width` (nothing left to branch on).
+/// The tree's default spatial branching choice at an LP point, for a caller that
+/// runs its own search over the kernel's node relaxation (#2491, the primal dive's
+/// assignment refutation). Returns `(worst_gap, pick)`: the largest McCormick gap
+/// `|x_aux - f(operands)|` over every lifted term (`EnvTerm`, `BlfTerm`,
+/// `UniTerm`), and the column and split point the tree would branch on when no
+/// integer is fractional, exactly as the node loop picks them with
+/// `config.spatial_score` off: the worst term's widest operand (a held `UniTerm`
+/// first), through `branch_through_uni`, split at `spatial_split_point`; else the
+/// widest root-relative original column. `pick` is `None` when no column is wider
+/// than `config.min_box_width`. `x`, `lo`, `hi` and `root_w` have length `n_cols`.
+pub fn spatial_branch_pick(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    root_w: &[f64],
+    config: &SpatialTreeConfig,
+) -> (f64, Option<(usize, f64)>) {
+    let width = |c: usize| hi[c] - lo[c];
+    let choice_width = |c: usize| {
+        if config.scale_free_branching {
+            width(c) / root_w[c]
+        } else {
+            width(c)
+        }
+    };
+    let choice_gap = |gap: f64, aux: usize| {
+        if config.scale_free_branching {
+            gap / root_w[aux]
+        } else {
+            gap
+        }
+    };
+    let widest = |cols: &mut dyn Iterator<Item = usize>| {
+        let mut best = None;
+        let mut best_w = -1.0f64;
+        for c in cols {
+            let cw = choice_width(c);
+            if cw > best_w {
+                best_w = cw;
+                best = Some(c);
+            }
+        }
+        best
+    };
+    let mut worst_gap = 0.0f64;
+    let mut worst_score = 0.0f64;
+    let mut worst_held = false;
+    let mut branch_col: Option<usize> = None;
+    for t in &spec.terms {
+        let (gap, col) = term_gap_and_branch_col(t, x, &choice_width);
+        worst_gap = worst_gap.max(gap);
+        let score = choice_gap(gap, t.aux_col());
+        if score > worst_score {
+            worst_score = score;
+            branch_col = Some(col);
+        }
+    }
+    for t in &spec.blf_terms {
+        let a_val = t.a_const + dot_form(&t.a_cols, &t.a_coeffs, x);
+        let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
+        let gap = (x[t.w] - a_val * b_val).abs();
+        worst_gap = worst_gap.max(gap);
+        let score = choice_gap(gap, t.w);
+        if score > worst_score {
+            worst_score = score;
+            branch_col = widest(&mut t.a_cols.iter().chain(t.b_cols.iter()).copied());
+        }
+    }
+    for t in &spec.uni_terms {
+        let (gap, held) = uni_branch_gap(t, x, lo, hi, config.mccormick_tol);
+        worst_gap = worst_gap.max(gap);
+        let score = choice_gap(gap, t.w);
+        if (held && !worst_held) || (held == worst_held && score > worst_score) {
+            worst_score = score;
+            worst_held = held;
+            branch_col = widest(&mut t.cols.iter().copied());
+        }
+    }
+    let pick = if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
+        let col = branch_through_uni(spec, col, &choice_width, |c| {
+            width(c) > config.min_box_width
+        });
+        Some((col, spatial_split_point(x[col], lo[col], hi[col], config)))
+    } else {
+        widest_original_col(spec, lo, hi, root_w, config.min_box_width)
+            .map(|j| (j, clamp_interior(x[j], lo[j], hi[j])))
+    };
+    (worst_gap, pick)
+}
+
 fn widest_original_col(
     spec: &SpatialKernelSpec,
     lo: &[f64],
@@ -3297,6 +3388,28 @@ mod tests {
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
         }
+    }
+
+    /// #2491: `spatial_branch_pick` reports the worst McCormick gap and branches the
+    /// wider operand of the violated product at the LP value; with every term tight
+    /// the gap is 0 and the pick falls back to the widest original column.
+    #[test]
+    fn spatial_branch_pick_follows_the_violated_term() {
+        let spec = xy_min_spec();
+        let cfg = SpatialTreeConfig::default();
+        let lo = vec![0.0, 0.0, 0.0];
+        let hi = vec![2.0, 1.0, 4.0];
+        let rw = vec![2.0, 2.0, 4.0];
+        // w = 0.5 against x*y = 1.5 * 0.5 = 0.75: gap 0.25; x is the wider operand.
+        let (gap, pick) = spatial_branch_pick(&spec, &[1.5, 0.5, 0.5], &lo, &hi, &rw, &cfg);
+        assert!((gap - 0.25).abs() < 1e-12);
+        let (col, at) = pick.expect("a violated term is branched");
+        assert_eq!(col, 0);
+        assert!((at - spatial_split_point(1.5, 0.0, 2.0, &cfg)).abs() < 1e-12);
+        // Tight point: no gap, widest root-relative original column (x: 2/2 > 1/2).
+        let (gap, pick) = spatial_branch_pick(&spec, &[1.5, 0.5, 0.75], &lo, &hi, &rw, &cfg);
+        assert_eq!(gap, 0.0);
+        assert_eq!(pick.map(|p| p.0), Some(0));
     }
 
     /// #2420 composition: a split picked on a `branch_through` atom's output moves

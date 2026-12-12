@@ -549,31 +549,96 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
     ``[ceil(lb - INT_TOL), floor(ub + INT_TOL)]`` — the integer hull of the
     declared box, with the same rounding tolerance used for integrality so a
     bound stored as ``2.0000000001`` still admits ``2``.
+
+    The test is vectorized over the flat point (#2491): the per-variable loop it
+    replaced spent 0.9 s per call on watercontamination0202's 106,718 scalar
+    variables, and :func:`verify_point` calls it twice, so a heuristic's final
+    verification ran 2.6 s past its deadline. The verdict is the loop's: the first
+    variable (in declaration order) holding a failing element is judged again by
+    :func:`_check_one_variable`, whose reason is returned.
     """
     from discopt.modeling.core import VarType
 
-    off = 0
-    for v in model._variables:
-        size = int(getattr(v, "size", 1))
-        vals = x_flat[off : off + size]
-        if vals.shape[0] != size:
-            return VerifyResult(False, None, f"length mismatch at variable {v.name!r}")
-        lb_flat = np.asarray(v.lb, dtype=np.float64).flatten()
-        ub_flat = np.asarray(v.ub, dtype=np.float64).flatten()
-        if v.var_type in (VarType.INTEGER, VarType.BINARY):
-            rounded = np.round(vals)
-            if np.any(np.abs(vals - rounded) > INT_TOL):
-                return VerifyResult(False, None, f"variable {v.name!r} not integral")
-            int_lb = np.ceil(lb_flat - INT_TOL)
-            int_ub = np.floor(ub_flat + INT_TOL)
-            if np.any(rounded < int_lb) or np.any(rounded > int_ub):
-                return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
-        else:
-            lb_tol = ABS_TOL + BOUND_REL_TOL * np.abs(lb_flat)
-            ub_tol = ABS_TOL + BOUND_REL_TOL * np.abs(ub_flat)
-            if np.any(vals < lb_flat - lb_tol) or np.any(vals > ub_flat + ub_tol):
-                return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
-        off += size
+    variables = model._variables
+    if not variables:
+        return VerifyResult(True)
+    x_flat = np.asarray(x_flat, dtype=np.float64)
+    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.int64, len(variables))
+    ends = np.cumsum(sizes)
+    total = int(ends[-1])
+
+    def per_variable() -> VerifyResult:
+        off = 0
+        for v, size in zip(variables, sizes.tolist()):
+            vals = x_flat[off : off + size]
+            if vals.shape[0] != size:
+                return VerifyResult(False, None, f"length mismatch at variable {v.name!r}")
+            res = _check_one_variable(v, vals)
+            if not res.ok:
+                return res
+            off += size
+        return VerifyResult(True)
+
+    if total > x_flat.shape[0]:
+        # A short point: judged variable by variable, so an earlier variable's
+        # violation is reported ahead of the mismatch, as it always was.
+        return per_variable()
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).reshape(-1) for v in variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).reshape(-1) for v in variables])
+    if lb.shape[0] != total or ub.shape[0] != total:
+        # A bound stored at another shape than its variable (a scalar over a block)
+        # broadcasts in the per-variable test; judge it there.
+        return per_variable()
+    is_int_var = np.fromiter(
+        (v.var_type in (VarType.INTEGER, VarType.BINARY) for v in variables), bool, len(variables)
+    )
+    is_int = np.repeat(is_int_var, sizes)
+    vals = x_flat[:total]
+    with np.errstate(invalid="ignore"):
+        rounded = np.round(vals)
+        bad_int = is_int & (
+            (np.abs(vals - rounded) > INT_TOL)
+            | (rounded < np.ceil(lb - INT_TOL))
+            | (rounded > np.floor(ub + INT_TOL))
+        )
+        bad_cont = ~is_int & (
+            (vals < lb - (ABS_TOL + BOUND_REL_TOL * np.abs(lb)))
+            | (vals > ub + (ABS_TOL + BOUND_REL_TOL * np.abs(ub)))
+        )
+    bad = np.flatnonzero(bad_int | bad_cont)
+    if bad.size == 0:
+        return VerifyResult(True)
+    k = int(np.searchsorted(ends, bad[0], side="right"))
+    off = int(ends[k] - sizes[k])
+    res = _check_one_variable(variables[k], x_flat[off : off + int(sizes[k])])
+    if res.ok:
+        raise AssertionError(
+            f"check_variable_bounds: variable {variables[k].name!r} failed the vector "
+            "test and passed the per-variable one"
+        )
+    return res
+
+
+def _check_one_variable(v, vals: np.ndarray) -> VerifyResult:
+    """One variable's bounds and integrality: the per-variable test of
+    :func:`check_variable_bounds`, with its reason strings."""
+    from discopt.modeling.core import VarType
+
+    lb_flat = np.asarray(v.lb, dtype=np.float64).flatten()
+    ub_flat = np.asarray(v.ub, dtype=np.float64).flatten()
+    if v.var_type in (VarType.INTEGER, VarType.BINARY):
+        rounded = np.round(vals)
+        if np.any(np.abs(vals - rounded) > INT_TOL):
+            return VerifyResult(False, None, f"variable {v.name!r} not integral")
+        int_lb = np.ceil(lb_flat - INT_TOL)
+        int_ub = np.floor(ub_flat + INT_TOL)
+        if np.any(rounded < int_lb) or np.any(rounded > int_ub):
+            return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
+    else:
+        lb_tol = ABS_TOL + BOUND_REL_TOL * np.abs(lb_flat)
+        ub_tol = ABS_TOL + BOUND_REL_TOL * np.abs(ub_flat)
+        if np.any(vals < lb_flat - lb_tol) or np.any(vals > ub_flat + ub_tol):
+            return VerifyResult(False, None, f"variable {v.name!r} out of bounds")
     return VerifyResult(True)
 
 
@@ -1713,15 +1778,19 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     ``variables`` is a :func:`declared_variables` snapshot, as in
     :func:`verify_point`; the evaluator must be built on the same declared model.
 
-    ``deadline`` is a :func:`time.perf_counter` reading (#2492): no Newton
-    iteration starts at or after it, and the bound-snap candidate is not tried.
-    The best iterate found by then is returned; with none, the repair declines
-    with reason ``"deadline"`` and the caller publishes the point unrepaired, as
-    it does for every other decline. The repair runs after the solve, so without
-    the deadline it ran past ``time_limit``: on MINLPLib ``waterno2_12`` its 8
-    sparse least-squares iterations took 8.6 s, ending a 30 s solve at 39.2 s.
-    A deadline overrun is now at most one iteration.
+    ``deadline`` is a :func:`time.perf_counter` reading (#2492, #2522): no Newton
+    iteration starts at or after it, the bound-snap candidate is not tried, and
+    the sparse least-squares solve inside an iteration stops at it too. The best
+    iterate found by then is returned; with none, the repair declines with reason
+    ``"deadline"`` and the caller publishes the point unrepaired, as it does for
+    every other decline. The repair runs after the solve, so without the deadline
+    it ran past ``time_limit``: on MINLPLib ``waterno2_12`` its 8 sparse
+    least-squares iterations took 8.6 s, ending a 30 s solve at 39.2 s, and on
+    gastrans582_warm31_95 one LSQR solve ran to its iteration cap, 5-10 s, after
+    the limit. A deadline overrun is now at most ``_LSQR_CLOCK_EVERY`` products.
     """
+    if _past(deadline):
+        return RepairResult(None, math.inf, math.inf, 0, "deadline")
     if variables is not None:
         model = _DeclaredModelView(model, variables)
     x0 = np.asarray(x_flat, dtype=np.float64)
@@ -1834,7 +1903,26 @@ def _min_norm_lstsq(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.asarray(x, dtype=np.float64)
 
 
-def _min_norm_lstsq_sparse(A, b: np.ndarray) -> np.ndarray:
+def _past(deadline) -> bool:
+    """Whether the ``time.perf_counter()`` reading ``deadline`` has passed."""
+    import time
+
+    return deadline is not None and time.perf_counter() >= deadline
+
+
+class _RepairDeadline(Exception):
+    """Raised inside LSQR's products when the repair's deadline passes (#2522).
+
+    Private to :func:`_newton_repair`, which catches exactly this class and
+    declines; LSQR has no time limit of its own and cannot be stopped otherwise.
+    """
+
+
+#: LSQR products between clock reads in :func:`_min_norm_lstsq_sparse`.
+_LSQR_CLOCK_EVERY = 32
+
+
+def _min_norm_lstsq_sparse(A, b: np.ndarray, deadline=None) -> np.ndarray:
     """Minimum-norm least-squares solution of the sparse system ``A x = b``.
 
     LSQR started from zero converges to the minimum-norm least-squares solution,
@@ -1846,19 +1934,35 @@ def _min_norm_lstsq_sparse(A, b: np.ndarray) -> np.ndarray:
     (neos-4393408-tinui, mc7; 2026-11-14). The repaired point is re-verified by
     the caller either way, so the solver choice cannot make a point feasible
     that is not.
+
+    With a ``deadline``, ``A``'s products read the clock on the first call and
+    every :data:`_LSQR_CLOCK_EVERY` calls after, and raise :class:`_RepairDeadline` once it has
+    passed. The products themselves are unchanged, so a repair that finishes in
+    time returns the same iterate bit for bit.
     """
-    from scipy.sparse.linalg import lsqr
+    from scipy.sparse.linalg import LinearOperator, lsqr
 
     m, n = A.shape
-    out = lsqr(A, b, atol=1e-15, btol=1e-15, conlim=1e15, iter_lim=max(1000, 4 * min(m, n)))
+    op = A
+    if deadline is not None:
+        calls = [0]
+
+        def _tick():
+            calls[0] += 1
+            if calls[0] % _LSQR_CLOCK_EVERY == 1 and _past(deadline):
+                raise _RepairDeadline
+
+        def _mv(v):
+            _tick()
+            return A @ v
+
+        def _rmv(v):
+            _tick()
+            return A.T @ v
+
+        op = LinearOperator((m, n), matvec=_mv, rmatvec=_rmv, dtype=np.float64)
+    out = lsqr(op, b, atol=1e-15, btol=1e-15, conlim=1e15, iter_lim=max(1000, 4 * min(m, n)))
     return np.asarray(out[0], dtype=np.float64)
-
-
-def _past(deadline) -> bool:
-    """``True`` once :func:`time.perf_counter` has reached ``deadline`` (``None``: never)."""
-    import time
-
-    return deadline is not None and time.perf_counter() >= deadline
 
 
 def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
@@ -1867,7 +1971,8 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
     Returns ``(best_x, best_excess, iterations, reason)``; ``best_x`` is ``None``
     (with ``reason``) when no iterate kept every row within its start and strictly
     lowered the largest violation-beyond-noise below ``excess0``. No iteration
-    starts once ``deadline`` (a :func:`time.perf_counter` reading) has passed.
+    starts once ``deadline`` (a :func:`time.perf_counter` reading) has passed, and
+    an LSQR solve stopped by it ends the loop; the best iterate so far is kept.
     """
     evaluator, senses, rhs, lb, ub, viol0, noise0 = rows_ctx
     noise = _noise_floor(J, x, r, rhs)
@@ -1894,7 +1999,11 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
             A = sparse.csr_matrix(sub, dtype=np.float64)
             if not np.all(np.isfinite(A.data)):
                 break
-            step = _min_norm_lstsq_sparse(A, -r[rows])
+            try:
+                step = _min_norm_lstsq_sparse(A, -r[rows], deadline)
+            except _RepairDeadline:
+                timed_out, it = True, it - 1
+                break
         xn = x.copy()
         xn[cols] += step
         hit = (xn < lb) | (xn > ub)

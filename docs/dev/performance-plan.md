@@ -20467,3 +20467,1213 @@ Verification:
   - Everything else is within its spread (`cvxnonsep_nsig30` 25.77 +- 0.23 against
     25.95 +- 0.36 s). Total wall 188.4 against 186.4 s.
   - So the hold is not harmful, and it is a soundness fix, not a speed-up.
+
+## 147. #2491: the nonconvex pump's projection engine, start and relaxation (2026-12-09)
+
+**Question.** #2491 lists 32 MINLPLib instances where discopt finds no point in 30 s
+and SCIP does, and asks whether the integer choice or the nonlinear completion fails.
+
+**Entry experiment (lead 3).** The integers of each instance's MINLPLib best solution
+(`minlplib.org/sol/<name>.p1.sol`, mapped through the `.col` file) were fixed and
+`heuristics.subnlp` run for 10 s from three continuous starts (base `3c3bbb7`):
+
+- 31 instances have a solution file (not gastrans582_freezing27). Every one verifies
+  on the model.
+- With the oracle integers, the sub-NLP from the box midpoint finds a point within the
+  cap on 21 integer instances: carton9, deb9, the 10 `gastrans582_*` with a file,
+  nuclear49, all 5 `p_ball_*_h`, primary, routingdelay_bigm and tls7. On these **the
+  integer choice is what fails**. `linear_rounding` finds a point on none of them; its
+  sub-NLPs end in `ERROR` (local infeasibility) or at the time limit.
+- watercontamination0202/0303 complete too, but the sub-NLP takes 22-24 s on its
+  10 s cap (106k columns).
+- From the midpoint, the oracle integers do not complete on beuster or the two
+  `crudeoil_lee*_08`; the crudeoil ones do from the oracle's continuous values, so
+  this is sub-NLP difficulty. On waters and watersbp they do not complete from any
+  start, and `linear_rounding`'s candidate there is rejected by `verify_point` on an
+  SOS1 row.
+- elec200 and parabol5_2_2/2_3 have no integer column; they are NLP solves.
+
+**Lead 1 falsified on its probe set.** The McCormick relaxation's integers do not
+complete either. On gastrans582_cool12, carton9 and primary, the relaxation's LP point
+rounded, `linear_rounding` from it, and the relaxation solved as a MILP by HiGHS all
+gave integers whose sub-NLP fails, even when started from the oracle continuous
+values. The MILP optimum differs from the oracle integers in 116 of 250, 55 of 288 and
+14 of 60 columns. gastrans582_cool12's NLP relaxation does not converge in 90 s from
+the midpoint, while its sub-NLP with the oracle integers solves in 2 s.
+
+**What finds points: the nonconvex pump, under three changes.** The pump, alone for
+10 s on each instance, found carton9, tls7 and the two `crudeoil_lee*_08` from the
+midpoint. Three things limited it:
+
+1. **The MILP projection ran on the Rust engine.** On 7 instances it ended with
+   "MILP projection: no point". With HiGHS projections, alone from the midpoint, it found
+   tls7, deb9 and four of the five `p_ball_*_h`. The projection now follows the
+   pure-MILP engine switch (`DISCOPT_NCPUMP_PROJECTION_ENGINE`, default ON). On HiGHS
+   it calls `milp_highs.solve_milp_point`, one presolved solve. It does not go through
+   `solve_milp`, whose #1634 presolve-free cross-solve exists to certify a bound the
+   pump never reads. That cross-solve segfaulted highspy on the projection of the
+   `test_1858_disjunct_rhs` seed-41 hull model (coefficients 1e-8 to 8e16), which the
+   smoke suite caught.
+2. **The heuristics-first phase started it from the NLP relaxation.** From the midpoint
+   every binary's target is 1/2, so the first projection is any integral point of the
+   relaxation. From the relaxation point it is that point's rounding, which `subnlp` and
+   `linear_rounding` have already tried. With HiGHS projections the midpoint found 6 of
+   the instances above and the relaxation point found 3. The phase now starts the pump at
+   the midpoint (`DISCOPT_HEUR_FIRST_PUMP_MIDPOINT`, default ON).
+3. **The relaxation build spent the pump's share.** The first build proves multivariate
+   curvature certificates with interval Hessians: 3.99 s alone on p_ball_30b_5p_2d_h
+   and 7.0 s inside the solve, where the pump then declined. The pump only steers with
+   the relaxation, so it now builds with `skip_convex_lift=True`
+   (`DISCOPT_NCPUMP_LEAN_RELAXATION`, default ON). The build went from 3.99 s to 0.36 s,
+   and the same points were found in the same iterations on p_ball_30b_5p_2d_h,
+   p_ball_10b_7p_3d_h and tls7.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag` with the three flags bundled, final code,
+the in-repo corpus plus the 32, 105 instances, 30 s, 2 jobs, load 2.5-3.5):
+
+- 0 instances with a problem;
+- certified 60 -> 60, none gained or lost;
+- 142 incumbent feasibility checks, all feasible;
+- points 69 -> 73, none lost. All four gains are on the 32: tls7, crudeoil_lee2_08,
+  p_ball_30b_5p_2d_h and p_ball_30b_5p_3d_h;
+- bounds 94 -> 95 (crudeoil_lee2_08);
+- one objective better (casctanks 9.2076 -> 9.1635), none worse;
+- both-certified SGM wall 1.22 -> 1.20 s, nodes identical on 56 of 60;
+- total wall 1523 -> 1523 s.
+
+The bundle graduates default ON. Bar 1 holds. Bar 2 holds: helpful on the target set
+and neutral on the corpus. Earlier, with only the first two flags and the cross-solve
+still in place, the 32 gave 0 -> 1 (tls7), at both 3 jobs and 1 job.
+
+**A deadline the MILP driver did not honour.** On gastrans582_cool12 the pump's first
+projection took 60-86 s against a 5.6 s `time_limit_s`. The time went to the #2354
+fixed-integer repair of the postsolved point (`repair_postsolved`): one cold LP of the
+whole original problem, with no deadline, run twice, ending `IterLimit` and then
+`Numerical`. The repair LP now stops at the solve's deadline, and a stopped repair is
+refused like any non-`Optimal` one. The same replay now returns in 5.8 s. This fix
+gains no point on its own: an interleaved two-tree A/B of the 32 at 30 s gave 0 -> 0
+points and no problems.
+
+**Left open.** The `gastrans582_*` class (11 instances) gets no point from any
+heuristic tried, the pump included. Its integers appear only in big-M rows, its NLP
+relaxation does not converge, and a projection over its McCormick relaxation picks
+integers that do not complete. Overruns of standalone budgets were also seen and are
+not fixed here:
+
+- `integer_local_search`: 69-72 s on a 10 s cap (watercontamination0202/0303);
+- `round_and_fix`: 14.9 s on a 10 s cap;
+- deb9's `subnlp` in the phase: 2.7 s on a 1.0 s cap.
+
+Those overruns are filed as #2504, with a reproducer. The `integer_local_search` one comes
+from the node FBBT in its repair `subnlp`, which runs without a deadline.
+
+### 147.1 gastrans582: the signpower-envelope hypothesis, falsified (2026-12-10)
+
+**Hypothesis.** discopt picks gastrans integers that do not complete because it relaxes the
+Weymouth rows' `k*abs(a*q)*q` as a plain product (abs envelope times McCormick). SCIP treats
+the term as a signpower, with exact interval inversion and the convex/concave envelope.
+**Kill criterion.** The envelope and exact bounds leave the share of completing assignments
+sampled from the relaxation unchanged.
+
+**What SCIP does** (SCIP 10 through pyscipopt, gastrans582_cool12):
+
+| setup | found by | node | depth | time |
+|---|---|---|---|---|
+| default | ALNS | 40 | 20 | 8.0 s |
+| ALNS off | MPEC | 276 | 62 | 15.4 s |
+| only subnlp | a feasible LP solution | 4582 | 192 | 38.6 s |
+| no heuristics | nothing | 9357 | - | 90 s limit |
+
+gastrans582_freezing27 is `=inf=` in `minlplib.solu`, so 10 of the 11 have a point.
+
+**Experiment** (gastrans582_cool12; probes in the session scratchpad):
+
+1. *Exact bounds.* 277 of the 286 rows holding one `abs(a*q)*q` term take it linearly
+   (`body = R + g*T`, with g the same at three random points). The other 9 have it under a
+   variable denominator and are excluded. Inverting `q|q|` from the interval of R,
+   alternated with node FBBT, narrows the flow columns' median width. It goes from 20000
+   declared, and 10120 after node FBBT, to 518. It converges in 2 rounds. The MINLPLib
+   solution lies inside the tightened box.
+2. *Envelope.* On a model copy used only for the relaxation, each linear-entry T becomes
+   `k*|a|*s_q`, with `s_q = abs(q)*q` kept as a row. The envelope's tangents go on
+   `(s_q, q)`, 9 per side, 3274 cuts in all. Every row holds at the MINLPLib point, and the
+   relaxation is feasible with its integers fixed.
+3. *Sampling.* Eight integer assignments came from the McCormick MILP relaxation with
+   random +-1 objectives on the integer columns, per arm. `subnlp` (10 s) completed 0/8
+   over the declared box, 0/8 over the tightened box and 0/8 over the tightened box with
+   the envelope.
+4. *Are the integers wrong, or the sub-NLP weak?* SCIP, with each assignment's integers
+   fixed, proves all 16 (declared and envelope arms) infeasible in 0.1 s each. The
+   MINLPLib integers solve in 0.5 s. The integers are wrong in both arms.
+
+**The hypothesis is falsified.** The envelope does not change which integers the relaxation
+admits. Every sampled assignment is infeasible with or without it.
+
+**Where SCIP's 0.1 s proof comes from.** It comes from presolve. In two fast rounds SCIP
+deletes 1770 of 2186 variables, mostly by aggregating linear equalities, and tightens 2155
+bounds; then its nonlinear handler detects infeasibility. Deleting families of rows in SCIP
+locates the contradiction. Dropping the 278 Weymouth rows or the linear rows makes the
+assignment feasible; dropping any other nonlinear family leaves it infeasible. On discopt's
+side, with the same 16 assignments fixed:
+
+- node FBBT (`_implied_box`) refutes 0/16. The MINLPLib control is not refuted either.
+- node FBBT alternated with exact two-way signpower propagation refutes 0/16. Here
+  `s_q <- [f(lq), f(uq)]` and `q <- finv(s range)`, on the substituted copy, for 10 rounds.
+- the Rust root presolve (`run_root_presolve`, aggregation and FBBT, the solve's own call)
+  refutes 3/16. Two hit its 60 s budget and 11 end with `NoProgress` after 5-27 s; the
+  control ends with `NoProgress`.
+
+So the gap on this class is presolve and propagation strength. SCIP aggregates the network's
+linear equalities before it propagates through the nonlinear rows; discopt mostly does not
+catch the contradiction. The relaxation's envelope is not the gap. Separately, in-tree
+heuristics were checked on the kernel at 240 s. The LNS waits for an incumbent; the primal
+hook fires only at all-integral LP points, which a best-bound frontier with all bounds 0
+rarely reaches; the node-1 ALNS call is charged against a near-zero node time. Fixing all
+three behind flags found no point on gastrans582_cool12 in 300 s, because the LP's integers
+are infeasible in the same way. That patch was not landed.
+
+### 147.2 gastrans582: the propagation gap is `x * x`, not aggregation (2026-12-10)
+
+Two statements in 147.1 are retracted. "SCIP aggregates the network's linear equalities before
+it propagates" is wrong: SCIP 10 (pyscipopt 6.3.0) still refutes the sampled assignments of
+gastrans582_cool12 at node 1 in about 0.08 s with `presolving/maxrounds=0`, `lp/solvefreq=-1`
+and dual reductions off, so propagation alone proves them infeasible; with propagation off
+(`constraints/{nonlinear,linear}/propfreq=-1`) it does not in 60 s (1200-1900 nodes). And the
+"exact signpower 0/16" line ran on node FBBT (`_implied_box`), which is the Python rule set
+of `nonlinear_bound_tightening.py`, not DAG propagation, so it did not test signpower
+inversion. On the Rust DAG FBBT, exact signpower also changes nothing (below).
+
+**Where the gap is.** ddmin over row indices (`ddmin_scip.py`, SCIP propagation-only as the
+oracle, 2943 SCIP calls) shrinks one refuted assignment to a 1-minimal set of 50 rows:
+Weymouth rows, flow balances and big-M rows with their binaries fixed. Rust `fbbt` (200
+rounds) and `run_root_presolve` do not refute it. With one row dropped, SCIP's root box and
+discopt's differ first at row 231, `x682*x682 - x597*x597 + T = 0` with `T` a point:
+SCIP gives `x597 in [74.088, 81.081]`, discopt `[63.8, 86.0]`. The `.nl` reader writes
+`x^2` as `x * x`, and FBBT inverted it as two independent factors: `x in t / x` gives
+`lo = 5489 / 86 = 63.8` and `hi = 6574 / 63.8 > 86`, a fixpoint. The relaxation layer
+already reads `x * x` as a monomial (`term_classifier.py`); only FBBT missed it.
+
+**Fix (default OFF, panel owed):** `DISCOPT_FBBT_SQUARE_MUL` treats `a * a` as `a^2` in both
+passes (`c7d9f09`). `DISCOPT_FBBT_FUNC_ABS_BACKWARD` adds the missing backward rule for the
+function-call `abs` (`5a2cf20`; flows `[-1e4, 1e4]` to about `[-100, 100]`, but on its own
+refutes the same 3/16). With both ON, `run_root_presolve` refutes 16/16 assignments in
+0.4-0.5 s each (3/16 before, up to 60 s), and the MINLPLib solution's integer assignment is
+not refuted (presolve runs to its 60 s budget, `TimeBudget`). Exact signpower substitution
+alternated with Rust FBBT on the 50 rows, square rule OFF: fixpoint after 1 round, not
+refuted. So signpower was never the gap.
+
+**What it does not do yet.** `Model.solve` at 60 s with both ON finds 0 of the 10 feasible
+gastrans instances (3-7 nodes each; setup takes most of the budget). Measured on the 60 s
+cool12 profile: root presolve 11 s (probing 14.4 s of a 15 s standalone budget), kernel spec
+10 s, heuristics-first 10 s, convexity 7 s. A prototype fix-and-propagate dive over the Rust
+DAG FBBT (`nl_dive.py`) guided by the MINLPLib solution's integers reaches a leaf with 58
+decisions (180 binaries forced by propagation), 0 backtracks, and a verified point; guided by
+the relaxed NLP (219 of 250 binaries in (0.1, 0.9), 99 rounded wrong, the first decision
+already wrong) it reaches no leaf in 600 s, chronological (min 54 free) or with lookahead
+probing (min 32 free). The relaxed NLP itself: POUNCE's exact-Hessian default solves 3 of 11
+gastrans relaxations in 40 s from the box midpoint, POUNCE with
+`hessian_approximation=limited-memory` 11 of 11 (2.8-34.9 s), Ipopt 3.11/MUMPS 7 of 11.
+discopt's MPEC port spends its whole budget on that start-point NLP (0 iterations in 120 s);
+from the midpoint its first regularized NLP fails with POUNCE and with Ipopt alike.
+
+### 147.3 The two FBBT rules graduate (2026-12-10)
+
+`DISCOPT_FBBT_SQUARE_MUL` and `DISCOPT_FBBT_FUNC_ABS_BACKWARD` ran as one bundle on
+`flag_onoff_corpus_panel.py --time-limit 30 --jobs 2` over the in-repo corpus plus #2491's 32
+(105 rows; measured on `9af3601`, where both were default OFF, with each arm's flags set in
+the solve's environment):
+
+- cert-clean: 0 problems, 0 errors, 141 incumbent feasibility checks; certified 59 -> 60
+  (tspn10), none lost; no bound past a reference.
+- neutral: nodes identical on 97 of 105; both-certified SGM wall 1.51 -> 1.53 s; total wall
+  1582 -> 1585 s; points 71 -> 70 (crudeoil_lee4_08); tspn12's time-limited bound 239.66 ->
+  237.64.
+
+The 13 instances that differed at all, plus crudeoil_lee4_08, ran 3 more times each (arm order
+alternating, 44 more checks; one `certification lost ON` row is tspn10, certified 2 of 3 in
+both arms). Every difference is inside the run-to-run spread: tspn12's bounds span 226.2-237.6
+OFF and 236.3-237.8 ON; casctanks 6.9-7.6 OFF. crudeoil_lee4_08's point (OFF 2 of 3, ON 0 of 3
+in the panel) depends on load, not on the flags: its kernel seed lands near its budget, and
+with both arms solved concurrently, as the panel does, neither finds it (0/4 and 0/4), while
+each finds 131.84 alone. So the bundle is cert-clean and neutral on the corpus. It graduates
+under section 5 bar 2 (b): it is the prerequisite of the #2491 work on propagation-driven
+dives and in-tree pruning (section 147.2: 16 of 16 refutations vs 3 of 16), and SCIP does both
+(its expression handlers read `x*x` as a square and invert `abs`). `=0` opts out of each.
+
+### 147.4 gastrans582: what SCIP needs, and where discopt's dive stalls (2026-12-10)
+
+Measured on gastrans582_cool12 (2186 vars: 232 binary, 18 integer; 3732 rows; zero objective,
+so any feasible point is optimal). Scripts in the session scratchpad, not committed.
+
+**SCIP 10 (pyscipopt 6.3), `limits/solutions=1`:** first point at node 40, 10.0 s, found by
+ALNS (0.32 s in total over 2 calls). The time goes to presolve 0.5 s and root OBBT 6.58 s; the
+LPs are cheap (152 dual LPs, 0.38 s). Knockouts, same 120 s limit: OBBT off -> 114.3 s and
+10,652 nodes; ALNS off -> 20.2 s and 276 nodes; all heuristics off -> no point in 120 s
+(10,747 nodes); heuristics and OBBT off -> no point (11,517 nodes). So SCIP's route is: root
+OBBT, then an LP tree, then a sub-solve heuristic. Without OBBT it takes 11x longer, and
+without heuristics it finds nothing.
+
+**Rust nonlinear fix-and-propagate dive (`presolve/nl_dive.rs`, `PyModelRepr.nl_dive`):** a
+worklist FBBT plus a CP dive. At each node it probes K=6 integer columns both ways, fixes
+forced values, branches fail-first on the least constraining value, and backtracks
+chronologically. From the FBBT box it reaches 4 leaves in 1.42 s (8,317 propagations, 48
+backtracks). The Python prototype of the same dive (section 147.2) took about 290 s per leaf.
+Every leaf's sub-NLP fails (POUNCE exact, then L-BFGS), and SCIP proves each leaf infeasible
+in 0.3 s at node 1. 3B bisection shaving at the leaves (3 rounds) refutes 71 leaves in 115 s,
+but the first leaf that survives shaving is still infeasible per SCIP. Propagation and shaving
+are too weak to judge a leaf here.
+
+**The LP refutes leaves only on an OBBT box.** `obbt_tighten_root` (3 rounds, 300 s, still
+running at the deadline) takes the continuous log-volume from 7319 to -1733. From that box the
+dive reaches 4 leaves in 0.24 s, and the sparse McCormick LP (`DISCOPT_SPARSE_LARGE_LP=1`)
+proves all 4 infeasible in about 1.2 s each. On the leaves of the FBBT-box dive the same LP is
+feasible (bound 0) on all 4. Without the flag the LP is declined as "too large to solve
+densely" (5243 x 16605 > 1e8 cells), so discopt's tree runs these instances with no LP at all.
+An LP-guided dive from the OBBT box: each round fixes the integers the LP has integral, halves
+the batch on a refutation, and propagates. Free integers went 228 -> 136 -> 105 -> 93 -> 89,
+then dead-ended (no backtracking in the prototype) after 5 LPs in 37 s.
+
+**The in-house simplex is 25x slower than HiGHS on this LP.** On the root McCormick LP at the
+OBBT box (16,605 x 5,243, 38,935 nonzeros, c = 0): HiGHS dual simplex 0.19 s / 2,390 iterations.
+`solve_lp_warm_std` takes 12.1 s cold, 4.72 s cold with the deadline route (a dual start) and
+0.05 s warm from its own basis. `lp_simplex.solve_lp` takes 3.5 s, with or without `cold_dual`:
+6,671 pivots, of which PriceSweep is 0.97 s, refactorize 0.50 s (138 times, about every 48
+pivots) and AlphaFtran 0.46 s. `MccormickLPRelaxer.solve_at_node` re-solved the same box at
+4.7 s in the simplex plus a 1.6 s rebuild. The warm basis was not carried across calls, so
+every node solve is cold.
+
+Consequences for #2491:
+- A heuristic may run its guiding LPs and its OBBT on HiGHS. It publishes no bound, and every
+  point it finds is verified, so the engine choice cannot affect a certificate.
+- The OBBT that matters must take seconds, not 300 s. SCIP's takes 6.6 s.
+
+### 147.5 The dive on the other 21, and the #2090 rewrite that hid p_ball (2026-12-10)
+
+**The dive plus a sub-NLP on #2491's 21 non-gastrans instances** (standalone probe, 60 s
+each; the Rust `nl_dive` returns 8 leaves, and each leaf is solved by POUNCE from the leaf
+box's midpoint, then by L-BFGS, with every point checked by `verify_point`). Verified points
+on 13:
+
+| instance | dive | wall to the point |
+|---|---|---|
+| p_ball_10b_7p_3d_h, p_ball_30b_5p_2d_h, p_ball_30b_5p_3d_h, p_ball_30b_7p_2d_h, p_ball_40b_5p_3d_h | 0.13-0.30 s | 0.3-0.5 s |
+| carton9 | 0.11 s | 0.4 s |
+| deb9 | 0.01 s | 7.9 s |
+| watercontamination0202, watercontamination0303 | 0.8-1.3 s | 25-28 s |
+| parabol5_2_2, parabol5_2_3 (no integers: one leaf, the FBBT box) | 0.3-0.5 s | 25-30 s |
+| elec200 (no integers; L-BFGS only) | 0.01 s | 43 s |
+| primary | 50 s (2,119 backtracks) | 50 s |
+
+No point on: crudeoil_lee2_08 and crudeoil_lee4_08 (no leaf in 50 s, min free 9-11), tls7 (no
+leaf, min free 56), beuster, nuclear49, routingdelay_bigm, waters, watersbp (8 leaves, every
+sub-NLP fails). The 30 s default solve found a point on 1 of the 32 (tls7). The first run
+probed and branched a general-integer column only at its two end values, which loses the
+interior. That declared carton9's tree exhausted, and SCIP finds a point there. Splitting such
+a column into `[lo, m]` and `[m + 1, hi]` fixed it (Rust test
+`test_2491_nl_dive_reaches_interior_integer_value`), and carton9 and primary were then found.
+
+SCIP 10's first-point finders on the same 21 (`limits/solutions=1`):
+- at the root: feasibility pump (crudeoil x2, under 1 s), clique (carton9 6.3 s; nuclear49
+  60 s), mpec (deb9 7.1 s), the initial point (elec200), trysol, i.e. a constraint handler's
+  local NLP (parabol x2 0.35 s, watercontamination x2 1.0-1.4 s), shift-and-propagate
+  (primary 0.2 s), RENS (p_ball_30b_5p_3d_h 4.0 s, p_ball_40b_5p_3d_h 18.5 s);
+- in the tree: ALNS (beuster 1.8 s, p_ball_30b_5p_2d_h 12.2 s, p_ball_30b_7p_2d_h 26.9 s),
+  relaxation solutions (p_ball_10b_7p_3d_h 26.9 s, waters 4.9 s, watersbp 10.1 s),
+  pscostdiving (routingdelay_bigm 13.3 s), adaptivediving (tls7 28.9 s).
+
+**In the solve, the same dive found nothing on p_ball: the #2090 rewrite.** Run inside the
+heuristics-first phase of `Model.solve`, the dive on p_ball_10b_7p_3d_h forced 0 values
+instead of 107 and no leaf's sub-NLP succeeded. The phase sees the model after
+`canonicalize_model` (#2090/#2462), which had replaced every row in place. A row
+`(sum_k (c_k - x_k / s)**2 - 1) * s + a*y - a`, with `s = 0.0001 + 0.9999 y` and `a` the float
+that cancels the constant `0.0001 (sum c_k**2 - 1)`, has an exact constant remainder of
+-5.2e-18. That is a catastrophic cancellation in relative terms, so the body was rewritten as
+its fully expanded 14-monomial sum, and FBBT on that form loses the squares. Instrumenting
+`_needs_rewrite`:
+- in-repo corpus: 0 of 509 bodies rewritten;
+- #2491's 32: only the five `p_ball_*_h`, 70 to 203 bodies each, and in every one the
+  constant monomial alone triggered the rewrite.
+
+The constant's any-order binary64 error is at most `(n - 1) * 2**-53 * sum|q|`, about 1e-17
+here. That is an absolute shift of the row, not a coefficient on a variable.
+
+`DISCOPT_EXACT_CONSTANT_ABS` (default OFF) keeps such a body as written when that bound is at
+most 1e-12 and at most 2**-40 of the row's largest non-constant coefficient. 30 s solves of
+the five (one run each):
+
+| arm | points | objectives |
+|---|---|---|
+| as written | 0 of 5 | -- |
+| `DISCOPT_EXACT_CONSTANT_ABS=1` | 3 of 5 | 146.40, 3.32, 91.26 |
+| both flags | 5 of 5 | 122.63, 39.86, 46.95, 135.12, 91.07 |
+
+Every objective is above its MINLPLib reference (109.80 opt, 0.29, 8.22, 13.93, 9.78 best).
+Several solves overran the 30 s limit (31-41 s wall), which happens without the flags too. The
+two flags go to one bundled section 5 panel.
+
+
+### 147.6 The bundled panel, two defects it found, and graduation (2026-12-10)
+
+`flag_onoff_corpus_panel.py --flag DISCOPT_HEUR_NL_DIVE,DISCOPT_EXACT_CONSTANT_ABS
+--time-limit 30 --jobs 2` over 105 instances (the in-repo corpus plus #2491's 32), arms
+interleaved per instance. The panel was run three times.
+
+**Run 1 was not cert-clean.** On parabol5_2_3 the ON arm returned an incumbent that the panel's
+`check_feasibility` at 1e-5 rejected: equality residuals 4.6e-5, 1.3e-4 and 4.5e-5. The point
+had passed `verify_point`, whose allowance scales with the row's term magnitudes (the rows
+carry `x**2 + 300 x - 400 y`). Running the dive alone with a time limit reproduced it:
+- 21 s limit: Ipopt stopped with TIME_LIMIT, and its iterate failed the 1e-5 check (3.9e-5);
+- 25 s limit: Ipopt reached OPTIMAL, and the point passed.
+
+Fix: a leaf NLP point is offered only when its backend status is OPTIMAL. That makes the check
+stricter, not looser.
+
+**Run 2 was cert-clean.**
+- 148 checks, 0 infeasible; certified 59 -> 59; points 71 -> 77.
+- It lost `heatexch_gen3`, as run 1 had. With the flags off, `linear_rounding` finds its point
+  in 2.7 s. With them on, the dive was given 3.37 s and ran 6.75 s, using the whole phase.
+- Cause: under `deterministic`, which the heuristics-first phase passes, a sub-solve's
+  `max_wall_time` is replaced by the role-1 remainder (#2120), and inside the phase that is the
+  phase's deadline.
+- Fix: the dive narrows `ROLE1_DEADLINE` to its own `time_limit` for its leaf NLPs, and never
+  widens it.
+- Measured after the fix: the dive returns in 3.38 s, and `linear_rounding` finds the point.
+- The same substitution applies to every heuristic in the phase; this fix covers only the dive.
+
+**Run 3, after both fixes:**
+
+| | OFF | ON |
+|---|---|---|
+| certified | 59 | 60 (`tspn10`) |
+| instances with a point | 72 | 78 |
+| points on #2491's 32 | 3 | 9 |
+| both-certified SGM wall | 1.493 s | 1.492 s |
+| total wall | 1580 s | 1581 s |
+
+- 150 feasibility checks, 0 infeasible, 0 bounds past the reference, 0 errors.
+- Points gained: `carton9`, four `p_ball_*_h`, `primary`; none lost.
+- Nodes identical on 55 of 59 both-certified instances.
+- One worse uncertified incumbent, `heatexch_gen2`: 652339 -> 699070, worse ON in 3 of 3 runs.
+  Both arms' phase returns `linear_rounding`'s 824551; ON returns it 4 s later, after a dive
+  that finds nothing, so the tree has 4 s less to improve the point. The OFF arm itself ranges
+  635839-652339 across runs.
+
+Both flags pass both bars and graduate default ON:
+- bar 1: cert-clean;
+- bar 2: helpful, with 6 more points, one more certificate, and wall time unchanged.
+
+The `=0` / `off` opt-outs remain.
+
+#2491 is not finished: 9 of the 32 have a point, against the 17 its done-criterion asks for.
+- The 11 gastrans instances need OBBT plus node LPs (147.4).
+- watercontamination, elec200 and parabol need more of the phase's time than the dive gets
+  (25-50 s standalone).
+- crudeoil, tls7, beuster, nuclear49, routingdelay_bigm, waters and watersbp get no point from
+  the dive at all.
+
+### 147.7 Where the remaining 23 lose their time (2026-12-10)
+
+After graduation, 9 of #2491's 32 have a point at 30 s. These are standalone probes of the
+rest; the scripts are in the session scratchpad.
+
+**Falsified: start the leaf NLPs from the phase's shared start.**
+- Leaf NLP time barely changes: parabol5_2_2 8.3 -> 8.2 s, watercontamination0202
+  5.8 -> 6.0 s.
+- elec200 drops from 24 s to 1.7 s, but only because its start is already the NLP optimum,
+  and computing that start took 17 s.
+
+**Falsified: a width-relative requeue threshold in the Rust dive.** Thresholds of 1e-3, 1e-2
+and 5e-2 of the domain width cut the row visits per node by up to 35% on primary. The dive
+still times out (1518 -> 2301 nodes in the same 15 s), so primary's dive is search-bound,
+not propagation-bound. primary finds its point with a 4 s dive anyway, from the box returned
+at the timeout. The change was not kept.
+
+**The leaf NLP is the cost on parabol, watercontamination, elec200 and deb9.**
+- POUNCE spends about 220 ms per iteration on parabol5_2_2's 40k x 40k leaf (41 iterations,
+  9.2 s). Python callbacks account for under 0.5 s of that.
+- cyipopt does worse on the same leaf: at iteration 0 when its 60 s limit expired.
+- elec200 (600 variables, dense 180k-nonzero Hessian, no integers): 17 s exact, 4.6 s with a
+  limited-memory Hessian.
+- In the 30 s solve of parabol5_2_2, the phase ends at 20 s with no point, the pre-solve
+  structure passes spend the next 12 s and give up, and the solve returns without searching.
+  8.4 s pass before the phase starts, 3.4 s of them in early primal.
+
+**gastrans: OBBT restricted to nonlinear columns, then an LP per leaf.**
+- The McCormick term inventory has 710 columns in nonlinear terms (34 bilinear, 358
+  monomial, 1155 general).
+- One warm-started, filtered HiGHS OBBT round over only those columns: 625 LPs, 20 s,
+  32 ms per LP. Log-volume of the continuous box: -6633 (FBBT) -> -7976.
+- From that box the dive reaches 16 leaves in 0.9 s. A McCormick LP rebuilt on each leaf's
+  box refutes all 16, at 0.5-0.7 s per leaf after the first.
+- So the LP must guide the dive at each node, with backtracking on a refutation, instead of
+  judging finished leaves. That is SCIP's route (OBBT, an LP tree, a sub-solve heuristic).
+- Two costs stand in the way: the relaxation rebuild per node (0.6 s, against SCIP's 2.5 ms
+  per LP) and the OBBT round (20 s, against SCIP's 6.6 s).
+
+### 147.8 gastrans582: an LP-guided dive finds a point (2026-12-10)
+
+The 147.7 measurement suggested letting the LP guide the dive. A Python prototype does this:
+- A depth-first dive from the box of one restricted OBBT round.
+- At each node: `propagate_box`, then the McCormick LP rebuilt on the node's box (HiGHS). A
+  refutation backtracks.
+- Otherwise push, in this order: a child that fixes every free integer the LP has integral, the
+  near side of the most fractional integer, then the far side. The next node popped is the
+  batch child.
+- When every free integer is integral in the LP, fix them and solve the NLP.
+
+**Finding 1: from the OBBT box the dive finds integer assignments that are feasible.** The first
+integral LP point comes after 41 LPs (35 s). SCIP, with the integers of each of the first 6
+assignments fixed, finds a completion for all six in 0.2-0.3 s.
+
+**Finding 2: the NLP box matters.**
+- On the dive node's box, which keeps the OBBT bounds, POUNCE reaches TIME_LIMIT after 1072
+  iterations.
+- With the original bounds, the integers fixed and then `propagate_box`, it reaches OPTIMAL in
+  1.7 s (129 iterations, max violation 1e-8), and `verify_point` accepts the point.
+- With that box the prototype returns a verified point on gastrans582_cool12 at 47 s (41 LPs,
+  2 NLPs), after a 20 s OBBT round. This is the first point discopt has found on a gastrans
+  instance.
+
+**Soundness check on the way.** The completion lies outside the FBBT box by up to 2.8e-4 (9.2e-5
+before the integers are fixed). That looked like an FBBT cut. It is not:
+- FBBT fixes x834 and x1605 to 0; the NLP point has them at 9.2e-5 and 6.9e-5, feasible only
+  within tolerance.
+- SCIP proves x834 >= 1e-3 infeasible, and x1605 >= 1e-3 and x1605 <= -1e-3 infeasible, in
+  presolve.
+
+**Finding 3: OBBT is needed.** From the FBBT box with no OBBT, the dive's integral LP point is
+refuted by propagation once the integers are fixed, and 150 LPs (110 s) find nothing.
+
+To fit 30 s, two costs must fall. The relaxation rebuild is 0.6 s per node (25 s over 41
+nodes), against SCIP's 2.5 ms per LP. The OBBT round is 20 s, against SCIP's 6.6 s.
+
+### 147.9 Cost of the LP-guided dive, and what fitting it in 30 s takes (2026-12-10)
+
+**Per-node cost.** One shared `MccormickLPRelaxer`, a `build_uniform_relaxation` per node, and
+HiGHS warm-started from the parent's basis.
+- 0.665 s per node on gastrans582_cool12. The Python build takes about 0.6 s of it, in
+  `_rep_impl`, `_lift_certificate` and canonical-expression support walks; HiGHS is a small
+  share.
+- Rebuilding the relaxer per node, as 147.8 did, cost 2.3 s per node.
+- The equality-RLT rows are not emitted at default either way: the row counts match.
+- With this build the prototype reaches its first integral LP point after 44 LPs (23 s) and a
+  verified point at 54 s. The NLP on the first assignment failed twice at its 10 s cap
+  before the second assignment succeeded.
+
+**The incremental engine does not cover gastrans.** `IncrementalMcCormickLP` declines with
+`pattern missing entry (153,556)`: the cold build drops a McCormick coefficient that is 0
+because a factor is fixed at 0 in the root box. Beyond that, the engine patches only bilinear,
+monomial and affine-square rows, and gastrans' 1155 general atoms (`c * x**2 / y`, signpower)
+make its validation fail by design.
+
+**The LP-guided dive outside gastrans.** From the FBBT box, 90 s each, it finds nothing on:
+- crudeoil_lee2_08 and tls7: 300 LPs without an integral point;
+- beuster: two integral LP points, both NLPs fail;
+- routingdelay_bigm: the root LP is integral, the NLP fails;
+- nuclear49: stops after the root LP;
+- waters and watersbp: not run, because the prototype does not handle their SOS constraints.
+
+So the mechanism is for the gastrans class, and it needs OBBT.
+
+**Remaining work for gastrans at 30 s,** each item measured above:
+1. A per-node relaxation in milliseconds. Either extend the incremental engine to the
+   ratio and signpower atoms, with a structural slot for coefficients that are zero at the
+   probe box, or build the per-node rows in Rust.
+2. An OBBT pass of about 5 s. The restricted HiGHS round takes 20 s for 625 LPs.
+3. A more robust NLP on the integer-fixed box. On one feasible assignment POUNCE failed
+   within its 10 s cap, while SCIP completes the same assignment in 0.3 s.
+4. A place for the heuristic in the budget. The heuristics-first phase is 9 s at a 30 s
+   limit, and the pipeline needs about 15 s even after items 1-3.
+
+### 147.10 Cheaper variants of the gastrans pipeline, all falsified (2026-12-10)
+
+Each was tried on gastrans582_cool12 in the session's scratchpad prototypes. Each failed, and
+so did the cheaper parts of the per-node build.
+
+| Variant | LPs | Result |
+|---|---|---|
+| Root relaxation only, bound changes per node (one HiGHS model on the OBBT box) | 1010 | First integral LP point after 31 LPs (5 s). SCIP proves all 6 assignments checked infeasible in about 0.4 s each, so the NLPs failed correctly, at 20 s apiece. 591 integral leaves refuted, no point in 240 s |
+| Same, with a rebuilt LP to refute each integral point before the NLP | 1010 | The rebuilt LP (OBBT bounds, integers fixed, propagated) refutes all 6 SCIP-infeasible assignments in 0.25-1.6 s, and passes the SCIP-feasible one. Still 591 refuted leaves, no point |
+| Rebuilt LP at the root and at batch-fix nodes, root relaxation elsewhere | 933 | 298 refuted, no point |
+| Rebuilt LP everywhere, from a 5 s OBBT box (80 LPs, log-volume -7033) | 100 | no point |
+| Rebuilt LP everywhere, from a 10 s OBBT box (247 LPs, log-volume -7105) | 99 | no point |
+
+The full 20 s round (625 LPs, log-volume -7976) is the only box that led to a point (147.8).
+The dive needs the rebuilt LP's guidance at every node, and OBBT run to completion.
+
+**The per-node build.** Without the profiler it costs 0.29-0.30 s per build on the dive's boxes.
+cProfile inflated the recursive support walk, so caching the support on the node bought
+nothing measurable: 0.297 vs 0.291 s per build, identical relaxations (hash over 20 boxes).
+The cache was not kept.
+
+**Linear solver.** The parabol leaf's 8.75 s NLP spends 7.36 s in POUNCE's FERAL
+factorization; function evaluations take 0.18 s.
+- FERAL is already parallel by default; `FERAL_PARALLEL=0` makes it 11.5 s.
+- This POUNCE build offers no other linear solver: only `feral`, `ma57` with a separate
+  build, or `custom`.
+
+### 147.11 Parallel OBBT, NLP options, and the remaining floor (2026-12-10)
+
+**OBBT parallelizes.** highspy releases the GIL during `run()`. With 200 OBBT LPs split
+statically over separate HiGHS models in threads: 4.78 s on 1 thread, 2.75 s on 2, 1.97 s on 4
+(4 cores). A full 625-LP round therefore costs about 6 s, close to SCIP's 6.6 s. A static split
+keeps the result deterministic.
+
+**A bolder batch does not shorten the dive.** Also fixing every free integer within 0.1, 0.25
+or 0.4 of an integer reaches the first integral LP point after 48 LPs in every case, the same as
+single-variable branching.
+
+**POUNCE's default options miss feasible completions.** SCIP completes the first assignment
+(LP 48) in 0.6 s. POUNCE on the integer-fixed, propagated box, at most 10 s per solve:
+
+| start | default | `mu_strategy=adaptive` | limited-memory Hessian |
+|---|---|---|---|
+| midpoint | TIME_LIMIT | OPTIMAL 3.9 s | OPTIMAL 4.5 s |
+| lower quartile | TIME_LIMIT | OPTIMAL 3.1 s | OPTIMAL 3.5 s |
+| upper quartile | TIME_LIMIT | TIME_LIMIT | OPTIMAL 4.5 s |
+| random | TIME_LIMIT | OPTIMAL 3.8 s | OPTIMAL 2.5 s |
+
+Every OPTIMAL point passes `verify_point`. `nl_dive` already falls back to the limited-memory
+Hessian. An LP-guided dive should try that first on such boxes, or try adaptive mu.
+
+**The floor at 30 s.** Even with each piece at its best measured cost:
+- OBBT: about 6 s (parallel);
+- dive: about 44 nodes x 0.45 s = 20 s, of which the Python relaxation build is 0.29-0.30 s per
+  node with no single hotspot, and HiGHS (`passModel` plus a warm solve) is about 0.15 s;
+- NLP: about 4 s;
+- setup: about 3 s, mostly building the relaxer.
+
+That totals about 33 s before the rest of the solve gets anything. Fitting 30 s needs the
+per-node relaxation in milliseconds: a Rust builder for the signpower, ratio and compressor
+atoms, or an incremental engine that covers them (147.9). The Python pipeline as it stands
+finds a gastrans point in about 60 s.
+
+### 147.12 The assignment guard, a false "search exhausted", and what refutes an assignment (2026-12-10)
+
+**Results with the guard.** Standalone `heuristics.lp_dive` at 120 s on the 10 gastrans
+instances `minlplib.solu` lists as feasible: 7 verified points (all pass the panel's 1e-5
+check) in 38.7-63.5 s, the same 7 as before at similar times. OBBT costs 22-28 s
+(1480-1570 LPs over 2 rounds) on every instance. The 7 are cool12, cold13_95, freezing30_95,
+mild11, mild11_95, warm15 and warm31_95. gastrans582_freezing27 (and freezing27_95) are
+`=inf=` in `minlplib.solu`, so #2491's list has 31 instances that can have a point, not 32.
+
+**The guard.** Before the NLP, fix the integers on the node box, propagate, and solve the
+rebuilt LP; skip the NLP when the LP is infeasible. It refuted all 6 saved assignments that
+SCIP proves infeasible (0.25-1.6 s each), passed the feasible one, and refuted 27-78
+assignments per run on the instances it solved.
+
+**"Search exhausted" was false.** With the guard, warm15_95 reported its tree empty after 210
+nodes (211 refutations, 0 completions). The MINLPLib reference point is feasible at 1e-5 and
+lies inside the declared, FBBT and both OBBT boxes. With the columns fixed at it, the McCormick
+LP is feasible on the declared and FBBT boxes, and its assignment passes the guard on the OBBT
+box (`probe/ref_in_box.py`, 11 checks). So neither the relaxation nor the tightening cuts it
+off. The dive did: at an integral node whose assignment failed, it dropped the node and every
+other assignment in its box. It now splits a free integer three ways (`< v`, `> v`, `= v`, the
+move-off children first). A node LP without a status is now counted as dropped, and "search
+exhausted" is reported only when none was dropped. `test_failed_assignment_keeps_the_rest_of_its_box`
+fails on the old code. After the fix, warm15_95 reaches the 120 s limit (249 nodes, 0
+completions, 19 node LPs dropped) instead of claiming an empty tree.
+
+**What the LP guard cannot refute.** On cool14_95 and cold17_95 the dive hands 4 and 3
+assignments to the NLP within 120 s; all fail. SCIP, with the integers fixed, proves all 7
+infeasible in 1.3-1.8 s. Presolve alone does not: it takes a spatial tree of 13-17 nodes
+(about 2 s). discopt's own `Model.solve` on the same fixed models reaches its 15 s limit on all
+4 cool14_95 assignments. So these assignments need a few spatial branches to refute, and our
+per-node cost on gastrans (147.9: 0.3 s of Python relaxation build per node) is what makes that
+too slow. Each failed NLP costs up to 3 x `nlp_cap`. The lever is the same as at 30 s: a
+millisecond per-node relaxation for these atoms. A cheaper NLP cap only shortens a cycle that
+refutes nothing.
+
+### 147.13 A Rust per-node relaxation for the dive: the kernel's patcher (2026-12-10)
+
+**The atoms were already covered.** The native spatial kernel's producer
+(`build_spatial_kernel_spec`) takes gastrans582_cool12 at the bound-propagated box: 5243
+lifted columns (2186 original), 6447 fixed rows, 1492 `EnvTerm`s (360 monomials, 568
+affine powers, 564 affine abs) and 1487 affine-form products. Its Rust patcher
+(`mccormick_patch.rs`, `assemble_node_lp`) regenerates every box-dependent row in closed
+form. What was missing was a way to use it outside the kernel's own tree.
+`discopt._rust.SpatialNodeLp` decodes the spec once and exposes `assemble(lo, hi)` (the node
+LP as CSC, rhs and column bounds), `propagate(lo, hi)` (the kernel's lifted FBBT fixpoint)
+and `branch(x, lo, hi, root_w)` (`spatial_branch_pick`, the tree's default spatial branch
+choice).
+
+**Per-node cost on gastrans582_cool12:**
+
+| step | before (Python build) | kernel |
+|---|---|---|
+| relaxation of a box | 0.3-0.6 s | 5-7 ms (16,923 rows, 42,713 nonzeros) |
+| propagation | 20-40 ms (DAG FBBT, original columns) | 7-8 ms (lifted) |
+| HiGHS cold / warm child | about 0.15 s | 0.11 s / 0.03-0.04 s |
+| spec build (once) | - | 3.6-4.3 s |
+
+The kernel's own node solve on the in-house simplex is 4.3 s cold (8103 pivots), and its tree
+completes 1 node in 20 s on an assignment box, with or without OBBT and cuts. So the kernel's
+LP is solved on HiGHS here.
+
+**A HiGHS defect in the dive, fixed.** HiGHS compares `time_limit` with its run time
+accumulated over every `run()` of the object, and `clearModel` does not reset it. The dive
+and its OBBT threads set `time_limit = left`, so once one object's accumulated time passed
+the remaining budget, every later solve ended at once with `kTimeLimit` and was skipped.
+Limits are now offsets from `getRunTime()`. At 120 s no OBBT probe went unsolved either way.
+The other `time_limit` call sites (`_iis_backend.py`, `_iis_reduce.py`, `mipcc.py`) either
+offset already or use a fresh object per solve.
+
+**Refutation by spatial branch and bound.** With nodes this cheap, an integer assignment
+can be refuted the way SCIP refutes it, by a small spatial tree on the assignment box
+(`_lp_dive.refute_box`). On the three cool12 assignments the dive reaches and SCIP proves
+infeasible, it refutes each in 12 nodes (under 1 s). On the four cool14_95 assignments
+(SCIP: 13-17 nodes each), 300-node cap, from the propagated box:
+
+| split | per-node propagation | refuted | nodes |
+|---|---|---|---|
+| tree's rule (at the LP point) | kernel | 0 of 4 | - |
+| tree's rule, from the OBBT box | kernel | 0 of 4 | - |
+| midpoint | kernel | 4 of 4 | 220-282 |
+| 3/4 midpoint, 1/4 LP point | kernel | 0 of 4 | - |
+| midpoint | kernel + DAG FBBT | 3 of 4 | 103-143 |
+
+The MINLPLib assignment is never refuted (open at the cap) on either instance. We still need
+roughly 10 times SCIP's node count on cool14_95.
+
+**End to end, 10 feasible gastrans, standalone `lp_dive` at 120 s:**
+
+| engine | found | instances |
+|---|---|---|
+| Python build steers and checks by LP (147.12) | 7 | cool12, cold13_95, freezing30_95, mild11, mild11_95, warm15, warm31_95 |
+| kernel steers and refutes | 5 | cold13_95, cool12, mild11, warm15, warm15_95 |
+| Python build steers, kernel refutes | 7 | the 147.12 set |
+
+Kernel steering reached many more infeasible assignments (freezing30_95: 298 refuted in 947
+nodes, no point), so the full build's convex-lift rows, which the kernel omits, matter for
+steering on this class. It did find warm15_95, which no other run has. With hybrid steering,
+each feasible assignment first spends the 200-node refutation cap (about 10 s), and OBBT
+still costs 18-22 s, so the times (51-73 s) are no better than 147.12's.
+
+**The refutation cap and OBBT rounds** (hybrid steering, 120 s, same 10 instances):
+
+| OBBT rounds | refutation cap | found | wall of the finds | OBBT |
+|---|---|---|---|---|
+| 2 | 200 nodes | 7 | 51-73 s | 18-22 s |
+| 2 | 60 nodes | 8 (adds warm15_95) | 43-67 s | 17-21 s |
+| 1 | 60 nodes | 6 (loses cool12 and freezing30_95) | 31-84 s | 7-8 s |
+
+60 nodes is the default. No configuration finds cold17_95 or cool14_95: their
+assignments need more refutation nodes than the cap allows (147.12), and each one the cap
+lets through costs a failed NLP. Across all runs in 147.12-147.13, every feasible instance
+except those two has been found at least once.
+
+**Where this leaves 30 s.** The fastest find is 31.3 s (cold13_95, one OBBT round). The
+fixed costs are the spec build (about 4 s), OBBT (7-8 s for one round, 17-21 s for two) and
+the Python-steered nodes (0.3-0.6 s each, 26-80 of them). The kernel made the nodes and the
+refutation cheap, but it steers worse, so the per-node cost that remains is the full build's.
+The next lever is to steer with the kernel's LP plus the rows it lacks: the convex-lift
+outer approximations of the quadratic-over-linear and signpower terms, as cuts valid on the
+OBBT box.
+
+**Retraction (2026-12-11).** Two statements above are withdrawn. "The full build's
+convex-lift rows, which the kernel omits, matter for steering on this class" and "the next
+lever is to steer with the kernel's LP plus the convex-lift outer approximations, as cuts" were
+inferences, never measured. Measured on gastrans582_cool12 at the bound-propagated box:
+- `build_uniform_relaxation` with and without `skip_convex_lift` emits the same 16,659 rows
+  over 5,243 columns, and `lift_certified_cols` is empty. The full build lifts no node on
+  this instance. Its extra 3.2 s per build (0.3 s skipped) is spent on certificates that
+  all fail.
+- Over 60 random objectives on 5 original columns each, the kernel LP (16,923 rows) and the
+  full build reach the same optimum on all 60 (largest relative difference 1.1e-13).
+
+So there are no convex-lift cuts to add, and the two relaxations are equally tight. The
+steering difference (5 against 7 of 10) is not a relaxation-strength difference. Two
+candidates remain, neither tested. First, propagation: the kernel-steered dive used the
+kernel's lifted FBBT, and the Python-steered one used the DAG FBBT on the original columns.
+Second, vertex choice: gastrans has a zero objective, so every feasible LP point is optimal,
+and the dive follows whichever vertex HiGHS returns for each formulation. Kernel steering
+found warm15_95, which no Python-steered run has.
+
+**The steering gap is propagation (2026-12-11).** Kernel steering, 60-node refutation cap,
+120 s, the 10 feasible gastrans, one run per arm, with only the dive's per-node propagation
+changed:
+
+| per-node propagation | found | wall of the finds | nodes, warm31_95 |
+|---|---|---|---|
+| kernel lifted FBBT only (control) | 5 | 34.6-108.3 s | 1,250, no point |
+| DAG FBBT on the original columns, then the kernel's | 7 | 31.8-45.8 s | 43 |
+
+The DAG pass carries the original expressions' square and `abs` rules (147.2), which the
+lifted rows lose. It is now part of the kernel engine's `propagate`, and kernel steering is
+the default (`DISCOPT_LP_DIVE_STEER=python` restores the full-build steering). Confirmation
+run through the shipped code: the same 7 (cold13_95, cool12, mild11, mild11_95, warm15,
+warm15_95, warm31_95) in 34.2-61.3 s with the same node counts. OBBT is 18-23 s of each.
+Python steering (8 of 10, 43-67 s) still finds freezing30_95, which this route does not.
+cold17_95 and cool14_95 are found by neither.
+
+**OBBT rounds with the new propagation, and the first finds inside 30 s (2026-12-11).** OBBT
+already ran on the kernel engine (`obbt_round` solves the kernel LP, and each round ends
+with the engine's propagation, now including the DAG FBBT). Standalone `lp_dive`, the 10
+feasible gastrans, one run each:
+
+| setup | found | wall of the finds | OBBT |
+|---|---|---|---|
+| 2 rounds, 120 s | 7 | 34.2-61.3 s | 18-23 s |
+| 1 round, 120 s | 5 (cold13_95, mild11_95, warm15, warm15_95, warm31_95) | 22.4-43.3 s | 8-10 s |
+| default, 30 s (OBBT stops at its 0.35 share) | 3 (mild11, warm15, warm15_95) | 24.5-30.7 s | 9 s |
+
+One round loses cool12 and mild11 but finds mild11_95 in 22.4 s. The default keeps two
+rounds: at 120 s they find more, and at 30 s the share cap stops OBBT after about 9 s anyway.
+The 30.7 s find (mild11) overran the standalone budget by 0.7 s.
+
+**Inside `Model.solve(time_limit=30)`** with `DISCOPT_HEUR_LP_DIVE=on`, `lp_dive` runs after
+the 9 s heuristics-first phase and gets 70% of what is left (12.7 s on cold13_95). It found
+verified points on 2 of 10 (cold13_95, warm31_95). Before, discopt found none of the 10 at
+30 s. Both solves returned at 36 s. `lp_dive` itself finished inside its budget (cold13_95:
+11.9 s to 24.0 s, deadline 24.6 s). The overrun is `_repair_published_incumbent` →
+`repair_point`, which has no deadline: it starts at 30.1 s and spends 5.2 s removing a
+residual of 3.1e-7 (issue #2522). The 8 solves that published no incumbent returned at
+30.1 s.
+
+**Repair deadline (#2522, fixed on this branch).** A profile of the repair on warm31_95 put
+all of its time (10.5 s under cProfile) in scipy's LSQR: 16 sparse Newton solves, each run to
+its iteration cap (about 6,100 iterations, 196,624 products). `repair_point` now takes the
+solve's deadline (`_t_solve0 + time_limit`). It checks the deadline at entry, before each
+Newton step and the snap candidate, and inside LSQR's products: on the first product and every
+32nd after that. Past the deadline it declines with reason `deadline`, and the point
+`verify_point` already accepted is published unrepaired. A repair that finishes in time is
+unchanged bit for bit (`test_2522_repair_deadline.py`).
+
+Rerun on warm31_95 at 30 s (3 runs; lp_dive found a point in 1 of them): the repair started at
+30.2 s and declined in 0.0 s, and the solve returned at 30.7 s. Before the fix it returned at
+36.2 s. The other 2 runs found no point and returned at 30.0 and 30.2 s. A find at 30 s is
+timing-marginal: the same probe also missed on cold13_95 in 2 of 2 runs after the restart.
+
+**The other two overruns, fixed on this branch.**
+
+*DAG FBBT with no deadline.* A per-phase probe of standalone `lp_dive` on mild11 at 30 s
+caught `refute_box` running 10.06 s and 12.04 s, against a share of 3.2-3.5 s. The refuter
+checks its deadline only at the top of each node. Timing the steps inside it put 9.55 s of
+the 12.04 s in a single `rep.propagate_box` call. Captured and replayed alone, that box took
+7.85-7.90 s, and the call ended by proving the box empty. The worklist re-queues a row on any
+bound move above 1e-7 relative, so rows that tighten each other in small steps run until the
+box is empty or the 10M-visit cap is hit. `Propagator::propagate_until` now takes a deadline,
+read every 256 row visits, and `propagate_box(..., time_limit_ms=None)` exposes it.
+`Propagator::propagate` delegates with no deadline, so its other callers are unchanged.
+`nl_dive` and its shaving pass their own deadline. Stopping early is sound: each
+intermediate box is a valid tightening, and a stopped call returns the box, never "empty".
+On the captured box, limits of 500, 50 and 1 ms returned in 0.500, 0.050 and 0.003 s, each
+box inside its input. `lp_dive` passes its deadline (the refuter's own, inside the refuter)
+to every propagation. After the change, three mild11 runs at 30 s found a point in 21.4-24.1
+s, with `refute_box` at 3.5-3.6 s.
+
+*Verification after the completion NLP.* `complete` verified a point on the narrowed box,
+and `run.finish` verified it again on the declared model. Both checks ran after an NLP that
+could use the whole time left. Measured on mild11: the NLP returned at 30.25 s and the
+verifications ended at 30.40 and 30.46 s. The point is now verified once, on the declared
+model, and that result is returned. The time of one `verify_point` is measured on the first
+completion and kept back from every NLP cap. The cap is read after the narrowed-box
+evaluator is built, which had cost cool12 0.05 s. Sweep after the change (instance and
+limit): mild11 20 s -0.00 / 30 s -7.2, cool12 25 s +0.02 / +0.03, warm15 22 s -1.84,
+cold13_95 18 s -2.00, warm31_95 15 s -0.12. The remaining +0.02-0.03 s is the NLP backend
+overshooting its own `max_wall_time` by one iteration.
+
+*The outer model's first evaluator build, after the solve.* With recentring on (the
+default), the solve runs on a recentred twin, and `solve_recentred` then verifies the
+mapped point on the user's model. A cache-miss probe on warm31_95 showed that this
+`verify_point` built the user's model's tape evaluator for the first time (empty cache):
+0.32 s at 30.34 s. The evaluator is now built before the inner solve's budget is computed,
+so it is charged to `time_limit` like the twin's construction, and the later verification is
+a cache hit (`test_1537_recentre.py::test_outer_evaluator_is_built_before_the_inner_solve`).
+
+In-solve result, warm31_95 with `DISCOPT_HEUR_LP_DIVE=on` at 30 s after all three fixes:
+a point in 3 of 4 runs, returned at 30.3-30.4 s (36.2 s before #2522, 30.7 s after it). The
+run with no point returned at 30.1 s. What remains after the limit is the false-primal and
+reconciliation checks on the found point, 0.1-0.3 s.
+
+### 147.14 The no-point set by class, and two classes fixed in the phase (2026-12-11)
+
+**Retraction.** An earlier statement in this branch's discussion put the 31 feasible #2491
+instances at "about 11 of 31" with `lp_dive` on at 30 s. That was never measured. Measured
+(31 x 30 s, `lp_dive` on, 2 jobs): 7 of 31 (carton9, the five `p_ball_*_h`, tls7).
+
+**The capability question first.** MINLPLib's best-known point (`.p1.sol`) passes
+`verify_point` on all nine instances with no route (deb9, primary, crudeoil_lee2_08/4_08,
+beuster, nuclear49, routingdelay_bigm, waters, watersbp), so verification is not the
+barrier. With the oracle's integers fixed, `subnlp` from the box midpoint finds a point on
+deb9 (3.5 s), primary (0.3 s), routingdelay_bigm (1.1 s) and nuclear49 (1.0 s). On those four
+the barrier is the integer assignment, not the continuous completion.
+- beuster needs the oracle's continuous values too.
+- waters/watersbp fail even from the oracle, and `linear_rounding`'s point is rejected for
+  its declared SOS1 sets, which the NLP heuristics do not enforce.
+- crudeoil's completion takes about 20 s.
+
+SCIP's statistics at 30 s name the finders:
+
+| instance | SCIP's finder |
+|---|---|
+| primary | shiftandpropagate (0.18 s) |
+| deb9 | mpec (7.0 s) |
+| beuster | alns |
+| waters | adaptivediving |
+| watersbp | crossover, nlpdiving, trysol |
+
+Standalone, every discopt heuristic at 20 s: `nl_dive` finds primary (0.9 s alone) and deb9
+(5.4 s), and `undercover` finds deb9 (9.1 s). None finds beuster. On deb9, `nl_dive`'s leaf-0
+NLP converges in 5.04 s (827 iterations) with the exact Hessian and in 1.47 s (333) with a
+limited-memory one. The exact-Hessian attempt runs first with half the time, so a 3.4 s share
+misses. Integers from the McCormick relaxation's LP over the declared box, then `subnlp`, find
+nothing on primary, deb9, beuster or routingdelay_bigm (falsified as a route for class A).
+
+**Class: every row linear, some column integer (watercontamination0202/0303).** The
+`linear_rounding` MILP keeps every row, so its point is feasible by itself on this class. It
+was lost three ways:
+- The phase gave the MILP 0.37 s; it needs about 1.2 s.
+- The MILP returned nothing in 3.7 s on a 0.3 s limit: symmetry detection ran on a fixed 5 s
+  deadline after the reduced solve had spent the limit. `detect` now takes a deadline,
+  checked each refinement round, and the driver caps it by the solve's limit. Replay: 0.3 s
+  limit, 3.73 -> 1.96 s, with no symmetry time left in the profile; the remaining overrun is
+  presolve FBBT and Python marshalling.
+- When the sub-NLPs failed, `linear_rounding` returned nothing even when the MILP point
+  verified.
+
+Fixes:
+- `linear_rounding` returns the verified MILP point when no sub-NLP point is found, and runs
+  only the polish sub-NLP from it.
+- The phase runs `linear_rounding` first on this class (`DISCOPT_HEUR_FIRST_LINEAR_ROWS`).
+
+Phase probe at 30 s: both now find a point (0202 in 10.5 s of phase, 0303 in 10.4 s). Before,
+neither did.
+
+**`verify_point`'s bound check was a per-variable Python loop.** It took 0.9 s per call on
+watercontamination's 106,718 scalar variables, twice per `verify_point`, so a heuristic's
+final verification ran 2.6 s past its deadline. Vectorized with the same verdict and reason
+(`test_2491_phase_classes.py` compares it with the per-variable test on 404 points). Measured:
+`verify_point` 3.0 -> 0.64 s.
+
+**Class: no integer column (parabol5_2_2/2_3, elec200).** Phase probe at 30 s, as shipped:
+- the shared start (the optimising NLP) fails within its 25% share;
+- `nl_dive`, whose one leaf is the same NLP on the propagated box, spends 3.4 s of the 9 s
+  phase;
+- elec200 gets no point at all. Its Coulomb-energy objective is singular at the box midpoint,
+  where every point is the origin.
+
+Entry experiment: the rows as an NLP with the objective dropped, from the midpoint, verified
+on the declared model: parabol 3.6-3.8 s (13 iterations against 41 for the optimising NLP),
+elec200 0.09 s. Shipped as `feasibility_nlp` (default OFF, `DISCOPT_HEUR_FEASIBILITY_NLP`):
+a `_ZeroObjective` evaluator proxy, so there is no clone and no evaluator rebuild. It runs
+first in the phase on a model with no integer column. Phase probe with it on: all three find
+a verified point (phase 7.0-7.3 s).
+
+**Still open in this class: setup cost on 100k-row models.** On watercontamination0303 the
+solve reaches the phase at about 16 s of a 30 s limit (profile: `validate` 7.2 s, the convex
+kernel's spec 6.8 s, early primal's degree walk 4.9 s, trivial-point verification 4.7 s and
+the repr-cache key 4.0 s, all under cProfile). The point therefore lands near the limit, and
+one 30 s panel run missed it that another found.
+
+### 147.15 The bundled panel, selective recentring, and the dive's leaf order (2026-12-11)
+
+**Panel for 147.14's two switches** (`flag_onoff_corpus_panel.py --flag
+DISCOPT_HEUR_FIRST_LINEAR_ROWS,DISCOPT_HEUR_FEASIBILITY_NLP --time-limit 30 --jobs 2`, the
+73-instance corpus plus #2491's 31, commit 41427cf). Cert-clean: 156 incumbent feasibility
+checks, none infeasible, no errors. Certified 60 -> 59; the loss is tspn10, which runs the
+general schedule in both arms. Re-run 3 times interleaved: OFF certified it once, ON three
+times. Corpus walls 592 s / 593 s (median difference 0.0 s, sd 0.69 s). #2491's 31: 7 -> 11
+points (elec200, both parabol, watercontamination0303). watercontamination0202 found no point
+in either arm of this run; its find lands near the limit (147.14). `feasibility_nlp` graduates.
+
+**SCIP's finders on three more** (SCIP via PySCIPOpt, 30 s): crudeoil_lee4_08 by its
+feasibility pump at 0.85 s; routingdelay_bigm at 9.9 s (gins, pscostdiving); nuclear49 at
+30.01 s by clique. Under a 30 s limit SCIP itself has no point on nuclear49.
+
+**Selective recentring.** primary has one moved variable. The twin folded every scalar affine
+subtree, so each linear row became a sum of `-1 * x` products, and the Rust FBBT's cost per
+row visit doubled (2.62-2.74 us -> 4.92-6.02 us; the same 162-node dive, 0.61 s -> 1.34 s).
+The phase's `nl_dive` then ran out of its share, and the 30 s solve found no point. Folding
+exists to remove the `(z + c) - c` a moved variable leaves behind (#1542), so a subtree
+without a moved variable is now kept as written (`DISCOPT_RECENTRE_SELECTIVE`, default ON).
+With it, the 30 s solve of primary finds obj -1.16974. The recentring suites and the slow
+invariance corpus panel (`test_1537_invariance.py -m slow`) pass.
+
+**The leaf NLP order in `nl_dive`.** The pattern recurs across classes: POUNCE's
+exact-Hessian default is slow or stalls on fixed-integer completions, and the limited-memory
+Hessian converges.
+- deb9: 1.47 s against 5.04 s.
+- elec200: 4.6 s against 17 s.
+- gastrans relaxations: 11 of 11 against 3 of 11.
+- crudeoil_lee4_08's first pump assignment: 6.0 s OPTIMAL against 42 s at the iteration
+  limit. The pump finds that instance in 22 s standalone, so it does not fit a 9 s phase.
+
+Entry experiment: the phase alone at T=30 (session scratchpad, `probe/phase_lbfgs.py`), three
+arms.
+
+| arm | #2491's 31 | corpus (74) |
+|---|---|---|
+| as shipped | none on deb9, elec200, parabol | 67 |
+| every phase NLP limited-memory | + deb9, elec200; - crudeoil_lee2_08 (the pump's point) | 67 (hda and heatexch_gen3 swap) |
+| `nl_dive` leaves limited-memory first | + deb9 (3.78 s), elec200, parabol5_2_3; nothing lost | 67, same finder on every instance, no wall difference over 2 s |
+
+The third arm ships (`DISCOPT_NL_DIVE_LBFGS_FIRST`, default ON, `=0` restores defaults
+first). The first arm is not taken. Its corpus panel runs on this branch.
+
+**The phase on the corpus.** The phase finds a point on 67 of the 74 corpus instances.
+- It spends its whole 9 s budget without a point on 6: 4stufen, bchoco06/07/08, beuster and hda.
+- It declines ex8_5_3 in 0.03 s.
+
+A longer phase when nothing is found therefore costs the corpus little. Phase-budget probe
+at 18 s: deb9 and crudeoil_lee2_08 gain.
+
+### 147.16 Completing the phase's NLPs, a second pass, and the overruns (2026-12-11)
+
+**Where the phase's time went on crudeoil.** The pump's first integer assignment on
+crudeoil_lee2_08 is right; its exact-Hessian completion NLP runs 46.4 s to convergence,
+past the whole phase. Logging each iterate's row violation: the iterate first meets the
+rows and box to 1e-7 at iteration 51 (2.97 s); lee4_08 at iteration 40 (3.41 s). A
+limited-memory Hessian reaches the same point in 2.07 s and 0.71 s. The phase needs a
+point, not that NLP's optimum, so `DISCOPT_HEUR_FIRST_COMPLETION` stops a completion NLP
+at its first feasible iterate (after 1 s, so an easy solve still converges), only inside
+the phase, and gives `subnlp` a limited-memory Hessian there. Every such point still goes
+through `verify_point`.
+
+**A second pass.** The phase's caps are sized for the common case, and on the hard ones
+(crudeoil_lee4_08, routingdelay_bigm) the pump and undercover end at their cap or never
+start. `DISCOPT_HEUR_FIRST_EXTEND` runs those heuristics once more, with their original
+caps, ending no later than 0.7 T after the solve began. That end was added after wc0202's
+phase ran to 24.8 s of a 30 s solve. Phase alone at T=30 with both switches: lee2_08 found
+at 9.05 s of phase, lee4_08 at 16.3-17.3 s (the pump, second pass); neither found before.
+
+**Two overruns, fixed.** (1) The phase capped each heuristic's budget but published only
+the phase deadline as the role-1 deadline, which `deterministic` sub-NLPs read (#2120):
+routingdelay_bigm's `subnlp` with a 1.24 s cap ran 4.1 s. Each heuristic now runs under
+its own deadline (1.27 s). (2) `lp_dive` built its kernel spec with no deadline:
+routingdelay_bigm at `time_limit=20` returned at 51.3 s; the spec build now gets the
+dive's deadline (20.6 s).
+
+**SOS.** waters and watersbp declare SOS1 sets, and no heuristic respected them: every
+completion broke a set and failed `verify_point`. `subnlp` now pins every member but the
+start's largest at 0, as it fixes integers. From the oracle's start that completes in
+0.1-0.2 s. From the relaxation's start the chosen members are refuted. Each set is a one-hot
+choice of 8, plus 14 binaries, so this class needs a search over the SOS choice, not one
+rounding.
+
+**What SCIP uses** (PySCIPOpt 6.3 statistics, calls/found): crudeoil_lee4_08's first
+point is the feasibility pump at 0.85 s; routingdelay_bigm's is at 9.9 s (gins,
+pscostdiving); nuclear49's at 30.01 s (clique), effectively outside 30 s.
+
+**Corpus check.** Running the base phase alone at T=30 on the 74-instance corpus, it finds
+67. It fails on 4stufen, bchoco06/07/08, beuster and hda, and declines ex8_5_3.
+
+**Retraction: "every NLP overruns its cap" (2026-12-11).** A probe compared each
+heuristic NLP's run time with the `max_wall_time` its caller set and found 1.1-4.7 s of
+excess per 30 s solve on 7 of the no-point instances (beuster's `nl_dive` leaf: cap
+2.23 s, 4.47 s). I read POUNCE's `info["wall_time"]` (0.56 s for that solve) as its cap's
+clock and concluded that POUNCE leaves callback time out of `max_wall_time`. Both are
+wrong. The phase runs its heuristics under `deterministic`, and #2120 replaces every
+sub-NLP's `max_wall_time` with the role-1 remainder there, so the caps the probe compared
+against were never in force. With the exact Hessian the same leaf ended `TIME_LIMIT` at
+4.47 s, exactly that remainder, so POUNCE's clock is right and `wall_time` measures
+something narrower. A Python-side wall cap built on the claim changed nothing on the
+default path and was not kept.
+
+**Second-pass reruns.** The same consequence of `deterministic` showed in the second
+pass: on beuster it reran `nl_dive` under the same 4.5 s cap and got the same leaf
+(objective 1085287.07), as did the pump's sub-NLPs, about 9 s in all. A heuristic is now
+rerun only if its cap is above 1.25 times the one it was stopped at, which keeps
+crudeoil_lee4_08's pump (stopped at what the pass had left), and both crudeoil instances
+still find their points in a 30 s solve.
+
+**Undefined starts.** On beuster every heuristic NLP started at the box midpoint, where
+the rows `c * x34 / log((x38 - x22) / (x14 - x22))` are 0/0, and POUNCE stopped there with
+-13 at iteration 0, the shared relaxation start included. With the oracle's integers
+fixed, `subnlp` from the midpoint failed the same way, and from a start whose undefined
+rows' columns were redrawn in their box (4 draws) found the oracle's objective in 0.8 s.
+Of the 104 panel instances, 6 have an undefined midpoint. `DISCOPT_NLP_START_REPAIR`
+moves the shared start, and retries a `subnlp` that failed at its start. Phase alone at
+T=30, 3 runs per arm interleaved: elec200 found by `feasibility_nlp` in 3.7-3.9 s in 3 of 3,
+against 0 of 3 without. Repairing every `subnlp` start up front instead of retrying lost a
+synthetic LMTD model's point, which POUNCE solves from the undefined start, so `subnlp`
+retries only after a failure at the start. beuster still finds no point: its
+assignment is the barrier (SCIP finds it with ALNS at tree node 103, after 1.8 s), and its
+NLPs run about 35 ms per iteration at 157 columns.
+
+**Selective recentring on heatexch_gen2.** p15's one consistent incumbent loss
+(heatexch_gen2, 652339 -> 824551 in 4 of 4 runs) is selective recentring's: with
+recentring off the solve also ends at 824551. Folding every row into canonical
+`sum a_i z_i + k` form, which selective recentring does only for rows with a moved
+variable, changed the boxes interval arithmetic gives `integer_local_search`'s repair
+NLPs (with folding they converged in 0.1-0.3 s; without, they hit the 300-iteration limit).
+The twin's NLP is otherwise posed identically (Jacobian 484 and Hessian 124 nonzeros, the
+same values at the midpoint in both arms).
+
+**OA rounding: the linear rows' MILP with the nonlinear rows linearized.** On waters,
+watersbp, hda and routingdelay_bigm `linear_rounding`'s MILP picks an assignment the
+nonlinear rows rule out, and every completion from it fails. `oa_rounding` (default ON,
+`DISCOPT_HEUR_OA_ROUNDING=0` opts out) adds first-order linearizations of the nonlinear
+rows at the reference point, and the model's SOS1 sets (one binary per member; watersbp's
+members are declared `[0, inf)` and implied `[0, 1]`, so the big-M comes from the implied
+box), then completes the MILP point with `subnlp`. It runs up to 3 rounds, re-linearizing
+at the previous MILP point.
+- Hard cuts made beuster's and nuclear49's MILPs infeasible (a linearization of a
+  nonconvex row cuts feasible points off). Cuts with a slack each at weight 10 did not move
+  waters' assignment. Each row is now scaled to max |coefficient| 1 and its slack priced
+  1e4: never infeasible, and the cuts steer.
+- The Rust MILP under a node cap returned no point on watersbp at round 2; on HiGHS (where
+  `highspy` imports, `DISCOPT_LP_ENGINE=rust` keeps the Rust MILP) the rounds take
+  0.3-7 s.
+- Replacing every declared bound with the implied box slowed hda's round-0 MILP from
+  4.4 s to 18 s; only infinite declared bounds are replaced.
+- Standalone at 30 s: waters 0.34 s (round 0), hda 2.4 s, routingdelay_bigm 7.4 s
+  (round 1), watersbp 18.6 s (round 2). With share 0.5 after `linear_rounding` in a 30 s
+  solve, routingdelay_bigm was not found. Placed before `linear_rounding` with whatever
+  the phase has left (phase alone, T=30), all six were found by it: routingdelay_bigm
+  (147.78, at 15.98 s of phase), crudeoil_lee4_08 (131.07, 9.06 s), crudeoil_lee2_08
+  (89.9999, 8.59 s), waters (2770.6, 5.0 s), watersbp (2743.3, 8.65 s), hda (-4513.1,
+  8.85 s).
+
+**The HiGHS thread scheduler and the dive's node LPs.** `lp_dive` built its HiGHS objects
+with `threads=1`. HiGHS's scheduler is process-wide: after any earlier HiGHS solve has
+started it with the default count, a `Highs` set to `threads=1` returns kError and status
+kNotset on every `run`, so each node LP was dropped as `unknown` and the dive ended
+"tree done, 1 unsolved node LPs dropped". `oa_rounding`'s HiGHS MILP, run earlier in the
+same phase, exposed it (it showed as test-order dependence: `lp_dive`'s tests failed only
+after a phase test). A pure-MILP solve in the same process had the same effect. The
+option is gone; the node LPs are serial simplex solves either way.
+`lp_milp_highs.RESERVED_USER_OPTIONS` already refused `threads` for this reason.
+
+**A retry that took two caps.** `subnlp`'s retry from a repaired start reused the full NLP
+cap, so a start POUNCE ran to its cap before -13 cost two caps (routing: two NLPs of
+4.76 s). The undefined start now gets `min(1 s, 25%)` of the cap and the repaired start
+the rest.
+
+**beuster and nuclear49 under OA rounding (falsified: "300 iterations are too few").**
+Standalone at 30 s, `oa_rounding` finds nuclear49 (-1.13882, round 1) in 26.7 s: its
+relaxation start alone uses its 10 s (121 iterations at 5735 columns, time limit) and each
+MILP 6.7-7.7 s, so it cannot fit the phase's budget in a 30 s solve. On beuster round 0's
+completion is locally infeasible (POUNCE 2) and rounds 1-2 stop at `subnlp`'s 300-iteration
+limit in 0.5-0.7 s with 13-25 s of cap left. The hypothesis that the cap stops a converging
+solve is false: at 1000 and 3000 iterations both completions still end at the limit
+(1.6/2.4 s and 5.2/7.0 s). The MILP's assignments are the barrier, as in the phase.
+
+**Panel p16 (commit 7aa7bd3, 30 s, the 73-instance corpus and the 31).** Flags
+`DISCOPT_HEUR_FIRST_COMPLETION`, `DISCOPT_HEUR_FIRST_EXTEND`, `DISCOPT_NLP_START_REPAIR`
+and `DISCOPT_HEUR_OA_ROUNDING` toggled together. Cert-clean: no problem rows, no errors,
+no infeasible incumbent, 172 feasibility checks executed, certified 59 -> 59. The 31:
+points 14 -> 19 (gained both crudeoil instances, routingdelay_bigm, waters, watersbp; hda
+gained in the corpus). Reruns, 3 per arm interleaved: casctanks' objective change is noise;
+two losses were consistent, 3 of 3.
+- heatexch_gen3 lost its point. With only OA rounding off it is found. OA rounding, which
+  takes what the phase has left, ran before `undercover`, the instance's finder, and
+  undercover then never ran in either pass. Five schedules compared phase-alone on the
+  seven instances it touches: `undercover` (cap 0.25) ahead of OA rounding kept every
+  find the previous order made and found heatexch_gen3 at 6.5 s of phase. OA rounding
+  with share 0.5 or 0.75 lost routingdelay_bigm (and crudeoil_lee4_08 at 0.5); OA
+  rounding after `undercover` with share 1.0 lost hda and routingdelay_bigm. This is the
+  starvation the schedule's comment records for the pump.
+- elec200 ended at 20017.5 instead of 18439.0. Without a valid bound (its objective has a
+  pole in the box) the phase's point is the answer. With the start repaired, the
+  zero-objective `feasibility_nlp` finds a point at 3.4 s and the phase stops there;
+  without it, that NLP fails and nl_dive finds 18439.0. `DISCOPT_FEASIBILITY_NLP_POLISH`
+  re-solves the point with the objective (limited-memory Hessian, 4.0 s): 18439.08 in the
+  30 s solve.
+
+**Panel p17 (commit 356df17, 30 s, the corpus and the 31; passed).** The four flags plus
+`DISCOPT_FEASIBILITY_NLP_POLISH`, toggled together. Cert-clean: 173 feasibility checks, no
+infeasible incumbent, no errors. The 31: 14 -> 19 points (carton9, both crudeoil
+instances, deb9, elec200, the five p_ball, both parabol, primary, routingdelay_bigm, tls7,
+wc0202, wc0303, waters, watersbp), no point lost anywhere, heatexch_gen3 back, elec200
+18439.08 against 20660.1. One problem row, tspn10's certification: in 3 interleaved
+reruns per arm it certified once in six runs, once in each arm (225.126 at the 30 s
+edge), so it is noise. carton9's objective spreads 632-675 in both arms. Against p16 the
+OFF arm, which also runs the new order, lost no point and no certification. Left without
+a point: beuster, nuclear49 and the ten gastrans582 instances.
+
+### 147.17 Merging main: two phases that each assumed they ran first (2026-12-11)
+
+Main had gained its own heuristics-first work while this branch ran (#2490's convexity
+skip, #2492's LP-only `undercover` and LP pump ahead of the shared start, #2493's `rens`).
+The merge (0c750f9) keeps both, so main's pre-phase now runs ahead of this branch's class
+schedules.
+
+**Panel p18 (commit 0c750f9, 30 s, same flags as p17).** Cert-clean (162 feasibility
+checks, certified 59 -> 59), but on the 31 ON found 13 against 19 in p17 (OFF 10 against
+14). Lost: crudeoil_lee4_08, heatexch_gen3, both parabol, primary, routingdelay_bigm,
+wc0202, wc0303. Gained: gastrans582_warm15_95, bchoco07. Phase traces:
+- **The LP-only `undercover` takes the phase on the class schedules.** It runs with share
+  1.0 before anything else: on parabol5_2_2 it reached its time limit, and on wc0202 it
+  ran 19.8 s of a 9 s phase. With it off, parabol5_2_2 is found by `feasibility_nlp`
+  (7.0 s of phase). The class schedules (§147.14) exist because their own finders come
+  first; the pre-phase is the general schedule's opening, measured on #2492's 33, which
+  are general-class models. It now runs only on the general schedule, and the LP pump
+  goes last on a class schedule instead of first.
+- **wc0202's MILP missed by a margin of set-up.** `linear_rounding`'s MILP got 0.4 of what
+  is left, and the merged phase's set-up (repr state-key checks of about 0.25 s each, the
+  expression node count at 0.5 s) shrank the cap by about 1 s: 0.4 of 4.7 s is below
+  the 2.3 s the MILP needs. The 0.4 reserves time for the sub-NLP that completes
+  the nonlinear rows; when every row is linear the MILP's point needs no completion, so
+  the MILP now gets 0.9 of what is left on an all-linear model. Phase-alone, wc0202 is
+  found again (MILP 2.45 s).
+
+Regression tests: `test_lp_only_undercover_runs_ahead_only_on_the_general_schedule` and
+`test_linear_rows_milp_gets_the_budget_only_when_every_row_is_linear` fail with either fix
+reverted. `test_heur_first_runs_lp_only_undercover_first` (#2492) now uses ex1224, a
+nonconvex general-schedule model, in place of alan, which is on a class schedule.
+
+**Panel p19 (commit 21ceea1, 30 s, the corpus, the 31 and #2492's 33).** Cert-clean on
+certificates (59 -> 59, no problem row but the feasibility check's), but the 31 found 14
+in both arms. The pre-phase still ran on the general schedule, where primary,
+routingdelay_bigm and both crudeoil instances live: LP-only `undercover` (up to 3.6 s)
+and the LP pump (to its cap, 4.5 s, where it found nothing) took about 8 s of the 9 s
+phase. The rows the panel's absolute check (1e-5) flagged on the nd_netgen instances, in
+both arms, are rounding: terms of 8.4e16 (`x2021**2 - x4021**2`, a tight row) leave
+residuals of 6.8, a relative 8e-17, and `verify_point` accepts them.
+- **A dive cut short reported "not found".** After the pre-phase, primary's `nl_dive`
+  had a 2 s cap, so a 0.49 s dive share, which ended with 0 leaves and
+  `dive_timed_out`; it returned `not_found`, and the second pass reruns only heuristics
+  that ended at their time limit, so the 1.1 s dive that finds the point (alone, at a
+  4.5 s cap) never ran. It now reports `time_limit` when the dive's share ran out
+  before any leaf.
+- **The LP pump's share, 0.5 -> 0.3.** Its points on the 33 came at 1.7-2.7 s of the
+  phase (mpbp_46, waterno2_09, waterno2_12); where it found nothing it ran to 4.5 s,
+  ahead of everything else. Phase-alone on 16 contested instances (one run each, the
+  pump at 0.5 / 0.3 / after `nl_dive`): 12 / 13 / 12 points; 0.3 kept every point 0.5
+  found (waterno2_12 then by `oa_rounding`) and added heatexch_gen3; after `nl_dive`
+  gained crudeoil_lee2_08 and lost waterno2_24.
+
+**Panel p20 (commit 73f3407).** The 31: 14 -> 16 points (primary and watersbp back),
+certified 60 -> 60. Two new rows failed the panel's absolute check under ON:
+chp_shorttermplan2b (residuals 1.2-1.5e-3 on terms of about 6e4, a relative 2e-8: within
+`verify_point`'s tolerance and the NLP's) and deb8, which was a defect in the gate.
+
+**deb8's point with angles at 1.4e15, and a gate change retracted.** deb8's
+`oa_rounding` point had angles at 1.4e15 in `c * y * sin(x296 - x290)`, `c * y` = 0.054,
+and residuals of 3.3e-3 and 4.2e-3 that `verify_point` accepted under its cancellation
+floor (`CANCELLATION_RTOL * max_j |J_ij x_j|`, 76680 on that row). Commit a583982 read
+this as a soundness hole and replaced the term scale on such rows by a measured
+`min(|J_ij x_j|, |g_i(x) - g_i(x with x_j = 0)|)`. **Retracted (reverted in the same
+PR):** the residual is rounding. The argument `x296 - x290` carries an error of about
+`eps * 1.4e15` = 0.3 rad, which the sine passes on as `0.3 * 0.054` = 0.017, more than
+the residual; the measured scale counts the term's size and misses its argument's
+cancellation. CI showed it on `test_1537_directed_tightening`'s
+`exp(a * x + b)` rows (`a * x` near 4.7e9): an optimum with residual 1.6e-10, its
+argument's rounding about 7e-10 on the row, was rejected against an allowance of
+1.6e-12 and the solve reported `error`. The point is poor (objective 35865 against
+deb8's best known 116.6) but within what the arithmetic can resolve, so the gate is
+right to accept it.
+
+**Panel p21 (commit a583982; the five flags together; 30 s; the 73-instance corpus, the 31
+and #2492's 33).** Cert-clean: 196 feasibility checks, no error, no false certificate,
+no bound past a reference. The only problem row is tspn10 losing certification under ON
+(225.47 at the 30 s edge), the noise §147.16 measured (it certified once in six runs,
+once in each arm). The 31: 14 -> 17 points (OFF -> ON), none lost; the 33: 7 -> 11; all
+137: 90 -> 99. Without a point at 30 s: beuster, nuclear49, the ten gastrans582 instances,
+crudeoil_lee4_08 and routingdelay_bigm (the last two found in p17, before the merge
+added #2492's pre-phase to the general schedule, and found phase-alone without it). The
+rows the panel's absolute 1e-5 check flags (the three nd_netgen instances in both arms,
+chp_shorttermplan2b ON) are within `verify_point`'s scale (relative 8e-17 to 2e-8). Against
+p20, deb8 and chp_shorttermplan2b have no OFF point: on deb8, six reruns (three per arm)
+found 8033-8035 or nothing, the probe changing no verdict, so both are run-to-run
+variation (p19's OFF arm also had none on chp). p21 ran with the term probe since
+reverted; it changed no verdict in the reruns that logged it, and p20 (without it) gave
+the 31 at 16 ON, so the probe is not what the count rests on.
+
+**What the PR ships is p20's code.** With the term probe reverted, the solver is
+73f3407's (the later commits add a Rust type alias for clippy, test inventories and
+docs), so p20 is the panel of record: the 31 at 14 -> 16 points (OFF -> ON), #2492's 33
+at 10 -> 11, all 137 at 92 -> 97, certified 60 -> 60, no problem row but the absolute
+check's rounding rows. p21 (the probe on) is a second run of the same heuristics: 17 on
+the 31, the difference crudeoil_lee2_08, found in p21 and not in p20.

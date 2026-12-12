@@ -456,6 +456,9 @@ def solve_nlp(
         )
 
     opts = dict(options) if options else {}
+    # #2491: discopt's first-feasible stop is a POUNCE-backend feature
+    # (``_nlp_feasible_stop``); cyipopt solves to convergence.
+    opts.pop("discopt_stop_at_feasible", None)
     # #2120: role-2 per-solve wall cap -> role-1 remainder under ``deterministic``.
     subsolve_wall_options(opts)
     opts.setdefault("print_level", 0)

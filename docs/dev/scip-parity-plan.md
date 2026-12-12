@@ -445,7 +445,8 @@ SCIP solves and discopt does not. `nint` is `nbinvars + nintvars` from
 
 ### SP-0. Standing measurement and protect panel
 
-Status: open. Prerequisite: none. Runs first, then after every graduation.
+Status: done (2026-12-11, §6). Prerequisite: none. Runs first, then after
+every graduation.
 
 Purpose: one reproducible number for the scoreboard, the bucket table, the
 protect list and the selection sets of every other item.
@@ -1090,20 +1091,34 @@ Solved counts (four-way split is both / SCIP only / discopt only / neither):
   62 / 757; discopt wrong 0.
 - **2026-12, main (v0.15.0 + 5).** discopt 679, SCIP 790; split 618 / 172 /
   61 / 758; discopt wrong 0. Run-to-run edge about 5.
+- **2026-12-11, main 4c0b6c6ab (solver 64c6d5ae5), SP-0 harness.** discopt
+  682, SCIP 790; split 623 / 167 / 59 / 760; discopt wrong 0; 1394
+  incumbents returned, all `verify_point`-clean; 7 rows killed at 90 s, their
+  incumbents unknown (scored `other`).
+  First row from `scip_parity_panel.py`: every discopt solve single-threaded
+  (`RAYON_NUM_THREADS=1`), so it is not directly comparable to the rows above,
+  which did not pin discopt's threads. SCIP rows reused (pyscipopt 6.3.0).
+  Median solved wall 2.7 s; 79 discopt walls above 35 s (46 up to 40 s, 21 at
+  40-60 s, 12 above 60 s, 7 of them the hard kill at 90 s).
 
 SCIP-only by bucket (A no point / B optimal incumbent, bound open / C
 suboptimal, bound open / D suboptimal, bound at optimum):
 
 - **2026-12, v0.15.0.** 26 / 49 / 86 / 9.
+- **2026-12-11, main 4c0b6c6ab.** 29 / 57 / 76 / 5.
 
 SCIP-only by route (lp_nlp_bb / native-spatial / spatial-bb / highs-milp /
 native-milp / none / other):
 
 - **2026-12, d899cbc76.** 64 / 49 / 41 / 7 / 3 / 4 / 2.
+- **2026-12-11, main 4c0b6c6ab.** 62 / 47 / 38 / 11 / 2 / 4 / 3 (other:
+  local-nlp, convex-nlp, one #2469 heuristics-first exit).
 
 Item status board (status; flag; outcome; solved delta from SP-0):
 
-- **SP-0.** open.
+- **SP-0.** done; no flag; harness committed
+  (`discopt_benchmarks/scripts/scip_parity_panel.py`), §5 row for main
+  4c0b6c6ab recorded; protect list 87 instances (§6).
 - **SP-1.** falsified; `DISCOPT_MILP_PRIMARY_FULL_BUDGET` not built; 0 of 6
   certify with the full budget (§6).
 - **SP-2.** stale; `DISCOPT_EXIT_RESUME` not built; 2 rows selected, below
@@ -1545,6 +1560,31 @@ convertible one; ex7_3_6 is reference-infeasible.
 - **2026-12-11, after SP-11.** Falsified count since the resume: 1, so §0
   does not stop the loop. The next item in the execution order is SP-0, the
   one item still open.
+- **2026-12-11, SP-0.** Harness committed and run on main 4c0b6c6ab (solver
+  code 64c6d5ae5, #2528), 1609 instances x 30 s, 3 workers, discopt
+  single-threaded; SCIP rows reused from the plan's first run (pyscipopt
+  6.3.0). The classifier was ported from the scorer the plan was measured
+  with and agrees with it on all 1609 SCIP rows. Result: discopt 682, SCIP
+  790, split 623 / 167 / 59 / 760, discopt wrong 0. Every incumbent
+  returned passes `verify_point` (1394); 7 rows were hard-killed at 90 s, 6
+  of them before any result line, so their incumbents are unknown and they
+  score `other`. 21 instances have no row in `minlplib.solu`; neither
+  solver solves one, so they move no count. Against the v0.15.0 row (682, split 620 / 170 / 62 / 757)
+  the SCIP-only set is 3 smaller, within the run-to-run edge of about 5 and
+  under a different thread setting, so this row does not by itself confirm
+  the loop's 3 newly solved instances; their A/B runs (§6 SP-4, #2523) do.
+  The test solves 3 tiny instances end to end (ex1221, nvs01, st_e13), as
+  the done clause asks.
+  The container restarted at 1128 rows; the run resumed from its results
+  file. A duplicate runner overlapped 3 instances for about 10 s; they were
+  re-run alone with unchanged outcomes. Of the 79 walls above 35 s, most is
+  parse and verification time, but 15 solves overrun the 30 s limit on their
+  own clock (`wall_time` up to 75.5 s, junkturn; 63.8 s,
+  acopf_case13659pegase_qcqp; 48.8 s, pedigree_sim2000). junkturn printed
+  its result line (`time_limit`, no incumbent, so nothing to verify) and was
+  then killed during interpreter teardown, which is why its row carries both
+  a status and the kill. Every plan item
+  is now done, falsified or stale; the loop has no open item.
 
 ## 7. Standing gates (every PR from this plan)
 

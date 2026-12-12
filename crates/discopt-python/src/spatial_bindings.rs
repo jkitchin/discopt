@@ -35,8 +35,8 @@ use discopt_core::bnb::spatial_kernel::{
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
-    solve_spatial_tree_lns, IncumbentPrice, IncumbentValueFn, LnsHook, LnsHookCall,
-    NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
+    solve_spatial_tree_lns, spatial_branch_pick, IncumbentPrice, IncumbentValueFn, LnsHook,
+    LnsHookCall, NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -1297,4 +1297,206 @@ fn build_spec(
             .map(|&v| v as usize)
             .collect(),
     })
+}
+
+/// The native kernel's node relaxation as a reusable object (#2491): the spec is
+/// decoded once, then each call regenerates the box-dependent envelope rows and aux
+/// bounds in closed form (`assemble_node_lp`) or runs the kernel's lifted FBBT
+/// fixpoint (`propagate_spec_fixpoint`), with no relaxation rebuild in Python.
+///
+/// Built from the same arrays as [`solve_spatial_tree_py`] (the producer's spec).
+/// `assemble` returns the LP exactly as the kernel's node solve sees it, so a
+/// caller solving it with another engine relaxes the same polytope. Read-only on
+/// the spec; holds no solver state.
+#[pyclass(name = "SpatialNodeLp", module = "discopt._rust")]
+pub struct PySpatialNodeLp {
+    spec: SpatialKernelSpec,
+}
+
+#[pymethods]
+impl PySpatialNodeLp {
+    #[new]
+    #[pyo3(signature = (
+        n_cols, n_orig, c, integrality, global_lo, global_hi,
+        fixed_row_ptr, fixed_cols, fixed_coeffs, fixed_rhs,
+        term_kind, term_i, term_j, term_out, term_p, term_coeff, term_cst,
+        blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
+        blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
+        obbt_candidates, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+        uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new<'py>(
+        n_cols: usize,
+        n_orig: usize,
+        c: PyReadonlyArray1<'py, f64>,
+        integrality: PyReadonlyArray1<'py, i64>,
+        global_lo: PyReadonlyArray1<'py, f64>,
+        global_hi: PyReadonlyArray1<'py, f64>,
+        fixed_row_ptr: PyReadonlyArray1<'py, i64>,
+        fixed_cols: PyReadonlyArray1<'py, i64>,
+        fixed_coeffs: PyReadonlyArray1<'py, f64>,
+        fixed_rhs: PyReadonlyArray1<'py, f64>,
+        term_kind: PyReadonlyArray1<'py, i64>,
+        term_i: PyReadonlyArray1<'py, i64>,
+        term_j: PyReadonlyArray1<'py, i64>,
+        term_out: PyReadonlyArray1<'py, i64>,
+        term_p: PyReadonlyArray1<'py, i64>,
+        term_coeff: PyReadonlyArray1<'py, f64>,
+        term_cst: PyReadonlyArray1<'py, f64>,
+        blf_w: PyReadonlyArray1<'py, i64>,
+        blf_a_ptr: PyReadonlyArray1<'py, i64>,
+        blf_a_cols: PyReadonlyArray1<'py, i64>,
+        blf_a_coeffs: PyReadonlyArray1<'py, f64>,
+        blf_a_const: PyReadonlyArray1<'py, f64>,
+        blf_b_ptr: PyReadonlyArray1<'py, i64>,
+        blf_b_cols: PyReadonlyArray1<'py, i64>,
+        blf_b_coeffs: PyReadonlyArray1<'py, f64>,
+        blf_b_const: PyReadonlyArray1<'py, f64>,
+        obbt_candidates: PyReadonlyArray1<'py, i64>,
+        term_pexp: Option<PyReadonlyArray1<'py, f64>>,
+        uni_ptr: Option<PyReadonlyArray1<'py, i64>>,
+        uni_cols: Option<PyReadonlyArray1<'py, i64>>,
+        uni_coeffs: Option<PyReadonlyArray1<'py, f64>>,
+        uni_meta: Option<PyReadonlyArray1<'py, f64>>,
+        norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+        uni_branch_through: bool,
+        blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    ) -> PyResult<Self> {
+        let spec = build_spec(
+            n_cols,
+            n_orig,
+            &c,
+            &integrality,
+            &global_lo,
+            &global_hi,
+            &fixed_row_ptr,
+            &fixed_cols,
+            &fixed_coeffs,
+            &fixed_rhs,
+            &term_kind,
+            &term_i,
+            &term_j,
+            &term_out,
+            &term_p,
+            &term_coeff,
+            &term_cst,
+            &blf_w,
+            &blf_a_ptr,
+            &blf_a_cols,
+            &blf_a_coeffs,
+            &blf_a_const,
+            &blf_b_ptr,
+            &blf_b_cols,
+            &blf_b_coeffs,
+            &blf_b_const,
+            blf_square.as_ref(),
+            &obbt_candidates,
+            term_pexp.as_ref(),
+            UniArrays {
+                ptr: uni_ptr.as_ref(),
+                cols: uni_cols.as_ref(),
+                coeffs: uni_coeffs.as_ref(),
+                meta: uni_meta.as_ref(),
+                norm: norm_spec.as_ref(),
+                branch_through: uni_branch_through,
+            },
+        )?;
+        Ok(Self { spec })
+    }
+
+    /// Columns of the lifted LP (original then auxiliary).
+    #[getter]
+    fn n_cols(&self) -> usize {
+        self.spec.n_cols
+    }
+
+    /// The node LP over the box `(lo, hi)` (length `n_cols`, `1e20` sentinel for an
+    /// open bound): `(col_ptr, row_idx, vals, b, l, u)`. The matrix is the CSC of the
+    /// structural columns only (`n_cols` columns, `m` rows); every row reads
+    /// `A[r, :] @ x <= b[r]`; `l`/`u` are the structural column bounds, with the aux
+    /// columns already tightened to their box-derived range. The kernel's slack
+    /// block is omitted: its bounds restate `-inf <= A x <= b`.
+    #[allow(clippy::type_complexity)]
+    fn assemble<'py>(
+        &self,
+        py: Python<'py>,
+        lo: PyReadonlyArray1<'py, f64>,
+        hi: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let n = self.spec.n_cols;
+        let (lo, hi) = (lo.as_slice()?, hi.as_slice()?);
+        if lo.len() != n || hi.len() != n {
+            return Err(PyValueError::new_err("lo / hi must have length n_cols"));
+        }
+        let lp = py.allow_threads(|| assemble_node_lp(&self.spec, lo, hi));
+        let (cp, ri, vv) = lp.sp.raw();
+        let nnz = cp[n];
+        Ok((
+            PyArray1::from_vec(py, cp[..=n].iter().map(|&v| v as i64).collect()),
+            PyArray1::from_vec(py, ri[..nnz].iter().map(|&v| v as i64).collect()),
+            PyArray1::from_vec(py, vv[..nnz].to_vec()),
+            PyArray1::from_vec(py, lp.b),
+            PyArray1::from_vec(py, lp.l[..n].to_vec()),
+            PyArray1::from_vec(py, lp.u[..n].to_vec()),
+        ))
+    }
+
+    /// The tree's default spatial branch at the lifted LP point `x` over `(lo, hi)`
+    /// (`spatial_branch_pick` with the default tree config): `(worst_gap, col,
+    /// split)`, `col = -1` when no column can be split. `root_w` (length `n_cols`)
+    /// is only read by scale-free branching, which the default config leaves off.
+    fn branch<'py>(
+        &self,
+        x: PyReadonlyArray1<'py, f64>,
+        lo: PyReadonlyArray1<'py, f64>,
+        hi: PyReadonlyArray1<'py, f64>,
+        root_w: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<(f64, i64, f64)> {
+        let n = self.spec.n_cols;
+        let (x, lo, hi, rw) = (
+            x.as_slice()?,
+            lo.as_slice()?,
+            hi.as_slice()?,
+            root_w.as_slice()?,
+        );
+        if x.len() < n || lo.len() != n || hi.len() != n || rw.len() != n {
+            return Err(PyValueError::new_err(
+                "x / lo / hi / root_w must have length n_cols",
+            ));
+        }
+        let cfg = SpatialTreeConfig::default();
+        let (gap, pick) = spatial_branch_pick(&self.spec, x, lo, hi, rw, &cfg);
+        Ok(match pick {
+            Some((c, at)) => (gap, c as i64, at),
+            None => (gap, -1, f64::NAN),
+        })
+    }
+
+    /// The kernel's per-node FBBT fixpoint on `(lo, hi)` (as `propagate_spec_py`):
+    /// `(live, lo, hi)`; `live = False` proves the box empty.
+    #[pyo3(signature = (lo, hi, rounds=15))]
+    fn propagate<'py>(
+        &self,
+        py: Python<'py>,
+        lo: PyReadonlyArray1<'py, f64>,
+        hi: PyReadonlyArray1<'py, f64>,
+        rounds: usize,
+    ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+        let mut lo = lo.as_slice()?.to_vec();
+        let mut hi = hi.as_slice()?.to_vec();
+        if lo.len() != self.spec.n_cols || hi.len() != self.spec.n_cols {
+            return Err(PyValueError::new_err("lo / hi must have length n_cols"));
+        }
+        let live = py
+            .allow_threads(|| propagate_spec_fixpoint(&self.spec, &mut lo, &mut hi, None, rounds));
+        Ok((live, PyArray1::from_vec(py, lo), PyArray1::from_vec(py, hi)))
+    }
 }

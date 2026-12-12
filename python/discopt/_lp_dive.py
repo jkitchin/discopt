@@ -1,0 +1,714 @@
+"""LP-guided dive with backtracking, for :func:`discopt.heuristics.lp_dive` (#2491).
+
+The route SCIP takes to a first point on the gastrans582 class (root OBBT, an LP tree,
+a sub-solve heuristic), as one primal heuristic:
+
+1. **FBBT** on the declared box (Rust worklist propagation).
+2. **OBBT** on the McCormick LP over the columns that appear in nonlinear terms: one
+   filtered, warm-started HiGHS round, split statically over ``threads`` models
+   (highspy releases the GIL during ``run``).
+3. **Dive.** Depth first from the OBBT box. At every node the box is propagated and
+   the McCormick LP is rebuilt on it and solved on HiGHS, warm-started from the
+   parent's basis. A refutation backtracks. Otherwise three children are pushed: the
+   far side and the near side of the most fractional free integer, and on top a child
+   that fixes every free integer the LP has integral.
+4. **Completion.** When the LP point is integral on every free integer, those values
+   are fixed on the FBBT box (not the OBBT box), the box is propagated, and the
+   continuous NLP is solved there.
+
+The OBBT and node boxes only steer the search. The completion NLP is posed on the
+FBBT box with the integers fixed, and the caller's gate verifies every returned
+point on the declared model. No bound is published.
+
+Measured on gastrans582_cool12 (``performance-plan.md`` sections 147.8-147.11):
+- a verified point after 41-51 node LPs, plus a 625-LP OBBT round;
+- the OBBT round is required: from a 5 s or 10 s partial OBBT box, or the FBBT box,
+  the dive finds nothing;
+- per-node rebuilt LPs are required: a root relaxation with bound changes thrashes.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Callable, Optional
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+_INF = 1e20
+#: Relative margin by which an OBBT bound is relaxed before it is applied. The OBBT box
+#: only steers the dive, so the margin keeps LP round-off from cutting a feasible
+#: point out of the steering box. It is not a soundness device.
+_OBBT_MARGIN = 1e-6
+_INT_TOL = 1e-6
+#: Seconds one node LP may take before it is dropped as stalled (section 147.13).
+_NODE_LP_CAP = 2.0
+
+
+def _ms_left(deadline: Optional[float]) -> Optional[int]:
+    """``propagate_box``'s ``time_limit_ms`` for a ``perf_counter`` ``deadline``.
+
+    The DAG FBBT has no time limit of its own, and one call on a gastrans582_mild11
+    refuter box ran 7.85-9.55 s before proving the box empty (#2491), which put the
+    refuter about 8 s past its share. At least 1 ms, so a call at the deadline still
+    returns a box (the input, propagated a little), never a refusal.
+    """
+    if deadline is None:
+        return None
+    return max(1, int((deadline - time.perf_counter()) * 1000.0))
+
+
+def _milp_arrays(milp, n: int, highspy):
+    """``(A csr, b_ub, c, col_lo, col_hi)`` of a relaxation, HiGHS infinities."""
+    import scipy.sparse as sp
+
+    A = sp.csr_matrix(milp._A_ub)
+    lo = np.array([b[0] if b[0] is not None else -np.inf for b in milp._bounds], float)
+    hi = np.array([b[1] if b[1] is not None else np.inf for b in milp._bounds], float)
+    lo[lo <= -_INF] = -highspy.kHighsInf
+    hi[hi >= _INF] = highspy.kHighsInf
+    return A, np.asarray(milp._b_ub, float), np.asarray(milp._c, float), lo, hi
+
+
+def _highs_lp(A, b_ub, c, lo, hi, highspy):
+    lp = highspy.HighsLp()
+    lp.num_col_ = A.shape[1]
+    lp.num_row_ = A.shape[0]
+    lp.col_cost_ = c
+    lp.col_lower_ = lo
+    lp.col_upper_ = hi
+    lp.row_lower_ = np.full(A.shape[0], -highspy.kHighsInf)
+    lp.row_upper_ = b_ub
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
+    lp.a_matrix_.start_ = A.indptr
+    lp.a_matrix_.index_ = A.indices
+    lp.a_matrix_.value_ = A.data
+    return lp
+
+
+def _new_highs(highspy):
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    # No ``threads``: HiGHS's scheduler is process-wide, so ``threads=1`` after any
+    # earlier HiGHS solve (the phase's oa_rounding MILP, a pure-MILP solve) makes
+    # every ``run`` return kError with status kNotset, and each node LP was dropped
+    # as "unknown" (#2491). The node LPs are simplex solves, serial either way.
+    return h
+
+
+class _NodeLP:
+    """The McCormick LP of a box on one HiGHS model: one relaxer, rebuilt per box.
+
+    The Python engine: boxes are over the model's columns, propagation is the model's
+    FBBT, and every box is relaxed by ``build_uniform_relaxation`` (0.3-0.6 s per node
+    on gastrans, section 147.9). :class:`_KernelNodeLP` is the fast engine.
+    """
+
+    engine = "python"
+    #: HiGHS statuses other than optimal / infeasible, by name (a dropped node).
+    other_status: dict
+
+    def __init__(self, model, highspy) -> None:
+        from discopt._relax.mccormick_lp import MccormickLPRelaxer
+        from discopt._repr_cache import readonly_model_repr
+
+        self.highspy = highspy
+        self.rel = MccormickLPRelaxer(model, build_incremental=False)
+        self.rep = readonly_model_repr(model)
+        self.h = _new_highs(highspy)
+        self.other_status = {}
+
+    def lp(self, lb: np.ndarray, ub: np.ndarray):
+        """``(HighsLp, n_lp_cols)`` of the relaxation over the box."""
+        from discopt._relax.uniform_relax import build_uniform_relaxation
+
+        milp = build_uniform_relaxation(self.rel._model, (lb, ub)).model
+        A, b, c, lo, hi = _milp_arrays(milp, lb.size, self.highspy)
+        return _highs_lp(A, b, c, lo, hi, self.highspy), A.shape[1]
+
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
+        r = self.rep.propagate_box(lb, ub, _ms_left(deadline))
+        if r is None:
+            return None
+        return np.asarray(r[0], float), np.asarray(r[1], float)
+
+    def solve(self, lb, ub, basis, deadline: float):
+        """``(status, x, basis)``; status ``"infeasible"``, ``"optimal"`` or
+        ``"unknown"`` (anything else HiGHS ends with, the time limit included)."""
+        hs = self.highspy
+        lp, ncol = self.lp(lb, ub)
+        h = self.h
+        h.clearModel()
+        h.passModel(lp)
+        if (
+            basis is not None
+            and len(basis.col_status) == ncol
+            and len(basis.row_status) == lp.num_row_
+        ):
+            h.setBasis(basis)
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            return "unknown", None, None
+        # HiGHS's ``time_limit`` is compared with its run time accumulated over every
+        # ``run`` of this object (``clearModel`` does not reset it), so the limit is
+        # an offset from the current total. A node LP solves in 0.04-0.13 s warm or
+        # cold on gastrans; a stalled one is capped rather than allowed the rest.
+        h.setOptionValue("time_limit", h.getRunTime() + min(float(left), _NODE_LP_CAP))
+        h.run()
+        st = h.getModelStatus()
+        if st == hs.HighsModelStatus.kInfeasible:
+            return "infeasible", None, None
+        if st != hs.HighsModelStatus.kOptimal:
+            key = str(st).rsplit(".", 1)[-1]
+            self.other_status[key] = self.other_status.get(key, 0) + 1
+            return "unknown", None, None
+        return "optimal", np.asarray(h.getSolution().col_value)[: lb.size], h.getBasis()
+
+
+class _KernelNodeLP(_NodeLP):
+    """The native spatial kernel's node relaxation, solved on HiGHS.
+
+    Boxes are over the kernel's lifted columns (original, then auxiliary). The
+    producer's spec is decoded once into ``discopt._rust.SpatialNodeLp``; per box,
+    ``propagate`` is the kernel's lifted FBBT fixpoint and ``assemble`` regenerates
+    the box-dependent envelope rows and aux bounds in closed form. On gastrans582
+    that is 5-7 ms for 16,923 rows, against 0.3-0.6 s for the Python build, and the
+    warm HiGHS re-solve of a child is 0.03 s (section 147.13).
+
+    The kernel's LP omits the convex-lift and separable-floor rows the default
+    build adds (the producer's ``_build``), so it can be looser. It only steers the
+    dive; nothing here publishes a bound.
+    """
+
+    engine = "kernel"
+
+    def __init__(self, model, highspy, spec: dict) -> None:
+        import inspect
+
+        from discopt import _rust
+
+        self.highspy = highspy
+        keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
+        self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
+        from discopt._repr_cache import readonly_model_repr
+
+        self.rep = readonly_model_repr(model)
+        self.spec = spec
+        self.n_orig = int(spec["n_orig"])
+        self.c = np.asarray(spec["c"], dtype=np.float64)
+        self.lo0 = np.asarray(spec["global_lo"], dtype=np.float64)
+        self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
+        self.h = _new_highs(highspy)
+        self.other_status = {}
+
+    def lp(self, lb: np.ndarray, ub: np.ndarray):
+        hs = self.highspy
+        cp, ri, vv, b, lo, hi = self.k.assemble(lb, ub)
+        n = int(self.k.n_cols)
+        lp = hs.HighsLp()
+        lp.num_col_ = n
+        lp.num_row_ = int(b.size)
+        lp.col_cost_ = self.c
+        lp.col_lower_ = np.where(lo <= -_INF, -hs.kHighsInf, lo)
+        lp.col_upper_ = np.where(hi >= _INF, hs.kHighsInf, hi)
+        lp.row_lower_ = np.full(b.size, -hs.kHighsInf)
+        lp.row_upper_ = b
+        lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
+        lp.a_matrix_.start_ = cp.astype(np.int32)
+        lp.a_matrix_.index_ = ri.astype(np.int32)
+        lp.a_matrix_.value_ = vv
+        return lp, n
+
+    def operand_columns(self) -> np.ndarray:
+        """Original columns that are operands of a lifted term (the OBBT targets)."""
+        s = self.spec
+        parts = [
+            np.asarray(s.get(k, ()), dtype=np.int64).ravel()
+            for k in ("term_i", "term_j", "blf_a_cols", "blf_b_cols", "uni_cols")
+            if s.get(k) is not None
+        ]
+        c = np.unique(np.concatenate(parts)) if parts else np.zeros(0, np.int64)
+        return c[(c >= 0) & (c < self.n_orig)]
+
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
+        """The model's DAG FBBT on the original columns, then the kernel's lifted FBBT.
+
+        The DAG pass sees the original expressions (the square and ``abs`` rules of
+        section 147.2), which the lifted rows lose. Measured with kernel steering on the
+        10 feasible gastrans at 120 s (section 147.13): 7 found in 31.8-45.8 s with it,
+        5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
+        """
+        n0 = self.n_orig
+        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy(), _ms_left(deadline))
+        if rr is None:
+            return None
+        lb, ub = lb.copy(), ub.copy()
+        lb[:n0] = np.maximum(lb[:n0], np.asarray(rr[0], float))
+        ub[:n0] = np.minimum(ub[:n0], np.asarray(rr[1], float))
+        live, lo, hi = self.k.propagate(lb, ub)
+        if not live:
+            return None
+        return np.asarray(lo, float), np.asarray(hi, float)
+
+
+def refute_box(
+    node_lp: "_KernelNodeLP",
+    lo: np.ndarray,
+    hi: np.ndarray,
+    deadline: float,
+    max_nodes: int,
+    tol: float = 1e-6,
+) -> tuple[str, Optional[np.ndarray], int]:
+    """Spatial branch and bound over the lifted box ``(lo, hi)``, for one integer
+    assignment (its integers fixed in the box): ``(verdict, x, nodes)``.
+
+    ``"refuted"``: every leaf's propagation or LP is infeasible, so the box holds no
+    feasible point (the kernel's relaxation is a valid outer approximation; a node
+    LP that ends without a status makes the verdict ``"open"``, never
+    ``"refuted"``). ``"tight"``: an LP point at which every lifted term's McCormick
+    gap is at most ``tol``, returned as ``x`` (lifted) for the NLP to start from.
+    ``"open"``: the node or time cap came first.
+
+    Depth first, on the column the kernel's tree would branch (``SpatialNodeLp.branch``)
+    but split at the box midpoint, warm-started from the parent's basis, with the
+    engine's propagation (DAG FBBT, then the kernel's lifted FBBT) at every node.
+
+    Measured on 4 gastrans582_cool14_95 assignments SCIP proves infeasible in 13-17
+    nodes (section 147.13), from the bound-propagated box, 300-node cap: at the LP
+    point 0 of 4 refuted; at the midpoint 4 in 220-282 nodes; at the midpoint with
+    the DAG FBBT 3 in 103-143 nodes (6-8 s). On gastrans582_cool12 the dive's 3
+    assignments are refuted in 12 nodes, under 1 s each.
+    """
+    root_w = np.maximum(node_lp.hi0 - node_lp.lo0, 1e-12)
+    stack: list = [(lo, hi, None)]
+    nodes = 0
+    complete = True
+    while stack:
+        if nodes >= max_nodes or time.perf_counter() >= deadline:
+            return "open", None, nodes
+        lo_, hi_, basis = stack.pop()
+        pr = node_lp.propagate(lo_, hi_, deadline)
+        if pr is None:
+            continue
+        lo_, hi_ = pr
+        st, x, b2 = node_lp.solve(lo_, hi_, basis, deadline)
+        nodes += 1
+        if st == "infeasible":
+            continue
+        if st != "optimal":
+            complete = False
+            continue
+        gap, col, _ = node_lp.k.branch(x, lo_, hi_, root_w)
+        if gap <= tol:
+            return "tight", x, nodes
+        if col < 0:
+            complete = False
+            continue
+        at = 0.5 * (lo_[col] + hi_[col])
+        dn_hi = hi_.copy()
+        dn_hi[col] = at
+        up_lo = lo_.copy()
+        up_lo[col] = at
+        down, up = (lo_, dn_hi, b2), (up_lo, hi_, b2)
+        stack.append(up)
+        stack.append(down)
+    return ("refuted" if complete else "open"), None, nodes
+
+
+def _kernel_engine_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_KERNEL``: relax the dive's nodes with the native kernel's
+    closed-form patcher when its producer takes the model (default ON; ``=0`` keeps
+    the Python build on every node). Not a solver-math switch: the dive's LP only
+    steers a heuristic whose points are verified on the declared model."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_LP_DIVE_KERNEL", default=True)
+
+
+def _steer_with_kernel() -> bool:
+    """Whether the kernel's LP steers the dive (default) or only refutes
+    (``DISCOPT_LP_DIVE_STEER=python``: the full Python build steers, 0.3-0.6 s a node).
+
+    Both relaxations are equally tight on gastrans (60 of 60 random objectives agree,
+    section 147.13); what made Python steering look better was its propagation. With
+    the DAG FBBT in the kernel engine, at 120 s on the 10 feasible gastrans: kernel
+    steering 7 found in 31.8-45.8 s, Python steering 8 in 43-67 s. The Python route is
+    kept as the documented alternative: it found freezing30_95, which the kernel route
+    did not, at about 1.4 times the wall."""
+    import os
+
+    return os.environ.get("DISCOPT_LP_DIVE_STEER", "kernel").strip().lower() != "python"
+
+
+def make_node_lp(
+    model,
+    highspy,
+    flb: np.ndarray,
+    fub: np.ndarray,
+    stats: dict,
+    deadline: Optional[float] = None,
+) -> _NodeLP:
+    """The kernel engine when its producer takes ``model`` at the FBBT box, else the
+    Python engine. ``stats["engine"]`` records which, and why not the kernel.
+
+    ``deadline`` bounds the producer's relaxation builds (#2491): on
+    routingdelay_bigm the spec took 51.2 s inside a 20 s ``lp_dive``. Past it the
+    producer declines and the dive, which checks the same deadline, stops."""
+    if _kernel_engine_enabled():
+        from discopt._relax.spatial_producer import build_spatial_kernel_spec
+
+        t = time.perf_counter()
+        spec = build_spatial_kernel_spec(model, bounds=(flb, fub), deadline=deadline)
+        stats["spec_s"] = round(time.perf_counter() - t, 3)
+        if spec is not None:
+            stats["engine"] = "kernel"
+            return _KernelNodeLP(model, highspy, spec)
+        stats["engine_note"] = (
+            "the kernel spec build reached the deadline"
+            if deadline is not None and time.perf_counter() >= deadline
+            else "the kernel producer declined the model"
+        )
+    stats["engine"] = "python"
+    return _NodeLP(model, highspy)
+
+
+def nonlinear_columns(model, rel) -> np.ndarray:
+    """Flat columns that appear in a nonlinear term of the relaxer's inventory."""
+    from discopt._relax.obbt import _flat_indices
+
+    cols: set[int] = set()
+    terms = rel._terms
+    for a, b in terms.bilinear:
+        cols.update((int(a), int(b)))
+    for a, _p in terms.monomial:
+        cols.add(int(a))
+    for trio in terms.trilinear:
+        cols.update(int(j) for j in trio)
+    for group in terms.multilinear:
+        cols.update(int(j) for j in group)
+    for expr in terms.general_nl:
+        cols.update(int(j) for j in _flat_indices(expr, model))
+    return np.array(sorted(cols), dtype=np.int64)
+
+
+def obbt_round(
+    node_lp: _NodeLP,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    cols: np.ndarray,
+    deadline: float,
+    threads: int,
+    stats: dict,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """One filtered OBBT round over ``cols``; ``None`` if the LP is infeasible.
+
+    Columns are split statically (``cols[k::threads]``), each thread on its own HiGHS
+    model, and each thread filters only by its own LP points, so the result does not
+    depend on thread timing, only on how far each thread got by ``deadline``.
+    """
+    hs = node_lp.highspy
+    lp, N = node_lp.lp(lb, ub)
+    nl, nu = lb.copy(), ub.copy()
+    infeasible = [False]
+    counts = [0] * threads
+    unsolved = [0] * threads
+
+    def work(k: int) -> None:
+        h = _new_highs(hs)
+        h.passModel(lp)
+        mine = cols[k::threads]
+        todo = {+1.0: list(mine), -1.0: list(mine)}
+        done_lo: set[int] = set()
+        done_hi: set[int] = set()
+        cost = np.zeros(N)
+        idx = np.arange(N, dtype=np.int32)
+        for sense in (+1.0, -1.0):
+            for j in todo[sense]:
+                if infeasible[0]:
+                    return
+                if (sense > 0 and j in done_lo) or (sense < 0 and j in done_hi):
+                    continue
+                left = deadline - time.perf_counter()
+                if left <= 0.0:
+                    return
+                cost[:] = 0.0
+                cost[j] = sense
+                h.changeColsCost(N, idx, cost)
+                # Offset from the accumulated run time (see ``_NodeLP.solve``): with
+                # ``time_limit = left`` every probe after this thread's total passed
+                # ``left`` ended at once and was skipped.
+                h.setOptionValue("time_limit", h.getRunTime() + float(left))
+                h.run()
+                counts[k] += 1
+                st = h.getModelStatus()
+                if st == hs.HighsModelStatus.kInfeasible:
+                    infeasible[0] = True
+                    return
+                if st != hs.HighsModelStatus.kOptimal:
+                    unsolved[k] += 1
+                    continue
+                v = sense * h.getInfo().objective_function_value
+                pad = _OBBT_MARGIN * (1.0 + abs(v))
+                if sense > 0:
+                    nl[j] = max(nl[j], v - pad)
+                else:
+                    nu[j] = min(nu[j], v + pad)
+                # Filtering: a column at its bound in this LP point cannot move
+                # that bound further.
+                x = np.asarray(h.getSolution().col_value)[: lb.size]
+                for jj in mine:
+                    if x[jj] <= nl[jj] + 1e-9:
+                        done_lo.add(int(jj))
+                    if x[jj] >= nu[jj] - 1e-9:
+                        done_hi.add(int(jj))
+
+    workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    stats["obbt_lps"] = int(sum(counts))
+    stats["obbt_unsolved"] = int(sum(unsolved))
+    if infeasible[0]:
+        return None
+    return np.minimum(nl, nu), np.maximum(nl, nu)
+
+
+def _branch_integral(stack, lo, hi, basis, ints, free, v) -> None:
+    """Keep the rest of an integral node's box after its assignment ``v`` failed.
+
+    Dropping the node would discard every other assignment in its box: on
+    gastrans582_warm15_95 that emptied the tree ("search exhausted") although the
+    reference point lies in the OBBT box and its assignment passes the LP guard
+    (section 147.12). Split the first free integer ``j`` at ``v_j`` into ``< v_j``,
+    ``> v_j`` and ``= v_j``; the three children cover the box, and the one that moves
+    ``j`` off ``v_j`` is explored first, so the next leaf is a different assignment.
+    """
+    k = np.flatnonzero(free)
+    if not k.size:
+        return
+    j, vj = int(ints[k[0]]), float(v[k[0]])
+    eq_l, eq_u = lo.copy(), hi.copy()
+    eq_l[j] = eq_u[j] = vj
+    stack.append((eq_l, eq_u, basis))
+    if lo[j] <= vj - 1.0:
+        dn = hi.copy()
+        dn[j] = vj - 1.0
+        stack.append((lo, dn, basis))
+    if hi[j] >= vj + 1.0:
+        up = lo.copy()
+        up[j] = vj + 1.0
+        stack.append((up, hi, basis))
+
+
+def search(
+    model,
+    deadline: float,
+    complete: Callable[[np.ndarray, np.ndarray, np.ndarray], Optional[np.ndarray]],
+    *,
+    threads: int = 4,
+    obbt_share: float = 0.35,
+    obbt_rounds: int = 2,
+    max_nodes: int = 10_000,
+    stats: Optional[dict] = None,
+    refute_nodes: int = 60,
+    refute_share: float = 0.25,
+) -> Optional[np.ndarray]:
+    """Run FBBT, OBBT and the dive; return the first point ``complete`` accepts.
+
+    ``complete(lb, ub, x_lp)`` is handed the FBBT box with the integers fixed and
+    propagated, and the node's LP point; it returns a verified point or ``None``.
+    """
+    from discopt._optional_highs import require_highspy
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.heuristics import _box, _int_mask
+
+    highspy = require_highspy("the lp_dive heuristic")
+    stats = {} if stats is None else stats
+    t0 = time.perf_counter()
+    rep = readonly_model_repr(model)
+    lb0, ub0 = _box(model)
+    lb0 = np.asarray(lb0, dtype=np.float64)
+    ub0 = np.asarray(ub0, dtype=np.float64)
+    r = rep.propagate_box(lb0, ub0, _ms_left(deadline))
+    if r is None:
+        stats["reason"] = "FBBT proves the box empty"
+        return None
+    flb, fub = np.asarray(r[0], float), np.asarray(r[1], float)
+    im = _int_mask(model)
+    ints = np.flatnonzero(im)
+    if ints.size == 0:
+        stats["reason"] = "no integer columns"
+        return None
+
+    eng = make_node_lp(model, highspy, flb, fub, stats, deadline=deadline)
+    refuter: Optional[_KernelNodeLP] = eng if isinstance(eng, _KernelNodeLP) else None
+    if refuter is not None and not _steer_with_kernel():
+        node_lp: _NodeLP = _NodeLP(model, highspy)
+    else:
+        node_lp = eng
+    stats["steer"] = node_lp.engine
+    n0 = flb.size
+    if isinstance(node_lp, _KernelNodeLP):
+        # Boxes are over the lifted columns; the original ones are the first n0.
+        cols = node_lp.operand_columns()
+        pr = node_lp.propagate(node_lp.lo0.copy(), node_lp.hi0.copy(), deadline)
+        if pr is None:
+            stats["reason"] = "the kernel's FBBT proves the box empty"
+            return None
+        lb, ub = pr
+    else:
+        n_rel = sum(int(v.size) for v in node_lp.rel._model._variables)
+        if n_rel != n0:
+            stats["reason"] = f"relaxer has {n_rel} columns, model {n0}"
+            return None
+        cols = nonlinear_columns(model, node_lp.rel)
+        lb, ub = flb, fub
+    stats["setup_s"] = round(time.perf_counter() - t0, 3)
+
+    # OBBT over the nonlinear continuous columns, under its share of what is left.
+    cols = cols[(cols < n0)]
+    cols = cols[~im[cols] & (fub[cols] - flb[cols] > 1e-6)]
+    stats["obbt_cols"] = int(cols.size)
+    left = deadline - time.perf_counter()
+    t1 = time.perf_counter()
+    obbt_deadline = t1 + obbt_share * max(left, 0.0)
+    stats["obbt_lps"] = 0
+    for rd in range(obbt_rounds):
+        if not cols.size or time.perf_counter() >= obbt_deadline:
+            break
+        rstats: dict = {}
+        ob = obbt_round(node_lp, lb, ub, cols, obbt_deadline, threads, rstats)
+        stats["obbt_lps"] += rstats.get("obbt_lps", 0)
+        stats["obbt_unsolved"] = stats.get("obbt_unsolved", 0) + rstats.get("obbt_unsolved", 0)
+        if ob is None:
+            stats["reason"] = "the root LP is infeasible"
+            return None
+        rr = node_lp.propagate(ob[0], ob[1], deadline)
+        if rr is None:
+            stats["obbt_box_refuted_by_fbbt"] = True
+            break
+        lb, ub = rr
+        stats["obbt_rounds"] = rd + 1
+    stats["obbt_s"] = round(time.perf_counter() - t1, 3)
+    cont = ~im
+    w = (ub - lb)[:n0]
+    stats["box_logvol"] = round(float(np.sum(np.log(np.clip(w, 1e-9, 1e6)[cont]))), 1)
+
+    nodes = refuted = completions = dropped = 0
+
+    stack: list = [(lb, ub, None)]
+    while stack and nodes < max_nodes and time.perf_counter() < deadline:
+        lo, hi, basis = stack.pop()
+        rr = node_lp.propagate(lo, hi, deadline)
+        if rr is None:
+            refuted += 1
+            continue
+        lo, hi = rr
+        st, x, basis2 = node_lp.solve(lo, hi, basis, deadline)
+        nodes += 1
+        if st != "optimal":
+            if st == "infeasible":
+                refuted += 1
+            else:
+                # Not proved empty: the subtree is dropped, so the search is no
+                # longer exhaustive.
+                dropped += 1
+            continue
+        xi = x[ints]
+        frac = np.abs(xi - np.round(xi))
+        free = (hi[ints] - lo[ints]) > 0.5
+        if not np.any(free & (frac > _INT_TOL)):
+            v = np.clip(np.round(xi), lo[ints], hi[ints])
+            fl, fu = flb.copy(), fub.copy()
+            fl[ints] = v
+            fu[ints] = v
+            rc = rep.propagate_box(fl, fu, _ms_left(deadline))
+            if rc is None:
+                refuted += 1
+                _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                continue
+            # Refute the assignment on the steering box before paying for an NLP: the
+            # node box with the integers fixed, propagated, and its LP rebuilt. On
+            # gastrans this refuted all 6 assignments SCIP proves infeasible, at
+            # 0.25-1.6 s each, and passed the feasible one; the NLP spent up to
+            # 3 x nlp_cap failing on each (section 147.12).
+            sl, su = lo.copy(), hi.copy()
+            sl[ints] = v
+            su[ints] = v
+            rs = node_lp.propagate(sl, su, deadline)
+            if rs is None:
+                refuted += 1
+                _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                continue
+            if refuter is not None:
+                # Refute by spatial branch and bound on the kernel's relaxation
+                # before paying for an NLP (up to 3 x ``nlp_cap`` per failure).
+                if refuter is node_lp:
+                    ra, rb = rs
+                else:
+                    ra, rb = refuter.lo0.copy(), refuter.hi0.copy()
+                    ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
+                    rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
+                left = deadline - time.perf_counter()
+                verdict, _, rn = refute_box(
+                    refuter,
+                    ra,
+                    rb,
+                    time.perf_counter() + refute_share * max(left, 0.0),
+                    refute_nodes,
+                )
+                stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
+                if verdict == "refuted":
+                    refuted += 1
+                    stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
+                    _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                    continue
+            else:
+                st2, _, _ = node_lp.solve(rs[0], rs[1], None, deadline)
+                if st2 == "infeasible":
+                    refuted += 1
+                    stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
+                    _branch_integral(stack, lo, hi, basis2, ints, free, v)
+                    continue
+            completions += 1
+            pt = complete(np.asarray(rc[0], float), np.asarray(rc[1], float), x[:n0])
+            if pt is not None:
+                stats.update(nodes=nodes, refuted=refuted, completions=completions)
+                return pt
+            _branch_integral(stack, lo, hi, basis2, ints, free, v)
+            continue
+        j = int(ints[int(np.argmax(np.where(free, frac, -1.0)))])
+        xj = float(x[j])
+        down_u = hi.copy()
+        down_u[j] = np.floor(xj)
+        up_l = lo.copy()
+        up_l[j] = np.ceil(xj)
+        down = (lo, down_u, basis2)
+        up = (up_l, hi, basis2)
+        near, far = (down, up) if xj - np.floor(xj) < 0.5 else (up, down)
+        stack.append(far)
+        stack.append(near)
+        batch = free & (frac <= _INT_TOL)
+        if np.any(batch):
+            bl, bu = lo.copy(), hi.copy()
+            vals = np.round(xi[batch])
+            bl[ints[batch]] = vals
+            bu[ints[batch]] = vals
+            stack.append((bl, bu, basis2))
+    stats.update(nodes=nodes, refuted=refuted, completions=completions, dropped=dropped)
+    if node_lp.other_status:
+        stats["lp_other_status"] = dict(node_lp.other_status)
+    if "reason" not in stats:
+        if time.perf_counter() >= deadline:
+            stats["reason"] = "time limit"
+        elif nodes >= max_nodes:
+            stats["reason"] = "node limit"
+        elif dropped:
+            stats["reason"] = f"tree done, {dropped} unsolved node LPs dropped"
+        else:
+            stats["reason"] = "search exhausted"
+    return None
