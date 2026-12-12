@@ -1416,6 +1416,8 @@ impl PySpatialNodeLp {
                 coeffs: uni_coeffs.as_ref(),
                 meta: uni_meta.as_ref(),
                 norm: norm_spec.as_ref(),
+                // The node-LP inspector builds no tree, so it carries no floor.
+                obj_floor: None,
                 branch_through: uni_branch_through,
             },
         )?;
