@@ -20408,3 +20408,25 @@ point in either mode. Closing that is the per-node engine work of
 `certification-gap-plan.md` (a sparse node LP on the large class, #1513's in-tree
 presolve, a root that does not scale with the time limit), not a #2492 heuristic lever.
 No flag built.
+
+## 151. #2492: nuclear14b, nuclear25a, gams02, transswitch0039r -- SCIP's point is its sub-NLP at a root-LP assignment (2026-12-12)
+
+SCIP 10 (pyscipopt 6.3.0), first solution, 60 s: all four at node 1 in 0.3-1.6 s, each
+from `subnlp`. With every heuristic off, none in 60 s. discopt's `subnlp` at SCIP's
+integer assignment finds a verified point on transswitch0039r (0.2-4.7 s) and gams02
+(3.0-5.4 s) from SCIP's continuous values, zeros or midpoints, so the NLP side is not
+the gap: the integer assignment is. Where SCIP's assignment comes from:
+
+| Instance | SCIP root LP vs its point | SCIP ablation | discopt root McCormick LP |
+|---|---|---|---|
+| transswitch0039r | integral, equal to it (all 46 lines on), presolve on or off | subnlp + any one of feaspump, locks, randrounding | integral, all 46 off, LP objective 0 vs optimum 41869 |
+| gams02 | presolve leaves 12 of 96 integers, LP integral and equal; presolve off: 66 differ, no point in 60 s | subnlp alone suffices (presolve on) | unbounded |
+| nuclear14b | 47 fractional, 39 rounded values differ | no single heuristic + subnlp suffices | 56 fractional, 44 differ |
+| nuclear25a | 49 fractional, 43 differ | presolve off or heuristics off: no point | 57 fractional, 43 differ |
+
+So on transswitch0039r and gams02 the gap is the root relaxation (and on gams02 SCIP's
+presolve), not a heuristic: our LP drops the load coupling on transswitch0039r (every
+line off at objective 0) and has no bound on gams02. On the nuclear pair the two root
+LPs are about as fractional and as far from SCIP's point; that gap is unexplained.
+Scripts: `scip_attr.py`, `scip_pair.py`, `scip_rootlp.py`, `scip_assign_subnlp.py`,
+`lpcompare.py` (scratch, not committed).
