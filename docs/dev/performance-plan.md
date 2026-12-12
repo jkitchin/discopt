@@ -21687,7 +21687,7 @@ gastrans582_warm15_95 (deadline list). An earlier claim in the session that
 most of the remaining potential lay in these two lists was wrong: at most these
 5 are SCIP-matching solves.
 
-### 148.1 Presolve is not the missing piece (falsified)
+### 148.1 Presolve is not the missing piece (falsified; RETRACTED, see 148.7)
 
 Hypothesis: weak presolve is the root cause. SCIP's presolve takes gastrans
 from 2186 variables to 599, crudeoil to 497, carton9 to 105; with presolve off,
@@ -21797,3 +21797,30 @@ continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
 (SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
 rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
 (no instance gained, incumbents not better) fired; not shipped.
+
+### 148.7 Retraction of 148.1: presolve does help, measured with a baseline
+
+148.1 was a wrong falsification. It had no baseline arm (discopt on the
+original models, same code and limit), its kill criterion was binary ("none
+of the 5 solves"), and the carton9 arm errored on the 148.2 recentring defect
+and was never re-run. It also applied a stricter bar than section 5 bar 2
+allows for a reference-solver component. CLAUDE.md section 12 records the
+rule this broke.
+
+Rerun after #2536 and #2537 (commit `0c5cf4e84`), 30 s, original vs SCIP's
+presolved model (`writeProblem(trans=True)`), 2 reps interleaved:
+
+| instance (optimum) | original | SCIP-presolved |
+|---|---|---|
+| carton9 (205.137) | inc 569/640, bound 98/80 | inc 205.137/215, bound 167.9 |
+| st_e32 (-1.4304) | inc -1.18, bound -3.4 / -3.9 | inc -1.4304, bound -12.5 |
+| gastrans582_warm15_95 (0) | 0 nodes, no point | 3-7 nodes, one run inc 0 |
+| gastrans582_mild10_95 (0) | 0 nodes, no point | 7 nodes, no point |
+| crudeoil_lee4_05 (132.548, max) | inc 131.6 / 132.0 | inc 132.5 / 131.6 |
+
+Presolve moves 4 of 5. carton9's presolved model routes to the MILP engine
+(SCIP linearized its nonlinear part); st_e32's falls off the Rust kernel onto
+the Python tree, which is why its bound is weaker there (a kernel coverage
+gap). crudeoil is neutral: 19 kernel nodes in 30 s either way, a node-speed
+gap. The port of SCIP's presolve rules is reopened; the presolver statistics
+on these instances rank which rules come first.

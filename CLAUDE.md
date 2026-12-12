@@ -171,6 +171,18 @@ was believed.
     writing** — in the PR, the issue, or the plan doc — before continuing. §4
     already requires recording falsifications; this extends it to your *own* prior
     statements in the same session.
+12. **A kill criterion needs a baseline arm and a graded measure.** Every entry
+    experiment runs the unchanged path as a control on the same instances, code
+    and limits, interleaved, and reports incumbent, bound, nodes and route per
+    arm, not only solved/unsolved. "None of N solves" is not a falsification: it
+    cannot tell no effect from a partial one. An arm that errored or never ran
+    voids the experiment until it is re-run. For a reference-solver component
+    (§5 bar 2), the experiment ranks what to port first; it does not decide
+    whether to port. Incident (performance-plan §148.1): SCIP's presolve was
+    "falsified" on 5 instances with no baseline and carton9 erroring; with the
+    baseline, carton9's incumbent went 569 -> 205 (optimum 205.137) and its
+    bound 98 -> 168, st_e32 reached its optimum, and gastrans went from 0 nodes
+    to 7.
 
 ## Workflow
 
