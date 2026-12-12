@@ -22039,3 +22039,72 @@ candidates, not measured:
 The next entry experiment is to separate these inside the prototype, which is fast
 (about 55 ms per node). Remove each piece in turn and see which one the 4/10 depends on,
 before porting anything into the kernel.
+
+### 148.5 Re-diagnosis: discopt's root LP vertex is wrong on 37-86 integers (2026-12-12)
+
+§148.1-148.4 assumed the gap was in the search: node speed, node order, the hook
+schedule. Four experiments changed nothing. This section measures what was assumed,
+on the 10 gastrans instances, against SCIP 10. The scripts are in the session
+scratchpad, which is not committed.
+
+**1. discopt can verify and complete SCIP's point.** SCIP's first point (9-21 s,
+single thread) was checked on all 10. It passes `check_feasibility` at 1e-6 and
+`verify_point`. It lies inside the original box, the FBBT box and the kernel OBBT box.
+With SCIP's integers fixed, discopt's NLP completion returns a gate-verified point with
+all three option sets: 1.3 s from SCIP's point, 8.5-18 s from the midpoint (cool12). So
+nothing is cut off and the completion step works. The difficulty is the integer
+assignment alone.
+
+**2. Feasible assignments are nearly isolated, and discopt rejects fully fixed wrong
+ones as well as SCIP does.** cool12: of 30 perturbations of SCIP's assignment (1-16
+flips among the 247 free integers), only 1 is feasible. On every one, discopt's verdict
+(propagation, then LP, then NLP) matches SCIP's on the same fixed assignment:
+propagation refutes each infeasible one in about 10 ms. A single wrong value among *m*
+correct fixings is refuted by propagation only from m = 10-80 on, and at m = 5 not even
+by the LP.
+
+**3. The root LP vertex is the defect.** At the root LP point, counted over the free
+integers:
+
+| | SCIP | discopt |
+|---|---|---|
+| integral and wrong (vs SCIP's point), 10 instances | 6-59 | 37-86 |
+| fractional | 80-133 | 47-82 |
+| RENS fixing (all integral ones) under discopt's propagation | feasible 10/10 | **infeasible 10/10** |
+
+The zero objective makes every LP point optimal, so the simplex vertex is arbitrary. An
+IPM point without crossover on discopt's own root LP has every free integer fractional
+(4/4 instances), so discopt's relaxation forces no integer value. The wrong values are
+the vertex's, not the relaxation's.
+
+Every heuristic and branching rule that trusts LP-integral values inherits them: RENS
+(the §148.1 empty box), diving, rounding, and the kernel's fractional-only branching,
+which never branches on an integral-but-wrong column. That is consistent with every
+null result in §148.1-148.4.
+
+**4. SCIP searches a third of the integers.** SCIP's presolve (0.7 s) gives 2186 -> 614
+variables, 250 -> 80 integers, 3732 -> 1036 constraints. The `linear` handler does most
+of it (939 aggregated, 247 fixed), with probing (33 fixed, 55 aggregated) and
+trivial/dualfix (272 fixed). discopt's kernel presolve gives 250 -> 161 integers
+(2219 -> 955 original columns) and applies only to the main kernel call. The heuristics
+phase sees 236 free integers.
+
+**5. What SCIP depends on.** At 60 s with the first point as the target: default 10/10;
+conflict analysis off 8/10; heuristics off 5/10; both off 2/10. Conflict analysis is a
+minor factor.
+
+**6. SCIP's reduction alone is not enough.** discopt with default settings, run on
+SCIP's presolved model (written as `.gms`, read by `from_gams`: 614 variables, 80
+integers), found points on 2/10 at 30 s (cold13_95, warm15, both independently
+verified) and on 0 of the other 8 at 120 s, with 3-15 Python-tree nodes.
+
+**Falsified.** The suggestions in §148.3 and §148.4 that more completions or a different
+node order would reach a point are withdrawn. On a zero objective the search starts from
+a vertex that is wrong on roughly 50 integers. Exploring faster or deeper below it does
+not fix that.
+
+**Next entry experiment.** Run discopt's own RENS/dive, unchanged, from SCIP's root LP
+point in place of discopt's. If it then finds points, the cause is the choice of guiding
+point, and the fix class is the LP point that heuristics use on a degenerate (here,
+zero) objective. If it does not, the remaining difference is SCIP's sub-solver around
+RENS.
