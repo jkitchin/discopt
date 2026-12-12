@@ -20377,3 +20377,34 @@ residual of 11.5 (relative 1.4e-16), row 12 of the other instance terms of 3.3e1
 
 On #2492's 33 the 30 s solve now leaves 10 without a point: nuclear14b, nuclear25a,
 gams02, the six gastrans582 and transswitch0039r.
+
+## 150. #2492: gastrans582 -- our tree is 20-100x too slow per node and finds no point where SCIP's does (2026-12-12)
+
+**Question.** Section 147 left node throughput as the gastrans582 lever: SCIP's first
+point comes from its tree. Does discopt's tree find a point given time, and how far is
+it from 30 s?
+
+**Measured (gastrans582_mild10, at 64d3208, load < 2.3).**
+- 30 s `Model.solve`: 0 nodes, no point. The heuristics phase finds nothing (undercover
+  not found, LP pump and locks out of time); the rest of the 30 s is root set-up
+  (cProfile, main thread: convexity classification 5.6 s, uniform relaxation builds
+  5.2 s, `early_primal`'s MILP point 4.6 s, nonlinear tightening 4.1 s, kernel spec
+  3.0 s, SOC rewrite gate 2.7 s).
+- 600 s, default route (the Python spatial tree: the McCormick LP, 5188 x 16335, is over
+  the dense cap and declined): first node at 305 s, 95 nodes, no point. This run had
+  logging callbacks on; the default route is the same Python tree.
+- 600 s with `DISCOPT_SPARSE_LARGE_LP=1` (node LP kept), no callbacks: 7 nodes, no
+  point.
+- SCIP 10 (pyscipopt 6.3.0), first solution: 7 nodes, 12.5 s, presolve 0.4 s. The point
+  is SCIP's `subnlp` (second call), run at a node whose LP solution is integral; 25 other
+  heuristics are called and find nothing (`locks`, `undercover`, `feaspump`, `rens`,
+  `shiftandpropagate`, the divers).
+
+**Conclusion.** The gap is the tree, not a heuristic: SCIP reaches an integral node LP in
+7 nodes at under 2 s a node, on a presolved model whose LP carries its nonlinear
+constraints' outer approximation. Our root alone takes the 30 s, and our nodes cost
+4-80 s (95 nodes in 300 s without an LP; 7 in about 300 s with one) without reaching a
+point in either mode. Closing that is the per-node engine work of
+`certification-gap-plan.md` (a sparse node LP on the large class, #1513's in-tree
+presolve, a root that does not scale with the time limit), not a #2492 heuristic lever.
+No flag built.
