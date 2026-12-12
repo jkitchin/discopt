@@ -354,6 +354,18 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "modeling/_components.py",
+        "pool_end = time.perf_counter() + _SIDE_POOL * max(0.0, deadline - time.perf_counter())",
+        1,
+        "split",  # DISCOPT_COMPONENTS: the side components' share; the main one gets the rest
+    ),
+    (
+        "modeling/_components.py",
+        "budget = max(0.0, pool_end - time.perf_counter()) / (len(side) - pos)",
+        1,
+        "split",  # DISCOPT_COMPONENTS: the side pool shared by the remaining side components
+    ),
+    (
         "_lp_dive.py",
         "return max(1, int((deadline - time.perf_counter()) * 1000.0))",
         1,

@@ -273,7 +273,11 @@ def test_solver_runs_rust_presolve_on_dae(monkeypatch, caplog):
     """Root presolve ran on the repr, and no repr-unavailable warning fired.
 
     Before the fix ``_model_repr`` was ``None`` for this model, so
-    ``run_root_presolve`` was never called (count 0)."""
+    ``run_root_presolve`` was never called (count 0). Only the solver's own calls
+    are counted: the ``DISCOPT_COMPONENTS`` route presolves a copy of the model
+    first, in ``Model.solve``, to decide whether it splits."""
+    import sys
+
     import discopt._relax.presolve_pipeline as pp
     import discopt.solver as solver_mod
 
@@ -283,7 +287,8 @@ def test_solver_runs_rust_presolve_on_dae(monkeypatch, caplog):
     def spy(repr_, *a, **k):
         assert repr_ is not None
         out = orig(repr_, *a, **k)
-        calls.append(out[1])
+        if sys._getframe(1).f_globals.get("__name__") == "discopt.solver":
+            calls.append(out[1])
         return out
 
     monkeypatch.setattr(pp, "run_root_presolve", spy)

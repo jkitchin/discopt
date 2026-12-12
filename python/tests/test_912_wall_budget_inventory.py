@@ -356,6 +356,18 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # ``DISCOPT_COMPONENTS``: the side pool (half of what is left) and each side
+    # component's equal share of what is left of it; see the ``KNOWN`` entry.
+    (
+        "modeling/_components.py",
+        "_SIDE_POOL * max(0.0, deadline - time.perf_counter())",
+        "residual",
+    ),
+    (
+        "modeling/_components.py",
+        "max(0.0, pool_end - time.perf_counter()) / (len(side) - pos)",
+        "contract",
+    ),
     # #2491: ``propagate_box``'s millisecond limit from a deadline -- a unit
     # conversion of the caller's own deadline.
     ("_lp_dive.py", "(deadline - time.perf_counter()) * 1000.0", "measurement"),
@@ -508,6 +520,17 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # ``DISCOPT_COMPONENTS`` (default ON since its §5 panel, performance-plan
+    # §148.8): the side components share half of what is left before the main
+    # component runs, so which side component closes in time (and so how big the
+    # main solve is) is set by machine speed: ``residual``. Every grouping is
+    # exact, so the answer cannot change, only which tree finds it. Off under
+    # ``deterministic`` (``_components.try_solve``).
+    (
+        "modeling/_components.py",
+        "pool_end = time.perf_counter() + _SIDE_POOL * max(0.0, deadline - time.perf_counter())",
+        "residual",
+    ),
     # The #1654 coefficient-tightening rescue returns the primary unchanged when the
     # caller's ``time_limit`` is spent; this reads it before building the tightened
     # form rather than after, so the build does not run past the deadline. The
@@ -1250,8 +1273,15 @@ def test_residual_count_is_visible():
     # proven-convex model. The proof's syntactic walk and per-row PSD tests have no
     # shared work metric; the cap only decides whether a skip happens, and the phase
     # it gates is skipped under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 32, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 32). "
+    # 32 -> 33 (approved by the owner, 2026-12-12): ``DISCOPT_COMPONENTS``'s side
+    # pool. Solving independent components before the main one inside one time limit
+    # needs a share of it; a node cap alone (SCIP's) let a side component of
+    # arki0002 (5 nodes in 15 s) take the whole limit and leave the main component
+    # nothing. Every outcome of the share is exact (a side component that does not
+    # close is solved again inside the main one), and the route is off under
+    # ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 33, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 33). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1346,11 +1376,14 @@ def test_carved_slice_residual_count_is_visible():
     with ``_solve_milp_bb``.
     9 -> 10 (#2470): the LP/NLP-BB HiGHS primal phase's 20% share of what is left,
     off under ``deterministic``; see its KNOWN_SLICES entry.
+    10 -> 11 (approved by the owner, 2026-12-12): ``DISCOPT_COMPONENTS``'s side pool,
+    the same gate as its 32 -> 33 entry in the residual count; off under
+    ``deterministic``.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 11, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 11). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

@@ -11153,6 +11153,52 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
+        # SCIP's ``components`` presolver, ported (``DISCOPT_COMPONENTS``, default
+        # ON, ``=0`` opts out): a model that splits into independent blocks over its
+        # presolved box is solved block by block and the results summed; see
+        # ``_components``. It runs here, before recentring and before
+        # ``solve_model``'s rewrites, so the blocks get the whole limit
+        # (``_components.try_solve`` has the measurement).
+        # Only the caller's own top-level solve, with nothing the split cannot carry
+        # through to a block (callbacks, a start point, derived reports).
+        from discopt.modeling import _components
+
+        if (
+            _components.components_enabled()
+            and _SOLVE_DEPTH.get() == 1
+            and not getattr(self, "_components_inner", False)
+            and not stream
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and initial_solution is None
+            and warm_start is None
+            and solver is None
+            and not (llm or sensitivity or validate)
+        ):
+            _comp_result = _components.try_solve(
+                self,
+                dict(
+                    time_limit=time_limit,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    threads=threads,
+                    deterministic=deterministic,
+                    partitions=partitions,
+                    skip_convex_check=skip_convex_check,
+                    nlp_bb=nlp_bb,
+                    verify_incumbent=verify_incumbent,
+                    gauss_newton=gauss_newton,
+                    tuning=tuning,
+                    debug=debug,
+                    **kwargs,
+                ),
+                _t_solve0 + float(time_limit),
+            )
+            if _comp_result is not None:
+                return _comp_result
+
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``
         # but not the same numerics (23/69 certificates lost and 4 false ones under
@@ -11161,6 +11207,7 @@ class Model:
         # included -- and the result is mapped back and re-verified against THIS
         # model. Callbacks see solver coordinates, so a solve with any callback, or
         # a streaming one, is left unrecentred.
+
         from discopt.modeling import _recentre
 
         if (

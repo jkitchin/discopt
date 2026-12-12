@@ -21824,3 +21824,78 @@ the Python tree, which is why its bound is weaker there (a kernel coverage
 gap). crudeoil is neutral: 19 kernel nodes in 30 s either way, a node-speed
 gap. The port of SCIP's presolve rules is reopened; the presolver statistics
 on these instances rank which rules come first.
+
+### 148.8 SCIP's components presolver, ported (graduated)
+
+Ranking SCIP's presolvers by what they change on the five (148.7), with
+SCIP's own statistics and an ablation: carton9's whole gain is the
+`components` presolver. With it disabled SCIP keeps 247 variables and 41
+nonlinear rows, and discopt on that model is no better than on the original
+(512, bound 60). gastrans and crudeoil do not decompose (one block of 1486
+plus singletons; one block), so their gap is aggregation and linear presolve,
+not components.
+
+discopt's graph of carton9 was one block. Two links are not couplings over
+the presolved box: products annihilated by a variable fixed at 0
+(`x3*x11`, `x11 = 0`) and rows that hold at every point of the box. Ignoring
+both, it splits into [105, 99, 60], SCIP's split up to probing.
+
+A Rust-side rewrite of fixed variables (plan item A) would not reach the
+solve: the solver takes only bounds back from the root presolve, and the
+relaxation is built from the Python model. The route therefore works on the
+model: `modeling/_components.py`, read at the top of `Model.solve`.
+
+Schedule, as SCIP's: the largest block is the main problem; blocks of at
+most 10 variables stay in it; the other blocks share half the time limit,
+smallest first; one that does not close goes back into the main solve.
+Objectives and proven bounds are summed and the combined point is
+re-verified on the original model. `deterministic=True` declines: the side
+pool is wall clock, so it is a #912 residual (count 32 -> 33, approved by
+the owner 2026-12-12).
+
+Placement, measured. The split decision needs a presolved box, so it runs
+its own root presolve on a copy in `Model.solve`. Moving it after
+`solve_model`'s own presolve, to save that second presolve, was tried and
+reverted: that presolve comes after the exact rewrites (convexity, SOC,
+factorable lifts), which on the decomposable instances take most of the
+budget. At 30 s the hook was reached at 24.7 s on arki0003, 15.9 s on
+chp_partload, 7.4 s on carton9 and 3.8 s on steenbrf, and every block then
+repeated its share of that setup: chp_partload's main block got 10.7 s and
+found no incumbent (25.33 whole), arki0003's got 4.8 s and found 9.18e6
+(3795 whole). The copy's presolve and split cost 0.49 s, 0.58 s, 0.08 s
+and 0.12 s there, and 1.06 s on gastrans582_cold13, which does not split.
+
+Two versions failed bar 2 on the way, both measured:
+
+- Time shares proportional to block size starved small blocks: on
+  emfl100_3_3 ([2934, 9]) the 9-variable block got 0.13 s and returned no
+  bound, so the sum had none, while the large block certified in 6.3 s.
+- Solving every block on its own (singletons batched): incumbents better on
+  10 and worse on 13, bounds 13 / 18 over 79 instances; the losses were one
+  large block plus small ones (waterno2_*, lop97ic bound 2572 -> 0,
+  product2 with 72 blocks lost its incumbent).
+
+Panel on the shipped version (30 s, OFF/ON interleaved, 2 reps, every point
+verified, bounds against `minlplib.solu`):
+
+| set | runs | wrong | certified OFF/ON | fires on |
+|---|---|---|---|---|
+| 79 MINLPLib that split | 316 | 0 | 46 / 46 | 12 |
+| 74 in-repo corpus | 296 | 0 | 120 / 120 | 0 |
+
+Where it fires, incumbents are better on 5 and worse on 1, bounds tighter
+on 6 and looser on 0:
+
+| instance | OFF inc / bound | ON inc / bound | reference |
+|---|---|---|---|
+| carton9 | 676 / 75 | 225 / 190 | 205.137 |
+| carton7 | 407 / 64 | 266 / 184 | 191.73 |
+| color_lab3_4x0 | 68.9 / 3.3 | 68.6 / 9.7 | 64.1 / 55.4 |
+| steenbrf | - / 241.5 | - / 262.2 | 282.68 |
+| chp_partload | none | 25.2-25.5 | 23.30 |
+| arki0002 | 1.04 / -71.5 | 1.87 / 0.0 | 0.976 / 0 |
+
+Alone at 60 s carton9 certifies 205.137 in 41.8 s (OFF: 675.6 / 114.5).
+Nothing is newly solved in both ON reps at 30 s. The decline costs at most
+0.14 s on the in-repo corpus (wall 1136 vs 1133 s). Graduated default ON,
+`DISCOPT_COMPONENTS=0` opts out; pure LP/MILP is left to HiGHS.
