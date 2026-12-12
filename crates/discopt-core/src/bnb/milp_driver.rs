@@ -5964,29 +5964,6 @@ thread_local! {
     static RESTART_UB_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DISCOPT_HIGHS_RESTART_INCUMBENT`: a restarted search starts from the earlier
-/// incumbent, as HiGHS's does. `performRestart` clears the presolved-space incumbent but
-/// keeps `upper_bound` and `upper_limit`, then `runSetup` -> `checkAddSolution` maps the
-/// original-space solution into the new reduced space
-/// (`incumbent = postSolveStack.getReducedPrimalSolution(solution_)`). Here the restart
-/// seeds the restarted search with the earlier point (each carried row's slack at its
-/// activity; the seed is validated like any other, so one the new presolve excludes is
-/// dropped, never trusted), and keeps the value as an upper bound: a heuristic point is
-/// adopted only when strictly better than it (`addIncumbent`: `solobj < upper_bound`), and
-/// the root counts the value as an incumbent. Without it the restarted search held the
-/// value only as `objective_cutoff` and had no point: any point a heuristic returned,
-/// worse ones included, became its incumbent, and the improvement heuristics had none to
-/// start from (#2531: mik-250-20-75-5 adopted 8,622 against -51,532 and stopped at 1
-/// node). Heuristic sub-MIPs are unchanged: HiGHS gives them only an objective limit, and
-/// they accept worse points. `=1` opts in.
-///
-/// A documented opt-in, not the default: on MIPLIB-38 + M (62 x 3, 20 s) it is cert-clean
-/// (171 = 171 solved, 0 dual losses) but finds worse incumbents on open instances
-/// (median primal gap 0.0069 -> 0.0091; neos-911970 worse in 5/6 permuted reps,
-/// neos-3118745-obra in 4/6). Why is not established. It stays as HiGHS's behaviour and the
-/// baseline for comparing restarts with HiGHS. What would change it: the cause of that
-/// loss, fixed, and a panel that passes the primal-gap bar
-/// (`docs/dev/flag-retirement-audit.md`).
 /// `DISCOPT_MILP_SYM_SEEDED` (default OFF, `=1` opts in, garbage refused): a search
 /// given an initial incumbent keeps the in-tree symmetry methods (orbital reduction,
 /// dynamic lex and dynamic orbitopal fixing). Without it any seed turns symmetry
@@ -6028,6 +6005,38 @@ thread_local! {
     static SYM_SEEDED_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `DISCOPT_HIGHS_RESTART_INCUMBENT`: a restarted search starts from the earlier
+/// incumbent, as HiGHS's does. `performRestart` clears the presolved-space incumbent but
+/// keeps `upper_bound` and `upper_limit`, then `runSetup` -> `checkAddSolution` maps the
+/// original-space solution into the new reduced space
+/// (`incumbent = postSolveStack.getReducedPrimalSolution(solution_)`). Here the restart
+/// seeds the restarted search with the earlier point (each carried row's slack at its
+/// activity; the seed is validated like any other, so one the new presolve excludes is
+/// dropped, never trusted), and keeps the value as an upper bound: a heuristic point is
+/// adopted only when strictly better than it (`addIncumbent`: `solobj < upper_bound`), and
+/// the root counts the value as an incumbent. Without it the restarted search held the
+/// value only as `objective_cutoff` and had no point: any point a heuristic returned,
+/// worse ones included, became its incumbent, and the improvement heuristics had none to
+/// start from (#2531: mik-250-20-75-5 adopted 8,622 against -51,532 and stopped at 1
+/// node). Heuristic sub-MIPs are unchanged: HiGHS gives them only an objective limit, and
+/// they accept worse points. `=1` opts in.
+///
+/// The restarted search keeps the in-tree symmetry methods with its seed, as HiGHS's
+/// does ([`sym_seeded_enabled`]); before #2531 a seed turned them off, which cost
+/// neos-911970 ~3,000 orbital-fixing nodes and its bound (53.06 -> 54.49 with them).
+///
+/// A documented opt-in, not the default: on MIPLIB-38 + M (62 x 3, 20 s) it is cert-clean
+/// (171 = 171 solved, 0 dual losses) but finds worse incumbents on open instances (median
+/// primal gap 0.0069 -> 0.0075; 0.0091 before symmetry was kept). The remaining loss is a
+/// property of the design, measured by tracing every adopted point (#2531): without the
+/// seed, each restarted search rebuilds its incumbent from scratch (RENS, randomized
+/// rounding), usually worse than the carried value, and the improvement heuristics then
+/// climb from that new point (neos-3118745-obra 269 -> 261, neos-911970 59.41 -> 55.53).
+/// With the seed they stay centred on the carried point and stall there (262, 55.60). It
+/// stays as HiGHS's behaviour and the baseline for comparing restarts with HiGHS. What
+/// would change it: a restart that keeps the seed and also restarts the incumbent-centred
+/// heuristics from a fresh point, measured to pass the primal-gap bar
+/// (`docs/dev/flag-retirement-audit.md`).
 fn restart_incumbent_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RESTART_UB_TEST.with(|c| c.get()) {
