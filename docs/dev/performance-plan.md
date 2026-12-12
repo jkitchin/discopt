@@ -20422,7 +20422,7 @@ the gap: the integer assignment is. Where SCIP's assignment comes from:
 | transswitch0039r | integral, equal to it (all 46 lines on), presolve on or off | subnlp + any one of feaspump, locks, randrounding | integral, all 46 off, LP objective 0 vs optimum 41869 |
 | gams02 | presolve leaves 12 of 96 integers, LP integral and equal; presolve off: 66 differ, no point in 60 s | subnlp alone suffices (presolve on) | unbounded |
 | nuclear14b | 47 fractional, 39 rounded values differ | no single heuristic + subnlp suffices | 56 fractional, 44 differ |
-| nuclear25a | 49 fractional, 43 differ | presolve off or heuristics off: no point | 57 fractional, 43 differ |
+| nuclear25a | 49 fractional, 43 differ | no single heuristic + subnlp suffices; presolve off or heuristics off: no point | 57 fractional, 43 differ |
 
 So on transswitch0039r and gams02 the gap is the root relaxation (and on gams02 SCIP's
 presolve), not a heuristic: our LP drops the load coupling on transswitch0039r (every
