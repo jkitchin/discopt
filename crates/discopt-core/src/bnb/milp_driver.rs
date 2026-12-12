@@ -8204,10 +8204,20 @@ fn repair_postsolved(
     // `Numerical`, and the call returned after 60-86 s. A repair the deadline stops is
     // refused like any non-`Optimal` one, so it can only lose the repaired point,
     // never admit an unverified one.
+    //
+    // The deadline alone refused every repair a time-limited search needed: its
+    // postsolve runs after the search stopped at that deadline, so the LP started with
+    // no time left (`IterLimit` at 0 iterations). Measured on mik-250-20-75-3 at
+    // `time_limit_s = 10`: the returned point missed three `<= 953` rows by 1.93e-6
+    // absolute, where the repair, given 4 ms (183 iterations), returns it exact. So the
+    // repair runs to the deadline plus [`repair_grace`], measured from the deadline (not
+    // from now), which bounds the overshoot of all repairs of one solve together.
     let mut sx = opts.simplex.clone();
-    if let Some(d) = deadline {
-        sx.deadline = Some(sx.deadline.map_or(d, |e| e.min(d)));
-    }
+    let base = match (sx.deadline, deadline) {
+        (Some(a), Some(d)) => Some(a.min(d)),
+        (a, d) => a.or(d),
+    };
+    sx.deadline = base.map(|d| d + repair_grace(opts.time_limit_s));
     // The engine's own cold entry (equilibration, the #1935 original-space audit and
     // the #2212 logical-basis rescue), so `x` comes back in original coordinates.
     let sol = crate::lp::simplex::solve_lp_cols_scaled(cols, m, n + 2 * m, &c2, &fl, &fu, b, &sx);
@@ -8229,6 +8239,25 @@ fn repair_postsolved(
     let v = (0..ns).map(|j| c[j] * xr[j]).sum::<f64>() + obj_const;
     v.is_finite().then_some((xr, v))
 }
+
+/// How far past the solve's deadline the fixed-integer repair of a postsolved point
+/// may run ([`repair_postsolved`]): 2% of `time_limit_s`, at most 1 s, and none
+/// without a finite limit (no limit means no deadline to pass). The repair of a
+/// time-limited search's final point always starts at or after its deadline, and a
+/// small LP needs milliseconds (mik-250-20-75-3: 4 ms); the cap keeps the #2491 case,
+/// a 9963-row repair LP that ground 30 s, at 0.11 s past a 5.6 s limit. A repair that
+/// does not finish in it is refused as before, so it can only lose a polish.
+fn repair_grace(time_limit_s: Option<f64>) -> std::time::Duration {
+    match time_limit_s {
+        Some(t) if t.is_finite() && t > 0.0 => {
+            std::time::Duration::from_secs_f64((0.02 * t).min(REPAIR_GRACE_CAP_S))
+        }
+        _ => std::time::Duration::ZERO,
+    }
+}
+
+/// Upper bound, in seconds, of [`repair_grace`].
+const REPAIR_GRACE_CAP_S: f64 = 1.0;
 
 /// The box the #1296 gate measures an entry's reach over (#2107): the caller's
 /// bounds contracted by FBBT on the caller's own rows.
@@ -17399,6 +17428,49 @@ mod tests {
             )
             .is_none(),
             "a repair LP past the deadline must be refused"
+        );
+    }
+
+    /// The repair of a time-limited search's final point starts at or after the
+    /// deadline: it gets `repair_grace` past it (2% of the limit, at most 1 s), so a
+    /// small repair LP finishes, and a deadline more than the grace behind still
+    /// refuses it. Fails before: any passed deadline refused the repair.
+    #[test]
+    fn presolve_repair_runs_within_its_grace_past_the_deadline() {
+        assert_eq!(repair_grace(None), std::time::Duration::ZERO);
+        assert_eq!(repair_grace(Some(f64::INFINITY)), std::time::Duration::ZERO);
+        assert_eq!(
+            repair_grace(Some(10.0)),
+            std::time::Duration::from_secs_f64(0.2)
+        );
+        assert_eq!(repair_grace(Some(500.0)), std::time::Duration::from_secs(1));
+        let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
+        let mut opts = cover_opts(3);
+        opts.time_limit_s = Some(10.0);
+        let call = |d: std::time::Instant| {
+            repair_postsolved(
+                &csc,
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &rf,
+                &REPAIR_BAD_X,
+                &opts,
+                Some(d),
+            )
+        };
+        let now = std::time::Instant::now();
+        assert!(
+            call(now).is_some(),
+            "a repair starting at the deadline runs within its grace"
+        );
+        assert!(
+            call(now - std::time::Duration::from_secs(5)).is_none(),
+            "a deadline further behind than the grace still refuses the repair"
         );
     }
 
