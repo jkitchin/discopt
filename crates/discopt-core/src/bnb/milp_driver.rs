@@ -5954,6 +5954,8 @@ thread_local! {
     /// The value of the incumbent a restart left behind, while its restarted search
     /// runs (`search_with_restarts`); `None` outside one.
     static RESTART_UPPER_BOUND: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// Set while the HiGHS search takes up the driver's incumbent (`accept_initial`).
+    pub(super) static RESTART_UB_SUSPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -5995,7 +5997,7 @@ fn restart_incumbent_enabled() -> bool {
 /// The restart's carried upper bound, inside the top-level search of a restarted solve
 /// (not in its heuristic sub-MIPs); see [`restart_incumbent_enabled`].
 pub(super) fn restart_ub_in_search() -> Option<f64> {
-    if in_sub_mip() || MILP_DEPTH.with(|d| d.get()) != 1 {
+    if in_sub_mip() || MILP_DEPTH.with(|d| d.get()) != 1 || RESTART_UB_SUSPEND.with(|c| c.get()) {
         return None;
     }
     RESTART_UPPER_BOUND.with(|c| c.get())
@@ -24025,6 +24027,56 @@ mod root_cut_budget_tests {
     /// store without applying it, dives on its bounds in cutoff order and solves the
     /// fixed box as a sub-MIP; the search keeps the optimum, and its point earns the next
     /// pass of root rounds. OFF, it never runs.
+    /// A restarted search's seed is the earlier incumbent, at exactly the carried upper
+    /// bound: the search takes it up (the HiGHS route's initial `accept`), and the
+    /// refusal applies only to points it finds. Refusing the seed left the search with
+    /// no incumbent and nothing to prune against (neos-3611689-kaihu: 16,488 nodes to
+    /// the time limit at bound 120 against 119, where it closes in 127).
+    #[test]
+    fn restarted_search_keeps_its_seed_at_the_carried_upper_bound() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset_totals();
+        let (sp, m, ns, c, b, l, u) = knapsack(120);
+        let n = l.len();
+        let base = || {
+            let mut o = budget_opts(ns, None);
+            o.cut_rounds = 0;
+            o.heuristics = false;
+            o.node_propagation = true;
+            o.selection = SelectionStrategy::BestFirst;
+            o.branch_rule = crate::bnb::branching::BranchRule::Reliability;
+            o.batched_search = false;
+            o.presolve = false;
+            o
+        };
+        let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &base());
+        assert_eq!(full.status, MilpStatus::Optimal);
+        let opt = full.obj;
+        super::RESTART_UB_TEST.with(|c| c.set(Some(true)));
+        super::RESTART_UPPER_BOUND.with(|c| c.set(Some(opt)));
+        let mut o = base();
+        o.objective_cutoff = Some(opt);
+        o.initial_incumbent = Some(full.x.clone());
+        let r = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+        super::RESTART_UPPER_BOUND.with(|c| c.set(None));
+        super::RESTART_UB_TEST.with(|c| c.set(None));
+        // The HiGHS route ran (it is where the seed was refused).
+        let runs = crate::profile::counter_snapshot()
+            .iter()
+            .find(|(k, _)| *k == "HighsMipSearchRuns")
+            .map(|(_, v)| *v)
+            .expect("counter HighsMipSearchRuns");
+        assert!(runs > 0, "the search route did not run");
+        crate::profile::set_enabled(false);
+        assert_eq!(r.status, MilpStatus::Optimal, "the seed was not held");
+        assert!(
+            (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
+            "{} vs {opt}",
+            r.obj
+        );
+    }
+
     /// The restart seed puts each slack at its row's residual, so the point satisfies
     /// `A x = b` in the restart's column space, and refuses a layout it cannot fill.
     #[test]
