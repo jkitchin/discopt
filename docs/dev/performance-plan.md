@@ -21903,3 +21903,42 @@ LP point (its relaxation plus cuts, at depth 20), which this experiment does not
 - These are single runs. A and B followed the same trajectory node for node wherever RENS
   did not fire, which shows the tree is deterministic; NLP wall caps are the only timing
   dependence.
+
+### 148.2 Keeping the unseeded kernel tree: no point; best-bound has no direction on a zero objective (2026-12-12)
+
+**Hypothesis (§148 lever 3).** Keeping an unseeded integer model on the kernel's tree,
+instead of the #2421 capped trial and hand-off, finds points on gastrans582 and
+routingdelay_bigm. **Kill criterion:** no instance gains a point at 30 s or 120 s.
+
+**Experiment.** `DISCOPT_KERNEL_KEEP_UNSEEDED` (default OFF) stops the trial from being
+armed. Each instance ran OFF and ON concurrently, so both arms shared the contention, at
+`time_limit` 30 s and 120 s, with every kernel call logged. Any incumbent was checked by
+`check_feasibility` at 1e-5.
+
+| | 30 s | 120 s |
+|---|---|---|
+| kernel tree entered | OFF: never; ON: once (cold13_95, 6 nodes). The heuristics phase and set-up use the budget first. routingdelay never reaches the kernel. | both arms, at about 50 s |
+| kernel tree, gastrans | - | OFF: trial of 13-135 nodes in 24-26 s, discarded; the Python tree then runs 3-7 nodes. ON: 96-254 nodes in 66-70 s, kept |
+| points | OFF: warm31_95. ON: warm31_95, cold13_95. Both came from the heuristics phase (`oa_rounding`), which the flag does not touch, so this is run-to-run variation. | none in either arm, on any of the 11 |
+| bound | - | ON reports the kernel's -1e-12 (the optimum is 0) on all 10 gastrans. OFF reports none on 7 |
+
+The hypothesis is falsified: kept alone, the kernel tree finds no point.
+
+**Why: node selection.** ON reached 96-254 kernel nodes per gastrans instance. That is as
+many as the depth-first prototype of §148.1 needed on the four it found (46-145 nodes,
+first integral leaf at depth 30-47). Speed is therefore not the whole gap.
+
+The kernel's frontier is a best-bound heap keyed only on the parent bound `pb`
+(`spatial_tree.rs`, `impl Ord for QNode`), with no tie-break and no plunging. With a zero
+objective every `pb` is 0, so the order has no direction, and a few hundred nodes never
+reach depth 30-47. SCIP plunges, and its tree alone reaches gastrans points at depth
+153-236 (§148).
+
+The next entry experiment is the kernel's node choice on ties: depth-first or plunging
+among equal `pb` nodes. It changes only the order nodes are explored, never a bound or
+a prune, so it falls in the bound-changing regime for `node_count` but not for soundness.
+
+**Side observation, not pursued here.** On cold13_95 ON at 30 s the solve returned
+`time_limit` with the phase's verified incumbent 0 and the kernel's bound -1e-12, a pair
+whose gap is closed. A certificate may have been left unclaimed. That needs checking
+against `_refuse_unclosed_published_pair` before anything is concluded.
