@@ -140,6 +140,12 @@ pub struct FbbtFpIndex {
     counts: Vec<Option<usize>>,
     /// #2492: univariate-polynomial rows (empty unless `DISCOPT_FBBT_UNIPOLY`).
     unipoly: super::univariate_poly::UniPolyRows,
+    /// Memo for `unipoly` (skip / replay state and each row's last image),
+    /// kept for the index's life: every entry is keyed on actual bounds, so it
+    /// stays valid from one call to the next. On MINLPLib arki0003, undercover's
+    /// dive made 424 calls and 45,679 row propagations, which needed a fresh
+    /// image only 1,426 times.
+    unipoly_memo: std::sync::Mutex<super::univariate_poly::UniPolyMemo>,
     n_constraints: usize,
     n_variables: usize,
 }
@@ -167,6 +173,7 @@ impl FbbtFpIndex {
             per_constr_vars,
             counts: reduce_count_table(&model.arena),
             unipoly: super::univariate_poly::UniPolyRows::detect_if_enabled(model),
+            unipoly_memo: Default::default(),
             n_constraints: n_constr,
             n_variables: model.variables.len(),
         }
@@ -243,6 +250,15 @@ pub fn fbbt_fixed_point_indexed(
     let mut scratch = FwdScratch::new();
     // #2469: built once per call (now once per index), not once per propagated row.
     let counts = &index.counts;
+    // #2492: a row reached with its variables where it last left them is skipped.
+    // The index's memo is shared by every call; a concurrent call (the lock is
+    // held) uses a fresh one, which only forgoes skips.
+    let mut local_memo = super::univariate_poly::UniPolyMemo::default();
+    let mut memo_guard = index.unipoly_memo.try_lock().ok();
+    let unipoly_memo: &mut super::univariate_poly::UniPolyMemo = match memo_guard.as_deref_mut() {
+        Some(m) => m,
+        None => &mut local_memo,
+    };
 
     while let Some(ci) = queue.pop_front() {
         in_queue[ci] = false;
@@ -303,8 +319,11 @@ pub fn fbbt_fixed_point_indexed(
         );
         // #2492: exact propagation through this row if it is a polynomial in one
         // variable; its tightenings are picked up by the change detection below.
-        if !index.unipoly.rows.is_empty() && !index.unipoly.propagate_constraint(model, ci, bounds)
-        {
+        let ok = index.unipoly.rows.is_empty()
+            || index
+                .unipoly
+                .propagate_constraint_memo(model, ci, bounds, unipoly_memo);
+        if !ok {
             stats.infeasible = true;
             for b in bounds.iter_mut() {
                 *b = Interval::empty();

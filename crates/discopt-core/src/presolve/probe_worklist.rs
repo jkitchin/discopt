@@ -86,6 +86,9 @@ pub struct WorklistCtx<'m> {
     counts: Vec<Option<usize>>,
     /// #2492: univariate-polynomial rows (empty unless `DISCOPT_FBBT_UNIPOLY`).
     unipoly: super::univariate_poly::UniPolyRows,
+    /// Skip state for `unipoly` (#2492). Keyed on the row's actual bounds, so it
+    /// stays valid across propagations and probe restores.
+    unipoly_memo: super::univariate_poly::UniPolyMemo,
     scratch: FwdScratch,
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
@@ -131,6 +134,7 @@ impl<'m> WorklistCtx<'m> {
             row_domain,
             counts: reduce_count_table(&model.arena),
             unipoly: super::univariate_poly::UniPolyRows::detect_if_enabled(model),
+            unipoly_memo: Default::default(),
             scratch: FwdScratch::new(),
             queue: VecDeque::with_capacity(n_rows),
             in_queue: vec![false; n_rows],
@@ -231,7 +235,12 @@ impl<'m> WorklistCtx<'m> {
                 // #2492: exact propagation if the row is a polynomial in one
                 // variable; the change detection below re-queues its neighbours.
                 if !self.unipoly.rows.is_empty()
-                    && !self.unipoly.propagate_constraint(model, r, bounds)
+                    && !self.unipoly.propagate_constraint_memo(
+                        model,
+                        r,
+                        bounds,
+                        &mut self.unipoly_memo,
+                    )
                 {
                     return self.fail(bounds);
                 }

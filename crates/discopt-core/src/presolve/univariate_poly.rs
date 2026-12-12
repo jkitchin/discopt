@@ -273,13 +273,68 @@ impl UniPolyRows {
         ci: usize,
         var_bounds: &mut [Interval],
     ) -> bool {
+        self.propagate_constraint_memo(model, ci, var_bounds, &mut UniPolyMemo::default())
+    }
+
+    /// [`UniPolyRows::propagate_constraint`] through `memo` (see
+    /// [`UniPolyRows::step`]), for a worklist engine that pops a row whenever a
+    /// neighbour moves.
+    pub fn propagate_constraint_memo(
+        &self,
+        model: &ModelRepr,
+        ci: usize,
+        var_bounds: &mut [Interval],
+        memo: &mut UniPolyMemo,
+    ) -> bool {
         let start = self.rows.partition_point(|r| r.ci < ci);
-        let c = &model.constraints[ci];
-        for row in self.rows[start..].iter().take_while(|r| r.ci == ci) {
-            if !propagate_row(row, c.sense, c.rhs, var_bounds) {
+        for k in start..self.rows.len() {
+            if self.rows[k].ci != ci {
+                break;
+            }
+            if !self.step(model, k, var_bounds, memo) {
                 return false;
             }
         }
+        true
+    }
+
+    /// Propagate row `k` through `memo`. `propagate_row` reads only the bounds
+    /// of the row's own variables, so it is a function of their snapshot: when
+    /// the snapshot equals the one the row last ran on, its stored result is
+    /// written back instead of recomputed (an exact replay), and when it equals
+    /// the result itself the row is skipped (re-running could only tighten
+    /// further; skipping forgoes that, which is sound).
+    fn step(
+        &self,
+        model: &ModelRepr,
+        k: usize,
+        var_bounds: &mut [Interval],
+        memo: &mut UniPolyMemo,
+    ) -> bool {
+        if memo.last.len() != self.rows.len() {
+            memo.last = vec![None; self.rows.len()];
+        }
+        let row = &self.rows[k];
+        let now = snapshot(row, var_bounds);
+        if let Some((input, output)) = memo.last[k].as_ref() {
+            if *output == now {
+                return true;
+            }
+            if *input == now {
+                for (v, &(lo, hi)) in row_vars(row).zip(output.iter()) {
+                    var_bounds[v] = Interval::new(lo, hi);
+                }
+                return true;
+            }
+        }
+        let c = &model.constraints[row.ci];
+        if memo.image.len() != self.rows.len() {
+            memo.image = vec![None; self.rows.len()];
+        }
+        if !propagate_row(row, c.sense, c.rhs, var_bounds, &mut memo.image[k]) {
+            return false;
+        }
+        memo.last[k] = Some((now, snapshot(row, var_bounds)));
         true
     }
 
@@ -301,39 +356,33 @@ impl UniPolyRows {
         var_bounds: &mut [Interval],
         memo: &mut UniPolyMemo,
     ) -> bool {
-        if memo.last.len() != self.rows.len() {
-            memo.last = vec![None; self.rows.len()];
-        }
-        let snap = |row: &UniPolyRow, vb: &[Interval]| -> Vec<(f64, f64)> {
-            std::iter::once(row.x)
-                .chain(
-                    row.rest
-                        .iter()
-                        .flat_map(|t| t.factors.iter().map(|&(v, _)| v)),
-                )
-                .map(|v| (vb[v].lo, vb[v].hi))
-                .collect()
-        };
-        for (k, row) in self.rows.iter().enumerate() {
-            let now = snap(row, var_bounds);
-            if memo.last[k].as_ref() == Some(&now) {
-                continue;
-            }
-            let c = &model.constraints[row.ci];
-            if !propagate_row(row, c.sense, c.rhs, var_bounds) {
-                return false;
-            }
-            memo.last[k] = Some(snap(row, var_bounds));
-        }
-        true
+        (0..self.rows.len()).all(|k| self.step(model, k, var_bounds, memo))
     }
 }
 
-/// Per-call state of [`UniPolyRows::propagate_memo`]: the bounds each row's
-/// variables had after its last propagation.
+/// State of [`UniPolyRows::propagate_memo`] and
+/// [`UniPolyRows::propagate_constraint_memo`]: per row, the bounds of its
+/// variables before and after its last propagation, and its last image of `P`.
 #[derive(Debug, Clone, Default)]
 pub struct UniPolyMemo {
-    last: Vec<Option<Vec<(f64, f64)>>>,
+    #[allow(clippy::type_complexity)]
+    last: Vec<Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)>>,
+    /// Per row, the `x` bounds its image was last enclosed over, and the image.
+    image: Vec<Option<(Interval, Interval)>>,
+}
+
+/// Every variable `row` reads, in a fixed order (repeats allowed).
+fn row_vars(row: &UniPolyRow) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(row.x).chain(
+        row.rest
+            .iter()
+            .flat_map(|t| t.factors.iter().map(|&(v, _)| v)),
+    )
+}
+
+/// The bounds of [`row_vars`], in that order.
+fn snapshot(row: &UniPolyRow, vb: &[Interval]) -> Vec<(f64, f64)> {
+    row_vars(row).map(|v| (vb[v].lo, vb[v].hi)).collect()
 }
 
 fn finite(iv: &Interval) -> bool {
@@ -428,7 +477,55 @@ fn shave(
     None
 }
 
-fn propagate_row(row: &UniPolyRow, sense: ConstraintSense, rhs: f64, vb: &mut [Interval]) -> bool {
+/// Enclosure of `P`'s image over `[a, b]`. A piece on which `P'` has one sign
+/// is monotone, so its image is the hull of its endpoint values (2 point
+/// enclosures, exact up to rounding); only a piece whose `P'` enclosure holds 0
+/// is split, at most [`IMAGE_PIECES`] times in all, after which such a piece is
+/// enclosed whole. A
+/// degree-`d` polynomial turns at most `d - 1` times, so on a wide range this
+/// is both tighter and cheaper than [`IMAGE_PIECES`] uniform pieces. Measured
+/// on MINLPLib arki0003 (360 degree-5 rows over x in [0, 1375]): 64 of ~66
+/// enclosures per propagation were the uniform image.
+fn poly_image(p: &[Interval], dp: &[Interval], a: f64, b: f64) -> Interval {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut add = |e: Interval| {
+        lo = lo.min(e.lo);
+        hi = hi.max(e.hi);
+    };
+    if dp.is_empty() {
+        add(enclose(p, dp, a, b));
+        return Interval::new(lo, hi);
+    }
+    let mut stack = vec![(a, b)];
+    let mut splits = 0usize;
+    while let Some((l, r)) = stack.pop() {
+        let d = horner(dp, &Interval::new(l, r));
+        if d.lo >= 0.0 || d.hi <= 0.0 {
+            add(enclose(p, dp, l, l));
+            add(enclose(p, dp, r, r));
+            continue;
+        }
+        let m = 0.5 * l + 0.5 * r;
+        // Budget spent, or the piece cannot be split further: enclose it whole.
+        if splits >= IMAGE_PIECES || !(m > l && m < r) {
+            add(enclose(p, dp, l, r));
+            continue;
+        }
+        splits += 1;
+        stack.push((m, r));
+        stack.push((l, m));
+    }
+    Interval::new(lo, hi)
+}
+
+fn propagate_row(
+    row: &UniPolyRow,
+    sense: ConstraintSense,
+    rhs: f64,
+    vb: &mut [Interval],
+    image_cache: &mut Option<(Interval, Interval)>,
+) -> bool {
     let xb = vb[row.x];
     if !finite(&xb) || xb.lo > xb.hi {
         return true;
@@ -494,23 +591,6 @@ fn propagate_row(row: &UniPolyRow, sense: ConstraintSense, rhs: f64, vb: &mut [I
         {
             continue;
         }
-        let img = *image.get_or_insert_with(|| {
-            let w = (xb.hi - xb.lo) / IMAGE_PIECES as f64;
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for k in 0..IMAGE_PIECES {
-                let l = if k == 0 { xb.lo } else { xb.lo + w * k as f64 };
-                let r = if k + 1 == IMAGE_PIECES {
-                    xb.hi
-                } else {
-                    xb.lo + w * (k + 1) as f64
-                };
-                let e = enclose(&p, &dp, l.min(r), r.max(l));
-                lo = lo.min(e.lo);
-                hi = hi.max(e.hi);
-            }
-            Interval::new(lo, hi)
-        });
         // c*y in out - P - (R - c*y)
         let mut others = Interval::point(0.0);
         for (j, tj) in terms.iter().enumerate() {
@@ -518,8 +598,17 @@ fn propagate_row(row: &UniPolyRow, sense: ConstraintSense, rhs: f64, vb: &mut [I
                 others = interval_add(&others, tj);
             }
         }
-        let cy = interval_sub(&interval_sub(&out, &img), &others);
         let c = term.coeff;
+        let cur = vb[y];
+        let img = *image.get_or_insert_with(|| match image_cache {
+            Some((at, img)) if at.lo == xb.lo && at.hi == xb.hi => *img,
+            _ => {
+                let img = poly_image(&p, &dp, xb.lo, xb.hi);
+                *image_cache = Some((xb, img));
+                img
+            }
+        });
+        let cy = interval_sub(&interval_sub(&out, &img), &others);
         let (ylo, yhi) = if c > 0.0 {
             (div_down(cy.lo, c), div_up(cy.hi, c))
         } else {
@@ -527,7 +616,6 @@ fn propagate_row(row: &UniPolyRow, sense: ConstraintSense, rhs: f64, vb: &mut [I
         };
         let ylo = if ylo.is_nan() { f64::NEG_INFINITY } else { ylo };
         let yhi = if yhi.is_nan() { f64::INFINITY } else { yhi };
-        let cur = vb[y];
         let nl = cur.lo.max(sub_down(ylo, slack(ylo)));
         let nh = cur.hi.min(add_up(yhi, slack(yhi)));
         if nl > nh + FEAS_TOL * nl.abs().max(nh.abs()).max(1.0) {
@@ -627,6 +715,102 @@ mod tests {
     fn p(x: f64) -> f64 {
         let t = 0.001 * x;
         0.0931081 * x - 7.21509 * t * t + 0.1917443 * t * t * t - 364.247
+    }
+
+    /// The arki0003 row's quintic (MINLPLib), `x` in [0, 1375].
+    const QUINTIC: [f64; 6] = [
+        0.0,
+        -0.080575275078125,
+        6.326169424351133e-5,
+        -3.7252096383884183e-9,
+        4.3569653092111065e-13,
+        -1.3966317061839963e-16,
+    ];
+
+    fn as_intervals(c: &[f64]) -> (Vec<Interval>, Vec<Interval>) {
+        let p = c.iter().map(|&v| Interval::point(v)).collect();
+        let dp = (1..c.len())
+            .map(|k| Interval::new(mul_down(k as f64, c[k]), mul_up(k as f64, c[k])))
+            .collect();
+        (p, dp)
+    }
+
+    fn uniform_image(p: &[Interval], dp: &[Interval], a: f64, b: f64) -> Interval {
+        let w = (b - a) / IMAGE_PIECES as f64;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in 0..IMAGE_PIECES {
+            let r = if k + 1 == IMAGE_PIECES {
+                b
+            } else {
+                a + w * (k + 1) as f64
+            };
+            let e = enclose(p, dp, a + w * k as f64, r);
+            lo = lo.min(e.lo);
+            hi = hi.max(e.hi);
+        }
+        Interval::new(lo, hi)
+    }
+
+    #[test]
+    fn the_adaptive_image_holds_every_sampled_value_and_is_no_looser() {
+        let mut checked = 0;
+        for (c, a, b) in [
+            (&QUINTIC[..], 0.0, 1375.0),
+            (&QUINTIC[..], 200.0, 900.0),
+            (&[0.0, -1.0, 0.0, 1.0][..], -2.0, 2.0),
+            (&[1.0, 0.0, -3.0, 0.0, 1.0][..], -2.5, 2.5),
+        ] {
+            let (p, dp) = as_intervals(c);
+            let img = poly_image(&p, &dp, a, b);
+            let uni = uniform_image(&p, &dp, a, b);
+            assert!(
+                img.lo >= uni.lo && img.hi <= uni.hi,
+                "{img:?} looser than {uni:?}"
+            );
+            for k in 0..=20_000 {
+                let x = a + (b - a) * k as f64 / 2e4;
+                let v = c.iter().rev().fold(0.0, |acc, &q| acc * x + q);
+                let tol = 1e-12 * v.abs().max(1.0);
+                assert!(
+                    img.lo - tol <= v && v <= img.hi + tol,
+                    "P({x}) = {v} outside {img:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4 * 20_001);
+    }
+
+    #[test]
+    fn the_memo_replays_exactly_what_a_fresh_propagation_gives() {
+        let m = cubic_model(0.0, 87.6581);
+        let rows = UniPolyRows::detect(&m);
+        let a = vec![Interval::new(6324.0, 15810.0), Interval::new(0.0, 87.6581)];
+        let b = vec![Interval::new(9000.0, 12000.0), Interval::new(0.0, 87.6581)];
+        let fresh = |box0: &Vec<Interval>| {
+            let mut vb = box0.clone();
+            assert!(rows.propagate_constraint(&m, 0, &mut vb));
+            vb
+        };
+        let mut memo = UniPolyMemo::default();
+        let mut compared = 0;
+        for box0 in [&a, &b, &a, &a, &b] {
+            let mut vb = box0.clone();
+            assert!(rows.propagate_constraint_memo(&m, 0, &mut vb, &mut memo));
+            let want = fresh(box0);
+            for (g, w) in vb.iter().zip(want.iter()) {
+                assert_eq!((g.lo, g.hi), (w.lo, w.hi));
+                compared += 1;
+            }
+            // Propagating the result again is a skip and changes nothing.
+            let before = vb.clone();
+            assert!(rows.propagate_constraint_memo(&m, 0, &mut vb, &mut memo));
+            assert_eq!(
+                before.iter().map(|i| (i.lo, i.hi)).collect::<Vec<_>>(),
+                vb.iter().map(|i| (i.lo, i.hi)).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(compared, 10);
     }
 
     #[test]

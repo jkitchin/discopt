@@ -20574,3 +20574,49 @@ lift and 17 s without under the profiler):
   (`il/build_ab.py`): gams02's build 2.33/2.25 -> 0.82/0.78 s without the convex lift and
   12.65/11.96 -> 10.82/9.92 s with it. Neither moves gams02's solve: the per-node LP stays
   over the dense cap.
+
+**First §5 panel, and what it found** (46485ec; 136 instances, 30 s, 2 jobs, interleaved
+arms, `flag_onoff_corpus_panel.py`). Bar 1 held: 0 errors, certified 60 -> 60 (none gained
+or lost), points 109 -> 109, no bound on the wrong side of its `minlplib.solu` reference (223
+sense-aware checks), and the only infeasible incumbents were nd_netgen-2000-2-5-a-a and
+-3-4-b-a in *both* arms (§149's rounding issue). Wall over the 60 both-certified instances:
+geometric-mean ratio 0.991 (sd 0.102). Bounds tighter on 4stufen (20282 -> 21681),
+beuster (6394 -> 6506), btest14 (-185.8 -> -117.7; the native spatial kernel takes it, with
+5x the nodes) and pooling_epa1. A 3-rep interleaved re-run of the 11 instances that moved
+separated the noise (casctanks, crudeoil_li01, crudeoil_pooling_ct1) from two deterministic
+regressions: **arki0003 3795.26 -> 22244.86 in 3/3 reps** (reference optimum 3795.21) and
+pooling_epa2 reaching -4557.95 in 2/3 reps off, 0/3 on.
+
+**arki0003 was cost, not geometry.** Soundness first: the near-optimal OFF incumbent lies in
+the ON box except on the same 42 coordinates (values <= 4.5e-4 on columns both arms fix to
+[0, 0], the NLP's own tolerance). Started from either arm's box midpoint, both arms reach
+3795.21, so neither the start nor the tighter NLP bounds is the cause. A trace of every
+POUNCE call showed undercover's sub-NLP (the call that finds 3795) starting at 6.4 s with a
+7.7 s budget off and at 12.2 s with 1.8 s on: undercover's 424 seeded watch propagations took
+0.74 s off and 6.55 s on. The rule's own time (Rust counters, since removed) was 4.9 s of it:
+360 degree-5 rows (`x` in [0, 1375], one linear `y` each), 86,872 row propagations, 5.7M
+enclosures, 64 of the ~66 per propagation being `P`'s image over 64 uniform pieces, which
+tightened `y` 719 times. Three remedies were measured; two did nothing and are not the fix:
+
+* *Skip a row whose variables are where it left them*, kept across calls on the index:
+  0 hits. Undercover's dive tightens the box every trial, so no row sees its post-state again.
+  Extended to *replay* on an exact input match (`propagate_row` reads only the row's own
+  variables): also 0 hits, for the same reason. Kept (it is exact, and the sweep engine's
+  per-call skip already paid on gams02), but it is not what fixed arki0003.
+* *Pre-check the image on 5 point values* (a subset of the image implies a narrower `y`
+  range, so if even that range holds `y` the enclosure cannot tighten it): passed 86,511 of
+  86,872 times. `y` is the row's output, its bounds were set by this same image, and interior
+  point values are always strictly inside. Removed.
+* **The fix: the image itself.** `poly_image` splits only pieces whose `P'` enclosure holds 0
+  (at most `IMAGE_PIECES` splits) and takes a monotone piece's image from its two endpoint
+  enclosures; the image is cached per row against `x`'s bounds in the memo. Rule time on
+  arki0003's dive 4.9 s -> 0.21 s, undercover's 424 propagations 6.55 s -> 0.78 s (0.74 s
+  off), image recomputed 1,426 times in 45,679 propagations, and the ON arm's trace now
+  matches the OFF arm's (sub-NLP at 6.5 s with 7.4 s, 3795.255). The adaptive image is also
+  tighter: on gams02 `x769`'s upper bound 87.66 -> 30.53 and `x0`'s 9152.12 -> 9151.92, still
+  69 integers fixed, `fbbt_box` 0.18 s on vs 0.34 s off. Unit tests pin the image (holds
+  20,001 sampled values of four polynomials, never looser than the uniform pieces) and the
+  memo (replay equals a fresh propagation over an A, B, A, A, B sequence).
+
+The full scan only timed `fbbt_box`, the sweep engine; the cost was in the worklist engine
+behind undercover's watch, which only the whole-solve panel exercised.
