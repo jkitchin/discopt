@@ -20490,3 +20490,25 @@ Where SCIP's 24096 comes from inside its nonlinear propagation is not yet identi
 Two levers follow, neither built: (A) SCIP's tie rule in `locks_fixing` (points only);
 (B) distribute a binary over a polynomial factor in the relaxation so monomials are
 shared across rows (bound-changing; the root LP of the heuristics goes 0 -> 22558 here).
+
+## 152. #2492: transswitch0039r -- locks rounding breaks a lock tie up (2026-12-12)
+
+**Evidence (section 151).** Every line binary of transswitch0039r has as many up as
+down locks (40/40 in SCIP; tied in discopt). `locks_fixing` broke a tie down: every
+line off, sub-NLP ERROR. Broken up: 44 binaries fixed, sub-NLP OPTIMAL. SCIP's rule
+(round a tie up with probability 0.67) gives no point on seeds 0-3, so the faithful port
+was falsified before it was built; SCIP's own point there comes from its root LP's tie,
+not from its locks rule.
+
+Built as `DISCOPT_LOCKS_TIE_UP` (every tie up), default OFF (aa794f1). 30 s
+`Model.solve`, load 0.7: ON a verified point from locks at 41869.05 (SCIP's value), OFF
+none. Section 5 panel (124 rows, 30 s, 2 jobs, max load 3.44): 0 errors, 203 incumbent
+feasibility checks, points 97 -> 102 (gained transswitch0039r, gabriel09, crudeoil_li01,
+portfol_robust200_03, pooling_sppc3tp; none lost), certified 59 -> 59, both-certified
+wall ratio 1.029 (sd 0.117), nodes equal 56 of 59. Three interleaved re-runs per arm:
+transswitch0039r 3/3 ON against 0/3 OFF, portfol_robust200_03 2/3 against 0/3; the other
+gains and the largest objective changes (chp_shorttermplan2b, nd_netgen-2000-3-4-b-a)
+appear in both arms. Graduated default ON (`=0` opts out).
+
+On #2492's 33 the 30 s solve now leaves 9 without a point: nuclear14b, nuclear25a, gams02
+and the six gastrans582.

@@ -147,17 +147,17 @@ def _tie_model() -> dm.Model:
     return m
 
 
-def test_tie_up_flag_default_off(monkeypatch):
+def test_tie_up_flag_default_on_with_opt_out(monkeypatch):
     from discopt._relax.locks_rounding import locks_tie_up_enabled
 
     monkeypatch.delenv("DISCOPT_LOCKS_TIE_UP", raising=False)
-    assert not locks_tie_up_enabled()
-    monkeypatch.setenv("DISCOPT_LOCKS_TIE_UP", "1")
     assert locks_tie_up_enabled()
+    monkeypatch.setenv("DISCOPT_LOCKS_TIE_UP", "0")
+    assert not locks_tie_up_enabled()
 
 
 @pytest.mark.parametrize("flag, expect", [("0", 0.0), ("1", 1.0)])
-def test_a_tie_goes_down_unless_the_tie_up_flag(monkeypatch, flag, expect):
+def test_a_tie_goes_up_unless_the_flag_is_off(monkeypatch, flag, expect):
     monkeypatch.setenv("DISCOPT_LOCKS_TIE_UP", flag)
     m = _tie_model()
     ev, lb, ub = _bounds(m)

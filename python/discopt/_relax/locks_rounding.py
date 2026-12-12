@@ -41,17 +41,19 @@ __all__ = ["LocksFixing", "lock_counts", "locks_fixing", "locks_tie_up_enabled"]
 
 
 def locks_tie_up_enabled() -> bool:
-    """``DISCOPT_LOCKS_TIE_UP`` (default OFF, #2492): a column with as many up as down
-    locks is fixed at its upper bound first instead of its lower.
+    """``DISCOPT_LOCKS_TIE_UP`` (default ON since its section 5 panel, #2492): a column
+    with as many up as down locks is fixed at its upper bound first instead of its
+    lower; ``=0`` restores the old tie-down rule.
 
     SCIP breaks such a tie up with probability ``heuristics/locks/roundupprobability``
     = 0.67. That random rule, seeded 0-3, gives no point on MINLPLib transswitch0039r
     (sub-NLP ERROR on all four); rounding every tie up gives a verified point there
     (section 151 of ``docs/dev/performance-plan.md``). The line binaries there have
-    40 up and 40 down locks in SCIP and tie in discopt too. Default OFF until its
-    section 5 panel (``docs/dev/flag-retirement-audit.md``).
+    40 up and 40 down locks in SCIP and tie in discopt too. Panel and verdict:
+    ``docs/dev/flag-retirement-audit.md``.
     """
-    return os.environ.get("DISCOPT_LOCKS_TIE_UP", "0").strip().lower() in ("1", "true", "yes", "on")
+    val = os.environ.get("DISCOPT_LOCKS_TIE_UP", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
 
 
 def lock_counts(model, evaluator, lb: np.ndarray, ub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -170,7 +172,7 @@ def locks_fixing(
         if prop.lb[j] == prop.ub[j]:
             continue
         # Toward the side with fewer locks (rounding up breaks up-locked rows); a tie
-        # goes down unless ``DISCOPT_LOCKS_TIE_UP``.
+        # goes up unless ``DISCOPT_LOCKS_TIE_UP=0``.
         tie = bool(up[j] == down[j])
         out.ties += tie
         prefer_up = bool(up[j] < down[j]) or (tie and tie_up)
