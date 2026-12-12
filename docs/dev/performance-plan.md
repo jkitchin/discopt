@@ -21817,3 +21817,89 @@ find. SCIP finds beuster's point only from tree nodes (103-1,760), and its tree 
 does not find it. The kill criterion for this section's reading: if the kernel tree, with
 node LPs on HiGHS and an incumbent-free RENS at its nodes, still finds no gastrans point by
 node 800, then the tree is not the gap.
+
+### 148.1 RENS at tree nodes on gastrans: falsified; a fast LP tree finds 4 of 10 (2026-12-12)
+
+**Hypothesis (§148 lever 2).** An incumbent-free RENS sub-search, run at the nodes of an LP
+tree with fast node LPs, finds gastrans582 points that the tree alone does not. SCIP's
+gastrans point on cool12 is ALNS-RENS at node 40 (§148). **Kill criterion:** RENS finds no
+point within 800 main-tree nodes that the tree alone does not.
+
+**Experiment** (session scratchpad prototype, `151df84`; not package code). Common set-up per
+instance: FBBT, the kernel spec, then 2 OBBT rounds on HiGHS (16-21 s at 4 threads), cached
+so all three arms start from the same box.
+
+The main tree is depth-first with plunging; gastrans has a zero objective, so every node
+bound is 0. It branches on the most fractional integer, near child first, with no batch
+child. Each node runs the kernel's Rust LP assembly and propagation (DAG FBBT, then lifted
+FBBT), then HiGHS warm from the parent.
+
+Every arm treats an integral LP node the same way: fix the integers, propagate, run
+`refute_box` (60 nodes), then the completion NLP `lp_dive` uses. The arms differ only in
+what else runs at nodes of depth 0, 20, 40, ... (SCIP's ALNS frequency):
+- **A:** nothing.
+- **B:** RENS, which fixes the LP-integral integers, rounds the fractional ones to
+  {floor, ceil}, requires a fixing rate of at least 0.3, then runs a capped LP-guided
+  sub-dive (100 nodes, 15 s).
+- **C:** the same sub-dive from the unrestricted node box (control).
+
+Caps: 800 main nodes, 400 s of tree. Every point passes `verify_point` and an independent
+`check_feasibility` at 1e-5.
+
+| instance | A: tree only | B: + RENS | C: + sub-dive (no restriction) |
+|---|---|---|---|
+| cool12 | node 46, 11.2 s | node 46 (tree) | node 27 (sub-dive), 9.8 s |
+| warm15 | node 47, 6.6 s | node 47 (tree) | root sub-dive, 7.1 s |
+| warm15_95 | node 107, 10.6 s | node 99 (RENS), 10.1 s | root sub-dive, 11.1 s |
+| warm31_95 | node 145, 12.9 s | node 145 (tree) | root sub-dive, 11.1 s |
+| mild11 | none (94 nodes; 13 NLPs, 360 s) | none | root sub-dive, 10.9 s |
+| mild11_95 | none (395 nodes; 269 of 273 assignments refuted) | none | node 90 (sub-dive), 14.4 s |
+| cold13_95 | none (484 nodes; 433 of 434 refuted) | none | none |
+| cold17_95 | none (800 nodes, 96 s; 383 of 383 refuted) | none | none |
+| cool14_95 | none (73 nodes; 15 NLPs, 347 s) | none | none |
+| freezing30_95 | none (134 nodes; 56 refuted, 12 NLPs, 334 s) | none | none |
+| **found** | **4 of 10** | **4 of 10** | **6 of 10** |
+
+**RENS is falsified here.** B differs from A on one instance only: warm15_95, at node 99
+against 107. It ran 2-4 times per instance, and its box almost always died at the first
+propagation (1-37 sub-nodes in all).
+
+The cause, on cool12's root: the LP point has 174 of its 236 free integers at 0. Fixing
+only those 174 is already infeasible under propagation, so the RENS neighbourhood of that
+point is empty. With a zero objective HiGHS returns an arbitrary optimal vertex, and the
+vertex it returns sits on the big-M binaries' "off" bound. SCIP's RENS works from its own
+LP point (its relaxation plus cuts, at depth 20), which this experiment does not reproduce.
+
+**What the experiment does show.**
+
+1. **A plain LP tree finds 4 of 10.** Nodes cost about 55 ms (LP 40-50 ms, propagation about
+   10 ms), against 0.62 s in the kernel's in-house tree (§148 (a)). The tree finds 4 of 10 in
+   46-145 nodes and 6.6-12.9 s. SCIP's tree with heuristics off finds 4 of 10 too, but in
+   1,369-2,596 nodes, and a different 4 (cold17_95, cool14_95, mild11, warm31_95). Adding
+   OBBT (16-21 s) and the spec (about 4 s), the total is 27-38 s. That is the fastest route
+   measured for this class.
+2. **The sub-dive, not RENS, adds the 2 more.** C's sub-dive is `lp_dive`'s dive, so its 6 of
+   10 agrees with §147.13: 7 of 10 at 34-61 s, that dive with its own OBBT and refutation.
+3. **The four that nothing finds fail in two ways, both already in §147.12:**
+   - **Wrong assignments, refuted one by one.** On cold13_95 and cold17_95 the tree reaches
+     383-440 integral LP points and 99.8-100% of them are refuted. Depth-first search over
+     the big-M binaries enumerates infeasible assignments one after another. SCIP's tree
+     alone reaches cold17_95 at node 2,596; ours spent its 800 nodes in this loop.
+   - **Assignments the refuter passes and the NLP fails.** On cool14_95, freezing30_95 and
+     mild11 (arm A), 12-15 assignments pass the 60-node `refute_box`, and each NLP completion
+     then fails, at about 24 s each (three attempts, 10 s cap). Together that is 85-90% of
+     the 400 s. SCIP refutes cool14_95's assignments in 13-17 spatial nodes; ours needs
+     100-280 (§147.13).
+
+**For the solver:**
+- The tree-throughput lever (§148 (a)) and the routing lever (§148 (c)) carry the class.
+  Moving the kernel's node LP to the speed measured here, and letting an unseeded kernel
+  tree keep searching instead of handing off, would put 4 of 10 within reach of a 30 s
+  solve; the sub-dive (`lp_dive` at depth 0/20) adds 2.
+- RENS does not, and in-tree RENS is not worth building until the node LP point is changed:
+  an interior or analytic-centre point instead of HiGHS's vertex, an untested idea.
+- The remaining four need refutation strength: SCIP's 13-17 nodes against our 100-280.
+  More heuristics will not reach them.
+- These are single runs. A and B followed the same trajectory node for node wherever RENS
+  did not fire, which shows the tree is deterministic; NLP wall caps are the only timing
+  dependence.
