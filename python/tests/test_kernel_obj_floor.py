@@ -1,0 +1,79 @@
+"""The native kernel's separable objective floor (#1869 (c), ported from the Python
+tree's ``separable_poly_bound``) and the open-factor admission it makes useful.
+
+Without the floor, a kernel node over an open box has an ``Unbounded`` LP and no
+bound of its own, and the open child of every split stays open: on ``ex4_1_5``
+(``2x^2 - 1.05x^4 + x^6/6 - xy + y^2`` over ``x >= -5, y <= 5``) the kernel ran 1.4M
+nodes in 27 s with no bound, where the Python tree certifies it in ~150 nodes.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import discopt.modeling as dm
+import numpy as np
+from discopt._relax.spatial_producer import _obj_floor_kw, solve_with_native_kernel
+
+DATA = Path(__file__).parent / "data" / "minlplib_nl"
+
+
+def _ex4_1_5_like(open_box: bool = True) -> dm.Model:
+    m = dm.Model("ex4_1_5_like")
+    x = m.continuous("x", lb=-5.0, ub=np.inf if open_box else 5.0)
+    y = m.continuous("y", lb=-np.inf if open_box else -5.0, ub=5.0)
+    m.minimize(2 * x**2 - 1.05 * x**4 + x**6 / 6 - x * y + y**2)
+    return m
+
+
+def test_floor_layout_and_gates(monkeypatch):
+    m = _ex4_1_5_like()
+    lo, hi = np.array([-5.0, -np.inf]), np.array([np.inf, 5.0])
+    kw = _obj_floor_kw(m, 1.0, 0.25, lo, hi)
+    flat = kw["obj_floor"]
+    # [d, off, n_terms, (col, len, coeffs...)*]; the -xy cross term is split by
+    # AM-GM into -x^2/2 and -y^2/2.
+    assert flat[0] == 0.0 and flat[1] == 0.25 and flat[2] == 2.0
+    assert flat[3] == 0.0 and flat[4] == 7.0
+    np.testing.assert_allclose(flat[5:12], [0, 0, 1.5, 0, -1.05, 0, 1 / 6], rtol=1e-6)
+    assert list(flat[12:]) == [1.0, 3.0, 0.0, 0.0, 0.5]
+    # A finite box gets no floor (the LP bound binds there); the sentinel counts as open.
+    assert _obj_floor_kw(m, 1.0, 0.0, np.array([-5.0, -5.0]), np.array([5.0, 5.0])) == {}
+    assert "obj_floor" in _obj_floor_kw(m, 1.0, 0.0, np.array([-5.0, -1e20]), hi)
+    monkeypatch.setenv("DISCOPT_SEPARABLE_POLY_BOUND", "0")
+    assert _obj_floor_kw(m, 1.0, 0.0, lo, hi) == {}
+
+
+def test_kernel_floor_closes_the_open_box(monkeypatch):
+    """Fails without the floor: the same node budget ends with no bound."""
+    monkeypatch.setenv("DISCOPT_KERNEL_OPEN_FACTORS", "1")
+    m = _ex4_1_5_like()
+    res = solve_with_native_kernel(m, max_nodes=20_000)
+    assert res is not None, "open-factor admission declined the model"
+    assert res["status"] == "optimal", res["status"]
+    # No incumbent is seeded here, so the floor works by raising node bounds (328
+    # nodes, 145 raised, measured); in a full solve it also fathoms nodes.
+    assert res["n_obj_floor_tighter"] > 0
+    # Certificate: the bound is below the known optimum 0, the incumbent at it.
+    off = float(res["meta_obj_offset"])
+    assert res["bound"] + off <= 1e-9
+    assert abs(res["incumbent"] + off) <= 1e-5
+
+    monkeypatch.setenv("DISCOPT_SEPARABLE_POLY_BOUND", "0")
+    res = solve_with_native_kernel(_ex4_1_5_like(), max_nodes=20_000)
+    assert res is not None
+    assert res["status"] != "optimal"
+    assert res["bound"] == -np.inf
+    assert res["n_obj_floor_tighter"] == 0
+
+
+def test_open_factor_route_certifies_ex4_1_5(monkeypatch):
+    monkeypatch.setenv("DISCOPT_KERNEL_OPEN_FACTORS", "1")
+    from discopt.modeling.core import from_nl
+
+    m = from_nl(str(DATA / "ex4_1_5.nl"))
+    r = m.solve(time_limit=60)  # backstop; measured 0.6 s
+    assert r.status == "optimal"
+    assert "native-spatial" in (r.algorithm_route or "")
+    assert abs(r.objective) <= 1e-6
+    assert r.bound <= 1e-9

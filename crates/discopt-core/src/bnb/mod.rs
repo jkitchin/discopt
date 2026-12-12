@@ -16,6 +16,7 @@ pub mod milp_presolve;
 pub mod milp_symmetry;
 pub mod node;
 pub mod obbt_sweep;
+pub mod obj_floor;
 pub mod obj_integral;
 pub mod pool;
 pub mod relu_ideal;

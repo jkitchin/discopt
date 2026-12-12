@@ -681,6 +681,9 @@ pub struct SpatialKernelSpec {
     pub norm_terms: Vec<NormTerm>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
+    /// #1869 (c): separable polynomial floor on the objective, applied per node as
+    /// `max(LP bound, floor)`. `None` when the objective has no such minorant.
+    pub obj_floor: Option<crate::bnb::obj_floor::ObjFloor>,
 }
 
 /// The assembled standard-form node LP `[A | I] z = b`, ready for the simplex.
@@ -1462,6 +1465,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         }
     }
 
@@ -1552,6 +1556,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         }
     }
 
@@ -1690,6 +1695,7 @@ mod tests {
                 clip_by_aux: false,
             }],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         };
         let blf = solve_spatial_node(&blf_spec, &lo, &hi, false, &opts);
         assert_eq!(blf.status, LpStatus::Optimal);
@@ -1769,6 +1775,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let lo = vec![li, -1e20];
         let hi = vec![ui, 1e20];
@@ -2105,6 +2112,7 @@ mod tests {
                 branch_through: false,
             }],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
@@ -2308,6 +2316,7 @@ mod tests {
                 clip_by_aux: false,
             }],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 

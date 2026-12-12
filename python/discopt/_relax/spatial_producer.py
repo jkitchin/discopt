@@ -73,6 +73,63 @@ def _vector_vars_enabled() -> bool:
     return _env_flag("DISCOPT_NATIVE_KERNEL_VECTOR_VARS", default=True)
 
 
+def _obj_floor_kw(model, sign: float, offset: float, lo, hi) -> dict:
+    """#1869 (c): the Python tree's separable polynomial objective floor, handed to
+    the kernel as ``obj_floor`` (layout ``[d, off, n, (col, len, coeffs...)*]``,
+    decoded by ``ObjFloor::decode``). The kernel takes ``max(LP bound, floor)`` per
+    node, which is what lets it bound an open-box node whose LP is ``Unbounded``:
+    without it ``ex4_1_5``/``ex8_1_4`` ran 1.4M kernel nodes with no bound, against
+    under 300 Python-tree nodes. Sound by the module's argument
+    (``separable_poly_bound.py``); same gate, ``DISCOPT_SEPARABLE_POLY_BOUND``.
+
+    Built only when an original column of the kernel box is open: on a finite box
+    the LP bound is the one that binds, and the structure walk distributes the
+    whole objective, which a dense quadratic makes expensive."""
+    from discopt._relax.separable_poly_bound import _structure, separable_poly_bound_enabled
+
+    if not separable_poly_bound_enabled():
+        return {}
+    # 1e20 is the LP layer's infinity sentinel, so it counts as open.
+    if (np.abs(np.asarray(lo)) < 1e20).all() and (np.abs(np.asarray(hi)) < 1e20).all():
+        return {}
+    st = _structure(model, sign)
+    if st is None:
+        return {}
+    const, uni = st
+    flat = [float(const), float(offset), float(len(uni))]
+    for col, coeffs in sorted(uni.items()):
+        if not 0 <= int(col) < len(lo):
+            raise AssertionError(f"objective floor column {col} outside 0..{len(lo)}")
+        flat += [float(col), float(len(coeffs)), *map(float, coeffs)]
+    return {"obj_floor": np.asarray(flat, dtype=np.float64)}
+
+
+def _open_factors_enabled() -> bool:
+    """``DISCOPT_KERNEL_OPEN_FACTORS`` -- admit a free ORIGINAL column that is a
+    factor of a lifted term (#2011 admits it only when it enters linearly).
+
+    Default OFF: a bound-changing admission, measured before it graduates.
+
+    Why it is sound now. #2011 declined such a factor because an unbounded factor
+    makes the McCormick envelope degenerate (#764, tanksize). Degenerate is not
+    invalid: the kernel builds every envelope row over the OPEN box
+    (``spatial_kernel.rs`` ``open_box``), so a row whose endpoint is infinite is
+    skipped and the aux keeps its interval range, which is exactly what the Python
+    tree's cold build does (``uniform_relax._emit_mccormick``). The node bound is
+    the Neumaier-Shcherbina safe bound, open bounds read as infinite; an
+    ``Unbounded`` node LP is undecided and branched, never pruned. The kernel now
+    splits an open column at the #1869 point (``spatial_tree.rs``
+    ``open_split_point``, the rule of the Python tree's ``select_unbounded_branch``),
+    so the open factor reaches finite boxes where its envelope forms.
+
+    Measured on the instances that decline for exactly this reason before it
+    graduates; see the flag-retirement audit row.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_OPEN_FACTORS", default=False)
+
+
 def _free_linear_enabled() -> bool:
     """#2011: ``DISCOPT_KERNEL_FREE_LINEAR`` -- let the native kernel take a model
     whose relaxation has a free ORIGINAL column that enters only linearly.
@@ -1557,11 +1614,19 @@ def build_spatial_kernel_spec(
             # declines, as before.
             factors = set(int(i) for i in ti) | set(int(j) for j in tj if int(j) >= 0)
             factors |= set(blf_a_cols) | set(blf_b_cols) | set(uni_cols)
-            if any(k in factors or k in claimed_aux for k in free_cols):
+            _open_factors = _open_factors_enabled()
+            if any(k in claimed_aux for k in free_cols):
+                return None
+            if not _open_factors and any(k in factors for k in free_cols):
                 return None
             if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
                 return None
-            if any(int(r) in env_rows for k in free_cols for r in rows_with_col(k)):
+            # An envelope row over a free factor is regenerated per node box by the
+            # kernel over the open box (rows with an infinite endpoint skipped), so
+            # under the flag it is the kernel's row, not a fixed one.
+            if not _open_factors and any(
+                int(r) in env_rows for k in free_cols for r in rows_with_col(k)
+            ):
                 return None
         rp_indptr, rp_indices, rp_data = Ar.indptr, Ar.indices, Ar.data
         # #1944: bound-factor RLT rows carry the box they were built at. The probe
@@ -1739,6 +1804,13 @@ def build_spatial_kernel_spec(
             # minimize-convention value back to model units — model = sign*(internal+off).
             meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
             meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
+            **_obj_floor_kw(
+                model,
+                float(getattr(rel, "obj_sense_sign", 1.0)),
+                float(getattr(rel, "obj_offset", 0.0)),
+                global_lo[:n_orig],
+                global_hi[:n_orig],
+            ),
         )
 
     # #2421: a decline at a check the PROBE box decides (its build has no valid

@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
     lns_hook=None, lns_hook_every=0,
 ))]
 pub fn solve_spatial_tree_py<'py>(
@@ -166,6 +166,7 @@ pub fn solve_spatial_tree_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    obj_floor: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
@@ -214,6 +215,7 @@ pub fn solve_spatial_tree_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
         },
     )?;
@@ -575,6 +577,8 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_lp_solves", res.n_lp_solves)?;
     out.set_item("n_uncertified", res.n_uncertified)?;
     out.set_item("n_undecided", res.n_undecided)?;
+    out.set_item("n_obj_floor_prunes", res.n_obj_floor_prunes)?;
+    out.set_item("n_obj_floor_tighter", res.n_obj_floor_tighter)?;
     // #917: seconds of the caller's withheld reserve the tree actually reclaimed.
     out.set_item("incumbent_extension_s", res.incumbent_extension_s)?;
     // #933: seconds of the bound-fallback reserve reclaimed (bound already finite).
@@ -655,7 +659,7 @@ pub fn solve_spatial_tree_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -700,6 +704,7 @@ pub fn propagate_spec_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    obj_floor: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
@@ -742,6 +747,7 @@ pub fn propagate_spec_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
         },
     )?;
@@ -774,7 +780,7 @@ pub fn propagate_spec_py<'py>(
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
     cold_dual_start=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -822,6 +828,7 @@ pub fn solve_spatial_node_py<'py>(
     uni_meta: Option<PyReadonlyArray1<'py, f64>>,
     // #2421: Euclidean norms of affine forms, packed (see `build_norm_terms`).
     norm_spec: Option<PyReadonlyArray1<'py, f64>>,
+    obj_floor: Option<PyReadonlyArray1<'py, f64>>,
     // #2420: branch a `UniTerm` output column through its argument
     // (`UniTerm::branch_through`), every term.
     uni_branch_through: bool,
@@ -864,6 +871,7 @@ pub fn solve_spatial_node_py<'py>(
             coeffs: uni_coeffs.as_ref(),
             meta: uni_meta.as_ref(),
             norm: norm_spec.as_ref(),
+            obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
         },
     )?;
@@ -928,6 +936,8 @@ struct UniArrays<'a, 'py> {
     coeffs: Option<&'a PyReadonlyArray1<'py, f64>>,
     meta: Option<&'a PyReadonlyArray1<'py, f64>>,
     norm: Option<&'a PyReadonlyArray1<'py, f64>>,
+    /// #1869 (c): flat separable objective floor (`ObjFloor::decode` layout).
+    obj_floor: Option<&'a PyReadonlyArray1<'py, f64>>,
     branch_through: bool,
 }
 
@@ -1296,5 +1306,12 @@ fn build_spec(
             .iter()
             .map(|&v| v as usize)
             .collect(),
+        obj_floor: match uni.obj_floor {
+            None => None,
+            Some(a) => Some(
+                discopt_core::bnb::obj_floor::ObjFloor::decode(a.as_slice()?, n_orig)
+                    .map_err(PyValueError::new_err)?,
+            ),
+        },
     })
 }

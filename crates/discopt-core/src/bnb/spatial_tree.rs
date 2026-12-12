@@ -637,6 +637,12 @@ pub struct SpatialTreeResult {
     /// paid for them in extra nodes, which is exactly the trade that keeps the
     /// certificate honest. Reported so "the fallback fired" is observable.
     pub n_undecided: usize,
+    /// #1869 (c): nodes the separable objective floor (`spec.obj_floor`) fathomed
+    /// against the incumbent, and nodes where it raised the node bound. Both 0
+    /// without a floor, so "the floor fired" is observable (CLAUDE.md §6).
+    pub n_obj_floor_prunes: usize,
+    /// #1869 (c): nodes whose bound the objective floor raised (see above).
+    pub n_obj_floor_tighter: usize,
     /// #917: seconds of the caller's withheld reserve this search actually reclaimed
     /// (0.0 when it never did). Reported so "the extension fired" is directly
     /// observable instead of inferred from a wall-clock reading — a panel that can
@@ -1166,7 +1172,7 @@ pub fn solve_spatial_tree_lns(
         .global_lo
         .iter()
         .zip(spec.global_hi.iter())
-        .map(|(l, h)| (h - l).max(1e-12))
+        .map(|(&l, &h)| root_width(l, h))
         .collect();
     // An externally-supplied feasible value seeds the incumbent (empty point —
     // the caller holds it); it prunes and cutoff-propagates like any incumbent.
@@ -1183,6 +1189,8 @@ pub fn solve_spatial_tree_lns(
     let mut n_lp_solves = 0usize;
     let mut n_uncertified = 0usize;
     let mut n_undecided = 0usize;
+    let mut n_obj_floor_prunes = 0usize;
+    let mut n_obj_floor_tighter = 0usize;
     // #1236: the root region's proven lower bound, and when it was proven. Set at
     // whichever of the four arms node 1 leaves by (propagation-fathom, certified-
     // empty, undecided-LP, bounded), and read only when the result is built -- the
@@ -1275,6 +1283,8 @@ pub fn solve_spatial_tree_lns(
                 n_lp_solves,
                 n_uncertified,
                 n_undecided,
+                n_obj_floor_prunes,
+                n_obj_floor_tighter,
                 incumbent_extension_s: extension_s,
                 bound_extension_s,
                 root_bound,
@@ -1333,6 +1343,8 @@ pub fn solve_spatial_tree_lns(
                 n_lp_solves,
                 n_uncertified,
                 n_undecided,
+                n_obj_floor_prunes,
+                n_obj_floor_tighter,
                 incumbent_extension_s: extension_s,
                 bound_extension_s,
                 root_bound,
@@ -1538,6 +1550,14 @@ pub fn solve_spatial_tree_lns(
             n_uncertified += 1;
         }
 
+        // #1869 (c): the separable objective floor over this node's final box. It
+        // bounds the TRUE objective on every feasible point of the region, so it is
+        // a valid region bound whatever the LP decided; on an open box it is the only
+        // bound an `Unbounded` LP leaves.
+        let obj_floor = spec
+            .obj_floor
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |f| f.bound(&lo, &hi));
         let verdict = verdict_for(node.status);
         if verdict != NodeVerdict::Bound {
             // Certified-infeasible node: empty region, contributes +inf (nothing).
@@ -1598,6 +1618,26 @@ pub fn solve_spatial_tree_lns(
             // no branchable column is left, the region closes with that same honest
             // bound rather than with `+inf`.
             n_undecided += 1;
+            // #1869 (c): an undecided node keeps the better of its inherited bound
+            // and the objective floor, and is fathomed when that closes the gap.
+            let parent_bound = if obj_floor > parent_bound {
+                n_obj_floor_tighter += 1;
+                obj_floor
+            } else {
+                parent_bound
+            };
+            if let Some(inc) = incumbent {
+                if gap_closed(parent_bound, inc, config) {
+                    n_obj_floor_prunes += usize::from(obj_floor == parent_bound);
+                    global_lb_closed = global_lb_closed.min(parent_bound);
+                    if node_count == 1 {
+                        root_bound = parent_bound;
+                        root_time_s = t_tree_start.elapsed().as_secs_f64();
+                        root_status = "bounded";
+                    }
+                    continue;
+                }
+            }
             if node_count == 1 {
                 root_bound = parent_bound;
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -1647,6 +1687,13 @@ pub fn solve_spatial_tree_lns(
         // global lower bound. Sound: `max(safe, parent)` is still `<=` the true region
         // optimum since both terms are.
         let bound = node.bound.max(parent_bound);
+        // #1869 (c): the objective floor is a valid region bound too.
+        let bound = if obj_floor > bound {
+            n_obj_floor_tighter += 1;
+            obj_floor
+        } else {
+            bound
+        };
         if let Some((col, up, dist)) = br {
             if node.bound.is_finite() && parent_bound.is_finite() && dist > 0.0 {
                 let d = usize::from(up);
@@ -1674,6 +1721,7 @@ pub fn solve_spatial_tree_lns(
         // Fathom by bound vs incumbent. The region's valid lower bound is `bound`.
         if let Some(inc) = incumbent {
             if gap_closed(bound, inc, config) {
+                n_obj_floor_prunes += usize::from(obj_floor == bound && node.bound < bound);
                 global_lb_closed = global_lb_closed.min(bound);
                 continue;
             }
@@ -1857,6 +1905,8 @@ pub fn solve_spatial_tree_lns(
                                     n_lp_solves,
                                     n_uncertified,
                                     n_undecided,
+                                    n_obj_floor_prunes,
+                                    n_obj_floor_tighter,
                                     incumbent_extension_s: extension_s,
                                     bound_extension_s,
                                     root_bound,
@@ -2188,6 +2238,8 @@ pub fn solve_spatial_tree_lns(
                 n_lp_solves,
                 n_uncertified,
                 n_undecided,
+                n_obj_floor_prunes,
+                n_obj_floor_tighter,
                 incumbent_extension_s: extension_s,
                 bound_extension_s,
                 root_bound,
@@ -2243,6 +2295,8 @@ pub fn solve_spatial_tree_lns(
             n_lp_solves,
             n_uncertified,
             n_undecided,
+            n_obj_floor_prunes,
+            n_obj_floor_tighter,
             incumbent_extension_s: extension_s,
             bound_extension_s,
             root_bound,
@@ -2272,6 +2326,18 @@ pub fn solve_spatial_tree_lns(
             frontier_capped,
             dual_proof: dp_stats(&dp_pool, &dp_counts),
         },
+    }
+}
+
+/// A column's root width for root-relative scoring. An open column (an infinite
+/// width) gets 1.0, so a ratio over it stays a number: `inf / inf` was NaN, which
+/// never compares greater, so an open column could never be the widest.
+fn root_width(l: f64, h: f64) -> f64 {
+    let w = h - l;
+    if w.is_finite() {
+        w.max(1e-12)
+    } else {
+        1.0
     }
 }
 
@@ -3122,7 +3188,18 @@ fn dot_form(cols: &[usize], coeffs: &[f64], x: &[f64]) -> f64 {
 
 /// Pull a split point strictly inside `(lo, hi)` so both children are nonempty; if
 /// `p` sits at a bound, use the midpoint.
+///
+/// An OPEN side (`lo = -inf` or `hi = +inf`) has no midpoint, and `0.5 * (lo + hi)`
+/// is infinite there. Such a column gets the #1869 rule the Python tree's
+/// `select_unbounded_branch` uses: `lo + 2 max(1, |lo|, |p|)` for `[lo, inf)`, the
+/// mirror for `(-inf, hi]`, and `p` (or 0) for a free column. The point is finite and
+/// strictly inside, so the children still cover the parent; it grows geometrically on
+/// re-splits of the open child, so the finite children cover any bounded region in
+/// finitely many splits.
 fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return open_split_point(p, lo, hi);
+    }
     let eps = 1e-9 * (1.0 + (hi - lo).abs());
     if p <= lo + eps || p >= hi - eps {
         0.5 * (lo + hi)
@@ -3131,10 +3208,66 @@ fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
+/// The #1869 split point for a column with at least one open side (see
+/// [`clamp_interior`]). `p` is the caller's point (an LP value, a pulled point, or a
+/// non-finite midpoint), used only for its magnitude when it is finite.
+fn open_split_point(p: f64, lo: f64, hi: f64) -> f64 {
+    let mag = if p.is_finite() { p.abs() } else { 0.0 };
+    if lo.is_finite() {
+        lo + 2.0 * 1f64.max(lo.abs()).max(mag)
+    } else if hi.is_finite() {
+        hi - 2.0 * 1f64.max(hi.abs()).max(mag)
+    } else if p.is_finite() {
+        p
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
+
+    /// An open side has no midpoint: the split is the #1869 point, finite and
+    /// strictly inside, growing with the bound and the LP value.
+    #[test]
+    fn open_box_split_point_is_finite_and_interior() {
+        let inf = f64::INFINITY;
+        assert_eq!(clamp_interior(0.5 * (0.0 + inf), 0.0, inf), 2.0);
+        assert_eq!(clamp_interior(7.0, 3.0, inf), 3.0 + 14.0);
+        assert_eq!(clamp_interior(f64::NAN, -inf, -5.0), -15.0);
+        assert_eq!(clamp_interior(4.0, -inf, inf), 4.0);
+        assert_eq!(clamp_interior(inf, -inf, inf), 0.0);
+        for (p, lo, hi) in [(1e3, 0.0, inf), (-2.0, -inf, 10.0), (0.0, -inf, inf)] {
+            let at = clamp_interior(p, lo, hi);
+            assert!(at.is_finite() && at > lo && at < hi, "{at} in ({lo}, {hi})");
+        }
+        // Finite boxes are untouched.
+        assert_eq!(clamp_interior(1.0, 0.0, 4.0), 1.0);
+        assert_eq!(clamp_interior(0.0, 0.0, 4.0), 2.0);
+    }
+
+    /// The root width of an open column is a finite proxy, so width ratios stay
+    /// numbers and an open column is the widest one.
+    #[test]
+    fn widest_original_col_prefers_an_open_column() {
+        let lo = [0.0, 0.0];
+        let hi = [10.0, f64::INFINITY];
+        let root_w = [root_width(0.0, 10.0), root_width(0.0, f64::INFINITY)];
+        assert_eq!(root_w[1], 1.0);
+        let spec_n_orig = 2;
+        let mut best = None;
+        let mut bw = -1.0;
+        for j in 0..spec_n_orig {
+            let rw = (hi[j] - lo[j]) / root_w[j];
+            if rw > bw {
+                bw = rw;
+                best = Some(j);
+            }
+        }
+        assert_eq!(best, Some(1));
+    }
 
     /// #2430: an operand a rounding error below a domain edge of 0 is read at the
     /// edge, so the term's gap is finite (it was infinite, which outranked every
@@ -3296,6 +3429,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         }
     }
 
@@ -3576,6 +3710,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         };
         let cfg = SpatialTreeConfig {
             max_nodes: 5000,
@@ -3684,6 +3819,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let cfg = SpatialTreeConfig {
             run_obbt: false,
@@ -3713,6 +3849,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let x = [1.1, 2.5, 3.0, 0.5];
         let zero_s = [vec![0.0; 4], vec![0.0; 4]];
@@ -3772,6 +3909,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         for (on, rel) in [(false, 0), (true, 0), (true, 2)] {
             let cfg = SpatialTreeConfig {
@@ -3809,6 +3947,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         // Every product is 1; the gaps are 1, 1 and 1.5.
         let x = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.5];
@@ -4006,6 +4145,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         for (score, w, m) in [(false, 0.0, 0.0), (true, 0.0, 0.0), (true, 1.0, 0.75)] {
             for s in [&spec, &xy_min_spec()] {
@@ -4494,6 +4634,7 @@ mod gap_criterion_tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
+            obj_floor: None,
         }
     }
 
@@ -4593,6 +4734,7 @@ mod gap_criterion_tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let cfg = SpatialTreeConfig {
             max_nodes: 20_000,
@@ -4862,6 +5004,7 @@ mod gap_criterion_tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
@@ -5060,6 +5203,7 @@ mod gap_criterion_tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
@@ -5100,6 +5244,7 @@ mod gap_criterion_tests {
                 clip_by_aux: false,
             }],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
@@ -5134,6 +5279,7 @@ mod gap_criterion_tests {
                 clip_by_aux: false,
             }],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let lo = [1.0, 0.0, 0.0];
         let hi = [1.001, 2.0, 9.0];

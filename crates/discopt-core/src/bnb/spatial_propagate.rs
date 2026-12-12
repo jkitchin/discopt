@@ -789,6 +789,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         };
         let (mut lo, mut hi) = (vec![1.0, y], vec![2.0, y]);
         assert!(propagate_spec_fixpoint(
@@ -820,6 +821,7 @@ mod tests {
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
+            obj_floor: None,
         }
     }
 
