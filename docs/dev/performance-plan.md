@@ -20430,3 +20430,32 @@ line off at objective 0) and has no bound on gams02. On the nuclear pair the two
 LPs are about as fractional and as far from SCIP's point; that gap is unexplained.
 Scripts: `scip_attr.py`, `scip_pair.py`, `scip_rootlp.py`, `scip_assign_subnlp.py`,
 `lpcompare.py` (scratch, not committed).
+
+**Section 151 addendum (2026-12-12): transswitch0039r's root LP.** Corrections and new
+measurements:
+- The solver's own relaxation is not the weak one: the 30 s solve's dual bound is 25468
+  (the §5 panel, both arms), against SCIP's root bound of 26464-26764. The LP at
+  objective 0 in the table is `build_milp_relaxation(..., skip_convex_lift=True)`, the
+  polytope the LP pump and the LP references of the heuristics phase use. My first probe
+  built it on the declared box, where the voltages are unbounded. On the FBBT box (all
+  328 columns finite) it is still weak: objective 2 (the constant), all ten generators at
+  0, 42 of 46 line binaries fractional (most below 0.1); with the convex lift on, the
+  same. Fixing every line binary to 1 gives 24165.
+- SCIP's first LP is just as weak without its propagation. Presolve off and
+  `propagating/maxroundsroot=0`: objective 2.0, every line binary 0. Presolve off,
+  propagation on: 24096, every line binary 1. In a one-at-a-time ablation (13 settings)
+  only `constraints/nonlinear/propfreq=-1` brings it back to 2.0, and
+  `constraints/linear/propfreq=-1` gives 1442. None of the propagators
+  (obbt, nlobbt, dualfix, redcost, pseudoobj, probing, vbounds, genvbounds, rootredcost)
+  matters. SCIP's propagated bounds on the 328 original columns match our FBBT box
+  (ours is wider on one: x6, [-18, 18] against [-6.37, 0.092]). So whatever SCIP gains
+  is on the bounds of its auxiliary (product) columns.
+- SCIP's line binaries at 1 are a tie, not the relaxation's choice. Capping the number of
+  lines on at 23 or 11 leaves SCIP's first LP objective at 24095.94, with the binaries
+  then ranging from 0.005 to 1. The subnlp start SCIP gets from its rounding heuristics
+  is that tie.
+- Lifting each binary product's other factor into an auxiliary column (`q == Q`,
+  `p == z q`) and re-running FBBT does not strengthen our LP (objective 0; the `q`
+  bounds stay wide, median width 362).
+
+Where SCIP's 24096 comes from inside its nonlinear propagation is not yet identified.
