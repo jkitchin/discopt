@@ -1583,6 +1583,43 @@ fn fbbt_rows_with_row(
     relaxed
 }
 
+/// One column's term of the Farkas bound `g0(y) = b^T y + sum_j min_{l_j<=z_j<=u_j}
+/// rc_j z_j`, with `rc_j = -(A^T y)_j` (#2539). `None`: the term is `-inf`, so this ray
+/// certifies nothing.
+///
+/// `rc_tol` (ray-scaled) absorbs rounding noise in `rc` ONLY where the bound the term
+/// needs is infinite: there a `1e-18` dribble would send `g0` to `-inf` and reject a
+/// valid certificate, so noise-sized `rc` reads as zero. A finite bound always gets its
+/// exact term. Zeroing it as well (the earlier rule) dropped `rc * bound` whatever its
+/// sign, and a dropped negative term OVERSTATES `g0`: with `|rc| <= 1e-7 * |y|` and
+/// bounds of order 1e2-1e3 the dropped terms reach 1e-5 to 1e-4, far past the
+/// `1e-9 * scale` margin, so a ray could "prove" a feasible box empty (unit test
+/// `farkas_finite_bound_terms_are_exact`). Found while investigating #2539; it was not
+/// that issue's cause (every ray that fired there checked valid in exact rational
+/// arithmetic), but it is the same failure: a tolerance making a verdict unsound.
+#[inline]
+fn farkas_column_term(rc: f64, l: f64, u: f64, rc_tol: f64) -> Option<f64> {
+    if rc > 0.0 {
+        if l > -INF {
+            Some(rc * l)
+        } else if rc <= rc_tol {
+            Some(0.0)
+        } else {
+            None
+        }
+    } else if rc < 0.0 {
+        if u < INF {
+            Some(rc * u)
+        } else if -rc <= rc_tol {
+            Some(0.0)
+        } else {
+            None
+        }
+    } else {
+        Some(0.0)
+    }
+}
+
 /// Robust Farkas test in ORIGINAL units (`y` the ray mapped to the original rows):
 /// some orientation of `y` proves the box empty even with every row relaxed by `eps`,
 /// i.e. `g(±y) - sum_i |y_i| eps_i` exceeds the same margin as
@@ -1613,22 +1650,9 @@ fn farkas_robust_csc(
             scale = scale.max(t.abs());
         }
         for j in 0..n {
-            let mut rc = -sgn * csc.dot(j, y);
-            if rc.abs() <= rc_tol {
-                rc = 0.0;
-            }
-            let term = if rc > 0.0 {
-                if l[j] <= -INF {
-                    return false;
-                }
-                rc * l[j]
-            } else if rc < 0.0 {
-                if u[j] >= INF {
-                    return false;
-                }
-                rc * u[j]
-            } else {
-                0.0
+            let rc = -sgn * csc.dot(j, y);
+            let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
+                return false;
             };
             g += term;
             scale = scale.max(term.abs());
@@ -14308,11 +14332,13 @@ fn verify_farkas_infeasible(
 /// that `{Ax=b, l≤x≤u}` is empty for this `y`.
 ///
 /// A column open to ±∞ can only contribute a finite term when its reduced cost
-/// `(Aᵀy)ⱼ` is zero; the warm-simplex ray carries rounding noise there, so a reduced
-/// cost within a ray-scaled tolerance of zero is treated as exactly zero (otherwise a
-/// `1e-18` dribble would send `g0` to `−∞` and reject a valid certificate). A reduced
-/// cost genuinely past that tolerance toward an infinite bound does push `g0` to
-/// `−∞`: this ray cannot certify emptiness and the caller keeps the node.
+/// `(Aᵀy)ⱼ` is zero; the warm-simplex ray carries rounding noise there, so toward an
+/// INFINITE bound a reduced cost within a ray-scaled tolerance of zero is treated as
+/// exactly zero (otherwise a `1e-18` dribble would send `g0` to `−∞` and reject a
+/// valid certificate). A reduced cost genuinely past that tolerance toward an infinite
+/// bound does push `g0` to `−∞`: this ray cannot certify emptiness and the caller
+/// keeps the node. Toward a finite bound the exact term is always kept
+/// ([`farkas_column_term`], #2539).
 #[allow(dead_code)] // retained as the differential oracle for the CSC port (tests)
 fn farkas_safe_bound(
     y: &[f64],
@@ -14338,22 +14364,10 @@ fn farkas_safe_bound(
         for i in 0..m {
             aty += a[i * n + j] * y[i];
         }
-        let mut rc = -aty; // objective is zero: reduced cost is −(Aᵀy)ⱼ
-        if rc.abs() <= rc_tol {
-            rc = 0.0;
-        }
-        let term = if rc > 0.0 {
-            if l[j] <= -INF {
-                return false; // genuine −∞ contribution ⇒ this y can't certify
-            }
-            rc * l[j]
-        } else if rc < 0.0 {
-            if u[j] >= INF {
-                return false;
-            }
-            rc * u[j]
-        } else {
-            0.0
+        let rc = -aty; // objective is zero: reduced cost is −(Aᵀy)ⱼ
+                       // A genuine −∞ contribution (`None`) ⇒ this y can't certify.
+        let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
+            return false;
         };
         g += term;
         scale = scale.max(term.abs());
@@ -14388,22 +14402,9 @@ fn farkas_safe_bound_csc(
     }
     for j in 0..n {
         let aty = csc.dot(j, y);
-        let mut rc = -aty;
-        if rc.abs() <= rc_tol {
-            rc = 0.0;
-        }
-        let term = if rc > 0.0 {
-            if l[j] <= -INF {
-                return false;
-            }
-            rc * l[j]
-        } else if rc < 0.0 {
-            if u[j] >= INF {
-                return false;
-            }
-            rc * u[j]
-        } else {
-            0.0
+        let rc = -aty;
+        let Some(term) = farkas_column_term(rc, l[j], u[j], rc_tol) else {
+            return false;
         };
         g += term;
         scale = scale.max(term.abs());
@@ -18418,6 +18419,40 @@ mod tests {
             }
         }
         act.iter().zip(b).map(|(a, bb)| a - bb).collect()
+    }
+
+    /// A small reduced cost toward a FINITE bound keeps its exact term. Row
+    /// `x0 + 1e-8 x1 = 1`, `x0` in [0, 1 - 1e-6], `x1` in [0, 1000]: feasible at
+    /// `x1 = 100`. With `y = 1`, `rc1 = -1e-8` is under the ray-scaled `1e-7`
+    /// tolerance; zeroing it (the pre-fix rule) dropped `-1e-5` and left `g0 = 1e-6`,
+    /// a false proof that the box is empty.
+    #[test]
+    fn farkas_finite_bound_terms_are_exact() {
+        let sp = SparseCols::from_dense(&[1.0, 1e-8], 1, 2);
+        let (l, u) = (vec![0.0, 0.0], vec![1.0 - 1e-6, 1000.0]);
+        let b = [1.0];
+        // The box is feasible: the certificate must not fire for either sign.
+        let v = [1.0 - 1e-6, 100.0];
+        assert!(row_residuals(&sp, 1, 2, &b, &v)[0].abs() < 1e-12);
+        let mut checked = 0;
+        for y in [[1.0], [-1.0]] {
+            assert!(!farkas_safe_bound_csc(&y, &sp, &b, &l, &u, 1, 2), "y={y:?}");
+            assert!(
+                !farkas_robust_csc(&y, &sp, &b, &[0.0], &l, &u, 1, 2),
+                "y={y:?}"
+            );
+            assert!(
+                !farkas_safe_bound(&y, &[1.0, 1e-8], &b, &l, &u, 1, 2),
+                "y={y:?}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+        // Control: with `x0 <= 0.5` the box is really empty, and the exact
+        // terms still certify it (`g0 = 1 - 0.5 - 1e-5`).
+        let u2 = vec![0.5, 1000.0];
+        assert!(farkas_safe_bound_csc(&[1.0], &sp, &b, &l, &u2, 1, 2));
+        assert!(farkas_robust_csc(&[1.0], &sp, &b, &[0.0], &l, &u2, 1, 2));
     }
 
     /// highs-parity D3 (`DISCOPT_MILP_TOL_ROBUST`): a Farkas ray that proves a box
