@@ -2412,23 +2412,6 @@ def _kernel_seed_gate_enabled() -> bool:
     return _real_pow_enabled()
 
 
-def _kernel_keep_unseeded_enabled() -> bool:
-    """``DISCOPT_KERNEL_KEEP_UNSEEDED`` (default OFF): no #2421 hand-back.
-
-    With the gate on, an integer model whose kernel seed found no verified point is
-    solved by the kernel with the whole remaining budget (and the #844/#917 reserve
-    extensions), instead of a capped trial that returns it to the Python tree when
-    the trial ends with no incumbent. The kernel seed already runs the Python tree's
-    root primal heuristics (``lp_feasibility_pump``, ``integer_local_search``,
-    ``_native_kernel_seed_candidates``), so the hand-back buys the tree's in-tree
-    heuristics and its own node relaxation, at the cost of half the budget.
-    Bound-changing (a different route decides the reported bound): default OFF until
-    a panel over the hand-back population passes both bars; audit row in
-    ``docs/dev/flag-retirement-audit.md``.
-    """
-    return os.environ.get("DISCOPT_KERNEL_KEEP_UNSEEDED", "0") == "1"
-
-
 def _native_kernel_verify_point(model, x_flat, source=None):
     """Rigorously verify that ``x_flat`` (length ``n_orig``, original-variable order)
     is feasible for the ORIGINAL model, and return ``(True, model_objective)`` with the
@@ -5105,10 +5088,6 @@ def _try_native_spatial_kernel(
         from discopt.modeling.core import VarType as _VT
 
         _unseeded_trial = any(v.var_type != _VT.CONTINUOUS for v in model._variables)
-        if _unseeded_trial and _kernel_keep_unseeded_enabled():
-            # The kernel keeps the model with the whole budget (see the gate).
-            KERNEL_SEED_GATE_STATS["kept_unseeded"] += 1
-            _unseeded_trial = False
         if _unseeded_trial:
             KERNEL_SEED_GATE_STATS["trial"] += 1
 
