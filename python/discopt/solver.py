@@ -3339,6 +3339,25 @@ def _kernel_probe_hook_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=True)
 
 
+def _kernel_keep_unseeded_enabled() -> bool:
+    """``DISCOPT_KERNEL_KEEP_UNSEEDED`` (#2535, default OFF): keep an unseeded integer
+    model on the native kernel's tree instead of the #2421 capped trial and hand-off.
+
+    With the flag the #2421 trial is not armed: the kernel runs as it does on a seeded
+    model, to the solve's remaining budget, and its result is terminal (a
+    ``time_limit`` exit with a rigorous bound and no incumbent is returned as such).
+    The seed's own cap and the root probe's slice are unchanged. Motivation
+    (``performance-plan.md`` section 148): on gastrans582 and routingdelay_bigm the
+    trial either never starts at ``time_limit=30`` (the slice is spent) or, at 300 s,
+    runs 207-2,008 nodes, finds nothing and is discarded for a Python tree that
+    declines the node LP. Entry experiment only; not a graduation candidate until a
+    corpus panel runs.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_KEEP_UNSEEDED", default=False)
+
+
 def _kernel_seed_root_probe_enabled() -> bool:
     """``DISCOPT_KERNEL_SEED_ROOT_PROBE`` (#2421) -- run the kernel's root node once,
     unseeded, before the seed phase, and use its verdict to cut the seed short.
@@ -5084,7 +5103,11 @@ def _try_native_spatial_kernel(
     # #2421: no verified seed on an integer model -> a capped kernel trial; the
     # Python tree takes over if the kernel finds no incumbent either.
     _unseeded_trial = False
-    if initial_incumbent is None and _kernel_seed_gate_enabled():
+    if (
+        initial_incumbent is None
+        and _kernel_seed_gate_enabled()
+        and not _kernel_keep_unseeded_enabled()
+    ):
         from discopt.modeling.core import VarType as _VT
 
         _unseeded_trial = any(v.var_type != _VT.CONTINUOUS for v in model._variables)
