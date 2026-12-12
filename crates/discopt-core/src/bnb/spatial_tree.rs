@@ -43,6 +43,13 @@ use std::time::{Duration, Instant};
 /// bound stuck at the root value.
 struct QNode {
     pb: f64,
+    /// #2535: the key the frontier orders on. Equal to `pb` unless
+    /// [`SpatialTreeConfig::depth_first_ties`] is on (see [`TieOrder`]). Order only:
+    /// every bound, prune and reported frontier minimum reads `pb`.
+    pk: f64,
+    /// #2535: push sequence number; among equal `pk` the larger pops first
+    /// (depth-first). Always 0 with `depth_first_ties` off.
+    seq: u64,
     /// The box this node branched from, shared with its sibling: a child is its
     /// parent's box with ONE coordinate overridden (`fix`), so two full copies per
     /// sibling pair held the same data twice. Materialized when the node is popped
@@ -135,7 +142,9 @@ impl FrontierBasis {
 
 impl PartialEq for QNode {
     fn eq(&self, o: &Self) -> bool {
-        self.pb == o.pb
+        // Consistent with `Ord` (which orders on `pk`, then `seq`); with
+        // `depth_first_ties` off that is `pb` alone, as before.
+        self.cmp(o) == Ordering::Equal
     }
 }
 impl Eq for QNode {}
@@ -146,8 +155,51 @@ impl PartialOrd for QNode {
 }
 impl Ord for QNode {
     fn cmp(&self, o: &Self) -> Ordering {
-        // Reverse: BinaryHeap is a max-heap, we want the min `pb` on top.
-        o.pb.partial_cmp(&self.pb).unwrap_or(Ordering::Equal)
+        // Reverse: BinaryHeap is a max-heap, we want the min `pk` on top. With
+        // `depth_first_ties` off `pk == pb` and `seq == 0`, so this is the
+        // best-bound order bit for bit; with it on, ties go to the latest push.
+        o.pk.partial_cmp(&self.pk)
+            .unwrap_or(Ordering::Equal)
+            .then(self.seq.cmp(&o.seq))
+    }
+}
+
+/// #2535: the frontier's tie order under [`SpatialTreeConfig::depth_first_ties`].
+///
+/// Off: `key(pb) == pb` and every `seq` is 0 (the best-bound order). On: bounds
+/// within `1e-9` of zero are keyed 0 and the rest are rounded to 9 significant
+/// digits -- a non-decreasing map, so the order stays a total order and a lower
+/// bound never sorts after a higher one by more than the rounding -- and among equal
+/// keys the most recently pushed node pops first. On a zero objective (gastrans582)
+/// every node's bound is 0 or -1e-12, so pure best-bound has no direction and a few
+/// hundred nodes never reach the depth (30-47) at which a depth-first tree meets an
+/// integral LP point (`performance-plan.md` section 148.2).
+pub(crate) struct TieOrder {
+    on: bool,
+    next: u64,
+}
+
+impl TieOrder {
+    pub(crate) fn new(on: bool) -> Self {
+        Self { on, next: 0 }
+    }
+    fn key(&self, pb: f64) -> f64 {
+        if !self.on || !pb.is_finite() {
+            return pb;
+        }
+        if pb.abs() < 1e-9 {
+            return 0.0;
+        }
+        let e = pb.abs().log10().floor() as i32 - 8;
+        let s = 10f64.powi(e);
+        (pb / s).round() * s
+    }
+    fn seq(&mut self) -> u64 {
+        if !self.on {
+            return 0;
+        }
+        self.next += 1;
+        self.next
     }
 }
 
@@ -488,6 +540,12 @@ pub struct SpatialTreeConfig {
     /// 584k nodes. Branching order only: every child pair still covers its parent
     /// box. Off (the default) is the tree before it, bit for bit.
     pub held_width_share: bool,
+    /// #2535 (`DISCOPT_KERNEL_DEPTH_FIRST_TIES`): among frontier nodes whose
+    /// inherited bounds tie (see [`TieOrder`]), pop the most recently pushed first
+    /// -- depth-first, near child first. Node order only: every pushed pair still
+    /// covers its parent, and bounds, prunes and the reported frontier minimum read
+    /// the node's own `pb`. Off (the default) is the best-bound tree, bit for bit.
+    pub depth_first_ties: bool,
     /// #2472 (`DISCOPT_KERNEL_BLF_WIDTH_SHARE`): share an affine-form product or
     /// square's (`BlfTerm`) branching gap among its forms' columns in proportion to
     /// how much each widens the product ([`blf_operand_reach`]), not equally. The
@@ -556,6 +614,7 @@ impl Default for SpatialTreeConfig {
             undecided_unpropagated_retry: false,
             node_lp_slack_retry: false,
             held_width_share: false,
+            depth_first_ties: false,
             blf_width_share: false,
             form_row_range: false,
             dual_proof_propagation: false,
@@ -1141,8 +1200,11 @@ pub fn solve_spatial_tree_lns(
     // bound) as fast as possible — the key to certifying instances like tanksize
     // whose bound climbs only slowly.
     let mut heap: BinaryHeap<QNode> = BinaryHeap::new();
+    let mut tie = TieOrder::new(config.depth_first_ties);
     heap.push(QNode {
         pb: f64::NEG_INFINITY,
+        pk: f64::NEG_INFINITY,
+        seq: 0,
         base: Rc::new(NodeBox {
             lo: spec.global_lo.clone(),
             hi: spec.global_hi.clone(),
@@ -1210,6 +1272,8 @@ pub fn solve_spatial_tree_lns(
 
     while let Some(QNode {
         pb: parent_bound,
+        pk: _,
+        seq: _,
         base,
         fix,
         br,
@@ -1629,6 +1693,7 @@ pub fn solve_spatial_tree_lns(
                         Some(node_count),
                         inherited_cuts.clone(),
                         false,
+                        &mut tie,
                     );
                 }
                 None => {
@@ -2161,6 +2226,7 @@ pub fn solve_spatial_tree_lns(
             Some(node_count),
             child_cuts,
             config.spatial_score,
+            &mut tie,
         );
     }
 
@@ -2424,7 +2490,9 @@ fn push_children(
     parent: Option<usize>,
     cuts: Rc<Vec<FixedRow>>,
     record_spatial: bool,
+    tie: &mut TieOrder,
 ) {
+    let pk = tie.key(pb);
     // #1913: a fractional-integer branch records its column, side and the distance
     // the LP value moves, for the pseudocost update when each child is solved.
     let br = |up: bool| frac.map(|f| (split_col, up, if up { 1.0 - f } else { f }));
@@ -2436,9 +2504,19 @@ fn push_children(
     if is_int {
         // integer: child1 x<=floor, child2 x>=ceil
         let f = (split_at - 0.5).floor();
+        // #2535: under `depth_first_ties` the near side (the LP value's) pops first.
+        let down_near = frac.is_none_or(|fr| fr < 0.5);
+        let (s_far, s_near) = (tie.seq(), tie.seq());
+        let (s_down, s_up) = if down_near {
+            (s_near, s_far)
+        } else {
+            (s_far, s_near)
+        };
         if f >= lo[split_col] - 1e-12 {
             heap.push(QNode {
                 pb,
+                pk,
+                seq: s_down,
                 base: base.clone(),
                 fix: Some((split_col, true, f)),
                 br: br(false),
@@ -2451,6 +2529,8 @@ fn push_children(
         if hi[split_col] >= (f + 1.0) - 1e-12 {
             heap.push(QNode {
                 pb,
+                pk,
+                seq: s_up,
                 base,
                 fix: Some((split_col, false, f + 1.0)),
                 br: br(true),
@@ -2472,6 +2552,8 @@ fn push_children(
         };
         heap.push(QNode {
             pb,
+            pk,
+            seq: tie.seq(),
             base: base.clone(),
             fix: Some((split_col, true, split_at)),
             br: None,
@@ -2482,6 +2564,8 @@ fn push_children(
         });
         heap.push(QNode {
             pb,
+            pk,
+            seq: tie.seq(),
             base,
             fix: Some((split_col, false, split_at)),
             br: None,
@@ -3227,6 +3311,129 @@ mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
 
+    /// #2535: pop order of frontier nodes pushed by `push_children` with the given
+    /// inherited bounds, as `(pb, upper-side?)` per pop.
+    fn pop_order(on: bool, pushes: &[(f64, bool, Option<f64>)]) -> Vec<(f64, bool)> {
+        let mut heap = BinaryHeap::new();
+        let mut tie = TieOrder::new(on);
+        let (lo, hi) = (vec![0.0, 0.0], vec![4.0, 4.0]);
+        for &(pb, is_int, frac) in pushes {
+            push_children(
+                &mut heap,
+                &lo,
+                &hi,
+                0,
+                2.4,
+                pb,
+                is_int,
+                frac,
+                None,
+                None,
+                Rc::new(Vec::new()),
+                false,
+                &mut tie,
+            );
+        }
+        let mut out = Vec::new();
+        while let Some(q) = heap.pop() {
+            assert_eq!(q.pk.to_bits(), tie.key(q.pb).to_bits());
+            out.push((q.pb, q.fix.map(|f| !f.1).unwrap_or(false)));
+        }
+        out
+    }
+
+    /// #2535: with `depth_first_ties` off every node carries `pk == pb` and `seq == 0`,
+    /// so the frontier is the best-bound order; with it on, bounds still dominate
+    /// (a lower bound pops first), ties within the key's rounding pop latest-pushed
+    /// first, and an integer branch's near child (the LP value's side) pops first.
+    #[test]
+    fn depth_first_ties_orders_ties_only() {
+        // off: no node carries a non-zero seq, and lower `pb` always pops first
+        let mut heap = BinaryHeap::new();
+        let mut tie = TieOrder::new(false);
+        for pb in [3.0, 1.0, 2.0] {
+            push_children(
+                &mut heap,
+                &[0.0],
+                &[4.0],
+                0,
+                2.4,
+                pb,
+                true,
+                Some(0.4),
+                None,
+                None,
+                Rc::new(Vec::new()),
+                false,
+                &mut tie,
+            );
+        }
+        let mut pbs = Vec::new();
+        while let Some(q) = heap.pop() {
+            assert_eq!((q.seq, q.pk.to_bits()), (0, q.pb.to_bits()));
+            pbs.push(q.pb);
+        }
+        assert_eq!(pbs, vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+
+        // on: bounds still dominate across distinct keys
+        let order = pop_order(true, &[(3.0, true, Some(0.4)), (1.0, true, Some(0.4))]);
+        assert_eq!(
+            order.iter().map(|o| o.0).collect::<Vec<_>>(),
+            vec![1.0, 1.0, 3.0, 3.0]
+        );
+
+        // on: equal keys (0 and -1e-12 both key to 0): the later pair pops first,
+        // and within a pair the near side does (frac 0.4 -> down, 0.7 -> up)
+        let order = pop_order(true, &[(0.0, true, Some(0.4)), (-1e-12, true, Some(0.7))]);
+        assert_eq!(
+            order,
+            vec![(-1e-12, true), (-1e-12, false), (0.0, false), (0.0, true)]
+        );
+    }
+
+    /// #2535: the tie key never puts a strictly lower bound after a higher one
+    /// (non-decreasing), is the identity when off, and keys near-zero bounds to 0.
+    #[test]
+    fn tie_key_is_monotone() {
+        let on = TieOrder::new(true);
+        let off = TieOrder::new(false);
+        let mut v: Vec<f64> = vec![
+            -1e6,
+            -3.3,
+            -1.0,
+            -1e-6,
+            -1e-9,
+            -1e-12,
+            0.0,
+            1e-12,
+            1e-9,
+            1e-6,
+            0.123456789123,
+            1.0,
+            1.0 + 1e-12,
+            2.5,
+            1e6,
+            1e15,
+        ];
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for w in v.windows(2) {
+            assert!(
+                on.key(w[0]) <= on.key(w[1]),
+                "{} -> {}, {} -> {}",
+                w[0],
+                on.key(w[0]),
+                w[1],
+                on.key(w[1])
+            );
+        }
+        for &x in &v {
+            assert_eq!(off.key(x).to_bits(), x.to_bits());
+        }
+        assert_eq!(on.key(-1e-12), 0.0);
+        assert_eq!(on.key(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(on.key(1.0 + 1e-12), on.key(1.0));
+    }
+
     /// #2430: an operand a rounding error below a domain edge of 0 is read at the
     /// edge, so the term's gap is finite (it was infinite, which outranked every
     /// branching candidate and rejected the point as an incumbent). A real domain
@@ -3297,6 +3504,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            &mut TieOrder::new(false),
         );
         assert_eq!(heap.len(), 2);
         assert!(heap
@@ -3325,6 +3533,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            &mut TieOrder::new(false),
         );
         let boxes = drain_boxes(&mut heap);
         assert_eq!(
@@ -3338,7 +3547,19 @@ mod tests {
         // An empty integer side is still not pushed: x in [0, 4], split at 4.5
         // gives x <= 4 (kept) and x >= 5 (empty, dropped).
         push_children(
-            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false,
+            &mut heap,
+            &lo,
+            &hi,
+            0,
+            4.5,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            cuts,
+            false,
+            &mut TieOrder::new(false),
         );
         assert_eq!(heap.len(), 1);
         let q = heap.pop().unwrap();
@@ -4071,6 +4292,7 @@ mod tests {
                         None,
                         Rc::new(Vec::new()),
                         true,
+                        &mut TieOrder::new(false),
                     );
                     let boxes = drain_boxes(&mut heap);
                     assert_eq!(boxes.len(), 2);

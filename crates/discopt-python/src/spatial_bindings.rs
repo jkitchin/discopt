@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, depth_first_ties=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
     lns_hook=None, lns_hook_every=0,
 ))]
@@ -154,6 +154,8 @@ pub fn solve_spatial_tree_py<'py>(
     // #2472: `SpatialTreeConfig::held_width_share` / `blf_width_share` /
     // `form_row_range`.
     held_width_share: bool,
+    // #2535: `SpatialTreeConfig::depth_first_ties`.
+    depth_first_ties: bool,
     blf_width_share: bool,
     form_row_range: bool,
     // #2421: real exponents for `term_kind == 4` (`AffinePow`), aligned with
@@ -333,6 +335,7 @@ pub fn solve_spatial_tree_py<'py>(
             0
         },
         held_width_share,
+        depth_first_ties,
         blf_width_share,
         form_row_range,
     };

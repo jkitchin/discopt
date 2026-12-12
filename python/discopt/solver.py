@@ -3339,6 +3339,22 @@ def _kernel_probe_hook_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PROBE_HOOK", default=True)
 
 
+def _kernel_depth_first_ties_enabled() -> bool:
+    """``DISCOPT_KERNEL_DEPTH_FIRST_TIES`` (#2535, default OFF): among frontier nodes
+    whose inherited bounds tie, the native kernel pops the most recently pushed one
+    first (depth-first, an integer branch's near child first). Node order only: every
+    bound, prune and reported frontier minimum still reads the node's own bound, so
+    soundness does not depend on it (``SpatialTreeConfig::depth_first_ties``).
+    Motivation (``performance-plan.md`` section 148.2): on gastrans582 the objective
+    is 0, every node bound is 0, and best-bound alone has no direction; 96-254 kernel
+    nodes found nothing where a depth-first tree found 4 of 10 in 46-145 nodes.
+    Entry experiment only; not a graduation candidate until a corpus panel runs.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_DEPTH_FIRST_TIES", default=False)
+
+
 def _kernel_keep_unseeded_enabled() -> bool:
     """``DISCOPT_KERNEL_KEEP_UNSEEDED`` (#2535, default OFF): keep an unseeded integer
     model on the native kernel's tree instead of the #2421 capped trial and hand-off.
@@ -5322,6 +5338,9 @@ def _try_native_spatial_kernel(
     # #2472: held-term shares by operand width; operand ranges from fixed rows.
     if _kernel_held_width_share_enabled():
         solve_kwargs["held_width_share"] = True
+    # #2535: depth-first among tied frontier bounds (default OFF; see the helper).
+    if _kernel_depth_first_ties_enabled():
+        solve_kwargs["depth_first_ties"] = True
     if _kernel_blf_width_share_enabled():
         solve_kwargs["blf_width_share"] = True
     if _kernel_form_row_range_enabled():
