@@ -20644,3 +20644,17 @@ unchanged; saa_2 1.18 -> 0.28 s, johnall 0.13 -> 0.01 s, telecomsp_pacbell 0.44 
 The full re-scan at 612ef11 (before this filter) found the same 15 instances; tightening
 counts equal except chp_partload 546 -> 517 and oil2 4 -> 3 (the adaptive image changes
 where the sweep stops).
+
+**Second §5 panel and graduation** (7222bb0; 136 instances, 30 s, 2 jobs; the run hit the
+30 min background limit at 94 and the other 42 ran separately with `--only`). Bar 1: 0 errors,
+no bound past its reference (223 sense-aware checks), points 109 = 109, incumbent problems only
+the two nd_netgen instances in both arms. Wall geo-mean ratio 1.005 (sd 0.074) over the 60
+both-certified instances. Certified 61 -> 60: tspn10, whose root FBBT box is identical in
+both arms. A 3-rep interleaved re-run of every instance that moved: tspn10 certifies 1/3 OFF,
+0/3 ON (deadline noise); arki0003, pooling_epa2, super3t scatter in both arms; sfacloc2_3_95
+(3/3) and waterno2_03 get tighter bounds ON; oil's 30 s bound appears 2/3 OFF and 0/3 ON, and
+at 60 s both arms reach -1.39593 (ON marginally tighter), so it is a deadline edge;
+crudeoil_lee1_06's looser ON bound (3/3) is contention: it has no qualifying row, and solo ON
+reaches 79.76, inside OFF's 79.75-79.85. **Graduated default ON** (cert-clean, not harmful,
+tighter bounds where it applies); `DISCOPT_FBBT_UNIPOLY=0` restores the old FBBT. gams02 itself
+still gets no point at 30 s (above).

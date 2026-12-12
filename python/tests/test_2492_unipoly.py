@@ -40,10 +40,12 @@ def _root() -> float:
     return lo
 
 
-def test_flag_is_default_off(monkeypatch):
+def test_flag_is_default_on_with_an_opt_out(monkeypatch):
+    # Graduated on its section 5 panel (performance-plan section 153).
     monkeypatch.delenv("DISCOPT_FBBT_UNIPOLY", raising=False)
-    bt = fbbt_box(_model(), max_iter=50)
-    assert bt.lb[0] < 6400.0
+    assert fbbt_box(_model(), max_iter=50).lb[0] > _root() - 0.05
+    monkeypatch.setenv("DISCOPT_FBBT_UNIPOLY", "0")
+    assert fbbt_box(_model(), max_iter=50).lb[0] < 6400.0
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])

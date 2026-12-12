@@ -37,22 +37,24 @@
 //! [`FEAS_TOL`] relative to its magnitude, so a point within the feasibility
 //! tolerance of the row is not cut either.
 //!
-//! Gated by `DISCOPT_FBBT_UNIPOLY` (default OFF until its CLAUDE.md section 5
-//! panel); the row list is built once per FBBT call.
+//! Gated by `DISCOPT_FBBT_UNIPOLY`: default ON since its CLAUDE.md section 5
+//! panel (2026-12-12, performance-plan section 153); `=0` turns it off. The row
+//! list is built once per FBBT call (once per index for the worklist engines).
 
 use super::directed::{add_up, div_down, div_up, mul_down, mul_up, sub_down, sub_up};
 use super::fbbt::{interval_add, interval_mul, interval_sub, Interval, FEAS_TOL};
 use super::polynomial::{try_polynomial_budgeted, PolyBudget};
 use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr};
 
-/// `DISCOPT_FBBT_UNIPOLY`: run [`UniPolyRows`] inside FBBT. Default OFF.
+/// `DISCOPT_FBBT_UNIPOLY`: run [`UniPolyRows`] inside FBBT. Default ON (graduated
+/// on its section 5 panel, #2492); `0`/`false`/`off`/`no` turn it off.
 pub fn fbbt_unipoly_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = UNIPOLY_FORCE.with(|c| c.get()) {
         return on;
     }
     match std::env::var("DISCOPT_FBBT_UNIPOLY") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no" | ""
