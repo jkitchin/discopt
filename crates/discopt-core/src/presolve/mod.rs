@@ -88,7 +88,7 @@ pub use redundancy::{detect_row_redundancy, RedundancyStats};
 pub use scaling::{compute_equilibration, ScalingFactors, ScalingStats};
 pub use simplify::{simplify, simplify_until, SimplifyResult};
 pub use substitute::{
-    postsolve_chain, postsolve_point, substitute_to_fixpoint, substitute_variables, SubstDef,
-    SubstitutionRecord, SubstitutionStats,
+    multiaggregate_singletons, postsolve_chain, postsolve_point, substitute_to_fixpoint,
+    substitute_variables, SubstDef, SubstitutionRecord, SubstitutionStats,
 };
 pub use symmetry::{detect_symmetries, Orbit, SymmetryStats};

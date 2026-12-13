@@ -1,11 +1,18 @@
 """Solve the presolved model, not the original (``DISCOPT_PRESOLVE_APPLY``).
 
-discopt's Rust presolve finds reductions a reference solver applies (SCIP's linear
-aggregation: a column defined by a linear equality is substituted out of every row
-and the objective, and the row dropped), but the solve consumed only the tightened
-*bounds*: the relaxation is built from the Python model, which never saw them. This
-module closes the loop for the substitution pass (``ModelRepr.substitute``,
-``crates/discopt-core/src/presolve/substitute.rs``):
+discopt's Rust presolve finds reductions a reference solver applies, but the solve
+consumed only the tightened *bounds*: the relaxation is built from the Python model,
+which never saw them. This module closes the loop for the substitution pass
+(``ModelRepr.substitute``, ``crates/discopt-core/src/presolve/substitute.rs``), which
+ports SCIP's linear-constraint aggregations:
+
+* doubleton aggregation, ``x = m * y + q`` from a two-column equality, substituted
+  out of every row and the objective (``SCIPaggregateVars``), integer ``x`` included
+  when integrality stays implied (``y`` integer, ``m`` and ``q`` integral);
+* multi-aggregation of a column that occurs in no other row (``convertLongEquality``):
+  the equality becomes bounds on its remaining terms.
+
+The route:
 
 1. build the model's ``ModelRepr`` and substitute to a fixed point;
 2. rebuild a Python model from the reduced repr and solve **that** (a nested
@@ -17,9 +24,11 @@ module closes the loop for the substitution pass (``ModelRepr.substitute``,
 4. report the reduced solve's bound unchanged.
 
 Exactness. The substitution is an equivalence, not a relaxation: each eliminated
-column is ``x = c * y + o`` (or a constant) over a surviving column, its box is
-transferred exactly onto ``y``, its defining row holds by construction, and the
-objective is rewritten, not dropped. So the two models have the same optimum and
+column is ``x = c * y + o``, a constant, or (multi-aggregation) an affine form in
+surviving columns; a doubleton's box is transferred exactly onto ``y`` (rounded
+inward for an integer ``y``, which takes only integral values), a multi-aggregated
+column's box becomes the replacement rows, its defining row holds by construction,
+and the objective is rewritten, not dropped. So the two models have the same optimum and
 the reduced model's proven bound is a bound on the original. The lifted point's
 objective on the original must equal the reduced objective, or the route raises:
 a mismatch means the transform was not exact, and then neither is the bound.
@@ -184,8 +193,11 @@ def try_solve(
     if res.x is None or res.objective is None:
         return out
 
+    # Presolve can fix every column (the reduced model is then empty): lift the
+    # empty point, so the chain alone determines the answer.
     flat_red = np.concatenate(
-        [np.ravel(np.asarray(res.x[v.name], dtype=np.float64)) for v in reduced._variables]
+        [np.zeros(0)]
+        + [np.ravel(np.asarray(res.x[v.name], dtype=np.float64)) for v in reduced._variables]
     )
     flat = np.asarray(chain.postsolve(flat_red.tolist()), dtype=np.float64)
     if flat.size != n_orig:

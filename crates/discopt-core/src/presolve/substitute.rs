@@ -1,5 +1,16 @@
 //! Batch substitution-graph aggregator — P2(a′) item (i) (issue #844).
 //!
+//! Provenance: the integer-doubleton rule and [`multiaggregate_singletons`]
+//! implement the aggregations of SCIP's linear constraint handler (SCIP
+//! Optimization Suite 10.0.2, `src/scip/cons_linear.c`: `SCIPaggregateVars` for an
+//! integer column under implied integrality, and `convertLongEquality`'s
+//! multi-aggregation of a column singleton with its `maxmultaggrquot` default),
+//! Copyright (c) 2002-2026 Zuse Institute Berlin (ZIB), Apache License 2.0; see
+//! `THIRD_PARTY_NOTICES.md`. They are written from SCIP's documented rules, not
+//! translated from its source, and differ from SCIP's: the reductions are applied to
+//! a model that is then solved in full (no aggregated-variable bookkeeping inside a
+//! running solve), and a column inside a nonlinear term is never mapped affinely.
+//!
 //! ## Why this exists
 //!
 //! [`super::aggregate::aggregate_variables`] and
@@ -83,19 +94,21 @@
 //!
 //! ## Scope (v0)
 //!
-//! - Eliminated blocks must be **continuous**, **scalar** (`size == 1`) and
-//!   have exactly one `Variable` leaf in the arena. Integer/binary blocks are
-//!   never eliminated (substituting them out would move an integrality
-//!   requirement onto an affine image of another variable); they may serve as
-//!   *sources*, which is sound precisely because the eliminated variable is
-//!   continuous.
+//! - Eliminated blocks must be **scalar** (`size == 1`) and have exactly one
+//!   `Variable` leaf in the arena. An integer/binary block is eliminated only
+//!   when its integrality stays implied: a fixing must be integral, and an affine
+//!   map `x = m·y + q` needs `y` integer and `m`, `q` integral (substituting it
+//!   out otherwise would move an integrality requirement onto a fractional
+//!   image of another variable). The box of an integer representative is rounded
+//!   inward. Integer blocks may always serve as *sources* of a continuous one.
 //! - A block that occurs inside a nonlinear subexpression is eliminated only by
 //!   a fixing, never by an affine map onto another column: the substituted copy
 //!   would widen every interval enclosure through that term (see
 //!   `nonlinear_blocks`).
-//! - Only rows resolving to ≤ 2 representatives define a substitution.
-//!   General ≥3-variable Gaussian elimination is item (ii) of the P2(a′)
-//!   scope and is not done here.
+//! - Only rows resolving to ≤ 2 representatives define a substitution here.
+//!   A longer equality is reduced only by [`multiaggregate_singletons`], when one
+//!   of its columns occurs in no other row; general ≥3-variable Gaussian
+//!   elimination (fill-in into other rows) is not done.
 //! - Rows with more than [`MAX_ROW_TERMS`] linear monomials are skipped as
 //!   definition candidates (resolving them is quadratic in the term count and
 //!   they are never doubletons); they are of course still *rewritten*.
@@ -109,7 +122,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::polynomial::try_polynomial;
-use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, UnOp};
+use crate::expr::{
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, UnOp,
+};
 use crate::expr::{VarInfo, VarType};
 
 /// Smallest absolute pivot coefficient accepted for a substitution.
@@ -121,11 +136,20 @@ pub const PIVOT_REL: f64 = 1e-6;
 pub const MAX_ABS_COEFF: f64 = 1e6;
 /// Cap on the composed offset `|o|` of any eliminated block's definition.
 pub const MAX_ABS_OFFSET: f64 = 1e9;
+/// Largest `max_j |a_j| / |a_x|` accepted when multi-aggregating `x` out of a
+/// row: SCIP's `constraints/linear/maxmultaggrquot` default.
+pub const MAX_MULTAGGR_QUOT: f64 = 1e3;
+/// Bound magnitude treated as infinite (the Rust LP layer's `INF` sentinel is
+/// 1e20, and `.nl` readers store it either way).
+const INF_BOUND: f64 = 1e19;
 /// Maximum linear monomials in a row considered as a definition candidate.
 pub const MAX_ROW_TERMS: usize = 64;
 /// Relative slack when testing whether a transferred interval is empty or a
 /// fixed value violates its declared bounds.
 const FEAS_TOL: f64 = 1e-9;
+/// Relative tolerance for accepting a multiplier, offset or fixed value as
+/// integral when the eliminated column is integer.
+const INTEGRAL_TOL: f64 = 1e-12;
 
 /// How an eliminated variable is recovered from the reduced solution.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +164,15 @@ pub enum SubstDef {
         source_block: usize,
         /// Multiplier.
         coeff: f64,
+        /// Additive offset.
+        offset: f64,
+    },
+    /// `x = offset + sum(coeff * x[source_block])` over **surviving** blocks in
+    /// the *input* model's numbering: a multi-aggregation
+    /// ([`multiaggregate_singletons`]).
+    Linear {
+        /// `(source_block, coeff)` pairs, distinct blocks.
+        terms: Vec<(usize, f64)>,
         /// Additive offset.
         offset: f64,
     },
@@ -268,9 +301,12 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
         return (model.clone(), stats);
     }
 
+    // Integer and binary columns are eligible too: a fixing must be integral, and
+    // an affine map `x = m·y + q` must keep integrality implied (`y` integer, `m`
+    // and `q` integral), the condition SCIP's `SCIPaggregateVars` applies to an
+    // integer aggregation. `integral_map` checks it once a map is known.
     let eliminable = |b: usize| -> bool {
-        model.variables[b].var_type == VarType::Continuous
-            && model.variables[b].size == 1
+        model.variables[b].size == 1
             && !model.variables[b].lb.is_empty()
             && !aliased.contains(&b)
             && block_to_leaf.contains_key(&b)
@@ -338,7 +374,7 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
                     stats.pivots_rejected += 1;
                     continue;
                 }
-                let v = r / a;
+                let mut v = r / a;
                 if !v.is_finite() || v.abs() > MAX_ABS_OFFSET {
                     stats.growth_rejected += 1;
                     continue;
@@ -347,6 +383,17 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
                     stats.ineligible_rejected += 1;
                     continue;
                 }
+                if is_integer(model, root) {
+                    // A fractional value for an integer column is an infeasible
+                    // row: keep it, and leave the proof to FBBT.
+                    match integral(v) {
+                        Some(k) => v = k,
+                        None => {
+                            stats.ineligible_rejected += 1;
+                            continue;
+                        }
+                    }
+                }
                 uf.fixed[root] = Some(v);
                 eliminated.insert(root);
                 consumed_rows.push(ci);
@@ -354,11 +401,43 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
             2 => {
                 let (root_p, a) = rterms[0];
                 let (root_q, b) = rterms[1];
-                let p_ok = eliminable_affine(root_p) && !eliminated.contains(&root_p);
-                let q_ok = eliminable_affine(root_q) && !eliminated.contains(&root_q);
+                // An orientation `(elim, pivot, keep, other)` is admissible when the
+                // eliminated column may be mapped affinely, both coefficients pass
+                // the pivot guards, and an integer column keeps integrality implied.
+                let orient = |e: usize, pivot: f64, k: usize, other: f64| -> Option<(f64, f64)> {
+                    if !eliminable_affine(e) || eliminated.contains(&e) {
+                        return None;
+                    }
+                    // The kept column's coefficient must not be noise either: with
+                    // `|other| <= MIN_PIVOT_ABS` (HiGHS's `small_matrix_value`,
+                    // `HighsOptions.h:787`) the multiplier `m` is noise, and
+                    // transferring the eliminated column's box onto the kept one
+                    // divides the offset's round-off by it (#2362 sweep).
+                    if pivot.abs() < MIN_PIVOT_ABS
+                        || pivot.abs() < PIVOT_REL * row_max
+                        || other.abs() <= MIN_PIVOT_ABS
+                    {
+                        return None;
+                    }
+                    // x_e = m·x_k + q
+                    let m = -other / pivot;
+                    let q = r / pivot;
+                    if !m.is_finite() || !q.is_finite() || m == 0.0 {
+                        return None;
+                    }
+                    if is_integer(model, e) {
+                        if !is_integer(model, k) {
+                            return None;
+                        }
+                        return Some((integral(m)?, integral(q)?));
+                    }
+                    Some((m, q))
+                };
+                let op = orient(root_p, a, root_q, b);
+                let oq = orient(root_q, b, root_p, a);
                 // Prefer eliminating the block with the larger coefficient
-                // (multiplier ≤ 1), subject to eligibility; ties on block index.
-                let pick_p = match (p_ok, q_ok) {
+                // (multiplier <= 1), subject to admissibility; ties on block index.
+                let pick_p = match (op.is_some(), oq.is_some()) {
                     (true, true) => match a.abs().partial_cmp(&b.abs()) {
                         Some(std::cmp::Ordering::Greater) => true,
                         Some(std::cmp::Ordering::Less) => false,
@@ -367,34 +446,22 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
                     (true, false) => true,
                     (false, true) => false,
                     (false, false) => {
-                        stats.ineligible_rejected += 1;
+                        let any_eligible = (eliminable_affine(root_p)
+                            && !eliminated.contains(&root_p))
+                            || (eliminable_affine(root_q) && !eliminated.contains(&root_q));
+                        if any_eligible {
+                            stats.pivots_rejected += 1;
+                        } else {
+                            stats.ineligible_rejected += 1;
+                        }
                         continue;
                     }
                 };
-                let (elim_root, pivot, keep_root, other) = if pick_p {
-                    (root_p, a, root_q, b)
+                let (elim_root, keep_root, (m, q)) = if pick_p {
+                    (root_p, root_q, op.expect("checked"))
                 } else {
-                    (root_q, b, root_p, a)
+                    (root_q, root_p, oq.expect("checked"))
                 };
-                // The kept column's coefficient must not be noise either: with
-                // `|other| <= MIN_PIVOT_ABS` (HiGHS's `small_matrix_value`,
-                // `HighsOptions.h:787`) the multiplier `m` is noise, and transferring
-                // the eliminated column's box onto `keep_root` below divides the
-                // offset's round-off by it (#2362 sweep). Keeping the row only weakens.
-                if pivot.abs() < MIN_PIVOT_ABS
-                    || pivot.abs() < PIVOT_REL * row_max
-                    || other.abs() <= MIN_PIVOT_ABS
-                {
-                    stats.pivots_rejected += 1;
-                    continue;
-                }
-                // x_elim_root = m·x_keep_root + q
-                let m = -other / pivot;
-                let q = r / pivot;
-                if !m.is_finite() || !q.is_finite() || m == 0.0 {
-                    stats.pivots_rejected += 1;
-                    continue;
-                }
                 let new_max_coeff = uf.max_coeff[elim_root] * m.abs();
                 let new_max_offset = uf.max_offset[elim_root] * m.abs() + q.abs();
                 if new_max_coeff > MAX_ABS_COEFF || new_max_offset > MAX_ABS_OFFSET {
@@ -462,6 +529,16 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
             if tlo.is_nan() || thi.is_nan() {
                 return abort(model, stats, "non-finite transferred bound");
             }
+            // An integer root only takes integral values: round the transferred
+            // interval inward, with the same relative slack as the checks here.
+            let (tlo, thi) = if is_integer(model, root) {
+                (
+                    (tlo - FEAS_TOL * (1.0 + tlo.abs())).ceil(),
+                    (thi + FEAS_TOL * (1.0 + thi.abs())).floor(),
+                )
+            } else {
+                (tlo, thi)
+            };
             if tlo > lb[root] {
                 lb[root] = tlo;
             }
@@ -520,6 +597,7 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
         &block_to_leaf,
         &lb,
         &ub,
+        &HashMap::new(),
     );
 
     stats.variables_eliminated = records.len();
@@ -527,6 +605,20 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
     stats.records = records;
     stats.block_map = block_map;
     (new_model, stats)
+}
+
+fn is_integer(model: &ModelRepr, b: usize) -> bool {
+    model.variables[b].var_type != VarType::Continuous
+}
+
+/// `v` snapped to the nearest integer when it is one up to round-off, else `None`.
+fn integral(v: f64) -> Option<f64> {
+    let k = v.round();
+    if (v - k).abs() <= INTEGRAL_TOL * (1.0 + v.abs()) {
+        Some(k)
+    } else {
+        None
+    }
 }
 
 fn abort(
@@ -542,8 +634,9 @@ fn abort(
     (model.clone(), stats)
 }
 
-/// Iterate [`substitute_variables`] until no further reduction, at most
-/// `max_sweeps` times.
+/// Iterate [`substitute_variables`] and [`multiaggregate_singletons`] until
+/// neither reduces anything, at most `max_sweeps` rounds. Each pass that
+/// eliminates something is one entry of the chain.
 ///
 /// Later sweeps find definitions the first cannot: a row with three variables
 /// two of which land in the same class resolves to a doubleton only after the
@@ -559,12 +652,22 @@ pub fn substitute_to_fixpoint(
     let mut models: Vec<ModelRepr> = vec![model.clone()];
     let mut chain: Vec<SubstitutionStats> = Vec::new();
     for _ in 0..max_sweeps {
+        let mut progress = false;
         let (next, st) = substitute_variables(models.last().expect("seeded above"));
-        if st.variables_eliminated == 0 {
+        if st.variables_eliminated > 0 {
+            models.push(next);
+            chain.push(st);
+            progress = true;
+        }
+        let (next, st) = multiaggregate_singletons(models.last().expect("seeded above"));
+        if st.variables_eliminated > 0 {
+            models.push(next);
+            chain.push(st);
+            progress = true;
+        }
+        if !progress {
             break;
         }
-        models.push(next);
-        chain.push(st);
     }
     (models, chain)
 }
@@ -622,6 +725,19 @@ pub fn postsolve_point(
                 }
                 coeff * s + offset
             }
+            SubstDef::Linear { ref terms, offset } => {
+                let mut acc = offset;
+                for &(sb, c) in terms {
+                    let s = out[original.variables[sb].offset];
+                    if s.is_nan() {
+                        return Err(format!(
+                            "postsolve: source block {sb} was not recovered before use"
+                        ));
+                    }
+                    acc += c * s;
+                }
+                acc
+            }
         };
         out[ov.offset] = v;
     }
@@ -653,6 +769,303 @@ pub fn postsolve_chain(
         x = postsolve_point(&models[i], &models[i + 1], &chain[i], &x)?;
     }
     Ok(x)
+}
+
+// ─────────────────────────────────────────────────────────────
+// Multi-aggregation of column singletons (SCIP's convertLongEquality)
+// ─────────────────────────────────────────────────────────────
+
+/// A row replaced by bounds on its surviving terms: `sum(terms) <sense> rhs` for
+/// each side. Terms are in input-model block numbering.
+struct RangeRow {
+    terms: Vec<(usize, f64)>,
+    sides: Vec<(ConstraintSense, f64)>,
+}
+
+/// Build `offset + sum(coeff * x[block])` over surviving blocks in `arena`.
+fn linear_expr(
+    arena: &mut ExprArena,
+    survivor_node: &HashMap<usize, ExprId>,
+    terms: &[(usize, f64)],
+    offset: f64,
+) -> ExprId {
+    let mut acc: Option<ExprId> = None;
+    for &(b, c) in terms {
+        let src = survivor_node[&b];
+        let t = if c == 1.0 {
+            src
+        } else {
+            let k = arena.add(ExprNode::Constant(c));
+            arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: k,
+                right: src,
+            })
+        };
+        acc = Some(match acc {
+            None => t,
+            Some(a) => arena.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: a,
+                right: t,
+            }),
+        });
+    }
+    match acc {
+        None => arena.add(ExprNode::Constant(offset)),
+        Some(a) if offset != 0.0 => {
+            let k = arena.add(ExprNode::Constant(offset));
+            arena.add(ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left: a,
+                right: k,
+            })
+        }
+        Some(a) => a,
+    }
+}
+
+/// Multi-aggregate column singletons out of linear equalities. Pure function.
+///
+/// A port of the multi-aggregation in SCIP's linear constraint handler
+/// (`convertLongEquality`, `cons_linear.c`): in an equality
+/// `a_x·x + sum_j a_j·y_j + k == r` with at least three columns, a column `x`
+/// that occurs in **no other row** is replaced by
+/// `x = (r − k − sum_j a_j·y_j) / a_x` wherever else it occurs (the objective,
+/// where it may occur only linearly), and the equality becomes bounds on the
+/// remaining terms: `x ∈ [l, u]` ⇔ `sum_j a_j·y_j ∈ (r − k) − a_x·[l, u]`. An
+/// infinite side is dropped, so an implied-free `x` removes the row with it.
+///
+/// Exact, as the doubleton pass is: the row's feasible set in the surviving
+/// columns is unchanged, and a reduced point lifts to the original through the
+/// definition. Conditions, as in SCIP: `x` is continuous, or integer with
+/// integrality implied (every other column integer, every `a_j / a_x` and
+/// `(r − k) / a_x` integral); `max_j |a_j| / |a_x| <= MAX_MULTAGGR_QUOT`
+/// (`maxmultaggrquot`); `x` occurs only in linear positions. Among candidates
+/// the largest `|a_x|` wins, ties on the lower block index; one per row.
+pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionStats) {
+    let n_blocks = model.variables.len();
+    let mut stats = SubstitutionStats {
+        block_map: (0..n_blocks).map(Some).collect(),
+        ..Default::default()
+    };
+    let (leaf_to_block, block_to_leaf, aliased) = scalar_leaf_maps(model);
+    if leaf_to_block.is_empty() {
+        return (model.clone(), stats);
+    }
+    let nonlinear = nonlinear_blocks(model, &leaf_to_block);
+    let rows_of = row_counts(model, &leaf_to_block);
+
+    let mut records: Vec<SubstitutionRecord> = Vec::new();
+    let mut range_rows: HashMap<usize, RangeRow> = HashMap::new();
+    let mut eliminated: HashSet<usize> = HashSet::new();
+    let mut rows_dropped = 0usize;
+
+    for (ci, c) in model.constraints.iter().enumerate() {
+        if c.sense != ConstraintSense::Eq {
+            continue;
+        }
+        let Some(row) = linear_row(model, c, &leaf_to_block) else {
+            continue;
+        };
+        if row.terms.len() < 3 {
+            continue;
+        }
+        stats.candidate_rows += 1;
+        let r = c.rhs - row.constant;
+        let row_max = row.terms.iter().fold(0.0f64, |m, t| m.max(t.1.abs()));
+        if !r.is_finite() || !row_max.is_finite() {
+            stats.pivots_rejected += 1;
+            continue;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut any_singleton = false;
+        for &(b, a) in &row.terms {
+            let v = &model.variables[b];
+            if v.size != 1
+                || v.lb.is_empty()
+                || aliased.contains(&b)
+                || !block_to_leaf.contains_key(&b)
+            {
+                continue;
+            }
+            if nonlinear.contains(&b) || rows_of[b] != 1 || eliminated.contains(&b) {
+                continue;
+            }
+            any_singleton = true;
+            if a.abs() < MIN_PIVOT_ABS || row_max / a.abs() > MAX_MULTAGGR_QUOT {
+                continue;
+            }
+            if is_integer(model, b) {
+                let implied =
+                    row.terms.iter().all(|&(j, aj)| {
+                        j == b || (is_integer(model, j) && integral(aj / a).is_some())
+                    }) && integral(r / a).is_some();
+                if !implied {
+                    continue;
+                }
+            }
+            let better = match best {
+                None => true,
+                Some((bb, ba)) => a.abs() > ba.abs() || (a.abs() == ba.abs() && b < bb),
+            };
+            if better {
+                best = Some((b, a));
+            }
+        }
+        let Some((x, ax)) = best else {
+            if any_singleton {
+                stats.pivots_rejected += 1;
+            } else {
+                stats.ineligible_rejected += 1;
+            }
+            continue;
+        };
+        let others: Vec<(usize, f64)> =
+            row.terms.iter().copied().filter(|&(j, _)| j != x).collect();
+        let mut def_terms: Vec<(usize, f64)> =
+            others.iter().map(|&(j, aj)| (j, -aj / ax)).collect();
+        let mut offset = r / ax;
+        if is_integer(model, x) {
+            for t in def_terms.iter_mut() {
+                t.1 = integral(t.1).expect("checked above");
+            }
+            offset = integral(offset).expect("checked above");
+        }
+        if !offset.is_finite()
+            || offset.abs() > MAX_ABS_OFFSET
+            || def_terms
+                .iter()
+                .any(|t| !t.1.is_finite() || t.1.abs() > MAX_ABS_COEFF)
+        {
+            stats.growth_rejected += 1;
+            continue;
+        }
+        // sum_j a_j·y_j = r − a_x·x, x ∈ [l, u].
+        let (l, u) = (model.variables[x].lb[0], model.variables[x].ub[0]);
+        let at = |xv: f64| r - ax * xv;
+        let (lo, hi) = {
+            let fl = l.is_finite() && l.abs() < INF_BOUND;
+            let fu = u.is_finite() && u.abs() < INF_BOUND;
+            let (pl, pu) = (fl.then(|| at(l)), fu.then(|| at(u)));
+            if ax > 0.0 {
+                (pu, pl)
+            } else {
+                (pl, pu)
+            }
+        };
+        let mut sides: Vec<(ConstraintSense, f64)> = Vec::with_capacity(2);
+        match (lo, hi) {
+            (Some(a), Some(b)) if a == b => sides.push((ConstraintSense::Eq, a)),
+            (lo, hi) => {
+                if let Some(a) = lo {
+                    sides.push((ConstraintSense::Ge, a));
+                }
+                if let Some(b) = hi {
+                    sides.push((ConstraintSense::Le, b));
+                }
+            }
+        }
+        if sides.iter().any(|s| !s.1.is_finite()) {
+            stats.growth_rejected += 1;
+            continue;
+        }
+        if sides.is_empty() {
+            rows_dropped += 1;
+        }
+        eliminated.insert(x);
+        records.push(SubstitutionRecord {
+            eliminated_block: x,
+            def: SubstDef::Linear {
+                terms: def_terms,
+                offset,
+            },
+        });
+        range_rows.insert(
+            ci,
+            RangeRow {
+                terms: others,
+                sides,
+            },
+        );
+    }
+
+    if records.is_empty() {
+        return (model.clone(), stats);
+    }
+    // Sources survive by construction (each is in the row that eliminated `x`,
+    // so it is not a singleton of another row); check, don't trust.
+    for rec in &records {
+        if let SubstDef::Linear { ref terms, .. } = rec.def {
+            if terms.iter().any(|(j, _)| eliminated.contains(j)) {
+                return abort(
+                    model,
+                    stats,
+                    "multi-aggregation source was itself eliminated",
+                );
+            }
+        }
+    }
+    records.sort_by_key(|r| r.eliminated_block);
+    let mut block_map: Vec<Option<usize>> = Vec::with_capacity(n_blocks);
+    let mut next = 0usize;
+    for b in 0..n_blocks {
+        if eliminated.contains(&b) {
+            block_map.push(None);
+        } else {
+            block_map.push(Some(next));
+            next += 1;
+        }
+    }
+    let lb: Vec<f64> = vec![f64::NEG_INFINITY; n_blocks];
+    let ub: Vec<f64> = vec![f64::INFINITY; n_blocks];
+    let new_model = rewrite_model(
+        model,
+        &records,
+        &HashSet::new(),
+        &block_map,
+        &block_to_leaf,
+        &lb,
+        &ub,
+        &range_rows,
+    );
+    stats.variables_eliminated = records.len();
+    stats.equalities_dropped = rows_dropped;
+    stats.records = records;
+    stats.block_map = block_map;
+    (new_model, stats)
+}
+
+/// For each block, the number of constraints whose body references it.
+fn row_counts(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> Vec<usize> {
+    let mut count = vec![0usize; model.variables.len()];
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut blocks: HashSet<usize> = HashSet::new();
+    for c in &model.constraints {
+        seen.clear();
+        blocks.clear();
+        let mut stack = vec![c.body];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.0) {
+                continue;
+            }
+            let node = model.arena.get(id);
+            if let ExprNode::Variable { index, .. } = node {
+                // A non-scalar block counts too, so an array leaf that covers a
+                // scalar block can never hide an occurrence.
+                if let Some(&b) = leaf_to_block.get(&id) {
+                    blocks.insert(b);
+                } else if *index < count.len() {
+                    blocks.insert(*index);
+                }
+            }
+            stack.extend(children(node));
+        }
+        for &b in &blocks {
+            count[b] += 1;
+        }
+    }
+    count
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -776,7 +1189,10 @@ fn nonlinear_blocks(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -
                     stack.push((*right, false));
                 }
             },
-            ExprNode::UnaryOp { op: UnOp::Neg, operand } => stack.push((*operand, lin)),
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => stack.push((*operand, lin)),
             ExprNode::SumOver { terms } => stack.extend(terms.iter().map(|t| (*t, lin))),
             _ => stack.extend(children(node).into_iter().map(|c| (c, false))),
         }
@@ -808,6 +1224,7 @@ fn rewrite_model(
     block_to_leaf: &HashMap<usize, ExprId>,
     lb: &[f64],
     ub: &[f64],
+    range_rows: &HashMap<usize, RangeRow>,
 ) -> ModelRepr {
     let old = &model.arena;
     let mut new = ExprArena::with_capacity(old.len());
@@ -865,6 +1282,9 @@ fn rewrite_model(
                 }
                 t
             }
+            SubstDef::Linear { ref terms, offset } => {
+                linear_expr(&mut new, &survivor_node, terms, offset)
+            }
         };
         replacement.insert(rec.eliminated_block, repl);
         if let Some(leaf) = block_to_leaf.get(&rec.eliminated_block) {
@@ -883,6 +1303,24 @@ fn rewrite_model(
     let objective = rewriter.rewrite(model.objective);
     let mut constraints: Vec<ConstraintRepr> = Vec::with_capacity(model.constraints.len());
     for (ci, c) in model.constraints.iter().enumerate() {
+        if let Some(rr) = range_rows.get(&ci) {
+            // The row's surviving terms, bounded by the eliminated column's box.
+            for (k, &(sense, rhs)) in rr.sides.iter().enumerate() {
+                let body = linear_expr(&mut rewriter.new, &survivor_node, &rr.terms, 0.0);
+                let name = match (&c.name, rr.sides.len()) {
+                    (Some(n), 1) => Some(n.clone()),
+                    (Some(n), _) => Some(format!("{n}_ma{k}")),
+                    (None, _) => None,
+                };
+                constraints.push(ConstraintRepr {
+                    body,
+                    sense,
+                    rhs,
+                    name,
+                });
+            }
+            continue;
+        }
         if drop_rows.contains(&ci) {
             continue;
         }
@@ -1202,7 +1640,7 @@ mod tests {
             .iter()
             .map(|r| match r.def {
                 SubstDef::Affine { source_block, .. } => source_block,
-                SubstDef::Fixed(_) => usize::MAX,
+                SubstDef::Fixed(_) | SubstDef::Linear { .. } => usize::MAX,
             })
             .collect();
         assert_eq!(sources.len(), 3);
@@ -1287,8 +1725,9 @@ mod tests {
     }
 
     #[test]
-    fn integer_blocks_are_never_eliminated_but_may_be_sources() {
-        // y integer, x continuous, x − 2·y = 1 ⇒ x must go, y must stay.
+    fn an_integer_block_goes_only_by_an_integral_map_and_may_be_a_source() {
+        // y integer, x continuous, x − 2·y = 1 ⇒ x must go; y = (x − 1)/2 is not
+        // integral, so y stays.
         let mut arena = ExprArena::new();
         let xv = scalar_var(&mut arena, "x", 0);
         let yv = scalar_var(&mut arena, "y", 1);
@@ -1383,16 +1822,25 @@ mod tests {
         let m = nonlinear_model(false, false);
         let (red, st) = substitute_variables(&m);
         assert_eq!(st.variables_eliminated, 1);
-        assert_eq!(st.records[0].eliminated_block, 1, "y occurs linearly only, so y goes");
+        assert_eq!(
+            st.records[0].eliminated_block, 1,
+            "y occurs linearly only, so y goes"
+        );
         assert_eq!(red.variables.len(), 1);
         assert_eq!(red.variables[0].name, "x");
 
         let (red, st) = substitute_variables(&nonlinear_model(true, false));
-        assert_eq!(st.variables_eliminated, 0, "both occur nonlinearly: the row stays");
+        assert_eq!(
+            st.variables_eliminated, 0,
+            "both occur nonlinearly: the row stays"
+        );
         assert_eq!(red.constraints.len(), 2);
 
         let (red, st) = substitute_variables(&nonlinear_model(false, true));
-        assert_eq!(st.variables_eliminated, 1, "a fixing substitutes a constant");
+        assert_eq!(
+            st.variables_eliminated, 1,
+            "a fixing substitutes a constant"
+        );
         assert_eq!(st.records[0].eliminated_block, 0);
         assert_eq!(red.variables.len(), 1);
     }
@@ -1555,5 +2003,254 @@ mod tests {
         let m = chain_model();
         let (red, st) = substitute_variables(&m);
         assert!(postsolve_point(&m, &red, &st, &[1.0]).is_err());
+    }
+    /// Row `sum(c_i · v_i) <sense> rhs` over scalar leaves.
+    fn row(
+        arena: &mut ExprArena,
+        terms: &[(f64, ExprId)],
+        sense: ConstraintSense,
+        rhs: f64,
+    ) -> ConstraintRepr {
+        let body = lin(arena, terms);
+        ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn integer_doubleton_with_integral_map_is_aggregated_and_its_box_rounded() {
+        // x, y integer; x − 2·y = 1. y = (x − 1)/2 is fractional, x = 2·y + 1 is
+        // not, so x goes (SCIP's integer aggregation) and x ∈ [0, 10] lands on y
+        // as [−0.5, 4.5], rounded inward to [0, 4].
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let c = row(
+            &mut arena,
+            &[(1.0, xv), (-2.0, yv)],
+            ConstraintSense::Eq,
+            1.0,
+        );
+        let obj = lin(&mut arena, &[(1.0, xv), (1.0, yv)]);
+        let m = ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![c],
+            variables: finalize(vec![
+                vinfo("x", 0.0, 10.0, VarType::Integer),
+                vinfo("y", -10.0, 10.0, VarType::Integer),
+            ]),
+            n_vars: 2,
+        };
+        let (red, st) = substitute_variables(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        assert_eq!(st.records[0].eliminated_block, 0);
+        assert_eq!(
+            st.records[0].def,
+            SubstDef::Affine {
+                source_block: 1,
+                coeff: 2.0,
+                offset: 1.0
+            }
+        );
+        assert_eq!((red.variables[0].lb[0], red.variables[0].ub[0]), (0.0, 4.0));
+        let full = postsolve_point(&m, &red, &st, &[3.0]).unwrap();
+        assert_eq!(full, vec![7.0, 3.0]);
+    }
+
+    #[test]
+    fn a_fractional_fixing_of_an_integer_keeps_the_row() {
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let c = row(&mut arena, &[(2.0, xv)], ConstraintSense::Eq, 3.0);
+        let obj = lin(&mut arena, &[(1.0, xv)]);
+        let m = ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![c],
+            variables: finalize(vec![vinfo("x", 0.0, 10.0, VarType::Integer)]),
+            n_vars: 1,
+        };
+        let (red, st) = substitute_variables(&m);
+        assert_eq!(st.variables_eliminated, 0);
+        assert_eq!(red.constraints.len(), 1);
+    }
+
+    /// `x + y + 2z = 4` with x in no other row; `y − z ≤ 1` keeps y, z in two
+    /// rows; objective `x + y` (x linear there, allowed).
+    fn singleton_model(
+        x_lb: f64,
+        x_ub: f64,
+        x_coeff: f64,
+        x_ty: VarType,
+        z_ty: VarType,
+    ) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let zv = scalar_var(&mut arena, "z", 2);
+        let c0 = row(
+            &mut arena,
+            &[(x_coeff, xv), (1.0, yv), (2.0, zv)],
+            ConstraintSense::Eq,
+            4.0,
+        );
+        let c1 = row(
+            &mut arena,
+            &[(1.0, yv), (-1.0, zv)],
+            ConstraintSense::Le,
+            1.0,
+        );
+        let obj = lin(&mut arena, &[(1.0, xv), (1.0, yv)]);
+        ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![c0, c1],
+            variables: finalize(vec![
+                vinfo("x", x_lb, x_ub, x_ty),
+                vinfo("y", -5.0, 5.0, VarType::Integer),
+                vinfo("z", -5.0, 5.0, z_ty),
+            ]),
+            n_vars: 3,
+        }
+    }
+
+    #[test]
+    fn a_column_singleton_is_multi_aggregated_into_a_ranged_row() {
+        let m = singleton_model(0.0, 1.0, 1.0, VarType::Continuous, VarType::Continuous);
+        // The doubleton pass has nothing: the equality has three columns.
+        assert_eq!(substitute_variables(&m).1.variables_eliminated, 0);
+        let (red, st) = multiaggregate_singletons(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        assert_eq!(
+            st.records[0].def,
+            SubstDef::Linear {
+                terms: vec![(1, -1.0), (2, -2.0)],
+                offset: 4.0
+            }
+        );
+        // x ∈ [0, 1] ⇔ y + 2z ∈ [3, 4]; the inequality row is untouched.
+        assert_eq!(red.variables.len(), 2);
+        assert_eq!(red.constraints.len(), 3);
+        let sides: Vec<(ConstraintSense, f64)> = red.constraints[..2]
+            .iter()
+            .map(|c| (c.sense, c.rhs))
+            .collect();
+        assert_eq!(
+            sides,
+            vec![(ConstraintSense::Ge, 3.0), (ConstraintSense::Le, 4.0)]
+        );
+        // Exact: at a reduced point the objective and every original row agree
+        // with the lifted point; x = 4 − y − 2z.
+        for (y, z) in [(1.0, 1.25), (2.0, 0.5), (-1.0, 2.0)] {
+            let full = postsolve_point(&m, &red, &st, &[y, z]).unwrap();
+            assert_eq!(full, vec![4.0 - y - 2.0 * z, y, z]);
+            let a = m.evaluate_objective(&full);
+            let b = red.evaluate_objective(&[y, z]);
+            assert!((a - b).abs() < 1e-12, "objective {a} vs {b}");
+            let s = y + 2.0 * z;
+            let x_in_box = (0.0..=1.0).contains(&full[0]);
+            assert_eq!(x_in_box, (3.0..=4.0).contains(&s));
+        }
+        // The fixpoint driver runs the pass, and the chain inverts it.
+        let (models, chain) = substitute_to_fixpoint(&m, 4);
+        assert_eq!(chain.len(), 1);
+        let full = postsolve_chain(&models, &chain, &[2.0, 0.5]).unwrap();
+        assert_eq!(full, vec![1.0, 2.0, 0.5]);
+    }
+
+    #[test]
+    fn an_implied_free_singleton_takes_its_row_with_it() {
+        let m = singleton_model(
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            1.0,
+            VarType::Continuous,
+            VarType::Continuous,
+        );
+        let (red, st) = multiaggregate_singletons(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        assert_eq!(st.equalities_dropped, 1);
+        assert_eq!(red.constraints.len(), 1);
+        let m = singleton_model(-1e20, 1e20, 1.0, VarType::Continuous, VarType::Continuous);
+        assert_eq!(
+            multiaggregate_singletons(&m).0.constraints.len(),
+            1,
+            "1e20 is infinite"
+        );
+    }
+
+    #[test]
+    fn multi_aggregation_respects_the_coefficient_ratio_cap() {
+        // |a_z| / |a_x| = 2 / 1e-3 = 2000 > MAX_MULTAGGR_QUOT.
+        let m = singleton_model(0.0, 1.0, 1e-3, VarType::Continuous, VarType::Continuous);
+        let (red, st) = multiaggregate_singletons(&m);
+        assert_eq!(st.variables_eliminated, 0);
+        assert_eq!(red.constraints.len(), 2);
+    }
+
+    #[test]
+    fn an_integer_singleton_needs_implied_integrality() {
+        // All other columns integer, unit pivot, integral data: x goes.
+        let m = singleton_model(0.0, 3.0, 1.0, VarType::Integer, VarType::Integer);
+        let (_, st) = multiaggregate_singletons(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        // A continuous z breaks the implication: x stays.
+        let m = singleton_model(0.0, 3.0, 1.0, VarType::Integer, VarType::Continuous);
+        assert_eq!(multiaggregate_singletons(&m).1.variables_eliminated, 0);
+        // So does a non-unit pivot (y/2 is not integral).
+        let m = singleton_model(0.0, 3.0, 2.0, VarType::Integer, VarType::Integer);
+        assert_eq!(multiaggregate_singletons(&m).1.variables_eliminated, 0);
+    }
+
+    #[test]
+    fn a_column_in_two_rows_or_inside_a_nonlinear_term_is_not_multi_aggregated() {
+        // y and z each occur in two rows, x in one: only x qualifies; drop x's
+        // eligibility by putting it in the inequality too.
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let zv = scalar_var(&mut arena, "z", 2);
+        let c0 = row(
+            &mut arena,
+            &[(1.0, xv), (1.0, yv), (2.0, zv)],
+            ConstraintSense::Eq,
+            4.0,
+        );
+        let c1 = row(
+            &mut arena,
+            &[(1.0, yv), (-1.0, zv), (1.0, xv)],
+            ConstraintSense::Le,
+            1.0,
+        );
+        let sq = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: yv,
+            right: yv,
+        });
+        let obj = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: sq,
+            right: xv,
+        });
+        let m = ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![c0, c1],
+            variables: finalize(vec![
+                vinfo("x", 0.0, 1.0, VarType::Continuous),
+                vinfo("y", -5.0, 5.0, VarType::Continuous),
+                vinfo("z", -5.0, 5.0, VarType::Continuous),
+            ]),
+            n_vars: 3,
+        };
+        assert_eq!(multiaggregate_singletons(&m).1.variables_eliminated, 0);
     }
 }

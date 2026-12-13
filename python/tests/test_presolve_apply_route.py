@@ -9,6 +9,9 @@ the point back through the postsolve chain. These tests pin:
   one (min and max sense, scalar and vector variables);
 * a column that sits inside a nonlinear term is not eliminated by an affine map
   (the dependency-effect fix in ``substitute.rs``), so such a model declines;
+* integer doubletons with an integral map and column singletons of long
+  equalities (SCIP's multi-aggregation) are reduced, and the lifted point is
+  integral and feasible;
 * a reduced ``infeasible`` falls back to the original solve;
 * a lifted point the original rejects is withheld (#772 guard), not reported.
 """
@@ -134,3 +137,76 @@ def test_declines_declared_logic():
     m2 = dm.Model("noobj")
     m2.continuous("x", lb=0.0, ub=1.0)
     assert PA._decline_reason(m2) == "no objective"
+
+
+def test_integer_doubleton_and_multi_aggregation(flag_on, monkeypatch):
+    """n = 2k + 1 (integer doubleton, integral map) and a slack s that occurs only
+    in ``a + b + 2c + s == 10`` (multi-aggregated into a range on a + b + 2c)."""
+
+    def build():
+        m = dm.Model("ma")
+        k = m.integer("k", lb=0, ub=6)
+        n = m.integer("n", lb=0, ub=9)
+        a = m.continuous("a", lb=0.0, ub=4.0)
+        b = m.continuous("b", lb=0.0, ub=4.0)
+        c = m.continuous("c", lb=0.0, ub=4.0)
+        s = m.continuous("s", lb=0.0, ub=3.0)
+        m.subject_to(n - 2 * k == 1)
+        m.subject_to(a + b + 2 * c + s == 10.0)
+        m.subject_to(a - b <= n)
+        m.subject_to(b * c >= 1.0)
+        m.minimize((a - 1.5) ** 2 + (b - 2.0) ** 2 + c + 0.3 * n + 0.1 * s)
+        return m
+
+    m = build()
+    on = m.solve(time_limit=60)
+    assert str(on.algorithm_route).startswith(PREFIX), on.algorithm_route
+    st = on.solver_stats
+    assert st["presolve_apply/columns_before"] - st["presolve_apply/columns_after"] == 2
+    assert on.status == "optimal"
+    check = verify_point(m, _flat(m, on.x), with_objective=True)
+    assert check.ok, check.reason
+    n_val = float(np.asarray(on.x["n"]))
+    assert n_val == round(n_val)
+    assert n_val == 2 * float(np.asarray(on.x["k"])) + 1
+
+    monkeypatch.setenv(PA.FLAG, "0")
+    off = build().solve(time_limit=60)
+    assert off.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, rel=1e-5, abs=1e-6)
+
+
+def _all_fixed():
+    m = dm.Model("allfixed")
+    x = m.continuous("x", lb=0.0, ub=5.0)
+    y = m.continuous("y", lb=0.0, ub=5.0)
+    m.subject_to(x == 1.0)
+    m.subject_to(y - x == 1.0)
+    m.minimize(3.0 * x + y)
+    return m
+
+
+def test_presolve_that_fixes_every_column_solves_the_empty_model(flag_on):
+    """Regression: the reduced model has no column. HiGHS's empty-LP answer
+    (#1385) carried no duals, and the dual mapping crashed on ``None``
+    (``IndexError`` on MINLPLib nemhaus); the lift then failed on an empty
+    concatenation."""
+    m = _all_fixed()
+    r = m.solve(time_limit=30)
+    assert str(r.algorithm_route).startswith(PREFIX + " 2->0 cols"), r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(5.0)
+    assert float(np.asarray(r.x["x"])) == 1.0 and float(np.asarray(r.x["y"])) == 2.0
+
+
+@pytest.mark.requires_highs
+def test_empty_lp_outcome_carries_empty_duals():
+    import scipy.sparse as sp
+    from discopt.solvers.lp_milp_highs import StdForm, solve_lp_std
+
+    z = np.zeros(0)
+    sf = StdForm.from_arrays(z, sp.csc_matrix((0, 0)), z, z, z, 4.5)
+    out = solve_lp_std(sf, engine="highs")
+    assert out.status == "optimal" and out.objective == 4.5
+    assert out.row_dual is not None and out.row_dual.size == 0
+    assert out.col_dual is not None and out.col_dual.size == 0

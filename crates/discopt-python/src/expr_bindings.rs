@@ -1779,6 +1779,11 @@ impl PySubstitutionChain {
                     rd.set_item("coeff", coeff)?;
                     rd.set_item("offset", offset)?;
                 }
+                discopt_core::presolve::SubstDef::Linear { ref terms, offset } => {
+                    rd.set_item("kind", "linear")?;
+                    rd.set_item("terms", terms.clone())?;
+                    rd.set_item("offset", offset)?;
+                }
             }
             out.append(rd)?;
         }
