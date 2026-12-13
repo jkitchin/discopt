@@ -743,14 +743,57 @@ pub fn select_spatial_branch_variable(
 }
 
 /// A nonlinear term of ORIGINAL columns the Python spatial tree scores branching
-/// candidates on (#1978): a bilinear product `x_i * x_j` (`i == j` is a square) or
-/// a power `x_i ^ p`.
+/// candidates on (#1978): a bilinear product `x_i * x_j` (`i == j` is a square), a
+/// power `x_i ^ p`, or a univariate function of an affine form in one column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScoreTerm {
     /// `x_i * x_j`.
     Bilinear(usize, usize),
     /// `x_i ^ p`.
     Power(usize, f64),
+    /// `f(a * x_i + b)` for a function of one curvature on its domain
+    /// (`DISCOPT_SPATIAL_SCORE_UNIVARIATE`).
+    Univariate {
+        /// The column `x_i`.
+        col: usize,
+        /// The argument's slope.
+        a: f64,
+        /// The argument's offset.
+        b: f64,
+        /// The function.
+        f: UniFn,
+    },
+}
+
+/// A univariate function the spatial score measures, each convex or concave on
+/// its whole domain, so its envelope gap at a point is the secant gap there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniFn {
+    /// `exp(z)`, convex.
+    Exp,
+    /// `log(z)`, concave on `z > 0`.
+    Log,
+    /// `sqrt(z)`, concave on `z >= 0`.
+    Sqrt,
+}
+
+impl UniFn {
+    fn eval(self, z: f64) -> f64 {
+        match self {
+            UniFn::Exp => z.exp(),
+            UniFn::Log => z.ln(),
+            UniFn::Sqrt => z.sqrt(),
+        }
+    }
+
+    /// Whether `[zl, zu]` lies in the function's domain.
+    fn domain_holds(self, zl: f64) -> bool {
+        match self {
+            UniFn::Exp => true,
+            UniFn::Log => zl > 0.0,
+            UniFn::Sqrt => zl >= 0.0,
+        }
+    }
 }
 
 /// Fraction of the way the split point is pulled from the node point to the box
@@ -800,6 +843,26 @@ fn score_term_gap(t: &ScoreTerm, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<f6
             }
             let secant = fl + (fu - fl) / (u - l) * (xi - l);
             Some((secant - fx).abs())
+        }
+        ScoreTerm::Univariate { col, a, b, f } => {
+            if !finite(col) || !(a.is_finite() && b.is_finite()) || a == 0.0 {
+                return None;
+            }
+            let (z1, z2) = (a * lb[col] + b, a * ub[col] + b);
+            let (zl, zu) = (z1.min(z2), z1.max(z2));
+            if !f.domain_holds(zl) {
+                return None;
+            }
+            if zu - zl <= 0.0 {
+                return Some(0.0);
+            }
+            let z = a * clamp(col) + b;
+            let (fl, fu, fz) = (f.eval(zl), f.eval(zu), f.eval(z.max(zl).min(zu)));
+            if !(fl.is_finite() && fu.is_finite() && fz.is_finite()) {
+                return None; // exp of a wide box overflows: no usable score
+            }
+            let secant = fl + (fu - fl) / (zu - zl) * (z.max(zl).min(zu) - zl);
+            Some((secant - fz).abs())
         }
     }
 }
@@ -868,6 +931,7 @@ pub fn select_spatial_score_variable(
         let ops: [Option<usize>; 2] = match *t {
             ScoreTerm::Bilinear(i, j) if i != j => [Some(i), Some(j)],
             ScoreTerm::Bilinear(i, _) | ScoreTerm::Power(i, _) => [Some(i), None],
+            ScoreTerm::Univariate { col, .. } => [Some(col), None],
         };
         if ops.iter().flatten().any(|&i| i >= n) {
             continue;
@@ -1812,6 +1876,73 @@ mod tests_1978 {
 
     /// The bilinear gap is the McCormick under- plus over-estimation at the point;
     /// a square and a power use their secant gap.
+    #[test]
+    fn univariate_score_gaps_are_the_secant_gaps() {
+        let (lb, ub) = ([0.0, 1.0], [2.0, 5.0]);
+        // exp(2 x0) on x0 in [0, 2]: z in [0, 4], at x0 = 1 (z = 2):
+        // secant 1 + (e^4 - 1) / 4 * 2, minus e^2.
+        let t = ScoreTerm::Univariate {
+            col: 0,
+            a: 2.0,
+            b: 0.0,
+            f: UniFn::Exp,
+        };
+        let g = score_term_gap(&t, &[1.0, 0.0], &lb, &ub).unwrap();
+        let want = 1.0 + (4f64.exp() - 1.0) / 4.0 * 2.0 - 2f64.exp();
+        assert!((g - want).abs() < 1e-12, "{g} vs {want}");
+        // log(x1) on [1, 5] at 3: concave, the secant lies below.
+        let t = ScoreTerm::Univariate {
+            col: 1,
+            a: 1.0,
+            b: 0.0,
+            f: UniFn::Log,
+        };
+        let g = score_term_gap(&t, &[0.0, 3.0], &lb, &ub).unwrap();
+        let want = 3f64.ln() - (5f64.ln() / 4.0 * 2.0);
+        assert!((g - want).abs() < 1e-12, "{g} vs {want}");
+        // No gap at an end of the box, none outside the domain, none on overflow.
+        assert_eq!(score_term_gap(&t, &[0.0, 1.0], &lb, &ub), Some(0.0));
+        let neg = ScoreTerm::Univariate {
+            col: 0,
+            a: -1.0,
+            b: 0.0,
+            f: UniFn::Sqrt,
+        };
+        assert!(score_term_gap(&neg, &[1.0, 0.0], &lb, &ub).is_none());
+        let wide = ScoreTerm::Univariate {
+            col: 0,
+            a: 1000.0,
+            b: 0.0,
+            f: UniFn::Exp,
+        };
+        assert!(score_term_gap(&wide, &[1.0, 0.0], &lb, &ub).is_none());
+    }
+
+    /// The univariate term is what moves the pick: with only a square of x2, x2
+    /// is picked; adding a larger exp gap on x0 picks x0.
+    #[test]
+    fn a_univariate_gap_competes_with_a_product_gap() {
+        let lb = [0.0, 0.0, 100.0];
+        let ub = [3.0, 1.0, 180.0];
+        let x = [1.5, 0.5, 140.0];
+        // x2^2 on [100, 180] at 140: secant gap 40 * 40 = 1600.
+        let bil = [ScoreTerm::Bilinear(2, 2)];
+        let (d, _) = pick(&lb, &ub, &x, &bil, &[]).unwrap();
+        assert_eq!(d.var_index, 2);
+        // exp(4 x0), z in [0, 12] at 6: secant gap about 8.1e4.
+        let both = [
+            ScoreTerm::Bilinear(2, 2),
+            ScoreTerm::Univariate {
+                col: 0,
+                a: 4.0,
+                b: 0.0,
+                f: UniFn::Exp,
+            },
+        ];
+        let (d, _) = pick(&lb, &ub, &x, &both, &[]).unwrap();
+        assert_eq!(d.var_index, 0);
+    }
+
     #[test]
     fn score_term_gaps_are_the_envelope_gaps() {
         let (lb, ub) = ([0.0, 0.0], [2.0, 4.0]);

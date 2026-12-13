@@ -377,6 +377,100 @@ def reset_bound_provenance() -> None:
     BOUND_PROVENANCE.clear()
 
 
+_UNI_KIND = {"exp": 0, "log": 1, "sqrt": 2}
+
+
+def spatial_score_univariate_enabled() -> bool:
+    """``DISCOPT_SPATIAL_SCORE_UNIVARIATE`` (performance-plan §155).
+
+    Adds the secant gap of ``exp``/``log``/``sqrt`` of an affine function of one
+    column to the #1978 spatial branching score, which otherwise sees only
+    products and powers. Branching-only: both children still cover the parent
+    box, so no bound or cut moves. Probe: ``tree/py_spatial_score_univariate_terms``.
+
+    **Graduated (default ON, 2026-12-13); ``=0`` restores the products-only score.**
+
+    Entry experiment: ann_fermentation_exp with ``x6 = 0.025 x2 - 3.5``
+    substituted (what ``DISCOPT_PRESOLVE_APPLY`` does) was open after 3,003 nodes
+    OFF and certified in 57 ON; the real file with the route ON certifies in 55
+    nodes / 5.8 s. Section 5 panels (30 s, interleaved, 0 problems in either):
+    default route, 198 instances (in-repo corpus + every MINLPLib instance with an
+    exp/log/sqrt opcode and <= 200 vars/cons), certified 138 -> 138, fires on 9,
+    changes a pick on 1 with the same bound (neutral); route ON, the 264 §154.4
+    instances, certified 119 -> 120 (ann_fermentation_exp, both reps), no loss.
+    Graduated under bar 2 reason (b): it removes the only bar-1 failure of the
+    presolve-apply route. Read at call time.
+    """
+    return _env_flag("DISCOPT_SPATIAL_SCORE_UNIVARIATE", default=True)
+
+
+def _affine_one_column(expr, model: Model):
+    """``(col, a, b)`` with ``expr == a * x[col] + b``, or ``None``.
+
+    Handles variable references, scalar constants, ``+``/``-``, negation and
+    multiplication or division by a constant; anything else (two columns, a
+    nonlinear node, an array) is ``None``.
+    """
+    from discopt._relax.term_classifier import _get_flat_index
+    from discopt.modeling.core import BinaryOp, Constant, UnaryOp
+
+    def walk(e):
+        if isinstance(e, Constant):
+            v = np.asarray(e.value, dtype=np.float64)
+            return (None, 0.0, float(v)) if v.size == 1 else None
+        if isinstance(e, UnaryOp):
+            if e.op != "neg":
+                return None
+            r = walk(e.operand)
+            return None if r is None else (r[0], -r[1], -r[2])
+        if isinstance(e, BinaryOp):
+            lft, rgt = walk(e.left), walk(e.right)
+            if lft is None or rgt is None:
+                return None
+            if e.op in ("+", "-"):
+                sg = 1.0 if e.op == "+" else -1.0
+                if lft[0] is not None and rgt[0] is not None and lft[0] != rgt[0]:
+                    return None
+                col = lft[0] if lft[0] is not None else rgt[0]
+                return (col, lft[1] + sg * rgt[1], lft[2] + sg * rgt[2])
+            if e.op == "*":
+                if lft[0] is None:
+                    return (rgt[0], lft[2] * rgt[1], lft[2] * rgt[2])
+                if rgt[0] is None:
+                    return (lft[0], rgt[2] * lft[1], rgt[2] * lft[2])
+                return None
+            if e.op == "/" and rgt[0] is None and rgt[2] != 0.0:
+                return (lft[0], lft[1] / rgt[2], lft[2] / rgt[2])
+            return None
+        idx = _get_flat_index(e, model)
+        return None if idx is None else (int(idx), 1.0, 0.0)
+
+    r = walk(expr)
+    if r is None or r[0] is None or r[1] == 0.0:
+        return None
+    if not (np.isfinite(r[1]) and np.isfinite(r[2])):
+        return None
+    return r
+
+
+def univariate_score_terms(general_nl, model: Model) -> list[tuple[int, float, float, int]]:
+    """The ``exp``/``log``/``sqrt`` calls in ``general_nl`` whose argument is an
+    affine function of one column, deduplicated, as ``(col, a, b, kind)``."""
+    from discopt.modeling.core import FunctionCall
+
+    out: set[tuple[int, float, float, int]] = set()
+    for e in general_nl:
+        if not isinstance(e, FunctionCall) or len(e.args) != 1:
+            continue
+        kind = _UNI_KIND.get(e.func_name)
+        if kind is None:
+            continue
+        r = _affine_one_column(e.args[0], model)
+        if r is not None:
+            out.add((r[0], float(r[1]), float(r[2]), kind))
+    return sorted(out)
+
+
 @dataclass
 class MccormickLPResult:
     """Outcome of one LP-form McCormick relaxation solve.
@@ -688,6 +782,14 @@ class MccormickLPRelaxer:
         self._score_terms: tuple[list[tuple[int, int]], list[tuple[int, int]]] = (
             sorted((int(a), int(b)) for a, b in self._terms.bilinear),
             sorted((int(i), int(p)) for i, p in self._terms.monomial),
+        )
+        # performance-plan §155: the model's exp/log/sqrt of an affine function
+        # of one column, as ``(col, a, b, kind)`` (kind 0 exp, 1 log, 2 sqrt),
+        # for the same score. Empty with ``DISCOPT_SPATIAL_SCORE_UNIVARIATE=0``.
+        self._score_univariate: list[tuple[int, float, float, int]] = (
+            univariate_score_terms(self._terms.general_nl, model)
+            if spatial_score_univariate_enabled()
+            else []
         )
         # Opt-in per-node PSD (moment) cut separation (W2e): enforce the lifted
         # moment matrix M = [[1, x^T],[x, X]] >= 0 by separating dense clique cuts

@@ -16268,7 +16268,19 @@ def _register_spatial_score_terms(tree, relaxer) -> bool:
     bil = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
     pcols = np.asarray([i for i, _ in monos], dtype=np.int64)
     pexps = np.asarray([float(p) for _, p in monos], dtype=np.float64)
-    tree.set_spatial_score_terms(bil, pcols, pexps)
+    uni = getattr(relaxer, "_score_univariate", None) or []
+    if uni:
+        tree.set_spatial_score_terms(
+            bil,
+            pcols,
+            pexps,
+            np.asarray([t[0] for t in uni], dtype=np.int64),
+            np.asarray([t[1] for t in uni], dtype=np.float64),
+            np.asarray([t[2] for t in uni], dtype=np.float64),
+            np.asarray([t[3] for t in uni], dtype=np.int64),
+        )
+    else:
+        tree.set_spatial_score_terms(bil, pcols, pexps)
     return True
 
 
@@ -30936,6 +30948,11 @@ def solve_model(
         )
     if _spatial_score_registered:
         _solver_stats["tree/py_spatial_score_picks"] = float(tree.spatial_score_picks())
+        # performance-plan §155 probe: univariate terms the score saw (0 when
+        # DISCOPT_SPATIAL_SCORE_UNIVARIATE is off or the model has none).
+        _solver_stats["tree/py_spatial_score_univariate_terms"] = float(
+            len(getattr(_mc_lp_relaxer, "_score_univariate", None) or [])
+        )
     if _compl_pairs_registered:
         # #2167 probe: dichotomies taken. Present only when pairs were registered,
         # so a missing key means "the branch was never armed", not "it fired 0x".

@@ -22499,3 +22499,70 @@ The route (default OFF, opt-in) ships with the scope the panel measured:
 
 No panel instance is LP or MILP, all reduce by at least 10%, and none raised
 or was fully fixed, so 154.4's numbers stand for this scope.
+
+## 155. Univariate terms in the spatial branching score (2026-12-13)
+
+`DISCOPT_SPATIAL_SCORE_UNIVARIATE`, default ON. The #1978 scored rule now
+also counts the secant gap of `exp`, `log` and `sqrt` of an affine function
+of one column. It is branching-only: no bound or cut moves.
+
+### 155.1 The cause of the §154.4 loss
+
+ann_fermentation_exp certified with the presolve route OFF and not ON, in
+every rep. Measured on a hand-built copy, deterministic, `max_nodes` 3000,
+eliminating the route's four columns one at a time:
+
+| eliminated | result |
+|---|---|
+| none | certified, 267 nodes |
+| x4, x8 or x11 alone | certified, 161 to 179 nodes |
+| x6 alone | open, bound -100.026 at 3003 nodes |
+| all four | open, bound -100.023 at 3023 nodes |
+
+The row `x6 = 0.025 x2 - 3.5` makes the defined-variable detector mark x2,
+the objective's denominator, so x2 is not branched on. Without that row x2 is
+a candidate. Its only scored term is the lifted quotient's product, while the
+tanh rows' `exp(2 x0)` and `exp(2 x1)` sit in `general_nl`, where the rule
+did not look. It split x2 on 81 of 307 nodes. With the score off, the x6
+model certifies in 167 nodes and the four-column model in 141.
+
+### 155.2 Carrying the original marks over (falsified)
+
+Hypothesis: re-apply the original model's marks to the reduced model. With
+x6 alone eliminated and x2 kept marked, it certifies in 199 nodes. On the
+full reduction the carried marks are {x0, x1, x2, x3, x5, x9, x10}: every one
+of 153 branches went to x7, and the model stayed open. Built behind a
+ContextVar and measured on the real route; not shipped. (An earlier report
+of "certifies in 199 nodes" was from the x6-only probe; it is retracted.)
+
+### 155.3 Entry experiment
+
+Same hand-built models, `max_nodes` 3000:
+
+| model | OFF | ON |
+|---|---|---|
+| base | 267 nodes | 267 nodes (identical branching) |
+| x6 eliminated | open at 3003 | certified, 57 nodes |
+| all four eliminated | open at 3023 | certified, 55 nodes |
+| real file, route ON, 30 s | uncertified | certified, 55 nodes, 5.8 s |
+
+### 155.4 Panels (30 s, interleaved, flag ON vs OFF)
+
+- Default route: 198 instances (the in-repo corpus plus every MINLPLib
+  instance with an exp/log/sqrt opcode and at most 200 variables and
+  constraints). 0 problems. Certified 138 -> 138. Terms registered on 9;
+  the rule changed a pick on 1 (least, 270 picks, same bound). A second rep
+  on those 9 plus the two rep-0 flips (tls5, tspn10, where nothing
+  registered, so both arms ran the same code): 3 -> 3, no flip repeated.
+- Route ON (`DISCOPT_PRESOLVE_APPLY=1`), the 264 §154.4 instances. 0
+  problems, 425 incumbent checks. Certified 119 -> 120: ann_fermentation_exp
+  gained, in this rep and the second rep on the 6 fired instances; no loss.
+  hda had an incumbent OFF and none ON in both reps, with 0 scored picks and
+  identical bounds. Six interleaved local runs found it once per arm in
+  three: it arrives at the time limit.
+- SGM wall ON/OFF: 4.43/4.45 (default route), 10.34/10.42 (route ON).
+
+Graduated under §5 bar 2 reason (b): neutral on the default route, and it
+removes the only bar-1 failure of the presolve-apply route. That route's own
+default is unchanged (OFF, owner decision); a re-run of its §154.4 panel is
+what would change it.
