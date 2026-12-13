@@ -21859,10 +21859,24 @@ coefficient-growth guard.
 | rep | fired | certified OFF / ON | incumbents OFF / ON | SGM wall ON/OFF |
 |---|---|---|---|---|
 | 1 (before the residual fix) | 260 | 118 / 121 | 219 / 215 | 0.932 |
-| 2 | 262 | 119 / 122 | 220 / 218 | 0.935 |
+| 2 (before the build limits) | 262 | 119 / 122 | 220 / 218 | 0.935 |
+| 3 (final build) | 263 | 118 / 121 | 222 / 218 | 0.940 |
 
-Both reps: 0 wrong, 0 lifted points rejected by `verify_point`.
-Solved in both ON reps and neither OFF rep: kall_circlesrectangles_c1r13,
-rsyn0820m04hfsg, wastewater12m2, watercontamination0202. Lost in both:
-ann_fermentation_exp (aggregation weakens its bounding; Python tree both
-arms).
+All reps: 0 wrong, 0 lifted points rejected by `verify_point`. Rep 3 has no
+ON-only kill (acopf_caseactivsg25k_qcqp was RSS-killed ON in reps 1 and 2).
+Solved in both ON reps of 2 and 3 and neither OFF rep:
+kall_circlesrectangles_c1r13, rsyn0820m04hfsg, wastewater12m2
+(watercontamination0202 in reps 1 and 2, ann_compressor_exp in reps 1 and
+3). Lost in all three: ann_fermentation_exp (aggregation weakens its
+bounding; Python tree both arms).
+
+Incumbents, reps 2 and 3 alike: ON loses camcns, gancns, chp_partload,
+crudeoil_lee3_06, crudeoil_lee3_07 and wager, and gains arki0005,
+crudeoil_li05, gams02 and space960. The #2469 heuristics-first phase runs on
+the reduced model (once, with the remaining budget); on a standalone wager
+run neither arm found its point, so these are which point the wall-clock
+heuristics reach, but the losses repeat and are recorded as a cost.
+
+Verdict: bar 1 (cert-clean) passes on all three reps. Bar 2: certifications
++3 net and wall 6% lower on the certified set, incumbents -4 net. Default
+OFF; graduation is the owner's call on this record.
