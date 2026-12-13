@@ -22190,3 +22190,27 @@ Verdict: bar 1 (cert-clean) passes on all three reps. Bar 2: certifications
 +3 net and wall 6% lower on the certified set, incumbents -4 net. Graduated
 default ON by the owner (2026-12-13) as a faithful port of SCIP's default
 aggregations; `DISCOPT_PRESOLVE_APPLY=0` opts out.
+
+### 153.5 What ships, and what default ON found
+
+Smoke with the route on by default failed 39 tests; all passed with it off.
+The route now ships with the scope the panel measured:
+
+- It runs only when the pass removes at least 10% of the columns, the
+  property that selected the panel. About 320 MINLPLib instances reduce by
+  less and were never measured; one of them, kall_congruentcircles_c51
+  (1 of 14 columns), went from under 20k nodes to 514k with the route.
+- LP and MILP decline: their engines presolve and return duals the lifted
+  result drops. QP keeps the route (the six panel QPs certify in both arms).
+- A lifted objective that differs from the reduced one falls back to the
+  original solve instead of raising: an ill-scaled LP (coefficients near
+  1e14) differed by 4e-5.
+- When every column is fixed, the single point is verified on the original
+  and returned as the optimum; the convex-NLP route returned
+  `iteration_limit` on such a model, with or without the route.
+- The reduced model of a GDP-lowered model keeps its auxiliaries' reserved
+  names (`model_from_repr(..., allow_generated_names=True)`); the rebuild
+  was refused for every lowered model.
+
+No panel instance is LP or MILP, all reduce by at least 10%, and none raised
+or was fully fixed, so 153.4's numbers stand for this scope.

@@ -14836,7 +14836,7 @@ class Model:
         """
         if name in self._names:
             raise ValueError(f"Name '{name}' already used in model")
-        if name.startswith(GDP_AUX_PREFIX):
+        if name.startswith(GDP_AUX_PREFIX) and not getattr(self, "_allow_generated_names", False):
             raise ValueError(
                 f"Name {name!r} is reserved: the {GDP_AUX_PREFIX!r} prefix belongs to "
                 "GDP compiler auxiliaries (disjunction selectors, Tseitin variables), "
@@ -15711,7 +15711,7 @@ def _rebalance_deep_sum(expr: "Expression") -> "Expression":
     return terms[0]
 
 
-def model_from_repr(rep, name: str) -> Model:
+def model_from_repr(rep, name: str, allow_generated_names: bool = False) -> Model:
     """Build a Python :class:`Model` from a Rust ``ModelRepr``.
 
     Shared by :func:`from_nl` (whose ``rep`` comes from the ``.nl`` parser) and
@@ -15733,6 +15733,11 @@ def model_from_repr(rep, name: str) -> Model:
     from discopt._relax.nl_reconstruction import reconstruct_dag
 
     m = Model(name)
+    # A faithful copy of a model that already holds a GDP lowering's auxiliaries
+    # (the presolve-apply route's reduced model) keeps their reserved names; a
+    # parsed or user-facing rebuild still refuses them (``Model._check_name``).
+    if allow_generated_names:
+        m._allow_generated_names = True
 
     var_types = rep.var_types()
     var_names = rep.var_names()
@@ -15760,6 +15765,7 @@ def model_from_repr(rep, name: str) -> Model:
             var.ub = np.broadcast_to(np.clip(np.asarray(ub, dtype=np.float64), 0.0, 1.0), shape)
         elif vt == "integer":
             m.integer(vname, shape=shape, lb=lb, ub=ub)
+    m.__dict__.pop("_allow_generated_names", None)
 
     # A model whose every row is linear takes its rows as matrix blocks
     # (``DISCOPT_NL_LINEAR_MATRIX``); only the objective is rebuilt as an expression.

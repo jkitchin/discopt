@@ -69,6 +69,12 @@ _MAX_SWEEPS = 8
 #: later does not run (the chain so far is still exact). Without it the build took
 #: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes).
 _BUILD_SHARE = 0.25
+#: The route runs only when the pass removes at least this share of the model's
+#: scalar columns: the property that selected its graduation panel (264 MINLPLib
+#: instances, performance-plan §153.4). Below it (about 320 MINLPLib instances) it
+#: was never measured, and kall_congruentcircles_c51 (1 of 14 columns) went from
+#: under 20k nodes to 514k.
+_MIN_REDUCTION = 0.10
 
 
 def apply_enabled() -> bool:
@@ -107,6 +113,13 @@ def _decline_reason(model: "Model") -> Optional[str]:
         return "fast-API linear objective"
     if getattr(model, "_builder_quadratic_objective", None) is not None:
         return "fast-API quadratic objective"
+    # LP and MILP go to engines with their own presolve that also return duals and
+    # sensitivities the lifted result would drop. QP keeps the route: on the six
+    # panel QPs it certified in both arms, faster on two (performance-plan §153.4).
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    if classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP):
+        return "LP/MILP: its engine presolves and reports duals"
     return None
 
 
@@ -147,7 +160,20 @@ def try_solve(
     if chain.variables_eliminated == 0:
         logger.info("%s: nothing to substitute in %r", FLAG, model.name)
         return None
-    reduced = model_from_repr(reduced_repr, model.name)
+    n_cols = int(sum(int(v.size) for v in model._variables))
+    if chain.variables_eliminated < _MIN_REDUCTION * n_cols:
+        logger.info(
+            "%s: not reducing %r (%d of %d columns, below %.0f%%)",
+            FLAG,
+            model.name,
+            chain.variables_eliminated,
+            n_cols,
+            100 * _MIN_REDUCTION,
+        )
+        return None
+    # Names come from the model, already validated there; a GDP lowering's
+    # auxiliaries keep their reserved names in the copy.
+    reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
     # Neither repr is read again: release them before the solve, whose peak memory
@@ -167,6 +193,9 @@ def try_solve(
         chain.n_sweeps,
         build_s,
     )
+
+    if n_red == 0:
+        return _single_point(model, chain, n_orig, rows_before, build_s, t0)
 
     args = dict(solve_args)
     for derived in ("llm", "sensitivity", "validate"):
@@ -242,9 +271,63 @@ def try_solve(
     if check.objective is not None:
         obj = float(res.objective)
         if abs(float(check.objective) - obj) > 1e-6 * max(1.0, abs(obj)):
-            raise RuntimeError(
-                f"{FLAG}: the original objective at the lifted point is "
-                f"{check.objective!r}, the reduced model's {obj!r}. The substitution "
-                "is not exact, so the reduced bound is not a certificate."
+            # The substitution is not exact on this model to this tolerance (an
+            # ill-scaled row: coefficients near 1e14 in #1956's test), so the reduced
+            # bound is no certificate for the original: solve the original.
+            logger.warning(
+                "%s: original objective %r at the lifted point, reduced %r; the "
+                "reduction is not exact here, solving the original",
+                FLAG,
+                check.objective,
+                obj,
             )
+            return None
+    return out
+
+
+def _single_point(
+    model: "Model", chain: Any, n_orig: int, rows_before: int, build_s: float, t0: float
+) -> Optional[SolveResult]:
+    """Every column is fixed by an exact elimination: the feasible set is at most one
+    point. Verified on the original, it is the optimum and its objective the bound;
+    otherwise ``None`` (the original solve decides, infeasibility included). A solve of
+    the empty model proves nothing more and its route may not certify a constant
+    (the convex-NLP route returned ``iteration_limit`` on one)."""
+    from discopt.modeling.core import SolveResult
+    from discopt.validation.feasibility import verify_point
+
+    flat = np.asarray(chain.postsolve([]), dtype=np.float64)
+    if flat.size != n_orig:
+        raise RuntimeError(f"{FLAG}: postsolve returned {flat.size} values for {n_orig} columns")
+    check = verify_point(model, flat, with_objective=True)
+    if not check.ok or check.objective is None:
+        logger.info("%s: the single remaining point fails the original (%s)", FLAG, check.reason)
+        return None
+    obj = float(check.objective)
+    x: dict[str, Any] = {}
+    off = 0
+    for v in model._variables:
+        size = int(v.size)
+        seg = flat[off : off + size]
+        x[v.name] = seg.reshape(tuple(v.shape)) if v.shape else np.asarray(seg[0])
+        off += size
+    out = SolveResult(
+        status="optimal",
+        objective=obj,
+        bound=obj,
+        gap=0.0,
+        x=x,
+        wall_time=time.perf_counter() - t0,
+        node_count=0,
+        solver_stats={
+            "presolve_apply/columns_before": float(n_orig),
+            "presolve_apply/columns_after": 0.0,
+            "presolve_apply/rows_before": float(rows_before),
+            "presolve_apply/build_s": build_s,
+        },
+        gap_certified=True,
+        algorithm_route=f"[presolve-apply {n_orig}->0 cols] every column fixed; "
+        "the one point verified on the original",
+    )
+    out._model = model
     return out

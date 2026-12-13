@@ -48,7 +48,8 @@ def _chain(sense="min"):
     m.subject_to(z[0] - y == 0.5)
     m.subject_to(z[1] + 3.0 * x == 2.0)
     m.subject_to(y + z[1] <= 6.0)
-    obj = (x - 1.2) ** 2 + 0.1 * y - 0.05 * z[0] + 0.2 * z[1]
+    # ``exp`` keeps it an NLP (the route declines LP and MILP).
+    obj = (x - 1.2) ** 2 + dm.exp(0.2 * x) + 0.1 * y - 0.05 * z[0] + 0.2 * z[1]
     if sense == "min":
         m.minimize(obj)
     else:
@@ -109,7 +110,7 @@ def test_reduced_infeasible_falls_back_to_the_original(flag_on):
     x = m.continuous("x", lb=0.0, ub=1.0)
     y = m.continuous("y", lb=0.0, ub=1.0)
     m.subject_to(y - x == 5.0)  # y = x + 5 lies outside y's box
-    m.minimize((x - 0.3) ** 2 + y)
+    m.minimize((x - 0.3) ** 2 + y + dm.exp(0.1 * x))
     r = m.solve(time_limit=30)
     assert r.status == "infeasible"
     assert not str(r.algorithm_route or "").startswith(PREFIX)
@@ -142,6 +143,12 @@ def test_declines_declared_logic():
     m2 = dm.Model("noobj")
     m2.continuous("x", lb=0.0, ub=1.0)
     assert PA._decline_reason(m2) == "no objective"
+    m3 = dm.Model("lp")
+    u = m3.continuous("u", lb=0.0, ub=1.0)
+    v = m3.continuous("v", lb=0.0, ub=1.0)
+    m3.subject_to(u - v == 0.25)
+    m3.minimize(u + 2.0 * v)
+    assert "LP/MILP" in str(PA._decline_reason(m3))
 
 
 def test_integer_doubleton_and_multi_aggregation(flag_on, monkeypatch):
@@ -187,6 +194,7 @@ def _all_fixed():
     y = m.continuous("y", lb=0.0, ub=5.0)
     m.subject_to(x == 1.0)
     m.subject_to(y - x == 1.0)
+    m.subject_to(dm.exp(0.1 * x) <= 5.0)  # an NLP; empty once x and y are fixed
     m.minimize(3.0 * x + y)
     return m
 
@@ -248,3 +256,17 @@ def test_build_respects_its_time_budget():
     assert full.n_sweeps >= 1 and full.variables_eliminated > 0
     _, none = rep.substitute(8, time_limit=0.0)
     assert none.n_sweeps == 0 and none.variables_eliminated == 0
+
+
+def test_a_small_reduction_declines(flag_on):
+    """Below ``_MIN_REDUCTION`` of the columns the route was never measured
+    (kall_congruentcircles_c51, 1 of 14, went from <20k to 514k nodes): it declines."""
+    m = dm.Model("small")
+    x = m.continuous("x", shape=(19,), lb=-1.0, ub=1.0)
+    y = m.continuous("y", lb=-10.0, ub=10.0)
+    m.subject_to(y - 2.0 * x[0] == 0.5)  # the one doubleton: 1 of 20 columns
+    m.subject_to(dm.sum(x) + y <= 3.0)
+    m.minimize(dm.sum((x - 0.3) ** 2) + 0.1 * y)
+    r = m.solve(time_limit=30)
+    assert not str(r.algorithm_route or "").startswith(PREFIX), r.algorithm_route
+    assert r.status == "optimal"
