@@ -11211,8 +11211,14 @@ class Model:
             # a tightened model of its own (RENS, a relaxation probe...) is a nested
             # ``Model.solve``; recentring those broke bound neutrality on unshifted
             # models (graduation panel: 4stufen, hda, heatexch_gen* reported moved
-            # variables although the user's model has nothing to move).
-            and _SOLVE_DEPTH.get() == 1
+            # variables although the user's model has nothing to move). The
+            # presolve-apply route's reduced model (``DISCOPT_PRESOLVE_APPLY``) is the
+            # caller's solve too, one level down: without recentring the native kernel
+            # refused st_e16's reduced model (certified in 1 s unreduced).
+            and (
+                _SOLVE_DEPTH.get() == 1
+                or (_SOLVE_DEPTH.get() == 2 and getattr(self, "_presolve_reduced", False))
+            )
             and not getattr(self, "_recentre_inner", False)
             and not stream
             and lazy_constraints is None

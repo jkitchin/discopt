@@ -210,3 +210,22 @@ def test_empty_lp_outcome_carries_empty_duals():
     assert out.status == "optimal" and out.objective == 4.5
     assert out.row_dual is not None and out.row_dual.size == 0
     assert out.col_dual is not None and out.col_dual.size == 0
+
+
+def test_reduced_model_is_recentred(flag_on, monkeypatch):
+    """The reduced model is the caller's solve one level down: it is recentred
+    like a top-level solve. Without it the native kernel refused MINLPLib st_e16's
+    reduced model, which then ran on the Python tree (certified in 1 s unreduced)."""
+    from discopt.modeling import _recentre
+
+    seen = []
+    real = _recentre.recentre
+
+    def spy(model, *a, **k):
+        seen.append(bool(getattr(model, "_presolve_reduced", False)))
+        return real(model, *a, **k)
+
+    monkeypatch.setattr(_recentre, "recentre", spy)
+    r = _chain().solve(time_limit=30)
+    assert r.algorithm_route.startswith(PREFIX), r.algorithm_route
+    assert True in seen, f"the reduced model was never offered to recentring: {seen}"

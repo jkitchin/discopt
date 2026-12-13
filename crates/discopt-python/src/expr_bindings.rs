@@ -1644,6 +1644,21 @@ impl PyModelRepr {
 
         let (models, chain) = substitute_to_fixpoint(&self.inner, max_sweeps);
         let reduced = models.last().expect("seeded with the input model").clone();
+        // Postsolve reads only each model's variable table (`postsolve_point`), so
+        // the chain keeps no expression arena or row: holding every intermediate
+        // model whole cost ~25% more peak memory than the solve itself on MINLPLib
+        // acopf_caseactivsg25k_qcqp (killed at 4.5 GB; 3.7 GB unreduced).
+        let models: Vec<ModelRepr> = models
+            .into_iter()
+            .map(|m| ModelRepr {
+                arena: discopt_core::expr::ExprArena::new(),
+                objective: discopt_core::expr::ExprId(0),
+                objective_sense: m.objective_sense,
+                constraints: Vec::new(),
+                variables: m.variables,
+                n_vars: m.n_vars,
+            })
+            .collect();
         Ok((
             PyModelRepr {
                 n_builder_constraints: 0,
@@ -1746,6 +1761,8 @@ impl PySubstitutionChain {
             d.set_item("pivots_rejected", st.pivots_rejected)?;
             d.set_item("growth_rejected", st.growth_rejected)?;
             d.set_item("ineligible_rejected", st.ineligible_rejected)?;
+            d.set_item("residuals_dropped", st.residuals_dropped)?;
+            d.set_item("rows_cancelled", st.rows_cancelled)?;
             d.set_item("infeasible_detected", st.infeasible_detected)?;
             d.set_item("aborted", st.aborted.clone())?;
             out.append(d)?;

@@ -138,6 +138,10 @@ def try_solve(
         return None
     reduced = model_from_repr(reduced_repr, model.name)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
+    rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
+    # Neither repr is read again: release them before the solve, whose peak memory
+    # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
+    del pristine, reduced_repr
     n_orig = int(sum(int(v.size) for v in model._variables))
     n_red = int(sum(int(v.size) for v in reduced._variables))
     build_s = time.perf_counter() - t0
@@ -147,8 +151,8 @@ def try_solve(
         model.name,
         n_orig,
         n_red,
-        pristine.n_constraints,
-        reduced_repr.n_constraints,
+        rows_before,
+        rows_after,
         chain.n_sweeps,
         build_s,
     )
@@ -165,8 +169,8 @@ def try_solve(
         {
             "presolve_apply/columns_before": float(n_orig),
             "presolve_apply/columns_after": float(n_red),
-            "presolve_apply/rows_before": float(pristine.n_constraints),
-            "presolve_apply/rows_after": float(reduced_repr.n_constraints),
+            "presolve_apply/rows_before": float(rows_before),
+            "presolve_apply/rows_after": float(rows_after),
             "presolve_apply/build_s": build_s,
         }
     )

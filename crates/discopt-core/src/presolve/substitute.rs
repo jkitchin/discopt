@@ -150,6 +150,12 @@ const FEAS_TOL: f64 = 1e-9;
 /// Relative tolerance for accepting a multiplier, offset or fixed value as
 /// integral when the eliminated column is integer.
 const INTEGRAL_TOL: f64 = 1e-12;
+/// A kept row's merged coefficient on a surviving column is a cancellation
+/// residual, and is dropped, when it is at most this fraction of the summed
+/// magnitudes that produced it: SCIP drops an aggregated coefficient that
+/// `SCIPisZero` (`numerics/epsilon`, absolute 1e-9); this is the relative,
+/// round-off-sized form of the same rule.
+const CANCEL_REL: f64 = 1e-12;
 
 /// How an eliminated variable is recovered from the reduced solution.
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +221,11 @@ pub struct SubstitutionStats {
     pub records: Vec<SubstitutionRecord>,
     /// `old_block -> Some(new_block)` for survivors, `None` for eliminated.
     pub block_map: Vec<Option<usize>>,
+    /// Cancellation residuals dropped from kept linear rows (see `CANCEL_REL`).
+    pub residuals_dropped: usize,
+    /// Kept linear rows that cancelled to a satisfied constant relation and
+    /// were removed.
+    pub rows_cancelled: usize,
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -589,7 +600,7 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
         "substitution invariant: exactly one dropped equality per eliminated block"
     );
 
-    let new_model = rewrite_model(
+    let (new_model, residuals_dropped, rows_cancelled) = rewrite_model(
         model,
         &records,
         &drop_rows,
@@ -604,6 +615,8 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
     stats.equalities_dropped = drop_rows.len();
     stats.records = records;
     stats.block_map = block_map;
+    stats.residuals_dropped = residuals_dropped;
+    stats.rows_cancelled = rows_cancelled;
     (new_model, stats)
 }
 
@@ -1019,7 +1032,7 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
     }
     let lb: Vec<f64> = vec![f64::NEG_INFINITY; n_blocks];
     let ub: Vec<f64> = vec![f64::INFINITY; n_blocks];
-    let new_model = rewrite_model(
+    let (new_model, residuals_dropped, rows_cancelled) = rewrite_model(
         model,
         &records,
         &HashSet::new(),
@@ -1033,6 +1046,8 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
     stats.equalities_dropped = rows_dropped;
     stats.records = records;
     stats.block_map = block_map;
+    stats.residuals_dropped = residuals_dropped;
+    stats.rows_cancelled = rows_cancelled;
     (new_model, stats)
 }
 
@@ -1225,7 +1240,7 @@ fn rewrite_model(
     lb: &[f64],
     ub: &[f64],
     range_rows: &HashMap<usize, RangeRow>,
-) -> ModelRepr {
+) -> (ModelRepr, usize, usize) {
     let old = &model.arena;
     let mut new = ExprArena::with_capacity(old.len());
     let mut map: Vec<Option<ExprId>> = vec![None; old.len()];
@@ -1301,6 +1316,13 @@ fn rewrite_model(
     };
 
     let objective = rewriter.rewrite(model.objective);
+    let (old_leaf_to_block, _, _) = scalar_leaf_maps(model);
+    let defs: HashMap<usize, &SubstDef> = records
+        .iter()
+        .map(|r| (r.eliminated_block, &r.def))
+        .collect();
+    let mut residuals_dropped = 0usize;
+    let mut rows_cancelled = 0usize;
     let mut constraints: Vec<ConstraintRepr> = Vec::with_capacity(model.constraints.len());
     for (ci, c) in model.constraints.iter().enumerate() {
         if let Some(rr) = range_rows.get(&ci) {
@@ -1324,6 +1346,25 @@ fn rewrite_model(
         if drop_rows.contains(&ci) {
             continue;
         }
+        if let Some(clean) = cancelled_row(model, c, &old_leaf_to_block, &defs, block_map) {
+            residuals_dropped += clean.residuals;
+            if clean.terms.is_empty() && clean.satisfied {
+                rows_cancelled += 1;
+                continue;
+            }
+            if !clean.terms.is_empty() {
+                let body = linear_expr(&mut rewriter.new, &survivor_node, &clean.terms, 0.0);
+                constraints.push(ConstraintRepr {
+                    body,
+                    sense: c.sense,
+                    rhs: clean.rhs,
+                    name: c.name.clone(),
+                });
+                continue;
+            }
+            // A violated constant relation: keep the row as written, so FBBT
+            // reports the infeasibility from the model the user can read.
+        }
         constraints.push(ConstraintRepr {
             body: rewriter.rewrite(c.body),
             sense: c.sense,
@@ -1342,20 +1383,130 @@ fn rewrite_model(
         if v.size == 1 && !v.lb.is_empty() && !v.ub.is_empty() {
             v.lb[0] = v.lb[0].max(lb[b]);
             v.ub[0] = v.ub[0].min(ub[b]);
+            // The caller accepted this box as feasible up to its tolerance, but it can
+            // still come out crossed by round-off (MINLPLib hda: x210 in
+            // [3.93, 3.9299999999999997] after a transfer). Left crossed, the reduced
+            // model fails `Model.validate` ("lb > ub"); it is one point, so collapse it.
+            if v.lb[0] > v.ub[0] {
+                let mid = 0.5 * (v.lb[0] + v.ub[0]);
+                v.lb[0] = mid;
+                v.ub[0] = mid;
+            }
         }
         v.offset = running;
         running += v.size;
         variables.push(v);
     }
 
-    ModelRepr {
-        arena: rewriter.new,
-        objective,
-        objective_sense: model.objective_sense,
-        constraints,
-        variables,
-        n_vars: running,
+    (
+        ModelRepr {
+            arena: rewriter.new,
+            objective,
+            objective_sense: model.objective_sense,
+            constraints,
+            variables,
+            n_vars: running,
+        },
+        residuals_dropped,
+        rows_cancelled,
+    )
+}
+
+/// A kept linear row resolved into surviving columns with its cancellation
+/// residuals removed.
+struct CleanRow {
+    terms: Vec<(usize, f64)>,
+    rhs: f64,
+    residuals: usize,
+    /// With no terms left: whether the constant relation `0 sense rhs` holds.
+    satisfied: bool,
+}
+
+/// Resolve a kept linear row through the eliminations. `None` when the row is
+/// not linear or no merged coefficient is a cancellation residual (the row is
+/// then rewritten as written). MINLPLib hda: a splitter `a = b + c` with
+/// `b = 0.95·a`, `c = 0.05·a` substituted became `(1 - 0.95 - 0.05)·a == 0`,
+/// i.e. `4.2e-17·a == 0`, which FBBT read, exactly, as `a = 0`, cutting off
+/// every feasible point. Dropping a residual only enlarges the reduced
+/// feasible set, so a bound stays valid; points are verified on the original.
+fn cancelled_row(
+    model: &ModelRepr,
+    c: &ConstraintRepr,
+    leaf_to_block: &HashMap<ExprId, usize>,
+    defs: &HashMap<usize, &SubstDef>,
+    block_map: &[Option<usize>],
+) -> Option<CleanRow> {
+    let row = linear_row(model, c, leaf_to_block)?;
+    if !row.terms.iter().any(|(b, _)| defs.contains_key(b)) {
+        return None;
     }
+    let mut constant = row.constant;
+    let mut scale = constant.abs();
+    // survivor block -> (merged coefficient, summed |contributions|)
+    let mut acc: Vec<(usize, f64, f64)> = Vec::new();
+    let mut add = |b: usize, a: f64, acc: &mut Vec<(usize, f64, f64)>| {
+        if let Some(slot) = acc.iter_mut().find(|(k, _, _)| *k == b) {
+            slot.1 += a;
+            slot.2 += a.abs();
+        } else {
+            acc.push((b, a, a.abs()));
+        }
+    };
+    for &(b, cb) in &row.terms {
+        match defs.get(&b) {
+            None => add(b, cb, &mut acc),
+            Some(SubstDef::Fixed(v)) => {
+                constant += cb * v;
+                scale += (cb * v).abs();
+            }
+            Some(SubstDef::Affine {
+                source_block,
+                coeff,
+                offset,
+            }) => {
+                add(*source_block, cb * coeff, &mut acc);
+                constant += cb * offset;
+                scale += (cb * offset).abs();
+            }
+            Some(SubstDef::Linear { terms, offset }) => {
+                for &(s, a) in terms {
+                    add(s, cb * a, &mut acc);
+                }
+                constant += cb * offset;
+                scale += (cb * offset).abs();
+            }
+        }
+    }
+    let mut residuals = 0usize;
+    let mut terms: Vec<(usize, f64)> = Vec::with_capacity(acc.len());
+    for (b, a, mag) in acc {
+        if a == 0.0 {
+            continue;
+        }
+        if a.abs() <= CANCEL_REL * mag {
+            residuals += 1;
+            continue;
+        }
+        // Survivors are renumbered by `block_map`; `linear_expr` takes old ids.
+        debug_assert!(block_map[b].is_some(), "a resolved term must be a survivor");
+        terms.push((b, a));
+    }
+    if residuals == 0 {
+        return None;
+    }
+    let rhs = c.rhs - constant;
+    let tol = FEAS_TOL * (1.0 + scale.max(c.rhs.abs()));
+    let satisfied = match c.sense {
+        ConstraintSense::Eq => rhs.abs() <= tol,
+        ConstraintSense::Le => rhs >= -tol,
+        ConstraintSense::Ge => rhs <= tol,
+    };
+    Some(CleanRow {
+        terms,
+        rhs,
+        residuals,
+        satisfied,
+    })
 }
 
 struct Rewriter<'a> {
@@ -2252,5 +2403,166 @@ mod tests {
             n_vars: 3,
         };
         assert_eq!(multiaggregate_singletons(&m).1.variables_eliminated, 0);
+    }
+    #[test]
+    fn a_box_crossed_by_round_off_collapses_to_a_point() {
+        // x = 0.1·y with x in [0.086, 0.086]: y's transferred box is
+        // 0.086 · (1 / 0.1) = 0.8599999999999999, one ulp below y's own lower
+        // bound 0.86. Accepted as feasible, it must not come out crossed
+        // (MINLPLib hda: x210 in [3.93, 3.9299999999999997]).
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let c = row(
+            &mut arena,
+            &[(1.0, xv), (-0.1, yv)],
+            ConstraintSense::Eq,
+            0.0,
+        );
+        let obj = lin(&mut arena, &[(1.0, yv)]);
+        let m = ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![c],
+            variables: finalize(vec![
+                vinfo("x", 0.086, 0.086, VarType::Continuous),
+                vinfo("y", 0.86, 4.0, VarType::Continuous),
+            ]),
+            n_vars: 2,
+        };
+        let (red, st) = substitute_variables(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        assert!(!st.infeasible_detected);
+        let (lo, hi) = (red.variables[0].lb[0], red.variables[0].ub[0]);
+        assert!(lo <= hi, "crossed box [{lo}, {hi}]");
+        assert!((lo - 0.86).abs() < 1e-12);
+    }
+
+    /// The splitter `a = b + c`, `b = 0.95·a`, `c = 0.05·a` (plus `extra` on
+    /// the balance row, and `rhs`): after `b` and `c` go, the balance row reads
+    /// `(1 - 0.95 - 0.05)·a`, which is 4.2e-17·a in floating point, not zero.
+    fn splitter_model(extra: bool, rhs: f64) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let av = scalar_var(&mut arena, "a", 0);
+        let bv = scalar_var(&mut arena, "b", 1);
+        let cv = scalar_var(&mut arena, "c", 2);
+        let dv = scalar_var(&mut arena, "d", 3);
+        let r1 = row(
+            &mut arena,
+            &[(1.0, bv), (-0.95, av)],
+            ConstraintSense::Eq,
+            0.0,
+        );
+        let r2 = row(
+            &mut arena,
+            &[(1.0, cv), (-0.05, av)],
+            ConstraintSense::Eq,
+            0.0,
+        );
+        let mut bal = vec![(1.0, av), (-1.0, bv), (-1.0, cv)];
+        if extra {
+            bal.push((1.0, dv));
+        }
+        let r3 = row(&mut arena, &bal, ConstraintSense::Eq, rhs);
+        // `d` also sits in an inequality, so it is not itself a doubleton target.
+        let r4 = row(
+            &mut arena,
+            &[(1.0, dv), (1.0, av)],
+            ConstraintSense::Le,
+            20.0,
+        );
+        let obj = lin(&mut arena, &[(-1.0, av), (1.0, dv)]);
+        ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![r1, r2, r3, r4],
+            variables: finalize(vec![
+                vinfo("a", 0.0, 10.0, VarType::Continuous),
+                vinfo("b", 0.0, 10.0, VarType::Continuous),
+                vinfo("c", 0.0, 10.0, VarType::Continuous),
+                vinfo("d", 0.0, 10.0, VarType::Continuous),
+            ]),
+            n_vars: 4,
+        }
+    }
+
+    fn kept_linear_rows(m: &ModelRepr) -> Vec<Vec<f64>> {
+        let (l2b, _, _) = scalar_leaf_maps(m);
+        m.constraints
+            .iter()
+            .filter_map(|c| linear_row(m, c, &l2b))
+            .map(|r| r.terms.iter().map(|t| t.1).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_cancellation_residual_is_dropped_not_read_as_a_fixing() {
+        assert_ne!(
+            1.0 - 0.95 - 0.05,
+            0.0,
+            "the premise: the residual is not zero"
+        );
+        let (red, st) = substitute_variables(&splitter_model(false, 0.0));
+        assert_eq!(st.variables_eliminated, 2);
+        // Without the rule the balance row survives as `4.2e-17·a == 0`, which
+        // FBBT reads as `a = 0`.
+        assert_eq!(st.rows_cancelled, 1, "{st:?}");
+        assert_eq!(st.residuals_dropped, 1);
+        for coeffs in kept_linear_rows(&red) {
+            assert!(
+                coeffs.iter().all(|a| a.abs() > 1e-6),
+                "residual kept: {coeffs:?}"
+            );
+        }
+        assert_eq!(red.constraints.len(), 1, "only the inequality remains");
+    }
+
+    #[test]
+    fn a_residual_beside_a_live_term_leaves_the_live_term() {
+        let (red, st) = substitute_variables(&splitter_model(true, 1.0));
+        assert_eq!(st.residuals_dropped, 1, "{st:?}");
+        assert_eq!(st.rows_cancelled, 0);
+        let rows = kept_linear_rows(&red);
+        assert!(
+            rows.iter().all(|r| r.iter().all(|a| a.abs() > 1e-6)),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_coefficient_the_model_states_is_kept() {
+        // No eliminated column in the row: what the model says stands.
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let r = row(
+            &mut arena,
+            &[(1e-17, xv), (1.0, yv)],
+            ConstraintSense::Le,
+            5.0,
+        );
+        let r2 = row(
+            &mut arena,
+            &[(1.0, xv), (2.0, yv)],
+            ConstraintSense::Le,
+            5.0,
+        );
+        let obj = lin(&mut arena, &[(1.0, xv)]);
+        let m = ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![r, r2],
+            variables: finalize(vec![
+                vinfo("x", 0.0, 1.0, VarType::Continuous),
+                vinfo("y", 0.0, 1.0, VarType::Continuous),
+            ]),
+            n_vars: 2,
+        };
+        let (_red, st) = substitute_variables(&m);
+        assert_eq!(st.residuals_dropped, 0);
+        assert_eq!(st.variables_eliminated, 0);
     }
 }
