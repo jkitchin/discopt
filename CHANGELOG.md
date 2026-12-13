@@ -90,6 +90,13 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Spatial branching scores `exp`/`log`/`sqrt` terms (#2560).** The #1978 gap-scored rule
+  now also measures the secant gap of `exp`, `log` and `sqrt` of an affine function of one
+  column (`DISCOPT_SPATIAL_SCORE_UNIVARIATE`, default ON, `=0` restores the products-only
+  score). Branching only: no bound or cut moves. Panels at 30 s: default route 138 -> 138
+  certified on 198 instances; with `DISCOPT_PRESOLVE_APPLY=1`, 119 -> 120 on 264
+  (ann_fermentation_exp), no loss.
+
 - **Linear MILPs with `lazy_constraints` run on the LP branch-and-cut (#2513, #2514).** A
   linear MILP whose only callback is `lazy_constraints` now goes to
   `solve_milp_with_lazy_cuts` instead of the spatial tree (`DISCOPT_MILP_LAZY_NATIVE`,
