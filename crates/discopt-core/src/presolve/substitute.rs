@@ -1444,7 +1444,7 @@ fn cancelled_row(
     let mut scale = constant.abs();
     // survivor block -> (merged coefficient, summed |contributions|)
     let mut acc: Vec<(usize, f64, f64)> = Vec::new();
-    let mut add = |b: usize, a: f64, acc: &mut Vec<(usize, f64, f64)>| {
+    let add = |b: usize, a: f64, acc: &mut Vec<(usize, f64, f64)>| {
         if let Some(slot) = acc.iter_mut().find(|(k, _, _)| *k == b) {
             slot.1 += a;
             slot.2 += a.abs();
