@@ -39,6 +39,8 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 
+from discopt._relax import kernel_root_cuts as _kernel_root_cuts
+
 _TOL = 1e-12
 
 
@@ -1761,6 +1763,23 @@ def build_spatial_kernel_spec(
             # producer defect, and a dropped exponent would be read as ``p = 0``.
             raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
 
+        # Parity phase 4 (``DISCOPT_KERNEL_ROOT_MILP_CUTS``, default OFF): root MILP
+        # cuts separated on the REAL-box relaxation ``Ar x <= br`` over the kernel's
+        # root box, appended as box-independent fixed rows. Valid in every node box:
+        # see ``kernel_root_cuts``. Off, the spec is unchanged.
+        n_root_cuts = 0
+        if _kernel_root_cuts.kernel_root_milp_cuts_enabled() and integrality.any():
+            cuts, _info = _kernel_root_cuts.separate_kernel_root_cuts(
+                Ar, br, c, global_lo, global_hi, integrality != 0, deadline=deadline
+            )
+            for cut_a, cut_r in cuts:
+                nz = np.flatnonzero(cut_a)
+                fixed_cols.extend(int(j) for j in nz)
+                fixed_coeffs.extend(float(cut_a[j]) for j in nz)
+                fixed_row_ptr.append(len(fixed_cols))
+                fixed_rhs.append(float(cut_r))
+            n_root_cuts = len(cuts)
+
         return dict(
             n_cols=ncol,
             n_orig=n_orig,
@@ -1815,6 +1834,8 @@ def build_spatial_kernel_spec(
             # minimize-convention value back to model units — model = sign*(internal+off).
             meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
             meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
+            # Emitted only under the flag, so the OFF spec is unchanged.
+            **({"meta_root_milp_cuts": n_root_cuts} if n_root_cuts else {}),
             **_obj_floor_kw(
                 model,
                 float(getattr(rel, "obj_sense_sign", 1.0)),
