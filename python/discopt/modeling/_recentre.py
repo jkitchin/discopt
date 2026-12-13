@@ -247,22 +247,31 @@ _AFFINE_ONLY: Any = object()
 
 
 def selective_enabled() -> bool:
-    """``DISCOPT_RECENTRE_SELECTIVE`` (#2491), read at call time. ON (the default):
-    an affine subtree that holds no moved variable keeps its structure, rebuilt
-    over the twin's variables; only a subtree with a moved variable is folded into
-    ``sum_i a_i z_i + k``. ``=0`` folds every scalar affine subtree, as before.
+    """``DISCOPT_RECENTRE_SELECTIVE`` (#2491), read at call time. **Default OFF**, a
+    documented opt-in (``=1``): an affine subtree that holds no moved variable keeps
+    its structure, rebuilt over the twin's variables; only a subtree with a moved
+    variable is folded into ``sum_i a_i z_i + k``. Off, every scalar affine subtree is
+    folded, as before #2491.
 
     Folding exists for the ``(z + c) - c`` a moved variable leaves behind (#1542). A
-    subtree without one is the user's own expression, so folding it changed nothing
-    but its form, and the form cost time: on primary (one variable moved) every
-    linear row became a sum of ``-1 * x`` products, which doubled the Rust FBBT's
-    cost per row visit (2.62 -> 4.92 us; identical dive, 162 nodes). The phase's
-    ``nl_dive`` then ran out of its share and the 30 s solve found no point, where
-    the unrecentred solve finds one in 1.5 s."""
-    return os.environ.get("DISCOPT_RECENTRE_SELECTIVE", "1").strip().lower() not in (
-        "0",
-        "off",
-        "false",
+    subtree without one is the user's own expression, so folding it changes only its
+    form, and on primary (one variable moved) the form cost time: every linear row
+    became a sum of ``-1 * x`` products, doubling the Rust FBBT's cost per row visit
+    (2.62 -> 4.92 us; identical dive, 162 nodes), and the 30 s solve found no point.
+
+    Why it is not the default: it shipped ON in #2534 and broke #1153's
+    budget-monotonicity gate (``test_1153_budget_monotonicity``) on heatexch_gen2.
+    Measured on the v0.16.0 candidate (07f085dc0, macOS arm64, 3 interleaved reps of
+    the test's 5/10/20 s ladder): ON never got below 824551 by 20 s; OFF reached the
+    best known 635839 by 10 s in 3 of 3. The 2026-12-11 panel recorded the same
+    instance worse ON (652339 -> 824551). What would change that: a fix for the slower
+    convergence on the unfolded form (heatexch_gen2's tree incumbent), then a §5 panel
+    that also keeps the first points ON gained on #2491's set (deb9, primary,
+    watercontamination0303)."""
+    return os.environ.get("DISCOPT_RECENTRE_SELECTIVE", "0").strip().lower() in (
+        "1",
+        "on",
+        "true",
     )
 
 
