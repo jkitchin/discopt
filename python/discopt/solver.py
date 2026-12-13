@@ -17670,7 +17670,7 @@ def _heur_first_point(
     # variable (a tuning scope, a deadline) can outlive the phase.
     ext = 0.0
     ext_until = None
-    if _heur_first_extend_enabled():
+    if _heur_first_extend_enabled() and not _lp_dive_follows(model):
         ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
         ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
             time_limit
@@ -18062,10 +18062,29 @@ def _heur_first_schedule_run(
 
 
 #: Share of the time left after the heuristics-first phase that :func:`_lp_dive_point`
-#: may use (#2491). On gastrans582_cool12 the heuristic needs about 46 s (two OBBT
-#: rounds, 24 s; 39 node LPs; one completion NLP), so it can only pay off at limits
-#: well above 30 s; the rest of the solve keeps the remainder.
-_LP_DIVE_FRAC = 0.7
+#: may use (#2491). The dive takes the second pass's place (:func:`_lp_dive_follows`),
+#: so this is the time the phase's extension and the 0.7 share used to split.
+#: Measured (#2535, ``performance-plan.md`` section 148.11): run alone on the 10
+#: gastrans582 instances with 27 s it finds 4, at 19-25 s of its run (two OBBT rounds
+#: take about 8 s, the kernel spec 4 s), so a 0.7 share (about 17 s at T=30) ends
+#: before most finds.
+_LP_DIVE_FRAC = 0.95
+
+
+def _lp_dive_follows(model: Model) -> bool:
+    """Whether :func:`_lp_dive_point` will run after the heuristics-first phase when
+    it finds nothing (#2535): the ``lp_dive`` heuristic is on and the model has an
+    integer column. The phase then skips its second pass
+    (:func:`_heur_first_extend_enabled`) and the dive gets that time.
+
+    Measured (#2535, ``performance-plan.md`` section 148.10): at T=30 the second pass
+    found nothing on the 14 instances of #2535 and left the dive about 9 s, which
+    found nothing; with the dive in its place, 4 of 14 got a verified point."""
+    from discopt.solver_tuning import current as _current_tuning
+
+    if not _current_tuning().heuristic_runs("lp_dive"):
+        return False
+    return any(v.var_type.name != "CONTINUOUS" for v in model._variables)
 
 
 def _lp_dive_point(
@@ -18080,11 +18099,7 @@ def _lp_dive_point(
     duration, as :func:`_heur_first_point` publishes the phase's. A point is
     returned only if it passed the heuristic's ``verify_point`` gate.
     """
-    from discopt.solver_tuning import current as _current_tuning
-
-    if not _current_tuning().heuristic_runs("lp_dive"):
-        return None
-    if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
+    if not _lp_dive_follows(model):
         return None
     left = float(time_limit) - (time.perf_counter() - t_solve0)
     budget = _LP_DIVE_FRAC * left

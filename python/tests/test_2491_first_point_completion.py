@@ -208,6 +208,32 @@ def test_second_pass_reruns_only_heuristics_that_get_more_time(monkeypatch, exte
     assert S.HEUR_FIRST_STATS["subnlp:rerun_skipped"] >= 1
 
 
+@pytest.mark.parametrize("lp_dive", ["off", "on"])
+def test_lp_dive_replaces_the_second_pass(monkeypatch, lp_dive):
+    """#2535: with the LP dive on, a model with an integer column gets no second pass
+    (the dive runs in its time, ``_lp_dive_follows``); off, the pass runs as before."""
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", lp_dive)
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_EXTEND", raising=False)
+    monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
+    monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
+    calls: list = []
+    clock = _fake_clock(monkeypatch)
+    for name, _ in S._HEUR_FIRST_SCHEDULE:
+        monkeypatch.setattr(H, name, _fake("time_limit", calls, name, clock=clock))
+    assert S._lp_dive_follows(_mixed()) is (lp_dive == "on")
+    out = S._heur_first_point(_mixed(), 30.0)
+    assert out is None
+    first = len({c[0] for c in calls})
+    if lp_dive == "on":
+        assert len(calls) == first
+    else:
+        assert len(calls) > first
+
+
 @pytest.mark.parametrize("elapsed, second", [(5.0, True), (12.0, False)])
 def test_second_pass_ends_by_the_solve_clock(monkeypatch, elapsed, second):
     """The second pass ends by 70% of ``time_limit`` from the solve's start. nl_dive
