@@ -21868,3 +21868,121 @@ Commands (run data in the session scratchpad, not the repo): `drive.py
 targets.txt base,noext,noext_frac1,nohf_frac1,nohf 1 30 3 <tree> entry.jsonl`;
 `analyze_arms.py` (points, wrong results against `.solu`) and `gate_tally.py`
 (probe counts).
+
+## 150. Parity phase 2: a stall clock over the whole native seed (falsified, 2026-12-13)
+
+**Target.** The setup cost on seven small models where SCIP finishes in 0.02 to
+0.8 s and discopt takes 3 to 18 s: ex5_3_2, st_m2, gastrans,
+pooling_bental4stp, tln5, nvs05 and genpooling_lee1.
+
+**Entry measurement.** Each run was profiled with cProfile from `Model.solve`
+to the first main-search entry. Settings: 3 reps, 30 s, the worktree at
+`0928582ac`, `discopt.__file__` asserted, load 4.5 to 13.9. All 21 runs went
+to the native kernel and certified. Search start, over the 3 reps:
+
+- ex5_3_2 :: 2.8 to 3.1 s. Of that, the seed takes 2.3 s; its best point
+  comes 0.03 s in.
+- st_m2 :: 3.7 s; the seed takes 2.7 s, and its best point comes 0.03 s in.
+- pooling_bental4stp :: 3.1 s; the seed takes 2.5 s, and its best point
+  comes 0.58 s in.
+- genpooling_lee1 :: 13.0 s. The seed takes the full 12.0 s
+  (`_NATIVE_SEED_HEURISTIC_S`). Its best point comes 0.07 s in, and then 216
+  enumeration sub-NLPs produce 151 more candidates, none of them better.
+- gastrans :: 4.3 s; most of it is 2.2 s in the heuristics-first phase.
+- nvs05 :: 4.9 s; 2.7 s of it is in the heuristics-first phase.
+- tln5 :: 5.8 s, of which 4.9 s is the #1940 lifted-MILP race slice. That is
+  a route decision.
+
+The spread across reps is at most 0.34 s on every instance.
+
+On the first four the seed keeps pulling candidates long after its best
+point, and both of its stops miss:
+
+- The root-attained stop (#2421, rtol 1e-9) needs a root gap that is closed,
+  and here the gaps are 10 to 72%.
+- The #2430 stall stop lives only inside `continuous_multistart`.
+- The integer sub-NLP enumeration has no stall stop at all.
+
+**Hypothesis.** It was written before any change.
+`DISCOPT_KERNEL_SEED_WIDE_STALL`, default OFF, applies #2430's rule to every
+source of the seed. A source may not start once the seed's best verified
+value has gone `max(floor, t_imp - t_enter)` without a relative improvement
+above 1e-6. The same check applies to each combination of the enumeration. A
+source that has started keeps its own deadline. The rule is off under
+`deterministic`.
+
+This should move search start earlier by at least 1 s median over the seven,
+with outcomes unchanged. Kill it if the median saving is under 1 s at a floor
+where the panel is cert-clean, or if the panel at the chosen floor is not
+cert-clean.
+
+**Floor sweep.** 1 rep at 30 s, arms interleaved, search start OFF versus ON:
+
+- Floors 0.5, 1 and 2 s :: genpooling_lee1 goes from 12.7 to 1.3, 1.8 and
+  2.8 s. At 0.5 s st_m2 goes from 3.0 to 1.0 s. Nothing else moves.
+  - On ex5_3_2 and pooling the time is spent inside consensus and the
+    continuous multistart. Both start before a 0.25 s or longer clock closes.
+- Floor 0.1 s :: ex5_3_2 goes from 2.6 to 0.4 s, pooling_bental4stp from 2.8
+  to 0.6 s, and kall_diffcircles_9 from 3.8 to 0.6 s. Final objectives are
+  unchanged at 1e-4 on these and on the instances that 132.2 found sensitive:
+  kall_circles_c8a, kall_diffcircles_9, pooling_adhya1stp and ex14_1_7.
+- So only at 0.1 s does the median over the seven reach about 2 s. At 0.5 s
+  it is 0, because only st_m2 and genpooling_lee1 move. gastrans, nvs05 and
+  tln5 have no seed cost at any floor.
+
+**Section-5 panel at floor 0.1 s.** `flag_onoff_corpus_panel.py --time-limit
+30 --jobs 2`, ON versus OFF, 136 instances. The population was the in-repo
+corpus, the seven, and 132.2's continuous class: pooling_adhya*,
+kall_circles_c*, kall_diffcircles_*, wastewater*, waterund*, st_rv9,
+himmel16, orth_d3m6 and orth_d3m6_pl. Results:
+
+- 261 incumbent feasibility checks, 0 errors.
+- Certified 93 to 92: gained none, lost **ex14_1_7**.
+  - OFF found the optimum 4.0e-8 and certified in 1 node and 1.5 s.
+  - ON kept the seed value 0.135 and ran 54,156 nodes to the time limit.
+  - Load at that row was 8.8.
+  - This is 132.2's own count-rule example, whose optimum comes from the
+    multistart's 26th start. ON, the clock closed before the multistart
+    began.
+- Over the 92 certified in both arms the flag helped otherwise: wall 278.8 to
+  229.7 s, SGM 1.665 to 1.363 s. The 13 rows whose wall moved by more than
+  2 s are all faster ON:
+  - genpooling_lee1 17.9 to 6.3 s;
+  - nvs09 5.8 to 0.5 s;
+  - st_m2 3.1 to 1.1 s;
+  - ex5_3_2 3.0 to 0.9 s.
+- On the seven, node counts were unchanged except tln5 (9034 vs 9096, run to
+  run), and every one certified in both arms.
+
+**The loss does not reproduce at moderate load.** ex14_1_7 was run 3 more
+reps at floors 0.1 and 0.5, interleaved with OFF, at load 4.3 to 5.2, and 3
+more under six busy loops (load 5.8 to 6.3). It certified in 1 node in all
+18 runs. The rule is a wall-clock rule with a 0.1 s floor. Whether the
+multistart starts depends on how long the earlier sources take, so the
+outcome moves with machine load. One panel row was enough to show it.
+
+**Verdict: killed.** Both arms of the criterion fire:
+
+- At 0.1 s the panel is not cert-clean (section 5 bar 1).
+- At 0.5 s and above, which do not cut the multistart, the median saving
+  over the seven is 0.
+
+The flag and its implementation were not shipped. The setup cost on the
+seven is three different things:
+
+- the seed's continuous search (ex5_3_2, st_m2, pooling);
+- the heuristics-first phase (gastrans, nvs05);
+- a route slice (tln5).
+
+No single general rule removes all three. What the panel does show is
+measured but not shipped: with a 0.5 s or longer floor, the integer
+enumeration's stall stop is the only part that acts (genpooling_lee1, 12 s
+saved). On these seven that is one instance, which is below this phase's bar.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `setup_probe.py` and `run_entry.py` :: the profiled entry measurement.
+- `seed_trace.py` :: every verified seed candidate, with its time and source.
+- `ab.py <tree> <out> <reps> <floors> <names>` :: the interleaved floor sweep.
+- `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_SEED_WIDE_STALL` :: the
+  panel. The implementation diff is kept with the run data.
