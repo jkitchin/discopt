@@ -22271,3 +22271,49 @@ owed". (2) At 30 s it needs budget the heuristics phase currently spends without
 (about 16.5 s on gastrans). Candidates: run the dive before the second pass, or give it
 the second pass's share on integer models. Each needs its own measurement; neither is
 done here.
+
+### 148.10 Getting the LP dive points at 30 s (2026-12-13)
+
+**The dive alone at 27 s** (`heuristics.lp_dive`, run with each instance alone or
+paired, 10 gastrans) finds 4/10, at 19-25 s each. Setup takes about 12 s of that: the
+kernel spec build 4.2 s (`build_uniform_relaxation`) and OBBT 7.8 s, which is capped
+by `obbt_share` 0.35 and finishes only 40-65% of one round. OBBT is necessary: with no
+rounds the dive finds 0/10 despite running 140-380 nodes; with 1 round, 3/10; with 2
+(the default), 4/10. Profile of the 14.5 s dive on cool12: 8.75 s in one NLP
+completion that did not converge, 2.9 s in `refute_box`, 2.2 s in node LPs. Each dive
+reaches about **one** completion in 27 s; the rest of its time goes to refuting 35-270
+assignments.
+
+**Falsified levers** (dive alone, 27 s, arms run concurrently in pairs):
+- NLP completion started from the node LP point instead of the box midpoint: 4/10
+  against 4/10, a different four. The flag was removed, not left in.
+- `nlp_cap` 3 s instead of 10 s: 3/10 against 4/10. It loses mild11_95, whose
+  completion needs more than 3 s.
+- Faster OBBT LPs (below): same 4/10. OBBT stops at its time share either way.
+
+**Kept: faster OBBT probes, bound-neutral.** `_OBBT_HIGHS_OPTIONS` = primal simplex,
+presolve off. Each probe changes only one cost, so the previous basis stays primal
+feasible. On cool12's root lifted LP (5243 columns, 16923 rows), 80 probes on one
+thread: mean 15.3 -> 8.1 ms, optimal values equal to 2.5e-11 relative. In the dive this
+means 1.4-1.5x more probes in the same share (e.g. 400 -> 594). Only the dive is steered
+by them, and no bound is published.
+
+**Order: giving the dive the second pass's time works.** Full solves at 30 s with
+`DISCOPT_HEUR_LP_DIVE=1 DISCOPT_HEUR_FIRST_EXTEND=0` (no second heuristics pass), and
+`_LP_DIVE_FRAC` 0.95 patched in the probe. Every point independently verified:
+
+| run | default | dive in place of the second pass |
+|---|---|---|
+| 14 #2535 instances | 0/14 | **4/14** (mild11, mild11_95, warm15, warm31_95) |
+| 10 gastrans, repeat | - | 3/10 (cold13_95, mild11, mild11_95) |
+| 10 gastrans, `_LP_DIVE_FRAC` 0.7 vs 0.95 | - | 2/10 vs 3/10 |
+
+beuster, nuclear49, crudeoil_lee4_08 and routingdelay_bigm get nothing from either arm.
+At 30 s the reordered solve is at the dive's standalone ceiling (about 4/10). Which
+instances succeed varies from run to run, because the dive is time-driven.
+
+**What it would take beyond that.** The dive needs more assignments per second.
+Today, about 12 s of setup buys about one completion. SCIP's tree reaches gastrans
+points through many cheap sub-MIP neighbourhoods. Graduating the reorder also needs the
+§5 corpus panel for `DISCOPT_HEUR_LP_DIVE`: the order takes time from the heuristics
+phase's second pass, which finds points on other models.
