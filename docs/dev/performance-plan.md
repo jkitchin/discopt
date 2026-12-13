@@ -21986,3 +21986,123 @@ Commands (run data in the session scratchpad, not the repo):
 - `ab.py <tree> <out> <reps> <floors> <names>` :: the interleaved floor sweep.
 - `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_SEED_WIDE_STALL` :: the
   panel. The implementation diff is kept with the run data.
+
+## 152. Parity phase 4: root MILP cuts in the native spatial kernel (falsified, 2026-12-13)
+
+**Target.** Tree size on the ten instances where discopt runs far more nodes
+than SCIP: chakra, sporttournament14, tln5, tln6, carton7, carton9, ex1252a,
+crudeoil_pooling_ct2, crudeoil_pooling_ct4 and crudeoil_lee1_09.
+
+**Entry classification.** Settings: 30 s, the worktree at `2780f0e81`, SCIP
+10 roots with separators on and off. Each target was classed as (i) root gap,
+(ii) branching, (iii) primal or (iv) per-node cost:
+
+- (i), closable by MILP cuts :: sporttournament14, tln5, tln6,
+  crudeoil_pooling_ct2 and crudeoil_pooling_ct4.
+  - With its separators off, SCIP's root falls to or below ours on tln5, tln6
+    and sporttournament14.
+  - SCIP's own separators, run on discopt's kernel relaxation, recover SCIP's
+    root on tln5, tln6 and both crudeoil_pooling instances.
+- (i), base relaxation, plus (iii) :: carton7 and carton9.
+  - Our root is 26 and 30, against SCIP's 129 and 164; cuts close part of it.
+- (i), base relaxation, no integers :: chakra. Out of scope (section 102).
+- (iv) plus (ii) :: ex1252a. Its root is about 0 in both solvers.
+- (iv) plus (iii) :: crudeoil_lee1_09. All roots are 80.
+
+**Hypothesis.** It was written before any code. The native kernel separates
+no MILP cuts. Running the graduated NLP-BB root separators (#781: c-MIR,
+cover, GMI) on the kernel's real-box root relaxation, and appending the
+binding cuts as global fixed rows of the spec, raises every node's bound and
+shrinks the tree on the cut-sensitive targets. The cuts are valid at every
+node because they are implied by the root-box relaxation plus integrality,
+and the kernel only shrinks the box.
+
+Entry evidence: on our rows the in-house separators reproduce at least 50% of
+SCIP's cut gain on 5 of the 7 cut-sensitive targets.
+
+Kill if either holds:
+
+- the node count or time-to-certify does not improve on at least 3 targets
+  beyond the rep spread;
+- the corpus panel shows a soundness failure or a broad regression.
+
+A tighter root that does not shrink the tree counts as a kill (#727,
+`DISCOPT_CUT_INHERIT`).
+
+**Implementation.** `DISCOPT_KERNEL_ROOT_MILP_CUTS`, default OFF, is in
+`_relax/kernel_root_cuts.py` with a hook in `spatial_producer._attempt`. It
+runs up to 30 rounds and stops after 2 stalled rounds. Of the cuts, it keeps
+only those binding at the final LP point.
+
+The tests in `test_parity4_kernel_root_milp_cuts.py` passed (13 tests):
+
+- a differential bound test on 4 fixed boxes against a brute-force optimum;
+- feasible-point sampling with the lifted column at its true value;
+- OFF leaves the spec unchanged.
+
+Commit `a1b773845` holds the implementation and tests. The next commit
+reverts it.
+
+**What the separators did on the solver path** (one trace per target, flag
+ON):
+
+- sporttournament14 :: root 120 to 116.6 (max), 43 rows, 0.18 s.
+- tln5 :: 9.664 to 10.100, 22 rows, 0.02 s.
+- tln6 :: 14.691 to 15.000, 15 rows, 0.04 s.
+- carton7 :: 26.0 to 26.79, 10 rows, 0.31 s.
+- carton9 :: no gain, 0 rows. The entry probe's gain was on a different box.
+- crudeoil_pooling_ct2 :: 11513 to 11019 (max), 17 rows, 0.94 s.
+- crudeoil_pooling_ct4 :: 13904 to 13583 (max), 17 rows, 0.79 s.
+- crudeoil_lee1_09 :: declined by the scope check (no integer column, no
+  rows, or over the dense-size cap; which one was not recorded).
+
+Separation time is at most 0.94 s, so nothing below is setup cost.
+
+**A/B.** 3 reps, 60 s, the arms OFF and ON interleaved with the order
+alternating per rep, `discopt.__file__` and a branch marker asserted. Load
+was 3.3 to 6.4 throughout, one job at a time. Results as OFF versus ON:
+
+- tln6 :: certified 1/3 versus 3/3; wall 44.7 ± 26.6 s versus 7.89 ± 0.01 s;
+  nodes 52403, 52580, 25672 versus 10243, 10191, 10191. **The one win.**
+- crudeoil_pooling_ct4 (max, optimum 13241.5) :: uncertified in both. The
+  bound at 60 s is 13705.7, 13705.0, 13454.3 versus 13258.4 in all three, a
+  gap of 1.6 to 3.5% versus 0.13%.
+- tln5 :: certified 3/3 in both. Nodes about 9250 versus about 9626 (+4%),
+  wall 5.96 ± 0.02 s versus 6.43 ± 0.00 s. Slightly worse.
+- sporttournament14 :: uncertified in both, bound 97 in all reps. Nodes in
+  60 s about 59100 versus about 45000 (−24%): the 43 rows cost throughput
+  and buy nothing.
+- crudeoil_pooling_ct2 :: uncertified, the bound equal at 60 s (10296.7
+  versus 10296.6). Nodes 754 versus 656.
+- carton7 :: uncertified. The incumbents differ (410, 410, 394 versus 254,
+  274, 264), which is a primal effect. The bound is within run-to-run spread
+  (106.0 to 106.8 versus 102.2 to 107.6).
+- carton9, ex1252a, chakra, crudeoil_lee1_09 :: unchanged within spread.
+
+**Verdict: killed** by criterion (a), as pre-registered. Only tln6 improves
+its time-to-certify. crudeoil_pooling_ct4 closes its final gap but does not
+certify, so it does not count. sporttournament14 and tln5 move the wrong way
+on per-node cost. The corpus panel (criterion b) was not run: criterion (a)
+already decided the outcome.
+
+Following section 5, the retired flag leaves with its implementation: the
+PR that carries this section reverts `a1b773845`.
+
+**What the measurement says next.** The cuts help where they are few and
+sharp (tln6: 15 rows, root gap to SCIP closed from 0.53 to 0.22) and hurt
+where they are many and dense (sporttournament14: 43 rows, every node's LP
+pays for them and the bound does not move). A root-only cut set with no
+aging is the wrong shape for the kernel. The candidate follow-up is a kernel
+cut pool with HiGHS-style aging (`HighsCutPool`: a row not binding for k LP
+solves leaves the node LP). Its entry experiment is the sporttournament14
+throughput loss: with aging, ON must recover OFF's node rate while keeping
+the tln6 and ct4 gains.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `inhouse_cuts.py` :: the entry probe (our separators on our rows).
+- `trace_info.py <marker> names...` :: per-target separation info on the
+  solver path.
+- `ab.sh <reps> <tl> <out> names...` with `entry_one.py` :: the interleaved
+  A/B.
+- `look_ab.py <out>` :: the per-target summary above.
