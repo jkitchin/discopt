@@ -340,6 +340,25 @@ def _mean_sd(xs: list[float]) -> str:
     return f"{statistics.fmean(xs):.2f} +- {sd:.2f}"
 
 
+def credit(rec: dict, oracle: dict | None, sense: str) -> tuple[dict, str | None]:
+    """The record as the scoreboard counts it, and why it was discredited (or None).
+
+    A solve whose oracle verdict is ``WRONG*``, or whose incumbent failed
+    ``verify_point`` (``verified`` False or ``verify_error``, with or without a
+    ``.solu`` row), has neither a point nor a certificate: a wrong answer is never
+    a win, and must not lift the certified count or the SGM."""
+    why = None
+    if rec.get("verified") is False or "verify_error" in rec:
+        why = "WRONG_UNVERIFIED_POINT"
+    if oracle is not None:
+        v = oracle_verdict(rec, oracle, sense)
+        if v and v.startswith("WRONG"):
+            why = v
+    if why is None:
+        return rec, None
+    return dict(rec, objective=None, gap_certified=False, status="wrong"), why
+
+
 def summarize(
     records: list[dict], pop: list[tuple[str, str]], tl: float, oracle: dict | None = None
 ) -> dict:
@@ -361,6 +380,12 @@ def summarize(
             if d is None or s is None:
                 continue
             cnt["pairs"] += 1
+            sense = s.get("sense") or d.get("sense") or "min"
+            d, why_d = credit(d, oracle, sense)
+            s, why_s = credit(s, oracle, sense)
+            for solver, why in (("discopt", why_d), ("scip", why_s)):
+                if why:
+                    wrong.append((n, solver, rep, why))
             w, k = pair_outcome(d, s)
             outcomes[n].append((w, k))
             if w:
@@ -373,10 +398,6 @@ def summarize(
                 total[solver] += float(rec.get("wall", rec.get("proc_wall", tl)))
                 if certified(rec):
                     solved_t[solver].append(float(rec["wall"]))
-                if oracle is not None:
-                    v = oracle_verdict(rec, oracle, s.get("sense") or d.get("sense") or "min")
-                    if v and v.startswith("WRONG"):
-                        wrong.append((n, solver, rep, v))
         per_rep[rep] = {
             **cnt,
             "sgm": {k: sgm(v) for k, v in t.items()},

@@ -137,3 +137,25 @@ def test_population_is_deterministic(tmp_path, monkeypatch):
     assert a[0] == ("p0", "loss") and a[1] == ("x", "global50")
     assert len(a) == 7 and ("missing_one", "global50") not in a
     assert json.dumps(a)  # plain data
+
+
+def test_unverified_discopt_point_is_not_a_win():
+    # discopt reports a point that failed verify_point; SCIP times out with none.
+    rec = dict(d("a", 0, "feasible", obj=1.0), verified=False)
+    out = sb.summarize([rec, s("a", 0, "timelimit", None)], [("a", "g")], 30.0)
+    r = out["per_rep"][0]
+    assert r.get("discopt_wins", 0) == 0
+    assert r.get("discopt_point", 0) == 0
+    assert ("a", "discopt", 0, "WRONG_UNVERIFIED_POINT") in [tuple(w) for w in out["wrong"]]
+
+
+def test_wrong_discopt_optimal_is_not_a_proof_win():
+    # discopt "proves" 5.0 on a min problem whose optimum is 1.0; SCIP only has 1.0.
+    recs = [d("a", 0, obj=5.0), s("a", 0, "timelimit", obj=1.0)]
+    out = sb.summarize(recs, [("a", "g")], 30.0, oracle={"a": ("=opt=", 1.0)})
+    r = out["per_rep"][0]
+    assert r.get("discopt_wins", 0) == 0
+    assert r.get("discopt_certified", 0) == 0
+    assert out["verdicts"].get("discopt:proof", 0) == 0
+    assert r.get("scip_wins_point", 0) == 1
+    assert any(w[1] == "discopt" and str(w[3]).startswith("WRONG") for w in out["wrong"])
