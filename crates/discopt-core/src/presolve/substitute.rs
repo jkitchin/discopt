@@ -223,8 +223,8 @@ pub struct SubstitutionStats {
     pub block_map: Vec<Option<usize>>,
     /// Cancellation residuals dropped from kept linear rows (see `CANCEL_REL`).
     pub residuals_dropped: usize,
-    /// Kept linear rows that cancelled to a satisfied constant relation and
-    /// were removed.
+    /// Kept linear rows left with no terms (cancelled, or every term fixed) whose
+    /// constant relation holds, removed.
     pub rows_cancelled: usize,
 }
 
@@ -1459,8 +1459,8 @@ struct CleanRow {
 }
 
 /// Resolve a kept linear row through the eliminations. `None` when the row is
-/// not linear or no merged coefficient is a cancellation residual (the row is
-/// then rewritten as written). MINLPLib hda: a splitter `a = b + c` with
+/// not linear, or no merged coefficient is a cancellation residual and a term
+/// survives (the row is then rewritten as written). MINLPLib hda: a splitter `a = b + c` with
 /// `b = 0.95·a`, `c = 0.05·a` substituted became `(1 - 0.95 - 0.05)·a == 0`,
 /// i.e. `4.2e-17·a == 0`, which FBBT read, exactly, as `a = 0`, cutting off
 /// every feasible point. Dropping a residual only enlarges the reduced
@@ -1527,7 +1527,10 @@ fn cancelled_row(
         debug_assert!(block_map[b].is_some(), "a resolved term must be a survivor");
         terms.push((b, a));
     }
-    if residuals == 0 {
+    // A row every term of which was fixed away is resolved too, residual or not:
+    // left as `(1 - 1) == 0` it reaches the solver as a constant row (#2553: two
+    // such rows made a GDP subproblem's infeasibility proof take 5 s, not 1 s).
+    if residuals == 0 && !terms.is_empty() {
         return None;
     }
     let rhs = c.rhs - constant;
@@ -1867,9 +1870,10 @@ mod tests {
     }
 
     #[test]
-    fn cycle_is_rejected_and_its_row_is_kept() {
+    fn cycle_is_rejected_and_its_row_resolves_to_a_tautology() {
         // x0 − x1 = 0, x1 − x2 = 0, x2 − x0 = 0: the third row closes a cycle
-        // and defines nothing new. It must be rejected, not "simplified away".
+        // and defines nothing new. It must be rejected as a definition; kept as a
+        // row it resolves to `x0 − x0 = 0`, identically true, and is removed.
         let mut arena = ExprArena::new();
         let x: Vec<ExprId> = (0..3)
             .map(|i| scalar_var(&mut arena, &format!("x{i}"), i))
@@ -1903,12 +1907,18 @@ mod tests {
         assert_eq!(st.variables_eliminated, 2);
         assert_eq!(st.cycles_rejected, 1, "the closing row must be rejected");
         assert_eq!(red.variables.len(), 1);
-        assert_eq!(red.constraints.len(), 1, "the cycle row stays in the model");
-        // And it is still satisfied after the rewrite, for any survivor value.
+        assert_eq!(
+            st.rows_cancelled, 1,
+            "the resolved cycle row is 0 = 0: {st:?}"
+        );
+        assert!(red.constraints.is_empty());
+        // The lift still satisfies all three original rows, for any survivor value.
         let full = postsolve_point(&m, &red, &st, &[4.25]).unwrap();
         assert_eq!(full, vec![4.25, 4.25, 4.25]);
-        let resid = red.evaluate_expr(red.constraints[0].body, &[4.25]);
-        assert!(resid.abs() < 1e-12, "kept cycle row residual {resid}");
+        for c in &m.constraints {
+            let resid = m.evaluate_expr(c.body, &full);
+            assert!(resid.abs() < 1e-12, "original row residual {resid}");
+        }
     }
 
     #[test]
@@ -2548,6 +2558,52 @@ mod tests {
             ]),
             n_vars: 4,
         }
+    }
+
+    /// `d0 == 0`, `d1 == 1` fix both columns; `d0 + d1 sense rhs` is then a
+    /// constant row, and `x` keeps the model nonempty.
+    fn all_fixed_row_model(sense: ConstraintSense, rhs: f64) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let d0 = scalar_var(&mut arena, "d0", 0);
+        let d1 = scalar_var(&mut arena, "d1", 1);
+        let xv = scalar_var(&mut arena, "x", 2);
+        let r0 = row(&mut arena, &[(1.0, d0)], ConstraintSense::Eq, 0.0);
+        let r1 = row(&mut arena, &[(1.0, d1)], ConstraintSense::Eq, 1.0);
+        let r2 = row(&mut arena, &[(1.0, d0), (1.0, d1)], sense, rhs);
+        let r3 = row(&mut arena, &[(1.0, xv)], ConstraintSense::Le, 3.0);
+        let obj = lin(&mut arena, &[(1.0, xv)]);
+        ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![r0, r1, r2, r3],
+            variables: finalize(vec![
+                vinfo("d0", 0.0, 1.0, VarType::Binary),
+                vinfo("d1", 0.0, 1.0, VarType::Binary),
+                vinfo("x", 0.0, 10.0, VarType::Continuous),
+            ]),
+            n_vars: 3,
+        }
+    }
+
+    #[test]
+    fn a_row_whose_terms_are_all_fixed_is_removed_when_it_holds() {
+        let (red, st) = substitute_variables(&all_fixed_row_model(ConstraintSense::Eq, 1.0));
+        assert_eq!(st.residuals_dropped, 0, "{st:?}");
+        assert_eq!(st.rows_cancelled, 1, "{st:?}");
+        for c in &red.constraints {
+            assert!(
+                !matches!(red.arena.get(c.body), ExprNode::Constant(_)),
+                "a constant row survived"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_whose_terms_are_all_fixed_is_kept_when_it_fails() {
+        // `0 + 1 == 2` is infeasible: the row stays, as written, for the solver to see.
+        let (_, st) = substitute_variables(&all_fixed_row_model(ConstraintSense::Eq, 2.0));
+        assert_eq!(st.rows_cancelled, 0, "{st:?}");
     }
 
     fn kept_linear_rows(m: &ModelRepr) -> Vec<Vec<f64>> {
