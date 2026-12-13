@@ -5250,13 +5250,25 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
         "verified (objective %s); no point is reported.",
         result.objective,
     )
-    result.status = _status_without_incumbent(
-        result.wall_time, time_limit, result.node_count or 0, max_nodes
-    )
+    # Parity phase 3: the route proved the root empty by rigorous certificates
+    # alone (every root node's relaxation empty over a finite box, no non-rigorous
+    # fathom, the tree exhausted with proof), so the refused point was the only
+    # thing standing between the search and its ``infeasible`` verdict. Measured on
+    # MINLPLib ``ex7_3_6`` (``=inf=``): the #2436 trivial point violates a row by
+    # 6.5e-5 (inside the search's 1e-4, outside the exit gate's 1e-6) and turned a
+    # certified ``infeasible`` (1 node) into ``unknown``. A point the #1537 repair
+    # verified returned above, so a feasible point always wins over the proof.
+    proved_empty = bool(stats.get("spatial/root_proved_empty"))
+    if proved_empty:
+        result.status = "infeasible"
+    else:
+        result.status = _status_without_incumbent(
+            result.wall_time, time_limit, result.node_count or 0, max_nodes
+        )
     result.x = None
     result.objective = None
     result.gap = None
-    result.gap_certified = False
+    result.gap_certified = proved_empty
     for _dual in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
         if getattr(result, _dual, None) is not None:
             setattr(result, _dual, None)
