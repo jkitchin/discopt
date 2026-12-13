@@ -67,9 +67,10 @@ def test_route_fires_and_lifted_point_is_feasible(flag_on, monkeypatch, sense):
     m = _chain(sense)
     on = m.solve(time_limit=30)
     assert str(on.algorithm_route).startswith(PREFIX), on.algorithm_route
-    assert on.solver_stats["presolve_apply/columns_after"] < on.solver_stats[
-        "presolve_apply/columns_before"
-    ]
+    assert (
+        on.solver_stats["presolve_apply/columns_after"]
+        < on.solver_stats["presolve_apply/columns_before"]
+    )
     assert on.status == "optimal" and on.x is not None
     check = verify_point(m, _flat(m, on.x), with_objective=True)
     assert check.ok, check.reason
