@@ -10,12 +10,14 @@ For each release, fill in:
 - `vX.Y.Z` -- the target version
 - `vA.B.C` -- the previous released version
 
-The next planned release is **`v0.15.0`** (minor bump on top of `v0.14.0`: new
-public API -- the scipy-style `linprog`/`milp`/`qp`/`minimize` and `discopt.np` (#2392),
-`discopt.estimate.fisher` (#2368), `DAEBuilder.error_estimate`/`refine_mesh` (#2370) --
-changed defaults, the HFactor LU (#2406) and graduated flags (#2348, #2350, #2360, #2390,
-#2391, #2393, #2404, #2405), and raised dependency floors, `pounce-solver>=0.20` (#2412)
-and `highspy>=1.16` (#2334)).
+The next planned release is **`v0.16.0`** (minor bump on top of `v0.15.0`: new
+public API -- `discopt.heuristics.rens`, `nl_dive`, `feasibility_nlp`, `oa_rounding` and
+`lp_dive` (#2516, #2534), `undercover(lp_reference=)` (#2496), `solve_milp(max_improving_sols=)`
+(#2495) and `lazy_overruled_callback` (#2521) -- changed defaults (linear MILPs with
+`lazy_constraints` on the LP branch-and-cut, #2513/#2514; worklist probing, #2510; and the
+graduated heuristic flags of #2495, #2496, #2515, #2516, #2517, #2534 and #2548), retired
+lazy-master flags (#2521), and correctness fixes for false certificates (#2521, #2541,
+#2542, #2544, #2551); no dependency floor changes).
 
 ---
 
