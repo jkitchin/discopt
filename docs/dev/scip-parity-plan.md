@@ -643,8 +643,9 @@ min set: 3.
 ### SP-4. Convex route: how much root gap does the master's cut loop close?
 
 Status: done 2026-12-10 by `DISCOPT_OA_NODE_CUT_CAP_SCALE` (graduated); see §6
-SP-4. The separator-family work below was not built; it stays open here for a
-later iteration (rsyn*m, clay, no7, sssd are not moved by the cap).
+SP-4. The separator-family work below was not built; it moved to SP-12,
+which restates it on the 2026-12-13 data and owns it now (rsyn*m, clay,
+no7, sssd are not moved by the cap).
 Was: open. Prerequisite: SP-0. This is the largest single bucket (64).
 
 Hypothesis: on convex MINLPs the in-house lazy master closes less of the root
@@ -1219,7 +1220,8 @@ Solved counts (four-way split is both / SCIP only / discopt only / neither):
 - **2026-12-13, main b075204dc (solver 77b28049e, #2550), SP-0 rescore.**
   discopt 691, SCIP 790; split 628 / 162 / 63 / 756; discopt wrong 0; 1441
   incumbents returned, all `verify_point`-clean; 2 rows killed (densitymod
-  at 90 s, acopf_caseactivsg70k_qcqp on RSS). Protect list 85. Median
+  at 90 s, acopf_caseactivsg70k_qcqp on RSS). Protect list 85 (87 on
+  4c0b6c6ab; 16 left, 14 entered, listed in §6 2026-12-13). Median
   solved wall 2.1 s; 76 walls above 35 s (48 up to 40 s, 24 at 40-60 s, 4
   above 60 s). Same harness, settings and SCIP rows as the 2026-12-11 row.
   **The +9 is not a gain.** Against the 2026-12-11 row, 13 instances moved
@@ -1251,8 +1253,8 @@ native-milp / none / other):
 Item status board (status; flag; outcome; solved delta from SP-0):
 
 - **SP-0.** done; no flag; harness committed
-  (`discopt_benchmarks/scripts/scip_parity_panel.py`), §5 row for main
-  4c0b6c6ab recorded; protect list 87 instances (§6).
+  (`discopt_benchmarks/scripts/scip_parity_panel.py`); latest §5 row is
+  main b075204dc (2026-12-13), protect list 85 instances (§6).
 - **SP-1.** falsified; `DISCOPT_MILP_PRIMARY_FULL_BUDGET` not built; 0 of 6
   certify with the full budget (§6).
 - **SP-2.** stale; `DISCOPT_EXIT_RESUME` not built; 2 rows selected, below
@@ -1260,7 +1262,7 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-3.** falsified; nothing built; 0 of 8 convert (§6).
 - **SP-4.** done (graduated); `DISCOPT_OA_NODE_CUT_CAP_SCALE`; +2 new
   (squfl020-040, squfl025-025), 0 lost; separator families not built. SP-0
-  not yet run.
+  rerun 2026-12-13; separator families moved to SP-12.
 - **SP-5.** falsified; `DISCOPT_KERNEL_MIP_CUTS` not built; root MIP cuts close a
   median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
 - **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
@@ -1277,6 +1279,11 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   wall on the selected set, all of them together 13% (§6).
 - **SP-11.** falsified; nothing built; 3 of 10 corrected rows certify at 120
   s, below the kill bar of 4; node cut rounds 4: 0 new, 1 lost (§6).
+
+- **SP-12.** open; flag `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` not built;
+  selection 38 rows; entry experiment not run.
+- **SP-13.** open; no flag yet; selection 21 rows; entry experiment not
+  run.
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1734,6 +1741,19 @@ convertible one; ex7_3_6 is reference-infeasible.
   bound-limited: 30 of the 38 already reach SCIP's certifying node count)
   and SP-13 (native-spatial, 21 rows under 200 nodes in 30 s; SCIP
   certifies 6 of them in fewer nodes). Both open, entry experiments not run.
+  Protect list 87 -> 85. The list is the discopt-only set plus every jointly
+  solved row with discopt wall above 20 s, so it moves with wall. 16 left:
+  14 still solved by both, now under 20 s (ann_fermentation_exp, clay0204hfsg,
+  clay0304hfsg, clay0304m, ex8_4_1, gsg_0001, m7_ar25_1, parallel, slay06h,
+  slay08m, squfl010-080, squfl015-080persp, squfl020-050persp, syn40m03m);
+  arki0021 (discopt-only before, unsolved in this run) and t1000 (34.3 s
+  before, past the limit now), both edge rows in the A/B above. 14 entered:
+  11 of the 13 movers (the other two, nous1 and maxcsp-geo50-20-d4-75-36,
+  solve under 20 s), plus three jointly solved rows that crossed 20 s:
+  cvxnonsep_psig20 (19.9 -> 20.1 s), kall_diffcircles_6 (18.8 -> 23.9 s)
+  and gastrans040 (11.0 -> 26.7 s). gastrans040 was not re-run; a
+  regression on it was once retracted as a timing artifact, so it needs
+  the interleaved A/B before anyone reads it as one.
 
 ## 7. Standing gates (every PR from this plan)
 
@@ -1793,7 +1813,8 @@ convertible one; ex7_3_6 is reference-infeasible.
    single-thread because SCIP's is.
 8. **Run-to-run edge.** About 5 instances move between two discopt builds with
    no relevant change (about 15 between two full SP-0 runs, §6
-   2026-12-13). A gain under 15 from one SP-0 run is not a gain; use two
+   2026-12-13; one pair of runs, so a working figure, not a measured
+   spread). A gain under 15 from one SP-0 run is not a gain; use two
    repetitions on the item's selected set to claim it.
 9. **SCIP's count is soft at the edges.** 6 of its 790 beat the reference and 7
    more answers are wrong. The target is 790 as scored, but 3 of its wrong
