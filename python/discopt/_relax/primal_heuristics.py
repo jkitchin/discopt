@@ -2771,6 +2771,38 @@ def continuous_multistart(
     return best_x, best_obj
 
 
+#: Half-width floor of the window :func:`integer_local_search` resamples an integer
+#: column in when a bound is infinite (or beyond exact float integers).
+_RESAMPLE_HALF_WIDTH = 10
+#: Above this magnitude a float bound cannot be converted to an int64 draw range and
+#: is treated as no bound (2**52: every integer below it is exactly representable).
+_RESAMPLE_EXACT_INT = float(2**52)
+
+
+def _resample_range(lo: float, hi: float, x: float) -> tuple[int, int]:
+    """The integer range ``[lo_i, hi_i]`` to draw a resampled value from.
+
+    The column's own ``[lo, hi]`` when both bounds are finite and int64-safe, which
+    is every bounded column, so their draws are unchanged. A missing side is
+    replaced by a window around the current value ``x`` of half-width
+    ``max(_RESAMPLE_HALF_WIDTH, |x|)``: a full-domain draw has no meaning on an
+    infinite domain, and ``int(inf)`` raised ``OverflowError`` (MINLPLib
+    ``ball_mk4_15``, whose integers have no upper bound).
+    """
+    xr = float(np.round(x)) if np.isfinite(x) else 0.0
+    w = max(float(_RESAMPLE_HALF_WIDTH), abs(xr))
+    lo_ok = np.isfinite(lo) and abs(lo) <= _RESAMPLE_EXACT_INT
+    hi_ok = np.isfinite(hi) and abs(hi) <= _RESAMPLE_EXACT_INT
+    # ``int()`` on a finite bound, as before, so a bounded column's draw is identical.
+    lo_i = int(lo) if lo_ok else int(xr - w)
+    hi_i = int(hi) if hi_ok else int(xr + w)
+    if lo_ok and not hi_ok:
+        hi_i = max(hi_i, lo_i)
+    if hi_ok and not lo_ok:
+        lo_i = min(lo_i, hi_i)
+    return lo_i, hi_i
+
+
 @attributed("integer_local_search")
 @_stops_at_solve_deadline
 def integer_local_search(
@@ -3098,7 +3130,8 @@ def integer_local_search(
                 # Descent from the random point then drives each integer to its
                 # nearest root, so diverse random draws cover diverse root combos.
                 for j in sel:
-                    xc[j] = float(rng.integers(int(lb[j]), int(ub[j]) + 1))
+                    lo_j, hi_j = _resample_range(lb[j], ub[j], xc[j])
+                    xc[j] = float(rng.integers(lo_j, hi_j + 1))
 
         cur = violation(xc)
         for _ in range(eff_steps):
@@ -3410,8 +3443,14 @@ def integer_box_search(
     # Per-variable candidate values, clamped to the box AND to [lb, ub].
     axes: list[list[float]] = []
     for k, j in enumerate(int_idx):
-        lo = max(int(np.ceil(lb[j] - 1e-9)), int(centers[k]) - radius)
-        hi = min(int(np.floor(ub[j] + 1e-9)), int(centers[k]) + radius)
+        # An infinite bound does not narrow the box (``int(inf)`` raised
+        # OverflowError on an unbounded integer column).
+        lo = int(centers[k]) - radius
+        hi = int(centers[k]) + radius
+        if np.isfinite(lb[j]):
+            lo = max(int(np.ceil(lb[j] - 1e-9)), lo)
+        if np.isfinite(ub[j]):
+            hi = min(int(np.floor(ub[j] + 1e-9)), hi)
         if hi < lo:
             return None
         axes.append([float(v) for v in range(lo, hi + 1)])
