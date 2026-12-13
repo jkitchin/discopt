@@ -710,6 +710,22 @@ def _check_integer_feasible(x: np.ndarray, model: Model, int_tol: float = 1e-5) 
     return True
 
 
+#: Stand-in for a missing integer bound in :func:`_integer_domain`. Python ints are
+#: unbounded, so the clamps and domain-size products below stay exact.
+_UNBOUNDED_INT = 2**62
+
+
+def _integer_domain(lb: float, ub: float) -> tuple[int, int]:
+    """The integer range ``[ceil(lb), floor(ub)]``, with an infinite side as +-2**62.
+
+    ``int(np.ceil(-inf))`` raised ``OverflowError`` on an integer column with no
+    bound; a finite bound converts exactly as before.
+    """
+    lo = int(np.ceil(lb - 1e-9)) if np.isfinite(lb) else -_UNBOUNDED_INT
+    hi = int(np.floor(ub + 1e-9)) if np.isfinite(ub) else _UNBOUNDED_INT
+    return lo, hi
+
+
 def _integer_rounding_candidates(
     x: np.ndarray,
     model: Model,
@@ -730,8 +746,7 @@ def _integer_rounding_candidates(
                 lb_i = float(v_lb[i])
                 ub_i = float(v_ub[i])
                 clipped = float(np.clip(base[idx], lb_i, ub_i))
-                lo_i = int(np.ceil(lb_i - 1e-9))
-                hi_i = int(np.floor(ub_i + 1e-9))
+                lo_i, hi_i = _integer_domain(lb_i, ub_i)
 
                 if lo_i <= hi_i:
                     domain_size = hi_i - lo_i + 1
@@ -837,8 +852,7 @@ def _build_fixed_integer_bounds(
                 idx = offset + k
                 val = float(np.clip(x[idx], v_lb[k], v_ub[k]))
                 rounded = int(round(val))
-                lo_i = int(np.ceil(v_lb[k] - 1e-9))
-                hi_i = int(np.floor(v_ub[k] + 1e-9))
+                lo_i, hi_i = _integer_domain(float(v_lb[k]), float(v_ub[k]))
                 if lo_i <= hi_i:
                     rounded = min(max(rounded, lo_i), hi_i)
                 nlp_lb[idx] = rounded

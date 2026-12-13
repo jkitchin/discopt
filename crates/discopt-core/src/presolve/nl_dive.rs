@@ -363,6 +363,26 @@ enum Expand {
     Branch(Vec<Interval>, Option<Vec<Interval>>, Option<Vec<Interval>>),
 }
 
+/// The value `m` at which an integer column `[lo, hi]` (`hi >= lo + 1`) is split into
+/// `[lo, m]` and `[m + 1, hi]`. Always finite with `lo <= m < hi`, so both halves are
+/// nonempty and strictly smaller.
+///
+/// Both bounds finite: `floor((lo + hi) / 2)`, unchanged. A column with an infinite
+/// bound used the same formula, which gives NaN for `(-inf, inf)` (the dive then
+/// returned "fixed" leaves with NaN bounds, since NaN fails the `hi > lo + 0.5` test)
+/// and `inf` for `[lo, inf)` (the low half equals the parent, so the dive recursed
+/// without progress until its deadline, and forever under `deterministic`, which
+/// passes none). Such a column is split at a finite anchor instead: the rounded
+/// `guide` value when one is given and finite, else 0, moved into `[lo, hi - 1]`.
+fn split_point(lo: f64, hi: f64, guide: Option<f64>) -> f64 {
+    if lo.is_finite() && hi.is_finite() {
+        return (0.5 * (lo + hi)).floor();
+    }
+    let anchor = guide.filter(|g| g.is_finite()).unwrap_or(0.0).floor();
+    // `max` then `min` keep `lo <= m <= hi - 1`; an infinite side leaves it alone.
+    anchor.max(lo).min(hi - 1.0)
+}
+
 fn timed_out(opts: &NlDiveOptions) -> bool {
     opts.deadline.is_some_and(|d| Instant::now() >= d)
 }
@@ -438,20 +458,39 @@ pub fn nl_dive(
                 return Expand::Leaf(b);
             }
             if let Some(g) = guide {
-                let dec =
-                    |j: usize| (g[j].clamp(b[j].lo, b[j].hi) - 0.5 * (b[j].lo + b[j].hi)).abs();
+                // An unbounded column has no midpoint (`inf - inf` is NaN): rank it as
+                // undecided (0) rather than letting a NaN key order the sort.
+                let dec = |j: usize| {
+                    let d = (g[j].clamp(b[j].lo, b[j].hi) - 0.5 * (b[j].lo + b[j].hi)).abs();
+                    if d.is_finite() {
+                        d
+                    } else {
+                        0.0
+                    }
+                };
                 free.sort_by(|&x, &y| dec(y).total_cmp(&dec(x)));
             }
             let mut best: Option<(f64, Vec<Interval>, Option<Vec<Interval>>)> = None;
-            let mut forced = None;
+            let mut forced: Option<(Vec<Interval>, bool)> = None;
             for &j in free.iter().take(opts.k.max(1)) {
                 let mut kids: [Option<(Vec<Interval>, f64)>; 2] = [None, None];
                 // The two children cover the column's whole integer domain: a binary
                 // splits into its two values, a general integer into [lo, m] and
                 // [m + 1, hi]. Probing only the end values would lose the interior.
                 let (lo, hi) = (b[j].lo, b[j].hi);
-                let m = (0.5 * (lo + hi)).floor();
+                let m = split_point(lo, hi, guide.map(|g| g[j]));
                 let halves = [Interval::new(lo, m), Interval::new(m + 1.0, hi)];
+                // An unbounded column has a bounded half (`[lo, m]` when only `lo` is
+                // finite, `[m + 1, hi]` when only `hi` is), and that half is tried
+                // first: diving into the unbounded half can split forever without
+                // fixing anything. A free column's halves are both unbounded; each is
+                // then half-bounded at the next split. `None`: both bounds finite, the
+                // continuous volume decides as before.
+                let low_first_unbounded: Option<bool> = match (lo.is_finite(), hi.is_finite()) {
+                    (true, true) => None,
+                    (true, false) | (false, false) => Some(true),
+                    (false, true) => Some(false),
+                };
                 for (s, half) in halves.into_iter().enumerate() {
                     let mut c = b.clone();
                     c[j] = half;
@@ -469,13 +508,14 @@ pub fn nl_dive(
                 match kids {
                     [None, None] => return Expand::Dead,
                     [Some((c, _)), None] | [None, Some((c, _))] => {
-                        forced = Some(c);
+                        forced = Some((c, !(lo.is_finite() && hi.is_finite())));
                         break;
                     }
                     [Some((c0, v0)), Some((c1, v1))] => {
                         let key = -v0.min(v1);
                         if best.as_ref().is_none_or(|(k, _, _)| key > *k) {
-                            let (first, second) = if v0 >= v1 { (c0, c1) } else { (c1, c0) };
+                            let low_first = low_first_unbounded.unwrap_or(v0 >= v1);
+                            let (first, second) = if low_first { (c0, c1) } else { (c1, c0) };
                             best = Some((key, first, Some(second)));
                         }
                     }
@@ -484,8 +524,21 @@ pub fn nl_dive(
                     break;
                 }
             }
-            if let Some(c) = forced {
+            if let Some((c, unbounded)) = forced {
                 stats.forced += 1;
+                if unbounded {
+                    // A forced step on an unbounded column can repeat without end
+                    // (each refutes one value of an infinite domain), and this loop
+                    // has no other exit. Each refuted half is an abandoned subtree,
+                    // so it is charged to `max_backtracks`, and the deadline is
+                    // checked. A bounded column's chain is finite and is not charged,
+                    // so a model with every integer bounded runs exactly as before.
+                    stats.backtracks += 1;
+                    if stats.backtracks > opts.max_backtracks || timed_out(opts) {
+                        stats.timed_out |= timed_out(opts);
+                        return Expand::Dead;
+                    }
+                }
                 b = c;
                 continue;
             }
@@ -803,5 +856,114 @@ mod tests {
         let far = Some(Instant::now() + std::time::Duration::from_secs(3600));
         assert!(!Propagator::new(&m).propagate_until(&mut b, None, &mut st, 10_000_000, far));
         assert_eq!(st.deadline_stops, 0);
+    }
+
+    /// `x0 * x1 >= 2` over two integers with the given bounds.
+    fn product_ge(lb0: f64, ub0: f64, lb1: f64, ub1: f64) -> ModelRepr {
+        let mut a = ExprArena::new();
+        let x0 = var(&mut a, 0);
+        let x1 = var(&mut a, 1);
+        let body = a.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: x0,
+            right: x1,
+        });
+        ModelRepr {
+            arena: a,
+            objective: x0,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: 2.0,
+                name: None,
+            }],
+            variables: vec![
+                info("x0", VarType::Integer, lb0, ub0),
+                info("x1", VarType::Integer, lb1, ub1),
+            ],
+            n_vars: 2,
+        }
+    }
+
+    #[test]
+    fn test_split_point_is_finite_and_inside() {
+        let inf = f64::INFINITY;
+        let cases = [
+            (0.0, 10.0, None),
+            (-inf, inf, None),
+            (0.0, inf, None),
+            (-inf, 5.0, None),
+            (7.0, inf, None),
+            (-inf, -7.0, None),
+            (-inf, inf, Some(3.6)),
+            (0.0, inf, Some(-4.0)),
+            (-inf, 5.0, Some(f64::NAN)),
+            (2.0, 3.0, None),
+        ];
+        let mut checked = 0;
+        for (lo, hi, g) in cases {
+            let m = split_point(lo, hi, g);
+            assert!(m.is_finite(), "{lo} {hi} {g:?} -> {m}");
+            assert!(lo <= m && m + 1.0 <= hi, "{lo} {hi} {g:?} -> {m}");
+            checked += 1;
+        }
+        assert_eq!(checked, cases.len());
+        // Bounded columns split exactly as before.
+        assert_eq!(split_point(0.0, 10.0, Some(9.0)), 5.0);
+        assert_eq!(split_point(-3.0, 4.0, None), 0.0);
+    }
+
+    fn assert_fixed_finite_leaves(m: &ModelRepr, leaves: &[Vec<Interval>]) {
+        assert!(!leaves.is_empty());
+        for l in leaves {
+            for (j, iv) in l.iter().enumerate() {
+                assert!(iv.lo.is_finite() && iv.hi.is_finite(), "col {j}: {l:?}");
+                assert_eq!(iv.lo, iv.hi, "col {j} not fixed: {l:?}");
+            }
+            let _ = m;
+            assert!(l[0].lo * l[1].lo >= 2.0, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn test_nl_dive_free_integers_give_finite_leaves() {
+        // Both columns free: the old split point was NaN and the leaves carried NaN.
+        let inf = f64::INFINITY;
+        let m = product_ge(-inf, inf, -inf, inf);
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &NlDiveOptions::default());
+        assert!(!st.timed_out, "{st:?}");
+        assert_fixed_finite_leaves(&m, &leaves);
+    }
+
+    #[test]
+    fn test_nl_dive_half_unbounded_terminates_without_deadline() {
+        // `[0, inf)` and `(-inf, 5]`: the old split point was `inf` / `-inf`, the low
+        // child equalled its parent, and with no deadline the dive never returned.
+        let inf = f64::INFINITY;
+        let m = product_ge(0.0, inf, -inf, 5.0);
+        let opts = NlDiveOptions {
+            deadline: None,
+            ..Default::default()
+        };
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &opts);
+        assert!(st.nodes < 10_000, "{st:?}");
+        assert_fixed_finite_leaves(&m, &leaves);
+    }
+
+    #[test]
+    fn test_nl_dive_unbounded_forced_chain_is_bounded() {
+        // `x0 * x1 >= 2` with `x1` fixed to 0 has no point; with `x0` in `[0, inf)` the
+        // dive's chain over x0 has no natural end. It must stop on `max_backtracks`.
+        let inf = f64::INFINITY;
+        let m = product_ge(0.0, inf, 0.0, 0.0);
+        let opts = NlDiveOptions {
+            deadline: None,
+            max_backtracks: 50,
+            ..Default::default()
+        };
+        let (leaves, st) = nl_dive(&m, seed(&m), None, &opts);
+        assert!(leaves.is_empty(), "{leaves:?}");
+        assert!(st.backtracks <= 51, "{st:?}");
     }
 }
