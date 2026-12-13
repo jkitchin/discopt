@@ -43,6 +43,17 @@ def test_unmoved_row_keeps_its_structure(monkeypatch):
     assert "1000000" not in repr(moved)
 
 
+def test_default_is_off(monkeypatch):
+    """v0.16.0: default OFF after it broke #1153's monotonicity gate on heatexch_gen2."""
+    from discopt.modeling._recentre import selective_enabled
+
+    monkeypatch.delenv("DISCOPT_RECENTRE_SELECTIVE", raising=False)
+    assert not selective_enabled()
+    rc = recentre(_model())
+    unmoved, _ = _bodies(rc)
+    assert not (isinstance(unmoved, BinaryOp) and unmoved.op == "-")
+
+
 def test_off_folds_every_row(monkeypatch):
     monkeypatch.setenv("DISCOPT_RECENTRE_SELECTIVE", "0")
     rc = recentre(_model())

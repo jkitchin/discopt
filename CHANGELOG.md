@@ -32,8 +32,12 @@ The release procedure that produces these entries is documented in
     `DISCOPT_EXACT_CONSTANT_ABS`, `DISCOPT_FBBT_FUNC_ABS_BACKWARD`, `DISCOPT_FBBT_SQUARE_MUL`,
     and together (panel p17) `DISCOPT_HEUR_FIRST_COMPLETION`, `DISCOPT_HEUR_FIRST_EXTEND`,
     `DISCOPT_NLP_START_REPAIR`, `DISCOPT_HEUR_OA_ROUNDING`, `DISCOPT_FEASIBILITY_NLP_POLISH`;
-  - added default ON: `DISCOPT_HEUR_FIRST_LINEAR_ROWS`, `DISCOPT_RECENTRE_SELECTIVE`,
-    `DISCOPT_NL_DIVE_LBFGS_FIRST`;
+  - added default ON: `DISCOPT_HEUR_FIRST_LINEAR_ROWS`, `DISCOPT_NL_DIVE_LBFGS_FIRST`;
+  - added as an opt-in (`=1`): `DISCOPT_RECENTRE_SELECTIVE`. It was default ON on `main`
+    and was turned off for the release because it broke #1153's budget-monotonicity gate
+    on heatexch_gen2: at 20 s, 824551 with the flag on against the best known 635839 off.
+    With the flag off, the first points it found on deb9, primary and
+    watercontamination0303 are not found;
   - `DISCOPT_HEUR_LP_DIVE` stays default OFF, a documented opt-in (it pays off only above
     30 s).
 
