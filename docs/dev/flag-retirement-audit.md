@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 85 -->
+<!-- live-solver-math-gates: 86 -->
+
+_85 -> 86 (2026-12-13): `DISCOPT_HEUR_FIRST_PRESTART_RERUN` (the heuristics-first phase reruns a pre-start LP pump stopped on its cap, first in the second pass with twice that cap; parity phase 5) added default OFF, panel owed: mpbp_21 gains a verified point 3/3 vs 0/3, mpbp_30 3/3 vs 2/3, none lost (its row, at the end)._
 
 _84 -> 85 (2026-12-12): `DISCOPT_MILP_SYM_SEEDED` (seeded MILP searches keep the in-tree symmetry methods, #2531) added default OFF, kept as a documented opt-in: it fired on no seeded search outside restarts on either corpus measured (its row, after `DISCOPT_HIGHS_RESTART_INCUMBENT`)._
 
