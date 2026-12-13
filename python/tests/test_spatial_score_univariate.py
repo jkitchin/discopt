@@ -83,8 +83,8 @@ def test_affine_single_column_arguments_are_extracted(build, expect):
     assert _terms(build) == expect
 
 
-def test_flag_is_default_off(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
+def test_flag_is_default_on_and_opts_out(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
     assert not spatial_score_univariate_enabled()
     m = dm.Model("direct")
     x = m.continuous("x", lb=-1, ub=2)
@@ -92,7 +92,7 @@ def test_flag_is_default_off(monkeypatch):
     m.subject_to(dm.exp(2 * x) + dm.log(y + 1) <= 10)
     m.minimize(x + y)
     assert MccormickLPRelaxer(m)._score_univariate == []
-    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.delenv(FLAG, raising=False)
     assert spatial_score_univariate_enabled()
     assert MccormickLPRelaxer(m)._score_univariate == [(0, 2.0, 0.0, 0), (1, 1.0, 1.0, 1)]
 
