@@ -21797,3 +21797,74 @@ continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
 (SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
 rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
 (no instance gained, incumbents not better) fired; not shipped.
+
+## 149. Parity phase 1: a seedless kernel on integer models (falsified, 2026-12-13)
+
+The SCIP-parity scoreboard (#2545) lists 32 losses where SCIP finds a point at
+30 s and discopt does not: 22 end with "Native kernel: no verified seed on an
+integer model and the kernel phases' budget is spent; Python tree", and 10 with
+no search started. Hypothesis: the seed requirement starves the main kernel
+tree, which would find points on these models if allowed to run seedless.
+
+### 149.1 The seed rule is a time rule, not a soundness guard
+
+`_kernel_seed_gate_enabled` (`solver.py:2387`, under `DISCOPT_KERNEL_REAL_POW`)
+does not refuse the kernel. Since section 123.4 an integer model with no
+verified seed already gets a capped *unseeded* kernel trial, kept if it
+certifies or has an incumbent. The trial and the root probe share one slice,
+`_KERNEL_SEED_BUDGET_FRAC` (0.5) of the time left when the route starts
+(`solver.py:4995`). The log line above means that slice was spent before the
+trial began (`solver.py:5356`). Nothing about soundness depends on it, so the
+lever was open. On these models the slice is spent because heuristics-first
+(section 147; up to about 18 s of a 30 s limit with the #2491 extension) runs
+first, so the route starts at about 23 s.
+
+### 149.2 Entry experiment
+
+The 31 instances of the two lists, less ex7_3_6, product2, prolog,
+sepasequ_convent and waste (phase-3 items), at 30 s, gap 1e-4, 1 rep per arm, arms interleaved per instance, 3 jobs, load 6 to 10,
+tree `0928582ac` (asserted by `discopt.__file__`). Incumbents were
+independently verified against the `.nl`; bounds were checked against
+`minlplib.solu`. The arms:
+
+- `base` :: the default.
+- `noext` :: `DISCOPT_HEUR_FIRST_EXTEND=0`.
+- `noext_frac1` :: no extension, and the kernel slice set to all the time
+  left (`_KERNEL_SEED_BUDGET_FRAC = 1.0`).
+- `nohf_frac1` :: no heuristics-first, and the full slice for the kernel.
+- `nohf` :: `DISCOPT_HEUR_FIRST=0`.
+
+The kill criterion: fewer than 5 more instances with a point than `base`, or
+any wrong result.
+
+The results, as instances with a verified point, of 31:
+
+- `base` :: 4 (gastrans582_warm31_95, hvb11, nd_netgen-3000-1-1-b-b-ns_7,
+  portfol_robust200_03).
+- `noext` :: 4 (adds crudeoil_lee3_07, loses portfol_robust200_03).
+- `noext_frac1` :: 3.
+- `nohf_frac1` :: 1 (hvb11, from `early_primal`).
+- `nohf` :: 1.
+
+(The phase-0 scoreboard's 7 of 31 counts a point in any of 3 reps. This is
+1 rep, at higher load.)
+
+There were 0 wrong results, 0 certified, and 155 of 155 runs completed.
+
+**The probe fired.** `KERNEL_SEED_GATE_STATS` in `nohf_frac1`: 22 trial
+entries, 1 skipped, 21 run, 21 declined. The seedless kernel ran on 21 integer
+instances with about 13 to 15 s each and found an incumbent on none. (In
+`base` all 22 entries were skipped, which is the log line.) On beuster the
+kernel trial with about 20 s found nothing, while SCIP has a point at 0.49 s.
+
+**Verdict: killed.** Every point discopt gets on this set comes from
+heuristics-first (tree-polished) or `early_primal`. Removing heuristics-first
+to fund the kernel loses 3 of 4 points. Shortening it (`noext`) is a wash.
+The gap is a primal-heuristic gap (SCIP's first points come from its
+heuristics before or at the root), not a time-allocation gap in the kernel
+route. No flag was added.
+
+Commands (run data in the session scratchpad, not the repo): `drive.py
+targets.txt base,noext,noext_frac1,nohf_frac1,nohf 1 30 3 <tree> entry.jsonl`;
+`analyze_arms.py` (points, wrong results against `.solu`) and `gate_tally.py`
+(probe counts).
