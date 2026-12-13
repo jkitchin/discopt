@@ -20704,3 +20704,53 @@ lever; the ~19 s before the kernel and the absence of a point-finding dive are.
 `a_singular_warm_basis_is_repaired_with_a_logical`; flag-forced `cargo test --lib bnb::` 628
 passed; `test_2492_kernel_fixed_rows.py` (an integer square-of-sum model: OFF 16 mismatches and
 475 node pivots, ON 0 and 126, both certifying -23.34).
+
+**First §5 panel** (dc5cc8c, every rank deficiency repaired; 136 instances, 30 s, 2 jobs,
+interleaved; `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_FIXED_ROWS`). Bar 1 held: 0
+errors, certified 61 -> 61, no bound past its reference (223 incumbent checks), the nd_netgen
+pair infeasible in both arms. One ON-only infeasible incumbent, bchoco08 (equality residual
+2.37e-5, from the Python tree's heuristics at load 3.4): not the flag. The kernel runs only a
+1-node root probe there, and its root LP is identical in both arms (209 pivots, undecided); a
+3-rep re-run reproduced it in neither arm. Wall geo-mean 0.996 (sd 0.053). A 3-rep re-run of
+the 12 movers found two deterministic regressions: **chp_shorttermplan1a 61 -> 28 nodes**,
+bound 195.60 -> 195.16 in 3/3, and waterno2_06 looser. chp has no shape mismatch even OFF; its
+cost was the repair (simplex counters: `DualPrepFlipColumns` 23 -> 1,057,
+`DualColdFallbacks` 4 -> 26). Instrumented by rank deficiency: deficiency-1 repairs took a
+median 60 pivots, deficiency >= 2 a median ~1,800 at a higher price per pivot, and 10
+deficiency-1 starts stopped at the iteration limit after 0 pivots. Every gastrans582 repair
+is deficiency 1. **Fix:** repair only deficiency 1, and re-solve a repaired start that leaves
+the node undecided from the unrepaired basis. chp is back to 64 nodes (bound 195.67) and
+gastrans582 stays at 204 nodes. waterno2_06's move came from the padding alone (padding
+without repair gives the same 9.16), a path change on an instance whose OFF bound scatters
+9.16-15.1.
+
+**Second §5 panel and graduation** (85e4e03; same set and settings). Bar 1: 0 errors, certified
+60 -> 61 (tspn10 gained, none lost), points 110 -> 111, no bound past its reference (221
+incumbent checks), incumbent problems only the nd_netgen pair in both arms. Bar 2: wall
+geo-mean ratio 0.997 (sd 0.035) over the 60 both-certified, total wall 2473 -> 2484 s. 3-rep
+interleaved re-run of every mover: tspn10 certifies 3/3 ON, 0/3 OFF; tighter in 3/3 on tspn12
+(241.1-249.7 vs 230.0-239.7), waterno2_09 (9.16-9.78 vs 0; its incumbent is 1423.9 vs 1384.2
+in 3/3, the one deterministic primal loss) and casctanks (7.79-7.82 vs 6.93-7.79); chp
+neutral; waterno2_06 (9.16-10.23 vs 9.16-15.11), sfacloc2_3_95 (6.15-10.37 vs 7.04-11.75)
+and crudeoil_pooling_ct1 scatter inside OFF's range.
+
+**Not graduated: c51 loses its certificate.** With the default flipped, the smoke suite
+failed `test_2472_kernel_bound_stall.py::test_blf_width_share_certifies_c51`:
+kall_congruentcircles_c51 (in `python/tests/data/issue_2472`, not in the panel corpus)
+certifies in 3 s OFF and ends at bound 0.47 (optimum 1.073) after 60 s and 416,678 nodes ON.
+Padding alone reproduces it (0.469 at 20 s with the repair disabled); the repair does not
+cause it. Soundness checked: 40 of the stalled nodes' LPs, taken from the `node_observer`
+and re-solved by HiGHS, give the kernel's optima exactly. It is a path effect: in an 8 s run
+13,710 of 17,102 ON nodes are warm children solved in 0 pivots, 9,760 of them at LP value
+~0.44; the two trees are identical for 34 nodes and then diverge. A warm child keeps the
+parent's degenerate vertex, the branching choice follows that vertex, and the tree subdivides
+one region indefinitely. OFF escapes because its 163 shape mismatches force cold solves that
+land elsewhere, not because cold is better: with every node LP cold
+(`DISCOPT_NATIVE_WARM_START=0`) c51 stalls in both arms (bound 0.17). A certified ->
+uncertified instance fails bar 1, so **the flag stays default OFF** (audit: kept, documented
+opt-in). What would change that is a branching point or selection rule that does not depend
+on which optimal vertex the node LP returns, with c51 certifying under the flag, and then
+this panel again. The corpus is not every instance the suite certifies: a default flip runs
+the full smoke suite before it ships. gastrans582 gets no point at 30 s in either arm
+(above); its next levers are the ~19 s before the kernel is entered and a point-finding dive
+in the kernel, not node LP speed.

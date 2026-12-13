@@ -132,7 +132,8 @@ fn blf_hold_enabled() -> bool {
     })
 }
 
-/// `DISCOPT_KERNEL_FIXED_ROWS` (default OFF, `1` on; #2492): every envelope generator
+/// `DISCOPT_KERNEL_FIXED_ROWS` (default OFF, `1` on; #2492, performance-plan §154): every
+/// envelope generator
 /// in [`assemble_lp_rows`] pushes the same number of rows, in the same positions, on
 /// every box, an EMPTY row (`0 <= 0`) standing in for each row the box leaves out (a
 /// degenerate or unbounded factor enclosure, a non-finite payload). A child's LP then
@@ -140,7 +141,16 @@ fn blf_hold_enabled() -> bool {
 /// appears below the root changes `m` and the child is solved cold (measured on
 /// gastrans582: rows grow by 12 per depth, every child cold at ~3,700 pivots, the one
 /// same-shape child warm at 24). An empty row constrains nothing, so the feasible set
-/// is unchanged; the vertex and the simplex path are not, hence a flag. Read once.
+/// is unchanged; the vertex and the simplex path are not, hence a flag.
+///
+/// Why not the default: its section 5 panel passed (certified 60 -> 61, tighter bounds
+/// on tspn12 and waterno2_09), but the in-repo kall_congruentcircles_c51 goes from
+/// certified in 3 s to a 0.47 bound after 60 s. The node LPs are right (40 of the
+/// stalled nodes re-solved by HiGHS give the same optima); a warm child keeps its
+/// parent's degenerate vertex in 0 pivots, the branching choice follows that vertex, and
+/// the tree subdivides one region (~0.44) indefinitely. What would make it the default:
+/// a branching point or selection rule that does not depend on which optimal vertex the
+/// LP returns, with c51 certifying under the flag. Read once.
 pub(crate) fn fixed_rows_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();

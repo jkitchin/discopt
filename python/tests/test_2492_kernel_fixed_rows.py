@@ -3,10 +3,10 @@
 The kernel regenerates its envelope rows per box and leaves out the rows a box makes
 undefined. Below, the square of a sum of two integers degenerates once branching fixes
 both, so a child's node LP has fewer rows than its parent's, the parent's basis does
-not fit (``tree/warm_shape_mismatch``) and the child is solved cold. Under the flag every
-generator keeps its row count (empty rows stand in) and a basis the child's LP makes
-singular is repaired, so children warm-start. The flag is read once per process by the
-Rust kernel, hence one subprocess per arm. The counters are asserted, not inferred
+not fit (``tree/warm_shape_mismatch``) and the child is solved cold. Under the flag
+(default OFF) every generator keeps its row count (empty rows stand in) and a rank-1
+singular parent basis is repaired, so children warm-start. The flag is read once per
+process by the Rust kernel, hence one subprocess per arm. The counters are asserted, not inferred
 (CLAUDE.md section 6).
 """
 
@@ -70,6 +70,8 @@ def test_the_kernel_solves_the_model(arms):
 
 
 def test_flag_is_default_off(arms):
+    # Kept OFF: kall_congruentcircles_c51 loses its certificate under it
+    # (performance-plan section 154; test_2472_kernel_bound_stall covers c51).
     assert arms["default"]["mismatch"] == arms["0"]["mismatch"] > 0
     assert arms["default"]["warm"] == arms["0"]["warm"]
 
