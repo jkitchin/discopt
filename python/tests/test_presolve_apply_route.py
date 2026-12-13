@@ -270,3 +270,26 @@ def test_a_small_reduction_declines(flag_on):
     r = m.solve(time_limit=30)
     assert not str(r.algorithm_route or "").startswith(PREFIX), r.algorithm_route
     assert r.status == "optimal"
+
+
+def test_build_budget_is_inert_under_deterministic(monkeypatch):
+    """#912/#1187: the build's share of the time left decides which reduced model is
+    solved, so under ``deterministic`` it is the whole role-1 remainder."""
+    monkeypatch.delenv("DISCOPT_DETERMINISTIC", raising=False)
+    assert not PA._deterministic({})
+    assert PA._role2_build_budget(2.5, 10.0, PA._deterministic({})) == 2.5
+    assert PA._deterministic({"deterministic": True})
+    assert PA._role2_build_budget(2.5, 10.0, True) == 10.0
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
+    assert PA._deterministic({})
+
+
+def test_presolve_false_declines(monkeypatch):
+    """``solve(presolve=False)`` asks for the model as written; this route is a presolve."""
+    calls = []
+    monkeypatch.setattr(PA, "_decline_reason", lambda m: calls.append(m) or "probe")
+    m = dm.Model("probe")
+    assert PA.try_solve(m, {"presolve": False}, 0.0) is None
+    assert calls == []
+    assert PA.try_solve(m, {}, 0.0) is None
+    assert len(calls) == 1

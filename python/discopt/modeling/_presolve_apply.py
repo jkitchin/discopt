@@ -123,6 +123,29 @@ def _decline_reason(model: "Model") -> Optional[str]:
     return None
 
 
+def _deterministic(solve_args: dict[str, Any]) -> bool:
+    """Whether the caller asked for ``deterministic``: the keyword, the tuning
+    object, or ``DISCOPT_DETERMINISTIC``. The route runs before ``solve_model``
+    publishes the tuning scope, so ``solver._role2_*`` cannot see it yet."""
+    from discopt.solver_tuning import deterministic_active
+
+    tuning = solve_args.get("tuning")
+    return bool(
+        solve_args.get("deterministic")
+        or getattr(tuning, "deterministic", False)
+        or deterministic_active()
+    )
+
+
+def _role2_build_budget(share: float, left: float, deterministic: bool) -> float:
+    """The build's wall budget: ``share`` of what is left, a role-2 slice (#912,
+    #1187), since it decides how many substitution sweeps run and so which reduced
+    model is solved. Under ``deterministic`` it is ``left``, the solve's own role-1
+    remainder: the sweeps are then capped by ``_MAX_SWEEPS`` alone, and the build
+    still cannot outlast the caller's ``time_limit``."""
+    return left if deterministic else share
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -136,7 +159,10 @@ def try_solve(
     from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
     from discopt.validation.feasibility import verify_point
 
-    reason = _decline_reason(model)
+    # ``presolve=False`` asks for the model as written: this route is a presolve.
+    reason = (
+        "presolve=False" if solve_args.get("presolve", True) is False else _decline_reason(model)
+    )
     if reason is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, reason)
         return None
@@ -152,7 +178,8 @@ def try_solve(
     if list(pristine.var_names()) != names:
         logger.info("%s: not reducing %r (repr columns differ from the model's)", FLAG, model.name)
         return None
-    build_budget = _BUILD_SHARE * max(0.0, deadline - time.perf_counter())
+    left = max(0.0, deadline - time.perf_counter())
+    build_budget = _role2_build_budget(_BUILD_SHARE * left, left, _deterministic(solve_args))
     reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=build_budget)
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
