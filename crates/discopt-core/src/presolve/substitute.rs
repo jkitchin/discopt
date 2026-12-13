@@ -89,6 +89,10 @@
 //!   requirement onto an affine image of another variable); they may serve as
 //!   *sources*, which is sound precisely because the eliminated variable is
 //!   continuous.
+//! - A block that occurs inside a nonlinear subexpression is eliminated only by
+//!   a fixing, never by an affine map onto another column: the substituted copy
+//!   would widen every interval enclosure through that term (see
+//!   `nonlinear_blocks`).
 //! - Only rows resolving to ≤ 2 representatives define a substitution.
 //!   General ≥3-variable Gaussian elimination is item (ii) of the P2(a′)
 //!   scope and is not done here.
@@ -105,7 +109,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::polynomial::try_polynomial;
-use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr};
+use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, UnOp};
 use crate::expr::{VarInfo, VarType};
 
 /// Smallest absolute pivot coefficient accepted for a substitution.
@@ -271,6 +275,17 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
             && !aliased.contains(&b)
             && block_to_leaf.contains_key(&b)
     };
+    // An affine elimination `x = m·y + q` rewrites every occurrence of `x`. Inside
+    // a nonlinear subexpression that is exact but not neutral: where `y` already
+    // occurs, interval arithmetic treats the two copies independently, so every
+    // enclosure through that term widens (the dependency effect). Measured on
+    // st_e32: `x10 = 0.4605·x9 + 0.4835` put x9 twice into `x9 - (1+x8)·x10`, the
+    // range of an `exp` argument downstream widened to [-2747, 2740], and the
+    // native kernel refused the model (1212 -> 15 nodes at 30 s). So a column is
+    // eliminated by an affine map only when it occurs in linear positions alone;
+    // a *fixing* (`x = v`) substitutes a constant and stays allowed everywhere.
+    let nonlinear = nonlinear_blocks(model, &leaf_to_block);
+    let eliminable_affine = |b: usize| -> bool { eliminable(b) && !nonlinear.contains(&b) };
 
     let mut uf = AffineUf::new(n_blocks);
     let mut consumed_rows: Vec<usize> = Vec::new();
@@ -339,8 +354,8 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
             2 => {
                 let (root_p, a) = rterms[0];
                 let (root_q, b) = rterms[1];
-                let p_ok = eliminable(root_p) && !eliminated.contains(&root_p);
-                let q_ok = eliminable(root_q) && !eliminated.contains(&root_q);
+                let p_ok = eliminable_affine(root_p) && !eliminated.contains(&root_p);
+                let q_ok = eliminable_affine(root_q) && !eliminated.contains(&root_q);
                 // Prefer eliminating the block with the larger coefficient
                 // (multiplier ≤ 1), subject to eligibility; ties on block index.
                 let pick_p = match (p_ok, q_ok) {
@@ -716,6 +731,57 @@ fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
         }
     }
     (leaf_to_block, block_to_leaf, aliased)
+}
+
+/// Scalar blocks with an occurrence inside a nonlinear subexpression of a row or
+/// the objective. A position is linear when every node above it, up to the root,
+/// is a sum, a difference, a negation, a product with a constant operand, or a
+/// division by a constant; anything else (and any node this does not recognise)
+/// counts as nonlinear, so an unrecognised form can only forbid an elimination.
+fn nonlinear_blocks(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> HashSet<usize> {
+    let arena = &model.arena;
+    let is_const = |id: ExprId| {
+        matches!(
+            arena.get(id),
+            ExprNode::Constant(_) | ExprNode::ConstantArray(_, _) | ExprNode::Parameter { .. }
+        )
+    };
+    let mut out: HashSet<usize> = HashSet::new();
+    let mut seen: HashSet<(usize, bool)> = HashSet::new();
+    let mut stack: Vec<(ExprId, bool)> = model.constraints.iter().map(|c| (c.body, true)).collect();
+    stack.push((model.objective, true));
+    while let Some((id, lin)) = stack.pop() {
+        if !seen.insert((id.0, lin)) {
+            continue;
+        }
+        let node = arena.get(id);
+        match node {
+            ExprNode::Variable { .. } => {
+                if !lin {
+                    if let Some(&b) = leaf_to_block.get(&id) {
+                        out.insert(b);
+                    }
+                }
+            }
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Add | BinOp::Sub => {
+                    stack.push((*left, lin));
+                    stack.push((*right, lin));
+                }
+                BinOp::Mul if is_const(*left) => stack.push((*right, lin)),
+                BinOp::Mul if is_const(*right) => stack.push((*left, lin)),
+                BinOp::Div if is_const(*right) => stack.push((*left, lin)),
+                _ => {
+                    stack.push((*left, false));
+                    stack.push((*right, false));
+                }
+            },
+            ExprNode::UnaryOp { op: UnOp::Neg, operand } => stack.push((*operand, lin)),
+            ExprNode::SumOver { terms } => stack.extend(terms.iter().map(|t| (*t, lin))),
+            _ => stack.extend(children(node).into_iter().map(|c| (c, false))),
+        }
+    }
+    out
 }
 
 fn first_leaf_of(model: &ModelRepr, block: usize) -> ExprId {
@@ -1255,6 +1321,80 @@ mod tests {
             (full[0] - 7.0).abs() < 1e-12,
             "x = 2·3 + 1 = 7, got {full:?}"
         );
+    }
+
+    /// `2x − y = 1` with `x·x` in a second row: eliminating `x` (the larger pivot)
+    /// would put `y` inside the product; `y` occurs only linearly, so `y` goes.
+    /// With `y·y` added too, neither may go and the row stays. A fixing `x = 3`
+    /// still substitutes into the nonlinear row.
+    fn nonlinear_model(square_y: bool, fix_x: bool) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let def = if fix_x {
+            lin(&mut arena, &[(1.0, xv)])
+        } else {
+            lin(&mut arena, &[(2.0, xv), (-1.0, yv)])
+        };
+        let xx = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: xv,
+            right: xv,
+        });
+        let other = if square_y {
+            arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: yv,
+                right: yv,
+            })
+        } else {
+            lin(&mut arena, &[(1.0, yv)])
+        };
+        let body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left: xx,
+            right: other,
+        });
+        let obj = lin(&mut arena, &[(1.0, yv)]);
+        let row = |body, sense, rhs| ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name: None,
+        };
+        ModelRepr {
+            arena,
+            objective: obj,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![
+                row(def, ConstraintSense::Eq, if fix_x { 3.0 } else { 1.0 }),
+                row(body, ConstraintSense::Le, 50.0),
+            ],
+            variables: finalize(vec![
+                vinfo("x", -10.0, 10.0, VarType::Continuous),
+                vinfo("y", -10.0, 10.0, VarType::Continuous),
+            ]),
+            n_vars: 2,
+        }
+    }
+
+    #[test]
+    fn a_column_inside_a_nonlinear_term_is_never_eliminated_by_an_affine_map() {
+        let m = nonlinear_model(false, false);
+        let (red, st) = substitute_variables(&m);
+        assert_eq!(st.variables_eliminated, 1);
+        assert_eq!(st.records[0].eliminated_block, 1, "y occurs linearly only, so y goes");
+        assert_eq!(red.variables.len(), 1);
+        assert_eq!(red.variables[0].name, "x");
+
+        let (red, st) = substitute_variables(&nonlinear_model(true, false));
+        assert_eq!(st.variables_eliminated, 0, "both occur nonlinearly: the row stays");
+        assert_eq!(red.constraints.len(), 2);
+
+        let (red, st) = substitute_variables(&nonlinear_model(false, true));
+        assert_eq!(st.variables_eliminated, 1, "a fixing substitutes a constant");
+        assert_eq!(st.records[0].eliminated_block, 0);
+        assert_eq!(red.variables.len(), 1);
     }
 
     #[test]

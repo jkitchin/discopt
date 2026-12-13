@@ -11153,6 +11153,48 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
+        # ``DISCOPT_PRESOLVE_APPLY`` (default OFF): solve the model the Rust presolve's
+        # substitution pass reduces it to, and lift the point back
+        # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
+        # the reduced model cannot carry through (callbacks, a start point, derived
+        # reports); before recentring, so the reduced solve gets the whole limit.
+        from discopt.modeling import _presolve_apply
+
+        if (
+            _presolve_apply.apply_enabled()
+            and _SOLVE_DEPTH.get() == 1
+            and not stream
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and initial_solution is None
+            and warm_start is None
+            and solver is None
+            and not (llm or sensitivity or validate)
+        ):
+            _pa_result = _presolve_apply.try_solve(
+                self,
+                dict(
+                    time_limit=time_limit,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    threads=threads,
+                    deterministic=deterministic,
+                    partitions=partitions,
+                    skip_convex_check=skip_convex_check,
+                    nlp_bb=nlp_bb,
+                    verify_incumbent=verify_incumbent,
+                    gauss_newton=gauss_newton,
+                    tuning=tuning,
+                    debug=debug,
+                    **kwargs,
+                ),
+                _t_solve0 + float(time_limit),
+            )
+            if _pa_result is not None:
+                return _pa_result
+
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``
         # but not the same numerics (23/69 certificates lost and 4 false ones under

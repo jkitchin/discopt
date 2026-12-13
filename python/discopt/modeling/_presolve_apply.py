@@ -1,0 +1,223 @@
+"""Solve the presolved model, not the original (``DISCOPT_PRESOLVE_APPLY``).
+
+discopt's Rust presolve finds reductions a reference solver applies (SCIP's linear
+aggregation: a column defined by a linear equality is substituted out of every row
+and the objective, and the row dropped), but the solve consumed only the tightened
+*bounds*: the relaxation is built from the Python model, which never saw them. This
+module closes the loop for the substitution pass (``ModelRepr.substitute``,
+``crates/discopt-core/src/presolve/substitute.rs``):
+
+1. build the model's ``ModelRepr`` and substitute to a fixed point;
+2. rebuild a Python model from the reduced repr and solve **that** (a nested
+   ``Model.solve``, so every route and guard applies to it);
+3. lift its point through the postsolve chain into the original columns and verify
+   it on the ORIGINAL model (rows, bounds, integrality and the objective:
+   :func:`~discopt.validation.feasibility.verify_point`, the #772 false-primal
+   guard);
+4. report the reduced solve's bound unchanged.
+
+Exactness. The substitution is an equivalence, not a relaxation: each eliminated
+column is ``x = c * y + o`` (or a constant) over a surviving column, its box is
+transferred exactly onto ``y``, its defining row holds by construction, and the
+objective is rewritten, not dropped. So the two models have the same optimum and
+the reduced model's proven bound is a bound on the original. The lifted point's
+objective on the original must equal the reduced objective, or the route raises:
+a mismatch means the transform was not exact, and then neither is the bound.
+
+History. A route of this shape (``DISCOPT_PRESOLVE_SUBSTITUTE``, #844/#888) was
+retired in #1388: on the in-repo corpus it gained nothing and loosened ``hda``'s
+bound by three orders of magnitude. The panel population could not show a gain
+(53 of 66 instances had nothing to substitute), and the looseness had a cause
+found since: an affine substitution into a nonlinear term puts the source column in
+twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` an
+``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
+``substitute.rs`` now eliminates by an affine map only columns that occur in linear
+positions alone. See performance-plan §149.
+
+Default OFF until its panel (flag-retirement audit row).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import TYPE_CHECKING, Any, Optional
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from discopt.modeling.core import Model, SolveResult
+
+logger = logging.getLogger(__name__)
+
+FLAG = "DISCOPT_PRESOLVE_APPLY"
+
+#: Substitution sweeps (``substitute_to_fixpoint``): it saturates in two on the
+#: instances measured for #888.
+_MAX_SWEEPS = 8
+
+
+def apply_enabled() -> bool:
+    """``DISCOPT_PRESOLVE_APPLY=1`` turns the route on (default OFF)."""
+    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _decline_reason(model: "Model") -> Optional[str]:
+    """What the reduced model cannot carry, or ``None``. ``model_from_repr`` rebuilds
+    plain rows and an objective only, so declared logic, lowerings and fast-API
+    state decline (the same list as the components route's)."""
+    from discopt.modeling.core import Constraint
+
+    if model._objective is None:
+        return "no objective"
+    if any(type(c) is not Constraint for c in model._constraints):
+        return "declared logic (indicator, disjunction, SOS or logical) rows"
+    for attr in (
+        "_complementarities",
+        "_if_else_auxes",
+        "_piecewise_domains",
+        "_simplex_lowerings",
+        "_gdp_factory_disjunctions",
+        "_builder_linear_blocks",
+        "_lowered_complementarities",
+    ):
+        if getattr(model, attr, None):
+            return f"model carries {attr}"
+    if getattr(model, "_builder_linear_objective", None) is not None:
+        return "fast-API linear objective"
+    if getattr(model, "_builder_quadratic_objective", None) is not None:
+        return "fast-API quadratic objective"
+    return None
+
+
+def try_solve(
+    model: "Model", solve_args: dict[str, Any], deadline: float
+) -> "Optional[SolveResult]":
+    """The route's entry from the caller's top-level ``Model.solve``.
+
+    Returns the original model's result, or ``None`` to solve the original as usual
+    (the reason is logged): the flag is off, the model carries something the
+    reduced repr does not, nothing was substituted, or the reduced solve reported
+    ``infeasible`` (left to the original solve to prove, with the time that is left).
+    """
+    from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
+    from discopt.validation.feasibility import verify_point
+
+    reason = _decline_reason(model)
+    if reason is not None:
+        logger.info("%s: not reducing %r (%s)", FLAG, model.name, reason)
+        return None
+    t0 = time.perf_counter()
+    try:
+        from discopt._rust import model_to_repr
+
+        pristine = model_to_repr(model, getattr(model, "_builder", None))
+    except Exception as exc:  # noqa: BLE001 - a decline, logged
+        logger.info("%s: not reducing %r (no Rust repr: %s)", FLAG, model.name, exc)
+        return None
+    names = [v.name for v in model._variables]
+    if list(pristine.var_names()) != names:
+        logger.info("%s: not reducing %r (repr columns differ from the model's)", FLAG, model.name)
+        return None
+    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS)
+    if chain.refused is not None:
+        logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
+        return None
+    if chain.variables_eliminated == 0:
+        logger.info("%s: nothing to substitute in %r", FLAG, model.name)
+        return None
+    reduced = model_from_repr(reduced_repr, model.name)
+    reduced._presolve_reduced = True  # type: ignore[attr-defined]
+    n_orig = int(sum(int(v.size) for v in model._variables))
+    n_red = int(sum(int(v.size) for v in reduced._variables))
+    build_s = time.perf_counter() - t0
+    logger.info(
+        "%s: %r %d -> %d columns, %d -> %d rows (%d sweeps, %.3fs)",
+        FLAG,
+        model.name,
+        n_orig,
+        n_red,
+        pristine.n_constraints,
+        reduced_repr.n_constraints,
+        chain.n_sweeps,
+        build_s,
+    )
+
+    args = dict(solve_args)
+    for derived in ("llm", "sensitivity", "validate"):
+        args[derived] = False
+    args["time_limit"] = max(0.0, deadline - time.perf_counter())
+    res = reduced.solve(**args)
+    if not isinstance(res, SolveResult):
+        raise TypeError(f"{FLAG}: expected a SolveResult, got {type(res).__name__}")
+    stats = dict(res.solver_stats or {})
+    stats.update(
+        {
+            "presolve_apply/columns_before": float(n_orig),
+            "presolve_apply/columns_after": float(n_red),
+            "presolve_apply/rows_before": float(pristine.n_constraints),
+            "presolve_apply/rows_after": float(reduced_repr.n_constraints),
+            "presolve_apply/build_s": build_s,
+        }
+    )
+    if res.status == "infeasible":
+        # Exact, so this would be a valid proof; it is still not reported from the
+        # reduced model. The original solve proves it on the model the user posed.
+        logger.info("%s: reduced %r reported infeasible; solving the original", FLAG, model.name)
+        return None
+
+    route = f"[presolve-apply {n_orig}->{n_red} cols] {res.algorithm_route or ''}".strip()
+    out = SolveResult(
+        status=res.status,
+        objective=res.objective,
+        bound=res.bound,
+        gap=res.gap,
+        x=None,
+        wall_time=time.perf_counter() - t0,
+        node_count=res.node_count,
+        solver_stats=stats,
+        gap_certified=bool(res.gap_certified),
+        algorithm_route=route,
+    )
+    out._model = model
+    if res.x is None or res.objective is None:
+        return out
+
+    flat_red = np.concatenate(
+        [np.ravel(np.asarray(res.x[v.name], dtype=np.float64)) for v in reduced._variables]
+    )
+    flat = np.asarray(chain.postsolve(flat_red.tolist()), dtype=np.float64)
+    if flat.size != n_orig:
+        raise RuntimeError(f"{FLAG}: postsolve returned {flat.size} values for {n_orig} columns")
+    x: dict[str, Any] = {}
+    off = 0
+    for v in model._variables:
+        size = int(v.size)
+        seg = flat[off : off + size]
+        x[v.name] = seg.reshape(tuple(v.shape)) if v.shape else np.asarray(seg[0])
+        off += size
+    out.x = x
+    check = verify_point(model, flat, with_objective=True)
+    if not check.ok:
+        logger.error(
+            "%s: the lifted point fails the original model (%s); withholding it",
+            FLAG,
+            check.reason,
+        )
+        _withhold_false_primal(
+            out,
+            "the point lifted from the presolved model is infeasible in the original "
+            f"model ({check.reason}); it was withheld (false-primal guard, #772)",
+        )
+        stats["presolve_apply/lifted_point_refused"] = 1.0
+        return out
+    if check.objective is not None:
+        obj = float(res.objective)
+        if abs(float(check.objective) - obj) > 1e-6 * max(1.0, abs(obj)):
+            raise RuntimeError(
+                f"{FLAG}: the original objective at the lifted point is "
+                f"{check.objective!r}, the reduced model's {obj!r}. The substitution "
+                "is not exact, so the reduced bound is not a certificate."
+            )
+    return out
