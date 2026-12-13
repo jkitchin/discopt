@@ -226,6 +226,12 @@ The release procedure that produces these entries is documented in
 - **The verified early primal seed is adopted over a worse route incumbent on an
   uncertified result (#2518, contributes to #2471).**
 
+- **Browser page: certificates raised on 32-bit `intp` (#2558).** The vectorized
+  `verify_point` (#2534) passed int64 counts to `np.repeat`; on wasm32 (Pyodide) that cast
+  fails, so every browser solve was reported uncertified or failed. Never in a release.
+- **Python reverse-AD FBBT treats `x * x` as `x ** 2` (#2559).** Matches the Rust rule
+  graduated in #2491 (`DISCOPT_FBBT_SQUARE_MUL`, `=0` opts out) on the opt-in
+  `presolve_reverse_ad` route; `x * x <= 4` on `[-3, 3]` now tightens to `[-2, 2]` there too.
 - **Docs, tests and benchmark tooling.** SCIP-parity plan and its recorded experiments,
   including falsified ones: #2512 (plan), #2519 (SP-7/8/9 falsified, `kernel_decline_scan`
   fixes), #2525 (SP-10), #2529 (SP-11), #2546 (phase 1, §149), #2547 (phase 2, §150;
