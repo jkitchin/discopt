@@ -22366,3 +22366,40 @@ without the OBBT box only produces dead assignments faster. The useful filter is
 node LP on the OBBT box, which is what `lp_dive` already uses. Its limit at 30 s is the
 cost of getting that box: kernel spec about 4 s, then two OBBT rounds about 8 s, before
 the first node.
+
+### 148.13 What the OBBT setup buys, and a stall retracted from 148.10 (2026-12-13)
+
+**Retraction (148.10).** The OBBT probe options (primal simplex, presolve off) were
+"2x faster with equal values" on cool12's first round only. On gastrans582_warm15
+(`obbt_stall.py`, the same round-1 box, 60 s cap) round 2 has 3 LPs that never finish
+under those options and use the whole 60 s; with HiGHS's defaults the round takes
+9.0 s, 0 unsolved. warm15_95 stalled the same way. Reverted to the defaults. Each
+probe's time limit is the round's whole remaining budget, so one stalled LP takes its
+thread's share.
+
+**What the setup buys** (`obbt_value.py`, the 10 feasible gastrans, one at a time).
+For each instance: 30 CP-dive leaves from the FBBT box. A leaf counts as rejected when
+the kernel's propagation or root node LP is infeasible on it. SCIP's assignment is the
+control and was never rejected (217 checks per instance).
+
+| setup step | wall |
+|---|---|
+| kernel spec | 3.6-4.1 s |
+| OBBT round 1 (731-788 LPs) | 3.7-5.4 s |
+| OBBT round 2 (742-844 LPs) | 8.8-13.0 s (2 instances stalled; see above) |
+
+* FBBT box: 0 of 30 leaves rejected on all 10.
+* Round-1 box: 30 of 30 on 7 instances, 0 of 30 on cold17_95, freezing30_95 and warm31_95.
+* Round-2 box: 30 of 30 on all 10.
+* Round-2 tightenings applied only on the top 5, 10 or 25 % of columns by relative
+  shrink: 0 of 30 on all 10. Top 50 %: 30 of 30 on 4. The shrink is spread evenly (the
+  top 25 % of columns hold 21-22 % of it), so there is no small set of columns to
+  probe instead.
+
+Caveat: the 30 leaves of one instance come from one chronological subtree and share
+their fixings near the root, so the all-or-nothing counts are close to one test per
+instance, not 30.
+
+Reading: about 18 s of setup at 30 s (4 s spec, 4-5 s round 1, 9-13 s round 2) is why
+the dive starts too late. Round 1 is enough on 7 of 10. Picking a subset of columns by
+how much they move does not work.

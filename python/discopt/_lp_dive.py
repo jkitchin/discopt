@@ -394,17 +394,6 @@ def nonlinear_columns(model, rel) -> np.ndarray:
     return np.array(sorted(cols), dtype=np.int64)
 
 
-#: HiGHS options for the OBBT probes (#2535). Each probe changes only the cost of one
-#: column, so the previous optimal basis stays primal feasible: primal simplex
-#: re-optimises from it, where the default dual simplex first repairs dual
-#: feasibility, and presolve would rebuild the reduced model every probe. Measured
-#: on gastrans582_cool12's root lifted LP (5243 columns, 16923 rows), 80 probes on
-#: one thread: mean 15.3 -> 8.1 ms per probe, every optimal value equal to 2.5e-11
-#: relative (``performance-plan.md`` section 148.10). The probes' values are
-#: padded by ``_OBBT_MARGIN`` and only steer the dive.
-_OBBT_HIGHS_OPTIONS: dict = {"simplex_strategy": 4, "presolve": "off"}
-
-
 def obbt_round(
     node_lp: _NodeLP,
     lb: np.ndarray,
@@ -429,8 +418,6 @@ def obbt_round(
 
     def work(k: int) -> None:
         h = _new_highs(hs)
-        for key, val in _OBBT_HIGHS_OPTIONS.items():
-            h.setOptionValue(key, val)
         h.passModel(lp)
         mine = cols[k::threads]
         todo = {+1.0: list(mine), -1.0: list(mine)}
