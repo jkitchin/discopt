@@ -5111,7 +5111,12 @@ mod gap_criterion_tests {
             terms: vec![
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
-                EnvTerm::Monomial { i: 0, s: 5, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 5,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],
@@ -5310,7 +5315,12 @@ mod gap_criterion_tests {
             terms: vec![
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
-                EnvTerm::Monomial { i: 0, s: 5, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 5,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],
@@ -5339,8 +5349,18 @@ mod gap_criterion_tests {
                 rhs: 6.0,
             }],
             terms: vec![
-                EnvTerm::Monomial { i: 0, s: 2, p: 2 },
-                EnvTerm::Monomial { i: 1, s: 3, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 2,
+                    p: 2,
+                    hold_big: true,
+                },
+                EnvTerm::Monomial {
+                    i: 1,
+                    s: 3,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],
