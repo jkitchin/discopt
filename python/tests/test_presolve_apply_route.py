@@ -293,3 +293,26 @@ def test_presolve_false_declines(monkeypatch):
     assert calls == []
     assert PA.try_solve(m, {}, 0.0) is None
     assert len(calls) == 1
+
+
+class _IdentityChain:
+    def postsolve(self, x):
+        return list(x)
+
+
+def _two_col(const, sense="min"):
+    m = dm.Model("probe")
+    x = m.continuous("x", lb=0.0, ub=2.0)
+    y = m.continuous("y", lb=-1.0, ub=5.0)
+    obj = dm.exp(0.1 * x) + 3.0 * y + const
+    m.minimize(obj) if sense == "min" else m.maximize(obj)
+    return m
+
+
+def test_objective_mismatch_is_caught_before_the_solve():
+    """A reduced solve that returns a bound and no point is reported as is, so the
+    objectives are compared at a lifted probe point before solving."""
+    chain = _IdentityChain()
+    assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0), chain) is None
+    assert "reduced" in PA._objective_mismatch(_two_col(1.0), _two_col(0.0), chain)
+    assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0, "max"), chain) is not None

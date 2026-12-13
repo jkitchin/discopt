@@ -23,15 +23,23 @@ The route:
    guard);
 4. report the reduced solve's bound unchanged.
 
-Exactness. The substitution is an equivalence, not a relaxation: each eliminated
+Exactness. The substitution is an equivalence up to one sound relaxation: each eliminated
 column is ``x = c * y + o``, a constant, or (multi-aggregation) an affine form in
 surviving columns; a doubleton's box is transferred exactly onto ``y`` (rounded
 inward for an integer ``y``, which takes only integral values), a multi-aggregated
 column's box becomes the replacement rows, its defining row holds by construction,
-and the objective is rewritten, not dropped. So the two models have the same optimum and
-the reduced model's proven bound is a bound on the original. The lifted point's
-objective on the original must equal the reduced objective, or the route raises:
-a mismatch means the transform was not exact, and then neither is the bound.
+and the objective is rewritten, not dropped. The relaxation: a merged coefficient
+that cancels to round-off (``|a| <= 1e-12`` times its parts) is dropped, and a row
+left with no terms is removed when its constant relation holds. Dropping a term or
+a row only enlarges the reduced feasible set, so the reduced model's proven bound
+is still a bound on the original, and its optimum is the original's up to that
+round-off (``hda`` was declared infeasible when ``4.2e-17 * a == 0`` was read as a
+fixing). Two checks guard the lift: before the solve, the two objectives (and
+senses) must agree at one lifted probe point, which covers a reduced solve that
+returns a bound without a point; after it, the lifted point is verified on the
+original and its objective must match the reduced one. A mismatch either time
+means the transform was not exact here, and the route falls back to solving the
+original (it returns ``None``).
 
 History. A route of this shape (``DISCOPT_PRESOLVE_SUBSTITUTE``, #844/#888) was
 retired in #1388: on the in-repo corpus it gained nothing and loosened ``hda``'s
@@ -80,10 +88,12 @@ _MIN_REDUCTION = 0.10
 def apply_enabled() -> bool:
     """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` opts out.
 
-    Graduated on the CLAUDE.md §5 panel (performance-plan §153.4): 264 MINLPLib
-    instances with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted
-    points rejected; certified +3 net, wall -6% on the certified set, incumbents
-    -4 net. A faithful port of SCIP's default aggregations, so neutral would do.
+    The CLAUDE.md §5 panel (performance-plan §153.4): 264 MINLPLib instances
+    with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted points
+    rejected; certified +3 net, wall -6% on the certified set, incumbents -4 net.
+    Bar 1 is not met as written: one instance (ann_fermentation_exp) certifies
+    OFF and not ON in every rep, so the default rests on the owner's decision
+    recorded in the flag-retirement audit row.
     """
     return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -223,6 +233,10 @@ def try_solve(
 
     if n_red == 0:
         return _single_point(model, chain, n_orig, rows_before, build_s, t0)
+    mismatch = _objective_mismatch(model, reduced, chain)
+    if mismatch is not None:
+        logger.warning("%s: not reducing %r (%s)", FLAG, model.name, mismatch)
+        return None
 
     args = dict(solve_args)
     for derived in ("llm", "sensitivity", "validate"):
@@ -310,6 +324,63 @@ def try_solve(
             )
             return None
     return out
+
+
+def _probe_value(lb: float, ub: float) -> float:
+    """A point inside ``[lb, ub]`` away from both ends and from 0 where it can be."""
+    if np.isfinite(lb) and np.isfinite(ub):
+        return float(lb + 0.37 * (ub - lb))
+    if np.isfinite(lb):
+        return float(lb + 1.0)
+    if np.isfinite(ub):
+        return float(ub - 1.0)
+    return 0.5
+
+
+def _model_units_objective(m: "Model", x: np.ndarray) -> float:
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.modeling.core import ObjectiveSense
+
+    assert m._objective is not None  # declined earlier: "no objective"
+    val = float(make_evaluator(m).evaluate_objective(x))
+    return -val if m._objective.sense == ObjectiveSense.MAXIMIZE else val
+
+
+def _objective_mismatch(model: "Model", reduced: "Model", chain: Any) -> Optional[str]:
+    """Why the reduced objective is not the original's under the lift, or ``None``.
+
+    The reduced solve's bound is reported for the original. When that solve returns
+    a point, the lifted point's objective is compared on the original; when it
+    returns a bound alone, nothing would catch a dropped objective constant or a
+    flipped sense. So the two objectives are compared here, before the solve, at
+    one probe point of the reduced box lifted through the chain: the substitution
+    is affine, so the identity holds at every point, feasible or not. A probe that
+    does not evaluate to a finite value declines too (nothing was checked).
+    """
+    assert model._objective is not None and reduced._objective is not None
+    if reduced._objective.sense != model._objective.sense:
+        return (
+            f"objective sense {reduced._objective.sense} reduced, {model._objective.sense} original"
+        )
+    red = np.array(
+        [
+            _probe_value(float(lb), float(ub))
+            for v in reduced._variables
+            for lb, ub in zip(
+                np.ravel(np.broadcast_to(v.lb, v.shape or ())),
+                np.ravel(np.broadcast_to(v.ub, v.shape or ())),
+            )
+        ],
+        dtype=np.float64,
+    )
+    flat = np.asarray(chain.postsolve(red.tolist()), dtype=np.float64)
+    f_red = _model_units_objective(reduced, red)
+    f_orig = _model_units_objective(model, flat)
+    if not (np.isfinite(f_red) and np.isfinite(f_orig)):
+        return "objective is not finite at the probe point; the lift was not checked"
+    if abs(f_red - f_orig) > 1e-6 * max(1.0, abs(f_orig)):
+        return f"objective {f_orig!r} on the original, {f_red!r} reduced, at one lifted point"
+    return None
 
 
 def _single_point(

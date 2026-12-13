@@ -22186,10 +22186,35 @@ the reduced model (once, with the remaining budget); on a standalone wager
 run neither arm found its point, so these are which point the wall-clock
 heuristics reach, but the losses repeat and are recorded as a cost.
 
-Verdict: bar 1 (cert-clean) passes on all three reps. Bar 2: certifications
-+3 net and wall 6% lower on the certified set, incumbents -4 net. Graduated
-default ON by the owner (2026-12-13) as a faithful port of SCIP's default
-aggregations; `DISCOPT_PRESOLVE_APPLY=0` opts out.
+Verdict: soundness is clean on all three reps (0 wrong, no bound past a
+known optimum, 0 lifted points rejected). Bar 1 is NOT met as CLAUDE.md §5
+writes it: ann_fermentation_exp is `gap_certified` OFF and uncertified ON in
+every rep, a certification regression. **Retraction:** an earlier version of
+this paragraph, the audit row and `apply_enabled`'s docstring said "bar 1
+passes on all three reps"; that was wrong, and the owner's graduation was
+made on it. Bar 2: certifications +3 net and wall 6% lower on the certified
+set, incumbents -4 net.
+
+ann_fermentation_exp, measured after the review (branch head, 1 process):
+OFF certifies -99.9366 in 283 nodes (20 s); ON stays at bound -100.0077
+after 5075 nodes (200 s). The pass removes x4, x6, x8 and x11, all linear
+columns. The root bound is the same in both arms (-165.879, `max_nodes=1`,
+deterministic) and ON is tighter at 50 nodes (-100.142 vs -102.534), so
+the loss is in the tree, not the relaxation. With `DISCOPT_DEFINED_VARS=0`
+neither arm certifies in 400 nodes. The detector's affine-output rule marks
+x0 and x1 in the original (their rows' strict minimum degree) and nothing
+in the reduced model, where x0, x2, x5 and x7 all occur twice. Two probes
+falsify "the branching set is the cause": marking x0 and x1 in the reduced
+model (bound -100.0196 after 1485 nodes, 60 s), and marking exactly
+{x0, x1, x9, x10} to mirror OFF's candidates (-100.0249, 1455 nodes). No
+structural property to decline on is known yet.
+
+The six incumbent losses repeat across reps, so they are systematic, not
+spread. The mechanism measured so far: the #2469 heuristics-first phase runs
+once, on the reduced model, with the remaining budget, and its wall-clock
+sub-budgets reach a different point; on a standalone wager run neither arm
+found a point. Which property of the six makes the reduced model's
+heuristics miss is not known.
 
 ### 153.5 What ships, and what default ON found
 
