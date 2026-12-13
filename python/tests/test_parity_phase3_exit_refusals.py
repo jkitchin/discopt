@@ -142,6 +142,9 @@ def test_refused_final_incumbent_falls_back_to_an_exit_verified_one(monkeypatch)
     m = _spatial_model()
     flat = np.array([float(r.x[v.name]) for v in m._variables])
     assert verify_point(m, flat).ok
+    # #2548 review: the tree pruned against the refused point's cutoff, so its bound
+    # is not a proof for the fallback point; it is reported, never certified.
+    assert not r.gap_certified and r.status != "optimal", (r.status, r.gap_certified)
 
 
 @pytest.mark.smoke
@@ -151,3 +154,44 @@ def test_fallback_opt_out_restores_the_withdrawal(monkeypatch):
     assert "spatial/exit_verified_fallback" not in stats
     assert stats.get("certificate/incumbent_withdrawn") == 1.0, stats
     assert r.x is None
+
+
+@pytest.mark.smoke
+def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
+    """#2548 review: ``node_infeasible_mask`` also holds incumbent-CUTOFF fathoms. A
+    warm start that the 1e-4 arbiter accepts (row ``x*y >= 4`` short by 2e-5) but the
+    1e-6 exit gate refuses has objective 1.99999, below the true optimum 2 at (2, 2).
+    Its cutoff ``x <= 1.99999`` empties the root by FBBT, the point is withdrawn, and
+    the branch head reported a certified ``infeasible`` for this feasible model. The
+    exit polish (``_solve_node_nlp_kkt``) is made to fail so the point reaches the
+    withdrawal, as it does when the NLP cannot repair a point."""
+    import types
+
+    from discopt.solvers import SolveStatus
+
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
+    polish = {"calls": 0}
+
+    def _failed_polish(*a, **k):
+        polish["calls"] += 1
+        return types.SimpleNamespace(
+            status=SolveStatus.ERROR, x=None, objective=None, multipliers=None
+        )
+
+    monkeypatch.setattr(SV, "_solve_node_nlp_kkt", _failed_polish)
+    m = dm.Model("phase3_cutoff_root")
+    x = m.continuous("x", lb=-1.0, ub=4.0)
+    y = m.continuous("y", lb=-1.0, ub=2.0)
+    m.subject_to(x * y >= 4.0)
+    m.minimize(x)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = m.solve(initial_solution={x: 2.0 - 1e-5, y: 2.0}, time_limit=30)
+    stats = r.solver_stats or {}
+    # The probe fired: the refused point reached the withdrawal.
+    assert polish["calls"] >= 1
+    assert stats.get("spatial/exit_gate_refused") == 1.0, stats
+    assert stats.get("certificate/incumbent_withdrawn") == 1.0, stats
+    assert "spatial/root_proved_empty" not in stats, stats
+    assert r.status != "infeasible" and not r.gap_certified, (r.status, r.gap_certified)

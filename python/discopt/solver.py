@@ -24675,6 +24675,14 @@ def solve_model(
     # would mean the root proof over-tightened — then the incumbent stands and no
     # false ``infeasible`` is emitted).
     _root_rigorously_infeasible = False
+    # Parity phase 3 (#2548 review): whether the root was proved empty with NO
+    # finite incumbent cutoff in the tree. ``node_infeasible_mask`` also holds
+    # cutoff fathoms (the cutoff-box intersection, cutoff-aware in-tree FBBT,
+    # per-node probing/OBBT, per-node DBBT), which prove only "nothing better than
+    # the incumbent". That is enough for the #467 discard above but not for a
+    # positive ``infeasible`` certificate once that incumbent is withdrawn, so
+    # ``spatial/root_proved_empty`` requires this flag too.
+    _root_empty_without_cutoff = False
 
     # Sense-derived negation flag for the internal (minimization) B&B, valid in
     # every relaxation mode, so the interval bound stays sound for maximization
@@ -27863,6 +27871,15 @@ def solve_model(
             and not _nonrigorous_fathom
         ):
             _root_rigorously_infeasible = True
+            # Incumbents are never removed from the tree, so an empty incumbent
+            # slot here means no cutoff was available to any site of this batch
+            # (nor to the global-box tightening before it).
+            _rie_inc = tree.incumbent()
+            _root_empty_without_cutoff = not (
+                _rie_inc is not None
+                and np.isfinite(_rie_inc[1])
+                and _rie_inc[1] < _SENTINEL_THRESHOLD
+            )
 
         # --- Objective-gating priority branching (issue #184) ---
         # The global dual bound is the minimum over the open frontier, so it stays
@@ -30298,9 +30315,8 @@ def solve_model(
             # Parity phase 3: report the best incumbent that cleared this gate
             # instead of a refused one ``Model.solve`` would withdraw. Its objective
             # is no better than the refused one's (the tree's incumbent only
-            # improves), so the tree's bound is still a valid bound for it; the gap
-            # and certificate are recomputed from it below
-            # (``_withhold_stale_certificate``).
+            # improves). It is reported but never certified (see below): the tree
+            # pruned against the refused point's cutoff.
             _fb_x, _fb_obj = _exit_verified_inc[0]
             logger.info(
                 "spatial B&B (parity phase 3): the final incumbent fails the exit gate "
@@ -30962,11 +30978,20 @@ def solve_model(
         # ``unknown`` (see ``_withdraw_refused_incumbent``).
         if (
             _root_rigorously_infeasible
+            and _root_empty_without_cutoff
             and not _nonrigorous_fathom
             and not _debug_quit
             and _tree_exhausted_with_proof(tree)
         ):
             _solver_stats["spatial/root_proved_empty"] = 1.0
+        if status == "optimal":
+            status = "feasible"
+        _gap_certified = False
+    # Parity phase 3 (#2548 review): the fallback point is never certified. The
+    # tree pruned against the REFUSED incumbent's cutoff, so its bound ignores the
+    # band between the refused objective and the fallback's; a gap closed against
+    # that bound is not a proof for the fallback point.
+    if _exit_fallback_used:
         if status == "optimal":
             status = "feasible"
         _gap_certified = False

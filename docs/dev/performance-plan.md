@@ -21898,6 +21898,7 @@ Fixes. Neither moves a bound or a search decision, and no relaxation is touched.
 
 - The route marks `spatial/root_proved_empty` when the refused point is withdrawn and:
   - the root batch was infeasible-masked,
+  - the tree held no finite incumbent when that was decided (see below),
   - no fathom was non-rigorous,
   - the tree was exhausted with proof.
 
@@ -21906,9 +21907,38 @@ Fixes. Neither moves a bound or a search decision, and no relaxation is touched.
 - The tree keeps the best incumbent that cleared the exit gate, checked once per distinct
   incumbent at the end of each iteration. It is reported when the final one is refused.
   The tree's incumbent only improves, so the fallback is no better than the refused
-  point, the tree's bound still bounds it, and the certificate is recomputed from it.
+  point. It is reported `feasible` and never certified (see below).
   `DISCOPT_EXIT_VERIFIED_FALLBACK=0` is the opt-out, an A/B lever rather than a
   graduation candidate.
+
+Two corrections from review (#2548), made before merge:
+
+- **The first version could certify a feasible model infeasible.** The root mask
+  `node_infeasible_mask` does not hold only emptiness proofs. It also holds
+  incumbent-cutoff fathoms:
+  - the cutoff-box intersection,
+  - cutoff-aware in-tree FBBT,
+  - per-node probing and OBBT,
+  - per-node DBBT.
+
+  These prove only "nothing better than the incumbent". That is enough for the #467
+  discard, which is unchanged. It is not a proof of infeasibility once that incumbent
+  is withdrawn. Reproduced on the first version:
+  - the model is min `x` with `x*y >= 4`, `x` in [-1, 4] and `y` in [-1, 2], so the
+    optimum is 2 at (2, 2);
+  - the warm start is (1.99999, 2), which misses the row by 2e-5;
+  - the cutoff `x <= 1.99999` empties the root by FBBT;
+  - with the exit polish failing, the solve returned a certified `infeasible`.
+
+  The flag now also requires that the tree held no finite incumbent when the root mask
+  was decided. Incumbents are never removed from the tree, so an empty slot then means
+  no site had a cutoff. The same model now returns `unknown`, uncertified.
+  `ex7_3_6` still certifies, because its trivial point arrives at the end of the root,
+  after the mask.
+- **The fallback was certifiable.** The tree pruned against the refused point's cutoff,
+  so its bound ignores the band between the refused and fallback objectives. The
+  fallback point is now never certified. On the regression model of the fallback test,
+  the first version reported `optimal`, certified.
 
 ### 151.2 Measurement
 
