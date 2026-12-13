@@ -22317,3 +22317,28 @@ Today, about 12 s of setup buys about one completion. SCIP's tree reaches gastra
 points through many cheap sub-MIP neighbourhoods. Graduating the reorder also needs the
 §5 corpus panel for `DISCOPT_HEUR_LP_DIVE`: the order takes time from the heuristics
 phase's second pass, which finds points on other models.
+
+### 148.11 The reorder fails its panel; reverted (2026-12-13)
+
+The reorder of 148.10 was coded (f7eb7ca): with `DISCOPT_HEUR_LP_DIVE` on and an
+integer column, the phase skipped its second pass and the dive took that time at a 0.95
+share. Reverted (a77b7c6) on this measurement.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_HEUR_LP_DIVE --time-limit 30
+--jobs 2`, in-repo corpus plus the 14 of #2535 and crudeoil_lee2_08, 88 instances, on
+f7eb7ca). Bar 1 is clean: 0 problems, 145 incumbent feasibility checks, certified
+59 -> 60 (tspn10, the known boundary instance). It is not a gain: the 14 got 1 point in
+each arm (OFF warm31_95, ON mild11_95). Two concurrent jobs at load about 3.5 do not
+reproduce the 4/14 of the one-at-a-time runs in 148.10.
+
+**Harm**: heatexch_gen3 has a point OFF and none ON. Three interleaved reruns per arm,
+one at a time, 30 s: OFF found 3 of 3 (oa_rounding twice in the second pass at about
+16 s, undercover once in the first). ON found 1 of 3; when the first pass misses, the
+dive (17 s, 40 nodes, 1 completion) finds nothing. The second pass does find points on
+models outside #2535, so the dive cannot take its time. I first read this instance
+as timing noise. That was wrong, and is retracted here.
+
+**Conclusion.** No setting or ordering of the present dive gets the 14 points at 30 s.
+The dive checks about one assignment per run, while SCIP tests assignments by
+propagation and conflict analysis at roughly a millisecond each. What remains is a new
+component, not a setting.
