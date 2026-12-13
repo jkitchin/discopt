@@ -8162,6 +8162,22 @@ def _exit_polish_floor(time_limit, repair: bool) -> float:
     )
 
 
+def _fallback_exit_incumbent_enabled() -> bool:
+    """``DISCOPT_EXIT_VERIFIED_FALLBACK`` (parity phase 3, default ON; ``=0`` opts out).
+
+    When the spatial tree's final incumbent fails the #1659 exit gate, report the best
+    earlier tree incumbent that cleared it instead of a point ``Model.solve`` would
+    withdraw (#1775 G6.2). Reporting only: no bound or search decision reads it, so
+    this is an opt-out for A/B, not a graduation candidate. Read at call time.
+    """
+    return os.environ.get("DISCOPT_EXIT_VERIFIED_FALLBACK", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _status_without_incumbent(wall_time, time_limit, node_count, max_nodes) -> str:
     """The status of a solve that reports no incumbent (#1775 G6.2).
 
@@ -26337,6 +26353,41 @@ def solve_model(
         _inc = tree.incumbent()
         return _inc is None or (_gdp_preroot_obj is not None and float(_inc[1]) == _gdp_preroot_obj)
 
+    # Parity phase 3: the best incumbent that cleared the #1659 exit gate. The tree
+    # accepts a point at the search's 1e-4 arbiter, so a later, better incumbent
+    # can be one the exit gate (1e-6) refuses; it replaces the tree's verified
+    # point, and when no repair verifies it ``Model.solve`` withdraws it (#1775
+    # G6.2), so the solve reported nothing although it had held a verified point.
+    # Measured on MINLPLib ``sepasequ_convent`` (30 s): incumbents 491.499,
+    # 489.082, 483.84, then 472.95 -- below the instance's best known dual bound
+    # 481.12, refused at row 172 by 8.9e-6, withdrawn: ``time_limit`` with no
+    # point. Recorded once per distinct tree incumbent; consulted only when the
+    # final incumbent fails the exit gate. Reporting only: no search decision reads it.
+    _exit_verified_inc: list = [None, None]  # [(x, obj) or None, last obj seen]
+
+    def _record_exit_verified_incumbent() -> None:
+        _inc = tree.incumbent()
+        if _inc is None:
+            return
+        _x_i, _o_i = _inc
+        _o_i = float(_o_i)
+        if not np.isfinite(_o_i) or _o_i >= _SENTINEL_THRESHOLD or _o_i == _exit_verified_inc[1]:
+            return
+        _exit_verified_inc[1] = _o_i
+        _x_i = np.array(_x_i, dtype=np.float64)
+        if _inj_arb[0] is None:
+            _inj_arb[0] = _spatial_row_arbiter(
+                evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
+            )
+        _x_r, _ = _round_incumbent_integers(_x_i, int_offsets, int_sizes)
+        if _passes_exit_gate(_inj_arb[0], _x_r) and (
+            not _arb_has_rows(_inj_arb[0])
+            or _check_constraint_feasibility(
+                _inj_arb[0].evaluator, _inj_arb[0].view(_x_r), _inj_arb[0].cl, _inj_arb[0].cu
+            )
+        ):
+            _exit_verified_inc[0] = (_x_r, _o_i)
+
     while True:
         elapsed = time.perf_counter() - t_start
         if not _rr_reserve_released and elapsed >= time_limit - _rr_reserve_s:
@@ -29818,6 +29869,7 @@ def solve_model(
                                     _b_rf = _b_rf[-_root_cut_max:]
                                 _root_cut_pool = (_A_rf, _b_rf, _idents_rf)
 
+        _record_exit_verified_incumbent()
         iteration += 1
 
         # #1869: an incumbent just outside the gap, re-solved to full NLP accuracy.
@@ -29974,6 +30026,7 @@ def solve_model(
     # #1659: set by the spatial exit gate below; consumed just before the final
     # certificate check.
     _spatial_exit_unverified = False
+    _exit_fallback_used = False
 
     if incumbent is not None:
         sol_flat = np.array(sol_array)
@@ -30236,6 +30289,33 @@ def solve_model(
                 _arb.evaluator, _arb.view(sol_flat), _arb.cl, _arb.cu
             ):
                 _sx_exc, _sx_where = np.inf, "a row (outside the #1254 feasible-distance cap)"
+        if (
+            _sx_cmp > 0
+            and _sx_exc > _NLPBB_EXIT_ABS_TOL
+            and _exit_verified_inc[0] is not None
+            and _fallback_exit_incumbent_enabled()
+        ):
+            # Parity phase 3: report the best incumbent that cleared this gate
+            # instead of a refused one ``Model.solve`` would withdraw. Its objective
+            # is no better than the refused one's (the tree's incumbent only
+            # improves), so the tree's bound is still a valid bound for it; the gap
+            # and certificate are recomputed from it below
+            # (``_withhold_stale_certificate``).
+            _fb_x, _fb_obj = _exit_verified_inc[0]
+            logger.info(
+                "spatial B&B (parity phase 3): the final incumbent fails the exit gate "
+                "(%s, %.3e); reporting the best exit-verified incumbent (obj=%.10g) "
+                "instead.",
+                _sx_where,
+                _sx_exc,
+                _fb_obj,
+            )
+            sol_flat = np.array(_fb_x, dtype=np.float64)
+            x_dict = _unpack_solution(model, sol_flat)
+            _sx_exc, _sx_where, _sx_cmp = _nonlinear_point_excess(
+                _arb.evaluator, _arb.view(sol_flat), _arb.cl, _arb.cu
+            )
+            _exit_fallback_used = True
         if _sx_cmp > 0 and _sx_exc > _NLPBB_EXIT_ABS_TOL:
             _spatial_exit_unverified = True
             logger.warning(
@@ -30859,6 +30939,8 @@ def solve_model(
     # actually reclaimed (see ``_extend_budget_for_incumbent``). Surfaced only
     # when non-zero, so "the extension fired" is directly observable rather
     # than inferred from a wall-clock reading.
+    if _exit_fallback_used:
+        _solver_stats["spatial/exit_verified_fallback"] = 1.0
     if _incumbent_extension_taken > 0.0:
         _solver_stats["budget/incumbent_extension_s"] = float(_incumbent_extension_taken)
     for _gate_key, _gate_val in _cut_gate_tally.items():
@@ -30875,6 +30957,16 @@ def solve_model(
     # turns it into one ``verify_point`` accepts (#1775 G6.2).
     if _spatial_exit_unverified:
         _solver_stats["spatial/exit_gate_refused"] = 1.0
+        # Parity phase 3: the route proved the root empty without the refused
+        # point, so ``Model.solve``'s withdrawal reports ``infeasible``, not
+        # ``unknown`` (see ``_withdraw_refused_incumbent``).
+        if (
+            _root_rigorously_infeasible
+            and not _nonrigorous_fathom
+            and not _debug_quit
+            and _tree_exhausted_with_proof(tree)
+        ):
+            _solver_stats["spatial/root_proved_empty"] = 1.0
         if status == "optimal":
             status = "feasible"
         _gap_certified = False

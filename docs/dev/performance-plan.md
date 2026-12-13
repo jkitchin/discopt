@@ -21868,3 +21868,87 @@ Commands (run data in the session scratchpad, not the repo): `drive.py
 targets.txt base,noext,noext_frac1,nohf_frac1,nohf 1 30 3 <tree> entry.jsonl`;
 `analyze_arms.py` (points, wrong results against `.solu`) and `gate_tally.py`
 (probe counts).
+
+## 151. Parity phase 3: an exit-gate refusal erased a proof and a point (2026-12-13)
+
+Phase 3 targeted five instances where SCIP returns a point or a proof and discopt
+returned neither: `ex7_3_6`, `product2`, `prolog`, `sepasequ_convent` and `waste`.
+Each was reproduced at 30 s on `8c0b05e4f` before any change. Two of them share one
+class. The other three are different problems and are recorded here, not fixed.
+
+### 151.1 The class: the 1e-4 search arbiter and the 1e-6 exit gate disagree
+
+The tree accepts an incumbent at the search's 1e-4 row arbiter. The #1659 exit gate
+judges the reported point at 1e-6, and `Model.solve` withdraws a refused point that no
+repair verifies (#1775 G6.2). Withdrawal cost two things it should not have.
+
+- **The proof (`ex7_3_6`, `=inf=`).**
+  - The root batch is rigorously infeasible.
+  - The #2436 trivial point violates a row by 6.5e-5, so the #467 sub-bug #3 discard
+    (also at 1e-4) keeps it.
+  - The exit gate refuses it, and the withdrawal reported `unknown`.
+  - With `DISCOPT_TRIVIAL_PRIMAL=0` the same build reports a certified `infeasible`
+    in 1 node.
+- **The point (`sepasequ_convent`).**
+  - Incumbents 491.499, 489.082, 483.84 and 472.95 arrived in turn.
+  - The last is below the instance's best known dual bound of 481.12. It is refused at
+    row 172 by 8.9e-6 and withdrawn, so the solve returns `time_limit` with no point.
+
+Fixes. Neither moves a bound or a search decision, and no relaxation is touched.
+
+- The route marks `spatial/root_proved_empty` when the refused point is withdrawn and:
+  - the root batch was infeasible-masked,
+  - no fathom was non-rigorous,
+  - the tree was exhausted with proof.
+
+  The withdrawal then reports `infeasible`, certified. A point the #1537 repair verified
+  is still kept, so a verified feasible point always wins over the proof.
+- The tree keeps the best incumbent that cleared the exit gate, checked once per distinct
+  incumbent at the end of each iteration. It is reported when the final one is refused.
+  The tree's incumbent only improves, so the fallback is no better than the refused
+  point, the tree's bound still bounds it, and the certificate is recomputed from it.
+  `DISCOPT_EXIT_VERIFIED_FALLBACK=0` is the opt-out, an A/B lever rather than a
+  graduation candidate.
+
+### 151.2 Measurement
+
+Base was `8c0b05e4f`, run from an archived copy with the same `_rust` build. Each arm
+asserted its `discopt.__file__`, and the fix arm also asserted a marker function.
+Arms were interleaved per instance, and every incumbent was checked with `verify_point`
+on a freshly parsed model.
+
+Five instances, 30 s, 3 reps (load 4.3 to 6.2):
+- `ex7_3_6` :: `unknown` 3/3 becomes `infeasible`, certified, 3/3. 1 node in both arms,
+  7.8 to 7.9 s.
+- `sepasequ_convent` :: `time_limit` with no point 3/3 becomes `feasible` 491.49905
+  (verified) 3/3. Bound 20.578 and 17 nodes in both arms.
+- `product2`, `waste`, `prolog` :: identical status, objective, bound and nodes in
+  every rep.
+
+In-repo corpus (`python/tests/data/minlplib_nl/`, 74 instances), 20 s, 1 rep, load 4.2
+to 6.0:
+- 208 executed checks.
+- 0 unverified incumbents.
+- 0 status changes.
+- Neither new arm fired.
+- On 60 certifying pairs, 59 have node count and objective exactly unchanged.
+- The exception is `cvxnonsep_psig30`, at the same objective. It is run-to-run spread,
+  not this change: 3 more interleaved reps gave 12523 nodes for base every time, against
+  12615, 12429 and 12523 for the fix. The panel's own base run gave 12615.
+
+### 151.3 Not fixed (diagnosis)
+
+- `prolog` :: The root LP is exactly unbounded over its double data (#1966). Boxing the
+  open upper bounds at 1e4 or 1e6 certifies 0 in about 1.2 s. The fix is a relaxation
+  that respects the budget row along the ray (RLT, per #1966), which is bound-changing
+  work for its own flag and panel.
+- `waste` :: The native kernel declines the open box: `_try_native_kernel_clamped`
+  returns `None` at the slab-floor screen, and open factors are off. The Python tree
+  reaches 3 nodes in 30 s. This is kernel coverage and root cost, not verification.
+- `product2` :: No rejected candidate appears on this build. The point is -2097.86 and
+  the bound is -2118.78 at 15 nodes. The phase-0 "rows violated by 4e4" premise did
+  not reproduce. The gap is search speed (a 24 s root).
+
+Scripts (run data in the session scratchpad): `panel.sh` / `panel_one.py` (interleaved
+A/B with `verify_point`), `analyze_corpus.py`, and `trace_decline.py` (where the kernel
+route returns `None`).
