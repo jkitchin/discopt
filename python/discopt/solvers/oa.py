@@ -31,7 +31,7 @@ import warnings
 from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Union, cast
 
 import numpy as np
 import scipy.sparse as sp
@@ -45,6 +45,9 @@ from discopt.solvers._gap import (
     bound_inversion_tolerance,
     master_gap_tolerance,
     optimality_gap,
+)
+from discopt.solvers._gap import (
+    reported_gap as _reported_gap,
 )
 from discopt.solvers.mip_nlp_candidates import FixedNLPCandidate, FixedNLPCandidateManager
 from discopt.solvers.mip_nlp_options import (
@@ -6383,6 +6386,22 @@ def _continuous_model_is_certified_convex(decomp: "_DecomposedProblem") -> bool:
     return all(mask)
 
 
+class _IntegerFreeVerdict(NamedTuple):
+    """What :func:`_integer_free_nlp_verdict` proved about an integer-free OA solve.
+
+    ``bound`` (internal minimization space) is the rigorous lower bound to publish
+    when ``certified``; never the NLP's own objective (#2550). ``better_x`` /
+    ``better_obj`` are a feasible point strictly better than the NLP's that the
+    certificate exhibited, which the caller reports as the incumbent.
+    """
+
+    certified: bool
+    certified_infeasible: bool
+    bound: Optional[float] = None
+    better_x: Optional[np.ndarray] = None
+    better_obj: Optional[float] = None
+
+
 def _integer_free_nlp_verdict(
     attempt: _NLPAttempt,
     decomp: "_DecomposedProblem",
@@ -6390,8 +6409,9 @@ def _integer_free_nlp_verdict(
     model: Model,
     *,
     heuristic_nonconvex: bool,
-) -> tuple[bool, bool]:
-    """``(certify_optimal, certify_infeasible)`` for an integer-free OA "loop" (#1501).
+    gap_tolerance: float = 1e-6,
+) -> _IntegerFreeVerdict:
+    """The certificate verdict for an integer-free OA "loop" (#1501, #2550).
 
     An integer-free OA/LP-NLP-BB run is ONE local NLP solve. Convexity of the model
     (:func:`_continuous_model_is_certified_convex`) is necessary for that solve to
@@ -6415,19 +6435,113 @@ def _integer_free_nlp_verdict(
       :func:`_assignment_proven_infeasible` admits: restoration converged to a
       minimizer of the violation of a convex, smooth feasible set, with the
       violation still positive.
+    * **A converged exit is not a bound either (#2550).** The NLP's stopping test
+      runs on its own scaled problem; on a flat convex objective it stops on a
+      small gradient far from the minimizer. ``min -log(x+1) + 1e-9 x`` on
+      ``x >= 0`` exited ``OPTIMAL`` at ``-18.512`` and was certified with
+      ``bound = objective`` against a true minimum of ``-19.723``. The certificate
+      now rests on the default route's unscaled KKT check and rigorous tangent
+      bound (:func:`discopt.solver._convex_nlp_certificate`), the same gate the
+      single-NLP path applies since #849/#1596; it is withheld when that bound
+      does not close the gap.
     """
     from discopt.solver import _model_contains_nonsmooth_node
     from discopt.solvers import SolveStatus
 
     if heuristic_nonconvex or not _continuous_model_is_certified_convex(decomp):
-        return False, False
+        return _IntegerFreeVerdict(False, False)
     if _model_contains_nonsmooth_node(model):
-        return False, False
+        return _IntegerFreeVerdict(False, False)
     if attempt.x is not None:
-        return attempt.status == SolveStatus.OPTIMAL, False
+        if attempt.status != SolveStatus.OPTIMAL:
+            return _IntegerFreeVerdict(False, False)
+        return _integer_free_kkt_certificate(attempt, decomp, evaluator, model, gap_tolerance)
     if decomp.n_cons == 0:
-        return False, False
-    return False, _assignment_proven_infeasible(attempt, evaluator, decomp.oa_constraint_mask)
+        return _IntegerFreeVerdict(False, False)
+    return _IntegerFreeVerdict(
+        False, _assignment_proven_infeasible(attempt, evaluator, decomp.oa_constraint_mask)
+    )
+
+
+def _integer_free_published(
+    verdict: _IntegerFreeVerdict, x: np.ndarray, obj: float
+) -> tuple[np.ndarray, float, Optional[float]]:
+    """``(x, objective, bound)`` an integer-free OA solve publishes (internal space).
+
+    The certificate's better point, when it exhibited one, replaces the NLP's
+    (#1499); ``bound`` is ``None`` unless certified.
+    """
+    if not verdict.certified:
+        return x, float(obj), None
+    if verdict.better_x is not None and verdict.better_obj is not None:
+        x, obj = verdict.better_x, verdict.better_obj
+    return x, float(obj), verdict.bound
+
+
+def _integer_free_kkt_certificate(
+    attempt: _NLPAttempt,
+    decomp: "_DecomposedProblem",
+    evaluator,
+    model: Model,
+    gap_tolerance: float,
+) -> _IntegerFreeVerdict:
+    """Run the default route's convex single-NLP certificate on ``attempt`` (#2550).
+
+    Certified only when the unscaled KKT residuals pass and the rigorous bound
+    closes the gap, exactly the acceptance test of the default route's
+    convexity-certified single-NLP path in ``solver.py``.
+    """
+    from discopt.solver import (
+        _KKT_STATIONARITY_REL_TOL,
+        _CertificateShapeError,
+        _convex_nlp_certificate,
+        _fbbt_implied_box,
+        _infer_constraint_bounds,
+        _termwise_certificate_region,
+    )
+
+    n = int(evaluator.n_variables)
+    refuse_region, cvx_box = _termwise_certificate_region(model, n)
+    if refuse_region:
+        return _IntegerFreeVerdict(False, False)
+    # The box the NLP was solved over (the one the certificate's tangents are
+    # minimized over); the same arrays ``_solve_nlp_relaxation`` received.
+    lb, ub = decomp.lb, decomp.ub
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    try:
+        cert = _convex_nlp_certificate(
+            evaluator,
+            np.asarray(attempt.x, dtype=np.float64),
+            attempt.multipliers,
+            np.asarray(lb, dtype=np.float64),
+            np.asarray(ub, dtype=np.float64),
+            np.asarray(cl, dtype=np.float64),
+            np.asarray(cu, dtype=np.float64),
+            attempt.objective,
+            gap_tolerance=gap_tolerance,
+            implied_box=_fbbt_implied_box(model, n),
+            convexity_box=cvx_box,
+        )
+    except _CertificateShapeError:
+        raise  # a defect in the certificate's inputs, not an uncertifiable point
+    if (
+        cert is None
+        or cert.bound is None
+        or cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
+        or cert.complementarity_rel > max(gap_tolerance, 1e-6)
+    ):
+        logger.info(
+            "Integer-free OA: the NLP exited optimal but its unscaled KKT certificate "
+            "does not close the gap; reporting the point uncertified (#2550)."
+        )
+        return _IntegerFreeVerdict(False, False)
+    return _IntegerFreeVerdict(
+        True,
+        False,
+        bound=float(cert.bound),
+        better_x=None if cert.better_x is None else np.asarray(cert.better_x, dtype=np.float64),
+        better_obj=None if cert.better_obj is None else float(cert.better_obj),
+    )
 
 
 def _oa_node_cuts_enabled() -> bool:
@@ -8093,25 +8207,30 @@ def solve_lp_nlp_bb(
         wall_time = time.perf_counter() - t_start
         # #1501: convexity alone is not a certificate -- the solve must have
         # converged on a smooth model, and a failed solve proves nothing.
-        certified, certified_infeasible = _integer_free_nlp_verdict(
+        verdict = _integer_free_nlp_verdict(
             _cont_attempt,
             decomp,
             evaluator,
             model,
             heuristic_nonconvex=heuristic_nonconvex,
+            gap_tolerance=gap_tolerance,
         )
+        certified, certified_infeasible = verdict.certified, verdict.certified_infeasible
         if x_sol is not None:
             assert obj is not None  # an accepted NLP point carries its objective
             # An integer-free OA "loop" is a single local NLP solve. That is the
             # global optimum only on a convex model; on a nonconvex one it is a
             # local minimum, and reporting it with ``bound = objective, gap = 0``
             # is a false certificate (see ``_continuous_model_is_certified_convex``:
-            # ``trig`` returned -2.479 as optimal against a true -3.7625).
+            # ``trig`` returned -2.479 as optimal against a true -3.7625). Even on a
+            # convex model the published bound is the certificate's rigorous one,
+            # never the NLP's objective (#2550).
+            x_sol, obj, bound_internal = _integer_free_published(verdict, x_sol, obj)
             return SolveResult(
                 status="optimal" if certified else "feasible",
                 objective=obj_sign * obj,
-                bound=obj_sign * obj if certified else None,
-                gap=0.0 if certified else None,
+                bound=obj_sign * bound_internal if bound_internal is not None else None,
+                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,
@@ -11246,26 +11365,30 @@ def solve_oa(
         wall_time = time.perf_counter() - t_start
         # #1501: convexity alone is not a certificate -- the solve must have
         # converged on a smooth model, and a failed solve proves nothing.
-        certified, certified_infeasible = _integer_free_nlp_verdict(
+        verdict = _integer_free_nlp_verdict(
             _cont_attempt,
             decomp,
             evaluator,
             model,
             heuristic_nonconvex=heuristic_nonconvex,
+            gap_tolerance=gap_tolerance,
         )
+        certified, certified_infeasible = verdict.certified, verdict.certified_infeasible
         if x_sol is not None:
             assert obj is not None  # an accepted NLP point carries its objective
-            LB = float(obj)
-            UB = float(obj)
-            if certified:
-                _promote_certified_bound(obj, "continuous_nlp")
             # See ``_continuous_model_is_certified_convex``: one local NLP solve is
-            # a global proof only on a convex model.
+            # a global proof only on a convex model, and its bound is the KKT
+            # certificate's rigorous one, never the NLP's objective (#2550).
+            x_sol, obj, bound_internal = _integer_free_published(verdict, x_sol, obj)
+            UB = float(obj)
+            if bound_internal is not None:
+                LB = float(bound_internal)
+                _promote_certified_bound(bound_internal, "continuous_nlp")
             return SolveResult(
                 status="optimal" if certified else "feasible",
                 objective=_obj_sign * obj,
-                bound=_obj_sign * obj if certified else None,
-                gap=0.0 if certified else None,
+                bound=_obj_sign * bound_internal if bound_internal is not None else None,
+                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,

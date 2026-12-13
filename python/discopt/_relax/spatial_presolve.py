@@ -1034,6 +1034,9 @@ _KNOWN_KEYS = frozenset(_SPEC_ARRAY_KEYS) | {
     "uni_coeffs",
     "uni_meta",
     "uni_branch_through",
+    # ``EnvTerm::Monomial::hold_big`` (``DISCOPT_KERNEL_BLF_HOLD``): one bool, no
+    # column index, so it passes through every reduction unchanged.
+    "monomial_hold_big",
     "norm_spec",
     "obj_floor",
 }

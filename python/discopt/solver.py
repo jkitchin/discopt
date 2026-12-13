@@ -17683,6 +17683,39 @@ def _heur_first_extend_enabled() -> bool:
     )
 
 
+#: Parity phase 5: the factor on a pre-start heuristic's first-pass cap that its
+#: second-pass cap gets (:func:`_heur_first_prestart_rerun_enabled`).
+_HEUR_FIRST_PRESTART_RERUN_GROWTH = 2.0
+
+
+def _heur_first_prestart_rerun_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_PRESTART_RERUN`` (SCIP-parity phase 5), read at call time.
+    Default OFF pending its section 5 panel (row in
+    ``docs/dev/flag-retirement-audit.md``).
+
+    ON: a pre-start heuristic of the phase (#2492's LP feasibility pump, run ahead of
+    the shared start on ``_HEUR_FIRST_LP_PUMP_SHARE`` of the phase) that stops at its
+    cap is rerun in the #2491 second pass, first, under
+    ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the shipped
+    behaviour): the second pass reruns only the scheduled heuristics, so the pump,
+    which ``_heur_first_extend_enabled`` documents as eligible, never gets its rerun.
+
+    Measured (``performance-plan.md`` section 153): at ``time_limit=30`` the pump
+    stops at its 2.7 s cap on all 10 corpus mpbp instances the solve ends with no
+    point on; standalone with a 12 s cap it finds a point on mpbp_15, mpbp_21 and
+    mpbp_30 in 4.9-5.3 s (load 12). In ``Model.solve`` at 30 s (3 interleaved reps,
+    every point ``verify_point``-ed): mpbp_21 has a point 3/3 ON vs 0/3 OFF,
+    mpbp_30 3/3 vs 2/3 (OFF misses it only under load), mpbp_15 0/3 in both, and no
+    instance loses a point. Not the default because it moves time from the scheduled
+    heuristics' second pass to the pump, which the corpus panel has to show is not
+    harmful elsewhere; that panel is what would graduate it."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_PRESTART_RERUN", "0").strip().lower() in (
+        "1",
+        "on",
+        "true",
+    )
+
+
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
     """The NLP backend for the phase's heuristics: the default one with the caller's
     ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
@@ -17809,6 +17842,10 @@ def _heur_first_run(
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
         schedule = schedule[1:]
+    # Parity phase 5 (``_heur_first_prestart_rerun_enabled``): a pre-start heuristic
+    # stopped at its cap, with its cap. Only one the schedule below does not also run
+    # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
+    pre_starved: dict[str, float] = {}
     for name, share in pre:
         if deadline - time.perf_counter() <= 0.05:
             break
@@ -17826,6 +17863,12 @@ def _heur_first_run(
             got, _status = _heur_first_try(model, name, None, cap, deadline, budget, backend)
         if got is not None:
             return got
+        if (
+            _status == "time_limit"
+            and name not in dict(schedule)
+            and _heur_first_prestart_rerun_enabled()
+        ):
+            pre_starved[name] = cap
         now = time.perf_counter()
         start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
 
@@ -17856,7 +17899,9 @@ def _heur_first_run(
     from discopt.solvers._nlp_feasible_stop import first_point_phase
 
     ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried)
-    starved: dict[str, float] = {}
+    # The pre-start heuristics stopped on time head the second pass, in the order
+    # they ran (dict order).
+    starved: dict[str, float] = dict(pre_starved)
     with first_point_phase():
         out = _heur_first_schedule_run(
             model, budget, t0, deadline, backend, ctx, after_start, schedule, starved
@@ -17869,7 +17914,6 @@ def _heur_first_run(
         # deadline published for the extension. A heuristic whose cap would not grow
         # is skipped (``floor``): under ``deterministic`` it would repeat itself.
         shares = dict(schedule)
-        second = [(n, shares[n]) for n in starved]
         t1 = time.perf_counter()
         deadline2 = t1 + ext
         if ext_until is not None:
@@ -17877,6 +17921,13 @@ def _heur_first_run(
         if deadline2 - t1 <= 0.5:
             return None
         ext = deadline2 - t1
+        # A pre-start heuristic's share was of the whole phase, not of a pass's
+        # remainder; in the second pass it gets ``_HEUR_FIRST_PRESTART_RERUN_GROWTH``
+        # times the cap it stopped at, as a share of the extension (the ``floor``
+        # skips it when the extension is too short for that to grow).
+        for n, c in pre_starved.items():
+            shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+        second = [(n, shares[n]) for n in starved]
         model._solve_deadline = deadline2
         token = _ROLE1_DEADLINE.set(deadline2)
         try:

@@ -49,7 +49,7 @@ found since: an affine substitution into a nonlinear term puts the source column
 twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` an
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
-positions alone. See performance-plan §153.
+positions alone. See performance-plan §154.
 
 Default ON since its panel (flag-retirement audit row); ``=0`` opts out.
 """
@@ -79,7 +79,7 @@ _MAX_SWEEPS = 8
 _BUILD_SHARE = 0.25
 #: The route runs only when the pass removes at least this share of the model's
 #: scalar columns: the property that selected its graduation panel (264 MINLPLib
-#: instances, performance-plan §153.4). Below it (about 320 MINLPLib instances) it
+#: instances, performance-plan §154.4). Below it (about 320 MINLPLib instances) it
 #: was never measured, and kall_congruentcircles_c51 (1 of 14 columns) went from
 #: under 20k nodes to 514k.
 _MIN_REDUCTION = 0.10
@@ -88,7 +88,7 @@ _MIN_REDUCTION = 0.10
 def apply_enabled() -> bool:
     """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` opts out.
 
-    The CLAUDE.md §5 panel (performance-plan §153.4): 264 MINLPLib instances
+    The CLAUDE.md §5 panel (performance-plan §154.4): 264 MINLPLib instances
     with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted points
     rejected; certified +3 net, wall -6% on the certified set, incumbents -4 net.
     Bar 1 is not met as written: one instance (ann_fermentation_exp) certifies
@@ -125,7 +125,7 @@ def _decline_reason(model: "Model") -> Optional[str]:
         return "fast-API quadratic objective"
     # LP and MILP go to engines with their own presolve that also return duals and
     # sensitivities the lifted result would drop. QP keeps the route: on the six
-    # panel QPs it certified in both arms, faster on two (performance-plan §153.4).
+    # panel QPs it certified in both arms, faster on two (performance-plan §154.4).
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
     if classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP):
