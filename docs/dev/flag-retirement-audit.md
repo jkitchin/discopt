@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 85 -->
+<!-- live-solver-math-gates: 86 -->
+
+_85 -> 86 (2026-12-13): `DISCOPT_HEUR_FIRST_PRESTART_RERUN` (the heuristics-first phase reruns a pre-start LP pump stopped on its cap, first in the second pass with twice that cap; parity phase 5) added default OFF, panel owed: mpbp_21 gains a verified point 3/3 vs 0/3, mpbp_30 3/3 vs 2/3, none lost (its row, at the end)._
 
 _84 -> 85 (2026-12-12): `DISCOPT_MILP_SYM_SEEDED` (seeded MILP searches keep the in-tree symmetry methods, #2531) added default OFF, kept as a documented opt-in: it fired on no seeded search outside restarts on either corpus measured (its row, after `DISCOPT_HIGHS_RESTART_INCUMBENT`)._
 
@@ -1626,3 +1628,9 @@ later scan does not mistake them for unclassified gates.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_ROOT_MILP_CUTS` (`_relax/kernel_root_cuts.py`, hook in `spatial_producer._attempt`; deleted) | The #781 c-MIR, cover and GMI separators run for up to 30 rounds on the native kernel's real-box root relaxation. The binding cuts are appended as global fixed rows of the spec. Bound-changing. | Performance-plan section 152. 3 interleaved reps, 60 s, on the 10 parity tree-size targets. tln6 certified 3/3 in 7.9 s, against 1/3 in 44.7 ± 26.6 s OFF. crudeoil_pooling_ct4's 60 s gap went from 1.6 to 3.5% down to 0.13%, still uncertified. sporttournament14 ran 24% fewer nodes for the same bound. tln5 ran 4% more nodes and took 0.47 s longer. The rest were unchanged. The pre-registered criterion (time-to-certify or nodes improved on at least 3 targets) failed. Tests: differential bound on 4 fixed boxes and feasible-point sampling, both clean. | **Retired 2026-12-13 in the PR that introduced it.** Bar 2 is not met (1 of 3 targets). The code is recoverable from `a1b773845`. Next step: a kernel cut pool with aging (section 152). |
+
+### Rows added 2026-12-13 (parity phase 5 pre-start rerun)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_HEUR_FIRST_PRESTART_RERUN` (`solver._heur_first_prestart_rerun_enabled`, read in `solver._heur_first_run`) | The heuristics-first phase's pre-start LP pump (#2492, 0.3 of the phase) that stops on its cap was never rerun: the #2491 second pass reruns only scheduled heuristics, and the pump leaves the schedule before it. ON: it heads the second pass with twice the cap it stopped at. Heuristic time only; no rows or bounds change. Test `test_parity_phase5_prestart_rerun.py`. | Performance-plan section 153. 30 s, OFF/ON interleaved, every incumbent `verify_point`-ed. mpbp_21 has a point 3/3 ON vs 0/3 OFF (−2488.22; SCIP finds none in 30 s). mpbp_30 has one 3/3 vs 2/3 (OFF misses it under load). mpbp_15 has none in either arm (0/3). Rep 1 on 13 other mpbp instances and beuster: no point gained or lost, 0 incorrect. No corpus panel run. | **Default OFF, awaiting its section 5 panel** (both bars, in-repo corpus, 30 s). It graduates if that panel is cert-clean and not harmful; it is retired if the panel shows heuristic time lost elsewhere. |
